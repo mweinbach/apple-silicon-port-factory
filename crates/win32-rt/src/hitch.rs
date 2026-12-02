@@ -948,14 +948,21 @@ fn ensure_prof_writer_started() {
 /// Called once per `IDXGISwapChain::Present` after `sc.present(sync)` completes.
 #[inline(always)]
 pub fn on_present(frame: u32, present_drawable_ns: u64) {
-    on_present_inner(frame, present_drawable_ns);
+    on_present_with_capture(frame, present_drawable_ns, false);
+}
+
+/// Like [`on_present`], tagging frames that accepted a backbuffer capture so
+/// `[HITCH:FRAME]` reports distinguish captured frames from steady-state frames.
+#[inline(always)]
+pub fn on_present_with_capture(frame: u32, present_drawable_ns: u64, captured: bool) {
+    on_present_inner(frame, present_drawable_ns, captured);
     if let Some(h) = CPU_HOOKS.get() {
         (h.on_frame)();
     }
 }
 
 #[inline(always)]
-fn on_present_inner(frame: u32, present_drawable_ns: u64) {
+fn on_present_inner(frame: u32, present_drawable_ns: u64, captured: bool) {
     let now = now_ns();
     let prev = LAST_PRESENT_NS.swap(now, Ordering::Relaxed);
     CURRENT_FRAME.store(frame, Ordering::Relaxed);
@@ -1012,6 +1019,7 @@ fn on_present_inner(frame: u32, present_drawable_ns: u64) {
                 dt_ns,
                 ema_ns,
                 present_drawable_ns,
+                captured,
                 &snap,
                 &pso,
             );
@@ -1238,6 +1246,7 @@ struct FrameClassification {
 fn classify_frame_hitch(
     dt_ns: u64,
     present_ns: u64,
+    captured: bool,
     s: &FrameSnapshot,
     pso: &PsoStatsDelta,
     trace_analysis: Option<&crate::wait_trace::FrameWaitAnalysis>,
@@ -1257,7 +1266,7 @@ fn classify_frame_hitch(
         (s.prod_file_io_ns, "FILE_IO"),
         (s.prod_res_alloc_ns, "RESOURCE_ALLOC"),
         (s.prod_cmd_submit_ns, "CMD_SUBMIT"),
-        (present_ns, "PRESENT_DRAWABLE"),
+        (present_ns, if captured { "PRESENT_CAPTURE" } else { "PRESENT_DRAWABLE" }),
     ];
     let (best_non_wait_ns, best_non_wait_label) = non_wait_candidates
         .into_iter()
@@ -1374,6 +1383,7 @@ fn report_frame_hitch_cold(
     dt_ns: u64,
     ema_ns: u64,
     present_drawable_ns: u64,
+    captured: bool,
     s: &FrameSnapshot,
     pso: &PsoStatsDelta,
 ) {
@@ -1385,18 +1395,19 @@ fn report_frame_hitch_cold(
         None
     };
 
-    let class = classify_frame_hitch(dt_ns, present_drawable_ns, s, pso, trace_analysis.as_ref());
+    let class = classify_frame_hitch(dt_ns, present_drawable_ns, captured, s, pso, trace_analysis.as_ref());
 
     let dt_ms = dt_ns as f64 / 1_000_000.0;
     let ema_ms = ema_ns as f64 / 1_000_000.0;
     let spike_ms = dt_ms - ema_ms;
     let present_ms = present_drawable_ns as f64 / 1_000_000.0;
+    let cap_tag = if captured { " capture=1" } else { "" };
     let thr = current_thread_summary();
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "[HITCH:FRAME] Frame #{frame} took {dt_ms:.1} ms (baseline {ema_ms:.1} ms, +{spike_ms:.1} ms) cause={} on {thr}:",
+        "[HITCH:FRAME] Frame #{frame} took {dt_ms:.1} ms (baseline {ema_ms:.1} ms, +{spike_ms:.1} ms) cause={}{cap_tag} on {thr}:",
         class.cause
     );
     let _ = writeln!(
@@ -1477,6 +1488,7 @@ fn report_frame_hitch_cold(
                 dt_ns,
                 ema_ns,
                 present_drawable_ns,
+                captured,
                 an,
             );
             emit_wait_trace_jsonl(&line);
@@ -1832,7 +1844,7 @@ mod tests {
         pso.t2_compiles = 1;
         pso.t2_compile_ns = 60_000_000;
         assert_eq!(
-            classify_frame_hitch(75_000_000, 2_000_000, &s, &pso, None).cause,
+            classify_frame_hitch(75_000_000, 2_000_000, false, &s, &pso, None).cause,
             "PSO_COMPILE"
         );
 
@@ -1840,15 +1852,26 @@ mod tests {
         pso = PsoStatsDelta::default();
         s.prod_file_io_ns = 45_000_000;
         assert_eq!(
-            classify_frame_hitch(60_000_000, 1_000_000, &s, &pso, None).cause,
+            classify_frame_hitch(60_000_000, 1_000_000, false, &s, &pso, None).cause,
             "FILE_IO"
         );
 
         s.prod_file_io_ns = 1_000_000;
         assert_eq!(
-            classify_frame_hitch(60_000_000, 1_000_000, &s, &pso, None).cause,
+            classify_frame_hitch(60_000_000, 1_000_000, false, &s, &pso, None).cause,
             "CPU_GAME_LOGIC"
         );
+    }
+
+    #[test]
+    fn present_hitch_preserves_capture_marker_and_producer_cause() {
+        let mut frame = FrameSnapshot::default();
+        let pso = PsoStatsDelta::default();
+        for (captured, expected) in [(false, "PRESENT_DRAWABLE"), (true, "PRESENT_CAPTURE")] {
+            assert_eq!(classify_frame_hitch(60_000_000, 50_000_000, captured, &frame, &pso, None).cause, expected);
+        }
+        frame.prod_file_io_ns = 48_000_000;
+        assert_eq!(classify_frame_hitch(60_000_000, 1_000_000, true, &frame, &pso, None).cause, "FILE_IO");
     }
 
     #[test]
@@ -1867,7 +1890,7 @@ mod tests {
         s.pso_lookup_calls = 1554;
         s.prod_pso_lookup_ns = 82_500_000;
         s.prod_pso_lookup_calls = 1554;
-        let cls = classify_frame_hitch(100_000_000, 100_000, &s, &pso, None);
+        let cls = classify_frame_hitch(100_000_000, 100_000, false, &s, &pso, None);
         assert_eq!(cls.cause, "PSO_CACHE_LOOKUP");
         assert_ne!(cls.cause, "PSO_COMPILE");
 
@@ -1881,7 +1904,7 @@ mod tests {
         bg.handle_wait_calls = 350;
         bg.prod_handle_wait_ns = 95_000_000;
         bg.prod_handle_wait_calls = 3;
-        let cls2 = classify_frame_hitch(122_960_000, 40_000, &bg, &pso, None);
+        let cls2 = classify_frame_hitch(122_960_000, 40_000, false, &bg, &pso, None);
         assert_eq!(cls2.cause, "WAIT_UNRESOLVED");
         assert!(
             cls2.uncertainty.as_deref().is_some_and(|u| u.contains("PORT_WAIT_TRACE=0")),
@@ -1898,7 +1921,7 @@ mod tests {
         s.handle_wait_ns = 2_500_000_000;
         s.handle_wait_calls = 400;
         let pso = PsoStatsDelta::default();
-        let cls = classify_frame_hitch(80_000_000, 100_000, &s, &pso, None);
+        let cls = classify_frame_hitch(80_000_000, 100_000, false, &s, &pso, None);
         assert_eq!(cls.cause, "CPU_GAME_LOGIC");
         assert!(cls.uncertainty.is_none());
     }
@@ -1945,7 +1968,7 @@ mod tests {
         let an = crate::wait_trace::analyze_frame_waits(500, prod_tid, t0, t1).expect("analysis");
         let s = FrameSnapshot::default();
         let pso = PsoStatsDelta::default();
-        let cls = classify_frame_hitch(dt_ns, 50_000, &s, &pso, Some(&an));
+        let cls = classify_frame_hitch(dt_ns, 50_000, false, &s, &pso, Some(&an));
         assert_eq!(cls.cause, "SWAPCHAIN_LATENCY_WAIT");
 
         // Also test ConditionVariable direct wake -> WAIT_DEPENDENCY.
@@ -1993,7 +2016,7 @@ mod tests {
         assert!(!an2.chains.is_empty());
         assert_eq!(an2.chains[0].hops[0].obj_kind, crate::wait_trace::WaitObjKind::CondVar);
         assert!(an2.chains[0].hops[0].waker.is_some());
-        let cls2 = classify_frame_hitch(t3.saturating_sub(t2), 50_000, &s, &pso, Some(&an2));
+        let cls2 = classify_frame_hitch(t3.saturating_sub(t2), 50_000, false, &s, &pso, Some(&an2));
         assert_eq!(cls2.cause, "WAIT_DEPENDENCY");
 
         crate::wait_trace::reset_for_test();

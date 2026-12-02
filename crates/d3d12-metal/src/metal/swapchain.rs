@@ -104,6 +104,16 @@ pub fn present_blit_narrow() -> bool {
     })
 }
 
+/// Result of [`Swapchain::present_detailed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentResult {
+    /// Swapchain queue timeline value covering this frame's work (for the
+    /// frame-latency waitable).
+    pub timeline_value: u64,
+    /// True when this present accepted and encoded a backbuffer capture copy.
+    pub captured: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RingOwner {
     Main,
@@ -155,12 +165,16 @@ pub struct Swapchain {
     /// Staging-queue value of each back buffer's last async staging read.
     buf_sv: Vec<u64>,
     last_sv: u64,
+    /// Main-queue value of each back buffer's last async capture readback copy.
+    buf_cap_v: Vec<u64>,
     /// Sync-0 presents (on-screen swapchains).
     pthread: Option<super::present_thread::PresentThread>,
     /// The last present went to the present thread.
     async_mode: bool,
     pub(crate) opt_present_off_main: bool,
     pub(crate) opt_present_blit_narrow: bool,
+    /// Optional isolated capture manager override for deterministic tests (`None` = process-wide).
+    capture_mgr: Option<Arc<super::capture::CaptureManager>>,
 }
 unsafe impl Send for Swapchain {}
 unsafe impl Sync for Swapchain {}
@@ -448,63 +462,121 @@ fn make_buffers(w: u32, h: u32, dxgi: u32, n: u32) -> Result<Vec<Arc<Resource>>,
         .collect()
 }
 
-/// A debug capture (`AW2_PRESENT_CAPTURE`) of one present's back buffer.
-struct Capture {
-    path: String,
-    buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+/// Prepared GPU readback capture for one present's back buffer.
+///
+/// Holds the reserved capture budget, resident shared readback `MTLBuffer`, and
+/// source backbuffer `Arc<Resource>`. Dropping a `PreparedCapture` without
+/// calling [`PreparedCapture::submit`] automatically removes the buffer from
+/// residency, releases the reserved slot/bytes, and marks the handle `Failed`.
+struct PreparedCapture {
+    reservation: super::capture::CaptureReservation,
+    buf: super::capture::ResidentBufGuard,
+    src_keep: Arc<Resource>,
     w: usize,
     h: usize,
-    bpp: usize,
+    bytes_per_row: usize,
     pf: MTLPixelFormat,
 }
 
-/// Encode the capture copy of present `n`'s back buffer, if one is due.
-fn capture_encode(e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>, src: &ProtocolObject<dyn MTLTexture>, n: u64) -> Option<Capture> {
-    let path = if let Some(p) = super::capture::take_pending() {
-        p
-    } else {
-        let (base, _) = super::capture::config().filter(|(_, at)| at.contains(&n))?;
-        format!("{base}_{n}.png")
-    };
-    let d = super::device()?;
-    let (w, h) = (src.width(), src.height());
-    let bpp = match src.pixelFormat() {
-        MTLPixelFormat::RGBA16Float => 8,
-        _ => 4,
-    };
-    let buf = d.dev.newBufferWithLength_options(w * h * bpp, MTLResourceOptions::StorageModeShared)?;
-    d.add_resident(ProtocolObject::from_ref(&*buf));
-    d.commit_residency();
-    unsafe {
-        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-            src,
-            0,
-            0,
-            MTLOrigin { x: 0, y: 0, z: 0 },
-            MTLSize { width: w, height: h, depth: 1 },
-            &buf,
-            0,
-            w * bpp,
-            w * h * bpp,
-        )
-    };
-    Some(Capture { path, buf, w, h, bpp, pf: src.pixelFormat() })
+impl PreparedCapture {
+    /// Encode the GPU `copyFromTexture -> MTLBuffer` blit on `e`.
+    fn encode(
+        &self,
+        e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        src: &ProtocolObject<dyn MTLTexture>,
+    ) {
+        let Some(buf) = self.buf.buffer() else {
+            return;
+        };
+        unsafe {
+            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                src,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: self.w,
+                    height: self.h,
+                    depth: 1,
+                },
+                buf,
+                0,
+                self.bytes_per_row,
+                self.bytes_per_row * self.h,
+            )
+        };
+    }
+
+    /// Hand the submitted GPU capture off to the background capture worker thread.
+    fn submit(self, queue: Arc<Queue>, signal_value: u64) {
+        self.reservation.submit_metal(
+            queue,
+            signal_value,
+            self.buf,
+            Some(self.src_keep),
+            self.bytes_per_row,
+            self.pf,
+        );
+    }
 }
 
-/// Write a capture whose copy has completed.
-fn capture_write(c: Capture, n: u64) {
-    let Capture { path, buf, w, h, bpp, pf } = c;
-    let data = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr() as *const u8, w * h * bpp) };
-    match super::capture::to_rgb8(pf, data, w, h, w * bpp) {
-        Some(rgb) => match super::capture::write_png(&path, w as u32, h as u32, &rgb) {
-            Ok(()) => log::info!(target: "d3d", "present #{n}: captured back buffer ({pf:?} {w}x{h}) -> {path}"),
-            Err(e) => log::warn!(target: "d3d", "present #{n}: writing {path}: {e}"),
-        },
-        None => log::warn!(target: "d3d", "present #{n}: capture of {pf:?} not supported"),
+/// Validate the backbuffer format/dimensions, reserve bounded in-flight capture
+/// capacity, and allocate a resident shared readback buffer without blocking.
+fn prepare_capture(
+    mgr: &Arc<super::capture::CaptureManager>,
+    req: super::capture::PendingCaptureRequest,
+    src_res: &Arc<Resource>,
+    n: u64,
+) -> Option<PreparedCapture> {
+    let Some(src) = src_res.texture() else {
+        req.fail(Some(n), "back buffer is not a texture");
+        return None;
+    };
+    let pf = src.pixelFormat();
+    let Some(bpp) = super::capture::bytes_per_pixel(pf) else {
+        req.fail(Some(n), format!("capture of {pf:?} not supported"));
+        return None;
+    };
+    let (w, h) = (src.width(), src.height());
+    if w == 0 || h == 0 || w > u32::MAX as usize || h > u32::MAX as usize {
+        req.fail(Some(n), format!("invalid back buffer dimensions {w}x{h}"));
+        return None;
     }
-    if let Some(d) = super::device() {
-        d.remove_resident(ProtocolObject::from_ref(&*buf));
-    }
+    let Some(bytes_per_row) = w.checked_mul(bpp) else {
+        req.fail(Some(n), format!("capture row stride overflow for {w}x{h}"));
+        return None;
+    };
+    let Some(byte_len) = bytes_per_row.checked_mul(h) else {
+        req.fail(Some(n), format!("capture buffer size overflow for {w}x{h}"));
+        return None;
+    };
+    let reservation = mgr.try_reserve(req, n, w as u32, h as u32, byte_len)?;
+    let Some(d) = super::device() else {
+        reservation.fail("no Metal device");
+        return None;
+    };
+    let Some(buf) = d
+        .dev
+        .newBufferWithLength_options(byte_len, MTLResourceOptions::StorageModeShared)
+    else {
+        let path = reservation.path().to_string();
+        reservation.fail(format!(
+            "failed to allocate {byte_len}-byte shared readback buffer for {path}"
+        ));
+        return None;
+    };
+    // Stage residency addition; `Queue::submit` commits staged residency additions
+    // atomically before `MTL4CommandQueue::commit` without stalling `Present`.
+    d.add_resident(ProtocolObject::from_ref(&*buf));
+    Some(PreparedCapture {
+        reservation,
+        buf: super::capture::ResidentBufGuard::new(buf),
+        src_keep: Arc::clone(src_res),
+        w,
+        h,
+        bytes_per_row,
+        pf,
+    })
 }
 
 /// Synchronize `CAMetalLayer.drawableSize` on the main thread.
@@ -623,11 +695,40 @@ impl Swapchain {
             last_pv: 0,
             buf_sv: vec![0; count as usize],
             last_sv: 0,
+            buf_cap_v: vec![0; count as usize],
             pthread,
             async_mode: false,
             opt_present_off_main: present_off_main(),
             opt_present_blit_narrow: present_blit_narrow(),
+            capture_mgr: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_capture_manager(&mut self, mgr: Arc<super::capture::CaptureManager>) {
+        self.capture_mgr = Some(mgr);
+    }
+
+    #[inline]
+    fn active_capture_manager(&self) -> &Arc<super::capture::CaptureManager> {
+        self.capture_mgr
+            .as_ref()
+            .unwrap_or_else(|| super::capture::global())
+    }
+
+    #[inline]
+    fn is_capture_due(&self, n: u64) -> bool {
+        if let Some(mgr) = &self.capture_mgr {
+            return mgr.has_pending();
+        }
+        super::capture::is_due_for_frame(n)
+    }
+
+    fn take_capture_request(&self, n: u64) -> Option<super::capture::PendingCaptureRequest> {
+        if let Some(mgr) = &self.capture_mgr {
+            return mgr.take_pending_request();
+        }
+        super::capture::take_request_for_frame(n)
     }
 
     /// Update the active display refresh rate (Hz) used for `sync_interval >= 2`
@@ -719,6 +820,7 @@ impl Swapchain {
         self.last_pv = 0;
         self.buf_sv = vec![0; count as usize];
         self.last_sv = 0;
+        self.buf_cap_v = vec![0; count as usize];
         self.width = w;
         self.height = h;
         self.format = dxgi;
@@ -731,6 +833,13 @@ impl Swapchain {
     /// timeline value covering the frame's work (for the frame-latency
     /// waitable).
     pub fn present(&mut self, sync_interval: u32) -> Result<u64, String> {
+        self.present_detailed(sync_interval).map(|r| r.timeline_value)
+    }
+
+    /// Present the current back buffer, returning both the swapchain queue's
+    /// timeline value and whether an asynchronous capture copy was accepted for
+    /// this frame.
+    pub fn present_detailed(&mut self, sync_interval: u32) -> Result<PresentResult, String> {
         objc2::rc::autoreleasepool(|_| {
             let want_sync = sync_interval > 0 && !vsync_disabled_by_env();
             {
@@ -743,7 +852,11 @@ impl Swapchain {
                     }
                 }
             }
-            let r = if !want_sync && self.pthread.is_some() { self.present_async() } else { self.present_sync(sync_interval, want_sync) };
+            let r = if !want_sync && self.pthread.is_some() {
+                self.present_async()
+            } else {
+                self.present_sync(sync_interval, want_sync)
+            };
             if r.is_err() {
                 return r;
             }
@@ -754,9 +867,9 @@ impl Swapchain {
     }
 
     /// Sync-0 on-screen present: copy the back buffer into a staging texture
-    /// (on `sq` when `AW2_PRESENT_OFF_MAIN=1`, otherwise on `self.queue`) and
+    /// (on `sq` when `PORT_PRESENT_OFF_MAIN=1`, otherwise on `self.queue`) and
     /// hand it to the present thread.
-    fn present_async(&mut self) -> Result<u64, String> {
+    fn present_async(&mut self) -> Result<PresentResult, String> {
         let (Some(pq), Some(pt)) = (self.pq.as_deref(), self.pthread.as_ref()) else {
             return Err("no present thread".into());
         };
@@ -771,21 +884,76 @@ impl Swapchain {
             self.async_mode = true;
         }
         let n = self.presents + 1;
-        let capture_due = super::capture::has_pending()
-            || super::capture::config().is_some_and(|(_, at)| at.contains(&n));
         let slot = match pt.free_slot() {
             Some(s) => s,
-            None if capture_due => {
-                // At most two slots are queued; the third's blit is in flight.
-                if let Some(sq) = self.sq.as_deref() {
-                    sq.wait_idle();
-                }
-                pq.wait_idle();
-                pt.free_slot().ok_or("no free staging texture")?
-            }
             None => {
                 super::encstats::inc(&super::encstats::c::present_drop);
-                return Ok(self.queue.flush_timeline());
+                // Even when all display staging slots are occupied by the present
+                // thread, satisfy a due capture directly on `self.queue` without
+                // stalling `Present` on `sq.wait_idle()` / `pq.wait_idle()`.
+                if !self.is_capture_due(n) {
+                    return Ok(PresentResult {
+                        timeline_value: self.queue.flush_timeline(),
+                        captured: false,
+                    });
+                }
+                let capture = self.take_capture_request(n).and_then(|req| {
+                    prepare_capture(self.active_capture_manager(), req, &self.buffers[self.current], n)
+                });
+                let Some(cap) = capture else {
+                    return Ok(PresentResult {
+                        timeline_value: self.queue.flush_timeline(),
+                        captured: false,
+                    });
+                };
+                let src = self.buffers[self.current]
+                    .texture()
+                    .ok_or("back buffer is not a texture")?;
+                let mut st = self.state.lock().unwrap();
+                let i = st.ring;
+                st.ring = (i + 1) % RING;
+                let ring_q: &Queue = match st.ring_owner[i] {
+                    RingOwner::Main => &self.queue,
+                    RingOwner::Stage => self.sq.as_deref().unwrap_or(&self.queue),
+                    RingOwner::Present => pq,
+                };
+                ring_q.timeline.wait_cpu(st.ring_values[i], u64::MAX);
+                st.allocs[i].reset();
+                if super::device::shader_validation_enabled() {
+                    if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                        st.cbs[i] = fresh;
+                    }
+                }
+                let cb = st.cbs[i].clone();
+                cb.beginCommandBufferWithAllocator(&st.allocs[i].a);
+                let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
+                let after_stages = if self.opt_present_blit_narrow {
+                    main_queue_present_after_stages(src.usage())
+                } else {
+                    MTLStages::All
+                };
+                e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                    after_stages,
+                    MTLStages::Blit,
+                    MTL4VisibilityOptions::Device,
+                );
+                cap.encode(&e, src);
+                e.endEncoding();
+                cb.endCommandBuffer();
+                let v = self.queue.submit(&[&cb]);
+                st.ring_values[i] = v;
+                st.ring_owner[i] = RingOwner::Main;
+                self.buf_cap_v[self.current] = v;
+                let nb = (self.current + 1) % self.buffers.len();
+                if self.buf_cap_v[nb] > self.queue.timeline.completed() {
+                    self.queue.wait_with(&self.queue.timeline, self.buf_cap_v[nb], true);
+                }
+                drop(st);
+                cap.submit(self.queue.clone(), v);
+                return Ok(PresentResult {
+                    timeline_value: v,
+                    captured: true,
+                });
             }
         };
         let dst = pt.staging(slot).ok_or("no staging texture")?;
@@ -821,11 +989,24 @@ impl Swapchain {
         };
         e.barrierAfterQueueStages_beforeStages_visibilityOptions(after_stages, MTLStages::Blit, MTL4VisibilityOptions::Device);
         let keep_views = super::present_thread::blit(&e, src, &dst);
-        let capture = capture_encode(&e, src, n);
+        let capture = if self.is_capture_due(n) {
+            self.take_capture_request(n).and_then(|req| {
+                let cap = prepare_capture(
+                    self.active_capture_manager(),
+                    req,
+                    &self.buffers[self.current],
+                    n,
+                )?;
+                cap.encode(&e, src);
+                Some(cap)
+            })
+        } else {
+            None
+        };
         e.endEncoding();
         cb.endCommandBuffer();
         if self.opt_present_off_main {
-            if let Some(sq) = self.sq.as_deref() {
+            if let Some(sq) = self.sq.clone() {
                 super::encstats::inc(&super::encstats::c::present_sq);
                 let vm = self.queue.flush_timeline();
                 sq.wait(&self.queue.timeline, vm);
@@ -837,8 +1018,8 @@ impl Swapchain {
                 st.ring_owner[i] = RingOwner::Stage;
                 self.buf_sv[self.current] = sv;
                 self.last_sv = sv;
-                // Protect the next frame's back buffer if its earlier staging read
-                // on `sq` is somehow still in flight.
+                // Protect the next frame's back buffer if its earlier staging/capture
+                // read on `sq` is somehow still in flight.
                 let nb = (self.current + 1) % self.buffers.len();
                 if self.buf_sv[nb] > sq.timeline.completed() {
                     super::encstats::inc(&super::encstats::c::present_sq_wait);
@@ -847,11 +1028,16 @@ impl Swapchain {
                 drop(st);
                 pt.claim(slot);
                 pt.submit(slot, sv, true);
-                if let Some(c) = capture {
-                    sq.timeline.wait_cpu(sv, u64::MAX);
-                    capture_write(c, n);
-                }
-                return Ok(vm);
+                let captured = if let Some(c) = capture {
+                    c.submit(sq, sv);
+                    true
+                } else {
+                    false
+                };
+                return Ok(PresentResult {
+                    timeline_value: vm,
+                    captured,
+                });
             }
         }
         let v = self.queue.submit(&[&cb]);
@@ -860,19 +1046,31 @@ impl Swapchain {
         }
         st.ring_values[i] = v;
         st.ring_owner[i] = RingOwner::Main;
+        if capture.is_some() {
+            self.buf_cap_v[self.current] = v;
+        }
+        let nb = (self.current + 1) % self.buffers.len();
+        if self.buf_cap_v[nb] > self.queue.timeline.completed() {
+            self.queue.wait_with(&self.queue.timeline, self.buf_cap_v[nb], true);
+        }
         drop(st);
         pt.claim(slot);
         pt.submit(slot, v, false);
-        if let Some(c) = capture {
-            self.queue.timeline.wait_cpu(v, u64::MAX);
-            capture_write(c, n);
-        }
-        Ok(v)
+        let captured = if let Some(c) = capture {
+            c.submit(self.queue.clone(), v);
+            true
+        } else {
+            false
+        };
+        Ok(PresentResult {
+            timeline_value: v,
+            captured,
+        })
     }
 
     /// Vsync'd on-screen present (blit on the present queue from this
     /// thread) or offscreen present.
-    fn present_sync(&mut self, sync_interval: u32, want_sync: bool) -> Result<u64, String> {
+    fn present_sync(&mut self, sync_interval: u32, want_sync: bool) -> Result<PresentResult, String> {
         if self.async_mode {
             if let Some(pt) = &self.pthread {
                 pt.drain();
@@ -939,8 +1137,6 @@ impl Swapchain {
             }
         }
         let n = self.presents + 1;
-        let capture_due = super::capture::has_pending()
-            || super::capture::config().is_some_and(|(_, at)| at.contains(&n));
         let keep_views = if let Some(dst) = &dst_tex {
             super::present_thread::render_present_pass(
                 &cb,
@@ -953,21 +1149,34 @@ impl Swapchain {
         } else {
             Vec::new()
         };
-        let capture = if capture_due {
-            let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
-            e.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                MTLStages::All,
-                MTLStages::Blit,
-                MTL4VisibilityOptions::Device,
-            );
-            let c = capture_encode(&e, src, n);
-            e.endEncoding();
-            c
+        let capture = if self.is_capture_due(n) {
+            if let Some(req) = self.take_capture_request(n) {
+                if let Some(cap) = prepare_capture(
+                    self.active_capture_manager(),
+                    req,
+                    &self.buffers[self.current],
+                    n,
+                ) {
+                    let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
+                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                    cap.encode(&e, src);
+                    e.endEncoding();
+                    Some(cap)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
         cb.endCommandBuffer();
-        let (v, pv, owner) = match &drawable {
+        let (v, pv, owner, cap_queue) = match &drawable {
             Some(drawable) => {
                 let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&**drawable);
                 let pq = pq.as_ref().ok_or("no present queue")?;
@@ -992,23 +1201,38 @@ impl Swapchain {
                 self.buf_pv[self.current] = pv;
                 self.last_pv = pv;
                 // The next frame renders into the next buffer: its
-                // previous present's blit must have read it (which also
+                // previous present's blit/capture must have read it (which also
                 // covers `pv` directly when `buffers.len() == 1`).
                 let nb = (self.current + 1) % self.buffers.len();
                 if self.buf_pv[nb] > pq.timeline.completed() {
                     super::encstats::inc(&super::encstats::c::present_bbwait);
                     self.queue.wait(&pq.timeline, self.buf_pv[nb]);
                 }
-                (vm, pv, RingOwner::Present)
+                (vm, pv, RingOwner::Present, Arc::clone(pq))
             }
             None => {
                 let v = self.queue.submit(&[&cb]);
-                (v, v, RingOwner::Main)
+                if capture.is_some() {
+                    self.buf_cap_v[self.current] = v;
+                }
+                let nb = (self.current + 1) % self.buffers.len();
+                if self.buf_cap_v[nb] > self.queue.timeline.completed() {
+                    self.queue.wait_with(&self.queue.timeline, self.buf_cap_v[nb], true);
+                }
+                (v, v, RingOwner::Main, Arc::clone(&self.queue))
             }
         };
         st.ring_values[i] = pv;
         st.ring_owner[i] = owner;
         drop(st);
+        let captured = if let Some(c) = capture {
+            // Hand off BEFORE offscreen pacing so GPU completion + PNG encoding overlap
+            // with any VSync sleep instead of delaying the next frame's phase anchor.
+            c.submit(cap_queue, pv);
+            true
+        } else {
+            false
+        };
         if drawable.is_none() {
             // Offscreen: no display to wait on; pace vsync'd presents with sub-ms
             // precision so macOS sleep coalescing does not overshoot or drift.
@@ -1018,11 +1242,10 @@ impl Swapchain {
                 std::time::Instant::now()
             });
         }
-        if let Some(c) = capture {
-            pres_q.timeline.wait_cpu(pv, u64::MAX);
-            capture_write(c, n);
-        }
-        Ok(v)
+        Ok(PresentResult {
+            timeline_value: v,
+            captured,
+        })
     }
 }
 
@@ -1286,7 +1509,7 @@ mod tests {
         let vm1 = q0.submit(&[&cl.cb]);
 
         let sq_cnt0 = super::super::encstats::c::present_sq.load(Relaxed);
-        let ret_v = sc.present_async().unwrap();
+        let ret_v = sc.present_async().unwrap().timeline_value;
         sc.current = (sc.current + 1) % sc.buffers.len();
         sc.presents += 1;
 
@@ -1357,7 +1580,7 @@ mod tests {
         unsafe { cl.clear_rtv(&rtv_resized, [1.0, 0.0, 0.0, 1.0], &[]).unwrap() };
         cl.close().unwrap();
         let vm2 = q0.submit(&[&cl.cb]);
-        let ret_v2 = sc.present_async().unwrap();
+        let ret_v2 = sc.present_async().unwrap().timeline_value;
         assert_eq!(ret_v2, vm2);
         sc.pthread.as_ref().unwrap().drain();
     }
@@ -1396,7 +1619,7 @@ mod tests {
             "D3D12 ExecuteCommandLists on q0 must coalesce lazily before Present"
         );
 
-        let ret_v = sc.present_async().unwrap();
+        let ret_v = sc.present_async().unwrap().timeline_value;
         sc.current = (sc.current + 1) % sc.buffers.len();
         sc.presents += 1;
 
@@ -1486,7 +1709,7 @@ mod tests {
         let _ = q0.submit_d3d_lists(&[&cl.cb], Vec::new());
 
         let narrow0 = super::super::encstats::c::present_blit_narrow.load(Relaxed);
-        let ret_v = sc.present_async().unwrap();
+        let ret_v = sc.present_async().unwrap().timeline_value;
         assert!(ret_v >= 1);
         sc.pthread.as_ref().unwrap().drain();
         let narrow1 = super::super::encstats::c::present_blit_narrow.load(Relaxed);
@@ -2075,19 +2298,29 @@ mod tests {
         let _ = sc.present(2).unwrap();
         assert!(layer.framebufferOnly(), "CAMetalLayer.framebufferOnly must stay true on present_sync");
 
-        // Verify AW2_PRESENT_CAPTURE captures pre-swizzle RGBA8 back buffer accurately on present_async.
+        // Verify PORT_PRESENT_CAPTURE / request_next captures pre-swizzle RGBA8 back buffer
+        // asynchronously on present_async without blocking Present, and satisfies explicit wait().
         let cap_path = std::env::temp_dir().join(format!("d3d12_present_cap_{}.png", std::process::id()));
         let _ = std::fs::remove_file(&cap_path);
-        super::super::capture::request_next(cap_path.to_string_lossy().into_owned());
+        let cap_handle = super::super::capture::request_next(cap_path.to_string_lossy().into_owned());
         let rtv1 = TargetView::rtv(&sc.buffers[sc.current], None).unwrap();
         alloc.reset();
         cl.begin(&alloc).unwrap();
         unsafe { cl.clear_rtv(&rtv1, [1.0, 0.0, 0.0, 1.0], &[]).unwrap() };
         cl.close().unwrap();
         q0.submit(&[&cl.cb]);
-        let _ = sc.present(0).unwrap();
+        let pres = sc.present_detailed(0).unwrap();
+        assert!(pres.captured, "capture frame must report captured=true");
         sc.pthread.as_ref().unwrap().drain();
+        let cap_status = cap_handle.wait_timeout(std::time::Duration::from_secs(5));
+        assert!(
+            matches!(cap_status, Some(super::super::capture::CaptureStatus::Completed { .. })),
+            "present capture must complete cleanly: {cap_status:?}"
+        );
         assert!(cap_path.is_file(), "present capture PNG must be written");
+        let (cw, ch, cpx) = super::super::capture::decode_rgb8_png(&std::fs::read(&cap_path).unwrap()).unwrap();
+        assert_eq!((cw, ch), (8, 8));
+        assert_eq!(&cpx[..3], &[255, 0, 0]);
         let _ = std::fs::remove_file(&cap_path);
         assert!(layer.framebufferOnly(), "CAMetalLayer.framebufferOnly must stay true on present_async");
 
@@ -2360,5 +2593,278 @@ mod tests {
             phase_locked_frames >= 4,
             "expected at least 4/6 phase-locked frames, got {phase_locked_frames}"
         );
+    }
+
+    #[test]
+    fn async_capture_headless_and_drawable_flows_match_pixels_without_blocking_present_on_gpu() {
+        use super::super::capture::{
+            decode_rgb8_png, write_png, CaptureLimits, CaptureManager, CaptureStatus,
+        };
+        use std::sync::{mpsc, Condvar};
+        use std::time::{Duration, Instant};
+
+        if super::super::device().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("d3d12_async_cap_gpu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<String>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_w = Arc::clone(&gate);
+        let writer = Arc::new(move |path: &str, w: u32, h: u32, rgb: &[u8]| {
+            let _ = entered_tx.send(path.to_string());
+            let (lock, cv) = &*gate_w;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            write_png(path, w, h, rgb)
+        });
+
+        // 1. Headless swapchain: 2 backbuffers, 16x16 RGBA8 -> 1024 B/frame.
+        //    max_in_flight_jobs=2: frames 1 & 2 accepted while writer is blocked,
+        //    frame 3 dropped without stalling Present, and dropping Swapchain early
+        //    does not lose accepted captures.
+        let mgr = CaptureManager::with_options(
+            CaptureLimits {
+                max_pending_requests: 8,
+                max_in_flight_jobs: 2,
+                max_in_flight_bytes: 2 * 16 * 16 * 4,
+            },
+            Duration::from_secs(5),
+            writer.clone(),
+        );
+        let q0 = Arc::new(Queue::new(ListType::Direct, "async cap headless q0").unwrap());
+        let mut sc = unsafe {
+            Swapchain::new(std::ptr::null_mut(), q0.clone(), 16, 16, 28, 2, &|f| f()).unwrap()
+        };
+        sc.set_capture_manager(mgr.clone());
+
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut cl = CommandList::new(ListType::Direct).unwrap();
+        let clear_present = |sc: &mut Swapchain,
+                             alloc: &CommandAllocator,
+                             cl: &mut CommandList,
+                             rgba: [f32; 4],
+                             sync: u32|
+         -> (PresentResult, Duration) {
+            let rtv = TargetView::rtv(&sc.buffers[sc.current], None).unwrap();
+            q0.wait_idle();
+            alloc.reset();
+            cl.begin(alloc).unwrap();
+            unsafe { cl.clear_rtv(&rtv, rgba, &[]).unwrap() };
+            cl.close().unwrap();
+            q0.submit(&[&cl.cb]);
+            let t0 = Instant::now();
+            let pr = sc.present_detailed(sync).unwrap();
+            (pr, t0.elapsed())
+        };
+
+        // Non-capture frame reports captured=false.
+        let (pr0, _) = clear_present(&mut sc, &alloc, &mut cl, [0.0, 0.0, 0.0, 1.0], 0);
+        assert!(!pr0.captured);
+
+        // Queue 3 repeated requests up front (FIFO across frames 2, 3, 4).
+        let p_red = dir.join("headless_red.png").to_string_lossy().into_owned();
+        let p_green = dir.join("headless_green.png").to_string_lossy().into_owned();
+        let p_drop = dir.join("headless_drop.png").to_string_lossy().into_owned();
+        let h_red = mgr.request_next(p_red.clone());
+        let h_green = mgr.request_next(p_green.clone());
+        let h_drop = mgr.request_next(p_drop.clone());
+
+        // Frame 2 (Red): accepted without blocking on slow writer.
+        let (pr_red, dt_red) = clear_present(&mut sc, &alloc, &mut cl, [1.0, 0.0, 0.0, 1.0], 0);
+        assert!(pr_red.captured);
+        assert!(dt_red < Duration::from_millis(100), "headless capture Present stalled: {dt_red:?}");
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), p_red);
+
+        // Frame 3 (Green): accepted (2/2 in-flight slots) without blocking on slow writer.
+        let (pr_green, dt_green) = clear_present(&mut sc, &alloc, &mut cl, [0.0, 1.0, 0.0, 1.0], 0);
+        assert!(pr_green.captured);
+        assert!(dt_green < Duration::from_millis(100), "2nd headless capture Present stalled: {dt_green:?}");
+
+        // Frame 4 (Blue): queue full (2/2) -> dropped cleanly without blocking Present.
+        let (pr_drop, dt_drop) = clear_present(&mut sc, &alloc, &mut cl, [0.0, 0.0, 1.0, 1.0], 0);
+        assert!(!pr_drop.captured, "dropped capture must not mark frame captured");
+        assert!(dt_drop < Duration::from_millis(100), "full-queue Present stalled: {dt_drop:?}");
+        assert!(matches!(
+            h_drop.wait_timeout(Duration::from_millis(200)),
+            Some(CaptureStatus::Dropped { .. })
+        ));
+
+        // Drop swapchain BEFORE releasing writer: retained resources must keep captures valid.
+        drop(sc);
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(matches!(
+            h_red.wait_timeout(Duration::from_secs(5)),
+            Some(CaptureStatus::Completed { frame: 2, width: 16, height: 16, .. })
+        ));
+        assert!(matches!(
+            h_green.wait_timeout(Duration::from_secs(5)),
+            Some(CaptureStatus::Completed { frame: 3, width: 16, height: 16, .. })
+        ));
+        assert!(mgr.shutdown_and_drain(Duration::from_secs(5)));
+
+        let (rw, rh, rpx) = decode_rgb8_png(&std::fs::read(&p_red).unwrap()).unwrap();
+        assert_eq!((rw, rh), (16, 16));
+        assert!(rpx.chunks_exact(3).all(|p| p == [255, 0, 0]), "headless red pixels mismatch");
+        let (gw, gh, gpx) = decode_rgb8_png(&std::fs::read(&p_green).unwrap()).unwrap();
+        assert_eq!((gw, gh), (16, 16));
+        assert!(gpx.chunks_exact(3).all(|p| p == [0, 255, 0]), "headless green pixels mismatch");
+        assert!(!std::path::Path::new(&p_drop).exists(), "dropped capture must not create a file");
+
+        // 2. Drawable-backed swapchain: present_sync (sync=1), present_async on q0,
+        //    present_async on sq (opt_present_off_main=true), and present_async when all
+        //    PresentThread staging slots are occupied (must capture without pq.wait_idle).
+        let (d_tx, d_rx) = mpsc::channel::<String>();
+        let d_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let d_gate_w = Arc::clone(&d_gate);
+        let d_writer = Arc::new(move |path: &str, w: u32, h: u32, rgb: &[u8]| {
+            let _ = d_tx.send(path.to_string());
+            let (lock, cv) = &*d_gate_w;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            write_png(path, w, h, rgb)
+        });
+        let mgr_d = CaptureManager::with_options(
+            CaptureLimits::default(),
+            Duration::from_secs(5),
+            d_writer,
+        );
+        let q_draw = Arc::new(Queue::new(ListType::Direct, "async cap drawable q0").unwrap());
+        let layer = CAMetalLayer::new();
+        let layer_ptr = Retained::as_ptr(&layer) as *mut std::ffi::c_void;
+        let mut sc_d = unsafe {
+            Swapchain::new(layer_ptr, q_draw.clone(), 8, 8, 28, 3, &|f| f()).unwrap()
+        };
+        sc_d.set_capture_manager(mgr_d.clone());
+        let alloc_d = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut cl_d = CommandList::new(ListType::Direct).unwrap();
+
+        let mut render_color = |sc: &Swapchain, rgba: [f32; 4]| {
+            let rtv = TargetView::rtv(&sc.buffers[sc.current], None).unwrap();
+            q_draw.wait_idle();
+            alloc_d.reset();
+            cl_d.begin(&alloc_d).unwrap();
+            unsafe { cl_d.clear_rtv(&rtv, rgba, &[]).unwrap() };
+            cl_d.close().unwrap();
+            q_draw.submit(&[&cl_d.cb]);
+        };
+
+        // Warm up the `port_present_render` PSO once so subsequent present timings exclude cold shader compile.
+        render_color(&sc_d, [0.0, 0.0, 0.0, 1.0]);
+        assert!(!sc_d.present_detailed(1).unwrap().captured);
+
+        // 2a. Drawable-backed VSync (`present_sync` on `pq`): Blue.
+        let p_vsync = dir.join("draw_vsync_blue.png").to_string_lossy().into_owned();
+        let h_vsync = mgr_d.request_next(p_vsync.clone());
+        render_color(&sc_d, [0.0, 0.0, 1.0, 1.0]);
+        let t_vs = Instant::now();
+        let pr_vs = sc_d.present_detailed(1).unwrap();
+        assert!(pr_vs.captured);
+        assert!(t_vs.elapsed() < Duration::from_millis(100), "drawable present_sync stalled on slow writer: {:?}", t_vs.elapsed());
+        assert_eq!(d_rx.recv_timeout(Duration::from_secs(5)).unwrap(), p_vsync);
+
+        // 2b. Drawable-backed sync=0 (`present_async` on `q0`): Yellow.
+        sc_d.opt_present_off_main = false;
+        let p_aq0 = dir.join("draw_async_q0_yellow.png").to_string_lossy().into_owned();
+        let h_aq0 = mgr_d.request_next(p_aq0.clone());
+        render_color(&sc_d, [1.0, 1.0, 0.0, 1.0]);
+        let pr_aq0 = sc_d.present_detailed(0).unwrap();
+        assert!(pr_aq0.captured);
+
+        // 2c. Drawable-backed sync=0 (`present_async` on `sq`, opt_present_off_main=true): Cyan.
+        sc_d.opt_present_off_main = true;
+        let p_asq = dir.join("draw_async_sq_cyan.png").to_string_lossy().into_owned();
+        let h_asq = mgr_d.request_next(p_asq.clone());
+        render_color(&sc_d, [0.0, 1.0, 1.0, 1.0]);
+        let pr_asq = sc_d.present_detailed(0).unwrap();
+        assert!(pr_asq.captured);
+
+        // 2d. Drawable-backed sync=0 with ALL staging slots claimed (present_drop path): Magenta.
+        sc_d.pthread.as_ref().unwrap().drain();
+        for s in 0..super::super::present_thread::SLOTS {
+            sc_d.pthread.as_ref().unwrap().claim(s);
+        }
+        let p_drop_slot = dir.join("draw_async_noslot_magenta.png").to_string_lossy().into_owned();
+        let h_drop_slot = mgr_d.request_next(p_drop_slot.clone());
+        render_color(&sc_d, [1.0, 0.0, 1.0, 1.0]);
+        let t_ns = Instant::now();
+        let pr_ns = sc_d.present_detailed(0).unwrap();
+        assert!(pr_ns.captured, "capture must still succeed when display staging slots are busy");
+        assert!(t_ns.elapsed() < Duration::from_millis(100), "capture with busy staging slots must not wait_idle");
+
+        // Release the drawable writer and verify all 4 PNGs have exact per-frame pixels.
+        {
+            let (lock, cv) = &*d_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        for (h, path, expect_rgb) in [
+            (h_vsync, &p_vsync, [0u8, 0, 255]),
+            (h_aq0, &p_aq0, [255, 255, 0]),
+            (h_asq, &p_asq, [0, 255, 255]),
+            (h_drop_slot, &p_drop_slot, [255, 0, 255]),
+        ] {
+            let st = h.wait_timeout(Duration::from_secs(5));
+            assert!(matches!(st, Some(CaptureStatus::Completed { .. })), "{path}: {st:?}");
+            let (w, ht, px) = decode_rgb8_png(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!((w, ht), (8, 8));
+            assert!(
+                px.chunks_exact(3).all(|p| p == expect_rgb),
+                "{path} pixels {:?} != {expect_rgb:?}",
+                &px[..3]
+            );
+        }
+        assert!(mgr_d.shutdown_and_drain(Duration::from_secs(5)));
+        drop(sc_d);
+
+        // 3. GPU timeline readback timeout + recovery on real Metal buffers.
+        let mgr_to = CaptureManager::with_options(
+            CaptureLimits::default(),
+            Duration::from_millis(25),
+            Arc::new(write_png),
+        );
+        let q_to = Arc::new(Queue::new(ListType::Direct, "async cap timeout q").unwrap());
+        let d = super::super::device().unwrap();
+        let buf = d
+            .dev
+            .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        d.add_resident(ProtocolObject::from_ref(&*buf));
+        let h_to = mgr_to.request_next(dir.join("timeout.png").to_string_lossy().into_owned());
+        let req_to = mgr_to.take_pending_request().unwrap();
+        let res_to = mgr_to.try_reserve(req_to, 99, 4, 4, 64).unwrap();
+        // Signal value u64::MAX is never signaled on `q_to` -> worker must time out cleanly,
+        // defer buffer release, report Failed, and keep budget at 0.
+        res_to.submit_metal(
+            q_to.clone(),
+            u64::MAX,
+            super::super::capture::ResidentBufGuard::new(buf),
+            None,
+            16,
+            MTLPixelFormat::RGBA8Unorm,
+        );
+        match h_to.wait_timeout(Duration::from_secs(5)) {
+            Some(CaptureStatus::Failed { frame: Some(99), reason }) => {
+                assert!(reason.contains("timed out"), "unexpected timeout reason: {reason}");
+            }
+            other => panic!("expected Failed on GPU timeline timeout, got {other:?}"),
+        }
+        let st_to = mgr_to.stats();
+        assert_eq!(st_to.in_flight_jobs, 0);
+        assert_eq!(st_to.in_flight_bytes, 0);
+        assert_eq!(st_to.failed, 1);
+        assert!(mgr_to.shutdown_and_drain(Duration::from_secs(2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

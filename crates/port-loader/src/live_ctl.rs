@@ -8,7 +8,8 @@
 //!   Windows game running on `port-runner` / `aw2-loader` interactively.
 //!
 //! Supported command lines in `<dir>/cmd.txt` (multiple lines per file allowed):
-//! - `shot <path.png>` — capture the next presented back buffer atomically to `<path.png>`
+//! - `shot <path.png>` — queue an asynchronous capture of the next presented back buffer to `<path.png>`
+//! - `wait_captures [timeout_ms]` (`flush_captures` / `drain_captures`) — explicitly block until accepted captures finish writing (default 5000 ms)
 //! - `key <name> <frames>` — hold key `<name>` for `<frames>` frames (default 8)
 //! - `mouse <dx> <dy> <frames>` — inject smooth relative mouse deltas across `<frames>` frames
 //! - `moveto <x> <y>` — move cursor to client coordinates `(x, y)`
@@ -48,6 +49,7 @@ struct LiveState {
     wheel_hold: Option<(i32, u32)>,
     pad_state: Option<(Gamepad, u32)>,
     last_cmd_count: u64,
+    last_capture_seq: u64,
 }
 
 impl LiveState {
@@ -65,6 +67,7 @@ impl LiveState {
             wheel_hold: None,
             pad_state: None,
             last_cmd_count: 0,
+            last_capture_seq: 0,
         }
     }
 }
@@ -83,6 +86,7 @@ pub fn install() {
     let _ = CTL_DIR.set(path.clone());
     let _ = STATE.set(Mutex::new(LiveState::new()));
     w::present::register_present_hook(on_present);
+    w::process::register_exit_hook(w::present::drain_captures_on_exit);
     log::info!("live_ctl: enabled at {}", path.display());
 }
 
@@ -226,7 +230,23 @@ fn apply_line(st: &mut LiveState, hwnd: usize, dir: &PathBuf, line: &str) {
             } else {
                 dir.join("frame.png").to_string_lossy().into_owned()
             };
-            d3d12_metal::metal::capture::request_next(target);
+            let handle = d3d12_metal::metal::capture::request_next(target);
+            if let d3d12_metal::metal::capture::CaptureStatus::Dropped { reason } = handle.status() {
+                log::warn!("live_ctl: shot {} dropped: {reason}", handle.path());
+            }
+        }
+        "wait_captures" | "flush_captures" | "drain_captures" => {
+            let timeout_ms = parts
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(5_000)
+                .clamp(1, 60_000);
+            let drained = d3d12_metal::metal::capture::drain_timeout(
+                std::time::Duration::from_millis(timeout_ms),
+            );
+            if !drained {
+                log::warn!("live_ctl: wait_captures timed out after {timeout_ms} ms");
+            }
         }
         "key" if parts.len() >= 2 => {
             if let Some((mac, chars)) = key_spec(parts[1]) {
@@ -390,6 +410,61 @@ fn apply_line(st: &mut LiveState, hwnd: usize, dir: &PathBuf, line: &str) {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_status_json(
+    st: &LiveState,
+    hwnd: usize,
+    frame: u32,
+    fps: f64,
+    uptime: f64,
+    cap: &d3d12_metal::metal::capture::CaptureStats,
+) -> String {
+    let active_keys = st.held_keys.len();
+    let pad_rem = st.pad_state.map_or(0, |(_, r)| r);
+    let mouse_rem = st.mouse_ramp.as_ref().map_or(0, |m| m.rem_frames);
+    let (nan_births, host_nans, mem_watches) = x86_runtime::diag::nan_trace_stats();
+    let api = w::present::last_present_api().label();
+    format!(
+        "{{\"frame\":{frame},\"fps\":{fps:.1},\"uptime_s\":{uptime:.2},\"hwnd\":{hwnd},\"api\":\"{api}\",\"cmds\":{},\"active_keys\":{active_keys},\"mouse_rem\":{mouse_rem},\"pad_rem\":{pad_rem},\"nan_active\":{},\"nan_births\":{nan_births},\"host_events\":{host_nans},\"mem_watches\":{mem_watches},\"capture\":{{\"pending\":{},\"in_flight\":{},\"in_flight_bytes\":{},\"max_in_flight\":{},\"max_in_flight_bytes\":{},\"accepted\":{},\"completed\":{},\"dropped\":{},\"failed\":{},\"last_id\":{},\"last_frame\":{},\"last_status\":{},\"last_path\":{},\"last_error\":{}}}}}\n",
+        st.last_cmd_count,
+        x86_runtime::diag::nan_trace_active(),
+        cap.pending,
+        cap.in_flight_jobs,
+        cap.in_flight_bytes,
+        cap.max_in_flight_jobs,
+        cap.max_in_flight_bytes,
+        cap.accepted,
+        cap.completed,
+        cap.dropped,
+        cap.failed,
+        cap.last_id,
+        cap.last_frame,
+        json_escape(cap.last_status),
+        json_escape(&cap.last_path),
+        json_escape(&cap.last_error),
+    )
+}
+
 fn write_status(dir: &PathBuf, st: &mut LiveState, hwnd: usize, frame: u32) {
     let now = Instant::now();
     let dt = now.duration_since(st.last_status_t).as_secs_f64();
@@ -401,16 +476,9 @@ fn write_status(dir: &PathBuf, st: &mut LiveState, hwnd: usize, frame: u32) {
     st.last_status_t = now;
     st.last_status_frame = frame;
     let uptime = now.duration_since(st.started).as_secs_f64();
-    let active_keys = st.held_keys.len();
-    let pad_rem = st.pad_state.map_or(0, |(_, r)| r);
-    let mouse_rem = st.mouse_ramp.as_ref().map_or(0, |m| m.rem_frames);
-    let (nan_births, host_nans, mem_watches) = x86_runtime::diag::nan_trace_stats();
-    let api = w::present::last_present_api().label();
-    let json = format!(
-        "{{\"frame\":{frame},\"fps\":{fps:.1},\"uptime_s\":{uptime:.2},\"hwnd\":{hwnd},\"api\":\"{api}\",\"cmds\":{},\"active_keys\":{active_keys},\"mouse_rem\":{mouse_rem},\"pad_rem\":{pad_rem},\"nan_active\":{},\"nan_births\":{nan_births},\"host_events\":{host_nans},\"mem_watches\":{mem_watches}}}\n",
-        st.last_cmd_count,
-        x86_runtime::diag::nan_trace_active()
-    );
+    let cap = d3d12_metal::metal::capture::stats();
+    st.last_capture_seq = cap.state_seq;
+    let json = format_status_json(st, hwnd, frame, fps, uptime, &cap);
     let tmp = dir.join("status.json.tmp");
     let dst = dir.join("status.json");
     if std::fs::write(&tmp, json).is_ok() {
@@ -544,7 +612,8 @@ fn on_present(hwnd: usize, frame: u32) {
         }
     }
 
-    if had_cmd || frame <= 5 || frame % 15 == 0 {
+    let cap_seq = d3d12_metal::metal::capture::state_seq();
+    if had_cmd || cap_seq != st.last_capture_seq || frame <= 5 || frame % 15 == 0 {
         write_status(dir, &mut st, hwnd, frame);
     }
 }
@@ -562,5 +631,41 @@ mod tests {
         assert_eq!(key_spec("up"), Some((0x7E, vec![])));
         assert_eq!(parse_pad_buttons("a+rb,start"), btn::A | btn::RIGHT_SHOULDER | btn::START);
         assert_eq!(parse_pad_buttons("none"), 0);
+    }
+
+    #[test]
+    fn status_json_reports_capture_progress_drops_and_errors() {
+        let st = LiveState::new();
+        let cap = d3d12_metal::metal::capture::CaptureStats {
+            state_seq: 7,
+            pending: 1,
+            in_flight_jobs: 2,
+            in_flight_bytes: 16_384,
+            max_pending_requests: 8,
+            max_in_flight_jobs: 4,
+            max_in_flight_bytes: 134_217_728,
+            accepted: 5,
+            completed: 2,
+            dropped: 1,
+            failed: 1,
+            last_id: 6,
+            last_frame: 120,
+            last_status: "failed",
+            last_path: "out/shot \"a\".png".into(),
+            last_error: "writing failed: disk full".into(),
+        };
+        let json = format_status_json(&st, 0x1234, 121, 60.0, 2.5, &cap);
+        assert!(json.contains("\"frame\":121"));
+        assert!(json.contains("\"capture\":{"));
+        assert!(json.contains("\"pending\":1"));
+        assert!(json.contains("\"in_flight\":2"));
+        assert!(json.contains("\"accepted\":5"));
+        assert!(json.contains("\"completed\":2"));
+        assert!(json.contains("\"dropped\":1"));
+        assert!(json.contains("\"failed\":1"));
+        assert!(json.contains("\"last_frame\":120"));
+        assert!(json.contains("\"last_status\":\"failed\""));
+        assert!(json.contains("\"last_path\":\"out/shot \\\"a\\\".png\""));
+        assert!(json.contains("\"last_error\":\"writing failed: disk full\""));
     }
 }

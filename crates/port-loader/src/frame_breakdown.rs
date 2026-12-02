@@ -267,6 +267,7 @@ struct FrameRecord {
     present_ms: f64,
     cpu_non_present_ms: f64,
     sync: u32,
+    captured: bool,
     gpu_busy_ms: f64,
     cs_encode_ms: f64,
     cs_flush_wait_ms: f64,
@@ -591,6 +592,7 @@ fn take_baseline(
 
 fn on_present_hook(_hwnd: usize, frame: u32) {
     let (now_ns, present_ns, sync, present_tid) = win32_rt::present::last_present_meta();
+    let captured = win32_rt::present::last_present_captured();
     let mut finalize_end: Option<u64> = None;
     {
         let Ok(mut guard) = STATE.lock() else { return };
@@ -705,6 +707,7 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
                 present_ms,
                 cpu_non_present_ms,
                 sync,
+                captured,
                 gpu_busy_ms,
                 cs_encode_ms,
                 cs_flush_wait_ms,
@@ -1329,6 +1332,7 @@ struct BreakdownReport {
     hitches_50ms: usize,
     sync_vsync_frames: usize,
     sync_immediate_frames: usize,
+    captured_frames: usize,
     roles: Vec<RoleSummary>,
     threads: Vec<ThreadSummary>,
     aot_misses_total: u64,
@@ -1489,6 +1493,7 @@ fn build_report(
     let hitches_50ms = dts.iter().filter(|&&d| d >= 50.0).count();
     let sync_vsync_frames = st.frames.iter().filter(|f| f.sync >= 1).count();
     let sync_immediate_frames = n.saturating_sub(sync_vsync_frames);
+    let captured_frames = st.frames.iter().filter(|f| f.captured).count();
 
     let mut role_totals_ms = [0.0f64; 7];
     for f in &st.frames {
@@ -1720,6 +1725,7 @@ fn build_report(
         hitches_50ms,
         sync_vsync_frames,
         sync_immediate_frames,
+        captured_frames,
         roles,
         threads,
         aot_misses_total,
@@ -1773,8 +1779,8 @@ fn render_summary(r: &BreakdownReport) -> String {
     );
     let _ = writeln!(
         s,
-        "  present_ms         : mean={:6.2}  p50={:6.2}  p95={:6.2}  max={:6.2}  (sync>=1: {}, sync=0: {})",
-        r.present_ms.mean, r.present_ms.p50, r.present_ms.p95, r.present_ms.max, r.sync_vsync_frames, r.sync_immediate_frames
+        "  present_ms         : mean={:6.2}  p50={:6.2}  p95={:6.2}  max={:6.2}  (sync>=1: {}, sync=0: {}, captured: {})",
+        r.present_ms.mean, r.present_ms.p50, r.present_ms.p95, r.present_ms.max, r.sync_vsync_frames, r.sync_immediate_frames, r.captured_frames
     );
     let _ = writeln!(
         s,
@@ -2306,7 +2312,8 @@ fn render_json(r: &BreakdownReport) -> String {
     let _ = writeln!(out, "    \"hitches_25ms\": {},", r.hitches_25ms);
     let _ = writeln!(out, "    \"hitches_50ms\": {},", r.hitches_50ms);
     let _ = writeln!(out, "    \"sync_vsync_frames\": {},", r.sync_vsync_frames);
-    let _ = writeln!(out, "    \"sync_immediate_frames\": {}", r.sync_immediate_frames);
+    let _ = writeln!(out, "    \"sync_immediate_frames\": {},", r.sync_immediate_frames);
+    let _ = writeln!(out, "    \"captured_frames\": {}", r.captured_frames);
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"cpu_by_role\": [");
@@ -2771,7 +2778,7 @@ fn render_json(r: &BreakdownReport) -> String {
         let comma = if i + 1 < r.frames.len() { "," } else { "" };
         let _ = writeln!(
             out,
-            "    {{\"frame\":{},\"elapsed_ms\":{},\"host_start_ts_ns\":{},\"host_end_ts_ns\":{},\"dt_ms\":{},\"present_ms\":{},\"cpu_non_present_ms\":{},\"sync\":{},\"gpu_busy_ms\":{},\"cs_encode_ms\":{},\"cs_flush_wait_ms\":{},\"cpu_main_ms\":{},\"cpu_render_ms\":{},\"cpu_submit_ms\":{},\"cpu_jobs_ms\":{},\"cpu_other_ms\":{},\"aot_misses\":{},\"jit_compiles\":{},\"jit_compile_ms\":{},\"slow_bridge_calls\":{},\"plain_bridge_calls\":{},\"d3d12_ecl_calls\":{},\"lse2_traps\":{},\"lse2_patched\":{},\"lse2_repeat\":{}}}{comma}",
+            "    {{\"frame\":{},\"elapsed_ms\":{},\"host_start_ts_ns\":{},\"host_end_ts_ns\":{},\"dt_ms\":{},\"present_ms\":{},\"cpu_non_present_ms\":{},\"sync\":{},\"captured\":{},\"gpu_busy_ms\":{},\"cs_encode_ms\":{},\"cs_flush_wait_ms\":{},\"cpu_main_ms\":{},\"cpu_render_ms\":{},\"cpu_submit_ms\":{},\"cpu_jobs_ms\":{},\"cpu_other_ms\":{},\"aot_misses\":{},\"jit_compiles\":{},\"jit_compile_ms\":{},\"slow_bridge_calls\":{},\"plain_bridge_calls\":{},\"d3d12_ecl_calls\":{},\"lse2_traps\":{},\"lse2_patched\":{},\"lse2_repeat\":{}}}{comma}",
             f.frame,
             fmt_f(f.elapsed_ms),
             f.host_start_ts_ns,
@@ -2780,6 +2787,7 @@ fn render_json(r: &BreakdownReport) -> String {
             fmt_f(f.present_ms),
             fmt_f(f.cpu_non_present_ms),
             f.sync,
+            f.captured,
             fmt_f(f.gpu_busy_ms),
             fmt_f(f.cs_encode_ms),
             fmt_f(f.cs_flush_wait_ms),
@@ -2926,6 +2934,7 @@ mod tests {
                     present_ms: 12.0,
                     cpu_non_present_ms: 4.6,
                     sync: 1,
+                    captured: false,
                     gpu_busy_ms: 3.1,
                     cs_encode_ms: 2.2,
                     cs_flush_wait_ms: 0.4,
@@ -2956,6 +2965,7 @@ mod tests {
                     present_ms: 12.2,
                     cpu_non_present_ms: 4.6,
                     sync: 1,
+                    captured: true,
                     gpu_busy_ms: 3.3,
                     cs_encode_ms: 2.4,
                     cs_flush_wait_ms: 0.5,
@@ -3004,11 +3014,15 @@ mod tests {
         assert!(json.contains("\"schema_version\": 1"));
         assert!(json.contains("\"clock_domain\": \"mach_absolute_time_ns\""));
         assert!(json.contains("\"primary\": \"present_pacing\""));
+        assert!(json.contains("\"captured_frames\": 1"));
+        assert!(json.contains("\"captured\":false"));
+        assert!(json.contains("\"captured\":true"));
         assert!(json.contains("\"slow_host_xfer_total\": 242"));
         assert!(json.contains("\"plain_host_xfer_total\": 910"));
 
         let sum = render_summary(&rep);
         assert!(sum.contains("Primary Limiter: [present_pacing]"));
+        assert!(sum.contains("captured: 1"));
         assert!(sum.contains("RenderThread"));
         assert_eq!(
             summary_path_for(Path::new("/tmp/foo.json")),

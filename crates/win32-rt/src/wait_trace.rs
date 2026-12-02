@@ -2861,12 +2861,13 @@ pub fn format_analysis_jsonl(
     dt_ns: u64,
     ema_ns: u64,
     present_ns: u64,
+    captured: bool,
     a: &FrameWaitAnalysis,
 ) -> String {
     let mut out = String::with_capacity(1024);
     let _ = write!(
         out,
-        "{{\"frame\":{},\"cause\":{},\"dt_ms\":{:.3},\"ema_ms\":{:.3},\"present_ms\":{:.3},\"t_start_ns\":{},\"t_end_ns\":{},\"producer\":{{\"tid\":{},\"name\":{},\"role\":{}}},\"wait_breakdown\":{{\"total_ms\":{:.3},\"wait_count\":{},\"gpu_fence_ms\":{:.3},\"swapchain_latency_ms\":{:.3},\"storage_ms\":{:.3},\"cs_flush_ms\":{:.3},\"lock_ms\":{:.3},\"thread_dep_ms\":{:.3},\"timeout_or_sleep_ms\":{:.3},\"audio_ms\":{:.3},\"apc_ms\":{:.3},\"unresolved_ms\":{:.3}}},\"uncertainty\":[",
+        "{{\"frame\":{},\"cause\":{},\"captured\":{captured},\"dt_ms\":{:.3},\"ema_ms\":{:.3},\"present_ms\":{:.3},\"t_start_ns\":{},\"t_end_ns\":{},\"producer\":{{\"tid\":{},\"name\":{},\"role\":{}}},\"wait_breakdown\":{{\"total_ms\":{:.3},\"wait_count\":{},\"gpu_fence_ms\":{:.3},\"swapchain_latency_ms\":{:.3},\"storage_ms\":{:.3},\"cs_flush_ms\":{:.3},\"lock_ms\":{:.3},\"thread_dep_ms\":{:.3},\"timeout_or_sleep_ms\":{:.3},\"audio_ms\":{:.3},\"apc_ms\":{:.3},\"unresolved_ms\":{:.3}}},\"uncertainty\":[",
         a.frame,
         json_escape(cause),
         dt_ns as f64 / 1e6,
@@ -3485,7 +3486,8 @@ mod tests {
         );
         let report = format_analysis_report(&an);
         assert!(report.contains("WAIT_UNRESOLVED"));
-        let jsonl = format_analysis_jsonl("WAIT_UNRESOLVED", t_end - t_start, 16_666_667, 50_000, &an);
+        let jsonl = format_analysis_jsonl("WAIT_UNRESOLVED", t_end - t_start, 16_666_667, 50_000, true, &an);
+        assert!(jsonl.contains(r#""captured":true"#));
         assert!(jsonl.contains("\"cause\":\"WAIT_UNRESOLVED\""));
         assert!(jsonl.contains("ring_overflow"));
     }

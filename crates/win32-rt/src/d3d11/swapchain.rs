@@ -381,11 +381,13 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     let fstats = s.device.take_frame_stats();
     let mut st = s.st.lock().unwrap();
     let present_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Present, sync as u64);
-    let res = st.sc.present(sync);
+    let res = st.sc.present_detailed(sync);
     let present_ns = present_scope.elapsed_ns();
     drop(present_scope);
     match res {
-        Ok(v) => {
+        Ok(pr) => {
+            let v = pr.timeline_value;
+            let captured = pr.captured;
             st.occluded_logged = false;
             st.present_refresh = crate::dxgi::adapter::record_present();
             let sem = st.latency.clone();
@@ -433,11 +435,12 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
                 d3d12_metal::metal::passtiming::frame_mark();
             }
             drop(st);
-            crate::present::on_present_with_sync(
+            crate::present::on_present_with_sync_and_capture(
                 crate::present::PresentApi::D3d11,
                 s.hwnd,
                 present_ns,
                 sync,
+                captured,
             );
             S_OK
         }
