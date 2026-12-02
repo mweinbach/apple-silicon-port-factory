@@ -68,6 +68,8 @@ pub struct ThreadObj {
     suspend: Mutex<SuspendState>,
     resume_cv: Condvar,
     pub pthread: AtomicUsize,
+    /// Stable 64-bit Darwin OS thread ID (`pthread_threadid_np`) for cross-crate profiling correlation.
+    pub host_tid: AtomicU64,
     pub priority: std::sync::atomic::AtomicI32,
     /// Set when another thread calls `SetThreadPriority` on this thread; cleared and applied
     /// via `pthread_set_qos_class_self_np` at the thread's next wait/entry boundary.
@@ -135,6 +137,7 @@ impl ThreadObj {
             }),
             resume_cv: Condvar::new(),
             pthread: AtomicUsize::new(0),
+            host_tid: AtomicU64::new(0),
             priority: std::sync::atomic::AtomicI32::new(0),
             pending_qos: AtomicBool::new(false),
             qos_override: AtomicUsize::new(0),
@@ -353,6 +356,7 @@ impl ThreadObj {
         #[cfg(target_vendor = "apple")]
         {
             s.mach_port = sched::current_port();
+            self.host_tid.store(sched::current_host_tid(), Ordering::Release);
         }
         true
     }
@@ -907,6 +911,7 @@ pub fn ensure_current_thread_object() -> Arc<ThreadObj> {
         #[cfg(target_vendor = "apple")]
         {
             s.mach_port = sched::current_port();
+            obj.host_tid.store(sched::current_host_tid(), Ordering::Release);
         }
     }
     install_current_thread_context(Some(obj.clone()));
@@ -1485,6 +1490,8 @@ pub mod sched {
 
     extern "C" {
         fn pthread_mach_thread_np(t: libc::pthread_t) -> u32;
+        #[cfg(target_vendor = "apple")]
+        fn pthread_threadid_np(t: libc::pthread_t, thread_id: *mut u64) -> libc::c_int;
         fn thread_policy_set(thread: u32, flavor: i32, info: *const i32, count: u32) -> i32;
         fn thread_policy_get(thread: u32, flavor: i32, info: *mut i32, count: *mut u32, get_default: *mut u32) -> i32;
         fn mach_timebase_info(info: *mut Timebase) -> i32;
@@ -1617,6 +1624,22 @@ pub mod sched {
     /// Mach thread port of the current thread (no reference to release).
     pub fn current_port() -> u32 {
         unsafe { pthread_mach_thread_np(libc::pthread_self()) }
+    }
+
+    /// Stable 64-bit Darwin thread ID (`pthread_threadid_np`) of the current thread.
+    pub fn current_host_tid() -> u64 {
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut tid = 0u64;
+            unsafe {
+                let _ = pthread_threadid_np(0 as libc::pthread_t, &mut tid);
+            }
+            tid
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            0
+        }
     }
 
     /// Mach port of a Win32 thread object (`None` if it has no host pthread yet).

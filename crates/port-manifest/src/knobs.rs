@@ -1128,6 +1128,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_AOT_PCMAP",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Emit separate opt-in .pcmap sidecar files mapping native AOT PC spans to guest instruction RVAs.",
+        affects_aot_key: false,
+        crates: &["x86-runtime", "port-loader"],
+    },
+    KnobSpec {
         name: "PORT_AOT_PDATA",
         aliases: &["AW2_DLL_AOT_PDATA"],
         kind: KnobType::Bool,
@@ -2514,6 +2523,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-loader"],
     },
     KnobSpec {
+        name: "PORT_FRAME_BREAKDOWN_PC_HZ",
+        aliases: &[],
+        kind: KnobType::U64,
+        default: "0",
+        description: "Optional CPU PC sampling frequency in Hz during PORT_FRAME_BREAKDOWN capture (0 = disabled).",
+        affects_aot_key: false,
+        crates: &["port-loader", "x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_FRAME_BREAKDOWN_RANGE",
         aliases: &[],
         kind: KnobType::String,
@@ -3765,6 +3783,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_PC_MAP",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Enable native PC range -> guest instruction RVA/form resolution during PC sampling.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_PC_SAMPLE",
         aliases: &["AW2_PC_SAMPLE"],
         kind: KnobType::U64,
@@ -3799,6 +3826,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Path to write periodic frame-time and memory performance CSV/log.",
         affects_aot_key: false,
         crates: &["win32-rt"],
+    },
+    KnobSpec {
+        name: "PORT_PIPELINE_TRACE",
+        aliases: &["AW2_PIPELINE_TRACE"],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Capture opt-in GPU pipeline variant inputs and request/ready/first-use lifecycle events.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PNG_SELFTEST",

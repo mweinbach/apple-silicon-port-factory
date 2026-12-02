@@ -879,6 +879,7 @@ fn ib_tight_skips_disjoint_barriers_and_orders_true_raw_war_waw_and_blit_on_gpu(
     let pso_unbounded_srv = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_bounded.pso.clone(),
         rs: pso_bounded.rs.clone(),
         threadgroup: pso_bounded.threadgroup,
@@ -969,6 +970,8 @@ fn rp_keep_write_and_smart_uav0_keep_pass_and_preserve_war_and_uav_splits_on_gpu
     let pso_writes_uav = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_no_uav.pso.clone(),
         rs: pso_no_uav.rs.clone(),
         raster: pso_no_uav.raster,
@@ -1464,6 +1467,7 @@ fn ib_exact_obl_skips_false_uav_and_vb_barriers_for_bindless_srv_while_ordering_
     let pso_skinning_like = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso,
         rs: pso_base.rs,
         threadgroup: pso_base.threadgroup,
@@ -2225,6 +2229,7 @@ fn barrier_tight_v2_eliminates_false_frag_to_vtx_on_kept_writes_and_generic_read
     let cs_pso = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
@@ -2679,6 +2684,8 @@ fn uav0_clear_overlap_narrows_post_clear_dispatch_wait_and_coalesces_layered_and
     let pso_writes_uav = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -5382,4 +5389,88 @@ fn timestamp_query_stage_masked_blit_resolve_and_staged_flush_on_gpu() {
         dir_reuse[0] > 0 && dir_reuse[1] >= dir_reuse[0],
         "direct same-slot reuse timestamps must be non-zero and monotonic: {dir_reuse:?}"
     );
+}
+
+#[test]
+fn mixed_two_shader_batched_compute_encoder_gpu_end_to_end() {
+    if crate::metal::device().is_none() {
+        return;
+    }
+    const MIXED_CS_MSL: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void cs_alpha(uint tid [[thread_position_in_grid]]) {
+            volatile uint x = tid * 3u + 1u;
+            (void)x;
+        }
+        kernel void cs_beta(uint tid [[thread_position_in_grid]]) {
+            volatile uint y = tid * 7u + 5u;
+            (void)y;
+        }
+    "#;
+    let pso_a = Arc::new(
+        ComputePipeline::new_test_msl(MIXED_CS_MSL, "cs_alpha", [32, 1, 1], "cs_alpha").unwrap(),
+    );
+    let pso_b = Arc::new(
+        ComputePipeline::new_test_msl(MIXED_CS_MSL, "cs_beta", [32, 1, 1], "cs_beta").unwrap(),
+    );
+    let cid_a = pso_a.active_contrib_id();
+    let cid_b = pso_b.active_contrib_id();
+    assert_ne!(cid_a, 0);
+    assert_ne!(cid_b, 0);
+    assert_ne!(cid_a, cid_b);
+
+    let q = Queue::new(ListType::Direct, "mixed_two_shader_q").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    // Arm pass timing directly on this list without toggling global env flags.
+    l.pt_armed = true;
+
+    // Dispatch shader A 3 times and shader B 2 times inside ONE batched compute encoder.
+    l.set_compute_pipeline(pso_a.clone());
+    l.dispatch(4, 1, 1).unwrap();
+    l.dispatch(4, 1, 1).unwrap();
+    l.dispatch(4, 1, 1).unwrap();
+    l.set_compute_pipeline(pso_b.clone());
+    l.dispatch(4, 1, 1).unwrap();
+    l.dispatch(4, 1, 1).unwrap();
+    l.close().unwrap();
+
+    let mut log = l.take_pass_log().expect("PassLog acquired on armed list");
+    log.submitted(pt::mach_now(), ListType::Direct as u8, 0);
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+
+    let summary = pt::resolve_for_test(vec![log]);
+    assert_eq!(summary.bad, 0, "real Metal 4 timestamps must resolve cleanly");
+    assert_eq!(
+        summary.kind_n[pt::kind::COMPUTE as usize],
+        1,
+        "normal encoder batching must stay intact (1 batched compute encoder, not 5 split encoders)"
+    );
+
+    let snap = &summary.snapshot;
+    assert_eq!(snap.timing_resolution, "encoder_boundary");
+    assert_eq!(snap.top_shaders.len(), 1);
+    let grp = &snap.top_shaders[0];
+    assert!(grp.mixed, "two-shader batched encoder must be reported as mixed");
+    assert_eq!(grp.attribution, "mixed_encoder");
+    assert_eq!(grp.shader_key, 0, "mixed encoder must not bill exclusively to last shader");
+    assert_eq!(grp.contributor_count, 2);
+    assert!((grp.dispatches - 5.0).abs() < 1e-6);
+
+    let ca = grp.contributors.iter().find(|c| c.contrib_id == cid_a).expect("cs_alpha contributor");
+    let cb = grp.contributors.iter().find(|c| c.contrib_id == cid_b).expect("cs_beta contributor");
+    assert!((ca.dispatches - 3.0).abs() < 1e-6);
+    assert!((cb.dispatches - 2.0).abs() < 1e-6);
+    assert_eq!(ca.key.stages.cs, Some(pso_a.shader.key));
+    assert_eq!(cb.key.stages.cs, Some(pso_b.shader.key));
+
+    let ra = snap.by_contributor.iter().find(|c| c.contrib_id == cid_a).expect("rollup alpha");
+    let rb = snap.by_contributor.iter().find(|c| c.contrib_id == cid_b).expect("rollup beta");
+    assert!((ra.exclusive_dur_ms - 0.0).abs() < 1e-6);
+    assert!((rb.exclusive_dur_ms - 0.0).abs() < 1e-6);
+    assert!((ra.mixed_dispatches_per_frame - 3.0).abs() < 1e-6);
+    assert!((rb.mixed_dispatches_per_frame - 2.0).abs() < 1e-6);
 }

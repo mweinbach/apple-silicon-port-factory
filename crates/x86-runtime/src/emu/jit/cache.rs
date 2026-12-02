@@ -2453,6 +2453,7 @@ pub(super) fn new_tr<'a>(
         aot,
         rlits,
         relocs,
+        pc_map: None,
     }
 }
 
@@ -2659,17 +2660,18 @@ pub(super) fn can_speculate_code(ip: u64) -> bool {
     }
     #[cfg(not(test))]
     {
+        let mapped_u64 = mapped as u64;
         let b = crate::exe::base() as u64;
         let end = b.wrapping_add(crate::exe::image_size());
-        let img_end = if ip >= b && ip < end {
-            Some(end)
+        let (addr, img_end) = if mapped_u64 >= b && mapped_u64 < end {
+            (mapped_u64, Some(end))
         } else {
-            crate::dll_native::mapped_image_end(ip)
+            (ip, crate::dll_native::mapped_image_end(ip))
         };
         let Some(img_end) = img_end else {
             return false;
         };
-        if img_end.saturating_sub(ip) < min_bytes as u64 {
+        if img_end.saturating_sub(addr) < min_bytes as u64 {
             return false;
         }
     }

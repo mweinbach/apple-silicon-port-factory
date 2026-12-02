@@ -992,7 +992,13 @@ impl CommandList {
             .ok_or("render encoder")?;
         if let Some(m) = self.pt_cur() {
             (m.w, m.h) = ((dt.width() >> dm).max(1) as u32, (dt.height() >> dm).max(1) as u32);
-            m.shader = pt::synth::RESOLVE;
+            m.record_contributor(
+                pt::synth_contrib_id(pt::synth::RESOLVE),
+                pt::synth::RESOLVE,
+                0,
+                0,
+                0,
+            );
         }
         self.end_encoder();
         Ok(())

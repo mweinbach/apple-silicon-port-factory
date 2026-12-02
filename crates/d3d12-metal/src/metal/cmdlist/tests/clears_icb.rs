@@ -812,6 +812,8 @@ fn g45_stage_b_gfx_desc_table_exact_resolves_per_resource_vs_ps_ia_binds_and_gua
     let pso = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -3334,6 +3336,8 @@ fn layered_msl_pipeline(additive: bool, num_rtvs: usize) -> Arc<GraphicsPipeline
     Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: mtl_pso,
         rs,
         raster: RasterState { cull: MTLCullMode::None, ..RasterState::default() },

@@ -50,9 +50,9 @@ mod xmm;
 mod tests;
 
 pub(super) use aot::{
-    aot_emit_stubs, aot_knob_bits, aot_translate, emit_static_stubs_with_veneer, AotBlock,
-    AotReloc, AotStubOffs, AOT_MAX_BLOCK_BYTES, AOT_STUBS_BYTES, RELOC_HOST_FN, RELOC_QPC_STATE,
-    RELOC_SLOT_VAL, RELOC_XINPUT_STATE,
+    aot_emit_stubs, aot_knob_bits, aot_translate, aot_translate_with_spans,
+    emit_static_stubs_with_veneer, AotBlock, AotReloc, AotStubOffs, AOT_MAX_BLOCK_BYTES,
+    AOT_STUBS_BYTES, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -74,6 +74,7 @@ pub(super) use lazy::{flaglazy_enabled, Edges};
 pub(super) use stubs::plaincall_enabled;
 #[cfg(test)]
 pub(in crate::emu) use translate::TEST_STACK_TSO;
+pub use translate::{NativeInsnSpan, NativeSpanKind, NativeSpanSection};
 pub(super) use translate::{supported, Term};
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -736,6 +737,10 @@ pub(super) fn enable_lse2_trap() {
     LSE2_TRAP_READY.store(true, core::sync::atomic::Ordering::Release);
 }
 
+pub(in crate::emu) fn swap_lse2_trap_ready(v: bool) -> bool {
+    LSE2_TRAP_READY.swap(v, core::sync::atomic::Ordering::AcqRel)
+}
+
 /// `PORT_JIT_LSE2_TRAP` (default 1 when the host `SIGBUS` LSE2 handler is installed, else 0):
 /// rely on Apple Silicon `FEAT_LSE2` hardware support for unaligned acquire/release accesses
 /// within a 16-byte granule plus the `SIGBUS` handler for rare 16-byte boundary crossings.
@@ -775,6 +780,10 @@ static HW_RANGE_READY: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// 4 GiB `__PAGEZERO` + 47-bit user VA space.
 pub(super) fn enable_hw_range() {
     HW_RANGE_READY.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub(in crate::emu) fn swap_hw_range_ready(v: bool) -> bool {
+    HW_RANGE_READY.swap(v, core::sync::atomic::Ordering::AcqRel)
 }
 
 /// `PORT_JIT_HW_RANGE` (default 1 when host signal handlers are installed, else 0):

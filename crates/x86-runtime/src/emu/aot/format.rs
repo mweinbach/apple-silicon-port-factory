@@ -1417,11 +1417,21 @@ fn copy_code_words_uninit(code_raw: &[u8], out: &mut [core::mem::MaybeUninit<u32
     }
 }
 
-/// Parse a v5 single-bank or v6/v7/v8 multi-bank `.aot` file:
+/// Parse a v5 single-bank or v6/v7/v8/v9 multi-bank `.aot` file:
 /// `(module name, key, image, header flags)`.
 pub(in crate::emu) fn decode(bytes: &[u8]) -> Option<(String, AotKey, Image, u32)> {
     let (name, key, img, flags, _) = decode_impl(bytes, true, DECODE_PAR_THRESHOLD)?;
     Some((name, key, img, flags))
+}
+
+/// Like [`decode`], also returning the decoded `.aot` `format_version` (`5..=9`).
+pub(super) fn decode_with_version(bytes: &[u8]) -> Option<(String, AotKey, Image, u32, u32)> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let version = le32(bytes, 8);
+    let (name, key, img, flags, _) = decode_impl(bytes, true, DECODE_PAR_THRESHOLD)?;
+    Some((name, key, img, flags, version))
 }
 
 /// Runtime `.aot` decoder: omits copying the machine-code section into `img.code` when

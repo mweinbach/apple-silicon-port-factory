@@ -818,10 +818,6 @@ impl CommandList {
         } else {
             self.compute().ok_or("compute encoder")?
         };
-        if let Some(m) = self.pt_cur() {
-            m.dispatches += 1;
-            m.shader = pso.shader.key as u64;
-        }
         if !self.compute_pso_bound
             || pso.needs_tbuf_respec()
             || self.compute_pso_tbuf_gen != Some(pso.tbuf_spec_gen())
@@ -831,6 +827,7 @@ impl CommandList {
             self.compute_pso_bound = true;
             self.compute_pso_tbuf_gen = Some(gen);
         }
+        self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, 1, 0);
         self.bind_table(root);
         let tg = pso.threadgroup;
         e.dispatchThreadgroups_threadsPerThreadgroup(

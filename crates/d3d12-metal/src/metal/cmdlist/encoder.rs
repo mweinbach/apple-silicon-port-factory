@@ -722,15 +722,36 @@ impl CommandList {
         }
     }
 
-    /// Pass timing: attribute utility/internal work in the open encoder when no
-    /// game shader has been bound in it yet.
+    /// Pass timing & opt-in pipeline lifecycle: attribute draw/dispatch/ICB work to
+    /// `contrib_id` inside the open encoder without overwriting earlier contributors.
+    #[inline]
+    pub(super) fn pt_record_work(
+        &mut self,
+        contrib_id: u32,
+        shader_key: u64,
+        draws: u32,
+        dispatches: u32,
+        icb: u32,
+    ) {
+        if let Some(p) = self.pt.as_mut() {
+            p.record_work(contrib_id, shader_key, draws, dispatches, icb);
+        }
+        if crate::metal::pipeline::lifecycle::enabled() && contrib_id != 0 {
+            let ord = self.pt.as_ref().map_or(0, |p| p.ord());
+            crate::metal::pipeline::lifecycle::note_first_use(
+                contrib_id,
+                self.kind as u8,
+                ord,
+            );
+        }
+    }
+
+    /// Pass timing: attribute utility/internal work in the open encoder alongside any
+    /// game shaders bound in the same encoder.
     #[inline]
     pub(super) fn pt_note_util(&mut self, synth_key: u64, add_dispatches: u32) {
-        if let Some(m) = self.pt_cur() {
-            m.dispatches += add_dispatches;
-            if m.shader == 0 {
-                m.shader = synth_key;
-            }
+        if let Some(p) = self.pt.as_mut() {
+            p.record_util(synth_key, add_dispatches);
         }
     }
 

@@ -1,6 +1,6 @@
 //! Compute pipeline creation (`ComputePipeline` and MSL helper compute PSOs).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dxil_metal::pso_cache::PipelineCache;
@@ -11,6 +11,7 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 
 use super::dxil_hk::HandleKindProfile;
+use super::lifecycle::{self, PipelineBuildReason};
 use super::opts::{cs_pso_tg, shader_immutable_opt, IMMUTABLE_OPT_KEY_SALT};
 use super::reflection::{ComputeAccess, ShaderStageSummary};
 use super::{
@@ -19,6 +20,9 @@ use super::{
     shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
+use crate::metal::passtiming::{
+    self, intern_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+};
 
 /// Applies Metal 4.1 (`macOS 27` / `iOS 27`) compute pipeline scheduling hints
 /// (`forwardProgressUsage`, `contentionRelief`, `optimizeForPersistentKernel`) via
@@ -154,6 +158,7 @@ pub(crate) struct ComputeTbufSpec {
     spec_gen: AtomicU64,
     has_override: AtomicBool,
     base_cache_key: u128,
+    base_contrib: ContributorKey,
     lib: Retained<MtlLibrary>,
     compile_mu: Mutex<Retained<MTL4ComputePipelineDescriptor>>,
     override_pso: RwLock<Option<(Retained<MtlComputePipeline>, u64)>>,
@@ -164,6 +169,7 @@ unsafe impl Sync for ComputeTbufSpec {}
 
 pub struct ComputePipeline {
     pub(crate) uid: u64,
+    pub(crate) contrib_id: AtomicU32,
     pub pso: Retained<MtlComputePipeline>,
     pub rs: Arc<RootSignature>,
     pub threadgroup: [u32; 3],
@@ -177,6 +183,13 @@ unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
 
 impl ComputePipeline {
+    /// Active interned GPU pass-timing / lifecycle contributor ID for this pipeline's current
+    /// specialization (1 relaxed load on hot dispatch path).
+    #[inline(always)]
+    pub(crate) fn active_contrib_id(&self) -> u32 {
+        self.contrib_id.load(Ordering::Relaxed)
+    }
+
     #[inline(always)]
     pub(crate) fn slot_plans(&self) -> super::PlansRef<'_> {
         super::PlansRef::resolve(&self.slot_plans, &self.access)
@@ -267,10 +280,26 @@ impl ComputePipeline {
             eff_r,
             eff_w,
         );
-        let new_pso = pso_cache()?
-            .compute_pipeline(Some(cache_key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (new_pso, build_meta) = pso_cache()?
+            .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline (tbuf respec): {e}"))?;
         let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
+        let mut variant_key = spec.base_contrib.clone();
+        variant_key.device_key = Some(cache_key);
+        variant_key.variant.tbuf_read_mask = eff_r;
+        variant_key.variant.tbuf_write_mask = eff_w;
+        variant_key.variant.tbuf_spec_gen = next_gen;
+        let new_cid = intern_contributor(variant_key.clone());
+        self.contrib_id.store(new_cid, Ordering::Release);
+        lifecycle::finish_build(
+            build_tok,
+            self.uid,
+            new_cid,
+            variant_key,
+            PipelineBuildReason::TbufRespec,
+            build_meta,
+        );
         let prev = spec.override_pso.write().unwrap().replace((new_pso.clone(), next_gen));
         if let Some((old, _)) = prev {
             spec.retired.lock().unwrap().push(old);
@@ -418,16 +447,61 @@ impl ComputePipeline {
             desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
         }
         let sched = ComputeSchedulingOpts::from_env();
-        if sched.is_active() {
+        let sched_salt = if sched.is_active() {
             apply_compute_scheduling_options(&desc, &sched);
-        }
+            sched.cache_key_salt()
+        } else {
+            0
+        };
         let base_cache_key =
             Self::compute_base_cache_key(shader.key, threadgroup, pin_tg, immut_opt, &sched);
         let cache_key =
             mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let pso = cache
-            .compute_pipeline(Some(cache_key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = cache
+            .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline: {e}"))?;
+        let uid = super::next_pso_uid();
+        let portable_recipe_key =
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
+                crate::metal::pso_manifest::compute_recipe_key(&rs, dxil, pin_tg, immut_opt)
+            });
+        let contrib_key = ContributorKey {
+            shader_key: shader.key as u64,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: uid,
+            portable_recipe_key,
+            base_device_key: Some(base_cache_key),
+            device_key: Some(cache_key),
+            stages: PipelineStageKeys { cs: Some(shader.key), ..Default::default() },
+            variant: PipelineVariantInputs {
+                tbuf_has_read: has_tbuf_r,
+                tbuf_has_write: has_tbuf_w,
+                tbuf_read_volatile: read_vol,
+                tbuf_write_volatile: write_vol,
+                tbuf_read_mask: init_r,
+                tbuf_write_mask: init_w,
+                tbuf_spec_gen: 0,
+                icb_enabled: !immut_opt,
+                lazy_icb: false,
+                pin_tg,
+                threadgroup,
+                immut_opt,
+                pso_opt_v2: false,
+                null_ps_elided: false,
+                sched_salt,
+            },
+        };
+        let contrib_id = intern_contributor(contrib_key.clone());
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key.clone(),
+            PipelineBuildReason::Create,
+            build_meta,
+        );
         let tbuf_spec =
             needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
                 Arc::new(ComputeTbufSpec {
@@ -440,6 +514,7 @@ impl ComputePipeline {
                     spec_gen: AtomicU64::new(0),
                     has_override: AtomicBool::new(false),
                     base_cache_key,
+                    base_contrib: contrib_key,
                     lib,
                     compile_mu: Mutex::new(desc),
                     override_pso: RwLock::new(None),
@@ -448,7 +523,8 @@ impl ComputePipeline {
             });
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
             pso,
             rs,
             threadgroup,
@@ -484,6 +560,9 @@ impl ComputePipeline {
             static_samplers: Vec::new(),
             flags: 0,
         });
+        let synth_key = dxil_metal::hash::hash128(
+            format!("test-msl-cs:{label}:{fn_name}:{msl}").as_bytes(),
+        );
         let shader = Arc::new(CompiledShader {
             metallib: Vec::new(),
             function_name: fn_name.to_string(),
@@ -497,12 +576,26 @@ impl ComputePipeline {
                 info: StageInfo::Compute { threadgroup_size: threadgroup },
                 json: String::new(),
             },
-            key: 0,
+            key: synth_key,
         });
+        let uid = super::next_pso_uid();
+        let contrib_key = ContributorKey {
+            shader_key: synth_key as u64,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: uid,
+            portable_recipe_key: None,
+            base_device_key: Some(synth_key),
+            device_key: Some(synth_key),
+            stages: PipelineStageKeys { cs: Some(synth_key), ..Default::default() },
+            variant: PipelineVariantInputs { threadgroup, ..Default::default() },
+        };
+        let contrib_id = intern_contributor(contrib_key);
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
             pso,
             rs,
             threadgroup,
@@ -558,9 +651,41 @@ impl ComputePipeline {
         let base_cache_key = shader.key;
         let cache_key =
             mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let pso = pso_cache()?
-            .compute_pipeline(Some(cache_key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = pso_cache()?
+            .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline ({label}): {e}"))?;
+        let uid = super::next_pso_uid();
+        let contrib_key = ContributorKey {
+            shader_key: shader.key as u64,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: uid,
+            portable_recipe_key: None,
+            base_device_key: Some(base_cache_key),
+            device_key: Some(cache_key),
+            stages: PipelineStageKeys { cs: Some(shader.key), ..Default::default() },
+            variant: PipelineVariantInputs {
+                tbuf_has_read: has_tbuf_r,
+                tbuf_has_write: has_tbuf_w,
+                tbuf_read_volatile: read_vol,
+                tbuf_write_volatile: write_vol,
+                tbuf_read_mask: init_r,
+                tbuf_write_mask: init_w,
+                tbuf_spec_gen: 0,
+                threadgroup,
+                ..Default::default()
+            },
+        };
+        let contrib_id = intern_contributor(contrib_key.clone());
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key.clone(),
+            PipelineBuildReason::Create,
+            build_meta,
+        );
         let tbuf_spec =
             needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
                 Arc::new(ComputeTbufSpec {
@@ -573,6 +698,7 @@ impl ComputePipeline {
                     spec_gen: AtomicU64::new(0),
                     has_override: AtomicBool::new(false),
                     base_cache_key,
+                    base_contrib: contrib_key,
                     lib,
                     compile_mu: Mutex::new(desc),
                     override_pso: RwLock::new(None),
@@ -582,7 +708,8 @@ impl ComputePipeline {
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
             pso,
             rs,
             threadgroup,

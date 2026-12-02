@@ -5,6 +5,7 @@
 mod compute;
 mod dxil_hk;
 mod graphics;
+pub mod lifecycle;
 mod opts;
 mod reflection;
 mod slot_plan;

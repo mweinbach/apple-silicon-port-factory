@@ -250,15 +250,42 @@ pub(in crate::emu) unsafe fn aot_translate(
     scratch: &mut Vec<u32>,
     tr_scratch: &mut TrScratch,
 ) -> Option<AotBlock> {
+    aot_translate_inner(bc, ip, vaddr, vbase, offs, scratch, tr_scratch, false).map(|(b, _)| b)
+}
+
+/// Like [`aot_translate`], also recording exact opt-in native PC byte ranges -> guest
+/// instruction spans (`NativeInsnSpan`) without altering a single emitted ARM64 instruction.
+pub(in crate::emu) unsafe fn aot_translate_with_spans(
+    bc: *mut BlockCache,
+    ip: u64,
+    vaddr: usize,
+    vbase: usize,
+    offs: &AotStubOffs,
+    scratch: &mut Vec<u32>,
+    tr_scratch: &mut TrScratch,
+) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
+    aot_translate_inner(bc, ip, vaddr, vbase, offs, scratch, tr_scratch, true)
+}
+
+unsafe fn aot_translate_inner(
+    bc: *mut BlockCache,
+    ip: u64,
+    vaddr: usize,
+    vbase: usize,
+    offs: &AotStubOffs,
+    scratch: &mut Vec<u32>,
+    tr_scratch: &mut TrScratch,
+    record_spans: bool,
+) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
     if mem::in_jit(to_mapped_addr(ip)) {
         return None;
     }
     RESOLVE_REC.with(|r| *r.borrow_mut() = Some(Vec::new()));
-    let r = aot_translate_rec(bc, ip, vaddr, vbase, offs, scratch, tr_scratch);
+    let r = aot_translate_rec(bc, ip, vaddr, vbase, offs, scratch, tr_scratch, record_spans);
     let assume = RESOLVE_REC.with(|r| r.borrow_mut().take()).unwrap_or_default();
-    r.map(|mut b| {
+    r.map(|(mut b, spans)| {
         b.assume = assume;
-        b
+        (b, spans)
     })
 }
 
@@ -270,7 +297,8 @@ unsafe fn aot_translate_rec(
     offs: &AotStubOffs,
     scratch: &mut Vec<u32>,
     tr_scratch: &mut TrScratch,
-) -> Option<AotBlock> {
+    record_spans: bool,
+) -> Option<(AotBlock, Vec<super::translate::NativeInsnSpan>)> {
     let p = prep_block_with(bc, ip, &mut tr_scratch.info_factory)?;
     let cap = MAX_BLOCK_BYTES / 4;
     scratch.clear();
@@ -278,6 +306,9 @@ unsafe fn aot_translate_rec(
     let st = aot_stub_addrs(vbase, offs);
     let ops = &p.ops[..p.k];
     let mut tr = new_tr(Asm::new(scratch.as_mut_ptr(), vaddr, cap), ops, &p, &st, true, tr_scratch);
+    if record_spans {
+        tr.pc_map = Some(Vec::with_capacity(p.k + 8));
+    }
     let main = tr.translate(p.term, p.live_out);
     let cold_code_end = tr.cold_code_end as u32;
     let n = tr.a.pos;
@@ -286,6 +317,7 @@ unsafe fn aot_translate_rec(
         tr.return_scratch(tr_scratch);
         return None;
     }
+    let spans = tr.pc_map.take().unwrap_or_default();
     let words = scratch[..n].to_vec();
     // Every link site was bound to its out-of-line fallback (`Tr::translate`): recover it
     // from the site's imm26, and attach any hot conditional branch pointing at `site`.
@@ -304,16 +336,19 @@ unsafe fn aot_translate_rec(
         .collect();
     let relocs = if tr.relocs.is_empty() { Vec::new() } else { tr.relocs.clone() };
     tr.return_scratch(tr_scratch);
-    Some(AotBlock {
-        words,
-        main: main as u32,
-        cold_code_end,
-        guest: p.k as u32,
-        host_entry: p.host,
-        links,
-        relocs,
-        assume: Vec::new(),
-    })
+    Some((
+        AotBlock {
+            words,
+            main: main as u32,
+            cold_code_end,
+            guest: p.k as u32,
+            host_entry: p.host,
+            links,
+            relocs,
+            assume: Vec::new(),
+        },
+        spans,
+    ))
 }
 
 /// Codegen knob vector for the AOT key: every input of the translation / `emit_stubs`

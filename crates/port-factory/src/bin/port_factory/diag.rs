@@ -770,3 +770,154 @@ pub fn cmd_aot_coverage(args: &[String]) -> Result<i32> {
     }
     Ok(code)
 }
+
+pub fn cmd_pc_map(args: &[String]) -> Result<i32> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(usage_err(
+            "usage: port-factory pc-map --aot FILE.aot [--pe FILE.exe] [--site 0xRVA:hot+0xOFF]... [--pc-sample FILE.txt] [--module SUBSTR] [--top N] [--json]",
+        ));
+    }
+    let mut aot_path: Option<PathBuf> = None;
+    let mut pe_path: Option<PathBuf> = None;
+    let mut pc_sample_path: Option<PathBuf> = None;
+    let mut module_filter: Option<String> = None;
+    let mut sites: Vec<port_factory::frame_report::PcSiteQuery> = Vec::new();
+    let mut top: usize = 30;
+    let mut json = false;
+
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--aot" => aot_path = Some(cur.next_path_or_err("--aot requires FILE.aot")?),
+            "--pe" => pe_path = Some(cur.next_path_or_err("--pe requires FILE")?),
+            "--site" => {
+                let raw = cur.next_or_err("--site requires 0xRVA:hot+0xOFF")?;
+                sites.push(
+                    port_factory::frame_report::parse_site_spec(raw)
+                        .map_err(|e| usage_err(format!("{e:#}")))?,
+                );
+            }
+            "--pc-sample" => {
+                pc_sample_path = Some(cur.next_path_or_err("--pc-sample requires FILE")?);
+            }
+            "--module" => {
+                module_filter = Some(cur.next_or_err("--module requires SUBSTR")?.to_string());
+            }
+            "--top" => {
+                let raw = cur.next_or_err("--top requires N")?;
+                top = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --top {raw:?}")))?;
+            }
+            "--json" => json = true,
+            s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
+            p if aot_path.is_none() => aot_path = Some(PathBuf::from(p)),
+            other => return Err(usage_err(format!("unexpected argument {other:?}"))),
+        }
+    }
+    let aot_path = aot_path.ok_or_else(|| usage_err("pc-map requires --aot FILE.aot"))?;
+    if !aot_path.is_file() {
+        return Err(usage_err(format!("AOT file not found: {}", aot_path.display())));
+    }
+    if let Some(ref pe) = pe_path {
+        if !pe.is_file() {
+            return Err(usage_err(format!("PE file not found: {}", pe.display())));
+        }
+    }
+    if let Some(ref ps_path) = pc_sample_path {
+        let text = std::fs::read_to_string(ps_path)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", ps_path.display()))?;
+        let inferred_mod = module_filter.clone().or_else(|| {
+            aot_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.rsplit_once('-'))
+                .map(|(m, _)| m.to_string())
+        });
+        let parsed = port_factory::frame_report::parse_pc_sample_block_details(
+            &text,
+            inferred_mod.as_deref(),
+            top,
+        );
+        sites.extend(parsed);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        let (id, rows) =
+            port_factory::frame_report::inspect_aot_sites(&aot_path, pe_path.as_deref(), &sites)?;
+        if json {
+            let data = port_factory::frame_report::pc_map_data_json(&id, &rows);
+            return Ok(emit_json(&JsonEnvelope::ok("pc-map", data)));
+        }
+        print!("{}", port_factory::frame_report::format_pc_map_text(&id, &rows));
+        Ok(exit_codes::OK)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        let _ = (pe_path, sites, json);
+        anyhow::bail!("pc-map requires aarch64-apple-darwin (ARM64 AOT decoder/re-translator)")
+    }
+}
+
+pub fn cmd_frame_report(args: &[String]) -> Result<i32> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(usage_err(
+            "usage: port-factory frame-report <BREAKDOWN.json> [--frame N] [--top N] [--json]",
+        ));
+    }
+    let mut path: Option<PathBuf> = None;
+    let mut opts = port_factory::frame_report::FrameReportOptions::default();
+    let mut json = false;
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--frame" => {
+                let raw = cur.next_or_err("--frame requires N")?;
+                opts.frame = Some(
+                    raw.parse()
+                        .map_err(|_| usage_err(format!("invalid --frame {raw:?}")))?,
+                );
+            }
+            "--top" => {
+                let raw = cur.next_or_err("--top requires N")?;
+                opts.top = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --top {raw:?}")))?;
+            }
+            "--json" => json = true,
+            s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
+            p if path.is_none() => path = Some(PathBuf::from(p)),
+            other => return Err(usage_err(format!("unexpected argument {other:?}"))),
+        }
+    }
+    let path = path.ok_or_else(|| usage_err("frame-report requires <BREAKDOWN.json>"))?;
+    let doc = port_factory::frame_report::load_breakdown_json(&path)?;
+    if json {
+        if let Some(fr) = opts.frame {
+            let found = doc
+                .get("correlated_frames")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|cf| cf.get("frame").and_then(|x| x.as_u64()) == Some(fr))
+                        .cloned()
+                })
+                .unwrap_or(port_factory::json_output::JsonValue::Null);
+            let data = port_factory::json_output::JsonValue::Object(vec![
+                ("frame".into(), port_factory::json_output::JsonValue::UInt(fr)),
+                (
+                    "clock_domain".into(),
+                    doc.get("clock_domain")
+                        .cloned()
+                        .unwrap_or(port_factory::json_output::JsonValue::Null),
+                ),
+                ("correlated_frame".into(), found),
+            ]);
+            return Ok(emit_json(&JsonEnvelope::ok("frame-report", data)));
+        }
+        return Ok(emit_json(&JsonEnvelope::ok("frame-report", doc)));
+    }
+    print!("{}", port_factory::frame_report::format_frame_report(&doc, &opts));
+    Ok(exit_codes::OK)
+}
