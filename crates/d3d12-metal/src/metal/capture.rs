@@ -797,13 +797,13 @@ impl CaptureManager {
             );
             return;
         }
-        let handle = job.handle.clone();
-        let status = CaptureStatus::InFlight {
+        // The worker can finish as soon as it sees the job in the queue.
+        job.handle.set_status(CaptureStatus::InFlight {
             frame: job.frame,
             width: job.width,
             height: job.height,
             bytes: job.bytes,
-        };
+        });
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.accepted += 1;
@@ -816,7 +816,11 @@ impl CaptureManager {
             self.state_seq.fetch_add(1, Ordering::Release);
             self.work_cv.notify_one();
         }
-        handle.set_status(status);
+        #[cfg(test)]
+        if let Some(handle) = tests::FINISH_BEFORE_SUBMIT_RETURNS.take() {
+            // Let the worker finish while the submitter is paused after unlocking the queue.
+            assert!(handle.wait_timeout(Duration::from_secs(5)).is_some());
+        }
     }
 
     fn release_unsubmitted_reservation(
@@ -1765,6 +1769,11 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    std::thread_local! {
+        pub(super) static FINISH_BEFORE_SUBMIT_RETURNS: std::cell::Cell<Option<CaptureHandle>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     struct TempDir(std::path::PathBuf);
     impl TempDir {
         fn new(prefix: &str) -> Self {
@@ -1899,6 +1908,34 @@ mod tests {
         let s2 = schedule_from_env().unwrap();
         assert_eq!(s2.base, "canon/cap");
         assert!(s2.matches(7) && !s2.matches(5));
+    }
+
+    #[test]
+    fn worker_finishing_before_submit_returns_keeps_its_terminal_status() {
+        let dir = TempDir::new("finish_before_submit");
+        let mgr = CaptureManager::new(CaptureLimits::default());
+        let timeout = Duration::from_secs(5);
+        let mut handles = Vec::new();
+        // The first write succeeds. The second targets a directory so the writer fails.
+        for (frame, path) in [(1, dir.path().join("ok.png")), (2, dir.path().to_owned())] {
+            let handle = mgr.request_next(path.to_string_lossy().into_owned());
+            let req = mgr.take_pending_request().unwrap();
+            FINISH_BEFORE_SUBMIT_RETURNS.set(Some(handle.clone()));
+            assert!(mgr.submit_rgb8(req, frame, 1, 1, vec![1, 2, 3]));
+            handles.push(handle);
+        }
+        assert!(mgr.shutdown_and_drain(timeout));
+        assert!(matches!(
+            handles[0].wait_timeout(Duration::ZERO),
+            Some(CaptureStatus::Completed { frame: 1, .. })
+        ));
+        assert!(matches!(
+            handles[1].wait_timeout(Duration::ZERO),
+            Some(CaptureStatus::Failed { frame: Some(2), .. })
+        ));
+        for handle in handles {
+            assert_eq!(handle.wait(), handle.status());
+        }
     }
 
     #[test]
