@@ -750,14 +750,14 @@ impl WakeInfo {
 }
 
 /// Lock-free atomic stamp embedded in waitable objects (`Event`, `Semaphore`,
-/// `MutexObj`, `WaitableTimer`, `ThreadObj`, `Waiter`) to record the latest
+/// `MutexObj`, `WaitableTimer`, `ThreadObj`) to record the latest
 /// signal without mutexes or unsafe memory accesses.
 ///
 /// Only touched when [`enabled()`] is `true`; zero traffic on the normal fast path.
 pub struct LastSignalStamp {
-    /// Upper bits count committed signals. The low bit marks a writer in progress.
+    /// Upper bits count committed publications. The low bit marks a writer in progress.
     seqlock: AtomicU64,
-    /// Packed `(waker_tid: u32) | (waker_role: u8 << 32) | (source: u8 << 40)`.
+    /// Packed thread ID, role, signal source, and handoff confidence.
     meta: AtomicU64,
     signal_ns: AtomicU64,
     source_id: AtomicU64,
@@ -785,6 +785,12 @@ impl LastSignalStamp {
     /// Increment the object's signal sequence and publish `info` atomically.
     /// Returns the assigned monotonic `signal_seq`.
     pub fn publish(&self, info: &mut WakeInfo) -> u64 {
+        let seq = self.write(info, None);
+        info.signal_seq = seq;
+        seq
+    }
+
+    fn write(&self, info: &WakeInfo, forwarded_seq: Option<&AtomicU64>) -> u64 {
         // Multiple threads may signal the same object concurrently; acquire the
         // seqlock write slot via CAS on even -> odd so writers never corrupt each other.
         let mut s = self.seqlock.load(Ordering::Relaxed);
@@ -806,21 +812,28 @@ impl LastSignalStamp {
         // at its validation load, or a later committed version.
         std::sync::atomic::fence(Ordering::Release);
         let committed = s.wrapping_add(2);
-        info.signal_seq = committed >> 1;
-        let packed_meta = (info.waker_tid as u64)
+        let mut packed_meta = (info.waker_tid as u64)
             | ((info.waker_role as u64) << 32)
             | ((info.source as u64) << 40);
+        if let Some(slot) = forwarded_seq {
+            slot.store(info.signal_seq, Ordering::Relaxed);
+            packed_meta |= (info.confidence as u64) << 48;
+        }
         self.meta.store(packed_meta, Ordering::Relaxed);
         self.signal_ns.store(info.signal_ns, Ordering::Relaxed);
         self.source_id.store(info.source_id, Ordering::Relaxed);
         self.source_val.store(info.source_val, Ordering::Relaxed);
         self.obj_id.store(info.obj_id, Ordering::Relaxed);
         self.seqlock.store(committed, Ordering::Release);
-        info.signal_seq
+        committed >> 1
     }
 
     /// Lock-free consistent read of the most recently published signal stamp.
     pub fn snapshot(&self) -> Option<WakeInfo> {
+        self.read_after(0, None)
+    }
+
+    fn read_after(&self, previous: u64, forwarded_seq: Option<&AtomicU64>) -> Option<WakeInfo> {
         for _ in 0..8 {
             let s1 = self.seqlock.load(Ordering::Acquire);
             if s1 == 0 {
@@ -830,6 +843,11 @@ impl LastSignalStamp {
                 std::hint::spin_loop();
                 continue;
             }
+            let version = s1 >> 1;
+            if version == previous {
+                return None;
+            }
+            let signal_seq = forwarded_seq.map_or(version, |slot| slot.load(Ordering::Relaxed));
             let packed_meta = self.meta.load(Ordering::Relaxed);
             let signal_ns = self.signal_ns.load(Ordering::Relaxed);
             let source_id = self.source_id.load(Ordering::Relaxed);
@@ -842,8 +860,8 @@ impl LastSignalStamp {
                     waker_tid: packed_meta as u32,
                     waker_role: (packed_meta >> 32) as u8,
                     source: (packed_meta >> 40) as u8,
-                    confidence: WakeConfidence::None as u8,
-                    signal_seq: s1 >> 1,
+                    confidence: (packed_meta >> 48) as u8,
+                    signal_seq,
                     signal_ns,
                     source_id,
                     source_val,
@@ -852,6 +870,31 @@ impl LastSignalStamp {
             }
         }
         None
+    }
+}
+
+/// A waiter can receive handoffs from different objects. Its local publication
+/// version detects new handoffs, while the payload keeps the source object's sequence.
+pub(crate) struct WaiterWakeStamp {
+    stamp: LastSignalStamp,
+    source_seq: AtomicU64,
+}
+
+impl WaiterWakeStamp {
+    pub(crate) const fn new() -> Self {
+        Self { stamp: LastSignalStamp::new(), source_seq: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.stamp.current_seq()
+    }
+
+    pub(crate) fn forward(&self, info: &WakeInfo) {
+        self.stamp.write(info, Some(&self.source_seq));
+    }
+
+    pub(crate) fn snapshot_after(&self, previous: u64) -> Option<WakeInfo> {
+        self.stamp.read_after(previous, Some(&self.source_seq))
     }
 }
 
@@ -3347,6 +3390,84 @@ mod tests {
             WakeConfidence::from_u8(resolved.confidence),
             WakeConfidence::ConcurrentAmbiguous
         );
+    }
+
+    #[test]
+    fn bucketed_waits_preserve_reused_events_signal_sequences_and_fence_values() {
+        let _g = TraceGuard::enable();
+        let events = [
+            Arc::new(Event::new(false, false, None)),
+            Arc::new(Event::new(false, false, None)),
+        ];
+        let objects: Vec<Arc<dyn KObject>> =
+            events.iter().map(|e| e.clone() as Arc<dyn KObject>).collect();
+        let fence = next_object_id();
+        let start = crate::hitch::now_ns();
+        let signal = |event: &Event, value| {
+            record_queue_op(QueueSubKind::SignalCall, 0, fence, value);
+            record_queue_op(QueueSubKind::SignalExec, 0, fence, value);
+            event.set_with_context(SignalContext::gpu_fence(fence, value));
+        };
+        signal(&events[0], 0x1_0000_0011);
+        events[0].reset();
+
+        // A's second signal is this waiter's first handoff. B's first signal
+        // then reaches the same waiter in its second registration.
+        let cases = [(0, 2, 0x2_0000_0022), (1, 1, 0x3_0000_0033)];
+        std::thread::scope(|scope| {
+            let (next, ready) = std::sync::mpsc::sync_channel::<usize>(0);
+            let events = &events;
+            scope.spawn(move || {
+                for (i, _, value) in cases {
+                    assert_eq!(ready.recv().unwrap(), i);
+                    let end = std::time::Instant::now() + Duration::from_secs(5);
+                    while events[i].diag_state().3 == 0 {
+                        assert!(std::time::Instant::now() < end, "bucketed waiter did not register");
+                        std::thread::yield_now();
+                    }
+                    // The waiter releases this lock after installing and arming its bucket entries.
+                    let _registered = handles::wait_lock();
+                    signal(&events[i], value);
+                }
+            });
+            for (i, _, _) in cases {
+                next.send(i).unwrap();
+                assert_eq!(handles::wait_for(&objects, false, 5000, false), WaitResult::Object(i));
+            }
+        });
+
+        let end = crate::hitch::now_ns();
+        let tid = current_tid_and_role().0;
+        let snap = capture_snapshot(start, end);
+        let waits = &snap.waits_by_tid[&tid];
+        assert_eq!(waits.len(), cases.len());
+        for (rec, (i, seq, value)) in waits.iter().zip(cases) {
+            assert_eq!(rec.obj_id, events[i].obj_id());
+            assert_eq!(rec.wait_confidence(), WakeConfidence::DirectHandoff);
+            let hop = build_hop(&snap, tid, rec, start, end);
+            assert_eq!(recover_signal_value(&snap, &hop, rec.wait_signal_seq_lo32()), Some(value));
+            assert_eq!(rec.wait_signal_seq_lo32(), seq);
+            assert!(hop.readiness.unwrap().detail.contains(&format!("val={value}")));
+        }
+    }
+
+    #[test]
+    fn unsequenced_apc_handoffs_use_the_waiter_version_for_freshness() {
+        let waiter = WaiterWakeStamp::new();
+        let wake = WakeInfo {
+            source: SignalSource::Apc as u8,
+            confidence: WakeConfidence::DirectHandoff as u8,
+            ..WakeInfo::empty()
+        };
+        for _ in 0..2 {
+            let before = waiter.version();
+            assert!(waiter.snapshot_after(before).is_none());
+            waiter.forward(&wake);
+            let delivered = waiter.snapshot_after(before).unwrap();
+            assert_eq!(delivered.signal_seq, 0);
+            assert_eq!(delivered.confidence, wake.confidence);
+            assert_eq!(delivered.source, wake.source);
+        }
     }
 
     #[test]

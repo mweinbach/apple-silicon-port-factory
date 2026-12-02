@@ -20,7 +20,7 @@ use crate::park::{self, Parker, WordLock};
 use crate::types::*;
 use crate::wait_trace::{
     self, LastSignalStamp, ObjMeta, SignalContext, WaitObjKind, WaitOutcome, WakeConfidence,
-    WakeInfo,
+    WakeInfo, WaiterWakeStamp,
 };
 use std::any::Any;
 #[cfg(debug_assertions)]
@@ -192,7 +192,7 @@ struct Waiter {
     /// and sleeping). Budgeted and coalesced wakes skip waiters with a pending wake.
     notified: AtomicBool,
     /// Opt-in wake handoff stamp (touched only when `wait_trace::enabled()`).
-    last_wake: LastSignalStamp,
+    last_wake: WaiterWakeStamp,
 }
 
 impl Waiter {
@@ -202,7 +202,7 @@ impl Waiter {
             active: AtomicBool::new(false),
             single: AtomicBool::new(false),
             notified: AtomicBool::new(false),
-            last_wake: LastSignalStamp::new(),
+            last_wake: WaiterWakeStamp::new(),
         }
     }
 }
@@ -309,8 +309,7 @@ impl WakeBatch {
 #[inline]
 fn stamp_waiter_wake(w: &Waiter, wake: Option<&WakeInfo>) {
     if let Some(info) = wake {
-        let mut copy = *info;
-        let _ = w.last_wake.publish(&mut copy);
+        w.last_wake.forward(info);
     }
 }
 
@@ -556,6 +555,7 @@ fn notify_semaphore_complex(key: usize, wake: Option<&WakeInfo>) {
 struct Registration<'a> {
     objs: &'a [Arc<dyn KObject>],
     waiter: Arc<Waiter>,
+    wake_version_at_start: u64,
     keys: [usize; MAX_KEYS],
     nkeys: usize,
     in_any: bool,
@@ -567,8 +567,10 @@ struct Registration<'a> {
 }
 
 impl<'a> Registration<'a> {
-    fn new(objs: &'a [Arc<dyn KObject>], wait_all: bool, alertable: bool, tid: u32) -> Self {
+    fn new(objs: &'a [Arc<dyn KObject>], wait_all: bool, alertable: bool, tid: u32, trace_on: bool) -> Self {
         let waiter = WAITER.try_with(Arc::clone).unwrap_or_else(|_| Arc::new(Waiter::new()));
+        // Sample before insertion: a notifier can forward a wake as soon as it sees this waiter.
+        let wake_version_at_start = if trace_on { waiter.last_wake.version() } else { 0 };
         let single = objs.len() == 1 && !wait_all;
         waiter.single.store(single, Ordering::Relaxed);
         waiter.notified.store(false, Ordering::Relaxed);
@@ -610,6 +612,7 @@ impl<'a> Registration<'a> {
         Registration {
             objs,
             waiter,
+            wake_version_at_start,
             keys,
             nkeys,
             in_any,
@@ -628,6 +631,10 @@ impl<'a> Registration<'a> {
         self.waiter.park.arm();
         self.waiter.notified.store(false, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    fn traced_handoff(&self) -> Option<WakeInfo> {
+        self.waiter.last_wake.snapshot_after(self.wake_version_at_start)
     }
 }
 
@@ -1480,12 +1487,7 @@ pub fn wait_for_duration(
     };
     let _wait_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::HandleWait, objs.len() as u64);
     let _term_defer = crate::thread::TerminateDeferGuard::enter();
-    let mut reg = Registration::new(objs, wait_all, alertable, tid);
-    let waiter_wake_seq0 = if trace_on {
-        reg.waiter.last_wake.current_seq()
-    } else {
-        0
-    };
+    let mut reg = Registration::new(objs, wait_all, alertable, tid, trace_on);
     let mut allow_spin = park::spin_enabled();
     loop {
         // Arm BEFORE re-checking state so lock-free notifiers (Event::set,
@@ -1493,10 +1495,7 @@ pub fn wait_for_duration(
         reg.arm();
         if alertable && crate::thread::has_pending_apc() {
             let apc_wake = if trace_on {
-                reg.waiter
-                    .last_wake
-                    .snapshot()
-                    .filter(|w| w.signal_seq > waiter_wake_seq0)
+                reg.traced_handoff()
                     .unwrap_or_else(|| {
                         let mut u = WakeInfo::empty();
                         u.source = wait_trace::SignalSource::Apc as u8;
@@ -1527,10 +1526,7 @@ pub fn wait_for_duration(
         if let Some((res, pass_on)) = try_satisfy_locked(objs, wait_all, &g, tid) {
             reg.consumed = true;
             let waiter_wake = if trace_on {
-                reg.waiter
-                    .last_wake
-                    .snapshot()
-                    .filter(|w| w.signal_seq > waiter_wake_seq0)
+                reg.traced_handoff()
             } else {
                 None
             };
@@ -1711,16 +1707,12 @@ pub fn alertable_sleep_duration(timeout: Option<Duration>) -> bool {
         0
     };
     let _term_defer = crate::thread::TerminateDeferGuard::enter();
-    let reg = Registration::new(&[], false, true, tid);
-    let wake_seq0 = if trace_on { reg.waiter.last_wake.current_seq() } else { 0 };
+    let reg = Registration::new(&[], false, true, tid, trace_on);
     loop {
         reg.arm();
         if crate::thread::has_pending_apc() {
             let apc_wake = if trace_on {
-                reg.waiter
-                    .last_wake
-                    .snapshot()
-                    .filter(|w| w.signal_seq > wake_seq0)
+                reg.traced_handoff()
                     .unwrap_or_else(|| {
                         let mut u = WakeInfo::empty();
                         u.source = wait_trace::SignalSource::Apc as u8;
