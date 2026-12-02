@@ -53,6 +53,8 @@ steam_app_id = "2357570"
 preferred_base_retry = false
 v8_jitless = false
 legacy_remedy_migration = false
+# Optional MetalFX upscaler mode: "temporal" (default), "spatial", or "off"
+# upscaler = "temporal"
 ```
 
 ## CLI options
@@ -63,6 +65,7 @@ legacy_remedy_migration = false
 | `--game-dir DIR` | Game install directory (defaults to `../Resources/Game`, `$PORT_GAME_DIR`, or `$AW2_GAME_DIR`). |
 | `--exe NAME` | Executable or DLL filename inside `--game-dir`. |
 | `--pe PATH` | Direct path to any Windows x86-64 `.exe` or `.dll` (implies its parent as game dir). |
+| `--upscaler MODE` | Select MetalFX upscaler mode: `temporal` (default, `MTL4FXTemporalScaler`), `spatial` (`MTL4FXSpatialScaler` when scaling up, 1:1 blit copy at native res, no temporal AA), or `off` (bilinear compute / 1:1 blit copy, MetalFX disabled). Overrides `$PORT_UPSCALER`, `$PORT_METALFX*`, and `game.toml`. **Tradeoff:** `spatial`/`off` can reclaim ~1 ms/frame GPU + ML commit overhead, but disables temporal AA and leaves sub-pixel camera jitter and dithered effects unresolved in games that compute their own jitter for FSR/DLSS/XeSS AA. |
 | `--prewarm-aot` | Headless offline `.aot` precompilation: maps the PE + non-builtin imports, translates `.pdata` + export + entry + static CFG closure to ARM64 blocks, writes `.aot` files, prints a summary, and exits `0` without running `DllMain` or `WinMain`. |
 | `--prewarm-shaders` | Precompiles recorded Tier-1 shaders (`.metallib`) and Tier-2 Metal 4 PSOs (`MTL4Archive`) in parallel for the current GPU + macOS build and exits `0` on success (`1` on shader/PSO failures). |
 | `--aot-max-funcs N` | Optional per-module root cap for `--prewarm-aot` (`0` = all roots). |
@@ -97,7 +100,9 @@ use them.
 | `PORT_AOT_DIR` | `AW2_DLL_AOT_DIR` | Writable `.aot` block-cache directory (default `~/Library/Caches/port-factory/aot`) |
 | `PORT_AOT_FALLBACK_DIR` | — | Read-only seed `.aot` block-cache directory (e.g. bundled `Contents/Resources/AotCache`) |
 | `PORT_HEADLESS` | `AW2_HEADLESS` | `1` disables AppKit and uses a synthetic 1920×1080 display |
-| `PORT_METALFX` | `AW2_METALFX` | `0` disables `MTL4FXSpatialScaler` and forces bilinear compute fallback |
+| `PORT_UPSCALER` | — | Unified MetalFX upscaler mode: `temporal` (default), `spatial`, or `off`. Precedence: `--upscaler` > `PORT_UPSCALER` > `PORT_METALFX` / `PORT_METALFX_TEMPORAL` > `game.toml [knobs]` > `game.toml [runtime].upscaler` > `temporal` |
+| `PORT_METALFX` | `AW2_METALFX` | `0` disables MetalFX completely (`MTL4FXTemporalScaler` + `MTL4FXSpatialScaler`) and falls back to 1:1 blit copy / bilinear compute |
+| `PORT_METALFX_TEMPORAL` | `AW2_METALFX_TEMPORAL` | `0` disables `MTL4FXTemporalScaler` while keeping `MTL4FXSpatialScaler` for `< 1.0×` scaling (same as `--upscaler spatial`) |
 | `PORT_D3D11` | — | `0` disables `d3d11.dll` (`DXGI_ERROR_UNSUPPORTED`) |
 | `PORT_BUILTIN_OVERRIDES` | `AW2_BUILTIN_OVERRIDES` | `0` disables builtin overrides for game-shipped DLLs |
 | `PORT_FAIL_ON_UNIMPL_OP` | — | `1` aborts with exit code `86` on unimplemented x86-64 instructions (`0` continues as no-op; defaults on for CLI bring-up runs and `live-probe`) |
