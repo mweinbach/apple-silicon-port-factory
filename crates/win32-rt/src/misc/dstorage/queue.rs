@@ -1305,6 +1305,7 @@ struct QueueInner {
 }
 
 struct QueueState {
+    trace_id: u64,
     source_type: u64,
     capacity: u16,
     auto_submit_threshold: u16,
@@ -1367,7 +1368,8 @@ impl QueueState {
             st.batch_first_error = Some(hresult);
         }
         drop(st);
-        self.error_event.set();
+        self.error_event
+            .set_with_context(crate::wait_trace::SignalContext::dstorage_event(self.trace_id, hresult as u32 as u64));
     }
 
     fn flush_gpu_uploads(&self) -> Result<(), i32> {
@@ -1613,6 +1615,13 @@ impl QueueState {
                                     index,
                                 },
                             );
+                        } else if crate::wait_trace::enabled() {
+                            crate::wait_trace::record_storage_event(
+                                crate::wait_trace::StorageSubKind::ReadyStatus,
+                                self.trace_id,
+                                array_ptr as u64,
+                                index as u64,
+                            );
                         }
                     }
                 } else {
@@ -1656,6 +1665,14 @@ impl QueueState {
                                     let mut st = self.inner.lock().unwrap();
                                     st.in_flight = st.in_flight.saturating_sub(1);
                                 }
+                                if crate::wait_trace::enabled() {
+                                    crate::wait_trace::record_storage_event(
+                                        crate::wait_trace::StorageSubKind::ReadyFenceGpu,
+                                        self.trace_id,
+                                        nf.id,
+                                        value,
+                                    );
+                                }
                                 up.queue.signal(&nf.f, value);
                                 signaled_gpu = true;
                             }
@@ -1676,6 +1693,16 @@ impl QueueState {
                     {
                         let mut st = self.inner.lock().unwrap();
                         st.in_flight = st.in_flight.saturating_sub(1);
+                    }
+                    if crate::wait_trace::enabled() {
+                        if let Some(nf) = native_fence {
+                            crate::wait_trace::record_storage_event(
+                                crate::wait_trace::StorageSubKind::ReadyFenceCpu,
+                                self.trace_id,
+                                nf.id,
+                                value,
+                            );
+                        }
                     }
                     let sig_hr = unsafe { signal_d3d12_fence(fence_ptr, value) };
                     if sig_hr != S_OK {
@@ -1710,8 +1737,21 @@ impl QueueState {
                         FirstFailureDetail::Event { handle },
                     );
                 } else {
-                    let ok = unsafe { crate::kernel32::threads::SetEvent(handle as HANDLE) };
-                    if ok == FALSE {
+                    let signaled = if let Some(ev) = crate::handles::get_as::<crate::handles::Event>(handle as HANDLE) {
+                        if crate::wait_trace::enabled() {
+                            crate::wait_trace::record_storage_event(
+                                crate::wait_trace::StorageSubKind::ReadyEvent,
+                                self.trace_id,
+                                ev.obj_id(),
+                                0,
+                            );
+                        }
+                        ev.set_with_context(crate::wait_trace::SignalContext::dstorage_event(self.trace_id, 0));
+                        true
+                    } else {
+                        unsafe { crate::kernel32::threads::SetEvent(handle as HANDLE) != FALSE }
+                    };
+                    if !signaled {
                         self.record_error(
                             E_HANDLE,
                             DSTORAGE_COMMAND_TYPE_EVENT,
@@ -2045,10 +2085,10 @@ impl QueueState {
     }
 
     fn execute_submit(self: &Arc<Self>) {
-        let (moved, need_spawn) = {
+        let (moved_count, need_spawn) = {
             let mut st = self.inner.lock().unwrap();
             if st.closed || st.pending.is_empty() {
-                (false, false)
+                (0usize, false)
             } else {
                 let count = st.pending.len();
                 let drained: Vec<QueueItem> = st.pending.drain(..).collect();
@@ -2060,10 +2100,18 @@ impl QueueState {
                 if !spawn {
                     self.wake.notify_one();
                 }
-                (true, spawn)
+                (count, spawn)
             }
         };
-        if moved && need_spawn {
+        if moved_count > 0 && crate::wait_trace::enabled() {
+            crate::wait_trace::record_storage_event(
+                crate::wait_trace::StorageSubKind::Submit,
+                self.trace_id,
+                0,
+                moved_count as u64,
+            );
+        }
+        if moved_count > 0 && need_spawn {
             self.ensure_worker_started();
             self.wake.notify_one();
         }
@@ -2463,14 +2511,26 @@ fn queue_vtable() -> *const usize {
 
 pub(super) fn new_queue_obj(desc: DSTORAGE_QUEUE_DESC, name_buf: Option<Box<[u8]>>) -> usize {
     let auto_submit_threshold = (desc.capacity / 2).max(64).min(desc.capacity);
+    let trace_id = crate::wait_trace::next_object_id();
+    let error_event = Arc::new(Event::new(true, false, None));
+    let qname = name_buf
+        .as_ref()
+        .map(|b| {
+            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+            String::from_utf8_lossy(&b[..end]).into_owned()
+        })
+        .unwrap_or_default();
+    crate::wait_trace::register_obj_meta(trace_id, crate::wait_trace::ObjMeta::DStorageQueue(qname));
+    crate::wait_trace::register_obj_meta(error_event.obj_id(), crate::wait_trace::ObjMeta::DStorageError);
     let state = Arc::new(QueueState {
+        trace_id,
         source_type: desc.source_type,
         capacity: desc.capacity,
         auto_submit_threshold,
         priority: desc.priority,
         name_buf,
         device: desc.device,
-        error_event: Arc::new(Event::new(true, false, None)),
+        error_event,
         inner: Mutex::new(QueueInner {
             pending: VecDeque::new(),
             submitted: VecDeque::new(),
@@ -2586,9 +2646,11 @@ struct CustomDecompQueueState {
 
 impl CustomDecompQueueState {
     fn new() -> Self {
+        let event = Arc::new(Event::new(true, false, None));
+        crate::wait_trace::register_obj_meta(event.obj_id(), crate::wait_trace::ObjMeta::DStorageCustomDecomp);
         Self {
             next_id: AtomicU64::new(1),
-            event: Arc::new(Event::new(true, false, None)),
+            event,
             inner: Mutex::new(CustomDecompInner {
                 pending: VecDeque::new(),
                 in_flight: HashMap::new(),
@@ -2614,7 +2676,16 @@ impl CustomDecompQueueState {
             });
         }
         if !st.pending.is_empty() {
-            self.event.set();
+            if crate::wait_trace::enabled() {
+                crate::wait_trace::record_storage_event(
+                    crate::wait_trace::StorageSubKind::CustomDecompReady,
+                    queue.trace_id,
+                    self.event.obj_id(),
+                    st.pending.len() as u64,
+                );
+            }
+            self.event
+                .set_with_context(crate::wait_trace::SignalContext::dstorage_decomp(queue.trace_id));
         }
     }
 

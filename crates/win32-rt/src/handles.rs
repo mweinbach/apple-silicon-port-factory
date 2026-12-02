@@ -18,6 +18,10 @@
 
 use crate::park::{self, Parker, WordLock};
 use crate::types::*;
+use crate::wait_trace::{
+    self, LastSignalStamp, ObjMeta, SignalContext, WaitObjKind, WaitOutcome, WakeConfidence,
+    WakeInfo,
+};
 use std::any::Any;
 #[cfg(debug_assertions)]
 use std::cell::Cell;
@@ -70,6 +74,19 @@ pub trait Waitable {
     /// override this to return the underlying target's address.
     fn wait_key(&self) -> usize {
         obj_key(self)
+    }
+    /// Stable object kind for opt-in wait-to-wake diagnostics.
+    fn wait_obj_kind(&self) -> WaitObjKind {
+        WaitObjKind::Unknown
+    }
+    /// Globally unique monotonic object ID for reuse-safe wait-to-wake correlation
+    /// (falls back to `wait_key()` for external waitables without a dedicated ID).
+    fn wait_obj_id(&self) -> u64 {
+        self.wait_key() as u64
+    }
+    /// Optional lock-free signal stamp for spin/multi-wait signaler correlation.
+    fn signal_stamp(&self) -> Option<&LastSignalStamp> {
+        None
     }
 }
 
@@ -174,6 +191,8 @@ struct Waiter {
     /// A wake has been sent and not yet observed (cleared right before re-checking
     /// and sleeping). Budgeted and coalesced wakes skip waiters with a pending wake.
     notified: AtomicBool,
+    /// Opt-in wake handoff stamp (touched only when `wait_trace::enabled()`).
+    last_wake: LastSignalStamp,
 }
 
 impl Waiter {
@@ -183,6 +202,7 @@ impl Waiter {
             active: AtomicBool::new(false),
             single: AtomicBool::new(false),
             notified: AtomicBool::new(false),
+            last_wake: LastSignalStamp::new(),
         }
     }
 }
@@ -286,6 +306,14 @@ impl WakeBatch {
     }
 }
 
+#[inline]
+fn stamp_waiter_wake(w: &Waiter, wake: Option<&WakeInfo>) {
+    if let Some(info) = wake {
+        let mut copy = *info;
+        let _ = w.last_wake.publish(&mut copy);
+    }
+}
+
 /// Collect matching waiters from `bucket` into `batch`.
 ///
 /// Iterates LIFO (`rev()`) and prefers already-spinning (`!is_sleeping()`) waiters
@@ -293,7 +321,13 @@ impl WakeBatch {
 /// `__ulock_wake` syscalls into cheap user-space spin hits. Multi-object wakes
 /// coalesce redundant signals via `notified.swap(true, AcqRel)`.
 #[inline]
-fn collect_matching(bucket: &WaitBucket, match_key: Option<usize>, budget: &mut usize, batch: &mut WakeBatch) {
+fn collect_matching(
+    bucket: &WaitBucket,
+    match_key: Option<usize>,
+    budget: &mut usize,
+    batch: &mut WakeBatch,
+    wake: Option<&WakeInfo>,
+) {
     if bucket.count.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -326,9 +360,11 @@ fn collect_matching(bucket: &WaitBucket, match_key: Option<usize>, budget: &mut 
             if w.notified.swap(true, Ordering::AcqRel) {
                 continue;
             }
+            stamp_waiter_wake(w, wake);
             *budget -= 1;
             batch.push(Arc::clone(w));
         } else if !w.notified.swap(true, Ordering::AcqRel) {
+            stamp_waiter_wake(w, wake);
             batch.push(Arc::clone(w));
         } else {
             park::record_coalesced_wake_stat();
@@ -347,6 +383,7 @@ fn collect_matching(bucket: &WaitBucket, match_key: Option<usize>, budget: &mut 
                 if w.notified.swap(true, Ordering::AcqRel) {
                     continue;
                 }
+                stamp_waiter_wake(w, wake);
                 *budget -= 1;
                 batch.push(Arc::clone(w));
             }
@@ -358,12 +395,23 @@ fn collect_matching(bucket: &WaitBucket, match_key: Option<usize>, budget: &mut 
 /// Wake every blocked thread across all wait buckets (fallback for external
 /// waitables that do not use targeted [`notify_object_key`] / [`notify_thread_apc`]).
 pub fn notify_waiters() {
+    let wake = wait_trace::enabled().then(|| {
+        wait_trace::record_signal_and_stamp(
+            WaitObjKind::Unknown,
+            0,
+            0,
+            SignalContext::guest_api(),
+            wait_trace::SIG_NOTIFY,
+            0,
+            None,
+        )
+    });
     let mut batch = WakeBatch::new();
     let mut unlimited = usize::MAX;
-    collect_matching(&ANY_WAITERS, None, &mut unlimited, &mut batch);
-    collect_matching(&ALERTABLE_WAITERS, None, &mut unlimited, &mut batch);
+    collect_matching(&ANY_WAITERS, None, &mut unlimited, &mut batch, wake.as_ref());
+    collect_matching(&ALERTABLE_WAITERS, None, &mut unlimited, &mut batch, wake.as_ref());
     for b in &BUCKETS {
-        collect_matching(b, None, &mut unlimited, &mut batch);
+        collect_matching(b, None, &mut unlimited, &mut batch, wake.as_ref());
     }
     batch.unpark_all();
 }
@@ -373,7 +421,13 @@ pub fn notify_waiters() {
 /// time (skipping any with a pending wake); multi-object / wait-all waiters are
 /// always woken (coalescing duplicate pending wakes) so they re-check their
 /// combined condition.
-pub fn notify_object_key(key: usize, mut budget: usize) {
+pub fn notify_object_key(key: usize, budget: usize) {
+    notify_object_key_with_wake(key, budget, None);
+}
+
+/// Like [`notify_object_key`], attaching an opt-in [`WakeInfo`] handoff when
+/// `wait_trace::enabled()` is true.
+pub(crate) fn notify_object_key_with_wake(key: usize, mut budget: usize, wake: Option<&WakeInfo>) {
     // StoreLoad barrier pairing with `Registration::arm()`'s SeqCst fence so
     // any preceding state store (Event/Semaphore/Queue/Mutex/Thread) is strictly
     // ordered against our bucket count / waiter visibility checks.
@@ -386,11 +440,11 @@ pub fn notify_object_key(key: usize, mut budget: usize) {
     }
     let mut batch = WakeBatch::new();
     if has_b {
-        collect_matching(b, Some(key), &mut budget, &mut batch);
+        collect_matching(b, Some(key), &mut budget, &mut batch, wake);
     }
     if has_any {
         let mut unlimited = usize::MAX;
-        collect_matching(&ANY_WAITERS, None, &mut unlimited, &mut batch);
+        collect_matching(&ANY_WAITERS, None, &mut unlimited, &mut batch, wake);
     }
     batch.unpark_all();
 }
@@ -398,6 +452,17 @@ pub fn notify_object_key(key: usize, mut budget: usize) {
 /// Wake ONLY the specific thread `tid` if it is currently blocked in an
 /// alertable wait or alertable sleep (used by `thread::queue_apc`).
 pub fn notify_thread_apc(tid: u32) {
+    let wake = wait_trace::enabled().then(|| {
+        wait_trace::record_signal_and_stamp(
+            WaitObjKind::Thread,
+            tid as u64,
+            0,
+            SignalContext::apc(),
+            wait_trace::SIG_NOTIFY,
+            0,
+            None,
+        )
+    });
     std::sync::atomic::fence(Ordering::SeqCst);
     if ALERTABLE_WAITERS.count.load(Ordering::Acquire) == 0 {
         return;
@@ -408,6 +473,7 @@ pub fn notify_thread_apc(tid: u32) {
     let entries = unsafe { &*ALERTABLE_WAITERS.entries.get() };
     for (k, w) in entries.iter() {
         if *k == target && w.active.load(Ordering::Acquire) && !w.notified.swap(true, Ordering::AcqRel) {
+            stamp_waiter_wake(w, wake.as_ref());
             batch.push(Arc::clone(w));
         }
     }
@@ -435,7 +501,7 @@ fn sem_cascade() -> bool {
 }
 
 /// Cascade-mode wake for complex waiters registered on the semaphore at `key`.
-fn notify_semaphore_complex(key: usize) {
+fn notify_semaphore_complex(key: usize, wake: Option<&WakeInfo>) {
     std::sync::atomic::fence(Ordering::SeqCst);
     let b = &BUCKETS[bucket_of(key)];
     let has_b = b.count.load(Ordering::Acquire) != 0;
@@ -465,12 +531,14 @@ fn notify_semaphore_complex(key: usize) {
                     sleep_cand = Some(Arc::clone(w));
                 }
             } else if !w.notified.swap(true, Ordering::AcqRel) {
+                stamp_waiter_wake(w, wake);
                 batch.push(Arc::clone(w));
             }
         }
         if !pending {
             if let Some(w) = spin_cand.or(sleep_cand) {
                 if !w.notified.swap(true, Ordering::AcqRel) {
+                    stamp_waiter_wake(&w, wake);
                     batch.push(w);
                 }
             }
@@ -479,7 +547,7 @@ fn notify_semaphore_complex(key: usize) {
     }
     if has_any {
         let mut unlimited = usize::MAX;
-        collect_matching(&ANY_WAITERS, None, &mut unlimited, &mut batch);
+        collect_matching(&ANY_WAITERS, None, &mut unlimited, &mut batch, wake);
     }
     batch.unpark_all();
 }
@@ -1230,6 +1298,7 @@ pub fn duplicate(h: HANDLE) -> Option<HANDLE> {
 // Waiting
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitResult {
     Object(usize),
     Abandoned(usize),
@@ -1362,7 +1431,10 @@ pub fn wait_for_duration(
     if let Some((res, pass_on)) = try_satisfy_locked(objs, wait_all, &g, tid) {
         drop(g);
         if let Some(k) = pass_on {
-            notify_semaphore_complex(k);
+            let cascade_wake = wait_trace::enabled()
+                .then(|| objs[0].waitable().and_then(|w| w.signal_stamp()).and_then(|s| s.snapshot()))
+                .flatten();
+            notify_semaphore_complex(k, cascade_wake.as_ref());
         }
         return res;
     }
@@ -1371,31 +1443,204 @@ pub fn wait_for_duration(
     }
 
     let deadline = park::deadline_from_duration(timeout);
+    let trace_on = wait_trace::enabled();
+    let trace_t0 = if trace_on { crate::hitch::now_ns() } else { 0 };
+    let mut trace_flags = 0u8;
+    let mut seq_before = [0u64; MAX_KEYS];
+    let (primary_kind, primary_id) = if trace_on {
+        if objs.len() > 1 {
+            trace_flags |= wait_trace::WAIT_FLAG_MULTI_OBJ;
+        }
+        if wait_all {
+            trace_flags |= wait_trace::WAIT_FLAG_WAIT_ALL;
+        }
+        if alertable {
+            trace_flags |= wait_trace::WAIT_FLAG_ALERTABLE;
+        }
+        if timeout.is_some() {
+            trace_flags |= wait_trace::WAIT_FLAG_HAD_TIMEOUT;
+        }
+        for (slot, o) in seq_before.iter_mut().zip(objs.iter()) {
+            *slot = o
+                .waitable()
+                .and_then(|w| w.signal_stamp())
+                .map_or(0, |s| s.current_seq());
+        }
+        let first_w = objs[0].waitable().unwrap();
+        let kind = if objs.len() == 1 {
+            first_w.wait_obj_kind()
+        } else {
+            WaitObjKind::MultiWait
+        };
+        let id = first_w.wait_obj_id();
+        wait_trace::begin_active_wait(kind, id, 0, trace_flags, trace_t0);
+        (kind, id)
+    } else {
+        (WaitObjKind::Unknown, 0)
+    };
     let _wait_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::HandleWait, objs.len() as u64);
     let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let mut reg = Registration::new(objs, wait_all, alertable, tid);
+    let waiter_wake_seq0 = if trace_on {
+        reg.waiter.last_wake.current_seq()
+    } else {
+        0
+    };
     let mut allow_spin = park::spin_enabled();
     loop {
         // Arm BEFORE re-checking state so lock-free notifiers (Event::set,
         // Semaphore::release, queue_apc) racing with us cannot lose a wakeup.
         reg.arm();
         if alertable && crate::thread::has_pending_apc() {
+            let apc_wake = if trace_on {
+                reg.waiter
+                    .last_wake
+                    .snapshot()
+                    .filter(|w| w.signal_seq > waiter_wake_seq0)
+                    .unwrap_or_else(|| {
+                        let mut u = WakeInfo::empty();
+                        u.source = wait_trace::SignalSource::Apc as u8;
+                        u.confidence = WakeConfidence::Unresolved as u8;
+                        u
+                    })
+            } else {
+                WakeInfo::empty()
+            };
             drop(reg);
             drop(g);
             drop(_term_defer);
+            if trace_on {
+                wait_trace::record_wait_end(
+                    primary_kind,
+                    primary_id,
+                    0,
+                    trace_t0,
+                    crate::hitch::now_ns(),
+                    WaitOutcome::ApcInterrupted,
+                    trace_flags,
+                    apc_wake,
+                );
+            }
             crate::thread::run_pending_apcs();
             return WaitResult::IoCompletion;
         }
         if let Some((res, pass_on)) = try_satisfy_locked(objs, wait_all, &g, tid) {
             reg.consumed = true;
+            let waiter_wake = if trace_on {
+                reg.waiter
+                    .last_wake
+                    .snapshot()
+                    .filter(|w| w.signal_seq > waiter_wake_seq0)
+            } else {
+                None
+            };
             drop(reg);
             drop(g);
             if let Some(k) = pass_on {
-                notify_semaphore_complex(k);
+                let cascade_wake = if trace_on {
+                    objs[0]
+                        .waitable()
+                        .and_then(|w| w.signal_stamp())
+                        .and_then(|s| s.snapshot())
+                } else {
+                    None
+                };
+                notify_semaphore_complex(k, cascade_wake.as_ref());
+            }
+            if trace_on {
+                let t_end = crate::hitch::now_ns();
+                let (outcome, sat_idx) = match res {
+                    WaitResult::Object(i) => (WaitOutcome::Signaled, i),
+                    WaitResult::Abandoned(i) => (WaitOutcome::Abandoned, i),
+                    _ => (WaitOutcome::Signaled, 0),
+                };
+                let (rec_kind, rec_id, wake_info) = if !wait_all {
+                    let w = objs[sat_idx].waitable().unwrap();
+                    let rk = w.wait_obj_kind();
+                    let rid = w.wait_obj_id();
+                    let mut info = if let Some(mut ww) = waiter_wake {
+                        if ww.obj_id == rid {
+                            ww.confidence = WakeConfidence::DirectHandoff as u8;
+                            ww
+                        } else if let Some(st) = w.signal_stamp() {
+                            let sb = seq_before.get(sat_idx).copied().unwrap_or(0);
+                            wait_trace::resolve_from_stamp(st, sb, rid)
+                        } else {
+                            ww.confidence = WakeConfidence::TimestampMatch as u8;
+                            ww
+                        }
+                    } else if let Some(st) = w.signal_stamp() {
+                        let sb = seq_before.get(sat_idx).copied().unwrap_or(0);
+                        wait_trace::resolve_from_stamp(st, sb, rid)
+                    } else {
+                        let mut u = WakeInfo::empty();
+                        u.confidence = WakeConfidence::Unresolved as u8;
+                        u
+                    };
+                    info.obj_id = rid;
+                    (rk, rid, info)
+                } else {
+                    // `wait_all`: the limiting dependency is the latest-signaled object
+                    // that transitioned to signaled during the wait.
+                    let mut best: Option<(WaitObjKind, u64, WakeInfo)> = None;
+                    for (i, o) in objs.iter().enumerate() {
+                        let w = o.waitable().unwrap();
+                        let rid = w.wait_obj_id();
+                        let rk = w.wait_obj_kind();
+                        if let Some(st) = w.signal_stamp() {
+                            let sb = seq_before.get(i).copied().unwrap_or(0);
+                            let wi = wait_trace::resolve_from_stamp(st, sb, rid);
+                            if wi.signal_ns != 0
+                                && best.as_ref().is_none_or(|(_, _, prev)| wi.signal_ns >= prev.signal_ns)
+                            {
+                                best = Some((rk, rid, wi));
+                            }
+                        }
+                    }
+                    if let Some((rk, rid, wi)) = best {
+                        (rk, rid, wi)
+                    } else if let Some(mut ww) = waiter_wake {
+                        ww.confidence = WakeConfidence::DirectHandoff as u8;
+                        let matched = objs
+                            .iter()
+                            .find_map(|o| {
+                                let w = o.waitable().unwrap();
+                                (w.wait_obj_id() == ww.obj_id).then(|| (w.wait_obj_kind(), w.wait_obj_id()))
+                            })
+                            .unwrap_or((primary_kind, primary_id));
+                        (matched.0, matched.1, ww)
+                    } else {
+                        let mut u = WakeInfo::empty();
+                        u.confidence = WakeConfidence::Unresolved as u8;
+                        (primary_kind, primary_id, u)
+                    }
+                };
+                wait_trace::record_wait_end(
+                    rec_kind,
+                    rec_id,
+                    0,
+                    trace_t0,
+                    t_end,
+                    outcome,
+                    trace_flags,
+                    wake_info,
+                );
             }
             return res;
         }
         if park::deadline_expired(deadline) {
+            if trace_on {
+                wait_trace::record_wait_end(
+                    primary_kind,
+                    primary_id,
+                    0,
+                    trace_t0,
+                    crate::hitch::now_ns(),
+                    WaitOutcome::TimedOut,
+                    trace_flags,
+                    WakeInfo::empty(),
+                );
+            }
             return WaitResult::Timeout;
         }
         let park = Arc::clone(&reg.waiter);
@@ -1410,6 +1655,18 @@ pub fn wait_for_duration(
             false
         };
         if !spun_hit && park.park.park_sleep_only_ticks(deadline) {
+            if trace_on {
+                wait_trace::record_wait_end(
+                    primary_kind,
+                    primary_id,
+                    0,
+                    trace_t0,
+                    crate::hitch::now_ns(),
+                    WaitOutcome::TimedOut,
+                    trace_flags,
+                    WakeInfo::empty(),
+                );
+            }
             return WaitResult::Timeout;
         }
         g = wait_lock();
@@ -1439,20 +1696,85 @@ pub fn alertable_sleep_duration(timeout: Option<Duration>) -> bool {
     }
     let tid = crate::teb::thread_id();
     let deadline = park::deadline_from_duration(timeout);
+    let trace_on = wait_trace::enabled();
+    let trace_t0 = if trace_on {
+        let t0 = crate::hitch::now_ns();
+        wait_trace::begin_active_wait(
+            WaitObjKind::Sleep,
+            tid as u64,
+            0,
+            wait_trace::WAIT_FLAG_ALERTABLE | wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+            t0,
+        );
+        t0
+    } else {
+        0
+    };
     let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let reg = Registration::new(&[], false, true, tid);
+    let wake_seq0 = if trace_on { reg.waiter.last_wake.current_seq() } else { 0 };
     loop {
         reg.arm();
         if crate::thread::has_pending_apc() {
+            let apc_wake = if trace_on {
+                reg.waiter
+                    .last_wake
+                    .snapshot()
+                    .filter(|w| w.signal_seq > wake_seq0)
+                    .unwrap_or_else(|| {
+                        let mut u = WakeInfo::empty();
+                        u.source = wait_trace::SignalSource::Apc as u8;
+                        u.confidence = WakeConfidence::Unresolved as u8;
+                        u
+                    })
+            } else {
+                WakeInfo::empty()
+            };
             drop(reg);
             drop(_term_defer);
+            if trace_on {
+                wait_trace::record_wait_end(
+                    WaitObjKind::Sleep,
+                    tid as u64,
+                    0,
+                    trace_t0,
+                    crate::hitch::now_ns(),
+                    WaitOutcome::ApcInterrupted,
+                    wait_trace::WAIT_FLAG_ALERTABLE | wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                    apc_wake,
+                );
+            }
             crate::thread::run_pending_apcs();
             return true;
         }
         if park::deadline_expired(deadline) {
+            if trace_on {
+                wait_trace::record_wait_end(
+                    WaitObjKind::Sleep,
+                    tid as u64,
+                    0,
+                    trace_t0,
+                    crate::hitch::now_ns(),
+                    WaitOutcome::TimedOut,
+                    wait_trace::WAIT_FLAG_ALERTABLE | wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                    WakeInfo::empty(),
+                );
+            }
             return false;
         }
         if reg.waiter.park.park_sleep_only_ticks(deadline) {
+            if trace_on {
+                wait_trace::record_wait_end(
+                    WaitObjKind::Sleep,
+                    tid as u64,
+                    0,
+                    trace_t0,
+                    crate::hitch::now_ns(),
+                    WaitOutcome::TimedOut,
+                    wait_trace::WAIT_FLAG_ALERTABLE | wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                    WakeInfo::empty(),
+                );
+            }
             return false;
         }
     }
@@ -1505,6 +1827,8 @@ struct LocalNode {
     popped_by_wake: bool,
     pulsed: bool,
     waiter: *const Waiter,
+    /// Opt-in direct signaler handoff (written under `queue.lock` before `in_queue = false`).
+    wake_info: WakeInfo,
 }
 
 impl LocalNode {
@@ -1517,6 +1841,7 @@ impl LocalNode {
             popped_by_wake: false,
             pulsed: false,
             waiter,
+            wake_info: WakeInfo::empty(),
         }
     }
 }
@@ -1550,6 +1875,7 @@ impl LocalWaitQueue {
         (*node).next = std::ptr::null_mut();
         (*node).popped_by_wake = false;
         (*node).pulsed = false;
+        (*node).wake_info = WakeInfo::empty();
         (*node).in_queue.store(true, Ordering::Relaxed);
         if !(*tail).is_null() {
             (**tail).next = node;
@@ -1594,6 +1920,7 @@ impl LocalWaitQueue {
         mark_pulsed: bool,
         sleepers: &AtomicU32,
         in_flight: Option<&AtomicU32>,
+        wake: Option<&WakeInfo>,
     ) -> Option<Arc<Waiter>> {
         let tail = *self.tail.get();
         if tail.is_null() {
@@ -1609,6 +1936,9 @@ impl LocalWaitQueue {
         } else {
             (*tail).popped_by_wake = true;
         }
+        if let Some(w) = wake {
+            (*tail).wake_info = *w;
+        }
         Arc::increment_strong_count((*tail).waiter);
         let waiter = Arc::from_raw((*tail).waiter);
         (*tail).in_queue.store(false, Ordering::Release);
@@ -1618,7 +1948,13 @@ impl LocalWaitQueue {
     /// Drain every queued waiter LIFO into `batch`, decrementing `sleepers` strictly
     /// BEFORE releasing `in_queue` ownership on any waiter.
     #[inline]
-    unsafe fn drain_all_locked(&self, mark_pulsed: bool, sleepers: &AtomicU32, batch: &mut WakeBatch) -> u32 {
+    unsafe fn drain_all_locked(
+        &self,
+        mark_pulsed: bool,
+        sleepers: &AtomicU32,
+        batch: &mut WakeBatch,
+        wake: Option<&WakeInfo>,
+    ) -> u32 {
         let mut cur = *self.tail.get();
         if cur.is_null() {
             return 0;
@@ -1640,6 +1976,9 @@ impl LocalWaitQueue {
             (*cur).next = std::ptr::null_mut();
             if mark_pulsed {
                 (*cur).pulsed = true;
+            }
+            if let Some(w) = wake {
+                (*cur).wake_info = *w;
             }
             Arc::increment_strong_count((*cur).waiter);
             batch.push(Arc::from_raw((*cur).waiter));
@@ -1672,10 +2011,20 @@ pub struct Event {
     queue: LocalWaitQueue,
     open_handles: AtomicUsize,
     pub name: Option<String>,
+    /// Globally unique monotonic object ID (never reused across heap reallocations).
+    obj_id: u64,
+    /// Opt-in lock-free signaler stamp (untouched when `wait_trace::enabled()` is false).
+    last_signal: LastSignalStamp,
 }
 
 impl Event {
     pub fn new(manual_reset: bool, initial: bool, name: Option<String>) -> Self {
+        let obj_id = wait_trace::next_object_id();
+        if let Some(ref n) = name {
+            if wait_trace::enabled() {
+                wait_trace::register_obj_meta(obj_id, ObjMeta::Named(n.clone()));
+            }
+        }
         Event {
             manual_reset,
             signaled: AtomicBool::new(initial),
@@ -1687,6 +2036,22 @@ impl Event {
             queue: LocalWaitQueue::new(),
             open_handles: AtomicUsize::new(0),
             name,
+            obj_id,
+            last_signal: LastSignalStamp::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn obj_id(&self) -> u64 {
+        self.obj_id
+    }
+
+    #[inline(always)]
+    fn obj_kind(&self) -> WaitObjKind {
+        if self.manual_reset {
+            WaitObjKind::EventManual
+        } else {
+            WaitObjKind::EventAuto
         }
     }
 
@@ -1729,14 +2094,14 @@ impl Event {
     }
 
     #[inline]
-    fn wake_one_auto_if_idle(&self) {
+    fn wake_one_auto_if_idle(&self, wake: Option<&WakeInfo>) {
         if self.sleepers.load(Ordering::SeqCst) == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
             return;
         }
         let _term_defer = crate::thread::TerminateDeferGuard::enter();
         self.queue.lock.lock();
         let w = if self.in_flight.load(Ordering::Acquire) == 0 {
-            unsafe { self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight)) }
+            unsafe { self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight), wake) }
         } else {
             None
         };
@@ -1756,6 +2121,20 @@ impl Event {
         }
         let my_gen = self.pulse_word.load(Ordering::Acquire) as u32;
         let deadline = park::deadline_from_duration(timeout);
+        let trace_on = wait_trace::enabled();
+        let (trace_t0, seq_before, base_flags) = if trace_on {
+            let t0 = crate::hitch::now_ns();
+            let sb = self.last_signal.current_seq();
+            let flags = if timeout.is_some() {
+                wait_trace::WAIT_FLAG_HAD_TIMEOUT
+            } else {
+                0
+            };
+            wait_trace::begin_active_wait(self.obj_kind(), self.obj_id, 0, flags, t0);
+            (t0, sb, flags)
+        } else {
+            (0, 0, 0)
+        };
 
         // Capped adaptive bounded spin (at most `MAX_CONCURRENT_SPINNERS` per event).
         if park::spin_enabled() {
@@ -1775,9 +2154,34 @@ impl Event {
                 self.spinners.fetch_sub(1, Ordering::Release);
                 drop(_spin_defer);
                 if terminated {
+                    if trace_on {
+                        wait_trace::record_wait_end(
+                            self.obj_kind(),
+                            self.obj_id,
+                            0,
+                            trace_t0,
+                            crate::hitch::now_ns(),
+                            WaitOutcome::TimedOut,
+                            base_flags | wait_trace::WAIT_FLAG_SPUN,
+                            WakeInfo::empty(),
+                        );
+                    }
                     return WaitResult::Timeout;
                 }
                 if hit {
+                    if trace_on {
+                        let wake = wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id);
+                        wait_trace::record_wait_end(
+                            self.obj_kind(),
+                            self.obj_id,
+                            0,
+                            trace_t0,
+                            crate::hitch::now_ns(),
+                            WaitOutcome::SignaledSpun,
+                            base_flags | wait_trace::WAIT_FLAG_SPUN,
+                            wake,
+                        );
+                    }
                     return WaitResult::Object(0);
                 }
             }
@@ -1789,6 +2193,7 @@ impl Event {
         let node = UnsafeCell::new(LocalNode::new(Arc::as_ptr(&waiter)));
         let node_ptr = node.get();
         let mut holds_in_flight = false;
+        let mut direct_wake = WakeInfo::empty();
 
         loop {
             if self.try_take() {
@@ -1796,8 +2201,26 @@ impl Event {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     std::sync::atomic::fence(Ordering::SeqCst);
                     if self.signaled.load(Ordering::Acquire) {
-                        self.wake_one_auto_if_idle();
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_one_auto_if_idle(cascade_wake.as_ref());
                     }
+                }
+                if trace_on {
+                    let wake = if direct_wake.is_present() {
+                        direct_wake
+                    } else {
+                        wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id)
+                    };
+                    wait_trace::record_wait_end(
+                        self.obj_kind(),
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::Signaled,
+                        base_flags,
+                        wake,
+                    );
                 }
                 return WaitResult::Object(0);
             }
@@ -1807,8 +2230,26 @@ impl Event {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     std::sync::atomic::fence(Ordering::SeqCst);
                     if self.signaled.load(Ordering::Acquire) {
-                        self.wake_one_auto_if_idle();
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_one_auto_if_idle(cascade_wake.as_ref());
                     }
+                }
+                if trace_on {
+                    let wake = if direct_wake.is_present() {
+                        direct_wake
+                    } else {
+                        wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id)
+                    };
+                    wait_trace::record_wait_end(
+                        self.obj_kind(),
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::Signaled,
+                        base_flags,
+                        wake,
+                    );
                 }
                 return WaitResult::Object(0);
             }
@@ -1818,8 +2259,21 @@ impl Event {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     std::sync::atomic::fence(Ordering::SeqCst);
                     if self.signaled.load(Ordering::Acquire) {
-                        self.wake_one_auto_if_idle();
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_one_auto_if_idle(cascade_wake.as_ref());
                     }
+                }
+                if trace_on {
+                    wait_trace::record_wait_end(
+                        self.obj_kind(),
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::TimedOut,
+                        base_flags,
+                        WakeInfo::empty(),
+                    );
                 }
                 return WaitResult::Timeout;
             }
@@ -1841,7 +2295,21 @@ impl Event {
                 self.queue.lock.unlock();
                 if got_pulse {
                     if dropped_in_flight && self.signaled.load(Ordering::Acquire) {
-                        self.wake_one_auto_if_idle();
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_one_auto_if_idle(cascade_wake.as_ref());
+                    }
+                    if trace_on {
+                        let wake = wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id);
+                        wait_trace::record_wait_end(
+                            self.obj_kind(),
+                            self.obj_id,
+                            0,
+                            trace_t0,
+                            crate::hitch::now_ns(),
+                            WaitOutcome::Signaled,
+                            base_flags,
+                            wake,
+                        );
                     }
                     return WaitResult::Object(0);
                 }
@@ -1857,6 +2325,9 @@ impl Event {
             // zero `queue.lock` acquisition on normal wakeup.
             if !unsafe { (*node_ptr).in_queue.load(Ordering::Acquire) } {
                 unsafe {
+                    if trace_on && (*node_ptr).wake_info.is_present() {
+                        direct_wake = (*node_ptr).wake_info;
+                    }
                     if (*node_ptr).pulsed {
                         node_pulsed = true;
                     } else if (*node_ptr).popped_by_wake {
@@ -1869,15 +2340,37 @@ impl Event {
                     if (*node_ptr).in_queue.load(Ordering::Acquire) {
                         self.queue.unlink_self_locked(node_ptr);
                         self.sleepers.fetch_sub(1, Ordering::Relaxed);
-                    } else if (*node_ptr).pulsed {
-                        node_pulsed = true;
-                    } else if (*node_ptr).popped_by_wake {
-                        holds_in_flight = true;
+                    } else {
+                        if trace_on && (*node_ptr).wake_info.is_present() {
+                            direct_wake = (*node_ptr).wake_info;
+                        }
+                        if (*node_ptr).pulsed {
+                            node_pulsed = true;
+                        } else if (*node_ptr).popped_by_wake {
+                            holds_in_flight = true;
+                        }
                     }
                 }
                 self.queue.lock.unlock();
             }
             if node_pulsed {
+                if trace_on {
+                    let wake = if direct_wake.is_present() {
+                        direct_wake
+                    } else {
+                        wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id)
+                    };
+                    wait_trace::record_wait_end(
+                        self.obj_kind(),
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::Signaled,
+                        base_flags,
+                        wake,
+                    );
+                }
                 return WaitResult::Object(0);
             }
             if interrupted {
@@ -1885,8 +2378,21 @@ impl Event {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     std::sync::atomic::fence(Ordering::SeqCst);
                     if self.signaled.load(Ordering::Acquire) {
-                        self.wake_one_auto_if_idle();
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_one_auto_if_idle(cascade_wake.as_ref());
                     }
+                }
+                if trace_on {
+                    wait_trace::record_wait_end(
+                        self.obj_kind(),
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::TimedOut,
+                        base_flags,
+                        WakeInfo::empty(),
+                    );
                 }
                 return WaitResult::Timeout;
             }
@@ -1901,7 +2407,13 @@ impl Event {
     }
 
     pub fn set(&self) {
-        let _ = self.set_returning_prev();
+        let _ = self.set_returning_prev_with_context(SignalContext::guest_api());
+    }
+
+    /// Set the event with an explicit readiness signal context (GPU fence,
+    /// DirectStorage, File I/O, Audio, etc.) for opt-in wait-to-wake tracing.
+    pub fn set_with_context(&self, ctx: SignalContext) {
+        let _ = self.set_returning_prev_with_context(ctx);
     }
 
     /// Snapshot internal wait state `(signaled, sleepers, in_flight, complex_waiters)`
@@ -1919,29 +2431,70 @@ impl Event {
     /// Redundant `SetEvent` calls on an already-signaled event return immediately
     /// without redundant `__ulock_wake` syscalls or queue locks.
     pub fn set_returning_prev(&self) -> bool {
+        self.set_returning_prev_with_context(SignalContext::guest_api())
+    }
+
+    pub fn set_returning_prev_with_context(&self, ctx: SignalContext) -> bool {
+        let trace_on = wait_trace::enabled();
         if self.signaled.swap(true, Ordering::SeqCst) {
             park::record_coalesced_wake_stat();
+            if trace_on {
+                let _ = wait_trace::record_signal_and_stamp(
+                    self.obj_kind(),
+                    self.obj_id,
+                    0,
+                    ctx,
+                    wait_trace::SIG_SET,
+                    wait_trace::SIG_FLAG_REDUNDANT,
+                    Some(&self.last_signal),
+                );
+            }
             return true;
         }
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.sleepers.load(Ordering::SeqCst) > 0 {
+        let has_sleepers = self.sleepers.load(Ordering::SeqCst) > 0;
+        let has_complex = self.complex_waiters.load(Ordering::Acquire) != 0
+            || ANY_WAITERS.count.load(Ordering::Acquire) != 0;
+        let wake = if trace_on {
+            let mut flags = 0u8;
+            if has_sleepers {
+                flags |= wait_trace::SIG_FLAG_HAD_SLEEPERS;
+            }
+            if has_complex {
+                flags |= wait_trace::SIG_FLAG_HAD_COMPLEX;
+            }
+            Some(wait_trace::record_signal_and_stamp(
+                self.obj_kind(),
+                self.obj_id,
+                0,
+                ctx,
+                wait_trace::SIG_SET,
+                flags,
+                Some(&self.last_signal),
+            ))
+        } else {
+            None
+        };
+        if has_sleepers {
             if self.manual_reset {
                 let _term_defer = crate::thread::TerminateDeferGuard::enter();
                 let mut batch = WakeBatch::new();
                 self.queue.lock.lock();
-                unsafe { self.queue.drain_all_locked(false, &self.sleepers, &mut batch) };
+                unsafe { self.queue.drain_all_locked(false, &self.sleepers, &mut batch, wake.as_ref()) };
                 self.queue.lock.unlock();
                 batch.unpark_all();
             } else if self.in_flight.load(Ordering::Acquire) > 0 {
                 park::record_coalesced_wake_stat();
             } else {
-                self.wake_one_auto_if_idle();
+                self.wake_one_auto_if_idle(wake.as_ref());
             }
         }
-        if self.complex_waiters.load(Ordering::Acquire) != 0
-            || ANY_WAITERS.count.load(Ordering::Acquire) != 0
-        {
-            notify_object_key(obj_key(self), if self.manual_reset { usize::MAX } else { 1 });
+        if has_complex {
+            notify_object_key_with_wake(
+                obj_key(self),
+                if self.manual_reset { usize::MAX } else { 1 },
+                wake.as_ref(),
+            );
         }
         false
     }
@@ -1982,6 +2535,17 @@ impl Event {
     pub fn pulse(&self) {
         self.signaled.store(false, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
+        let wake = wait_trace::enabled().then(|| {
+            wait_trace::record_signal_and_stamp(
+                self.obj_kind(),
+                self.obj_id,
+                0,
+                SignalContext::guest_api(),
+                wait_trace::SIG_PULSE,
+                0,
+                Some(&self.last_signal),
+            )
+        });
 
         if self.manual_reset {
             self.bump_pulse_word();
@@ -1990,7 +2554,7 @@ impl Event {
                 let _term_defer = crate::thread::TerminateDeferGuard::enter();
                 let mut batch = WakeBatch::new();
                 self.queue.lock.lock();
-                unsafe { self.queue.drain_all_locked(true, &self.sleepers, &mut batch) };
+                unsafe { self.queue.drain_all_locked(true, &self.sleepers, &mut batch, wake.as_ref()) };
                 self.queue.lock.unlock();
                 batch.unpark_all();
             }
@@ -1998,7 +2562,7 @@ impl Event {
                 || ANY_WAITERS.count.load(Ordering::Acquire) != 0
             {
                 self.signaled.store(true, Ordering::Release);
-                notify_object_key(obj_key(self), usize::MAX);
+                notify_object_key_with_wake(obj_key(self), usize::MAX, wake.as_ref());
                 std::thread::yield_now();
                 self.signaled.store(false, Ordering::Release);
             }
@@ -2009,7 +2573,7 @@ impl Event {
         if self.sleepers.load(Ordering::SeqCst) > 0 {
             let _term_defer = crate::thread::TerminateDeferGuard::enter();
             self.queue.lock.lock();
-            let w = unsafe { self.queue.pop_tail_locked(true, &self.sleepers, None) };
+            let w = unsafe { self.queue.pop_tail_locked(true, &self.sleepers, None, wake.as_ref()) };
             self.queue.lock.unlock();
             if let Some(w) = w {
                 w.park.unpark();
@@ -2024,7 +2588,7 @@ impl Event {
             || ANY_WAITERS.count.load(Ordering::Acquire) != 0
         {
             self.signaled.store(true, Ordering::Release);
-            notify_object_key(obj_key(self), 1);
+            notify_object_key_with_wake(obj_key(self), 1, wake.as_ref());
             std::thread::yield_now();
             self.signaled.store(false, Ordering::Release);
         }
@@ -2069,6 +2633,15 @@ impl Waitable for Event {
     fn try_acquire(&self, _g: &WaitGuard, _tid: u32) -> Option<bool> {
         self.try_take().then_some(false)
     }
+    fn wait_obj_kind(&self) -> WaitObjKind {
+        self.obj_kind()
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&LastSignalStamp> {
+        Some(&self.last_signal)
+    }
 }
 
 pub struct MutexObj {
@@ -2076,15 +2649,30 @@ pub struct MutexObj {
     pub state: Guarded<(u32, u32, bool)>,
     open_handles: AtomicUsize,
     pub name: Option<String>,
+    obj_id: u64,
+    last_signal: LastSignalStamp,
 }
 
 impl MutexObj {
     pub fn new(owner_tid: u32, recursion: u32, name: Option<String>) -> Self {
+        let obj_id = wait_trace::next_object_id();
+        if let Some(ref n) = name {
+            if wait_trace::enabled() {
+                wait_trace::register_obj_meta(obj_id, ObjMeta::Named(n.clone()));
+            }
+        }
         MutexObj {
             state: Guarded::new((owner_tid, recursion, false)),
             open_handles: AtomicUsize::new(0),
             name,
+            obj_id,
+            last_signal: LastSignalStamp::new(),
         }
+    }
+
+    #[inline(always)]
+    pub fn obj_id(&self) -> u64 {
+        self.obj_id
     }
 }
 
@@ -2126,6 +2714,15 @@ impl Waitable for MutexObj {
         s.1 += 1;
         std::mem::take(&mut s.2)
     }
+    fn wait_obj_kind(&self) -> WaitObjKind {
+        WaitObjKind::Mutex
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&LastSignalStamp> {
+        Some(&self.last_signal)
+    }
 }
 
 impl MutexObj {
@@ -2139,7 +2736,18 @@ impl MutexObj {
         if s.1 == 0 {
             s.0 = 0;
             drop(g);
-            notify_object_key(obj_key(self), 1);
+            let wake = wait_trace::enabled().then(|| {
+                wait_trace::record_signal_and_stamp(
+                    WaitObjKind::Mutex,
+                    self.obj_id,
+                    0,
+                    SignalContext::guest_api(),
+                    wait_trace::SIG_RELEASE,
+                    0,
+                    Some(&self.last_signal),
+                )
+            });
+            notify_object_key_with_wake(obj_key(self), 1, wake.as_ref());
         }
         true
     }
@@ -2167,6 +2775,10 @@ pub struct Semaphore {
     open_handles: AtomicUsize,
     pub max: i32,
     pub name: Option<String>,
+    /// Globally unique monotonic object ID (never reused across heap reallocations).
+    obj_id: u64,
+    /// Opt-in lock-free signaler stamp (untouched when `wait_trace::enabled()` is false).
+    last_signal: LastSignalStamp,
 }
 
 impl KObject for Semaphore {
@@ -2207,10 +2819,25 @@ impl Waitable for Semaphore {
     fn try_acquire(&self, _g: &WaitGuard, _tid: u32) -> Option<bool> {
         self.try_take().then_some(false)
     }
+    fn wait_obj_kind(&self) -> WaitObjKind {
+        WaitObjKind::Semaphore
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&LastSignalStamp> {
+        Some(&self.last_signal)
+    }
 }
 
 impl Semaphore {
     pub fn new(initial: i32, max: i32, name: Option<String>) -> Self {
+        let obj_id = wait_trace::next_object_id();
+        if let Some(ref n) = name {
+            if wait_trace::enabled() {
+                wait_trace::register_obj_meta(obj_id, ObjMeta::Named(n.clone()));
+            }
+        }
         Semaphore {
             state: AtomicU64::new(initial.max(0) as u32 as u64),
             spinners: AtomicU32::new(0),
@@ -2221,7 +2848,14 @@ impl Semaphore {
             open_handles: AtomicUsize::new(0),
             max,
             name,
+            obj_id,
+            last_signal: LastSignalStamp::new(),
         }
+    }
+
+    #[inline(always)]
+    pub fn obj_id(&self) -> u64 {
+        self.obj_id
     }
 
     #[inline(always)]
@@ -2287,11 +2921,12 @@ impl Semaphore {
                 Err(v) => s = v,
             }
         }
-        self.notify_after_release(1);
+        let wake = wait_trace::enabled().then(|| self.last_signal.snapshot()).flatten();
+        self.notify_after_release(1, wake.as_ref());
     }
 
     #[inline]
-    fn wake_one_local(&self, respect_in_flight: bool) {
+    fn wake_one_local(&self, respect_in_flight: bool, wake: Option<&WakeInfo>) {
         if self.sleepers.load(Ordering::SeqCst) == 0 {
             return;
         }
@@ -2301,7 +2936,7 @@ impl Semaphore {
         let _term_defer = crate::thread::TerminateDeferGuard::enter();
         self.queue.lock.lock();
         let w = if !respect_in_flight || self.in_flight.load(Ordering::Acquire) == 0 {
-            unsafe { self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight)) }
+            unsafe { self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight), wake) }
         } else {
             None
         };
@@ -2312,21 +2947,21 @@ impl Semaphore {
     }
 
     #[inline]
-    fn wake_after_take(&self, cascade: bool) {
-        self.wake_one_local(cascade);
+    fn wake_after_take(&self, cascade: bool, wake: Option<&WakeInfo>) {
+        self.wake_one_local(cascade, wake);
         if self.complex_waiters.load(Ordering::Acquire) != 0
             || ANY_WAITERS.count.load(Ordering::Acquire) != 0
         {
             if cascade {
-                notify_semaphore_complex(obj_key(self));
+                notify_semaphore_complex(obj_key(self), wake);
             } else {
-                notify_object_key(obj_key(self), 1);
+                notify_object_key_with_wake(obj_key(self), 1, wake);
             }
         }
     }
 
     #[inline]
-    fn notify_after_release(&self, n: i32) {
+    fn notify_after_release(&self, n: i32, wake: Option<&WakeInfo>) {
         std::sync::atomic::fence(Ordering::SeqCst);
         let cascade = sem_cascade();
         if self.sleepers.load(Ordering::SeqCst) > 0 {
@@ -2334,7 +2969,7 @@ impl Semaphore {
                 if self.in_flight.load(Ordering::Acquire) > 0 {
                     park::record_coalesced_wake_stat();
                 } else {
-                    self.wake_one_local(true);
+                    self.wake_one_local(true, wake);
                 }
             } else {
                 let _term_defer = crate::thread::TerminateDeferGuard::enter();
@@ -2342,7 +2977,7 @@ impl Semaphore {
                 self.queue.lock.lock();
                 for _ in 0..(n as usize) {
                     if let Some(w) = unsafe {
-                        self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight))
+                        self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight), wake)
                     } {
                         batch.push(w);
                     } else {
@@ -2357,9 +2992,9 @@ impl Semaphore {
             || ANY_WAITERS.count.load(Ordering::Acquire) != 0
         {
             if cascade {
-                notify_semaphore_complex(obj_key(self));
+                notify_semaphore_complex(obj_key(self), wake);
             } else {
-                notify_object_key(obj_key(self), n as usize);
+                notify_object_key_with_wake(obj_key(self), n as usize, wake);
             }
         }
     }
@@ -2373,6 +3008,20 @@ impl Semaphore {
             return WaitResult::Timeout;
         }
         let deadline = park::deadline_from_duration(timeout);
+        let trace_on = wait_trace::enabled();
+        let (trace_t0, seq_before, base_flags) = if trace_on {
+            let t0 = crate::hitch::now_ns();
+            let sb = self.last_signal.current_seq();
+            let flags = if timeout.is_some() {
+                wait_trace::WAIT_FLAG_HAD_TIMEOUT
+            } else {
+                0
+            };
+            wait_trace::begin_active_wait(WaitObjKind::Semaphore, self.obj_id, 0, flags, t0);
+            (t0, sb, flags)
+        } else {
+            (0, 0, 0)
+        };
 
         // Capped adaptive bounded spin (at most `MAX_CONCURRENT_SPINNERS` per semaphore).
         if park::spin_enabled() {
@@ -2392,9 +3041,34 @@ impl Semaphore {
                 self.spinners.fetch_sub(1, Ordering::Release);
                 drop(_spin_defer);
                 if terminated {
+                    if trace_on {
+                        wait_trace::record_wait_end(
+                            WaitObjKind::Semaphore,
+                            self.obj_id,
+                            0,
+                            trace_t0,
+                            crate::hitch::now_ns(),
+                            WaitOutcome::TimedOut,
+                            base_flags | wait_trace::WAIT_FLAG_SPUN,
+                            WakeInfo::empty(),
+                        );
+                    }
                     return WaitResult::Timeout;
                 }
                 if hit {
+                    if trace_on {
+                        let wake = wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id);
+                        wait_trace::record_wait_end(
+                            WaitObjKind::Semaphore,
+                            self.obj_id,
+                            0,
+                            trace_t0,
+                            crate::hitch::now_ns(),
+                            WaitOutcome::SignaledSpun,
+                            base_flags | wait_trace::WAIT_FLAG_SPUN,
+                            wake,
+                        );
+                    }
                     return WaitResult::Object(0);
                 }
             }
@@ -2407,6 +3081,7 @@ impl Semaphore {
         let node = UnsafeCell::new(LocalNode::new(Arc::as_ptr(&waiter)));
         let node_ptr = node.get();
         let mut holds_in_flight = false;
+        let mut direct_wake = WakeInfo::empty();
 
         loop {
             if self.try_take() {
@@ -2415,7 +3090,25 @@ impl Semaphore {
                     std::sync::atomic::fence(Ordering::SeqCst);
                 }
                 if cascade && self.available_count(Ordering::Acquire) > 0 {
-                    self.wake_after_take(true);
+                    let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                    self.wake_after_take(true, cascade_wake.as_ref());
+                }
+                if trace_on {
+                    let wake = if direct_wake.is_present() {
+                        direct_wake
+                    } else {
+                        wait_trace::resolve_from_stamp(&self.last_signal, seq_before, self.obj_id)
+                    };
+                    wait_trace::record_wait_end(
+                        WaitObjKind::Semaphore,
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::Signaled,
+                        base_flags,
+                        wake,
+                    );
                 }
                 return WaitResult::Object(0);
             }
@@ -2425,8 +3118,21 @@ impl Semaphore {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     std::sync::atomic::fence(Ordering::SeqCst);
                     if self.available_count(Ordering::Acquire) > 0 {
-                        self.wake_after_take(cascade);
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_after_take(cascade, cascade_wake.as_ref());
                     }
+                }
+                if trace_on {
+                    wait_trace::record_wait_end(
+                        WaitObjKind::Semaphore,
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::TimedOut,
+                        base_flags,
+                        WakeInfo::empty(),
+                    );
                 }
                 return WaitResult::Timeout;
             }
@@ -2454,8 +3160,13 @@ impl Semaphore {
             // Fast path: waker already unlinked `node` and released ownership ->
             // zero `queue.lock` acquisition on normal wakeup.
             if !unsafe { (*node_ptr).in_queue.load(Ordering::Acquire) } {
-                if unsafe { (*node_ptr).popped_by_wake } {
-                    holds_in_flight = true;
+                unsafe {
+                    if trace_on && (*node_ptr).wake_info.is_present() {
+                        direct_wake = (*node_ptr).wake_info;
+                    }
+                    if (*node_ptr).popped_by_wake {
+                        holds_in_flight = true;
+                    }
                 }
             } else {
                 self.queue.lock.lock();
@@ -2463,8 +3174,13 @@ impl Semaphore {
                     if (*node_ptr).in_queue.load(Ordering::Acquire) {
                         self.queue.unlink_self_locked(node_ptr);
                         self.sleepers.fetch_sub(1, Ordering::Relaxed);
-                    } else if (*node_ptr).popped_by_wake {
-                        holds_in_flight = true;
+                    } else {
+                        if trace_on && (*node_ptr).wake_info.is_present() {
+                            direct_wake = (*node_ptr).wake_info;
+                        }
+                        if (*node_ptr).popped_by_wake {
+                            holds_in_flight = true;
+                        }
                     }
                 }
                 self.queue.lock.unlock();
@@ -2474,8 +3190,21 @@ impl Semaphore {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     std::sync::atomic::fence(Ordering::SeqCst);
                     if self.available_count(Ordering::Acquire) > 0 {
-                        self.wake_after_take(cascade);
+                        let cascade_wake = trace_on.then(|| self.last_signal.snapshot()).flatten();
+                        self.wake_after_take(cascade, cascade_wake.as_ref());
                     }
+                }
+                if trace_on {
+                    wait_trace::record_wait_end(
+                        WaitObjKind::Semaphore,
+                        self.obj_id,
+                        0,
+                        trace_t0,
+                        crate::hitch::now_ns(),
+                        WaitOutcome::TimedOut,
+                        base_flags,
+                        WakeInfo::empty(),
+                    );
                 }
                 return WaitResult::Timeout;
             }
@@ -2485,6 +3214,12 @@ impl Semaphore {
     /// Returns previous count or None if it would exceed max (accounting for any
     /// tentative `wait_all` reservations).
     pub fn release(&self, n: i32) -> Option<i32> {
+        self.release_with_context(n, SignalContext::guest_api())
+    }
+
+    /// Like [`release`], tagging the signal with an explicit readiness context
+    /// (e.g. swapchain frame latency completion) for opt-in wait-to-wake tracing.
+    pub fn release_with_context(&self, n: i32, ctx: SignalContext) -> Option<i32> {
         if n <= 0 {
             return None;
         }
@@ -2505,7 +3240,22 @@ impl Semaphore {
                 Err(v) => s = v,
             }
         };
-        self.notify_after_release(n);
+        let wake = wait_trace::enabled().then(|| {
+            let mut c = ctx;
+            if c.source_val == 0 {
+                c.source_val = n as u64;
+            }
+            wait_trace::record_signal_and_stamp(
+                WaitObjKind::Semaphore,
+                self.obj_id,
+                0,
+                c,
+                wait_trace::SIG_RELEASE,
+                0,
+                Some(&self.last_signal),
+            )
+        });
+        self.notify_after_release(n, wake.as_ref());
         Some(prev_count)
     }
 }
@@ -2518,17 +3268,32 @@ pub struct WaitableTimer {
     pub generation: Guarded<u64>,
     open_handles: AtomicUsize,
     pub name: Option<String>,
+    obj_id: u64,
+    last_signal: LastSignalStamp,
 }
 
 impl WaitableTimer {
     pub fn new(manual_reset: bool, name: Option<String>) -> Self {
+        let obj_id = wait_trace::next_object_id();
+        if let Some(ref n) = name {
+            if wait_trace::enabled() {
+                wait_trace::register_obj_meta(obj_id, ObjMeta::Named(n.clone()));
+            }
+        }
         WaitableTimer {
             manual_reset,
             signaled: Guarded::new(false),
             generation: Guarded::new(0),
             open_handles: AtomicUsize::new(0),
             name,
+            obj_id,
+            last_signal: LastSignalStamp::new(),
         }
+    }
+
+    #[inline(always)]
+    pub fn obj_id(&self) -> u64 {
+        self.obj_id
     }
 
     pub fn cancel(&self) {
@@ -2538,7 +3303,22 @@ impl WaitableTimer {
 
     /// Notify waiters registered specifically on this timer.
     pub fn notify(&self) {
-        notify_object_key(obj_key(self), if self.manual_reset { usize::MAX } else { 1 });
+        let wake = wait_trace::enabled().then(|| {
+            wait_trace::record_signal_and_stamp(
+                WaitObjKind::WaitableTimer,
+                self.obj_id,
+                0,
+                SignalContext::timer(self.obj_id),
+                wait_trace::SIG_FIRE,
+                0,
+                Some(&self.last_signal),
+            )
+        });
+        notify_object_key_with_wake(
+            obj_key(self),
+            if self.manual_reset { usize::MAX } else { 1 },
+            wake.as_ref(),
+        );
     }
 
     /// Mark timer signaled if `gen` still matches and wake waiters.
@@ -2605,6 +3385,15 @@ impl Waitable for WaitableTimer {
             *self.signaled.get(g) = false;
         }
         false
+    }
+    fn wait_obj_kind(&self) -> WaitObjKind {
+        WaitObjKind::WaitableTimer
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&LastSignalStamp> {
+        Some(&self.last_signal)
     }
 }
 

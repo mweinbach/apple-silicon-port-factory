@@ -1419,7 +1419,7 @@ impl StreamShared {
     pub fn signal_event(&self) {
         let ev = self.event.lock().unwrap().clone();
         if let Some(e) = ev {
-            let prev = e.set_returning_prev();
+            let prev = e.set_returning_prev_with_context(crate::wait_trace::SignalContext::audio());
             if audio_verbose() {
                 self.diag.event_sets.fetch_add(1, Ordering::Relaxed);
                 if prev {
@@ -1649,7 +1649,7 @@ impl OutputStream {
                                     cached_gen = gen;
                                 }
                                 if let Some(ref e) = cached_event {
-                                    let prev = e.set_returning_prev();
+                                    let prev = e.set_returning_prev_with_context(crate::wait_trace::SignalContext::audio());
                                     if verbose {
                                         s.diag.event_sets.fetch_add(1, Ordering::Relaxed);
                                         if prev {

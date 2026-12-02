@@ -295,6 +295,10 @@ pub unsafe fn create_for_d3d11(
     }
     let initial_cs = sc.color_space;
     let id = crate::dxgi::next_swapchain_id();
+    crate::wait_trace::register_obj_meta(
+        latency.obj_id(),
+        crate::wait_trace::ObjMeta::SwapchainLatency(id),
+    );
     let o = Obj::new(D3d11SwapChain {
         id,
         device,
@@ -385,8 +389,20 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             st.occluded_logged = false;
             st.present_refresh = crate::dxgi::adapter::record_present();
             let sem = st.latency.clone();
+            let sc_id = s.id;
+            if crate::wait_trace::enabled() {
+                crate::wait_trace::record_queue_op(
+                    crate::wait_trace::QueueSubKind::PresentSubmit,
+                    0,
+                    sc_id,
+                    v,
+                );
+            }
             st.sc.queue.timeline.on_completion(v, Box::new(move || {
-                sem.release(1);
+                sem.release_with_context(
+                    1,
+                    crate::wait_trace::SignalContext::swapchain_latency(sc_id, v),
+                );
             }));
             // Rotate `buffers[0]` to point at the newly active backbuffer so D3D11
             // apps keeping a single RTV over `GetBuffer(0)` render into the next buffer.

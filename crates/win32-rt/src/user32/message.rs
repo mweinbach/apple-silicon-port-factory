@@ -70,6 +70,8 @@ pub enum Sent {
 
 pub struct Reply {
     result: Guarded<Option<LRESULT>>,
+    obj_id: u64,
+    last_signal: crate::wait_trace::LastSignalStamp,
 }
 
 impl KObject for Reply {
@@ -89,6 +91,15 @@ impl Waitable for Reply {
     }
     fn acquire(&self, _g: &WaitGuard, _tid: u32) -> bool {
         false
+    }
+    fn wait_obj_kind(&self) -> crate::wait_trace::WaitObjKind {
+        crate::wait_trace::WaitObjKind::MsgQueue
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&crate::wait_trace::LastSignalStamp> {
+        Some(&self.last_signal)
     }
 }
 
@@ -115,6 +126,8 @@ struct QState {
 pub struct Queue {
     pub tid: u32,
     st: Guarded<QState>,
+    obj_id: u64,
+    last_signal: crate::wait_trace::LastSignalStamp,
 }
 
 fn queues() -> &'static Mutex<HashMap<u32, Arc<Queue>>> {
@@ -152,7 +165,14 @@ pub fn current_queue() -> Arc<Queue> {
             .lock()
             .unwrap()
             .entry(tid)
-            .or_insert_with(|| Arc::new(Queue { tid, st: Guarded::new(QState::default()) }))
+            .or_insert_with(|| {
+                Arc::new(Queue {
+                    tid,
+                    st: Guarded::new(QState::default()),
+                    obj_id: crate::wait_trace::next_object_id(),
+                    last_signal: crate::wait_trace::LastSignalStamp::new(),
+                })
+            })
             .clone();
         *c.borrow_mut() = Some(q.clone());
         q
@@ -170,7 +190,14 @@ pub fn queue_for(tid: u32) -> Arc<Queue> {
         .lock()
         .unwrap()
         .entry(tid)
-        .or_insert_with(|| Arc::new(Queue { tid, st: Guarded::new(QState::default()) }))
+        .or_insert_with(|| {
+            Arc::new(Queue {
+                tid,
+                st: Guarded::new(QState::default()),
+                obj_id: crate::wait_trace::next_object_id(),
+                last_signal: crate::wait_trace::LastSignalStamp::new(),
+            })
+        })
         .clone()
 }
 
@@ -198,7 +225,20 @@ impl Queue {
         let bits = f(st);
         st.wake |= bits;
         drop(g);
-        handles::notify_object_key(self as *const Queue as usize, usize::MAX);
+        let wake = if crate::wait_trace::enabled() {
+            Some(crate::wait_trace::record_signal_and_stamp(
+                crate::wait_trace::WaitObjKind::MsgQueue,
+                self.obj_id,
+                0,
+                crate::wait_trace::SignalContext::user_message(),
+                crate::wait_trace::SIG_NOTIFY,
+                0,
+                Some(&self.last_signal),
+            ))
+        } else {
+            None
+        };
+        handles::notify_object_key_with_wake(self as *const Queue as usize, usize::MAX, wake.as_ref());
     }
 
     pub fn post(&self, m: MSG) {
@@ -313,6 +353,15 @@ impl Waitable for QueueWaiter {
     fn wait_key(&self) -> usize {
         Arc::as_ptr(&self.q) as usize
     }
+    fn wait_obj_kind(&self) -> crate::wait_trace::WaitObjKind {
+        crate::wait_trace::WaitObjKind::MsgQueue
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.q.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&crate::wait_trace::LastSignalStamp> {
+        Some(&self.q.last_signal)
+    }
 }
 
 fn status_bits(st: &QState) -> u32 {
@@ -366,7 +415,20 @@ fn complete_reply(rep: Arc<Reply>, r: LRESULT) {
     let g = handles::wait_lock();
     *rep.result.get(&g) = Some(r);
     drop(g);
-    handles::notify_object_key(&*rep as *const Reply as usize, usize::MAX);
+    let wake = if crate::wait_trace::enabled() {
+        Some(crate::wait_trace::record_signal_and_stamp(
+            crate::wait_trace::WaitObjKind::MsgQueue,
+            rep.obj_id,
+            0,
+            crate::wait_trace::SignalContext::user_message(),
+            crate::wait_trace::SIG_NOTIFY,
+            0,
+            Some(&rep.last_signal),
+        ))
+    } else {
+        None
+    };
+    handles::notify_object_key_with_wake(&*rep as *const Reply as usize, usize::MAX, wake.as_ref());
 }
 
 fn run_sent(s: Sent) {
@@ -825,7 +887,11 @@ pub fn send_message_timeout(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARA
         set_error(e::INVALID_WINDOW_HANDLE);
         return None;
     };
-    let reply = Arc::new(Reply { result: Guarded::new(None) });
+    let reply = Arc::new(Reply {
+        result: Guarded::new(None),
+        obj_id: crate::wait_trace::next_object_id(),
+        last_signal: crate::wait_trace::LastSignalStamp::new(),
+    });
     target.send_item(Sent::Msg { hwnd, msg, wparam, lparam, reply: Some(reply.clone()) });
     let mine = current_queue();
     let deadline = (timeout_ms != INFINITE).then(|| now_ms() + timeout_ms as u64);

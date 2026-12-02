@@ -111,6 +111,10 @@ pub struct ThreadObj {
     pub act_start_ns: AtomicU64,
     /// Optional activity argument (e.g. fence value, lock address, byte count).
     pub act_arg: AtomicU64,
+    /// Stable globally unique wait-trace identity.
+    pub obj_id: u64,
+    /// Lock-free signal stamp for wait-to-wake tracing when this thread exits.
+    pub last_signal: crate::wait_trace::LastSignalStamp,
 }
 
 impl ThreadObj {
@@ -149,6 +153,8 @@ impl ThreadObj {
             act_kind: AtomicU8::new(0),
             act_start_ns: AtomicU64::new(0),
             act_arg: AtomicU64::new(0),
+            obj_id: crate::wait_trace::next_object_id(),
+            last_signal: crate::wait_trace::LastSignalStamp::new(),
         })
     }
 
@@ -409,6 +415,33 @@ impl Waitable for ThreadObj {
     fn acquire(&self, _g: &WaitGuard, _tid: u32) -> bool {
         false
     }
+    fn wait_obj_kind(&self) -> crate::wait_trace::WaitObjKind {
+        crate::wait_trace::WaitObjKind::Thread
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&crate::wait_trace::LastSignalStamp> {
+        Some(&self.last_signal)
+    }
+}
+
+fn notify_thread_exit(obj: &ThreadObj) {
+    let wake = if crate::wait_trace::enabled() {
+        let tid = obj.tid.load(Ordering::Relaxed) as u32;
+        Some(crate::wait_trace::record_signal_and_stamp(
+            crate::wait_trace::WaitObjKind::Thread,
+            obj.obj_id,
+            0,
+            crate::wait_trace::SignalContext::thread_exit(tid),
+            crate::wait_trace::SIG_EXIT,
+            0,
+            Some(&obj.last_signal),
+        ))
+    } else {
+        None
+    };
+    handles::notify_object_key_with_wake(obj as *const ThreadObj as usize, usize::MAX, wake.as_ref());
 }
 
 thread_local! {
@@ -681,7 +714,7 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
                 *slot = Some(code);
             }
         }
-        handles::notify_object_key(&**obj as *const ThreadObj as usize, usize::MAX);
+        notify_thread_exit(obj);
         obj.teb.store(0, Ordering::Relaxed);
         // Push retired CPU sample BEFORE removing `obj` from `THREADS` so a concurrent
         // `all_threads()` followed by `take_retired_thread_samples()` can never miss the thread.
@@ -803,7 +836,7 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
             *slot = Some(code);
         }
     }
-    handles::notify_object_key(&**obj as *const ThreadObj as usize, usize::MAX);
+    notify_thread_exit(obj);
     record_retired_thread_sample(obj, false);
     defer_lock(&THREADS).retain(|o| !Arc::ptr_eq(o, obj));
     if !was_starting && obj.terminate_state.load(Ordering::Acquire) == TERM_ACKED {
@@ -1023,6 +1056,9 @@ pub fn spawn_with_start_address(
         let obj = ThreadObj::new(suspended, is_initial);
         let tid = teb::alloc_tid();
         obj.tid.store(tid as usize, Ordering::Relaxed);
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::register_obj_meta(obj.obj_id, crate::wait_trace::ObjMeta::Thread(tid));
+        }
         if is_initial {
             INITIAL_TID.store(tid, Ordering::Release);
         }
@@ -1150,7 +1186,7 @@ pub fn finish_current_thread(code: u32) {
             let g = handles::wait_lock();
             *obj.exit_code.get(&g) = Some(code);
         }
-        handles::notify_object_key(&**obj as *const ThreadObj as usize, usize::MAX);
+        notify_thread_exit(obj);
         obj.teb.store(0, Ordering::Relaxed);
         // Push retired CPU sample BEFORE removing `obj` from `THREADS` so a concurrent
         // `all_threads()` followed by `take_retired_thread_samples()` can never miss the thread.
@@ -1643,8 +1679,14 @@ pub mod sched {
         let normal_initiated = ios_normal_qos_initiated();
         match prio {
             i32::MIN..=-15 => (libc::qos_class_t::QOS_CLASS_BACKGROUND, 0),
-            -14..=-2 => (libc::qos_class_t::QOS_CLASS_UTILITY, -4),
-            -1 => (libc::qos_class_t::QOS_CLASS_UTILITY, 0),
+            -14..=-2 => (libc::qos_class_t::QOS_CLASS_UTILITY, 0),
+            // Keep `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) P-core-eligible inside
+            // `QOS_CLASS_USER_INITIATED` (at lower relative priority than `NORMAL`
+            // workers) rather than `QOS_CLASS_UTILITY`: XNU restricts `UTILITY`
+            // below `QOS_CLASS_DEFAULT` and onto E-cores, and Win32 CV/event waits
+            // do not propagate QoS across `__ulock_wait`, causing 75–170 ms
+            // priority-inversion stalls when interactive threads wait on `-1` workers.
+            -1 => (libc::qos_class_t::QOS_CLASS_USER_INITIATED, -4),
             0 if is_initial && !normal_initiated => {
                 (libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, -1)
             }
@@ -1705,6 +1747,42 @@ pub mod sched {
         (rc == 0).then_some((qos, rel))
     }
 
+    /// Return a short Darwin QoS label (`"UI"`, `"IN"`, `"DF"`, `"UT"`, `"BG"`, or `""`)
+    /// for a live guest `ThreadObj` (cold-path diagnostic helper for wait-trace reports).
+    pub(crate) fn qos_label_for_thread(t: &ThreadObj) -> &'static str {
+        #[cfg(target_vendor = "apple")]
+        {
+            let s = super::defer_lock(&t.suspend);
+            if s.phase != super::ThreadPhase::Live {
+                return "";
+            }
+            let pth = t.pthread.load(Ordering::Acquire);
+            if pth == 0 {
+                return "";
+            }
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut rel: libc::c_int = 0;
+            let rc = unsafe { pthread_get_qos_class_np(pth as libc::pthread_t, &mut qos, &mut rel) };
+            drop(s);
+            if rc != 0 {
+                return "";
+            }
+            match qos {
+                libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE => "UI",
+                libc::qos_class_t::QOS_CLASS_USER_INITIATED => "IN",
+                libc::qos_class_t::QOS_CLASS_DEFAULT => "DF",
+                libc::qos_class_t::QOS_CLASS_UTILITY => "UT",
+                libc::qos_class_t::QOS_CLASS_BACKGROUND => "BG",
+                _ => "UN",
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = t;
+            ""
+        }
+    }
+
     /// End and clear any active cross-thread Darwin QoS override held on `t`.
     pub(super) fn clear_qos_override(t: &ThreadObj) {
         #[cfg(target_vendor = "apple")]
@@ -1727,11 +1805,12 @@ pub mod sched {
     /// Tiers threads cleanly across Apple Silicon P/E-core QoS bands so critical
     /// interactive work (`HIGHEST`/`TIME_CRITICAL`, `ABOVE_NORMAL`, the initial guest
     /// main thread at `NORMAL`, and host render/encoder/audio threads) stays in
-    /// `QOS_CLASS_USER_INTERACTIVE`, ordinary `NORMAL` workers land in
-    /// `QOS_CLASS_USER_INITIATED` (P-core capable, spilling cleanly to E-cores under
-    /// contention without preempting interactive threads), `BELOW_NORMAL`/`LOWEST`
-    /// threads land in `QOS_CLASS_UTILITY` (E-core preferred), and `IDLE` threads
-    /// land in `QOS_CLASS_BACKGROUND`.
+    /// `QOS_CLASS_USER_INTERACTIVE`, ordinary `NORMAL` and `BELOW_NORMAL` workers land
+    /// in `QOS_CLASS_USER_INITIATED` (P-core capable, with `BELOW_NORMAL` at `-4`
+    /// relative priority so it yields to `NORMAL` workers without suffering E-core
+    /// starvation below `QOS_CLASS_DEFAULT`), `LOWEST` threads land in
+    /// `QOS_CLASS_UTILITY` (E-core preferred), and `IDLE` threads land in
+    /// `QOS_CLASS_BACKGROUND`.
     pub fn apply_self_qos(prio: i32) {
         #[cfg(target_vendor = "apple")]
         {
@@ -2128,8 +2207,9 @@ pub mod sched {
             let qos_key = |(q, r): (libc::qos_class_t, libc::c_int)| (qos_rank(q), r);
 
             // Verify static priority-to-QoS table keeps critical threads in USER_INTERACTIVE,
-            // moves NORMAL workers to USER_INITIATED, BELOW_NORMAL/LOWEST to UTILITY, and IDLE
-            // to BACKGROUND.
+            // keeps NORMAL and BELOW_NORMAL workers in USER_INITIATED (strictly ordered and
+            // above QOS_CLASS_DEFAULT to avoid E-core starvation on CV/event waits), moves
+            // LOWEST to UTILITY, and IDLE to BACKGROUND.
             let tc = qos_for_thread_priority(15, false);
             let high = qos_for_thread_priority(2, false);
             let above = qos_for_thread_priority(1, false);
@@ -2146,15 +2226,18 @@ pub mod sched {
                 assert_eq!(qos_key(main_norm), (5, -1));
             }
             assert_eq!(qos_key(worker_norm), (4, 0));
-            assert_eq!(qos_key(below), (2, 0));
-            assert_eq!(qos_key(lowest), (2, -4));
+            assert_eq!(qos_key(below), (4, -4));
+            assert_eq!(qos_key(lowest), (2, 0));
             assert_eq!(qos_key(idle), (1, 0));
-            assert!(qos_rank(high.0) > qos_rank(worker_norm.0));
-            assert!(qos_rank(worker_norm.0) > qos_rank(below.0));
-            assert!(qos_rank(below.0) > qos_rank(idle.0));
+            assert!(qos_key(high) > qos_key(worker_norm));
+            assert!(qos_key(worker_norm) > qos_key(below));
+            assert!(qos_rank(below.0) > qos_rank(libc::qos_class_t::QOS_CLASS_DEFAULT));
+            assert!(qos_rank(below.0) > qos_rank(lowest.0));
+            assert!(qos_rank(lowest.0) > qos_rank(idle.0));
 
             // Verify live spawned initial thread keeps USER_INTERACTIVE at NORMAL while a
-            // spawned worker thread starts at USER_INITIATED and drops to UTILITY at BELOW_NORMAL.
+            // spawned worker thread starts at USER_INITIATED (0), steps down to
+            // USER_INITIATED (-4) at BELOW_NORMAL, and drops to UTILITY at LOWEST.
             let prev_initial = super::super::INITIAL_TID.load(Ordering::Acquire);
             let init_qos: Arc<Mutex<Option<(u32, libc::c_int)>>> = Arc::new(Mutex::new(None));
             let iq = Arc::clone(&init_qos);
@@ -2190,6 +2273,9 @@ pub mod sched {
                         SetEvent(r as HANDLE);
                         assert_eq!(WaitForSingleObject(g as HANDLE, 5_000), WAIT_OBJECT_0);
                         ws.lock().unwrap().push(qos_key(current_qos().expect("worker below qos")));
+                        SetEvent(r as HANDLE);
+                        assert_eq!(WaitForSingleObject(g as HANDLE, 5_000), WAIT_OBJECT_0);
+                        ws.lock().unwrap().push(qos_key(current_qos().expect("worker lowest qos")));
                         0
                     }),
                     64 * 1024,
@@ -2201,13 +2287,153 @@ pub mod sched {
                 assert_eq!(WaitForSingleObject(ready, 5_000), WAIT_OBJECT_0);
                 assert_eq!(SetThreadPriority(wh, -1), TRUE);
                 assert_eq!(SetEvent(go), TRUE);
+                assert_eq!(WaitForSingleObject(ready, 5_000), WAIT_OBJECT_0);
+                assert_eq!(SetThreadPriority(wh, -2), TRUE);
+                assert_eq!(SetEvent(go), TRUE);
                 assert_eq!(WaitForSingleObject(wh, 5_000), WAIT_OBJECT_0);
                 assert_eq!(CloseHandle(wh), TRUE);
                 assert_eq!(CloseHandle(ready), TRUE);
                 assert_eq!(CloseHandle(go), TRUE);
             }
             let snaps = worker_snaps.lock().unwrap();
-            assert_eq!(snaps.as_slice(), &[qos_key(worker_norm), qos_key(below)]);
+            assert_eq!(snaps.as_slice(), &[qos_key(worker_norm), qos_key(below), qos_key(lowest)]);
+        }
+
+        #[cfg(target_vendor = "apple")]
+        #[test]
+        fn below_normal_cv_worker_avoids_starvation_under_default_qos_load() {
+            use crate::kernel32::threads::{
+                CloseHandle, CreateEventW, SetEvent, SetThreadPriority, WaitForSingleObject,
+            };
+            use crate::sync::{
+                AcquireSRWLockExclusive, InitializeConditionVariable, InitializeSRWLock,
+                ReleaseSRWLockExclusive, SleepConditionVariableSRW, WakeConditionVariable,
+            };
+            use crate::types::{FALSE, HANDLE, INFINITE, TRUE, WAIT_OBJECT_0};
+            use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+            use std::sync::Arc;
+
+            // Saturate logical cores with QOS_CLASS_DEFAULT CPU burners (simulating
+            // ordinary host/background load) and verify that a THREAD_PRIORITY_BELOW_NORMAL
+            // (-1) Win32 worker sleeping on a CONDITION_VARIABLE wakes promptly when signaled
+            // without 50+ ms E-core priority-inversion stalls.
+            let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let stop_burn = Arc::new(AtomicBool::new(false));
+            let mut burners = Vec::with_capacity(ncpu);
+            for _ in 0..ncpu {
+                let sb = Arc::clone(&stop_burn);
+                burners.push(std::thread::spawn(move || {
+                    unsafe {
+                        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
+                    }
+                    let mut x = 1u64;
+                    while !sb.load(Ordering::Relaxed) {
+                        for _ in 0..8192 {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        }
+                        std::hint::black_box(x);
+                    }
+                }));
+            }
+
+            #[repr(C)]
+            struct SharedCv {
+                srw: usize,
+                cv: usize,
+                req: AtomicU32,
+                stop: AtomicBool,
+            }
+            let shared = Arc::new(SharedCv {
+                srw: 0,
+                cv: 0,
+                req: AtomicU32::new(0),
+                stop: AtomicBool::new(false),
+            });
+            let sh_ptr = Arc::as_ptr(&shared) as usize;
+            unsafe {
+                InitializeSRWLock(std::ptr::addr_of!((*shared).srw) as *mut std::ffi::c_void);
+                InitializeConditionVariable(
+                    std::ptr::addr_of!((*shared).cv) as *mut std::ffi::c_void,
+                );
+                let ready = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+                let done = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+                let r_h = ready as usize;
+                let d_h = done as usize;
+
+                let wobj = super::super::spawn(
+                    Box::new(move || {
+                        // Lower self to THREAD_PRIORITY_BELOW_NORMAL (-1) via normal Win32 API.
+                        assert_eq!(SetThreadPriority(crate::handles::CURRENT_THREAD, -1), TRUE);
+                        let s = &*(sh_ptr as *const SharedCv);
+                        let srw_p = std::ptr::addr_of!(s.srw) as *mut std::ffi::c_void;
+                        let cv_p = std::ptr::addr_of!(s.cv) as *mut std::ffi::c_void;
+                        let mut seen = 0u32;
+                        SetEvent(r_h as HANDLE);
+                        AcquireSRWLockExclusive(srw_p);
+                        loop {
+                            while s.req.load(Ordering::Acquire) == seen && !s.stop.load(Ordering::Acquire) {
+                                assert_eq!(SleepConditionVariableSRW(cv_p, srw_p, INFINITE, 0), TRUE);
+                            }
+                            if s.stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            seen = s.req.load(Ordering::Acquire);
+                            ReleaseSRWLockExclusive(srw_p);
+                            SetEvent(d_h as HANDLE);
+                            AcquireSRWLockExclusive(srw_p);
+                        }
+                        ReleaseSRWLockExclusive(srw_p);
+                        0
+                    }),
+                    64 * 1024,
+                    false,
+                    false,
+                )
+                .expect("spawn below-normal cv worker");
+                let wh = crate::handles::insert(wobj.clone());
+                assert_eq!(WaitForSingleObject(ready, 5_000), WAIT_OBJECT_0);
+                assert_eq!(qos_label_for_thread(&wobj), "IN");
+
+                // Warm up burners briefly, then measure round-trip wake latency.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let srw_p = std::ptr::addr_of!((*shared).srw) as *mut std::ffi::c_void;
+                let cv_p = std::ptr::addr_of!((*shared).cv) as *mut std::ffi::c_void;
+                let mut max_ns = 0u64;
+                for i in 1..=20u32 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let t0 = crate::hitch::now_ns();
+                    AcquireSRWLockExclusive(srw_p);
+                    shared.req.store(i, Ordering::Release);
+                    WakeConditionVariable(cv_p);
+                    ReleaseSRWLockExclusive(srw_p);
+                    assert_eq!(WaitForSingleObject(done, 5_000), WAIT_OBJECT_0);
+                    let dt = crate::hitch::now_ns().saturating_sub(t0);
+                    if dt > max_ns {
+                        max_ns = dt;
+                    }
+                }
+                AcquireSRWLockExclusive(srw_p);
+                shared.stop.store(true, Ordering::Release);
+                WakeConditionVariable(cv_p);
+                ReleaseSRWLockExclusive(srw_p);
+                assert_eq!(WaitForSingleObject(wh, 5_000), WAIT_OBJECT_0);
+                assert_eq!(CloseHandle(wh), TRUE);
+                assert_eq!(CloseHandle(ready), TRUE);
+                assert_eq!(CloseHandle(done), TRUE);
+
+                stop_burn.store(true, Ordering::Relaxed);
+                for b in burners {
+                    b.join().unwrap();
+                }
+
+                // Under QOS_CLASS_UTILITY this routinely exceeded 80–120 ms; with
+                // QOS_CLASS_USER_INITIATED (-4) wakeups stay in the low-millisecond range.
+                assert!(
+                    max_ns < 50_000_000,
+                    "BELOW_NORMAL CV worker suffered {:.2} ms wake starvation under DEFAULT QoS load",
+                    max_ns as f64 / 1e6
+                );
+            }
         }
 
         #[test]

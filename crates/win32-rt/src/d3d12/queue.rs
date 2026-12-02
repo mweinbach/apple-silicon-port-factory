@@ -125,6 +125,14 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
             len += 1;
         }
         crate::hitch::queue_op(crate::hitch::QOP_ECL_CALL, q.kind as u32, len as u64, 0);
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::record_queue_op(
+                crate::wait_trace::QueueSubKind::EclCall,
+                q.kind as u32,
+                0,
+                len as u64,
+            );
+        }
         if !cs::enabled() {
             submit_lists(&q, &inline[..len], t_ecl);
             return;
@@ -158,6 +166,14 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
         ls.push(l);
     }
     crate::hitch::queue_op(crate::hitch::QOP_ECL_CALL, q.kind as u32, ls.len() as u64, 0);
+    if crate::wait_trace::enabled() {
+        crate::wait_trace::record_queue_op(
+            crate::wait_trace::QueueSubKind::EclCall,
+            q.kind as u32,
+            0,
+            ls.len() as u64,
+        );
+    }
     if !cs::enabled() {
         submit_lists(&q, &ls, t_ecl);
         return;
@@ -189,6 +205,14 @@ unsafe fn submit_lists(q: &Queue, ls: &[cmdlist::PL], t_ecl: u64) {
     let res = q.submit_prepared(batch);
     let elapsed_ns = scope.elapsed_ns();
     drop(scope);
+    if crate::wait_trace::enabled() {
+        crate::wait_trace::record_queue_op(
+            crate::wait_trace::QueueSubKind::EclExec,
+            q.kind as u32,
+            res.timeline_value,
+            res.submitted_cbs as u64,
+        );
+    }
     SUBMIT_CBS_TOTAL.fetch_add(res.submitted_cbs as u64, std::sync::atomic::Ordering::Relaxed);
     crate::hitch::record_cmd_submit(res.submitted_cbs as u64, elapsed_ns);
     log::trace!(
@@ -209,8 +233,25 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     let fp = f;
     let Some(f) = fence::from_ptr(f) else { return failed!(E_INVALIDARG, "ID3D12CommandQueue::Signal: foreign fence {f:?}") };
     let kind = Obj::get(this).q.kind as u32;
+    let fence_id = f.id;
     crate::hitch::queue_op(crate::hitch::QOP_SIGNAL_CALL, kind, fp as u64, v);
+    if crate::wait_trace::enabled() {
+        crate::wait_trace::record_queue_op(
+            crate::wait_trace::QueueSubKind::SignalCall,
+            kind,
+            fence_id,
+            v,
+        );
+    }
     if !cs::enabled() {
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::record_queue_op(
+                crate::wait_trace::QueueSubKind::SignalExec,
+                kind,
+                fence_id,
+                v,
+            );
+        }
         Obj::get(this).q.signal(&f.f, v);
         return S_OK;
     }
@@ -220,6 +261,14 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     com_add_ref(fp.0 as *mut c_void);
     cs::submit_queue_op(move || {
         crate::hitch::queue_op(crate::hitch::QOP_SIGNAL_EXEC, kind, fp.get() as u64, v);
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::record_queue_op(
+                crate::wait_trace::QueueSubKind::SignalExec,
+                kind,
+                fence_id,
+                v,
+            );
+        }
         q.signal(&*mf.get(), v);
         com_release(fp.get() as *mut c_void);
     });
@@ -231,8 +280,25 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     let fp = f;
     let Some(f) = fence::from_ptr(f) else { return failed!(E_INVALIDARG, "ID3D12CommandQueue::Wait: foreign fence {f:?}") };
     let kind = Obj::get(this).q.kind as u32;
+    let fence_id = f.id;
     crate::hitch::queue_op(crate::hitch::QOP_WAIT_CALL, kind, fp as u64, v);
+    if crate::wait_trace::enabled() {
+        crate::wait_trace::record_queue_op(
+            crate::wait_trace::QueueSubKind::WaitCall,
+            kind,
+            fence_id,
+            v,
+        );
+    }
     if !cs::enabled() {
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::record_queue_op(
+                crate::wait_trace::QueueSubKind::WaitExec,
+                kind,
+                fence_id,
+                v,
+            );
+        }
         Obj::get(this).q.wait(&f.f, v);
         return S_OK;
     }
@@ -242,6 +308,14 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     com_add_ref(fp.0 as *mut c_void);
     cs::submit_queue_op(move || {
         crate::hitch::queue_op(crate::hitch::QOP_WAIT_EXEC, kind, fp.get() as u64, v);
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::record_queue_op(
+                crate::wait_trace::QueueSubKind::WaitExec,
+                kind,
+                fence_id,
+                v,
+            );
+        }
         q.wait(&*mf.get(), v);
         com_release(fp.get() as *mut c_void);
     });

@@ -3097,6 +3097,7 @@ unsafe extern "win64" fn raise_exception_impl(ctx: *mut Context, cur: usize) -> 
             log::debug!("thread 0x{:x} named {:?} (MS_VC_EXCEPTION)", rec.information[2] as u32, name);
             if let Some(t) = crate::thread::current_thread_object() {
                 if rec.information[2] as u32 == u32::MAX || rec.information[2] as u32 == crate::teb::thread_id() {
+                    crate::wait_trace::refresh_current_thread_identity(&name);
                     *t.name.lock().unwrap() = name;
                 }
             }

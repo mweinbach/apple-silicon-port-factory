@@ -47,6 +47,10 @@ pub enum ActKind {
     FileIo = 6,
     LockWait = 7,
     HandleWait = 8,
+    PsoLookup = 9,
+    CondWait = 10,
+    AddrWait = 11,
+    Sleep = 12,
 }
 
 impl ActKind {
@@ -60,6 +64,10 @@ impl ActKind {
             6 => Self::FileIo,
             7 => Self::LockWait,
             8 => Self::HandleWait,
+            9 => Self::PsoLookup,
+            10 => Self::CondWait,
+            11 => Self::AddrWait,
+            12 => Self::Sleep,
             _ => Self::Idle,
         }
     }
@@ -75,6 +83,10 @@ impl ActKind {
             Self::FileIo => "FileIo",
             Self::LockWait => "LockWait",
             Self::HandleWait => "HandleWait",
+            Self::PsoLookup => "PsoLookup",
+            Self::CondWait => "CondWait",
+            Self::AddrWait => "AddrWait",
+            Self::Sleep => "Sleep",
         }
     }
 }
@@ -227,12 +239,18 @@ fn cfg() -> &'static Config {
 // ---------------------------------------------------------------------------
 
 struct FrameAccum {
+    // All-threads totals (concurrent threads may sum > frame wall time)
     cmd_submit_ns: AtomicU64,
     cmd_submit_cbs: AtomicU64,
+    cs_flush_ns: AtomicU64,
+    cs_flush_calls: AtomicU64,
     fence_wait_ns: AtomicU64,
     fence_wait_calls: AtomicU64,
-    pso_ns: AtomicU64,
-    pso_calls: AtomicU64,
+    fence_poll_pause_ns: AtomicU64,
+    pso_compile_ns: AtomicU64,
+    pso_compile_calls: AtomicU64,
+    pso_lookup_ns: AtomicU64,
+    pso_lookup_calls: AtomicU64,
     res_alloc_ns: AtomicU64,
     res_alloc_count: AtomicU64,
     res_alloc_bytes: AtomicU64,
@@ -243,15 +261,50 @@ struct FrameAccum {
     lock_wait_calls: AtomicU64,
     handle_wait_ns: AtomicU64,
     handle_wait_calls: AtomicU64,
+    cond_wait_ns: AtomicU64,
+    cond_wait_calls: AtomicU64,
+    addr_wait_ns: AtomicU64,
+    addr_wait_calls: AtomicU64,
+    sleep_ns: AtomicU64,
+    sleep_calls: AtomicU64,
+
+    // Frame-producer-thread-only totals (serialized on the presenting thread)
+    prod_cmd_submit_ns: AtomicU64,
+    prod_cs_flush_ns: AtomicU64,
+    prod_cs_flush_calls: AtomicU64,
+    prod_fence_wait_ns: AtomicU64,
+    prod_fence_wait_calls: AtomicU64,
+    prod_fence_poll_pause_ns: AtomicU64,
+    prod_pso_compile_ns: AtomicU64,
+    prod_pso_compile_calls: AtomicU64,
+    prod_pso_lookup_ns: AtomicU64,
+    prod_pso_lookup_calls: AtomicU64,
+    prod_res_alloc_ns: AtomicU64,
+    prod_file_io_ns: AtomicU64,
+    prod_lock_wait_ns: AtomicU64,
+    prod_lock_wait_calls: AtomicU64,
+    prod_handle_wait_ns: AtomicU64,
+    prod_handle_wait_calls: AtomicU64,
+    prod_cond_wait_ns: AtomicU64,
+    prod_cond_wait_calls: AtomicU64,
+    prod_addr_wait_ns: AtomicU64,
+    prod_addr_wait_calls: AtomicU64,
+    prod_sleep_ns: AtomicU64,
+    prod_sleep_calls: AtomicU64,
 }
 
 static ACCUM: FrameAccum = FrameAccum {
     cmd_submit_ns: AtomicU64::new(0),
     cmd_submit_cbs: AtomicU64::new(0),
+    cs_flush_ns: AtomicU64::new(0),
+    cs_flush_calls: AtomicU64::new(0),
     fence_wait_ns: AtomicU64::new(0),
     fence_wait_calls: AtomicU64::new(0),
-    pso_ns: AtomicU64::new(0),
-    pso_calls: AtomicU64::new(0),
+    fence_poll_pause_ns: AtomicU64::new(0),
+    pso_compile_ns: AtomicU64::new(0),
+    pso_compile_calls: AtomicU64::new(0),
+    pso_lookup_ns: AtomicU64::new(0),
+    pso_lookup_calls: AtomicU64::new(0),
     res_alloc_ns: AtomicU64::new(0),
     res_alloc_count: AtomicU64::new(0),
     res_alloc_bytes: AtomicU64::new(0),
@@ -262,16 +315,50 @@ static ACCUM: FrameAccum = FrameAccum {
     lock_wait_calls: AtomicU64::new(0),
     handle_wait_ns: AtomicU64::new(0),
     handle_wait_calls: AtomicU64::new(0),
+    cond_wait_ns: AtomicU64::new(0),
+    cond_wait_calls: AtomicU64::new(0),
+    addr_wait_ns: AtomicU64::new(0),
+    addr_wait_calls: AtomicU64::new(0),
+    sleep_ns: AtomicU64::new(0),
+    sleep_calls: AtomicU64::new(0),
+
+    prod_cmd_submit_ns: AtomicU64::new(0),
+    prod_cs_flush_ns: AtomicU64::new(0),
+    prod_cs_flush_calls: AtomicU64::new(0),
+    prod_fence_wait_ns: AtomicU64::new(0),
+    prod_fence_wait_calls: AtomicU64::new(0),
+    prod_fence_poll_pause_ns: AtomicU64::new(0),
+    prod_pso_compile_ns: AtomicU64::new(0),
+    prod_pso_compile_calls: AtomicU64::new(0),
+    prod_pso_lookup_ns: AtomicU64::new(0),
+    prod_pso_lookup_calls: AtomicU64::new(0),
+    prod_res_alloc_ns: AtomicU64::new(0),
+    prod_file_io_ns: AtomicU64::new(0),
+    prod_lock_wait_ns: AtomicU64::new(0),
+    prod_lock_wait_calls: AtomicU64::new(0),
+    prod_handle_wait_ns: AtomicU64::new(0),
+    prod_handle_wait_calls: AtomicU64::new(0),
+    prod_cond_wait_ns: AtomicU64::new(0),
+    prod_cond_wait_calls: AtomicU64::new(0),
+    prod_addr_wait_ns: AtomicU64::new(0),
+    prod_addr_wait_calls: AtomicU64::new(0),
+    prod_sleep_ns: AtomicU64::new(0),
+    prod_sleep_calls: AtomicU64::new(0),
 };
 
 #[derive(Default, Clone, Copy)]
 struct FrameSnapshot {
     cmd_submit_ns: u64,
     cmd_submit_cbs: u64,
+    cs_flush_ns: u64,
+    cs_flush_calls: u64,
     fence_wait_ns: u64,
     fence_wait_calls: u64,
-    pso_ns: u64,
-    pso_calls: u64,
+    fence_poll_pause_ns: u64,
+    pso_compile_ns: u64,
+    pso_compile_calls: u64,
+    pso_lookup_ns: u64,
+    pso_lookup_calls: u64,
     res_alloc_ns: u64,
     res_alloc_count: u64,
     res_alloc_bytes: u64,
@@ -282,16 +369,58 @@ struct FrameSnapshot {
     lock_wait_calls: u64,
     handle_wait_ns: u64,
     handle_wait_calls: u64,
+    cond_wait_ns: u64,
+    cond_wait_calls: u64,
+    addr_wait_ns: u64,
+    addr_wait_calls: u64,
+    sleep_ns: u64,
+    sleep_calls: u64,
+
+    prod_cmd_submit_ns: u64,
+    prod_cs_flush_ns: u64,
+    prod_cs_flush_calls: u64,
+    prod_fence_wait_ns: u64,
+    prod_fence_wait_calls: u64,
+    prod_fence_poll_pause_ns: u64,
+    prod_pso_compile_ns: u64,
+    prod_pso_compile_calls: u64,
+    prod_pso_lookup_ns: u64,
+    prod_pso_lookup_calls: u64,
+    prod_res_alloc_ns: u64,
+    prod_file_io_ns: u64,
+    prod_lock_wait_ns: u64,
+    prod_lock_wait_calls: u64,
+    prod_handle_wait_ns: u64,
+    prod_handle_wait_calls: u64,
+    prod_cond_wait_ns: u64,
+    prod_cond_wait_calls: u64,
+    prod_addr_wait_ns: u64,
+    prod_addr_wait_calls: u64,
+    prod_sleep_ns: u64,
+    prod_sleep_calls: u64,
+}
+
+impl FrameSnapshot {
+    fn prod_untyped_wait_ns(&self) -> u64 {
+        self.prod_handle_wait_ns
+            .saturating_add(self.prod_cond_wait_ns)
+            .saturating_add(self.prod_addr_wait_ns)
+    }
 }
 
 fn take_frame_snapshot() -> FrameSnapshot {
     FrameSnapshot {
         cmd_submit_ns: ACCUM.cmd_submit_ns.swap(0, Ordering::Relaxed),
         cmd_submit_cbs: ACCUM.cmd_submit_cbs.swap(0, Ordering::Relaxed),
+        cs_flush_ns: ACCUM.cs_flush_ns.swap(0, Ordering::Relaxed),
+        cs_flush_calls: ACCUM.cs_flush_calls.swap(0, Ordering::Relaxed),
         fence_wait_ns: ACCUM.fence_wait_ns.swap(0, Ordering::Relaxed),
         fence_wait_calls: ACCUM.fence_wait_calls.swap(0, Ordering::Relaxed),
-        pso_ns: ACCUM.pso_ns.swap(0, Ordering::Relaxed),
-        pso_calls: ACCUM.pso_calls.swap(0, Ordering::Relaxed),
+        fence_poll_pause_ns: ACCUM.fence_poll_pause_ns.swap(0, Ordering::Relaxed),
+        pso_compile_ns: ACCUM.pso_compile_ns.swap(0, Ordering::Relaxed),
+        pso_compile_calls: ACCUM.pso_compile_calls.swap(0, Ordering::Relaxed),
+        pso_lookup_ns: ACCUM.pso_lookup_ns.swap(0, Ordering::Relaxed),
+        pso_lookup_calls: ACCUM.pso_lookup_calls.swap(0, Ordering::Relaxed),
         res_alloc_ns: ACCUM.res_alloc_ns.swap(0, Ordering::Relaxed),
         res_alloc_count: ACCUM.res_alloc_count.swap(0, Ordering::Relaxed),
         res_alloc_bytes: ACCUM.res_alloc_bytes.swap(0, Ordering::Relaxed),
@@ -302,6 +431,35 @@ fn take_frame_snapshot() -> FrameSnapshot {
         lock_wait_calls: ACCUM.lock_wait_calls.swap(0, Ordering::Relaxed),
         handle_wait_ns: ACCUM.handle_wait_ns.swap(0, Ordering::Relaxed),
         handle_wait_calls: ACCUM.handle_wait_calls.swap(0, Ordering::Relaxed),
+        cond_wait_ns: ACCUM.cond_wait_ns.swap(0, Ordering::Relaxed),
+        cond_wait_calls: ACCUM.cond_wait_calls.swap(0, Ordering::Relaxed),
+        addr_wait_ns: ACCUM.addr_wait_ns.swap(0, Ordering::Relaxed),
+        addr_wait_calls: ACCUM.addr_wait_calls.swap(0, Ordering::Relaxed),
+        sleep_ns: ACCUM.sleep_ns.swap(0, Ordering::Relaxed),
+        sleep_calls: ACCUM.sleep_calls.swap(0, Ordering::Relaxed),
+
+        prod_cmd_submit_ns: ACCUM.prod_cmd_submit_ns.swap(0, Ordering::Relaxed),
+        prod_cs_flush_ns: ACCUM.prod_cs_flush_ns.swap(0, Ordering::Relaxed),
+        prod_cs_flush_calls: ACCUM.prod_cs_flush_calls.swap(0, Ordering::Relaxed),
+        prod_fence_wait_ns: ACCUM.prod_fence_wait_ns.swap(0, Ordering::Relaxed),
+        prod_fence_wait_calls: ACCUM.prod_fence_wait_calls.swap(0, Ordering::Relaxed),
+        prod_fence_poll_pause_ns: ACCUM.prod_fence_poll_pause_ns.swap(0, Ordering::Relaxed),
+        prod_pso_compile_ns: ACCUM.prod_pso_compile_ns.swap(0, Ordering::Relaxed),
+        prod_pso_compile_calls: ACCUM.prod_pso_compile_calls.swap(0, Ordering::Relaxed),
+        prod_pso_lookup_ns: ACCUM.prod_pso_lookup_ns.swap(0, Ordering::Relaxed),
+        prod_pso_lookup_calls: ACCUM.prod_pso_lookup_calls.swap(0, Ordering::Relaxed),
+        prod_res_alloc_ns: ACCUM.prod_res_alloc_ns.swap(0, Ordering::Relaxed),
+        prod_file_io_ns: ACCUM.prod_file_io_ns.swap(0, Ordering::Relaxed),
+        prod_lock_wait_ns: ACCUM.prod_lock_wait_ns.swap(0, Ordering::Relaxed),
+        prod_lock_wait_calls: ACCUM.prod_lock_wait_calls.swap(0, Ordering::Relaxed),
+        prod_handle_wait_ns: ACCUM.prod_handle_wait_ns.swap(0, Ordering::Relaxed),
+        prod_handle_wait_calls: ACCUM.prod_handle_wait_calls.swap(0, Ordering::Relaxed),
+        prod_cond_wait_ns: ACCUM.prod_cond_wait_ns.swap(0, Ordering::Relaxed),
+        prod_cond_wait_calls: ACCUM.prod_cond_wait_calls.swap(0, Ordering::Relaxed),
+        prod_addr_wait_ns: ACCUM.prod_addr_wait_ns.swap(0, Ordering::Relaxed),
+        prod_addr_wait_calls: ACCUM.prod_addr_wait_calls.swap(0, Ordering::Relaxed),
+        prod_sleep_ns: ACCUM.prod_sleep_ns.swap(0, Ordering::Relaxed),
+        prod_sleep_calls: ACCUM.prod_sleep_calls.swap(0, Ordering::Relaxed),
     }
 }
 
@@ -358,6 +516,28 @@ static EMA_FRAME_NS: AtomicU64 = AtomicU64::new(16_666_667); // 60 FPS initial b
 static CURRENT_FRAME: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESENT_TID: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESENT_PTHREAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Latest presented frame index (`0` before the first `Present`).
+#[inline(always)]
+pub fn current_frame() -> u32 {
+    CURRENT_FRAME.load(Ordering::Relaxed)
+}
+
+/// Windows TID of the thread that last called `Present` (`0` before first `Present` or on host thread).
+#[inline(always)]
+pub fn last_present_tid() -> u32 {
+    LAST_PRESENT_TID.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+fn is_producer_thread() -> bool {
+    let pt = LAST_PRESENT_PTHREAD.load(Ordering::Relaxed);
+    if pt != 0 {
+        return pt == (unsafe { libc::pthread_self() as usize });
+    }
+    let tid = LAST_PRESENT_TID.load(Ordering::Relaxed);
+    tid != 0 && tid == crate::teb::current_tid()
+}
 
 /// Record a lock-free progress heartbeat (loader milestones, Win32 message pump, present).
 ///
@@ -431,10 +611,16 @@ pub fn start_watchdog() {
     ensure_watchdog_started();
 }
 
+static PREV_T1_COMPILES: AtomicU64 = AtomicU64::new(0);
+static PREV_T1_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static PREV_T1_DISK_HITS: AtomicU64 = AtomicU64::new(0);
+static PREV_T1_MEMORY_HITS: AtomicU64 = AtomicU64::new(0);
+
 static PREV_PSO_ARCHIVE_HITS: AtomicU64 = AtomicU64::new(0);
 static PREV_PSO_MEMORY_HITS: AtomicU64 = AtomicU64::new(0);
 static PREV_PSO_COMPILES: AtomicU64 = AtomicU64::new(0);
 static PREV_PSO_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static PREV_PSO_LOOKUP_NS: AtomicU64 = AtomicU64::new(0);
 
 static TOTAL_FRAME_HITCHES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_OP_HITCHES: AtomicU64 = AtomicU64::new(0);
@@ -463,6 +649,17 @@ impl Scope {
     pub fn elapsed_ns(&self) -> u64 {
         now_ns().saturating_sub(self.start_ns)
     }
+
+    /// Reclassify this scope's final kind before leaving (e.g. `PsoCompile` -> `PsoLookup`
+    /// when a PSO creation call hit memory/archive cache with zero cold compiles) and return
+    /// elapsed nanoseconds.
+    #[inline(always)]
+    pub fn finish_as(mut self, final_kind: ActKind) -> u64 {
+        let elapsed = now_ns().saturating_sub(self.start_ns);
+        self.kind = final_kind;
+        drop(self);
+        elapsed
+    }
 }
 
 impl Drop for Scope {
@@ -470,18 +667,55 @@ impl Drop for Scope {
     fn drop(&mut self) {
         crate::thread::leave_activity(self.prev);
         let elapsed = now_ns().saturating_sub(self.start_ns);
+        let prod = is_producer_thread();
         match self.kind {
             ActKind::FenceWait => {
                 ACCUM.fence_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
                 ACCUM.fence_wait_calls.fetch_add(1, Ordering::Relaxed);
+                if prod {
+                    ACCUM.prod_fence_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    ACCUM.prod_fence_wait_calls.fetch_add(1, Ordering::Relaxed);
+                }
             }
             ActKind::LockWait => {
                 ACCUM.lock_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
                 ACCUM.lock_wait_calls.fetch_add(1, Ordering::Relaxed);
+                if prod {
+                    ACCUM.prod_lock_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    ACCUM.prod_lock_wait_calls.fetch_add(1, Ordering::Relaxed);
+                }
             }
             ActKind::HandleWait => {
                 ACCUM.handle_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
                 ACCUM.handle_wait_calls.fetch_add(1, Ordering::Relaxed);
+                if prod {
+                    ACCUM.prod_handle_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    ACCUM.prod_handle_wait_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ActKind::CondWait => {
+                ACCUM.cond_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                ACCUM.cond_wait_calls.fetch_add(1, Ordering::Relaxed);
+                if prod {
+                    ACCUM.prod_cond_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    ACCUM.prod_cond_wait_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ActKind::AddrWait => {
+                ACCUM.addr_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                ACCUM.addr_wait_calls.fetch_add(1, Ordering::Relaxed);
+                if prod {
+                    ACCUM.prod_addr_wait_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    ACCUM.prod_addr_wait_calls.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            ActKind::Sleep => {
+                ACCUM.sleep_ns.fetch_add(elapsed, Ordering::Relaxed);
+                ACCUM.sleep_calls.fetch_add(1, Ordering::Relaxed);
+                if prod {
+                    ACCUM.prod_sleep_ns.fetch_add(elapsed, Ordering::Relaxed);
+                    ACCUM.prod_sleep_calls.fetch_add(1, Ordering::Relaxed);
+                }
             }
             _ => {}
         }
@@ -498,11 +732,50 @@ impl Drop for Scope {
 
 #[inline(always)]
 pub fn record_pso(stage: &str, name: &str, elapsed_ns: u64) {
-    ACCUM.pso_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-    ACCUM.pso_calls.fetch_add(1, Ordering::Relaxed);
+    record_pso_ex(stage, name, elapsed_ns, true);
+}
+
+#[inline(always)]
+pub fn record_pso_ex(stage: &str, name: &str, elapsed_ns: u64, compiled: bool) {
+    let prod = is_producer_thread();
+    if compiled {
+        ACCUM.pso_compile_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        ACCUM.pso_compile_calls.fetch_add(1, Ordering::Relaxed);
+        if prod {
+            ACCUM.prod_pso_compile_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            ACCUM.prod_pso_compile_calls.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        ACCUM.pso_lookup_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        ACCUM.pso_lookup_calls.fetch_add(1, Ordering::Relaxed);
+        if prod {
+            ACCUM.prod_pso_lookup_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            ACCUM.prod_pso_lookup_calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let c = cfg();
     if c.enabled && elapsed_ns >= c.op_threshold_ns {
-        report_slow_pso_cold(stage, name, elapsed_ns);
+        report_slow_pso_cold(stage, name, elapsed_ns, compiled);
+    }
+}
+
+#[inline(always)]
+pub fn record_cs_flush(elapsed_ns: u64) {
+    ACCUM.cs_flush_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    ACCUM.cs_flush_calls.fetch_add(1, Ordering::Relaxed);
+    if is_producer_thread() {
+        ACCUM.prod_cs_flush_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        ACCUM.prod_cs_flush_calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline(always)]
+pub fn record_fence_poll_pause(elapsed_ns: u64) {
+    ACCUM.fence_wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    ACCUM.fence_poll_pause_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    if is_producer_thread() {
+        ACCUM.prod_fence_wait_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        ACCUM.prod_fence_poll_pause_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
     }
 }
 
@@ -510,6 +783,9 @@ pub fn record_pso(stage: &str, name: &str, elapsed_ns: u64) {
 pub fn record_cmd_submit(num_cbs: u64, elapsed_ns: u64) {
     ACCUM.cmd_submit_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
     ACCUM.cmd_submit_cbs.fetch_add(num_cbs, Ordering::Relaxed);
+    if is_producer_thread() {
+        ACCUM.prod_cmd_submit_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
     let c = cfg();
     if c.enabled && elapsed_ns >= c.op_threshold_ns {
         report_slow_op_cold("ExecuteCommandLists", &format!("{num_cbs} command buffers"), elapsed_ns);
@@ -521,6 +797,9 @@ pub fn record_resource_alloc(bytes: u64, detail: &str, elapsed_ns: u64) {
     ACCUM.res_alloc_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
     ACCUM.res_alloc_count.fetch_add(1, Ordering::Relaxed);
     ACCUM.res_alloc_bytes.fetch_add(bytes, Ordering::Relaxed);
+    if is_producer_thread() {
+        ACCUM.prod_res_alloc_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
     let c = cfg();
     if c.enabled && elapsed_ns >= c.op_threshold_ns {
         report_slow_op_cold(
@@ -536,6 +815,9 @@ pub fn record_file_io(op: &str, path: &str, bytes: u64, elapsed_ns: u64) {
     ACCUM.file_io_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
     ACCUM.file_io_calls.fetch_add(1, Ordering::Relaxed);
     ACCUM.file_io_bytes.fetch_add(bytes, Ordering::Relaxed);
+    if is_producer_thread() {
+        ACCUM.prod_file_io_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    }
     let c = cfg();
     if c.enabled && elapsed_ns >= c.op_threshold_ns {
         report_slow_op_cold(
@@ -689,7 +971,7 @@ fn on_present_inner(frame: u32, present_drawable_ns: u64) {
     LAST_HEARTBEAT_SEQ.fetch_add(1, Ordering::Release);
 
     let snap = take_frame_snapshot();
-    let (d_arch, d_mem, d_comp, d_comp_ns) = poll_pso_stats_delta();
+    let pso = poll_pso_stats_delta();
 
     let c = cfg();
     if !c.enabled {
@@ -725,11 +1007,13 @@ fn on_present_inner(frame: u32, present_drawable_ns: u64) {
             LAST_FRAME_HITCH_NS.store(now, Ordering::Relaxed);
             report_frame_hitch_cold(
                 frame,
+                prev,
+                now,
                 dt_ns,
                 ema_ns,
                 present_drawable_ns,
                 &snap,
-                (d_arch, d_mem, d_comp, d_comp_ns),
+                &pso,
             );
             // Reset the frame start timestamp after emitting the hitch report so
             // symbolization/logging time is not charged to the next frame's dt_ns.
@@ -743,21 +1027,65 @@ fn on_present_inner(frame: u32, present_drawable_ns: u64) {
     EMA_FRAME_NS.store(next_ema.max(1_000_000), Ordering::Relaxed);
 }
 
-fn poll_pso_stats_delta() -> (u64, u64, u64, u64) {
-    let Ok(cache) = d3d12_metal::metal::pipeline::pso_cache() else {
-        return (0, 0, 0, 0);
-    };
-    let st = cache.stats();
-    let prev_a = PREV_PSO_ARCHIVE_HITS.swap(st.archive_hits, Ordering::Relaxed);
-    let prev_m = PREV_PSO_MEMORY_HITS.swap(st.memory_hits, Ordering::Relaxed);
-    let prev_c = PREV_PSO_COMPILES.swap(st.compiles, Ordering::Relaxed);
-    let prev_n = PREV_PSO_COMPILE_NS.swap(st.compile_nanos, Ordering::Relaxed);
-    (
-        st.archive_hits.saturating_sub(prev_a),
-        st.memory_hits.saturating_sub(prev_m),
-        st.compiles.saturating_sub(prev_c),
-        st.compile_nanos.saturating_sub(prev_n),
-    )
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct PsoStatsDelta {
+    t1_initialized: bool,
+    t1_compiles: u64,
+    t1_compile_ns: u64,
+    t1_disk_hits: u64,
+    t1_mem_hits: u64,
+    t2_initialized: bool,
+    t2_compiles: u64,
+    t2_compile_ns: u64,
+    t2_archive_hits: u64,
+    t2_mem_hits: u64,
+    t2_lookup_ns: u64,
+}
+
+impl PsoStatsDelta {
+    #[inline]
+    fn any_initialized(&self) -> bool {
+        self.t1_initialized || self.t2_initialized
+    }
+
+    #[inline]
+    fn any_cold_compile(&self) -> bool {
+        self.t1_compiles > 0 || self.t2_compiles > 0
+    }
+
+    #[inline]
+    fn total_compile_ns(&self) -> u64 {
+        self.t1_compile_ns.saturating_add(self.t2_compile_ns)
+    }
+}
+
+fn poll_pso_stats_delta() -> PsoStatsDelta {
+    let mut out = PsoStatsDelta::default();
+    if let Some(t1) = dxil_metal::ShaderPipeline::stats_if_initialized() {
+        out.t1_initialized = true;
+        let prev_c = PREV_T1_COMPILES.swap(t1.compiles, Ordering::Relaxed);
+        let prev_cn = PREV_T1_COMPILE_NS.swap(t1.compile_nanos, Ordering::Relaxed);
+        let prev_d = PREV_T1_DISK_HITS.swap(t1.disk_hits, Ordering::Relaxed);
+        let prev_m = PREV_T1_MEMORY_HITS.swap(t1.memory_hits, Ordering::Relaxed);
+        out.t1_compiles = t1.compiles.saturating_sub(prev_c);
+        out.t1_compile_ns = t1.compile_nanos.saturating_sub(prev_cn);
+        out.t1_disk_hits = t1.disk_hits.saturating_sub(prev_d);
+        out.t1_mem_hits = t1.memory_hits.saturating_sub(prev_m);
+    }
+    if let Some(st) = d3d12_metal::metal::pipeline::pso_cache_stats_if_initialized() {
+        out.t2_initialized = true;
+        let prev_a = PREV_PSO_ARCHIVE_HITS.swap(st.archive_hits, Ordering::Relaxed);
+        let prev_m = PREV_PSO_MEMORY_HITS.swap(st.memory_hits, Ordering::Relaxed);
+        let prev_c = PREV_PSO_COMPILES.swap(st.compiles, Ordering::Relaxed);
+        let prev_n = PREV_PSO_COMPILE_NS.swap(st.compile_nanos, Ordering::Relaxed);
+        let prev_l = PREV_PSO_LOOKUP_NS.swap(st.lookup_nanos, Ordering::Relaxed);
+        out.t2_archive_hits = st.archive_hits.saturating_sub(prev_a);
+        out.t2_mem_hits = st.memory_hits.saturating_sub(prev_m);
+        out.t2_compiles = st.compiles.saturating_sub(prev_c);
+        out.t2_compile_ns = st.compile_nanos.saturating_sub(prev_n);
+        out.t2_lookup_ns = st.lookup_nanos.saturating_sub(prev_l);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -765,6 +1093,21 @@ fn poll_pso_stats_delta() -> (u64, u64, u64, u64) {
 // ---------------------------------------------------------------------------
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+static WAIT_TRACE_OUT_LOCK: Mutex<()> = Mutex::new(());
+
+fn emit_wait_trace_jsonl(line: &str) {
+    let Some(path) = crate::wait_trace::jsonl_output_path() else { return };
+    let _g = WAIT_TRACE_OUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+        if !line.ends_with('\n') {
+            let _ = f.write_all(b"\n");
+        }
+    }
+}
 
 fn emit_report(text: &str) {
     for line in text.lines() {
@@ -807,14 +1150,15 @@ fn format_inline_backtrace(max_frames: usize) -> String {
 
 #[cold]
 #[inline(never)]
-fn report_slow_pso_cold(stage: &str, name: &str, elapsed_ns: u64) {
+fn report_slow_pso_cold(stage: &str, name: &str, elapsed_ns: u64, compiled: bool) {
     TOTAL_OP_HITCHES.fetch_add(1, Ordering::Relaxed);
     let frame = CURRENT_FRAME.load(Ordering::Relaxed);
     let ms = elapsed_ns as f64 / 1_000_000.0;
     let thr = current_thread_summary();
     let bt = format_inline_backtrace(10);
+    let what = if compiled { "slow PSO compile" } else { "slow PSO cache lookup" };
     let msg = format!(
-        "[HITCH:OP] Frame #{frame} slow PSO compile ({stage} {name:?}) took {ms:.2} ms on {thr}\n{bt}"
+        "[HITCH:OP] Frame #{frame} {what} ({stage} {name:?}) took {ms:.2} ms on {thr}\n{bt}"
     );
     emit_report(&msg);
 }
@@ -860,18 +1204,24 @@ fn describe_activity_arg(kind: ActKind, arg: u64) -> String {
     match kind {
         ActKind::FenceWait => format!("fence_val={arg}"),
         ActKind::LockWait => {
-            // If `arg` points to a CriticalSection, check its `owning_thread` (+0x10).
+            // If `arg` points to a CriticalSection, check its `owning_thread` (+0x10)
+            // and only report it if it matches an actual live Windows thread TID
+            // (so 8-byte SRWLOCK neighbors are not misread as an owner TID).
             if let Some(owner) = crate::crash::read_u64(arg.wrapping_add(0x10)) {
                 if owner != 0 && owner < 0x1000_0000 {
-                    let owner_name = crate::thread::find_by_tid(owner as u32)
-                        .and_then(|t| t.name.try_lock().ok().map(|n| n.clone()))
-                        .unwrap_or_default();
-                    return format!("lock=0x{arg:x} owner_tid=0x{owner:x} {owner_name:?}");
+                    if let Some(t) = crate::thread::find_by_tid(owner as u32) {
+                        let owner_name = t.name.try_lock().ok().map(|n| n.clone()).unwrap_or_default();
+                        return format!("lock=0x{arg:x} owner_tid=0x{owner:x} {owner_name:?}");
+                    }
                 }
             }
             format!("lock=0x{arg:x}")
         }
         ActKind::HandleWait => format!("handles={arg}"),
+        ActKind::CondWait => format!("cv=0x{arg:x}"),
+        ActKind::AddrWait => format!("addr=0x{arg:x}"),
+        ActKind::Sleep => format!("ms={arg}"),
+        ActKind::PsoCompile | ActKind::PsoLookup => format!("bytes={arg}"),
         ActKind::FileIo => format!("bytes={arg}"),
         ActKind::ResourceAlloc => format!("bytes={arg}"),
         ActKind::CmdSubmit => format!("cbs={arg}"),
@@ -879,49 +1229,259 @@ fn describe_activity_arg(kind: ActKind, arg: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameClassification {
+    cause: &'static str,
+    uncertainty: Option<String>,
+}
+
+fn classify_frame_hitch(
+    dt_ns: u64,
+    present_ns: u64,
+    s: &FrameSnapshot,
+    pso: &PsoStatsDelta,
+    trace_analysis: Option<&crate::wait_trace::FrameWaitAnalysis>,
+) -> FrameClassification {
+    // Hard invariant: never label a frame PSO_COMPILE unless an actual cold shader/PSO build ran.
+    let actual_cold_compile = pso.any_cold_compile()
+        || (!pso.any_initialized() && (s.prod_pso_compile_calls > 0 || s.pso_compile_calls > 0));
+    let prod_compile_ns = if actual_cold_compile {
+        s.prod_pso_compile_ns
+    } else {
+        0
+    };
+
+    let non_wait_candidates = [
+        (prod_compile_ns, "PSO_COMPILE"),
+        (s.prod_pso_lookup_ns, "PSO_CACHE_LOOKUP"),
+        (s.prod_file_io_ns, "FILE_IO"),
+        (s.prod_res_alloc_ns, "RESOURCE_ALLOC"),
+        (s.prod_cmd_submit_ns, "CMD_SUBMIT"),
+        (present_ns, "PRESENT_DRAWABLE"),
+    ];
+    let (best_non_wait_ns, best_non_wait_label) = non_wait_candidates
+        .into_iter()
+        .max_by_key(|c| c.0)
+        .unwrap_or((0, "CPU_GAME_LOGIC"));
+
+    let prod_untyped_wait_ns = s.prod_untyped_wait_ns();
+    let prod_accum_wait_ns = s
+        .prod_fence_wait_ns
+        .saturating_add(s.prod_cs_flush_ns)
+        .saturating_add(s.prod_lock_wait_ns)
+        .saturating_add(s.prod_sleep_ns)
+        .saturating_add(prod_untyped_wait_ns);
+
+    if let Some(an) = trace_analysis {
+        let traced_wait_ns = an.breakdown.total_wait_ns;
+        let trace_unc = (!an.uncertainty.is_empty()).then(|| an.uncertainty.join("; "));
+        if traced_wait_ns > 0 {
+            if traced_wait_ns.saturating_mul(4) >= dt_ns && traced_wait_ns >= best_non_wait_ns {
+                let cause = if an.breakdown.unresolved_ns.saturating_mul(2) >= traced_wait_ns {
+                    "WAIT_UNRESOLVED"
+                } else {
+                    an.breakdown
+                        .dominant_category()
+                        .map(|(cat, _)| cat.cause_label())
+                        .unwrap_or("WAIT_UNRESOLVED")
+                };
+                return FrameClassification { cause, uncertainty: trace_unc };
+            }
+            if best_non_wait_ns.saturating_mul(4) >= dt_ns {
+                return FrameClassification {
+                    cause: best_non_wait_label,
+                    uncertainty: trace_unc,
+                };
+            }
+            return FrameClassification {
+                cause: "CPU_GAME_LOGIC",
+                uncertainty: trace_unc,
+            };
+        }
+        // Trace was enabled, but recorded 0 producer waits while producer wait accumulators
+        // saw >= 25% of frame time (e.g. ring overflow or untraced host block).
+        if prod_accum_wait_ns.saturating_mul(4) >= dt_ns && prod_accum_wait_ns >= best_non_wait_ns {
+            let mut note = format!(
+                "producer waited {:.1}ms per accumulators but wait_trace captured 0 matching records",
+                prod_accum_wait_ns as f64 / 1e6
+            );
+            if let Some(u) = trace_unc {
+                let _ = write!(note, " ({u})");
+            }
+            return FrameClassification {
+                cause: "WAIT_UNRESOLVED",
+                uncertainty: Some(note),
+            };
+        }
+    }
+
+    // Wait trace disabled (or produced zero wait records): attribute strictly on producer counters.
+    if prod_accum_wait_ns.saturating_mul(4) >= dt_ns && prod_accum_wait_ns >= best_non_wait_ns {
+        let wait_candidates = [
+            (s.prod_fence_wait_ns, "GPU_FENCE_WAIT"),
+            (s.prod_cs_flush_ns, "CS_FLUSH_WAIT"),
+            (s.prod_lock_wait_ns, "LOCK_CONTENTION"),
+            (s.prod_sleep_ns, "WAIT_TIMEOUT"),
+            (prod_untyped_wait_ns, "WAIT_UNRESOLVED"),
+        ];
+        let (_, wait_label) = wait_candidates
+            .into_iter()
+            .max_by_key(|c| c.0)
+            .unwrap_or((0, "WAIT_UNRESOLVED"));
+        let uncertainty = if wait_label == "WAIT_UNRESOLVED" || prod_untyped_wait_ns.saturating_mul(4) >= dt_ns {
+            Some(format!(
+                "producer spent {:.1}ms in handle/cond/addr waits with PORT_WAIT_TRACE=0; signaler unknown",
+                prod_untyped_wait_ns as f64 / 1e6
+            ))
+        } else {
+            None
+        };
+        return FrameClassification { cause: wait_label, uncertainty };
+    }
+
+    if best_non_wait_ns.saturating_mul(4) >= dt_ns {
+        return FrameClassification {
+            cause: best_non_wait_label,
+            uncertainty: None,
+        };
+    }
+
+    // If cold shader/PSO compiles ran in the background (or in a caller that didn't bind
+    // producer pthread yet) and producer was neither waiting nor running another bottleneck:
+    if actual_cold_compile {
+        let bg_compile_ns = s.pso_compile_ns.max(pso.total_compile_ns());
+        if bg_compile_ns.saturating_mul(4) >= dt_ns && LAST_PRESENT_PTHREAD.load(Ordering::Relaxed) == 0 {
+            return FrameClassification {
+                cause: "PSO_COMPILE",
+                uncertainty: None,
+            };
+        }
+    }
+
+    FrameClassification {
+        cause: "CPU_GAME_LOGIC",
+        uncertainty: None,
+    }
+}
+
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn report_frame_hitch_cold(
     frame: u32,
+    t_frame_start_ns: u64,
+    t_frame_end_ns: u64,
     dt_ns: u64,
     ema_ns: u64,
     present_drawable_ns: u64,
     s: &FrameSnapshot,
-    (d_arch, d_mem, d_comp, d_comp_ns): (u64, u64, u64, u64),
+    pso: &PsoStatsDelta,
 ) {
     TOTAL_FRAME_HITCHES.fetch_add(1, Ordering::Relaxed);
+    let trace_analysis = if crate::wait_trace::enabled() {
+        let trace_tid = crate::wait_trace::current_tid_and_role().0;
+        crate::wait_trace::analyze_frame_waits(frame, trace_tid, t_frame_start_ns, t_frame_end_ns)
+    } else {
+        None
+    };
+
+    let class = classify_frame_hitch(dt_ns, present_drawable_ns, s, pso, trace_analysis.as_ref());
+
     let dt_ms = dt_ns as f64 / 1_000_000.0;
     let ema_ms = ema_ns as f64 / 1_000_000.0;
     let spike_ms = dt_ms - ema_ms;
     let present_ms = present_drawable_ns as f64 / 1_000_000.0;
-    let cmd_ms = s.cmd_submit_ns as f64 / 1_000_000.0;
-    let fence_ms = s.fence_wait_ns as f64 / 1_000_000.0;
-    let pso_ms = s.pso_ns.max(d_comp_ns) as f64 / 1_000_000.0;
-    let res_ms = s.res_alloc_ns as f64 / 1_000_000.0;
-    let io_ms = s.file_io_ns as f64 / 1_000_000.0;
-    let lock_ms = s.lock_wait_ns as f64 / 1_000_000.0;
-    let handle_ms = s.handle_wait_ns as f64 / 1_000_000.0;
-    let cause = dominant_cause(dt_ns, present_drawable_ns, s, d_comp_ns);
     let thr = current_thread_summary();
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "[HITCH:FRAME] Frame #{frame} took {dt_ms:.1} ms (baseline {ema_ms:.1} ms, +{spike_ms:.1} ms) cause={cause} on {thr}:"
+        "[HITCH:FRAME] Frame #{frame} took {dt_ms:.1} ms (baseline {ema_ms:.1} ms, +{spike_ms:.1} ms) cause={} on {thr}:",
+        class.cause
     );
     let _ = writeln!(
         out,
-        "  present={present_ms:.1}ms | cmd_submit={cmd_ms:.1}ms ({} cbs) | fence_wait={fence_ms:.1}ms ({} waits) | pso={pso_ms:.1}ms ({} calls: {d_comp} cold, {d_arch} archive, {d_mem} mem) | res_alloc={res_ms:.1}ms ({} res, {:.2} MiB) | file_io={io_ms:.1}ms ({} ops, {:.2} MiB) | lock_wait={lock_ms:.1}ms ({} waits) | handle_wait={handle_ms:.1}ms ({} waits)",
+        "  producer: present={present_ms:.1}ms | cmd_submit={:.1}ms | cs_flush={:.1}ms ({}) | fence_wait={:.1}ms ({}, poll={:.1}ms) | pso_compile={:.1}ms ({} calls) | pso_lookup={:.1}ms ({} calls) | res_alloc={:.1}ms | file_io={:.1}ms | lock_wait={:.1}ms ({}) | handle_wait={:.1}ms ({}) | cond_wait={:.1}ms ({}) | addr_wait={:.1}ms ({}) | sleep={:.1}ms ({})",
+        s.prod_cmd_submit_ns as f64 / 1e6,
+        s.prod_cs_flush_ns as f64 / 1e6,
+        s.prod_cs_flush_calls,
+        s.prod_fence_wait_ns as f64 / 1e6,
+        s.prod_fence_wait_calls,
+        s.prod_fence_poll_pause_ns as f64 / 1e6,
+        s.prod_pso_compile_ns as f64 / 1e6,
+        s.prod_pso_compile_calls,
+        s.prod_pso_lookup_ns as f64 / 1e6,
+        s.prod_pso_lookup_calls,
+        s.prod_res_alloc_ns as f64 / 1e6,
+        s.prod_file_io_ns as f64 / 1e6,
+        s.prod_lock_wait_ns as f64 / 1e6,
+        s.prod_lock_wait_calls,
+        s.prod_handle_wait_ns as f64 / 1e6,
+        s.prod_handle_wait_calls,
+        s.prod_cond_wait_ns as f64 / 1e6,
+        s.prod_cond_wait_calls,
+        s.prod_addr_wait_ns as f64 / 1e6,
+        s.prod_addr_wait_calls,
+        s.prod_sleep_ns as f64 / 1e6,
+        s.prod_sleep_calls,
+    );
+    let pso_compile_all_ms = if pso.any_cold_compile() || (!pso.any_initialized() && s.pso_compile_calls > 0) {
+        s.pso_compile_ns.max(pso.total_compile_ns()) as f64 / 1e6
+    } else {
+        0.0
+    };
+    let pso_lookup_all_ms = s.pso_lookup_ns.max(pso.t2_lookup_ns) as f64 / 1e6;
+    let _ = writeln!(
+        out,
+        "  all_threads: cmd_submit={:.1}ms ({} cbs) | cs_flush={:.1}ms ({}) | fence_wait={:.1}ms ({}, poll={:.1}ms) | pso_compile={pso_compile_all_ms:.1}ms ({} calls: t1={}, t2={}) | pso_lookup={pso_lookup_all_ms:.1}ms ({} calls: t1_disk={}, t1_mem={}, t2_arch={}, t2_mem={}) | res_alloc={:.1}ms ({} res, {:.2} MiB) | file_io={:.1}ms ({} ops, {:.2} MiB) | lock_wait={:.1}ms ({}) | handle_wait={:.1}ms ({}) | cond_wait={:.1}ms ({}) | addr_wait={:.1}ms ({}) | sleep={:.1}ms ({})",
+        s.cmd_submit_ns as f64 / 1e6,
         s.cmd_submit_cbs,
+        s.cs_flush_ns as f64 / 1e6,
+        s.cs_flush_calls,
+        s.fence_wait_ns as f64 / 1e6,
         s.fence_wait_calls,
-        s.pso_calls,
+        s.fence_poll_pause_ns as f64 / 1e6,
+        s.pso_compile_calls,
+        pso.t1_compiles,
+        pso.t2_compiles,
+        s.pso_lookup_calls,
+        pso.t1_disk_hits,
+        pso.t1_mem_hits,
+        pso.t2_archive_hits,
+        pso.t2_mem_hits,
+        s.res_alloc_ns as f64 / 1e6,
         s.res_alloc_count,
         s.res_alloc_bytes as f64 / (1024.0 * 1024.0),
+        s.file_io_ns as f64 / 1e6,
         s.file_io_calls,
         s.file_io_bytes as f64 / (1024.0 * 1024.0),
+        s.lock_wait_ns as f64 / 1e6,
         s.lock_wait_calls,
+        s.handle_wait_ns as f64 / 1e6,
         s.handle_wait_calls,
+        s.cond_wait_ns as f64 / 1e6,
+        s.cond_wait_calls,
+        s.addr_wait_ns as f64 / 1e6,
+        s.addr_wait_calls,
+        s.sleep_ns as f64 / 1e6,
+        s.sleep_calls,
     );
+    if let Some(ref unc) = class.uncertainty {
+        let _ = writeln!(out, "  uncertainty: {unc}");
+    }
+    if let Some(ref an) = trace_analysis {
+        out.push_str(&crate::wait_trace::format_analysis_report(an));
+        if crate::wait_trace::jsonl_output_path().is_some() {
+            let line = crate::wait_trace::format_analysis_jsonl(
+                class.cause,
+                dt_ns,
+                ema_ns,
+                present_drawable_ns,
+                an,
+            );
+            emit_wait_trace_jsonl(&line);
+        }
+    }
 
     // Also list any concurrent threads that are mid-activity right now.
     let now = now_ns();
@@ -931,25 +1491,6 @@ fn report_frame_hitch_cold(
     }
     append_cpu_frame_report(&mut out);
     emit_report(&out);
-}
-
-fn dominant_cause(dt_ns: u64, present_ns: u64, s: &FrameSnapshot, pso_compile_ns: u64) -> &'static str {
-    let pso = s.pso_ns.max(pso_compile_ns);
-    let candidates = [
-        (pso, "PSO_COMPILE"),
-        (s.file_io_ns, "FILE_IO"),
-        (s.fence_wait_ns, "GPU_FENCE_WAIT"),
-        (s.lock_wait_ns, "LOCK_CONTENTION"),
-        (s.res_alloc_ns, "RESOURCE_ALLOC"),
-        (s.cmd_submit_ns, "CMD_SUBMIT"),
-        (present_ns, "PRESENT_DRAWABLE"),
-    ];
-    let (best_ns, label) = candidates.into_iter().max_by_key(|c| c.0).unwrap_or((0, "CPU_GAME_LOGIC"));
-    if best_ns * 4 >= dt_ns {
-        label
-    } else {
-        "CPU_GAME_LOGIC"
-    }
 }
 
 fn active_threads_summary(now_ns: u64) -> String {
@@ -964,11 +1505,21 @@ fn active_threads_summary(now_ns: u64) -> String {
         let dur_ms = now_ns.saturating_sub(start) as f64 / 1_000_000.0;
         let tid = t.tid.load(Ordering::Relaxed);
         let name = t.name.try_lock().map(|n| n.clone()).unwrap_or_default();
-        parts.push(format!(
-            "0x{tid:x} {name:?} in {}({}, {dur_ms:.1}ms)",
-            k.label(),
-            describe_activity_arg(k, arg)
-        ));
+        let prio = t.priority.load(Ordering::Relaxed);
+        let qos = crate::thread::sched::qos_label_for_thread(&t);
+        if qos.is_empty() {
+            parts.push(format!(
+                "0x{tid:x} {name:?} [p={prio}] in {}({}, {dur_ms:.1}ms)",
+                k.label(),
+                describe_activity_arg(k, arg)
+            ));
+        } else {
+            parts.push(format!(
+                "0x{tid:x} {name:?} [p={prio}/{qos}] in {}({}, {dur_ms:.1}ms)",
+                k.label(),
+                describe_activity_arg(k, arg)
+            ));
+        }
     }
     parts.join(", ")
 }
@@ -1118,13 +1669,49 @@ fn report_live_stall(frame: u32, stall_ns: u64, now: u64) {
         let interesting = (render_tid != 0 && tid == render_tid)
             || (frame == 0 && hb_tid != 0 && tid == hb_tid)
             || (lock_owner_tid != 0 && tid == lock_owner_tid)
-            || (frame == 0 && matches!(kind, ActKind::LockWait | ActKind::HandleWait))
+            || (frame == 0
+                && matches!(
+                    kind,
+                    ActKind::LockWait | ActKind::HandleWait | ActKind::CondWait | ActKind::AddrWait
+                ))
             || matches!(
                 kind,
-                ActKind::Present | ActKind::CmdSubmit | ActKind::PsoCompile | ActKind::ResourceAlloc | ActKind::FileIo
+                ActKind::Present
+                    | ActKind::CmdSubmit
+                    | ActKind::PsoCompile
+                    | ActKind::PsoLookup
+                    | ActKind::ResourceAlloc
+                    | ActKind::FileIo
             );
         if interesting && pt != 0 && pt != self_pt && to_snapshot.len() < 6 {
             to_snapshot.push((format!("thread 0x{tid:x} {name:?} ({})", kind.label()), pt));
+        }
+    }
+
+    if crate::wait_trace::enabled() {
+        let primary_tid = if frame > 0 { render_tid } else { hb_tid };
+        if let Some(line) = crate::wait_trace::format_active_wait_for_stall(primary_tid, now) {
+            let _ = writeln!(out, "{line}");
+        }
+        let mut extra = 0usize;
+        for t in &threads {
+            if extra >= 4 {
+                break;
+            }
+            let tid = t.tid.load(Ordering::Relaxed) as u32;
+            if tid == 0 || tid == primary_tid {
+                continue;
+            }
+            let kind = ActKind::from_u8(t.act_kind.load(Ordering::Acquire));
+            if matches!(
+                kind,
+                ActKind::HandleWait | ActKind::CondWait | ActKind::AddrWait | ActKind::LockWait | ActKind::FenceWait
+            ) {
+                if let Some(line) = crate::wait_trace::format_active_wait_for_stall(tid, now) {
+                    let _ = writeln!(out, "{line}");
+                    extra += 1;
+                }
+            }
         }
     }
 
@@ -1235,16 +1822,182 @@ mod tests {
     #[test]
     fn dominant_cause_identifies_bottleneck() {
         let mut s = FrameSnapshot::default();
-        s.pso_ns = 60_000_000;
-        s.file_io_ns = 5_000_000;
-        assert_eq!(dominant_cause(75_000_000, 2_000_000, &s, 0), "PSO_COMPILE");
+        let mut pso = PsoStatsDelta::default();
+        s.prod_pso_compile_ns = 60_000_000;
+        s.prod_pso_compile_calls = 1;
+        s.pso_compile_ns = 60_000_000;
+        s.pso_compile_calls = 1;
+        s.prod_file_io_ns = 5_000_000;
+        pso.t2_initialized = true;
+        pso.t2_compiles = 1;
+        pso.t2_compile_ns = 60_000_000;
+        assert_eq!(
+            classify_frame_hitch(75_000_000, 2_000_000, &s, &pso, None).cause,
+            "PSO_COMPILE"
+        );
 
-        s.pso_ns = 0;
-        s.file_io_ns = 45_000_000;
-        assert_eq!(dominant_cause(60_000_000, 1_000_000, &s, 0), "FILE_IO");
+        s = FrameSnapshot::default();
+        pso = PsoStatsDelta::default();
+        s.prod_file_io_ns = 45_000_000;
+        assert_eq!(
+            classify_frame_hitch(60_000_000, 1_000_000, &s, &pso, None).cause,
+            "FILE_IO"
+        );
 
-        s.file_io_ns = 1_000_000;
-        assert_eq!(dominant_cause(60_000_000, 1_000_000, &s, 0), "CPU_GAME_LOGIC");
+        s.prod_file_io_ns = 1_000_000;
+        assert_eq!(
+            classify_frame_hitch(60_000_000, 1_000_000, &s, &pso, None).cause,
+            "CPU_GAME_LOGIC"
+        );
+    }
+
+    #[test]
+    fn warm_hit_only_pso_frame_is_never_labeled_pso_compile() {
+        // Reproduces Frame #19: 1,554 memory hits, 0 cold compiles, 0 archive hits,
+        // 82.5 ms cumulative lookup time.
+        let mut pso = PsoStatsDelta::default();
+        pso.t1_initialized = true;
+        pso.t2_initialized = true;
+        pso.t2_mem_hits = 1554;
+        pso.t2_lookup_ns = 82_500_000;
+
+        // Case 1: warm hits ran on the frame producer itself -> PSO_CACHE_LOOKUP, never PSO_COMPILE.
+        let mut s = FrameSnapshot::default();
+        s.pso_lookup_ns = 82_500_000;
+        s.pso_lookup_calls = 1554;
+        s.prod_pso_lookup_ns = 82_500_000;
+        s.prod_pso_lookup_calls = 1554;
+        let cls = classify_frame_hitch(100_000_000, 100_000, &s, &pso, None);
+        assert_eq!(cls.cause, "PSO_CACHE_LOOKUP");
+        assert_ne!(cls.cause, "PSO_COMPILE");
+
+        // Case 2: warm hits ran only on background pipeline worker threads while the frame
+        // producer blocked in HandleWait -> WAIT_UNRESOLVED (trace off), never PSO_COMPILE
+        // and never CPU_GAME_LOGIC.
+        let mut bg = FrameSnapshot::default();
+        bg.pso_lookup_ns = 82_500_000;
+        bg.pso_lookup_calls = 1554;
+        bg.handle_wait_ns = 2_579_400_000;
+        bg.handle_wait_calls = 350;
+        bg.prod_handle_wait_ns = 95_000_000;
+        bg.prod_handle_wait_calls = 3;
+        let cls2 = classify_frame_hitch(122_960_000, 40_000, &bg, &pso, None);
+        assert_eq!(cls2.cause, "WAIT_UNRESOLVED");
+        assert!(
+            cls2.uncertainty.as_deref().is_some_and(|u| u.contains("PORT_WAIT_TRACE=0")),
+            "expected explicit uncertainty when trace is off, got {:?}",
+            cls2.uncertainty
+        );
+    }
+
+    #[test]
+    fn parallel_background_handle_waits_do_not_corrupt_unblocked_producer() {
+        // Background threads accumulated 2,500 ms of idle handle waits while the producer
+        // itself waited 0 ms and spent the frame in CPU logic.
+        let mut s = FrameSnapshot::default();
+        s.handle_wait_ns = 2_500_000_000;
+        s.handle_wait_calls = 400;
+        let pso = PsoStatsDelta::default();
+        let cls = classify_frame_hitch(80_000_000, 100_000, &s, &pso, None);
+        assert_eq!(cls.cause, "CPU_GAME_LOGIC");
+        assert!(cls.uncertainty.is_none());
+    }
+
+    #[test]
+    fn traced_producer_wait_resolves_swapchain_latency_and_condvar_causes() {
+        let prev = crate::wait_trace::set_enabled(true);
+        crate::wait_trace::reset_for_test();
+        let prod_tid = crate::wait_trace::current_tid_and_role().0;
+
+        // Simulate a frame producer blocked on a DXGI SwapchainLatency semaphore.
+        let sem = std::sync::Arc::new(crate::handles::Semaphore::new(0, 4, None));
+        let sc_id = 77u64;
+        crate::wait_trace::register_obj_meta(
+            sem.obj_id(),
+            crate::wait_trace::ObjMeta::SwapchainLatency(sc_id),
+        );
+        let t0 = now_ns();
+        crate::wait_trace::record_queue_op(
+            crate::wait_trace::QueueSubKind::PresentSubmit,
+            0,
+            sc_id,
+            1234,
+        );
+        let sem_c = std::sync::Arc::clone(&sem);
+        let th = std::thread::Builder::new()
+            .name("port.mtl.shared_event_listener".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                sem_c.release_with_context(
+                    1,
+                    crate::wait_trace::SignalContext::swapchain_latency(sc_id, 1234),
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            sem.wait_single_fast(Some(Duration::from_secs(2))),
+            crate::handles::WaitResult::Object(0)
+        );
+        th.join().unwrap();
+        let t1 = now_ns();
+        let dt_ns = t1.saturating_sub(t0);
+
+        let an = crate::wait_trace::analyze_frame_waits(500, prod_tid, t0, t1).expect("analysis");
+        let s = FrameSnapshot::default();
+        let pso = PsoStatsDelta::default();
+        let cls = classify_frame_hitch(dt_ns, 50_000, &s, &pso, Some(&an));
+        assert_eq!(cls.cause, "SWAPCHAIN_LATENCY_WAIT");
+
+        // Also test ConditionVariable direct wake -> WAIT_DEPENDENCY.
+        let mut srw_word: usize = 0;
+        let mut cv_word: usize = 0;
+        unsafe {
+            crate::sync::InitializeSRWLock((&mut srw_word as *mut usize).cast());
+            crate::sync::InitializeConditionVariable((&mut cv_word as *mut usize).cast());
+        }
+        let srw_addr = &mut srw_word as *mut usize as usize;
+        let cv_addr = &mut cv_word as *mut usize as usize;
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_c = std::sync::Arc::clone(&ready);
+        let t2 = now_ns();
+        let th2 = std::thread::Builder::new()
+            .name("worker-cv-producer".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                unsafe {
+                    crate::sync::AcquireSRWLockExclusive(srw_addr as *mut std::ffi::c_void);
+                    ready_c.store(true, Ordering::Release);
+                    crate::sync::WakeConditionVariable(cv_addr as *mut std::ffi::c_void);
+                    crate::sync::ReleaseSRWLockExclusive(srw_addr as *mut std::ffi::c_void);
+                }
+            })
+            .unwrap();
+        unsafe {
+            crate::sync::AcquireSRWLockExclusive(srw_addr as *mut std::ffi::c_void);
+            while !ready.load(Ordering::Acquire) {
+                assert_eq!(
+                    crate::sync::SleepConditionVariableSRW(
+                        cv_addr as *mut std::ffi::c_void,
+                        srw_addr as *mut std::ffi::c_void,
+                        2000,
+                        0,
+                    ),
+                    crate::types::TRUE
+                );
+            }
+            crate::sync::ReleaseSRWLockExclusive(srw_addr as *mut std::ffi::c_void);
+        }
+        th2.join().unwrap();
+        let t3 = now_ns();
+        let an2 = crate::wait_trace::analyze_frame_waits(501, prod_tid, t2, t3).expect("cv analysis");
+        assert!(!an2.chains.is_empty());
+        assert_eq!(an2.chains[0].hops[0].obj_kind, crate::wait_trace::WaitObjKind::CondVar);
+        assert!(an2.chains[0].hops[0].waker.is_some());
+        let cls2 = classify_frame_hitch(t3.saturating_sub(t2), 50_000, &s, &pso, Some(&an2));
+        assert_eq!(cls2.cause, "WAIT_DEPENDENCY");
+
+        crate::wait_trace::reset_for_test();
+        crate::wait_trace::set_enabled(prev);
     }
 
     #[test]
