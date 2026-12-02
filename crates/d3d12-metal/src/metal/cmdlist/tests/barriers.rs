@@ -59,6 +59,7 @@ fn clear_overlap_exact_prevents_fragment_reinjection_in_post_clear_compute_and_o
     let cs_skinning_like = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
@@ -610,6 +611,7 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     let cs_buf_only = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso.clone(),
         rs: cs_base.rs.clone(),
         threadgroup: cs_base.threadgroup,
@@ -630,6 +632,7 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     let cs_tex_reader = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
@@ -704,10 +707,10 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     );
     let ds_pass1 = test_texture(4, 4, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
     let ds_pass2 = test_texture(4, 4, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
-    let pre_vb = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let out_buf0 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let out_skin = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let out_simul = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let pre_vb = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let out_buf0 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let out_skin = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let out_simul = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_skin = test_buffer(256, heap_type::READBACK, 0);
     let rb_simul = test_buffer(256, heap_type::READBACK, 0);
     let rb_d1 = test_buffer(256 * 4, heap_type::READBACK, 0);
@@ -1223,6 +1226,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_msc = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso.clone(),
         rs: base.rs.clone(),
         threadgroup: base.threadgroup,
@@ -1238,6 +1242,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_sm66_buf_rw = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso.clone(),
         rs: base.rs.clone(),
         threadgroup: base.threadgroup,
@@ -1261,6 +1266,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_sm66_tex_rw = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso.clone(),
         rs: base.rs.clone(),
         threadgroup: base.threadgroup,
@@ -1284,6 +1290,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_sm66_buf_ro = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso,
         rs: base.rs,
         threadgroup: base.threadgroup,
@@ -2648,7 +2655,7 @@ fn split_res_soft_sync_defers_generic_read_and_kept_uav_while_keeping_common_tex
     let tex_cs = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let ds1 = test_texture(4, 4, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
     let ds2 = test_texture(4, 4, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
-    let buf_uav = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let buf_uav = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_b = test_buffer(256 * 4, heap_type::READBACK, 0);
     for r in [&tex_a, &tex_b, &tex_mid, &tex_common, &tex_cs, &ds1, &ds2, &buf_uav] {
         r.register_ptr();
@@ -2777,6 +2784,7 @@ fn split_res_soft_sync_defers_generic_read_and_kept_uav_while_keeping_common_tex
     let cs_pso = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
@@ -2926,8 +2934,8 @@ fn cs_uav_producer_exact_narrows_uav_transitions_and_preserves_gfx_and_passthrou
     let rt_a = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let rt_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let rt_c = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
-    let uav_buf1 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_buf2 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf1 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf2 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_uav1 = test_buffer(256, heap_type::READBACK, 0);
     let rb_rta = test_buffer(256 * 4, heap_type::READBACK, 0);
     for r in [&tex_srv, &rt_a, &rt_b, &rt_c, &uav_buf1, &uav_buf2] {

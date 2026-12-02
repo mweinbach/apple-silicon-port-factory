@@ -295,6 +295,10 @@ pub unsafe fn create_for_d3d11(
     }
     let initial_cs = sc.color_space;
     let id = crate::dxgi::next_swapchain_id();
+    crate::wait_trace::register_obj_meta(
+        latency.obj_id(),
+        crate::wait_trace::ObjMeta::SwapchainLatency(id),
+    );
     let o = Obj::new(D3d11SwapChain {
         id,
         device,
@@ -377,16 +381,30 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     let fstats = s.device.take_frame_stats();
     let mut st = s.st.lock().unwrap();
     let present_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Present, sync as u64);
-    let res = st.sc.present(sync);
+    let res = st.sc.present_detailed(sync);
     let present_ns = present_scope.elapsed_ns();
     drop(present_scope);
     match res {
-        Ok(v) => {
+        Ok(pr) => {
+            let v = pr.timeline_value;
+            let captured = pr.captured;
             st.occluded_logged = false;
             st.present_refresh = crate::dxgi::adapter::record_present();
             let sem = st.latency.clone();
+            let sc_id = s.id;
+            if crate::wait_trace::enabled() {
+                crate::wait_trace::record_queue_op(
+                    crate::wait_trace::QueueSubKind::PresentSubmit,
+                    0,
+                    sc_id,
+                    v,
+                );
+            }
             st.sc.queue.timeline.on_completion(v, Box::new(move || {
-                sem.release(1);
+                sem.release_with_context(
+                    1,
+                    crate::wait_trace::SignalContext::swapchain_latency(sc_id, v),
+                );
             }));
             // Rotate `buffers[0]` to point at the newly active backbuffer so D3D11
             // apps keeping a single RTV over `GetBuffer(0)` render into the next buffer.
@@ -413,15 +431,18 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             if n == 120 || n % 600 == 0 {
                 d3d12_metal::metal::pipeline::flush_pso_cache();
             }
-            if d3d12_metal::metal::passtiming::enabled() {
+            if d3d12_metal::metal::passtiming::enabled()
+                || d3d12_metal::metal::pipeline::lifecycle::enabled()
+            {
                 d3d12_metal::metal::passtiming::frame_mark();
             }
             drop(st);
-            crate::present::on_present_with_sync(
+            crate::present::on_present_with_sync_and_capture(
                 crate::present::PresentApi::D3d11,
                 s.hwnd,
                 present_ns,
                 sync,
+                captured,
             );
             S_OK
         }

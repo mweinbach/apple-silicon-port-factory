@@ -514,14 +514,23 @@ pub(super) unsafe fn bg_build(pool: &mut WorkerCaches, job: BgJob, qos: u32) {
         if evicted != 0 { format!("; {evicted} cache(s) of other keys removed") } else { String::new() }
     );
     if install {
-        install_image(
+        if let Some(inst) = install_image(
             &name,
             base,
             size,
             img,
             if verify_mode() != 0 { Verify::All } else { Verify::None },
             false,
-        );
+        ) {
+            super::runtime::set_module_identity(
+                inst.mi,
+                super::pc_map::AotModuleIdentity::from_key(
+                    &name,
+                    &key,
+                    super::format::FORMAT_VERSION,
+                ),
+            );
+        }
     }
 }
 

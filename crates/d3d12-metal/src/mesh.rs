@@ -20,7 +20,7 @@
 //! * The payload is capped at 16 KB on both APIs.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::root_signature::RootSignature;
@@ -32,10 +32,14 @@ use objc2_metal::*;
 
 use crate::metal::indirect::{KernelPatch, MAX_PATCHES};
 use crate::metal::indirect_icb::{MtlComputePso, MtlIcb};
+use crate::metal::passtiming::{
+    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+};
+use crate::metal::pipeline::lifecycle::{self, PipelineBuildReason};
 use crate::metal::pipeline::{
     compile, depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
-    mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache, shader_function_descriptor_with_tbuf,
-    MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
+    mix_tbuf_cache_key, needs_tbuf_spec_tracker, next_pso_uid, pso_cache,
+    shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
 use crate::state::{BlendDesc, BlendState, DepthStencilState, RasterState};
 
@@ -93,6 +97,7 @@ struct MeshTbufSpec {
     ps_has_fc: bool,
     base_primary_key: u128,
     base_icb_key: u128,
+    base_contrib: ContributorKey,
     spec_read: AtomicU64,
     spec_write: AtomicU64,
     spec_gen: AtomicU64,
@@ -113,9 +118,12 @@ unsafe impl Send for MeshTbufSpec {}
 unsafe impl Sync for MeshTbufSpec {}
 
 pub struct MeshPipeline {
+    pub(crate) uid: u64,
+    pub(crate) contrib_id: AtomicU32,
+    pub(crate) icb_contrib_id: AtomicU32,
     pub pso: Retained<MtlRenderPipeline>,
     /// Retained descriptor + archive key for lazy ICB-capable compilation ([`Self::icb_pso`]).
-    icb_desc: Option<(SendMeshIcbDesc, u128)>,
+    icb_desc: Option<(SendMeshIcbDesc, u128, ContributorKey)>,
     icb_pso: OnceLock<Result<Retained<MtlRenderPipeline>, String>>,
     tbuf_spec: Option<Arc<MeshTbufSpec>>,
     pub rs: Arc<RootSignature>,
@@ -185,6 +193,17 @@ fn mtl_size(t: [u32; 3]) -> MTLSize {
 }
 
 impl MeshPipeline {
+    #[inline(always)]
+    pub(crate) fn active_contrib_id(&self) -> u32 {
+        self.contrib_id.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn active_icb_contrib_id(&self) -> u32 {
+        let id = self.icb_contrib_id.load(Ordering::Relaxed);
+        if id != 0 { id } else { self.contrib_id.load(Ordering::Relaxed) }
+    }
+
     pub fn new(rs: Arc<RootSignature>, d: &MeshDesc, label: &str) -> Result<MeshPipeline, String> {
         Self::new_with_all_opts(
             rs,
@@ -214,6 +233,124 @@ impl MeshPipeline {
         let rs_for_manifest = rs.clone();
         let out = Self::new_in_cache(pso_cache()?, rs, d, label, immut_opt, pso_opt_v2)?;
         crate::metal::pso_manifest::note_mesh(&rs_for_manifest, d, immut_opt, pso_opt_v2);
+        Ok(out)
+    }
+
+    fn mesh_pso_base_cache_key(
+        amp_key: Option<u128>,
+        mesh_key: u128,
+        pixel_key: Option<u128>,
+        blend: crate::state::BlendState,
+        d: &MeshDesc,
+        payload_bytes: u32,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> u128 {
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal mesh pso v2");
+        if let Some(a) = amp_key {
+            key.u128(a);
+        }
+        key.u128(mesh_key);
+        if let Some(p) = pixel_key {
+            key.u128(p);
+        }
+        crate::metal::pipeline::RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, payload_bytes)
+            .write_to(&mut key);
+        let mut pso_key = key.finish();
+        if immut_opt {
+            pso_key ^= crate::metal::pipeline::IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            pso_key ^= crate::metal::pipeline::SHADER_PSO_OPT_V2_SALT;
+        }
+        pso_key
+    }
+
+    /// Computes the exact `PipelineCache` render key(s) for a portable mesh recipe without
+    /// creating any Metal libraries or pipelines. Call inside `run_cache_only`.
+    pub(crate) fn expected_cache_keys(
+        rs: &RootSignature,
+        d: &MeshDesc,
+        with_icb: bool,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<Vec<u128>, String> {
+        let (blend, _mtl_rtvs, _rtv_count) =
+            crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let amplification = d
+            .amplification
+            .map(|b| compile(ShaderStage::Amplification, b, rs, &CompileOptions::default()))
+            .transpose()?;
+        let mesh = compile(ShaderStage::Mesh, d.mesh, rs, &CompileOptions::default())?;
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full = if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let pixel = d.pixel.map(|b| compile(ShaderStage::Fragment, b, rs, &ps_opts)).transpose()?;
+        let (mesh_threads, mesh_payload) = match mesh.reflection.info {
+            StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => {
+                (threadgroup_size, max_payload_size_in_bytes)
+            }
+            ref other => return Err(format!("mesh shader without mesh reflection: {other:?}")),
+        };
+        let (object_threads, payload_bytes) = match amplification.as_ref().map(|a| &a.reflection.info) {
+            None => (None, 0),
+            Some(StageInfo::Amplification { threadgroup_size, max_payload_size_in_bytes }) => {
+                (Some(*threadgroup_size), (*max_payload_size_in_bytes).max(mesh_payload))
+            }
+            Some(other) => {
+                return Err(format!("amplification shader without amplification reflection: {other:?}"));
+            }
+        };
+        if payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(format!("payload of {payload_bytes} bytes exceeds {MAX_PAYLOAD_BYTES}"));
+        }
+        if product(mesh_threads) == 0 || object_threads.is_some_and(|t| product(t) == 0) {
+            return Err(format!("empty threadgroup (AS {object_threads:?}, MS {mesh_threads:?})"));
+        }
+        let (as_r, as_w) = amplification
+            .as_ref()
+            .map_or((false, false), |a| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&a.reflection));
+        let (ms_r, ms_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&mesh.reflection);
+        let (ps_r, ps_w) = pixel
+            .as_ref()
+            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
+        let has_tbuf_r = as_r || ms_r || ps_r;
+        let has_tbuf_w = as_w || ms_w || ps_w;
+        let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
+
+        let pso_key = Self::mesh_pso_base_cache_key(
+            amplification.as_ref().map(|a| a.key),
+            mesh.key,
+            pixel.as_ref().map(|p| p.key),
+            blend,
+            d,
+            payload_bytes,
+            immut_opt,
+            pso_opt_v2,
+        );
+        let mut out = Vec::with_capacity(if with_icb && immut_opt { 2 } else { 1 });
+        out.push(mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
+        if with_icb && immut_opt {
+            let icb_immut_false = Self::mesh_pso_base_cache_key(
+                amplification.as_ref().map(|a| a.key),
+                mesh.key,
+                pixel.as_ref().map(|p| p.key),
+                blend,
+                d,
+                payload_bytes,
+                false,
+                pso_opt_v2,
+            );
+            out.push(mix_tbuf_cache_key(
+                icb_immut_false,
+                has_tbuf_r,
+                has_tbuf_w,
+                init_r,
+                init_w,
+            ));
+        }
         Ok(out)
     }
 
@@ -334,31 +471,74 @@ impl MeshPipeline {
             desc
         };
 
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal mesh pso v2");
-        if let Some(a) = &amplification {
-            key.u128(a.key);
-        }
-        key.u128(mesh.key);
-        if let Some(p) = &pixel {
-            key.u128(p.key);
-        }
-        crate::metal::pipeline::RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, payload_bytes)
-            .write_to(&mut key);
-        let mut pso_key = key.finish();
-        if immut_opt {
-            pso_key ^= crate::metal::pipeline::IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            pso_key ^= crate::metal::pipeline::SHADER_PSO_OPT_V2_SALT;
-        }
+        let pso_key = Self::mesh_pso_base_cache_key(
+            amplification.as_ref().map(|a| a.key),
+            mesh.key,
+            pixel.as_ref().map(|p| p.key),
+            blend,
+            d,
+            payload_bytes,
+            immut_opt,
+            pso_opt_v2,
+        );
 
         let desc = build_desc(false);
         let icb_base_key = pso_key ^ MESH_ICB_PSO_KEY_SALT;
         let primary_key =
             mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let pso = cache
-            .render_pipeline(Some(primary_key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = cache
+            .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("mesh render pipeline: {e}"))?;
+        let uid = next_pso_uid();
+        let portable_recipe_key =
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
+                crate::metal::pso_manifest::mesh_recipe_key(&rs, d, false, immut_opt, pso_opt_v2)
+            });
+        let shader_key = mesh.key as u64
+            ^ pixel.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1))
+            ^ amplification.as_ref().map_or(0, |s| (s.key as u64).rotate_left(2));
+        let contrib_key = ContributorKey {
+            shader_key,
+            tag: None,
+            pso_kind: "mesh",
+            pso_uid: uid,
+            portable_recipe_key,
+            base_device_key: Some(pso_key),
+            device_key: Some(primary_key),
+            stages: PipelineStageKeys {
+                as_: amplification.as_ref().map(|a| a.key),
+                ms: Some(mesh.key),
+                ps: pixel.as_ref().map(|p| p.key),
+                ..Default::default()
+            },
+            variant: PipelineVariantInputs {
+                tbuf_has_read: has_tbuf_r,
+                tbuf_has_write: has_tbuf_w,
+                tbuf_read_volatile: read_vol,
+                tbuf_write_volatile: write_vol,
+                tbuf_read_mask: init_r,
+                tbuf_write_mask: init_w,
+                tbuf_spec_gen: 0,
+                icb_enabled: false,
+                lazy_icb: true,
+                pin_tg: false,
+                threadgroup: mesh_threads,
+                immut_opt,
+                pso_opt_v2,
+                null_ps_elided: false,
+                sched_salt: 0,
+            },
+        };
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key.clone(),
+            PipelineBuildReason::Create,
+            build_meta,
+        );
         let (icb_desc, tbuf_spec) =
             if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
                 (
@@ -373,6 +553,7 @@ impl MeshPipeline {
                         ps_has_fc: ps_r || ps_w,
                         base_primary_key: pso_key,
                         base_icb_key: icb_base_key,
+                        base_contrib: contrib_key,
                         spec_read: AtomicU64::new(init_r),
                         spec_write: AtomicU64::new(init_w),
                         spec_gen: AtomicU64::new(0),
@@ -401,7 +582,11 @@ impl MeshPipeline {
             } else {
                 let icb_key =
                     mix_tbuf_cache_key(icb_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-                (Some((SendMeshIcbDesc(build_desc(true)), icb_key)), None)
+                let mut icb_contrib = contrib_key;
+                icb_contrib.base_device_key = Some(icb_base_key);
+                icb_contrib.device_key = Some(icb_key);
+                icb_contrib.variant.icb_enabled = true;
+                (Some((SendMeshIcbDesc(build_desc(true)), icb_key, icb_contrib)), None)
             };
         let ms_sum = crate::metal::pipeline::ShaderStageSummary::new(d.mesh, &mesh, &rs);
         let as_sum = amplification
@@ -495,6 +680,9 @@ impl MeshPipeline {
         let ps_plans = ps_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
         let ds = if d.dsv_format == 0 { DepthStencilState::without_depth_stencil() } else { d.depth_stencil };
         Ok(MeshPipeline {
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
+            icb_contrib_id: AtomicU32::new(0),
             pre_raster_reads,
             writes_uav,
             sm66_pre_raster_reads,
@@ -679,10 +867,28 @@ impl MeshPipeline {
         self.apply_tbuf_function_descriptors(spec, &desc, eff_r, eff_w);
         let base = if for_icb { spec.base_icb_key } else { spec.base_primary_key };
         let key = mix_tbuf_cache_key(base, spec.has_read, spec.has_write, eff_r, eff_w);
-        let new_pso = pso_cache()?
-            .render_pipeline(Some(key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (new_pso, build_meta) = pso_cache()?
+            .render_pipeline_with_meta(Some(key), &desc)
             .map_err(|e| format!("mesh render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
         if for_icb {
+            let first_icb = !spec.has_icb_override.load(Ordering::Acquire);
+            let mut variant_key = spec.base_contrib.clone();
+            variant_key.base_device_key = Some(spec.base_icb_key);
+            variant_key.device_key = Some(key);
+            variant_key.variant.icb_enabled = true;
+            variant_key.variant.tbuf_read_mask = eff_r;
+            variant_key.variant.tbuf_write_mask = eff_w;
+            let new_cid = intern_pipeline_contributor(&variant_key);
+            self.icb_contrib_id.store(new_cid, Ordering::Release);
+            lifecycle::finish_build(
+                build_tok,
+                self.uid,
+                new_cid,
+                variant_key,
+                if first_icb { PipelineBuildReason::LazyIcb } else { PipelineBuildReason::TbufRespec },
+                build_meta,
+            );
             let prev = spec.override_icb_pso.write().unwrap().replace(new_pso.clone());
             if let Some(old) = prev {
                 spec.retired.lock().unwrap().push(old);
@@ -693,6 +899,21 @@ impl MeshPipeline {
             Ok((PsoRef::Owned(new_pso), 0))
         } else {
             let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
+            let mut variant_key = spec.base_contrib.clone();
+            variant_key.device_key = Some(key);
+            variant_key.variant.tbuf_read_mask = eff_r;
+            variant_key.variant.tbuf_write_mask = eff_w;
+            variant_key.variant.tbuf_spec_gen = next_gen;
+            let new_cid = intern_pipeline_contributor(&variant_key);
+            self.contrib_id.store(new_cid, Ordering::Release);
+            lifecycle::finish_build(
+                build_tok,
+                self.uid,
+                new_cid,
+                variant_key,
+                PipelineBuildReason::TbufRespec,
+                build_meta,
+            );
             let prev = spec.override_pso.write().unwrap().replace((new_pso.clone(), next_gen));
             if let Some((old, _)) = prev {
                 spec.retired.lock().unwrap().push(old);
@@ -732,9 +953,26 @@ impl MeshPipeline {
                         eff_r,
                         eff_w,
                     );
-                    let pso = pso_cache()?
-                        .render_pipeline(Some(key), &desc)
+                    let build_tok = lifecycle::begin_build();
+                    let (pso, build_meta) = pso_cache()?
+                        .render_pipeline_with_meta(Some(key), &desc)
                         .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+                    let mut variant_key = spec.base_contrib.clone();
+                    variant_key.base_device_key = Some(spec.base_icb_key);
+                    variant_key.device_key = Some(key);
+                    variant_key.variant.icb_enabled = true;
+                    variant_key.variant.tbuf_read_mask = eff_r;
+                    variant_key.variant.tbuf_write_mask = eff_w;
+                    let new_cid = intern_pipeline_contributor(&variant_key);
+                    self.icb_contrib_id.store(new_cid, Ordering::Release);
+                    lifecycle::finish_build(
+                        build_tok,
+                        self.uid,
+                        new_cid,
+                        variant_key,
+                        PipelineBuildReason::LazyIcb,
+                        build_meta,
+                    );
                     if !spec.has_icb_override.load(Ordering::Acquire) {
                         *spec.override_icb_pso.write().unwrap() = Some(pso.clone());
                         spec.icb_spec_read.store(eff_r, Ordering::Release);
@@ -747,13 +985,25 @@ impl MeshPipeline {
                 .map_err(|e| e.clone());
         }
         let res = self.icb_pso.get_or_init(|| {
-            let (desc, key) = self
+            let (desc, key, icb_contrib) = self
                 .icb_desc
                 .as_ref()
                 .ok_or_else(|| "mesh pipeline missing ICB descriptor".to_string())?;
-            pso_cache()?
-                .render_pipeline(Some(*key), &desc.0)
-                .map_err(|e| format!("mesh ICB render pipeline: {e}"))
+            let build_tok = lifecycle::begin_build();
+            let (pso, build_meta) = pso_cache()?
+                .render_pipeline_with_meta(Some(*key), &desc.0)
+                .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+            let new_cid = intern_pipeline_contributor(&icb_contrib);
+            self.icb_contrib_id.store(new_cid, Ordering::Release);
+            lifecycle::finish_build(
+                build_tok,
+                self.uid,
+                new_cid,
+                icb_contrib.clone(),
+                PipelineBuildReason::LazyIcb,
+                build_meta,
+            );
+            Ok(pso)
         });
         res.as_deref().map_err(|e| e.clone())
     }

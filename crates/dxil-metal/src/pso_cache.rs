@@ -10,11 +10,14 @@
 //!   first asks each archive (`newXPipelineStateWithDescriptor:error:`). That is a hit with no
 //!   compilation. Only on a miss does the compiler build it, and the serializer captures it.
 //! * [`PipelineCache::flush`] writes the session's misses as one new archive. Nothing is
-//!   written if there were no misses. When more than `max_archives` archives exist at open,
-//!   the session runs in compaction mode instead: lookups go through the compiler with all
+//!   written if there were no misses. When more than `max_archives` non-deferred indexed archives
+//!   exist at open, the session runs in compaction mode: lookups go through the compiler with all
 //!   archives as `lookupArchives`, which is fast since the binaries come from the archives, and
-//!   the serializer captures every pipeline used. Flush then writes one archive and deletes the
-//!   old ones. Pipelines not used in that session are dropped.
+//!   the serializer captures every pipeline used. Flush durably publishes and verifies the
+//!   replacement archive + `.idx` sidecar before deleting ONLY pre-existing indexed shards whose
+//!   verified key sets are demonstrably covered by the replacement. Uncovered, unindexed, or
+//!   empty-index shards are retained and deferred so subsequent boots do not repeatedly compact
+//!   them.
 //! * Optional in-memory deduplication: pass a key (e.g. a hash of the shader cache keys plus
 //!   the fixed-function state) and repeated requests return the same pipeline object.
 //!
@@ -33,9 +36,10 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
@@ -105,6 +109,221 @@ const IDX_VERSION: u32 = 1;
 const KIND_COMPUTE: u8 = 1;
 const KIND_RENDER: u8 = 2;
 const PREWARMED_MANIFESTS_FILE: &str = "prewarmed_manifests.txt";
+const COMPACTION_STATE_FILE: &str = "compaction_state.txt";
+const DIR_LOCK_FILE: &str = ".pso_cache.lock";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TMP_FILES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn active_tmp_files() -> &'static Mutex<HashSet<PathBuf>> {
+    ACTIVE_TMP_FILES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn tmp_name_for(base_name: &str) -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{TMP_PREFIX}p{}-{seq}-{base_name}", std::process::id())
+}
+
+fn parse_tmp_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix("tmp-p")?;
+    let pid_str = rest.split('-').next()?;
+    pid_str.parse::<u32>().ok()
+}
+
+/// RAII guard for a staged `tmp-*` file: keeps it registered in `ACTIVE_TMP_FILES` so sibling
+/// `PipelineCache::open` calls in the same process never delete it, and unlinks it on drop if
+/// publication did not disarm the guard.
+struct ActiveTmpFile {
+    path: PathBuf,
+    unlink_on_drop: bool,
+}
+
+impl ActiveTmpFile {
+    fn new(path: PathBuf) -> Self {
+        active_tmp_files().lock().unwrap().insert(path.clone());
+        Self { path, unlink_on_drop: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(mut self) {
+        self.unlink_on_drop = false;
+        active_tmp_files().lock().unwrap().remove(&self.path);
+    }
+}
+
+impl Drop for ActiveTmpFile {
+    fn drop(&mut self) {
+        if self.unlink_on_drop {
+            let _ = std::fs::remove_file(&self.path);
+        }
+        active_tmp_files().lock().unwrap().remove(&self.path);
+    }
+}
+
+#[cfg(unix)]
+mod fs_sync {
+    use std::ffi::c_int;
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    use super::DIR_LOCK_FILE;
+    use crate::Error;
+
+    const LOCK_SH: c_int = 1;
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    const LOCK_UN: c_int = 8;
+
+    #[cfg(target_vendor = "apple")]
+    const ERRNO_ESRCH: i32 = 3;
+    #[cfg(not(target_vendor = "apple"))]
+    const ERRNO_ESRCH: i32 = 3;
+
+    extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+        fn kill(pid: i32, sig: c_int) -> c_int;
+    }
+
+    pub struct DirLockGuard {
+        file: File,
+    }
+
+    impl Drop for DirLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                flock(self.file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+
+    fn flock_retry(file: &File, op: c_int) -> std::io::Result<()> {
+        loop {
+            let rc = unsafe { flock(file.as_raw_fd(), op) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn open_lock_file(dir: &Path) -> Result<File, Error> {
+        let p = dir.join(DIR_LOCK_FILE);
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .map_err(|e| Error::Io(format!("pso cache: open lock {}: {e}", p.display())))
+    }
+
+    pub fn lock_shared(dir: &Path) -> Result<DirLockGuard, Error> {
+        let file = open_lock_file(dir)?;
+        flock_retry(&file, LOCK_SH)
+            .map_err(|e| Error::Io(format!("pso cache: flock(LOCK_SH) {}: {e}", dir.display())))?;
+        Ok(DirLockGuard { file })
+    }
+
+    pub fn lock_shared_if_present(dir: &Path) -> Option<DirLockGuard> {
+        let file = File::open(dir.join(DIR_LOCK_FILE)).ok()?;
+        flock_retry(&file, LOCK_SH).ok()?;
+        Some(DirLockGuard { file })
+    }
+
+    pub fn lock_exclusive(dir: &Path) -> Result<DirLockGuard, Error> {
+        let file = open_lock_file(dir)?;
+        flock_retry(&file, LOCK_EX)
+            .map_err(|e| Error::Io(format!("pso cache: flock(LOCK_EX) {}: {e}", dir.display())))?;
+        Ok(DirLockGuard { file })
+    }
+
+    pub fn try_lock_exclusive(dir: &Path) -> Option<DirLockGuard> {
+        let file = open_lock_file(dir).ok()?;
+        flock_retry(&file, LOCK_EX | LOCK_NB).ok()?;
+        Some(DirLockGuard { file })
+    }
+
+    pub fn sync_file(path: &Path) -> Result<(), Error> {
+        let f = File::open(path)
+            .map_err(|e| Error::Io(format!("pso cache: open for sync {}: {e}", path.display())))?;
+        f.sync_all()
+            .map_err(|e| Error::Io(format!("pso cache: fsync {}: {e}", path.display())))
+    }
+
+    pub fn sync_dir(dir: &Path) -> Result<(), Error> {
+        let f = File::open(dir)
+            .map_err(|e| Error::Io(format!("pso cache: open dir for sync {}: {e}", dir.display())))?;
+        f.sync_all()
+            .map_err(|e| Error::Io(format!("pso cache: fsync dir {}: {e}", dir.display())))
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return true;
+        }
+        let rc = unsafe { kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            return true;
+        }
+        err.raw_os_error() != Some(ERRNO_ESRCH)
+    }
+}
+
+#[cfg(not(unix))]
+mod fs_sync {
+    use std::path::Path;
+    use crate::Error;
+
+    pub struct DirLockGuard;
+
+    pub fn lock_shared(_dir: &Path) -> Result<DirLockGuard, Error> {
+        Ok(DirLockGuard)
+    }
+    pub fn lock_shared_if_present(_dir: &Path) -> Option<DirLockGuard> {
+        Some(DirLockGuard)
+    }
+    pub fn lock_exclusive(_dir: &Path) -> Result<DirLockGuard, Error> {
+        Ok(DirLockGuard)
+    }
+    pub fn try_lock_exclusive(_dir: &Path) -> Option<DirLockGuard> {
+        Some(DirLockGuard)
+    }
+    pub fn sync_file(path: &Path) -> Result<(), Error> {
+        let f = std::fs::File::open(path)
+            .map_err(|e| Error::Io(format!("pso cache: open for sync {}: {e}", path.display())))?;
+        f.sync_all()
+            .map_err(|e| Error::Io(format!("pso cache: fsync {}: {e}", path.display())))
+    }
+    pub fn sync_dir(_dir: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+    pub fn is_pid_alive(pid: u32) -> bool {
+        pid == std::process::id()
+    }
+}
+
+fn write_file_durable(tmp: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut f = std::fs::File::create(tmp)
+        .map_err(|e| Error::Io(format!("pso cache: create {}: {e}", tmp.display())))?;
+    f.write_all(bytes)
+        .map_err(|e| Error::Io(format!("pso cache: write {}: {e}", tmp.display())))?;
+    f.sync_all()
+        .map_err(|e| Error::Io(format!("pso cache: fsync {}: {e}", tmp.display())))
+}
 
 std::thread_local! {
     static ARCHIVE_ONLY_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -129,6 +348,40 @@ pub fn run_archive_only<R>(f: impl FnOnce() -> R) -> R {
 /// Returns `true` while executing inside [`run_archive_only`] on the current thread.
 pub fn is_archive_only_mode() -> bool {
     ARCHIVE_ONLY_MODE.with(|c| c.get())
+}
+
+/// Cache resolution outcome for a single [`PipelineCache`] lookup or compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheOutcomeKind {
+    /// Immediate hit in the in-memory `HashMap` without waiting or probing archives.
+    MemoryHit,
+    /// Hit in the in-memory `HashMap` after coalescing behind another thread's in-flight build.
+    InFlightWaitHit,
+    /// Loaded from an on-disk `MTL4Archive` without running `MTL4Compiler`.
+    ArchiveHit,
+    /// Compiled via `MTL4Compiler` (cold cache miss).
+    Compiled,
+}
+
+impl CacheOutcomeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryHit => "memory_hit",
+            Self::InFlightWaitHit => "in_flight_wait_hit",
+            Self::ArchiveHit => "archive_hit",
+            Self::Compiled => "compiled",
+        }
+    }
+}
+
+/// Per-call timing and cache-outcome metadata returned by
+/// [`PipelineCache::compute_pipeline_with_meta`] and [`PipelineCache::render_pipeline_with_meta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBuildMeta {
+    pub outcome: CacheOutcomeKind,
+    pub lookup_ns: u64,
+    pub wait_ns: u64,
+    pub compile_ns: u64,
 }
 
 /// Offline inspection summary of a device's Tier-2 `MTL4Archive` directory (no `MTL4Compiler`
@@ -162,7 +415,7 @@ fn read_prewarmed_manifests(device_dir: &Path) -> HashSet<u128> {
     out
 }
 
-fn write_prewarmed_manifests(device_dir: &Path, digests: &HashSet<u128>) -> Result<(), Error> {
+fn write_prewarmed_manifests_locked(device_dir: &Path, digests: &HashSet<u128>) -> Result<(), Error> {
     let mut sorted: Vec<u128> = digests.iter().copied().filter(|&d| d != 0).collect();
     sorted.sort_unstable();
     let mut buf = String::with_capacity(sorted.len() * 33);
@@ -170,13 +423,67 @@ fn write_prewarmed_manifests(device_dir: &Path, digests: &HashSet<u128>) -> Resu
         buf.push_str(&format!("{d:032x}\n"));
     }
     let dst = device_dir.join(PREWARMED_MANIFESTS_FILE);
-    let tmp = device_dir.join(format!("{TMP_PREFIX}{PREWARMED_MANIFESTS_FILE}.{}", std::process::id()));
-    std::fs::write(&tmp, buf.as_bytes())
-        .map_err(|e| Error::Io(format!("pso cache: write {}: {e}", tmp.display())))?;
-    if let Err(e) = std::fs::rename(&tmp, &dst) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(Error::Io(format!("pso cache: rename {}: {e}", dst.display())));
+    let tmp = ActiveTmpFile::new(device_dir.join(tmp_name_for(PREWARMED_MANIFESTS_FILE)));
+    write_file_durable(tmp.path(), buf.as_bytes())?;
+    std::fs::rename(tmp.path(), &dst)
+        .map_err(|e| Error::Io(format!("pso cache: rename {}: {e}", dst.display())))?;
+    tmp.disarm();
+    fs_sync::sync_dir(device_dir)
+}
+
+fn read_compaction_state(device_dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(text) = std::fs::read_to_string(device_dir.join(COMPACTION_STATE_FILE)) else {
+        return out;
+    };
+    for line in text.lines() {
+        let name = line.trim();
+        if !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && Path::new(name).extension().and_then(|e| e.to_str()) == Some(ARCHIVE_EXT)
+        {
+            out.insert(name.to_string());
+        }
     }
+    out
+}
+
+fn write_compaction_state_locked(
+    device_dir: &Path,
+    add_deferred: &[String],
+    remove_deleted: &HashSet<String>,
+) -> Result<(), Error> {
+    let mut merged = read_compaction_state(device_dir);
+    for del in remove_deleted {
+        merged.remove(del);
+    }
+    for name in add_deferred {
+        merged.insert(name.clone());
+    }
+    // Prune entries whose archive file no longer exists on disk.
+    merged.retain(|name| device_dir.join(name).is_file());
+    let dst = device_dir.join(COMPACTION_STATE_FILE);
+    if merged.is_empty() {
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+            let _ = fs_sync::sync_dir(device_dir);
+        }
+        return Ok(());
+    }
+    let mut sorted: Vec<String> = merged.into_iter().collect();
+    sorted.sort();
+    let mut buf = String::new();
+    for name in sorted {
+        buf.push_str(&name);
+        buf.push('\n');
+    }
+    let tmp = ActiveTmpFile::new(device_dir.join(tmp_name_for(COMPACTION_STATE_FILE)));
+    write_file_durable(tmp.path(), buf.as_bytes())?;
+    std::fs::rename(tmp.path(), &dst)
+        .map_err(|e| Error::Io(format!("pso cache: rename {}: {e}", dst.display())))?;
+    tmp.disarm();
+    let _ = fs_sync::sync_dir(device_dir);
     Ok(())
 }
 
@@ -354,6 +661,34 @@ struct BgFlushState {
     shutdown: bool,
 }
 
+struct LoadedShard {
+    path: PathBuf,
+    file_name: String,
+    /// Verified non-empty key set loaded from `.idx` at open. `None` means the shard had a
+    /// missing, corrupt, or empty `.idx` and must NEVER be deleted by compaction.
+    indexed_keys: Option<HashSet<(u8, u128)>>,
+}
+
+struct PendingFlush {
+    tmp_archive: PathBuf,
+    dst_archive: PathBuf,
+    keys: Vec<(u8, u128)>,
+    has_unkeyed: bool,
+    archive_renamed: bool,
+    tmp_guard: Option<ActiveTmpFile>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlushFailPoint {
+    Serialize,
+    SyncStaged,
+    LockPublication,
+    RenameArchive,
+    WriteIndex,
+    VerifyPublished,
+}
+
 /// Shared serializer & archive-writing state accessible from both foreground calls
 /// and the background incremental serializer thread.
 struct FlushCore {
@@ -362,18 +697,32 @@ struct FlushCore {
     serializer: Mutex<Option<Serializer>>,
     /// `(kind, key)` pairs captured by the current `serializer` instance.
     serializer_keys: Mutex<HashSet<(u8, u128)>>,
+    /// True if an unkeyed (`key == None`) pipeline was compiled into the current serializer.
+    serializer_has_unkeyed: AtomicBool,
+    /// Staged archive whose Metal serialization succeeded but whose durable publication
+    /// (rename / `.idx` write / verification) has not yet completed; retried on the next `flush`.
+    pending_flush: Mutex<Option<PendingFlush>>,
     compile_lock: RwLock<()>,
-    /// Archive files loaded at open (deleted only after a final compacting flush).
-    archive_paths: Vec<PathBuf>,
+    /// Pre-existing archive shards loaded at open (only demonstrably covered indexed shards may
+    /// be deleted after a durably published & verified replacement).
+    loaded_shards: Mutex<Vec<LoadedShard>>,
+    /// Union of all `(kind, key)` entries present in verified `.idx` sidecars at open.
+    initial_indexed_keys: HashSet<(u8, u128)>,
+    /// Verified `(kind, key)` pairs durably published by this cache instance during compaction.
+    published_compaction_keys: Mutex<HashSet<(u8, u128)>>,
+    /// Paths of replacement archives durably published by this cache instance during compaction,
+    /// re-verified on disk under `LOCK_EX` before any covered shard is deleted.
+    published_compaction_archives: Mutex<Vec<PathBuf>>,
     /// `<dir>/<device id>` when disk caching is on.
     device_dir: Option<PathBuf>,
-    compacting: bool,
+    compacting: AtomicBool,
     dirty: AtomicBool,
     compiles_since_flush: AtomicU64,
-    flushed: AtomicBool,
     counters: Counters,
     bg_mu: Mutex<BgFlushState>,
     bg_cv: Condvar,
+    #[cfg(test)]
+    fail_point: Mutex<Option<FlushFailPoint>>,
 }
 unsafe impl Send for FlushCore {}
 unsafe impl Sync for FlushCore {}
@@ -382,12 +731,15 @@ fn idx_path(archive_path: &Path) -> PathBuf {
     archive_path.with_extension(IDX_EXT)
 }
 
+/// Strictly read-only validator and reader for an archive's `.idx` sidecar. Never mutates disk.
 fn read_archive_index(archive_path: &Path) -> Option<Vec<(u8, u128)>> {
     let expected_len = std::fs::metadata(archive_path).ok()?.len();
+    if expected_len == 0 {
+        return None;
+    }
     let idx_p = idx_path(archive_path);
     let b = std::fs::read(&idx_p).ok()?;
     if b.len() < 28 || b[..4] != IDX_MAGIC {
-        let _ = std::fs::remove_file(&idx_p);
         return None;
     }
     let version = u32::from_le_bytes(b[4..8].try_into().ok()?);
@@ -395,52 +747,119 @@ fn read_archive_index(archive_path: &Path) -> Option<Vec<(u8, u128)>> {
     let count = u32::from_le_bytes(b[16..20].try_into().ok()?) as usize;
     let payload_end = 20usize.checked_add(count.checked_mul(17)?)?;
     if version != IDX_VERSION || archive_len != expected_len || b.len() != payload_end + 8 {
-        let _ = std::fs::remove_file(&idx_p);
         return None;
     }
     let expected_sum = crate::hash::xxh64(&b[..payload_end], 0).to_le_bytes();
     if b[payload_end..] != expected_sum {
-        let _ = std::fs::remove_file(&idx_p);
         return None;
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = 20 + i * 17;
         let kind = b[off];
+        if kind != KIND_COMPUTE && kind != KIND_RENDER {
+            return None;
+        }
         let key = u128::from_le_bytes(b[off + 1..off + 17].try_into().ok()?);
         out.push((kind, key));
     }
     Some(out)
 }
 
-fn write_archive_index(archive_path: &Path, keys: &[(u8, u128)]) -> Result<(), Error> {
-    let archive_len = std::fs::metadata(archive_path)
-        .map_err(|e| Error::Io(format!("pso cache: stat {}: {e}", archive_path.display())))?
-        .len();
-    let mut buf = Vec::with_capacity(28 + keys.len() * 17);
+fn encode_archive_index(archive_len: u64, keys: &[(u8, u128)]) -> Vec<u8> {
+    let mut sorted: Vec<(u8, u128)> = keys.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut buf = Vec::with_capacity(28 + sorted.len() * 17);
     buf.extend_from_slice(&IDX_MAGIC);
     buf.extend_from_slice(&IDX_VERSION.to_le_bytes());
     buf.extend_from_slice(&archive_len.to_le_bytes());
-    buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-    for &(kind, key) in keys {
+    buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
+    for &(kind, key) in &sorted {
         buf.push(kind);
         buf.extend_from_slice(&key.to_le_bytes());
     }
     let sum = crate::hash::xxh64(&buf, 0).to_le_bytes();
     buf.extend_from_slice(&sum);
+    buf
+}
+
+fn write_archive_index_durable(archive_path: &Path, keys: &[(u8, u128)]) -> Result<(), Error> {
+    let archive_len = std::fs::metadata(archive_path)
+        .map_err(|e| Error::Io(format!("pso cache: stat {}: {e}", archive_path.display())))?
+        .len();
+    let buf = encode_archive_index(archive_len, keys);
     let dst = idx_path(archive_path);
-    let tmp_name = dst
+    let base_name = dst
         .file_name()
-        .map(|n| format!("{TMP_PREFIX}{}", n.to_string_lossy()))
-        .unwrap_or_else(|| format!("{TMP_PREFIX}index.{IDX_EXT}"));
-    let tmp = dst.with_file_name(tmp_name);
-    std::fs::write(&tmp, &buf)
-        .map_err(|e| Error::Io(format!("pso cache: write {}: {e}", tmp.display())))?;
-    if let Err(e) = std::fs::rename(&tmp, &dst) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(Error::Io(format!("pso cache: rename {}: {e}", dst.display())));
-    }
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("index.{IDX_EXT}"));
+    let tmp = ActiveTmpFile::new(dst.with_file_name(tmp_name_for(&base_name)));
+    write_file_durable(tmp.path(), &buf)?;
+    std::fs::rename(tmp.path(), &dst)
+        .map_err(|e| Error::Io(format!("pso cache: rename {}: {e}", dst.display())))?;
+    tmp.disarm();
     Ok(())
+}
+
+/// Verifies a durably published replacement archive + `.idx` sidecar on disk (and confirms Metal 4
+/// opens the published archive when `verify_metal` is true) before any old shard may be removed.
+fn verify_published_archive(
+    device: &ProtocolObject<dyn MTLDevice>,
+    archive_path: &Path,
+    expected_keys: &[(u8, u128)],
+    verify_metal: bool,
+) -> Result<HashSet<(u8, u128)>, Error> {
+    check_archive_file(archive_path)?;
+    let disk_keys = read_archive_index(archive_path).ok_or_else(|| {
+        Error::Io(format!(
+            "pso cache: published archive {} failed index verification",
+            archive_path.display()
+        ))
+    })?;
+    let expected_set: HashSet<(u8, u128)> = expected_keys.iter().copied().collect();
+    let disk_set: HashSet<(u8, u128)> = disk_keys.into_iter().collect();
+    if disk_set != expected_set {
+        return Err(Error::Io(format!(
+            "pso cache: published index key mismatch for {} (expected {}, got {})",
+            archive_path.display(),
+            expected_set.len(),
+            disk_set.len()
+        )));
+    }
+    if verify_metal {
+        guarded("newArchiveWithURL (verify)", || {
+            device.newArchiveWithURL_error(&url(archive_path))
+        })
+        .and_then(|r| r.map_err(|e| ns_err("newArchiveWithURL (verify)", &e)))?;
+    }
+    Ok(disk_set)
+}
+
+/// Collects the union of verified `(kind, key)` entries currently present on disk in `dir`
+/// (excluding `exclude_path` if given). Called under `LOCK_EX`.
+fn scan_on_disk_verified_keys(dir: &Path, exclude_path: Option<&Path>) -> HashSet<(u8, u128)> {
+    let mut out = HashSet::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() || exclude_path == Some(p.as_path()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(TMP_PREFIX) {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some(ARCHIVE_EXT) {
+            continue;
+        }
+        if let Some(entries) = read_archive_index(&p) {
+            out.extend(entries);
+        }
+    }
+    out
 }
 
 /// Pipeline-state cache; see the [module docs](self). Thread-safe.
@@ -630,6 +1049,7 @@ pub fn inspect_device_cache(
     if !dev_dir.is_dir() {
         return summary;
     }
+    let _lock = fs_sync::lock_shared_if_present(&dev_dir);
     let mut digests: Vec<u128> = read_prewarmed_manifests(&dev_dir).into_iter().collect();
     digests.sort_unstable();
     summary.prewarmed_manifest_digests = digests;
@@ -684,24 +1104,34 @@ impl PipelineCache {
         let counters = Counters::default();
 
         let mut archives = Vec::new();
-        let mut archive_paths = Vec::new();
+        let mut loaded_shards: Vec<LoadedShard> = Vec::new();
+        let mut initial_indexed_keys: HashSet<(u8, u128)> = HashSet::new();
         let mut key_to_archive: HashMap<(u8, u128), usize> = HashMap::new();
         let mut unindexed_archives: Vec<usize> = Vec::new();
+        let mut deferred_shards: HashSet<String> = HashSet::new();
+        let mut corrupt_archives: Vec<PathBuf> = Vec::new();
+        let mut stale_tmps: Vec<(PathBuf, Option<u32>)> = Vec::new();
         let mut orphan_idxs: Vec<PathBuf> = Vec::new();
+        let mut prewarmed_manifests: HashSet<u128> = HashSet::new();
+
         if let Some(d) = &device_dir {
+            let shared_lock = fs_sync::lock_shared(d).ok();
+            deferred_shards = read_compaction_state(d);
+            prewarmed_manifests = read_prewarmed_manifests(d);
             let mut files: Vec<PathBuf> = std::fs::read_dir(d)
                 .map(|it| it.filter_map(|e| e.ok().map(|e| e.path())).collect())
                 .unwrap_or_default();
             files.sort();
             let mut live_archives: HashSet<PathBuf> = HashSet::new();
+            let mut all_idxs: Vec<PathBuf> = Vec::new();
             for p in files {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if name.starts_with(TMP_PREFIX) {
-                    let _ = std::fs::remove_file(&p); // torn write from a crashed session
+                    stale_tmps.push((p, parse_tmp_pid(&name)));
                     continue;
                 }
                 if p.extension().and_then(|e| e.to_str()) == Some(IDX_EXT) {
-                    orphan_idxs.push(p);
+                    all_idxs.push(p);
                     continue;
                 }
                 if p.extension().and_then(|e| e.to_str()) != Some(ARCHIVE_EXT) {
@@ -716,68 +1146,135 @@ impl PipelineCache {
                 match r {
                     Ok(a) => {
                         let slot = archives.len();
-                        if let Some(entries) = read_archive_index(&p) {
-                            for (kind, key) in entries {
+                        let indexed_keys = if let Some(entries) = read_archive_index(&p) {
+                            for &(kind, key) in &entries {
                                 key_to_archive.insert((kind, key), slot);
+                                initial_indexed_keys.insert((kind, key));
                             }
+                            // Only archives with a non-empty verified `.idx` are eligible for
+                            // coverage-proven compaction deletion (an empty `.idx` indicates
+                            // unkeyed pipeline(s) whose identity cannot be verified via `.idx`).
+                            (!entries.is_empty()).then(|| entries.into_iter().collect())
                         } else {
                             unindexed_archives.push(slot);
-                        }
+                            None
+                        };
                         live_archives.insert(p.clone());
                         archives.push(a);
-                        archive_paths.push(p);
+                        loaded_shards.push(LoadedShard {
+                            path: p,
+                            file_name: name,
+                            indexed_keys,
+                        });
                         counters.archives_loaded.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(e) => {
                         log::warn!("pso cache: dropping unreadable archive {}: {e}", p.display());
-                        let _ = std::fs::remove_file(&p);
-                        let _ = std::fs::remove_file(idx_path(&p));
+                        corrupt_archives.push(p);
                         counters.archives_rejected.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
-            for ip in orphan_idxs {
+            for ip in all_idxs {
                 let matching_archive = ip.with_extension(ARCHIVE_EXT);
                 if !live_archives.contains(&matching_archive) {
-                    let _ = std::fs::remove_file(&ip);
+                    orphan_idxs.push(ip);
+                }
+            }
+            drop(shared_lock);
+
+            // Perform destructive housekeeping ONLY under `LOCK_EX` so concurrent readers/writers
+            // never observe torn deletes or lose live staged `tmp-*` files.
+            if !corrupt_archives.is_empty() {
+                if let Ok(_ex_lock) = fs_sync::lock_exclusive(d) {
+                    for p in &corrupt_archives {
+                        let _ = std::fs::remove_file(p);
+                        let _ = std::fs::remove_file(idx_path(p));
+                    }
+                    // Rejecting a corrupt archive means previously cached binaries may be lost;
+                    // clear the prewarmed-manifest ledger so selective repair can recover them.
+                    let _ = std::fs::remove_file(d.join(PREWARMED_MANIFESTS_FILE));
+                    prewarmed_manifests.clear();
+                    let _ = fs_sync::sync_dir(d);
+                }
+            }
+            if !stale_tmps.is_empty() || !orphan_idxs.is_empty() {
+                if let Some(_ex_lock) = fs_sync::try_lock_exclusive(d) {
+                    let active = active_tmp_files().lock().unwrap();
+                    let my_pid = std::process::id();
+                    for (tp, owner_pid) in stale_tmps {
+                        if active.contains(&tp) {
+                            continue;
+                        }
+                        let safe_to_remove = match owner_pid {
+                            Some(pid) if pid == my_pid => true,
+                            Some(pid) => !fs_sync::is_pid_alive(pid),
+                            None => true,
+                        };
+                        if safe_to_remove {
+                            let _ = std::fs::remove_file(&tp);
+                        }
+                    }
+                    drop(active);
+                    for ip in orphan_idxs {
+                        let matching_archive = ip.with_extension(ARCHIVE_EXT);
+                        if !matching_archive.exists() {
+                            let _ = std::fs::remove_file(&ip);
+                        }
+                    }
                 }
             }
         }
 
         let (compiler, serializer) = create_compiler_and_serializer(device, device_dir.is_some())?;
-        let compacting = archives.len() > config.max_archives.max(1);
+        let non_deferred_eligible = loaded_shards
+            .iter()
+            .filter(|s| s.indexed_keys.is_some() && !deferred_shards.contains(&s.file_name))
+            .count();
+        let compacting = device_dir.is_some()
+            && serializer.is_some()
+            && non_deferred_eligible > config.max_archives.max(1);
         if !archives.is_empty() {
             log::info!(
-                "pso cache: loaded {} archive(s) ({} indexed keys, {} unindexed)",
+                "pso cache: loaded {} archive(s) ({} indexed keys, {} unindexed, {} deferred)",
                 archives.len(),
                 key_to_archive.len(),
-                unindexed_archives.len()
+                unindexed_archives.len(),
+                loaded_shards
+                    .iter()
+                    .filter(|s| s.indexed_keys.is_some() && deferred_shards.contains(&s.file_name))
+                    .count()
             );
         }
         if compacting {
-            log::info!("pso cache: {} archives > {}; compacting this session", archives.len(), config.max_archives);
+            log::info!(
+                "pso cache: {} compactable archive(s) > {}; compacting this session",
+                non_deferred_eligible,
+                config.max_archives
+            );
         }
         let flush_core = Arc::new(FlushCore {
             device: objc2::Message::retain(device),
             compiler: RwLock::new(compiler),
             serializer: Mutex::new(serializer),
             serializer_keys: Mutex::new(HashSet::new()),
+            serializer_has_unkeyed: AtomicBool::new(false),
+            pending_flush: Mutex::new(None),
             compile_lock: RwLock::new(()),
-            archive_paths,
+            loaded_shards: Mutex::new(loaded_shards),
+            initial_indexed_keys,
+            published_compaction_keys: Mutex::new(HashSet::new()),
+            published_compaction_archives: Mutex::new(Vec::new()),
             device_dir,
-            compacting,
+            compacting: AtomicBool::new(compacting),
             dirty: AtomicBool::new(false),
             compiles_since_flush: AtomicU64::new(0),
-            flushed: AtomicBool::new(false),
             counters,
             bg_mu: Mutex::new(BgFlushState::default()),
             bg_cv: Condvar::new(),
+            #[cfg(test)]
+            fail_point: Mutex::new(None),
         });
-        let prewarmed_manifests = flush_core
-            .device_dir
-            .as_deref()
-            .map(read_prewarmed_manifests)
-            .unwrap_or_default();
         Ok(Self {
             flush_core,
             bg_thread: Mutex::new(None),
@@ -870,17 +1367,28 @@ impl PipelineCache {
             return Ok(());
         }
         let mut set = self.prewarmed_manifests.lock().unwrap();
-        if !set.insert(digest) {
+        if set.contains(&digest) {
             return Ok(());
         }
         if let Some(dir) = self.flush_core.device_dir.as_deref() {
-            write_prewarmed_manifests(dir, &set)?;
+            let _ex_lock = fs_sync::lock_exclusive(dir)?;
+            let mut merged = read_prewarmed_manifests(dir);
+            merged.insert(digest);
+            write_prewarmed_manifests_locked(dir, &merged)?;
+            *set = merged;
+        } else {
+            set.insert(digest);
         }
         Ok(())
     }
 
     pub fn is_compacting(&self) -> bool {
-        self.flush_core.compacting
+        self.flush_core.is_compacting()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_flush_fail_point(&self, fp: Option<FlushFailPoint>) {
+        *self.flush_core.fail_point.lock().unwrap() = fp;
     }
 
     /// Total individual `MTL4Archive` lookup calls issued (for diagnostics/tests verifying
@@ -895,7 +1403,7 @@ impl PipelineCache {
     }
 
     fn task_options(&self) -> Option<Retained<MTL4CompilerTaskOptions>> {
-        (self.flush_core.compacting && !self.archives.is_empty()).then(|| {
+        (self.flush_core.is_compacting() && !self.archives.is_empty()).then(|| {
             let o = MTL4CompilerTaskOptions::new();
             o.setLookupArchives(Some(&NSArray::from_retained_slice(&self.archives)));
             o
@@ -927,20 +1435,46 @@ impl PipelineCache {
         from_archive: impl Fn(&ProtocolObject<dyn MTL4Archive>) -> Result<P, Retained<NSError>>,
         compile: impl Fn(&ProtocolObject<dyn MTL4Compiler>, Option<&MTL4CompilerTaskOptions>) -> Result<P, Retained<NSError>>,
         what: &str,
-    ) -> Result<P, Error> {
+    ) -> Result<(P, CacheBuildMeta), Error> {
         // 1. Fast path + per-key singleflight deduplication so concurrent requests for
         //    the same PSO key never perform redundant archive probes or MTL4Compiler builds.
+        let mut waited_ns: u64 = 0;
+        let mut waited_in_flight = false;
         let _in_flight_guard = if let Some(k) = key {
             loop {
                 if let Some(p) = memo.read().unwrap().get(&k) {
                     self.flush_core.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(p.clone());
+                    return Ok((
+                        p.clone(),
+                        CacheBuildMeta {
+                            outcome: if waited_in_flight {
+                                CacheOutcomeKind::InFlightWaitHit
+                            } else {
+                                CacheOutcomeKind::MemoryHit
+                            },
+                            lookup_ns: 0,
+                            wait_ns: waited_ns,
+                            compile_ns: 0,
+                        },
+                    ));
                 }
                 let wait_slot = {
                     let mut map = in_flight.active.lock().unwrap();
                     if let Some(p) = memo.read().unwrap().get(&k) {
                         self.flush_core.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(p.clone());
+                        return Ok((
+                            p.clone(),
+                            CacheBuildMeta {
+                                outcome: if waited_in_flight {
+                                    CacheOutcomeKind::InFlightWaitHit
+                                } else {
+                                    CacheOutcomeKind::MemoryHit
+                                },
+                                lookup_ns: 0,
+                                wait_ns: waited_ns,
+                                compile_ns: 0,
+                            },
+                        ));
                     }
                     if let Some(existing) = map.get(&k) {
                         Some(existing.clone())
@@ -956,10 +1490,13 @@ impl PipelineCache {
                 };
                 if let Some(slot) = wait_slot {
                     self.flush_core.counters.in_flight_waits.fetch_add(1, Ordering::Relaxed);
+                    let tw = Instant::now();
                     let mut done = slot.done.lock().unwrap();
                     while !*done {
                         done = slot.cv.wait(done).unwrap();
                     }
+                    waited_ns = waited_ns.saturating_add(nanos(tw));
+                    waited_in_flight = true;
                 }
             }
         } else {
@@ -968,8 +1505,11 @@ impl PipelineCache {
 
         let archive_only = is_archive_only_mode();
         let mut did_compile = false;
+        let mut lookup_ns: u64 = 0;
+        let mut compile_ns: u64 = 0;
+        let mut outcome = CacheOutcomeKind::Compiled;
         let p = objc2::rc::autoreleasepool(|_| -> Result<P, Error> {
-            if (!self.flush_core.compacting || archive_only) && !self.archives.is_empty() {
+            if (!self.flush_core.is_compacting() || archive_only) && !self.archives.is_empty() {
                 let t = Instant::now();
                 let hit = if let Some(k) = key {
                     let indexed_slot = self.key_to_archive.read().unwrap().get(&(kind, k)).copied();
@@ -1004,20 +1544,25 @@ impl PipelineCache {
                     }
                     found
                 };
-                self.flush_core.counters.lookup_nanos.fetch_add(nanos(t), Ordering::Relaxed);
+                lookup_ns = nanos(t);
+                self.flush_core.counters.lookup_nanos.fetch_add(lookup_ns, Ordering::Relaxed);
                 if let Some(p) = hit {
                     self.flush_core.counters.archive_hits.fetch_add(1, Ordering::Relaxed);
+                    outcome = CacheOutcomeKind::ArchiveHit;
                     return Ok(p);
                 }
             }
             if archive_only {
                 return Err(Error::Metal(format!("{what}: archive-only cache miss")));
             }
+            let tp = Instant::now();
             let _permit = self.compile_limiter.acquire();
+            waited_ns = waited_ns.saturating_add(nanos(tp));
             // Another worker may have finished compiling this exact key while we waited.
             if let Some(k) = key {
                 if let Some(p) = memo.read().unwrap().get(&k) {
                     self.flush_core.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
+                    outcome = CacheOutcomeKind::InFlightWaitHit;
                     return Ok(p.clone());
                 }
             }
@@ -1035,6 +1580,8 @@ impl PipelineCache {
                 if res.is_ok() {
                     if let Some(k) = key {
                         self.flush_core.serializer_keys.lock().unwrap().insert((kind, k));
+                    } else {
+                        self.flush_core.serializer_has_unkeyed.store(true, Ordering::Release);
                     }
                     self.flush_core.counters.compiles.fetch_add(1, Ordering::Relaxed);
                     self.flush_core.compiles_since_flush.fetch_add(1, Ordering::Relaxed);
@@ -1043,9 +1590,13 @@ impl PipelineCache {
                 }
                 res
             });
-            self.flush_core.counters.compile_nanos.fetch_add(nanos(t), Ordering::Relaxed);
+            compile_ns = nanos(t);
+            self.flush_core.counters.compile_nanos.fetch_add(compile_ns, Ordering::Relaxed);
             match r {
-                Ok(p) => Ok(p),
+                Ok(p) => {
+                    outcome = CacheOutcomeKind::Compiled;
+                    Ok(p)
+                }
                 Err(e) => {
                     self.flush_core.counters.failures.fetch_add(1, Ordering::Relaxed);
                     Err(e)
@@ -1059,7 +1610,7 @@ impl PipelineCache {
             p
         };
         drop(_in_flight_guard);
-        if did_compile && !self.flush_core.compacting {
+        if did_compile && !self.flush_core.is_compacting() {
             let batch = pso_reset_batch();
             if batch > 0 && self.flush_core.compiles_since_flush.load(Ordering::Relaxed) >= batch {
                 match self.flush_and_reset_compiler_if_dirty() {
@@ -1075,7 +1626,15 @@ impl PipelineCache {
                 }
             }
         }
-        Ok(out)
+        Ok((
+            out,
+            CacheBuildMeta {
+                outcome,
+                lookup_ns,
+                wait_ns: waited_ns,
+                compile_ns,
+            },
+        ))
     }
 
     /// Compiles an MSL source string into a [`MTLLibrary`] using this cache's [`MTL4Compiler`]
@@ -1181,6 +1740,15 @@ impl PipelineCache {
 
     /// `CreateComputePipelineState`. `key` enables in-memory dedup.
     pub fn compute_pipeline(&self, key: Option<u128>, desc: &MTL4ComputePipelineDescriptor) -> Result<ComputePipeline, Error> {
+        self.compute_pipeline_with_meta(key, desc).map(|(p, _)| p)
+    }
+
+    /// Like [`Self::compute_pipeline`], also returning cache outcome and lookup/wait/compile timing.
+    pub fn compute_pipeline_with_meta(
+        &self,
+        key: Option<u128>,
+        desc: &MTL4ComputePipelineDescriptor,
+    ) -> Result<(ComputePipeline, CacheBuildMeta), Error> {
         self.build(
             KIND_COMPUTE,
             key,
@@ -1195,6 +1763,15 @@ impl PipelineCache {
     /// `CreateGraphicsPipelineState`. `desc` is a render, mesh or tile pipeline descriptor.
     /// `key` enables in-memory dedup.
     pub fn render_pipeline(&self, key: Option<u128>, desc: &MTL4PipelineDescriptor) -> Result<RenderPipeline, Error> {
+        self.render_pipeline_with_meta(key, desc).map(|(p, _)| p)
+    }
+
+    /// Like [`Self::render_pipeline`], also returning cache outcome and lookup/wait/compile timing.
+    pub fn render_pipeline_with_meta(
+        &self,
+        key: Option<u128>,
+        desc: &MTL4PipelineDescriptor,
+    ) -> Result<(RenderPipeline, CacheBuildMeta), Error> {
         self.build(
             KIND_RENDER,
             key,
@@ -1230,7 +1807,7 @@ impl PipelineCache {
     pub fn flush_incremental_async(&self) {
         let core = &self.flush_core;
         if core.device_dir.is_none()
-            || core.compacting
+            || core.is_compacting()
             || !core.dirty.load(Ordering::Acquire)
         {
             return;
@@ -1272,7 +1849,7 @@ impl PipelineCache {
     /// compilations have accumulated since the last flush. Never deletes pre-existing
     /// archives during a compacting session (only [`Self::flush`] on shutdown may compact).
     pub fn flush_if_dirty_compiles(&self, min_compiles: u64) -> Result<Option<PathBuf>, Error> {
-        if self.flush_core.compacting
+        if self.flush_core.is_compacting()
             || self.flush_core.compiles_since_flush.load(Ordering::Relaxed) < min_compiles
         {
             return Ok(None);
@@ -1284,10 +1861,10 @@ impl PipelineCache {
     /// archive without deleting any existing archives (no-op in compacting mode, so a partial
     /// mid-session flush at the main menu can never wipe level archives on disk).
     pub fn flush_incremental(&self) -> Result<Option<PathBuf>, Error> {
-        if self.flush_core.compacting {
+        if self.flush_core.is_compacting() {
             return Ok(None);
         }
-        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(false, false))
+        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(false, false, false))
     }
 
     /// Mid-session flush + `MTL4Compiler` recreation: writes any newly compiled pipelines to
@@ -1295,31 +1872,28 @@ impl PipelineCache {
     /// autorelease pool so Apple's internal LLVM/AGX compiler scratch arenas are returned to
     /// XNU immediately (critical during cold level-load PSO bursts on 6 GiB iOS Jetsam).
     pub fn flush_and_reset_compiler(&self) -> Result<Option<PathBuf>, Error> {
-        if self.flush_core.compacting {
+        if self.flush_core.is_compacting() {
             return Ok(None);
         }
-        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(true, false))
+        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(true, false, false))
     }
 
     /// Like [`Self::flush_and_reset_compiler`], but skips compiler recreation if another
     /// thread already flushed this batch (avoids duplicate resets when multiple workers cross
     /// the batch threshold simultaneously).
     fn flush_and_reset_compiler_if_dirty(&self) -> Result<Option<PathBuf>, Error> {
-        if self.flush_core.compacting {
+        if self.flush_core.is_compacting() {
             return Ok(None);
         }
-        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(true, true))
+        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(true, true, false))
     }
 
     /// Final flush (called at shutdown / [`Drop`]): drains any in-flight background archive
-    /// write so no torn `tmp-*` files remain, writes newly compiled pipelines as a new
-    /// archive + `.idx` sidecar, and if this session was compacting, removes superseded archives.
+    /// write so no torn `tmp-*` files remain, durably publishes newly compiled pipelines as a new
+    /// archive + `.idx` sidecar, and if this session was compacting, deletes ONLY pre-existing
+    /// indexed shards whose verified keys are demonstrably covered by the published replacement.
     pub fn flush(&self) -> Result<Option<PathBuf>, Error> {
-        let wrote = self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(false, false))?;
-        if self.flush_core.compacting && wrote.is_some() {
-            self.prewarmed_manifests.lock().unwrap().clear();
-        }
-        Ok(wrote)
+        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(false, false, true))
     }
 
     pub fn stats(&self) -> PipelineCacheStats {
@@ -1343,7 +1917,7 @@ fn bg_flush_worker(core: Arc<FlushCore>) {
             st.requested = false;
             st.in_flight = true;
         }
-        match core.flush_inner(false, false) {
+        match core.flush_inner(false, false, false) {
             Ok(Some(p)) => log::info!("pso cache (bg): wrote {}", p.display()),
             Ok(None) => {}
             Err(e) => log::warn!("pso cache (bg): flush failed: {e}"),
@@ -1357,6 +1931,21 @@ fn bg_flush_worker(core: Arc<FlushCore>) {
 }
 
 impl FlushCore {
+    fn is_compacting(&self) -> bool {
+        self.compacting.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn take_fail_point(&self, expected: FlushFailPoint) -> bool {
+        let mut slot = self.fail_point.lock().unwrap();
+        if *slot == Some(expected) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    }
+
     fn stats(&self) -> PipelineCacheStats {
         let c = &self.counters;
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -1373,86 +1962,377 @@ impl FlushCore {
         }
     }
 
-    fn flush_inner(&self, reset_compiler: bool, reset_only_if_wrote: bool) -> Result<Option<PathBuf>, Error> {
+    /// Publishes a staged `PendingFlush` (archive + `.idx` + fsync + verification) under `LOCK_EX`.
+    /// Returns:
+    /// - `Ok(Some((dst, verified_keys)))` when durably published and verified,
+    /// - `Ok(None)` when skipped as redundant during compaction because on-disk shards already
+    ///   cover every key and <= 1 candidate shard would be retired,
+    /// - `Err(e)` when publication failed (leaving `pf` ready for retry and deleting ZERO shards).
+    fn publish_staged_archive(
+        &self,
+        dir: &Path,
+        pf: &mut PendingFlush,
+        is_compacting: bool,
+    ) -> Result<Option<(PathBuf, HashSet<(u8, u128)>)>, Error> {
+        if !pf.archive_renamed {
+            check_archive_file(&pf.tmp_archive)?;
+            #[cfg(test)]
+            if self.take_fail_point(FlushFailPoint::SyncStaged) {
+                return Err(Error::Io("pso cache: injected staging fsync failure".into()));
+            }
+            fs_sync::sync_file(&pf.tmp_archive)?;
+            if is_compacting {
+                objc2::rc::autoreleasepool(|_| {
+                    guarded("newArchiveWithURL (staged)", || {
+                        self.device.newArchiveWithURL_error(&url(&pf.tmp_archive))
+                    })?
+                    .map_err(|e| ns_err("newArchiveWithURL (staged)", &e))
+                    .map(|_| ())
+                })?;
+            }
+        }
+
+        #[cfg(test)]
+        if self.take_fail_point(FlushFailPoint::LockPublication) {
+            return Err(Error::Io("pso cache: injected publication lock failure".into()));
+        }
+        let _ex_lock = fs_sync::lock_exclusive(dir)?;
+        if !pf.archive_renamed {
+            // Concurrent-writer compaction guard: under `LOCK_EX`, verify we are not about to
+            // publish a redundant duplicate archive when another writer already retired the
+            // covered shards and every key is already verified present on disk.
+            if is_compacting && !pf.has_unkeyed {
+                let mut combined = self.published_compaction_keys.lock().unwrap().clone();
+                combined.extend(pf.keys.iter().copied());
+                let covered_now = self.count_covered_candidates_locked(&combined);
+                if covered_now <= 1 {
+                    let on_disk_keys = scan_on_disk_verified_keys(dir, None);
+                    if !pf.keys.is_empty() && pf.keys.iter().all(|k| on_disk_keys.contains(k)) {
+                        // Drop `tmp_guard` to unlink the unused temp archive.
+                        drop(pf.tmp_guard.take());
+                        return Ok(None);
+                    }
+                }
+            }
+            #[cfg(test)]
+            if self.take_fail_point(FlushFailPoint::RenameArchive) {
+                return Err(Error::Io("pso cache: injected rename archive failure".into()));
+            }
+            std::fs::rename(&pf.tmp_archive, &pf.dst_archive).map_err(|e| {
+                Error::Io(format!("pso cache: rename {}: {e}", pf.dst_archive.display()))
+            })?;
+            pf.archive_renamed = true;
+            if let Some(guard) = pf.tmp_guard.take() {
+                guard.disarm();
+            }
+        }
+
+        #[cfg(test)]
+        if self.take_fail_point(FlushFailPoint::WriteIndex) {
+            return Err(Error::Io("pso cache: injected write archive index failure".into()));
+        }
+        write_archive_index_durable(&pf.dst_archive, &pf.keys)?;
+        fs_sync::sync_dir(dir)?;
+
+        #[cfg(test)]
+        if self.take_fail_point(FlushFailPoint::VerifyPublished) {
+            return Err(Error::Io("pso cache: injected published archive verification failure".into()));
+        }
+        let verified = verify_published_archive(&self.device, &pf.dst_archive, &pf.keys, is_compacting)?;
+        self.counters.archives_written.fetch_add(1, Ordering::Relaxed);
+        Ok(Some((pf.dst_archive.clone(), verified)))
+    }
+
+    /// Counts how many still-existing pre-opened indexed shards on disk have verified non-empty
+    /// `.idx` key sets completely contained in `replacement_keys`. Called under `LOCK_EX`.
+    fn count_covered_candidates_locked(&self, replacement_keys: &HashSet<(u8, u128)>) -> usize {
+        if replacement_keys.is_empty() {
+            return 0;
+        }
+        let shards = self.loaded_shards.lock().unwrap();
+        let mut covered = 0usize;
+        for shard in shards.iter() {
+            let Some(ref opened_keys) = shard.indexed_keys else {
+                continue;
+            };
+            if !shard.path.is_file() {
+                continue;
+            }
+            let Some(disk_entries) = read_archive_index(&shard.path) else {
+                continue;
+            };
+            if disk_entries.is_empty() {
+                continue;
+            }
+            let disk_set: HashSet<(u8, u128)> = disk_entries.into_iter().collect();
+            if disk_set == *opened_keys && disk_set.is_subset(replacement_keys) {
+                covered += 1;
+            }
+        }
+        covered
+    }
+
+    /// Under `LOCK_EX`, deletes ONLY pre-opened shards that:
+    /// 1. Are not one of the newly published replacement paths,
+    /// 2. Had a verified non-empty `.idx` at open AND still have an identical verified non-empty
+    ///    `.idx` on disk right now, AND
+    /// 3. Have 100% of their keys present in `verified_replacement_keys` (proven from durably
+    ///    published, verified replacement archive(s) on disk).
+    /// Records all remaining uncovered eligible shards in `compaction_state.txt` so subsequent
+    /// boots do not repeatedly compact them.
+    fn finish_compaction_locked(
+        &self,
+        dir: &Path,
+        published_paths: &[PathBuf],
+        verified_replacement_keys: &HashSet<(u8, u128)>,
+    ) -> (usize, usize) {
+        let mut shards = self.loaded_shards.lock().unwrap();
+        let mut deleted_names: HashSet<String> = HashSet::new();
+        let mut deferred_names: Vec<String> = Vec::new();
+        let mut retained_shards: Vec<LoadedShard> = Vec::with_capacity(shards.len());
+        let mut deleted_count = 0usize;
+        let mut retained_count = 0usize;
+
+        for shard in shards.drain(..) {
+            if published_paths.iter().any(|p| p == &shard.path) {
+                retained_shards.push(shard);
+                continue;
+            }
+            if !shard.path.is_file() {
+                deleted_names.insert(shard.file_name);
+                continue;
+            }
+            let can_delete = match &shard.indexed_keys {
+                Some(opened_keys) if !opened_keys.is_empty() && !verified_replacement_keys.is_empty() => {
+                    match read_archive_index(&shard.path) {
+                        Some(disk_entries) if !disk_entries.is_empty() => {
+                            let disk_set: HashSet<(u8, u128)> = disk_entries.into_iter().collect();
+                            disk_set == *opened_keys && disk_set.is_subset(verified_replacement_keys)
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if can_delete {
+                let _ = std::fs::remove_file(&shard.path);
+                let _ = std::fs::remove_file(idx_path(&shard.path));
+                deleted_names.insert(shard.file_name);
+                deleted_count += 1;
+            } else {
+                if shard.indexed_keys.is_some() {
+                    deferred_names.push(shard.file_name.clone());
+                }
+                retained_count += 1;
+                retained_shards.push(shard);
+            }
+        }
+        *shards = retained_shards;
+        drop(shards);
+
+        if let Err(e) = write_compaction_state_locked(dir, &deferred_names, &deleted_names) {
+            log::warn!("pso cache: failed to update compaction state: {e}");
+        }
+        if deleted_count > 0 {
+            let _ = fs_sync::sync_dir(dir);
+        }
+        self.compacting.store(false, Ordering::Release);
+        (deleted_count, retained_count)
+    }
+
+    fn flush_inner(
+        &self,
+        reset_compiler: bool,
+        reset_only_if_wrote: bool,
+        allow_compaction: bool,
+    ) -> Result<Option<PathBuf>, Error> {
         let Some(dir) = &self.device_dir else {
             return Ok(None);
         };
         if !reset_compiler
-            && ((self.compacting && self.flushed.load(Ordering::Acquire))
-                || !self.dirty.load(Ordering::Acquire))
+            && !self.dirty.load(Ordering::Acquire)
+            && self.pending_flush.lock().unwrap().is_none()
         {
             return Ok(None);
         }
         let _compile_guard = self.compile_lock.write().unwrap();
         let mut ser_slot = self.serializer.lock().unwrap();
-        let wrote = if let Some(ser) = ser_slot.as_ref() {
-            if (self.compacting && self.flushed.load(Ordering::Acquire))
-                || !self.dirty.swap(false, Ordering::AcqRel)
-            {
-                None
-            } else {
-                objc2::rc::autoreleasepool(|_| -> Result<Option<PathBuf>, Error> {
-                    static FLUSH_SEQ: AtomicU64 = AtomicU64::new(0);
-                    let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-                    let name = format!(
-                        "{}{stamp:x}-{}-{seq}.{ARCHIVE_EXT}",
-                        if self.compacting { "compact-" } else { "s-" },
-                        std::process::id()
-                    );
-                    let tmp = dir.join(format!("{TMP_PREFIX}{name}"));
-                    let dst = dir.join(&name);
-                    let r = guarded("serializeAsArchiveAndFlushToURL", || {
-                        ser.0.serializeAsArchiveAndFlushToURL_error(&url(&tmp))
-                    })
-                    .and_then(|r| r.map_err(|e| ns_err("serializeAsArchiveAndFlushToURL", &e)));
-                    if let Err(e) = r {
-                        self.dirty.store(true, Ordering::Release);
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(e);
-                    }
-                    // `serializeAsArchiveAndFlushToURL` drains the serializer's captured
-                    // dataset, so drain `serializer_keys` into this archive's `.idx` only
-                    // after serialization succeeds (preserving keys on error for retry).
-                    let keys_snapshot: Vec<(u8, u128)> = {
-                        let mut ks = self.serializer_keys.lock().unwrap();
-                        ks.drain().collect()
-                    };
-                    self.compiles_since_flush.store(0, Ordering::Relaxed);
-                    self.flushed.store(true, Ordering::Release);
-                    std::fs::rename(&tmp, &dst)
-                        .map_err(|e| Error::Io(format!("pso cache: rename {}: {e}", dst.display())))?;
-                    if let Err(e) = write_archive_index(&dst, &keys_snapshot) {
-                        log::warn!("pso cache: failed to write archive index for {}: {e}", dst.display());
-                    }
-                    self.counters.archives_written.fetch_add(1, Ordering::Relaxed);
-                    if self.compacting {
-                        for p in &self.archive_paths {
-                            let _ = std::fs::remove_file(p);
-                            let _ = std::fs::remove_file(idx_path(p));
-                        }
-                        // Compaction replaces all pre-existing archives with only pipelines
-                        // captured in this session; invalidate the prewarmed-manifest ledger so
-                        // subsequent launches re-prewarm any evicted bundled recipes.
-                        let _ = std::fs::remove_file(dir.join(PREWARMED_MANIFESTS_FILE));
-                    }
-                    let st = self.stats();
-                    log::info!(
-                        "pso cache: wrote {} (keys={} archive_hits={} memory_hits={} compiles={})",
-                        dst.display(),
-                        keys_snapshot.len(),
-                        st.archive_hits,
-                        st.memory_hits,
-                        st.compiles
-                    );
-                    Ok(Some(dst))
-                })?
-            }
-        } else {
-            None
-        };
+        let is_compacting = self.is_compacting();
+        if is_compacting && !allow_compaction {
+            return Ok(None);
+        }
 
-        if reset_compiler && !self.compacting && (!reset_only_if_wrote || wrote.is_some()) {
+        let mut wrote: Option<PathBuf> = None;
+
+        // Phase A: Retry any staged publication that previously failed after Metal drained
+        // the serializer, so no compiled pipelines are ever lost across retries.
+        let staged = self.pending_flush.lock().unwrap().take();
+        if let Some(mut pf) = staged {
+            match self.publish_staged_archive(dir, &mut pf, is_compacting) {
+                Ok(Some((dst, verified_keys))) => {
+                    if is_compacting {
+                        self.published_compaction_keys.lock().unwrap().extend(verified_keys);
+                        self.published_compaction_archives.lock().unwrap().push(dst.clone());
+                    }
+                    wrote = Some(dst);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    *self.pending_flush.lock().unwrap() = Some(pf);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Phase B: Serialize and publish any newly compiled pipelines currently in `serializer`.
+        let mut skipped_redundant_compaction = false;
+        if let Some(ser) = ser_slot.as_ref() {
+            if self.dirty.load(Ordering::Acquire) {
+                let keys_snapshot: Vec<(u8, u128)> =
+                    self.serializer_keys.lock().unwrap().iter().copied().collect();
+                let has_unkeyed = self.serializer_has_unkeyed.load(Ordering::Acquire);
+
+                // In compaction mode, avoid writing a redundant duplicate archive when the
+                // session compiled zero genuinely new or unkeyed pipelines and would retire
+                // at most 1 pre-existing shard (e.g. a short session touching a small slice
+                // of existing shards). Retain all shards untouched and defer them so future
+                // boots do not re-enter compaction mode on the same uncovered shards.
+                if is_compacting
+                    && !has_unkeyed
+                    && self.published_compaction_archives.lock().unwrap().is_empty()
+                {
+                    let has_new_key = keys_snapshot
+                        .iter()
+                        .any(|k| !self.initial_indexed_keys.contains(k));
+                    if !has_new_key {
+                        let mut combined = self.published_compaction_keys.lock().unwrap().clone();
+                        combined.extend(keys_snapshot.iter().copied());
+                        let _ex_lock = fs_sync::lock_exclusive(dir)?;
+                        let potential_covered = self.count_covered_candidates_locked(&combined);
+                        if potential_covered <= 1 {
+                            let (_del, retained) = self.finish_compaction_locked(dir, &[], &HashSet::new());
+                            self.dirty.store(false, Ordering::Release);
+                            self.compiles_since_flush.store(0, Ordering::Relaxed);
+                            skipped_redundant_compaction = true;
+                            log::info!(
+                                "pso cache: compaction skipped redundant archive (keys={}, covered_shards={potential_covered}, new_keys=0; retained & deferred {retained} shard(s))",
+                                keys_snapshot.len()
+                            );
+                        }
+                    }
+                }
+
+                if !skipped_redundant_compaction && self.dirty.load(Ordering::Acquire) {
+                    let mut pf = objc2::rc::autoreleasepool(|_| -> Result<PendingFlush, Error> {
+                        #[cfg(test)]
+                        if self.take_fail_point(FlushFailPoint::Serialize) {
+                            return Err(Error::Metal("pso cache: injected serialize failure".into()));
+                        }
+                        static FLUSH_SEQ: AtomicU64 = AtomicU64::new(0);
+                        let seq = FLUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+                        let stamp = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        let name = format!(
+                            "{}{stamp:x}-{}-{seq}.{ARCHIVE_EXT}",
+                            if is_compacting { "compact-" } else { "s-" },
+                            std::process::id()
+                        );
+                        let tmp_guard = ActiveTmpFile::new(dir.join(tmp_name_for(&name)));
+                        let tmp = tmp_guard.path().to_path_buf();
+                        let dst = dir.join(&name);
+                        let r = guarded("serializeAsArchiveAndFlushToURL", || {
+                            ser.0.serializeAsArchiveAndFlushToURL_error(&url(&tmp))
+                        })
+                        .and_then(|r| r.map_err(|e| ns_err("serializeAsArchiveAndFlushToURL", &e)));
+                        if let Err(e) = r {
+                            drop(tmp_guard);
+                            return Err(e);
+                        }
+                        // `serializeAsArchiveAndFlushToURL` drains the serializer's captured
+                        // dataset. Keep the staged file through every fallible publication step.
+                        let drained_keys: Vec<(u8, u128)> = {
+                            let mut ks = self.serializer_keys.lock().unwrap();
+                            ks.drain().collect()
+                        };
+                        let drained_unkeyed =
+                            self.serializer_has_unkeyed.swap(false, Ordering::AcqRel);
+                        self.compiles_since_flush.store(0, Ordering::Relaxed);
+                        self.dirty.store(false, Ordering::Release);
+
+                        Ok(PendingFlush {
+                            tmp_archive: tmp,
+                            dst_archive: dst,
+                            keys: drained_keys,
+                            has_unkeyed: drained_unkeyed,
+                            archive_renamed: false,
+                            tmp_guard: Some(tmp_guard),
+                        })
+                    })?;
+
+                    match self.publish_staged_archive(dir, &mut pf, is_compacting) {
+                        Ok(Some((dst, verified_keys))) => {
+                            let written_key_count = verified_keys.len();
+                            if is_compacting {
+                                self.published_compaction_keys.lock().unwrap().extend(verified_keys);
+                                self.published_compaction_archives.lock().unwrap().push(dst.clone());
+                            }
+                            wrote = Some(dst.clone());
+                            let st = self.stats();
+                            log::info!(
+                                "pso cache: wrote {} (keys={} archive_hits={} memory_hits={} compiles={})",
+                                dst.display(),
+                                written_key_count,
+                                st.archive_hits,
+                                st.memory_hits,
+                                st.compiles
+                            );
+                        }
+                        Ok(None) => {
+                            // Discarded redundant archive under concurrent compaction.
+                        }
+                        Err(e) => {
+                            *self.pending_flush.lock().unwrap() = Some(pf);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase C: If compaction published replacement(s) (or discarded a concurrent redundant
+        // staged archive), prune ONLY shards demonstrably covered by the durably published and
+        // verified replacement(s) under `LOCK_EX`, and defer remaining uncovered shards.
+        if is_compacting && !skipped_redundant_compaction && self.is_compacting() {
+            let _ex_lock = fs_sync::lock_exclusive(dir)?;
+            let replacement_paths: Vec<PathBuf> =
+                self.published_compaction_archives.lock().unwrap().clone();
+            let mut verified_keys: HashSet<(u8, u128)> = HashSet::new();
+            // Re-verify on disk under `LOCK_EX` that every published replacement archive we
+            // rely on for shard coverage is intact and has a valid `.idx` sidecar right now.
+            for rp in &replacement_paths {
+                if check_archive_file(rp).is_ok() {
+                    if let Some(entries) = read_archive_index(rp) {
+                        verified_keys.extend(entries);
+                    }
+                }
+            }
+            let (deleted, retained) =
+                self.finish_compaction_locked(dir, &replacement_paths, &verified_keys);
+            log::info!(
+                "pso cache: compaction finished (published={} verified_keys={} deleted_shards={} retained_shards={})",
+                replacement_paths.len(),
+                verified_keys.len(),
+                deleted,
+                retained
+            );
+        }
+
+        if reset_compiler
+            && !self.is_compacting()
+            && (!reset_only_if_wrote || wrote.is_some())
+        {
             objc2::rc::autoreleasepool(|_| {
                 match create_compiler_and_serializer(&self.device, true) {
                     Ok((new_compiler, new_ser)) => {
@@ -1460,6 +2340,7 @@ impl FlushCore {
                         let old_compiler = std::mem::replace(&mut *comp_slot, new_compiler);
                         let old_ser = std::mem::replace(&mut *ser_slot, new_ser);
                         self.serializer_keys.lock().unwrap().clear();
+                        self.serializer_has_unkeyed.store(false, Ordering::Release);
                         drop(old_compiler);
                         drop(old_ser);
                     }
@@ -1489,6 +2370,8 @@ impl Drop for PipelineCache {
                 log::warn!("pso cache: flush on drop failed: {e}");
             }
         }
+        // Release any unrenamed staged temp file cleanly on drop so no stray `tmp-*` remains.
+        let _ = self.flush_core.pending_flush.lock().unwrap().take();
     }
 }
 
@@ -1971,7 +2854,7 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
     }
 
     #[test]
-    fn compacting_flush_invalidates_prewarmed_manifest_ledger() {
+    fn lossless_compaction_preserves_prewarmed_ledger_while_corrupt_archive_invalidates_it() {
         let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
             return;
         };
@@ -2007,11 +2890,19 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
             .unwrap();
         let _p2 = cache.compute_pipeline_from_function(Some(0xc2), &lib2, "k_cl2").unwrap();
         assert!(cache.flush_incremental().unwrap().is_some());
+        let dev_dir = cache.dir().unwrap().to_path_buf();
+        let ledger = dev_dir.join(PREWARMED_MANIFESTS_FILE);
+        std::fs::create_dir(&ledger).unwrap();
+        assert!(cache.mark_manifest_prewarmed(digest).is_err());
+        assert!(!cache.is_manifest_prewarmed(digest));
+        std::fs::remove_dir(ledger).unwrap();
         cache.mark_manifest_prewarmed(digest).unwrap();
         assert!(cache.is_manifest_prewarmed(digest));
         drop(cache);
 
-        // Reopen in compacting mode (2 archives > max_archives=1) and perform final flush.
+        // Reopen in compacting mode (2 archives > max_archives=1) and compile only 0xc3.
+        // Because 0xc1 and 0xc2 are uncovered, they MUST be retained (zero eviction), so the
+        // prewarmed-manifest ledger stays valid.
         let compact_cfg = PipelineCacheConfig {
             dir: Some(dir.clone()),
             max_archives: 1,
@@ -2029,17 +2920,459 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         let _p3 = compact.compute_pipeline_from_function(Some(0xc3), &lib3, "k_cl3").unwrap();
         assert!(compact.flush().unwrap().is_some());
         assert!(
-            !compact.is_manifest_prewarmed(digest),
-            "compacting final flush must clear in-memory prewarmed ledger"
+            compact.is_manifest_prewarmed(digest),
+            "lossless compaction that retains uncovered shards must preserve prewarmed ledger"
         );
         drop(compact);
 
-        // Reopen after compaction: digest must no longer be marked prewarmed on disk.
-        let reopened = PipelineCache::open(&dev, &cfg).expect("reopen after compaction");
+        // Reopen: all 3 keys (0xc1, 0xc2, 0xc3) hit strictly from archives, ledger intact,
+        // and deferred uncovered shards do not re-trigger compaction at max_archives=1.
+        let reopened = PipelineCache::open(&dev, &compact_cfg).expect("reopen after compaction");
+        assert!(!reopened.is_compacting(), "deferred uncovered shards must not re-compact");
+        assert!(reopened.is_manifest_prewarmed(digest));
+        assert!(reopened.has_indexed_compute_key(0xc1));
+        assert!(reopened.has_indexed_compute_key(0xc2));
+        assert!(reopened.has_indexed_compute_key(0xc3));
+        drop(reopened);
+
+        // Corrupting an archive on disk causes `open()` to reject it AND clear the prewarmed
+        // ledger so selective repair can recover the lost pipelines.
+        std::fs::write(dev_dir.join("zz-corrupt-ledger.mtl4a"), b"corrupt").unwrap();
+        let after_corrupt = PipelineCache::open(&dev, &cfg).expect("reopen after corrupt archive");
+        assert_eq!(after_corrupt.stats().archives_rejected, 1);
         assert!(
-            !reopened.is_manifest_prewarmed(digest),
-            "compacting final flush must invalidate prewarmed_manifests.txt on disk"
+            !after_corrupt.is_manifest_prewarmed(digest),
+            "rejecting a corrupt archive must invalidate prewarmed_manifests.txt"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_msl_kernel(name: &str, val: u32) -> String {
+        format!("kernel void {name}(device uint *out [[buffer(0)]]) {{ out[0] = {val}; }}")
+    }
+
+    fn list_archives(dev_dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dev_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && !p.file_name().unwrap().to_string_lossy().starts_with(TMP_PREFIX)
+                    && p.extension().and_then(|e| e.to_str()) == Some(ARCHIVE_EXT)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn compaction_retains_uncovered_shards_and_avoids_repeat_compaction_across_boots() {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dxil_pso_retain_defer_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_norm = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 64,
+            flush_on_drop: false,
+        };
+
+        // Seed 3 shards: S_A1={kA1}, S_A2={kA2}, S_B={kB1, kB2}.
+        let seed = PipelineCache::open(&dev, &cfg_norm).unwrap();
+        let dev_dir = seed.dir().unwrap().to_path_buf();
+        let la1 = seed.library_from_source("ra1", &test_msl_kernel("k_ra1", 11)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xA1), &la1, "k_ra1").unwrap();
+        let s_a1 = seed.flush_incremental().unwrap().unwrap();
+        let la2 = seed.library_from_source("ra2", &test_msl_kernel("k_ra2", 12)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xA2), &la2, "k_ra2").unwrap();
+        let s_a2 = seed.flush_incremental().unwrap().unwrap();
+        let lb1 = seed.library_from_source("rb1", &test_msl_kernel("k_rb1", 21)).unwrap();
+        let lb2 = seed.library_from_source("rb2", &test_msl_kernel("k_rb2", 22)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xB1), &lb1, "k_rb1").unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xB2), &lb2, "k_rb2").unwrap();
+        let s_b = seed.flush_incremental().unwrap().unwrap();
+        drop(seed);
+        assert_eq!(list_archives(&dev_dir).len(), 3);
+
+        // Short partial session (max_archives=1): touches only kB1 (partial slice of S_B) and
+        // 0 new keys -> covers 0 shards -> skips redundant archive write, retains all 3 shards,
+        // and defers them so the next boot does not re-compact.
+        let cfg_compact1 = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 1,
+            flush_on_drop: false,
+        };
+        let partial = PipelineCache::open(&dev, &cfg_compact1).unwrap();
+        assert!(partial.is_compacting());
+        let lb1 = partial.library_from_source("rb1", &test_msl_kernel("k_rb1", 21)).unwrap();
+        let _ = partial.compute_pipeline_from_function(Some(0xB1), &lb1, "k_rb1").unwrap();
+        assert!(
+            partial.flush().unwrap().is_none(),
+            "partial compaction with 0 covered shards and 0 new keys must skip redundant write"
+        );
+        assert!(!partial.is_compacting());
+        drop(partial);
+        assert!(s_a1.is_file() && s_a2.is_file() && s_b.is_file());
+        assert_eq!(list_archives(&dev_dir).len(), 3);
+
+        // Second boot at the SAME max_archives=1 must NOT re-enter compaction mode!
+        let boot2 = PipelineCache::open(&dev, &cfg_compact1).unwrap();
+        assert!(!boot2.is_compacting(), "second boot must not repeatedly compact deferred shards");
+        assert_eq!(boot2.loaded_archive_count(), 3);
+        let lb2 = boot2.library_from_source("rb2", &test_msl_kernel("k_rb2", 22)).unwrap();
+        let hit_b2 = run_archive_only(|| {
+            boot2.compute_pipeline_from_function(Some(0xB2), &lb2, "k_rb2")
+        });
+        assert!(hit_b2.is_ok(), "uncovered B key must hit strictly from retained shard");
+        assert_eq!(boot2.stats().compiles, 0);
+
+        // Now accumulate 2 brand-new non-deferred shards (kC1, kC2) -> exceeds max_archives=1.
+        let lc1 = boot2.library_from_source("rc1", &test_msl_kernel("k_rc1", 31)).unwrap();
+        let _ = boot2.compute_pipeline_from_function(Some(0xC1), &lc1, "k_rc1").unwrap();
+        let s_c1 = boot2.flush_incremental().unwrap().unwrap();
+        let lc2 = boot2.library_from_source("rc2", &test_msl_kernel("k_rc2", 32)).unwrap();
+        let _ = boot2.compute_pipeline_from_function(Some(0xC2), &lc2, "k_rc2").unwrap();
+        let s_c2 = boot2.flush_incremental().unwrap().unwrap();
+        drop(boot2);
+
+        // Third boot at max_archives=1: 2 new non-deferred shards trigger compaction. Touching
+        // kC1 + kC2 + kA1 + kA2 collapses S_C1, S_C2, S_A1, S_A2 into ONE replacement while
+        // still retaining uncovered S_B!
+        let boot3 = PipelineCache::open(&dev, &cfg_compact1).unwrap();
+        assert!(boot3.is_compacting(), "new non-deferred shards > max_archives must trigger compaction");
+        for (k, n, v) in [(0xA1, "k_ra1", 11), (0xA2, "k_ra2", 12), (0xC1, "k_rc1", 31), (0xC2, "k_rc2", 32)] {
+            let l = boot3.library_from_source(n, &test_msl_kernel(n, v)).unwrap();
+            let _ = boot3.compute_pipeline_from_function(Some(k), &l, n).unwrap();
+        }
+        let replacement = boot3.flush().unwrap().expect("compaction covering 4 shards must publish");
+        drop(boot3);
+
+        assert!(replacement.is_file() && idx_path(&replacement).is_file());
+        assert!(!s_a1.exists() && !s_a2.exists() && !s_c1.exists() && !s_c2.exists());
+        assert!(s_b.is_file() && idx_path(&s_b).is_file(), "uncovered S_B must survive");
+        assert_eq!(list_archives(&dev_dir).len(), 2);
+
+        // Fresh strict archive-only verification of ALL 6 keys (A, B, C).
+        let verify = PipelineCache::open(&dev, &cfg_compact1).unwrap();
+        assert!(!verify.is_compacting(), "1 non-deferred replacement + 1 deferred S_B must not re-compact");
+        for (k, n, v) in [
+            (0xA1, "k_ra1", 11),
+            (0xA2, "k_ra2", 12),
+            (0xB1, "k_rb1", 21),
+            (0xB2, "k_rb2", 22),
+            (0xC1, "k_rc1", 31),
+            (0xC2, "k_rc2", 32),
+        ] {
+            let l = verify.library_from_source(n, &test_msl_kernel(n, v)).unwrap();
+            run_archive_only(|| verify.compute_pipeline_from_function(Some(k), &l, n))
+                .unwrap_or_else(|e| panic!("strict hit failed for {n}: {e}"));
+        }
+        assert_eq!((verify.stats().archive_hits, verify.stats().compiles), (6, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_publication_preserves_all_shards_and_supports_clean_retry() {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
+        for fp in [
+            FlushFailPoint::Serialize,
+            FlushFailPoint::SyncStaged,
+            FlushFailPoint::LockPublication,
+            FlushFailPoint::RenameArchive,
+            FlushFailPoint::WriteIndex,
+            FlushFailPoint::VerifyPublished,
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "dxil_pso_failpoint_{fp:?}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cfg_norm = PipelineCacheConfig {
+                dir: Some(dir.clone()),
+                max_archives: 64,
+                flush_on_drop: false,
+            };
+
+            // Seed 3 shards: S_A1={kA1}, S_A2={kA2}, S_B={kB1}.
+            let seed = PipelineCache::open(&dev, &cfg_norm).unwrap();
+            let dev_dir = seed.dir().unwrap().to_path_buf();
+            let la1 = seed.library_from_source("fa1", &test_msl_kernel("k_fa1", 1)).unwrap();
+            let _ = seed.compute_pipeline_from_function(Some(0xF1), &la1, "k_fa1").unwrap();
+            let s_a1 = seed.flush_incremental().unwrap().unwrap();
+            let la2 = seed.library_from_source("fa2", &test_msl_kernel("k_fa2", 2)).unwrap();
+            let _ = seed.compute_pipeline_from_function(Some(0xF2), &la2, "k_fa2").unwrap();
+            let s_a2 = seed.flush_incremental().unwrap().unwrap();
+            let lb1 = seed.library_from_source("fb1", &test_msl_kernel("k_fb1", 3)).unwrap();
+            let _ = seed.compute_pipeline_from_function(Some(0xF3), &lb1, "k_fb1").unwrap();
+            let s_b = seed.flush_incremental().unwrap().unwrap();
+            drop(seed);
+
+            // Compact with only A1+A2 (covers S_A1 and S_A2, NOT S_B) and inject failure.
+            let cfg_compact = PipelineCacheConfig {
+                dir: Some(dir.clone()),
+                max_archives: 1,
+                flush_on_drop: false,
+            };
+            let compact = PipelineCache::open(&dev, &cfg_compact).unwrap();
+            assert!(compact.is_compacting());
+            let la1 = compact.library_from_source("fa1", &test_msl_kernel("k_fa1", 1)).unwrap();
+            let la2 = compact.library_from_source("fa2", &test_msl_kernel("k_fa2", 2)).unwrap();
+            let _ = compact.compute_pipeline_from_function(Some(0xF1), &la1, "k_fa1").unwrap();
+            let _ = compact.compute_pipeline_from_function(Some(0xF2), &la2, "k_fa2").unwrap();
+
+            compact.set_flush_fail_point(Some(fp));
+            let err = compact.flush().expect_err("injected fail point must fail flush");
+            assert!(!err.to_string().is_empty());
+            if matches!(fp, FlushFailPoint::SyncStaged | FlushFailPoint::LockPublication) {
+                compact.set_flush_fail_point(Some(fp));
+                compact.flush().expect_err("a failed retry must also retain the staged file");
+            }
+            // ZERO pre-existing shards may be deleted on ANY publication failure!
+            assert!(s_a1.is_file() && idx_path(&s_a1).is_file(), "{fp:?}: S_A1 deleted on failure");
+            assert!(s_a2.is_file() && idx_path(&s_a2).is_file(), "{fp:?}: S_A2 deleted on failure");
+            assert!(s_b.is_file() && idx_path(&s_b).is_file(), "{fp:?}: S_B deleted on failure");
+            assert!(compact.is_compacting(), "{fp:?}: must remain compacting until retry succeeds");
+
+            // Even before retry, a fresh reader strictly replays B (and A) with 0 compiles.
+            {
+                let reader = PipelineCache::open(&dev, &cfg_norm).unwrap();
+                let lb = reader.library_from_source("fb1", &test_msl_kernel("k_fb1", 3)).unwrap();
+                run_archive_only(|| reader.compute_pipeline_from_function(Some(0xF3), &lb, "k_fb1"))
+                    .unwrap_or_else(|e| panic!("{fp:?}: B missed before retry: {e}"));
+                assert_eq!(reader.stats().compiles, 0);
+            }
+
+            // Now retry flush() without fault: must complete publication, retire ONLY S_A1+S_A2,
+            // retain S_B, and leave zero stray `tmp-*` files!
+            let published = compact
+                .flush()
+                .unwrap_or_else(|e| panic!("{fp:?}: retry flush failed: {e}"))
+                .expect("retry flush must return published replacement path");
+            assert!(published.is_file() && idx_path(&published).is_file());
+            assert!(!s_a1.exists() && !s_a2.exists(), "{fp:?}: covered shards should retire after retry");
+            assert!(s_b.is_file() && idx_path(&s_b).is_file(), "{fp:?}: uncovered S_B must survive retry");
+            assert!(!compact.is_compacting());
+            // Second flush after successful retry is a clean no-op.
+            assert!(compact.flush().unwrap().is_none());
+            drop(compact);
+
+            for entry in std::fs::read_dir(&dev_dir).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.starts_with(TMP_PREFIX), "{fp:?}: leftover tmp file {name}");
+            }
+
+            // Fresh reader strictly verifies A1, A2, AND B hit archives with 0 compiles!
+            let verify = PipelineCache::open(&dev, &cfg_norm).unwrap();
+            for (k, n, v) in [(0xF1, "k_fa1", 1), (0xF2, "k_fa2", 2), (0xF3, "k_fb1", 3)] {
+                let l = verify.library_from_source(n, &test_msl_kernel(n, v)).unwrap();
+                run_archive_only(|| verify.compute_pipeline_from_function(Some(k), &l, n))
+                    .unwrap_or_else(|e| panic!("{fp:?}: verify hit failed for {n}: {e}"));
+            }
+            assert_eq!((verify.stats().archive_hits, verify.stats().compiles), (3, 0));
+            drop(verify);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn missing_corrupt_and_empty_indexes_are_never_deleted_by_compaction() {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dxil_pso_unindexed_retain_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_norm = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 64,
+            flush_on_drop: false,
+        };
+
+        let seed = PipelineCache::open(&dev, &cfg_norm).unwrap();
+        let l1 = seed.library_from_source("u1", &test_msl_kernel("k_u1", 1)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0x101), &l1, "k_u1").unwrap();
+        let s_missing_idx = seed.flush_incremental().unwrap().unwrap();
+
+        let l2 = seed.library_from_source("u2", &test_msl_kernel("k_u2", 2)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0x102), &l2, "k_u2").unwrap();
+        let s_corrupt_idx = seed.flush_incremental().unwrap().unwrap();
+
+        let l3 = seed.library_from_source("u3", &test_msl_kernel("k_u3", 3)).unwrap();
+        let _ = seed.compute_pipeline_from_function(None, &l3, "k_u3").unwrap();
+        let s_empty_idx = seed.flush_incremental().unwrap().unwrap();
+
+        let l4 = seed.library_from_source("u4", &test_msl_kernel("k_u4", 4)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0x104), &l4, "k_u4").unwrap();
+        let s_good1 = seed.flush_incremental().unwrap().unwrap();
+
+        let l5 = seed.library_from_source("u5", &test_msl_kernel("k_u5", 5)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0x105), &l5, "k_u5").unwrap();
+        let s_good2 = seed.flush_incremental().unwrap().unwrap();
+        drop(seed);
+
+        // Remove one `.idx`, corrupt another `.idx` (flip checksum byte).
+        std::fs::remove_file(idx_path(&s_missing_idx)).unwrap();
+        let mut corrupt_bytes = std::fs::read(idx_path(&s_corrupt_idx)).unwrap();
+        *corrupt_bytes.last_mut().unwrap() ^= 0xff;
+        std::fs::write(idx_path(&s_corrupt_idx), &corrupt_bytes).unwrap();
+
+        // Read-only inspect must not delete the corrupt `.idx`.
+        let summary = inspect_device_cache(&dir, &dev);
+        assert_eq!(summary.archive_files, 5);
+        assert!(idx_path(&s_corrupt_idx).is_file(), "inspect_device_cache must be strictly read-only");
+
+        // Compact with max_archives=1 touching ALL 5 pipelines:
+        // ONLY s_good1 and s_good2 have verified non-empty `.idx` and may be deleted;
+        // s_missing_idx, s_corrupt_idx, and s_empty_idx MUST ALL BE RETAINED!
+        let cfg_compact = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 1,
+            flush_on_drop: false,
+        };
+        let compact = PipelineCache::open(&dev, &cfg_compact).unwrap();
+        assert!(compact.is_compacting());
+        assert_eq!(compact.unindexed_archive_count(), 2);
+        for (k, n, v) in [
+            (Some(0x101), "k_u1", 1),
+            (Some(0x102), "k_u2", 2),
+            (None, "k_u3", 3),
+            (Some(0x104), "k_u4", 4),
+            (Some(0x105), "k_u5", 5),
+        ] {
+            let l = compact.library_from_source(n, &test_msl_kernel(n, v)).unwrap();
+            let _ = compact.compute_pipeline_from_function(k, &l, n).unwrap();
+        }
+        let replacement = compact.flush().unwrap().expect("replacement published");
+        drop(compact);
+
+        assert!(replacement.is_file() && idx_path(&replacement).is_file());
+        assert!(!s_good1.exists() && !s_good2.exists(), "covered verified shards should retire");
+        assert!(s_missing_idx.is_file(), "shard with missing .idx must NEVER be deleted");
+        assert!(s_corrupt_idx.is_file(), "shard with corrupt .idx must NEVER be deleted");
+        assert!(s_empty_idx.is_file(), "shard with empty .idx (unkeyed) must NEVER be deleted");
+
+        // Reopen with max_archives=1: only 1 compactable shard (`replacement`) <= 1; unindexed
+        // shards must NOT cause repeated compaction!
+        let after = PipelineCache::open(&dev, &cfg_compact).unwrap();
+        assert!(
+            !after.is_compacting(),
+            "unindexed/empty-index shards must never trigger repeated compaction"
+        );
+        drop(after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_concurrent_writers_preserve_disjoint_workloads_and_merge_ledgers() {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dxil_pso_concurrent_writers_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_norm = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 64,
+            flush_on_drop: false,
+        };
+
+        // Seed 2 shards: S_A={kA}, S_B={kB}.
+        let seed = PipelineCache::open(&dev, &cfg_norm).unwrap();
+        let dev_dir = seed.dir().unwrap().to_path_buf();
+        let la = seed.library_from_source("ca", &test_msl_kernel("k_ca", 100)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xCA1), &la, "k_ca").unwrap();
+        let _s_a = seed.flush_incremental().unwrap().unwrap();
+        let lb = seed.library_from_source("cb", &test_msl_kernel("k_cb", 200)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xCB1), &lb, "k_cb").unwrap();
+        let _s_b = seed.flush_incremental().unwrap().unwrap();
+        drop(seed);
+
+        // Two overlapping compacting writers open concurrently:
+        // Writer 1 runs A + new A2 and marks digest 0xAA; Writer 2 runs B + new B2 and marks 0xBB.
+        let cfg_compact = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 1,
+            flush_on_drop: false,
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let d1 = dev.clone();
+        let d2 = dev.clone();
+        let cfg1 = cfg_compact.clone();
+        let cfg2 = cfg_compact.clone();
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+
+        let h1 = std::thread::spawn(move || {
+            let c = PipelineCache::open(&d1, &cfg1).unwrap();
+            assert!(c.is_compacting());
+            b1.wait();
+            let l1 = c.library_from_source("ca", &test_msl_kernel("k_ca", 100)).unwrap();
+            let l2 = c.library_from_source("ca2", &test_msl_kernel("k_ca2", 101)).unwrap();
+            let _ = c.compute_pipeline_from_function(Some(0xCA1), &l1, "k_ca").unwrap();
+            let _ = c.compute_pipeline_from_function(Some(0xCA2), &l2, "k_ca2").unwrap();
+            c.flush().unwrap().expect("writer 1 published");
+            c.mark_manifest_prewarmed(0xAAAA_0001).unwrap();
+        });
+        let h2 = std::thread::spawn(move || {
+            let c = PipelineCache::open(&d2, &cfg2).unwrap();
+            assert!(c.is_compacting());
+            b2.wait();
+            let l1 = c.library_from_source("cb", &test_msl_kernel("k_cb", 200)).unwrap();
+            let l2 = c.library_from_source("cb2", &test_msl_kernel("k_cb2", 201)).unwrap();
+            let _ = c.compute_pipeline_from_function(Some(0xCB1), &l1, "k_cb").unwrap();
+            let _ = c.compute_pipeline_from_function(Some(0xCB2), &l2, "k_cb2").unwrap();
+            c.flush().unwrap().expect("writer 2 published");
+            c.mark_manifest_prewarmed(0xBBBB_0002).unwrap();
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        // Zero leftover `tmp-*` files.
+        for entry in std::fs::read_dir(&dev_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(TMP_PREFIX), "leftover tmp file: {name}");
+        }
+
+        // Fresh reader verifies ALL 4 pipelines (A1, A2, B1, B2) hit strictly and BOTH
+        // manifest digests survived concurrent ledger updates.
+        let verify = PipelineCache::open(&dev, &cfg_norm).unwrap();
+        assert!(verify.is_manifest_prewarmed(0xAAAA_0001));
+        assert!(verify.is_manifest_prewarmed(0xBBBB_0002));
+        for (k, n, v) in [
+            (0xCA1, "k_ca", 100),
+            (0xCA2, "k_ca2", 101),
+            (0xCB1, "k_cb", 200),
+            (0xCB2, "k_cb2", 201),
+        ] {
+            let l = verify.library_from_source(n, &test_msl_kernel(n, v)).unwrap();
+            run_archive_only(|| verify.compute_pipeline_from_function(Some(k), &l, n))
+                .unwrap_or_else(|e| panic!("strict hit failed for {n}: {e}"));
+        }
+        assert_eq!((verify.stats().archive_hits, verify.stats().compiles), (4, 0));
+        drop(verify);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

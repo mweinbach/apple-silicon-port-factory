@@ -2,7 +2,7 @@
 //! input-layout vertex format helpers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::pso_cache::PipelineCache;
@@ -19,6 +19,7 @@ use objc2_metal::*;
 use crate::state::{BlendDesc, BlendState, DepthStencilState, RasterState};
 
 use super::dxil_hk::HandleKindProfile;
+use super::lifecycle::{self, PipelineBuildReason};
 use super::opts::{
     gfx_lazy_icb, msc_stage_usage, note_frag_buf_write, shader_immutable_opt, shader_pso_opt_v2,
     sm66_gfx_stage_exact, RenderPsoStateKey, IMMUTABLE_OPT_KEY_SALT, SHADER_PSO_OPT_V2_SALT,
@@ -29,6 +30,9 @@ use super::{
     initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
     shader_function_descriptor, shader_function_descriptor_with_tbuf,
     specialized_function_descriptor, MtlLibrary, MtlRenderPipeline, PsoRef,
+};
+use crate::metal::passtiming::{
+    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
 };
 
 pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
@@ -314,6 +318,7 @@ pub(crate) struct GraphicsTbufSpec {
     lazy_icb: bool,
     base_primary_key: u128,
     base_icb_key: u128,
+    base_contrib: ContributorKey,
     spec_read: AtomicU64,
     spec_write: AtomicU64,
     spec_gen: AtomicU64,
@@ -333,6 +338,8 @@ unsafe impl Sync for GraphicsTbufSpec {}
 
 pub struct GraphicsPipeline {
     pub(crate) uid: u64,
+    pub(crate) contrib_id: AtomicU32,
+    pub(crate) icb_contrib_id: AtomicU32,
     pub pso: Retained<MtlRenderPipeline>,
     pub rs: Arc<RootSignature>,
     pub raster: RasterState,
@@ -389,7 +396,7 @@ pub struct GraphicsPipeline {
     /// Present when this pipeline emulates D3D11/D3D12 Hull+Domain tessellation (+ optional GS)
     /// on a Metal 4 mesh render pipeline.
     pub tess_emu: Option<TessellationEmulation>,
-    pub(crate) icb_desc: Option<(Retained<MTL4RenderPipelineDescriptor>, u128)>,
+    pub(crate) icb_desc: Option<(Retained<MTL4RenderPipelineDescriptor>, u128, ContributorKey)>,
     pub(crate) icb_pso: OnceLock<Result<Retained<MtlRenderPipeline>, String>>,
     pub(crate) tbuf_spec: Option<Arc<GraphicsTbufSpec>>,
 }
@@ -470,6 +477,19 @@ pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
 }
 
 impl GraphicsPipeline {
+    /// Active interned GPU pass-timing / lifecycle contributor ID for direct draws.
+    #[inline(always)]
+    pub(crate) fn active_contrib_id(&self) -> u32 {
+        self.contrib_id.load(Ordering::Relaxed)
+    }
+
+    /// Active interned GPU pass-timing / lifecycle contributor ID for ICB indirect draws.
+    #[inline(always)]
+    pub(crate) fn active_icb_contrib_id(&self) -> u32 {
+        let id = self.icb_contrib_id.load(Ordering::Relaxed);
+        if id != 0 { id } else { self.contrib_id.load(Ordering::Relaxed) }
+    }
+
     #[inline(always)]
     pub(crate) fn vs_plans(&self) -> super::PlansRef<'_> {
         super::PlansRef::resolve(&self.vs_plans, &self.vs_access)
@@ -527,6 +547,126 @@ impl GraphicsPipeline {
         Ok(out)
     }
 
+    fn geometry_pso_cache_key(
+        vs_key: u128,
+        gs_key: u128,
+        stage_in_key: u128,
+        ps_key: u128,
+        vertex_output_size: u32,
+        blend: crate::state::BlendState,
+        d: &GraphicsDesc,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> u128 {
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal gs-emu pso v2");
+        key.u128(vs_key)
+            .u128(gs_key)
+            .u128(stage_in_key)
+            .u128(ps_key)
+            .u32(vertex_output_size);
+        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
+            .write_to(&mut key);
+        let mut pso_key = key.finish();
+        if immut_opt {
+            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            pso_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        pso_key
+    }
+
+    /// Computes the exact `PipelineCache` render key for a geometry-emulation recipe without
+    /// creating any Metal libraries or pipelines. Call inside `run_cache_only`.
+    pub(crate) fn expected_geometry_cache_key(
+        rs: &RootSignature,
+        d: &GraphicsDesc,
+        gs_dxil: &[u8],
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<u128, String> {
+        let (blend, _mtl_rtvs, _rtv_count) =
+            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let mut vs_opts = CompileOptions::default();
+        vs_opts.geometry_tessellation_emulation = true;
+        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
+        vs_opts.input_topology = Some(crate::topology::input_topology(d.topology_type));
+        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
+        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
+        else {
+            return Err(format!(
+                "geometry PSO: vertex shader without vertex reflection: {:?}",
+                vs.reflection.info
+            ));
+        };
+        let vertex_output_size = *vertex_output_size_in_bytes;
+        let mut layout = d.input_layout.clone();
+        dxil_metal::compiler::resolve_append_aligned(
+            &mut layout,
+            crate::format_ext::vertex_format_size,
+        );
+        for inp in inputs {
+            if layout
+                .iter()
+                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
+            {
+                layout.push(InputElement {
+                    semantic_name: inp.name.clone(),
+                    semantic_index: 0,
+                    format: infer_vertex_input_format(d.vs, &inp.name),
+                    input_slot: MAX_VERTEX_SLOTS - 1,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 1,
+                    instance_data_step_rate: 0,
+                });
+            }
+        }
+        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
+            Some(
+                sp.stage_in(&vs, &layout, &vs_opts)
+                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
+            )
+        } else {
+            match sp.stage_in(&vs, &[], &vs_opts) {
+                Ok(si) => Some(si),
+                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
+                Err(_) => None,
+            }
+        };
+        let mut gs_opts = CompileOptions::default();
+        gs_opts.geometry_tessellation_emulation = true;
+        let gs = compile(ShaderStage::Geometry, gs_dxil, rs, &gs_opts)?;
+        if !matches!(gs.reflection.info, StageInfo::Geometry { .. }) {
+            return Err(format!(
+                "geometry PSO: geometry shader without geometry reflection: {:?}",
+                gs.reflection.info
+            ));
+        }
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full =
+            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let ps = match d.ps {
+            Some(b) => Some(compile(ShaderStage::Fragment, b, rs, &ps_opts)?),
+            None => None,
+        };
+        Ok(Self::geometry_pso_cache_key(
+            vs.key,
+            gs.key,
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_geometry_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
@@ -696,24 +836,64 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal gs-emu pso v2");
-        key.u128(vs.key)
-            .u128(gs.key)
-            .u128(stage_in.as_ref().map_or(0, |s| s.key))
-            .u128(ps.as_ref().map_or(0, |p| p.key))
-            .u32(vertex_output_size);
-        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
-            .write_to(&mut key);
-        let mut pso_key = key.finish();
-        if immut_opt {
-            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            pso_key ^= SHADER_PSO_OPT_V2_SALT;
-        }
-        let pso = cache
-            .render_pipeline(Some(pso_key), &desc)
+        let pso_key = Self::geometry_pso_cache_key(
+            vs.key,
+            gs.key,
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        );
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = cache
+            .render_pipeline_with_meta(Some(pso_key), &desc)
             .map_err(|e| format!("geometry render pipeline: {e}"))?;
+        let uid = super::next_pso_uid();
+        let portable_recipe_key =
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
+                crate::metal::pso_manifest::geometry_recipe_key(
+                    &rs,
+                    d,
+                    gs_dxil,
+                    immut_opt,
+                    pso_opt_v2,
+                )
+            });
+        let shader_key = vs.key as u64
+            ^ (gs.key as u64).rotate_left(2)
+            ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        let contrib_key = ContributorKey {
+            shader_key,
+            tag: None,
+            pso_kind: "geometry",
+            pso_uid: uid,
+            portable_recipe_key,
+            base_device_key: Some(pso_key),
+            device_key: Some(pso_key),
+            stages: PipelineStageKeys {
+                vs: Some(vs.key),
+                gs: Some(gs.key),
+                ps: ps.as_ref().map(|p| p.key),
+                ..Default::default()
+            },
+            variant: PipelineVariantInputs {
+                immut_opt,
+                pso_opt_v2,
+                ..Default::default()
+            },
+        };
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key,
+            PipelineBuildReason::Create,
+            build_meta,
+        );
         let ds = if d.dsv_format == 0 {
             DepthStencilState::without_depth_stencil()
         } else {
@@ -753,7 +933,9 @@ impl GraphicsPipeline {
         let vs_plans = super::StageSlotPlans::from_access(&vs_access);
         let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
+            icb_contrib_id: AtomicU32::new(contrib_id),
             pso,
             rs,
             raster: d.raster,
@@ -836,6 +1018,175 @@ impl GraphicsPipeline {
             pso_opt_v2,
         );
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tessellation_pso_cache_key(
+        vs_key: u128,
+        hs_key: u128,
+        ds_key: u128,
+        gs_key: u128,
+        stage_in_key: u128,
+        ps_key: u128,
+        vertex_output_size: u32,
+        output_primitive: u32,
+        max_tess_factor: f32,
+        blend: crate::state::BlendState,
+        d: &GraphicsDesc,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> u128 {
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal tess-emu pso v1");
+        key.u128(vs_key)
+            .u128(hs_key)
+            .u128(ds_key)
+            .u128(gs_key)
+            .u128(stage_in_key)
+            .u128(ps_key)
+            .u32(vertex_output_size)
+            .u32(output_primitive)
+            .u32(max_tess_factor.to_bits());
+        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
+            .write_to(&mut key);
+        let mut pso_key = key.finish();
+        if immut_opt {
+            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            pso_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        pso_key
+    }
+
+    /// Computes the exact `PipelineCache` render key for a tessellation-emulation recipe without
+    /// creating any Metal libraries or pipelines. Call inside `run_cache_only`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expected_tessellation_cache_key(
+        rs: &RootSignature,
+        d: &GraphicsDesc,
+        hs_dxil: &[u8],
+        ds_dxil: &[u8],
+        gs_dxil: Option<&[u8]>,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<u128, String> {
+        let (blend, _mtl_rtvs, _rtv_count) =
+            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let mut vs_opts = CompileOptions::default();
+        vs_opts.geometry_tessellation_emulation = true;
+        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
+        vs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
+        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
+        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
+        else {
+            return Err(format!(
+                "tessellation PSO: vertex shader without vertex reflection: {:?}",
+                vs.reflection.info
+            ));
+        };
+        let vertex_output_size = *vertex_output_size_in_bytes;
+        let mut layout = d.input_layout.clone();
+        dxil_metal::compiler::resolve_append_aligned(
+            &mut layout,
+            crate::format_ext::vertex_format_size,
+        );
+        for inp in inputs {
+            if layout
+                .iter()
+                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
+            {
+                layout.push(InputElement {
+                    semantic_name: inp.name.clone(),
+                    semantic_index: 0,
+                    format: infer_vertex_input_format(d.vs, &inp.name),
+                    input_slot: MAX_VERTEX_SLOTS - 1,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 1,
+                    instance_data_step_rate: 0,
+                });
+            }
+        }
+        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
+            Some(
+                sp.stage_in(&vs, &layout, &vs_opts)
+                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
+            )
+        } else {
+            match sp.stage_in(&vs, &[], &vs_opts) {
+                Ok(si) => Some(si),
+                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
+                Err(_) => None,
+            }
+        };
+        let mut hs_opts = CompileOptions::default();
+        hs_opts.geometry_tessellation_emulation = true;
+        hs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
+        let hs = compile(ShaderStage::Hull, hs_dxil, rs, &hs_opts)?;
+        let StageInfo::Hull { tessellator_output_primitive, max_tessellation_factor, .. } =
+            &hs.reflection.info
+        else {
+            return Err(format!(
+                "tessellation PSO: hull shader without hull reflection: {:?}",
+                hs.reflection.info
+            ));
+        };
+        let output_primitive = *tessellator_output_primitive;
+        let max_tess_factor =
+            if max_tessellation_factor.is_finite() && *max_tessellation_factor > 0.0 {
+                *max_tessellation_factor
+            } else {
+                64.0
+            };
+        let mut ds_opts = CompileOptions::default();
+        ds_opts.geometry_tessellation_emulation = true;
+        let ds = compile(ShaderStage::Domain, ds_dxil, rs, &ds_opts)?;
+        if !matches!(ds.reflection.info, StageInfo::Domain { .. }) {
+            return Err(format!(
+                "tessellation PSO: domain shader without domain reflection: {:?}",
+                ds.reflection.info
+            ));
+        }
+        let gs = match gs_dxil {
+            Some(gb) => {
+                let mut gs_opts = CompileOptions::default();
+                gs_opts.geometry_tessellation_emulation = true;
+                let g = compile(ShaderStage::Geometry, gb, rs, &gs_opts)?;
+                if !matches!(g.reflection.info, StageInfo::Geometry { .. }) {
+                    return Err(format!(
+                        "tessellation PSO: geometry shader without geometry reflection: {:?}",
+                        g.reflection.info
+                    ));
+                }
+                Some(g)
+            }
+            None => None,
+        };
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full =
+            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let ps = match d.ps {
+            Some(b) => Some(compile(ShaderStage::Fragment, b, rs, &ps_opts)?),
+            None => None,
+        };
+        Ok(Self::tessellation_pso_cache_key(
+            vs.key,
+            hs.key,
+            ds.key,
+            gs.as_ref().map_or(0, |g| g.key),
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            output_primitive,
+            max_tess_factor,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1104,28 +1455,74 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal tess-emu pso v1");
-        key.u128(vs.key)
-            .u128(hs.key)
-            .u128(ds.key)
-            .u128(gs.as_ref().map_or(0, |g| g.key))
-            .u128(stage_in.as_ref().map_or(0, |s| s.key))
-            .u128(ps.as_ref().map_or(0, |p| p.key))
-            .u32(vertex_output_size)
-            .u32(output_primitive)
-            .u32(max_tess_factor.to_bits());
-        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
-            .write_to(&mut key);
-        let mut pso_key = key.finish();
-        if immut_opt {
-            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            pso_key ^= SHADER_PSO_OPT_V2_SALT;
-        }
-        let pso = cache
-            .render_pipeline(Some(pso_key), &desc)
+        let pso_key = Self::tessellation_pso_cache_key(
+            vs.key,
+            hs.key,
+            ds.key,
+            gs.as_ref().map_or(0, |g| g.key),
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            output_primitive,
+            max_tess_factor,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        );
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = cache
+            .render_pipeline_with_meta(Some(pso_key), &desc)
             .map_err(|e| format!("tessellation render pipeline: {e}"))?;
+        let uid = super::next_pso_uid();
+        let portable_recipe_key =
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
+                crate::metal::pso_manifest::tessellation_recipe_key(
+                    &rs,
+                    d,
+                    hs_dxil,
+                    ds_dxil,
+                    gs_dxil,
+                    immut_opt,
+                    pso_opt_v2,
+                )
+            });
+        let shader_key = vs.key as u64
+            ^ (hs.key as u64).rotate_left(2)
+            ^ (ds.key as u64).rotate_left(3)
+            ^ gs.as_ref().map_or(0, |g| (g.key as u64).rotate_left(4))
+            ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        let contrib_key = ContributorKey {
+            shader_key,
+            tag: None,
+            pso_kind: "tessellation",
+            pso_uid: uid,
+            portable_recipe_key,
+            base_device_key: Some(pso_key),
+            device_key: Some(pso_key),
+            stages: PipelineStageKeys {
+                vs: Some(vs.key),
+                hs: Some(hs.key),
+                ds: Some(ds.key),
+                gs: gs.as_ref().map(|g| g.key),
+                ps: ps.as_ref().map(|p| p.key),
+                ..Default::default()
+            },
+            variant: PipelineVariantInputs {
+                immut_opt,
+                pso_opt_v2,
+                ..Default::default()
+            },
+        };
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key,
+            PipelineBuildReason::Create,
+            build_meta,
+        );
 
         let ds_state = if d.dsv_format == 0 {
             DepthStencilState::without_depth_stencil()
@@ -1175,7 +1572,9 @@ impl GraphicsPipeline {
         let vs_plans = super::StageSlotPlans::from_access(&vs_access);
         let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
+            icb_contrib_id: AtomicU32::new(contrib_id),
             pso,
             rs,
             raster: d.raster,
@@ -1266,7 +1665,7 @@ impl GraphicsPipeline {
     ) -> Result<GraphicsPipeline, String> {
         let rs_for_manifest = rs.clone();
         let out = Self::new_in_cache(pso_cache()?, rs, d, label, lazy_icb, immut_opt, pso_opt_v2)?;
-        let icb_manifest_key = out.icb_desc.as_ref().map(|(_, k)| *k).or_else(|| {
+        let icb_manifest_key = out.icb_desc.as_ref().map(|(_, k, _)| *k).or_else(|| {
             out.tbuf_spec.as_ref().and_then(|s| s.lazy_icb.then_some(s.base_icb_key))
         });
         crate::metal::pso_manifest::note_graphics(
@@ -1277,6 +1676,141 @@ impl GraphicsPipeline {
             pso_opt_v2,
             icb_manifest_key,
         );
+        Ok(out)
+    }
+
+    /// Computes the exact `PipelineCache` render key(s) (primary + optional ICB variant) for a
+    /// portable graphics recipe without creating any Metal libraries, vertex descriptors, or
+    /// pipeline states. Call inside `run_cache_only`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expected_cache_keys(
+        rs: &RootSignature,
+        d: &GraphicsDesc,
+        lazy_icb: bool,
+        with_icb: bool,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<Vec<u128>, String> {
+        let (blend, mtl_rtvs, rtv_count) =
+            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let vs = compile(ShaderStage::Vertex, d.vs, rs, &CompileOptions::default())?;
+        let StageInfo::Vertex { inputs, .. } = &vs.reflection.info else {
+            return Err(format!("vertex shader without vertex reflection: {:?}", vs.reflection.info));
+        };
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full =
+            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let (ps, elided_null_ps) = match d.ps {
+            Some(b) => {
+                let compiled = compile(ShaderStage::Fragment, b, rs, &ps_opts)?;
+                if can_elide_null_fragment(
+                    b,
+                    &compiled,
+                    rs,
+                    &blend,
+                    &mtl_rtvs,
+                    rtv_count,
+                    ps_opts.sample_mask.is_some(),
+                ) {
+                    (None, true)
+                } else {
+                    (Some(compiled), false)
+                }
+            }
+            None => (None, false),
+        };
+        let disable_elided_blend = elided_null_ps_needs_blend_disable(
+            elided_null_ps,
+            pso_opt_v2,
+            &blend,
+            &mtl_rtvs,
+            rtv_count,
+        );
+        let (vs_r, vs_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&vs.reflection);
+        let (ps_r, ps_w) = ps
+            .as_ref()
+            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
+        let has_tbuf_r = vs_r || ps_r;
+        let has_tbuf_w = vs_w || ps_w;
+        let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
+
+        let mut layout = d.input_layout.clone();
+        dxil_metal::compiler::resolve_append_aligned(
+            &mut layout,
+            crate::format_ext::vertex_format_size,
+        );
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal graphics pso v3");
+        key.u128(vs.key).u128(ps.as_ref().map_or(0, |p| p.key));
+        for inp in inputs {
+            let fallback;
+            let e = match layout
+                .iter()
+                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
+            {
+                Some(e) => e,
+                None => {
+                    fallback = InputElement {
+                        semantic_name: inp.name.clone(),
+                        semantic_index: 0,
+                        format: infer_vertex_input_format(d.vs, &inp.name),
+                        input_slot: MAX_VERTEX_SLOTS - 1,
+                        aligned_byte_offset: 0,
+                        input_slot_class: 1,
+                        instance_data_step_rate: 0,
+                    };
+                    &fallback
+                }
+            };
+            if e.input_slot >= MAX_VERTEX_SLOTS {
+                return Err(format!(
+                    "input slot {} (max {})",
+                    e.input_slot,
+                    MAX_VERTEX_SLOTS - 1
+                ));
+            }
+            let _fmt = crate::format_ext::vertex_format(e.format).ok_or_else(|| {
+                format!("vertex format {} ({})", e.format, crate::format::info(e.format).name)
+            })?;
+            let attr_idx = dxil_metal::runtime::STAGE_IN_ATTRIBUTE_START_INDEX as usize
+                + inp.attribute_index as usize;
+            if attr_idx >= MAX_VERTEX_ATTRIBUTES {
+                return Err(format!(
+                    "vertex attribute index {attr_idx} (max {})",
+                    MAX_VERTEX_ATTRIBUTES - 1
+                ));
+            }
+            key.u32(inp.attribute_index as u32)
+                .u32(e.format)
+                .u32(e.input_slot)
+                .u32(e.aligned_byte_offset)
+                .u32(e.input_slot_class)
+                .u32(e.instance_data_step_rate);
+        }
+        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
+            .write_to(&mut key);
+
+        let mut base_key = key.finish();
+        if immut_opt {
+            base_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            base_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        if disable_elided_blend {
+            base_key ^= NULL_PS_BLEND_DISABLE_SALT;
+        }
+        let primary_base_key =
+            if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
+        let primary_key =
+            mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let mut out = Vec::with_capacity(if with_icb && lazy_icb { 2 } else { 1 });
+        out.push(primary_key);
+        if with_icb && lazy_icb {
+            out.push(mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
+        }
         Ok(out)
     }
 
@@ -1493,9 +2027,64 @@ impl GraphicsPipeline {
             if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
         let primary_key =
             mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let pso = cache
-            .render_pipeline(Some(primary_key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = cache
+            .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline: {e}"))?;
+        let uid = super::next_pso_uid();
+        let portable_recipe_key =
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
+                crate::metal::pso_manifest::graphics_recipe_key(
+                    &rs,
+                    d,
+                    lazy_icb,
+                    !lazy_icb,
+                    immut_opt,
+                    pso_opt_v2,
+                )
+            });
+        let shader_key = vs.key as u64 ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        let contrib_key = ContributorKey {
+            shader_key,
+            tag: None,
+            pso_kind: "graphics",
+            pso_uid: uid,
+            portable_recipe_key,
+            base_device_key: Some(primary_base_key),
+            device_key: Some(primary_key),
+            stages: PipelineStageKeys {
+                vs: Some(vs.key),
+                ps: ps.as_ref().map(|p| p.key),
+                ..Default::default()
+            },
+            variant: PipelineVariantInputs {
+                tbuf_has_read: has_tbuf_r,
+                tbuf_has_write: has_tbuf_w,
+                tbuf_read_volatile: read_vol,
+                tbuf_write_volatile: write_vol,
+                tbuf_read_mask: init_r,
+                tbuf_write_mask: init_w,
+                tbuf_spec_gen: 0,
+                icb_enabled: !lazy_icb,
+                lazy_icb,
+                pin_tg: false,
+                threadgroup: [0; 3],
+                immut_opt,
+                pso_opt_v2,
+                null_ps_elided: elided_null_ps,
+                sched_salt: 0,
+            },
+        };
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
+        let init_icb_cid = if !lazy_icb { contrib_id } else { 0 };
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key.clone(),
+            PipelineBuildReason::Create,
+            build_meta,
+        );
         let (icb_desc, tbuf_spec) =
             if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
                 (
@@ -1510,6 +2099,7 @@ impl GraphicsPipeline {
                         lazy_icb,
                         base_primary_key: primary_base_key,
                         base_icb_key: base_key,
+                        base_contrib: contrib_key,
                         spec_read: AtomicU64::new(init_r),
                         spec_write: AtomicU64::new(init_w),
                         spec_gen: AtomicU64::new(0),
@@ -1536,7 +2126,11 @@ impl GraphicsPipeline {
             } else {
                 let icb_key =
                     mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-                (lazy_icb.then_some((desc, icb_key)), None)
+                let mut icb_contrib = contrib_key;
+                icb_contrib.base_device_key = Some(base_key);
+                icb_contrib.device_key = Some(icb_key);
+                icb_contrib.variant.icb_enabled = true;
+                (lazy_icb.then_some((desc, icb_key, icb_contrib)), None)
             };
         let ds = if d.dsv_format == 0 {
             DepthStencilState::without_depth_stencil()
@@ -1622,7 +2216,9 @@ impl GraphicsPipeline {
         let vs_plans = super::StageSlotPlans::from_access(&vs_access);
         let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
+            icb_contrib_id: AtomicU32::new(init_icb_cid),
             pso,
             rs,
             raster: d.raster,
@@ -1804,11 +2400,28 @@ impl GraphicsPipeline {
         });
         let base = if for_icb { spec.base_icb_key } else { spec.base_primary_key };
         let key = mix_tbuf_cache_key(base, spec.has_read, spec.has_write, eff_r, eff_w);
-        let new_pso = pso_cache()?
-            .render_pipeline(Some(key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (new_pso, build_meta) = pso_cache()?
+            .render_pipeline_with_meta(Some(key), &desc)
             .map_err(|e| format!("render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
         if for_icb {
             let first_icb = !spec.has_icb_override.load(Ordering::Acquire);
+            let mut variant_key = spec.base_contrib.clone();
+            variant_key.base_device_key = Some(spec.base_icb_key);
+            variant_key.device_key = Some(key);
+            variant_key.variant.icb_enabled = true;
+            variant_key.variant.tbuf_read_mask = eff_r;
+            variant_key.variant.tbuf_write_mask = eff_w;
+            let new_cid = intern_pipeline_contributor(&variant_key);
+            self.icb_contrib_id.store(new_cid, Ordering::Release);
+            lifecycle::finish_build(
+                build_tok,
+                self.uid,
+                new_cid,
+                variant_key,
+                if first_icb { PipelineBuildReason::LazyIcb } else { PipelineBuildReason::TbufRespec },
+                build_meta,
+            );
             let prev = spec.override_icb_pso.write().unwrap().replace(new_pso.clone());
             if let Some(old) = prev {
                 spec.retired.lock().unwrap().push(old);
@@ -1822,6 +2435,24 @@ impl GraphicsPipeline {
             Ok((PsoRef::Owned(new_pso), 0))
         } else {
             let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
+            let mut variant_key = spec.base_contrib.clone();
+            variant_key.device_key = Some(key);
+            variant_key.variant.tbuf_read_mask = eff_r;
+            variant_key.variant.tbuf_write_mask = eff_w;
+            variant_key.variant.tbuf_spec_gen = next_gen;
+            let new_cid = intern_pipeline_contributor(&variant_key);
+            self.contrib_id.store(new_cid, Ordering::Release);
+            if !spec.lazy_icb {
+                self.icb_contrib_id.store(new_cid, Ordering::Release);
+            }
+            lifecycle::finish_build(
+                build_tok,
+                self.uid,
+                new_cid,
+                variant_key,
+                PipelineBuildReason::TbufRespec,
+                build_meta,
+            );
             let prev = spec.override_pso.write().unwrap().replace((new_pso.clone(), next_gen));
             if let Some((old, _)) = prev {
                 spec.retired.lock().unwrap().push(old);
@@ -1867,9 +2498,26 @@ impl GraphicsPipeline {
                         eff_r,
                         eff_w,
                     );
-                    let pso = pso_cache()?
-                        .render_pipeline(Some(key), &desc)
+                    let build_tok = lifecycle::begin_build();
+                    let (pso, build_meta) = pso_cache()?
+                        .render_pipeline_with_meta(Some(key), &desc)
                         .map_err(|e| format!("render pipeline (icb): {e}"))?;
+                    let mut variant_key = spec.base_contrib.clone();
+                    variant_key.base_device_key = Some(spec.base_icb_key);
+                    variant_key.device_key = Some(key);
+                    variant_key.variant.icb_enabled = true;
+                    variant_key.variant.tbuf_read_mask = eff_r;
+                    variant_key.variant.tbuf_write_mask = eff_w;
+                    let new_cid = intern_pipeline_contributor(&variant_key);
+                    self.icb_contrib_id.store(new_cid, Ordering::Release);
+                    lifecycle::finish_build(
+                        build_tok,
+                        self.uid,
+                        new_cid,
+                        variant_key,
+                        PipelineBuildReason::LazyIcb,
+                        build_meta,
+                    );
                     // Seed override_icb_pso if not already populated so active_icb_pso() reuses
                     // this exact specialization without redundant cache lookups.
                     if !spec.has_icb_override.load(Ordering::Acquire) {
@@ -1884,7 +2532,7 @@ impl GraphicsPipeline {
                 .as_deref()
                 .map_err(Clone::clone);
         }
-        let Some((desc, icb_key)) = &self.icb_desc else {
+        let Some((desc, icb_key, icb_contrib)) = &self.icb_desc else {
             return Ok(&self.pso);
         };
         self.icb_pso
@@ -1892,9 +2540,20 @@ impl GraphicsPipeline {
                 desc.setSupportIndirectCommandBuffers(
                     MTL4IndirectCommandBufferSupportState::Enabled,
                 );
-                let pso = pso_cache()?
-                    .render_pipeline(Some(*icb_key), desc)
+                let build_tok = lifecycle::begin_build();
+                let (pso, build_meta) = pso_cache()?
+                    .render_pipeline_with_meta(Some(*icb_key), desc)
                     .map_err(|e| format!("render pipeline (icb): {e}"))?;
+                let new_cid = intern_pipeline_contributor(&icb_contrib);
+                self.icb_contrib_id.store(new_cid, Ordering::Release);
+                lifecycle::finish_build(
+                    build_tok,
+                    self.uid,
+                    new_cid,
+                    icb_contrib.clone(),
+                    PipelineBuildReason::LazyIcb,
+                    build_meta,
+                );
                 crate::metal::pso_manifest::note_graphics_icb(*icb_key);
                 Ok(pso)
             })
@@ -1926,7 +2585,7 @@ impl GraphicsPipeline {
                 .map(|_| ())
                 .map_err(|e| format!("render pipeline (icb prewarm): {e}"));
         }
-        let Some((desc, icb_key)) = &self.icb_desc else {
+        let Some((desc, icb_key, _)) = &self.icb_desc else {
             return Ok(());
         };
         desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Enabled);
@@ -1973,6 +2632,12 @@ impl GraphicsPipeline {
             static_samplers: Vec::new(),
             flags: 0,
         });
+        let vs_key = dxil_metal::hash::hash128(
+            format!("test-msl-vs:{label}:{vs_name}:{msl}").as_bytes(),
+        );
+        let ps_key = dxil_metal::hash::hash128(
+            format!("test-msl-ps:{label}:{fs_name}:{msl}").as_bytes(),
+        );
         let dummy_vs = Arc::new(CompiledShader {
             metallib: Vec::new(),
             function_name: vs_name.to_string(),
@@ -1992,7 +2657,7 @@ impl GraphicsPipeline {
                 },
                 json: String::new(),
             },
-            key: 0,
+            key: vs_key,
         });
         let dummy_ps = Arc::new(CompiledShader {
             metallib: Vec::new(),
@@ -2011,11 +2676,26 @@ impl GraphicsPipeline {
                 },
                 json: String::new(),
             },
-            key: 0,
+            key: ps_key,
         });
+        let uid = super::next_pso_uid();
+        let contrib_key = ContributorKey {
+            shader_key: (vs_key as u64) ^ (ps_key as u64).rotate_left(1),
+            tag: None,
+            pso_kind: "graphics",
+            pso_uid: uid,
+            portable_recipe_key: None,
+            base_device_key: None,
+            device_key: None,
+            stages: PipelineStageKeys { vs: Some(vs_key), ps: Some(ps_key), ..Default::default() },
+            variant: PipelineVariantInputs::default(),
+        };
+        let contrib_id = passtiming::intern_contributor(contrib_key);
         let ds = depth_stencil_state(&DepthStencilState::default())?;
         Ok(GraphicsPipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
+            icb_contrib_id: AtomicU32::new(contrib_id),
             pso,
             rs,
             raster: RasterState {
@@ -2114,9 +2794,43 @@ impl GraphicsPipeline {
         };
         let primary_key =
             mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let pso = pso_cache()?
-            .render_pipeline(Some(primary_key), &desc)
+        let build_tok = lifecycle::begin_build();
+        let (pso, build_meta) = pso_cache()?
+            .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline ({label}): {e}"))?;
+        let uid = super::next_pso_uid();
+        let contrib_key = ContributorKey {
+            shader_key: (vs.key as u64) ^ (ps.key as u64).rotate_left(1),
+            tag: None,
+            pso_kind: "graphics",
+            pso_uid: uid,
+            portable_recipe_key: None,
+            base_device_key: Some(primary_base_key),
+            device_key: Some(primary_key),
+            stages: PipelineStageKeys { vs: Some(vs.key), ps: Some(ps.key), ..Default::default() },
+            variant: PipelineVariantInputs {
+                tbuf_has_read: has_tbuf_r,
+                tbuf_has_write: has_tbuf_w,
+                tbuf_read_volatile: read_vol,
+                tbuf_write_volatile: write_vol,
+                tbuf_read_mask: init_r,
+                tbuf_write_mask: init_w,
+                tbuf_spec_gen: 0,
+                icb_enabled: !lazy_icb,
+                lazy_icb,
+                ..Default::default()
+            },
+        };
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
+        let init_icb_cid = if !lazy_icb { contrib_id } else { 0 };
+        lifecycle::finish_build(
+            build_tok,
+            uid,
+            contrib_id,
+            contrib_key.clone(),
+            PipelineBuildReason::Create,
+            build_meta,
+        );
         let (icb_desc, tbuf_spec) =
             if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
                 (
@@ -2131,6 +2845,7 @@ impl GraphicsPipeline {
                         lazy_icb,
                         base_primary_key: primary_base_key,
                         base_icb_key: base_key,
+                        base_contrib: contrib_key,
                         spec_read: AtomicU64::new(init_r),
                         spec_write: AtomicU64::new(init_w),
                         spec_gen: AtomicU64::new(0),
@@ -2157,11 +2872,17 @@ impl GraphicsPipeline {
             } else {
                 let icb_key =
                     mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-                (lazy_icb.then_some((desc, icb_key)), None)
+                let mut icb_contrib = contrib_key;
+                icb_contrib.base_device_key = Some(base_key);
+                icb_contrib.device_key = Some(icb_key);
+                icb_contrib.variant.icb_enabled = true;
+                (lazy_icb.then_some((desc, icb_key, icb_contrib)), None)
             };
         let ds = depth_stencil_state(&DepthStencilState::default())?;
         Ok(GraphicsPipeline {
-            uid: super::next_pso_uid(),
+            uid,
+            contrib_id: AtomicU32::new(contrib_id),
+            icb_contrib_id: AtomicU32::new(init_icb_cid),
             pso,
             rs,
             raster: RasterState {

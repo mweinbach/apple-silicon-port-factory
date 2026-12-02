@@ -145,6 +145,7 @@ struct State {
     pushed: u64,
     done: u64,
     waiters: usize,
+    last_wake: crate::wait_trace::WakeInfo,
 }
 
 static CS_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -153,6 +154,12 @@ static CS_ENCODE_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static CS_FLUSH_WAIT_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CS_JOBS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CS_MACH_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CS_HOST_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stable 64-bit Darwin OS thread ID of the `d3d12-metal-cs` encoder thread (`0` if not started).
+pub fn host_tid() -> u64 {
+    CS_HOST_TID.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Return and reset `(cs_encode_ns, cs_flush_wait_ns)` accumulated since the previous call.
 pub fn take_perf_stats() -> (u64, u64) {
@@ -184,14 +191,27 @@ fn cs() -> &'static Cs {
             .name("d3d12-metal-cs".into())
             .spawn(run_thread)
             .expect("spawn D3D12 command stream thread");
-        Cs { q: Mutex::new(State { jobs: VecDeque::new(), pushed: 0, done: 0, waiters: 0 }), work: Condvar::new(), idle: Condvar::new() }
+        Cs {
+            q: Mutex::new(State {
+                jobs: VecDeque::new(),
+                pushed: 0,
+                done: 0,
+                waiters: 0,
+                last_wake: crate::wait_trace::WakeInfo::empty(),
+            }),
+            work: Condvar::new(),
+            idle: Condvar::new(),
+        }
     })
 }
 
 fn run_thread() {
     ON_CS.with(|c| c.set(true));
     #[cfg(target_vendor = "apple")]
-    CS_MACH_PORT.store(crate::thread::sched::current_port(), std::sync::atomic::Ordering::Release);
+    {
+        CS_MACH_PORT.store(crate::thread::sched::current_port(), std::sync::atomic::Ordering::Release);
+        CS_HOST_TID.store(crate::thread::sched::current_host_tid(), std::sync::atomic::Ordering::Release);
+    }
     unsafe {
         // Encoding is latency-critical: same QoS as the game's render thread.
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
@@ -242,6 +262,17 @@ fn run_thread() {
         let mut st = cs.q.lock().unwrap();
         st.done += 1;
         if st.waiters > 0 {
+            if crate::wait_trace::enabled() {
+                st.last_wake = crate::wait_trace::record_signal_and_stamp(
+                    crate::wait_trace::WaitObjKind::CsFlush,
+                    st.done,
+                    0,
+                    crate::wait_trace::SignalContext::cs_thread(st.done),
+                    crate::wait_trace::SIG_NOTIFY,
+                    crate::wait_trace::SIG_FLAG_HAD_SLEEPERS,
+                    None,
+                );
+            }
             cs.idle.notify_all();
         }
     }
@@ -297,14 +328,44 @@ pub fn flush() {
     let target = st.pushed;
     if st.done < target {
         let t0 = crate::hitch::now_ns();
+        let tracing = crate::wait_trace::enabled();
+        if tracing {
+            crate::wait_trace::begin_active_wait(
+                crate::wait_trace::WaitObjKind::CsFlush,
+                target,
+                0,
+                0,
+                t0,
+            );
+        }
         st.waiters += 1;
         while st.done < target {
             st = cs.idle.wait(st).unwrap();
         }
         st.waiters -= 1;
-        let dt = crate::hitch::now_ns().saturating_sub(t0);
+        let wake = st.last_wake;
+        let t1 = crate::hitch::now_ns();
+        let dt = t1.saturating_sub(t0);
         CS_FLUSH_WAIT_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
         CS_FLUSH_WAIT_TOTAL_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+        crate::hitch::record_cs_flush(dt);
+        if tracing {
+            let mut w = wake;
+            if !w.is_present() {
+                w.source = crate::wait_trace::SignalSource::CsThread as u8;
+                w.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+            }
+            crate::wait_trace::record_wait_end(
+                crate::wait_trace::WaitObjKind::CsFlush,
+                target,
+                0,
+                t0,
+                t1,
+                crate::wait_trace::WaitOutcome::Signaled,
+                0,
+                w,
+            );
+        }
     }
     drop(st);
     if d3d12_metal::metal::queue::has_pending_cbs() {

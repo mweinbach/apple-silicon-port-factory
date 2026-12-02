@@ -74,16 +74,28 @@ pub(crate) fn run_cold_device_prewarm() {
     match res {
         Ok(rep) if !rep.skipped_warm && (rep.tier1_total > 0 || rep.pso_total > 0) => {
             log::info!(
-                "cold-device shader prewarm for {}: tier1 {}/{}, pso {}/{} in {} ms",
+                "cold-device shader prewarm for {}: tier1 {}/{}, pso {}/{} (skipped={}, new={}) in {} ms",
                 rep.device_identity,
                 rep.tier1_compiled,
                 rep.tier1_total,
                 rep.pso_compiled,
                 rep.pso_total,
+                rep.pso_indexed_skips,
+                rep.pso_new_compiles,
                 rep.elapsed_ms
             );
+            // Selective repair on an already populated device skips already-indexed recipes;
+            // still hydrate the remaining warm archive binaries into memory in the background.
+            if !rep.was_cold_device {
+                d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
+            }
         }
-        Ok(_) => {}
-        Err(e) => log::warn!("cold-device shader prewarm skipped: {e}"),
+        Ok(_) => {
+            d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
+        }
+        Err(e) => {
+            log::warn!("cold-device shader prewarm skipped: {e}");
+            d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
+        }
     }
 }

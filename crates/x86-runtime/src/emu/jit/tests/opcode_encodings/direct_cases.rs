@@ -61,8 +61,9 @@ fn register_translated_instructions(cases: &mut Cases) {
         let a = Asm::new(buf.as_mut_ptr(), 0x1000, buf.len());
         let mut tr = new_tr(a, &prep.ops[..1], &prep, &stubs, false, &mut scratch);
         tr.op(0);
-        tr.emit_timestamp_fallbacks();
-        tr.emit_atomic_colds();
+        let main = tr.a.pos;
+        tr.emit_timestamp_fallbacks(main);
+        tr.emit_atomic_colds(main);
         assert!(!tr.a.overflow);
         cases.record(name, expected, &buf[..tr.a.pos]);
         tr.return_scratch(&mut scratch);

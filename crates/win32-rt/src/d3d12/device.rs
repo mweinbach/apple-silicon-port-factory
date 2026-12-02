@@ -130,6 +130,7 @@ pub unsafe fn create_device(adapter: *mut c_void, min_level: u32, riid: *const G
         let d = Obj::new(Device { mtl, removed_reason: AtomicI32::new(S_OK) });
         DEVICE.store(d as *mut c_void, Ordering::Release);
         crate::process::register_exit_hook(d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized);
+        crate::process::register_exit_hook(crate::present::drain_captures_on_exit);
         let hr = query_out_obj(d, riid, out);
         Obj::release(d);
         hr
@@ -233,7 +234,7 @@ unsafe extern "win64" fn create_fence(_this: PD, initial: u64, flags: u32, riid:
         log::warn!(target: "d3d", "CreateFence: flags {flags:#x} (sharing) ignored");
     }
     let Some(f) = d3d12_metal::metal::fence::Fence::new(initial) else { return failed!(E_OUTOFMEMORY, "CreateFence: newSharedEvent failed") };
-    let o = Obj::new(super::fence::Fence { f, flags });
+    let o = Obj::new(super::fence::Fence { f, flags, id: crate::wait_trace::next_object_id() });
     let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     tr!(Call::CreateFence { device: tr::device(), fence: tr::created(hr, out).unwrap_or(0), initial_value: initial, flags });

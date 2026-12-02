@@ -437,7 +437,13 @@ impl CommandList {
                 Some(_) => {
                     if let Some(m) = self.pt_cur() {
                         (m.w, m.h) = (mw as u32, mh as u32);
-                        m.shader = pt::synth::CLEAR_PASS;
+                        m.record_contributor(
+                            pt::synth_contrib_id(pt::synth::CLEAR_PASS),
+                            pt::synth::CLEAR_PASS,
+                            0,
+                            0,
+                            0,
+                        );
                     }
                     self.end_encoder();
                 }
@@ -1108,7 +1114,13 @@ impl CommandList {
             .ok_or("render encoder")?;
         if let Some(m) = self.pt_cur() {
             (m.w, m.h) = ((tex.width() >> level).max(1) as u32, (tex.height() >> level).max(1) as u32);
-            m.shader = pt::synth::CLEAR_PASS;
+            m.record_contributor(
+                pt::synth_contrib_id(pt::synth::CLEAR_PASS),
+                pt::synth::CLEAR_PASS,
+                0,
+                0,
+                0,
+            );
         }
         self.end_encoder();
         Ok(())
@@ -1199,7 +1211,13 @@ impl CommandList {
             .ok_or("render encoder")?;
         if let Some(m) = self.pt_cur() {
             (m.w, m.h) = ((tex.width() >> level).max(1) as u32, (tex.height() >> level).max(1) as u32);
-            m.shader = pt::synth::CLEAR_PASS;
+            m.record_contributor(
+                pt::synth_contrib_id(pt::synth::CLEAR_PASS),
+                pt::synth::CLEAR_PASS,
+                0,
+                0,
+                0,
+            );
         }
         self.end_encoder();
         Ok(())
@@ -1371,8 +1389,13 @@ impl CommandList {
                 .ok_or("render encoder")?;
             if let Some(m) = self.pt_cur() {
                 (m.w, m.h) = (mw as u32, mh as u32);
-                m.draws += sc_rects.len() as u32;
-                m.shader = pt::synth::CLEAR_PASS;
+                m.record_contributor(
+                    pt::synth_contrib_id(pt::synth::CLEAR_PASS),
+                    pt::synth::CLEAR_PASS,
+                    sc_rects.len() as u32,
+                    0,
+                    0,
+                );
             }
             e.setArgumentTable_atStages(
                 &table,
@@ -1509,8 +1532,13 @@ impl CommandList {
                 .ok_or("render encoder")?;
             if let Some(m) = self.pt_cur() {
                 (m.w, m.h) = (mw as u32, mh as u32);
-                m.draws += sc_rects.len() as u32;
-                m.shader = pt::synth::CLEAR_PASS;
+                m.record_contributor(
+                    pt::synth_contrib_id(pt::synth::CLEAR_PASS),
+                    pt::synth::CLEAR_PASS,
+                    sc_rects.len() as u32,
+                    0,
+                    0,
+                );
             }
             e.setArgumentTable_atStages(&table, MTLRenderStages::Vertex);
             e.setRenderPipelineState(&pso);

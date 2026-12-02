@@ -1026,11 +1026,53 @@ pub unsafe extern "win64" fn NtDelayExecution(alertable: u8, interval: *const i6
         return STATUS_SUCCESS;
     }
     match dur {
-        None => loop {
-            std::thread::park();
-        },
+        None => {
+            let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Sleep, u64::MAX);
+            if crate::wait_trace::enabled() {
+                crate::wait_trace::begin_active_wait(
+                    crate::wait_trace::WaitObjKind::Sleep,
+                    u64::MAX,
+                    0,
+                    0,
+                    crate::hitch::now_ns(),
+                );
+            }
+            loop {
+                std::thread::park();
+            }
+        }
         Some(d) if d.is_zero() => std::thread::yield_now(),
-        Some(d) => std::thread::sleep(d),
+        Some(d) => {
+            let ms_arg = d.as_millis().min(u64::MAX as u128) as u64;
+            let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Sleep, ms_arg);
+            let tracing = crate::wait_trace::enabled();
+            let t0 = if tracing {
+                let t = crate::hitch::now_ns();
+                crate::wait_trace::begin_active_wait(
+                    crate::wait_trace::WaitObjKind::Sleep,
+                    ms_arg,
+                    0,
+                    crate::wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                    t,
+                );
+                t
+            } else {
+                0
+            };
+            std::thread::sleep(d);
+            if tracing {
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::Sleep,
+                    ms_arg,
+                    0,
+                    t0,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::TimedOut,
+                    crate::wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                    crate::wait_trace::WakeInfo::empty(),
+                );
+            }
+        }
     }
     STATUS_SUCCESS
 }

@@ -83,6 +83,7 @@ struct WaitNode {
     cv_accounted: bool,
     in_queue: AtomicBool,
     bucket_idx: AtomicU16,
+    wake_info: crate::wait_trace::WakeInfo,
 }
 
 impl WaitNode {
@@ -106,6 +107,7 @@ impl WaitNode {
             cv_accounted: false,
             in_queue: AtomicBool::new(false),
             bucket_idx: AtomicU16::new(bucket_idx),
+            wake_info: crate::wait_trace::WakeInfo::empty(),
         }
     }
 }
@@ -203,10 +205,18 @@ impl AddrBucket {
     /// `Arc<Parker>`, and release ownership (`in_queue = false`, `Release`).
     /// Caller updates `bloom` when removing the last node for a key.
     #[inline]
-    unsafe fn pop_node_locked(&self, node: *mut WaitNode, unpark_token: u8) -> Arc<Parker> {
+    unsafe fn pop_node_locked(
+        &self,
+        node: *mut WaitNode,
+        unpark_token: u8,
+        wake: Option<&crate::wait_trace::WakeInfo>,
+    ) -> Arc<Parker> {
         self.unlink_locked(node);
         self.waiters.fetch_sub(1, Relaxed);
         (*node).unpark_token = unpark_token;
+        if let Some(w) = wake {
+            (*node).wake_info = *w;
+        }
         Arc::increment_strong_count((*node).parker);
         let parker = Arc::from_raw((*node).parker);
         (*node).in_queue.store(false, Release);
@@ -310,7 +320,14 @@ enum ParkOutcome {
     /// Validation returned `false` before sleeping.
     Invalid,
     /// Woken by a waker (or early after being morphed onto `SRWLOCK`).
-    Unparked { token: u8, cv_accounted: bool, in_flight: Option<SrwInFlight> },
+    Unparked {
+        token: u8,
+        cv_accounted: bool,
+        requeued: bool,
+        self_unlinked: bool,
+        in_flight: Option<SrwInFlight>,
+        wake: crate::wait_trace::WakeInfo,
+    },
     /// Deadline expired or interrupted by `TerminateThread`.
     TimedOut { cv_accounted: bool },
 }
@@ -425,6 +442,7 @@ fn park_on_addr_with(
             (*node_ptr).requeue_srw = requeue_srw;
             (*node_ptr).requeued = false;
             (*node_ptr).cv_accounted = false;
+            (*node_ptr).wake_info = crate::wait_trace::WakeInfo::empty();
             (*node_ptr).bucket_idx.store(init_idx as u16, Relaxed);
             (*node_ptr).in_queue.store(true, Relaxed);
             b.push_tail_locked(node_ptr);
@@ -440,12 +458,26 @@ fn park_on_addr_with(
         // Fast path: waker already unlinked `node` and released ownership ->
         // zero bucket lock acquisition on wakeup.
         if !unsafe { (*node_ptr).in_queue.load(Acquire) } {
-            let (token, cv_accounted, node_key) =
-                unsafe { ((*node_ptr).unpark_token, (*node_ptr).cv_accounted, (*node_ptr).key) };
+            let (token, requeued, cv_accounted, node_key, wake) = unsafe {
+                (
+                    (*node_ptr).unpark_token,
+                    (*node_ptr).requeued,
+                    (*node_ptr).cv_accounted,
+                    (*node_ptr).key,
+                    (*node_ptr).wake_info,
+                )
+            };
             // Acquire `SrwInFlight`'s defer guard while `_term_defer` is still held so
             // `defer_terminate` never drops to 0 before `acquire_srw_exclusive_inner`.
             let new_in_flight = (token == UNPARK_WRITER_IN_FLIGHT).then(|| SrwInFlight::enter(node_key));
-            return ParkOutcome::Unparked { token, cv_accounted, in_flight: new_in_flight };
+            return ParkOutcome::Unparked {
+                token,
+                cv_accounted,
+                requeued,
+                self_unlinked: false,
+                in_flight: new_in_flight,
+                wake,
+            };
         }
 
         // Slow path: still marked `in_queue` (timeout, EINTR, or stale prior unpark).
@@ -476,17 +508,37 @@ fn park_on_addr_with(
             break;
         }
 
-        let (token, requeued, cv_accounted, node_key) = unsafe {
-            ((*node_ptr).unpark_token, (*node_ptr).requeued, (*node_ptr).cv_accounted, (*node_ptr).key)
+        let (token, requeued, cv_accounted, node_key, wake) = unsafe {
+            (
+                (*node_ptr).unpark_token,
+                (*node_ptr).requeued,
+                (*node_ptr).cv_accounted,
+                (*node_ptr).key,
+                (*node_ptr).wake_info,
+            )
         };
         if !unlinked_by_self {
             let new_in_flight = (token == UNPARK_WRITER_IN_FLIGHT).then(|| SrwInFlight::enter(node_key));
-            return ParkOutcome::Unparked { token, cv_accounted, in_flight: new_in_flight };
+            return ParkOutcome::Unparked {
+                token,
+                cv_accounted,
+                requeued,
+                self_unlinked: false,
+                in_flight: new_in_flight,
+                wake,
+            };
         }
         if requeued {
             // Already morphed from CV -> SRW (and `cv_accounted == true`); return so
             // `cv_wait` proceeds directly to reacquiring the SRWLock.
-            return ParkOutcome::Unparked { token: UNPARK_DEFAULT, cv_accounted, in_flight: None };
+            return ParkOutcome::Unparked {
+                token: UNPARK_DEFAULT,
+                cv_accounted,
+                requeued: true,
+                self_unlinked: true,
+                in_flight: None,
+                wake,
+            };
         }
         if interrupted || park::deadline_expired(deadline_ticks) {
             return ParkOutcome::TimedOut { cv_accounted };
@@ -497,7 +549,7 @@ fn park_on_addr_with(
 
 /// Wake one waiter parked on `key` (FIFO from `head`, used for locks and `WakeByAddressSingle`).
 #[inline]
-fn unpark_one_fifo(key: usize) {
+fn unpark_one_fifo_with_wake(key: usize, wake: Option<&crate::wait_trace::WakeInfo>) {
     std::sync::atomic::fence(SeqCst);
     let b = &WAIT_TABLE[bucket_of(key)];
     if (b.bloom.load(SeqCst) & key_bloom_bit(key)) == 0 {
@@ -512,7 +564,7 @@ fn unpark_one_fifo(key: usize) {
     while !cur.is_null() {
         let next = unsafe { (*cur).next };
         if unsafe { (*cur).key } == key {
-            woke = Some(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT) });
+            woke = Some(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT, wake) });
             unsafe { b.recompute_bloom_locked() };
             break;
         }
@@ -526,7 +578,7 @@ fn unpark_one_fifo(key: usize) {
 
 /// Wake all waiters parked on `key` (LIFO unpark order for warm cache locality).
 #[inline]
-fn unpark_all_key(key: usize) {
+fn unpark_all_key_with_wake(key: usize, wake: Option<&crate::wait_trace::WakeInfo>) {
     std::sync::atomic::fence(SeqCst);
     let b = &WAIT_TABLE[bucket_of(key)];
     if (b.bloom.load(SeqCst) & key_bloom_bit(key)) == 0 {
@@ -542,7 +594,7 @@ fn unpark_all_key(key: usize) {
     while !cur.is_null() {
         let prev = unsafe { (*cur).prev };
         if unsafe { (*cur).key } == key {
-            batch.push(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT) });
+            batch.push(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT, wake) });
             popped = true;
         }
         cur = prev;
@@ -606,12 +658,47 @@ unsafe fn cs_lock_slow(cs: &CriticalSection) {
     }
     if c != -1 {
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+        let tracing = crate::wait_trace::enabled();
+        let (t_begin, obj_gen) = if tracing {
+            let t0 = crate::hitch::now_ns();
+            let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, key);
+            crate::wait_trace::begin_active_wait(
+                crate::wait_trace::WaitObjKind::CriticalSection,
+                key as u64,
+                g,
+                0,
+                t0,
+            );
+            (t0, g)
+        } else {
+            (0, 0)
+        };
+        let mut last_wake = crate::wait_trace::WakeInfo::empty();
         let mut no_if = None;
         while c != -1 {
-            let _ = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, &mut no_if, || {
+            if let ParkOutcome::Unparked { wake, .. } = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, &mut no_if, || {
                 cs.lock_count.load(Acquire) == 1
-            });
+            }) {
+                if wake.is_present() {
+                    last_wake = wake;
+                }
+            }
             c = cs.lock_count.swap(1, Acquire);
+        }
+        if tracing {
+            if !last_wake.is_present() {
+                last_wake.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+            }
+            crate::wait_trace::record_wait_end(
+                crate::wait_trace::WaitObjKind::CriticalSection,
+                key as u64,
+                obj_gen,
+                t_begin,
+                crate::hitch::now_ns(),
+                crate::wait_trace::WaitOutcome::Signaled,
+                0,
+                last_wake,
+            );
         }
     }
 }
@@ -625,6 +712,7 @@ pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(cs: *mut Crit
 }
 
 pub unsafe extern "win64" fn InitializeCriticalSectionEx(cs: *mut CriticalSection, spin: u32, _flags: u32) -> BOOL {
+    crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, cs as usize);
     let base = cs as *mut u8;
     std::ptr::write_unaligned(base as *mut usize, usize::MAX);
     std::ptr::write_unaligned(base.add(0x08) as *mut i32, -1);
@@ -642,7 +730,11 @@ pub unsafe extern "win64" fn SetCriticalSectionSpinCount(cs: *mut CriticalSectio
     old
 }
 
-pub unsafe extern "win64" fn DeleteCriticalSection(_cs: *mut CriticalSection) {}
+pub unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
+    if !cs.is_null() {
+        crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, cs as usize);
+    }
+}
 
 #[inline(never)]
 pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
@@ -669,12 +761,32 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
             std::ptr::write_unaligned(base.add(0x08) as *mut i32, 1);
         }
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+        let tracing = crate::wait_trace::enabled();
+        let (t_begin, obj_gen) = if tracing {
+            let t0 = crate::hitch::now_ns();
+            let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, key);
+            crate::wait_trace::begin_active_wait(
+                crate::wait_trace::WaitObjKind::CriticalSection,
+                key as u64,
+                g,
+                0,
+                t0,
+            );
+            (t0, g)
+        } else {
+            (0, 0)
+        };
+        let mut last_wake = crate::wait_trace::WakeInfo::empty();
         let mut no_if = None;
         loop {
-            let _ = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, &mut no_if, || {
+            if let ParkOutcome::Unparked { wake, .. } = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, &mut no_if, || {
                 let _g = unaligned_lock(key);
                 std::ptr::read_unaligned(base.add(0x08) as *const i32) == 1
-            });
+            }) {
+                if wake.is_present() {
+                    last_wake = wake;
+                }
+            }
             let _g = unaligned_lock(key);
             let lc = std::ptr::read_unaligned(base.add(0x08) as *const i32);
             if lc == -1 {
@@ -682,6 +794,22 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
                 std::ptr::write_unaligned(base.add(0x08) as *mut i32, 1);
                 std::ptr::write_unaligned(base.add(0x10) as *mut usize, tid);
                 std::ptr::write_unaligned(base.add(0x0c) as *mut i32, 1);
+                drop(_g);
+                if tracing {
+                    if !last_wake.is_present() {
+                        last_wake.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                    }
+                    crate::wait_trace::record_wait_end(
+                        crate::wait_trace::WaitObjKind::CriticalSection,
+                        key as u64,
+                        obj_gen,
+                        t_begin,
+                        crate::hitch::now_ns(),
+                        crate::wait_trace::WaitOutcome::Signaled,
+                        0,
+                        last_wake,
+                    );
+                }
                 return;
             }
             if lc != 1 {
@@ -753,7 +881,21 @@ pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
             lc == 1
         };
         if wake {
-            unpark_one_fifo(key);
+            let winfo = if crate::wait_trace::enabled() {
+                let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, key);
+                Some(crate::wait_trace::record_signal_and_stamp(
+                    crate::wait_trace::WaitObjKind::CriticalSection,
+                    key as u64,
+                    g,
+                    crate::wait_trace::SignalContext::guest_api(),
+                    crate::wait_trace::SIG_RELEASE,
+                    crate::wait_trace::SIG_FLAG_HAD_SLEEPERS,
+                    None,
+                ))
+            } else {
+                None
+            };
+            unpark_one_fifo_with_wake(key, winfo.as_ref());
         }
         return;
     }
@@ -763,7 +905,22 @@ pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
     }
     cs.owning_thread.store(0, Relaxed);
     if cs.lock_count.swap(-1, Release) == 1 {
-        unpark_one_fifo(cs as *const _ as usize);
+        let key = cs as *const _ as usize;
+        let winfo = if crate::wait_trace::enabled() {
+            let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, key);
+            Some(crate::wait_trace::record_signal_and_stamp(
+                crate::wait_trace::WaitObjKind::CriticalSection,
+                key as u64,
+                g,
+                crate::wait_trace::SignalContext::guest_api(),
+                crate::wait_trace::SIG_RELEASE,
+                crate::wait_trace::SIG_FLAG_HAD_SLEEPERS,
+                None,
+            ))
+        } else {
+            None
+        };
+        unpark_one_fifo_with_wake(key, winfo.as_ref());
     }
 }
 
@@ -951,17 +1108,62 @@ unsafe fn srw_park_writer(lock: AtomicWord, in_flight: &mut Option<SrwInFlight>)
     }
     let key = lock.addr();
     let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+    let tracing = crate::wait_trace::enabled();
+    let (t_begin, obj_gen) = if tracing {
+        let t0 = crate::hitch::now_ns();
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::SrwLock, key);
+        crate::wait_trace::begin_active_wait(crate::wait_trace::WaitObjKind::SrwLock, key as u64, g, 0, t0);
+        (t0, g)
+    } else {
+        (0, 0)
+    };
     let r = park_on_addr(key, TOKEN_SRW_WRITER, 0, None, true, in_flight, || {
         let s = lock.load(Acquire);
         (s & (SRW_PARKED | SRW_WAITING_WRITER) == (SRW_PARKED | SRW_WAITING_WRITER))
             && (s & (SRW_WRITER | SRW_READERS_MASK) != 0)
     });
     match r {
-        ParkOutcome::Unparked { token, in_flight: new_if, .. } => {
+        ParkOutcome::Unparked { token, in_flight: new_if, wake, .. } => {
+            if tracing {
+                let mut w = wake;
+                if !w.is_present() {
+                    w.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                }
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::SrwLock,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::Signaled,
+                    0,
+                    w,
+                );
+            }
             *in_flight = new_if;
             token == UNPARK_WRITER_HANDOFF || token == UNPARK_WRITER_IN_FLIGHT
         }
-        _ => false,
+        ParkOutcome::TimedOut { .. } => {
+            if tracing {
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::SrwLock,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::TimedOut,
+                    0,
+                    crate::wait_trace::WakeInfo::empty(),
+                );
+            }
+            false
+        }
+        ParkOutcome::Invalid => {
+            if tracing {
+                crate::wait_trace::end_active_wait();
+            }
+            false
+        }
     }
 }
 
@@ -975,12 +1177,62 @@ unsafe fn srw_park_reader(lock: AtomicWord, block_mask: usize) -> bool {
     }
     let key = lock.addr();
     let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+    let tracing = crate::wait_trace::enabled();
+    let (t_begin, obj_gen) = if tracing {
+        let t0 = crate::hitch::now_ns();
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::SrwLock, key);
+        crate::wait_trace::begin_active_wait(crate::wait_trace::WaitObjKind::SrwLock, key as u64, g, 0, t0);
+        (t0, g)
+    } else {
+        (0, 0)
+    };
     let mut no_if = None;
     let r = park_on_addr(key, TOKEN_SRW_READER, 0, None, true, &mut no_if, || {
         let s = lock.load(Acquire);
         s & SRW_PARKED != 0 && (s & block_mask != 0)
     });
-    matches!(r, ParkOutcome::Unparked { token, .. } if token == UNPARK_ALLOW_READER)
+    match r {
+        ParkOutcome::Unparked { token, wake, .. } => {
+            if tracing {
+                let mut w = wake;
+                if !w.is_present() {
+                    w.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                }
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::SrwLock,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::Signaled,
+                    0,
+                    w,
+                );
+            }
+            token == UNPARK_ALLOW_READER
+        }
+        ParkOutcome::TimedOut { .. } => {
+            if tracing {
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::SrwLock,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::TimedOut,
+                    0,
+                    crate::wait_trace::WakeInfo::empty(),
+                );
+            }
+            false
+        }
+        ParkOutcome::Invalid => {
+            if tracing {
+                crate::wait_trace::end_active_wait();
+            }
+            false
+        }
+    }
 }
 
 #[cold]
@@ -1050,12 +1302,26 @@ unsafe fn srw_wake(lock: AtomicWord) {
             park::record_coalesced_wake_stat();
             return;
         }
+        let winfo = if crate::wait_trace::enabled() {
+            let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::SrwLock, key);
+            Some(crate::wait_trace::record_signal_and_stamp(
+                crate::wait_trace::WaitObjKind::SrwLock,
+                key as u64,
+                g,
+                crate::wait_trace::SignalContext::guest_api(),
+                crate::wait_trace::SIG_RELEASE,
+                crate::wait_trace::SIG_FLAG_HAD_SLEEPERS,
+                None,
+            ))
+        } else {
+            None
+        };
         // Clear `SRW_PARKED` strictly BEFORE `pop_node_locked` releases `in_queue = false`
         // so a final writer waking early (e.g. stale delayed notification) cannot reacquire
         // while `SRW_PARKED` is still set and leave `SRW_WAITING_WRITER` orphaned.
         if !extra_writer && !has_any_reader {
             lock.fetch_and(!SRW_PARKED, Release);
-            single_wake = Some(b.pop_node_locked(first_writer, UNPARK_WRITER_HANDOFF));
+            single_wake = Some(b.pop_node_locked(first_writer, UNPARK_WRITER_HANDOFF, winfo.as_ref()));
             b.recompute_bloom_locked();
         } else {
             let tok = if b.srw_waking_key.compare_exchange(0, key, AcqRel, Relaxed).is_ok() {
@@ -1063,9 +1329,23 @@ unsafe fn srw_wake(lock: AtomicWord) {
             } else {
                 UNPARK_WRITER_HANDOFF
             };
-            single_wake = Some(b.pop_node_locked(first_writer, tok));
+            single_wake = Some(b.pop_node_locked(first_writer, tok, winfo.as_ref()));
         }
     } else if has_any_reader {
+        let winfo = if crate::wait_trace::enabled() {
+            let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::SrwLock, key);
+            Some(crate::wait_trace::record_signal_and_stamp(
+                crate::wait_trace::WaitObjKind::SrwLock,
+                key as u64,
+                g,
+                crate::wait_trace::SignalContext::guest_api(),
+                crate::wait_trace::SIG_RELEASE,
+                crate::wait_trace::SIG_FLAG_HAD_SLEEPERS,
+                None,
+            ))
+        } else {
+            None
+        };
         // Clear `SRW_PARKED | SRW_WAITING_WRITER` strictly BEFORE popping readers so no
         // early-waking reader observes stale waiter bits or races with a new waiter's bits.
         lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Release);
@@ -1074,7 +1354,7 @@ unsafe fn srw_wake(lock: AtomicWord) {
         while !cur.is_null() {
             let next = (*cur).next;
             if (*cur).key == key {
-                batch.push(b.pop_node_locked(cur, UNPARK_ALLOW_READER));
+                batch.push(b.pop_node_locked(cur, UNPARK_ALLOW_READER, winfo.as_ref()));
             }
             cur = next;
         }
@@ -1093,6 +1373,7 @@ unsafe fn srw_wake(lock: AtomicWord) {
 }
 
 pub unsafe extern "win64" fn InitializeSRWLock(p: *mut c_void) {
+    crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::SrwLock, p as usize);
     srw(p).store(0, Relaxed);
 }
 
@@ -1286,7 +1567,29 @@ unsafe fn cv_wait(
     }
 
     let dl = park::deadline_from_ms(ms);
-    let cv_bucket = &WAIT_TABLE[bucket_of(cv as usize)];
+    let cv_key = cv as usize;
+    let cv_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::CondWait, cv_key as u64);
+    let tracing = crate::wait_trace::enabled();
+    let base_flags = if ms != INFINITE {
+        crate::wait_trace::WAIT_FLAG_HAD_TIMEOUT
+    } else {
+        0
+    };
+    let (t_begin, obj_gen) = if tracing {
+        let t0 = crate::hitch::now_ns();
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CondVar, cv_key);
+        crate::wait_trace::begin_active_wait(
+            crate::wait_trace::WaitObjKind::CondVar,
+            cv_key as u64,
+            g,
+            base_flags,
+            t0,
+        );
+        (t0, g)
+    } else {
+        (0, 0)
+    };
+    let cv_bucket = &WAIT_TABLE[bucket_of(cv_key)];
     if park::spin_enabled() {
         let _spin_defer = crate::thread::TerminateDeferGuard::enter();
         if try_claim_spinner(&cv_bucket.spinners) {
@@ -1298,6 +1601,21 @@ unsafe fn cv_wait(
             drop(_spin_defer);
             if hit {
                 word.fetch_sub(CV_ACTIVE_INC, Release);
+                if tracing {
+                    let mut u = crate::wait_trace::WakeInfo::empty();
+                    u.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                    crate::wait_trace::record_wait_end(
+                        crate::wait_trace::WaitObjKind::CondVar,
+                        cv_key as u64,
+                        obj_gen,
+                        t_begin,
+                        crate::hitch::now_ns(),
+                        crate::wait_trace::WaitOutcome::SignaledSpun,
+                        base_flags | crate::wait_trace::WAIT_FLAG_SPUN,
+                        u,
+                    );
+                }
+                drop(cv_scope);
                 reacquire(false, None);
                 return TRUE;
             }
@@ -1309,6 +1627,21 @@ unsafe fn cv_wait(
     let s1 = word.fetch_add(CV_PARKED_INC, SeqCst);
     if (s1 >> CV_SEQ_SHIFT) != seq0 {
         word.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
+        if tracing {
+            let mut u = crate::wait_trace::WakeInfo::empty();
+            u.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+            crate::wait_trace::record_wait_end(
+                crate::wait_trace::WaitObjKind::CondVar,
+                cv_key as u64,
+                obj_gen,
+                t_begin,
+                crate::hitch::now_ns(),
+                crate::wait_trace::WaitOutcome::SignaledSpun,
+                base_flags | crate::wait_trace::WAIT_FLAG_SPUN,
+                u,
+            );
+        }
+        drop(cv_scope);
         reacquire(false, None);
         return TRUE;
     }
@@ -1317,23 +1650,58 @@ unsafe fn cv_wait(
     // morphed waiters never interact with CV timeout handling.
     let morph_srw = if ms == INFINITE { requeue_srw } else { 0 };
     let mut no_if = None;
-    let r = park_on_addr(cv as usize, TOKEN_CV, morph_srw, dl, false, &mut no_if, || {
+    let r = park_on_addr(cv_key, TOKEN_CV, morph_srw, dl, false, &mut no_if, || {
         (word.load(SeqCst) >> CV_SEQ_SHIFT) == seq0
     });
 
-    let (timed_out, cv_accounted, srw_handoff, srw_in_flight) = match r {
-        ParkOutcome::Invalid => (false, false, false, None),
-        ParkOutcome::Unparked { token, cv_accounted, in_flight } => (
-            false,
-            cv_accounted,
-            token == UNPARK_WRITER_HANDOFF || token == UNPARK_WRITER_IN_FLIGHT,
-            in_flight,
-        ),
-        ParkOutcome::TimedOut { cv_accounted } => (true, cv_accounted, false, None),
+    let (timed_out, cv_accounted, srw_handoff, srw_in_flight, wake_info, extra_flags) = match r {
+        ParkOutcome::Invalid => (false, false, false, None, crate::wait_trace::WakeInfo::empty(), 0u8),
+        ParkOutcome::Unparked { token, cv_accounted, requeued, self_unlinked, in_flight, wake } => {
+            let mut f = 0u8;
+            if requeued {
+                f |= crate::wait_trace::WAIT_FLAG_WAIT_MORPHED;
+            }
+            if self_unlinked {
+                f |= crate::wait_trace::WAIT_FLAG_SELF_UNLINKED;
+            }
+            (
+                false,
+                cv_accounted,
+                token == UNPARK_WRITER_HANDOFF || token == UNPARK_WRITER_IN_FLIGHT,
+                in_flight,
+                wake,
+                f,
+            )
+        }
+        ParkOutcome::TimedOut { cv_accounted } => {
+            (true, cv_accounted, false, None, crate::wait_trace::WakeInfo::empty(), 0u8)
+        }
     };
     if !cv_accounted {
         word.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
     }
+    if tracing {
+        let mut w = wake_info;
+        let outcome = if timed_out {
+            crate::wait_trace::WaitOutcome::TimedOut
+        } else {
+            if !w.is_present() {
+                w.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+            }
+            crate::wait_trace::WaitOutcome::Signaled
+        };
+        crate::wait_trace::record_wait_end(
+            crate::wait_trace::WaitObjKind::CondVar,
+            cv_key as u64,
+            obj_gen,
+            t_begin,
+            crate::hitch::now_ns(),
+            outcome,
+            base_flags | extra_flags,
+            w,
+        );
+    }
+    drop(cv_scope);
     reacquire(srw_handoff, srw_in_flight);
     if timed_out {
         crate::teb::set_last_error(err::ERROR_TIMEOUT);
@@ -1343,6 +1711,7 @@ unsafe fn cv_wait(
 }
 
 pub unsafe extern "win64" fn InitializeConditionVariable(cv: *mut c_void) {
+    crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CondVar, cv as usize);
     AtomicWord::from_ptr(cv).store(0, Relaxed);
 }
 
@@ -1414,12 +1783,28 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
         return;
     }
     let prev = w.fetch_add(CV_SEQ_INC, SeqCst);
-    if (prev & CV_PARKED_MASK) == 0 {
+    let cv_key = cv as usize;
+    let had_parked = (prev & CV_PARKED_MASK) != 0;
+    let winfo = if crate::wait_trace::enabled() {
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CondVar, cv_key);
+        let sflags = if had_parked { crate::wait_trace::SIG_FLAG_HAD_SLEEPERS } else { 0 };
+        Some(crate::wait_trace::record_signal_and_stamp(
+            crate::wait_trace::WaitObjKind::CondVar,
+            cv_key as u64,
+            g,
+            crate::wait_trace::SignalContext::guest_api(),
+            crate::wait_trace::SIG_WAKE_ONE,
+            sflags,
+            None,
+        ))
+    } else {
+        None
+    };
+    if !had_parked {
         park::record_cheap_wake_stat();
         return;
     }
 
-    let cv_key = cv as usize;
     let cv_idx = bucket_of(cv_key);
     let cv_b = &WAIT_TABLE[cv_idx];
     if (cv_b.bloom.load(SeqCst) & key_bloom_bit(cv_key)) == 0 {
@@ -1450,6 +1835,9 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
                         (*cur).requeue_srw = 0;
                         (*cur).requeued = true;
                         (*cur).cv_accounted = true;
+                        if let Some(ref wi) = winfo {
+                            (*cur).wake_info = *wi;
+                        }
                         (*cur).bucket_idx.store(srw_idx as u16, Release);
                         srw_b.push_tail_locked(cur);
                         if !same_bucket {
@@ -1462,7 +1850,7 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
                         w.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
                         if !srw_mark_parked_if_held(srw_word) {
                             // Lock became free while morphing: wake the node directly.
-                            woke = Some(srw_b.pop_node_locked(cur, UNPARK_DEFAULT));
+                            woke = Some(srw_b.pop_node_locked(cur, UNPARK_DEFAULT, winfo.as_ref()));
                             if !same_bucket {
                                 srw_b.recompute_bloom_locked();
                             }
@@ -1478,7 +1866,7 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
             (*cur).cv_accounted = true;
             // Decrement CV counts strictly before `pop_node_locked` releases `in_queue`.
             w.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
-            woke = Some(cv_b.pop_node_locked(cur, UNPARK_DEFAULT));
+            woke = Some(cv_b.pop_node_locked(cur, UNPARK_DEFAULT, winfo.as_ref()));
             cv_b.recompute_bloom_locked();
             break;
         }
@@ -1498,12 +1886,28 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut c_void) {
         return;
     }
     let prev = w.fetch_add(CV_SEQ_INC, SeqCst);
-    if (prev & CV_PARKED_MASK) == 0 {
+    let cv_key = cv as usize;
+    let had_parked = (prev & CV_PARKED_MASK) != 0;
+    let winfo = if crate::wait_trace::enabled() {
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::CondVar, cv_key);
+        let sflags = if had_parked { crate::wait_trace::SIG_FLAG_HAD_SLEEPERS } else { 0 };
+        Some(crate::wait_trace::record_signal_and_stamp(
+            crate::wait_trace::WaitObjKind::CondVar,
+            cv_key as u64,
+            g,
+            crate::wait_trace::SignalContext::guest_api(),
+            crate::wait_trace::SIG_WAKE_ALL,
+            sflags,
+            None,
+        ))
+    } else {
+        None
+    };
+    if !had_parked {
         park::record_cheap_wake_stat();
         return;
     }
 
-    let cv_key = cv as usize;
     let cv_idx = bucket_of(cv_key);
     let cv_b = &WAIT_TABLE[cv_idx];
     if (cv_b.bloom.load(SeqCst) & key_bloom_bit(cv_key)) == 0 {
@@ -1559,6 +1963,9 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut c_void) {
                             (*cur).requeue_srw = 0;
                             (*cur).requeued = true;
                             (*cur).cv_accounted = true;
+                            if let Some(ref wi) = winfo {
+                                (*cur).wake_info = *wi;
+                            }
                             (*cur).bucket_idx.store(srw_idx as u16, Release);
                             srw_b.push_tail_locked(cur);
                             if first_morphed.is_null() {
@@ -1612,9 +2019,9 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut c_void) {
                         } else {
                             UNPARK_WRITER_HANDOFF
                         };
-                        batch.push(srw_b.pop_node_locked(first_morphed, tok));
+                        batch.push(srw_b.pop_node_locked(first_morphed, tok, winfo.as_ref()));
                     } else {
-                        batch.push(srw_b.pop_node_locked(first_morphed, UNPARK_DEFAULT));
+                        batch.push(srw_b.pop_node_locked(first_morphed, UNPARK_DEFAULT, winfo.as_ref()));
                         if !same_bucket {
                             srw_b.recompute_bloom_locked();
                         }
@@ -1662,6 +2069,9 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut c_void) {
         let next = (*pnode).next;
         (*pnode).next = std::ptr::null_mut();
         (*pnode).unpark_token = UNPARK_DEFAULT;
+        if let Some(ref wi) = winfo {
+            (*pnode).wake_info = *wi;
+        }
         Arc::increment_strong_count((*pnode).parker);
         let parker = Arc::from_raw((*pnode).parker);
         (*pnode).in_queue.store(false, Release);
@@ -1687,6 +2097,7 @@ pub type InitOnceFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *m
 
 pub unsafe extern "win64" fn InitOnceInitialize(once: *mut c_void) {
     if !once.is_null() {
+        crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::InitOnce, once as usize);
         AtomicWord::from_ptr(once).store(0, Relaxed);
     }
 }
@@ -1752,10 +2163,59 @@ pub unsafe extern "win64" fn InitOnceBeginInitialize(
                             }
                         }
                         1 => {
+                            let key = once as usize;
+                            let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+                            let tracing = crate::wait_trace::enabled();
+                            let (t_begin, obj_gen) = if tracing {
+                                let t0 = crate::hitch::now_ns();
+                                let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::InitOnce, key);
+                                crate::wait_trace::begin_active_wait(
+                                    crate::wait_trace::WaitObjKind::InitOnce,
+                                    key as u64,
+                                    g,
+                                    0,
+                                    t0,
+                                );
+                                (t0, g)
+                            } else {
+                                (0, 0)
+                            };
                             let mut no_if = None;
-                            let _ = park_on_addr(once as usize, TOKEN_DEFAULT, 0, None, false, &mut no_if, || {
+                            let r = park_on_addr(key, TOKEN_DEFAULT, 0, None, false, &mut no_if, || {
                                 word.load(Acquire) & 3 == 1
                             });
+                            if tracing {
+                                match r {
+                                    ParkOutcome::Unparked { mut wake, .. } => {
+                                        if !wake.is_present() {
+                                            wake.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                                        }
+                                        crate::wait_trace::record_wait_end(
+                                            crate::wait_trace::WaitObjKind::InitOnce,
+                                            key as u64,
+                                            obj_gen,
+                                            t_begin,
+                                            crate::hitch::now_ns(),
+                                            crate::wait_trace::WaitOutcome::Signaled,
+                                            0,
+                                            wake,
+                                        );
+                                    }
+                                    ParkOutcome::TimedOut { .. } => {
+                                        crate::wait_trace::record_wait_end(
+                                            crate::wait_trace::WaitObjKind::InitOnce,
+                                            key as u64,
+                                            obj_gen,
+                                            t_begin,
+                                            crate::hitch::now_ns(),
+                                            crate::wait_trace::WaitOutcome::TimedOut,
+                                            0,
+                                            crate::wait_trace::WakeInfo::empty(),
+                                        );
+                                    }
+                                    ParkOutcome::Invalid => crate::wait_trace::end_active_wait(),
+                                }
+                            }
                         }
                         _ => {
                             // Asynchronous initialization is already in progress; synchronous call fails.
@@ -1780,11 +2240,28 @@ pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx
         return FALSE;
     }
     let a = AtomicWord::from_ptr(once);
+    let wake_once = |key: usize| {
+        let winfo = if crate::wait_trace::enabled() {
+            let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::InitOnce, key);
+            Some(crate::wait_trace::record_signal_and_stamp(
+                crate::wait_trace::WaitObjKind::InitOnce,
+                key as u64,
+                g,
+                crate::wait_trace::SignalContext::guest_api(),
+                crate::wait_trace::SIG_WAKE_ALL,
+                0,
+                None,
+            ))
+        } else {
+            None
+        };
+        unpark_all_key_with_wake(key, winfo.as_ref());
+    };
     if flags & INIT_ONCE_ASYNC != 0 {
         let done = (ctx as usize & !3) | 2;
         match a.compare_exchange(3, done, AcqRel, Acquire) {
             Ok(_) => {
-                unpark_all_key(once as usize);
+                wake_once(once as usize);
                 TRUE
             }
             Err(cur) if (cur & 3) == 2 => {
@@ -1800,7 +2277,7 @@ pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx
     } else if flags & INIT_ONCE_INIT_FAILED != 0 {
         match a.compare_exchange(1, 0, AcqRel, Acquire) {
             Ok(_) => {
-                unpark_all_key(once as usize);
+                wake_once(once as usize);
                 TRUE
             }
             Err(_) => {
@@ -1812,7 +2289,7 @@ pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx
         let done = (ctx as usize & !3) | 2;
         match a.compare_exchange(1, done, AcqRel, Acquire) {
             Ok(_) => {
-                unpark_all_key(once as usize);
+                wake_once(once as usize);
                 TRUE
             }
             Err(_) => {
@@ -1917,8 +2394,30 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
         crate::teb::set_last_error(err::ERROR_TIMEOUT);
         return FALSE;
     }
+    let key = addr as usize;
+    let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::AddrWait, key as u64);
     let dl = park::deadline_from_ms(ms);
-    let b = &WAIT_TABLE[bucket_of(addr as usize)];
+    let tracing = crate::wait_trace::enabled();
+    let base_flags = if ms != INFINITE {
+        crate::wait_trace::WAIT_FLAG_HAD_TIMEOUT
+    } else {
+        0
+    };
+    let (t_begin, obj_gen) = if tracing {
+        let t0 = crate::hitch::now_ns();
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::Address, key);
+        crate::wait_trace::begin_active_wait(
+            crate::wait_trace::WaitObjKind::Address,
+            key as u64,
+            g,
+            base_flags,
+            t0,
+        );
+        (t0, g)
+    } else {
+        (0, 0)
+    };
+    let b = &WAIT_TABLE[bucket_of(key)];
     if park::spin_enabled() {
         let _spin_defer = crate::thread::TerminateDeferGuard::enter();
         if try_claim_spinner(&b.spinners) {
@@ -1928,14 +2427,74 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
             b.spinners.fetch_sub(1, Release);
             drop(_spin_defer);
             if hit {
+                if tracing {
+                    let mut u = crate::wait_trace::WakeInfo::empty();
+                    u.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                    crate::wait_trace::record_wait_end(
+                        crate::wait_trace::WaitObjKind::Address,
+                        key as u64,
+                        obj_gen,
+                        t_begin,
+                        crate::hitch::now_ns(),
+                        crate::wait_trace::WaitOutcome::SignaledSpun,
+                        base_flags | crate::wait_trace::WAIT_FLAG_SPUN,
+                        u,
+                    );
+                }
                 return TRUE;
             }
         }
     }
     let mut no_if = None;
-    let r = park_on_addr(addr as usize, TOKEN_DEFAULT, 0, dl, false, &mut no_if, || {
+    let r = park_on_addr(key, TOKEN_DEFAULT, 0, dl, false, &mut no_if, || {
         mem_equal(addr, cmp, size)
     });
+    if tracing {
+        match &r {
+            ParkOutcome::Unparked { wake, .. } => {
+                let mut w = *wake;
+                if !w.is_present() {
+                    w.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                }
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::Address,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::Signaled,
+                    base_flags,
+                    w,
+                );
+            }
+            ParkOutcome::TimedOut { .. } => {
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::Address,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::TimedOut,
+                    base_flags,
+                    crate::wait_trace::WakeInfo::empty(),
+                );
+            }
+            ParkOutcome::Invalid => {
+                let mut u = crate::wait_trace::WakeInfo::empty();
+                u.confidence = crate::wait_trace::WakeConfidence::Unresolved as u8;
+                crate::wait_trace::record_wait_end(
+                    crate::wait_trace::WaitObjKind::Address,
+                    key as u64,
+                    obj_gen,
+                    t_begin,
+                    crate::hitch::now_ns(),
+                    crate::wait_trace::WaitOutcome::SignaledSpun,
+                    base_flags | crate::wait_trace::WAIT_FLAG_SPUN,
+                    u,
+                );
+            }
+        }
+    }
     if matches!(r, ParkOutcome::TimedOut { .. }) {
         crate::teb::set_last_error(err::ERROR_TIMEOUT);
         return FALSE;
@@ -1945,13 +2504,43 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
 
 pub unsafe extern "win64" fn WakeByAddressSingle(addr: *mut c_void) {
     // Per Windows docs, WakeByAddressSingle wakes the first thread to wait (FIFO).
-    // `unpark_one_fifo` issues a `SeqCst` fence before reading `bucket.waiters`
+    // `unpark_one_fifo_with_wake` issues a `SeqCst` fence before reading `bucket.bloom`
     // and skips locking/syscalls entirely when no waiter is parked in the bucket.
-    unpark_one_fifo(addr as usize);
+    let key = addr as usize;
+    let winfo = if crate::wait_trace::enabled() {
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::Address, key);
+        Some(crate::wait_trace::record_signal_and_stamp(
+            crate::wait_trace::WaitObjKind::Address,
+            key as u64,
+            g,
+            crate::wait_trace::SignalContext::guest_api(),
+            crate::wait_trace::SIG_WAKE_ONE,
+            0,
+            None,
+        ))
+    } else {
+        None
+    };
+    unpark_one_fifo_with_wake(key, winfo.as_ref());
 }
 
 pub unsafe extern "win64" fn WakeByAddressAll(addr: *mut c_void) {
-    unpark_all_key(addr as usize);
+    let key = addr as usize;
+    let winfo = if crate::wait_trace::enabled() {
+        let g = crate::wait_trace::addr_gen(crate::wait_trace::WaitObjKind::Address, key);
+        Some(crate::wait_trace::record_signal_and_stamp(
+            crate::wait_trace::WaitObjKind::Address,
+            key as u64,
+            g,
+            crate::wait_trace::SignalContext::guest_api(),
+            crate::wait_trace::SIG_WAKE_ALL,
+            0,
+            None,
+        ))
+    } else {
+        None
+    };
+    unpark_all_key_with_wake(key, winfo.as_ref());
 }
 
 // ---------------------------------------------------------------------------
@@ -3702,7 +4291,7 @@ mod tests {
             let head = unsafe { *b2.head.get() };
             assert!(!head.is_null());
             assert_eq!(b2.srw_waking_key.compare_exchange(0, k2, AcqRel, Relaxed), Ok(0));
-            let first_parker = unsafe { b2.pop_node_locked(head, UNPARK_WRITER_IN_FLIGHT) };
+            let first_parker = unsafe { b2.pop_node_locked(head, UNPARK_WRITER_IN_FLIGHT, None) };
             b2.lock.unlock();
             first_parker.unpark();
 

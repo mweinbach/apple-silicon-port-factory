@@ -17,6 +17,8 @@ fn canonical_command_name(cmd: &str) -> &str {
     match cmd {
         "aot-prewarm" | "prewarm-aot" => "aot-prewarm",
         "aot-coverage" | "coverage-aot" => "aot-coverage",
+        "pc-map" | "pcmap" => "pc-map",
+        "frame-report" | "breakdown-report" => "frame-report",
         "pso-prewarm" | "prewarm-pso" | "prewarm-shaders" => "pso-prewarm",
         "aot-static-obj" | "static-aot-obj" => "aot-static-obj",
         "ios-bundle" | "ios-package" | "ios-ipa" => "ios-bundle",
@@ -75,6 +77,8 @@ fn main() {
         "aot-crate" => scan::cmd_aot_crate(rest),
         "aot-prewarm" | "prewarm-aot" => bundle::cmd_aot_prewarm(rest),
         "aot-coverage" | "coverage-aot" => diag::cmd_aot_coverage(rest),
+        "pc-map" | "pcmap" => diag::cmd_pc_map(rest),
+        "frame-report" | "breakdown-report" => diag::cmd_frame_report(rest),
         "pso-prewarm" | "prewarm-pso" | "prewarm-shaders" => bundle::cmd_pso_prewarm(rest),
         "aot-static-obj" | "static-aot-obj" => bundle::cmd_aot_static_obj(rest),
         "ios-bundle" | "ios-package" | "ios-ipa" => bundle::cmd_ios_bundle(rest),

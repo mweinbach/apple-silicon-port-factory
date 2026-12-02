@@ -33,6 +33,7 @@ pub mod bundle_common;
 pub mod diag_toolkit;
 pub mod doctor;
 pub mod dotnet;
+pub mod frame_report;
 pub mod game_profiles;
 pub mod gpu_shaders;
 pub mod ios_bundle;

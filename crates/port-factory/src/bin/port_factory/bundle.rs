@@ -31,6 +31,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
     let mut game_dir: Option<PathBuf> = None;
     let mut aot_dir: Option<PathBuf> = None;
     let mut max_funcs: Option<usize> = None;
+    let mut aot_pcmap = false;
     let mut with_pso_prewarm = false;
     let mut pso_manifest_dirs: Vec<PathBuf> = Vec::new();
     let mut shader_manifest_dir: Option<PathBuf> = None;
@@ -46,6 +47,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
             "--manifest" => manifest_path = Some(cur.next_path_or_err("--manifest requires FILE")?),
             "--game-dir" => game_dir = Some(cur.next_path_or_err("--game-dir requires DIR")?),
             "--aot-dir" => aot_dir = Some(cur.next_path_or_err("--aot-dir requires DIR")?),
+            "--aot-pcmap" => aot_pcmap = true,
             "--max-funcs" | "--aot-max-funcs" => {
                 let raw = cur.next_or_err("--max-funcs requires N")?;
                 max_funcs = Some(
@@ -153,6 +155,9 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
     }
     if let Some(n) = max_funcs {
         cmd.arg("--aot-max-funcs").arg(n.to_string());
+    }
+    if aot_pcmap {
+        cmd.arg("--aot-pcmap");
     }
     let out = cmd
         .output()

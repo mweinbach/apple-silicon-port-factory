@@ -759,10 +759,10 @@ pub fn write_atomic_once(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Deterministic content digest over the sorted set of unique recipe keys.
+/// Deterministic content digest over a set of unique recipe keys.
 /// Invariant to record order, duplicates, and torn tails; returns `0` for an empty set.
-pub fn compute_entries_digest(entries: &[PsoManifestEntry]) -> u128 {
-    let unique: BTreeSet<u128> = entries.iter().map(|e| e.key).collect();
+pub fn compute_keys_digest(keys: impl IntoIterator<Item = u128>) -> u128 {
+    let unique: BTreeSet<u128> = keys.into_iter().collect();
     if unique.is_empty() {
         return 0;
     }
@@ -772,6 +772,12 @@ pub fn compute_entries_digest(entries: &[PsoManifestEntry]) -> u128 {
         k.u128(key);
     }
     k.finish()
+}
+
+/// Deterministic content digest over the sorted set of unique recipe keys.
+/// Invariant to record order, duplicates, and torn tails; returns `0` for an empty set.
+pub fn compute_entries_digest(entries: &[PsoManifestEntry]) -> u128 {
+    compute_keys_digest(entries.iter().map(|e| e.key))
 }
 
 /// Computes the deterministic content digest of `dir/records.p2m`.

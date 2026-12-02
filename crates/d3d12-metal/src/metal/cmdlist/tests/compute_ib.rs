@@ -117,7 +117,7 @@ fn g39_fix1_opening_pre_raster_reads_folds_split_pend_and_mid_qb_stagesync_elide
     let srv_tex = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET);
     let rt_a = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let rt_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_rtb = test_buffer(1024, heap_type::READBACK, 0);
     for r in [&srv_tex, &rt_a, &rt_b, &uav_buf] {
         r.register_ptr();
@@ -304,7 +304,7 @@ fn g39_fix2_compute_clear_batch_split_pend_isolates_disp_after_from_dsv_clear_fr
         RGBA8_UNORM,
         resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS,
     );
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb1 = test_buffer(1024, heap_type::READBACK, 0);
     let rb2 = test_buffer(1024, heap_type::READBACK, 0);
     for r in [&srv_tex, &ds1, &rt_simul, &rt1, &rt2, &uav_buf] {
@@ -531,8 +531,8 @@ fn g39_fix3_per_resource_uav_passthrough_isolates_unrelated_uavs_and_clear_targe
     );
     let rt_a = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let rt_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
-    let uav_buf1 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_buf2 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf1 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf2 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_clear = test_buffer(1024, heap_type::READBACK, 0);
     let rb_rta = test_buffer(1024, heap_type::READBACK, 0);
     for r in [&srv_tex, &rt_clear, &rt_a, &rt_b, &uav_buf1, &uav_buf2] {
@@ -890,7 +890,7 @@ fn g40_msc_stage_usage_elides_cbv_only_uav_barriers_while_preserving_transition_
 
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "g40 msc heap").unwrap();
     let srv_tex = test_texture(4, 1, RGBA32_FLOAT, 0);
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     srv_tex.register_ptr();
     uav_buf.register_ptr();
     unsafe {
@@ -1007,6 +1007,8 @@ fn g41_vs_buf_defer_exact_skips_fullscreen_vs_barrier_and_fires_on_indexed_or_cb
     let pso_cbv = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_fs.pso.clone(),
         rs: pso_fs.rs.clone(),
         raster: pso_fs.raster,
@@ -1740,6 +1742,8 @@ fn g42_sm66_gfx_stage_exact_skips_false_vs_tex_and_buf_stalls_and_uav_splits_on_
     let pso_sm66 = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -2420,6 +2424,7 @@ fn g43_stage_a_sm66_cs_stage_exact_narrows_dead_ro_classes_without_cs_end_after_
     let pso_sm66 = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         shader: pso_base.shader.clone(),
@@ -2570,6 +2575,8 @@ fn g43_stage_b_list_start_render_split_splits_first_render_and_protects_later_ve
     let pso_vs_tex = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_no_tex.pso.clone(),
         rs: pso_no_tex.rs.clone(),
         raster: pso_no_tex.raster,
@@ -3211,6 +3218,8 @@ fn g44_rp_keep_write_exact_ps_uav_preserves_cs_uav_mid_skip_under_dom_fold_on_gp
     let pso_ps_uav = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -3526,4 +3535,83 @@ fn g44_stage_a_ib_uav0_unbounded_exact_expands_past_32_uavs_and_splits_as_on_gpu
     assert_eq!(opt0, ref0);
     assert_eq!(optl, refl);
     assert_eq!(&optl[..], &[11.0, 22.0, 33.0, 1.0]);
+}
+
+#[test]
+fn pipeline_first_use_matches_the_submitted_list() {
+    use crate::metal::pipeline::lifecycle as trace;
+
+    if crate::metal::device().is_none() {
+        return;
+    }
+    trace::enable_programmatic();
+    let queue = Queue::new(ListType::Direct, "first use").unwrap();
+    let src = test_buffer(64, heap_type::UPLOAD, 0);
+    let dst = test_buffer(64, heap_type::READBACK, 0);
+    let encoder_tid = pt::current_host_tid();
+    // D3D12 immediate and coalesced batches, and the eager D3D11 submission path.
+    for (index, (coalesce, eager)) in
+        [(false, false), (true, false), (false, true)].into_iter().enumerate()
+    {
+        queue.set_submit_coalesce(coalesce);
+        pt::frame_mark();
+        let encoded_frame = pt::current_submit_frame();
+        let shader = 0xf1a5_7000 + index as u64;
+        let key = pt::ContributorKey::legacy(pt::kind::COMPUTE, shader);
+        let cid = pt::intern_contributor(key.clone());
+        trace::finish_build(
+            trace::begin_build(),
+            0,
+            cid,
+            key,
+            trace::PipelineBuildReason::Create,
+            trace::CacheBuildMeta {
+                outcome: trace::CacheOutcomeKind::MemoryHit,
+                lookup_ns: 0,
+                wait_ns: 0,
+                compile_ns: 0,
+            },
+        );
+        let a = CommandAllocator::new(ListType::Direct).unwrap();
+        let b = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut first = CommandList::new(ListType::Direct).unwrap();
+        let mut second = CommandList::new(ListType::Direct).unwrap();
+        first.begin(&a).unwrap();
+        first.pt_record_work(cid, shader, 0, 1, 0);
+        first.close().unwrap();
+        // Discard this recording before submission. Its candidate must not claim the first use.
+        first.begin(&a).unwrap();
+        first.copy_buffer(&dst, 0, &src, 0, 4).unwrap();
+        first.close().unwrap();
+        second.begin(&b).unwrap();
+        second.copy_buffer(&dst, 4, &src, 4, 4).unwrap();
+        let encoded_after = pt::host_now_ns();
+        second.pt_record_work(cid, shader, 0, 1, 0);
+        let encoded_by = pt::host_now_ns();
+        second.close().unwrap();
+        pt::frame_mark();
+        let submit_frame = pt::current_submit_frame();
+        trace::configure_window(submit_frame, Some(submit_frame + 1));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                if eager {
+                    let a = queue.submit_immediate_list(&mut first);
+                    let b = queue.submit_immediate_list(&mut second);
+                    assert!(b > a && a > 0);
+                } else {
+                    let submitted = queue.execute_command_lists(&mut [&mut first, &mut second]);
+                    assert_eq!(submitted.submitted_cbs, 2);
+                }
+                queue.wait_idle();
+            });
+        });
+        let snapshot = trace::take_window_snapshot().unwrap();
+        let event = snapshot.events.iter().find(|e| e.contrib_id == cid).unwrap();
+        let first_use = event.first_use.unwrap();
+        assert_eq!(first_use.list_ord, 1, "the first use was on the second submitted list");
+        assert_eq!(first_use.caller_host_tid, encoder_tid);
+        assert!((encoded_after..=encoded_by).contains(&first_use.ts_ns));
+        assert_eq!((first_use.frame, first_use.submit_frame), (encoded_frame, submit_frame));
+        assert_eq!(first_use.queue, ListType::Direct as u8);
+    }
 }

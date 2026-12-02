@@ -276,6 +276,76 @@ pub(super) enum IcCold {
     },
 }
 
+/// Region within a translated block's native ARM64 code.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeSpanSection {
+    /// Hot main path (`[0, block.main * 4)`).
+    Hot = 0,
+    /// Cold out-of-line path (`[0, (block.words - block.main) * 4)` relative to `block.cold_off`).
+    Cold = 1,
+}
+
+impl NativeSpanSection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hot => "hot",
+            Self::Cold => "cold",
+        }
+    }
+}
+
+/// Semantic role of a native ARM64 code span within a translated block.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeSpanKind {
+    /// Block entry prologue (budget check, lazy XMM reload / YMM zero check).
+    Prologue = 0,
+    /// Body guest instruction(s) (`guest_count >= 1`, `> 1` when paired e.g. push/pop or mov pair).
+    GuestOp = 1,
+    /// Block epilogue (XMM barrier, ymm_dirty/x87 flush, backedge budget test) before terminator.
+    Epilogue = 2,
+    /// Block terminator (`Jcc`, `JccPair`, `Loop`, `Jmp`, `Call`, `Ret`, `Fall`).
+    Terminator = 3,
+    /// Out-of-line slow path or shared block-local helper trampoline.
+    ColdPath = 4,
+    /// Literal pool data words (`[cold_code_end, words)`).
+    LiteralPool = 5,
+}
+
+impl NativeSpanKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prologue => "prologue",
+            Self::GuestOp => "guest_op",
+            Self::Epilogue => "epilogue",
+            Self::Terminator => "terminator",
+            Self::ColdPath => "cold_path",
+            Self::LiteralPool => "literal_pool",
+        }
+    }
+}
+
+/// One contiguous native ARM64 byte range `[start_byte, end_byte)` within a translated
+/// block's hot or cold section, mapped back to its guest instruction IP/length/op index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeInsnSpan {
+    pub section: NativeSpanSection,
+    pub kind: NativeSpanKind,
+    /// Byte offset from the start of the block's hot (or cold) section.
+    pub start_byte: u32,
+    /// Exclusive byte offset from the start of the block's hot (or cold) section.
+    pub end_byte: u32,
+    /// Guest instruction virtual address (`0` for shared helpers and literal pool data).
+    pub guest_ip: u64,
+    /// Guest instruction byte length (combined length when `guest_count > 1`).
+    pub guest_len: u16,
+    /// Index `k` into the block's `ops[0..guest]` (`u16::MAX` when not op-specific).
+    pub op_index: u16,
+    /// Number of guest instructions covered (`1` normal, `2` paired/fused, `0` prologue/epilogue/litpool).
+    pub guest_count: u8,
+}
+
 pub(super) struct Tr<'a> {
     pub(super) a: Asm,
     pub(super) ops: &'a [FastOp],
@@ -429,6 +499,8 @@ pub(super) struct Tr<'a> {
     pub(super) rlits: Vec<(usize, u64, AotReloc)>,
     /// AOT mode: relocated pool slots (filled by `emit_lits`).
     pub(super) relocs: Vec<AotReloc>,
+    /// Opt-in native PC range -> guest instruction span recorder (`None` on all normal paths).
+    pub(super) pc_map: Option<Vec<NativeInsnSpan>>,
 }
 
 /// Role of an op's memory operand in a base-register check group: accesses `[b+disp]` off
@@ -572,6 +644,34 @@ pub(super) fn op_flags(op: &FastOp) -> (u8, u8) {
 }
 
 impl Tr<'_> {
+    /// Map one emitted stub to the hot instruction that branches to it. Shared
+    /// trampolines have no single guest owner.
+    pub(super) fn record_fallback_span(&mut self, main: usize, start: usize, hot_branch: Option<usize>) {
+        let Some(spans) = self.pc_map.as_mut() else { return };
+        if start == self.a.pos {
+            return;
+        }
+        let owner = hot_branch.and_then(|site| {
+            let byte = (site * 4) as u32;
+            // All hot spans precede the cold spans and are in emission order.
+            let i = spans.partition_point(|s| s.section == NativeSpanSection::Hot && s.end_byte <= byte);
+            spans.get(i).filter(|s| s.section == NativeSpanSection::Hot && s.start_byte <= byte)
+        });
+        let (guest_ip, guest_len, op_index, guest_count) = owner
+            .map(|s| (s.guest_ip, s.guest_len, s.op_index, s.guest_count))
+            .unwrap_or((0, 0, u16::MAX, 0));
+        spans.push(NativeInsnSpan {
+            section: NativeSpanSection::Cold,
+            kind: NativeSpanKind::ColdPath,
+            start_byte: ((start - main) * 4) as u32,
+            end_byte: ((self.a.pos - main) * 4) as u32,
+            guest_ip,
+            guest_len,
+            op_index,
+            guest_count,
+        });
+    }
+
     /// Translate the block; returns the number of words on the main path (entry through the
     /// terminator, before the out-of-line code).
     pub(super) fn translate(&mut self, term: Term, live_out: u8) -> usize {
@@ -626,15 +726,50 @@ impl Tr<'_> {
             self.compute_xmm_hi_live(body);
         }
         self.plan_groups();
+        let record_pc = self.pc_map.is_some();
+        if let Some(m) = self.pc_map.as_mut() {
+            if self.a.pos > 0 {
+                m.push(NativeInsnSpan {
+                    section: NativeSpanSection::Hot,
+                    kind: NativeSpanKind::Prologue,
+                    start_byte: 0,
+                    end_byte: (self.a.pos * 4) as u32,
+                    guest_ip: self.ops[0].ip,
+                    guest_len: self.ops[0].len as u16,
+                    op_index: u16::MAX,
+                    guest_count: 0,
+                });
+            }
+        }
         for k in 0..body {
             if self.skip != 0 {
                 // Translated together with the previous op (push/pop or stack mov pair).
                 self.skip -= 1;
             } else {
+                let op_start = self.a.pos;
                 if self.pf != PF_NONE {
                     self.pf_before_op(k);
                 }
                 self.op(k);
+                if let Some(m) = self.pc_map.as_mut() {
+                    let op_end = self.a.pos;
+                    if op_end > op_start {
+                        let count = (1 + self.skip).min(body - k);
+                        let guest_len: u16 = self.ops[k..k + count]
+                            .iter()
+                            .fold(0u16, |acc, o| acc.saturating_add(o.len as u16));
+                        m.push(NativeInsnSpan {
+                            section: NativeSpanSection::Hot,
+                            kind: NativeSpanKind::GuestOp,
+                            start_byte: (op_start * 4) as u32,
+                            end_byte: (op_end * 4) as u32,
+                            guest_ip: self.ops[k].ip,
+                            guest_len,
+                            op_index: k as u16,
+                            guest_count: count as u8,
+                        });
+                    }
+                }
             }
             if let Some((b, idx, _, _)) = self.xa_key {
                 let w = self.wr[k];
@@ -647,6 +782,7 @@ impl Tr<'_> {
         self.xa_key = None;
         // Every transfer out of the block (terminator, budget exit) sees Cpu::xmm, ymm_dirty,
         // and X87State current; terminators (inline plain calls) may write Cpu::xmm0 directly.
+        let epi_start = self.a.pos;
         self.xbarrier();
         self.flush_ymm_dirty();
         self.flush_x87_top();
@@ -656,24 +792,101 @@ impl Tr<'_> {
             let f = self.a.tbnz(XBUD, 63);
             self.bind_side_exit(se, f);
         }
+        if record_pc && self.a.pos > epi_start {
+            let last_op = self.ops[n - 1];
+            if let Some(m) = self.pc_map.as_mut() {
+                m.push(NativeInsnSpan {
+                    section: NativeSpanSection::Hot,
+                    kind: NativeSpanKind::Epilogue,
+                    start_byte: (epi_start * 4) as u32,
+                    end_byte: (self.a.pos * 4) as u32,
+                    guest_ip: last_op.ip,
+                    guest_len: last_op.len as u16,
+                    op_index: (n - 1) as u16,
+                    guest_count: 0,
+                });
+            }
+        }
+        let term_start = self.a.pos;
         self.terminator(term, n - 1);
         let main = self.a.pos;
+        if let Some(m) = self.pc_map.as_mut() {
+            if main > term_start {
+                let last_op = self.ops[n - 1];
+                let (guest_len, guest_count) = match term {
+                    Term::JccPair { fall2, .. } => (
+                        fall2.wrapping_sub(last_op.ip).min(u16::MAX as u64) as u16,
+                        2u8,
+                    ),
+                    Term::Fall(_) => (last_op.len as u16, 0u8),
+                    _ => (last_op.len as u16, 1u8),
+                };
+                m.push(NativeInsnSpan {
+                    section: NativeSpanSection::Hot,
+                    kind: NativeSpanKind::Terminator,
+                    start_byte: (term_start * 4) as u32,
+                    end_byte: (main * 4) as u32,
+                    guest_ip: last_op.ip,
+                    guest_len,
+                    op_index: (n - 1) as u16,
+                    guest_count,
+                });
+            }
+        }
+
+        // Helper for recording out-of-line cold spans (offsets relative to `main`).
+        let push_cold_span = |pc_map: &mut Option<Vec<NativeInsnSpan>>,
+                              ops: &[FastOp],
+                              kind: NativeSpanKind,
+                              w0: usize,
+                              w1: usize,
+                              op_k: usize,
+                              guest_count: u8| {
+            if w1 > w0 {
+                if let Some(m) = pc_map.as_mut() {
+                    let (guest_ip, guest_len, op_index) = if op_k < ops.len() {
+                        (ops[op_k].ip, ops[op_k].len as u16, op_k as u16)
+                    } else {
+                        (0, 0, u16::MAX)
+                    };
+                    m.push(NativeInsnSpan {
+                        section: NativeSpanSection::Cold,
+                        kind,
+                        start_byte: ((w0 - main) * 4) as u32,
+                        end_byte: ((w1 - main) * 4) as u32,
+                        guest_ip,
+                        guest_len,
+                        op_index,
+                        guest_count,
+                    });
+                }
+            }
+        };
 
         // Out-of-line code.
         if let Some(bfix) = bfix {
+            let c0 = self.a.pos;
             self.a.bind(bfix);
             self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * n) as u32, false);
             self.exit_side(self.ops[0].ip);
+            if record_pc {
+                push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::ColdPath, c0, self.a.pos, 0, 1);
+            }
         }
         if let Some((fix, back)) = self.xmm_reload_cold.take() {
+            let c0 = self.a.pos;
             self.a.bind(fix);
             self.a.bl_to(self.reload_xmm);
             let here = self.a.pos;
             self.a.b();
             self.a.patch(here, back);
+            if record_pc {
+                push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::Prologue, c0, self.a.pos, 0, 0);
+            }
         }
         let mut slow = core::mem::take(&mut self.slow);
         for s in &slow {
+            let c0 = self.a.pos;
             self.a.bind(s.fix);
             if let Some(se) = s.exit {
                 if s.lo != 0 {
@@ -693,32 +906,42 @@ impl Tr<'_> {
             let here = self.a.pos;
             self.a.b();
             self.a.patch(here, s.back);
+            self.record_fallback_span(main, c0, Some(s.fix));
         }
         slow.clear();
         self.slow = slow;
         let mut ymm_colds = core::mem::take(&mut self.ymm_colds);
         for &(fix, back, mask) in &ymm_colds {
+            let c0 = self.a.pos;
             self.a.bind(fix);
             self.a.mov_imm(false, XA, mask as u64);
             self.a.bl_to(self.clear_ymm_hi);
             let here = self.a.pos;
             self.a.b();
             self.a.patch(here, back);
+            self.record_fallback_span(main, c0, Some(fix));
         }
         ymm_colds.clear();
         self.ymm_colds = ymm_colds;
-        self.emit_timestamp_fallbacks();
-        self.emit_cold_nan();
-        self.emit_x87_colds();
+        self.emit_timestamp_fallbacks(main);
+        self.emit_cold_nan(main);
+        self.emit_x87_colds(main);
+        let c0 = self.a.pos;
         self.emit_avx512_trampoline();
-        self.emit_sys_colds();
-        self.emit_atomic_colds();
+        self.record_fallback_span(main, c0, None);
+        self.emit_sys_colds(main);
+        self.emit_atomic_colds(main);
+        let c0 = self.a.pos;
         self.emit_ic_colds();
+        if record_pc {
+            push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::Terminator, c0, self.a.pos, n - 1, 1);
+        }
         let mut ses = core::mem::take(&mut self.side_exits);
         for se in &ses {
             if se.fix == usize::MAX {
                 continue;
             }
+            let c0 = self.a.pos;
             self.a.bind(se.fix);
             let saved = (self.fs, self.lb, self.pf);
             self.fs = se.fs;
@@ -735,9 +958,13 @@ impl Tr<'_> {
             }
             self.exit_side(self.ops[se.k].ip);
             (self.fs, self.lb, self.pf) = saved;
+            if record_pc {
+                push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::ColdPath, c0, self.a.pos, se.k, 1);
+            }
         }
         ses.clear();
         self.side_exits = ses;
+        let c0 = self.a.pos;
         let mut cond_links = core::mem::take(&mut self.cond_links);
         for &(cond_site, target) in &cond_links {
             self.a.bind(cond_site);
@@ -754,8 +981,15 @@ impl Tr<'_> {
             self.a.b_to(self.lookup_rip);
         }
         self.links = links;
+        if record_pc {
+            push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::Terminator, c0, self.a.pos, n - 1, 1);
+        }
         self.cold_code_end = self.a.pos;
+        let lit_start = self.a.pos;
         self.emit_lits();
+        if record_pc {
+            push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::LiteralPool, lit_start, self.a.pos, usize::MAX, 0);
+        }
         main
     }
 

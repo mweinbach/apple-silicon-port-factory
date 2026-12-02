@@ -3938,9 +3938,11 @@ impl handles::KObject for IoCompletionPort {
 
 impl IoCompletionPort {
     fn new() -> Self {
+        let ready = Arc::new(Event::new(false, false, None));
+        crate::wait_trace::register_obj_meta(ready.obj_id(), crate::wait_trace::ObjMeta::Iocp);
         Self {
             queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            ready: Arc::new(Event::new(false, false, None)),
+            ready,
         }
     }
 
@@ -3949,7 +3951,8 @@ impl IoCompletionPort {
             let mut q = self.queue.lock().unwrap();
             q.push_back(pkt);
         }
-        self.ready.set();
+        self.ready
+            .set_with_context(crate::wait_trace::SignalContext::file_io(self.ready.obj_id()));
     }
 
     fn try_pop_up_to(&self, max: usize) -> Vec<IocpPacket> {
@@ -3967,7 +3970,8 @@ impl IoCompletionPort {
         let more = !q.is_empty();
         drop(q);
         if more {
-            self.ready.set();
+            self.ready
+                .set_with_context(crate::wait_trace::SignalContext::file_io(self.ready.obj_id()));
         }
         out
     }
@@ -4195,7 +4199,7 @@ unsafe fn complete_overlapped_binding_with_hook<F: FnOnce()>(
 
     // Post-publication: zero guest-memory dereferences and zero handle-table lookups.
     if let Some(e) = explicit_event {
-        e.set();
+        e.set_with_context(crate::wait_trace::SignalContext::file_io(0));
     }
     after_signal();
 
@@ -4203,7 +4207,7 @@ unsafe fn complete_overlapped_binding_with_hook<F: FnOnce()>(
         return false;
     };
     if (c.modes & FILE_SKIP_SET_EVENT_ON_HANDLE) == 0 {
-        c.handle_event.set();
+        c.handle_event.set_with_context(crate::wait_trace::SignalContext::file_io(0));
     }
 
     if suppress_iocp {
