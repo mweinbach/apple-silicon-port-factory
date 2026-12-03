@@ -150,7 +150,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
     if kind == ListType::Bundle {
         return failed!(E_NOTIMPL, "CreateCommandList: bundles are not implemented");
     }
-    let Some(l) = MtlList::new(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandList({kind:?}): newCommandBuffer failed") };
+    let Some(l) = MtlList::new_for_queue(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandList({kind:?}): newCommandBuffer failed") };
     let alloc = match alloc {
         Some(a) => match queue::allocator_from_ptr(a) {
             Some(a) => Some(cs::SendPtr(Arc::as_ptr(&a.a))),

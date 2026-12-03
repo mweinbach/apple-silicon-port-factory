@@ -74,6 +74,7 @@ use super::passtiming as pt;
 use super::pipeline::ComputePipeline;
 use super::queue::{ListType, MtlCommandBuffer};
 use objc2::rc::Retained;
+use objc2::Message;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use std::sync::{Arc, Mutex};
@@ -238,6 +239,9 @@ impl Drop for CommandAllocator {
 pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
+    queue_temporal: bool,
+    recording_allocator: Option<Retained<MtlAllocator>>,
+    temporal_segments: Vec<super::temporal_queue::Segment>,
     /// Lazily-created spare `MTL4CommandBuffer`s rotated in when `self.cb` is still
     /// in flight inside an async `CommitWorker` so `begin` never stalls behind MetalFX.
     spare_cbs: Vec<Retained<MtlCommandBuffer>>,
@@ -334,6 +338,15 @@ pub struct CommandList {
 unsafe impl Send for CommandList {}
 
 impl CommandList {
+    /// A list that will be submitted through the D3D queue, which can order
+    /// native MetalFX command buffers between Metal 4 encoders.
+    pub fn new_for_queue(kind: ListType) -> Option<CommandList> {
+        let mut list = Self::new(kind)?;
+        list.queue_temporal = matches!(kind, ListType::Direct | ListType::Compute)
+            && super::temporal_queue::preferred();
+        Some(list)
+    }
+
     pub fn new(kind: ListType) -> Option<CommandList> {
         let d = super::device()?;
         let opts = CmdListOpts::from_env();
@@ -344,6 +357,9 @@ impl CommandList {
         Some(CommandList {
             kind,
             cb: d.dev.newCommandBuffer()?,
+            queue_temporal: false,
+            recording_allocator: None,
+            temporal_segments: Vec::new(),
             spare_cbs: Vec::new(),
             label: String::new(),
             compute_root,
@@ -527,6 +543,10 @@ impl CommandList {
             }
         }
         let mtl_alloc: &MtlAllocator = extra_alloc.as_deref().unwrap_or(&alloc.a);
+        if self.queue_temporal {
+            super::temporal_queue::clear_recording(&self.cb);
+            self.recording_allocator = Some(mtl_alloc.retain());
+        }
         self.cb.beginCommandBufferWithAllocator(mtl_alloc);
         if !self.label.is_empty() {
             self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(&self.label)));
@@ -637,6 +657,15 @@ impl CommandList {
             }
         }
         self.cb.endCommandBuffer();
+        if !self.temporal_segments.is_empty() {
+            // Restore the original logical CB. Each pass now owns its following
+            // Metal 4 segment; no recorded object holds a reference to itself.
+            for segment in self.temporal_segments.iter_mut().rev() {
+                std::mem::swap(&mut self.cb, &mut segment.cb);
+            }
+            super::temporal_queue::attach_recording(&self.cb, std::mem::take(&mut self.temporal_segments));
+        }
+        self.recording_allocator = None;
         self.open = false;
         self.pt_armed = false;
         if self.opts.opt_empty_enc_elide && !self.bar.has_gpu_work {

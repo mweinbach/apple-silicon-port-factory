@@ -920,13 +920,21 @@ impl CommandList {
             }
         }
 
-        let scaler_arc = match crate::metal::metalfx::get_or_create_temporal_scaler(key) {
+        let choose_scaler = |key| {
+            if self.queue_temporal && params.fence.is_none() {
+                if let Some(s) = crate::metal::metalfx::temporal_scaler(key, true) {
+                    return Some(s);
+                }
+            }
+            crate::metal::metalfx::get_or_create_temporal_scaler(key)
+        };
+        let scaler_arc = match choose_scaler(key) {
             Some(s) => s,
             None if key.input_w != in_w || key.input_h != in_h => {
                 let mut fallback_key = key;
                 fallback_key.input_w = in_w;
                 fallback_key.input_h = in_h;
-                let Some(s) = crate::metal::metalfx::get_or_create_temporal_scaler(fallback_key)
+                let Some(s) = choose_scaler(fallback_key)
                 else {
                     return Ok(false);
                 };
@@ -1083,7 +1091,7 @@ impl CommandList {
             self.convert_exposure_to_r16f(src_exp, dst_exp, *exp_ptr, tight_stages)?;
         }
         let output_usage = scaler.output_usage;
-        let has_fence = scaler.has_fence();
+        let has_fence = !scaler.classic && scaler.has_fence();
         let has_scratch_blit = scratch.is_some();
         let (mfx_fence, pre_sync, was_full) = self.sync_queue_before_metalfx(
             output_usage,
@@ -1118,7 +1126,21 @@ impl CommandList {
             pre_exposure: params.pre_exposure,
             fence: used_fence,
         };
-        scaler.encode(&self.cb, &inputs);
+        if scaler.classic {
+            let alloc = self.recording_allocator.as_ref().ok_or("temporal pass outside a queue recording")?;
+            let next = super::super::device().and_then(|d| d.dev.newCommandBuffer())
+                .ok_or("could not allocate temporal continuation")?;
+            self.cb.endCommandBuffer();
+            next.beginCommandBufferWithAllocator(alloc);
+            let prefix = std::mem::replace(&mut self.cb, next);
+            self.temporal_segments.push(super::super::temporal_queue::Segment {
+                cb: prefix,
+                scaler: scaler_arc.clone(),
+                inputs: inputs.retained(),
+            });
+        } else {
+            scaler.encode(&self.cb, &inputs);
+        }
         self.has_ml_work = true;
         drop(scaler);
         self.finish_opaque_metalfx_pass(
@@ -1162,16 +1184,19 @@ impl CommandList {
         // Acquire a fence from the bound `CommandAllocator`'s pool so two in-flight
         // recordings reusing the same `CommandList` on different allocators never
         // alias a live `MTLFence` in `updateFence` / `scaler.setFence` / `waitForFence`.
-        let cur_fence = self
-            .mfx_fences
-            .as_ref()
-            .and_then(|pool| pool.lock().unwrap().acquire())
-            .or_else(|| {
-                if self.mfx_fence.is_none() {
-                    self.mfx_fence = crate::metal::device().and_then(|d| d.dev.newFence());
-                }
-                self.mfx_fence.clone()
-            });
+        let cur_fence = if has_fence {
+            self.mfx_fences
+                .as_ref()
+                .and_then(|pool| pool.lock().unwrap().acquire())
+                .or_else(|| {
+                    if self.mfx_fence.is_none() {
+                        self.mfx_fence = crate::metal::device().and_then(|d| d.dev.newFence());
+                    }
+                    self.mfx_fence.clone()
+                })
+        } else {
+            None
+        };
         let legacy = legacy_barriers();
         let masks = barrier_masks();
         let masked = tight_stages && !legacy && masks;

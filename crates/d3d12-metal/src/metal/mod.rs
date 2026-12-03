@@ -16,6 +16,7 @@ pub mod indirect;
 pub mod indirect_icb;
 pub mod m41;
 pub mod metalfx;
+mod temporal_queue;
 pub mod passtiming;
 pub mod pipeline;
 pub mod present_thread;

@@ -5,6 +5,7 @@
 //! with [`Queue::defer_release`] until the timeline passes.
 
 use super::fence::{Fence, MtlEvent};
+use super::temporal_queue::TemporalQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::Message;
@@ -112,6 +113,7 @@ struct DeferredFenceSig {
 }
 
 pub struct Queue {
+    temporal: Arc<TemporalQueue>,
     pub q: Retained<MtlQueue>,
     pub kind: ListType,
     pub timeline: Fence,
@@ -233,6 +235,7 @@ struct CommitWorkerInner {
 
 /// Dedicated per-queue in-order Metal 4 commit/event thread.
 struct CommitWorker {
+    temporal: Arc<TemporalQueue>,
     q: SendMtl<Retained<MtlQueue>>,
     kind: ListType,
     is_swapchain_internal: bool,
@@ -248,8 +251,14 @@ struct CommitWorker {
 }
 
 impl CommitWorker {
-    fn new(q: Retained<MtlQueue>, kind: ListType, is_swapchain_internal: bool) -> Arc<Self> {
+    fn new(
+        q: Retained<MtlQueue>,
+        temporal: Arc<TemporalQueue>,
+        kind: ListType,
+        is_swapchain_internal: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            temporal,
             q: SendMtl(q),
             kind,
             is_swapchain_internal,
@@ -363,12 +372,12 @@ impl CommitWorker {
             }
             objc2::rc::autoreleasepool(|_| match op {
                 CommitOp::Commit(cbs) => {
-                    commit_retained_cbs(&self.q.0, &cbs, self.kind, self.is_swapchain_internal);
+                    commit_retained_cbs(&self.temporal, &self.q.0, &cbs, self.kind, self.is_swapchain_internal);
                     drop(cbs);
                 }
                 CommitOp::CommitAndSignals { cbs, signals } => {
                     if !cbs.is_empty() {
-                        commit_retained_cbs(&self.q.0, &cbs, self.kind, self.is_swapchain_internal);
+                        commit_retained_cbs(&self.temporal, &self.q.0, &cbs, self.kind, self.is_swapchain_internal);
                         drop(cbs);
                     }
                     for (ev, val) in signals {
@@ -788,8 +797,7 @@ pub(crate) fn now_uptime_ns() -> u64 {
 /// Commit with a feedback handler that forwards GPU start/end times to `hook`.
 #[cold]
 #[inline(never)]
-fn commit_with_feedback(q: &MtlQueue, ptrs: &mut [NonNull<MtlCommandBuffer>], kind: ListType, hook: usize) {
-    let hook: GpuFeedbackHook = unsafe { std::mem::transmute(hook) };
+fn commit_with_feedback(q: &MtlQueue, ptrs: &mut [NonNull<MtlCommandBuffer>], kind: ListType, hook: GpuFeedbackHook) {
     let n = ptrs.len() as u32;
     let commit_ns = now_uptime_ns();
     let block = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
@@ -834,11 +842,26 @@ fn should_install_feedback(hook: usize, is_swapchain_internal: bool) -> bool {
 }
 
 #[inline]
-fn commit_cbs(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, is_swapchain_internal: bool) {
+fn commit_cbs(
+    temporal: &TemporalQueue,
+    q: &MtlQueue,
+    cbs: &[&MtlCommandBuffer],
+    kind: ListType,
+    is_swapchain_internal: bool,
+) {
+    let hook = FEEDBACK_HOOK.load(Ordering::Relaxed);
+    let feedback = should_install_feedback(hook, is_swapchain_internal).then(|| unsafe {
+        std::mem::transmute::<usize, GpuFeedbackHook>(hook)
+    });
+    temporal.submit(q, cbs, kind, feedback, |group| {
+        commit_native(q, group, kind, feedback);
+    });
+}
+
+#[inline]
+fn commit_native(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, feedback: Option<GpuFeedbackHook>) {
     let run = || {
         const STACK_CAP: usize = 32;
-        let hook = FEEDBACK_HOOK.load(Ordering::Relaxed);
-        let attach_fb = should_install_feedback(hook, is_swapchain_internal);
         if cbs.len() <= STACK_CAP {
             let mut stack: [std::mem::MaybeUninit<NonNull<MtlCommandBuffer>>; STACK_CAP] =
                 [const { std::mem::MaybeUninit::uninit() }; STACK_CAP];
@@ -849,14 +872,14 @@ fn commit_cbs(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, is_swapch
             let slice = unsafe {
                 std::slice::from_raw_parts_mut(stack.as_mut_ptr() as *mut NonNull<MtlCommandBuffer>, cbs.len())
             };
-            if attach_fb {
+            if let Some(hook) = feedback {
                 commit_with_feedback(q, slice, kind, hook);
             } else {
                 unsafe { q.commit_count(NonNull::new(slice.as_mut_ptr()).unwrap(), slice.len()) };
             }
         } else {
             let mut ptrs: Vec<NonNull<MtlCommandBuffer>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
-            if attach_fb {
+            if let Some(hook) = feedback {
                 commit_with_feedback(q, &mut ptrs, kind, hook);
             } else {
                 unsafe { q.commit_count(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len()) };
@@ -872,6 +895,7 @@ fn commit_cbs(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, is_swapch
 
 /// Commit retained command buffers onto `q`, flushing device residency first.
 fn commit_retained_cbs(
+    temporal: &TemporalQueue,
     q: &MtlQueue,
     cbs: &[(Retained<MtlCommandBuffer>, usize)],
     kind: ListType,
@@ -893,10 +917,10 @@ fn commit_retained_cbs(
         let slice = unsafe {
             std::slice::from_raw_parts(stack.as_ptr() as *const &MtlCommandBuffer, n)
         };
-        commit_cbs(q, slice, kind, is_swapchain_internal);
+        commit_cbs(temporal, q, slice, kind, is_swapchain_internal);
     } else {
         let refs: Vec<&MtlCommandBuffer> = cbs.iter().map(|(cb, _)| &**cb).collect();
-        commit_cbs(q, &refs, kind, is_swapchain_internal);
+        commit_cbs(temporal, q, &refs, kind, is_swapchain_internal);
     }
 }
 
@@ -1067,12 +1091,14 @@ impl Queue {
         let is_swapchain_internal = lower.contains("swapchain") || lower.contains("present");
         let allow_direct_coalesce = kind == ListType::Direct && !is_swapchain_internal;
         let async_commit_all = allow_direct_coalesce && use_async_commit;
+        let temporal = Arc::default();
         let commit_worker = if allow_direct_coalesce && (use_async_commit || use_async_ml_commit) {
-            Some(CommitWorker::new(q.clone(), kind, is_swapchain_internal))
+            Some(CommitWorker::new(q.clone(), Arc::clone(&temporal), kind, is_swapchain_internal))
         } else {
             None
         };
         Some(Queue {
+            temporal,
             q,
             kind,
             timeline: Fence::new(0)?,
@@ -1210,7 +1236,7 @@ impl Queue {
         } else {
             let _sync_guard = SyncCommitGuard::enter(self, n);
             let cbs = taken.into_vec();
-            commit_retained_cbs(&self.q, &cbs, self.kind, self.is_swapchain_internal);
+            commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal);
         }
     }
 
@@ -1239,7 +1265,7 @@ impl Queue {
             if n > 0 {
                 let _sync_guard = SyncCommitGuard::enter(self, n);
                 let cbs = taken.into_vec();
-                commit_retained_cbs(&self.q, &cbs, self.kind, self.is_swapchain_internal);
+                commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal);
             }
             for (ev, val) in signals {
                 self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), val);
@@ -1824,19 +1850,19 @@ impl Queue {
                     let pending_vec = pending.into_vec();
                     if pending_vec.is_empty() {
                         record_test_commit(cbs.len());
-                        commit_cbs(&self.q, cbs, self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, cbs, self.kind, self.is_swapchain_internal);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     } else if cbs.is_empty() {
                         let refs: Vec<&MtlCommandBuffer> = pending_vec.iter().map(|(c, _)| &**c).collect();
                         record_test_commit(refs.len());
-                        commit_cbs(&self.q, &refs, self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, &refs, self.kind, self.is_swapchain_internal);
                     } else {
                         let mut combined: Vec<&MtlCommandBuffer> =
                             Vec::with_capacity(pending_vec.len() + cbs.len());
                         combined.extend(pending_vec.iter().map(|(c, _)| &**c));
                         combined.extend_from_slice(cbs);
                         record_test_commit(combined.len());
-                        commit_cbs(&self.q, &combined, self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, &combined, self.kind, self.is_swapchain_internal);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     }
                 }
