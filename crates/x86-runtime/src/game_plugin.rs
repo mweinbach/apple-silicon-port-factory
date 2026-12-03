@@ -34,6 +34,8 @@ pub type HookInstaller<'a> =
 pub struct GamePostMapContext<'a> {
     /// Actual runtime base address where the target PE was mapped.
     pub exe_base: usize,
+    /// Original executable file bytes for build-specific compatibility checks.
+    pub exe_file: &'a [u8],
     /// Preferred PE `ImageBase` from the image header.
     pub preferred_exe_base: u64,
     /// True when the loader was invoked with `--audio-harness`.
@@ -44,7 +46,7 @@ pub struct GamePostMapContext<'a> {
 
 /// Default application identity, runtime policy flags, and DLL routing overrides
 /// contributed by a [`GamePlugin`] when not overridden by a manifest or CLI flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GamePluginDefaults {
     pub app_name: &'static str,
     pub exe: &'static str,
@@ -369,6 +371,7 @@ mod tests {
         };
         let mut ctx = GamePostMapContext {
             exe_base: 0x2_0000_0000,
+            exe_file: &[],
             preferred_exe_base: 0x1_4000_0000,
             audio_harness: true,
             install_hook: &mut installer,
@@ -397,6 +400,7 @@ mod tests {
         };
         let mut rich_ctx = GamePostMapContext {
             exe_base: 0x2_0000_0000,
+            exe_file: &[],
             preferred_exe_base: 0x1_4000_0000,
             audio_harness: true,
             install_hook: &mut rich_installer,
@@ -413,6 +417,7 @@ mod tests {
         };
         let mut err_ctx = GamePostMapContext {
             exe_base: 0x2_0000_0000,
+            exe_file: &[],
             preferred_exe_base: 0x1_4000_0000,
             audio_harness: true,
             install_hook: &mut failing_installer,

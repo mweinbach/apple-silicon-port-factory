@@ -59,6 +59,7 @@ fn emit_cli_json_error(code: i32, msg: &str) {
 /// Register any compiled-in optional [`x86_runtime::game_plugin::GamePlugin`] implementations.
 /// Idempotent (deduplicated by plugin ID).
 fn register_builtin_plugins() {
+    port_game_profiles::register();
     #[cfg(feature = "aw2-core")]
     aw2_game::register_plugin();
 }
@@ -2400,6 +2401,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         };
         let mut ctx = x86_runtime::game_plugin::GamePostMapContext {
             exe_base: exe.base,
+            exe_file: &pe_data,
             preferred_exe_base: h.image_base,
             audio_harness: args.audio_harness,
             install_hook: &mut install_fn,
