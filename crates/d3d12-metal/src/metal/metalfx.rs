@@ -12,7 +12,7 @@
 
 use super::queue::MtlCommandBuffer;
 use super::resource::{MtlTexture, Resource};
-use objc2::msg_send;
+use objc2::{msg_send, Message};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2_metal::*;
@@ -208,13 +208,13 @@ impl TemporalScalerKey {
 }
 
 /// Low-level Metal texture inputs for a single `TemporalScaler::encode` pass.
-pub struct TemporalEncodeInputs<'a> {
-    pub color: &'a MtlTexture,
-    pub depth: &'a MtlTexture,
-    pub motion: &'a MtlTexture,
-    pub output: &'a MtlTexture,
-    pub exposure: Option<&'a MtlTexture>,
-    pub reactive_mask: Option<&'a MtlTexture>,
+pub struct TemporalInputs<T, F> {
+    pub color: T,
+    pub depth: T,
+    pub motion: T,
+    pub output: T,
+    pub exposure: Option<T>,
+    pub reactive_mask: Option<T>,
     pub content_w: u32,
     pub content_h: u32,
     pub color_offset: [u32; 2],
@@ -227,7 +227,54 @@ pub struct TemporalEncodeInputs<'a> {
     pub reset: bool,
     pub depth_reversed: bool,
     pub pre_exposure: f32,
-    pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
+    pub fence: Option<F>,
+}
+
+pub type TemporalEncodeInputs<'a> =
+    TemporalInputs<&'a MtlTexture, &'a ProtocolObject<dyn MTLFence>>;
+pub(super) type RetainedTemporalInputs =
+    TemporalInputs<Retained<MtlTexture>, Retained<ProtocolObject<dyn MTLFence>>>;
+
+impl<T, F> TemporalInputs<T, F> {
+    fn map_resources<'a, U, G>(
+        &'a self,
+        texture: impl Fn(&'a T) -> U,
+        fence: impl Fn(&'a F) -> G,
+    ) -> TemporalInputs<U, G> {
+        TemporalInputs {
+            color: texture(&self.color),
+            depth: texture(&self.depth),
+            motion: texture(&self.motion),
+            output: texture(&self.output),
+            exposure: self.exposure.as_ref().map(&texture),
+            reactive_mask: self.reactive_mask.as_ref().map(&texture),
+            content_w: self.content_w,
+            content_h: self.content_h,
+            color_offset: self.color_offset,
+            depth_offset: self.depth_offset,
+            motion_offset: self.motion_offset,
+            reactive_offset: self.reactive_offset,
+            output_offset: self.output_offset,
+            jitter_offset: self.jitter_offset,
+            motion_vector_scale: self.motion_vector_scale,
+            reset: self.reset,
+            depth_reversed: self.depth_reversed,
+            pre_exposure: self.pre_exposure,
+            fence: self.fence.as_ref().map(fence),
+        }
+    }
+}
+
+impl TemporalEncodeInputs<'_> {
+    pub(super) fn retained(&self) -> RetainedTemporalInputs {
+        self.map_resources(|t| t.retain(), |f| f.retain())
+    }
+}
+
+impl RetainedTemporalInputs {
+    pub(super) fn borrowed(&self) -> TemporalEncodeInputs<'_> {
+        self.map_resources(|t| &**t, |f| &**f)
+    }
 }
 
 /// High-level D3D12 `Resource` parameters for `CommandList::upscale_temporal`.
@@ -298,6 +345,7 @@ impl<'a> TemporalUpscaleParams<'a> {
 
 /// A cached `MTL4FXTemporalScaler` instance and its hardware texture-usage requirements.
 pub struct TemporalScaler {
+    pub(super) classic: bool,
     obj: Retained<AnyObject>,
     pub input_w: u32,
     pub input_h: u32,
@@ -340,6 +388,11 @@ impl TemporalScaler {
     /// (caller must ensure no active command encoder is open on `cb` and that
     /// prior/subsequent GPU stages are synchronized with Metal 4 queue barriers).
     pub fn encode(&mut self, cb: &MtlCommandBuffer, inputs: &TemporalEncodeInputs<'_>) {
+        debug_assert!(!self.classic);
+        self.encode_object(cb.as_ref(), inputs);
+    }
+
+    pub(super) fn encode_object(&mut self, cb: &AnyObject, inputs: &TemporalEncodeInputs<'_>) {
         let pre_exp = if inputs.pre_exposure.is_finite() && inputs.pre_exposure > 0.0 {
             inputs.pre_exposure
         } else {
@@ -513,7 +566,7 @@ struct MetalFxRuntime {
     /// Fallback compiler used only when [`crate::metal::pipeline::pso_cache`] is unavailable.
     fallback_compiler: Option<Retained<ProtocolObject<dyn MTL4Compiler>>>,
     scalers: Mutex<HashMap<ScalerKey, Option<Arc<Mutex<SpatialScaler>>>>>,
-    temporal_scalers: Mutex<HashMap<TemporalScalerKey, Option<Arc<Mutex<TemporalScaler>>>>>,
+    temporal_scalers: Mutex<HashMap<(TemporalScalerKey, bool), Option<Arc<Mutex<TemporalScaler>>>>>,
     scratch: Mutex<HashMap<(u32, u32, usize, usize, u8), SendTex>>,
 }
 
@@ -768,11 +821,8 @@ pub fn has_cached_temporal_scaler(key: TemporalScalerKey) -> bool {
     let Some(rt) = runtime() else {
         return false;
     };
-    rt.temporal_scalers
-        .lock()
-        .unwrap()
-        .get(&key)
-        .is_some_and(Option::is_some)
+    let cache = rt.temporal_scalers.lock().unwrap();
+    [false, true].iter().any(|&classic| cache.get(&(key, classic)).is_some_and(Option::is_some))
 }
 
 /// Remove all cached `MTL4FXTemporalScaler` instances belonging to `context_id`
@@ -784,7 +834,7 @@ pub fn evict_temporal_scaler_context(context_id: u64) {
     rt.temporal_scalers
         .lock()
         .unwrap()
-        .retain(|k, _| k.context_id != context_id);
+        .retain(|(k, _), _| k.context_id != context_id);
 }
 
 #[cfg(test)]
@@ -796,7 +846,7 @@ pub(crate) fn temporal_scaler_count_for_context(context_id: u64) -> usize {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(k, v)| k.context_id == context_id && v.is_some())
+        .filter(|((k, _), v)| k.context_id == context_id && v.is_some())
         .count()
 }
 
@@ -804,6 +854,10 @@ pub(crate) fn temporal_scaler_count_for_context(context_id: u64) -> usize {
 /// Unsupported format/dimension combinations are logged clearly and negative-cached
 /// so callers fall back cleanly to spatial/bilinear upscaling without re-probing.
 pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex<TemporalScaler>>> {
+    temporal_scaler(key, false)
+}
+
+pub(super) fn temporal_scaler(key: TemporalScalerKey, classic: bool) -> Option<Arc<Mutex<TemporalScaler>>> {
     if key.input_w == 0 || key.input_h == 0 || key.output_w == 0 || key.output_h == 0 {
         return None;
     }
@@ -824,7 +878,7 @@ pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex
 
     let rt = runtime()?;
     let desc_cls = rt.temporal_desc_cls?;
-    if let Some(cached) = rt.temporal_scalers.lock().unwrap().get(&key) {
+    if let Some(cached) = rt.temporal_scalers.lock().unwrap().get(&(key, classic)) {
         return cached.clone();
     }
 
@@ -834,7 +888,7 @@ pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex
         let has_m4_ctor: Bool = unsafe {
             msg_send![&*desc, respondsToSelector: objc2::sel!(newTemporalScalerWithDevice:compiler:)]
         };
-        if !has_m4_ctor.as_bool() {
+        if !classic && !has_m4_ctor.as_bool() {
             log::warn!(target: "d3d", "metalfx: MTLFXTemporalScalerDescriptor lacks newTemporalScalerWithDevice:compiler:");
             return None;
         }
@@ -893,9 +947,11 @@ pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex
                 }
             }
         }
-        let compiler = rt.compiler()?;
-        let obj: Option<Retained<AnyObject>> = unsafe {
-            msg_send![&*desc, newTemporalScalerWithDevice: &*d.dev, compiler: &*compiler]
+        let obj: Option<Retained<AnyObject>> = if classic {
+            unsafe { msg_send![&*desc, newTemporalScalerWithDevice: &*d.dev] }
+        } else {
+            let compiler = rt.compiler()?;
+            unsafe { msg_send![&*desc, newTemporalScalerWithDevice: &*d.dev, compiler: &*compiler] }
         };
         let Some(obj) = obj else {
             log::warn!(
@@ -990,6 +1046,7 @@ pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex
             max_scale,
         );
         Some(Arc::new(Mutex::new(TemporalScaler {
+            classic,
             obj,
             input_w: key.input_w,
             input_h: key.input_h,
@@ -1013,7 +1070,7 @@ pub fn get_or_create_temporal_scaler(key: TemporalScalerKey) -> Option<Arc<Mutex
     });
 
     let mut cache = rt.temporal_scalers.lock().unwrap();
-    cache.entry(key).or_insert_with(|| created).clone()
+    cache.entry((key, classic)).or_insert(created).clone()
 }
 
 /// Cached private `RenderTarget` output texture for UAV-only D3D12 upscale targets
@@ -1404,7 +1461,183 @@ mod tests {
     }
 
     #[test]
+    fn queued_temporal_passes_order_producers_consumers_and_reset() {
+        if !super::super::temporal_queue::preferred() || !is_temporal_enabled() {
+            return;
+        }
+        let q = Queue::new(ListType::Direct, "temporal order test").unwrap();
+        let fence = crate::metal::fence::Fence::new(0).unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new_for_queue(ListType::Direct).unwrap();
+        let color = make_tex(
+            64,
+            64,
+            RGBA16_FLOAT,
+            resource_flags::ALLOW_RENDER_TARGET,
+            "color",
+        );
+        let depth = make_tex(
+            64,
+            64,
+            D32_FLOAT,
+            resource_flags::ALLOW_DEPTH_STENCIL,
+            "depth",
+        );
+        let motion = make_tex(
+            64,
+            64,
+            RG16_FLOAT,
+            resource_flags::ALLOW_RENDER_TARGET,
+            "motion",
+        );
+        let output = make_tex(
+            128,
+            128,
+            RGBA16_FLOAT,
+            resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS,
+            "output",
+        );
+        let readbacks = [make_readback(128 * 128 * 8), make_readback(128 * 128 * 8)];
+        let fp = PlacedFootprint {
+            offset: 0,
+            format: RGBA16_FLOAT,
+            width: 128,
+            height: 128,
+            depth: 1,
+            row_pitch: 1024,
+            _pad: 0,
+        };
+        let mut params =
+            TemporalUpscaleParams::new(&output, &color, &depth, &motion, [64, 64], [128, 128]);
+        params.context_id = 0x544d5051;
+        params.reset = true;
+        params.auto_exposure = true;
+        let colors = [[1.0, 0.25, 0.1, 1.0], [0.1, 0.25, 1.0, 1.0]];
+
+        let before = temporal_encode_count();
+        for ticket in 1..=2 {
+            list.begin(&alloc).unwrap();
+            unsafe {
+                list.clear_dsv(
+                    &TargetView::dsv(&depth, None).unwrap(),
+                    true,
+                    0.5,
+                    false,
+                    0,
+                    &[],
+                )
+                .unwrap();
+                list.clear_rtv(&TargetView::rtv(&motion, None).unwrap(), [0.0; 4], &[])
+                    .unwrap();
+            }
+            for (rgb, rb) in colors.iter().zip(&readbacks) {
+                unsafe {
+                    list.clear_rtv(&TargetView::rtv(&color, None).unwrap(), *rgb, &[])
+                        .unwrap();
+                }
+                assert_eq!(
+                    list.upscale_temporal_with_backend(&params).unwrap(),
+                    UpscaleBackend::TemporalMetalFx
+                );
+                list.copy_texture_region(
+                    CopyLoc::Footprint(rb, fp),
+                    [0; 3],
+                    CopyLoc::Subresource(&output, 0),
+                    None,
+                )
+                .unwrap();
+            }
+            list.close().unwrap();
+            assert_eq!(
+                temporal_encode_count(),
+                before + 2 * (ticket - 1),
+                "an unsubmitted recording cannot update temporal history"
+            );
+            for rb in &readbacks {
+                unsafe { std::ptr::write_bytes(rb.cpu_ptr().unwrap(), 0, 128 * 128 * 8) };
+            }
+            q.execute_command_lists(&mut [&mut list]);
+            q.signal(&fence, ticket);
+            assert!(
+                fence.wait_cpu(ticket, 5000),
+                "timed out waiting for temporal output"
+            );
+            assert_eq!(temporal_encode_count(), before + 2 * ticket);
+            for (rgb, rb) in colors.iter().zip(&readbacks) {
+                let center =
+                    unsafe { rb.cpu_ptr().unwrap().cast::<u16>().add((64 * 128 + 64) * 4) };
+                for (channel, &expected) in rgb[..3].iter().enumerate() {
+                    let actual = f16_to_f32(unsafe { *center.add(channel) });
+                    assert!(
+                        (actual - expected).abs() < 0.18,
+                        "ticket {ticket}, channel {channel}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+
+        // Discard a closed recording, then submit the reused command buffer.
+        list.begin(&alloc).unwrap();
+        list.upscale_temporal(&params).unwrap();
+        list.close().unwrap();
+        list.begin(&alloc).unwrap();
+        unsafe {
+            list.clear_rtv(&TargetView::rtv(&color, None).unwrap(), colors[0], &[])
+                .unwrap();
+        }
+        list.close().unwrap();
+        q.execute_command_lists(&mut [&mut list]);
+        q.signal(&fence, 3);
+        assert!(fence.wait_cpu(3, 5000));
+        assert_eq!(temporal_encode_count(), before + 4);
+        // Release the recording while its producer is blocked on the GPU.
+        // The queue owns the original pass and all inputs through submission.
+        let gate = crate::metal::fence::Fence::new(0).unwrap();
+        q.wait(&gate, 1);
+        list.begin(&alloc).unwrap();
+        unsafe {
+            list.clear_rtv(&TargetView::rtv(&color, None).unwrap(), colors[1], &[])
+                .unwrap();
+        }
+        list.upscale_temporal(&params).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Footprint(&readbacks[0], fp),
+            [0; 3],
+            CopyLoc::Subresource(&output, 0),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        q.execute_command_lists(&mut [&mut list]);
+        q.signal(&fence, 4);
+        drop(list);
+        assert!(!fence.wait_cpu(4, 0));
+        gate.signal_cpu(1);
+        assert!(fence.wait_cpu(4, 5000));
+        let center = unsafe {
+            readbacks[0]
+                .cpu_ptr()
+                .unwrap()
+                .cast::<u16>()
+                .add((64 * 128 + 64) * 4)
+        };
+        assert!(f16_to_f32(unsafe { *center.add(2) }) > 0.8);
+        evict_temporal_scaler_context(params.context_id);
+    }
+
+    #[test]
     fn metalfx_temporal_upscale_multiframe_jitter_depth_motion_and_fallbacks_on_gpu() {
+        check_temporal_sequence(CommandList::new);
+    }
+
+    #[test]
+    fn queued_temporal_multiframe_jitter_depth_motion_and_fallbacks_on_gpu() {
+        if super::super::temporal_queue::preferred() {
+            check_temporal_sequence(CommandList::new_for_queue);
+        }
+    }
+
+    fn check_temporal_sequence(new_list: fn(ListType) -> Option<CommandList>) {
         if super::super::device().is_none() {
             return;
         }
@@ -1416,7 +1649,7 @@ mod tests {
             // When PORT_METALFX=0, temporal upscale must fall back cleanly to BilinearCompute.
             let q = Queue::new(ListType::Direct, "metalfx optout queue").unwrap();
             let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-            let mut l = CommandList::new(ListType::Direct).unwrap();
+            let mut l = new_list(ListType::Direct).unwrap();
             let color = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "mfx optout c");
             let depth = make_tex(64, 64, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "mfx optout d");
             let motion = make_tex(64, 64, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "mfx optout m");
@@ -1438,7 +1671,7 @@ mod tests {
 
         let q = Queue::new(ListType::Direct, "metalfx temporal test queue").unwrap();
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-        let mut l = CommandList::new(ListType::Direct).unwrap();
+        let mut l = new_list(ListType::Direct).unwrap();
 
         // Inputs: 64x64 color (RGBA16F), depth (D32F), motion (RG16F), reactive (R8Unorm), 1x1 exposure (R16F).
         let color = make_tex(64, 64, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "mfx t color");

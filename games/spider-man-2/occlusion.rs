@@ -2,6 +2,9 @@ use std::ffi::c_void;
 use win32_rt::sync::{AcquireSRWLockExclusive, ReleaseSRWLockExclusive, WakeAllConditionVariable};
 use x86_runtime::game_plugin::{GamePlugin, GamePluginDefaults, GamePostMapContext};
 
+#[path = "scheduler.rs"]
+mod scheduler;
+
 pub(super) struct Profile;
 
 // Epic 2.810.0.0. The main thread checks the ready byte while holding the SRW
@@ -28,7 +31,7 @@ impl GamePlugin for Profile {
     }
 
     fn defaults(&self) -> GamePluginDefaults {
-        // The manifest owns launch policy. This profile only supplies the notifier.
+        // The manifest owns launch policy. The native hooks are version-specific.
         GamePluginDefaults::default()
     }
 
@@ -42,9 +45,10 @@ impl GamePlugin for Profile {
                 (ctx.exe_base + NOTIFY_RVA) as u64,
                 notify_readback_ready as *const () as usize,
             );
-            log::info!("enabled synchronized occlusion readback notification for Epic 2.810.0.0");
+            scheduler::install(ctx.exe_base);
+            log::info!("enabled synchronized occlusion readback and adaptive pool locks for Epic 2.810.0.0");
         } else {
-            log::info!("unrecognized executable build, keeping the game's occlusion notifier");
+            log::info!("unrecognized executable build, keeping the game's synchronization");
         }
         Ok(())
     }
@@ -70,7 +74,7 @@ mod tests {
     use win32_rt::sync::SleepConditionVariableSRW;
 
     #[test]
-    fn only_a_recognized_build_can_override_the_guest_notifier() {
+    fn only_a_recognized_build_can_override_guest_synchronization() {
         assert!(Profile.matches(None, "spider-man2.exe"));
         assert!(Profile.matches(Some("spider-man-2"), "Spider-Man2.exe"));
         assert!(!Profile.matches(Some("another-game"), "Spider-Man2.exe"));
@@ -84,7 +88,9 @@ mod tests {
             install_hook: &mut |_, _, _| unreachable!(),
         };
         Profile.on_post_map(&mut ctx).unwrap();
-        assert!(x86_runtime::exe::lookup_native_va((ctx.exe_base + NOTIFY_RVA) as u64).is_none());
+        for rva in [NOTIFY_RVA, scheduler::INIT_MUTEX_RVA] {
+            assert!(x86_runtime::exe::lookup_native_va((ctx.exe_base + rva) as u64).is_none());
+        }
     }
 
     #[test]

@@ -55,7 +55,8 @@ jobs:
   test:
     name: Build and test (macOS arm64)
     runs-on: macos-26
-    timeout-minutes: 60
+    # Leave time for readiness and the shared-signature check on a cold build.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -94,9 +95,9 @@ jobs:
       - name: Static readiness against synthetic PEs and Zig guests
         env:
           PORT_CRASH_DIR: ${{ runner.temp }}/readiness-crashes
+        # Reuse the runtime crates built by factory-test with the same Cargo features.
         run: >-
-          cargo test -p port-factory --target aarch64-apple-darwin
-          --test audit_game_cli --test readiness_guest --
+          cargo factory-test --test audit_game_cli --test readiness_guest --
           readiness_ --include-ignored --test-threads=1
       - name: Check the Alan Wake 2 crate against shared signatures
         run: cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin

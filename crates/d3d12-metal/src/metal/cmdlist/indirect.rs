@@ -2860,7 +2860,8 @@ impl CommandList {
         q.patches[..patches.len()].copy_from_slice(&patches);
 
         stats::inc(&stats::c::ei_icb);
-        let cb_ptr = Retained::as_ptr(&self.cb) as usize;
+        let logical_cb = self.temporal_segments.first().map_or(&self.cb, |s| &s.cb);
+        let cb_ptr = Retained::as_ptr(logical_cb) as usize;
         let alloc_key = self.alloc_key;
 
         let (e, icb) = if indirect_icb::in_pass() {
