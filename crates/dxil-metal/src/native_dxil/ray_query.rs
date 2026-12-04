@@ -123,7 +123,7 @@ pub(super) fn is_opcode(op: u32) -> bool {
     operation(op).is_some()
 }
 
-fn uses_queries(ir: &Shader) -> bool {
+pub(super) fn uses_queries(ir: &Shader) -> bool {
     ir.blocks
         .iter()
         .flat_map(|b| &b.code)
@@ -173,9 +173,15 @@ pub(super) fn check_profile(
 
 pub(super) fn preamble(out: &mut String, ir: &Shader) {
     if uses_queries(ir) {
-        out.push_str(ACCELERATION_STRUCTURE_MSL);
-        out.push_str(include_str!("ray_query/query.metal"));
+        traversal_preamble(out);
     }
+}
+
+/// The linked DispatchRays kernel and inline RayQuery use the same traversal
+/// state, including the different triangle and procedural endpoint rules.
+pub(super) fn traversal_preamble(out: &mut String) {
+    out.push_str(ACCELERATION_STRUCTURE_MSL);
+    out.push_str(include_str!("ray_query/query.metal"));
 }
 
 pub(super) fn verify(

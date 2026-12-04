@@ -23,10 +23,11 @@ void Launch() {
     p.t = -1.0;
     p.aux = 0;
     RayDesc r;
-    r.Origin = float3(float(i.x) + 0.25, 0.25, -1.0);
-    r.Direction = float3(0.0, 0.0, 1.0);
-    r.TMin = 0.25;
-    r.TMax = 10.0;
+    bool stationary = mode == 5;
+    r.Origin = float3(float(i.x) + 0.25, 0.25, stationary ? 1.0 : -1.0);
+    r.Direction = float3(0.0, 0.0, stationary ? 0.0 : 1.0);
+    r.TMin = stationary ? 0.0 : (mode == 4 ? 2.0 : 0.25);
+    r.TMax = stationary ? 0.0 : (mode == 4 ? 2.0 : 10.0);
     TraceRay(scene, flags, mask, firstRecord, multiplier, missRecord, r, p);
     Args a;
     a.x = p.result;
@@ -75,7 +76,8 @@ void Triangle(inout Payload p, in BuiltInTriangleIntersectionAttributes a) {
 void Bounds() {
     // The intersection is inside the box in object space. Exercise out-of-range
     // reports, nearest accepted attributes and ReportHit's Boolean result.
-    float t = (0.0 - ObjectRayOrigin().z) / ObjectRayDirection().z;
+    float t = ObjectRayDirection().z == 0.0 ? RayTMin()
+        : (0.0 - ObjectRayOrigin().z) / ObjectRayDirection().z;
     Attr a;
     a.key = 99;
     a.value = 0.0;

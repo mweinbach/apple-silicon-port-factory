@@ -23,7 +23,18 @@ void Distance() {
 
 [shader("closesthit")]
 void DistanceHit(inout DistancePayload p, in BuiltInTriangleIntersectionAttributes a) {
-    p.t = RayTCurrent();
+    // Independently repeat the ray inline inside a closest-hit invocation.
+    // A discrepancy also fails the CPU distance comparison.
+    RayDesc r;
+    r.Origin = WorldRayOrigin();
+    r.Direction = WorldRayDirection();
+    r.TMin = RayTMin();
+    r.TMax = 16.0;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(scene, 0, 255, r);
+    while (q.Proceed()) {}
+    float check = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -17.0;
+    p.t = check == RayTCurrent() ? RayTCurrent() : -33.0;
 }
 
 [shader("miss")]

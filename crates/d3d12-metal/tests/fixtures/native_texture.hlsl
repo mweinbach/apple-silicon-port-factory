@@ -3,6 +3,7 @@
 // resource arrays differently. Every lane reads the UAV written before trace.
 Texture2D<float> first : register(t0);
 Texture2D<float> layers[3] : register(t1);
+SamplerState pointSampler : register(s0);
 RaytracingAccelerationStructure scene : register(t4);
 RWTexture2D<float> target : register(u0);
 cbuffer Settings : register(b0) { uint shift; }
@@ -27,7 +28,10 @@ void Launch() {
 [shader("closesthit")]
 void Hit(inout Payload p, in BuiltInTriangleIntersectionAttributes a) {
     uint2 xy = DispatchRaysIndex().xy;
-    p.value = target[xy] + layers[1].Load(int3(xy, 0)) + 16 * RayTCurrent();
+    float2 step = 1.0 / float2(DispatchRaysDimensions().xy);
+    float2 uv = (float2(xy) + 0.5) * step;
+    float sampled = layers[1].SampleGrad(pointSampler, uv, float2(step.x, 0), float2(0, step.y));
+    p.value = target[xy] + sampled + 16 * RayTCurrent();
 }
 
 [shader("miss")]

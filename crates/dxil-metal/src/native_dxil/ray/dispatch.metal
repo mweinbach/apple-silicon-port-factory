@@ -157,18 +157,6 @@ inline void pf_triangle(thread PFHit& h, float2 bary, bool front) {
     h.attr[1] = as_type<uint>(bary.y);
 }
 
-inline void pf_params(thread intersection_params& p, uint f) {
-    if (f & 1u) p.force_opacity(forced_opacity::opaque);
-    if (f & 2u) p.force_opacity(forced_opacity::non_opaque);
-    p.accept_any_intersection((f & 4u) != 0);
-    if (f & 16u) p.set_triangle_cull_mode(triangle_cull_mode::back);
-    if (f & 32u) p.set_triangle_cull_mode(triangle_cull_mode::front);
-    if (f & 64u) p.set_opacity_cull_mode(opacity_cull_mode::opaque);
-    if (f & 128u) p.set_opacity_cull_mode(opacity_cull_mode::non_opaque);
-    if (f & 256u) p.set_geometry_cull_mode(geometry_cull_mode::triangle);
-    if (f & 512u) p.set_geometry_cull_mode(geometry_cull_mode::bounding_box);
-}
-
 template<uint D>
 inline void pf_trace(thread PFContext& ctx, const device PFAccelerationStructure* scene,
                      PFRay r, uint mask, uint first, uint multiplier, uint miss, PFWords payload) {
@@ -185,71 +173,65 @@ inline void pf_trace(thread PFContext& ctx, const device PFAccelerationStructure
         }
         PFHit hit = {};
         hit.t = r.tmax;
-        bool found = false, procedural = false;
-        if (scene && (mask & 255u)) {
-            intersection_params params;
-            pf_params(params, f);
-            intersection_query<instancing, triangle_data> q;
-            q.reset(ray(r.origin, r.direction, r.tmin, r.tmax), scene->scene, mask & 255u, params);
-            while (q.next()) {
-                PFHit c = {};
-                c.instance = q.get_candidate_instance_id();
-                c.user = q.get_candidate_user_instance_id();
-                c.geometry = q.get_candidate_geometry_id();
-                c.primitive = q.get_candidate_primitive_id();
-                c.origin = q.get_candidate_ray_origin();
-                c.direction = q.get_candidate_ray_direction();
-                c.objectToWorld = q.get_candidate_object_to_world_transform();
-                c.worldToObject = q.get_candidate_world_to_object_transform();
-                bool box = q.get_candidate_intersection_type() == intersection_type::bounding_box;
-                PFRecord record = pf_hit_record(ctx, scene, c, first, multiplier, box);
+        // Reuse the same Metal traversal as inline RayQuery. It preserves
+        // the best triangle across the inclusive procedural search, including
+        // stationary rays and single-point intervals. Keep the winning custom
+        // attributes together with the candidate whose report was accepted.
+        PFIntersectionQuery q;
+        PFRayQuery<0> traversal = {};
+        traversal.trace(scene, f, mask, ray(r.origin, r.direction, r.tmin, r.tmax));
+        while (traversal.proceed(q)) {
+            PFHit c = {};
+            c.instance = q.get_candidate_instance_id();
+            c.user = q.get_candidate_user_instance_id();
+            c.geometry = q.get_candidate_geometry_id();
+            c.primitive = q.get_candidate_primitive_id();
+            c.origin = q.get_candidate_ray_origin();
+            c.direction = traversal.candidate_direction(q);
+            c.objectToWorld = q.get_candidate_object_to_world_transform();
+            c.worldToObject = q.get_candidate_world_to_object_transform();
+            PFRecord record = pf_hit_record(ctx, scene, c, first, multiplier, traversal.boxes);
+            if (ctx.failed) return;
+            if (traversal.boxes) {
+                c.nonopaque = q.is_candidate_non_opaque_bounding_box();
+                c.t = traversal.committed_t(q);
+                pf_intersect<D+1>(ctx, record, payload, r, c);
                 if (ctx.failed) return;
-                if (box) {
-                    c.nonopaque = q.is_candidate_non_opaque_bounding_box();
-                    c.t = q.get_committed_intersection_type() == intersection_type::none
-                        ? r.tmax : q.get_committed_distance();
-                    pf_intersect<D+1>(ctx, record, payload, r, c);
-                    if (ctx.failed) return;
-                    if (c.accepted) {
-                        q.commit_bounding_box_intersection(c.t);
-                        hit = c;
-                        if (c.stop) { q.abort(); break; }
-                    }
-                } else {
-                    c.t = q.get_candidate_triangle_distance();
-                    pf_triangle(c, q.get_candidate_triangle_barycentric_coord(),
-                                q.is_candidate_triangle_front_facing());
-                    uint action = pf_any<D+1>(ctx, record, payload, r, c);
-                    if (ctx.failed) return;
-                    if (action) q.commit_triangle_intersection();
-                    if (action == 2u) { q.abort(); break; }
+                if (c.accepted) {
+                    traversal.commit_procedural(q, c.t);
+                    hit = c;
+                    if (c.stop) break;
                 }
-            }
-            auto type = q.get_committed_intersection_type();
-            found = type != intersection_type::none;
-            procedural = type == intersection_type::bounding_box;
-            if (found && !(f & 8u)) {
-                // Opaque triangles may commit without producing a candidate.
-                hit.instance = q.get_committed_instance_id();
-                hit.user = q.get_committed_user_instance_id();
-                hit.geometry = q.get_committed_geometry_id();
-                hit.primitive = q.get_committed_primitive_id();
-                hit.t = q.get_committed_distance();
-                hit.origin = q.get_committed_ray_origin();
-                hit.direction = q.get_committed_ray_direction();
-                hit.objectToWorld = q.get_committed_object_to_world_transform();
-                hit.worldToObject = q.get_committed_world_to_object_transform();
-                if (!procedural)
-                    pf_triangle(hit, q.get_committed_triangle_barycentric_coord(),
-                                q.is_committed_triangle_front_facing());
+            } else {
+                c.t = q.get_candidate_triangle_distance();
+                pf_triangle(c, q.get_candidate_triangle_barycentric_coord(),
+                            q.is_candidate_triangle_front_facing());
+                uint action = pf_any<D+1>(ctx, record, payload, r, c);
+                if (ctx.failed) return;
+                if (action) traversal.commit_triangle(q);
+                if (action == 2u) break;
             }
         }
-        if (!found) {
+        uint status = traversal.status(q);
+        if (status == 0u) {
             hit.t = r.tmax;
             auto record = pf_record(ctx, ctx.args->misses, miss & 65535u, PFMiss);
             if (!ctx.failed) pf_miss<D+1>(ctx, record, payload, r, hit);
         } else if (!(f & 8u)) {
-            auto record = pf_hit_record(ctx, scene, hit, first, multiplier, procedural);
+            if (status == 1u) {
+                PFQueryHit h = traversal.committed_triangle(q);
+                hit.instance = h.index;
+                hit.user = h.user_id;
+                hit.geometry = h.geometry;
+                hit.primitive = h.primitive;
+                hit.t = h.t;
+                hit.origin = h.origin;
+                hit.direction = h.direction;
+                hit.objectToWorld = h.object_to_world;
+                hit.worldToObject = h.world_to_object;
+                pf_triangle(hit, h.barycentrics, h.front);
+            }
+            auto record = pf_hit_record(ctx, scene, hit, first, multiplier, status == 2u);
             if (!ctx.failed) pf_closest<D+1>(ctx, record, payload, r, hit);
         }
     }

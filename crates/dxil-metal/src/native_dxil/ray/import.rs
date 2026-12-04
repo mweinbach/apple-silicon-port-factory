@@ -330,7 +330,10 @@ fn check_storage(
             }
             _ => continue,
         };
-        let base = *plan.memory.origins.get(&ptr)
+        let base = *plan
+            .memory
+            .origins
+            .get(&ptr)
             .ok_or_else(|| invalid("ray memory access without allocation").at(i.loc))?;
         if write && (params.get(1) == Some(&base) || ir.globals.contains_key(&base)) {
             return Err(
@@ -401,6 +404,11 @@ pub(super) fn read(
     reader.ir.disable_optimizations = flags & 1 != 0;
     reader.body(body)?;
     super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
+    // The library-wide tier flag can come from a different export (or from
+    // ordinary DXR 1.1). Check its query requirements only on query users.
+    if super::super::ray_query::uses_queries(&reader.ir) {
+        super::super::ray_query::check_profile(&reader.ir, profile, container, flags)?;
+    }
     arrays::check_profile(&reader.ir, profile, container, flags)?;
     let Bindings {
         plan,
@@ -500,9 +508,13 @@ pub(super) fn read(
                         return Err(invalid("defined intrinsic"));
                     }
                     if super::super::math::signature(opcode).is_some()
-                        || matches!(opcode, 59 | 62 | 66..=69 | 72 | 78 | 79 | 139 | 140 | 216)
+                        || super::super::ray_query::is_opcode(opcode)
+                        || matches!(
+                            opcode,
+                            59 | 62 | 63 | 65..=69 | 72 | 78 | 79 | 139 | 140 | 216
+                        )
                     {
-                        if opcode == 62 && i.args.len() >= 2 {
+                        if matches!(opcode, 62 | 63 | 65) && i.args.len() >= 2 {
                             if let (Some(&tex), Some(&sampler)) =
                                 (plan.handles.get(&i.args[0]), plan.handles.get(&i.args[1]))
                             {
