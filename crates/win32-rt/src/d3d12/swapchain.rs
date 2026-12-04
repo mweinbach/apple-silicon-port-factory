@@ -312,6 +312,9 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
     let Some(q) = super::queue::from_ptr(queue) else {
         return failed!(DXGI_ERROR_INVALID_CALL, "CreateSwapChain: 'device' {queue:?} is not one of our D3D12 command queues");
     };
+    if q.health.removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     if q.q.kind != d3d12_metal::metal::queue::ListType::Direct {
         return failed!(
             DXGI_ERROR_INVALID_CALL,
@@ -454,9 +457,19 @@ unsafe fn do_present_traced(this: PS, sync: u32, flags: u32) -> HRESULT {
     super::cs::flush();
     tr::sync_uploads();
     tr!(Call::Present { swapchain: this as u64, sync_interval: sync, flags });
-    let hr = present_inner(this, sync, flags);
+    let queue = Obj::get(Obj::get(this).queue as super::queue::PQ);
+    let hr = if queue.health.removed() {
+        DXGI_ERROR_DEVICE_REMOVED
+    } else {
+        present_inner(this, sync, flags)
+    };
     tr!(Call::FrameEnd { frame: Obj::get(this).presents.load(Ordering::Relaxed) as u64 });
-    hr
+    // A blocking Present can itself span a fault on the queue timeline.
+    if queue.health.removed() {
+        DXGI_ERROR_DEVICE_REMOVED
+    } else {
+        hr
+    }
 }
 
 unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {

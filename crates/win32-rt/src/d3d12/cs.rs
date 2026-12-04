@@ -278,12 +278,15 @@ fn run_thread() {
     }
 }
 
-fn push_job(job: impl FnOnce() + Send + 'static, queue_op: bool) {
+/// Return this job's sequence so a caller that needs its result doesn't wait
+/// for unrelated (possibly dependent) work enqueued by another thread.
+pub(super) fn push_job(job: impl FnOnce() + Send + 'static, queue_op: bool) -> u64 {
     let cs = cs();
     let mut st = cs.q.lock().unwrap();
     st.jobs.push_back(CsJob { run: Box::new(job), queue_op });
     st.pushed += 1;
     cs.work.notify_one();
+    st.pushed
 }
 
 /// Run `job` (command-list encoding, allocator reset, or deferred drop) on the
@@ -323,9 +326,22 @@ pub fn flush() {
     if ON_CS.with(|c| c.get()) {
         return;
     }
+    let target = cs().q.lock().unwrap().pushed;
+    wait_for_replay(target);
+    if d3d12_metal::metal::queue::has_pending_cbs() {
+        d3d12_metal::metal::queue::Queue::flush_all_pending_cbs();
+    }
+}
+
+/// Wait for CPU recording/admission results without forcing a Metal commit
+/// or waiting for the GPU. In particular a queue may be waiting on a fence
+/// the caller will signal only after ExecuteCommandLists returns.
+pub(super) fn wait_for_replay(target: u64) {
+    if !enabled() || ON_CS.with(|c| c.get()) {
+        return;
+    }
     let cs = cs();
     let mut st = cs.q.lock().unwrap();
-    let target = st.pushed;
     if st.done < target {
         let t0 = crate::hitch::now_ns();
         let tracing = crate::wait_trace::enabled();
@@ -366,10 +382,6 @@ pub fn flush() {
                 w,
             );
         }
-    }
-    drop(st);
-    if d3d12_metal::metal::queue::has_pending_cbs() {
-        d3d12_metal::metal::queue::Queue::flush_all_pending_cbs();
     }
 }
 

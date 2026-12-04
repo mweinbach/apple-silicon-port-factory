@@ -936,11 +936,7 @@ fn dstorage_gpu_buffer_texture_and_fence_upload() {
         );
 
         let mtl_fence = d3d12_metal::metal::fence::Fence::new(0).unwrap();
-        let fence_obj = Obj::new(crate::d3d12::fence::Fence {
-            f: mtl_fence,
-            flags: 0,
-            id: crate::wait_trace::next_object_id(),
-        });
+        let fence_obj = Obj::new(crate::d3d12::fence::Fence::standalone(mtl_fence, 0));
 
         // 1. GDeflate-compressed upload to D3D12 buffer at offset 256.
         let buf_plain = make_mixed_test_data(1024);
@@ -1491,11 +1487,7 @@ fn dstorage_custom_decompression_queue_async_roundtrip() {
                 S_OK
             );
             let mtl_fence = d3d12_metal::metal::fence::Fence::new(0).unwrap();
-            fence_obj = Obj::new(crate::d3d12::fence::Fence {
-                f: mtl_fence,
-                flags: 0,
-                id: crate::wait_trace::next_object_id(),
-            });
+            fence_obj = Obj::new(crate::d3d12::fence::Fence::standalone(mtl_fence, 0));
         }
 
         let req1 = make_mem_to_mem_request(
@@ -2277,11 +2269,7 @@ fn dstorage_staging_ring_wraparound_and_overflow_gpu_readback() {
             S_OK
         );
         let mtl_fence = d3d12_metal::metal::fence::Fence::new(0).unwrap();
-        let fence_obj = Obj::new(crate::d3d12::fence::Fence {
-            f: mtl_fence,
-            flags: 0,
-            id: crate::wait_trace::next_object_id(),
-        });
+        let fence_obj = Obj::new(crate::d3d12::fence::Fence::standalone(mtl_fence, 0));
 
         let mut chunks: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut offset = 0u64;

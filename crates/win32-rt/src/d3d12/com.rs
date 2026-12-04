@@ -33,6 +33,8 @@ pub use crate::com::{
 
 pub const DXGI_ERROR_UNSUPPORTED: HRESULT = 0x887A_0004u32 as i32;
 pub const DXGI_ERROR_INVALID_CALL: HRESULT = 0x887A_0001u32 as i32;
+pub const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005u32 as i32;
+pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR: HRESULT = 0x887A_0020u32 as i32;
 pub const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = 0x887A_000Au32 as i32;
 
 // ---------------------------------------------------------------------------
@@ -335,6 +337,9 @@ unsafe impl Send for Class {}
 pub trait ComClass: Sized + Send + Sync + 'static {
     const TRACE_RELEASE: bool = true;
     fn class() -> &'static Class;
+    /// Children tracking a particular device lifetime must never return a
+    /// replacement singleton from GetDevice after the original final Release.
+    fn belongs_to(&self, _device: &super::device::Device) -> bool { true }
     /// Called for IIDs not in `class().iids`; return a pointer (already
     /// AddRef'd) for tear-off interfaces.
     unsafe fn query_extra(_this: *mut Obj<Self>, _iid: &Guid) -> Option<*mut c_void> {
@@ -575,15 +580,20 @@ pub unsafe extern "win64" fn set_name<T: ComClass>(this: *mut Obj<T>, name: *con
 pub static DEVICE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// `ID3D12DeviceChild::GetDevice`.
-pub unsafe extern "win64" fn get_device<T: ComClass>(_this: *mut Obj<T>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    let d = DEVICE.load(Ordering::Acquire);
-    if d.is_null() {
+pub unsafe extern "win64" fn get_device<T: ComClass>(this: *mut Obj<T>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    let d = super::device::acquire_device();
+    if d.is_null() || !Obj::get(this).belongs_to(Obj::get(d)) {
+        if !d.is_null() {
+            Obj::release(d);
+        }
         if !out.is_null() {
             std::ptr::write_unaligned(out, std::ptr::null_mut());
         }
         return E_FAIL;
     }
-    query_out_obj(d as *mut Obj<super::device::Device>, riid, out)
+    let hr = query_out_obj(d, riid, out);
+    Obj::release(d);
+    hr
 }
 
 /// Build a vtable for `iface` whose slot order is `names` (a generated
