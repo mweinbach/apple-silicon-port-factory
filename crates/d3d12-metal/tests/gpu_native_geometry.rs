@@ -974,6 +974,15 @@ fn native_geometry() {
             let v =
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
+            assert_eq!(v.archive_hits + v.memory_hits, v.pso_total as u64, "{v:?}");
+            assert!(v.archive_hits > 0, "{v:?}");
+            if policy == "prefer-native" {
+                // A linked selection is replayed only under the recipe's
+                // group key. A standalone stage row would use a different key.
+                assert_eq!(v.tier1_total, 0, "{v:?}");
+            } else {
+                assert!(v.tier1_total > 0 && v.tier1_hits == v.tier1_total, "{v:?}");
+            }
             eprintln!("Geometry cache verification {v:?}");
         } else {
             captured(std::path::Path::new(&dir));
@@ -984,6 +993,11 @@ fn native_geometry() {
         // Keep the CPU assertion intact when probing a newer converter.
         if policy != "msc" || std::env::var_os("PORT_GEOMETRY_TEST_MSC_COMBINED").is_some() {
             legacy_instances(policy != "msc", true, 2);
+        }
+        if policy == "prefer-native" {
+            // R10G10B10A2_UNORM needs a reference stage-in. The original
+            // shader bytes are identical to the native group above.
+            legacy_instances(false, false, 24);
         }
         if policy == "msc" {
             return;
@@ -1001,6 +1015,12 @@ fn native_geometry() {
         return;
     }
     replay("native");
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and the reference converter for mixed selection"]
+fn mixed_geometry() {
+    replay("prefer-native");
 }
 
 #[test]
