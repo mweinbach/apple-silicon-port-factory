@@ -304,6 +304,8 @@ pub(super) fn verify(
                         read: false,
                         write: false,
                         atomic: false,
+                        globally_coherent: basic & (1 << 14) != 0,
+                        counter: class == Class::Uav && basic & (1 << 15) != 0,
                         sampled: false,
                         texel_load: false,
                         comparison: sampler && basic & (1 << 15) != 0,
