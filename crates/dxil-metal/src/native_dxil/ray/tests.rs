@@ -432,9 +432,10 @@ fn annotated_library_handles_and_unselected_callable() {
     assert!(matches!(translate(&p),Err(Error::Unsupported(e)) if e.contains("nested CallShader")));
 }
 
-const TEXTURES: [&[u8]; 2] = [
+const TEXTURES: [&[u8]; 3] = [
     include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture_65.dxil"),
     include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture.dxil"),
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture_67.dxil"),
 ];
 
 fn textures<'a>(dxil: &'a [u8], root: &'a RootSignature) -> Pipeline<'a> {
