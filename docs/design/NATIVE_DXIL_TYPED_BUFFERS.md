@@ -160,7 +160,9 @@ must satisfy the CPU expectations. With no private inputs, the first native
 dispatch closes its command list with two null slots. Only then does it
 create the mapped SRV and writable Metal views. This exercises
 [texture IDs reserved before recording](NATIVE_DESCRIPTOR_ADMISSION.md#views-created-after-recording).
-Set `MTL_SHADER_VALIDATION=1` to include GPU validation. Repeat with
+For GPU validation, set `MTL_SHADER_VALIDATION=1` and
+`MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`. Check [validator messages](https://developer.apple.com/documentation/xcode/validating-your-apps-metal-shader-usage)
+on standard error even when the readbacks match. Repeat with
 `PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1` to cover retained
 source views and asynchronous commit. Native registration still reserves
 IDs in this configuration.
@@ -270,7 +272,10 @@ A follow-up on the reserved texture ID implementation (`02037d55`) used
 Metal API and GPU validation. Cache-only replay created all 12 typed views
 in these ten cases after closing their lists. Each had a Metal texture ID.
 All outputs and guards matched with the default settings and again with
-`PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1`.
+`PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1`. After the renderer added
+explicit residency for the copied source views (`03074b8a`), both the
+authored and private runs passed under both settings with no validator
+diagnostics on standard error.
 
 Separately, two portable manifests yielded 1 of 1 and 104 of 130 built
 compute pipelines declaring kind 10. Eight recipes with unknown resource
