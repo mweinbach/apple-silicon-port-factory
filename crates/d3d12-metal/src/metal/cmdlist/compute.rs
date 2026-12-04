@@ -107,10 +107,14 @@ impl CommandList {
             };
             return self.execute_indirect(&layout, 1, args, None, None);
         }
+        let native = pso.shader.producer.is_native();
+        if native {
+            self.record_native_bindings(true, &pso.rs, [pso.shader.as_ref()], &[])?;
+        }
         self.flush_icb_prepass_if_pending();
         self.pt_split();
         let root = self.flush_root(true)?;
-        let e = if self.ib_tight_active() {
+        let e = if !native && self.ib_tight_active() {
             let mut scratch_uav = std::mem::take(&mut self.ib.ib_scratch_uav);
             let mut scratch_read = std::mem::take(&mut self.ib.ib_scratch_read);
             let mut scratch_op = std::mem::take(&mut self.ib.ib_scratch_op);

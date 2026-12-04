@@ -349,7 +349,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     }
     let (stage, features) = match (&ir.graphics, &ir.mesh) {
         (Some(g), None) if ir.geometry.is_some() => {
-            g.check_container(c)?;
+            g.check_signatures(c)?;
             (2, 0)
         }
         (Some(g), None) => g.check_container(c)?,

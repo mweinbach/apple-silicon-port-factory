@@ -56,9 +56,13 @@ impl Interface {
         })
     }
 
-    pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
+    pub(in crate::native_dxil) fn check_signatures(&self, c: &Container<'_>) -> Result<()> {
         check_packed(c, &self.inputs, SignatureKind::Input)?;
-        check_packed(c, &self.outputs, SignatureKind::Output)?;
+        check_packed(c, &self.outputs, SignatureKind::Output)
+    }
+
+    pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
+        self.check_signatures(c)?;
         if let Some(psv) = c.part(FOURCC_PSV0) {
             // PSVRuntimeInfo0 starts after its byte length. VS records the
             // presence of position. PS records depth output and sample rate.
@@ -66,7 +70,9 @@ impl Interface {
                 .get(4..6)
                 .ok_or_else(|| invalid("truncated graphics PSV0"))?;
             if self.vertex {
-                if flags[0] != 1 {
+                // A vertex stage feeding geometry may leave position to the GS.
+                let position = self.outputs.iter().any(|f| f.semantic == Semantic::Position);
+                if flags[0] != u8::from(position) {
                     return Err(invalid("PSV0 disagrees with vertex position output"));
                 }
             } else {

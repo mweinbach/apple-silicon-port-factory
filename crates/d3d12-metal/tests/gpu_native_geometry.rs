@@ -7,6 +7,7 @@ use std::{path::PathBuf, process::Command, sync::Arc};
 
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+use d3d12_metal::metal::indirect::{arg, IndirectLayout};
 use d3d12_metal::metal::pipeline::{
     preflight_native_geometry, GraphicsDesc, GraphicsPipeline, NativeGraphicsError,
 };
@@ -135,7 +136,7 @@ fn run(f: impl FnOnce(&mut CommandList)) {
     l.begin(&a).unwrap();
     f(&mut l);
     l.close().unwrap();
-    q.submit(&[&l.cb]);
+    q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();
 }
 
@@ -241,14 +242,33 @@ fn render(
     }
 }
 
+const STRIP: [(f32, f32, u8); 5] = [
+    (99., 99., 244),
+    (2., 2., 10),
+    (2., 8., 20),
+    (10., 2., 30),
+    (10., 8., 40),
+];
+
+fn strip_pixel(x: u32, y: u32, indexed: bool, salt: u8, instance: u8) -> [u8; 4] {
+    let copy = (x / 16) as u8;
+    let x = x % 16;
+    if !(2..10).contains(&x) || !(2..8).contains(&y) {
+        return CLEAR;
+    }
+    // No pixel center lies on this diagonal. The odd triangle's input order
+    // is 1,3,2 and its leading vertex supplies flat DATA.
+    let first = (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96;
+    let base = if indexed { 5 } else { 0 } + instance * 8;
+    if first {
+        [10 + base, 21 + base, 1, salt + copy]
+    } else {
+        [21 + base, 43 + base, 2, salt + copy]
+    }
+}
+
 fn triangles() {
-    let vertices = [
-        (99., 99., 244),
-        (2., 2., 10),
-        (2., 8., 20),
-        (10., 2., 30),
-        (10., 8., 40),
-    ];
+    let vertices = STRIP;
     let d = desc(topology_type::TRIANGLE);
     for format in [0, 57, 42] {
         let indices: Vec<_> = [99u32, 5, 6, 7, 8]
@@ -271,20 +291,10 @@ fn triangles() {
                 }
             },
             |x, y| {
-                let copy = (x / 16) as u8;
-                let instance = (y / 12) as u8;
-                let (x, y) = (x % 16, y % 12);
-                if instance > 1 || !(2..10).contains(&x) || !(2..8).contains(&y) {
-                    return CLEAR;
-                }
-                // No pixel center lies on this diagonal. The odd triangle's
-                // input order is 1,3,2 and its leading vertex supplies flat DATA.
-                let first = (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96;
-                let base = if format == 0 { 0 } else { 5 } + instance * 8;
-                if first {
-                    [10 + base, 21 + base, 1, 91 + copy]
+                if y >= 24 {
+                    CLEAR
                 } else {
-                    [21 + base, 43 + base, 2, 91 + copy]
+                    strip_pixel(x, y % 12, format != 0, 91, (y / 12) as u8)
                 }
             },
         );
@@ -305,6 +315,147 @@ fn triangles() {
                 .contains("conflicts with draw topology"));
         },
         |_, _| CLEAR,
+    );
+}
+
+fn words(data: &[u32]) -> Resource {
+    upload(
+        &data
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn indirect() {
+    let count = words(&[2]);
+    let zero = words(&[0, 0]);
+    for (indexed, restart) in [(false, false), (true, false), (true, true)] {
+        let mut d = desc(3);
+        d.strip_cut = u32::from(restart);
+        let mut ids = vec![999u16];
+        if restart {
+            ids.extend([0xffff; 62]);
+        }
+        ids.extend([5, 6, 7, 8]);
+        let next = ids.len() as u32;
+        if restart {
+            // This command reuses the prefix allocation with different cuts.
+            ids.extend([8, 7, 0xffff]);
+        }
+        ids.extend([5, 6, 7, 8]);
+        let ib_bytes: Vec<_> = ids.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let ib = upload(&ib_bytes);
+        let (op, commands) = if indexed {
+            (
+                arg::DRAW_INDEXED,
+                vec![
+                    37,
+                    next - 1,
+                    1,
+                    1,
+                    (-4i32) as u32,
+                    1,
+                    63,
+                    ids.len() as u32 - next,
+                    1,
+                    next,
+                    (-4i32) as u32,
+                    2,
+                    200,
+                    next - 1,
+                    1,
+                    1,
+                    (-4i32) as u32,
+                    1,
+                ],
+            )
+        } else {
+            (
+                arg::DRAW,
+                vec![
+                    37, 4, 1, 1, 1, 999, 63, 4, 1, 1, 2, 999, 200, 4, 1, 1, 1, 999,
+                ],
+            )
+        };
+        let args = words(&commands);
+        let layout = IndirectLayout::new(24, &[(arg::CONSTANT, [0, 0, 1]), (op, [0; 3])]).unwrap();
+        render(
+            &format!("indirect indexed {indexed} restart {restart}"),
+            &d,
+            shader!("Triangles"),
+            &STRIP,
+            |l| {
+                l.gfx.topology = topo::TRIANGLESTRIP;
+                if indexed {
+                    l.gfx.ib = Some((ib.gpu_va, ib_bytes.len() as u32, 57));
+                }
+                // Command three would overwrite the first rectangle. First
+                // suppress it by count, then by predicate in a separate call.
+                l.execute_indirect(&layout, 3, args.gpu_va, None, Some(count.gpu_va))
+                    .unwrap();
+                l.set_predication(Some((zero.gpu_va, 0)));
+                l.execute_indirect(&layout, 1, args.gpu_va + 48, None, None)
+                    .unwrap();
+                l.set_predication(None);
+                // Patched constants reset to zero, so this must emit nothing.
+                l.draw(4, 1, 1, 1).unwrap();
+            },
+            |x, y| {
+                if y < 12 {
+                    strip_pixel(x, y, indexed, 37, 0)
+                } else {
+                    strip_pixel(x, y - 12, indexed, 63, 0)
+                }
+            },
+        );
+    }
+
+    // INCREMENTING_CONSTANT suppresses draw zero and supplies 1 to draw one.
+    // The trailing fourth vertex in the list must never form a primitive.
+    let args = words(&[4, 1, 1, 2, 4, 1, 1, 1]);
+    let layout = IndirectLayout::new(
+        16,
+        &[(arg::INCREMENTING_CONSTANT, [0; 3]), (arg::DRAW, [0; 3])],
+    )
+    .unwrap();
+    render(
+        "incrementing geometry constant",
+        &desc(3),
+        shader!("Triangles"),
+        &STRIP,
+        |l| {
+            l.gfx.topology = topo::TRIANGLELIST;
+            let view = IndirectLayout::new(
+                32,
+                &[(arg::VERTEX_BUFFER_VIEW, [0; 3]), (arg::DRAW, [0; 3])],
+            )
+            .unwrap();
+            assert!(l
+                .execute_indirect(&view, 1, args.gpu_va, None, None)
+                .unwrap_err()
+                .contains("per-command"));
+            let saved = std::mem::take(&mut l.gfx.vbs[5]);
+            assert!(l.draw(3, 1, 1, 1).unwrap_err().contains("slot 5"));
+            l.gfx.vbs[5] = saved;
+            let mut bad = layout.clone();
+            bad.patches[0].dest_dword = u32::MAX;
+            assert!(l
+                .execute_indirect(&bad, 1, args.gpu_va, None, None)
+                .unwrap_err()
+                .contains("constant patch"));
+            l.execute_indirect(&layout, 2, args.gpu_va, None, None)
+                .unwrap();
+        },
+        |x, y| {
+            let pixel = strip_pixel(x, y, false, 1, 0);
+            if pixel[2] == 1 {
+                pixel
+            } else {
+                CLEAR
+            }
+        },
     );
 }
 
@@ -589,6 +740,7 @@ fn native_geometry() {
         }
         triangles();
         index_restarts();
+        indirect();
         primitive_semantics();
         streams();
         rejects();

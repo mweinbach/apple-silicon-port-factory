@@ -74,8 +74,9 @@ impl CommandList {
         changes_views: bool,
     ) -> Result<(), String> {
         let Some(p) = &self.gfx.pso else { return Ok(()) };
-        // Emulated pipelines use their own object/mesh fetch and topology rules.
-        if !p.vs.producer.is_native() || p.gs_emu.is_some() || p.tess_emu.is_some() {
+        // Geometry validates topology and restart separately, but still requires
+        // real views, compatible targets and every declared vertex buffer.
+        if !p.vs.producer.is_native() || p.tess_emu.is_some() {
             return Ok(());
         }
         if changes_views {
@@ -84,8 +85,9 @@ impl CommandList {
             );
         }
         let topology = self.gfx.topology;
-        if !crate::topology::compatible(topology, p.topology_type)
-            || !crate::topology::topology(topology).is_some_and(|t| t.is_native())
+        if p.gs_emu.is_none()
+            && (!crate::topology::compatible(topology, p.topology_type)
+                || !crate::topology::topology(topology).is_some_and(|t| t.is_native()))
         {
             return Err(format!("incompatible native draw topology {topology}"));
         }
@@ -95,7 +97,7 @@ impl CommandList {
             if address == 0 || size == 0 {
                 return Err("native indexed draw needs a bound index buffer".into());
             }
-            if !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
+            if p.gs_emu.is_none() && !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
                 return Err("native indexed strip cut differs from Metal restart".into());
             }
         }
@@ -1574,46 +1576,39 @@ impl CommandList {
         let p = self.gfx.pso.clone().ok_or("geometry draw without a graphics PSO")?;
         let emu = p.gs_emu.as_ref().ok_or("not a geometry-emulation PSO")?;
         let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
-        let (obj_tg_count_x, obj_tg_size, mesh_tg_size) =
-            (grid.groups, grid.object_threads, grid.mesh_threads);
-        if obj_tg_count_x == 0 {
+        if grid.groups == 0 {
             return Ok(());
         }
-
+        self.record_native_graphics(&[])?;
         self.pt_split();
+        let root = self.flush_root(false)?;
         let ring = self.ring.clone().ok_or("command list is not open")?;
-        let (root, params_va, (info_va, prepare_va), vbs_va) = {
+        let (params_va, (info_va, prepare_va), vbs_va) = {
             let mut r = ring.lock().unwrap();
-            let root = if self.gfx_root.rs.is_some() {
-                if self.gfx_root.is_dirty() {
-                    self.gfx_root.flush(&mut r)?
-                } else {
-                    self.gfx_root.bound
-                }
-            } else {
-                0
-            };
-            let pa = r.upload(draw_params, 16)?;
-            let ia = grid.upload(&mut r)?;
-            let mut vb_bytes = [0u8; 31 * 16 + 32 * 16];
-            for s in 0..31usize {
-                let (addr, size, stride) =
-                    if s < self.gfx.vbs.len() { self.gfx.vbs[s] } else { (0, 0, 0) };
-                let rv = dxil_metal::runtime::RuntimeVertexBuffer { addr, length: size, stride };
-                vb_bytes[s * 16..(s + 1) * 16].copy_from_slice(&rv.to_bytes());
-            }
-            let bytes = if let Some(fetch) = &emu.native_fetch {
-                vb_bytes[31 * 16..].copy_from_slice(fetch.bytes());
-                &vb_bytes[..]
-            } else {
-                &vb_bytes[..31 * 16]
-            };
-            let va = r.upload(bytes, 16)?;
-            (root, pa, ia, va)
+            let index_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
+            (
+                r.upload(draw_params, 16)?,
+                grid.upload(&mut r, index_bytes, count)?,
+                self.geometry_vertices(emu, &mut r)?,
+            )
         };
+        let dispatch = match self.prepare_predicated_mesh_grid(grid.groups, instances, 1)? {
+            Some(grid_va) => geometry::Dispatch::Indirect { grid_va },
+            None => geometry::Dispatch::Direct { instances },
+        };
+        self.encode_geometry(&p, &grid, geometry::Draw {
+            root, params_va, info_va, prepare_va, vbs_va, dispatch,
+        })
+    }
 
-        let pred_grid_va = self.prepare_predicated_mesh_grid(obj_tg_count_x, instances, 1)?;
-        let writes_uav = self.gfx_pso_writes_uav(&p);
+    fn encode_geometry(
+        &mut self,
+        p: &GraphicsPipeline,
+        grid: &geometry::Grid,
+        draw: geometry::Draw,
+    ) -> Result<(), String> {
+        let geometry::Draw { root, params_va, info_va, prepare_va, vbs_va, dispatch } = draw;
+        let writes_uav = self.gfx_pso_writes_uav(p);
         if self.gfx.pass_uav_hazard && writes_uav {
             self.end_encoder();
         }
@@ -1642,7 +1637,7 @@ impl CommandList {
             emu_pre,
         );
         self.sync_pre_raster(&e, eff_reads, emu_pre);
-        self.apply_dynamic(&e, &p, size);
+        self.apply_dynamic(&e, p, size);
         let fast = self.opts.opt_fast_enc_state;
         if !(fast && self.rp_sync.enc_render_cache.mesh_stages_bound) {
             e.setArgumentTable_atStages(&self.table, crate::mesh::STAGES);
@@ -1679,18 +1674,20 @@ impl CommandList {
             ran |= MTLStages::Fragment;
         }
         self.note_stage_ran(ran);
-        if let Some(grid_va) = pred_grid_va {
-            e.drawMeshThreadgroupsWithIndirectBuffer_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                grid_va,
-                MTLSize { width: obj_tg_size as usize, height: 1, depth: 1 },
-                MTLSize { width: mesh_tg_size as usize, height: 1, depth: 1 },
-            );
-        } else {
-            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                MTLSize { width: obj_tg_count_x as usize, height: instances as usize, depth: 1 },
-                MTLSize { width: obj_tg_size as usize, height: 1, depth: 1 },
-                MTLSize { width: mesh_tg_size as usize, height: 1, depth: 1 },
-            );
+        let object = MTLSize { width: grid.object_threads as usize, height: 1, depth: 1 };
+        let mesh = MTLSize { width: grid.mesh_threads as usize, height: 1, depth: 1 };
+        match dispatch {
+            geometry::Dispatch::Indirect { grid_va } => {
+                e.drawMeshThreadgroupsWithIndirectBuffer_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    grid_va, object, mesh,
+                );
+            }
+            geometry::Dispatch::Direct { instances } => {
+                e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                    MTLSize { width: grid.groups as usize, height: instances as usize, depth: 1 },
+                    object, mesh,
+                );
+            }
         }
         Ok(())
     }
@@ -1900,6 +1897,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2003,6 +2001,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(true)

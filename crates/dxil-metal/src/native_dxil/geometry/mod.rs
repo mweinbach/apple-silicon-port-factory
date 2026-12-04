@@ -33,7 +33,7 @@ pub const PAYLOAD_BYTES: u32 = 6 * 512 + 16;
 
 /// Native object and mesh stage names used by the renderer. Explicit names
 /// keep these requests distinct from historical MSC stage requests.
-pub const OBJECT_ENTRY: &str = "pf_geometry_object_v2";
+pub const OBJECT_ENTRY: &str = "pf_geometry_object_v3";
 pub const MESH_ENTRY: &str = "pf_geometry_mesh";
 
 /// The optional assembly pass scans this many indices at a time in object.metal.

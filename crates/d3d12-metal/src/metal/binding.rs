@@ -519,6 +519,18 @@ fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDesc {
 struct SamplerTables(RwLock<HashMap<u128, (Retained<MtlBuffer>, u64)>>);
 unsafe impl Send for SamplerTables {}
 unsafe impl Sync for SamplerTables {}
+static STATIC_TABLES: OnceLock<SamplerTables> = OnceLock::new();
+
+/// Read the immutable slot actually bound by this root image, in declaration order.
+pub(super) fn static_sampler_slot(hash: u128, va: u64, index: u32) -> Option<DescriptorTableEntry> {
+    let tables = STATIC_TABLES.get()?.0.read().unwrap();
+    let (buf, base) = tables.get(&hash)?;
+    let offset = index as usize * size_of::<DescriptorTableEntry>();
+    if *base != va || offset + size_of::<DescriptorTableEntry>() > buf.length() {
+        return None;
+    }
+    Some(unsafe { buf.contents().cast::<DescriptorTableEntry>().as_ptr().add(index as usize).read_unaligned() })
+}
 
 thread_local! {
     /// Lock-free thread-local cache of `(RootSignature::hash() -> static sampler table GPU VA)`.
@@ -538,8 +550,7 @@ pub fn static_sampler_table(rs: &RootSignature) -> Result<Option<u64>, String> {
     if let Some(va) = SAMPLER_VA_TLS.with(|c| c.borrow().get(&hash).copied()) {
         return Ok(Some(va));
     }
-    static T: OnceLock<SamplerTables> = OnceLock::new();
-    let t = T.get_or_init(|| SamplerTables(RwLock::new(HashMap::new())));
+    let t = STATIC_TABLES.get_or_init(|| SamplerTables(RwLock::new(HashMap::new())));
     if let Some(&(_, va)) = t.0.read().unwrap().get(&hash) {
         SAMPLER_VA_TLS.with(|c| {
             c.borrow_mut().insert(hash, va);
@@ -629,6 +640,11 @@ impl Default for RootState {
 }
 
 impl RootState {
+    pub(super) fn argument_u64(&self, offset: u32) -> Option<u64> {
+        let at = offset as usize;
+        Some(u64::from_le_bytes(self.args.as_ref()?.bytes.get(at..at + 8)?.try_into().ok()?))
+    }
+
     /// `SetXxxRootSignature`: a different root signature resets all root
     /// arguments; setting the current one again keeps them.
     pub fn set_root_signature(&mut self, rs: Arc<RootSignature>) -> Result<(), String> {
