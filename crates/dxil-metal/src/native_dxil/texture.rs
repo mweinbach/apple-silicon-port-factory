@@ -168,22 +168,32 @@ pub(super) fn verify(
             .ok_or_else(|| invalid(format!("unresolved handle %{id}")))
     };
     let n = handle(*a.first().ok_or_else(|| invalid("missing handle"))?)?;
-    let r = &ir.resources[n];
+    let r = &plan.access[n];
     let srv = r.class == Class::Srv;
     match op {
-        62 | 73 => {
+        // Graphics validates the stage before forwarding implicit-LOD 60/61.
+        60..=62 | 73 => {
             let s = shape(r.kind)?;
             let scalar = component(r.kind)?.0;
-            if op == 62 {
+            if op != 73 {
                 if scalar != Scalar::F32 {
-                    return Err(unsupported("integer SampleLevel"));
+                    return Err(unsupported("integer texture sampling"));
                 }
-                signature(
-                    "sampleLevel.f32",
-                    Ty::Resource(scalar),
-                    &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT],
-                )?;
-                ir.defined(a[9])?;
+                let (family, len) = match op {
+                    60 => ("sample.f32", 10),
+                    61 => ("sampleBias.f32", 11),
+                    _ => ("sampleLevel.f32", 10),
+                };
+                let params = [
+                    H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT, FLOAT,
+                ];
+                signature(family, Ty::Resource(scalar), &params[..len])?;
+                if op != 60 {
+                    ir.defined(a[9])?; // bias or explicit level
+                }
+                if op != 62 && !ir.undef(a[len - 1]) {
+                    ir.defined(a[len - 1])?; // optional instruction LOD clamp
+                }
                 s.offsets(ir, &a[6..9])?;
             } else {
                 if s.axes == 3 && !s.cube {
@@ -200,7 +210,7 @@ pub(super) fn verify(
                 s.offsets(ir, &a[6..8])?;
             }
             let sampler = handle(a[1])?;
-            if !srv || ir.resources[sampler].kind != Kind::Sampler {
+            if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
             }
             s.coordinates(ir, &a[2..6])?;
@@ -336,7 +346,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     }
     writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
-        62 | 73 => {
+        60..=62 | 73 => {
             writeln!(
                 s,
                 "      constant auto& smp = {};",
@@ -344,7 +354,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             )
             .unwrap();
             let mut args = dim.sample_coords(ir, &a[2..6])?;
-            let end = if op == 62 { 9 } else { 8 };
+            let end = if op == 73 { 8 } else { 9 };
             let offset = dim.offsets(ir, &a[6..end])?;
             if op == 62 {
                 writeln!(
@@ -354,6 +364,18 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 )
                 .unwrap();
                 args.push_str(", level(lod)");
+            } else if matches!(op, 60 | 61) {
+                args.push_str(", bias(as_type<float>(uint(smp.meta))");
+                if op == 61 {
+                    write!(args, " + {}", v(9)?).unwrap();
+                }
+                args.push(')');
+                // This clamp is view-relative. Descriptor validation rejects
+                // resource clamps that need the missing MostDetailedMip.
+                let clamp = a.len() - 1;
+                if !ir.undef(a[clamp]) {
+                    write!(args, ", min_lod_clamp({})", v(clamp)?).unwrap();
+                }
             }
             if !dim.cube {
                 let delta = offset

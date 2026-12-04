@@ -7,10 +7,13 @@ use crate::{
     dxbc,
 };
 
+pub(super) mod storage;
+
 #[derive(Debug)]
 pub(super) enum Type {
     Plain(Ty),
-    Pointer(usize),
+    Pointer(usize, u32),
+    Array(usize, u64),
     Struct(String, Vec<usize>),
     Function(usize, Vec<usize>),
     Other,
@@ -32,7 +35,11 @@ fn types(block: &stream::Block) -> Result<Vec<Type>> {
             (7, [8]) => Type::Plain(BYTE),
             (7, [32]) => Type::Plain(UINT),
             (7, [64]) => Type::Plain(Ty::Scalar(Scalar::U64)),
-            (8, [elem, 0]) => Type::Pointer(*elem as usize),
+            (8, [elem, space]) => Type::Pointer(
+                *elem as usize,
+                (*space).try_into().map_err(|_| invalid("address space"))?,
+            ),
+            (11, [count, elem]) => Type::Array(*elem as usize, *count),
             (19, s) => {
                 name = Some(stream::string(s)?);
                 continue;
@@ -49,7 +56,7 @@ fn types(block: &stream::Block) -> Result<Vec<Type>> {
             (21, [0, ret, args @ ..]) => {
                 Type::Function(*ret as usize, args.iter().map(|&x| x as usize).collect())
             }
-            (4 | 5 | 7 | 8 | 10 | 11 | 12 | 16, _) => Type::Other,
+            (4 | 5 | 7 | 10 | 12 | 16, _) => Type::Other,
             _ => return Err(unsupported(format!("LLVM type record {}", r.code))),
         };
         out.push(ty);
@@ -67,10 +74,16 @@ fn shape(types: &[Type], id: usize) -> Result<Ty> {
             .ok_or_else(|| invalid(format!("unknown type {i}")))
     };
     let Type::Struct(name, fields) = get(id)? else {
-        return Ok(if let Type::Plain(ty) = get(id)? {
-            *ty
-        } else {
-            Ty::Other
+        return Ok(match get(id)? {
+            Type::Plain(ty) => *ty,
+            Type::Pointer(elem, space) => Ty::Pointer {
+                space: *space,
+                scalar: match get(*elem)? {
+                    Type::Plain(Ty::Scalar(s)) => Some(*s),
+                    _ => None,
+                },
+            },
+            _ => Ty::Other,
         });
     };
     if !name.starts_with("dx.types.") {
@@ -82,7 +95,7 @@ fn shape(types: &[Type], id: usize) -> Result<Ty> {
     };
     let s: Vec<_> = fields.iter().copied().map(scalar).collect();
     let t = match (name.as_str(), s.as_slice()) {
-        ("dx.types.Handle", [_]) if matches!(get(fields[0])?,Type::Pointer(p) if scalar(*p)==BYTE) => {
+        ("dx.types.Handle", [_]) if matches!(get(fields[0])?,Type::Pointer(p, 0) if scalar(*p)==BYTE) => {
             Ty::Handle
         }
         ("dx.types.ResBind", [UINT, UINT, UINT, BYTE]) => Ty::Binding,
@@ -156,6 +169,7 @@ impl Import {
                 (6, [v]) if t == FLOAT && *v <= u32::MAX as u64 => Data::Bits(*v),
                 (7, ids) => Data::Aggregate(ids.iter().map(|&x| x as usize).collect()),
                 (22, elements) if t == Ty::Other => Data::Packed(elements.to_vec()),
+                (11 | 12 | 20, _) => self.constant_address(ty, r)?,
                 _ => return Err(unsupported(format!("constant record {} ({t:?})", r.code))),
             };
             self.push(ty, data)?;
@@ -178,7 +192,9 @@ impl Import {
                         self.definitions.push(id);
                     }
                 }
-                (7, _) => return Err(unsupported("module global storage")),
+                (7, _) => self
+                    .global(&r.data)
+                    .map_err(|e| e.at(format!("global %{}", self.value_types.len())))?,
                 (2..=6 | 11..=13, _) => {} // target, data layout, section/GC names, attributes, VST offset
                 _ => return Err(unsupported(format!("module record {}", r.code))),
             }
@@ -193,15 +209,20 @@ impl Import {
             if r.code != 1 {
                 return Err(unsupported(format!("symbol record {}", r.code)));
             }
-            let Some(Value {
+            let id = *id as usize;
+            let name = if let Some(g) = self.ir.globals.get_mut(&id) {
+                &mut g.name
+            } else if let Some(Value {
                 data: Data::Function(name),
                 ..
-            }) = self.ir.values.get_mut(*id as usize)
-            else {
-                return Err(invalid("bad function symbol"));
+            }) = self.ir.values.get_mut(id)
+            {
+                name
+            } else {
+                return Err(invalid("bad module symbol"));
             };
             if !name.is_empty() {
-                return Err(invalid("duplicate function symbol"));
+                return Err(invalid("duplicate module symbol"));
             }
             *name = stream::string(bytes)?;
         }
@@ -275,9 +296,18 @@ impl Import {
                 }
             }
             3 => {
-                args.push(p.pair()?.0);
+                let (id, src) = p.pair()?;
+                args.push(id);
                 let dest = p.word()? as usize;
-                (dest, Op::Cast(p.u32()?))
+                let code = p.u32()?;
+                if code == 11 && matches!(self.types.get(src), Some(Type::Pointer(..))) {
+                    (dest, Op::Memory(super::memory::Access::Bitcast))
+                } else {
+                    (dest, Op::Cast(code))
+                }
+            }
+            4 | 19 | 20 | 24 | 30 | 43 | 44 => {
+                storage::instruction(&self.types, &self.ir, r.code, &mut p, &mut args)?
             }
             5 | 29 => {
                 let (yes, t) = p.pair()?;
@@ -339,20 +369,24 @@ impl Import {
                 let Data::Function(name) = &self.ir.value(callee)?.data else {
                     return Err(invalid("non-function callee"));
                 };
-                if !name.starts_with("dx.op.") {
-                    return Err(unsupported(format!("call {name}")));
+                if matches!(name.as_str(), "llvm.lifetime.start" | "llvm.lifetime.end") {
+                    storage::lifetime(*ret, params, &mut p, &mut args)?
+                } else {
+                    if !name.starts_with("dx.op.") {
+                        return Err(unsupported(format!("call {name}")));
+                    }
+                    if params.len() != p.words.len()
+                        || params.is_empty()
+                        || self.shapes.get(params[0]) != Some(&UINT)
+                    {
+                        return Err(invalid(format!("incorrect call signature for {name}")));
+                    }
+                    let opcode = self.ir.uint(p.typed(params[0])?)?;
+                    for &ty in &params[1..] {
+                        args.push(p.typed(ty)?);
+                    }
+                    (*ret, Op::Dx { opcode, callee })
                 }
-                if params.len() != p.words.len()
-                    || params.is_empty()
-                    || self.shapes.get(params[0]) != Some(&UINT)
-                {
-                    return Err(invalid(format!("incorrect call signature for {name}")));
-                }
-                let opcode = self.ir.uint(p.typed(params[0])?)?;
-                for &ty in &params[1..] {
-                    args.push(p.typed(ty)?);
-                }
-                (*ret, Op::Dx { opcode, callee })
             }
             _ => return Err(unsupported(format!("LLVM instruction record {}", r.code))),
         };
@@ -542,6 +576,7 @@ impl Import {
         for b in module.children(CONSTANTS_BLOCK) {
             reader.constants(b)?;
         }
+        reader.initializers(module)?;
         Ok(reader)
     }
 }

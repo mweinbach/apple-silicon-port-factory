@@ -179,6 +179,7 @@ impl ResourceAccess {
 }
 
 pub(super) struct Plan {
+    pub memory: super::memory::Layout,
     pub access: Vec<ResourceAccess>,
     /// SSA handle to logical resource index.
     pub handles: BTreeMap<usize, usize>,
@@ -200,6 +201,7 @@ impl Plan {
         visibility: u32,
     ) -> Result<Self> {
         let mut plan = Self {
+            memory: Default::default(),
             access: vec![],
             handles: BTreeMap::new(),
             unannotated: BTreeMap::new(),

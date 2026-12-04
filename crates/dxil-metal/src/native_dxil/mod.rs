@@ -14,6 +14,7 @@ mod emit;
 mod graphics;
 mod ir;
 mod math;
+mod memory;
 mod metadata;
 mod optimize;
 pub mod ray;

@@ -53,6 +53,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         }
     }
     super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new());
+    plan.memory = super::memory::layout(ir)?;
     Ok(plan)
 }
 
@@ -69,6 +70,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         }
     }
     match i.op {
+        Op::Memory(ref op) => super::memory::check(ir, i, ty, op)?,
         Op::Compare { predicate, flags } => {
             let t = ir.ty(a[0])?;
             if ty != BOOL || ir.ty(a[1])? != t {
@@ -84,7 +86,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | FLOAT) {
+            if !matches!(ty, BOOL | UINT | FLOAT | Ty::Pointer { .. }) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
