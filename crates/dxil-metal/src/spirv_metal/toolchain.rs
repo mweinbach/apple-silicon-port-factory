@@ -76,10 +76,10 @@ impl MetalTarget {
         }
     }
 
-    // The offline MTLB header carries a platform tag followed by the minimum
-    // version. Check the linked output as well as probing the compiler's AIR.
-    // An unfamiliar tag cannot establish an explicit cross-build destination.
-    fn check_deployment(self, header: &[u8]) -> Result<(), Error> {
+    /// Verify a complete offline library's platform and minimum deployment
+    /// version against this target without invoking a compiler or a GPU.
+    pub fn check_deployment(self, header: &[u8]) -> Result<(), Error> {
+        check_library_header(header)?;
         let platform = match self.platform {
             ApplePlatform::MacOS => 0x81,
             ApplePlatform::Ios => 0x82,
@@ -99,6 +99,19 @@ impl MetalTarget {
         }
         Ok(())
     }
+}
+
+fn check_library_header(bytes: &[u8]) -> Result<(), Error> {
+    if !bytes.starts_with(b"MTLB")
+        || bytes.len() < 24
+        || u64::from_le_bytes(bytes[16..24].try_into().unwrap()) != bytes.len() as u64
+    {
+        return Err(Error::Convert {
+            code: ErrorCode::UnableToVerifyModule,
+            message: "missing or inconsistent metallib header".into(),
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn cache_only() -> bool {
@@ -299,6 +312,11 @@ impl MetalToolchain {
         self.msl
     }
 
+    /// Explicit deployment profile, absent for the legacy compiler wrapper.
+    pub fn target(&self) -> Option<MetalTarget> {
+        self.target
+    }
+
     /// Path-independent SDK, target triple, compiler/linker versions and UUIDs, and flags.
     pub fn identity(&self) -> &str {
         &self.identity
@@ -353,17 +371,10 @@ impl MetalToolchain {
         )?;
         let bytes = fs::read(dir.0.join("shader.metallib"))
             .map_err(|e| Error::Io(format!("read shader.metallib: {e}")))?;
-        if !bytes.starts_with(b"MTLB")
-            || bytes.len() < 24
-            || u64::from_le_bytes(bytes[16..24].try_into().unwrap()) != bytes.len() as u64
-        {
-            return Err(Error::Convert {
-                code: ErrorCode::UnableToVerifyModule,
-                message: "metallib emitted a missing or inconsistent library header".into(),
-            });
-        }
         if let Some(target) = self.target {
             target.check_deployment(&bytes)?;
+        } else {
+            check_library_header(&bytes)?;
         }
         Ok(bytes)
     }

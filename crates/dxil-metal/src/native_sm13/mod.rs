@@ -10,12 +10,15 @@
 use crate::ShaderStage;
 use std::fmt;
 
+mod artifact;
 mod decode;
 mod emit;
 mod ir;
 mod verify;
 
 pub use decode::collect_tokens;
+pub use artifact::{artifact_key, compile_offline, Build, StageMetadata};
+pub(crate) use artifact::{compile_for_namespace, decode_metadata, encode_metadata, request_key};
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +79,13 @@ pub struct Version {
     pub minor: u8,
 }
 impl Version {
+    fn entry_point(self) -> &'static str {
+        if self.vertex() {
+            "sm13_vertex"
+        } else {
+            "sm13_pixel"
+        }
+    }
     fn vertex(self) -> bool {
         self.stage == ShaderStage::Vertex
     }
@@ -255,6 +265,7 @@ impl Bindings {
 pub struct Translation {
     pub version: Version,
     pub entry_point: &'static str,
+    /// Empty when loaded as portable stage metadata. Sealed players do not need source.
     pub msl: String,
     pub inputs: Vec<Io>,
     pub outputs: Vec<Io>,
