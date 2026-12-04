@@ -52,6 +52,11 @@ fn run(g: &Gpu, k: &Kernel, rs: &RootSignature, resources: &[ResourceAccess], di
     let mut samplers = vec![];
     let mut changed = false;
     for r in resources {
+        assert_eq!(r.count, Some(1), "cases require singleton bindings");
+        assert!(
+            r.index_value.is_none(),
+            "dynamic selections need per-slot images"
+        );
         let c = match r.class {
             Class::Srv => "t",
             Class::Uav => "u",
@@ -102,8 +107,13 @@ fn run(g: &Gpu, k: &Kernel, rs: &RootSignature, resources: &[ResourceAccess], di
                 root.set_constants(l, param(offset), 0, &data[..words as usize]);
                 continue;
             }
-            if let ResourceKind::Texture2d { component: 9 } = r.kind {
-                assert!(!r.atomic);
+            if let ResourceKind::Texture2d { component } = r.kind {
+                let format = match (component, r.atomic) {
+                    (9, false) => MTLPixelFormat::RGBA32Float,
+                    (4, true) => MTLPixelFormat::R32Sint,
+                    (5, true) => MTLPixelFormat::R32Uint,
+                    _ => panic!("unsupported case texture {:?}", r.kind),
+                };
                 let [w, h] = sizes(dir.join(format!("{name}.size")));
                 let mut usage = MTLTextureUsage::empty();
                 if r.read {
@@ -112,9 +122,15 @@ fn run(g: &Gpu, k: &Kernel, rs: &RootSignature, resources: &[ResourceAccess], di
                 if r.write {
                     usage |= MTLTextureUsage::ShaderWrite;
                 }
-                let t = g.texture(MTLPixelFormat::RGBA32Float, w as usize, h as usize, usage);
+                if r.atomic {
+                    usage |= MTLTextureUsage::ShaderAtomic;
+                }
+                let t = g.texture(format, w as usize, h as usize, usage);
                 upload(&t, &data);
                 let slot = Slot::texture(rid(t.gpuResourceID()), 0., 0);
+                if r.atomic {
+                    r.check_atomic_texture(&slot, &t, usage).unwrap();
+                }
                 textures.push((name, t, expected));
                 slot
             } else {
@@ -144,7 +160,9 @@ fn run(g: &Gpu, k: &Kernel, rs: &RootSignature, resources: &[ResourceAccess], di
         else {
             panic!("expected descriptor table")
         };
-        r.check_descriptor(&slot).unwrap();
+        if !(r.atomic && matches!(r.kind, ResourceKind::Texture2d { .. })) {
+            r.check_descriptor(&slot).unwrap();
+        }
         assert!(index < 65536);
         let entries = tables.entry(offset).or_default();
         entries.resize(entries.len().max(index as usize + 1), Slot::NULL);

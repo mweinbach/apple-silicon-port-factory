@@ -136,71 +136,76 @@ fn dispatch_quads() {
     let g = Gpu::new();
     let rs = wave_root();
     for dxil in [SPATIAL, LINEAR, PARTIAL] {
-        let k = g.kernels(dxil, &rs, false).pop().unwrap();
-        ComputeWaveRequirement::from_dxil(dxil)
-            .unwrap()
-            .check(k.pso.threadExecutionWidth())
-            .unwrap();
-        let [w, h, d] = k.threads;
-        let n = w * h * d;
-        // Include negative zero, quiet NaN payloads, uniform and mixed votes.
-        let data: Vec<_> = (0..8 * n)
-            .map(|i| match i {
-                0 => 0x8000_0000,
-                1 => 0x7fc0_1235,
-                _ if i >= 6 * n => i | 1,
-                _ if i >= 4 * n => i & !1,
-                _ => i.wrapping_mul(0x9e37_79b9),
-            })
-            .collect();
-        let got = dispatch(&g, &k, &rs, &data, data.len() * 16, [2, 2, 2]);
-        for (i, row) in got.chunks_exact(16).enumerate() {
-            let group = i as u32 / n;
-            let j = i as u32 % n;
-            let (x, y, z) = (j % w, j / w % h, j / (w * h));
-            let (q, dy) = if h == 1 {
-                (j & 3, 2usize)
-            } else {
-                ((x & 1) | ((y & 1) << 1), w as usize)
-            };
-            let base = i - (q & 1) as usize - (q >> 1) as usize * dy;
-            let quad = [
-                data[base],
-                data[base + 1],
-                data[base + dy],
-                data[base + dy + 1],
-            ];
-            let neighbor = |xor: u32| quad[(q ^ xor) as usize];
-            if dxil == PARTIAL {
-                assert_eq!(row[3], !0);
-            } else {
-                assert!(row[3] < 32);
-                assert_eq!(row[3] & 3, q);
-            }
-            assert_eq!(
-                row,
-                [
-                    x + (group & 1) * w,
-                    y + ((group >> 1) & 1) * h,
-                    z + (group >> 2) * d,
-                    row[3],
-                    x,
-                    y,
-                    z,
-                    j,
-                    neighbor(1),
-                    neighbor(2),
-                    neighbor(3),
-                    quad[(group & 3) as usize],
-                    quad.iter().any(|v| v & 1 != 0) as u32,
-                    quad.iter().all(|v| v & 1 != 0) as u32,
-                    neighbor(1) & 1,
-                    neighbor(3),
-                ],
-                "shape {:?}, group {group}, index {j}",
-                k.threads
-            );
+        for k in g.kernels(dxil, &rs, false) {
+            check_quads(&g, &rs, dxil, &k);
         }
+    }
+}
+
+fn check_quads(g: &Gpu, rs: &RootSignature, dxil: &[u8], k: &Kernel) {
+    ComputeWaveRequirement::from_dxil(dxil)
+        .unwrap()
+        .check(k.pso.threadExecutionWidth())
+        .unwrap();
+    let [w, h, d] = k.threads;
+    let n = w * h * d;
+    // Include negative zero, quiet NaN payloads, uniform and mixed votes.
+    let data: Vec<_> = (0..8 * n)
+        .map(|i| match i {
+            0 => 0x8000_0000,
+            1 => 0x7fc0_1235,
+            _ if i >= 6 * n => i | 1,
+            _ if i >= 4 * n => i & !1,
+            _ => i.wrapping_mul(0x9e37_79b9),
+        })
+        .collect();
+    let got = dispatch(g, k, rs, &data, data.len() * 16, [2, 2, 2]);
+    for (i, row) in got.chunks_exact(16).enumerate() {
+        let group = i as u32 / n;
+        let j = i as u32 % n;
+        let (x, y, z) = (j % w, j / w % h, j / (w * h));
+        let (q, dy) = if h == 1 {
+            (j & 3, 2usize)
+        } else {
+            ((x & 1) | ((y & 1) << 1), w as usize)
+        };
+        let base = i - (q & 1) as usize - (q >> 1) as usize * dy;
+        let quad = [
+            data[base],
+            data[base + 1],
+            data[base + dy],
+            data[base + dy + 1],
+        ];
+        let neighbor = |xor: u32| quad[(q ^ xor) as usize];
+        if dxil == PARTIAL {
+            assert_eq!(row[3], !0);
+        } else {
+            assert!(row[3] < 32);
+            assert_eq!(row[3] & 3, q);
+        }
+        assert_eq!(
+            row,
+            [
+                x + (group & 1) * w,
+                y + ((group >> 1) & 1) * h,
+                z + (group >> 2) * d,
+                row[3],
+                x,
+                y,
+                z,
+                j,
+                neighbor(1),
+                neighbor(2),
+                neighbor(3),
+                quad[(group & 3) as usize],
+                quad.iter().any(|v| v & 1 != 0) as u32,
+                quad.iter().all(|v| v & 1 != 0) as u32,
+                neighbor(1) & 1,
+                neighbor(3),
+            ],
+            "shape {:?}, group {group}, index {j}",
+            k.threads
+        );
     }
 }
 
@@ -209,14 +214,26 @@ fn dispatch_quads() {
 fn dispatch_partitions_and_changing_masks() {
     let g = Gpu::new();
     let rs = wave_root();
-    let k = g.kernels(PARTITIONS, &rs, false).pop().unwrap();
+    for k in g.kernels(PARTITIONS, &rs, false) {
+        check_partitions(&g, &rs, &k);
+    }
+}
+
+fn check_partitions(g: &Gpu, rs: &RootSignature, k: &Kernel) {
     ComputeWaveRequirement::from_dxil(PARTITIONS)
         .unwrap()
         .check(k.pso.threadExecutionWidth())
         .unwrap();
     let data: Vec<u32> = (0..111u32)
         .flat_map(|i| {
-            let key = i.wrapping_mul(0x9e37_79b9);
+            // Interleave short chains, a single sparse chain longer than
+            // sixteen lanes, then two uneven partitions with high bits set.
+            let seed = i.wrapping_mul(0x9e37_79b9);
+            let key = match i / 37 {
+                0 => seed,
+                1 => seed & !7,
+                _ => (seed & !7) | u32::from(i % 11 == 0) | 0x8000_0000,
+            };
             let bits = match i / 37 {
                 0 => [0x7fc0_1234, 0xff80_0000, 0x7f80_0000, 0xbf80_0000][i as usize % 4],
                 1 => (i & 1) << 31,
@@ -225,7 +242,7 @@ fn dispatch_partitions_and_changing_masks() {
             [key, bits]
         })
         .collect();
-    let got = dispatch(&g, &k, &rs, &data, 111 * 32, [3, 1, 1]);
+    let got = dispatch(g, k, rs, &data, 111 * 32, [3, 1, 1]);
     let mut waves = BTreeMap::<u32, BTreeMap<u32, usize>>::new();
     for (i, row) in got.chunks_exact(32).enumerate() {
         assert!(row[0] < 32 && row[1] as usize / 37 == i / 37);
@@ -301,5 +318,133 @@ fn dispatch_partitions_and_changing_masks() {
             want[25] = ballot(&|_, _| true);
             assert_eq!(row, want, "index {i}, wave leader {leader}, lane {lane}");
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_crossing_forward_edges() {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let data: Vec<u32> = (0..32).map(|i| (i * 7) % 5).collect();
+    for k in g.kernels(super::super::waves::FALLTHROUGH, &rs, false) {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        let got = dispatch(&g, &k, &rs, &data, 32 * 8, [1, 1, 1]);
+        let mut observed: Vec<_> = got.chunks_exact(8).map(|r| r[0]).collect();
+        let mask = |lo, hi| {
+            observed.iter().enumerate().fold(0u32, |m, (l, &x)| {
+                m | (u32::from((lo..=hi).contains(&x)) << l)
+            })
+        };
+        for (lane, row) in got.chunks_exact(8).enumerate() {
+            let mut want = [GUARD; 8];
+            want[0] = row[0];
+            if row[0] == 0 {
+                want[1] = mask(0, 0);
+            }
+            match row[0] {
+                0 | 1 => want[2] = mask(0, 1),
+                2 => want[3] = mask(2, 2).trailing_zeros(),
+                _ => want[4] = (mask(3, 4) & ((1 << lane) - 1)).count_ones(),
+            }
+            want[5] = !0;
+            assert_eq!(row, want, "lane {lane}");
+        }
+        let mut expected = data.clone();
+        expected.sort_unstable();
+        observed.sort_unstable();
+        assert_eq!(observed, expected);
+    }
+}
+
+fn append(reference: bool) {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let l = rs.layout();
+    for k in g.kernels(super::super::waves::LEADER, &rs, reference) {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        for pattern in 0..3 {
+            let data: Vec<u32> = (0..94)
+                .map(|i| match pattern {
+                    0 => i % 7, // holes, including the first physical lane
+                    1 => 1,     // every wave reserves zero selected entries
+                    _ => 3,     // both lists contain every invocation
+                })
+                .collect();
+            let src = g.buffer(&bytes(&data));
+            let mut want = vec![GUARD; 384];
+            want[0] = 3;
+            want[1] = 5;
+            let dst = g.buffer(&bytes(&want));
+            let mut root = l.new_argument_buffer();
+            root.set_root_descriptor(l, 0, src.gpuAddress());
+            root.set_root_descriptor(l, 1, dst.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&src, &dst], &[], [2, 1, 1]);
+            assert_eq!(read(&src), data);
+            let mut got = read(&dst);
+            // Reservation order between waves is unspecified. Check each
+            // counter, the exact multiset and every guard independently.
+            for (counter, base, bits) in [(0, 4, 3), (1, 256, 1)] {
+                let start = base + want[counter] as usize;
+                for (i, &x) in data.iter().enumerate() {
+                    if x & bits == bits {
+                        let slot = base + want[counter] as usize;
+                        want[slot] = i as u32;
+                        want[counter] += 1;
+                    }
+                }
+                got[start..base + want[counter] as usize].sort_unstable();
+            }
+            assert_eq!(got, want, "pattern {pattern}, reference {}", k.reference);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_leader_append() {
+    append(false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn dispatch_leader_append_against_reference() {
+    append(true);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_converged_group_barriers() {
+    use super::super::waves::{SINGLE_SYNC, WIDTH_SYNC};
+    let g = Gpu::new();
+    let rs = wave_root();
+    for k in g.kernels(SINGLE_SYNC, &rs, false) {
+        ComputeWaveRequirement::from_dxil(SINGLE_SYNC)
+            .unwrap()
+            .check(k.pso.threadExecutionWidth())
+            .unwrap();
+        // Group zero takes the shared-memory path. The next two groups fail
+        // different uniform predicates. The oracle is independent of which
+        // invocation is assigned the first physical lane.
+        let data: Vec<u32> = (0..96)
+            .map(|i| match i / 32 {
+                0 => 8 * i + 2,
+                1 => i,
+                _ => 8 * i + 7,
+            })
+            .collect();
+        let mut want = data.clone();
+        want[..32].reverse();
+        assert_eq!(dispatch(&g, &k, &rs, &data, 96, [3, 1, 1]), want);
+    }
+    for k in g.kernels(WIDTH_SYNC, &rs, false) {
+        ComputeWaveRequirement::from_dxil(WIDTH_SYNC)
+            .unwrap()
+            .check(k.pso.threadExecutionWidth())
+            .unwrap();
+        let data: Vec<u32> = (0..64).map(|i| i * 13 + 1).collect();
+        let mut want = data.clone();
+        want.rotate_left(32);
+        assert_eq!(dispatch(&g, &k, &rs, &data, 64, [1, 1, 1]), want);
     }
 }

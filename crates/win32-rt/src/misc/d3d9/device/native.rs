@@ -30,7 +30,10 @@ pub(super) unsafe fn submit(this: PDevice9, draw: Draw) -> HRESULT {
     let result = render(this, &st, &draw);
     // D3D9 UP calls unbind stream 0, and indexed UP also unbinds the IB.
     let vb = if draw.up() {
-        std::mem::take(&mut st.streams[0]).vb
+        let stream = &mut st.streams[0];
+        stream.offset = 0;
+        stream.stride = 0;
+        std::mem::replace(&mut stream.vb, std::ptr::null_mut())
     } else {
         std::ptr::null_mut()
     };
@@ -63,6 +66,11 @@ unsafe fn render(this: PDevice9, st: &Device9State, draw: &Draw) -> Result<(), S
     }
     if st.npatch_mode != 0.0 {
         return Err("N-patch tessellation".into());
+    }
+    // Stream zero carries the instance count even if the shader only reads
+    // attributes on other streams. UP draws bypass the bound stream reader.
+    if st.streams[0].freq != 1 {
+        return Err("stream 0 instancing or frequency divider".into());
     }
     let shader = |ptr, is_pixel| {
         let obj =

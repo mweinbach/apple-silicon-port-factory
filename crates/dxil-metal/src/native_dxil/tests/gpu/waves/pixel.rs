@@ -11,9 +11,7 @@ vertex float4 triangle(uint i [[vertex_id]]) {
 }
 "#;
 
-fn draw(g: &Gpu) -> [Vec<u32>; 4] {
-    let opts = CompileOptions::default();
-    let t = translate(&CompileRequest::new(PIXEL, None, &opts)).unwrap();
+fn draw(g: &Gpu, t: Translation) -> [Vec<u32>; 4] {
     let opts = MTLCompileOptions::new();
     opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
     opts.setMathMode(MTLMathMode::Safe);
@@ -90,7 +88,18 @@ fn draw(g: &Gpu) -> [Vec<u32>; 4] {
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
 fn draw_pixel_helpers() {
-    let targets = draw(&Gpu::new());
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(PIXEL, None, &opts);
+    for t in [
+        translate_unoptimized(&req).unwrap(),
+        translate(&req).unwrap(),
+    ] {
+        check(draw(&g, t));
+    }
+}
+
+fn check(targets: [Vec<u32>; 4]) {
     let live = |p: u32| {
         let (x, y) = (p % 8, p / 8);
         x + y <= 6 && !(x == 2 && y & 1 != 0)

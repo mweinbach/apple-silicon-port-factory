@@ -225,7 +225,7 @@ fn resources(
                 if r.register == u32::MAX || r.space == u32::MAX {
                     return Err(unsupported("unassigned library resource binding"));
                 }
-                if r.upper != r.register {
+                if r.upper != Some(r.register) {
                     return Err(unsupported("indexed library resource declaration"));
                 }
                 if !ids.insert((n, r.id))
@@ -386,6 +386,7 @@ pub(super) fn read(
     reader.ir.entry = f.name.clone();
     reader.ir.disable_optimizations = flags & 1 != 0;
     reader.body(body)?;
+    super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
     arrays::check_profile(&reader.ir, profile, container, flags)?;
     let Bindings {
         plan,
@@ -424,7 +425,7 @@ pub(super) fn read(
         let mut loaded = BTreeMap::new();
         ops.clear();
         report_sizes.clear();
-        let plan = verify::check_with(ir, plan, &inputs, |i, plan| {
+        let plan = verify::check_with(ir, plan, global, &inputs, |i, plan| {
             let op = match i.op {
                 Op::Memory(Access::Load)
                     if matches!(ir.value(i.args[0])?.data, Data::External(_)) =>

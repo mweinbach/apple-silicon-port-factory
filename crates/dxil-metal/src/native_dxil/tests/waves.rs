@@ -41,6 +41,22 @@ fn original_waves_and_pipeline_width() {
         .unwrap()
         .check(16)
         .unwrap();
+    // A cache hit must require the target width if either independent
+    // source of evidence is missing, even for this otherwise unrestricted
+    // shader. There is no need to decode bitcode to reconstruct admission.
+    let c = dxbc::Container::parse(CONTROL).unwrap();
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0] {
+        let parts: Vec<_> = c
+            .parts
+            .iter()
+            .filter(|p| p.fourcc != tag)
+            .map(|p| (p.fourcc, p.data))
+            .collect();
+        let bytes = dxbc::build_container(&parts);
+        let requirement = ComputeWaveRequirement::from_dxil(&bytes).unwrap();
+        requirement.check(32).unwrap();
+        assert!(requirement.check(16).unwrap_err().is_unsupported());
+    }
 }
 
 #[test]
@@ -295,6 +311,10 @@ fn compile_waves_for_both_platforms() {
             LINEAR,
             PARTIAL,
             PARTITIONS,
+            LEADER,
+            FALLTHROUGH,
+            SINGLE_SYNC,
+            WIDTH_SYNC,
             include_bytes!("../fixtures/pixel_waves.dxil"),
             include_bytes!("../fixtures/helper.dxil"),
         ] {
@@ -305,4 +325,165 @@ fn compile_waves_for_both_platforms() {
             assert!(lib.starts_with(b"MTLB"));
         }
     }
+}
+
+pub(super) const LEADER: &[u8] = include_bytes!("../fixtures/leader.dxil");
+pub(super) const FALLTHROUGH: &[u8] = include_bytes!("../fixtures/fallthrough.dxil");
+
+#[test]
+fn prove_only_immediate_first_lane_broadcasts() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(LEADER, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert_eq!(t.msl.matches("leader-only phi").count(), 2);
+    }
+    for change in 0..4 {
+        let mut ir = imported(LEADER);
+        let ids: Vec<_> = ir
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(b, block)| {
+                let phi = block.code.first()?;
+                matches!(phi.op, Op::Phi(_)).then_some((b, phi.result.unwrap()))
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let (join, id) = ids[0];
+        let from = ir
+            .blocks
+            .iter()
+            .position(|b| {
+                b.code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Dx { opcode: 110, .. }))
+            })
+            .unwrap();
+        match change {
+            0 => {
+                // Only the other lanes execute the atomic.
+                let ir::Exit::Branch { yes, no, .. } = &mut ir.blocks[from].exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+            1 => {
+                // A later broadcast can have a different first active lane.
+                let later = ir.blocks[ids[1].0]
+                    .code
+                    .iter_mut()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+                    .unwrap();
+                later.args[0] = id;
+            }
+            2 => {
+                // An ordinary same-lane use also makes the undef observable.
+                let broadcast = ir.blocks[join]
+                    .code
+                    .iter()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+                    .unwrap()
+                    .result
+                    .unwrap();
+                let arg = ir
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.code)
+                    .flat_map(|i| &mut i.args)
+                    .find(|v| **v == broadcast)
+                    .unwrap();
+                *arg = id;
+            }
+            _ => {
+                // A nonzero prefix excludes the first active lane.
+                let b = ir
+                    .blocks
+                    .iter_mut()
+                    .find(|b| matches!(b.exit,ir::Exit::Branch{no,..} if no==ids[1].0))
+                    .unwrap();
+                let ir::Exit::Branch { yes, no, .. } = &mut b.exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+        }
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("unproven leader accepted");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("possibly live undef"),
+            "{change}: {e}"
+        );
+    }
+}
+
+#[test]
+fn crossing_forward_edges_have_no_selector_iterations() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(FALLTHROUGH, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert!(t.msl.contains("block_id"));
+        assert!(!t.msl.contains("while (block_id"));
+    }
+}
+
+pub(super) const SINGLE_SYNC: &[u8] = include_bytes!("../fixtures/single_sync.dxil");
+pub(super) const WIDTH_SYNC: &[u8] = include_bytes!("../fixtures/width_sync.dxil");
+
+#[test]
+fn group_convergence_needs_the_right_width_and_active_set() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for bytes in [SINGLE_SYNC, WIDTH_SYNC] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for t in [
+            translate(&req).unwrap(),
+            translate_unoptimized(&req).unwrap(),
+        ] {
+            assert!(t.msl.contains("threadgroup_barrier("));
+            assert!(t.msl.contains("threads_per_simdgroup"));
+        }
+        assert!(ComputeWaveRequirement::from_dxil(bytes)
+            .unwrap()
+            .check(16)
+            .is_err());
+    }
+    let decline = |ir: &ir::Shader| {
+        let e = verify::check(ir, Some(&rs))
+            .err()
+            .expect("unproved group synchronization accepted");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("nonuniform"),
+            "{e}"
+        );
+    };
+    let mut two = imported(SINGLE_SYNC);
+    two.threads = [8, 8, 1];
+    decline(&two);
+    decline(&imported(include_bytes!("../fixtures/split_sync.dxil")));
+
+    // A lane query has the same DXIL result and argument types as a width
+    // query, but it can split even a single group.
+    let mut lane = imported(WIDTH_SYNC);
+    lane.threads = [32, 1, 1];
+    let i = lane
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 112, .. }))
+        .unwrap();
+    let Op::Dx { opcode, callee } = &mut i.op else {
+        unreachable!()
+    };
+    *opcode = 111;
+    lane.values[*callee].data = Data::Function("dx.op.waveGetLaneIndex".into());
+    decline(&lane);
 }

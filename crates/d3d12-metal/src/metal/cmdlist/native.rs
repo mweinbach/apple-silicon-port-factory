@@ -22,12 +22,14 @@ impl CommandList {
         if !self.native_graphics() {
             return Ok(());
         }
-        let p = self.gfx.pso.as_ref().unwrap();
-        if p.tess_emu.is_some() {
-            return Err("native tessellation lacks a complete stage binding contract".into());
-        }
-        let p = p.clone();
+        let p = self.gfx.pso.as_ref().unwrap().clone();
+        // The hull artifact includes independent accesses from the patch
+        // function. A GS following DS lives inside tess_emu.
+        let tess = p.tess_emu.as_ref();
         let stages = std::iter::once(p.vs.as_ref())
+            .chain(tess.map(|t| t.hs.as_ref()))
+            .chain(tess.map(|t| t.ds.as_ref()))
+            .chain(tess.and_then(|t| t.gs.as_deref()))
             .chain(p.gs_emu.as_ref().map(|g| g.gs.as_ref()))
             .chain(p.ps.as_deref());
         self.record_native_bindings(false, &p.rs, stages, patches)

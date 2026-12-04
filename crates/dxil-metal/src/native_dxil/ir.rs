@@ -43,6 +43,7 @@ pub(super) enum Ty {
 pub(super) const BOOL: Ty = Ty::Scalar(Scalar::Bool);
 pub(super) const BYTE: Ty = Ty::Scalar(Scalar::U8);
 pub(super) const UINT: Ty = Ty::Scalar(Scalar::U32);
+pub(super) const ULONG: Ty = Ty::Scalar(Scalar::U64);
 pub(super) const FLOAT: Ty = Ty::Scalar(Scalar::F32);
 
 #[derive(Debug)]
@@ -169,6 +170,7 @@ pub(super) struct Shader {
     /// DXIL's DisableOptimizations flag also gates optional middle-end passes.
     pub disable_optimizations: bool,
     pub geometry: Option<super::geometry::State>,
+    pub tessellation: Option<super::tessellation::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub globals: std::collections::BTreeMap<Id, super::memory::Global>,
