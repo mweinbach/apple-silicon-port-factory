@@ -22,6 +22,7 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 
 mod portable;
+pub use portable::link_prepared;
 pub(crate) use portable::{expected_key, replay};
 #[cfg(test)]
 mod tests;

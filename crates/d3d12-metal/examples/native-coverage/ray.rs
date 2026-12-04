@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 pub struct RayState {
+    mixed_dispatch_key: Option<Key>,
     native: Option<native::NativeLink>,
     state_type: u32,
     flags: u32,
@@ -49,6 +50,7 @@ pub fn inspect(
     row.group_key = Some(row.portable_recipe_key);
     row.root_hash = state.global_rs.map(Key);
     row.ray_state = Some(RayState {
+        mixed_dispatch_key: None,
         native: None,
         state_type: state.ty,
         flags: state.flags,
