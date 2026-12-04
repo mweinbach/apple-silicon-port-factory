@@ -9,6 +9,7 @@ use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
+mod images;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;
@@ -363,6 +364,8 @@ fn run(reference: bool) {
     samplers(&g, reference);
     control(&g, reference);
     texels(&g, reference);
+    images::layers(&g, reference);
+    images::cubes(&g, reference);
 }
 
 #[test]

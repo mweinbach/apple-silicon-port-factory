@@ -326,3 +326,38 @@ fn inspect_and_compare_baseline() {
         t.msl.matches("pf_load(").count()
     );
 }
+
+const LAYERS: &[u8] = include_bytes!("fixtures/layers.dxil");
+const CUBES: &[u8] = include_bytes!("fixtures/cubes.dxil");
+
+fn image_root(outputs: u32) -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![
+            range(Class::Srv, 0, 2, 0),
+            range(Class::Uav, 0, outputs, 2),
+        ]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+    ])
+}
+
+#[test]
+fn layer_axes_and_gather_channels() {
+    let opts = CompileOptions::default();
+    let layers = image_root(3);
+    let t = translate(&CompileRequest::new(LAYERS, Some(&layers), &opts)).unwrap();
+    assert_eq!(
+        t.access[0].kind,
+        ResourceKind::Texture2dArray { component: 9 }
+    );
+    assert_eq!(t.access[1].kind, ResourceKind::Texture3d { component: 9 });
+    assert!(t.access[0].sampled && t.access[0].texel_load);
+    assert!(t.msl.contains("component::y") && t.msl.contains("get_depth(mip)"));
+    let cubes = image_root(1);
+    let t = translate(&CompileRequest::new(CUBES, Some(&cubes), &opts)).unwrap();
+    assert_eq!(t.access[0].kind, ResourceKind::TextureCube { component: 9 });
+    assert_eq!(
+        t.access[1].kind,
+        ResourceKind::TextureCubeArray { component: 9 }
+    );
+    assert!(t.msl.contains("component::z") && t.msl.contains("component::w"));
+}

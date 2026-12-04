@@ -220,7 +220,11 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             // use individual dwords. Never infer counter/coherence semantics.
             let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
             let matches = match r.kind {
-                Kind::Texture2d { component } => {
+                Kind::Texture2d { component }
+                | Kind::Texture2dArray { component }
+                | Kind::Texture3d { component }
+                | Kind::TextureCube { component }
+                | Kind::TextureCubeArray { component } => {
                     detail & 255 == component && (1..=4).contains(&(detail >> 8))
                 }
                 Kind::ConstantBuffer { bytes } => detail == bytes,
@@ -326,7 +330,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 | 66 | 67 | 72 => return super::texture::verify(ir, plan, i, op, signature),
+        62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
         _ => return Err(unsupported("DXIL intrinsic")),
     }
     Ok(())

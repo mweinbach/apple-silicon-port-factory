@@ -156,14 +156,21 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::Structured { stride }
                 }
-                2 => {
+                2 | 4 | 5 | 7 | 9 => {
                     let component = u(&props
                         .remove(&0)
                         .ok_or_else(|| invalid("missing texture component type"))?)?;
                     if !matches!(component, 4 | 5 | 9 | 13 | 14) {
                         return Err(unsupported(format!("texture component {component}")));
                     }
-                    Kind::Texture2d { component }
+                    match shape {
+                        2 => Kind::Texture2d { component },
+                        4 => Kind::Texture3d { component },
+                        7 => Kind::Texture2dArray { component },
+                        5 if class == Class::Srv => Kind::TextureCube { component },
+                        9 if class == Class::Srv => Kind::TextureCubeArray { component },
+                        _ => return Err(invalid("cube UAV")),
+                    }
                 }
                 _ => return Err(unsupported(format!("resource kind {shape}"))),
             },
