@@ -9,13 +9,19 @@ use super::{codegen::lanes, State, PAYLOAD_BYTES};
 use crate::{StageInfo, VertexAttribute};
 use std::fmt::Write;
 
-pub(crate) const BEGIN: &str = r#"
+pub(super) fn begin(s: &mut String, heaps: &str) {
+    writeln!(
+        s,
+        r#"
 template<typename Inputs>
-inline void pf_run_geometry(constant uint* root, Inputs pf_input, uint primitiveID,
-                            uint gsInstanceID, PFGeometryMesh output) {
-  PFStream pf_stream = {};
-  PFRegisters pf_out;
-"#;
+inline void pf_run_geometry(constant uint* root{heaps}, Inputs pf_input, uint primitiveID,
+                            uint gsInstanceID, PFGeometryMesh output) {{
+  PFStream pf_stream = {{}};
+  PFRegisters pf_out;"#
+    )
+    .unwrap();
+}
+
 pub(crate) const FINISH: &str = "output.set_primitive_count(pf_stream.primitives); return;";
 pub(crate) const APPEND: &str = "pf_append(output, pf_stream, pf_out);\n";
 

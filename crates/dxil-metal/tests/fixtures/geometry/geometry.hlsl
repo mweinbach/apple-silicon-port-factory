@@ -1,6 +1,7 @@
 // Project-owned fixtures. For each entry below run
 // dxc -T <stage>_6_6 -E <entry> -Qstrip_debug -Qstrip_reflect -Fo <entry>.dxil geometry.hlsl
-// VS and Values use vs. Color, PrimitiveColor and Readback use ps. Others use gs.
+// VS, Values, HeapValues and HeapWrite use vs. Color, PrimitiveColor and Readback use ps.
+// All other entries use gs.
 struct Link {
     float4 p : SV_Position;
     nointerpolation uint tag : TAG;
@@ -131,6 +132,37 @@ void Adjacent(triangleadj Value v[6], uint primitive : SV_PrimitiveID,
 
 float4 Readback(Raster i) : SV_Target {
     return float4(i.data.xyz, values[0]) / 255.0;
+}
+
+// Same image as the three-table case. The object stage reads resource slot
+// zero and the mesh stage samples a texture through both direct heaps.
+Value HeapValues(uint vertex : SV_VertexID) {
+    StructuredBuffer<uint> input = ResourceDescriptorHeap[0];
+    Value v;
+    v.n = input[vertex];
+    return v;
+}
+
+// Negative control. The object wrapper may evaluate a shared vertex twice.
+Value HeapWrite(uint vertex : SV_VertexID) {
+    RWStructuredBuffer<uint> output = ResourceDescriptorHeap[0];
+    output[vertex] = vertex;
+    Value v;
+    v.n = vertex;
+    return v;
+}
+
+[maxvertexcount(1)]
+void HeapAdjacent(triangleadj Value v[6], uint primitive : SV_PrimitiveID,
+                  inout PointStream<Raster> s) {
+    Texture2D<float4> tex = ResourceDescriptorHeap[1];
+    SamplerState samp = SamplerDescriptorHeap[0];
+    uint n = uint(tex.SampleLevel(samp, float2(0.5, 0.5), 0).x);
+    Raster o;
+    o.p = float4(1.0 / 32, -1.0 / 32, 0.5, 1);
+    o.data = uint4(v[0].n + v[2].n + v[4].n, v[1].n + v[3].n + v[5].n,
+                   n + primitive, 0);
+    s.Append(o);
 }
 
 // Expose every input lane independently at one pixel per lane and primitive.

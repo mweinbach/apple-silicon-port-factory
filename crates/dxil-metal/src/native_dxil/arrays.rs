@@ -344,8 +344,7 @@ fn heap_name(sampler: bool) -> (&'static str, u64) {
     }
 }
 
-fn parameter(sampler: bool) -> String {
-    let (name, slot) = heap_name(sampler);
+fn parameter((name, slot): (&str, u64)) -> String {
     format!("constant ulong* {name} [[buffer({slot})]]")
 }
 
@@ -353,18 +352,25 @@ fn parameter(sampler: bool) -> String {
 /// callee's accesses. Pass both heaps in the linked ABI. Admission still
 /// checks only the actual accesses of each original stage.
 pub(super) fn linked_parameters() -> String {
-    [false, true].map(parameter).join(", ")
+    [false, true].map(heap_name).map(parameter).join(", ")
 }
 
-/// Append these parameters to every stage wrapper using the common body.
-pub(super) fn parameters(plan: &Plan) -> Vec<String> {
+/// Heap names and slots in entry parameter order. Linked stages also need
+/// these names to forward the pointers to their inline bodies.
+pub(super) fn heaps(plan: &Plan) -> impl Iterator<Item = (&'static str, u64)> + '_ {
     [false, true]
         .into_iter()
-        .filter(|&sampler| {
+        .filter(move |&sampler| {
             plan.access.iter().any(|r| {
                 matches!(r.binding, Binding::Heap { .. }) && (r.class == Class::Sampler) == sampler
             })
         })
+        .map(heap_name)
+}
+
+/// Append these parameters to every stage wrapper using the common body.
+pub(super) fn parameters(plan: &Plan) -> Vec<String> {
+    heaps(plan)
         .map(parameter)
         .collect()
 }
