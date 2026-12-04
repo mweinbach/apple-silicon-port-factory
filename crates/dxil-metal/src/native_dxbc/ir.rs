@@ -114,8 +114,8 @@ impl Program {
         let mut p = Self {
             stage,
             group: None,
-            inputs: signature::parse(c, true)?,
-            outputs: signature::parse(c, false)?,
+            inputs: signature::parse(c, stage, true)?,
+            outputs: signature::parse(c, stage, false)?,
             locals: BTreeMap::new(),
             resources: HashMap::new(),
             shared: BTreeMap::new(),
