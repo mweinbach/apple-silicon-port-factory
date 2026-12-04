@@ -41,6 +41,26 @@ template<uint fixed_flags> struct PFRayQuery {
         finished = h == nullptr || mask == 0u || (!stationary && isinf(r.min_distance));
     }
 
+    // Call only for a committed triangle. Once box traversal starts, Metal's
+    // query no longer contains the original triangle.
+    PFQueryHit committed_triangle(const thread PFIntersectionQuery& q) const thread {
+        if (boxes) return hit;
+        PFQueryHit h;
+        h.kind = 1u;
+        h.t = q.get_committed_distance();
+        h.index = q.get_committed_instance_id();
+        h.user_id = q.get_committed_user_instance_id();
+        h.geometry = q.get_committed_geometry_id();
+        h.primitive = q.get_committed_primitive_id();
+        h.origin = q.get_committed_ray_origin();
+        h.direction = q.get_committed_ray_direction();
+        h.object_to_world = q.get_committed_object_to_world_transform();
+        h.world_to_object = q.get_committed_world_to_object_transform();
+        h.front = q.is_committed_triangle_front_facing();
+        h.barycentrics = q.get_committed_triangle_barycentric_coord();
+        return h;
+    }
+
     bool start_boxes(thread PFIntersectionQuery& q) thread {
         using namespace metal::raytracing;
         if ((fixed_flags & 0x200u) || (flags & 0x200u)) return false;
@@ -48,16 +68,7 @@ template<uint fixed_flags> struct PFRayQuery {
         hit.t = committed_t(q);
         if (hit.kind == 1u) {
             if (flags & 4u) return false;
-            hit.index = q.get_committed_instance_id();
-            hit.user_id = q.get_committed_user_instance_id();
-            hit.geometry = q.get_committed_geometry_id();
-            hit.primitive = q.get_committed_primitive_id();
-            hit.origin = q.get_committed_ray_origin();
-            hit.direction = q.get_committed_ray_direction();
-            hit.object_to_world = q.get_committed_object_to_world_transform();
-            hit.world_to_object = q.get_committed_world_to_object_transform();
-            hit.front = q.is_committed_triangle_front_facing();
-            hit.barycentrics = q.get_committed_triangle_barycentric_coord();
+            hit = committed_triangle(q);
         }
         started = boxes = true;
         ray r = world;

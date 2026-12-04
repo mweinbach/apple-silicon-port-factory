@@ -1,6 +1,6 @@
 //! Statically link verified stage functions. Template depth specializes only
 //! reachable TraceRay levels. Record selection and local arguments stay dynamic.
-use super::super::{emit as common, ir::*, Binding, ACCELERATION_STRUCTURE_MSL};
+use super::super::{emit as common, ir::*, ray_query, Binding};
 use super::{
     import::{Checked, RayOp},
     invalid,
@@ -40,7 +40,7 @@ fn exit(kind: ProgramKind) -> &'static str {
 
 pub(super) fn source(p: &Pipeline<'_>, layout: &Layout, bodies: &str) -> String {
     let mut s = common::preamble();
-    s.push_str(ACCELERATION_STRUCTURE_MSL);
+    ray_query::traversal_preamble(&mut s);
     writeln!(
         s,
         "constant uint PFMaxDepth = {}u, PFPipelineFlags = {}u;",

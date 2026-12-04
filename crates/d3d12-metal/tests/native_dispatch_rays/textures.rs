@@ -12,6 +12,7 @@ struct Case {
     height: u32,
     inputs: Vec<Vec<u8>>,
     constants: Vec<Vec<u8>>,
+    point_sampler: bool,
     initial: Vec<u8>,
     expected: Vec<u8>,
 }
@@ -126,7 +127,15 @@ impl Case {
                 },
             ));
         }
-        let global = root(false, params);
+        let mut global = root(false, params);
+        if self.point_sampler {
+            let mut desc = global.desc().clone();
+            desc.static_samplers.push(dxil_metal::StaticSampler {
+                filter: 0,
+                ..Default::default()
+            });
+            global = RootSignature::new_deferred(desc);
+        }
         let mut d = StateObjectDesc {
             ty: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
             global_rs: Some(global.clone()),
@@ -313,6 +322,7 @@ fn indexed_textures_across_exports() {
             height: 4,
             inputs: (0..4).map(|l| words(&|p| value(l, p))).collect(),
             constants: vec![1u32.to_le_bytes().to_vec()],
+            point_sampler: true,
             initial: words(&|_| -99.),
             expected: words(&|p| {
                 let i = (p % 8 + p / 8 + 1) % 3;
@@ -359,6 +369,7 @@ fn external_texture_library() {
         height,
         inputs: sequence("srv"),
         constants: sequence("cb"),
+        point_sampler: false,
         initial: read("initial"),
         expected: read("expected"),
     }

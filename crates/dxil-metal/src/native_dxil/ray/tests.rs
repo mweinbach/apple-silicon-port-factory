@@ -495,8 +495,15 @@ fn relative_library_indices_and_linked_texture_effects() {
                     (layer.register, layer.count, layer.index_value),
                     (reg, Some(1), None)
                 );
-                assert_eq!(stage.global.len(), 2);
+                assert_eq!(stage.global.len(), if reg == 2 { 3 } else { 2 });
             }
+            let sampler = t.stages[2]
+                .global
+                .iter()
+                .find(|a| a.class == crate::DescriptorRangeType::Sampler)
+                .unwrap();
+            assert!(sampler.zero_bias);
+            assert!(t.msl.contains("gradient2d("));
             assert!(t.msl.contains("access::read_write"));
             assert!(t.msl.contains(".fence()"));
         }
