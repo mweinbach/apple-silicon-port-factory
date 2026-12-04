@@ -248,7 +248,12 @@ pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) 
             Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { component: 4 | 5 }
         )
     };
-    buffer(r.kind) && stage.iter().any(|a| a.atomic && buffer(a.kind))
+    // Device-coherent pointers always use words. Submission excludes
+    // overlap with the ordinary path, so a coherent handle alone need
+    // not force every unrelated access through relaxed atomics.
+    buffer(r.kind)
+        && (r.globally_coherent
+            || stage.iter().any(|a| a.atomic && !a.globally_coherent && buffer(a.kind)))
 }
 
 pub(in crate::native_dxil) struct Interlocked {
@@ -379,7 +384,8 @@ pub(in super::super) fn emit(
         }
         _ => return Err(unsupported("atomic UAV view")),
     }
-    s.push_str("    if (p != nullptr && (offset & 3ul) == 0ul && offset + 4ul <= size) {\n    device atomic_uint* cell = reinterpret_cast<device atomic_uint*>(p) + (offset >> 2);\n");
+    let q = if r.globally_coherent { "coherent(device) " } else { "" };
+    writeln!(s, "    if (p != nullptr && (offset & 3ul) == 0ul && offset + 4ul <= size) {{\n    {q}device atomic_uint* cell = reinterpret_cast<{q}device atomic_uint*>(p) + (offset >> 2);").unwrap();
     a.op.word(s, id, &new, compare.as_deref(), false);
     s.push_str("    }\n  }\n");
     Ok(())

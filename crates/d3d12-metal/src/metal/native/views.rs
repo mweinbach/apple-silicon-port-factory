@@ -235,8 +235,10 @@ pub(in crate::metal) fn note_texture(
             return Err("multisample or invalid texture subresource range");
         }
         if writable {
+            // Both committed and placed textures request ShaderRead. Keep
+            // that guarantee for read_write views, including coherent UAVs.
             if mips.1 != 1
-                || !t.usage().contains(Usage::ShaderWrite)
+                || !t.usage().contains(Usage::ShaderRead | Usage::ShaderWrite)
                 || r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS == 0
             {
                 return Err("texture is not a writable single-mip UAV");

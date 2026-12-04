@@ -93,7 +93,20 @@ pub(in super::super) fn verify(
     Ok(())
 }
 
-pub(in super::super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()> {
+/// A handle-specific fence can be widened during emission, but cannot prove
+/// publication of all other UAVs in the source.
+pub(super) fn covers_device_uavs(ir: &Shader, i: &Inst, op: u32) -> Result<bool> {
+    let b = decode(ir, i, op)?;
+    Ok(op != 245 && b.device && b.uav)
+}
+
+pub(in super::super) fn emit(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    op: u32,
+    device_coherent: bool,
+) -> Result<()> {
     let b = decode(ir, i, op)?;
     let flags = match (b.shared, b.uav) {
         (true, true) => {
@@ -111,7 +124,17 @@ pub(in super::super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> 
         "thread_scope_thread"
     };
     if b.sync {
+        // The execution rendezvous is always local to the group. When a
+        // source barrier also orders device-coherent UAVs, explicitly order
+        // publication before it and observation after it on the device.
+        const FENCE: &str = "  atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);\n";
+        if device_coherent && b.device {
+            s.push_str(FENCE);
+        }
         writeln!(s, "  threadgroup_barrier({flags}, {scope});").unwrap();
+        if device_coherent && b.device {
+            s.push_str(FENCE);
+        }
     } else if b.shared || b.uav {
         writeln!(
             s,

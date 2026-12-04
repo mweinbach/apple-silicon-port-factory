@@ -61,6 +61,9 @@ pub(super) fn check_with(
             "native UAV counters and device coherence require compute",
         ));
     }
+    if plan.access.iter().any(|r| r.globally_coherent) {
+        super::memory::uav::verify_publication(ir, &plan)?;
+    }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir, &order)?;
     super::wave::check_layout(ir)?;

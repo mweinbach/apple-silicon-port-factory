@@ -5,6 +5,7 @@ use super::super::uav as fixtures;
 use super::*;
 use crate::runtime::BufferView;
 mod capture;
+mod coherence;
 
 const GUARD: u32 = 0xdad0_fade;
 const N: usize = 128;

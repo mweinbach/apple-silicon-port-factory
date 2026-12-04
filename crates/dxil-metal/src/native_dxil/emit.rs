@@ -51,6 +51,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     if plan.access.iter().any(|r| r.counter) {
         s.push_str(super::memory::uav::COUNTER);
     }
+    if plan.access.iter().any(|r| r.globally_coherent) {
+        s.push_str(super::memory::uav::COHERENT);
+    }
     s
 }
 
@@ -207,6 +210,11 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
 }
 
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
+    let (address, slot, qualifier) = if r.globally_coherent {
+        ("PFCoherentAddress", "PFCoherentBuffer", "coherent(device) ")
+    } else {
+        ("PFAddress", "PFBuffer", "")
+    };
     match r.binding {
         Binding::Constants { offset, words } => {
             writeln!(
@@ -222,10 +230,10 @@ pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
                 Kind::ConstantBuffer { bytes } => format!("{bytes}ul"),
                 _ => "~0ul".into(), // D3D root SRV/UAV carries only a GPU address.
             };
-            writeln!(s,"    device uint* p = reinterpret_cast<constant PFAddress*>(root + {})->data;\n    ulong size = {size};",offset/4).unwrap();
+            writeln!(s,"    {qualifier}device uint* p = reinterpret_cast<constant {address}*>(root + {})->data;\n    ulong size = {size};",offset/4).unwrap();
         }
         _ => {
-            writeln!(s,"    constant PFBuffer& slot = {};\n    device uint* p = slot.data;\n    ulong size = uint(slot.meta);",table(r,"PFBuffer")?).unwrap();
+            writeln!(s,"    constant {slot}& slot = {};\n    {qualifier}device uint* p = slot.data;\n    ulong size = uint(slot.meta);",table(r,slot)?).unwrap();
         }
     }
     Ok(())
@@ -350,7 +358,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             opcode: op @ (80 | 244 | 245),
             ..
         } => {
-            return super::memory::barrier::emit(s, ir, i, op);
+            let device_coherent = plan.access.iter().any(|r| r.globally_coherent || r.counter);
+            return super::memory::barrier::emit(s, ir, i, op, device_coherent);
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
@@ -382,7 +391,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             buffer(s, r)?;
-            let prefix = if super::memory::atomic::may_alias(&plan.access, r) {
+            let prefix = if r.globally_coherent {
+                "pf_coherent"
+            } else if super::memory::atomic::may_alias(&plan.access, r) {
                 "pf_atomic"
             } else {
                 "pf"

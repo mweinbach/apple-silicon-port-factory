@@ -432,15 +432,14 @@ fn root_requirements_volatility_and_diagnostics() {
             "{e}"
         );
     }
-    let e = translated(
+    let coherent = translated(
         include_bytes!("../fixtures/coherent66.dxil"),
         &direct_root(),
     )
-    .unwrap_err();
-    assert!(
-        e.is_unsupported() && e.to_string().contains("coherence"),
-        "{e}"
-    );
+    .unwrap();
+    assert!(coherent.access[0].globally_coherent);
+    assert!(coherent.msl.contains("pf_coherent_store(p"));
+    assert!(!coherent.msl.contains("threadgroup_barrier("));
     for mode in 0..4 {
         let mut desc = tables_root(9).desc().clone();
         let Param::DescriptorTable(r) = &mut desc.parameters[1].kind else {
