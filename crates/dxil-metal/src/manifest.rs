@@ -1,11 +1,10 @@
-//! Shader manifest: a converter-independent record of the compile requests the game actually
-//! made (DXIL, root signatures, entry point, stage, options), so a later `dxil-metal prewarm
-//! --manifest` can warm exactly the cache keys the game will ask for, including material
-//! shaders that only exist at PSO-creation time.
+//! Record original shader requests independently of the chosen compiler. A
+//! later build can replay them for another target, including handles created
+//! without ever drawing. Use [`Manifest::input`] for the original bytes.
 //!
 //! Layout of a manifest directory:
 //! - `records.aw2m`: append-only records, each `u32 len | payload | u64 xxh64(payload)`;
-//!   a torn or corrupt tail is ignored on load.
+//!   development reads recover a valid prefix and strict reads reject damage.
 //! - `dxil/<xx>/<hash128>.dxil`: DXIL containers, content-addressed.
 //! - `inputs/<xx>/<hash128>.bin`: original non-DXBC stage inputs (v2 records).
 //! - `rs/<hash128>.rts0`: root signatures (canonical RTS0), keyed by
@@ -384,11 +383,9 @@ impl Manifest {
         out
     }
 
-    /// Merges and deduplicates one or more Tier-1 shader manifest directories into `dst_dir`,
-    /// copying only referenced valid DXIL and RTS0 blobs and writing `records.aw2m` atomically.
-    /// Resolves missing or corrupt blobs across all input manifests and returns an error if any
-    /// entry's required DXIL or root-signature blob cannot be resolved (never silently dropping
-    /// Tier-1 entries from an exported bundle).
+    /// Merge and deduplicate Tier-1 requests into `dst_dir`. Resolve each
+    /// referenced stage input and optional root signature across the source
+    /// directories. Fail if no valid copy exists. Write `records.aw2m` atomically.
     /// Returns `(entries_written, blobs_copied)`.
     pub fn export_portable(src_dirs: &[PathBuf], dst_dir: &Path) -> Result<(usize, usize), Error> {
         let mut manifests = Vec::with_capacity(src_dirs.len());
