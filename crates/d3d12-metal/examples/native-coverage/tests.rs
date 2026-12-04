@@ -23,6 +23,7 @@ use std::{
 };
 
 mod advanced;
+mod opengl;
 mod ray;
 mod sm13;
 
@@ -592,12 +593,17 @@ fn focused_validation_takes_only_full_record_keys_and_requires_success() {
     assert_eq!(r.exit_code(false), 4);
 }
 
-fn isolated_device_test(name: &str) -> bool {
+fn isolated_build_test(name: &str, target: Option<&str>) -> bool {
     if std::env::var_os("PORT_COVERAGE_TEST_CHILD").is_none() {
-        let status = isolated_command(&std::env::current_exe().unwrap())
+        let mut child = isolated_command(&std::env::current_exe().unwrap());
+        if let Some(target) = target {
+            child.env("PORT_SHADER_TARGET", target);
+        } else {
+            child.env_remove("PORT_SHADER_TARGET");
+        }
+        let status = child
             .env("PORT_COVERAGE_TEST_CHILD", "1")
             .env("MTL_DEBUG_LAYER", "1")
-            .env_remove("PORT_SHADER_TARGET")
             .args([
                 "--ignored",
                 "--exact",
@@ -614,9 +620,45 @@ fn isolated_device_test(name: &str) -> bool {
 }
 
 #[test]
+#[ignore = "requires Xcode Metal tools and the iOS SDK"]
+fn portable_cross_build_does_not_claim_device_execution() {
+    if !isolated_build_test(
+        "tests::portable_cross_build_does_not_claim_device_execution",
+        Some("ios-26.0"),
+    ) {
+        return;
+    }
+    let c = Capture::new();
+    let mut records = vec![
+        frame(&c.compute(false)),
+        frame(&c.render(false, false)),
+        frame(&sm13::pair(&c)),
+    ];
+    records.extend(opengl::recipes(&c).iter().map(frame));
+    c.write(&records);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Metallib, Ok(None));
+    r.print();
+    assert_eq!(r.exit_code(true), 0);
+    assert_eq!(r.target, "ios-26.0");
+    assert!(r.device.is_none() && r.device_variants.is_empty());
+    assert_eq!(r.summary.totals.metallibs, records.len());
+    for row in &r.recipes {
+        assert_eq!(row.linked_pso, Check::NotRun);
+        assert_eq!(row.dispatch, Check::NotRun);
+        assert!(row
+            .stages
+            .iter()
+            .all(|s| s.artifact_key.is_some() && s.metallib_hash.is_some()));
+    }
+}
+
+#[test]
 #[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
 fn focused_link_never_credits_an_unselected_variant() {
-    if !isolated_device_test("tests::focused_link_never_credits_an_unselected_variant") {
+    if !isolated_build_test(
+        "tests::focused_link_never_credits_an_unselected_variant",
+        None,
+    ) {
         return;
     }
     let c = Capture::new();
@@ -661,7 +703,7 @@ fn focused_link_never_credits_an_unselected_variant() {
 #[test]
 #[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
 fn strict_native_device_link() {
-    if !isolated_device_test("tests::strict_native_device_link") {
+    if !isolated_build_test("tests::strict_native_device_link", None) {
         return;
     }
     let c = Capture::new();
@@ -686,6 +728,7 @@ fn strict_native_device_link() {
     records.extend(advanced::recipes(&c).iter().map(frame));
     records.push(frame(&ray::linked(&c)));
     records.push(frame(&sm13::pair(&c)));
+    records.extend(opengl::recipes(&c).iter().map(frame));
     c.write(&records);
     let r = inspect(Input::load(&c.0).unwrap(), Phase::Link, Ok(None));
     r.print();
@@ -704,6 +747,13 @@ fn strict_native_device_link() {
         .map(|row| row.required_icb_states.len())
         .sum();
     assert_eq!(r.device_variants.len(), required);
+    assert_eq!(
+        r.device_variants
+            .iter()
+            .filter(|v| v.evidence == "opengl_program_and_device_build_counter")
+            .count(),
+        2
+    );
     assert_eq!(
         r.summary.compile_attempts,
         r.summary.distinct_requests as u64
@@ -727,6 +777,7 @@ fn strict_native_device_link() {
     assert_eq!(pipeline.stats().disk_hits, 0);
     assert!(!dxil_metal::converter_available());
     sm13::verify_device_pair(&c, &r, pipeline);
+    opengl::verify_device_programs(&c, pipeline, &r);
     let rs = RootSignature::new_deferred(root);
     let shader = pipeline
         .compile_stage(

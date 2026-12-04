@@ -1,8 +1,8 @@
 //! Original SM1–3 token pairs have no DXBC wrapper or root signature.
-//! The standalone stage identity includes the recorded optimization switch.
 use crate::{
-    report::{Blocker, Category, Check, Key, Phase, Recipe, Stage},
-    requests::{blob, Blobs},
+    portable::{self, Source},
+    report::{Blocker, Category, Key, Phase, Recipe, Stage},
+    requests::Blobs,
     validate::{check_linked, link_error, Validator},
 };
 use d3d12_metal::metal::sm13::link_prepared;
@@ -15,26 +15,13 @@ use dxil_metal::{
 };
 use std::sync::Arc;
 
-struct Source<'a> {
-    bytes: &'a [u8],
-    request: ManifestEntry,
-    optimize: bool,
-    translation: sm::Translation,
-}
-
-fn stage<'a>(
+fn translate(
     info: &mut Stage,
-    request: StageRequest,
+    bytes: &[u8],
     expected: ShaderStage,
-    blobs: &'a Blobs,
+    optimize: bool,
     mixed: Option<&str>,
-) -> Result<Source<'a>, Blocker> {
-    let optimize = request.optimize;
-    info.optimize = Some(optimize);
-    let entry = ManifestEntry::portable(ManifestKind::Sm13 { optimize }, request.hash, expected)
-        .map_err(|e| Blocker::compiler(Phase::Input, e))?;
-    info.request_key = Some(Key(entry.key));
-    let bytes = blob(blobs, request.hash)?;
+) -> Result<sm::Translation, Blocker> {
     info.mixed_stage_key = mixed.map(|fp| Key(sm::artifact_key(fp, bytes, expected, optimize)));
     if let Some(v) = sm::detect(bytes) {
         info.profile = Some(v.to_string());
@@ -59,52 +46,28 @@ fn stage<'a>(
             "missing native SM1–3 entry",
         ));
     }
-    info.expected_stage = Some(expected);
     info.producer = Some(ShaderProducer::NativeSm13.as_str());
     info.metal_entry = Some(t.entry_point.into());
     info.native_stage_key = Some(Key(t.stage_key(bytes)));
     info.msl_hash = Some(Key(hash128(t.msl.as_bytes())));
-    Ok(Source {
-        bytes,
-        request: entry,
-        optimize,
-        translation: t,
-    })
+    Ok(t)
 }
 
 fn build(
-    p: &ShaderPipeline,
+    pipe: &ShaderPipeline,
     info: &mut Stage,
-    source: &Source<'_>,
+    source: &Source<'_, sm::Translation>,
+    optimize: bool,
 ) -> Result<Arc<CompiledShader>, Blocker> {
-    let fail = |e| Blocker::compiler(Phase::Metallib, e).at(info.stage);
-    let (bytes, optimize, t) = (source.bytes, source.optimize, &source.translation);
-    let s = source.request.compile_portable(p, bytes).map_err(fail)?;
-    let mut metadata = s.sm13_metadata().map_err(fail)?.clone();
-    let fp = p.converter_fingerprint();
-    let hash = hash128(&s.metallib);
-    if !s.metallib.starts_with(b"MTLB")
-        || metadata
+    source.build(pipe, info, |s, fp| {
+        let mut meta = s.sm13_metadata()?.clone();
+        Ok(meta
             .build
             .take()
-            .is_none_or(|b| b.namespace != fp || b.library_hash != hash)
-        || metadata != t.metadata(bytes, optimize)
-        || s.key != sm::artifact_key(fp, bytes, t.version.stage, optimize)
-        || s.function_name != t.entry_point
-        || s.stage != t.version.stage
-        || s.reflection.stage != s.stage
-        || s.reflection.function_name != s.function_name
-    {
-        return Err(Blocker::new(
-            Category::Error,
-            Phase::Metallib,
-            "SM1–3 library differs from translated request",
-        )
-        .at(info.stage));
-    }
-    info.artifact_key = Some(Key(s.key));
-    info.metallib_hash = Some(Key(hash));
-    Ok(s)
+            .is_some_and(|b| b.namespace == fp && b.library_hash == hash128(&s.metallib))
+            && meta == source.translation.metadata(source.bytes, optimize)
+            && s.key == sm::artifact_key(fp, source.bytes, s.stage, optimize))
+    })
 }
 
 pub fn inspect(
@@ -114,32 +77,19 @@ pub fn inspect(
     validator: &mut Validator,
 ) -> Result<(), Blocker> {
     let mut probe = |name, request: StageRequest, expected| {
-        let mut info = Stage::new(name, Key(request.hash));
-        let result = stage(
-            &mut info,
-            request,
-            expected,
-            blobs,
-            validator.mixed.as_deref(),
-        );
-        info.blocker = result.as_ref().err().cloned().map(|b| b.at(name));
-        row.stages.push(info);
-        result
+        let optimize = request.optimize;
+        let entry =
+            ManifestEntry::portable(ManifestKind::Sm13 { optimize }, request.hash, expected)
+                .map_err(|e| Blocker::compiler(Phase::Input, e))?;
+        portable::stage(row, blobs, name, entry, |info, bytes| {
+            translate(info, bytes, expected, optimize, validator.mixed.as_deref())
+        })
     };
     let vs = probe("vs", state.vs, ShaderStage::Vertex);
     let ps = probe("ps", state.ps, ShaderStage::Fragment);
-    row.group_key = row.stage_group_key();
-    if let Some(b) = row.first_failure() {
-        row.inputs_verified = b.phase != Phase::Input;
-        if row.inputs_verified {
-            row.translation = Check::Failed;
-        }
-        return Err(b);
-    }
+    portable::check_inputs(row)?;
     let (vs, ps) = (vs?, ps?);
     let (v, p) = (&vs.translation, &ps.translation);
-    row.inputs_verified = true;
-    row.translation = Check::Failed;
     state.validate(v, p).map_err(|detail| {
         // The codec already validated fixed state. Bad linkage or a missing
         // input register is invalid. Draw limits include output and sampler shape.
@@ -159,12 +109,11 @@ pub fn inspect(
             detail,
         )
     })?;
-
     let Some(pipe) = validator.begin_build(row)? else {
         return Ok(());
     };
-    let vs = build(pipe, &mut row.stages[0], &vs)?;
-    let ps = build(pipe, &mut row.stages[1], &ps)?;
+    let vs = build(pipe, &mut row.stages[0], &vs, state.vs.optimize)?;
+    let ps = build(pipe, &mut row.stages[1], &ps, state.ps.optimize)?;
     if !validator.begin_link(row)? {
         return Ok(());
     }

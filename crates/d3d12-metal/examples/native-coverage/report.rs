@@ -1,7 +1,7 @@
 use crate::input::{Input, Wire};
 use dxil_metal::{
     hash::KeyHasher,
-    pso_manifest::{compute_keys_digest, KIND_RAYTRACING, KIND_SM13, RECORD_VERSION},
+    pso_manifest::{compute_keys_digest, KIND_OPENGL, KIND_RAYTRACING, KIND_SM13, RECORD_VERSION},
     Error,
 };
 use serde::Serialize;
@@ -221,6 +221,7 @@ impl Recipe {
         let kind = match (wire.version, wire.kind) {
             (Some(RECORD_VERSION), Some(KIND_RAYTRACING)) => "raytracing",
             (Some(RECORD_VERSION), Some(KIND_SM13)) => "sm13",
+            (Some(RECORD_VERSION), Some(KIND_OPENGL)) => "opengl",
             _ => "unknown",
         };
         Self {

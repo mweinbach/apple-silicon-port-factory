@@ -95,9 +95,24 @@ root signature, DXBC wrapper or separate shader manifest is required. Each
 The scanner inventories PSO recipes only. Standalone shader records in
 `records.aw2m` do not enter this denominator.
 
+OpenGL (kind 10) uses the original GLSL sources, including the recorded
+optimization switch on each stage. The report shows either `vs` and `fs`
+or a single `cs`. The `glsl_...` profile describes the original version
+directive. The shared translator decides support. The tool checks the
+complete program interface and fixed draw contract before crediting
+translation. These requests use the portable manifest key, the OpenGL
+stage key with an empty namespace in `native_stage_key`, and optionally
+the unfiltered mixed lookup in `mixed_stage_key`.
+
+The direct OpenGL compiler reports `naga` as its producer. Only this
+adapter accepts it. It requires the typed OpenGL binding metadata, original
+source identity, exact optimization flags and verified library provenance
+in the strict namespace. A generic Naga library cannot pass. OpenGL and
+SM1–3 records have no measured selection key.
+
 For DXBC and DXIL raster and compute, `device_variants[].evidence` identifies renderer
 lifecycle events. A memory hit needs a matching earlier build in this run.
-Two other paths bypass those events. Each requires exactly one new device
+Three other paths bypass those events. Each requires exactly one new device
 pipeline build and zero cache hits or failures during the isolated call.
 
 * `state_object_and_device_build_counter` checks the returned native ray
@@ -106,6 +121,9 @@ pipeline build and zero cache hits or failures during the isolated call.
   through `metal::sm13::link_prepared` and the renderer's draw descriptor.
   This proves a local device link. Sealed replay separately requires every
   persisted dependency. The scanner never activates or verifies a package.
+* `opengl_program_and_device_build_counter` uses `Program::link_prepared`
+  and the renderer's device key. It compares the returned layout and every
+  linked stage's metadata with the supplied libraries.
 
 ## Joining and comparing reports
 
@@ -222,10 +240,13 @@ MTL_DEBUG_LAYER=1 cargo test --locked -p d3d12-metal --example native-coverage -
 cargo check --locked -p d3d12-metal --lib --example native-coverage --target aarch64-apple-ios
 ```
 
-The ignored tests require a physical GPU and Xcode Metal tools. They link
+The ignored tests require Xcode Metal tools. The cross-build test builds
+iOS libraries from original legacy, raster, compute and OpenGL inputs and
+checks that no device work received credit. The two device tests need a
+physical Metal 4 GPU. They link
 project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
 depth-only pipeline, direct and amplified mesh pipelines, geometry,
-tessellation with and without geometry, a procedural ray state and an
-original SM2 token pair. They check both variants of lazy graphics and mesh
+tessellation with and without geometry, a procedural ray state, an
+original SM2 token pair and OpenGL draw and compute programs. They check both variants of lazy graphics and mesh
 ICB recipes, including reuse of an earlier build in the same process and
 restricted validation of one exact record.

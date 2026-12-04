@@ -207,6 +207,10 @@ impl Cache {
             .blob_hashes
             .iter()
             .try_for_each(|h| blob(blobs, h.0).map(|_| ()));
+        if let PsoRecipe::OpenGl { state } = recipe {
+            row.renderer_recipe_key = Some(row.portable_recipe_key);
+            return crate::opengl::inspect(row, state, blobs, validator);
+        }
         if let PsoRecipe::Sm13 { state } = recipe {
             row.renderer_recipe_key = Some(row.portable_recipe_key);
             return crate::sm13::inspect(row, state, blobs, validator);
