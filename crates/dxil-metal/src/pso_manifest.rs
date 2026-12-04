@@ -908,10 +908,15 @@ impl PortablePsoManifest {
     /// Reads and hash-verifies one content-addressed blob referenced by a recipe, refusing
     /// symlinked directories or non-regular files.
     pub fn read_blob(&self, hash: u128) -> Result<Vec<u8>, String> {
+        Self::read_blob_in(&self.dir, hash)
+    }
+
+    /// Same checked read for replayers that already hold the decoded records.
+    pub fn read_blob_in(dir: &Path, hash: u128) -> Result<Vec<u8>, String> {
         let hex = format!("{hash:032x}");
         let rel = PathBuf::from("blobs").join(&hex[..2]).join(format!("{hex}.bin"));
-        let p = self.dir.join(&rel);
-        let b = read_regular_file_nofollow(&self.dir, &rel)
+        let p = dir.join(&rel);
+        let b = read_regular_file_nofollow(dir, &rel)
             .map_err(|e| format!("{}: {e}", p.display()))?;
         if hash128(&b) != hash {
             return Err(format!("{}: blob hash mismatch", p.display()));

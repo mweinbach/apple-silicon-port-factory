@@ -25,6 +25,18 @@ pub struct Build {
     pub library_hash: u128,
 }
 
+impl Build {
+    /// Common part of a linked pair, including the checked deployment in
+    /// the SDK identity. The two stage libraries have separate digests.
+    pub fn profile_key(&self) -> u128 {
+        KeyHasher::new("port-factory/sm13-build/v1")
+            .bytes(self.namespace.as_bytes())
+            .bytes(self.compiler.as_bytes())
+            .bytes(self.toolchain.as_bytes())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageMetadata {
     pub original_hash: u128,
@@ -133,7 +145,10 @@ pub(crate) fn compile_for_namespace(
     let target = tools.target().ok_or_else(|| {
         Error::InvalidInput("SM1–3 requires an explicit Metal deployment target".into())
     })?;
-    if target.msl.std_version != "metal4.0" || target.msl.rtz_fp_conversion {
+    if target.msl.std_version != "metal4.0"
+        || target.msl.rtz_fp_conversion
+        || target.msl.naga_lang_version != (4, 0)
+    {
         return Err(Error::Unsupported(
             "SM1–3 requires the Metal 4.0 safe math profile".into(),
         ));
@@ -216,6 +231,15 @@ impl CompiledShader {
         Ok(&self.sm13_metadata()?.translation)
     }
 
+    pub fn sm13_build(&self) -> Result<&Build, Error> {
+        self.sm13_metadata()?.build.as_ref().ok_or_else(|| {
+            Error::Io(format!(
+                "SM1–3 shader {:032x} has no build evidence",
+                self.key
+            ))
+        })
+    }
+
     /// Check the self-contained record even when opening an individual .aw2s
     /// outside a cache. Installation additionally checks the requested namespace
     /// and the player checks the deployment against its actual OS.
@@ -227,7 +251,10 @@ impl CompiledShader {
                 self.key
             ))
         };
-        let build = meta.build.as_ref().ok_or_else(|| bad("build evidence"))?;
+        let build = self.sm13_build()?;
+        if !build.target.matches_offline_identity(&build.toolchain) {
+            return Err(bad("toolchain deployment"));
+        }
         let policy =
             CompilerPolicy::from_namespace(&build.namespace).ok_or_else(|| bad("namespace"))?;
         if policy == CompilerPolicy::Native
