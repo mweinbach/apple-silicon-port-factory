@@ -3,6 +3,8 @@ use crate::{CacheConfig, StageInfo};
 use fixtures::*;
 
 mod fixtures;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod gpu;
 
 fn translate_test(
     source: ShaderSource<'_>,
@@ -455,4 +457,54 @@ fn library_keys_and_disk_replay_match_without_tools() {
             cached.key
         )
     });
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and both iOS 26.0 or newer SDKs"]
+fn cross_compile_frontends() {
+    let compute = bytes(&compute_spirv());
+    let graphics = bytes(&graphics_spirv());
+    for (target, platform) in [
+        (MetalTarget::ios(26, 0), 0x82),
+        (MetalTarget::ios_simulator(26, 0), 0x87),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for (source, entry) in [
+            (ShaderSource::Spirv(&compute), "main"),
+            (ShaderSource::Spirv(&graphics), "vs"),
+            (ShaderSource::Spirv(&graphics), "fs"),
+            (ShaderSource::Wgsl(COMPUTE), "main"),
+            (ShaderSource::Wgsl(GRAPHICS), "vs"),
+            (ShaderSource::Wgsl(GRAPHICS), "fs"),
+            (
+                ShaderSource::Glsl {
+                    source: GLSL_COMPUTE,
+                    stage: ShaderStage::Compute,
+                },
+                "main",
+            ),
+            (
+                ShaderSource::Glsl {
+                    source: GLSL_VERTEX,
+                    stage: ShaderStage::Vertex,
+                },
+                "main",
+            ),
+            (
+                ShaderSource::Glsl {
+                    source: GLSL_FRAGMENT,
+                    stage: ShaderStage::Fragment,
+                },
+                "main",
+            ),
+        ] {
+            let (lib, translated) = compile(source, &selected(entry), &tools).unwrap();
+            assert_eq!(&lib.metallib[11..16], &[platform, 26, 0, 0, 0]);
+            assert_eq!(lib.key, translated.key(&tools).unwrap());
+            assert_eq!(
+                lib.function_name,
+                translated.translation().metal_function_name
+            );
+        }
+    }
 }
