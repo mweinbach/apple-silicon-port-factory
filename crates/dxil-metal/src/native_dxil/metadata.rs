@@ -156,14 +156,21 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::Structured { stride }
                 }
-                2 => {
+                2 | 4 | 5 | 7 | 9 => {
                     let component = u(&props
                         .remove(&0)
                         .ok_or_else(|| invalid("missing texture component type"))?)?;
                     if !matches!(component, 4 | 5 | 9 | 13 | 14) {
                         return Err(unsupported(format!("texture component {component}")));
                     }
-                    Kind::Texture2d { component }
+                    match shape {
+                        2 => Kind::Texture2d { component },
+                        4 => Kind::Texture3d { component },
+                        7 => Kind::Texture2dArray { component },
+                        5 if class == Class::Srv => Kind::TextureCube { component },
+                        9 if class == Class::Srv => Kind::TextureCubeArray { component },
+                        _ => return Err(invalid("cube UAV")),
+                    }
                 }
                 _ => return Err(unsupported(format!("resource kind {shape}"))),
             },
@@ -242,6 +249,7 @@ impl<'a> Metadata<'a> {
         let mut flags = 0;
         if let Some(id) = props.remove(&0) {
             flags = ir.bits(self.value(id)?)?;
+            ir.disable_optimizations = flags & 1 != 0;
             // Disable optimizations/refactoring, raw buffers, all bound, additional
             // typed UAV formats, 64 UAVs, native layout and no-alias permission.
             let known = 3
