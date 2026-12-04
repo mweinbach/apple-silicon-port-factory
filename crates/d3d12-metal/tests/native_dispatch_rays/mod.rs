@@ -1,5 +1,6 @@
 //! Original DXIL, two BLASes and a translated, masked TLAS. The expected
 //! words below come from the analytic triangle/plane geometry and HLSL.
+mod controls;
 mod distance;
 use super::*;
 use d3d12_metal::metal::{
@@ -438,6 +439,25 @@ impl Harness {
         *self.0.shader_identifier(name).unwrap().as_bytes()
     }
 
+    fn bind(
+        &self,
+        alloc: &CommandAllocator,
+        list: &mut CommandList,
+        tables: &Tables,
+        out: &Buffer,
+        case: Case,
+    ) -> Result<(), String> {
+        list.begin(alloc)?;
+        list.set_raytracing_pipeline(self.0.clone());
+        list.set_descriptor_heaps(tables.heap.gpu_base, 0);
+        list.compute_root
+            .set_root_signature(self.0.desc.global_rs.clone().unwrap())?;
+        list.compute_root.set_table(0, tables.heap.gpu_base)?;
+        list.compute_root.set_descriptor(1, out.gpuAddress())?;
+        list.compute_root.set_constants(2, 0, &case.globals())?;
+        Ok(())
+    }
+
     fn dispatch(
         &self,
         alloc: &CommandAllocator,
@@ -450,18 +470,11 @@ impl Harness {
         let out = shared(&[0xcc; 16 * (LANES + 1)]);
         let mut dr = Tables::ranges(sbt.gpuAddress());
         edit(&mut dr);
-        list.begin(alloc)?;
-        list.set_raytracing_pipeline(self.0.clone());
-        list.set_descriptor_heaps(tables.heap.gpu_base, 0);
-        list.compute_root
-            .set_root_signature(self.0.desc.global_rs.clone().unwrap())?;
-        list.compute_root.set_table(0, tables.heap.gpu_base)?;
-        list.compute_root.set_descriptor(1, out.gpuAddress())?;
-        list.compute_root.set_constants(2, 0, &case.globals())?;
+        self.bind(alloc, list, tables, &out, case)?;
         list.dispatch_rays(&dr)?;
         submit_and_wait(list);
+        self.0.check_dispatch_status()?;
         unsafe {
-            self.0.check_dispatch_status()?;
             Ok(std::slice::from_raw_parts(out.contents().as_ptr().cast(), LANES + 1).to_vec())
         }
     }

@@ -1,6 +1,10 @@
 //! Only native-capable processes need the additional creation facts. The ordinary
 //! barrier registry stores movable resource identity keys, which cannot be
 //! dereferenced to acquire ownership at submit time.
+// Keep access to the private registry and pins scoped to this module.
+#[path = "ray.rs"]
+mod ray;
+pub(super) use ray::admit_rays;
 use super::views::View;
 use crate::metal::{
     descriptor::heap_kind,

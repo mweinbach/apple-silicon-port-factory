@@ -2319,9 +2319,13 @@ impl CommandList {
             {
                 return Err("native DispatchRays has global bindings without a global root".into());
             }
-            let mut ring = ring.lock().unwrap();
-            let (address, pending) = native.status.begin(&mut ring, so.clone())?;
-            ring.rt_dispatches.push(pending);
+            // SBT contents (including addresses) can come from GPU writes.
+            // Pin the ranges at submission and check live records in the kernel.
+            self.barrier();
+            let (address, check) = native.status.begin(
+                &mut ring.lock().unwrap(), so.clone(), *desc, native.local_addresses, self.heaps[0],
+            )?;
+            self.native_checks.get_or_insert_with(Default::default).rays.push(check);
             address
         } else {
             0
@@ -2334,7 +2338,7 @@ impl CommandList {
             smp_desc_heap: self.heaps[1],
             visible_function_table: rt.vft_gpu_id,
             intersection_function_table: rt.ift_gpu_id,
-            // This reserved reference ABI slot points at the native fault word.
+            // This reserved reference ABI slot points at the native admission record.
             intersection_function_tables: fault,
         };
         let arg_va = ring.lock().unwrap().upload(arg.as_bytes(), 256)?;

@@ -70,10 +70,23 @@ impl Link {
 
     pub(crate) fn build(
         &self,
+        desc: &super::StateObjectDesc,
         cache: &PipelineCache,
     ) -> Result<(RaytracingPipeline, HashMap<String, ShaderIdentifier>), String> {
         let key = self.key();
         let (pso, libraries) = self.load_pipeline(cache, key)?;
+        // This is intentionally a superset derived from recipe roots so
+        // cache-only hits need no DXIL inspection. Constants need no directory.
+        let local_addresses = desc
+            .default_local_rs
+            .iter()
+            .chain(desc.export_local_rs.values())
+            .any(|rs| {
+                rs.desc()
+                    .parameters
+                    .iter()
+                    .any(|p| !matches!(p.kind, dxil_metal::RootParameterKind::Constants { .. }))
+            });
         let state = RaytracingPipeline {
             recipe_key: self.recipe_key,
             cache_key: key,
@@ -87,6 +100,7 @@ impl Link {
             vft_gpu_id: 0,
             ift_gpu_id: 0,
             native: Some(Runtime {
+                local_addresses,
                 shader: self.shader.clone(),
                 status: Arc::default(),
             }),
@@ -96,6 +110,7 @@ impl Link {
 }
 
 pub(crate) struct Runtime {
+    pub(crate) local_addresses: bool,
     pub(crate) shader: Arc<CompiledShader>,
     pub(crate) status: Arc<Status>,
 }

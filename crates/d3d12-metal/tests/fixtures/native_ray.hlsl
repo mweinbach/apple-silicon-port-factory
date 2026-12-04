@@ -106,3 +106,8 @@ void Procedural(inout Payload p, in Attr a) {
     p.aux ^= uint(ObjectToWorld3x4()[2][3] - WorldToObject3x4()[0][3]) << 28;
     p.aux ^= RayFlags();
 }
+
+// A valid export with a larger callable ABI. Routing the launcher's two-word
+// Args to it must fault before this store can touch the caller's next word.
+[shader("callable")]
+void Wide(inout Payload p) { p.aux = 0xabcdef01; }
