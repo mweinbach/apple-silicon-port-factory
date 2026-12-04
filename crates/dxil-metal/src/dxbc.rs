@@ -4,6 +4,9 @@
 use crate::hash::dxbc_checksum;
 use crate::Error;
 
+mod declarations;
+pub use declarations::LegacyDeclarations;
+
 pub const FOURCC_DXIL: [u8; 4] = *b"DXIL";
 pub const FOURCC_RTS0: [u8; 4] = *b"RTS0";
 pub const FOURCC_SFI0: [u8; 4] = *b"SFI0";
@@ -187,10 +190,26 @@ impl<'a> Container<'a> {
         self.part(FOURCC_RDAT).and_then(parse_rdat_functions).unwrap_or_default()
     }
 
-    /// Every resource binding the shader declares: PSV0 for regular shaders, the RDAT resource
-    /// table for libraries.
+    /// Register ranges and kinds from the original program. A missing or unreadable
+    /// declaration list is unknown. Only a successfully read empty list means no bindings.
+    /// Unlike `psv_resources`, this also works on FXC containers without PSV0 or RDEF.
+    pub fn declared_resources(&self) -> Option<Vec<PsvResource>> {
+        if self.is_sm4_bytecode() {
+            return self.legacy_declarations().ok().map(|d| d.resources);
+        }
+        let resources = self.psv_resources()?;
+        resources.iter().all(|r| (1..=9).contains(&r.res_type) && r.lower_bound <= r.upper_bound)
+            .then_some(resources)
+    }
+
+    /// Every resource binding the shader declares, from SHDR/SHEX, PSV0 or library RDAT.
     pub fn resource_bindings(&self) -> Option<Vec<ResourceBinding>> {
-        if let Some(psv) = self.psv_resources() {
+        let bindings = if self.is_sm4_bytecode() {
+            Some(self.legacy_declarations().ok()?.resources)
+        } else {
+            self.psv_resources()
+        };
+        if let Some(psv) = bindings {
             return Some(
                 psv.iter()
                     .filter_map(|r| {
@@ -412,7 +431,7 @@ fn parse_rdat_functions(r: &[u8]) -> Option<Vec<LibraryFunction>> {
         .collect()
 }
 
-/// A resource binding range, from PSV0 or RDAT.
+/// A resource binding range from SHDR/SHEX, PSV0 or RDAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceBinding {
     /// `D3D12_DESCRIPTOR_RANGE_TYPE`: 0 SRV, 1 UAV, 2 CBV, 3 sampler.
@@ -423,7 +442,7 @@ pub struct ResourceBinding {
     pub upper_bound: u32,
 }
 
-/// One `PSVResourceBindInfo0` entry.
+/// One PSV binding or an equivalent original token declaration in the same units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PsvResource {
     /// `PSVResourceType`: 1 sampler, 2 CBV, 3-5 SRV (typed/raw/structured),
