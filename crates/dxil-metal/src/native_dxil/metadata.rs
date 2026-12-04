@@ -129,12 +129,15 @@ impl<'a> Metadata<'a> {
             return Err(invalid("short dx.resources record"));
         };
         let u = |x: &u64| self.uint(ir, *x);
-        if u(count)? != 1 {
-            return Err(unsupported(format!(
-                "{class:?} descriptor array of length {}",
-                u(count)?
-            )));
+        for field in [id, space, register, count] {
+            if ir.ty(self.value(*field)?)? != UINT {
+                return Err(invalid(
+                    "resource id, space, register and count must be i32",
+                ));
+            }
         }
+        let register = u(register)?;
+        let upper = super::arrays::upper(register, u(count)?)?;
         let shape = u(shape)?;
         let extra = match (class, rest) {
             (Class::Cbv | Class::Sampler, [props]) => props,
@@ -159,12 +162,6 @@ impl<'a> Metadata<'a> {
             Class::Sampler if shape == 0 => Kind::Sampler,
             Class::Sampler => return Err(unsupported(format!("sampler kind {shape}"))),
             _ => match shape {
-                10 => {
-                    let component = u(&props
-                        .remove(&0)
-                        .ok_or_else(|| invalid("missing typed buffer component type"))?)?;
-                    super::typed_buffer::kind(component)?
-                }
                 11 => Kind::Raw,
                 16 => {
                     if class != Class::Srv {
@@ -178,30 +175,12 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::AccelerationStructure
                 }
-                12 => {
-                    let stride = u(&props
-                        .remove(&1)
-                        .ok_or_else(|| invalid("missing structure stride"))?)?;
-                    if !(4..=2048).contains(&stride) || stride % 4 != 0 {
-                        return Err(unsupported(format!("structure stride {stride}")));
-                    }
-                    Kind::Structured { stride }
-                }
-                2 | 4 | 5 | 7 | 9 => {
-                    let component = u(&props
-                        .remove(&0)
-                        .ok_or_else(|| invalid("missing texture component type"))?)?;
-                    if !matches!(component, 4 | 5 | 9 | 13 | 14) {
-                        return Err(unsupported(format!("texture component {component}")));
-                    }
-                    match shape {
-                        2 => Kind::Texture2d { component },
-                        4 => Kind::Texture3d { component },
-                        7 => Kind::Texture2dArray { component },
-                        5 if class == Class::Srv => Kind::TextureCube { component },
-                        9 if class == Class::Srv => Kind::TextureCubeArray { component },
-                        _ => return Err(invalid("cube UAV")),
-                    }
+                2 | 4 | 5 | 7 | 9 | 10 | 12 => {
+                    let property = if shape == 12 { 1 } else { 0 };
+                    let detail = props
+                        .remove(&property)
+                        .ok_or_else(|| invalid("missing component type or structure stride"))?;
+                    super::arrays::view_kind(class, shape, u(&detail)?)?
                 }
                 _ => return Err(unsupported(format!("resource kind {shape}"))),
             },
@@ -216,7 +195,8 @@ impl<'a> Metadata<'a> {
             class,
             id: u(id)?,
             space: u(space)?,
-            register: u(register)?,
+            register,
+            upper,
             name: self.string(*name)?,
             kind,
         })
@@ -234,22 +214,31 @@ impl<'a> Metadata<'a> {
             return Err(invalid("expected four resource classes"));
         }
         let mut ids = BTreeSet::new();
-        let mut slots = BTreeSet::new();
+        let mut slots = BTreeMap::new();
         let mut result = Vec::new();
         for (n, &list) in classes.iter().enumerate().filter(|(_, id)| **id != 0) {
             let class = Class::from_raw(n as u32).unwrap();
             for &node in self.node(list)? {
                 let r = self.resource(ir, class, node)?;
-                if !ids.insert((n, r.id)) || !slots.insert((n, r.space, r.register)) {
+                if !ids.insert((n, r.id))
+                    || slots.insert((n, r.space, r.register), r.upper).is_some()
+                {
                     return Err(invalid("duplicate resource id or register"));
                 }
                 result.push(r);
             }
         }
+        let mut previous = None;
+        for ((class, space, register), upper) in slots {
+            if previous.is_some_and(|(c, s, end)| class == c && space == s && register <= end) {
+                return Err(invalid("overlapping descriptor register ranges"));
+            }
+            previous = Some((class, space, upper));
+        }
         Ok(result)
     }
 
-    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<()> {
+    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<u64> {
         let &[model, major, minor] = self.node(self.named("dx.shaderModel")?)? else {
             return Err(invalid("bad !dx.shaderModel"));
         };
@@ -292,6 +281,7 @@ impl<'a> Metadata<'a> {
                 | (1 << 15)
                 | (1 << 23)
                 | (1 << 33)
+                | super::arrays::SHADER_FLAGS
                 | super::wave::SHADER_FLAG
                 | super::graphics::shader_flags(profile.kind)
                 | super::mesh::shader_flags(profile.kind);
@@ -327,7 +317,7 @@ impl<'a> Metadata<'a> {
                 props.keys()
             )));
         }
-        Ok(())
+        Ok(flags)
     }
 
     fn numthreads(&self, ir: &mut Shader, props: &mut BTreeMap<u32, u64>) -> Result<()> {
@@ -362,7 +352,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         (None, None) => (5, 0),
         _ => return Err(invalid("multiple stage interfaces")),
     };
-    let mut known = 0x808 | features | super::wave::FEATURE;
+    let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES;
     if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
         known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
     }
@@ -420,7 +410,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
                 p.res_type == ty
                     && p.space == r.space
                     && p.lower_bound == r.register
-                    && p.upper_bound == r.register
+                    && p.upper_bound == r.upper
                     && (p.kind == 0 || p.kind == r.kind.dxil())
             })
             .ok_or_else(|| invalid(format!("PSV0 disagrees with {r:?}")))?;

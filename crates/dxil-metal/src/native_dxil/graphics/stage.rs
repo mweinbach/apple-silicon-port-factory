@@ -84,6 +84,7 @@ impl Interface {
             writeln!(s, "struct PFInput {{\n{input}}};").unwrap();
             args.push("PFInput pf_in [[stage_in]]".to_string());
         }
+        args.extend(super::super::arrays::parameters(plan));
         if !ir.resources.is_empty() {
             args.push(format!(
                 "constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]]"
