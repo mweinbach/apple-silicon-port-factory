@@ -5,7 +5,7 @@ use dxil_metal::formats::{
     convert_raw_shader_to_metal, detect_shader_format, RawShaderConversion, ShaderFormatId,
 };
 use dxil_metal::{pe::extract_pe_shaders, spirv_metal::extract_pe_spirv_shaders};
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, fs, io::Write, path::Path};
 
 pub struct ShaderInput {
     /// Original bytes of the selected shader, before any wrapping or translation.
@@ -57,57 +57,68 @@ pub fn read_shader_input(input: &Path, offset: Option<usize>) -> Result<ShaderIn
     )
 }
 
-/// Check all destinations before writing any payload. In particular a missing
-/// MSL result or an aliased sidecar must never overwrite the user's source.
+#[cfg(unix)]
+fn identity(file: &fs::File, _: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &fs::File, path: &Path) -> Result<std::path::PathBuf> {
+    Ok(path.canonicalize()?)
+}
+
+/// Open every destination before truncating anything. On a case-insensitive
+/// volume two new names can refer to the same file even if neither existed.
 pub fn write_shader_outputs(inputs: &[&Path], outputs: &[(&Path, &[u8])]) -> Result<()> {
-    let mut used = HashSet::new();
-    #[cfg(unix)]
-    let mut ids = HashSet::new();
-    #[cfg(unix)]
-    let mut remember = |file: &Path| -> Result<bool> {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        Ok(ids.insert((meta.dev(), meta.ino())))
-    };
-    for input in inputs {
-        used.insert(input.canonicalize()?);
-        #[cfg(unix)]
-        remember(input)?;
+    if outputs.is_empty() {
+        return Ok(());
     }
-    for (file, _) in outputs {
-        let parent = file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        let name = file.file_name().context("expected an output filename")?;
-        let dest = if file.exists() {
-            if !file.is_file() {
-                bail!("expected an output file at {}", file.display());
+    let mut used = HashSet::new();
+    for input in inputs {
+        used.insert(identity(&fs::File::open(input)?, input)?);
+    }
+    let mut created = Vec::new();
+    let opened = outputs
+        .iter()
+        .map(|&(path, _)| -> Result<_> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
             }
-            #[cfg(unix)]
-            if !remember(file)? {
+            let file = if path.try_exists()? {
+                if !path.is_file() {
+                    bail!("expected an output file at {}", path.display());
+                }
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .with_context(|| format!("open {}", path.display()))?
+            } else {
+                let file = fs::File::create_new(path)
+                    .with_context(|| format!("create {}", path.display()))?;
+                created.push(path);
+                file
+            };
+            if !used.insert(identity(&file, path)?) {
                 bail!(
                     "shader output aliases an input or another output: {}",
-                    file.display()
+                    path.display()
                 );
             }
-            file.canonicalize()?
-        } else {
-            if file.is_symlink() {
-                bail!("dangling output symlink at {}", file.display());
+            Ok(file)
+        })
+        .collect::<Result<Vec<_>>>()
+        .inspect_err(|_| {
+            for path in created {
+                let _ = fs::remove_file(path);
             }
-            parent.canonicalize()?.join(name)
-        };
-        if !used.insert(dest) {
-            bail!(
-                "shader output aliases an input or another output: {}",
-                file.display()
-            );
-        }
-    }
-    for (file, data) in outputs {
-        fs::write(file, data).with_context(|| format!("write {}", file.display()))?;
+        })?;
+    for (mut file, (path, data)) in opened.into_iter().zip(outputs) {
+        file.set_len(0)
+            .and_then(|()| file.write_all(data))
+            .with_context(|| format!("write {}", path.display()))?;
     }
     Ok(())
 }
