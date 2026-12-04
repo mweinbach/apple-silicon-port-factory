@@ -80,20 +80,9 @@ fn typed(q: &Queue, cs: &[u8], format: u32, first: u32) {
     );
     put(&heap, 0, wrong);
     rejected(q, &list, "typed interlocked");
-    let denied = Resource::new_committed_default(
-        &ResourceDesc {
-            Flags: 0,
-            ..cells.desc
-        },
-        &HeapProperties {
-            Type: heap_type::UPLOAD,
-            ..Default::default()
-        },
-        "missing UAV permission",
-    )
-    .unwrap();
+    let denied = buffer_with_flags(&init, 0);
     put(&heap, 0, uav(&denied, &[format, 1, first, 0, 12]));
-    rejected(q, &list, "writable R32");
+    rejected(q, &list, "ALLOW_UNORDERED_ACCESS");
     put(&heap, 0, good);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();

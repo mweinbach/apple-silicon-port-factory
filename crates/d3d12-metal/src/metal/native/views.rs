@@ -46,7 +46,6 @@ pub(super) enum View {
     Typed {
         dxgi: u32,
         bytes: u64,
-        allow_uav: bool,
     },
     Texture {
         ty: Texture,
@@ -105,7 +104,6 @@ pub(in crate::metal) fn note_buffer(
                 View::Typed {
                     dxgi,
                     bytes: u64::from(count) * unit,
-                    allow_uav: r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0,
                 },
                 unit,
             )

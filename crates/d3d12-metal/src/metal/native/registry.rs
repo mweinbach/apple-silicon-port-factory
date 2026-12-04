@@ -9,6 +9,7 @@ use crate::metal::{
     resource::{MtlBuffer, MtlTexture, Resource},
     view_pool::{self, PoolSlot},
 };
+use crate::types::resource_flags;
 use dxil_metal::{
     runtime::DescriptorTableEntry as Slot, CompilerPolicy, DescriptorRangeType as Class,
 };
@@ -43,6 +44,7 @@ pub(in crate::metal) fn enabled() -> bool {
 pub(in crate::metal) struct Resident {
     allocation: Retained<ProtocolObject<dyn MTLAllocation>>,
     explicit: bool,
+    flags: u32,
     _parent: Option<Arc<Heap>>,
     alias: Option<Arc<AtomicBool>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
@@ -99,8 +101,9 @@ pub(super) struct Registry {
     pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
 }
 
+static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();
+
 pub(super) fn registry() -> &'static RwLock<Registry> {
-    static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();
     LIVE.get_or_init(Default::default)
 }
 
@@ -111,6 +114,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
     let owner = Arc::new(Resident {
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: true,
+        flags: 0,
         _parent: None,
         alias: None,
         retired: OnceLock::new(),
@@ -128,10 +132,10 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
 
 /// True if the native lease handles removal from the residency set.
 pub(in crate::metal) fn unregister_heap(base: u64) -> bool {
-    if !enabled() {
-        return false;
-    }
-    let heap = registry().write().unwrap().heaps.remove(&base);
+    // A registered heap may be released outside the scope that enabled
+    // tracking. Its actual registration determines who owns residency.
+    let Some(live) = LIVE.get() else { return false };
+    let heap = live.write().unwrap().heaps.remove(&base);
     heap.is_some()
 }
 
@@ -155,6 +159,7 @@ impl Registration {
         let owner = Arc::new(Resident {
             allocation: r.allocation().retain(),
             explicit,
+            flags: r.desc.Flags,
             _parent: r.placed_in.clone(),
             alias,
             retired: OnceLock::new(),
@@ -276,10 +281,16 @@ impl Registry {
     }
 
     pub(super) fn buffer(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<(), String> {
-        self.buffer_end(va, bytes, keep).map(|_| ())
+        self.buffer_end(va, bytes, None, keep).map(|_| ())
     }
 
-    pub(super) fn buffer_end(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<u64, String> {
+    pub(super) fn buffer_end(
+        &self,
+        va: u64,
+        bytes: u64,
+        class: Option<Class>,
+        keep: &mut Pins,
+    ) -> Result<u64, String> {
         let (&start, bufs) = self
             .buffers
             .range(..=va)
@@ -292,6 +303,15 @@ impl Registry {
             return Err(format!(
                 "buffer range {va:#x} + {bytes} is outside a live allocation"
             ));
+        }
+        match class {
+            Some(Class::Uav) if owner.flags & resource_flags::ALLOW_UNORDERED_ACCESS == 0 => {
+                return Err("buffer lacks ALLOW_UNORDERED_ACCESS".into())
+            }
+            Some(Class::Srv) if owner.flags & resource_flags::DENY_SHADER_RESOURCE != 0 => {
+                return Err("buffer has DENY_SHADER_RESOURCE".into())
+            }
+            _ => {}
         }
         owner.pin(keep)?;
         start

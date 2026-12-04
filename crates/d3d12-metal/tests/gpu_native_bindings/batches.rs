@@ -28,7 +28,9 @@ pub(super) fn run(q: &Queue) {
         list.compute_root.set_descriptor(0, src.gpu_va).unwrap();
         list.compute_root.set_descriptor(1, out.gpu_va).unwrap();
     };
+    let denied = buffer_with_flags(&[0; 8], resource_flags::DENY_SHADER_RESOURCE);
     for (va, why) in [
+        (denied.gpu_va, "DENY_SHADER_RESOURCE"),
         (0, "null"),
         (src.gpu_va + 1, "misaligned"),
         (src.gpu_va + src.desc.Width - 2, "misaligned"),

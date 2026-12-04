@@ -62,8 +62,10 @@ General D3D closed-list replay would require re-encoding the whole command strea
 * The compiler checks the final bytes, including the null encoding and typed
   software format. A null resource needs no residency. A sampler must be real.
   The renderer checks table alignment, heap kind, extent, buffer backing, exact
-  stride and format, and the texture type, usage and subresource range. Native
-  hardware texture buffers can have an exact physical width even when the
+  stride and format, and the texture type, usage and subresource range.
+  Root and table UAVs require `ALLOW_UNORDERED_ACCESS`. Ordinary buffer and
+  texture SRVs respect `DENY_SHADER_RESOURCE`. Hardware texture buffers can
+  have an exact physical width even when the
   auxiliary 32-bit byte count saturates. A shorter encoded raw or software
   range cannot stand in for a longer requested view.
 * The 24 bytes omit some creation facts. Use the renderer's view constructors.
@@ -103,8 +105,9 @@ General D3D closed-list replay would require re-encoding the whole command strea
   for subviews so the compiler can check the exact ID, type, format, swizzle,
   device and usage at submission. Translation and coverage can therefore
   include texture atomics before the live views exist. Array and volume views
-  must describe the represented slices and the full selected mip depth. Overlap checks compare
-  the actual mip and slice ranges within one operation, across all its stages.
+  must describe the represented slices and the full selected mip depth.
+  Overlap checks compare actual mip and slice ranges across all stages of
+  one operation.
 * Unproved view encodings, overlaps of placed resources, counter descriptors,
   nonzero resource LOD clamps, unsupported sampler modes,
   partial 3D UAV depth ranges and unsupported typed access are declined. The
@@ -117,7 +120,7 @@ Run on a physical Metal 4 Mac with the offline Metal tools installed.
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1
 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
-PORT_TEXTURE_VIEW_POOL=0 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
+PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
 ```
 
 The test uses project shaders, private temporary caches and two fresh processes.
@@ -133,8 +136,21 @@ visibility, null reads and writes, indexed ranges, and release of a texture and
 both heaps behind a real queue wait. Additional cases exercise comparison and
 gradient reads, word atomics through overlapping roots and views, typed
 atomics with protected suffixes, placed texture mips and array and volume atomics.
-For independent Windows typed-buffer
-comparisons see [the buffer view tests](TYPED_BUFFER_VIEWS.md).
+For independent Windows typed-buffer comparisons see
+[the buffer view tests](TYPED_BUFFER_VIEWS.md).
+
+The compiler also tests the texture contract directly, including a fresh
+cache reader and independent reference kernels. The reference test requires
+Metal Shader Converter.
+
+```sh
+export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/contract-shaders" PORT_SHADER_CACHE_FALLBACK=0
+export PORT_PSO_CACHE="$CARGO_TARGET_DIR/contract-psos"
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- texture_atomics_require_live_view_proof_even_for_write_only_source --test-threads=1
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- --ignored dispatch_cached_memory dispatch_texture_atomics_native dispatch_texture_atomics_reference --test-threads=1
+PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess PORT_TEST_STRICT_WARP=1 \
+  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_buffer_views -- dxil_typed_views_read_and_write_the_declared_range --test-threads=1
+```
 
 ### External compute recipes
 
