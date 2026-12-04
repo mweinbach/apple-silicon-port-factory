@@ -2,6 +2,10 @@
 //! The original signatures describe register packing and IA semantics. Metal still
 //! links the actual functions, including their user attributes and interpolation.
 
+mod fragment;
+
+pub use fragment::{preflight_native_fragment, NativeFragment};
+
 use super::{
     prepare::Fetch, GraphicsDesc, MAX_RENDER_TARGETS, MAX_VERTEX_ATTRIBUTES, MAX_VERTEX_SLOTS,
 };
@@ -44,14 +48,7 @@ impl From<NativeGraphicsError> for dxil_metal::Error {
 /// either stage translates. The importer checks instructions, interpolation and bindings.
 /// Live creation separately checks device capabilities and non-portable encoder state.
 pub fn preflight_native_graphics(d: &GraphicsDesc<'_>) -> Result<(), NativeGraphicsError> {
-    let (blend, _, _) = super::resolve_render_targets_and_blend_with(
-        &d.blend,
-        &d.rtv_formats,
-        d.sample_count,
-        true,
-        |n| n.is_power_of_two() && n <= 32,
-    )
-    .map_err(NativeGraphicsError::Invalid)?;
+    let blend = fragment::portable_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
     inspect(d, &blend).map(drop)
 }
 
@@ -86,6 +83,13 @@ fn position(p: &Param<'_>) -> bool {
 struct Limits(Option<String>);
 
 impl Limits {
+    fn finish<T>(self, value: T) -> Result<T, NativeGraphicsError> {
+        match self.0 {
+            Some(reason) => Err(NativeGraphicsError::Unsupported(reason)),
+            None => Ok(value),
+        }
+    }
+
     fn decline(&mut self, reason: impl Into<String>) {
         self.0.get_or_insert_with(|| reason.into());
     }
@@ -317,92 +321,10 @@ fn vertex_inputs(
     Ok(bindings)
 }
 
-#[derive(Default)]
-struct Targets {
-    colors: u8,
-    integers: u8,
-}
-
-fn fragment_outputs(
-    d: &GraphicsDesc<'_>,
-    outputs: &[Param<'_>],
-    limits: &mut Limits,
-) -> Result<Targets, String> {
-    let mut targets = Targets::default();
-    for p in outputs {
-        if p.matches("SV_Depth", 0)
-            && matches!(p.system_value_type, 0 | 65)
-            && p.component_type == FLOAT
-            && p.mask == 1
-            && d.dsv_format != 0
-        {
-            continue;
-        }
-        if !p.semantic_name.eq_ignore_ascii_case("SV_Target") {
-            limits.decline(format!("fragment output {p:?}"));
-            continue;
-        }
-        if !matches!(p.system_value_type, 0 | 64)
-            || p.semantic_index >= MAX_RENDER_TARGETS as u32
-            || p.register != p.semantic_index
-        {
-            return Err(format!("invalid fragment output {p:?}"));
-        }
-        let format = d.rtv_formats.get(p.semantic_index as usize).copied().unwrap_or(0);
-        if format == 0 {
-            limits.decline(format!("unbound SV_Target{}", p.semantic_index));
-        } else if component(format) != Some(p.component_type) {
-            return Err(format!("incompatible render target {format} for {p:?}"));
-        }
-        targets.colors |= 1 << p.semantic_index;
-        if p.component_type != FLOAT {
-            targets.integers |= 1 << p.semantic_index;
-        }
-    }
-    Ok(targets)
-}
-
-fn portable_state(
-    d: &GraphicsDesc<'_>,
-    blend: &BlendState,
-    limits: &mut Limits,
-) -> Result<(), String> {
-    if d.topology_type > 3
-        || d.strip_cut > 2
-        || d.sample_count == 0
-        || !matches!(d.dsv_format, 0 | 20 | 40 | 45 | 55)
-    {
-        return Err("invalid topology, strip cut, sample count or depth/stencil format".into());
-    }
-    if !matches!(d.topology_type, 2 | 3) {
-        limits.decline(format!("primitive topology {}", d.topology_type));
-    }
-    let mask = super::prepare::full_sample_mask(d.sample_count);
-    if d.sample_mask & mask != mask {
-        limits.decline("partial sample mask");
-    }
-    if blend.alpha_to_coverage || blend.dual_source || !blend.unsupported_logic_ops.is_empty() {
-        limits.decline("alpha-to-coverage, dual-source blending or logic operation");
-    }
-    if !blend.invalid.is_empty() {
-        return Err(format!("invalid blend factors {:?}", blend.invalid.as_slice()));
-    }
-    for (i, &format) in d.rtv_formats.iter().enumerate() {
-        let rt = &d.blend.RenderTarget[if d.blend.IndependentBlendEnable == 0 { 0 } else { i }];
-        if rt.BlendEnable != 0 && rt.LogicOpEnable != 0 {
-            return Err(format!("simultaneous blend and logic operation on render target {i}"));
-        }
-        if format != 0 && rt.BlendEnable != 0 && !blend.attachments[i].enabled {
-            limits.decline(format!("unsupported blend on render target {i}"));
-        }
-    }
-    Ok(())
-}
-
 pub(super) struct Contract {
     producer: ShaderProducer,
     inputs: Vec<(String, InputElement)>,
-    targets: Option<Targets>,
+    fragment: NativeFragment,
 }
 
 pub(super) fn inspect(
@@ -411,10 +333,7 @@ pub(super) fn inspect(
 ) -> Result<Contract, NativeGraphicsError> {
     let mut limits = Limits::default();
     let contract = inspect_stages(d, blend, &mut limits).map_err(NativeGraphicsError::Invalid)?;
-    match limits.0 {
-        Some(reason) => Err(NativeGraphicsError::Unsupported(reason)),
-        None => Ok(contract),
-    }
+    limits.finish(contract)
 }
 
 fn inspect_stages(
@@ -422,21 +341,30 @@ fn inspect_stages(
     blend: &BlendState,
     limits: &mut Limits,
 ) -> Result<Contract, String> {
-    portable_state(d, blend, limits)?;
+    if d.topology_type > 3 || d.strip_cut > 2 {
+        return Err("invalid topology or strip cut".into());
+    }
+    if !matches!(d.topology_type, 2 | 3) {
+        limits.decline(format!("primitive topology {}", d.topology_type));
+    }
+    fragment::portable_state(
+        &d.blend,
+        blend,
+        &d.rtv_formats,
+        d.dsv_format,
+        d.sample_count,
+        d.sample_mask,
+        limits,
+    )?;
     let vs = stage(d.vs, ProgramKind::Vertex, limits)?;
     let inputs = vertex_inputs(&d.input_layout, &vs.inputs, limits)?;
-    let targets = if let Some(bytes) = d.ps {
-        let ps = stage(bytes, ProgramKind::Pixel, limits)?;
-        if ps.producer != vs.producer {
-            limits.decline("mixed DXIL and DXBC stages");
-        }
-        validate_link(&vs.outputs, &ps.inputs, limits)?;
-        Some(fragment_outputs(d, &ps.outputs, limits)?)
-    } else {
-        validate_link(&vs.outputs, &[], limits)?;
-        None
-    };
-    Ok(Contract { producer: vs.producer, inputs, targets })
+    let ps = d.ps.map(|b| stage(b, ProgramKind::Pixel, limits)).transpose()?;
+    if ps.as_ref().is_some_and(|ps| ps.producer != vs.producer) {
+        limits.decline("mixed DXIL and DXBC stages");
+    }
+    validate_link(&vs.outputs, ps.as_ref().map_or(&[], |ps| ps.inputs.as_slice()), limits)?;
+    let fragment = NativeFragment::new(ps.as_ref(), &d.rtv_formats, d.dsv_format, limits)?;
+    Ok(Contract { producer: vs.producer, inputs, fragment })
 }
 
 fn check_stage(
@@ -506,23 +434,6 @@ pub(super) fn validate(
     if fetches.len() != inputs.len() {
         return Err("extra or duplicate reflected vertex inputs".into());
     }
-    match (contract.targets, ps) {
-        (Some(targets), Some(shader)) => {
-            check_stage(shader, ShaderStage::Fragment, contract.producer)?;
-            let StageInfo::Fragment { num_render_targets, rt_index_int, .. } =
-                shader.reflection.info
-            else {
-                return Err("fragment shader without fragment reflection".into());
-            };
-            if num_render_targets != targets.colors.count_ones() as i32
-                || rt_index_int != targets.integers
-            {
-                return Err(format!("fragment reflection does not match color outputs (targets={:#x}, integer={:#x})",
-                    targets.colors, targets.integers));
-            }
-        }
-        (None, None) => {}
-        _ => return Err("missing or unexpected fragment stage".into()),
-    }
+    contract.fragment.validate(ps)?;
     Ok(fetches)
 }

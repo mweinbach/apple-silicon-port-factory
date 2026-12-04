@@ -70,6 +70,10 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
             for e in entries {
                 let (kind, param) = match e.kind {
                     K::Texture2d { component } => (2, component),
+                    K::Texture3d { component } => (4, component),
+                    K::TextureCube { component } => (5, component),
+                    K::Texture2dArray { component } => (7, component),
+                    K::TextureCubeArray { component } => (9, component),
                     K::TypedBuffer { component } => (10, component),
                     K::Raw => (11, 0),
                     K::Structured { stride } => (12, stride),
@@ -132,6 +136,10 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind = match (r.u8()?, r.u32()?) {
         (2, component) => K::Texture2d { component },
+        (4, component) => K::Texture3d { component },
+        (5, component) => K::TextureCube { component },
+        (7, component) => K::Texture2dArray { component },
+        (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
         (11, 0) => K::Raw,
         (12, stride) => K::Structured { stride },

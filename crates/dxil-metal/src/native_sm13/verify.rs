@@ -181,14 +181,72 @@ fn validate(p: &Program) -> Result<Masks> {
     Ok(outputs)
 }
 
+// Fold only exact, shader-local control values. Do this *after* validation
+// so malformed instructions cannot hide behind a constant condition.
+fn prune_static_flow(p: &mut Program, removed: &mut Vec<usize>) {
+    let mut stack = Vec::new();
+    let mut active = true;
+    p.code.retain(|ins| {
+        let keep = match ins.op {
+            Op::If | Op::IfCompare(_) | Op::Rep => {
+                let source = ins.src[0];
+                let value = p.definitions.get(&source.reg).and_then(|v| match ins.op {
+                    Op::If => Some((v[0] != 0) ^ (source.modifier == 13)),
+                    Op::Rep if v[0] as i32 <= 0 => Some(false),
+                    _ => None,
+                });
+                stack.push((active, value));
+                let keep = active && value.is_none();
+                active &= value.unwrap_or(true);
+                keep
+            }
+            Op::Else => {
+                let &(outer, value) = stack.last().unwrap();
+                active = outer && value != Some(true);
+                outer && value.is_none()
+            }
+            Op::EndIf | Op::EndRep => {
+                let (outer, value) = stack.pop().unwrap();
+                active = outer;
+                outer && value.is_none()
+            }
+            _ => active,
+        };
+        if !keep {
+            removed.push(ins.at);
+        }
+        keep
+    });
+}
+
 fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
-    // For structured flow retain both branches and all loop-carried values.
-    if p.code.iter().any(|i| i.op.flow()) {
-        return Vec::new();
-    }
     let mut removed = Vec::new();
+    prune_static_flow(p, &mut removed);
+
+    // Walk each arm backwards from the same join. At the condition take
+    // the union, including the bypass path of an IF without ELSE.
+    let mut branches = Vec::new();
+    let mut repeating = false;
     for ins in p.code.iter().rev() {
-        if let Some(d) = ins.dst {
+        match ins.op {
+            Op::EndIf => branches.push((live.clone(), None)),
+            Op::Else => {
+                let (after, other) = branches.last_mut().unwrap();
+                *other = Some(std::mem::replace(&mut live, after.clone()));
+            }
+            Op::If | Op::IfCompare(_) => {
+                let (after, other) = branches.pop().unwrap();
+                for (r, mask) in other.unwrap_or(after) {
+                    *live.entry(r).or_default() |= mask;
+                }
+            }
+            // A dynamic REP can run zero times or carry any read into the
+            // next iteration. Keep its body and propagate every read out.
+            Op::EndRep => repeating = true,
+            Op::Rep => repeating = false,
+            _ => (),
+        }
+        if let Some(d) = ins.dst.filter(|_| !repeating) {
             let mask = live.entry(d.reg).or_default();
             if *mask & d.mask == 0 {
                 removed.push(ins.at);
@@ -201,7 +259,7 @@ fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
             *live.entry(reg).or_default() |= mask;
         }
     }
-    removed.reverse();
+    removed.sort_unstable();
     p.code.retain(|i| removed.binary_search(&i.at).is_err());
     removed
 }

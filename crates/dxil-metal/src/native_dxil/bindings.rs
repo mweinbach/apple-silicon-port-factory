@@ -29,9 +29,35 @@ pub enum ResourceKind {
     Texture2d {
         component: u32,
     },
+    Texture2dArray {
+        component: u32,
+    },
+    Texture3d {
+        component: u32,
+    },
+    TextureCube {
+        component: u32,
+    },
+    TextureCubeArray {
+        component: u32,
+    },
 }
 
 impl ResourceKind {
+    /// DXIL component type for ordinary color textures. The view must match
+    /// both the dimension and numeric category. Signed = 4, unsigned = 5,
+    /// float = 9, signed normalized = 13, unsigned normalized = 14.
+    pub fn texture_component(self) -> Option<u32> {
+        match self {
+            Self::Texture2d { component }
+            | Self::Texture2dArray { component }
+            | Self::Texture3d { component }
+            | Self::TextureCube { component }
+            | Self::TextureCubeArray { component } => Some(component),
+            _ => None,
+        }
+    }
+
     pub(super) fn dxil(self) -> u32 {
         match self {
             Self::Raw => 11,
@@ -41,6 +67,10 @@ impl ResourceKind {
             Self::Sampler => 14,
             Self::Texture2d { .. } => 2,
             Self::TypedBuffer { .. } => 10,
+            Self::Texture3d { .. } => 4,
+            Self::TextureCube { .. } => 5,
+            Self::Texture2dArray { .. } => 7,
+            Self::TextureCubeArray { .. } => 9,
         }
     }
 }
@@ -160,9 +190,18 @@ impl ResourceAccess {
             ResourceKind::TypedBuffer { component } => {
                 return super::typed_buffer::check_descriptor(self.class, component, slot);
             }
+            // The D3D result VA is 256-byte aligned. Zero is a null TLAS
+            // (defined miss). Only the runtime can establish live AS residency.
+            ResourceKind::AccelerationStructure => {
+                self.class == Class::Srv
+                    && !self.write
+                    && slot.gpu_va % 256 == 0
+                    && slot.texture_view_id == 0
+                    && slot.metadata == 0
+            }
             // ResourceMinLODClamp is relative to the resource, but this slot
             // carries no MostDetailedMip. Never silently clamp view-relative LOD.
-            ResourceKind::Texture2d { .. } => {
+            kind if kind.texture_component().is_some() => {
                 if slot == &DescriptorTableEntry::NULL {
                     return Ok(());
                 }
@@ -206,10 +245,14 @@ impl ResourceAccess {
 }
 
 pub(super) struct Plan {
+    pub memory: super::memory::Layout,
     pub access: Vec<ResourceAccess>,
     /// SSA handle to logical resource index.
     pub handles: BTreeMap<usize, usize>,
     pub unannotated: BTreeMap<usize, usize>,
+    /// Ordinary buffer lanes to issue. Root SRVs and UAVs have no bound,
+    /// so a legacy load must never invent reads of unused adjacent words.
+    pub load_lanes: BTreeMap<usize, u32>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -218,11 +261,17 @@ impl Plan {
         self.locations.values().cloned().collect()
     }
 
-    pub fn new(resources: &[Resource], rs: Option<&RootSignature>) -> Result<Self> {
+    pub fn new(
+        resources: &[Resource],
+        rs: Option<&RootSignature>,
+        visibility: u32,
+    ) -> Result<Self> {
         let mut plan = Self {
+            memory: Default::default(),
             access: vec![],
             handles: BTreeMap::new(),
             unannotated: BTreeMap::new(),
+            load_lanes: BTreeMap::new(),
             locations: BTreeMap::new(),
         };
         for r in resources {
@@ -231,7 +280,7 @@ impl Plan {
                     "resources require an explicit root signature (linear layout unavailable)",
                 )
             })?;
-            let (binding, flags) = resolve(r, rs)?;
+            let (binding, flags) = resolve(r, rs, visibility)?;
             let (offset, size_bytes, resource_type) = match binding {
                 Binding::Constants { offset, words } => {
                     (offset, u64::from(words) * 4, ResourceType::Constant)
@@ -282,16 +331,30 @@ impl Plan {
     }
 }
 
-fn resolve(r: &Resource, rs: &RootSignature) -> Result<(Binding, u32)> {
+fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<(Binding, u32)> {
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
-        return Err(invalid("local signature as compute global root"));
+        return Err(invalid("local signature as global root"));
     }
+    // D3D12 reserves bits 6 and 7 for stream output and local signatures.
+    // Compute sees only ALL (0), which has no deny bit.
+    let deny = match visibility {
+        0 => 0,
+        1..=5 => 1 << visibility,
+        6 | 7 => 1 << (visibility + 2),
+        _ => return Err(invalid(format!("unknown stage visibility {visibility}"))),
+    };
+    if rs.desc().flags & deny != 0 {
+        return Err(invalid(format!(
+            "root denies stage visibility {visibility}"
+        )));
+    }
+    let visible = |v| v == 0 || v == visibility;
     let mut found = Vec::new();
     let v10 = rs.desc().version == RootSignatureVersion::V1_0;
     for (p, desc) in rs.layout().parameters.iter().zip(&rs.desc().parameters) {
-        if p.visibility != 0 {
+        if !visible(p.visibility) {
             continue;
-        } // Compute sees only D3D12_SHADER_VISIBILITY_ALL.
+        }
         let offset = p.offset;
         match &p.kind {
             Param::Constants {
@@ -321,7 +384,7 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<(Binding, u32)> {
                     RootDescriptorKind::Uav => Class::Uav,
                 };
                 if class == r.class {
-                    if matches!(r.kind, ResourceKind::Texture2d { .. }) {
+                    if r.kind.texture_component().is_some() {
                         return Err(invalid("texture requires a table"));
                     }
                     if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
@@ -371,7 +434,10 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<(Binding, u32)> {
     }
     if r.class == Class::Sampler {
         for (i, s) in rs.desc().static_samplers.iter().enumerate() {
-            if s.visibility == 0 && s.register_space == r.space && s.shader_register == r.register {
+            if visible(s.visibility)
+                && s.register_space == r.space
+                && s.shader_register == r.register
+            {
                 if s.flags != 0 {
                     return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));
                 }

@@ -127,6 +127,39 @@ impl Default for BindingOptions {
     }
 }
 
+impl BindingOptions {
+    // Before per-entry layout, the public wrappers numbered each namespace
+    // across the whole module. Keep the gaps left by other entries. Feed the
+    // resulting active slots through the same collision and limit checks.
+    pub(super) fn legacy(module: &naga::Module, info: &FunctionInfo) -> Self {
+        let mut all = BTreeMap::new();
+        let mut options = Self::default();
+        let (mut buffers, mut textures, mut samplers) = (0u8, 0u8, 0u8);
+        let next = |index: &mut u8| {
+            let value = *index;
+            *index = index.saturating_add(1);
+            value
+        };
+        for (h, var) in module.global_variables.iter() {
+            let Some(rb) = var.binding else { continue };
+            let key = (rb.group, rb.binding);
+            let slot = all.entry(key).or_insert_with(|| match var.space {
+                AddressSpace::Handle
+                    if matches!(module.types[var.ty].inner, TypeInner::Sampler { .. }) =>
+                {
+                    MetalSlot::Sampler(next(&mut samplers))
+                }
+                AddressSpace::Handle => MetalSlot::Texture(next(&mut textures)),
+                _ => MetalSlot::Buffer(next(&mut buffers)),
+            });
+            if !info[h].is_empty() {
+                options.slots.insert(key, *slot);
+            }
+        }
+        options
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PushConstants {
     pub buffer: u8,
@@ -149,7 +182,8 @@ pub struct MetalBinding {
     /// no argument-buffer offset, represented by u32::MAX.
     pub source: ResourceLocation,
     pub slot: MetalSlot,
-    /// Transitive uses of this global by the selected entry.
+    /// Conservative transitive access. For buffers ATOMIC indicates a used
+    /// allocation whose type contains atomics, even if only other fields run.
     pub access: ResourceAccess,
     /// Alignment of the shader type in bytes. Also respect the device's offset alignment.
     pub alignment: u32,
@@ -161,6 +195,25 @@ pub struct BindingPlan {
     pub resources: Vec<MetalBinding>,
     pub push_constants: Option<PushConstants>,
     pub sizes_buffer: Option<u8>,
+    /// Allocate this many u32 words at `sizes_buffer`. Legacy layouts can
+    /// include padding for runtime arrays belonging to other entries.
+    pub sizes_word_count: u32,
+}
+
+// Naga marks image atomics with ATOMIC and buffer atomics with READ/WRITE.
+// Types are topologically ordered, so avoid walking shared subtypes repeatedly.
+fn atomic_types(module: &naga::Module) -> Vec<bool> {
+    let mut atomic = Vec::with_capacity(module.types.len());
+    for (_, ty) in module.types.iter() {
+        let contains = match &ty.inner {
+            TypeInner::Atomic(_) => true,
+            TypeInner::Array { base, .. } => atomic[base.index()],
+            TypeInner::Struct { members, .. } => members.iter().any(|m| atomic[m.ty.index()]),
+            _ => false,
+        };
+        atomic.push(contains);
+    }
+    atomic
 }
 
 impl BindingPlan {
@@ -175,6 +228,7 @@ impl BindingPlan {
             .update(module.to_ctx())
             .map_err(|e| Error::InvalidInput(format!("buffer layout: {e}")))?;
         let mut plan = Self::default();
+        let atomic = atomic_types(module);
         let mut used = BTreeSet::new();
         let mut remaining = options.slots.clone();
         let reserve = |used: &mut BTreeSet<MetalSlot>, slot: MetalSlot| -> Result<(), Error> {
@@ -194,15 +248,15 @@ impl BindingPlan {
         // size words in global declaration order, independent of Metal slots.
         let mut next_size = 0;
         for (handle, var) in module.global_variables.iter() {
-            let access = info[handle];
+            let mut access = info[handle];
             let inner = &module.types[var.ty].inner;
             if access.is_empty() {
-                // The selected entry is compacted before layout. Do not silently
-                // pack a different table if that invariant changes.
+                // The MSL writer lays out the table across all retained globals.
                 if inner.needs_host_buffer_byte_size(&module.types) {
-                    return Err(unsupported(
-                        "inactive runtime array survived entry selection",
-                    ));
+                    if matches!(inner, TypeInner::BindingArray { .. }) {
+                        return Err(unsupported("descriptor array in runtime size table"));
+                    }
+                    next_size += 1;
                 }
                 continue;
             }
@@ -273,6 +327,11 @@ impl BindingPlan {
                 None
             };
             let buffer = matches!(slot, MetalSlot::Buffer(_));
+            if access.contains(ResourceAccess::ATOMIC) {
+                access |= ResourceAccess::READ | ResourceAccess::WRITE;
+            } else if buffer && atomic[var.ty.index()] {
+                access |= ResourceAccess::ATOMIC;
+            }
             plan.resources.push(MetalBinding {
                 source: ResourceLocation {
                     resource_type: class,
@@ -296,9 +355,10 @@ impl BindingPlan {
                 "no active resource at set {group} binding {binding}"
             )));
         }
-        if next_size != 0 {
+        if plan.resources.iter().any(|r| r.runtime_array.is_some()) {
             reserve(&mut used, MetalSlot::Buffer(options.sizes_buffer))?;
             plan.sizes_buffer = Some(options.sizes_buffer);
+            plan.sizes_word_count = next_size;
         }
         for resource in &mut plan.resources {
             let src = &resource.source;
