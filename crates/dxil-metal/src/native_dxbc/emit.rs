@@ -156,7 +156,10 @@ pub(super) fn body(
     for local in p.locals.keys() {
         if matches!(local, Local::Input(_)) && p.stage == crate::ShaderStage::Geometry {
             writeln!(msl, "  uint4 {}[{}] = {{}};", local.name(), p.geometry.info.input_vertices).unwrap();
-        } else if matches!(local, Local::Temp(_) | Local::Input(_) | Local::Output(_) | Local::Depth) {
+        } else if matches!(
+            local,
+            Local::Temp(_) | Local::ConstantValue(..) | Local::Input(_) | Local::Output(_) | Local::Depth
+        ) {
             writeln!(msl, "  uint4 {} = uint4(0);", local.name()).unwrap();
         }
     }

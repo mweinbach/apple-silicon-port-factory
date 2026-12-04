@@ -71,10 +71,14 @@ fn arithmetic_register_bits() {
     save(&mut b, 0, [0; 4]);
     inst(&mut b, 16, &[DST, 0, CB, 0, 3, IMM, 1f32.to_bits()]);
     save(&mut b, 0, [3f32.to_bits(); 4]);
+    // Reuse the unmodified vector even though its first use is -cb0[3].yxwz.
+    inst(&mut b, 0, &[DST, 0, 0x80208b16, 0x41, 0, 3, CB, 0, 3]);
+    save(&mut b, 0, [0, 0, (-6f32).to_bits(), 6f32.to_bits()]);
     inst(&mut b, 62, &[]);
 
     let bytes = shader(0x50050, &[], &[], &b);
     let t = run(&bytes, Some(&rs)).unwrap();
+    assert_eq!(t.optimizations.reused_constant_loads, 1);
     let len = expected.len() * 16;
     let sink = g.buffer(&vec![0xcd; len + 16]);
     let mut entries = [Entry::NULL; 150];

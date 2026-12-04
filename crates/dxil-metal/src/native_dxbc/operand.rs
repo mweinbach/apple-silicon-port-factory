@@ -8,6 +8,8 @@ use crate::DescriptorRangeType as Class;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Local {
     Temp(u32),
+    /// Internal temporary for repeated static CB reads in one arithmetic run.
+    ConstantValue(u32, u32),
     Input(u32),
     Vertex(u32, u32),
     Output(u32),
@@ -22,6 +24,7 @@ impl Local {
     pub fn name(self) -> String {
         match self {
             Self::Temp(i) => format!("r{i}"),
+            Self::ConstantValue(slot, vector) => format!("pf_b{slot}_v{vector}"),
             Self::Input(i) => format!("v{i}"),
             Self::Vertex(v, i) => format!("v{i}[{v}]"),
             Self::Output(i) => format!("o{i}"),

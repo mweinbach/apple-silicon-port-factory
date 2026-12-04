@@ -2,18 +2,20 @@
 //! gather offsets. A fact holds on every path to the next instruction. Drop
 //! facts at each control-flow boundary instead of guessing how branches merge.
 use super::alu::Alu;
-use super::ir::{Dest, Op, Program};
+use super::ir::{Dest, Op, Program, Step};
 use super::memory::{Action, Sample};
-use super::operand::{Local, Modifier, Operand, Reg, Select};
+use super::operand::{Index, Local, Modifier, Operand, Reg, Select};
 use super::signature::lanes;
 use super::Error;
 use std::collections::HashMap;
 
-/// Counts refer to original instructions. They do not predict GPU time.
+/// Source transformations and proofs. These counts do not predict GPU time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Optimizations {
     pub folded_instructions: usize,
     pub removed_instructions: usize,
+    /// Redundant static constant-buffer vector reads replaced with a local.
+    pub reused_constant_loads: usize,
     pub proven_gather_offsets: usize,
 }
 
@@ -225,5 +227,72 @@ pub(super) fn run(p: &mut Program) -> Result<Optimizations, Error> {
         true
     });
     p.code.reverse();
+    stats.reused_constant_loads = reuse_constants(p);
     Ok(stats)
+}
+
+/// Materialize a repeatedly used vector at its first read, before any swizzle
+/// or modifier. Never speculate a load into an untaken path or reuse it across
+/// a memory operation, barrier, loop back edge or caller-owned geometry hook.
+fn reuse_constants(p: &mut Program) -> usize {
+    #[derive(Default)]
+    struct Uses {
+        count: usize,
+        loaded: bool,
+    }
+    let fixed = |a: &Operand| match a.reg {
+        Reg::Constant(slot, Index { base, relative: None }) => Some((slot, base)),
+        _ => None,
+    };
+    let mut input = std::mem::take(&mut p.code).into_iter().peekable();
+    let mut run = Vec::new();
+    let mut uses = HashMap::<(u32, u32), Uses>::new();
+    let mut reused = 0;
+    while input.peek().is_some() {
+        uses.clear();
+        while let Some(step) = input.next_if(|s| matches!(s.op, Op::Alu { .. })) {
+            let Op::Alu { args, .. } = &step.op else { unreachable!() };
+            for key in args.iter().filter_map(fixed) {
+                uses.entry(key).or_default().count += 1;
+            }
+            run.push(step);
+        }
+        for mut step in run.drain(..) {
+            let Op::Alu { args, .. } = &mut step.op else { unreachable!() };
+            for arg in args {
+                let Some(key) = fixed(arg) else { continue };
+                let usage = uses.get_mut(&key).unwrap();
+                if usage.count < 2 {
+                    continue;
+                }
+                let local = Local::ConstantValue(key.0, key.1);
+                if usage.loaded {
+                    reused += 1;
+                } else {
+                    usage.loaded = true;
+                    p.locals.insert(local, 15);
+                    p.code.push(Step {
+                        word: step.word,
+                        opcode: step.opcode,
+                        op: Op::Alu {
+                            op: Alu::Mov,
+                            dst: [Some(Dest { local, mask: 15 }), None],
+                            args: vec![Operand {
+                                reg: arg.reg,
+                                select: Select::Swizzle([0, 1, 2, 3]),
+                                modifier: Modifier::None,
+                            }],
+                            saturate: false,
+                        },
+                    });
+                }
+                arg.reg = Reg::Local(local);
+            }
+            p.code.push(step);
+        }
+        if let Some(boundary) = input.next() {
+            p.code.push(boundary);
+        }
+    }
+    reused
 }

@@ -123,6 +123,7 @@ fn captured_shader_pipelines() {
                 };
                 totals.folded_instructions += t.optimizations.folded_instructions;
                 totals.removed_instructions += t.optimizations.removed_instructions;
+                totals.reused_constant_loads += t.optimizations.reused_constant_loads;
                 totals.proven_gather_offsets += t.optimizations.proven_gather_offsets;
                 let f = g.native(&t);
                 if t.reflection.stage == ShaderStage::Compute {

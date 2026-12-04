@@ -304,6 +304,34 @@ fn grouped_access_facts_come_from_instructions() {
 }
 
 #[test]
+fn constant_reuse_is_local_and_requires_a_fixed_address() {
+    let mut b = vec![];
+    inst(&mut b, 0x406a, &[]);
+    inst(&mut b, 0x859, &[0x208e46, 0, 4]);
+    inst(&mut b, 157, &[0x11e000, 0]);
+    inst(&mut b, 104, &[2]);
+    inst(&mut b, 155, &[1, 1, 1]);
+    inst(&mut b, 54, &[0x100012, 1, 0x4001, 0]);
+    let fixed = [0x1000f2, 0, 0x208e46, 0, 2];
+    let dynamic = [0x1000f2, 0, 0x4208e46, 0, 0x10000a, 1];
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 31, &[0x10000a, 1]);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 21, &[]);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 166, &[0x11e0f2, 0, 0x4001, 0, 0x100e46, 0]);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 54, &dynamic);
+    inst(&mut b, 54, &dynamic);
+    inst(&mut b, 62, &[]);
+    let t = run(&shader(0x50050, &[], &[], &b), Some(&compute_root())).unwrap();
+    assert_eq!(t.optimizations.reused_constant_loads, 1);
+    assert_eq!(t.msl.matches("pf_cb(b0_data, b0_words, 2u)").count(), 4);
+    assert_eq!(t.msl.matches("pf_cb(b0_data, b0_words, (0u + r1.x))").count(), 2);
+}
+
+#[test]
 fn geometry_is_a_body_only_and_requires_all_events() {
     use native_dxbc::registers::{decode, Geometry};
     let rs = geometry_root();
