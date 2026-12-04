@@ -102,6 +102,21 @@ fn reason(detail: &str) -> String {
             return format!("opcode {} {rest}", opcode.trim_end_matches(')'));
         }
     }
+    // A phi value number and its predecessor block are local to one module.
+    // Keep semantic numbers such as output slots, resource kinds and masks.
+    if let Some((value, block)) = s
+        .strip_prefix("possibly live undef for phi %")
+        .and_then(|v| v.split_once(" from block "))
+    {
+        if value.parse::<u32>().is_ok() && block.parse::<u32>().is_ok() {
+            return "possibly live undef for phi".into();
+        }
+    }
+    if let Some((block, rest)) = s.strip_prefix("block ").and_then(|v| v.split_once(' ')) {
+        if block.parse::<u32>().is_ok() && rest.starts_with("may return incomplete ") {
+            return rest.into();
+        }
+    }
     // Register allocation and masks split otherwise identical layout gaps
     // across many recipes. Keep the semantic, and the full signature in detail.
     if let Some((what, sig)) = s.split_once("SignatureParameter { semantic_name: \"") {
