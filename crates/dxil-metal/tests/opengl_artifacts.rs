@@ -102,15 +102,29 @@ fn exercise(dir: &Path) {
 #[ignore = "requires Xcode Metal tools and macOS, iPhoneOS and simulator SDKs"]
 fn standalone_gl_stages() {
     if let Some(dir) = std::env::var_os("PORT_TEST_OPENGL_TOOLS_CHILD") {
+        if std::env::var_os("PORT_TEST_OPENGL_WRONG_TARGET").is_some() {
+            let reader = ShaderPipeline::opengl_global().unwrap();
+            // The FS remains intact. A single namespace and matching source
+            // must not override an explicit platform or OS version.
+            let error = reader.compile_opengl(FS, Fragment, true).unwrap_err();
+            assert!(error.to_string().contains("OpenGL deployment"), "{error}");
+            assert_eq!(reader.stats().compiles, 0);
+            return;
+        }
         exercise(Path::new(&dir));
         return;
     }
     let root = std::env::temp_dir().join(format!("opengl-tools-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    for target in ["macos-27.0", "ios-26.0", "ios-simulator-26.0"] {
+    for (target, wrong) in [
+        ("macos-27.0", "macos-26.0"),
+        ("ios-26.0", "ios-simulator-26.0"),
+        ("ios-simulator-26.0", "ios-26.0"),
+    ] {
         let dir = root.join(target);
         fs::create_dir(&dir).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "--exact",
                 "standalone_gl_stages",
@@ -129,9 +143,22 @@ fn standalone_gl_stages() {
             .env_remove("PORT_SHADER_FINGERPRINT")
             .env_remove("AW2_SHADER_FINGERPRINT")
             .env_remove("PORT_SHADER_SELECTION")
+            .env_remove("PORT_TEST_OPENGL_WRONG_TARGET");
+        assert!(
+            child.status().unwrap().success(),
+            "{target} failed in {}",
+            dir.display()
+        );
+        let status = child
+            .env("PORT_TEST_OPENGL_WRONG_TARGET", "1")
+            .env("PORT_SHADER_BACKEND", "cache-only")
+            .env("PORT_SHADER_CACHE", dir.join("direct"))
+            .env("PORT_SHADER_TARGET", wrong)
+            .env("PORT_SHADERD", dir.join("absent"))
+            .env("PATH", dir.join("empty"))
             .status()
             .unwrap();
-        assert!(status.success(), "{target} failed in {}", dir.display());
+        assert!(status.success(), "{target} should reject {wrong}");
     }
     fs::remove_dir_all(root).unwrap();
 }
