@@ -7,6 +7,9 @@ use crate::{
 
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod gpu;
+
 fn range(class: Class, reg: u32, count: u32, offset: u32) -> DescriptorRange {
     DescriptorRange {
         range_type: class,
@@ -35,6 +38,8 @@ fn sampler_root(static_order: bool) -> std::sync::Arc<RootSignature> {
         for shader_register in [1, 0] {
             samplers.push(StaticSampler {
                 shader_register,
+                filter: 0,
+                address_u: if shader_register == 0 { 2 } else { 3 },
                 ..Default::default()
             });
         }
