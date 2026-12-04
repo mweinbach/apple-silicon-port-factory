@@ -432,6 +432,55 @@ pub(super) fn build(
     dest
 }
 
+pub(super) fn single_triangle(
+    list: &mut CommandList,
+    keep: &mut Vec<Resource>,
+    z: f32,
+    id: u32,
+    contribution: u32,
+) -> Resource {
+    let vb = mk_buf(bytes_of(&[[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]]));
+    let geometry = Geometry::Triangles {
+        flags: 0,
+        desc: TrianglesDesc {
+            VertexFormat: 6,
+            VertexCount: 3,
+            VertexBufferStart: vb.gpu_va,
+            VertexBufferStride: 12,
+            ..Default::default()
+        },
+    };
+    let blas = build(
+        list,
+        Inputs::Bottom {
+            flags: 0,
+            geometries: vec![geometry],
+        },
+        keep,
+    );
+    let transform = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., z]];
+    let instances = mk_buf(bytes_of(&[InstanceDesc::new(
+        transform,
+        id,
+        1,
+        contribution,
+        0,
+        blas.gpu_va,
+    )]));
+    let scene = build(
+        list,
+        Inputs::Top {
+            flags: 0,
+            count: 1,
+            instances: instances.gpu_va,
+            pointers: false,
+        },
+        keep,
+    );
+    keep.extend([vb, blas, instances]);
+    scene
+}
+
 pub(super) fn write_scene(heap: &DescriptorHeap, slot: usize, va: u64) {
     assert!(slot < heap.count as usize);
     let mut desc = [0u8; 40];
@@ -448,7 +497,7 @@ fn rayquery_state_and_transforms() {
     if !ready() {
         return;
     }
-    let p = Arc::new(pipeline(CS, "rayquery_state"));
+    let p = Arc::new(pipeline(CS, "rayquery_state", 2));
     let q = Queue::new(ListType::Direct, "query state").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
@@ -566,4 +615,78 @@ fn rayquery_state_and_transforms() {
         assert!(out[n * ROWS..].iter().all(|r| *r == UNWRITTEN));
     }
     eprintln!("{n} ray cases with both scenes bound, a null table SRV and a null root SRV");
+}
+
+#[test]
+fn rayquery_nonuniform_scenes() {
+    if !ready() {
+        return;
+    }
+    let queue = Queue::new(ListType::Direct, "indexed query").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    let mut keep = vec![];
+    let near = single_triangle(&mut list, &mut keep, 0., 91, 37);
+    let far = single_triangle(&mut list, &mut keep, 2., 13, 12);
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 8, true, "indexed scenes").unwrap();
+    for i in 0..heap.count as usize {
+        write_scene(
+            &heap,
+            i,
+            match i {
+                5 => near.gpu_va,
+                7 => far.gpu_va,
+                _ => 0,
+            },
+        );
+    }
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    let mut outputs = vec![];
+    for (direct, bytes, name) in [
+        (
+            false,
+            &include_bytes!("../fixtures/rayquery_table.cs.dxil")[..],
+            "query table",
+        ),
+        (
+            true,
+            &include_bytes!("../fixtures/rayquery_heap.cs.dxil")[..],
+            "query heap",
+        ),
+    ] {
+        let p = Arc::new(pipeline(bytes, name, 1));
+        if let Some(dxil_metal::native::NativeBindings::Dxil(access)) = &p.shader.native_bindings {
+            let scene = access
+                .iter()
+                .find(|r| r.kind == dxil_metal::native_dxil::ResourceKind::AccelerationStructure)
+                .unwrap();
+            assert!(scene.nonuniform && scene.index_value.is_some());
+            let (slots, expected) = if direct { (8, 5..8) } else { (5, 2..5) };
+            assert_eq!(scene.descriptor_range(slots).unwrap(), expected);
+            assert!(scene.descriptor_range(slots - 1).is_err());
+        }
+        let result = mk_buf(bytes_of(&[UNWRITTEN; 17]));
+        list.compute_root.set_root_signature(p.rs.clone()).unwrap();
+        list.compute_root.set_descriptor(0, result.gpu_va).unwrap();
+        if !direct {
+            list.compute_root
+                .set_table(1, heap.gpu_base + 3 * u64::from(RESOURCE_DESCRIPTOR_SIZE))
+                .unwrap();
+        }
+        list.set_compute_pipeline(p);
+        list.dispatch(2, 1, 1).unwrap();
+        outputs.push((name, result));
+    }
+    list.close().unwrap();
+    queue.submit(&[&list.cb]);
+    queue.wait_idle();
+    let expected = [[1, 91, 37, f(1.)], [0, 0, 0, f(8.)], [1, 13, 12, f(3.)]];
+    for (name, buf) in outputs {
+        let out = unsafe { std::slice::from_raw_parts(buf.cpu_ptr().unwrap().cast::<Row>(), 17) };
+        for i in 0..16 {
+            assert_eq!(out[i], expected[i % 3], "{name} lane {i}");
+        }
+        assert_eq!(out[16], UNWRITTEN);
+    }
 }

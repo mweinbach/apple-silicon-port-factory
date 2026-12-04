@@ -82,7 +82,8 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         14 if basic == 14 && detail == 0 => Ok((Class::Sampler, Kind::Sampler)),
         13 | 14 => Err(invalid("malformed direct CBV or sampler annotation")),
         11 if detail != 0 => Err(invalid("unexpected raw buffer annotation payload")),
-        16 => Err(unsupported("direct heap acceleration structure")),
+        16 if basic == 16 && detail == 0 => Ok((Class::Srv, Kind::AccelerationStructure)),
+        16 => Err(invalid("malformed direct acceleration structure SRV annotation")),
         _ => {
             let detail = if matches!(shape, 2 | 4 | 5 | 7 | 9 | 10) {
                 if !(1..=4).contains(&(detail >> 8)) {

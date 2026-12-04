@@ -1,7 +1,7 @@
 //! Check the same TLAS ABI from the shared vertex and pixel stage wrappers.
 use super::{
-    bytes_of, mk_buf, ready, signed,
-    state::{build, write_scene},
+    mk_buf, ready, signed,
+    state::{single_triangle, write_scene},
 };
 use d3d12_metal::{
     layout::PlacedFootprint,
@@ -12,7 +12,6 @@ use d3d12_metal::{
         queue::{ListType, Queue},
         resource::Resource,
     },
-    rt::d3d::{Geometry, Inputs, InstanceDesc, TrianglesDesc},
     state::{BlendDesc, RasterState},
     topology::{d3d as topo, topology_type},
     types::{dim, heap_type, resource_flags, HeapProperties, Rect, ResourceDesc},
@@ -76,44 +75,7 @@ fn rayquery_vertex_and_pixel() {
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&alloc).unwrap();
     let mut scratch = vec![];
-    let vb = mk_buf(bytes_of(&[[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]]));
-    let geometry = Geometry::Triangles {
-        flags: 0,
-        desc: TrianglesDesc {
-            VertexFormat: 6,
-            VertexCount: 3,
-            VertexBufferStart: vb.gpu_va,
-            VertexBufferStride: 12,
-            ..Default::default()
-        },
-    };
-    let blas = build(
-        &mut list,
-        Inputs::Bottom {
-            flags: 0,
-            geometries: vec![geometry],
-        },
-        &mut scratch,
-    );
-    let identity = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
-    let instances = mk_buf(bytes_of(&[InstanceDesc::new(
-        identity,
-        19,
-        1,
-        7,
-        0,
-        blas.gpu_va,
-    )]));
-    let scene = build(
-        &mut list,
-        Inputs::Top {
-            flags: 0,
-            count: 1,
-            instances: instances.gpu_va,
-            pointers: false,
-        },
-        &mut scratch,
-    );
+    let scene = single_triangle(&mut list, &mut scratch, 0., 19, 7);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "pixel scene").unwrap();
     write_scene(&heap, 0, scene.gpu_va);
 

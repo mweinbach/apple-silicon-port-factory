@@ -646,7 +646,7 @@ pub(super) fn import(
     let ir = reader.read_void(module, function)?;
     super::arrays::check_profile(&ir, profile, c, flags)?;
     super::wave::check_module(&ir, c, module)?;
-    super::ray_query::check_profile(&ir, profile, c)?;
+    super::ray_query::check_profile(&ir, profile, c, flags)?;
     if profile.minor < 8 {
         if let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
             matches!(

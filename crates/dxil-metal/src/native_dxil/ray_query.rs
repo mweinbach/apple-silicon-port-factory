@@ -134,7 +134,22 @@ pub(super) fn check_profile(
     ir: &Shader,
     p: dxbc::ProgramInfo,
     c: &dxbc::Container<'_>,
+    flags: u64,
 ) -> Result<()> {
+    let tier = flags & (1 << 25) != 0;
+    let feature = c.feature_flags() & (1 << 20) != 0;
+    if (tier || feature)
+        && !has_scene(ir)
+        && !ir
+            .blocks
+            .iter()
+            .flat_map(|b| &b.code)
+            .any(|i| matches!(i.op, Op::Dx { opcode: 179, .. }))
+    {
+        return Err(unsupported(
+            "raytracing tier 1.1 without an acceleration structure declaration or TraceRayInline",
+        ));
+    }
     if !uses_queries(ir) {
         return Ok(());
     }
@@ -143,7 +158,12 @@ pub(super) fn check_profile(
             "RayQuery requires shader model 6.5 and DXIL 1.5 or later",
         ));
     }
-    if c.part(dxbc::FOURCC_SFI0).is_some() && c.feature_flags() & (1 << 20) == 0 {
+    if !tier {
+        return Err(invalid(
+            "RayQuery missing the raytracing tier 1.1 shader flag",
+        ));
+    }
+    if c.part(dxbc::FOURCC_SFI0).is_some() && !feature {
         return Err(invalid(
             "RayQuery missing the SFI0 raytracing tier 1.1 requirement",
         ));
@@ -271,9 +291,11 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, opcode: u
                         "reinterpret_cast<constant PFAddress*>(root + {})->data",
                         offset / 4
                     ),
-                    Binding::Table { .. } => format!("{}.data", emit::table(r, "PFBuffer")?),
+                    Binding::Table { .. } | Binding::Heap { .. } => {
+                        format!("{}.data", emit::table(r, "PFBuffer")?)
+                    }
                     _ => return Err(unsupported(
-                        "RayQuery requires a root or descriptor-table acceleration structure SRV",
+                        "RayQuery requires a root, descriptor table or direct heap acceleration structure SRV",
                     )),
                 };
             format!("v{id}.trace(reinterpret_cast<const device PFAccelerationStructure*>({address}), {}, {}, metal::raytracing::ray(float3({}, {}, {}), float3({}, {}, {}), {}, {}))",
