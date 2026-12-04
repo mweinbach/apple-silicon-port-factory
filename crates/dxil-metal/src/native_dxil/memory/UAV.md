@@ -36,6 +36,16 @@ The update stays effectful when the result is unused. No operation allocates,
 resets, clamps, or implicitly publishes the data associated with a ticket.
 The application initializes the counter and supplies appropriate barriers.
 
+The counter word and the data use independent paths. A counter update
+sets the read and write requirements even if the shader discards its
+result. `ResourceAccess::atomic` describes interlocked operations on
+the data. The `counter` bit always requires the atomic counter texture,
+including when `atomic` is clear. A plain append can therefore store
+ordinary words. If the same shader also performs a data interlocked
+operation, possible aliases of that data still use atomic words.
+Older cached counter kernels set both bits and retain their original
+atomic data requirements when decoded.
+
 A standalone caller must capture the actual atomic view with
 `CounterView::from_metal` and validate the final slot with
 `ResourceAccess::check_counter_descriptor`. The returned GPU address
@@ -104,6 +114,14 @@ with constructed inputs. Each native mode and the reference producer
 appended the expected 128 words, with exact counts and untouched guards.
 Linking the other shaders provides no evidence about their live bindings.
 
+Separating data and counter operations changed four atomic load sites
+and 41 atomic store sites to ordinary accesses across those 17 optimized
+kernels. All 33 counter updates remained. To reproduce the source counts,
+use the same manifest and sum occurrences of `pf_atomic_load(p,`,
+`pf_atomic_store(p,` and `slot.counter.atomic_fetch_` in the accepted
+counter translations' `msl` before and after the change. These are static
+call sites. Runtime frequency and elapsed time were not measured.
+
 The first set had four coherent kernels and the second had one. They
 communicate through an interlocked update and use only legacy barrier
 mode 9, which synchronizes group-shared memory and group execution. All
@@ -135,6 +153,10 @@ cargo test -p d3d12-metal --test gpu_native_bindings -- --test-threads=1
 The differential compares both native modes and the reference producer
 against exact CPU invariants on D3D-aligned words. It includes an ignored
 increment, wrapping tickets, nonzero append/consume bases and guards.
+The separate `../fixtures/counter_data.hlsl` input uses one descriptor
+for both a counter increment and an interlocked data update. It checks
+both final words and every returned value without assuming that the two
+operations issue tickets in the same order.
 The tested converter updated element zero when given an internal nonzero
 element bias. Only native runs that extra layout against the CPU. Use
 `gpu::uav::dispatch_counters` to run without the converter.
@@ -183,6 +205,9 @@ replays the reference, runs strict native and reopens the native result
 in a fresh cache-only CLI process. It also changes the counter bias in
 a synthetic copy with CPU-calculated images and checks rejection of
 inconsistent descriptions, lost permissions and missing counter metadata.
+Even a single descriptor is rejected if its data covers its own counter.
+The larger replay suite checks two overlapping read-only views alongside
+a separate counter and rejects an SRV moved onto the counter word.
 
 For an optional external input set `PORT_NATIVE_DXIL_MANIFEST` and
 `PORT_TEST_COUNTER_CS` as above, and `PORT_TEST_COUNTER_PIXEL_WORD` to the

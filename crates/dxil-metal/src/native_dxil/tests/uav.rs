@@ -24,6 +24,7 @@ pub(super) const COUNTERS: [&[u8]; 2] = [
     include_bytes!("../fixtures/counters66.dxil"),
 ];
 pub(super) const DIRECT: &[u8] = include_bytes!("../fixtures/direct_counter.dxil");
+pub(super) const DATA_RMW: &[u8] = include_bytes!("../fixtures/counter_data.dxil");
 
 pub(super) fn table_root(count: u32) -> std::sync::Arc<RootSignature> {
     root(vec![Param::DescriptorTable(vec![range(
@@ -46,7 +47,8 @@ fn table_and_heap_counters_are_effectful_and_require_live_proof() {
         for t in [original, optimized] {
             assert_eq!(t.access.len(), 5);
             for r in &t.access[..4] {
-                assert!(r.counter && !r.globally_coherent && r.read && r.write && r.atomic);
+                assert!(r.counter && !r.globally_coherent && r.read && r.write && !r.atomic);
+                assert!(!r.uses_atomic_buffer_words(&t.access, None));
                 assert!(r
                     .check_descriptor(&crate::runtime::DescriptorTableEntry::NULL)
                     .is_err());
@@ -55,14 +57,47 @@ fn table_and_heap_counters_are_effectful_and_require_live_proof() {
             assert_eq!(t.msl.matches("slot.counter.atomic_fetch_add(").count(), 3);
             assert_eq!(t.msl.matches("slot.counter.atomic_fetch_sub(").count(), 2);
             assert_eq!(t.msl.matches(")).x - 1u;").count(), 2);
+            assert!(!t.msl.contains("pf_atomic_store(p,"));
+            assert!(!t.msl.contains("pf_atomic_load(p,"));
         }
     }
     let rs = selections::direct_root();
     let t = translate(&CompileRequest::new(DIRECT, Some(&rs), &opts)).unwrap();
     assert!(t.access.iter().any(|r| r.counter
         && r.nonuniform
-        && r.atomic
+        && !r.atomic
         && matches!(r.binding, Binding::Heap { .. })));
+}
+
+#[test]
+fn counter_and_data_interlocked_paths_are_independent() {
+    let opts = CompileOptions::default();
+    let rs = table_root(1);
+    let req = CompileRequest::new(DATA_RMW, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        let a = &t.access[0];
+        assert!(a.counter && a.atomic && a.uses_atomic_buffer_words(&t.access, None));
+        assert!(t.msl.contains("slot.counter.atomic_fetch_add("));
+        assert!(t.msl.contains("atomic_fetch_add_explicit(cell"));
+        assert!(t.msl.contains("pf_atomic_store(p,"));
+    }
+
+    // The counter still participates in device publication checks. Mark
+    // the independent raw output coherent on the legacy (unannotated) IR.
+    let mut ir = imported(COUNTERS[0]);
+    ir.resources
+        .iter_mut()
+        .find(|r| r.register == 4)
+        .unwrap()
+        .globally_coherent = true;
+    let e = verify::check(&ir, Some(&table_root(5))).err().unwrap();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("device-scope UAV fence before"),
+        "{e}"
+    );
 }
 
 #[test]

@@ -352,9 +352,18 @@ The native tests cover both sampler cases, indexed arrays and the volume.
 Changing only the D3D plane of the last indexed SRV leaves its Metal entry
 unchanged. The checked queue must reject that submission. The view fixtures
 with UAV counters work as reference and linear controls. Native replay
-also checks the aligned view case with separately placed data and counter
-buffers. See [structured counter replay](../dxil-metal/src/native_dxil/memory/UAV.md#single-dispatch-replay)
+also checks both view cases with separately placed data and counter
+buffers. Only the offset case has overlapping raw and typed reads.
+See [structured counter replay](../dxil-metal/src/native_dxil/memory/UAV.md#single-dispatch-replay)
 for the required view facts and a standalone capture and cache-only test.
+
+To check compatibility, keep the shader cache from a build that emitted
+atomic data loads for counter-only updates. Compile `views.pfd` there with
+`--native`. In the updated player set `PORT_SHADER_BACKEND=cache-only` and
+`PORT_SHADER_FINGERPRINT` to the old native namespace. With that exact
+entry, `--native` should match `views.pfd` and reject `views-offset.pfd`
+because its typed reads overlap the old atomic raw loads. A fresh native
+build uses ordinary loads for both SRVs and should match both captures.
 
 `words` performs a signed minimum and unsigned addition through two
 interior typed UAVs. Every lane owns its element. The test checks the

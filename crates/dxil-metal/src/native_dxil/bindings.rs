@@ -161,14 +161,17 @@ pub struct ResourceAccess {
     pub flags: u32,
     pub read: bool,
     pub write: bool,
-    /// Includes a read-modify-write. Check the actual format and capabilities
-    /// of the backing memory path (buffer words or a Metal texture).
+    /// Interlocked access to the data (buffer words or a Metal texture).
+    /// Older counter records can conservatively require this path even
+    /// when only the independent counter word was updated.
     pub atomic: bool,
     /// Device-coherent UAV memory. This changes visibility independently
     /// of the synchronization scope of each source barrier.
     pub globally_coherent: bool,
     /// Requires a live structured UAV counter at every possible slot.
-    /// Updates contribute to read/write/atomic even when the ticket is dead.
+    /// Updates contribute to read/write even when the ticket is dead.
+    /// The counter word always requires an atomic view, independently of
+    /// whether the data itself uses interlocked operations.
     pub counter: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,

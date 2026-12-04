@@ -577,13 +577,13 @@ fn verify(case: &str, file: &Path) {
         let err = r.run_native(&native).unwrap_err();
         assert!(err.contains("native descriptor admission") && err.contains("format"), "{err}");
     }
-    // The aligned views case has distinct raw and typed ranges plus a
-    // separately placed counter. The offset control overlaps the two SRVs.
-    if matches!(case, "views" | "volume" | "arrays" | "words" | "compare") {
+    if views || matches!(case, "volume" | "arrays" | "words" | "compare") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");
-        if case == "words" {
+        if views {
+            support::counter::check_view_aliases(&s, &native, case == "views-offset");
+        } else if case == "words" {
             check_atomic_words(&s, &native);
         } else if case == "arrays" {
             // The final indexed SRV's plane is absent from the 24-byte
