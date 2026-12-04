@@ -9,15 +9,16 @@ use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
+mod case;
 mod images;
 mod numeric;
 
-mod tessellation;
 mod atomics;
 mod descriptors;
 mod memory_cases;
 mod storage;
 mod subgroup_captures;
+mod tessellation;
 mod unsigned64;
 mod waves;
 
@@ -66,6 +67,17 @@ fn read(buffer: &Obj<dyn MTLBuffer>) -> Vec<u32> {
 
 impl Gpu {
     fn new() -> Self {
+        // The override is only the first of several loader candidates. For
+        // an independence run, check every path in the test process itself.
+        if std::env::var("PORT_NATIVE_DXIL_ASSERT_NO_CONVERTER").as_deref() == Ok("1") {
+            for file in crate::ffi::candidate_paths() {
+                assert!(
+                    !file.try_exists().unwrap(),
+                    "converter available at {file:?}"
+                );
+            }
+            eprintln!("all converter search paths absent");
+        }
         let device = MTLCreateSystemDefaultDevice().expect("Metal 4 device required");
         assert!(device.supportsFamily(MTLGPUFamily::Metal4));
         eprintln!("native DXIL GPU tests on {}", device.name());
@@ -210,13 +222,45 @@ impl Gpu {
     ) {
         let d = &self.device;
         let root = self.buffer(root);
+        let desc = MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(3);
+        let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
+        // Slots 0 through 2 are in range. The root and all indirect allocations stay
+        // resident and alive until the shared event signals completion.
+        unsafe {
+            for (i, heap) in heaps.into_iter().enumerate() {
+                if let Some(heap) = heap {
+                    args.setAddress_atIndex(heap.gpuAddress(), i);
+                }
+            }
+            args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
+        }
+        self.submit(
+            std::iter::once(&root)
+                .chain(buffers.iter().copied())
+                .chain(heaps.into_iter().flatten()),
+            before_commit,
+            textures,
+            |enc| {
+                enc.setComputePipelineState(&k.pso);
+                enc.setArgumentTable(Some(&args));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
+            },
+        );
+    }
+
+    fn submit<'a>(
+        &self,
+        buffers: impl IntoIterator<Item = &'a Buffer>,
+        before_commit: impl FnOnce(),
+        textures: &[&Texture],
+        encode: impl FnOnce(&Obj<dyn MTL4ComputeCommandEncoder>),
+    ) {
+        let d = &self.device;
         let set = d
             .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
             .unwrap();
-        for b in std::iter::once(&root)
-            .chain(buffers.iter().copied())
-            .chain(heaps.into_iter().flatten())
-        {
+        for b in buffers {
             set.addAllocation(Obj::from_ref(&**b));
         }
         for t in textures {
@@ -228,23 +272,8 @@ impl Gpu {
         let allocator = d.newCommandAllocator().unwrap();
         let cb = d.newCommandBuffer().unwrap();
         cb.beginCommandBufferWithAllocator(&allocator);
-        let desc = MTL4ArgumentTableDescriptor::new();
-        desc.setMaxBufferBindCount(3);
-        let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
-        // Slots 0..=2 are in range. The root and all indirect allocations stay
-        // resident and alive until the shared event signals completion.
-        unsafe {
-            for (i, heap) in heaps.into_iter().enumerate() {
-                if let Some(heap) = heap {
-                    args.setAddress_atIndex(heap.gpuAddress(), i);
-                }
-            }
-            args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
-        }
         let enc = cb.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&k.pso);
-        enc.setArgumentTable(Some(&args));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
+        encode(&enc);
         enc.endEncoding();
         cb.endCommandBuffer();
         before_commit();
@@ -420,6 +449,9 @@ fn run(reference: bool) {
     texels(&g, reference);
     images::layers(&g, reference);
     images::cubes(&g, reference);
+    images::bounds(&g);
+    images::gradients(&g, reference);
+    images::comparison(&g, reference);
     numeric::run(&g, reference);
     guarded(&g, reference);
     paths(&g, reference);
@@ -587,11 +619,48 @@ fn original_compute(hash: u128) -> (Vec<u8>, std::sync::Arc<RootSignature>) {
     (bytes, rs)
 }
 
+fn captured_root(
+    g: &Gpu,
+    rs: &RootSignature,
+    entries: &[(&ResourceAccess, Slot)],
+    buffers: &mut Vec<Buffer>,
+) -> Vec<u8> {
+    use std::collections::BTreeMap;
+    let l = rs.layout();
+    let param = |off| l.parameters.iter().position(|p| p.offset == off).unwrap();
+    let mut root = l.new_argument_buffer();
+    let mut tables = BTreeMap::<u32, Vec<Slot>>::new();
+    for &(r, slot) in entries {
+        match r.binding {
+            Binding::Root { offset } if slot.gpu_va != 0 => {
+                root.set_root_descriptor(l, param(offset), slot.gpu_va);
+            }
+            Binding::Table { offset, index } => {
+                r.check_descriptor(&slot).unwrap();
+                assert!(index < 65536);
+                let slots = tables.entry(offset).or_default();
+                slots.resize(slots.len().max(index as usize + 1), Slot::NULL);
+                assert_eq!(
+                    std::mem::replace(&mut slots[index as usize], slot),
+                    Slot::NULL
+                );
+            }
+            _ => panic!("expected table or root address"),
+        }
+    }
+    for (off, slots) in tables {
+        let table = g.table(&slots);
+        root.set_descriptor_table(l, param(off), table.gpuAddress());
+        buffers.push(table);
+    }
+
+    root.bytes
+}
+
 /// The caller supplies a trusted original kernel whose documented contract
 /// copies one color texel per XY invocation. No lookup by shader identity
 /// occurs in the compiler. Use the actual recipe root and original bytecode.
 fn captured_copy(reference: bool) {
-    use std::collections::BTreeMap;
     let hash = u128::from_str_radix(
         &std::env::var("PORT_NATIVE_DXIL_COPY").expect("original copy shader blob hash"),
         16,
@@ -629,37 +698,17 @@ fn captured_copy(reference: bool) {
             let row = j * w * 4..(j * w + w - 1) * 4;
             expected[row.clone()].copy_from_slice(&data[row]);
         }
-        let mut tables = BTreeMap::<u32, Vec<Slot>>::new();
-        for (r, tex) in [(src, &input), (dst, &output)] {
-            let Binding::Table { offset, index } = r.binding else {
-                panic!("table required")
-            };
-            assert!(index < 65536);
-            let slot = Slot::texture(rid(tex.gpuResourceID()), 0., 0);
-            r.check_descriptor(&slot).unwrap();
-            let slots = tables.entry(offset).or_default();
-            slots.resize(slots.len().max(index as usize + 1), Slot::NULL);
-            assert_eq!(
-                std::mem::replace(&mut slots[index as usize], slot),
-                Slot::NULL
-            );
-        }
-        let l = rs.layout();
-        let mut root = l.new_argument_buffer();
+        let texture = |t: &Texture| Slot::texture(rid(t.gpuResourceID()), 0., 0);
         let mut buffers = vec![];
-        for (offset, slots) in tables {
-            let p = l
-                .parameters
-                .iter()
-                .position(|p| p.offset == offset)
-                .unwrap();
-            let b = g.table(&slots);
-            root.set_descriptor_table(l, p, b.gpuAddress());
-            buffers.push(b);
-        }
+        let root = captured_root(
+            &g,
+            &rs,
+            &[(src, texture(&input)), (dst, texture(&output))],
+            &mut buffers,
+        );
         g.dispatch(
             &k,
-            &root.bytes,
+            &root,
             &buffers.iter().collect::<Vec<_>>(),
             &[&input, &output],
             [2, 3, 1],

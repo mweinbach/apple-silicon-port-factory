@@ -411,7 +411,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             return Ok(());
         }
         Op::Dx {
-            opcode: op @ (62 | 66 | 67 | 72 | 73),
+            opcode: op @ (62 | 63 | 65 | 66 | 67 | 72 | 73),
             ..
         } => return super::texture::emit(s, ir, plan, i, op),
         Op::Dx { opcode, .. } if super::ray_query::is_opcode(opcode) => {

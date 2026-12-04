@@ -23,6 +23,8 @@ pub(super) fn replay_selected(
     let mut skipped = 0;
     let mut errors = 0;
     let mut declines = BTreeMap::new();
+    let mut changes = BTreeMap::new();
+    let mut changed = 0;
     for e in &m.entries {
         let PsoRecipe::Compute {
             cs_hash, rs_hash, ..
@@ -48,6 +50,16 @@ pub(super) fn replay_selected(
                     translate(&req).unwrap(),
                     "nondeterministic translation of {cs_hash:032x}"
                 );
+                let baseline = translate_unoptimized(&req).unwrap();
+                assert!(baseline.optimizations.is_empty());
+                assert_eq!(baseline.source_entry, t.source_entry);
+                assert_eq!(baseline.reflection, t.reflection);
+                if !t.optimizations.is_empty() {
+                    changed += 1;
+                }
+                for edit in &t.optimizations {
+                    *changes.entry(edit.pass).or_insert(0usize) += 1;
+                }
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&bytes, &t)))
                     .is_err()
                 {
@@ -79,6 +91,7 @@ pub(super) fn replay_selected(
     for (why, count) in &declines {
         eprintln!("{count} {why}");
     }
+    eprintln!("optional passes changed {changed} recipes, edits by pass {changes:?}");
     eprintln!(
         "manifest {:032x}, {} unique compute recipes, {ok} passed, {} declined, {errors} errors",
         summary.content_digest,

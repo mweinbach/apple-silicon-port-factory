@@ -270,6 +270,8 @@ pub(super) fn emit(
     };
     let access = if r.needs_texture_read_write(stage) {
         "read_write"
+    } else if r.write {
+        "write"
     } else {
         "read"
     };
