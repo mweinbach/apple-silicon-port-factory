@@ -331,12 +331,16 @@ const LAYERS: &[u8] = include_bytes!("fixtures/layers.dxil");
 const CUBES: &[u8] = include_bytes!("fixtures/cubes.dxil");
 
 fn image_root(outputs: u32) -> std::sync::Arc<RootSignature> {
+    image_root_with_samplers(outputs, 1)
+}
+
+fn image_root_with_samplers(outputs: u32, samplers: u32) -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::DescriptorTable(vec![
             range(Class::Srv, 0, 2, 0),
             range(Class::Uav, 0, outputs, 2),
         ]),
-        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, samplers, 0)]),
     ])
 }
 
@@ -563,11 +567,14 @@ const GRADIENTS: &[u8] = include_bytes!("fixtures/gradients.dxil");
 fn explicit_sampling_contracts() {
     use crate::runtime::DescriptorTableEntry as Slot;
     let opts = CompileOptions::default();
-    let rs = image_root(1);
+    let rs = image_root_with_samplers(1, 2);
     let t = translate(&CompileRequest::new(COMPARE, Some(&rs), &opts)).unwrap();
     for r in &t.access {
-        assert_eq!(r.comparison, matches!(r.class, Class::Srv | Class::Sampler));
-        assert!(!r.zero_bias);
+        assert_eq!(
+            r.comparison,
+            r.class == Class::Srv || (r.class == Class::Sampler && r.register == 0)
+        );
+        assert_eq!(r.zero_bias, r.class == Class::Sampler && r.register == 1);
     }
     assert!(t.msl.contains("depth2d_array<float") && t.msl.contains(".sample_compare("));
     let t = translate(&CompileRequest::new(GRADIENTS, Some(&rs), &opts)).unwrap();
@@ -588,6 +595,12 @@ fn explicit_sampling_contracts() {
     desc.static_samplers.push(StaticSampler {
         filter: 0,
         mip_lod_bias: 1.,
+        ..Default::default()
+    });
+    desc.static_samplers.push(StaticSampler {
+        shader_register: 1,
+        filter: 0,
+        mip_lod_bias: 0.,
         ..Default::default()
     });
     let static_rs = RootSignature::new_deferred(desc.clone());
@@ -617,10 +630,26 @@ fn explicit_sampling_contracts() {
     let mut ir = imported(COMPARE);
     ir.resources
         .iter_mut()
-        .find(|r| r.class == Class::Sampler)
+        .find(|r| r.comparison_sampler)
         .unwrap()
         .comparison_sampler = false;
     assert!(
         matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("annotation"))
+    );
+    let mut ir = imported(COMPARE);
+    let code = &mut ir.blocks[0].code;
+    let sample = code
+        .iter()
+        .find(|i| matches!(i.op, ir::Op::Dx { opcode: 62, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let extract = code
+        .iter_mut()
+        .find(|i| matches!(i.op, ir::Op::Extract(0)) && i.args == [sample])
+        .unwrap();
+    extract.op = ir::Op::Extract(1);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("red component"))
     );
 }

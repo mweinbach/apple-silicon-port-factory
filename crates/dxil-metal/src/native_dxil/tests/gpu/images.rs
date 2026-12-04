@@ -382,7 +382,7 @@ fn depth_image(g: &Gpu, array: bool) -> Texture {
 }
 
 pub(super) fn comparison(g: &Gpu, reference: bool) {
-    let rs = image_root(1);
+    let rs = image_root_with_samplers(1, 2);
     let l = rs.layout();
     let single = depth_image(g, false);
     let layers = depth_image(g, true);
@@ -395,6 +395,7 @@ pub(super) fn comparison(g: &Gpu, reference: bool) {
             d.setMipFilter(MTLSamplerMipFilter::Nearest);
             d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
             d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            let ordinary = g.device.newSamplerStateWithDescriptor(&d).unwrap();
             d.setCompareFunction(if reverse {
                 MTLCompareFunction::Greater
             } else {
@@ -407,8 +408,11 @@ pub(super) fn comparison(g: &Gpu, reference: bool) {
                 if k.reference && (mip != 0 || !bound) {
                     continue;
                 }
-                let report = g.buffer(&[0xcd; 9 * 16]);
-                let samplers = g.table(&[Slot::sampler(rid(sampler.gpuResourceID()), mip as f32)]);
+                let report = g.buffer(&[0xcd; 17 * 16]);
+                let samplers = g.table(&[
+                    Slot::sampler(rid(sampler.gpuResourceID()), mip as f32),
+                    Slot::sampler(rid(ordinary.gpuResourceID()), 0.),
+                ]);
                 let slot = |t: &Texture| {
                     if bound {
                         Slot::texture(rid(t.gpuResourceID()), 0., 0)
@@ -419,7 +423,7 @@ pub(super) fn comparison(g: &Gpu, reference: bool) {
                 let resources = g.table(&[
                     slot(&single),
                     slot(&layers),
-                    Slot::buffer(report.gpuAddress(), 8 * 16),
+                    Slot::buffer(report.gpuAddress(), 16 * 16),
                 ]);
                 let mut root = l.new_argument_buffer();
                 root.set_descriptor_table(l, 0, resources.gpuAddress());
@@ -445,6 +449,12 @@ pub(super) fn comparison(g: &Gpu, reference: bool) {
                         let c = cmp(layer, x.saturating_sub(1));
                         let result = if bound { [a, b, c, 50.] } else { [0.; 4] };
                         expected.extend(result.map(f32::to_bits));
+                        let values = if bound {
+                            [depth(0, 0, x, y), depth(1, 0, x, y), depth(1, 1, x, y), 0.]
+                        } else {
+                            [0.; 4]
+                        };
+                        expected.extend(values.map(f32::to_bits));
                     }
                 }
                 expected.extend([0xcdcdcdcd; 4]);

@@ -121,13 +121,15 @@ checks for a previously compiled library.
 
 | Access fact | Required evidence |
 |---|---|
-| `comparison` on an SRV | For every non-null slot require an identity-mapped, shader-readable Metal `Depth32Float` view with the correct D3D depth aspect, 2D or 2D array shape, slices and levels. Reject ordinary `R32Float` color views and mixed comparison/color use. |
+| `comparison` on an SRV | For every non-null slot require an identity-mapped, shader-readable Metal `Depth32Float` view with the correct D3D depth aspect, 2D or 2D array shape, slices and levels. Reject ordinary `R32Float` color views. |
 | `comparison` on a sampler | Require D3D comparison filtering and the matching Metal comparison predicate, addressing, clamps and filter state. Ordinary sampling needs a non-comparison sampler. Reconstruct the state from trusted creation facts. The opaque ID alone is insufficient. |
 | `zero_bias` on a sampler | Require positive or negative zero in the final slot and no independent bias in the Metal state. `check_descriptor` rejects a nonzero encoded bias. The compiler also checks known static bias. |
 
 `SampleCmpLevelZero` marks **both** the sampler and the depth SRV. It starts
 at level zero, applies the separate bias, and filters comparison results.
-Dimensions can use that same SRV. Metadata sampler kind 1 and bit 15 of a
+Dimensions, red-only loads, `SampleLevel` and `SampleGrad` can use that same
+depth SRV. Ordinary sampling still uses a separate non-comparison sampler.
+Other depth fetch components decline. Metadata sampler kind 1 and bit 15 of a
 sampler annotation must agree. On direct heap paths this bit must be decoded
 for samplers independently of UAV counter semantics, or the case must decline.
 

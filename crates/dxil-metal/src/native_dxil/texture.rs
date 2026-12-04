@@ -375,12 +375,16 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             } else {
                 "sample"
             };
-            writeln!(
-                s,
-                "      v{} = as_type<{vector}>(t.tex.{method}(smp.state, {args}));",
-                i.result.unwrap()
-            )
-            .unwrap();
+            let id = i.result.unwrap();
+            if r.comparison {
+                writeln!(s, "      v{id}.x = t.tex.sample(smp.state, {args});").unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "      v{id} = as_type<{vector}>(t.tex.{method}(smp.state, {args}));"
+                )
+                .unwrap();
+            }
         }
         66 => {
             let offsets = dim.offsets(ir, &a[5..8])?;
@@ -392,12 +396,16 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             };
             // Native out-of-range reads preserve absent-channel defaults
             // (notably alpha) and the view's component mapping.
-            writeln!(
-                s,
-                "      v{} = as_type<{vector}>(t.tex.read({coords}{mip}));",
-                i.result.unwrap()
-            )
-            .unwrap();
+            let id = i.result.unwrap();
+            if r.comparison {
+                writeln!(s, "      v{id}.x = t.tex.read({coords}{mip});").unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "      v{id} = as_type<{vector}>(t.tex.read({coords}{mip}));"
+                )
+                .unwrap();
+            }
         }
         67 => {
             let coords = dim.texel_coords(ir, &a[1..4], &[])?;

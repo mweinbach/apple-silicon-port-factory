@@ -26,7 +26,6 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
             Op::Dx { opcode: 139, .. } => lanes[i.result.unwrap()] = ir.uint(i.args[3])?,
-            Op::Dx { opcode: 65, .. } => lanes[i.result.unwrap()] = 1,
             Op::Dx { opcode: 72, .. } => {
                 let r = &plan.access[plan.handles[&i.args[0]]];
                 lanes[i.result.unwrap()] = super::texture::dimension_mask(r);

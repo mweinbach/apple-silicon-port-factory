@@ -71,8 +71,9 @@ pub(super) fn verify(
     Ok(())
 }
 
-/// Check after all uses have been visited. Metal depth reads have different
-/// return types and component rules. Permit size queries alongside comparisons.
+/// Check after all uses have been visited. Metal depth fetches return one
+/// component. Admit ordinary sampling and loads of that component through
+/// the same depth view. Never fabricate missing color or residency lanes.
 pub(in crate::native_dxil) fn check_sampling(
     ir: &Shader,
     plan: &Plan,
@@ -98,6 +99,7 @@ pub(in crate::native_dxil) fn check_sampling(
     if !plan.access.iter().any(|r| r.comparison) {
         return Ok(());
     }
+    let mut scalar = vec![false; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         let Op::Dx {
             opcode: op @ (60..=67 | 73 | 74),
@@ -106,9 +108,6 @@ pub(in crate::native_dxil) fn check_sampling(
         else {
             continue;
         };
-        if op == 65 {
-            continue;
-        }
         let lookup = |j: usize| {
             i.args
                 .get(j)
@@ -116,10 +115,20 @@ pub(in crate::native_dxil) fn check_sampling(
                 .is_some_and(|&n| plan.access[n].comparison)
         };
         if lookup(0) {
-            return Err(unsupported("mixed comparison and ordinary texture use").at(i.loc));
+            if !matches!(op, 62 | 63 | 65 | 66) {
+                return Err(unsupported("operation on a comparison depth view").at(i.loc));
+            }
+            scalar[i.result.ok_or_else(|| invalid("missing depth result"))?] = true;
         }
-        if !matches!(op, 66 | 67) && lookup(1) {
+        if !matches!(op, 65..=67) && lookup(1) {
             return Err(invalid("comparison sampler used by ordinary sample").at(i.loc));
+        }
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if !matches!(i.op, Op::Extract(0)) && i.args.iter().any(|&v| scalar[v]) {
+            return Err(
+                unsupported("only the red component of a depth fetch is available").at(i.loc),
+            );
         }
     }
     Ok(())
@@ -154,7 +163,12 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         // D3D sample_c_lz starts at level zero, then applies sampler bias
         // and clamps. The runtime stores bias separately from Metal state.
         writeln!(s, "      float lod = as_type<float>(uint(smp.meta));").unwrap();
-        writeln!(s, "      v{id} = float4(t.tex.sample_compare(smp.state, {coords}, {}, level(lod), {offset}));", v(9)?).unwrap();
+        writeln!(
+            s,
+            "      v{id}.x = t.tex.sample_compare(smp.state, {coords}, {}, level(lod), {offset});",
+            v(9)?
+        )
+        .unwrap();
     } else {
         let grad = format!(
             "gradient2d(float2({}, {}), float2({}, {}))",
@@ -163,9 +177,10 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             v(12)?,
             v(13)?
         );
+        let field = if r.comparison { ".x" } else { "" };
         writeln!(
             s,
-            "      v{id} = t.tex.sample(smp.state, {coords}, {grad}, {offset});"
+            "      v{id}{field} = t.tex.sample(smp.state, {coords}, {grad}, {offset});"
         )
         .unwrap();
     }
