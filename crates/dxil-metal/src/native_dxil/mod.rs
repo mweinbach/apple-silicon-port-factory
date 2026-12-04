@@ -13,6 +13,7 @@ mod decode;
 mod emit;
 mod ir;
 mod math;
+mod memory;
 mod metadata;
 pub mod ray;
 mod ray_query;
