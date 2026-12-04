@@ -1,5 +1,5 @@
-//! GPU test: D3D12 Hull + Domain tessellation (+ optional Geometry Shader) through the Metal
-//! Shader Converter and Metal 4 object+mesh tessellation emulation (`GraphicsPipeline::new_with_tessellation`),
+//! GPU test: D3D12 Hull + Domain tessellation (+ optional Geometry Shader) through the selected
+//! compiler and Metal 4 object+mesh tessellation emulation (`GraphicsPipeline::new_with_tessellation`),
 //! rendered offscreen through `CommandList` and verified on readback under `MTL_DEBUG_LAYER=1`.
 //!
 //! Fixtures: `tests/fixtures/tessellation.hlsl` (SM 6.6 with PSV0 v2 and non-"main" entry points).
@@ -27,7 +27,10 @@ use d3d12_metal::topology::{d3d as topo, topology_type};
 use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, Rect, ResourceDesc};
 use dxil_metal::dxbc;
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::InputElement;
+use dxil_metal::{BackendKind, CompilerPolicy, InputElement, ShaderPipeline};
+
+#[path = "gpu_tessellation/native.rs"]
+mod native;
 use objc2_metal::*;
 
 const VS_TRI: &[u8] = include_bytes!("fixtures/tess_tri.vs.dxil");
@@ -61,11 +64,14 @@ fn signed(b: &[u8]) -> Vec<u8> {
 }
 
 fn ready() -> bool {
-    if !dxil_metal::converter_available() {
+    let explicit = CompilerPolicy::from_env().unwrap() != CompilerPolicy::Msc
+        || BackendKind::from_env() == Some(BackendKind::CacheOnly);
+    if !explicit && !dxil_metal::converter_available() {
         eprintln!("skipping: metal shader converter not available");
         return false;
     }
     if d3d12_metal::metal::device().is_none() {
+        assert!(!explicit, "requested tessellation run requires a Metal 4 device");
         eprintln!("skipping: no Metal 4 device");
         return false;
     }
@@ -73,7 +79,22 @@ fn ready() -> bool {
 }
 
 fn root_signature() -> Arc<RootSignature> {
-    RootSignature::from_blob(&signed(VS_TRI)).expect("embedded root signature")
+    ShaderPipeline::global().unwrap().root_signature(&signed(VS_TRI)).expect("embedded root signature")
+}
+
+fn check_producers(pso: &GraphicsPipeline) {
+    let emu = pso.tess_emu.as_ref().unwrap();
+    let native = pso.vs.producer.is_native();
+    if ShaderPipeline::global().unwrap().policy() == CompilerPolicy::Native {
+        assert!(native);
+    }
+    for stage in [&emu.hs, &emu.ds].into_iter().chain(emu.gs.iter()).chain(pso.ps.iter()) {
+        assert_eq!(stage.producer.is_native(), native);
+    }
+    assert_eq!(emu.native_fetch.is_some(), native);
+    if native {
+        assert!(emu.stage_in.is_none());
+    }
 }
 
 fn input_layout() -> Vec<InputElement> {
@@ -224,6 +245,7 @@ fn read_f32(rb: &Resource, x: u32, y: u32) -> f32 {
 }
 
 fn setup_rt_pass(l: &mut CommandList, rt: &Resource, pso: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>) {
+    check_producers(pso);
     let rtv = TargetView::rtv(rt, None).unwrap();
     unsafe { l.clear_rtv(&rtv, [0.0, 0.0, 0.0, 1.0], &[]).unwrap() };
     l.set_render_targets(vec![rtv], None);
@@ -483,6 +505,7 @@ fn tessellation_depth_only() {
             .expect("depth-only tessellation PSO"),
     );
 
+    check_producers(&pso);
     let verts = [
         Vertex { pos: [-1.0, -1.0, 0.25, 1.0], col: [1.0; 4] },
         Vertex { pos: [-1.0, 3.0, 0.25, 1.0], col: [1.0; 4] },

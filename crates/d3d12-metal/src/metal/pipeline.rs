@@ -37,6 +37,7 @@ pub use dxil_hk::{
 };
 pub use graphics::{
     depth_stencil_state, infer_vertex_input_format, preflight_native_fragment, preflight_native_graphics,
+    preflight_native_tessellation,
     vertex_buffer_index, GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeFragment, NativeGraphicsError,
     TessellationEmulation, MAX_VERTEX_SLOTS,
 };

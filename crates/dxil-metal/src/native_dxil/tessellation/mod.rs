@@ -30,6 +30,8 @@ pub const GEOMETRY_ENTRY: &str = "pf_tess_geometry";
 /// has 8192 triangles. Each object may launch up to 1024 mesh groups.
 pub const PRIMITIVES_PER_GROUP: u32 = 8;
 pub const GROUPS_PER_OBJECT: u32 = 1024;
+pub const MAX_PRIMITIVES: u32 = 2 * 64 * 64;
+const _: () = assert!(PRIMITIVES_PER_GROUP * GROUPS_PER_OBJECT >= MAX_PRIMITIVES);
 const CONTROL_ROWS: u32 = 960;
 pub const PAYLOAD_BYTES: u32 = CONTROL_ROWS * 16 + 512 + 160 + 16;
 

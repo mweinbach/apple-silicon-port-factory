@@ -1,0 +1,234 @@
+//! Run explicitly with PORT_SHADER_COMPILER=native. The same tests also
+//! require native artifacts on a cache-only replay.
+use super::*;
+use d3d12_metal::metal::pipeline::preflight_native_tessellation;
+
+const LINES: &[u8] = include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/line.hs.dxil");
+const POINTS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/point.hs.dxil");
+const ISOLINE: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/line.ds.dxil");
+
+fn native() {
+    assert!(ready());
+    assert_eq!(
+        ShaderPipeline::global().unwrap().policy(),
+        CompilerPolicy::Native
+    );
+}
+
+#[test]
+fn mismatched_stages_and_missing_attributes_decline_before_metal() {
+    let mut d = graphics_desc(VS_TRI, Some(PS_COLOR), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    preflight_native_tessellation(&d, HS_TRI, DS_TRI, Some(GS_SWIZZLE)).unwrap();
+    assert!(preflight_native_tessellation(&d, HS_QUAD, DS_TRI, None).is_err());
+    assert!(preflight_native_tessellation(&d, LINES, ISOLINE, Some(GS_SWIZZLE)).is_err());
+    d.input_layout.pop();
+    assert!(preflight_native_tessellation(&d, HS_TRI, DS_TRI, None).is_err());
+}
+
+#[test]
+#[ignore = "requires strict native and a physical Metal 4 device"]
+fn patch_constants_lines_and_points() {
+    native();
+    let rs = root_signature();
+    let (vs, ds, ps) = (signed(VS_TRI), signed(ISOLINE), signed(PS_COLOR));
+    let mut d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    d.input_layout[1].semantic_name = "cOLor".into();
+    d.input_layout[1].aligned_byte_offset = u32::MAX;
+    let colors = [
+        [0.25, 0., 0.0625, 1.],
+        [0.5, 0.25, 0., 1.],
+        [0.75, 0., 0., 1.],
+        [0.5, 0.125, 0.25, 1.],
+    ];
+    let verts = colors.map(|col| Vertex {
+        pos: [0., 0., 0., 1.],
+        col,
+    });
+    let vb = upload_buf(&verts, "patch controls");
+    let rt = rt_texture("isoline");
+    let rb = readback_buf((ROW_PITCH * SIZE) as u64, "isoline result");
+    for (hs, points) in [(LINES, false), (POINTS, true)] {
+        let p = Arc::new(
+            GraphicsPipeline::new_with_tessellation(
+                rs.clone(),
+                &d,
+                &signed(hs),
+                &ds,
+                None,
+                "patch",
+            )
+            .unwrap(),
+        );
+        run(|l| {
+            setup_rt_pass(l, &rt, &p, &rs);
+            l.gfx.vbs[0] = (
+                vb.gpu_va,
+                size_of_val(&verts) as u32,
+                size_of::<Vertex>() as u32,
+            );
+            l.gfx_root
+                .set_constants(0, 0, &f32s_to_u32s([1.25, 2.5, 0., 0., 0.5, 0., 0., 0.]))
+                .unwrap();
+            l.gfx.topology = topo::PATCHLIST_1 + 2;
+            assert!(l.draw(4, 1, 0, 0).unwrap_err().contains("control points"));
+            l.gfx.topology = topo::PATCHLIST_1 + 1;
+            // Two patches and a trailing, incomplete control point.
+            l.draw(5, 1, 0, 0).unwrap();
+            copy_back_rgba(l, &rb, &rt);
+        });
+        // CPU evaluation of patch.hlsl. The first patch reads transformed
+        // output 2 and the second reads output 1. The original fractional
+        // factors reach DS, including the density rounded up by tessellation.
+        let expected = [[0.375f32, 0.3125, 0.28125], [0.5, 0.375, 0.5625]];
+        for y in 0..SIZE {
+            let mut covered = [0; 2];
+            for x in 0..SIZE {
+                let got = read_rgba(&rb, x, y);
+                assert_eq!(got[3], 255);
+                if got[..3] == [0, 0, 0] {
+                    continue;
+                }
+                assert!(matches!(y, 8 | 24), "unexpected pixel {x},{y}: {got:?}");
+                let patch = (x / 16) as usize;
+                covered[patch] += 1;
+                let [r, g, b] = expected[patch];
+                let want = [r, g, b + if y == 8 { 0. } else { 0.5 }]
+                    .map(|f| (f.clamp(0., 1.) * 255.).round() as u8);
+                assert!(
+                    got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{x},{y}: {got:?} vs {want:?}"
+                );
+            }
+            if matches!(y, 8 | 24) {
+                // Four points per patch. The shared endpoint is overwritten
+                // by patch 1. Its final endpoint is outside the viewport.
+                assert_eq!(covered, if points { [3, 3] } else { [16, 16] }, "row {y}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires strict native and a physical Metal 4 device"]
+fn full_quad_geometry_batches_direct_and_counted() {
+    native();
+    let rs = root_signature();
+    let (vs, hs, ds, gs, ps) = (
+        signed(VS_QUAD),
+        signed(HS_QUAD),
+        signed(DS_QUAD),
+        signed(GS_SWIZZLE),
+        signed(PS_COLOR),
+    );
+    let d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    let p = Arc::new(
+        GraphicsPipeline::new_with_tessellation(rs.clone(), &d, &hs, &ds, Some(&gs), "full quad")
+            .unwrap(),
+    );
+    let verts = [[-1., 1.], [1., 1.], [-1., -1.], [1., -1.]].map(|[x, y]| Vertex {
+        pos: [x, y, 0.5, 1.],
+        col: [(x + 1.) * 0.5, (1. - y) * 0.5, 0.25, 1.],
+    });
+    let vb = upload_buf(&verts, "quad corners");
+    let rt = rt_texture("full quad");
+    let rb = readback_buf((ROW_PITCH * SIZE) as u64, "full quad result");
+    let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+    let commands = upload_buf(&[4u32, 1, 0, 0, 4, 1, 0, 0], "quad commands");
+    let count = upload_buf(&[1u32], "quad count");
+    for indirect in [false, true] {
+        run(|l| {
+            setup_rt_pass(l, &rt, &p, &rs);
+            l.gfx.vbs[0] = (
+                vb.gpu_va,
+                size_of_val(&verts) as u32,
+                size_of::<Vertex>() as u32,
+            );
+            l.gfx.topology = topo::PATCHLIST_1 + 3;
+            l.gfx_root
+                .set_constants(0, 0, &f32s_to_u32s([64., 64., 64., 64., 1., 1., 1., 0.]))
+                .unwrap();
+            if indirect {
+                l.execute_indirect(&layout, 2, commands.gpu_va, None, Some(count.gpu_va))
+                    .unwrap();
+            } else {
+                l.draw(4, 1, 0, 0).unwrap();
+            }
+            copy_back_rgba(l, &rb, &rt);
+        });
+        // The last patches of the interior exercise the eighth object.
+        // A dropped range leaves black pixels in this continuous gradient.
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let unorm = |v: u32| (((v as f32 + 0.5) * 255.) / SIZE as f32).round() as u8;
+                let want = [64, unorm(y), unorm(x), 255];
+                let got = read_rgba(&rb, x, y);
+                assert!(
+                    got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "indirect={indirect} {x},{y}: {got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and a private persistent shader cache"]
+fn exact_prewarm_and_archive_reopen() {
+    use d3d12_metal::metal::pso_manifest::{
+        prewarm_into_cache, verify_cache_hits_in_dir, PsoManifestWriter,
+    };
+    use dxil_metal::pso_cache::{PipelineCache, PipelineCacheConfig};
+    assert!(ready());
+    let rs = root_signature();
+    let (vs, hs, ds, gs, ps) = (
+        signed(VS_TRI),
+        signed(HS_TRI),
+        signed(DS_TRI),
+        signed(GS_SWIZZLE),
+        signed(PS_COLOR),
+    );
+    let d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    let tmp = std::env::temp_dir().join(format!(
+        "tess-archive-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&tmp).unwrap();
+    let manifest = tmp.join("recipes");
+    let archive = tmp.join("device");
+    let writer = PsoManifestWriter::open(&manifest).unwrap();
+    for geometry in [None, Some(gs.as_slice())] {
+        assert!(writer
+            .record_tessellation(&rs, &d, &hs, &ds, geometry, true, true)
+            .unwrap());
+    }
+    drop(writer);
+    let device = MTLCreateSystemDefaultDevice().unwrap();
+    let cfg = PipelineCacheConfig {
+        dir: Some(archive.clone()),
+        max_archives: 8,
+        flush_on_drop: false,
+    };
+    let cache = PipelineCache::open(&device, &cfg).unwrap();
+    let dirs = [manifest];
+    let report = prewarm_into_cache(&cache, &dirs, 1).unwrap();
+    assert_eq!(
+        (
+            report.pso_compiled,
+            report.pso_failed,
+            report.pso_new_compiles
+        ),
+        (2, 0, 2),
+        "{report:?}"
+    );
+    drop(cache);
+    let hits = verify_cache_hits_in_dir(&archive, &dirs, 1).unwrap();
+    assert!(hits.passed(), "{hits:?}");
+    assert_eq!((hits.pso_hits, hits.archive_hits, hits.compiles), (2, 2, 0));
+    std::fs::remove_dir_all(tmp).unwrap();
+}
