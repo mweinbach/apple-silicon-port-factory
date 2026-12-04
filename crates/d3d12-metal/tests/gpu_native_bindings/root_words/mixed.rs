@@ -56,7 +56,8 @@ fn mixed_root_reset() {
         .env("PORT_SHADER_CACHE", dir.join("shaders"))
         .env("PORT_PSO_CACHE", dir.join("psos"))
         .env("PORT_SHADER_CACHE_FALLBACK", "0")
-        .env("PORT_PSO_CACHE_FALLBACK", "0")
+        .env_remove("PORT_PSO_MANIFEST_FALLBACK")
+        .env_remove("PORT_SHADER_MANIFEST_FALLBACK")
         .env("PORT_SHADER_MANIFEST", "off")
         .env("PORT_PSO_MANIFEST", "off")
         .env_remove("AW2_SHADER_FINGERPRINT");

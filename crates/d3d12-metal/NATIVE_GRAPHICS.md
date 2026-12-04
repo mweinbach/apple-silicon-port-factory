@@ -128,7 +128,8 @@ policy skips reference comparisons. Cache-only hosts can run the pure checks.
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
 export PORT_SHADER_CACHE="$PWD/target/graphics-test/shaders"
 export PORT_PSO_CACHE="$PWD/target/graphics-test/pso"
-export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
+export PORT_SHADER_CACHE_FALLBACK=0
+unset PORT_PSO_MANIFEST_FALLBACK PORT_SHADER_MANIFEST_FALLBACK
 export MTL_DEBUG_LAYER=1
 cargo test -p dxil-metal --lib --no-default-features --target aarch64-apple-darwin -- signature::tests --test-threads=1
 cargo test -p d3d12-metal --lib --target aarch64-apple-darwin -- metal::pipeline::graphics::native --test-threads=1
