@@ -3,8 +3,7 @@
 use super::*;
 use crate::{
     dxbc::{
-        build_container, Container, ProgramInfo, ProgramKind, FOURCC_DXIL, FOURCC_RTS0,
-        FOURCC_SHDR, FOURCC_SHEX,
+        build_container, Container, ProgramInfo, ProgramKind, FOURCC_DXIL, FOURCC_SHDR, FOURCC_SHEX,
     },
     native::NativeBindings,
     spirv_metal::ApplePlatform,
@@ -32,7 +31,7 @@ pub struct DirectDetails {
     pub policy: CompilerPolicy,
     pub backend: Option<BackendKind>,
     pub namespace: Option<String>,
-    pub min_gpu_family: GpuFamily,
+    pub min_gpu_family: Option<GpuFamily>,
     pub root_origin: &'static str,
     pub root: Option<RootSignatureDesc>,
     pub overrides_embedded: bool,
@@ -43,14 +42,13 @@ pub struct DirectDetails {
 }
 
 fn exact_root(bytes: &[u8]) -> Result<RootSignatureDesc, Error> {
-    if Container::is_container(bytes) {
+    let bytes = if Container::is_container(bytes) {
         let c = Container::parse(bytes)?;
-        if c.parts.iter().filter(|p| p.fourcc == FOURCC_RTS0).count() != 1 {
-            return Err(invalid(
-                "expected exactly one RTS0 part in the supplied signature",
-            ));
-        }
-    }
+        crate::formats::embedded_root(&c)?
+            .ok_or_else(|| invalid("no embedded root in the supplied DXBC signature"))?
+    } else {
+        bytes
+    };
     let desc = RootSignatureDesc::from_blob(bytes)?;
     if desc.flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid(
@@ -171,19 +169,26 @@ pub(super) fn process(
         .program()
         .ok_or_else(|| invalid("invalid Direct3D program header"))?;
     let requested = opts.shader.entry_point.as_deref();
-    let entry = if program.kind == ProgramKind::Library {
-        requested
-            .map(str::to_owned)
-            .ok_or_else(|| invalid("DXIL libraries require --entry EXPORT"))?
+    let recorded = if program.kind == ProgramKind::Library {
+        Some(
+            requested
+                .ok_or_else(|| invalid("DXIL libraries require --entry EXPORT"))?
+                .to_owned(),
+        )
     } else {
-        let recorded = c.entry_point().unwrap_or_else(|| "main".into());
-        if requested.is_some_and(|s| s != recorded) {
+        c.entry_point()
+            .or_else(|| c.is_sm4_bytecode().then(|| "main".into()))
+    };
+    if let (Some(want), Some(name)) = (requested, recorded.as_deref()) {
+        if want != name {
             return Err(invalid(format!(
-                "requested entry {requested:?}, module defines {recorded:?}"
+                "requested entry {want:?}, module defines {name:?}"
             )));
         }
-        recorded
-    };
+    }
+    // Keep MSC's historical default for a nameless request without reporting
+    // a guessed function as the original export.
+    let entry = requested.or(recorded.as_deref()).unwrap_or("main");
 
     let config = CacheConfig::from_env();
     let mut read_only = cache_only(supplied);
@@ -259,8 +264,11 @@ pub(super) fn process(
     // Keep the original offline MSC key on a cold build. On a cache-only read
     // the runtime checks both its implicit single-stage key and this historical
     // spelling. Native namespaces already canonicalize the two spellings.
-    if program.kind == ProgramKind::Library || !read_only {
-        req.entry_point = Some(&entry);
+    if program.kind == ProgramKind::Library
+        || !read_only
+        || (recorded.is_none() && requested.is_some())
+    {
+        req.entry_point = Some(entry);
     }
     req.expected_stage = opts.shader.stage;
     if let Some(Err(e)) = &opened {
@@ -274,14 +282,14 @@ pub(super) fn process(
         policy,
         backend: pipe.map(ShaderPipeline::backend),
         namespace: pipe.map(|p| p.converter_fingerprint().to_owned()),
-        min_gpu_family: options.min_gpu_family,
+        min_gpu_family: Some(options.min_gpu_family),
         root_origin: origin,
         root: desc,
         overrides_embedded: embedded.is_some() && origin != "embedded",
         bindings: None,
         fallback: None,
     };
-    let mut source_entry = entry.clone();
+    let mut source_entry = recorded.clone();
     let mut msl = None;
     let (action, product) = if let Some(p) = pipe {
         let lib = if read_only {
@@ -304,7 +312,7 @@ pub(super) fn process(
                     "native translation disagrees with the pipeline artifact",
                 ));
             }
-            source_entry = t.source_entry;
+            source_entry = Some(t.source_entry);
             details.bindings = Some(t.bindings);
             msl = Some(t.msl);
         } else if policy == CompilerPolicy::PreferNative && lib.producer == ShaderProducer::Msc {
@@ -319,19 +327,11 @@ pub(super) fn process(
                 }
             });
         }
-        let action = if read_only {
-            OfflineAction::CacheHit
-        } else if supplied.is_some() {
-            OfflineAction::Pipeline
-        } else if p.stats().compiles == 0 {
-            OfflineAction::CacheHit
-        } else {
-            OfflineAction::Compile
-        };
+        let action = pipeline_action(p, supplied.is_some(), read_only);
         (action, ShaderProduct::Library((*lib).clone()))
     } else {
         let t = translate_native(&req)?;
-        source_entry = t.source_entry;
+        source_entry = Some(t.source_entry);
         details.bindings = Some(t.bindings);
         msl = Some(t.msl);
         (
@@ -344,7 +344,7 @@ pub(super) fn process(
     };
     Ok(OfflineShader {
         source_format: format,
-        source_entry: Some(source_entry),
+        source_entry,
         action,
         product,
         msl_source: msl,
