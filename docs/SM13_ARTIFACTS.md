@@ -73,7 +73,8 @@ Use the [package workflow](PORTABLE_SHADER_COMPILERS.md) to build an app.
 Pass the original capture directories to `steam-convert --precompiled-shaders`
 or `ios-bundle`. These builders add runtime utilities and a checked inventory.
 For example, the iOS builder can take only the neutral draw recipes when they
-cover every stage the guest creates.
+cover every stage the guest creates. Put the guest and its runtime files in a
+dedicated input directory and write the app outside it.
 
 ```sh
 unset PORT_SHADER_TARGET
@@ -131,9 +132,11 @@ run. The focused GPU test enables shader validation for the separate cold draw.
   original bytes, so these requests never enter DXBC reflection.
 * `native_sm13::compile_offline(bytes, optimize, tools)`,
   `ShaderPipeline::compile_sm13(bytes, expected, optimize)` and the compiler
-  helper use the same artifact key. The native namespace identifies the
-  compiler and Metal tools. The request adds the exact original token hash,
-  stage and optimization choice. `native_sm13::read_artifact` verifies one
+  helper (opcode 4) share the key returned by `native_sm13::artifact_key`.
+  The value from
+  `native::native_namespace(tools)` identifies the compiler and Metal tools.
+  The request adds the exact original token hash, stage and optimization
+  choice. `native_sm13::read_artifact` verifies one
   installed entry directly. `ShaderPipeline::load_sm13` forces a checked load.
 * The existing `.aw2s` envelope stores the metallib, reflection and
   `NativeBindings::Sm13` (tag 13). The metadata contains the binding layout,
@@ -190,7 +193,8 @@ self-checking D3D8 and D3D9 guests, records their draws and signs a temporary
 app containing the runner, runtime utilities and a pair-only inventory. It
 draws with an empty home, then prepares and verifies the archive in another
 home. It checks guest pixels again, verifies the signature and tests rejection
-of a damaged stage and a missing index. This exercises executable-relative activation.
+of a damaged stage and a missing index. A timeout or signal fails the test,
+including the negative controls. This exercises executable-relative activation.
 The general package tests cover the generated launcher.
 
 To include external FXC inputs, set `PORT_SM13_SDL_SOURCE` and
@@ -214,9 +218,28 @@ blocks compiler tools on the player path.
 
 On an M3 Ultra with macOS 27.3, the D3D8 and D3D9 test guests, ANGLE blits
 and SDL YUV conversions recorded 19 pairs and 26 distinct stages. All four
-guests passed live and again with cache-only libraries, both with and without
-the standalone manifest. Their checks include pixel readback and zero stub
-hits. A fresh verify process loaded one archive and hit all 19 pipelines and
-all 26 standalone stages with zero compiles. The pair-only export hit the
-same 19 pipelines with zero standalone requests. These numbers describe this
-capture only. No commercial game or physical iOS device was used.
+guests passed their pixel checks live, from raw cache directories and from
+ad hoc signed runner fixtures. Each run reported zero stub hits. The player
+left the portable files unchanged and never invoked the blocked tools.
+
+| Inputs, tested both raw and signed | Archive hits | Standalone hits | Compiles during verification |
+| --- | ---: | ---: | ---: |
+| Pairs and standalone stages | 19/19 | 26/26 | 0 |
+| Pairs alone | 19/19 | No requests | 0 |
+
+Each fresh verification loaded one device archive after preparation.
+The exported macOS, iPhoneOS and Simulator libraries all had the requested
+deployment headers. The 11 external FXC stages and the authored YUV vertex
+stage also round-tripped through the artifact reader with optimization both
+enabled and disabled on all three targets.
+
+For each mobile target, `ios-bundle` built an arm64 app with both manifests
+and another with only the recipes. All four apps passed `ios-verify` and
+`codesign --verify --deep --strict`. Each contained one static guest module,
+19 recipes, 26 libraries matching the CLI export byte for byte, and zero host
+archives. Import rejected the wrong platform, a different deployment minimum,
+a damaged stage and a missing stage.
+
+These checks cover this capture on the Mac and cross-built app contents.
+They do not establish iOS or Simulator execution, commercial game coverage
+or a performance improvement.
