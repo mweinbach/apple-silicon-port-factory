@@ -4,7 +4,7 @@
 use super::pipeline::{RaytracingPipeline, ShaderExport, ShaderIdentifier, StateObjectDesc};
 use super::recipe;
 use crate::metal::binding::static_sampler_table;
-use crate::metal::pipeline::shader_function_descriptor_with_tbuf;
+use crate::metal::pipeline::{shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary};
 use dxil_metal::air_tbuf::{TBUF_READ_MASK_FC_NAME, TBUF_WRITE_MASK_FC_NAME};
 use dxil_metal::dxbc::ProgramKind;
 use dxil_metal::hash::{hash128, KeyHasher};
@@ -16,6 +16,7 @@ use dxil_metal::{
     BackendKind, CacheConfig, CompileOptions, CompileRequest, CompiledShader, RootSignature, ShaderPipeline,
     ShaderStage,
 };
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
@@ -54,6 +55,7 @@ fn visible_stage(kind: ProgramKind) -> Result<ShaderStage, String> {
 }
 
 type Identifiers = HashMap<String, ShaderIdentifier>;
+type LinkedPipeline = (Retained<MtlComputePipeline>, Vec<Retained<MtlLibrary>>);
 
 pub(crate) struct Link {
     recipe_key: u128,
@@ -200,13 +202,8 @@ impl Link {
         k.finish()
     }
 
-    pub fn build(
-        &self,
-        desc: &StateObjectDesc,
-        cache: &PipelineCache,
-    ) -> Result<(RaytracingPipeline, Identifiers), String> {
+    fn load_pipeline(&self, cache: &PipelineCache, key: u128) -> Result<LinkedPipeline, String> {
         let d = crate::metal::device().ok_or("no Metal device")?;
-        let key = self.key();
         // Strict replay must load the exact bytes included in this key, even
         // after a disk repair in a process with an older request-key library.
         let libraries = self
@@ -243,6 +240,17 @@ impl Link {
             .compute_pipeline(Some(key), &pso_desc)
             .map_err(|e| format!("DXR link {key:032x} ({}): {e}", ray::PRODUCER))?;
 
+        Ok((pso, libraries))
+    }
+
+    pub fn build(
+        &self,
+        desc: &StateObjectDesc,
+        cache: &PipelineCache,
+    ) -> Result<(RaytracingPipeline, Identifiers), String> {
+        let d = crate::metal::device().ok_or("no Metal device")?;
+        let key = self.key();
+        let (pso, libraries) = self.load_pipeline(cache, key)?;
         let mut identifiers = HashMap::new();
         for (name, &(shader_handle, intersection_shader_handle)) in &self.slots {
             let local = match desc.hit_groups.get(name) {
@@ -307,11 +315,11 @@ impl Link {
     }
 }
 
-pub(crate) fn expected_key(
+fn cached_link(
     state: &RayStateRecipe,
     key: u128,
     read: impl Fn(u128) -> Result<Vec<u8>, String>,
-) -> Result<u128, String> {
+) -> Result<Link, String> {
     // Warm launch can consult the ledger before any other code has chosen
     // the live compiler. Do not guess a namespace from arbitrary disk entries.
     ray::require_reference().map_err(|e| e.to_string())?;
@@ -319,7 +327,33 @@ pub(crate) fn expected_key(
         ShaderPipeline::global().map_err(|e| e.to_string())?;
     }
     let desc = recipe::restore(state, read)?;
-    dxil_metal::cache::run_cache_only(|| Link::resolve(&desc, key).map(|link| link.key()))
+    dxil_metal::cache::run_cache_only(|| Link::resolve(&desc, key))
+}
+
+pub(crate) fn expected_key(
+    state: &RayStateRecipe,
+    key: u128,
+    read: impl Fn(u128) -> Result<Vec<u8>, String>,
+) -> Result<u128, String> {
+    cached_link(state, key, read).map(|link| link.key())
+}
+
+/// A sealed metal-tt archive has no local key index. Check the actual
+/// descriptor in that case, without compiling or allocating dispatch tables.
+/// A miss leaves the manifest eligible for the normal selective repair path.
+pub(crate) fn warm_link_covered(
+    cache: &PipelineCache,
+    state: &RayStateRecipe,
+    key: u128,
+    read: impl Fn(u128) -> Result<Vec<u8>, String>,
+) -> bool {
+    let Ok(link) = cached_link(state, key, read) else { return false };
+    let key = link.key();
+    cache.has_indexed_compute_key(key)
+        || (cache.unindexed_archive_count() != 0
+            && objc2::rc::autoreleasepool(|_| {
+                dxil_metal::pso_cache::run_archive_only(|| link.load_pipeline(cache, key).is_ok())
+            }))
 }
 
 pub(crate) fn replay(
