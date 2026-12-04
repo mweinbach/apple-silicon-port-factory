@@ -49,6 +49,14 @@ ICB forms therefore share a decision. Use the full 32 lowercase hex digits.
 Shader hashes, compiled stage keys, PSO device keys and shortened profiler
 labels are different identifiers.
 
+`excluded` maps the other raw recipe keys to their manifest kinds. A reader
+with the DXR codec inventories kind 8 as `raytracing` and checks its referenced
+roots and libraries along with the other input blobs. An older reader refuses
+the incomplete decode. Upgrade it before studying a mixed manifest. A full ray
+state cannot be selected or split into independent stages by this tool. Inline
+queries still follow the enclosing compute or graphics recipe and must pass
+the same checks as any other candidate.
+
 Make a **private trial** for B by hand before collecting data. Use the
 `compiler` value printed with the selection unset. This is the exact unfiltered
 `dxil_metal::native::compiler_fingerprint(CompilerPolicy::PreferNative)`.
@@ -215,7 +223,8 @@ PORT_FRAME_BREAKDOWN="$run/frames.json" PORT_FRAME_BREAKDOWN_RANGE="$first..$end
 `inspect` reads either the raw breakdown or the complete successful v1
 `frame-report --json` envelope. It prints the report reference, window, metrics,
 blockers and contributor rows. The optional verified join adds `policy_key`
-(null for unmatched or ineligible rows). Neither a single frame from `--frame`
+(null for unmatched or ineligible rows) and `excluded_kind` for known excluded
+rows. Neither a single frame from `--frame`
 nor a rounded text summary can qualify.
 
 ### Evidence record
@@ -277,8 +286,12 @@ contributors across both arms. For each key `K` hash
 those trees. The tool verifies the digest, copies the bytes into a scratch
 cache and asks the runtime's cache-only decoder to check key, checksum, stage
 and producer. A must record MSC. B must record native DXIL or native DXBC for
-every linked stage. An older unrecorded producer, missing entry, elided stage,
-fallback or mismatched stage blocks approval.
+every linked stage. Compute reflection must report the same threadgroup as
+the timed variant. This also excludes generated ray dispatch kernels that
+carry a compute stage tag without ordinary compute reflection. Fused hit
+functions and intersection wrappers are outside the accepted stages. An
+older unrecorded producer, missing entry, elided stage, fallback or mismatched
+stage blocks approval.
 
 ### What the reviewer must establish
 
@@ -296,6 +309,13 @@ review fields. Record how each check was established in `notes`.
   Confirm that B actually ran the whole selected group, that everything else
   stayed on the reference path, and that every relevant variant was observed.
   A changed cache namespace can change keys even for unchanged reference code.
+- If a scene uses full DXR, verify the unchanged linked state separately on
+  each side. Check visible exports, fused intersection/any-hit functions,
+  generated dispatch and intersection helpers, function tables and the device
+  link. Include every artifact when preparing and verifying the caches. The
+  standalone shader manifest can omit fused and generated artifacts. This
+  inventory verifies portable inputs only. It cannot certify the ray link or
+  its output. Decline if a change there could explain the result.
 - The [profiler](../../crates/port-loader/src/frame_breakdown.rs) can limit the
   contributor rollup and sample only slow frames in `correlated_frames`.
   Check independent traces for missing contributors, other variants, indirect
@@ -396,6 +416,9 @@ PORT_SHADER_CACHE_FALLBACK=0 MTL_DEBUG_LAYER=1 cargo test --locked \
 ```
 
 Python tests use temporary artificial vectors, mock the compiler bridge and
-intercept policy publication. The opt-in Rust test compiles the repository's
-sampler input through both compilers and checks cache decoding and corruption
+intercept policy publication. A Rust test feeds the linked codec a mixed stream
+with a fixed kind-8 record. It checks complete refusal on older readers and
+blob verification plus explicit exclusion on readers that decode ray state.
+The opt-in Rust test compiles the repository's sampler input through both
+compilers and checks cache decoding, threadgroup reflection and corruption
 handling. None of these tests supplies gameplay evidence or approves a recipe.

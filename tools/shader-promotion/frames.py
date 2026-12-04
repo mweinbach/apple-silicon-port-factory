@@ -262,6 +262,7 @@ def attribute(report, manifest, keys):
                 "device_key": hex_id(k["device_key"]),
                 "stages": stages,
                 "variant": variant,
+                "threadgroup": k["variant"]["threadgroup"],
                 "work": work,
                 "solo_ms": exclusive,
                 "duration_ms": duration,
