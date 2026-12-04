@@ -36,6 +36,9 @@ const OP_HELLO: u8 = 1;
 const OP_COMPILE: u8 = 2;
 const OP_STAGE_IN: u8 = 3;
 const OP_SM13: u8 = 4;
+// Only negotiated native builds (which require the exact same build hash)
+// can use this additional operation. Historical MSC messages are unchanged.
+const OP_OPENGL: u8 = 5;
 /// Makes the worker abort (exercises crash recovery in tests).
 const OP_ABORT: u8 = 0xFF;
 /// Makes the worker sleep `u32` ms (exercises the request timeout in tests).
@@ -196,6 +199,23 @@ fn handle(
                 bytes, Some(expected), optimize, compiler.native_tools()?, compiler.fingerprint(),
             )?;
             wire::put_shader(&mut w, &s);
+        }
+        OP_OPENGL => {
+            let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            let stage = ShaderStage::from_raw(r.u32()?);
+            let optimize = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::InvalidInput("invalid OpenGL optimization flag".into())),
+            };
+            let source = r.string()?;
+            if r.remaining() != 0 {
+                return Err(Error::Helper("trailing OpenGL request bytes".into()));
+            }
+            let shader = crate::spirv_metal::opengl::compile_in_namespace(
+                compiler.fingerprint(), &source, stage, optimize, compiler.native_tools()?,
+            )?;
+            wire::put_shader(&mut w, &shader);
         }
         OP_STAGE_IN => {
             let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
@@ -892,7 +912,12 @@ impl HelperClient {
                 self.release(Some(w));
                 let mut r = Reader::new(&frame[1..]);
                 let shader = wire::get_shader(&mut r, key)?;
-                if r.remaining() != 0 || !self.policy.accepts(shader.producer) {
+                let accepted = if payload.first() == Some(&OP_OPENGL) {
+                    crate::spirv_metal::opengl::metadata(&shader).is_ok()
+                } else {
+                    self.policy.accepts(shader.producer)
+                };
+                if r.remaining() != 0 || !accepted {
                     return Err(Error::Helper("invalid shader or incompatible producer in worker reply".into()));
                 }
                 Ok(shader)
@@ -914,6 +939,12 @@ impl HelperClient {
     /// Run the negotiated compiler remotely. The result carries `key`.
     pub fn compile(&self, req: &CompileRequest, key: u128) -> Result<CompiledShader, Error> {
         self.compile_routed(req, key, Route::Default)
+    }
+
+    pub(crate) fn compile_opengl(&self, source: &str, stage: ShaderStage, optimize: bool, key: u128) -> Result<CompiledShader, Error> {
+        let mut w = Writer::with_capacity(source.len() + 16);
+        w.u8(OP_OPENGL).u32(stage.to_raw()).bool(optimize).str(source);
+        self.request(&w.buf, key)
     }
 
     pub(crate) fn compile_routed(&self, req: &CompileRequest, key: u128, route: Route) -> Result<CompiledShader, Error> {
