@@ -26,8 +26,8 @@ fn root(visibility: u32) -> std::sync::Arc<RootSignature> {
     })
 }
 
-fn imported() -> Shader {
-    let c = dxbc::Container::parse(GS).unwrap();
+fn imported(bytes: &[u8]) -> Shader {
+    let c = dxbc::Container::parse(bytes).unwrap();
     let bc = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
     decode::import(&bitstream::module(bc).unwrap(), &c, c.program().unwrap()).unwrap()
 }
@@ -168,6 +168,18 @@ fn routed_indices_require_draw_bounds_and_an_explicit_pixel_variant() {
         e.to_string().contains("requires an array index input"),
         "{e}"
     );
+    let mut invalid = imported(ps);
+    let inputs = &mut invalid.graphics.as_mut().unwrap().inputs;
+    inputs
+        .iter_mut()
+        .find(|f| f.semantic == Semantic::Layer)
+        .unwrap()
+        .interpolation = "center_perspective";
+    let e = route_fragment(&mut invalid, &routed).unwrap_err();
+    assert!(
+        !e.is_unsupported() && e.to_string().contains("constant pixel interpolation"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -209,10 +221,32 @@ fn reject_wrong_visibility_multiple_streams_and_contradictory_psv() {
 }
 
 #[test]
+fn combined_emit_invalidates_output_before_the_next_strip() {
+    let bytes = include_bytes!("../../../tests/fixtures/geometry/Combined.dxil");
+    let mut ir = imported(bytes);
+    verify::check(&ir, None).unwrap();
+    let code = &mut ir.blocks[0].code;
+    let cut = code
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 99, .. }))
+        .expect("fixture must contain emitThenCutStream");
+    let next_store = code
+        .iter()
+        .enumerate()
+        .skip(cut + 1)
+        .find(|(_, i)| matches!(i.op, Op::Dx { opcode: 5, .. }))
+        .unwrap()
+        .0;
+    code.remove(next_store);
+    let e = verify::check(&ir, None).err().unwrap();
+    assert!(e.to_string().contains("emit incomplete"), "{e}");
+}
+
+#[test]
 fn emit_invalidates_every_output_and_checks_vertex_axis_and_intrinsic_type() {
     let root = root(4);
     let check = |ir: &Shader| verify::check(ir, Some(&root)).err().unwrap().to_string();
-    let mut ir = imported();
+    let mut ir = imported(GS);
     let block = ir
         .blocks
         .iter_mut()
@@ -236,7 +270,7 @@ fn emit_invalidates_every_output_and_checks_vertex_axis_and_intrinsic_type() {
     block.code.remove(store);
     assert!(check(&ir).contains("emit incomplete"));
 
-    let mut ir = imported();
+    let mut ir = imported(GS);
     let bad = ir.values.len();
     ir.values.push(Value {
         ty: UINT,
@@ -251,7 +285,7 @@ fn emit_invalidates_every_output_and_checks_vertex_axis_and_intrinsic_type() {
     load.args[3] = bad;
     assert!(check(&ir).contains("vertex axis outside"));
 
-    let mut ir = imported();
+    let mut ir = imported(GS);
     for i in ir.blocks.iter_mut().flat_map(|b| &mut b.code) {
         if let Op::Dx {
             opcode: 100,
