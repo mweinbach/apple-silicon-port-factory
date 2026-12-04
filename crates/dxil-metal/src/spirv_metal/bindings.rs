@@ -127,6 +127,39 @@ impl Default for BindingOptions {
     }
 }
 
+impl BindingOptions {
+    // Before per-entry layout, the public wrappers numbered each namespace
+    // across the whole module. Keep the gaps left by other entries. Feed the
+    // resulting active slots through the same collision and limit checks.
+    pub(super) fn legacy(module: &naga::Module, info: &FunctionInfo) -> Self {
+        let mut all = BTreeMap::new();
+        let mut options = Self::default();
+        let (mut buffers, mut textures, mut samplers) = (0u8, 0u8, 0u8);
+        let next = |index: &mut u8| {
+            let value = *index;
+            *index = index.saturating_add(1);
+            value
+        };
+        for (h, var) in module.global_variables.iter() {
+            let Some(rb) = var.binding else { continue };
+            let key = (rb.group, rb.binding);
+            let slot = all.entry(key).or_insert_with(|| match var.space {
+                AddressSpace::Handle
+                    if matches!(module.types[var.ty].inner, TypeInner::Sampler { .. }) =>
+                {
+                    MetalSlot::Sampler(next(&mut samplers))
+                }
+                AddressSpace::Handle => MetalSlot::Texture(next(&mut textures)),
+                _ => MetalSlot::Buffer(next(&mut buffers)),
+            });
+            if !info[h].is_empty() {
+                options.slots.insert(key, *slot);
+            }
+        }
+        options
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PushConstants {
     pub buffer: u8,
@@ -143,13 +176,48 @@ pub struct RuntimeArray {
     pub stride: u32,
 }
 
+/// A dynamic Metal threadgroup argument. Call setThreadgroupMemoryLength
+/// with this padded byte length and index before dispatching the entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadgroupMemory {
+    pub name: String,
+    pub index: u8,
+    pub length: u32,
+}
+
+/// Shader declaration after specialization and any storage texture narrowing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalBindingType {
+    Buffer,
+    Texture {
+        dimension: naga::ImageDimension,
+        arrayed: bool,
+        class: ImageClass,
+    },
+    Sampler {
+        comparison: bool,
+    },
+}
+
+impl MetalBindingType {
+    fn first_slot(self) -> MetalSlot {
+        match self {
+            Self::Buffer => MetalSlot::Buffer(0),
+            Self::Texture { .. } => MetalSlot::Texture(0),
+            Self::Sampler { .. } => MetalSlot::Sampler(0),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetalBinding {
     /// Logical set, binding, minimum byte size and name. Direct bindings have
     /// no argument-buffer offset, represented by u32::MAX.
     pub source: ResourceLocation,
     pub slot: MetalSlot,
-    /// Transitive uses of this global by the selected entry.
+    pub ty: MetalBindingType,
+    /// Conservative transitive access. For buffers ATOMIC indicates a used
+    /// allocation whose type contains atomics, even if only other fields run.
     pub access: ResourceAccess,
     /// Alignment of the shader type in bytes. Also respect the device's offset alignment.
     pub alignment: u32,
@@ -159,8 +227,28 @@ pub struct MetalBinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BindingPlan {
     pub resources: Vec<MetalBinding>,
+    pub threadgroup_memory: Vec<ThreadgroupMemory>,
     pub push_constants: Option<PushConstants>,
     pub sizes_buffer: Option<u8>,
+    /// Allocate this many u32 words at `sizes_buffer`. Legacy layouts can
+    /// include padding for runtime arrays belonging to other entries.
+    pub sizes_word_count: u32,
+}
+
+// Naga marks image atomics with ATOMIC and buffer atomics with READ/WRITE.
+// Types are topologically ordered, so avoid walking shared subtypes repeatedly.
+fn atomic_types(module: &naga::Module) -> Vec<bool> {
+    let mut atomic = Vec::with_capacity(module.types.len());
+    for (_, ty) in module.types.iter() {
+        let contains = match &ty.inner {
+            TypeInner::Atomic(_) => true,
+            TypeInner::Array { base, .. } => atomic[base.index()],
+            TypeInner::Struct { members, .. } => members.iter().any(|m| atomic[m.ty.index()]),
+            _ => false,
+        };
+        atomic.push(contains);
+    }
+    atomic
 }
 
 impl BindingPlan {
@@ -175,6 +263,7 @@ impl BindingPlan {
             .update(module.to_ctx())
             .map_err(|e| Error::InvalidInput(format!("buffer layout: {e}")))?;
         let mut plan = Self::default();
+        let atomic = atomic_types(module);
         let mut used = BTreeSet::new();
         let mut remaining = options.slots.clone();
         let reserve = |used: &mut BTreeSet<MetalSlot>, slot: MetalSlot| -> Result<(), Error> {
@@ -193,20 +282,52 @@ impl BindingPlan {
         // Reserve explicit slots before filling any holes. Naga lays out the
         // size words in global declaration order, independent of Metal slots.
         let mut next_size = 0;
+        let mut shared_bytes = 0;
         for (handle, var) in module.global_variables.iter() {
-            let access = info[handle];
+            let mut access = info[handle];
             let inner = &module.types[var.ty].inner;
             if access.is_empty() {
-                // The selected entry is compacted before layout. Do not silently
-                // pack a different table if that invariant changes.
+                // The MSL writer lays out the table across all retained globals.
                 if inner.needs_host_buffer_byte_size(&module.types) {
-                    return Err(unsupported(
-                        "inactive runtime array survived entry selection",
-                    ));
+                    if matches!(inner, TypeInner::BindingArray { .. }) {
+                        return Err(unsupported("descriptor array in runtime size table"));
+                    }
+                    next_size += 1;
                 }
                 continue;
             }
             let layout = layouts[var.ty];
+            if var.space == AddressSpace::WorkGroup {
+                // Naga emits one unnumbered threadgroup reference per used
+                // workgroup global, in this order. Metal numbers these in a
+                // separate table and requires a multiple of 16 bytes per slot.
+                if plan.threadgroup_memory.len() >= 31 {
+                    return Err(unsupported(
+                        "more than 31 Metal threadgroup memory arguments",
+                    ));
+                }
+                let length = layout
+                    .size
+                    .checked_next_multiple_of(16)
+                    .filter(|&n| n != 0 && n <= 32 * 1024 - shared_bytes)
+                    .ok_or_else(|| {
+                        unsupported(format!(
+                            "threadgroup memory for {:?} is empty or exceeds the 32 KiB total",
+                            var.name
+                        ))
+                    })?;
+                shared_bytes += length;
+                let index = plan.threadgroup_memory.len() as u8;
+                plan.threadgroup_memory.push(ThreadgroupMemory {
+                    name: var
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("threadgroup{index}")),
+                    index,
+                    length,
+                });
+                continue;
+            }
             if var.space == AddressSpace::Immediate {
                 let buffer = options.push_constant_buffer;
                 reserve(&mut used, MetalSlot::Buffer(buffer))?;
@@ -226,9 +347,20 @@ impl BindingPlan {
             let rb = var.binding.ok_or_else(|| {
                 Error::InvalidInput(format!("missing binding for {:?}", var.name))
             })?;
-            let (class, kind) = classify(var.space, inner).map_err(|reason| {
+            if var.space == AddressSpace::Handle
+                && var
+                    .memory_decorations
+                    .contains(naga::MemoryDecorations::COHERENT)
+            {
+                return Err(unsupported(format!(
+                    "coherent image at set {} binding {}",
+                    rb.group, rb.binding
+                )));
+            }
+            let (class, ty) = classify(var.space, inner).map_err(|reason| {
                 unsupported(format!("set {} binding {}: {reason}", rb.group, rb.binding))
             })?;
+            let kind = ty.first_slot();
             let slot = match remaining.remove(&(rb.group, rb.binding)) {
                 Some(slot) => {
                     if slot.namespace() != kind.namespace() {
@@ -273,6 +405,11 @@ impl BindingPlan {
                 None
             };
             let buffer = matches!(slot, MetalSlot::Buffer(_));
+            if access.contains(ResourceAccess::ATOMIC) {
+                access |= ResourceAccess::READ | ResourceAccess::WRITE;
+            } else if buffer && atomic[var.ty.index()] {
+                access |= ResourceAccess::ATOMIC;
+            }
             plan.resources.push(MetalBinding {
                 source: ResourceLocation {
                     resource_type: class,
@@ -286,6 +423,7 @@ impl BindingPlan {
                         .unwrap_or_else(|| format!("set{}_binding{}", rb.group, rb.binding)),
                 },
                 slot,
+                ty,
                 access,
                 alignment: if buffer { layout.alignment * 1 } else { 1 },
                 runtime_array,
@@ -296,9 +434,10 @@ impl BindingPlan {
                 "no active resource at set {group} binding {binding}"
             )));
         }
-        if next_size != 0 {
+        if plan.resources.iter().any(|r| r.runtime_array.is_some()) {
             reserve(&mut used, MetalSlot::Buffer(options.sizes_buffer))?;
             plan.sizes_buffer = Some(options.sizes_buffer);
+            plan.sizes_word_count = next_size;
         }
         for resource in &mut plan.resources {
             let src = &resource.source;
@@ -349,7 +488,7 @@ impl BindingPlan {
 pub(super) fn classify(
     space: AddressSpace,
     inner: &TypeInner,
-) -> Result<(ResourceType, MetalSlot), &'static str> {
+) -> Result<(ResourceType, MetalBindingType), &'static str> {
     use ResourceType::*;
     if matches!(inner, TypeInner::BindingArray { .. }) {
         return Err("descriptor arrays require an argument-buffer layout");
@@ -362,24 +501,35 @@ pub(super) fn classify(
         }
     };
     match (space, inner) {
-        (AddressSpace::Uniform, _) => Ok((Cbv, MetalSlot::Buffer(0))),
-        (AddressSpace::Storage { access }, _) => Ok((storage(access), MetalSlot::Buffer(0))),
-        (AddressSpace::Handle, TypeInner::Sampler { .. }) => Ok((Sampler, MetalSlot::Sampler(0))),
+        (AddressSpace::Uniform, _) => Ok((Cbv, MetalBindingType::Buffer)),
+        (AddressSpace::Storage { access }, _) => Ok((storage(access), MetalBindingType::Buffer)),
+        (AddressSpace::Handle, &TypeInner::Sampler { comparison }) => {
+            Ok((Sampler, MetalBindingType::Sampler { comparison }))
+        }
         (
             AddressSpace::Handle,
-            TypeInner::Image {
-                class: ImageClass::External,
-                ..
+            &TypeInner::Image {
+                dim,
+                arrayed,
+                class,
             },
-        ) => Err("external textures require a multi-plane binding layout"),
-        (
-            AddressSpace::Handle,
-            TypeInner::Image {
-                class: ImageClass::Storage { access, .. },
-                ..
-            },
-        ) => Ok((storage(*access), MetalSlot::Texture(0))),
-        (AddressSpace::Handle, TypeInner::Image { .. }) => Ok((Srv, MetalSlot::Texture(0))),
+        ) => {
+            let resource = match class {
+                ImageClass::External => {
+                    return Err("external textures require a multi-plane binding layout")
+                }
+                ImageClass::Storage { access, .. } => storage(access),
+                ImageClass::Depth { .. } | ImageClass::Sampled { .. } => Srv,
+            };
+            Ok((
+                resource,
+                MetalBindingType::Texture {
+                    dimension: dim,
+                    arrayed,
+                    class,
+                },
+            ))
+        }
         _ => Err("unsupported direct Metal resource type"),
     }
 }

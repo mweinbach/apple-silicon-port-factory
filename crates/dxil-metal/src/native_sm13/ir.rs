@@ -38,6 +38,7 @@ pub(super) enum Op {
     Slt,
     Sge,
     Exp,
+    ExpParts,
     Log,
     Lit,
     Dst,
@@ -137,9 +138,39 @@ pub(super) struct Instruction {
     pub op: Op,
     pub dst: Option<Dest>,
     pub src: Vec<Source>,
+    /// Second half of an SM1 RGB/alpha pair. Both read the pre-pair registers.
+    pub coissued: bool,
 }
 
 impl Instruction {
+    pub fn new(at: usize, op: Op, dst: Option<Dest>, src: Vec<Source>) -> Self {
+        Self {
+            at,
+            op,
+            dst,
+            src,
+            coissued: false,
+        }
+    }
+
+    pub fn can_pair(&self, other: &Self) -> bool {
+        use Op::*;
+        let lane = |i: &Self| match (i.op, i.dst?) {
+            (Mov | Add | Sub | Mad | Mul | Lrp | Cmp | Dp3, d)
+                if matches!(d.reg, Register::Temp(_)) && d.mask == 7 =>
+            {
+                Some(false)
+            }
+            (Mov | Add | Sub | Mad | Mul | Lrp | Cmp, d)
+                if matches!(d.reg, Register::Temp(_)) && d.mask == 8 =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        !self.coissued && matches!((lane(self), lane(other)), (Some(a), Some(b)) if a != b)
+    }
+
     /// Components consumed before the source swizzle. Used for both definite
     /// assignment and link requirements (e.g. a 2D TEX does not read t0.zw).
     pub fn reads(&self, program: &Program) -> Vec<(Register, u8)> {
@@ -149,7 +180,7 @@ impl Instruction {
         let mut reads = Vec::new();
         for (n, &s) in self.src.iter().enumerate() {
             let lanes = match self.op {
-                Rcp | Rsq | Exp | Log | Pow | SinCos | If | IfCompare(_) | Rep => 1,
+                Rcp | Rsq | Exp | ExpParts | Log | Pow | SinCos | If | IfCompare(_) | Rep => 1,
                 Dp3 | Crs => 7,
                 Dp4 => 15,
                 Nrm => 7 | (mask & 8),

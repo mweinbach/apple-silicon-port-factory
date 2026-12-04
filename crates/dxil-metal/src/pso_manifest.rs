@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::InputElement;
 use crate::hash::{hash128, xxh64, KeyHasher};
 
+pub mod ray;
+pub use ray::RayStateRecipe;
+
 /// Filename of the framed append-only PSO recipe log inside a manifest directory.
 pub const RECORDS_FILE: &str = "records.p2m";
 pub const RECORD_VERSION: u8 = 1;
@@ -29,6 +32,7 @@ pub const KIND_GRAPHICS_ICB: u8 = 4;
 pub const KIND_MESH_ICB: u8 = 5;
 pub const KIND_GEOMETRY: u8 = 6;
 pub const KIND_TESSELLATION: u8 = 7;
+pub const KIND_RAYTRACING: u8 = 8;
 
 /// Portable mirror of `D3D12_RENDER_TARGET_BLEND_DESC`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -56,6 +60,9 @@ pub struct PortableBlendDesc {
 /// One portable, GPU- and OS-independent D3D12/D3D11 pipeline state recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PsoRecipe {
+    Raytracing {
+        state: Box<RayStateRecipe>,
+    },
     Compute {
         rs_hash: u128,
         cs_hash: u128,
@@ -140,12 +147,15 @@ impl PsoRecipe {
             Self::Mesh { with_icb: false, .. } => "mesh",
             Self::Geometry { .. } => "geometry",
             Self::Tessellation { .. } => "tessellation",
+            Self::Raytracing { .. } => "raytracing",
         }
     }
 
-    /// Root-signature RTS0 blob hash referenced by this recipe.
+    /// Global RTS0 blob hash, or zero for a ray state without a global signature.
+    /// Use `visit_blob_hashes` to enumerate actual dependencies, including local signatures.
     pub fn root_sig_hash(&self) -> u128 {
         match self {
+            Self::Raytracing { state } => state.global_rs.unwrap_or(0),
             Self::Compute { rs_hash, .. }
             | Self::Graphics { rs_hash, .. }
             | Self::Mesh { rs_hash, .. }
@@ -158,6 +168,7 @@ impl PsoRecipe {
     /// by this recipe.
     pub fn visit_blob_hashes(&self, mut f: impl FnMut(u128)) {
         match self {
+            Self::Raytracing { state } => state.visit_blob_hashes(f),
             Self::Compute { rs_hash, cs_hash, .. } => {
                 f(*rs_hash);
                 f(*cs_hash);
@@ -401,6 +412,10 @@ pub fn encode_recipe(recipe: &PsoRecipe) -> Vec<u8> {
     let mut w = BinWriter::default();
     w.u8(RECORD_VERSION);
     match recipe {
+        PsoRecipe::Raytracing { state } => {
+            w.u8(KIND_RAYTRACING);
+            state.encode(&mut w);
+        }
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             w.u8(KIND_COMPUTE)
                 .u128(*rs_hash)
@@ -558,6 +573,7 @@ pub fn decode_recipe(payload: &[u8]) -> Result<PsoManifestEntry, String> {
     }
     let kind = r.u8()?;
     let recipe = match kind {
+        KIND_RAYTRACING => PsoRecipe::Raytracing { state: Box::new(RayStateRecipe::decode(&mut r)?) },
         KIND_COMPUTE => PsoRecipe::Compute {
             rs_hash: r.u128()?,
             cs_hash: r.u128()?,
@@ -829,6 +845,7 @@ pub struct PsoManifestSummary {
     pub mesh_icb: usize,
     pub geometry: usize,
     pub tessellation: usize,
+    pub raytracing: usize,
     pub unique_blobs: usize,
     pub present_blobs: usize,
     pub missing_blobs: usize,
@@ -917,6 +934,7 @@ impl PortablePsoManifest {
                 PsoRecipe::Mesh { with_icb: false, .. } => s.mesh += 1,
                 PsoRecipe::Geometry { .. } => s.geometry += 1,
                 PsoRecipe::Tessellation { .. } => s.tessellation += 1,
+                PsoRecipe::Raytracing { .. } => s.raytracing += 1,
             }
             e.recipe.visit_blob_hashes(|h| {
                 unique_blobs.insert(h);

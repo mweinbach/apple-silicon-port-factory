@@ -5,8 +5,15 @@ use crate::{
     native::NativeBindings,
     native_dxbc::{self as bc, Location as L, Resource as R, Scalar},
     native_dxil::{self as il, Binding as B, ResourceKind as K},
+    root_signature::flags,
     DescriptorRangeType, Error, ShaderProducer,
 };
+
+// Keep v1 singleton records readable. A new tag makes older consumers
+// reject ranges rather than checking just their first descriptor.
+const DXIL_V1: u8 = 1;
+const DXBC_V1: u8 = 2;
+const DXIL_V2: u8 = 3;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -39,6 +46,10 @@ fn location(w: &mut Writer, b: L) {
 
 fn read_location(r: &mut Reader<'_>) -> Result<L, Error> {
     let (tag, offset, index) = (r.u8()?, r.u32()?, r.u32()?);
+    decode_location(tag, offset, index)
+}
+
+fn decode_location(tag: u8, offset: u32, index: u32) -> Result<L, Error> {
     Ok(match tag {
         0 if index == 0 => L::RootDescriptor { offset },
         1 => L::Constants {
@@ -55,10 +66,14 @@ fn read_location(r: &mut Reader<'_>) -> Result<L, Error> {
 pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
     match bindings {
         NativeBindings::Dxil(entries) => {
-            w.u8(1).u64(entries.len() as u64);
+            w.u8(DXIL_V2).u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.kind {
                     K::Texture2d { component } => (2, component),
+                    K::Texture3d { component } => (4, component),
+                    K::TextureCube { component } => (5, component),
+                    K::Texture2dArray { component } => (7, component),
+                    K::TextureCubeArray { component } => (9, component),
                     K::TypedBuffer { component } => (10, component),
                     K::Raw => (11, 0),
                     K::Structured { stride } => (12, stride),
@@ -71,23 +86,31 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.register)
                     .u8(kind)
                     .u32(param);
-                location(
-                    w,
-                    match e.binding {
-                        B::Root { offset } => L::RootDescriptor { offset },
-                        B::Constants { offset, words } => L::Constants { offset, words },
-                        B::Table { offset, index } => L::Table { offset, index },
-                        B::StaticSampler { offset, index } => L::StaticSampler { offset, index },
-                    },
-                );
+                match e.binding {
+                    B::Root { offset } => location(w, L::RootDescriptor { offset }),
+                    B::Constants { offset, words } => location(w, L::Constants { offset, words }),
+                    B::Table { offset, index } => location(w, L::Table { offset, index }),
+                    B::StaticSampler { offset, index } => {
+                        location(w, L::StaticSampler { offset, index })
+                    }
+                    B::Heap { index } => {
+                        w.u8(5).u32(0).u32(index);
+                    }
+                }
                 w.u8(e.read as u8
                     | (e.write as u8) << 1
                     | (e.sampled as u8) << 2
-                    | (e.texel_load as u8) << 3);
+                    | (e.texel_load as u8) << 3
+                    | (e.index_value.is_some() as u8) << 4
+                    | (e.nonuniform as u8) << 5
+                    | (e.atomic as u8) << 6)
+                    .u32(e.count.unwrap_or(0))
+                    .u32(e.index_value.unwrap_or(0))
+                    .u32(e.flags);
             }
         }
         NativeBindings::Dxbc(entries) => {
-            w.u8(2).u64(entries.len() as u64);
+            w.u8(DXBC_V1).u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.resource {
                     R::ConstantBuffer { vectors } => (0, vectors),
@@ -110,10 +133,14 @@ fn class(r: &mut Reader<'_>) -> Result<DescriptorRangeType, Error> {
     DescriptorRangeType::from_raw(r.u32()?).ok_or_else(|| bad("binding class"))
 }
 
-fn dxil(r: &mut Reader<'_>) -> Result<il::ResourceAccess, Error> {
+fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind = match (r.u8()?, r.u32()?) {
         (2, component) => K::Texture2d { component },
+        (4, component) => K::Texture3d { component },
+        (5, component) => K::TextureCube { component },
+        (7, component) => K::Texture2dArray { component },
+        (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
         (11, 0) => K::Raw,
         (12, stride) => K::Structured { stride },
@@ -122,27 +149,76 @@ fn dxil(r: &mut Reader<'_>) -> Result<il::ResourceAccess, Error> {
         (16, 0) => K::AccelerationStructure,
         _ => return Err(bad("DXIL binding kind")),
     };
-    let binding = match read_location(r)? {
-        L::RootDescriptor { offset } => B::Root { offset },
-        L::Constants { offset, words } => B::Constants { offset, words },
-        L::Table { offset, index } => B::Table { offset, index },
-        L::StaticSampler { offset, index } => B::StaticSampler { offset, index },
-        L::Linear { .. } => return Err(bad("linear DXIL binding")),
+    let (tag, offset, index) = (r.u8()?, r.u32()?, r.u32()?);
+    let binding = if version == DXIL_V2 && tag == 5 && offset == 0 {
+        B::Heap { index }
+    } else {
+        match decode_location(tag, offset, index)? {
+            L::RootDescriptor { offset } => B::Root { offset },
+            L::Constants { offset, words } => B::Constants { offset, words },
+            L::Table { offset, index } => B::Table { offset, index },
+            L::StaticSampler { offset, index } => B::StaticSampler { offset, index },
+            L::Linear { .. } => return Err(bad("linear DXIL binding")),
+        }
     };
-    let flags = r.u8()?;
-    if flags & !15 != 0 {
+    let access = r.u8()?;
+    let atomic = access & 64 != 0;
+    if access & !(if version == DXIL_V1 { 15 } else { 127 }) != 0
+        || atomic && (class != DescriptorRangeType::Uav || access & 3 != 3)
+    {
         return Err(bad("DXIL access flags"));
     }
+    let (count, index_value, flags) = if version == DXIL_V1 {
+        // Old records never contained an array or direct heap. They also
+        // did not record stability. Require late inspection conservatively.
+        let flags = match binding {
+            B::Root { .. } => flags::ROOT_DESCRIPTOR_V1_0_DEFAULT,
+            B::Table { .. } if class == DescriptorRangeType::Sampler => {
+                flags::RANGE_V1_0_DEFAULT_SAMPLER
+            }
+            B::Table { .. } => flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
+            _ => 0,
+        };
+        (Some(1), None, flags)
+    } else {
+        let (n, value, flags) = (r.u32()?, r.u32()?, r.u32()?);
+        let count = (n != 0).then_some(n);
+        let index_value = (access & 16 != 0).then_some(value);
+        if index_value.is_none() && (value != 0 || count != Some(1) && access & 15 != 0) {
+            return Err(bad("DXIL constant selection"));
+        }
+        if count.is_some_and(|n| index.checked_add(n - 1).is_none()) {
+            return Err(bad("DXIL descriptor span"));
+        }
+        if matches!(binding, B::Heap { .. }) {
+            if space != u32::MAX
+                || register != u32::MAX
+                || flags != flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+            {
+                return Err(bad("DXIL direct heap"));
+            }
+        } else if count.is_some_and(|n| register.checked_add(n - 1).is_none())
+            || !matches!(binding, B::Table { .. }) && (count != Some(1) || index_value.is_some())
+        {
+            return Err(bad("DXIL register span"));
+        }
+        (count, index_value, flags)
+    };
     Ok(il::ResourceAccess {
         class,
         space,
         register,
         kind,
         binding,
-        read: flags & 1 != 0,
-        write: flags & 2 != 0,
-        sampled: flags & 4 != 0,
-        texel_load: flags & 8 != 0,
+        count,
+        index_value,
+        nonuniform: access & 32 != 0,
+        flags,
+        read: access & 1 != 0,
+        write: access & 2 != 0,
+        sampled: access & 4 != 0,
+        texel_load: access & 8 != 0,
+        atomic,
     })
 }
 
@@ -177,16 +253,111 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
     let tag = r.u8()?;
     let n = usize::try_from(r.u64()?).map_err(|_| bad("binding count"))?;
     let size = match (tag, producer) {
-        (1, ShaderProducer::NativeDxil) => 27,
-        (2, ShaderProducer::NativeDxbc) => 23,
+        (DXIL_V1, ShaderProducer::NativeDxil) => 27,
+        (DXIL_V2, ShaderProducer::NativeDxil) => 39,
+        (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
     if n.checked_mul(size) != Some(r.remaining()) {
         return Err(bad("binding record length"));
     }
-    Ok(if tag == 1 {
-        NativeBindings::Dxil((0..n).map(|_| dxil(r)).collect::<Result<_, _>>()?)
+    Ok(if tag != DXBC_V1 {
+        NativeBindings::Dxil((0..n).map(|_| dxil(r, tag)).collect::<Result<_, _>>()?)
     } else {
         NativeBindings::Dxbc((0..n).map(|_| dxbc(r)).collect::<Result<_, _>>()?)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(data: &[u8]) -> Result<NativeBindings, Error> {
+        get(&mut Reader::new(data), ShaderProducer::NativeDxil)
+    }
+
+    #[test]
+    fn versioned_selections_preserve_spans_and_reject_bad_encodings() {
+        let table = il::ResourceAccess {
+            class: DescriptorRangeType::Srv,
+            space: 7,
+            register: 3,
+            kind: K::Raw,
+            binding: B::Table {
+                offset: 16,
+                index: 5,
+            },
+            count: Some(4),
+            index_value: Some(12),
+            nonuniform: true,
+            flags: 0x10000,
+            read: true,
+            write: false,
+            sampled: false,
+            texel_load: false,
+            atomic: false,
+        };
+        let heap = il::ResourceAccess {
+            class: DescriptorRangeType::Uav,
+            write: true,
+            atomic: true,
+            binding: B::Heap { index: 0 },
+            space: u32::MAX,
+            register: u32::MAX,
+            count: None,
+            flags: 3,
+            ..table.clone()
+        };
+        assert_eq!(table.descriptor_range(9).unwrap(), 5..9);
+        assert!(table.descriptor_range(8).is_err());
+        assert_eq!(heap.descriptor_range(7).unwrap(), 0..7);
+        assert!(heap.descriptor_range(0).is_err());
+        let bindings = NativeBindings::Dxil(vec![table, heap]);
+        let mut w = Writer::default();
+        put(&mut w, &bindings);
+        assert_eq!(w.buf[0], DXIL_V2);
+        assert_eq!(decode(&w.buf).unwrap(), bindings);
+        for n in 0..w.buf.len() {
+            assert!(decode(&w.buf[..n]).is_err());
+        }
+        // Downgrade tag, reserved access bit, absent dynamic flag, overflowing
+        // span, bogus direct root offset and lost heap volatility.
+        for (i, bytes) in [
+            (0, &[DXIL_V1][..]),
+            (35, &[128]),
+            (35, &[115]), // SRV cannot be atomic
+            (74, &[113]), // atomic requires write access
+            (35, &[1]),
+            (36, &[255; 4]),
+            (66, &[1]),
+            (83, &[0]),
+        ] {
+            let mut bad = w.buf.clone();
+            bad[i..i + bytes.len()].copy_from_slice(bytes);
+            assert!(decode(&bad).is_err(), "byte {i}");
+        }
+        w.buf.push(0);
+        assert!(decode(&w.buf).is_err());
+    }
+
+    #[test]
+    fn old_singleton_tables_have_no_stability_proof() {
+        let mut w = Writer::default();
+        w.u8(DXIL_V1).u64(1).u32(0).u32(4).u32(9).u8(11).u32(0);
+        location(
+            &mut w,
+            L::Table {
+                offset: 8,
+                index: 2,
+            },
+        );
+        w.u8(1);
+        let NativeBindings::Dxil(entries) = decode(&w.buf).unwrap() else {
+            unreachable!()
+        };
+        let r = &entries[0];
+        assert_eq!((r.space, r.register, r.flags), (4, 9, 3));
+        assert_eq!(r.descriptor_range(6).unwrap(), 2..3);
+        assert!(r.read && !r.write && !r.nonuniform && !r.atomic && r.index_value.is_none());
+    }
 }

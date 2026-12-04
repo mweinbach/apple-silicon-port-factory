@@ -7,9 +7,15 @@ use dxil_metal::{
 
 #[path = "native_dxil_graphics/capture.rs"]
 mod capture;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[path = "native_dxil_graphics/gpu.rs"]
+mod gpu;
 
 const VS: &[u8] = include_bytes!("fixtures/native_graphics.vs.dxil");
 const PS: &[u8] = include_bytes!("fixtures/native_graphics.ps.dxil");
+const EXTENDED_VS: &[u8] = include_bytes!("fixtures/native_graphics_system.vs.dxil");
+const SPARSE_PS: &[u8] = include_bytes!("fixtures/native_graphics_system.ps.dxil");
+const NO_COLOR_PS: &[u8] = include_bytes!("fixtures/native_graphics_system.empty.dxil");
 
 fn root_desc() -> RootSignatureDesc {
     let constants = |visibility| RootParameter {
@@ -50,6 +56,9 @@ fn root_desc() -> RootSignatureDesc {
                 shader_register: 2,
                 register_space: 1,
                 filter: 0,
+                address_u: 3,
+                address_v: 3,
+                address_w: 3,
                 mip_lod_bias: 1.0,
                 ..Default::default()
             },
@@ -149,6 +158,77 @@ fn linked_signatures_and_visible_bindings() {
         .contains("user(pf_texcoord_1), center_no_perspective"));
     assert!(ps.msl.contains("user(pf_texcoord_3), center_perspective"));
     assert!(ps.msl.contains("user(pf_draw_0), flat"));
+}
+
+#[test]
+fn arrays_draw_offsets_and_sparse_outputs() {
+    let opts = CompileOptions::default();
+    let stage = |bytes| native_dxil::translate(&CompileRequest::new(bytes, None, &opts)).unwrap();
+    let vs = stage(EXTENDED_VS);
+    let ps = stage(SPARSE_PS);
+    for attr in ["base_vertex", "base_instance"] {
+        assert!(vs.msl.contains(&format!("[[{attr}]]")));
+    }
+    assert!(!vs.msl.contains("[[stage_in]]"));
+    for index in [2, 3] {
+        let name = format!("user(pf_coord_{index})");
+        assert!(vs.msl.contains(&name));
+        assert!(ps.msl.contains(&format!("{name}, centroid_perspective")));
+    }
+    for attr in [
+        "user(pf_detail_0), sample_no_perspective",
+        "sample_id",
+        "sample_mask",
+        "primitive_id",
+        "depth(less)",
+        "color(3)",
+    ] {
+        assert!(ps.msl.contains(&format!("[[{attr}]]")), "{attr}");
+    }
+    assert_eq!(
+        ps.reflection.info,
+        StageInfo::Fragment {
+            num_render_targets: 1,
+            rt_index_int: 8,
+            discards: false,
+        }
+    );
+    let empty = stage(NO_COLOR_PS);
+    assert_eq!(
+        empty.reflection.info,
+        StageInfo::Fragment {
+            num_render_targets: 0,
+            rt_index_int: 0,
+            discards: true,
+        }
+    );
+    assert!(empty.msl.contains("[[early_fragment_tests]]"));
+    assert!(empty.msl.contains("fragment void"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the macOS, iOS and iOS Simulator Metal 4 toolchains"]
+fn offline_graphics_targets() {
+    use spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    let root = RootSignature::new_deferred(root_desc());
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for bytes in [VS, PS, EXTENDED_VS, SPARSE_PS, NO_COLOR_PS] {
+            let t =
+                native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+            let lib = tools
+                .compile(&t.msl)
+                .unwrap_or_else(|err| panic!("{target:?} {} {err}", t.source_entry));
+            assert!(lib.starts_with(b"MTLB"));
+        }
+        eprintln!("compiled five graphics entries for {:?}", target.platform);
+    }
 }
 
 #[test]
