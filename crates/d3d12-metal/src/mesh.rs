@@ -1,6 +1,6 @@
 //! D3D12 mesh-shader pipelines (amplification + mesh + pixel) on Metal 4 mesh render pipelines.
 //!
-//! * The Metal Shader Converter turns an amplification shader (`as_6_5`) into a Metal **object**
+//! * The selected compiler turns an amplification shader (`as_6_5`) into a Metal **object**
 //!   function, and a mesh shader (`ms_6_5`) into a **mesh** function. The payload size and the
 //!   threadgroup sizes come from their reflection.
 //! * `ID3D12GraphicsCommandList6::DispatchMesh(x, y, z)` maps to
@@ -16,7 +16,7 @@
 //!
 //! * An amplification shader may launch at most [`MAX_MESH_GRID_THREADGROUPS`] mesh
 //!   threadgroups per object threadgroup. D3D12 allows 2^22, Metal 1024; larger grids are
-//!   clamped by Metal.
+//!   clamped by Metal. The native compiler requires a proven bound.
 //! * The payload is capped at 16 KB on both APIs.
 
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::{CompileOptions, CompiledShader, ShaderStage, StageInfo};
+use dxil_metal::{CompiledShader, MeshStages, StageInfo};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -37,7 +37,7 @@ use crate::metal::passtiming::{
 };
 use crate::metal::pipeline::lifecycle::{self, PipelineBuildReason};
 use crate::metal::pipeline::{
-    compile_msc_link_stage, depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
+    depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
     mix_tbuf_cache_key, needs_tbuf_spec_tracker, next_pso_uid, pso_cache,
     shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
@@ -126,6 +126,7 @@ pub struct MeshPipeline {
     icb_desc: Option<(SendMeshIcbDesc, u128, ContributorKey)>,
     icb_pso: OnceLock<Result<Retained<MtlRenderPipeline>, String>>,
     tbuf_spec: Option<Arc<MeshTbufSpec>>,
+    waves: stages::Waves,
     pub rs: Arc<RootSignature>,
     pub raster: RasterState,
     pub blend: BlendState,
@@ -195,31 +196,7 @@ fn mtl_size(t: [u32; 3]) -> MTLSize {
     MTLSize { width: t[0] as usize, height: t[1] as usize, depth: t[2] as usize }
 }
 
-struct MeshStages {
-    amplification: Option<Arc<CompiledShader>>,
-    mesh: Arc<CompiledShader>,
-    pixel: Option<Arc<CompiledShader>>,
-}
-
-impl MeshStages {
-    // Shared by expected keys and construction. A future native group must validate
-    // object payload layout, threadgroup sizes and mesh-to-fragment linkage here.
-    fn compile(rs: &RootSignature, d: &MeshDesc<'_>, blend: &BlendState) -> Result<Self, String> {
-        let opts = CompileOptions::default();
-        let ps_opts = crate::metal::pipeline::pixel_options(
-            blend, &d.rtv_formats, d.sample_count, d.sample_mask,
-        );
-        Ok(Self {
-            amplification: d.amplification
-                .map(|b| compile_msc_link_stage(ShaderStage::Amplification, b, rs, &opts))
-                .transpose()?,
-            mesh: compile_msc_link_stage(ShaderStage::Mesh, d.mesh, rs, &opts)?,
-            pixel: d.pixel
-                .map(|b| compile_msc_link_stage(ShaderStage::Fragment, b, rs, &ps_opts))
-                .transpose()?,
-        })
-    }
-}
+mod stages;
 
 impl MeshPipeline {
     #[inline(always)]
@@ -261,7 +238,7 @@ impl MeshPipeline {
     ) -> Result<MeshPipeline, String> {
         let rs_for_manifest = rs.clone();
         let out = Self::new_in_cache(pso_cache()?, rs, d, label, immut_opt, pso_opt_v2)?;
-        crate::metal::pso_manifest::note_mesh(&rs_for_manifest, d, immut_opt, pso_opt_v2);
+        crate::metal::pso_manifest::note_mesh(&rs_for_manifest, d, immut_opt, pso_opt_v2, out.pending_icb_key());
         Ok(out)
     }
 
@@ -306,7 +283,8 @@ impl MeshPipeline {
     ) -> Result<Vec<u128>, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let MeshStages { amplification, mesh, pixel } = MeshStages::compile(rs, d, &blend)?;
+        let MeshStages { amplification, mesh, pixel } =
+            stages::compile(rs, d, &blend, immut_opt, pso_opt_v2)?;
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => {
                 (threadgroup_size, max_payload_size_in_bytes)
@@ -349,26 +327,10 @@ impl MeshPipeline {
             immut_opt,
             pso_opt_v2,
         );
-        let mut out = Vec::with_capacity(if with_icb && immut_opt { 2 } else { 1 });
-        out.push(mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
-        if with_icb && immut_opt {
-            let icb_immut_false = Self::mesh_pso_base_cache_key(
-                amplification.as_ref().map(|a| a.key),
-                mesh.key,
-                pixel.as_ref().map(|p| p.key),
-                blend,
-                d,
-                payload_bytes,
-                false,
-                pso_opt_v2,
-            );
-            out.push(mix_tbuf_cache_key(
-                icb_immut_false,
-                has_tbuf_r,
-                has_tbuf_w,
-                init_r,
-                init_w,
-            ));
+        let mix = |base| mix_tbuf_cache_key(base, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let mut out = vec![mix(pso_key)];
+        if with_icb {
+            out.push(mix(pso_key ^ MESH_ICB_PSO_KEY_SALT));
         }
         Ok(out)
     }
@@ -386,7 +348,8 @@ impl MeshPipeline {
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(target: "d3d", "mesh PSO: unsupported logic ops {:?} (blending off)", blend.unsupported_logic_ops.as_slice());
         }
-        let MeshStages { amplification, mesh, pixel } = MeshStages::compile(&rs, d, &blend)?;
+        let MeshStages { amplification, mesh, pixel } =
+            stages::compile(&rs, d, &blend, immut_opt, pso_opt_v2)?;
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => (threadgroup_size, max_payload_size_in_bytes),
             ref other => return Err(format!("mesh shader without mesh reflection: {other:?}")),
@@ -501,6 +464,8 @@ impl MeshPipeline {
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("mesh render pipeline: {e}"))?;
+        let waves = stages::Waves::new(d, mesh.producer.is_native())?;
+        waves.check(&pso)?;
         let uid = next_pso_uid();
         let portable_recipe_key =
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
@@ -699,6 +664,7 @@ impl MeshPipeline {
         let ds = if d.dsv_format == 0 { DepthStencilState::without_depth_stencil() } else { d.depth_stencil };
         Ok(MeshPipeline {
             uid,
+            waves,
             contrib_id: AtomicU32::new(contrib_id),
             icb_contrib_id: AtomicU32::new(0),
             pre_raster_reads,
@@ -890,8 +856,12 @@ impl MeshPipeline {
         let (new_pso, build_meta) = pso_cache()?
             .render_pipeline_with_meta(Some(key), &desc)
             .map_err(|e| format!("mesh render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
+        self.waves.check(&new_pso)?;
         if for_icb {
             let first_icb = !spec.has_icb_override.load(Ordering::Acquire);
+            if first_icb {
+                crate::metal::pso_manifest::note_lazy_icb(spec.base_icb_key);
+            }
             let mut variant_key = spec.base_contrib.clone();
             variant_key.base_device_key = Some(spec.base_icb_key);
             variant_key.device_key = Some(key);
@@ -976,6 +946,8 @@ impl MeshPipeline {
                     let (pso, build_meta) = pso_cache()?
                         .render_pipeline_with_meta(Some(key), &desc)
                         .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+                    self.waves.check(&pso)?;
+                    crate::metal::pso_manifest::note_lazy_icb(spec.base_icb_key);
                     let mut variant_key = spec.base_contrib.clone();
                     variant_key.base_device_key = Some(spec.base_icb_key);
                     variant_key.device_key = Some(key);
@@ -1012,6 +984,8 @@ impl MeshPipeline {
             let (pso, build_meta) = pso_cache()?
                 .render_pipeline_with_meta(Some(*key), &desc.0)
                 .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+            self.waves.check(&pso)?;
+            crate::metal::pso_manifest::note_lazy_icb(*key);
             let new_cid = intern_pipeline_contributor(&icb_contrib);
             self.icb_contrib_id.store(new_cid, Ordering::Release);
             lifecycle::finish_build(
@@ -1582,7 +1556,10 @@ mod tests {
         use crate::metal::resource::Resource;
         use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 
-        if !dxil_metal::converter_available() || crate::metal::device().is_none() {
+        let needs_msc = dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Msc
+            && !matches!(dxil_metal::BackendKind::from_env(), Some(dxil_metal::BackendKind::CacheOnly));
+        if (needs_msc && !dxil_metal::converter_available()) || crate::metal::device().is_none() {
+            assert!(std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_none());
             return;
         }
         const AS_BLOB: &[u8] = include_bytes!("../tests/fixtures/mesh.as.dxil");
@@ -1601,7 +1578,7 @@ mod tests {
         let ms_s = signed(MS_BLOB);
         let msd_s = signed(MS_DIRECT_BLOB);
         let ps_s = signed(PS_BLOB);
-        let rs = RootSignature::from_blob(&as_s).expect("mesh test root sig");
+        let rs = RootSignature::new_deferred(dxil_metal::RootSignatureDesc::from_blob(&as_s).expect("mesh test root sig"));
         let mut blend = BlendDesc::default();
         blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
         let mk_pso = |amp: Option<&[u8]>, ms: &[u8]| -> Arc<MeshPipeline> {

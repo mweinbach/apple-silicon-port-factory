@@ -46,9 +46,18 @@ but cannot request compilation or compiler discovery.
 Only compute and ordinary graphics currently have complete group adapters.
 Mesh, geometry and tessellation retain ordered original stage probes. Even a
 successful individual probe cannot establish support for their linked stages
-and generated helpers. Unknown kinds, including ray tracing without an adapter,
-remain in the denominator and make the inventory incomplete. A newer shared
-codec can expose their kind and blob references before a group adapter exists.
+and generated helpers. Unknown kinds stay in the denominator and make the
+inventory incomplete.
+
+Ray tracing (kind 8) uses the full portable state as its group key. The
+reader verifies every global and local root and original library, checks the
+resolved graph with the renderer's replay reader, and lists aliases, original
+entries and library profiles. `ray_state` records root associations, hit
+imports, the pairs requiring fusion and all three generated reference helpers.
+The original graph can pass input verification. It remains unsupported for
+native coverage until the entire native link can be validated. There is no
+standalone request key for an alias here and no reference artifact earns
+credit. An unknown nested ray version leaves the inventory incomplete.
 
 ## Joining and comparing reports
 
@@ -76,7 +85,7 @@ unique recorded recipes, independent of invocation frequency.
   with the compiler namespace, device, OS or runtime specialization.
 * `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
   for the original bytes, root, implicit entry and renderer options.
-  `group_key` hashes ordered stage names and request keys using
+  For ordinary stage groups, `group_key` hashes ordered stage names and request keys using
   `native-coverage/stage-requests/v1`. Equal groups can still differ in fixed
   state, layout, policy or link outcome. Compare `profile`, `source_entry`,
   `msl_hash`, `producer`, `metal_entry`, `artifact_key` and `metallib_hash` where
@@ -103,6 +112,12 @@ identifies the strict build used for validation. This tool writes no selection.
 Use only independently proven policy keys for promotion. Linking supplies no
 correctness or performance measurement.
 
+For a separately approved `PORT_SHADER_SELECTION`, the first two lines are
+`port-shader-selection-v1` and `compiler <mixed_compiler>`. Follow them with
+one `native <policy_key>` line per approved key, sorted and deduplicated.
+Use UTF-8 with LF after every line and no comments. Recompute the unfiltered
+identity for the exact build and target before consuming measured approvals.
+
 ## Tests
 
 ```sh
@@ -111,5 +126,7 @@ MTL_DEBUG_LAYER=1 cargo test --locked -p d3d12-metal --example native-coverage -
 cargo check --locked -p d3d12-metal --lib --example native-coverage --target aarch64-apple-ios
 ```
 
-The ignored test requires a physical GPU and Xcode Metal tools. It builds
-project-owned DXBC and DXIL fixtures and exercises actual renderer linking.
+The ignored test requires a physical GPU and Xcode Metal tools. It links
+project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, and
+a depth-only pipeline. It checks both variants of a lazy ICB recipe, including
+reuse of an earlier build in the same process.

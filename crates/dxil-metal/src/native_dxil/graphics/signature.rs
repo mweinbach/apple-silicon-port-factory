@@ -4,7 +4,7 @@
 use super::super::{invalid, ir::Shader, metadata::Metadata, unsupported, Result};
 use super::{Component, Field, Interface, Semantic, EARLY_DEPTH};
 use crate::{
-    dxbc::{Container, ProgramKind},
+    dxbc::{Container, ProgramKind, FOURCC_PSV0},
     signature::{read_signature, SignatureKind},
 };
 use std::collections::BTreeSet;
@@ -19,7 +19,7 @@ impl Interface {
     ) -> Result<Self> {
         let vertex = match stage {
             ProgramKind::Vertex => true,
-            ProgramKind::Pixel => false,
+            ProgramKind::Pixel | ProgramKind::Geometry => false,
             _ => return Err(unsupported(format!("graphics interface for {stage:?}"))),
         };
         let (input, output) = if signatures == 0 {
@@ -33,10 +33,12 @@ impl Interface {
             }
             (input, output)
         };
-        let inputs = fields(md, ir, input, vertex, true)?;
-        let outputs = fields(md, ir, output, vertex, false)?;
-        if vertex && !outputs.iter().any(|f| f.semantic == Semantic::Position) {
-            return Err(unsupported("raster vertex entry needs SV_Position"));
+        let inputs = fields(md, ir, input, stage, true)?;
+        let outputs = fields(md, ir, output, stage, false)?;
+        if stage == ProgramKind::Geometry
+            && !outputs.iter().any(|f| f.semantic == Semantic::Position)
+        {
+            return Err(unsupported("raster geometry entry needs SV_Position"));
         }
         let early_depth = flags & EARLY_DEPTH != 0;
         let depth_count = outputs
@@ -57,6 +59,35 @@ impl Interface {
     pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
         check_packed(c, &self.inputs, SignatureKind::Input)?;
         check_packed(c, &self.outputs, SignatureKind::Output)?;
+        if let Some(psv) = c.part(FOURCC_PSV0) {
+            // PSVRuntimeInfo0 starts after its byte length. VS records the
+            // presence of position. PS records depth output and sample rate.
+            let flags = psv
+                .get(4..6)
+                .ok_or_else(|| invalid("truncated graphics PSV0"))?;
+            if self.vertex {
+                if flags[0] != 1 {
+                    return Err(invalid("PSV0 disagrees with vertex position output"));
+                }
+            } else {
+                let depth = self
+                    .outputs
+                    .iter()
+                    .any(|f| matches!(f.semantic, Semantic::Depth(_)));
+                let sample = self.inputs.iter().any(|f| {
+                    f.semantic == Semantic::SampleIndex
+                        || matches!(
+                            f.interpolation,
+                            "sample_perspective" | "sample_no_perspective"
+                        )
+                });
+                if flags != [u8::from(depth), u8::from(sample)] {
+                    return Err(invalid(
+                        "PSV0 disagrees with fragment depth or sample frequency",
+                    ));
+                }
+            }
+        }
         // PSV stage and extra SFI0 capabilities. Viewport/layer, UAVs at every
         // stage, and (VS only) extended draw information have native mappings.
         Ok(if self.vertex {
@@ -165,9 +196,11 @@ fn fields(
     md: &Metadata<'_>,
     ir: &Shader,
     list: u64,
-    vertex: bool,
+    stage: ProgramKind,
     input: bool,
 ) -> Result<Vec<Field>> {
+    let vertex = stage == ProgramKind::Vertex;
+    let geometry = stage == ProgramKind::Geometry;
     let mut fields = Vec::new();
     let mut names = BTreeSet::new();
     let mut occupied = [0u32; 32];
@@ -225,6 +258,12 @@ fn fields(
                 next_attribute += 1;
                 Attribute(next_attribute - 1)
             }
+            (_, _, 0, _) if geometry => Varying,
+            (_, _, 3, "SV_POSITION") if geometry => Position,
+            (_, false, 4, "SV_RENDERTARGETARRAYINDEX") if geometry => Layer,
+            (_, false, 5, "SV_VIEWPORTARRAYINDEX") if geometry => Viewport,
+            (_, true, 10, "SV_PRIMITIVEID") if geometry => PrimitiveId,
+            _ if geometry => return Err(unsupported(format!("geometry semantic {name}{index}"))),
             (true, false, 0, _) | (false, true, 0, _) => Varying,
             (true, true, 1, "SV_VERTEXID") => VertexId,
             (true, true, 2, "SV_INSTANCEID") => InstanceId,
@@ -256,7 +295,7 @@ fn fields(
                 "{name}{index} signature type or index"
             )));
         }
-        if !vertex && input {
+        if stage == ProgramKind::Pixel && input {
             match semantic {
                 Position if mode != 4 => {
                     return Err(unsupported(format!("SV_Position interpolation {mode}")))
@@ -267,7 +306,9 @@ fn fields(
                 _ => {}
             }
         }
-        let (register, mask) = if matches!(semantic, Depth(_) | Coverage | SampleIndex) {
+        let (register, mask) = if matches!(semantic, Depth(_) | Coverage | SampleIndex)
+            || geometry && semantic == PrimitiveId
+        {
             if register != u32::MAX || column != 255 {
                 return Err(invalid(format!("allocated special semantic {name}")));
             }

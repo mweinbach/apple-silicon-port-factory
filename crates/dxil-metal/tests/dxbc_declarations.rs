@@ -158,12 +158,17 @@ fn compare_original_declarations_to_dxilconv() {
         .flat_map(|e| e.recipe.blob_hashes())
         .collect();
     let mut count = 0;
+    let mut psv_count = 0;
     for hash in hashes {
         let b = m.read_blob(hash).unwrap();
         let Ok(c) = Container::parse(&b) else {
             continue;
         };
         if !c.is_sm4_bytecode() {
+            if let Some(psv) = c.psv_resources() {
+                assert_eq!(c.declared_resources(), Some(psv), "{hash:032x}");
+                psv_count += 1;
+            }
             continue;
         }
         let d = c.legacy_declarations().unwrap();
@@ -185,4 +190,5 @@ fn compare_original_declarations_to_dxilconv() {
     }
     assert_ne!(count, 0, "capture contains no legacy programs");
     eprintln!("{count} original DXBC declaration sets and covering roots matched the reference");
+    eprintln!("{psv_count} original PSV lists were preserved");
 }

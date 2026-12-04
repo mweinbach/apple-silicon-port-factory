@@ -61,3 +61,311 @@ fn malformed_directories_names_extents_and_subobjects_fail_closed() {
         matches!(LibraryInfo::read(&b),Err(Error::Unsupported(e)) if e.contains("embedded state subobject"))
     );
 }
+
+use crate::root_signature::{flags, RootParameter, RootParameterKind, RootSignature};
+use std::sync::Arc;
+const ADV: &[u8] = include_bytes!("../../../../d3d12-metal/tests/fixtures/native_ray.dxil");
+fn local(reg: u32, space: u32, words: u32) -> Arc<RootSignature> {
+    let mut d = RootSignatureDesc::covering(&[]);
+    d.flags = flags::LOCAL_ROOT_SIGNATURE;
+    d.parameters.push(RootParameter {
+        visibility: 0,
+        kind: RootParameterKind::Constants {
+            shader_register: reg,
+            register_space: space,
+            num_32bit_values: words,
+        },
+    });
+    RootSignature::new_deferred(d)
+}
+fn base(rs: &RootSignature) -> Pipeline<'_> {
+    let e = |entry| Export { dxil: LIB, entry };
+    Pipeline {
+        global_root: None,
+        max_payload_bytes: 32,
+        max_attribute_bytes: 8,
+        max_trace_depth: 1,
+        flags: 0,
+        records: vec![
+            Record {
+                name: "R",
+                program: Program::RayGeneration(e("RayGenMain")),
+                local_root: None,
+            },
+            Record {
+                name: "M",
+                program: Program::Miss(e("MissMain")),
+                local_root: None,
+            },
+            Record {
+                name: "M2",
+                program: Program::Miss(e("MissAlt")),
+                local_root: None,
+            },
+            Record {
+                name: "H",
+                program: Program::HitGroup {
+                    closest: Some(e("ClosestHitMain")),
+                    any: None,
+                    intersection: None,
+                },
+                local_root: None,
+            },
+            Record {
+                name: "H2",
+                program: Program::HitGroup {
+                    closest: Some(e("ClosestHitLocal")),
+                    any: Some(e("AnyHitRejectPrim1")),
+                    intersection: None,
+                },
+                local_root: Some(rs),
+            },
+        ],
+    }
+}
+fn global() -> Arc<RootSignature> {
+    use crate::DescriptorRangeType::*;
+    RootSignature::new_deferred(RootSignatureDesc::covering_bindings([
+        (Srv, 1, 2, 1),
+        (Uav, 0, 3, 1),
+        (Cbv, 0, 0, 1),
+        (Cbv, 2, 3, 1),
+        (Srv, 2, 4, 1),
+    ]))
+}
+fn advanced<'a>(global: &'a RootSignature, local: &'a RootSignature) -> Pipeline<'a> {
+    let e = |entry| Export { dxil: ADV, entry };
+    let records = [
+        ("R", Program::RayGeneration(e("Launch"))),
+        ("A", Program::Callable(e("Add"))),
+        ("B", Program::Callable(e("Mix"))),
+        ("M", Program::Miss(e("Sky"))),
+        (
+            "T",
+            Program::HitGroup {
+                closest: Some(e("Triangle")),
+                any: None,
+                intersection: None,
+            },
+        ),
+        (
+            "P",
+            Program::HitGroup {
+                closest: Some(e("Procedural")),
+                any: Some(e("Filter")),
+                intersection: Some(e("Bounds")),
+            },
+        ),
+    ]
+    .into_iter()
+    .map(|(name, program)| Record {
+        name,
+        program,
+        local_root: Some(local),
+    })
+    .collect();
+    Pipeline {
+        global_root: Some(global),
+        max_payload_bytes: 16,
+        max_attribute_bytes: 8,
+        max_trace_depth: 2,
+        flags: 0,
+        records,
+    }
+}
+#[test]
+fn linked_triangle_library_uses_embedded_global_and_one_local_root() {
+    let rs = local(0, 1, 2);
+    let p = base(&rs);
+    let t = translate(&p).unwrap();
+    assert_eq!(t.stages.len(), 6);
+    assert_eq!(t.layout, p.layout().unwrap());
+    assert_eq!(t.stages.iter().filter(|s| !s.local.is_empty()).count(), 1);
+    assert!(t.msl.contains("get_committed_triangle_barycentric_coord"));
+}
+#[test]
+fn linked_all_ray_stages_and_identifiers() {
+    let (g, l) = (global(), local(1, 2, 1));
+    let mut p = advanced(&g, &l);
+    let t = translate(&p).unwrap();
+    assert_eq!(t.stages.len(), 8);
+    assert_eq!(t.layout, p.layout().unwrap());
+    assert_eq!(t.layout.identifiers["P"][0], 6);
+    assert_eq!(t.stages[0].local.len(), 1);
+    assert_eq!(t.stages[0].global.len(), 3);
+    p.max_trace_depth = 1;
+    assert_ne!(
+        t.layout.identifiers["R"],
+        p.layout().unwrap().identifiers["R"]
+    );
+}
+#[test]
+fn rejects_wrong_roles_roots_and_limits() {
+    let (g, l) = (global(), local(1, 2, 1));
+    let mut p = advanced(&g, &l);
+    p.max_payload_bytes = 12;
+    assert!(translate(&p).unwrap_err().to_string().contains("payload"));
+    p.max_payload_bytes = 16;
+    p.max_attribute_bytes = 4;
+    assert!(translate(&p).unwrap_err().to_string().contains("attribute"));
+    p.max_attribute_bytes = 8;
+    p.max_trace_depth = 32;
+    assert!(p.layout().is_err());
+    p.max_trace_depth = 2;
+    p.records[0].local_root = None;
+    assert!(translate(&p)
+        .unwrap_err()
+        .to_string()
+        .contains("global/local"));
+    p.records[0].local_root = Some(&g);
+    assert!(p.layout().is_err());
+    p.records[0].local_root = Some(&l);
+    p.records[1].program = Program::Miss(Export {
+        dxil: ADV,
+        entry: "Add",
+    });
+    assert!(translate(&p)
+        .unwrap_err()
+        .to_string()
+        .contains("actual Callable"));
+    p.records[1].name = "R";
+    assert!(p.layout().is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Xcode Metal tools for macOS and iOS"]
+fn compile_linked_libraries() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let (g, l, l2) = (global(), local(1, 2, 1), local(0, 1, 2));
+    for p in [base(&l2), advanced(&g, &l)] {
+        let t = translate(&p).unwrap();
+        for target in [MetalTarget::macos(27, 0), MetalTarget::ios(27, 0)] {
+            let data = MetalToolchain::discover(target)
+                .unwrap()
+                .compile(&t.msl)
+                .unwrap();
+            assert!(data.starts_with(b"MTLB"));
+        }
+    }
+}
+
+/// Optional inventory of original, owner-supplied DXBC libraries. A covering
+/// root and independent hit groups make this a frontend/Metal compiler check.
+/// It does not reconstruct the application's state objects or execute them.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "set PORT_NATIVE_RAY_LIBRARIES to a directory of original .dxil libraries"]
+fn original_library_inventory() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let dir = std::env::var_os("PORT_NATIVE_RAY_LIBRARIES").expect("PORT_NATIVE_RAY_LIBRARIES");
+    let tools = MetalToolchain::discover(MetalTarget::macos(27, 0)).unwrap();
+    let (mut total, mut indexed, mut linked, mut compiled) = (0, 0, 0, 0);
+    for path in std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|s| s == "dxil"))
+    {
+        total += 1;
+        let data = std::fs::read(&path).unwrap();
+        let result = (|| -> Result<()> {
+            let info = LibraryInfo::read(&data)?;
+            indexed += 1;
+            let root = if info.global_root.is_none() {
+                RootSignatureDesc::covering_dxil(&data).map(RootSignature::new_deferred)
+            } else {
+                None
+            };
+            let mut records = vec![];
+            for f in &info.functions {
+                let e = Export {
+                    dxil: &data,
+                    entry: &f.name,
+                };
+                let program = match f.kind {
+                    ProgramKind::RayGeneration => Program::RayGeneration(e),
+                    ProgramKind::Miss => Program::Miss(e),
+                    ProgramKind::Callable => Program::Callable(e),
+                    kind => Program::HitGroup {
+                        closest: (kind == ProgramKind::ClosestHit).then_some(e),
+                        any: (kind == ProgramKind::AnyHit).then_some(e),
+                        intersection: (kind == ProgramKind::Intersection).then_some(e),
+                    },
+                };
+                records.push(Record {
+                    name: &f.name,
+                    program,
+                    local_root: None,
+                });
+            }
+            let t = translate(&Pipeline {
+                global_root: root.as_deref(),
+                max_payload_bytes: 4096,
+                max_attribute_bytes: 32,
+                max_trace_depth: 1,
+                flags: 0,
+                records,
+            })?;
+            linked += 1;
+            tools
+                .compile(&t.msl)
+                .map_err(|e| invalid(format!("Metal compile failed {e}")))?;
+            compiled += 1;
+            Ok(())
+        })();
+        eprintln!("{} {result:?}", path.display());
+    }
+    eprintln!(
+        "original libraries {total}, indexed {indexed}, linked {linked}, Metal compiled {compiled}"
+    );
+    assert!(total > 0);
+}
+
+const DISTANCE: &[u8] =
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/native_distance.dxil");
+
+#[test]
+fn annotated_library_handles_and_unselected_callable() {
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(DISTANCE).unwrap());
+    let e = |entry| Export {
+        dxil: DISTANCE,
+        entry,
+    };
+    let mut p = Pipeline {
+        global_root: Some(&rs),
+        max_payload_bytes: 4,
+        max_attribute_bytes: 8,
+        max_trace_depth: 1,
+        flags: 0,
+        records: vec![
+            Record {
+                name: "launch alias",
+                program: Program::RayGeneration(e("Distance")),
+                local_root: None,
+            },
+            Record {
+                name: "hit",
+                program: Program::HitGroup {
+                    closest: Some(e("DistanceHit")),
+                    any: None,
+                    intersection: None,
+                },
+                local_root: None,
+            },
+            Record {
+                name: "miss",
+                program: Program::Miss(e("DistanceMiss")),
+                local_root: None,
+            },
+        ],
+    };
+    let t = translate(&p).unwrap();
+    assert_eq!(t.stages[0].global.len(), 3);
+    assert_eq!(t.stages[0].global.iter().filter(|a| a.write).count(), 1);
+    p.records.push(Record {
+        name: "nested",
+        program: Program::Callable(e("Nested")),
+        local_root: None,
+    });
+    assert!(matches!(translate(&p),Err(Error::Unsupported(e)) if e.contains("nested CallShader")));
+}

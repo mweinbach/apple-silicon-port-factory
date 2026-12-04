@@ -8,6 +8,8 @@ use crate::DescriptorRangeType as Class;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Local {
     Temp(u32),
+    /// Internal temporary for repeated static CB reads in one arithmetic run.
+    ConstantValue(u32, u32),
     Input(u32),
     Vertex(u32, u32),
     Output(u32),
@@ -22,6 +24,7 @@ impl Local {
     pub fn name(self) -> String {
         match self {
             Self::Temp(i) => format!("r{i}"),
+            Self::ConstantValue(slot, vector) => format!("pf_b{slot}_v{vector}"),
             Self::Input(i) => format!("v{i}"),
             Self::Vertex(v, i) => format!("v{i}[{v}]"),
             Self::Output(i) => format!("o{i}"),
@@ -171,9 +174,15 @@ impl Reader<'_> {
         if dimensions != expected {
             return Err(Invalid(format!("register file {kind} expects {expected} indices, found {dimensions}")));
         }
+        if (token & 0x7fff_ffff) >> (22 + 3 * dimensions) != 0 {
+            return Err(Invalid("reserved index bits".into()));
+        }
         let mut indices = [Index::default(); 2];
         for i in 0..dimensions {
             let repr = (token >> (22 + 3 * i)) & 7;
+            if repr > 4 {
+                return Err(Invalid(format!("reserved index encoding {repr}")));
+            }
             if !matches!(repr, 0 | 2 | 3) {
                 return Err(Unsupported(format!("index encoding {repr}")));
             }

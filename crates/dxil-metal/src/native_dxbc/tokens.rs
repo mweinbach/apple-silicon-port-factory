@@ -93,9 +93,16 @@ pub(super) fn instructions(words: &[u32]) -> Result<Vec<Instruction<'_>>, Error>
     let mut word = 2;
     while let Some(&token) = words.get(word) {
         let opcode = token & 0x7ff;
-        let custom = opcode == 53;
-        let len = if custom { words.get(word + 1).copied().unwrap_or(0) } else { (token >> 24) & 127 } as usize;
-        if len < 1 + usize::from(custom) || len > words.len() - word {
+        // Gaps and end markers in D3D12TokenizedProgramFormat.hpp are
+        // malformed, even if another instruction would require fallback.
+        if matches!(opcode, 107 | 112 | 209 | 218 | 235..) {
+            return Err(Error::Invalid("reserved opcode".into()).at(word, opcode));
+        }
+        // Custom data and long interface instructions carry a separate
+        // length. Frame these even if their semantics require fallback.
+        let long = opcode == 53 || (token >> 31 != 0 && matches!(opcode, 120 | 144..=146 | 155));
+        let len = if long { words.get(word + 1).copied().unwrap_or(0) } else { (token >> 24) & 127 } as usize;
+        if len < 1 + usize::from(long) || len > words.len() - word {
             return Err(Error::Invalid(format!("instruction length {len}")).at(word, opcode));
         }
         result.push(Instruction { word, words: &words[word..word + len] });
@@ -135,8 +142,9 @@ mod tests {
         assert!(t.reflection.json.is_empty());
         assert!(t.msl.contains(&t.reflection.function_name));
         assert!(!run(&noop, Some(ShaderStage::Vertex)).unwrap_err().is_unsupported());
-        assert!(run(&[0x010000bf, 0x0100003e], None).unwrap_err().is_unsupported());
-        let bad = run(&[0x010000bf, 0x0400009b], None).unwrap_err();
+        let device_sync = [0x0400009b, 1, 1, 1, 0x010040be, 0x0100003e];
+        assert!(run(&device_sync, None).unwrap_err().is_unsupported());
+        let bad = run(&[0x010040be, 0x0400009b], None).unwrap_err();
         assert!(!bad.is_unsupported());
         assert!(bad.to_string().contains("word 3"));
     }

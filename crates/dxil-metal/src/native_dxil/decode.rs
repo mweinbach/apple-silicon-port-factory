@@ -14,6 +14,7 @@ pub(super) enum Type {
     Plain(Ty),
     Pointer(usize, u32),
     Array(usize, u64),
+    Vector(usize, u64),
     Struct(String, Vec<usize>),
     Function(usize, Vec<usize>),
     Other,
@@ -40,6 +41,7 @@ fn types(block: &stream::Block) -> Result<Vec<Type>> {
                 (*space).try_into().map_err(|_| invalid("address space"))?,
             ),
             (11, [count, elem]) => Type::Array(*elem as usize, *count),
+            (12, [count, elem]) => Type::Vector(*elem as usize, *count),
             (19, s) => {
                 name = Some(stream::string(s)?);
                 continue;
@@ -126,6 +128,7 @@ fn signed(x: u64) -> u64 {
 /// module for each definition. Local constants, forward references and SSA IDs
 /// belong only to that definition, even when the declarations are shared.
 pub(super) struct Import {
+    library: bool,
     pub definitions: Vec<Id>,
     pub types: Vec<Type>,
     shapes: Vec<Ty>,
@@ -217,7 +220,7 @@ impl Import {
             let name = if let Some(g) = self.ir.globals.get_mut(&id) {
                 &mut g.name
             } else if let Some(Value {
-                data: Data::Function(name),
+                data: Data::Function(name) | Data::External(name),
                 ..
             }) = self.ir.values.get_mut(id)
             {
@@ -257,6 +260,9 @@ impl Import {
             return Err(unsupported("non-void() entry signature"));
         }
         self.body(body)?;
+        if let Some(mesh) = &self.ir.mesh {
+            mesh.check_payload_types(&self)?;
+        }
         Ok(self.ir)
     }
 
@@ -339,6 +345,22 @@ impl Import {
                     incoming.push(p.word()? as usize);
                 }
                 (t, Op::Phi(incoming))
+            }
+            6 if self.library => {
+                let (vector, t) = p.pair()?;
+                let Some(Type::Vector(elem, count)) = self.types.get(t) else {
+                    return Err(invalid("extractelement from non-vector"));
+                };
+                let (index, t) = p.pair()?;
+                let lane = self
+                    .ir
+                    .uint(index)
+                    .map_err(|_| unsupported("dynamic vector index"))?;
+                if self.shapes.get(t) != Some(&UINT) || u64::from(lane) >= *count {
+                    return Err(invalid("vector extraction index or type"));
+                }
+                args.push(vector);
+                (*elem, Op::Extract(lane))
             }
             26 => {
                 let (a, t) = p.pair()?;
@@ -473,8 +495,24 @@ impl Import {
                 block: self.ir.blocks.len(),
                 instruction: block.code.len(),
             };
-            if matches!(r.code, 10..=12) {
-                block.exit = self.exit(r, loc).map_err(|e| e.at(loc))?;
+            // DXIL any-hit termination calls end in LLVM unreachable. Normalize
+            // only that pair. The stage verifier checks signature and placement.
+            let terminates_hit = self.library
+                && r.code == 15
+                && r.data.is_empty()
+                && matches!(
+                    block.code.last().map(|i| &i.op),
+                    Some(Op::Dx {
+                        opcode: 155 | 156,
+                        ..
+                    })
+                );
+            if matches!(r.code, 10..=12) || terminates_hit {
+                block.exit = if terminates_hit {
+                    Exit::Return
+                } else {
+                    self.exit(r, loc).map_err(|e| e.at(loc))?
+                };
                 self.ir.blocks.push(std::mem::take(&mut block));
             } else {
                 block
@@ -548,6 +586,14 @@ impl Operands<'_> {
 
 impl Import {
     pub fn module(module: &stream::Block) -> Result<Self> {
+        Self::open(module, false)
+    }
+
+    pub fn library(module: &stream::Block) -> Result<Self> {
+        Self::open(module, true)
+    }
+
+    fn open(module: &stream::Block, library: bool) -> Result<Self> {
         // PARAMATTR_GROUP strings are nul-terminated byte operands. The default
         // mode allows either treatment. No producer contract for forced FTZ or
         // preservation exists yet, even when only one function specifies it.
@@ -569,6 +615,7 @@ impl Import {
             .map(|i| shape(&types, i))
             .collect::<Result<_>>()?;
         let mut reader = Import {
+            library,
             definitions: vec![],
             types,
             shapes,
@@ -594,9 +641,10 @@ pub(super) fn import(
     let &[function] = reader.definitions.as_slice() else {
         return Err(unsupported("multiple function bodies"));
     };
-    metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
+    let flags = metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let ir = reader.read_void(module, function)?;
+    super::arrays::check_profile(&ir, profile, c, flags)?;
     super::wave::check_module(&ir, c, module)?;
     super::ray_query::check_profile(&ir, profile, c)?;
     if profile.minor < 8 {

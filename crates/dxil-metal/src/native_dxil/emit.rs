@@ -54,12 +54,30 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble_for(plan);
     super::ray_query::preamble(&mut s, ir);
+    if let Some(m) = &ir.mesh {
+        m.emit(&mut s, ir, plan, entry)?;
+        return Ok(s);
+    }
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s, "kernel void {entry}(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
-        crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::compute_parameters(ir), wave::parameters(ir)).unwrap();
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    let mut args = super::arrays::parameters(plan);
+    args.push(format!(
+        "constant uint* root [[buffer({})]]",
+        crate::runtime::ARGUMENT_BUFFER_BIND_POINT
+    ));
+    writeln!(
+        s,
+        "kernel void pf_compute_impl({}, uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+        args.join(", "),
+        wave::compute_parameters(ir),
+        wave::parameters(ir)
+    )
+    .unwrap();
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
@@ -75,14 +93,34 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    super::memory::declarations(s, ir, &plan.memory);
+    body_in_scope(s, ir, plan, exit)
+}
+
+/// Wrappers with cooperative epilogues declare group storage outside the
+/// scope that implements per-invocation returns.
+pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    body_with(s, ir, plan, exit, |_, _, _| Ok(false))
+}
+
+/// Keep CFG emission and simultaneous phi copies common to all stages.
+pub(super) fn body_with(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+    mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
+) -> Result<ControlFlow> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
-    super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
-    super::memory::declarations(s, ir, &plan.memory);
+    let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
         for i in &b.code {
+            if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
+                continue;
+            }
             if let Some(id) = i.result {
                 if plan.load_lanes.get(&id) == Some(&0) {
                     continue;
@@ -91,6 +129,10 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
                 if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if leader_only.contains(&id) {
+                    // Only the elected lane contributes to the broadcast. Its
+                    // edge always overwrites this initializer before the call.
+                    writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
@@ -104,9 +146,6 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
         return Err(unsupported(
             "group synchronization requires structured control flow",
         ));
-    }
-    if flow == ControlFlow::BlockSelector {
-        wave::reject_selector(ir)?;
     }
     Ok(flow)
 }
@@ -141,18 +180,7 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     })
 }
 
-pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
-    let (offset, index) = match r.binding {
-        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
-            (offset, index)
-        }
-        _ => return Err(invalid("expected descriptor table")),
-    };
-    Ok(format!(
-        "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{index}u]",
-        offset / 4
-    ))
-}
+pub(super) use super::arrays::table;
 
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
@@ -242,7 +270,7 @@ fn compare(pred: u32, x: &str, y: &str) -> String {
     }
 }
 
-fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
+pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
@@ -259,6 +287,16 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx {
+            opcode: op @ (4 | 5 | 97..=100 | 108),
+            ..
+        } if ir.geometry.is_some() => {
+            return super::geometry::instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode: op @ 168..=173, .. } => {
+            return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
+                .instruction(s, ir, i, op);
+        }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
