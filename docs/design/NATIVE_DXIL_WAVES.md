@@ -37,11 +37,13 @@ existing parameter list and use the shared checked body.
   Floating extrema reduce ordered integer keys, skip NaNs when numbers exist,
   preserve infinities and distinguish signed zeros.
 * SM 6.5 integer `WaveMatch` removes a whole matching set per iteration.
-  Multi-prefix count, bitwise, sum and product keep all source lanes active
-  while scanning, even when the caller has no preceding peers. Masks may
-  differ in inactive or out-of-width bits. As in DXIL, the active bits must
-  describe disjoint partitions. Floating equality and floating match decline
-  because signed-zero and NaN equivalence is unresolved.
+  Multi-prefix count uses a ballot. For bitwise, sum and product each lane
+  links to its nearest preceding peer. Five shuffle rounds cover a 32-lane
+  wave, then one final shuffle reads the exclusive prefix. Even lanes with
+  no preceding peers stay active. Masks may differ in inactive or
+  out-of-width bits. The active bits must describe disjoint partitions.
+  Floating equality and floating match decline because signed-zero and NaN
+  equivalence is unresolved.
 * Quad reads, swaps and SM 6.7 votes use groups of four. For whole compute
   waves the entry assigns logical thread IDs from the hardware SIMD index and
   lane. SM 6.6 2D quads cover adjacent 2 by 2 tiles within one Z plane. Linear
