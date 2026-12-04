@@ -22,6 +22,7 @@ mod encoder;
 mod exact_binds;
 mod indirect;
 mod metalfx_rt;
+mod native;
 mod opts;
 mod state;
 #[cfg(test)]
@@ -239,6 +240,7 @@ impl Drop for CommandAllocator {
 pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
+    native_checks: Option<Vec<super::native::Check>>,
     queue_temporal: bool,
     recording_allocator: Option<Retained<MtlAllocator>>,
     temporal_segments: Vec<super::temporal_queue::Segment>,
@@ -361,6 +363,7 @@ impl CommandList {
         Some(CommandList {
             kind,
             cb: d.dev.newCommandBuffer()?,
+            native_checks: None,
             queue_temporal: false,
             recording_allocator: None,
             temporal_segments: Vec::new(),
@@ -547,6 +550,8 @@ impl CommandList {
                 self.cb = fresh;
             }
         }
+        super::native::begin(&mut self.cb)?;
+        self.native_checks = None;
         let mtl_alloc: &MtlAllocator = extra_alloc.as_deref().unwrap_or(&alloc.a);
         if self.queue_temporal {
             super::temporal_queue::clear_recording(&self.cb);
@@ -669,6 +674,10 @@ impl CommandList {
                 std::mem::swap(&mut self.cb, &mut segment.cb);
             }
             super::temporal_queue::attach_recording(&self.cb, std::mem::take(&mut self.temporal_segments));
+        }
+        if let Some(checks) = self.native_checks.take() {
+            let ring = self.ring.clone().ok_or("native recording lost its upload ring")?;
+            super::native::attach(&self.cb, checks, ring);
         }
         self.recording_allocator = None;
         self.open = false;

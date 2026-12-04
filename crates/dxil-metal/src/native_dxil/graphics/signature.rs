@@ -56,9 +56,13 @@ impl Interface {
         })
     }
 
-    pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
+    pub(in crate::native_dxil) fn check_signatures(&self, c: &Container<'_>) -> Result<()> {
         check_packed(c, &self.inputs, SignatureKind::Input)?;
-        check_packed(c, &self.outputs, SignatureKind::Output)?;
+        check_packed(c, &self.outputs, SignatureKind::Output)
+    }
+
+    pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
+        self.check_signatures(c)?;
         if let Some(psv) = c.part(FOURCC_PSV0) {
             // PSVRuntimeInfo0 starts after its byte length. VS records the
             // presence of position. PS records depth output and sample rate.
@@ -66,7 +70,9 @@ impl Interface {
                 .get(4..6)
                 .ok_or_else(|| invalid("truncated graphics PSV0"))?;
             if self.vertex {
-                if flags[0] != 1 {
+                // A vertex stage feeding geometry may leave position to the GS.
+                let position = self.outputs.iter().any(|f| f.semantic == Semantic::Position);
+                if flags[0] != u8::from(position) {
                     return Err(invalid("PSV0 disagrees with vertex position output"));
                 }
             } else {
@@ -262,7 +268,7 @@ fn fields(
             (_, _, 3, "SV_POSITION") if geometry => Position,
             (_, false, 4, "SV_RENDERTARGETARRAYINDEX") if geometry => Layer,
             (_, false, 5, "SV_VIEWPORTARRAYINDEX") if geometry => Viewport,
-            (_, true, 10, "SV_PRIMITIVEID") if geometry => PrimitiveId,
+            (_, _, 10, "SV_PRIMITIVEID") if geometry => PrimitiveId,
             _ if geometry => return Err(unsupported(format!("geometry semantic {name}{index}"))),
             (true, false, 0, _) | (false, true, 0, _) => Varying,
             (true, true, 1, "SV_VERTEXID") => VertexId,
@@ -307,7 +313,7 @@ fn fields(
             }
         }
         let (register, mask) = if matches!(semantic, Depth(_) | Coverage | SampleIndex)
-            || geometry && semantic == PrimitiveId
+            || geometry && input && semantic == PrimitiveId
         {
             if register != u32::MAX || column != 255 {
                 return Err(invalid(format!("allocated special semantic {name}")));
