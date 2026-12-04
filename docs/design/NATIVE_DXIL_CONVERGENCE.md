@@ -120,9 +120,9 @@ To compare revisions, call `native_dxil::translate` on each distinct
 below. Join on all three fields. Count recoveries only for a baseline
 diagnostic about group synchronization, implicit derivatives or fragment
 derivatives followed by a successful translation. Across those 217
-recoveries, the default optimizer reported edits for 211. The remaining
-six include the first compute replay below. Admission alone says nothing
-about speed.
+recoveries, the default optimizer reported edits and emitted different
+MSL for 211. The unchanged six include the first compute replay below.
+Admission alone says nothing about speed.
 
 In A, 32 direct-light compute variants combine a wave predicate, a width
 test and an early return. Six shadow filters branch on a synchronized
@@ -178,16 +178,39 @@ Only an explicitly pruned unreachable block can remove one of these sites.
 With unchanged control it compares the emitted barrier and fence flags and
 scopes as well. These are static checks.
 
-On an Apple M3 Ultra with Metal validation (macOS 27.3, build 26C5047e,
-Metal 32023.925), the authored tests compared
-both native modes and the original DXIL via the converter against CPU
+With Metal validation on an Apple M3 Ultra (macOS 27.3, build 26C5047e,
+Metal 32023.925), both modes built all 338 selected pairs. Joining the
+`BUILD` lines to the baseline comparison confirmed that this covers all
+217 recoveries. Each row counts a pair once. A checked site is one
+retained instruction from the categories above in one pair.
+
+| Capture and stage | Built in both modes | Pairs with optional edits | Checked sites |
+| --- | ---: | ---: | ---: |
+| A compute pipelines | 76 | 71 | 247 |
+| A graphics pixel functions | 74 | 64 | 397 |
+| A mesh pixel functions | 30 | 30 | 205 |
+| B compute pipelines | 82 | 78 | 297 |
+| B graphics pixel functions | 76 | 76 | 912 |
+
+As a separate check on just the recovered pairs, compare the
+`inspect` input and output dumps by original instruction location and
+opcode, adding explicit-level samples and gathers to the categories above.
+All 4,964 such sites matched in order. Comparing `translate_unoptimized`
+with `translate` also gave the same physical bindings and the same lexical
+order of emitted fences, barriers, discards, gradient, sample, gather,
+null-test, SIMD and quad calls. Lexical order alone cannot establish
+which lanes reach a site. The replays below check selected dynamic paths.
+
+On the same device, the authored tests compared both native modes
+and the original DXIL via the converter against CPU
 expectations. Four groups exercise full, partial and empty wave masks,
 and four two-wave groups run zero through three exchanges across nested
 control. The 8×8 draw checks fine derivatives and two different mip
 choices across a primitive edge and discarded neighbors. The native-only
 draw also selects a null view on one primitive.
-The macOS and iOS 26 offline toolchains each compiled both native modes
-of all four authored stages. iOS device execution remains untested.
+With the 27.3 SDKs, the offline tools compiled both native modes of all
+four authored stages targeting macOS 26 and iOS 26. iOS device execution
+remains untested.
 
 ### Repeat the original input comparisons
 
