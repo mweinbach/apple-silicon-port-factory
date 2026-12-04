@@ -147,6 +147,18 @@ impl<'a> Metadata<'a> {
             Class::Sampler => return Err(unsupported(format!("sampler kind {shape}"))),
             _ => match shape {
                 11 => Kind::Raw,
+                16 => {
+                    if class != Class::Srv {
+                        return Err(invalid("acceleration structure must be an SRV"));
+                    }
+                    // DXC describes the opaque resource with an i32 component.
+                    if let Some(component) = props.remove(&0) {
+                        if u(&component)? != 4 {
+                            return Err(invalid("acceleration structure component must be i32"));
+                        }
+                    }
+                    Kind::AccelerationStructure
+                }
                 12 => {
                     let stride = u(&props
                         .remove(&1)
@@ -246,7 +258,10 @@ impl<'a> Metadata<'a> {
             let flags = ir.bits(self.value(id)?)?;
             // Disable optimizations/refactoring, raw buffers, all bound, additional
             // typed UAV formats, 64 UAVs, native layout and no-alias permission.
-            let known = 3 | 16 | 256 | (1 << 13) | (1 << 15) | (1 << 23) | (1 << 33);
+            let mut known = 3 | 16 | 256 | (1 << 13) | (1 << 15) | (1 << 23) | (1 << 33);
+            if profile.minor >= 5 && super::ray_query::has_scene(ir) {
+                known |= 1 << 25; // RaytracingTier1_1
+            }
             if flags & !known != 0 {
                 return Err(unsupported(format!("shader flags {:#x}", flags & !known)));
             }
@@ -278,7 +293,11 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if c.part(dxbc::FOURCC_SFI0).is_some_and(|d| d.len() != 8) {
         return Err(invalid("bad SFI0"));
     }
-    let extra = c.feature_flags() & !0x808;
+    let mut known = 0x808;
+    if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
+        known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
+    }
+    let extra = c.feature_flags() & !known;
     if extra != 0 {
         return Err(unsupported(format!(
             "feature flags {:?}",
@@ -319,7 +338,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         let ty = match (r.class, r.kind) {
             (Class::Sampler, _) => 1,
             (Class::Cbv, _) => 2,
-            (Class::Srv, Kind::Raw) => 4,
+            (Class::Srv, Kind::Raw | Kind::AccelerationStructure) => 4,
             (Class::Srv, Kind::Structured { .. }) => 5,
             (Class::Srv, _) => 3,
             (Class::Uav, Kind::Raw) => 7,

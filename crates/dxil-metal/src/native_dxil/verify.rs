@@ -201,6 +201,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 }
                 Kind::ConstantBuffer { bytes } => detail == bytes,
                 Kind::Structured { stride } => detail == stride,
+                Kind::AccelerationStructure => basic == expected && detail == 0,
                 Kind::Sampler | Kind::Raw => detail == 0,
             };
             if basic & !0xf00 != expected || !matches {

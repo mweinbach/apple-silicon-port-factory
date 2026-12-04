@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Raw,
+    /// SRV of a top-level acceleration structure. The root address or table
+    /// entry points to the header declared by `ACCELERATION_STRUCTURE_MSL`.
+    AccelerationStructure,
     Structured {
         stride: u32,
     },
@@ -27,6 +30,7 @@ impl ResourceKind {
     pub(super) fn dxil(self) -> u32 {
         match self {
             Self::Raw => 11,
+            Self::AccelerationStructure => 16,
             Self::Structured { .. } => 12,
             Self::ConstantBuffer { .. } => 13,
             Self::Sampler => 14,
