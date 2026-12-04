@@ -5,7 +5,6 @@ use crate::{
     dxbc::{
         build_container, Container, ProgramInfo, ProgramKind, FOURCC_DXIL, FOURCC_SHDR, FOURCC_SHEX,
     },
-    native::NativeBindings,
     spirv_metal::ApplePlatform,
     translate_native, CacheConfig, CompileOptions, CompileRequest, CompilerPolicy, GpuFamily,
     RootSignature, RootSignatureDesc,
@@ -35,9 +34,6 @@ pub struct DirectDetails {
     pub root_origin: &'static str,
     pub root: Option<RootSignatureDesc>,
     pub overrides_embedded: bool,
-    /// Additional source facts recovered by the importer. Use
-    /// OfflineShader::native_bindings to include stored cache contracts.
-    pub(super) bindings: Option<NativeBindings>,
     pub fallback: Option<String>,
 }
 
@@ -286,9 +282,9 @@ pub(super) fn process(
         root_origin: origin,
         root: desc,
         overrides_embedded: embedded.is_some() && origin != "embedded",
-        bindings: None,
         fallback: None,
     };
+    let mut translated_bindings = None;
     let mut source_entry = recorded.clone();
     let mut msl = None;
     let (action, product) = if let Some(p) = pipe {
@@ -313,7 +309,7 @@ pub(super) fn process(
                 ));
             }
             source_entry = Some(t.source_entry);
-            details.bindings = Some(t.bindings);
+            translated_bindings = Some(t.bindings);
             msl = Some(t.msl);
         } else if policy == CompilerPolicy::PreferNative && lib.producer == ShaderProducer::Msc {
             details.fallback = Some(if read_only {
@@ -332,7 +328,7 @@ pub(super) fn process(
     } else {
         let t = translate_native(&req)?;
         source_entry = Some(t.source_entry);
-        details.bindings = Some(t.bindings);
+        translated_bindings = Some(t.bindings);
         msl = Some(t.msl);
         (
             OfflineAction::Translate,
@@ -348,6 +344,7 @@ pub(super) fn process(
         action,
         product,
         msl_source: msl,
+        translated_bindings,
         direct: Some(details),
         toolchain: None,
         requested_target: target,

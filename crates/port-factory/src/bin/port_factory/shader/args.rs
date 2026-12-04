@@ -14,8 +14,9 @@ Select one original shader
                                hull, domain or a ray stage. Short names such as vs/ps/cs work
   --offset N                   Embedded PE shader at this byte offset (decimal or 0x...)
   --compiler NAME              DXIL/SM4-5 use msc (default), native (strict) or prefer-native
-                               SM1-3 uses native, including in mixed caches. SPIR-V/WGSL/GLSL
-                               use naga. MSL uses metal
+                               SM1-3 uses native, including in mixed caches. SPIR-V/WGSL use naga.
+                               GLSL uses naga (Vulkan-style default) or opengl (desktop GL stage).
+                               MSL uses metal
   --root-signature FILE        Exact global root from DXBC (RTS0 or library RDAT), or bare RTS0
   --covering-root              Request a diagnostic layout inferred from resource metadata
   --linear                     Explicitly omit the root. Requires a compatible compiler
@@ -40,13 +41,15 @@ Frontend options
   --sizes-buffer N             Runtime array lengths slot (default 29)
   --flip-spirv-y               Flip SPIR-V vertex position Y
   --point-size                 Request point size for a Naga vertex entry
-  --no-optimize                Disable optional Naga or SM1-3 passes
+  --no-optimize                Disable optional Naga, OpenGL or SM1-3 passes
   --spirv-out FILE             Separate SPIR-V cleanup only. Combine with --offset or --json
 
 An embedded signature wins unless you override it. Otherwise MSC keeps its historical
 diagnostic covering layout when available. No failed layout is retried.
 Use --compiler naga for explicit entry selection and checked indexing. Original SPIR-V
 and WGSL invocations retain first-entry selection and unchecked indexing.
+For desktop GL use --compiler opengl with main and a vertex, fragment or compute stage.
+The GL layout is fixed. Use --json for guest locations, uniforms, blocks and Metal slots.
 Before dispatch, set each reported threadgroup memory length at the listed index.
 A .metallib can only be copied. A verified .aw2s can be extracted or copied unchanged.
 Use shader-inspect to inspect these files without writing. See docs/OFFLINE_SHADERS.md.";

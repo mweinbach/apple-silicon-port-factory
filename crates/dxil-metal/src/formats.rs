@@ -226,7 +226,7 @@ pub const SHADER_FORMAT_CATALOG: &[ShaderFormatSpec] = &[
         magic_signature: "UTF-8 text ('#version 450', 'layout(set =', 'layout(binding =', 'gl_Position')",
         header_layout: "UTF-8 GLSL source file",
         inner_chunks_or_sections: "#version directive, layout(set, binding) uniforms/buffers, void main()",
-        native_metal_pipeline: "Vulkan-style GLSL vertex, fragment or compute -> Naga -> MSL and direct bindings -> Metal tools",
+        native_metal_pipeline: "Vulkan-style GLSL (default) or desktop GL stage (--compiler opengl) -> Naga -> MSL and explicit bindings -> Metal tools",
         status: "naga_subset",
     },
     ShaderFormatSpec {

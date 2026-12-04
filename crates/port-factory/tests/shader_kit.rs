@@ -14,6 +14,8 @@ use std::{fs, path::PathBuf, process::Command};
 #[path = "../examples/shader_inputs/sources.rs"]
 mod sources;
 use sources::*;
+#[path = "shader_kit/opengl.rs"]
+mod opengl;
 
 const HULL: &[u8] = include_bytes!("../../dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil");
 
@@ -236,8 +238,17 @@ fn strict_diagnostics_and_unsupported_inputs_do_not_emit_artifacts() {
     ] {
         let err = k.fail(&args, 1);
         assert_eq!(text(field(&err, "data"), "kind"), "unsupported");
-        assert!(text(&err, "error").to_lowercase().contains("hull"));
+        assert!(text(&err, "error").contains("explicit root signature"));
     }
+    let hull = k.convert(&[
+        "hull",
+        "--covering-root",
+        "--msl-only",
+        "--msl-out",
+        "hull.metal",
+    ]);
+    assert_eq!(text(field(&hull, "reflection"), "stage"), "Hull");
+    assert_eq!(text(field(&hull, "direct3d"), "root_origin"), "covering");
     k.put("sm1", sm1());
     k.put("badop", words(&[0xffff0300, 0x00001234, 0xffff]));
     let err = k.fail(&["badop", "--msl-only"], 1);
@@ -540,12 +551,13 @@ fn original_tokens_share_the_exact_pipeline_key_and_cache_only_requirements() {
 #[test]
 #[ignore = "requires Xcode Metal tools"]
 fn actual_libraries_and_all_cache_versions_work_without_tools_after_export() {
+    const COMPARE: &[u8] = include_bytes!("../../dxil-metal/src/native_dxil/fixtures/compare.dxil");
     let mut k = Kit::new();
     k.tools = true;
-    k.put("source.dxil", DXIL);
+    k.put("source.dxil", COMPARE);
     k.put(
         "root",
-        RootSignatureDesc::covering_dxil(DXIL).unwrap().to_blob(),
+        RootSignatureDesc::covering_dxil(COMPARE).unwrap().to_blob(),
     );
     k.put("source.wgsl", WGSL);
     let args = [
@@ -572,6 +584,20 @@ fn actual_libraries_and_all_cache_versions_work_without_tools_after_export() {
         .concat(),
     );
     assert_eq!(text(&cold, "action"), "compile");
+    // The two samplers have distinct runtime requirements. Preserve both
+    // through the typed record, even on a player with no frontend tools.
+    let sampler = |register| {
+        array(&cold, "native_bindings")
+            .iter()
+            .find(|r| {
+                text(r, "class") == "Sampler" && field(r, "register").as_u64() == Some(register)
+            })
+            .unwrap()
+    };
+    assert_eq!(field(sampler(0), "comparison"), &Value::Bool(true));
+    assert_eq!(field(sampler(0), "zero_bias"), &Value::Bool(false));
+    assert_eq!(field(sampler(1), "comparison"), &Value::Bool(false));
+    assert_eq!(field(sampler(1), "zero_bias"), &Value::Bool(true));
     let warm = k.convert(&args);
     assert_eq!(text(&warm, "action"), "cache-hit");
     assert_eq!(
@@ -921,6 +947,7 @@ fn exported_compute_functions_run_at_the_reported_names_and_slots() {
         }
         assert!(run.status().unwrap().success(), "{args:?}");
     }
+    opengl::readback(&k, &verify);
 }
 
 #[test]
