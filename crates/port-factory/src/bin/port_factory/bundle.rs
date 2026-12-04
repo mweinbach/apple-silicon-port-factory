@@ -205,6 +205,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
 pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
     let mut opts = PsoPrewarmOptions::new(workspace_root());
     let mut json = false;
+    let mut sm13_libraries_only = false;
 
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
@@ -239,6 +240,7 @@ pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
                 }
                 opts.jobs = Some(n);
             }
+            "--sm13-libraries-only" => sm13_libraries_only = true,
             "--verify" => opts.verify = true,
             "--verify-only" => {
                 opts.verify = true;
@@ -275,6 +277,19 @@ pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
         if !mp.is_file() {
             return Err(usage_err(format!("manifest file not found: {}", mp.display())));
         }
+    }
+
+    if sm13_libraries_only {
+        let export = port_factory::pso_prewarm::sm13::run(&opts)?;
+        if json {
+            return Ok(emit_json(&JsonEnvelope::ok("pso-prewarm", export.to_json_data())));
+        }
+        println!(
+            "Exported {} SM1–3 libraries, {} recipes and {} standalone requests to {} for {:?} {}.{}.\nPORT_SHADER_FINGERPRINT={}\nDevice preparation and package sealing remain separate steps.",
+            export.libraries, export.recipes, export.standalone, export.root.display(),
+            export.target.platform, export.target.min_os.0, export.target.min_os.1, export.namespace
+        );
+        return Ok(0);
     }
 
     let rep = run_pso_prewarm(&opts)?;
