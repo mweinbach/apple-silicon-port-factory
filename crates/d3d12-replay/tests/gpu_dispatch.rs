@@ -190,7 +190,7 @@ fn check_views(s: &Snapshot, first: u32) {
     else {
         panic!("missing raw view")
     };
-    assert_eq!(words, [39, 1, 0x1688, 0, 4, 0, 7, 0, 1]);
+    assert_eq!(words, [39, 1, 0x1688, 0, 4, 0, 7, 0, 1, 0]);
     let Descriptor::Buffer { resource: typed, offset, texture, metadata, .. } = *find(4) else {
         panic!("missing typed view")
     };
