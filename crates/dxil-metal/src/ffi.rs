@@ -529,6 +529,7 @@ static API: OnceLock<Result<Api, Error>> = OnceLock::new();
 
 /// The process-wide converter API (loaded on first use).
 pub fn api() -> Result<&'static Api, Error> {
+    crate::producer::require_reference_allowed("Metal Shader Converter")?;
     if crate::precompiled::active().is_some() {
         return Err(Error::Load(
             "runtime conversion is disabled in this precompiled app".into(),

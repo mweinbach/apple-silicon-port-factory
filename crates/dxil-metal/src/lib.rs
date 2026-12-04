@@ -1,6 +1,6 @@
-//! DXIL -> Metal shader pipeline for the D3D12-on-Metal layer, built on Apple's Metal Shader
-//! Converter (`libmetalirconverter.dylib`, `dlopen`ed; works in arm64 tools and the x86_64
-//! loader alike).
+//! Direct3D, SPIR-V and WGSL shader translation for Metal. Direct3D's
+//! [`CompilerPolicy`] selects the producer independently of [`BackendKind`].
+//! Precompiled libraries retain their actual producer across cache-only reads.
 //!
 //! Typical D3D12 usage:
 //! ```no_run
@@ -27,6 +27,7 @@ pub mod formats;
 pub mod hash;
 pub mod helper;
 pub mod manifest;
+pub mod native;
 pub mod native_dxbc;
 pub mod pe;
 pub mod precompiled;
@@ -42,6 +43,7 @@ pub mod spirv_metal;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, ShaderCache, ShaderPipeline};
+pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{
     compat, compile_combined_hit_group, compile_uncached, gather_raytracing_intrinsics, resolve_append_aligned, stage_in_shader,

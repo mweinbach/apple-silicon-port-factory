@@ -1,0 +1,35 @@
+//! Give native translations a reproducible compiler identity, including uncommitted
+//! changes. Keep absolute build paths, signing timestamps and Git out of the key.
+#[allow(dead_code)]
+#[path = "src/hash.rs"]
+mod hash;
+
+use std::{fs, path::Path};
+
+fn fingerprint(path: &Path, key: &mut hash::KeyHasher) {
+    if path.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for file in entries {
+            fingerprint(&file, key);
+        }
+    } else if matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("rs" | "metal" | "toml")
+    ) {
+        key.bytes(path.to_str().unwrap().as_bytes())
+            .bytes(&fs::read(path).unwrap());
+    }
+}
+
+fn main() {
+    let mut key = hash::KeyHasher::new("port-factory/native-compiler/v1");
+    for name in ["Cargo.toml", "build.rs", "src"] {
+        println!("cargo:rerun-if-changed={name}");
+        fingerprint(Path::new(name), &mut key);
+    }
+    println!("cargo:rustc-env=PORT_SHADER_BUILD={:032x}", key.finish());
+}

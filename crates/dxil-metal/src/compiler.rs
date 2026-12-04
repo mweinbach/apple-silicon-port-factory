@@ -282,7 +282,20 @@ impl<'a> CompileRequest<'a> {
         k.u128(dxil_hash);
         k.u128(self.root_signature.map_or(0, |r| r.hash()));
         k.u128(self.local_root_signature.map_or(0, |r| r.hash()));
-        k.bytes(self.entry_point.unwrap_or("").as_bytes());
+        // Capture and runtime can spell the same non-library entry explicitly
+        // or implicitly. New namespaces use one identity in both directions.
+        // Preserve historical MSC and portable manifest keys byte for byte.
+        let mut entry = self.entry_point.unwrap_or("");
+        if !entry.is_empty() && crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some() {
+            if let Ok(container) = Container::parse(self.dxil) {
+                if container.program().is_some_and(|p| p.kind != crate::dxbc::ProgramKind::Library)
+                    && container.entry_point().as_deref().unwrap_or("main") == entry
+                {
+                    entry = "";
+                }
+            }
+        }
+        k.bytes(entry.as_bytes());
         self.options.hash_into(&mut k);
         k.bytes(converter_fingerprint.as_bytes());
         if fp64_lower {
