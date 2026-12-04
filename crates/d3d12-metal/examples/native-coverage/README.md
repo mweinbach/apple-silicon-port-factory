@@ -24,6 +24,10 @@ inventory, invalid input, a build or setup error, or a failed requirement.
 A later invalid stage or tool error still fails the run if a different blocker
 appears first. Exit 1 covers usage and fatal I/O errors.
 
+The scanner checks `PORT_SHADER_TARGET` even for translation alone. An
+invalid target appears in `setup_errors` and fails the run. You can still
+inspect the verified inputs and any target-independent translations.
+
 ### Retest specific failures
 
 Use `--validate-recipe` with `--metallib` or `--pso` to restrict expensive
@@ -234,6 +238,34 @@ For a separately approved `PORT_SHADER_SELECTION`, the first two lines are
 one `native <policy_key>` line per approved key, sorted and deduplicated.
 Use UTF-8 with LF after every line and no comments. Recompute the unfiltered
 identity for the exact build and target before consuming measured approvals.
+
+## Renderer interfaces
+
+The example uses the following public functions under
+`d3d12_metal::metal`. They are also available to other offline readers.
+There is no new runtime switch, manifest format or dependency on the example.
+
+* [pso_manifest](../../src/metal/pso_manifest.rs) provides
+  `blend_from_portable(PortableBlendDesc) -> BlendDesc`.
+  `restore_ray_state_inputs(&RayStateRecipe, read_blob) -> Result<StateObjectDesc, String>`
+  checks hashes and restores deferred roots and the complete state graph.
+  `validate_ray_state_inputs` takes the same arguments and returns
+  `Result<(), String>`. Both accept `read_blob: impl Fn(u128) -> Result<Vec<u8>, String>`.
+* [pipeline](../../src/metal/pipeline.rs) provides
+  `portable_blend_state(&BlendDesc, &[u32], u32) -> Result<BlendState, String>`
+  for render target formats and sample count.
+  `portable_pixel_options` takes the same arguments plus the `u32` sample
+  mask and returns `Result<CompileOptions, String>`. Both work without a device.
+* [GraphicsPipeline](../../src/metal/pipeline/graphics.rs) exposes
+  `new_geometry_in_cache` and `new_tessellation_in_cache`. Both accept
+  `&PipelineCache`, `Arc<RootSignature>`, `&GraphicsDesc`, the extra stages,
+  `label: &str`, `immut_opt: bool` and `pso_opt_v2: bool`, in that order.
+  Geometry takes one GS slice. Tessellation takes HS and DS slices followed
+  by an optional GS slice. Each slice is `&[u8]`. Both return
+  `Result<GraphicsPipeline, String>`.
+* [sm13](../../src/metal/sm13/portable.rs) provides
+  `link_prepared(&PipelineCache, &Sm13Recipe, &CompiledShader, &CompiledShader) -> Result<u128, String>`.
+  Supply vertex then pixel. The result is the device pipeline key.
 
 ## Tests
 
