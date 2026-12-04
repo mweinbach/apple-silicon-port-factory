@@ -3,6 +3,8 @@
 //! omitting its parallel copy. Never invent a value for a live undef.
 use super::{ir::*, unsupported, Result};
 
+mod edge;
+
 pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<()> {
     let mut edges = vec![];
     for (b, block) in ir.blocks.iter().enumerate() {
@@ -39,7 +41,9 @@ pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<()> {
     }
     for (p, b, i) in edges {
         let id = i.result.unwrap();
-        if !unobserved(ir, order, &defs, p, b, id) {
+        if !unobserved(ir, order, &defs, p, b, id)
+            && !edge::unobserved(ir, order, &defs, p, b, id)
+        {
             return Err(
                 unsupported(format!("possibly live undef for phi %{id} from block {p}")).at(i.loc),
             );

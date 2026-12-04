@@ -117,3 +117,29 @@ pub(super) fn waves_in_both_group_stages() {
         }
     }
 }
+
+#[test]
+pub(super) fn conditionally_defined_outputs() {
+    if !native_ready() {
+        return;
+    }
+    let m = signed(include_bytes!("../fixtures/mesh_guard.ms.dxil"));
+    let p = signed(PS);
+    let pipeline =
+        MeshPipeline::new(root_signature(), &desc(None, &m, &p), "guarded mesh").unwrap();
+    check_producers(&pipeline);
+    // Exercise both incoming edges at each flag join. Exactly one group
+    // can emit geometry, including the high bit of a 32-bit group mask.
+    for (constants, expected) in [
+        ([0, 1, 17, 0], CLEAR),
+        ([1, 2, 17, 0], CLEAR),
+        ([1, 1, 17, 56], CLEAR),
+        ([1, 1, 17, 0], [17, 56, 17 ^ 56, 255]),
+        ([32, 1 << 31, 254, 0], [29, 92, 29 ^ 92, 255]),
+    ] {
+        let pixels = render_constants(&pipeline, 32, true, constants);
+        for (i, pixel) in pixels.iter().enumerate() {
+            assert_eq!(*pixel, expected, "constants {constants:?}, pixel {i}");
+        }
+    }
+}

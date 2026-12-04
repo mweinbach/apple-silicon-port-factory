@@ -220,3 +220,62 @@ fn payload_aliases_are_read_only() {
         matches!(verify::check(&ir, Some(&rs)), Err(Error::Invalid(s)) if s.contains("read-only"))
     );
 }
+
+#[test]
+fn guarded_skipped_records_require_a_proven_zero_unsigned_count() {
+    const ORIGINAL: &[u8] =
+        include_bytes!("../../../../d3d12-metal/tests/fixtures/mesh_guard.ms.dxil");
+    let rs = RootSignature::new_deferred(root());
+    let opts = CompileOptions::default();
+    let request = CompileRequest::new(ORIGINAL, Some(&rs), &opts);
+    super::super::translate_unoptimized(&request).unwrap();
+    translate(&request).unwrap();
+
+    // A signed test could admit negative indices. An inclusive test admits
+    // index zero. Neither implies an unobserved value on the skipped edge.
+    for predicate in [40, 37] {
+        let mut ir = imported_bytes(ORIGINAL);
+        let test = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| matches!(i.op, Op::Compare { predicate: 36, .. }))
+            .unwrap();
+        test.op = Op::Compare {
+            predicate,
+            flags: 0,
+        };
+        assert!(
+            matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
+        );
+    }
+
+    // Even a valid unsigned test cannot hide an undef when a skipped
+    // record still contributes one or more output vertices.
+    let mut ir = imported_bytes(ORIGINAL);
+    let count = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 168, .. }))
+        .unwrap()
+        .args[0];
+    let four = ir
+        .values
+        .iter()
+        .enumerate()
+        .find(|(n, v)| v.ty == UINT && ir.uint(*n) == Ok(4))
+        .unwrap()
+        .0;
+    let phi = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| i.result == Some(count))
+        .unwrap();
+    assert!(matches!(phi.op, Op::Phi(_)));
+    phi.args.fill(four);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
+    );
+}
