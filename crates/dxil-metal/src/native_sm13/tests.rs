@@ -240,7 +240,7 @@ fn local_control_folds_before_reflection_and_runtime_control_keeps_both_arms() {
     assert!(t.inputs.is_empty());
     assert_eq!(t.bindings, Bindings::default());
     assert!(!t.msl.contains("if (") && !t.msl.contains("for ("));
-    assert_eq!(t.instructions - t.eliminated.len(), 2);
+    assert_eq!(t.instructions - t.eliminated.len(), 1);
     let reference = translate_with_options(&bytes(&w), false).unwrap();
     assert_eq!(reference.inputs.len(), 1);
     assert_eq!(reference.bindings.floats, [1]);
@@ -260,6 +260,26 @@ fn local_control_folds_before_reflection_and_runtime_control_keeps_both_arms() {
     let t = translate_words(&dynamic).unwrap();
     assert!(t.eliminated.is_empty());
     assert_eq!(t.bindings.floats, [1, 9]);
+}
+
+#[test]
+fn final_store_preserves_producer_saturation_and_declines_modified_copies() {
+    let mut w = [
+        0xffff0200, 0x03000005, 0x801f0000, 0xa0e40001, 0xa0e40002, 0x02000001, 0x800f0800,
+        0x80e40000, END,
+    ];
+    let t = translate_words(&w).unwrap();
+    let original = translate_with_options(&bytes(&w), false).unwrap();
+    assert_eq!(t.eliminated, [5]);
+    assert_eq!(t.outputs, original.outputs);
+    assert_eq!(t.bindings, original.bindings);
+    assert!(t.msl.contains("oC0 = saturate((k.c[1] * k.c[2]))"));
+    assert!(!t.msl.contains("float4 r0"));
+    w[7] = 0x80c60000;
+    assert!(translate_words(&w).unwrap().eliminated.is_empty());
+    w[7] = 0x80e40000;
+    w[6] |= 1 << 20;
+    assert!(translate_words(&w).unwrap().eliminated.is_empty());
 }
 
 #[test]

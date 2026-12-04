@@ -263,7 +263,7 @@ pub struct Translation {
     pub uses_derivatives: bool,
     /// Executable instructions before optimization, excluding declarations and comments.
     pub instructions: usize,
-    /// Original word offsets removed by static flow and dead-write elimination.
+    /// Original word offsets removed by the optimization passes, in source order.
     pub eliminated: Vec<usize>,
 }
 
@@ -286,7 +286,7 @@ pub fn translate(bytes: &[u8]) -> Result<Translation> {
     translate_with_options(bytes, true)
 }
 
-/// Disable static flow and dead-write elimination to obtain a reference lowering.
+/// Pass false to obtain the checked reference lowering without optimization.
 pub fn translate_with_options(bytes: &[u8], optimize: bool) -> Result<Translation> {
     if !bytes.len().is_multiple_of(4) || bytes.len() / 4 > decode::MAX_WORDS {
         return Err(Error::invalid(

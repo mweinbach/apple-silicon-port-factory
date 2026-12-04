@@ -233,6 +233,39 @@ fn prune_static_flow(p: &mut Program, removed: &mut Vec<usize>) {
     });
 }
 
+// FXC frequently ends a pixel shader with "op rN, ...; mov oC0, rN".
+// Forward only the final whole-register store. The temporary has no later
+// users, the producer still reads its old sources, and no math is reordered.
+fn forward_final_store(p: &mut Program, removed: &mut Vec<usize>) {
+    let [.., producer, store] = p.code.as_slice() else {
+        return;
+    };
+    if p.version.major == 1 || store.op != Op::Mov {
+        return;
+    }
+    let (Some(from), Some(to)) = (producer.dst, store.dst) else {
+        return;
+    };
+    let src = store.src[0];
+    if !matches!(from.reg, Temp(_))
+        || !p.is_output(to.reg)
+        || from.reg != src.reg
+        || from.mask != 15
+        || to.mask != 15
+        || to.saturate
+        || src.swizzle != 0xe4
+        || src.modifier != 0
+    {
+        return;
+    }
+    removed.insert(removed.partition_point(|&at| at < store.at), store.at);
+    p.code.pop();
+    p.code.last_mut().unwrap().dst = Some(Dest {
+        reg: to.reg,
+        ..from
+    });
+}
+
 fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
     let mut removed = Vec::new();
     prune_static_flow(p, &mut removed);
@@ -296,6 +329,7 @@ fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
     }
     removed.sort_unstable();
     p.code.retain(|i| removed.binary_search(&i.at).is_err());
+    forward_final_store(p, &mut removed);
     removed
 }
 

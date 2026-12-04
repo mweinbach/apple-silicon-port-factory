@@ -82,6 +82,11 @@ fn source(p: &Program, s: Source) -> String {
             value
         };
     }
+    if !p.version.vertex() && p.version.major == 1 && matches!(s.reg, Float(_)) {
+        // SM1 pixel cN has a signed unit range. Keep the API state and DEF
+        // bits intact, applying the range before source modifiers.
+        value = format!("clamp({value}, float4(-1.0f), float4(1.0f))");
+    }
     if matches!(s.modifier, 9 | 10) {
         let divisor = if s.modifier == 9 { 'z' } else { 'w' };
         value = format!("({value} / {value}.{divisor})");

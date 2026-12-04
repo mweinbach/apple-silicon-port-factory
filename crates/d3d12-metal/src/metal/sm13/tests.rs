@@ -85,7 +85,8 @@ fn indexed_sampler_draw_matches_cpu_with_and_without_dead_writes() {
     for opt in [false, true] {
         let v = Shader::compile(&vs, ShaderStage::Vertex, opt).unwrap();
         let p = Shader::compile(&ps, ShaderStage::Fragment, opt).unwrap();
-        assert_eq!(p.translation.eliminated.len(), usize::from(opt));
+        // The dead s7 fetch and final identity MOV both disappear.
+        assert_eq!(p.translation.eliminated.len(), if opt { 2 } else { 0 });
         let vertex = Stage {
             shader: &v,
             constants: vec![],
