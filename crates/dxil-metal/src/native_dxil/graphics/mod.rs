@@ -4,6 +4,8 @@
 mod intrinsic;
 mod signature;
 mod stage;
+#[cfg(test)]
+mod tests;
 
 use super::{ir::*, unsupported, Result};
 use crate::{dxbc::ProgramKind, CompileOptions, StageInMode, StageInfo, Tristate, VertexAttribute};
@@ -12,13 +14,16 @@ pub(super) use signature::{signature_rows, varying, SignatureRow};
 
 const EARLY_DEPTH: u64 = 1 << 3;
 const VIEWPORT_OR_LAYER: u64 = 1 << 9;
+// DXC sets TiledResources even for an ordinary fully resident SRV when
+// Sample supplies an instruction LOD clamp. Residency status stays unsupported.
+const TILED_RESOURCES: u64 = 1 << 12;
 const UAV_ALL_STAGES: u64 = 1 << 16;
 const EXTENDED_DRAW: u64 = 1 << 38;
 
 pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
     match kind {
         ProgramKind::Vertex => VIEWPORT_OR_LAYER | UAV_ALL_STAGES | EXTENDED_DRAW,
-        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES,
+        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES | TILED_RESOURCES,
         _ => 0,
     }
 }
@@ -150,7 +155,9 @@ impl Interface {
         let mut rt_index_int = 0;
         for f in &self.outputs {
             if f.semantic == Semantic::Target {
-                num_render_targets = num_render_targets.max(f.index as i32 + 1);
+                // Count declared colors, including sparse target layouts.
+                // Only the integer mask is indexed by attachment number.
+                num_render_targets += 1;
                 if f.component != Component::Float {
                     rt_index_int |= 1 << f.index;
                 } else if opts.int_rt_mask & (1 << f.index) != 0 {
