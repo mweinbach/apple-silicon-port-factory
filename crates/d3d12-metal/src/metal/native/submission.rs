@@ -1,0 +1,143 @@
+//! Associate the immutable checks with the logical Metal command buffer.
+//! Raw submissions and deferred batches can both outlive the CommandList.
+//! Metal 4 permits a single commit per recording. Rejected batches may retry.
+use super::{
+    record::Check,
+    registry::{registry, Pins},
+};
+use crate::metal::{binding::UploadRing, queue::MtlCommandBuffer};
+use objc2::{
+    define_class, ffi, msg_send, rc::Retained, runtime::AnyObject, AnyThread, DefinedClass,
+};
+use objc2_foundation::NSObject;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+
+struct Recorded {
+    claimed: AtomicBool,
+    checks: Vec<Check>,
+    ring: Arc<Mutex<UploadRing>>,
+}
+
+static RECORDINGS: AtomicUsize = AtomicUsize::new(0);
+static KEY: u8 = 0;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "PortMetalNativeBindings"]
+    #[ivars = Recorded]
+    struct Recording;
+);
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        RECORDINGS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn associate(cb: &MtlCommandBuffer, obj: *mut AnyObject) {
+    // As in temporal_queue, use an atomic retaining association so the
+    // recording lives exactly as long as this use of the command buffer.
+    unsafe {
+        ffi::objc_setAssociatedObject(
+            (cb as *const MtlCommandBuffer).cast_mut().cast(),
+            (&raw const KEY).cast(),
+            obj,
+            ffi::OBJC_ASSOCIATION_RETAIN,
+        );
+    }
+}
+
+fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
+    unsafe {
+        let obj = ffi::objc_getAssociatedObject(
+            (cb as *const MtlCommandBuffer).cast(),
+            (&raw const KEY).cast(),
+        );
+        Retained::retain(obj.cast_mut().cast())
+    }
+}
+
+/// A prepared batch may still hold the old logical buffer after list locks
+/// have been released. Keep its checks, bytes and one-commit identity intact.
+pub(in crate::metal) fn begin(cb: &mut Retained<MtlCommandBuffer>) -> Result<(), String> {
+    if RECORDINGS.load(Ordering::Acquire) != 0 && recording(cb).is_some() {
+        use objc2_metal::MTLDevice;
+        *cb = crate::metal::device()
+            .and_then(|d| d.dev.newCommandBuffer())
+            .ok_or("cannot allocate a fresh native command buffer")?;
+    }
+    Ok(())
+}
+
+pub(in crate::metal) fn attach(
+    cb: &MtlCommandBuffer,
+    checks: Vec<Check>,
+    ring: Arc<Mutex<UploadRing>>,
+) {
+    let obj = Recording::alloc().set_ivars(Recorded {
+        claimed: AtomicBool::new(false),
+        checks,
+        ring,
+    });
+    let obj: Retained<Recording> = unsafe { msg_send![super(obj), init] };
+    RECORDINGS.fetch_add(1, Ordering::Release);
+    associate(cb, Retained::as_ptr(&obj).cast_mut().cast());
+}
+
+#[derive(Default)]
+pub(in crate::metal) struct Hold {
+    pins: Pins,
+    rings: Vec<Arc<Mutex<UploadRing>>>,
+}
+
+/// Reserve each recording once, including across concurrent queues. Roll
+/// back the entire batch on any error so a repaired descriptor can be retried.
+#[derive(Default)]
+struct Claims {
+    recordings: Vec<Retained<Recording>>,
+    accepted: bool,
+}
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        if !self.accepted {
+            for r in &self.recordings {
+                r.ivars().claimed.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// All-or-nothing, before the first commit or asynchronous handoff. No heap
+/// scans, allocation, locks or Objective-C lookups in reference-only processes.
+pub(in crate::metal) fn admit<'a>(
+    cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
+) -> Result<Option<Hold>, String> {
+    if RECORDINGS.load(Ordering::Acquire) == 0 {
+        return Ok(None);
+    }
+    let mut hold = Hold::default();
+    let mut claims = Claims::default();
+    for (i, cb) in cbs.into_iter().enumerate() {
+        let Some(recording) = recording(cb) else {
+            continue;
+        };
+        if recording.ivars().claimed.swap(true, Ordering::AcqRel) {
+            return Err(format!("command buffer {i}, native Metal 4 recording already submitted or repeated in batch. Begin and record the command list again"));
+        }
+        claims.recordings.push(recording);
+        let recorded = claims.recordings.last().unwrap().ivars();
+        hold.rings.push(recorded.ring.clone());
+        let live = registry().read().unwrap();
+        for check in &recorded.checks {
+            check
+                .admit(&live, &mut hold.pins)
+                .map_err(|e| format!("command buffer {i}, {}", check.diagnostic(e)))?;
+        }
+    }
+    claims.accepted = true;
+    Ok((!hold.rings.is_empty()).then_some(hold))
+}
