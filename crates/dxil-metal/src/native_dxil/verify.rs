@@ -172,6 +172,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
         57 => {
             signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
             let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;
