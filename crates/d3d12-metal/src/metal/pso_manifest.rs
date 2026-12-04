@@ -92,6 +92,15 @@ pub fn validate_ray_state_inputs(
     state: &dxil_metal::pso_manifest::RayStateRecipe,
     read_blob: impl Fn(u128) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
+    restore_ray_state_inputs(state, read_blob).map(drop)
+}
+
+/// Restore a verified portable ray graph for native translation or live linking.
+/// Root signatures remain deferred. No compiler or device is opened.
+pub fn restore_ray_state_inputs(
+    state: &dxil_metal::pso_manifest::RayStateRecipe,
+    read_blob: impl Fn(u128) -> Result<Vec<u8>, String>,
+) -> Result<crate::rt::pipeline::StateObjectDesc, String> {
     crate::rt::recipe::restore(state, |hash| {
         let bytes = read_blob(hash)?;
         if hash128(&bytes) != hash {
@@ -99,7 +108,6 @@ pub fn validate_ray_state_inputs(
         }
         Ok(bytes)
     })
-    .map(drop)
 }
 
 /// Reconstruct the renderer blend description for offline inspection or replay.

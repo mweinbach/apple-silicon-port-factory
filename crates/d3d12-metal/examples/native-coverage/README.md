@@ -29,11 +29,13 @@ appears first. Exit 1 covers usage and fatal I/O errors.
 | Field | Required evidence |
 | --- | --- |
 | `translation` | All original requests translate to native MSL with the expected producer and stage. Graphics must also pass the renderer's signature, input layout and state preflight. |
-| `metallib` | `--metallib` or `--pso` built the complete group through strict `compile_compute` or `compile_graphics`. Each library has the expected request key, entry, producer and stage. |
-| `linked_pso` | `--pso` created the recorded variants on the local Metal device through the renderer. The returned stages match the strict libraries. Every required device key has a build in this process's lifecycle trace. |
+| `metallib` | `--metallib` or `--pso` built the complete group under strict native policy. Each library has the expected request key, entry, producer and stage. |
+| `linked_pso` | `--pso` created the recorded variants on the local Metal device through the renderer. The returned stages match the strict libraries. Every device key has evidence of a build during this invocation. |
 | `dispatch` | Always `not_run`. Recipes do not supply draw or dispatch inputs, expected pixels, execution counts or timing. |
 
-Translation needs no external converter, Apple compiler or GPU. For library
+Translation needs no external converter, Apple compiler or GPU. Like the
+renderer, the tool queries the default Metal device when available to choose
+a minimum GPU family. Check `gpu_family` when comparing hosts. For library
 validation install the Xcode Metal tools. `PORT_SHADER_TARGET` selects the
 offline target, for example `ios-26.0` for a cross-build. Device linking requires
 the macOS target and a Metal 4 device. Validation re-executes with strict native
@@ -43,21 +45,32 @@ libraries, elided stages and reference producers cannot pass. No captured bytes
 are re-signed, rewritten or implicitly converted. A cache-only caller can scan
 but cannot request compilation or compiler discovery.
 
-Only compute and ordinary graphics currently have complete group adapters.
-Mesh, geometry and tessellation retain ordered original stage probes. Even a
-successful individual probe cannot establish support for their linked stages
-and generated helpers. Unknown kinds stay in the denominator and make the
-inventory incomplete.
+Compute, ordinary graphics, mesh, geometry and tessellation use the live
+renderer's group contracts. Mesh checks both amplification linkage and
+fragment state. Geometry and tessellation use the renderer's exact native
+stage options and validate the complete reflection contract, including an
+optional geometry stage after tessellation. The recorded PSO options are preserved at link. A
+portable recipe omits encoder-only state, so this cannot check that state.
+Unknown kinds stay in the denominator and make the inventory incomplete.
 
 Ray tracing (kind 8) uses the full portable state as its group key. The
 reader verifies every global and local root and original library, checks the
 resolved graph with the renderer's replay reader, and lists aliases, original
 entries and library profiles. `ray_state` records root associations, hit
-imports, the pairs requiring fusion and all three generated reference helpers.
-The original graph can pass input verification. It remains unsupported for
-native coverage until the entire native link can be validated. There is no
-standalone request key for an alias here and no reference artifact earns
-credit. An unknown nested ray version leaves the inventory incomplete.
+imports, the pairs requiring fusion and the names of the generated reference
+helpers for comparison. A native link has **one** request and library for
+the entire state. See `ray_state.native` for the record-to-alias mapping,
+identifier layout key, dispatch entry and artifact hashes. There is no
+standalone request key for an alias. A skipped export, reference library or
+missing dispatch kernel cannot pass. An unknown nested ray version leaves
+the inventory incomplete.
+
+For raster and compute, `device_variants[].evidence` identifies renderer
+lifecycle events. A memory hit needs a matching earlier build in this run.
+Ray linking bypasses those events. The tool checks the returned native
+state object, all identifiers, the single library and its key. It also
+requires exactly one new pipeline build and zero cache hits or failures
+during that isolated call. The evidence field distinguishes this case.
 
 ## Joining and comparing reports
 
@@ -77,30 +90,54 @@ unique recorded recipes, independent of invocation frequency.
 * `recipes[].portable_recipe_key` identifies the exact recorded payload.
   `policy_key` is its compute recipe hash or its graphics recipe hash with
   `with_icb = !lazy_icb`. Other kinds have no selection key. Join a renderer
-  frame's compute or graphics `portable_recipe_key` against **policy_key**.
-  Group duplicate policy keys before summing frame weights. A lazy ICB request
+  frame's `portable_recipe_key` against **renderer_recipe_key**. For compute
+  and ordinary graphics this equals `policy_key`. For mesh it identifies
+  the base recipe with `with_icb = false`. Other supported groups retain
+  their exact key. Group duplicate renderer keys before summing frame
+  weights and check the requested device variant. A lazy ICB request
   may have a separate recorded row. `required_icb_states` lists each needed
   variant. Successful `device_keys` follow that order. `device_variants` records
-  renderer events, including in-run reuse. Device and artifact keys can change
+  the evidence for each variant, including in-run reuse. Device and artifact keys can change
   with the compiler namespace, device, OS or runtime specialization.
 * `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
-  for the original bytes, root, implicit entry and renderer options.
+  for the original bytes, root, implicit entry and native renderer options.
+  `reference_request_key` retains the historical lookup request where the
+  two sets of options differ.
   For ordinary stage groups, `group_key` hashes ordered stage names and request keys using
   `native-coverage/stage-requests/v1`. Equal groups can still differ in fixed
   state, layout, policy or link outcome. Compare `profile`, `source_entry`,
   `msl_hash`, `producer`, `metal_entry`, `artifact_key` and `metallib_hash` where
-  available. `summary.compile_attempts` counts actual stage builds before reuse.
+  available. `summary.compile_attempts` counts actual library builds before reuse.
 * `blocker` records the first failing phase and typed category
   (`unsupported`, `invalid` or `error`). Stage diagnostics remain separately
   available even for rejected groups. `summary.first_blockers` groups by
   category, phase, stage and short reason, retaining affected recipe, request
   and shader counts and an example key. A group failure includes all stages in
   those distinct counts. Read `blocker.detail` for the original diagnostic.
+* With `--mixed-fingerprint`, the raster and compute rows also give the
+  compiler's `mixed_group_key` and each stage's exact `mixed_stage_key`
+  for the **unfiltered** mixed namespace. Geometry and tessellation include
+  both request variants in the group identity and use the reference request
+  for the stage lookup. These are predicted lookup keys. Computing them
+  runs neither reference translation nor policy selection.
 
 ```sh
 jq '.summary.first_blockers[:10]' scan.json
-jq -r '.recipes[] | [.portable_recipe_key, .policy_key, .group_key,
+jq -r '.recipes[] | [.portable_recipe_key, .renderer_recipe_key, .policy_key, .group_key,
   .translation, .metallib, .linked_pso, .dispatch, .blocker.category] | @tsv' device.json
+```
+
+To find lost device coverage on the same input, compare exact recorded keys.
+Check the compiler identities separately. They normally change across builds.
+
+```sh
+jq -s '
+  def linked: [.recipes[] | select(.linked_pso == "passed") | .portable_recipe_key];
+  if any(.[]; .requested != "link" or (.inventory_complete | not) or (.setup_errors | length) > 0)
+    or ([.[] | [.records_hash, .target, .gpu_family, .device]] | unique | length) != 1
+  then error("need two comparable device reports")
+  else (.[0] | linked) - (.[1] | linked) end
+' previous.json device.json
 ```
 
 Optional `--mixed-fingerprint` calls
@@ -127,6 +164,8 @@ cargo check --locked -p d3d12-metal --lib --example native-coverage --target aar
 ```
 
 The ignored test requires a physical GPU and Xcode Metal tools. It links
-project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, and
-a depth-only pipeline. It checks both variants of a lazy ICB recipe, including
-reuse of an earlier build in the same process.
+project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
+depth-only pipeline, direct and amplified mesh pipelines, geometry,
+tessellation with and without geometry, and a procedural ray state. It
+checks both variants of lazy graphics and mesh ICB recipes, including reuse
+of an earlier build in the same process.

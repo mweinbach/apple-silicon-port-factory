@@ -124,12 +124,16 @@ pub enum Check {
 #[derive(Clone, Debug, Serialize)]
 pub struct Stage {
     pub stage: &'static str,
+    #[serde(skip)]
+    pub expected_stage: Option<dxil_metal::ShaderStage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export_name: Option<String>,
     pub shader_hash: Key,
     pub profile: Option<String>,
     pub source_entry: Option<String>,
     pub request_key: Option<Key>,
+    pub reference_request_key: Option<Key>,
+    pub mixed_stage_key: Option<Key>,
     pub producer: Option<&'static str>,
     pub metal_entry: Option<String>,
     pub msl_hash: Option<Key>,
@@ -142,11 +146,14 @@ impl Stage {
     pub fn new(stage: &'static str, shader_hash: Key) -> Self {
         Self {
             stage,
+            expected_stage: None,
             export_name: None,
             shader_hash,
             profile: None,
             source_entry: None,
             request_key: None,
+            reference_request_key: None,
+            mixed_stage_key: None,
             producer: None,
             metal_entry: None,
             msl_hash: None,
@@ -163,6 +170,8 @@ pub struct Recipe {
     pub wire: Wire,
     pub kind: &'static str,
     pub policy_key: Option<Key>,
+    pub renderer_recipe_key: Option<Key>,
+    pub mixed_group_key: Option<Key>,
     pub group_key: Option<Key>,
     pub group_recipes: usize,
     pub required_icb_states: Vec<bool>,
@@ -194,6 +203,8 @@ impl Recipe {
             wire,
             kind,
             policy_key: None,
+            renderer_recipe_key: None,
+            mixed_group_key: None,
             group_key: None,
             group_recipes: 0,
             required_icb_states: vec![],
@@ -354,6 +365,10 @@ impl Report {
                 *groups.entry(k).or_insert(0) += 1;
             }
             policies.extend(r.policy_key);
+            // A whole-state ray library is one request, even when it exports
+            // many aliases or includes a fused hit group.
+            let linked_request = r.ray_state.as_ref().map(|_| r.portable_recipe_key);
+            requests.extend(linked_request);
             for stage in &r.stages {
                 requests.extend(stage.request_key);
                 if let Some(p) = &stage.profile {
@@ -369,6 +384,7 @@ impl Report {
                     .or_insert_with(Affected::default);
                 a.example.get_or_insert(r.portable_recipe_key);
                 a.recipes += 1;
+                a.requests.extend(linked_request);
                 for stage in &r.stages {
                     if b.stage.is_none_or(|name| name == stage.stage) {
                         a.requests.extend(stage.request_key);
@@ -443,7 +459,7 @@ impl Report {
     pub fn print(&self) {
         let s = &self.summary;
         eprintln!(
-            "Manifest {}   {} verified frames   {} verified blobs   {} stage requests",
+            "Manifest {}   {} verified frames   {} verified blobs   {} requests",
             self.manifest_digest, s.frames, s.verified_blobs, s.distinct_requests
         );
         eprintln!(
@@ -465,7 +481,7 @@ impl Report {
         if let Some(fp) = &self.native_compiler {
             eprintln!("Strict compiler {fp}");
             eprintln!(
-                "{} stage builds attempted, {} failed",
+                "{} library builds attempted, {} failed",
                 s.compile_attempts, s.compile_failures
             );
         }
