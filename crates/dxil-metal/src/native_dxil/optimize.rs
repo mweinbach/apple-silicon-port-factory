@@ -505,6 +505,22 @@ fn dead_values(ir: &mut Shader, changes: &mut Vec<Optimization>) {
     }
 }
 
+/// Direct projections select one component. Any other use of a resource
+/// result conservatively observes all four, including forwarding through phi.
+pub(super) fn used_lanes(ir: &Shader) -> Vec<u32> {
+    let mut used = vec![0u32; ir.values.len()];
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if let Op::Extract(lane @ 0..=3) = i.op {
+            used[i.args[0]] |= 1 << lane;
+        } else {
+            for &arg in &i.args {
+                used[arg] = 15;
+            }
+        }
+    }
+    used
+}
+
 /// This is a lowering decision on an already verified graph. Every requested
 /// lane is checked before selection. Scalarize legacy address-only loads even
 /// in baseline mode because no descriptor size can protect invented reads.
@@ -517,16 +533,7 @@ pub(super) fn select_lanes(
 ) -> Result<()> {
     use super::bindings::{Binding, ResourceKind};
     use crate::DescriptorRangeType as Class;
-    let mut used = vec![0u32; ir.values.len()];
-    for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if let Op::Extract(lane @ 0..=3) = i.op {
-            used[i.args[0]] |= 1 << lane;
-        } else {
-            for &arg in &i.args {
-                used[arg] = 15;
-            }
-        }
-    }
+    let used = used_lanes(ir);
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         let Op::Dx {
             opcode: op @ (59 | 68 | 139),

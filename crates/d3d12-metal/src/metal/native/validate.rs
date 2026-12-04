@@ -205,6 +205,7 @@ impl Check {
                     ty,
                     dxgi,
                     depth,
+                    plane_source,
                     whole_packed_uav,
                     mips,
                     slices,
@@ -221,6 +222,34 @@ impl Check {
                     | (Kind::TextureCubeArray { .. }, Texture::TypeCubeArray)
             ) =>
             {
+                if let Some(id) = plane_source {
+                    // source is the implicit ID of the actual retained view
+                    // copied to the final pool slot. Keep both planes under
+                    // the same owner for ordinary read/write alias checks.
+                    if *id != source.texture_view_id {
+                        return Err(
+                            "D32S8 pool slot does not contain the checked Metal view".into()
+                        );
+                    }
+                    let component = kind.texture_component().unwrap();
+                    if self.producer != dxil_metal::ShaderProducer::NativeDxil
+                        || self.stage != dxil_metal::ShaderStage::Compute
+                        || a.class != Class::Srv
+                        || !a.read
+                        || a.write
+                        || a.atomic
+                        || a.globally_coherent
+                        || a.counter
+                        || !matches!(
+                            (*dxgi, component, a.comparison, a.sampled, a.texel_load),
+                            (21, 9, true, true, _) | (22, 5, false, false, true)
+                        )
+                    {
+                        return Err("D32S8 requires a native DXIL compute depth comparison or unsigned stencil load".into());
+                    }
+                    aliases.texture(owner, *mips, *slices, Mode::Read);
+                    return Ok(());
+                }
                 if *depth != a.comparison {
                     return Err("comparison sampling requires a D32 view and ordinary color access requires a color view".into());
                 }

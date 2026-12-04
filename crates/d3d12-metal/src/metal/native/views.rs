@@ -1,5 +1,6 @@
 //! Facts that cannot be recovered from the 24-byte ABI. Record only after
 //! successful view creation, including views backed by a Metal view pool.
+mod planes;
 use super::registry;
 use crate::{
     format::{self, Num},
@@ -51,6 +52,8 @@ pub(super) enum View {
         ty: Texture,
         dxgi: u32,
         depth: bool,
+        // Implicit ID of the exact D32S8 view copied to the native pool.
+        plane_source: Option<u64>,
         whole_packed_uav: bool,
         mips: (u32, u32),
         slices: (u32, u32),
@@ -171,6 +174,9 @@ pub(in crate::metal) fn note_texture(
         } else {
             ty
         };
+        // Only this storage needs the additional plane proof. The helper
+        // checks the actual parent and the retained Metal view as well.
+        let combined = r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8;
         let mut dxgi = r.desc.Format;
         if let Some(d) = desc {
             let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
@@ -196,7 +202,8 @@ pub(in crate::metal) fn note_texture(
                 if word(4) != mips.0 || ![u32::MAX, mips.1].contains(&word(5)) {
                     return Err("texture SRV mip range was clamped");
                 }
-                if matches!(ty, Texture::Type2D | Texture::Type2DArray)
+                if !combined
+                    && matches!(ty, Texture::Type2D | Texture::Type2DArray)
                     && word(if ty == Texture::Type2D { 6 } else { 8 }) != 0
                 {
                     return Err("unsupported SRV plane");
@@ -205,6 +212,14 @@ pub(in crate::metal) fn note_texture(
         }
         let info = format::info(dxgi);
         let depth = fmt == MTLPixelFormat::Depth32Float;
+        let plane_source = if combined {
+            if writable {
+                return Err("combined depth/stencil requires an explicit SRV");
+            }
+            Some(planes::check(r, desc, metal_type, fmt, mips, slices)?)
+        } else {
+            None
+        };
         if depth {
             if writable
                 || dxgi != 41
@@ -213,10 +228,11 @@ pub(in crate::metal) fn note_texture(
             {
                 return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
             }
-        } else if fmt == MTLPixelFormat::Invalid
-            || info.mtl != fmt
-            || info.is_depth_stencil()
-            || matches!(info.num, Num::Typeless | Num::Video)
+        } else if !combined
+            && (fmt == MTLPixelFormat::Invalid
+                || info.mtl != fmt
+                || info.is_depth_stencil()
+                || matches!(info.num, Num::Typeless | Num::Video))
         {
             return Err("unsupported or inexact Metal color view format");
         }
@@ -262,6 +278,7 @@ pub(in crate::metal) fn note_texture(
             ty,
             dxgi,
             depth,
+            plane_source,
             // The extra read/write evidence covers only a whole, ordinary
             // 2D RG11B10 allocation. A reinterpreted or partial view needs
             // separate evidence even if its final pixel format matches.

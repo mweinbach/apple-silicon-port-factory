@@ -57,7 +57,7 @@ pub struct ViewKey {
 
 pub const SWIZZLE_IDENTITY: u32 = 0x0504_0302;
 
-fn unpack_swizzle(s: u32) -> MTLTextureSwizzleChannels {
+pub(super) fn unpack_swizzle(s: u32) -> MTLTextureSwizzleChannels {
     let c = |i: u32| MTLTextureSwizzle(((s >> (8 * i)) & 0xFF) as u8);
     MTLTextureSwizzleChannels { red: c(0), green: c(1), blue: c(2), alpha: c(3) }
 }
@@ -731,7 +731,7 @@ pub fn with_resource_registry<R>(f: impl FnOnce(&ResRegistry) -> R) -> R {
 }
 
 #[inline]
-fn mtl_tex_id(t: &MtlTexture) -> u64 {
+pub(super) fn mtl_tex_id(t: &MtlTexture) -> u64 {
     unsafe { std::mem::transmute::<MTLResourceID, u64>(t.gpuResourceID()) }
 }
 

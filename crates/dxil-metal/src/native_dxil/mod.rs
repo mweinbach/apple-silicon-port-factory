@@ -10,6 +10,7 @@ pub mod geometry;
 mod graphics;
 mod guards;
 mod ir;
+mod load_components;
 mod math;
 pub(crate) mod mesh;
 mod memory;
@@ -28,6 +29,7 @@ mod wave;
 
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use load_components::compute_texture_load_components;
 pub use memory::uav::CounterView;
 pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;

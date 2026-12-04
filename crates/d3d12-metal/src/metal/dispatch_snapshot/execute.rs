@@ -264,7 +264,7 @@ fn compatible(
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 let bytes = entry(descriptor, images, shader.is_some() && slot.psv_type == 9)?;
                 if shader.is_some() {
-                    native::recreate(slot, descriptor, images, bytes)
+                    native::recreate(s, rs, slot, descriptor, images, bytes)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
                 }
                 let start = *index as usize * ENTRY;
