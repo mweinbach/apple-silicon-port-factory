@@ -5,7 +5,7 @@ use super::{
     registry::{admit_rays, registry, Pins},
     Plan,
 };
-use crate::metal::{binding::UploadRing, queue::MtlCommandBuffer};
+use crate::metal::{binding::UploadRing, fence::Fence, queue::MtlCommandBuffer};
 use objc2::{
     define_class, ffi, msg_send, rc::Retained, runtime::AnyObject, AnyThread, DefinedClass,
 };
@@ -128,8 +128,18 @@ impl Drop for Claims {
 pub(in crate::metal) fn admit<'a>(
     cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
 ) -> Result<Option<Hold>, String> {
+    admit_observed(cbs, None::<fn(String)>).map(|(hold, _)| hold)
+}
+
+/// An observed ray batch uses a private shared event. The queue signals 1
+/// after the GPU writes the diagnostics and waits for 2 before publishing
+/// its timeline or any later guest signals. Keep all other batches unchanged.
+pub(in crate::metal) fn admit_observed<'a>(
+    cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
+    on_fault: Option<impl FnOnce(String) + Send + 'static>,
+) -> Result<(Option<Hold>, Option<Arc<Fence>>), String> {
     if RECORDINGS.load(Ordering::Acquire) == 0 {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut hold = Hold::default();
     let mut claims = Claims::default();
@@ -157,11 +167,47 @@ pub(in crate::metal) fn admit<'a>(
         admit_rays(&recorded.plan.rays, &live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
     }
-    // A rejected batch may retry. Only accepted work can retire its tickets
-    // with the queue's timeline hold.
+    // Finish every fallible step before taking ownership of any completion.
+    // A rejected batch can still be repaired and retried by Rust callers.
+    let observe = match on_fault {
+        Some(f)
+            if claims
+                .recordings
+                .iter()
+                .any(|r| !r.ivars().plan.rays.is_empty()) =>
+        {
+            Some((
+                Arc::new(Fence::new(0).ok_or("native ray completion event allocation failed")?),
+                f,
+            ))
+        }
+        _ => None,
+    };
     for recording in &claims.recordings {
-        hold.rays.extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
+        hold.rays
+            .extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
     }
     claims.accepted = true;
-    Ok((!hold.rings.is_empty()).then_some(hold))
+    let gate = observe.map(|(gate, on_fault)| {
+        let rays = std::mem::take(&mut hold.rays);
+        let done = gate.clone();
+        gate.on_queue_barrier(
+            1,
+            Box::new(move || {
+                let mut first = None;
+                for ray in rays {
+                    if let Err(e) = ray.check() {
+                        first.get_or_insert(e);
+                    }
+                }
+                if let Some(e) = first {
+                    on_fault(e);
+                }
+                // This private event has no deferred signals or queue backpointer.
+                done.signal_cpu(2);
+            }),
+        );
+        gate
+    });
+    Ok(((!hold.rings.is_empty()).then_some(hold), gate))
 }

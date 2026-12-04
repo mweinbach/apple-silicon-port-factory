@@ -83,21 +83,24 @@ struct Listener(Retained<MTLSharedEventListener>);
 unsafe impl Send for Listener {}
 unsafe impl Sync for Listener {}
 
-fn listener() -> &'static MTLSharedEventListener {
-    static L: OnceLock<Listener> = OnceLock::new();
-    &L.get_or_init(|| {
+impl Listener {
+    fn new(name: &str) -> Self {
         let attr = dispatch2::DispatchQueueAttr::with_qos_class(
             dispatch2::DispatchQueueAttr::SERIAL,
             dispatch2::DispatchQoS::UserInteractive,
             0,
         );
-        let q = dispatch2::DispatchQueue::new("port.mtl.shared_event_listener", Some(&attr));
+        let q = dispatch2::DispatchQueue::new(name, Some(&attr));
         let l = unsafe {
             MTLSharedEventListener::initWithDispatchQueue(MTLSharedEventListener::alloc(), &q)
         };
         Listener(l)
-    })
-    .0
+    }
+}
+
+fn listener() -> &'static MTLSharedEventListener {
+    static L: OnceLock<Listener> = OnceLock::new();
+    &L.get_or_init(|| Listener::new("port.mtl.shared_event_listener")).0
 }
 
 fn register_completion_listener(ev: &MtlEvent, state: Arc<FenceCompletionState>, target: u64) {
@@ -268,6 +271,17 @@ impl Fence {
         raw
     }
 
+    /// Terminal D3D device removal. Only use on the device's guest fences.
+    /// Wake already registered GPU waits, blocking CPU waits and listeners.
+    /// Unlike a normal CPU signal this must never take a queue lock or drain
+    /// a commit worker. The worker itself may be waiting for fault delivery.
+    /// Metal shared event values are monotonic, so earlier, smaller signals
+    /// still in flight cannot undo the terminal value.
+    pub fn signal_device_removed(&self) {
+        self.note_cpu_signal_applied(u64::MAX);
+        self.ev.setSignaledValue(u64::MAX);
+    }
+
     /// `ID3D12Fence::Signal` (CPU side).
     pub fn signal_cpu(&self, v: u64) {
         let q_addr = self.pending_sig_queue.load(Ordering::Acquire);
@@ -343,6 +357,19 @@ impl Fence {
     /// Internal variant for `Queue`'s own `timeline` fence called while holding
     /// `Queue::submit` (cannot re-enter queue flush locks).
     pub(crate) fn on_completion_no_flush(&self, v: u64, f: Box<dyn FnOnce() + Send>) {
+        self.notify(listener(), v, f);
+    }
+
+    /// The GPU waits for acknowledgement from this callback. Ordinary fence
+    /// listeners may themselves wait on later GPU work, so never enqueue this
+    /// on their serial dispatch queue.
+    pub(super) fn on_queue_barrier(&self, v: u64, f: Box<dyn FnOnce() + Send>) {
+        static BARRIERS: OnceLock<Listener> = OnceLock::new();
+        let l = BARRIERS.get_or_init(|| Listener::new("port.mtl.queue_barriers"));
+        self.notify(&l.0, v, f);
+    }
+
+    fn notify(&self, l: &MTLSharedEventListener, v: u64, f: Box<dyn FnOnce() + Send>) {
         if self.completed_raw() >= v {
             f();
             return;
@@ -359,7 +386,7 @@ impl Fence {
                 f();
             }
         });
-        unsafe { self.ev.notifyListener_atValue_block(listener(), v, &*block as *const _ as *mut _) };
+        unsafe { self.ev.notifyListener_atValue_block(l, v, &*block as *const _ as *mut _) };
     }
 }
 

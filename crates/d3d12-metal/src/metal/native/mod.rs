@@ -17,7 +17,7 @@ pub(super) use views::sampler_fact;
 
 pub(super) use record::record;
 pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Registration};
-pub(super) use submission::{admit, attach, begin};
+pub(super) use submission::{admit, admit_observed, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
 /// Allocated only once a list records native work.

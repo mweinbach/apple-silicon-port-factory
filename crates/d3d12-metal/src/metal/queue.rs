@@ -1856,8 +1856,19 @@ impl Queue {
         &self,
         cbs: &[&MtlCommandBuffer],
         alloc_keys: Option<&[usize]>,
+        logs: Vec<super::passtiming::PassLog>,
+        cbs_has_ml: bool,
+    ) -> u64 {
+        self.submit_eager(cbs, alloc_keys, logs, cbs_has_ml, None)
+    }
+
+    fn submit_eager(
+        &self,
+        cbs: &[&MtlCommandBuffer],
+        alloc_keys: Option<&[usize]>,
         mut logs: Vec<super::passtiming::PassLog>,
         cbs_has_ml: bool,
+        ray_gate: Option<&Fence>,
     ) -> u64 {
         self.ensure_registered_active();
         let cb_ptrs: Vec<usize> = if crate::mesh::has_active_mesh_icbs() {
@@ -1889,6 +1900,7 @@ impl Queue {
             let mut pending = self.take_pending_cbs_locked();
             let mut sigs = self.take_deferred_fence_signals_locked();
             let (v, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
+            let (event, value) = ray_gate.map_or((&self.timeline.ev, v), |g| (&g.ev, 1));
             let batch_has_ml = pending.has_ml || cbs_has_ml;
             if self.use_commit_worker_locked(batch_has_ml).is_some() {
                 if !cbs.is_empty() {
@@ -1901,7 +1913,7 @@ impl Queue {
                 }
                 pending.has_ml = batch_has_ml;
                 self.timeline.note_gpu_signal_emitted(v);
-                sigs.push((self.timeline.ev.clone(), v));
+                sigs.push((event.clone(), value));
                 self.dispatch_commit_and_signals_locked(pending, sigs);
             } else {
                 if !pending.is_empty() || !cbs.is_empty() {
@@ -1930,7 +1942,18 @@ impl Queue {
                     self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), sv);
                 }
                 self.timeline.note_gpu_signal_emitted(v);
-                self.q.signalEvent_value(ProtocolObject::from_ref(&*self.timeline.ev), v);
+                self.q.signalEvent_value(ProtocolObject::from_ref(&**event), value);
+            }
+            if let Some(gate) = ray_gate {
+                // Keep this pair under the same submit lock, including when
+                // the worker switches back to inline submission. Only the GPU
+                // waits. A later guest fence cannot race ahead of diagnosis.
+                self.dispatch_wait_locked(&gate.ev, 2);
+                if let Some(cw) = self.use_commit_worker_locked(false) {
+                    cw.enqueue_signal(self.timeline.ev.clone(), v);
+                } else {
+                    self.q.signalEvent_value(ProtocolObject::from_ref(&*self.timeline.ev), v);
+                }
             }
             self.timeline_state
                 .store(Self::pack_timeline_state(v + 1, false), Ordering::Release);
@@ -2121,9 +2144,31 @@ impl Queue {
     /// Resolve all native descriptors at submission, including changes made
     /// since [`Self::prepare_list`]. No part of a rejected batch executes.
     pub fn try_submit_prepared(&self, batch: PreparedSubmit) -> Result<ExecuteResult, String> {
+        self.try_submit_observed(batch, None::<fn(String)>)
+    }
+
+    /// As [`Self::try_submit_prepared`], with ordered native DispatchRays diagnostics.
+    /// Rejection still returns synchronously and leaves the recording retryable.
+    /// For accepted native rays, report the first GPU diagnostic in this batch
+    /// before the queue timeline and subsequent signals can pass it. No callback
+    /// runs on success. The callback runs on a dedicated event listener and must
+    /// return promptly without panicking, taking queue locks or waiting on GPU work.
+    pub fn try_submit_prepared_with_ray_fault(
+        &self,
+        batch: PreparedSubmit,
+        on_fault: impl FnOnce(String) + Send + 'static,
+    ) -> Result<ExecuteResult, String> {
+        self.try_submit_observed(batch, Some(on_fault))
+    }
+
+    fn try_submit_observed(
+        &self,
+        batch: PreparedSubmit,
+        on_fault: Option<impl FnOnce(String) + Send + 'static>,
+    ) -> Result<ExecuteResult, String> {
         let cbs = batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow);
-        let hold = super::native::admit(cbs.map(|(cb, _)| &**cb))?;
-        let result = self.submit_prepared_inner(batch);
+        let (hold, gate) = super::native::admit_observed(cbs.map(|(cb, _)| &**cb), on_fault)?;
+        let result = self.submit_prepared_inner(batch, gate.as_deref());
         if let Some(hold) = hold {
             // last_submitted includes pending coalesced and asynchronous work.
             self.defer_release(Box::new(hold));
@@ -2131,17 +2176,17 @@ impl Queue {
         Ok(result)
     }
 
-    fn submit_prepared_inner(&self, mut batch: PreparedSubmit) -> ExecuteResult {
+    fn submit_prepared_inner(&self, mut batch: PreparedSubmit, ray_gate: Option<&Fence>) -> ExecuteResult {
         let submitted_cbs = batch.len();
         let coalesce = self.kind == ListType::Direct
             && !self.is_swapchain_internal
             && self.opt_submit_coalesce.load(Ordering::Relaxed);
-        if !coalesce {
+        if !coalesce || ray_gate.is_some() {
             let timeline_value = if !batch.overflow.is_empty() {
                 let refs: Vec<&MtlCommandBuffer> =
                     batch.overflow.iter().map(|(c, _)| &**c).collect();
                 let keys: Vec<usize> = batch.overflow.iter().map(|(_, ak)| *ak).collect();
-                self.submit_with_logs_inner(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work)
+                self.submit_eager(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work, ray_gate)
             } else {
                 let mut stack: [std::mem::MaybeUninit<&MtlCommandBuffer>; PREPARED_INLINE_CAP] =
                     [const { std::mem::MaybeUninit::uninit() }; PREPARED_INLINE_CAP];
@@ -2161,11 +2206,12 @@ impl Queue {
                         batch.inline_len,
                     )
                 };
-                self.submit_with_logs_inner(
+                self.submit_eager(
                     refs,
                     Some(&keys[..batch.inline_len]),
                     batch.pass_logs,
                     batch.any_ml_work,
+                    ray_gate,
                 )
             };
             return ExecuteResult { submitted_cbs, timeline_value };
