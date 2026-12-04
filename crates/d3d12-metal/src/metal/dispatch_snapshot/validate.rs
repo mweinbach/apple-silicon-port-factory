@@ -54,6 +54,15 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Resu
     let fits = |(start, n): (u32, u32), size| n > 0 && start.checked_add(n).is_some_and(|end| end <= size);
     let fmt = MTLPixelFormat(v.format);
     let info = format::typed_for_mtl(fmt).ok_or("unknown view pixel format")?;
+    let format_ok = if let Some(storage) = transfer::depth_format(&d) {
+        slot.class == Class::Srv
+            && matches!(ty, MTLTextureType::Type2D | MTLTextureType::Type2DArray)
+            && ((fmt == storage && v.swizzle == resource::SWIZZLE_IDENTITY)
+                || (storage == MTLPixelFormat::Depth32Float_Stencil8 && fmt == MTLPixelFormat::X32_Stencil8))
+    } else {
+        !info.is_depth_stencil()
+            && metal_pixel_format_view_compatible(format::resource_format(d.Format, false), fmt)
+    };
     let dimension = if ty == MTLTextureType::Type3D {
         crate::types::dim::TEXTURE3D
     } else {
@@ -69,8 +78,7 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Resu
         || (ty == MTLTextureType::TypeCube && v.slices.1 != 6)
         || !fits(v.mips, d.mip_levels())
         || !fits(v.slices, d.array_size())
-        || !metal_pixel_format_view_compatible(format::resource_format(d.Format, false), fmt)
-        || info.is_depth_stencil()
+        || !format_ok
         || !valid_swizzle(v.swizzle)
         || metadata >> 32 != 0
         || !f32::from_bits(metadata as u32).is_finite()

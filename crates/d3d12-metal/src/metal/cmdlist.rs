@@ -30,6 +30,8 @@ mod tests;
 
 #[cfg(target_os = "macos")]
 pub(crate) use copy::metal_pixel_format_view_compatible;
+#[cfg(target_os = "macos")]
+pub(crate) use copy::plane_option;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
 pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
