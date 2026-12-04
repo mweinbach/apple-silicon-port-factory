@@ -90,6 +90,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         binding,
         count: Some(1),
         index_value: None,
+        root_index: None,
         nonuniform: false,
         flags: 0,
         read: b.read,

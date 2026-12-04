@@ -3,6 +3,8 @@ use super::*;
 use crate::{native::NativeBindings, root_signature::flags};
 use std::sync::Arc;
 
+mod root_words;
+
 pub(super) const TABLES: [&[u8]; 2] = [
     include_bytes!("../fixtures/tables65.dxil"),
     include_bytes!("../fixtures/tables66.dxil"),
@@ -538,6 +540,7 @@ fn compile_descriptor_libraries() {
             (TICKETS, direct_root()),
             (DEPTH_HEAP, depth_root()),
             (BOUNDS, bounds_root()),
+            (root_words::DXIL, root_words::signature(u32::MAX)),
             (PIXEL, direct_root()),
             (ALIAS, alias_root(u32::MAX)),
             (EDGE, edge_root(2)),
@@ -559,6 +562,7 @@ fn descriptor_requirements_survive_cache_only() {
             (DEPTH_HEAP, depth_root()),
             (EDGE, edge_root(2)),
             (BOUNDS, bounds_root()),
+            (root_words::DXIL, root_words::signature(u32::MAX)),
         ],
         |_| {},
     );

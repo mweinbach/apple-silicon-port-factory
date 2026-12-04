@@ -344,6 +344,17 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .str("resource", format!("{:?}", a.kind))
                 .val("count", optional(a.count))
                 .val("index_value", optional(a.index_value))
+                .val(
+                    "root_index",
+                    a.root_index.map_or(Value::Null, |p| {
+                        Obj::new()
+                            .u64("root_offset_bytes", p.offset.into())
+                            .u64("shift", p.shift.into())
+                            .u64("mask", p.mask.into())
+                            .u64("add", p.add.into())
+                            .build()
+                    }),
+                )
                 .bool("nonuniform", a.nonuniform)
                 .u64("flags", a.flags.into())
                 .bool("read", a.read)
@@ -484,6 +495,12 @@ mod tests {
             binding: native_dxil::Binding::Heap { index: 7 },
             count: None,
             index_value: Some(42),
+            root_index: Some(native_dxil::RootIndex {
+                offset: 12,
+                shift: 16,
+                mask: 255,
+                add: u32::MAX,
+            }),
             nonuniform: true,
             flags: 3,
             read: true,
@@ -502,6 +519,15 @@ mod tests {
             assert_eq!(access.get(key), Some(&Value::Null));
         }
         assert_eq!(access.get("index_value").unwrap().as_u64(), Some(42));
+        let proof = access.get("root_index").unwrap();
+        for (key, value) in [
+            ("root_offset_bytes", 12),
+            ("shift", 16),
+            ("mask", 255),
+            ("add", u32::MAX),
+        ] {
+            assert_eq!(proof.get(key).unwrap().as_u64(), Some(value.into()));
+        }
         assert_eq!(access.get("atomic").unwrap().as_bool(), Some(true));
         let loc = access.get("location").unwrap();
         assert_eq!(loc.get("metal_buffer").unwrap().as_u64(), Some(0));
