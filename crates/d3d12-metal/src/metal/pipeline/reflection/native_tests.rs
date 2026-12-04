@@ -35,7 +35,7 @@ fn legacy(version: u32, body: &[u32]) -> Vec<u8> {
 fn native(stage: ShaderStage) -> CompiledShader {
     CompiledShader {
         producer: ShaderProducer::NativeDxbc,
-        native_bindings: None,
+        native_bindings: Some(dxil_metal::native::NativeBindings::Dxbc(vec![])),
         metallib: vec![],
         function_name: "main".into(),
         stage,
@@ -149,6 +149,7 @@ fn pixel_and_vertex_registers_resolve_only_visible_tables() {
 fn native_dxil_uses_psv_even_with_empty_resource_locations() {
     let mut sh = native(ShaderStage::Fragment);
     sh.producer = ShaderProducer::NativeDxil;
+    sh.native_bindings = Some(dxil_metal::native::NativeBindings::Dxil(vec![]));
     let psv = psv(&[1, 24, 3, 0, 0, 0, 2, 0]); // t0 Texture2D
     let bytes = build_container(&[(*b"PSV0", &psv)]);
     let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(&bytes).unwrap());
@@ -198,6 +199,63 @@ fn unknown_is_opaque_but_a_complete_empty_program_is_not() {
     let access = summary.for_stage(&bytes, &rs, &sh, false).0;
     assert_eq!(access.read_slots, Some(vec![]));
     assert_eq!(access.uav_slots, Some(vec![]));
+
+    let mut untyped = sh;
+    untyped.native_bindings = None;
+    let access = ComputeAccess::for_stage_shader(&bytes, &rs, &untyped, false);
+    assert!(access.read_slots.is_none() && access.uav_slots.is_none());
+}
+
+#[test]
+fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
+    use dxil_metal::{
+        native::NativeBindings,
+        native_dxil::{Binding, ResourceAccess, ResourceKind},
+    };
+    // A dynamic selection starts at t4. PSV covers t3..t5 in space 2.
+    let bytes = build_container(&[(*b"PSV0", &psv(&[1, 24, 3, 2, 3, 5, 7, 0]))]);
+    let resources = Container::parse(&bytes)
+        .unwrap()
+        .declared_resources()
+        .unwrap();
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(&bytes).unwrap());
+    let array = ResourceKind::Texture2dArray { component: 9 };
+    let table = Binding::Table {
+        offset: 0,
+        index: 1,
+    };
+    let access = |count, kind, binding| {
+        let mut sh = native(ShaderStage::Compute);
+        sh.producer = ShaderProducer::NativeDxil;
+        sh.native_bindings = Some(NativeBindings::Dxil(vec![ResourceAccess {
+            class: DescriptorRangeType::Srv,
+            space: 2,
+            register: 4,
+            kind,
+            binding,
+            count,
+            index_value: Some(0),
+            nonuniform: true,
+            flags: 0,
+            read: true,
+            write: false,
+            atomic: false,
+            sampled: true,
+            texel_load: false,
+        }]));
+        let plan = ComputeAccess::from_dxil_and_shader(&bytes, &rs, &sh);
+        assert_eq!(
+            declarations_cover_native_bindings(&resources, &sh),
+            plan.read_slots.is_some()
+        );
+        plan.read_slots
+    };
+    assert_eq!(access(Some(2), array, table).unwrap().len(), 3);
+    for count in [None, Some(0), Some(3), Some(u32::MAX)] {
+        assert!(access(count, array, table).is_none());
+    }
+    assert!(access(Some(1), array, Binding::Heap { index: 0 }).is_none());
+    assert!(access(Some(1), ResourceKind::TextureCube { component: 9 }, table).is_none());
 }
 
 #[test]
@@ -231,6 +289,7 @@ fn malformed_native_psv_cannot_erase_accesses() {
     let rs = RootSignature::new_deferred(RootSignatureDesc::covering(&[]));
     let mut sh = native(ShaderStage::Fragment);
     sh.producer = ShaderProducer::NativeDxil;
+    sh.native_bindings = Some(dxil_metal::native::NativeBindings::Dxil(vec![]));
     for psv in [
         words(&[0, 0]),                   // missing runtime info
         psv(&[1, 24, 3, 0, 0, 0, 14, 0]), // SRV with sampler kind

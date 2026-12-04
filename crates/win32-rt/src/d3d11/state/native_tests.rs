@@ -18,7 +18,7 @@ fn native() -> CompiledShader {
     let stage = ShaderStage::Fragment;
     CompiledShader {
         producer: ShaderProducer::NativeDxbc,
-        native_bindings: None,
+        native_bindings: Some(dxil_metal::native::NativeBindings::Dxbc(vec![])),
         stage,
         key: 0,
         metallib: vec![],
@@ -81,6 +81,12 @@ fn unknown_fills_tables_but_a_readable_empty_shader_uses_none() {
     let usage = |bytes: &[u8]| StageUsage::for_stage(&native(), bytes, "vs", 0, false).unwrap();
     let empty = tokens(0x10050, &[0x0100003e]);
     assert_eq!(usage(&empty), StageUsage::EMPTY);
+    let mut untyped = native();
+    untyped.native_bindings = None;
+    assert_eq!(
+        StageUsage::for_stage(&untyped, &empty, "vs", 0, false).unwrap(),
+        StageUsage::full(VS_RES_TABLE_LEN, false)
+    );
     let truncated = tokens(0x10050, &[0x030000a1, 0x00107000]);
     assert_eq!(usage(&truncated), StageUsage::full(VS_RES_TABLE_LEN, false));
     let signature_only = build_container(&[(*b"ISGN", &[0, 0, 0, 0, 8, 0, 0, 0])]);
