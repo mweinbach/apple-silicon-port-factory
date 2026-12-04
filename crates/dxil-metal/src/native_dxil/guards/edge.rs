@@ -1,13 +1,11 @@
-//! Follow one incoming phi edge through an acyclic suffix. DXC can propagate
-//! a skipped record's validity through integer flags and finally set counts
-//! to zero. No unsigned lane index lies below that count.
-//!
-//! Facts mean only zero or nonzero, never an assumed value for undef. A
-//! reached use fails the proof, including uses in other phi copies. A live
-//! back edge also fails it, since a second iteration can change any fact.
+//! Prove the uses of a single phi input during one execution of its join.
+//! The value can be read only in blocks dominated by the join, or copied
+//! out on their outgoing edges. At another phi (even a self copy), start a
+//! fresh proof for that transfer. Never use a previous iteration's facts.
 use super::*;
-use std::collections::BTreeSet;
 
+// Integer facts distinguish zero from nonzero. In particular a mesh count
+// of zero rules out every unsigned lane < count, including lane zero.
 fn compare(p: u32, x: Option<bool>, y: Option<bool>) -> Option<bool> {
     match (p, x, y) {
         (32, Some(false), n) | (32, n, Some(false)) => n.map(|v| !v),
@@ -20,106 +18,405 @@ fn compare(p: u32, x: Option<bool>, y: Option<bool>) -> Option<bool> {
     }
 }
 
-fn fact(i: &Inst, incoming: &BTreeSet<usize>, known: &[Option<bool>]) -> Option<bool> {
-    let a = &i.args;
-    match &i.op {
-        Op::Cast(1) => known[a[0]], // zext preserves zero
-        Op::Compare { predicate, .. } => compare(*predicate, known[a[0]], known[a[1]]),
-        Op::Phi(pred) => {
-            let mut inputs = pred
-                .iter()
-                .zip(a)
-                .filter(|(p, _)| incoming.contains(p))
-                .map(|(_, v)| known[*v]);
-            let first = inputs.next()??;
-            inputs.all(|x| x == Some(first)).then_some(first)
-        }
+pub(super) fn equality(i: &Inst) -> Option<(Id, Id, bool)> {
+    let Op::Compare {
+        predicate: p @ (32 | 33),
+        ..
+    } = i.op
+    else {
+        return None;
+    };
+    let (x, y) = (i.args[0], i.args[1]);
+    Some((x.min(y), x.max(y), p == 32))
+}
+
+fn literal(ir: &Shader, v: Id) -> Option<u32> {
+    match (ir.values[v].ty, &ir.values[v].data) {
+        (UINT, Data::Zero) => Some(0),
+        (UINT, Data::Bits(n)) => (*n).try_into().ok(),
         _ => None,
     }
 }
 
-pub(super) fn unobserved(
-    ir: &Shader,
-    order: &[usize],
-    defs: &[Option<(usize, &Inst)>],
-    from: usize,
-    to: usize,
-    id: Id,
-) -> bool {
-    let mut position = vec![usize::MAX; ir.blocks.len()];
-    for (n, &b) in order.iter().enumerate() {
-        position[b] = n;
+fn masked(ir: &Shader, i: &Inst) -> Option<(Id, u32)> {
+    if !matches!(i.op, Op::Binary { code: 10, .. }) {
+        return None;
     }
-    if position[from] >= position[to] || position[to] == usize::MAX {
-        return false;
+    let (a, b) = (i.args[0], i.args[1]);
+    literal(ir, b)
+        .map(|m| (a, m))
+        .or_else(|| literal(ir, a).map(|m| (b, m)))
+}
+
+#[derive(Default)]
+struct Bits {
+    set: u32,
+    clear: u32,
+    // At least one of these bits is set. Keep one such mask per word
+    // so queries stay bounded even along a long chain of decisions.
+    any_set: Option<u32>,
+}
+
+impl Bits {
+    fn require_nonzero(&mut self, mask: u32) {
+        if mask != 0 && self.any_set.is_none_or(|old| mask & !old == 0) {
+            self.any_set = Some(mask);
+        }
     }
-    let mut known: Vec<_> = ir
-        .values
-        .iter()
-        .map(|v| match (v.ty, &v.data) {
-            (BOOL | UINT | ULONG, Data::Zero) => Some(false),
-            (BOOL | UINT | ULONG, Data::Bits(n)) => Some(*n != 0),
-            _ => None,
-        })
-        .collect();
-    if let Exit::Branch { cond, yes, no } = ir.blocks[from].exit {
-        if yes != no {
-            let taken = yes == to;
-            known[cond] = Some(taken);
-            if let Some((_, i)) = defs[cond] {
-                if let Op::Compare {
-                    predicate: p @ (32 | 33),
-                    ..
-                } = i.op
-                {
-                    let (x, y) = (i.args[0], i.args[1]);
-                    if known[x] == Some(false) {
-                        known[y] = Some(taken == (p == 33));
-                    } else if known[y] == Some(false) {
-                        known[x] = Some(taken == (p == 33));
+
+    fn nonzero(&self, mask: u32) -> Option<bool> {
+        if self.set & mask != 0 || self.any_set.is_some_and(|m| m & !mask == 0) {
+            Some(true)
+        } else if self.clear & mask == mask {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct Decisions {
+    equal: BTreeMap<(Id, Id), bool>,
+    bits: BTreeMap<Id, Bits>,
+}
+
+/// Recover the decisions that necessarily led to this edge. Stop at the
+/// first merge. While walking backwards, also forget definitions that ran
+/// again between the earlier decision and the edge. Never invert a phi.
+fn decisions(
+    g: &Graph<'_>,
+    mut from: usize,
+    mut to: usize,
+    inside: &[bool],
+    known: &mut [Option<bool>],
+) -> Decisions {
+    let mut facts = Decisions::default();
+    let mut stale = inside.to_vec();
+    let mut visited = vec![false; known.len()];
+    let mut stack = Vec::new();
+    // A reachable chain of unique predecessors must end at entry or a
+    // merge. A cycle with no other incoming edge would be unreachable.
+    loop {
+        let stable = |v: Id| g.defs[v].is_none_or(|(b, _)| !stale[b]);
+        if let Exit::Branch { cond, yes, no } = g.ir.blocks[from].exit {
+            if yes != no {
+                stack.push((cond, yes == to));
+            }
+        }
+        while let Some((v, nonzero)) = stack.pop() {
+            if std::mem::replace(&mut visited[v], true) {
+                continue;
+            }
+            if stable(v) {
+                known[v] = Some(nonzero);
+            }
+            let Some((_, i)) = g.defs[v] else { continue };
+            if nonzero {
+                if let Some((word, mask)) = masked(g.ir, i) {
+                    if stable(word) {
+                        facts.bits.entry(word).or_default().require_nonzero(mask);
                     }
                 }
             }
-            // DXC may extend the branch predicate before taking the edge.
-            for i in &ir.blocks[from].code {
-                if matches!(i.op, Op::Cast(1)) && i.args[0] == cond {
-                    known[i.result.unwrap()] = Some(taken);
+            if let Some((x, y, eq)) = equality(i) {
+                let same = nonzero == eq;
+                if stable(x) && stable(y) {
+                    facts.equal.insert((x, y), same);
+                }
+                for (constant, other) in [(x, y), (y, x)] {
+                    if matches!(g.ir.values[constant].data, Data::Zero | Data::Bits(0)) {
+                        stack.push((other, !same));
+                    }
+                    // (word & mask) == value fixes only the masked bits.
+                    // Inequality generally does not identify any one bit.
+                    if same {
+                        let Some(value) = literal(g.ir, constant) else {
+                            continue;
+                        };
+                        let Some((word, mask)) = g.defs[other].and_then(|(_, i)| masked(g.ir, i))
+                        else {
+                            continue;
+                        };
+                        if stable(word) {
+                            let bits = facts.bits.entry(word).or_default();
+                            bits.set |= value & mask;
+                            bits.clear |= !value & mask;
+                        }
+                    }
+                }
+            } else if matches!(i.op, Op::Cast(1 | 2))
+                || (nonzero && matches!(i.op, Op::Binary { code: 10, .. }))
+                || (!nonzero && matches!(i.op, Op::Binary { code: 11, .. }))
+            {
+                // A nonzero AND requires both operands nonzero. A zero OR
+                // requires both zero. Neither converse holds for words.
+                stack.extend(i.args.iter().map(|&a| (a, nonzero)));
+            }
+        }
+        let &[p] = g.pred[from].as_slice() else { break };
+        stale[from] = true;
+        (from, to) = (p, from);
+    }
+    facts
+}
+
+fn fact(ir: &Shader, i: &Inst, known: &[Option<bool>], facts: &Decisions) -> Option<bool> {
+    let a = &i.args;
+    match i.op {
+        Op::Cast(1 | 2) => known[a[0]], // zero/sign extension preserves zero
+        Op::Compare { predicate, .. } => {
+            if let Some((x, y, eq)) = equality(i) {
+                if let Some(&same) = facts.equal.get(&(x, y)) {
+                    return Some(eq == same);
+                }
+            }
+            compare(predicate, known[a[0]], known[a[1]])
+        }
+        Op::Binary { code, .. } => match (code, known[a[0]], known[a[1]]) {
+            (10, Some(false), _) | (10, _, Some(false)) => Some(false),
+            (11, Some(true), _) | (11, _, Some(true)) => Some(true),
+            (11, Some(false), Some(false)) => Some(false),
+            (10, Some(x), Some(y)) if ir.values[a[0]].ty == BOOL => Some(x && y),
+            (10, _, _) => {
+                let (word, mask) = masked(ir, i)?;
+                facts.bits.get(&word)?.nonzero(mask)
+            }
+            (12, Some(x), Some(y)) if ir.values[a[0]].ty == BOOL => Some(x ^ y),
+            _ => None,
+        },
+        Op::Select => match known[a[0]] {
+            Some(true) => known[a[1]],
+            Some(false) => known[a[2]],
+            None if known[a[1]] == known[a[2]] => known[a[1]],
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn targets(g: &Graph<'_>, b: usize, known: &[Option<bool>]) -> Vec<usize> {
+    match &g.ir.blocks[b].exit {
+        Exit::Branch { cond, yes, no } => match known[*cond] {
+            Some(true) => vec![*yes],
+            Some(false) => vec![*no],
+            None => vec![*yes, *no],
+        },
+        Exit::Switch {
+            selector,
+            default,
+            cases,
+        } => {
+            let Bounds { lo, hi } = g.bounds[*selector];
+            let mut next: Vec<_> = cases
+                .iter()
+                .filter(|(n, _)| (lo..=hi).contains(n))
+                .map(|&(_, b)| b)
+                .collect();
+            // The CFG verifier checked case uniqueness. A named arm may
+            // share its destination with the default and must still count.
+            if next.len() as u64 != u64::from(hi) - u64::from(lo) + 1 {
+                next.push(*default);
+            }
+            next
+        }
+        exit => exit.targets(),
+    }
+}
+
+pub(super) struct Flow {
+    known: Vec<Option<bool>>,
+    live: Vec<bool>,
+    outgoing: Vec<BTreeSet<usize>>,
+}
+
+impl Flow {
+    pub(super) fn new(g: &Graph<'_>, from: usize, to: usize) -> Self {
+        let ir = g.ir;
+        let mut f = Self {
+            known: ir
+                .values
+                .iter()
+                .map(|v| match (v.ty, &v.data) {
+                    (BOOL | UINT | ULONG, Data::Zero) => Some(false),
+                    (BOOL | UINT | ULONG, Data::Bits(n)) => Some(*n != 0),
+                    _ => None,
+                })
+                .collect(),
+            live: vec![false; ir.blocks.len()],
+            outgoing: vec![BTreeSet::new(); ir.blocks.len()],
+        };
+        if !targets(g, from, &f.known).contains(&to) {
+            return f;
+        }
+        let mut inside = vec![false; ir.blocks.len()];
+        let mut stack = vec![to];
+        while let Some(b) = stack.pop() {
+            inside[b] = true;
+            stack.extend(&g.children[b]);
+        }
+        // These definitions cannot execute again during this lifetime.
+        let stable = |v: Id| g.defs[v].is_none_or(|(b, _)| !inside[b]);
+        let facts = decisions(g, from, to, &inside, &mut f.known);
+        // Include predicates computed before taking the edge, for example
+        // an extended flag copied alongside a skipped mesh record.
+        for &b in &g.order {
+            if !inside[b] {
+                for i in &ir.blocks[b].code {
+                    if let Some(v) = i.result {
+                        if f.known[v].is_none() {
+                            f.known[v] = fact(ir, i, &f.known, &facts);
+                        }
+                    }
                 }
             }
         }
+
+        // At inner loops assume every back edge possible before deriving
+        // facts. Later definitions are still unknown. This also covers
+        // irreducible control flow without assuming a first iteration.
+        let mut incoming = vec![BTreeSet::new(); ir.blocks.len()];
+        for &b in &g.order {
+            if inside[b] {
+                for n in ir.blocks[b].exit.targets() {
+                    if g.position[n] <= g.position[b] {
+                        incoming[n].insert(b);
+                    }
+                }
+            }
+        }
+        for &b in &g.order {
+            if !inside[b] || (b != to && incoming[b].is_empty()) {
+                continue;
+            }
+            for i in &ir.blocks[b].code {
+                let Some(v) = i.result else { continue };
+                f.known[v] = if let Op::Phi(pred) = &i.op {
+                    // All inputs refer to the predecessor's values. Never
+                    // use a newly computed sibling on a parallel back edge.
+                    let feasible = |p| {
+                        if b == to {
+                            p == from
+                        } else {
+                            incoming[b].contains(&p)
+                        }
+                    };
+                    let mut inputs =
+                        pred.iter()
+                            .zip(&i.args)
+                            .filter(|(p, _)| feasible(**p))
+                            .map(|(_, &src)| {
+                                if (b == to && !stable(src))
+                                    || g.defs[src].is_some_and(|(def, _)| def == b)
+                                {
+                                    None
+                                } else {
+                                    f.known[src]
+                                }
+                            });
+                    let first = inputs.next().flatten();
+                    if inputs.all(|x| x == first) {
+                        first
+                    } else {
+                        None
+                    }
+                } else {
+                    fact(ir, i, &f.known, &facts)
+                };
+            }
+            for n in targets(g, b, &f.known) {
+                incoming[n].insert(b);
+            }
+        }
+
+        // A conservatively included back edge does not itself make an
+        // inner loop reachable. Walk from the real incoming edge.
+        stack.push(to);
+        while let Some(b) = stack.pop() {
+            if !inside[b] || std::mem::replace(&mut f.live[b], true) {
+                continue;
+            }
+            for n in targets(g, b, &f.known) {
+                f.outgoing[b].insert(n);
+                stack.push(n);
+            }
+        }
+        f
     }
-    let mut incoming = vec![BTreeSet::new(); ir.blocks.len()];
-    incoming[to].insert(from);
-    for &b in &order[position[to]..] {
-        if incoming[b].is_empty() {
-            continue;
-        }
-        let block = &ir.blocks[b];
-        if block.exit.operand() == Some(id) {
-            return false;
-        }
-        for i in &block.code {
-            if i.args.contains(&id) {
-                return false;
+
+    /// Non-phi operands are dominated by their definitions, so one RPO
+    /// pass follows every ordinary use. Charge phi uses on the actual copy,
+    /// even if its destination leaves this lifetime or re-enters the join.
+    pub(super) fn follow(
+        &self,
+        g: &Graph<'_>,
+        id: Id,
+        pending: &mut Vec<(usize, usize, Id)>,
+        proof: &mut Proof,
+    ) -> std::result::Result<bool, String> {
+        let ir = g.ir;
+        let mut missing = vec![false; ir.values.len()];
+        missing[id] = true;
+        let mut read = false;
+        for &b in &g.order {
+            if !self.live[b] {
+                continue;
             }
-            if let Some(v) = i.result {
-                known[v] = fact(i, &incoming[b], &known);
+            let block = &ir.blocks[b];
+            for i in &block.code {
+                if matches!(i.op, Op::Phi(_)) || !i.args.iter().any(|&v| missing[v]) {
+                    continue;
+                }
+                if matches!(i.op, Op::Memory(Access::Store)) {
+                    if let Some(&guard) = g.stores.get(&i.args[0]) {
+                        if self.known[guard.flag] == Some(!guard.nonzero) {
+                            proof.stores.insert(i.args[0], guard);
+                            continue;
+                        }
+                    }
+                }
+                if matches!(i.op, Op::Select) {
+                    let a = &i.args;
+                    if missing[a[0]] {
+                        return Err(format!("select condition at {}", i.loc));
+                    }
+                    if let Some(taken) = self.known[a[0]] {
+                        if !missing[if taken { a[1] } else { a[2] }] {
+                            continue; // MSL ?: evaluates only the selected arm.
+                        }
+                    }
+                }
+                if !transports(i) {
+                    let op = match i.op {
+                        Op::Dx { callee, opcode } => match ir.values.get(callee).map(|v| &v.data) {
+                            Some(Data::Function(name)) => name.clone(),
+                            _ => format!("DXIL opcode {opcode}"),
+                        },
+                        Op::Memory(Access::Store) => "store".into(),
+                        _ => format!("{:?}", i.op),
+                    };
+                    return Err(format!("{op} at {}", i.loc));
+                }
+                read = true;
+                missing[i.result.unwrap()] = true;
+            }
+            if block.exit.operand().is_some_and(|v| missing[v]) {
+                return Err(format!("terminator of block {b}"));
             }
         }
-        let next = match block.exit {
-            Exit::Branch { cond, yes, no } if known[cond].is_some() => {
-                vec![if known[cond] == Some(true) { yes } else { no }]
+        for &b in &g.order {
+            for i in &ir.blocks[b].code {
+                let Op::Phi(pred) = &i.op else { break };
+                for (&p, &v) in pred.iter().zip(&i.args) {
+                    if missing[v] && self.outgoing[p].contains(&b) {
+                        read = true;
+                        pending.push((p, b, i.result.unwrap()));
+                    }
+                }
             }
-            _ => block.exit.targets(),
-        };
-        for n in next {
-            if position[n] <= position[b] || position[n] == usize::MAX {
-                return false;
-            }
-            incoming[n].insert(b);
         }
+        Ok(read)
     }
-    true
 }
 
 #[test]

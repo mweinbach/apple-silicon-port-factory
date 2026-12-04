@@ -10,6 +10,9 @@ use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::{path::Path, process::Command, ptr::NonNull};
 
+#[path = "defined.rs"]
+mod defined;
+
 type Texture = Retained<Obj<dyn MTLTexture>>;
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Device = Obj<dyn MTLDevice>;
@@ -202,6 +205,16 @@ fn draw(
     indexed: bool,
     null: bool,
 ) {
+    check(render(d, pso, root, indexed, null), indexed, null);
+}
+
+fn render(
+    d: &Device,
+    pso: &Obj<dyn MTLRenderPipelineState>,
+    root: &RootSignature,
+    indexed: bool,
+    null: bool,
+) -> [[[u32; 4]; N * N]; 3] {
     let vb = vertices(d);
     let ib = words(d, &[2, 3, 4]);
     let source = texture(d, MTLPixelFormat::RGBA32Float, true);
@@ -323,7 +336,7 @@ fn draw(
         event.waitUntilSignaledValue_timeoutMS(1, 30_000),
         "GPU timeout"
     );
-    check(targets.each_ref().map(read), indexed, null);
+    targets.each_ref().map(read)
 }
 
 fn check([colors, ids, slopes]: [[[u32; 4]; N * N]; 3], indexed: bool, null: bool) {

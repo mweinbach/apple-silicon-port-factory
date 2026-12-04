@@ -1,11 +1,11 @@
-//! Sound unsigned bounds for common descriptor selectors. This only limits the
-//! set the host must validate. The shader still executes the original SSA,
-//! including wrapping arithmetic, in each lane. Unknowns widen to the full
-//! domain. Neither a uniform bit nor a captured index is a range proof.
+//! Sound unsigned bounds for descriptor selectors and switch edges. The
+//! shader still executes the original SSA, including wrapping arithmetic,
+//! in each lane. Unknowns widen to the full domain. Neither a uniform bit
+//! nor a captured index is a range proof.
 use super::super::ir::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Bounds {
+pub(in super::super) struct Bounds {
     pub lo: u32,
     pub hi: u32,
 }

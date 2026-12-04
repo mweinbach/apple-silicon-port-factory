@@ -8,6 +8,7 @@ use crate::{
 mod atomics;
 mod convergence;
 mod corpus;
+mod defined;
 mod selections;
 mod texture1d;
 mod uav;
@@ -461,13 +462,20 @@ fn only_omit_a_proven_unobserved_phi_input() {
     );
     let mut ir = imported(GUARD);
     // A comparison against a different SSA operand cannot discharge a guard.
+    let lane = ir.blocks[0]
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode: 93, .. }))
+        .unwrap()
+        .result
+        .unwrap();
     let cmp = ir
         .blocks
         .iter_mut()
         .flat_map(|b| &mut b.code)
         .find(|i| matches!(i.op, Op::Compare { predicate: 33, .. }))
         .unwrap();
-    cmp.args[0] = cmp.args[1];
+    cmp.args[0] = lane;
     assert!(
         matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
     );

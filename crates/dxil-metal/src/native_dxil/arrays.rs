@@ -8,7 +8,7 @@ use super::{
     unsupported, Binding, ResourceAccess, Result,
 };
 use crate::{dxbc, root_signature::flags, runtime, DescriptorRangeType as Class, RootSignature};
-use index::Bounds;
+pub(super) use index::Bounds;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},

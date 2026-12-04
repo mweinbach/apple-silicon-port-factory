@@ -62,7 +62,7 @@ pub(super) fn check_with(
         ));
     }
     super::ray_query::verify_queries(ir, &reachable)?;
-    super::guards::verify(ir, &order)?;
+    super::guards::verify(ir)?;
     super::wave::check_layout(ir)?;
     super::texture::check_sampling(ir, &plan, root)?;
     let mut lanes = vec![15u32; ir.values.len()];

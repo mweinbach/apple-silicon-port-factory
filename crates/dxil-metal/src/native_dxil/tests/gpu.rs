@@ -14,6 +14,7 @@ mod images;
 mod numeric;
 
 mod atomics;
+mod defined;
 mod descriptors;
 mod memory_cases;
 mod storage;
