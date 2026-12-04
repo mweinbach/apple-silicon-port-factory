@@ -8,6 +8,8 @@ use super::{
 };
 use std::fmt::Write;
 
+mod flow;
+
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
@@ -29,13 +31,35 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = String::from(HEADER);
     writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT).unwrap();
-    for b in &ir.blocks {
-        for i in &b.code {
-            instruction(&mut s, ir, plan, i).map_err(|e| e.at(i.loc))?;
-        }
-    }
+    body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
     Ok(s)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlFlow {
+    Structured,
+    BlockSelector,
+}
+
+/// Common stage body. Stage wrappers supply the exit (for example a return
+/// of an output struct). Reject BlockSelector for convergence-sensitive ops.
+pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    let mut blocks = Vec::new();
+    for (n, b) in ir.blocks.iter().enumerate() {
+        let mut text = format!("// block {n}\n");
+        for i in &b.code {
+            if let Some(id) = i.result {
+                let ty = ir.ty(id)?;
+                if ty != Ty::Handle {
+                    writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
+                }
+            }
+            instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+        }
+        blocks.push(text);
+    }
+    flow::write(s, ir, &blocks, exit)
 }
 
 fn msl_type(ty: Ty) -> Result<&'static str> {
@@ -138,6 +162,31 @@ fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
     })
 }
 
+fn compare(pred: u32, x: &str, y: &str) -> String {
+    // LLVM distinguishes ordered != and unordered ==. MSL comparisons with
+    // NaNs are false except for != when compiled without fast math.
+    let unordered = format!("(isnan({x}) || isnan({y}))");
+    match pred {
+        0 => "false".into(),
+        15 => "true".into(),
+        1 | 32 => format!("({x} == {y})"),
+        6 => format!("(!{unordered} && {x} != {y})"),
+        7 => format!("!{unordered}"),
+        8 => unordered,
+        9 => format!("({unordered} || {x} == {y})"),
+        14 | 33 => format!("({x} != {y})"),
+        2..=5 | 10..=13 | 34..=41 => {
+            let symbol = [">", ">=", "<", "<="][((pred - 2) % 4) as usize];
+            match pred {
+                10..=13 => format!("({unordered} || {x} {symbol} {y})"),
+                38..=41 => format!("(as_type<int>({x}) {symbol} as_type<int>({y}))"),
+                _ => format!("({x} {symbol} {y})"),
+            }
+        }
+        _ => unreachable!("verified comparison predicate"),
+    }
+}
+
 fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
@@ -146,10 +195,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
     if ty == Ty::Handle {
         return Ok(());
     } // Resolved symbolically in Plan.
-    if let Some(id) = i.result {
-        writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
-    }
     let expr = match i.op {
+        Op::Phi(_) => return Ok(()),
+        Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
+        Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(index) => format!("{}[{index}]", v(0)?),

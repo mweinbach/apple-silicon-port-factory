@@ -10,8 +10,14 @@ use super::{
 use crate::{DescriptorRangeType as Class, RootSignature};
 
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
+    let mut order = super::cfg::verify(ir)?;
+    let mut reachable = vec![false; ir.blocks.len()];
+    for &b in &order {
+        reachable[b] = true;
+    }
+    order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
     let mut plan = Plan::new(&ir.resources, root)?;
-    for inst in ir.blocks.iter().flat_map(|b| &b.code) {
+    for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
     }
     let mut lanes = vec![15u32; ir.values.len()];
@@ -43,7 +49,42 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         }
     }
     match i.op {
+        Op::Compare { predicate, flags } => {
+            let t = ir.ty(a[0])?;
+            if ty != BOOL || ir.ty(a[1])? != t {
+                return Err(invalid("comparison type mismatch"));
+            }
+            if !(t == FLOAT && predicate <= 15 && flags & !31 == 0
+                || t == UINT && (32..=41).contains(&predicate) && flags == 0
+                || t == BOOL && matches!(predicate, 32 | 33) && flags == 0)
+            {
+                return Err(unsupported(format!(
+                    "comparison {predicate} flags {flags:#x} on {t:?}"
+                )));
+            }
+        }
+        Op::Select | Op::Phi(_) => {
+            if !matches!(ty, BOOL | UINT | FLOAT) {
+                return Err(unsupported(format!("select or phi on {ty:?}")));
+            }
+            let inputs = if matches!(i.op, Op::Select) {
+                if ir.ty(a[0])? != BOOL {
+                    return Err(invalid("select requires i1"));
+                }
+                &a[1..]
+            } else {
+                &a[..]
+            };
+            for &id in inputs {
+                if ir.ty(id)? != ty {
+                    return Err(invalid("select or phi operand type mismatch"));
+                }
+            }
+        }
         Op::Binary { code, flags } => {
+            if ir.ty(a[0])? != ty || ir.ty(a[1])? != ty {
+                return Err(invalid("binary operand type mismatch"));
+            }
             let ok = match ty {
                 UINT => code <= 12 && flags & !3 == 0,
                 FLOAT => matches!(code, 0..=2 | 4 | 6) && flags & !31 == 0,

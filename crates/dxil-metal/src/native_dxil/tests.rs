@@ -7,6 +7,9 @@ use crate::{
 
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod gpu;
+
 fn range(class: Class, reg: u32, count: u32, offset: u32) -> DescriptorRange {
     DescriptorRange {
         range_type: class,
@@ -35,6 +38,8 @@ fn sampler_root(static_order: bool) -> std::sync::Arc<RootSignature> {
         for shader_register in [1, 0] {
             samplers.push(StaticSampler {
                 shader_register,
+                filter: 0,
+                address_u: if shader_register == 0 { 2 } else { 3 },
                 ..Default::default()
             });
         }
@@ -114,4 +119,139 @@ fn only_capability_declines_can_fall_back() {
     assert!(translate(&CompileRequest::new(SAMPLERS, None, &opts))
         .unwrap_err()
         .is_unsupported());
+}
+
+const CONTROL: &[u8] = include_bytes!("fixtures/control.dxil");
+
+fn root(params: Vec<Param>) -> std::sync::Arc<RootSignature> {
+    RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        flags: crate::root_signature::flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        parameters: params
+            .into_iter()
+            .map(|kind| RootParameter {
+                kind,
+                visibility: 0,
+            })
+            .collect(),
+        static_samplers: vec![],
+    })
+}
+
+fn control_root() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::Constants {
+            shader_register: 2,
+            register_space: 3,
+            num_32bit_values: 3,
+        },
+        Param::DescriptorTable(vec![
+            DescriptorRange {
+                register_space: 1,
+                ..range(Class::Srv, 3, 2, 2)
+            },
+            DescriptorRange {
+                register_space: 2,
+                ..range(Class::Uav, 7, 1, u32::MAX)
+            },
+        ]),
+    ])
+}
+
+fn imported(bytes: &[u8]) -> ir::Shader {
+    let c = dxbc::Container::parse(bytes).unwrap();
+    let b = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+    decode::import(&stream::module(b).unwrap(), &c, c.program().unwrap()).unwrap()
+}
+
+#[test]
+fn loop_phis_spaces_root_padding_and_append_offsets() {
+    let rs = control_root();
+    let opts = CompileOptions {
+        metal_function_name: Some("rotated".into()),
+        ..Default::default()
+    };
+    let t = translate(&CompileRequest::new(CONTROL, Some(&rs), &opts)).unwrap();
+    assert_eq!(t.source_entry, "Rotate");
+    assert_eq!(t.reflection.function_name, "rotated");
+    assert_eq!(
+        t.reflection.info,
+        StageInfo::Compute {
+            threadgroup_size: [4, 2, 1]
+        }
+    );
+    assert_eq!(
+        t.access[0].binding,
+        Binding::Table {
+            offset: 16,
+            index: 3
+        }
+    );
+    assert_eq!(
+        t.access[1].binding,
+        Binding::Table {
+            offset: 16,
+            index: 4
+        }
+    );
+    assert_eq!(
+        t.access[2].binding,
+        Binding::Constants {
+            offset: 0,
+            words: 3
+        }
+    );
+    assert!(t.msl.contains("while (true)") && t.msl.contains("const auto next"));
+    assert!(!t.msl.contains("block_id"));
+}
+
+#[test]
+fn verifier_rejects_wrong_edges_dominance_and_annotation() {
+    use ir::{Data, Op};
+    let rs = control_root();
+    let error = |ir: &ir::Shader| match verify::check(ir, Some(&rs)) {
+        Err(Error::Invalid(e)) => e,
+        _ => panic!("expected invalid IR"),
+    };
+    let mut shader = imported(CONTROL);
+    let phi = shader
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Phi(_)))
+        .unwrap();
+    let Op::Phi(ref mut edges) = phi.op else {
+        unreachable!()
+    };
+    edges[0] = usize::MAX;
+    assert!(error(&shader).contains("incoming edges"));
+    let mut shader = imported(CONTROL);
+    let op = shader.blocks[0]
+        .code
+        .iter_mut()
+        .find(|i| matches!(i.op, Op::Binary { .. }))
+        .unwrap();
+    op.args[0] = op.result.unwrap();
+    assert!(error(&shader).contains("does not dominate"));
+    let mut shader = imported(CONTROL);
+    let ann = shader
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 216, .. }))
+        .unwrap();
+    shader.values[ann.args[1]].data = Data::Zero;
+    assert!(error(&shader).contains("annotation"));
+}
+
+#[test]
+fn malformed_bitstreams_are_errors() {
+    let c = dxbc::Container::parse(CONTROL).unwrap();
+    let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+    for n in 0..bits.len() {
+        assert!(stream::module(&bits[..n]).is_err(), "prefix {n}");
+    }
+    let mut bad = bits.to_vec();
+    bad[8..12].fill(255);
+    assert!(stream::module(&bad).is_err());
 }

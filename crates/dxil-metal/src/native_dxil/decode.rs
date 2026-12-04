@@ -109,6 +109,7 @@ struct Import {
     types: Vec<Type>,
     shapes: Vec<Ty>,
     value_types: Vec<usize>,
+    expected: Vec<(Id, usize, Location)>,
     ir: Shader,
 }
 
@@ -210,89 +211,130 @@ impl Import {
         Ok(id)
     }
 
+    fn boolean(&self) -> Result<usize> {
+        self.shapes
+            .iter()
+            .position(|&t| t == BOOL)
+            .ok_or_else(|| invalid("missing i1 type"))
+    }
+
     fn instruction(&mut self, r: &stream::Record, loc: Location) -> Result<Inst> {
-        let next = self.value_types.len();
-        let value = |v: u64| -> Result<usize> {
-            let offset = u32::try_from(v).map_err(|_| invalid("bad relative value id"))?;
-            let id = (next as u32).wrapping_sub(offset) as usize;
-            if id >= next {
-                return Err(unsupported(format!("forward reference %{id}")));
-            }
-            Ok(id)
+        let mut args = vec![];
+        let mut p = Operands {
+            words: &r.data,
+            types: &self.value_types,
+            expected: &mut self.expected,
+            loc,
         };
-        let u = |v: u64| u32::try_from(v).map_err(|_| invalid("operand exceeds u32"));
-        let (ty, op, args) = match (r.code, &r.data[..]) {
-            (2, [a, b, code, flags @ ..]) if flags.len() <= 1 => {
-                let a = value(*a)?;
-                let b = value(*b)?;
-                if self.value_types[a] != self.value_types[b] {
-                    return Err(invalid("binary operand type mismatch"));
+        let (ty, op) = match r.code {
+            2 | 9 | 28 => {
+                let (a, t) = p.pair()?;
+                let b = p.typed(t)?;
+                args.extend([a, b]);
+                let code = p.u32()?;
+                let flags = if p.words.is_empty() { 0 } else { p.u32()? };
+                if r.code == 2 {
+                    (t, Op::Binary { code, flags })
+                } else {
+                    let b = self
+                        .shapes
+                        .iter()
+                        .position(|&t| t == BOOL)
+                        .ok_or_else(|| invalid("missing comparison i1"))?;
+                    (
+                        b,
+                        Op::Compare {
+                            predicate: code,
+                            flags,
+                        },
+                    )
                 }
-                (
-                    self.value_types[a],
-                    Op::Binary {
-                        code: u(*code)?,
-                        flags: u(flags.first().copied().unwrap_or(0))?,
-                    },
-                    vec![a, b],
-                )
             }
-            (3, [a, t, code]) => (*t as usize, Op::Cast(u(*code)?), vec![value(*a)?]),
-            (26, [a, index]) => {
-                let id = value(*a)?;
-                let Type::Struct(_, fields) = &self.types[self.value_types[id]] else {
+            3 => {
+                args.push(p.pair()?.0);
+                let dest = p.word()? as usize;
+                (dest, Op::Cast(p.u32()?))
+            }
+            5 | 29 => {
+                let (yes, t) = p.pair()?;
+                let no = p.typed(t)?;
+                let cond = if r.code == 29 {
+                    p.pair()?.0
+                } else {
+                    p.relative()?
+                };
+                args.extend([cond, yes, no]);
+                (t, Op::Select)
+            }
+            16 => {
+                let t = p.word()? as usize;
+                let mut incoming = vec![];
+                while !p.words.is_empty() {
+                    // PHI alone encodes signed relative IDs with sign rotation.
+                    let delta = signed(p.word()?) as i64;
+                    let id = (p.types.len() as i64)
+                        .checked_sub(delta)
+                        .and_then(|x| usize::try_from(x).ok())
+                        .ok_or_else(|| invalid("phi value id"))?;
+                    p.expect(id, t)?;
+                    args.push(id);
+                    incoming.push(p.word()? as usize);
+                }
+                (t, Op::Phi(incoming))
+            }
+            26 => {
+                let (a, t) = p.pair()?;
+                args.push(a);
+                let index = p.u32()?;
+                let Some(Type::Struct(_, fields)) = self.types.get(t) else {
                     return Err(invalid("extract from non-struct"));
                 };
                 let ty = *fields
-                    .get(*index as usize)
+                    .get(index as usize)
                     .ok_or_else(|| invalid("extract index"))?;
-                (ty, Op::Extract(u(*index)?), vec![id])
+                (ty, Op::Extract(index))
             }
-            (34, [_, cc, tail @ ..]) => {
+            34 => {
+                let _attributes = p.word()?;
+                let cc = p.u32()?;
                 if cc & !0x8001 != 0 {
                     return Err(unsupported(format!("calling convention {cc:#x}")));
                 }
-                let (explicit, tail) = if cc & 0x8000 != 0 {
-                    let (t, rest) = tail
-                        .split_first()
-                        .ok_or_else(|| invalid("missing call type"))?;
-                    (Some(*t as usize), rest)
+                let explicit = if cc & 0x8000 != 0 {
+                    Some(p.word()? as usize)
                 } else {
-                    (None, tail)
+                    None
                 };
-                let (f, ids) = tail
-                    .split_first()
-                    .ok_or_else(|| invalid("missing callee"))?;
-                let callee = value(*f)?;
-                let signature = self.value_types[callee];
+                let (callee, signature) = p.pair()?;
                 if explicit.is_some_and(|t| t != signature) {
                     return Err(invalid("call type mismatch"));
                 }
-                let Type::Function(ret, params) = &self.types[signature] else {
+                let Some(Type::Function(ret, params)) = self.types.get(signature) else {
                     return Err(unsupported("indirect call"));
                 };
-                let Data::Function(name) = &self.ir.values[callee].data else {
+                let Data::Function(name) = &self.ir.value(callee)?.data else {
                     return Err(invalid("non-function callee"));
                 };
                 if !name.starts_with("dx.op.") {
                     return Err(unsupported(format!("call {name}")));
                 }
-                let mut args = ids.iter().copied().map(value).collect::<Result<Vec<_>>>()?;
-                if args.len() != params.len()
-                    || args
-                        .iter()
-                        .zip(params)
-                        .any(|(&id, &t)| self.value_types[id] != t)
-                    || args.is_empty()
-                    || self.ir.ty(args[0])? != UINT
+                if params.len() != p.words.len()
+                    || params.is_empty()
+                    || self.shapes.get(params[0]) != Some(&UINT)
                 {
                     return Err(invalid(format!("incorrect call signature for {name}")));
                 }
-                let opcode = self.ir.uint(args.remove(0))?;
-                (*ret, Op::Dx { opcode, callee }, args)
+                let opcode = self.ir.uint(p.typed(params[0])?)?;
+                for &ty in &params[1..] {
+                    args.push(p.typed(ty)?);
+                }
+                (*ret, Op::Dx { opcode, callee })
             }
             _ => return Err(unsupported(format!("LLVM instruction record {}", r.code))),
         };
+        if !p.words.is_empty() {
+            return Err(invalid(format!("trailing operands in record {}", r.code)));
+        }
         let result = if self.shape(ty)? == Ty::Void {
             None
         } else {
@@ -306,6 +348,50 @@ impl Import {
         })
     }
 
+    fn exit(&mut self, r: &stream::Record, loc: Location) -> Result<Exit> {
+        let next = self.value_types.len();
+        let relative = |delta: u64| -> Result<Id> {
+            Ok((next as u32)
+                .wrapping_sub(u32::try_from(delta).map_err(|_| invalid("bad value id"))?)
+                as usize)
+        };
+        match (r.code, &r.data[..]) {
+            (10, []) => Ok(Exit::Return),
+            (11, [to]) => Ok(Exit::Jump(*to as usize)),
+            (11, [yes, no, cond]) => {
+                let cond = relative(*cond)?;
+                self.expected.push((cond, self.boolean()?, loc));
+                Ok(Exit::Branch {
+                    cond,
+                    yes: *yes as usize,
+                    no: *no as usize,
+                })
+            }
+            (12, [ty, cond, default, pairs @ ..]) if pairs.len() % 2 == 0 => {
+                if *ty >> 16 == 0x4b5 {
+                    return Err(unsupported("legacy switch ranges"));
+                }
+                let selector = relative(*cond)?;
+                self.expected.push((selector, *ty as usize, loc));
+                let mut cases = Vec::new();
+                for pair in pairs.chunks_exact(2) {
+                    // Case constants are absolute, even in relative-ID modules.
+                    let id = pair[0] as usize;
+                    if self.value_types.get(id) != Some(&(*ty as usize)) {
+                        return Err(invalid("switch case type"));
+                    }
+                    cases.push((self.ir.uint(id)?, pair[1] as usize));
+                }
+                Ok(Exit::Switch {
+                    selector,
+                    default: *default as usize,
+                    cases,
+                })
+            }
+            _ => Err(invalid("malformed terminator")),
+        }
+    }
+
     fn body(&mut self, body: &stream::Block) -> Result<()> {
         for b in body.children(CONSTANTS_BLOCK) {
             self.constants(b)?;
@@ -316,35 +402,85 @@ impl Import {
         if count.code != 1 || count.data.len() != 1 || count.data[0] == 0 {
             return Err(invalid("bad DECLAREBLOCKS"));
         }
-        if count.data[0] != 1 {
-            return Err(unsupported("multiple basic blocks"));
-        }
         let mut block = Block::default();
-        let mut returned = false;
         for r in records {
             if matches!(r.code, 33 | 35) {
                 continue;
-            } // debug location records
-            if returned {
-                return Err(invalid("instruction after terminator"));
-            }
-            if r.code == 10 && r.data.is_empty() {
-                returned = true;
-                continue;
-            }
+            } // debug locations
             let loc = Location {
-                block: 0,
+                block: self.ir.blocks.len(),
                 instruction: block.code.len(),
             };
-            block
-                .code
-                .push(self.instruction(r, loc).map_err(|e| e.at(loc))?);
+            if matches!(r.code, 10..=12) {
+                block.exit = self.exit(r, loc).map_err(|e| e.at(loc))?;
+                self.ir.blocks.push(std::mem::take(&mut block));
+            } else {
+                block
+                    .code
+                    .push(self.instruction(r, loc).map_err(|e| e.at(loc))?);
+            }
         }
-        if !returned {
-            return Err(invalid("missing return"));
+        if !block.code.is_empty() || self.ir.blocks.len() != count.data[0] as usize {
+            return Err(invalid("block count or terminator mismatch"));
         }
-        self.ir.blocks.push(block);
+        for &(id, ty, loc) in &self.expected {
+            if self.value_types.get(id) != Some(&ty) {
+                return Err(invalid(format!("missing or mistyped reference %{id}")).at(loc));
+            }
+        }
         Ok(())
+    }
+}
+
+/// LLVM omits the leading type for backwards references. Forward references
+/// carry a type, or inherit one from a call parameter, binary LHS or phi.
+struct Operands<'a> {
+    words: &'a [u64],
+    types: &'a [usize],
+    expected: &'a mut Vec<(Id, usize, Location)>,
+    loc: Location,
+}
+
+impl Operands<'_> {
+    fn word(&mut self) -> Result<u64> {
+        let (&v, tail) = self
+            .words
+            .split_first()
+            .ok_or_else(|| invalid("missing instruction operand"))?;
+        self.words = tail;
+        Ok(v)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        self.word()?
+            .try_into()
+            .map_err(|_| invalid("operand exceeds u32"))
+    }
+    fn relative(&mut self) -> Result<Id> {
+        Ok((self.types.len() as u32).wrapping_sub(self.u32()?) as usize)
+    }
+    fn expect(&mut self, id: Id, ty: usize) -> Result<()> {
+        match self.types.get(id) {
+            Some(&actual) if actual != ty => Err(invalid(format!("operand %{id} type mismatch"))),
+            Some(_) => Ok(()),
+            None => {
+                self.expected.push((id, ty, self.loc));
+                Ok(())
+            }
+        }
+    }
+    fn typed(&mut self, ty: usize) -> Result<Id> {
+        let id = self.relative()?;
+        self.expect(id, ty)?;
+        Ok(id)
+    }
+    fn pair(&mut self) -> Result<(Id, usize)> {
+        let id = self.relative()?;
+        let ty = match self.types.get(id) {
+            Some(&t) => t,
+            None => self.word()? as usize,
+        };
+        self.expect(id, ty)?;
+        Ok((id, ty))
     }
 }
 
@@ -377,6 +513,7 @@ pub(super) fn import(
         types,
         shapes,
         value_types: vec![],
+        expected: vec![],
         ir: Shader::default(),
     };
     let function = reader.functions(module)?;
