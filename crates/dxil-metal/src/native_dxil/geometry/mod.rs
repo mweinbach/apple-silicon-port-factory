@@ -44,6 +44,7 @@ pub const ASSEMBLY_THREADS: usize = 64;
 /// instanceID, baseVertex, firstInstance) returning PFRegisters. Both IDs
 /// exclude draw bases. The result is MSL for composition, with no entry point.
 /// The reflection function name identifies the inline helper in this mode.
+/// This fixed signature rejects direct heaps. Object entries can use them.
 pub fn vertex_helper(req: &CompileRequest<'_>) -> Result<Translation> {
     super::translate_as(req, Some(ShaderStage::Vertex))
 }
@@ -52,6 +53,7 @@ pub fn vertex_helper(req: &CompileRequest<'_>) -> Result<Translation> {
 /// Pass a pointer to PFRegisters (thread or object_data) and a PFGeometryMesh.
 /// Invoke once in a one-thread mesh group. It finalizes the primitive count.
 /// The returned MSL can follow vertex_helper's MSL in the same translation unit.
+/// This fixed signature rejects direct heaps. Mesh entries can use them.
 pub fn geometry_helper(req: &CompileRequest<'_>) -> Result<Translation> {
     super::translate_as(req, Some(ShaderStage::Geometry))
 }
@@ -272,19 +274,14 @@ pub(super) fn translate(
             "group synchronization or atomic in a geometry pre-raster stage",
         ));
     }
-    if plan
-        .access
-        .iter()
-        .any(|a| matches!(a.binding, super::Binding::Heap { .. }))
-    {
-        return Err(unsupported(
-            "direct descriptor heap in a geometry pre-raster stage",
-        ));
-    }
     if ir
         .resources
         .iter()
         .any(|r| r.class == crate::DescriptorRangeType::Uav)
+        || plan
+            .access
+            .iter()
+            .any(|a| a.class == crate::DescriptorRangeType::Uav)
     {
         return Err(unsupported("UAV in a geometry pre-raster stage"));
     }
@@ -297,8 +294,11 @@ pub(super) fn translate(
             .at(i.loc));
         }
     }
-    if !super::arrays::parameters(&plan).is_empty() {
-        return Err(unsupported("direct heaps in a geometry pre-raster stage"));
+    let heaps = codegen::HeapArgs::new(&plan);
+    if helper.is_some() && !heaps.is_empty() {
+        return Err(unsupported(
+            "direct heaps in a standalone geometry pipeline helper",
+        ));
     }
     if super::ray_query::has_scene(ir) {
         return Err(unsupported(
@@ -310,12 +310,18 @@ pub(super) fn translate(
         emit::preamble()
     );
     let (info, inline_name) = match stage {
-        ShaderStage::Vertex => (codegen::vertex(&mut msl, ir, &plan)?, "pf_run_vertex"),
-        ShaderStage::Geometry => (codegen::geometry(&mut msl, ir, &plan)?, "pf_run_geometry"),
+        ShaderStage::Vertex => (
+            codegen::vertex(&mut msl, ir, &plan, &heaps)?,
+            "pf_run_vertex",
+        ),
+        ShaderStage::Geometry => (
+            codegen::geometry(&mut msl, ir, &plan, &heaps)?,
+            "pf_run_geometry",
+        ),
         _ => return Err(invalid("geometry adapter stage")),
     };
     if helper.is_none() {
-        codegen::entry(&mut msl, stage, name);
+        codegen::entry(&mut msl, stage, name, &heaps);
     }
     Ok(Translation {
         msl,

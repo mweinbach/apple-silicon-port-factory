@@ -112,7 +112,7 @@ inline uint pf_adjacent(uint start, uint localID, bool next, uint lane) {
 void pf_object_main(object_data PFGeometryPayload& payload [[payload]],
                     mesh_grid_properties grid, uint3 group [[threadgroup_position_in_grid]],
                     uint laneID [[thread_index_in_threadgroup]],
-                    constant uint* root [[buffer(2)]], constant uint* draw [[buffer(4)]],
+                    constant uint* root [[buffer(2)]]PF_ENTRY_HEAPS, constant uint* draw [[buffer(4)]],
                     constant PFDrawInfo& info [[buffer(5)]], constant PFVertexInputs& ia [[buffer(6)]]) {
     threadgroup uint bits[64];
     bool adjacentStrip = info.topology == 8;
@@ -148,7 +148,7 @@ void pf_object_main(object_data PFGeometryPayload& payload [[payload]],
         uint lane = info.topology == 4 && (localID & 1u) && i != 0u ? 3u - i : i;
         uint id = adjacentStrip ? pf_adjacent(start, localID, next, lane) : start + lane;
         if (indexed) id = pf_index(info, ulong(draw[2]) + id);
-        PFRegisters v = pf_run_vertex(root, ia, id, group.y, baseVertex, firstInstance);
+        PFRegisters v = pf_run_vertex(root PF_PASS_HEAPS, ia, id, group.y, baseVertex, firstInstance);
         for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = v.row[r];
     }
     payload.primitiveID = primitiveID;

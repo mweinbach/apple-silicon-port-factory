@@ -344,19 +344,23 @@ fn heap_name(sampler: bool) -> (&'static str, u64) {
     }
 }
 
-/// Append these parameters to every stage wrapper using the common body.
-pub(super) fn parameters(plan: &Plan) -> Vec<String> {
+/// Heap names and slots in entry parameter order. Linked stages also need
+/// these names to forward the pointers to their inline bodies.
+pub(super) fn heaps(plan: &Plan) -> impl Iterator<Item = (&'static str, u64)> + '_ {
     [false, true]
         .into_iter()
-        .filter(|&sampler| {
+        .filter(move |&sampler| {
             plan.access.iter().any(|r| {
                 matches!(r.binding, Binding::Heap { .. }) && (r.class == Class::Sampler) == sampler
             })
         })
-        .map(|sampler| {
-            let (name, slot) = heap_name(sampler);
-            format!("constant ulong* {name} [[buffer({slot})]]")
-        })
+        .map(heap_name)
+}
+
+/// Append these parameters to every stage wrapper using the common body.
+pub(super) fn parameters(plan: &Plan) -> Vec<String> {
+    heaps(plan)
+        .map(|(name, slot)| format!("constant ulong* {name} [[buffer({slot})]]"))
         .collect()
 }
 
