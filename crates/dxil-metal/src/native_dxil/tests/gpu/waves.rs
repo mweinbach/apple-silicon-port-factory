@@ -1,4 +1,4 @@
-use super::super::waves::{wave_root, WAVES};
+use super::super::waves::{wave_root, LINEAR, PARTIAL, PARTITIONS, SPATIAL, WAVES};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ fn dispatch(
     rs: &RootSignature,
     data: &[u32],
     words: usize,
-    groups: u32,
+    groups: [u32; 3],
 ) -> Vec<u32> {
     let src = g.buffer(&bytes(data));
     let dst = g.buffer(&bytes(&vec![GUARD; words + 4]));
@@ -18,7 +18,7 @@ fn dispatch(
     let mut root = l.new_argument_buffer();
     root.set_root_descriptor(l, 0, src.gpuAddress());
     root.set_root_descriptor(l, 1, dst.gpuAddress());
-    g.dispatch(k, &root.bytes, &[&src, &dst], &[], [groups, 1, 1]);
+    g.dispatch(k, &root.bytes, &[&src, &dst], &[], groups);
     assert_eq!(read(&src), data);
     let mut got = read(&dst);
     assert_eq!(got.split_off(words), [GUARD; 4]);
@@ -42,7 +42,7 @@ fn compare(reference: bool) {
                 }
             })
             .collect();
-        let got = dispatch(&g, &k, &rs, &data, data.len() * 36, 2);
+        let got = dispatch(&g, &k, &rs, &data, data.len() * 36, [2, 1, 1]);
         // Wave assignment to group indices is implementation-defined. Recover
         // membership using the broadcast identity, then verify it and every
         // operation independently in lane order, including all untouched words.
@@ -126,4 +126,178 @@ fn dispatch_waves() {
 #[ignore = "requires a physical Metal 4 device and the reference converter"]
 fn dispatch_waves_against_reference() {
     compare(true);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_quads() {
+    let g = Gpu::new();
+    let rs = wave_root();
+    for dxil in [SPATIAL, LINEAR, PARTIAL] {
+        let k = g.kernels(dxil, &rs, false).pop().unwrap();
+        ComputeWaveRequirement::from_dxil(dxil)
+            .unwrap()
+            .check(k.pso.threadExecutionWidth())
+            .unwrap();
+        let [w, h, d] = k.threads;
+        let n = w * h * d;
+        // Include negative zero, quiet NaN payloads, uniform and mixed votes.
+        let data: Vec<_> = (0..8 * n)
+            .map(|i| match i {
+                0 => 0x8000_0000,
+                1 => 0x7fc0_1235,
+                _ if i >= 6 * n => i | 1,
+                _ if i >= 4 * n => i & !1,
+                _ => i.wrapping_mul(0x9e37_79b9),
+            })
+            .collect();
+        let got = dispatch(&g, &k, &rs, &data, data.len() * 16, [2, 2, 2]);
+        for (i, row) in got.chunks_exact(16).enumerate() {
+            let group = i as u32 / n;
+            let j = i as u32 % n;
+            let (x, y, z) = (j % w, j / w % h, j / (w * h));
+            let (q, dy) = if h == 1 {
+                (j & 3, 2usize)
+            } else {
+                ((x & 1) | ((y & 1) << 1), w as usize)
+            };
+            let base = i - (q & 1) as usize - (q >> 1) as usize * dy;
+            let quad = [
+                data[base],
+                data[base + 1],
+                data[base + dy],
+                data[base + dy + 1],
+            ];
+            let neighbor = |xor: u32| quad[(q ^ xor) as usize];
+            if dxil == PARTIAL {
+                assert_eq!(row[3], !0);
+            } else {
+                assert!(row[3] < 32);
+                assert_eq!(row[3] & 3, q);
+            }
+            assert_eq!(
+                row,
+                [
+                    x + (group & 1) * w,
+                    y + ((group >> 1) & 1) * h,
+                    z + (group >> 2) * d,
+                    row[3],
+                    x,
+                    y,
+                    z,
+                    j,
+                    neighbor(1),
+                    neighbor(2),
+                    neighbor(3),
+                    quad[(group & 3) as usize],
+                    quad.iter().any(|v| v & 1 != 0) as u32,
+                    quad.iter().all(|v| v & 1 != 0) as u32,
+                    neighbor(1) & 1,
+                    neighbor(3),
+                ],
+                "shape {:?}, group {group}, index {j}",
+                k.threads
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_partitions_and_changing_masks() {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let k = g.kernels(PARTITIONS, &rs, false).pop().unwrap();
+    ComputeWaveRequirement::from_dxil(PARTITIONS)
+        .unwrap()
+        .check(k.pso.threadExecutionWidth())
+        .unwrap();
+    let data: Vec<u32> = (0..111u32)
+        .flat_map(|i| {
+            let key = i.wrapping_mul(0x9e37_79b9);
+            let bits = match i / 37 {
+                0 => [0x7fc0_1234, 0xff80_0000, 0x7f80_0000, 0xbf80_0000][i as usize % 4],
+                1 => (i & 1) << 31,
+                _ => 0x7fc0_1234 + i,
+            };
+            [key, bits]
+        })
+        .collect();
+    let got = dispatch(&g, &k, &rs, &data, 111 * 32, [3, 1, 1]);
+    let mut waves = BTreeMap::<u32, BTreeMap<u32, usize>>::new();
+    for (i, row) in got.chunks_exact(32).enumerate() {
+        assert!(row[0] < 32 && row[1] as usize / 37 == i / 37);
+        assert!(waves.entry(row[1]).or_default().insert(row[0], i).is_none());
+    }
+    assert_eq!(waves.len(), 6);
+    for (leader, members) in waves {
+        assert_eq!(leader as usize, *members.first_key_value().unwrap().1);
+        let ballot = |keep: &dyn Fn(u32, usize) -> bool| {
+            members
+                .iter()
+                .fold(0u32, |mask, (&l, &i)| mask | (u32::from(keep(l, i)) << l))
+        };
+        let active: Vec<_> = members
+            .iter()
+            .filter(|(l, _)| **l & 3 != 0)
+            .map(|(_, i)| *i)
+            .collect();
+        let values = active.iter().map(|i| data[2 * i]);
+        let numbers = active
+            .iter()
+            .map(|i| f32::from_bits(data[2 * i + 1]))
+            .filter(|f| !f.is_nan());
+        let sign = |x: u32| if x & 8 != 0 { 1f32 } else { -1f32 };
+        for (&lane, &i) in &members {
+            let x = data[2 * i];
+            let row = &got[32 * i..][..32];
+            let mut want = [GUARD; 32];
+            want[..2].copy_from_slice(&[lane, leader]);
+            if lane & 3 != 0 {
+                let peers = ballot(&|l, j| l & 3 != 0 && data[2 * j] & 7 == x & 7);
+                want[4..8].copy_from_slice(&[peers, 0, 0, 0]);
+                let prefix = members
+                    .range(..lane)
+                    .filter(|(l, _)| **l & 3 != 0)
+                    .map(|(_, i)| data[2 * i]);
+                let group = prefix.clone().filter(|v| *v & 7 == x & 7);
+                // All float sums/products here are exactly representable.
+                let sums = |it: Vec<u32>| {
+                    let sum = it.iter().copied().map(sign).fold(0f32, |a, b| a + b);
+                    let product = it.iter().copied().map(sign).product::<f32>();
+                    [sum.to_bits(), product.to_bits()]
+                };
+                want[8..14].copy_from_slice(&[
+                    group.clone().filter(|v| *v & 8 != 0).count() as u32,
+                    group.clone().fold(0, u32::wrapping_add),
+                    group.clone().fold(1, u32::wrapping_mul),
+                    group.clone().fold(!0, |x, y| x & y),
+                    group.clone().fold(0, |x, y| x | y),
+                    group.clone().fold(0, |x, y| x ^ y),
+                ]);
+                want[14..16].copy_from_slice(&sums(group.collect()));
+                for (slot, expected) in [
+                    (16, numbers.clone().min_by(f32::total_cmp)),
+                    (17, numbers.clone().max_by(f32::total_cmp)),
+                ] {
+                    want[slot] = if let Some(v) = expected {
+                        v.to_bits()
+                    } else {
+                        assert!(f32::from_bits(row[slot]).is_nan());
+                        row[slot]
+                    };
+                }
+                want[18] = data[2 * active[0] + 1];
+                want[19] = data[2 * i + 1];
+                want[20..22].copy_from_slice(&sums(values.clone().collect()));
+                want[22..24].copy_from_slice(&sums(prefix.collect()));
+            }
+            want[24] = (0..=(x & 15)).fold(0u32, |hash, j| {
+                hash.wrapping_mul(31)
+                    .wrapping_add(ballot(&|_, k| data[2 * k] & 15 >= j))
+            });
+            want[25] = ballot(&|_, _| true);
+            assert_eq!(row, want, "index {i}, wave leader {leader}, lane {lane}");
+        }
+    }
 }

@@ -5,8 +5,11 @@ use super::{dxbc::ProgramKind, emit::value, invalid, ir::*, unsupported, Result}
 use std::fmt::Write;
 
 mod admission;
+mod partition;
+mod quad;
 pub use admission::ComputeWaveRequirement;
 pub(super) use admission::{check_module, entry, Context, FEATURE, SHADER_FLAG};
+pub(super) use quad::{check_layout, compute_ids, compute_parameters};
 
 pub(super) fn is_opcode(op: u32) -> bool {
     matches!(op, 110..=123 | 135..=136 | 165..=167 | 221..=222)
@@ -29,7 +32,9 @@ pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
 /// Append to an entry parameter list after its first argument. Never derive
 /// the wave lane from the dispatch or flattened threadgroup coordinates.
 pub(super) fn parameters(ir: &Shader) -> &'static str {
-    if first(ir).is_some() {
+    if quad::uses_native(ir) && quad::remap(ir) {
+        ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]], uint pf_q_lane [[thread_index_in_quadgroup]]"
+    } else if first(ir).is_some() {
         ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]]"
     } else {
         ""
@@ -109,7 +114,7 @@ pub(super) fn check(
                 "wavePrefixOp"
             };
             signature(&format!("{family}.{suffix}"), t, &[t, BYTE, BYTE])?;
-            let kind = immediate(
+            immediate(
                 ir,
                 a[1],
                 if op == 119 { 3 } else { 1 },
@@ -119,9 +124,6 @@ pub(super) fn check(
             if t == BOOL || (t == FLOAT && sign != 0) {
                 return Err(invalid("invalid wave arithmetic type or signedness"));
             }
-            if t == FLOAT && kind >= 2 {
-                return Err(unsupported("floating wave extrema"));
-            }
         }
         120 => {
             let (t, _) = overload(ir, i)?;
@@ -130,6 +132,13 @@ pub(super) fn check(
             }
             signature("waveActiveBit.i32", UINT, &[UINT, BYTE])?;
             immediate(ir, a[1], 2, "wave bit kind")?;
+        }
+        122 | 123 | 222 => quad::check(ir, i, op, profile, signature)?,
+        165..=167 => {
+            if profile.minor < 5 {
+                return Err(invalid("partitioned wave operations require SM 6.5"));
+            }
+            partition::check(ir, i, op, signature)?;
         }
         _ => return Err(unsupported("wave or quad intrinsic")),
     }
@@ -156,6 +165,36 @@ fn from_bits(t: Ty, x: String) -> String {
     }
 }
 
+// simd_vote represents at most 64 lanes. Metal leaves high bits outside the
+// actual SIMD width unspecified. Always clear them, also in fragment stages
+// where a compute PSO's execution-width check is unavailable.
+fn mask(vote: &str) -> String {
+    format!("(ulong({vote}) & (~0ul >> (64u - pf_width)))")
+}
+
+fn words(bits: &str) -> String {
+    format!("uint4(uint({bits}), uint({bits} >> 32), 0u, 0u)")
+}
+
+// DXIL min/max ignore NaNs if a number is present. Reduce sortable unsigned
+// keys so -0 sorts before +0, infinities survive and NaN is outside the
+// numeric range. In an all-NaN wave the sentinel decodes to a NaN.
+fn float_extreme(s: &mut String, x: &str, min: bool) -> String {
+    let (f, nan) = if min {
+        ("simd_min", "~0u")
+    } else {
+        ("simd_max", "0u")
+    };
+    writeln!(s, "    uint bits = as_type<uint>({x});").unwrap();
+    s.push_str("    uint key = bits ^ ((bits >> 31) != 0u ? ~0u : 0x80000000u);\n");
+    writeln!(
+        s,
+        "    uint best = {f}((bits & 0x7fffffffu) > 0x7f800000u ? {nan} : key);"
+    )
+    .unwrap();
+    "as_type<float>(best ^ ((best >> 31) != 0u ? 0x80000000u : ~0u))".into()
+}
+
 pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()> {
     let id = i
         .result
@@ -174,14 +213,20 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
             let x = read_bits(ir.ty(a[0])?, &v(0)?);
             format!("simd_all({x} == simd_broadcast_first({x}))")
         }
-        // Metal leaves mask bits above the execution width unspecified.
-        // Only the low word belongs to the admitted 32-lane target.
-        116 => format!("uint4(uint(ulong(simd_ballot({}))), 0u, 0u, 0u)", v(0)?),
+        116 => {
+            writeln!(
+                s,
+                "    ulong bits = {};",
+                mask(&format!("simd_ballot({})", v(0)?))
+            )
+            .unwrap();
+            words("bits")
+        }
         117 => {
             // DXIL leaves reads outside the active set undefined. Give Metal
             // an active source even when this lane's result will be discarded.
             writeln!(s, "    uint src = {};", v(1)?).unwrap();
-            s.push_str("    uint active = uint(ulong(simd_active_threads_mask()));\n    if (src >= pf_width || (active & (1u << (src & 31u))) == 0u) src = pf_lane;\n");
+            s.push_str("    ulong active = ulong(simd_active_threads_mask());\n    if (src >= pf_width || (active & (1ul << (src & 63u))) == 0ul) src = pf_lane;\n");
             from_bits(
                 t,
                 format!("simd_shuffle({}, ushort(src))", read_bits(t, &v(0)?)),
@@ -197,7 +242,14 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
             } else {
                 ["simd_prefix_exclusive_sum", "simd_prefix_exclusive_product"][kind]
             };
-            if kind >= 2 && ir.uint(a[2])? == 0 {
+            if op == 121 && kind == 0 && t == FLOAT {
+                // Metal can use -0 as its additive identity. DXIL's empty
+                // prefix is 0. Run the collective before selecting by lane.
+                writeln!(s, "    float sum = {f}({});", v(0)?).unwrap();
+                "(simd_is_first() ? 0.0f : sum)".into()
+            } else if kind >= 2 && t == FLOAT {
+                float_extreme(s, &v(0)?, kind == 2)
+            } else if kind >= 2 && ir.uint(a[2])? == 0 {
                 format!("as_type<uint>({f}(as_type<int>({})))", v(0)?)
             } else {
                 format!("{f}({})", v(0)?)
@@ -209,6 +261,8 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
         }
         135 => format!("simd_sum(uint({}))", v(0)?),
         136 => format!("simd_prefix_exclusive_sum(uint({}))", v(0)?),
+        122 | 123 | 222 => quad::expression(s, ir, i, op)?,
+        165..=167 => partition::expression(s, ir, i, op)?,
         _ => return Err(unsupported("wave emission")),
     };
     writeln!(s, "    v{id} = {expr};\n  }}").unwrap();

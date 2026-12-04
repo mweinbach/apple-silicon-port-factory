@@ -142,3 +142,78 @@ fn selector_cannot_split_or_rejoin_a_wave() {
         "{e}"
     );
 }
+
+pub(super) const SPATIAL: &[u8] = include_bytes!("../fixtures/spatial.dxil");
+pub(super) const LINEAR: &[u8] = include_bytes!("../fixtures/linear.dxil");
+pub(super) const PARTIAL: &[u8] = include_bytes!("../fixtures/partial.dxil");
+pub(super) const PARTITIONS: &[u8] = include_bytes!("../fixtures/partitions.dxil");
+
+#[test]
+fn original_quads_partitions_and_width_without_calls() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for (bytes, marker) in [
+        (SPATIAL, "pf_simd"),
+        (LINEAR, "pf_simd"),
+        (PARTIAL, "quad_shuffle"),
+        (PARTITIONS, "simd_broadcast("),
+    ] {
+        let t = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap();
+        assert!(t.msl.contains(marker));
+        let req = ComputeWaveRequirement::from_dxil(bytes).unwrap();
+        req.check(32).unwrap();
+        assert!(req.check(64).is_err());
+    }
+    let wide = include_bytes!("../fixtures/wide.dxil");
+    let e = translate(&CompileRequest::new(wide, Some(&rs), &opts)).unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("64..=64 excludes"),
+        "{e}"
+    );
+}
+
+#[test]
+fn decline_unproven_quad_layouts() {
+    let rs = wave_root();
+    for (shape, why) in [
+        ([3, 8, 1], "quad layout"),
+        ([4, 2, 1], "complete SIMD groups"),
+    ] {
+        let mut ir = imported(SPATIAL);
+        ir.threads = shape;
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("bad layout accepted");
+        assert!(e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[test]
+fn check_quad_and_partition_immediates() {
+    let rs = wave_root();
+    for (bytes, op, arg, why) in [
+        (SPATIAL, 122, 1, "quad lane"),
+        (SPATIAL, 123, 1, "quad direction"),
+        (SPATIAL, 222, 1, "quad vote kind"),
+        (PARTITIONS, 166, 5, "multi-prefix kind"),
+        (PARTITIONS, 166, 6, "multi-prefix signedness"),
+    ] {
+        let mut ir = imported(bytes);
+        let i = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| matches!(i.op, Op::Dx { opcode, .. } if opcode == op))
+            .unwrap();
+        let ty = ir.values[i.args[arg]].ty;
+        i.args[arg] = ir.values.len();
+        ir.values.push(ir::Value {
+            ty,
+            data: Data::Bits(9),
+        });
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("bad operand accepted");
+        assert!(!e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
