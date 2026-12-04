@@ -176,14 +176,6 @@ impl CommandList {
             )?;
         }
         stats::add(&stats::c::ei_draws, max_count.into());
-        // ExecuteIndirect resets exactly the constants set by the signature.
-        for patch in &layout.patches {
-            self.gfx_root.set_constants(
-                patch.param,
-                patch.dest_dword,
-                &vec![0; patch.dwords as usize],
-            )?;
-        }
         Ok(())
     }
 }

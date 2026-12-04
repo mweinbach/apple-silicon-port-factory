@@ -67,6 +67,10 @@ such proof need tag 6. Older records keep their conservative intervals.
   GPU patch it keeps the original interval and requires every candidate to
   pass. It never uses a CPU mirror of the indirect arguments. A patch to a
   different word leaves the selector intact.
+  In native and mixed processes the recorder applies the
+  [D3D indirect root reset](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing)
+  after successful encoding. Subsequent commands see zero in the patched
+  words, including when the next pipeline uses a different compiler.
 * `flags` preserves the original range or root descriptor flags, expanding
   [version 1.0 defaults](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
   Apply class-specific defaults to omitted data flags in later versions.
@@ -104,12 +108,16 @@ such proof need tag 6. Older records keep their conservative intervals.
   to cross-class or incompatible views.
 
 Array selection inherits the supported operations for the selected kind.
-Scene handles require separate ray-query support and live acceleration
-structure checks. The importer declines split declarations, arrays of inline
+Inline ray queries can select an acceleration structure SRV through a
+root address, a table or a direct resource heap. Direct scene handles need
+the exact annotation, the ray and heap features, and the same live scene
+checks. The importer declines split declarations, arrays of inline
 arguments or static samplers, opaque handle phi/select and unsupported
 annotation flags. Select the integer index before creating a handle when
-authoring a shader. Nonuniform fragment sampling that needs
-implicit derivatives is declined because the null test can split a quad.
+authoring a shader. Fragment `Sample` and `SampleBias` can carry the nonuniform
+bit when the convergence check proves that the site and both selectors
+stay uniform across the quad. Otherwise the null test can split the quad
+and the compiler declines. Fragment gather still declines nonuniform handles.
 Translation and library creation alone give no dispatch admission.
 
 ## Reproduction
@@ -127,7 +135,8 @@ case changes a mip view and both table and heap samplers before submission.
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
 export PORT_SHADER_CACHE="$PWD/out/descriptor-tests/shaders" PORT_SHADER_CACHE_FALLBACK=0
-export PORT_PSO_CACHE="$PWD/out/descriptor-tests/pso" PORT_PSO_MANIFEST=0 PORT_SHADER_MANIFEST=0
+export PORT_PSO_CACHE="$PWD/out/descriptor-tests/pso" PORT_PSO_CACHE_FALLBACK=0
+export PORT_PSO_MANIFEST=0 PORT_SHADER_MANIFEST=0
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   native_dxil::arrays native_dxil::tests::selections wire::bindings --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
@@ -136,12 +145,17 @@ cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   compare_descriptor_selections --ignored --test-threads=1
 cargo test -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- \
   native_descriptor_submission --test-threads=1 --nocapture
+cargo test -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- \
+  mixed_root_reset --ignored --test-threads=1 --nocapture
 ```
 
-The last test runs command recording, submission and cache-only replay. Its
-`descriptor_root.hlsl` case combines a nonzero table base, an unbounded range,
+`native_descriptor_submission` runs command recording, submission and
+cache-only replay. Its `descriptor_root.hlsl` case combines a nonzero table base, an unbounded range,
 a two-slot sampler heap and a wrapping UAV index. It changes selected views
 after recording, exercises partial GPU patches, and checks all output words.
+The mixed test also needs the compatibility converter. It uses two portable
+recipes for the same shader, switches producers in both orders without
+rebinding the root, and repeats the checks in a fresh cache-only process.
 
 For a read-only portable recipe collection, set `PORT_NATIVE_DXIL_MANIFEST`
 to the directory containing `records.p2m` and `blobs/`. The first test below

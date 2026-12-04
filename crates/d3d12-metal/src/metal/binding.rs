@@ -716,6 +716,39 @@ impl RootState {
         self.args.as_ref().map(|a| a.bytes.as_slice())
     }
 
+    pub(super) fn reset_indirect(
+        &mut self,
+        patches: &[super::indirect::RootPatch],
+    ) -> Result<(), String> {
+        // Only modify the template for subsequent commands. The allocator
+        // owns the already uploaded image used by the indirect expansion.
+        for patch in patches {
+            let p = self
+                .rs
+                .as_ref()
+                .and_then(|rs| rs.layout().parameters.get(patch.param as usize))
+                .ok_or("indirect reset outside root signature")?;
+            match p.kind {
+                RootParameterLayoutKind::Constants { .. } => {
+                    let zeros = [0; 64];
+                    let words = zeros
+                        .get(..patch.dwords as usize)
+                        .ok_or("indirect reset exceeds root constant limit")?;
+                    self.set_constants(patch.param, patch.dest_dword, words)?;
+                }
+                // Reference groups can patch root addresses. Never leak
+                // their old template addresses into subsequent native work.
+                RootParameterLayoutKind::Descriptor { .. }
+                    if patch.dwords == 2 && patch.dest_dword == 0 =>
+                {
+                    self.set_descriptor(patch.param, 0)?;
+                }
+                _ => return Err("indirect reset does not match root parameter".into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn linear_heap_change(&mut self) {
         if let Some(written) = &mut self.written {
             written.invalidate_tables(self.param_table_mask);
@@ -993,6 +1026,74 @@ pub fn new_argument_table(label: &str) -> Option<Retained<MtlArgumentTable>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_reset_preserves_neighbor_words_and_clears_reference_addresses() {
+        use crate::metal::{indirect::RootPatch, linear::Written};
+        use dxil_metal::{
+            RootDescriptor, RootDescriptorKind, RootParameter, RootParameterKind as Param,
+            RootSignatureDesc, RootSignatureVersion,
+        };
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            flags: 0,
+            parameters: vec![
+                RootParameter {
+                    visibility: 0,
+                    kind: Param::Descriptor(
+                        RootDescriptorKind::Srv,
+                        RootDescriptor {
+                            shader_register: 0,
+                            register_space: 0,
+                            flags: 0,
+                        },
+                    ),
+                },
+                RootParameter {
+                    visibility: 0,
+                    kind: Param::Constants {
+                        shader_register: 0,
+                        register_space: 0,
+                        num_32bit_values: 4,
+                    },
+                },
+            ],
+            static_samplers: vec![],
+        });
+        let mut root = RootState::default();
+        root.dedup = true;
+        root.set_root_signature(rs).unwrap();
+        root.written = Some(Written::new(2));
+        root.set_descriptor(0, 0x1234_5678_9000).unwrap();
+        root.set_constants(1, 0, &[7, 9]).unwrap();
+        root.reset_indirect(&[
+            RootPatch {
+                param: 0,
+                dest_dword: 0,
+                dwords: 2,
+                src: Some(0),
+            },
+            RootPatch {
+                param: 1,
+                dest_dword: 1,
+                dwords: 1,
+                src: Some(8),
+            },
+            RootPatch {
+                param: 1,
+                dest_dword: 2,
+                dwords: 1,
+                src: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(root.argument_u64(0), Some(0));
+        assert_eq!(root.argument_u64(8), Some(7));
+        assert_eq!(root.argument_u64(16), Some(0));
+        let written = root.written.unwrap();
+        assert!(written.contains(1, 0) && written.contains(1, 1));
+        assert!(written.contains(1, 2) && !written.contains(1, 3));
+    }
 
     #[test]
     fn upload_ring_pools_shared_and_private_chunks_and_trims() {
