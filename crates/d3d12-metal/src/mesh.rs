@@ -237,7 +237,7 @@ impl MeshPipeline {
     ) -> Result<MeshPipeline, String> {
         let rs_for_manifest = rs.clone();
         let out = Self::new_in_cache(pso_cache()?, rs, d, label, immut_opt, pso_opt_v2)?;
-        crate::metal::pso_manifest::note_mesh(&rs_for_manifest, d, immut_opt, pso_opt_v2);
+        crate::metal::pso_manifest::note_mesh(&rs_for_manifest, d, immut_opt, pso_opt_v2, out.pending_icb_key());
         Ok(out)
     }
 
@@ -326,26 +326,10 @@ impl MeshPipeline {
             immut_opt,
             pso_opt_v2,
         );
-        let mut out = Vec::with_capacity(if with_icb && immut_opt { 2 } else { 1 });
-        out.push(mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
-        if with_icb && immut_opt {
-            let icb_immut_false = Self::mesh_pso_base_cache_key(
-                amplification.as_ref().map(|a| a.key),
-                mesh.key,
-                pixel.as_ref().map(|p| p.key),
-                blend,
-                d,
-                payload_bytes,
-                false,
-                pso_opt_v2,
-            );
-            out.push(mix_tbuf_cache_key(
-                icb_immut_false,
-                has_tbuf_r,
-                has_tbuf_w,
-                init_r,
-                init_w,
-            ));
+        let mix = |base| mix_tbuf_cache_key(base, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let mut out = vec![mix(pso_key)];
+        if with_icb {
+            out.push(mix(pso_key ^ MESH_ICB_PSO_KEY_SALT));
         }
         Ok(out)
     }
@@ -870,6 +854,9 @@ impl MeshPipeline {
             .map_err(|e| format!("mesh render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
         if for_icb {
             let first_icb = !spec.has_icb_override.load(Ordering::Acquire);
+            if first_icb {
+                crate::metal::pso_manifest::note_lazy_icb(spec.base_icb_key);
+            }
             let mut variant_key = spec.base_contrib.clone();
             variant_key.base_device_key = Some(spec.base_icb_key);
             variant_key.device_key = Some(key);
@@ -954,6 +941,7 @@ impl MeshPipeline {
                     let (pso, build_meta) = pso_cache()?
                         .render_pipeline_with_meta(Some(key), &desc)
                         .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+                    crate::metal::pso_manifest::note_lazy_icb(spec.base_icb_key);
                     let mut variant_key = spec.base_contrib.clone();
                     variant_key.base_device_key = Some(spec.base_icb_key);
                     variant_key.device_key = Some(key);
@@ -990,6 +978,7 @@ impl MeshPipeline {
             let (pso, build_meta) = pso_cache()?
                 .render_pipeline_with_meta(Some(*key), &desc.0)
                 .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+            crate::metal::pso_manifest::note_lazy_icb(*key);
             let new_cid = intern_pipeline_contributor(&icb_contrib);
             self.icb_contrib_id.store(new_cid, Ordering::Release);
             lifecycle::finish_build(
@@ -1560,7 +1549,10 @@ mod tests {
         use crate::metal::resource::Resource;
         use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 
-        if !dxil_metal::converter_available() || crate::metal::device().is_none() {
+        let needs_msc = dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Msc
+            && !matches!(dxil_metal::BackendKind::from_env(), Some(dxil_metal::BackendKind::CacheOnly));
+        if (needs_msc && !dxil_metal::converter_available()) || crate::metal::device().is_none() {
+            assert!(std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_none());
             return;
         }
         const AS_BLOB: &[u8] = include_bytes!("../tests/fixtures/mesh.as.dxil");
@@ -1579,7 +1571,7 @@ mod tests {
         let ms_s = signed(MS_BLOB);
         let msd_s = signed(MS_DIRECT_BLOB);
         let ps_s = signed(PS_BLOB);
-        let rs = RootSignature::from_blob(&as_s).expect("mesh test root sig");
+        let rs = RootSignature::new_deferred(dxil_metal::RootSignatureDesc::from_blob(&as_s).expect("mesh test root sig"));
         let mut blend = BlendDesc::default();
         blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
         let mk_pso = |amp: Option<&[u8]>, ms: &[u8]| -> Arc<MeshPipeline> {

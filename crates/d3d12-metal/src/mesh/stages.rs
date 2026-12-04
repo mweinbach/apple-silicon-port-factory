@@ -68,3 +68,130 @@ pub(super) fn compile(
     }
     Ok(stages)
 }
+
+impl super::MeshPipeline {
+    pub(super) fn pending_icb_key(&self) -> Option<u128> {
+        self.icb_desc
+            .as_ref()
+            .map(|(_, key, _)| *key)
+            .or_else(|| self.tbuf_spec.as_ref().map(|s| s.base_icb_key))
+    }
+
+    /// Called on a freshly created primary pipeline, before runtime
+    /// respecialization. Use its actual ICB descriptor and initial masks.
+    pub(crate) fn prewarm_icb_in_cache(
+        &self,
+        cache: &dxil_metal::pso_cache::PipelineCache,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let result = if let Some(spec) = &self.tbuf_spec {
+            let desc = spec.icb_mu.lock().unwrap();
+            let read = spec.spec_read.load(Ordering::Acquire);
+            let write = spec.spec_write.load(Ordering::Acquire);
+            self.apply_tbuf_function_descriptors(spec, &desc, read, write);
+            let key = pipeline::mix_tbuf_cache_key(
+                spec.base_icb_key,
+                spec.has_read,
+                spec.has_write,
+                read,
+                write,
+            );
+            cache.render_pipeline(Some(key), &desc)
+        } else {
+            let (desc, key, _) = self
+                .icb_desc
+                .as_ref()
+                .ok_or("mesh pipeline missing ICB descriptor")?;
+            cache.render_pipeline(Some(*key), &desc.0)
+        };
+        result
+            .map(|_| ())
+            .map_err(|e| format!("prewarm mesh ICB pipeline: {e}"))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::{mesh::MeshPipeline, metal, state::*};
+    use dxil_metal::{
+        pso_cache::{PipelineCache, PipelineCacheConfig},
+        RootSignatureDesc,
+    };
+
+    #[test]
+    fn mesh_icb_recipe_hits_both_real_archives() {
+        let policy = CompilerPolicy::from_env().unwrap();
+        let dev = metal::device();
+        if dev.is_none() || policy == CompilerPolicy::Msc && !dxil_metal::converter_available() {
+            assert!(std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_none());
+            return;
+        }
+        let dev = dev.unwrap();
+        let signed = |src: &[u8]| {
+            let mut bytes = src.to_vec();
+            dxil_metal::dxbc::sign_container(&mut bytes).unwrap();
+            bytes
+        };
+        let m = signed(include_bytes!("../../tests/fixtures/mesh_direct.ms.dxil"));
+        let p = signed(include_bytes!("../../tests/fixtures/mesh.ps.dxil"));
+        let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&m).unwrap());
+        let d = MeshDesc {
+            amplification: None,
+            mesh: &m,
+            pixel: Some(&p),
+            blend: BlendDesc::default(),
+            sample_mask: u32::MAX,
+            raster: RasterState::default(),
+            depth_stencil: DepthStencilState::default(),
+            rtv_formats: vec![28],
+            dsv_format: 0,
+            sample_count: 1,
+        };
+        for immutable in [false, true] {
+            let dir =
+                std::env::temp_dir().join(format!("mesh-icb-{}-{immutable}", std::process::id()));
+            let manifest = dir.join("manifest");
+            let archives = dir.join("archives");
+            let _ = std::fs::remove_dir_all(&dir);
+            let writer = pso_manifest::PsoManifestWriter::open(&manifest).unwrap();
+            writer
+                .record_mesh_with_icb(&rs, &d, true, immutable, false)
+                .unwrap();
+            drop(writer);
+            let cfg = PipelineCacheConfig {
+                dir: Some(archives.clone()),
+                max_archives: 16,
+                flush_on_drop: false,
+            };
+            let cold = PipelineCache::open(&dev.dev, &cfg).unwrap();
+            let dirs = [manifest];
+            let report = pso_manifest::prewarm_into_cache(&cold, &dirs, 1).unwrap();
+            assert_eq!(
+                (report.pso_compiled, report.pso_failed),
+                (1, 0),
+                "{report:?}"
+            );
+            assert_eq!(cold.stats().compiles, 2);
+            drop(cold);
+            let expected = dxil_metal::cache::run_cache_only(|| {
+                MeshPipeline::expected_cache_keys(&rs, &d, true, immutable, false)
+            })
+            .unwrap();
+            assert_eq!(expected.len(), 2);
+            assert_ne!(expected[0], expected[1]);
+            let warm = PipelineCache::open(&dev.dev, &cfg).unwrap();
+            for key in expected {
+                assert!(
+                    warm.has_indexed_render_key(key),
+                    "missing mesh key {key:032x}"
+                );
+            }
+            drop(warm);
+            let report = pso_manifest::verify_cache_hits_in_dir(&archives, &dirs, 1).unwrap();
+            assert!(report.passed(), "{report:?}");
+            assert_eq!((report.archive_hits, report.compiles), (2, 0));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
