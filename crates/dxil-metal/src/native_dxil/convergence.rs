@@ -271,7 +271,7 @@ pub(super) fn check_derivatives(ir: &Shader, plan: &Plan, scoped: bool) -> Resul
             let pair = if matches!(
                 i.op,
                 Op::Dx {
-                    opcode: 60 | 61,
+                    opcode: 60 | 61 | 64,
                     ..
                 }
             ) {

@@ -1009,23 +1009,17 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     let samples = desc.SampleCount.max(1) as usize;
     let arr = desc.array_size() as usize;
     let ty = match (desc.Dimension, arr > 1, samples > 1) {
-        (dim::TEXTURE1D, array, ms) => {
+        (dim::TEXTURE1D, array, _) => {
             if desc.Height != 1 || !(1..=16384).contains(&desc.Width)
-                || !(1..=2048).contains(&desc.DepthOrArraySize) || ms || desc.SampleQuality != 0
+                || !(1..=2048).contains(&desc.DepthOrArraySize) || desc.SampleCount != 1 || desc.SampleQuality != 0
                 || desc.mip_levels() > 64 - desc.Width.leading_zeros()
             {
                 return Err(CreateError::InvalidArg(format!("invalid 1D texture extent or samples {desc:?}")));
             }
-            // Metal 1D has no mip chain, depth sampling or explicit LOD.
-            // Native and mixed players share the height-one representation
-            // used by MSC shaders. Keep existing single-level color allocations
-            // for MSC-only players. Placed size queries use this same descriptor.
-            match (desc.mip_levels() > 1 || allow_depth || super::native::enabled(), array) {
-                (true, false) => MTLTextureType::Type2D,
-                (true, true) => MTLTextureType::Type2DArray,
-                (false, false) => MTLTextureType::Type1D,
-                (false, true) => MTLTextureType::Type1DArray,
-            }
+            // Both native DXIL and Metal Shader Converter sample a single
+            // row of a 2D texture, even for single-mip color resources.
+            // Placed size queries and cache-only players need the same shape.
+            if array { MTLTextureType::Type2DArray } else { MTLTextureType::Type2D }
         }
         (dim::TEXTURE2D, false, false) => MTLTextureType::Type2D,
         (dim::TEXTURE2D, true, false) => MTLTextureType::Type2DArray,
@@ -2520,6 +2514,54 @@ mod tests {
             Some(701),
             "TexIdCache must remain hot across buffer allocations"
         );
+    }
+
+    #[test]
+    fn single_level_texture1d_uses_a_row_for_both_shader_producers() {
+        for (layers, ty) in [(1, MTLTextureType::Type2D), (2, MTLTextureType::Type2DArray)] {
+            let d = ResourceDesc {
+                Dimension: dim::TEXTURE1D,
+                Width: 8,
+                Height: 1,
+                DepthOrArraySize: layers,
+                MipLevels: 1,
+                Format: 41,
+                SampleCount: 1,
+                ..Default::default()
+            };
+            let (td, _) = texture_descriptor(&d, MTLTextureUsage::empty()).unwrap();
+            assert_eq!(td.textureType(), ty);
+            assert_eq!((td.width(), td.height(), td.arrayLength()), (8, 1, usize::from(layers)));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_texture1d_descriptors_before_metal() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE1D,
+            Width: 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            Format: 41,
+            SampleCount: 1,
+            ..Default::default()
+        };
+        for invalid in [
+            ResourceDesc { Width: 0, ..d },
+            ResourceDesc { Width: 16385, ..d },
+            ResourceDesc { Height: 2, ..d },
+            ResourceDesc { DepthOrArraySize: 0, ..d },
+            ResourceDesc { DepthOrArraySize: 2049, ..d },
+            ResourceDesc { MipLevels: 5, ..d },
+            ResourceDesc { SampleCount: 0, ..d },
+            ResourceDesc { SampleCount: 2, ..d },
+            ResourceDesc { SampleQuality: 1, ..d },
+        ] {
+            assert!(matches!(
+                texture_descriptor(&invalid, MTLTextureUsage::empty()),
+                Err(CreateError::InvalidArg(_))
+            ), "{invalid:?}");
+        }
     }
 
     #[test]

@@ -1801,9 +1801,6 @@ impl CommandList {
         if !ty_ok {
             return Err(format!("UAV clear: incompatible view type {ty:?} for {base_ty:?}"));
         }
-        // Rectangles address the logical line. Metal blit pitches follow
-        // the allocation, which may instead have one row at every mip.
-        let line = r.desc.Dimension == crate::types::dim::TEXTURE1D;
         let is_1d = matches!(base_ty, T::Type1D | T::Type1DArray);
         let full = (r.desc.Width as u32, r.desc.Height.max(1));
         let (w, h) = ((full.0 >> mip).max(1), if is_1d { 1 } else { (full.1 >> mip).max(1) });
@@ -1843,9 +1840,9 @@ impl CommandList {
         let mut clipped: Vec<(u32, u32, u32, u32)> = Vec::new();
         for rc in if rects.is_empty() { &whole[..] } else { rects } {
             let x0 = rc.left.clamp(0, w as i32) as u32;
-            let y0 = if line { 0 } else { rc.top.clamp(0, h as i32) as u32 };
+            let y0 = rc.top.clamp(0, h as i32) as u32;
             let x1 = rc.right.clamp(0, w as i32) as u32;
-            let y1 = if line { 1 } else { rc.bottom.clamp(0, h as i32) as u32 };
+            let y1 = rc.bottom.clamp(0, h as i32) as u32;
             if x1 > x0 && y1 > y0 {
                 clipped.push((x0, y0, x1 - x0, y1 - y0));
             }

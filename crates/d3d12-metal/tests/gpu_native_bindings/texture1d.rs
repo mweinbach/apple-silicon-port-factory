@@ -4,10 +4,54 @@ use super::*;
 use dxil_metal::{native::NativeBindings, native_dxil::ResourceKind as Kind};
 use objc2_metal::{MTLTexture, MTLTextureType as T};
 
+#[path = "texture1d/atomics.rs"]
+mod atomics;
+#[path = "texture1d/depth.rs"]
+mod depth;
+#[path = "texture1d/graphics.rs"]
+mod graphics;
+#[path = "texture1d/sealed.rs"]
+mod sealed;
+
 const SHADER: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/texture1d.dxil");
 const MAP: u32 = 0x1688;
 const ROW: usize = 128; // words per aligned staging footprint
 const WORDS: usize = 8 * 7 * 4;
+
+fn private_root() -> std::path::PathBuf {
+    let root = env::temp_dir().join(format!(
+        "pf-lines-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    root
+}
+
+fn test_child(test: &str) -> Command {
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args([
+        "--ignored",
+        "--exact",
+        test,
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env_remove("PORT_SHADER_COMPILER")
+    .env_remove("PORT_SHADER_TARGET")
+    .env_remove("PORT_SHADER_SELECTION")
+    .env_remove("PORT_REQUIRED_SHADER_NAMESPACE")
+    .env_remove("PORT_SHADER_FINGERPRINT")
+    .env_remove("AW2_SHADER_FINGERPRINT")
+    .env_remove("PORT_METAL_PIPELINE_EXPORT")
+    .env("PORT_SHADER_CACHE_FALLBACK", "0")
+    .env("PORT_SHADER_MANIFEST", "0")
+    .env("PORT_PSO_MANIFEST", "0");
+    cmd
+}
 
 fn image(format: u32, width: u64, layers: u16, mips: u16, flags: u32) -> Resource {
     allocate(ResourceDesc {
@@ -133,8 +177,8 @@ fn expected(i: u32, bound: bool) -> [[u32; 4]; 7] {
     rows
 }
 
-pub(super) fn run(q: &Queue) {
-    let rs = signature(
+fn line_signature() -> Arc<RootSignature> {
+    signature(
         vec![
             Param::DescriptorTable(vec![
                 range(Class::Srv, 0, 0, 2, 0),
@@ -144,7 +188,101 @@ pub(super) fn run(q: &Queue) {
             root(RootDescriptorKind::Uav, 2),
         ],
         vec![],
+    )
+}
+
+fn line_sampler() -> DescriptorHeap {
+    let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 1, true, "line sampler").unwrap();
+    put(
+        &samplers,
+        0,
+        views::sampler_entry(&views::SamplerDesc {
+            filter: 1,
+            address: [3, 4, 4],
+            border: [1.; 4],
+            max_lod: 1.,
+            ..Default::default()
+        })
+        .unwrap(),
     );
+    samplers
+}
+
+fn dispatch(
+    list: &mut CommandList,
+    p: Arc<ComputePipeline>,
+    rs: Arc<RootSignature>,
+    heap: &DescriptorHeap,
+    samplers: &DescriptorHeap,
+    out: &Resource,
+) {
+    list.set_compute_pipeline(p);
+    list.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.compute_root.set_table(0, heap.gpu_base).unwrap();
+    list.compute_root.set_table(1, samplers.gpu_base).unwrap();
+    list.compute_root.set_descriptor(2, out.gpu_va).unwrap();
+    list.dispatch(1, 1, 1).unwrap();
+}
+
+// The default converter also expects 2D bindings even when neither
+// resource has a mip chain. Check actual data from both single-level
+// views in a separate process with the compiler selection unset.
+#[test]
+#[ignore = "requires Metal 4 and Metal Shader Converter"]
+fn single_level_converter() {
+    const CHILD: &str = "PORT_TEST_LINE_CONVERTER";
+    if env::var_os(CHILD).is_none() {
+        let root = private_root();
+        let result = test_child("texture1d::single_level_converter")
+            .env(CHILD, "1")
+            .env("PORT_SHADER_BACKEND", "inprocess")
+            .env("PORT_SHADER_CACHE", root.join("shaders"))
+            .env("PORT_PSO_CACHE", root.join("psos"))
+            .status()
+            .unwrap();
+        assert!(result.success(), "converter child failed in {root:?}");
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let q = Queue::new(ListType::Direct, "single-level converter").unwrap();
+    let rs = line_signature();
+    let p = Arc::new(ComputePipeline::new(rs.clone(), SHADER, "single-level lines").unwrap());
+    assert_eq!(p.shader.producer, ShaderProducer::Msc);
+    let line = image(41, 4, 1, 1, 0);
+    let layers = image(41, 4, 3, 1, 0);
+    let dst = image(43, 8, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let array = image(42, 2, 8, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+    for r in [&line, &layers] {
+        transfer(&q, r, &pixels(r, |l, m, x| color(l, m, x).to_bits()), true);
+    }
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "lines").unwrap();
+    let samplers = line_sampler();
+    put(&heap, 0, views::srv_entry(Some(&line), None).unwrap());
+    put(&heap, 1, views::srv_entry(Some(&layers), None).unwrap());
+    put(&heap, 2, views::uav_entry(Some(&dst), None).unwrap());
+    put(&heap, 3, views::uav_entry(Some(&array), None).unwrap());
+    let out = buffer(&[GUARD; WORDS]);
+    commands(&q, |list| dispatch(list, p, rs, &heap, &samplers, &out));
+    let got = read::<WORDS>(&out);
+    for i in 0..4 {
+        let n = 4 * (7 * i as usize + 4);
+        let layer = if i < 3 { 0 } else { 2 };
+        let expected = [
+            color(0, 0, i),
+            color(layer, 0, i.saturating_sub(1)),
+            color(0, 0, i),
+            color(layer, 0, (i + 1).min(3)),
+        ];
+        assert_eq!(&got[n..n + 4], &expected.map(f32::to_bits), "lane {i}");
+    }
+}
+
+pub(super) fn run(q: &Queue) {
+    graphics::draw(q);
+    depth::run(q);
+    atomics::run(q);
+    let rs = line_signature();
     let p = Arc::new(ComputePipeline::new(rs.clone(), SHADER, "native 1D textures").unwrap());
     assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
     let Some(NativeBindings::Dxil(access)) = &p.shader.native_bindings else {
@@ -153,7 +291,7 @@ pub(super) fn run(q: &Queue) {
     assert_eq!(access[0].kind, Kind::Texture1d { component: 9 });
     assert_eq!(access[1].kind, Kind::Texture1dArray { component: 9 });
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "lines").unwrap();
-    let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 1, true, "line sampler").unwrap();
+    let samplers = line_sampler();
     let line = image(41, 8, 1, 0, 0);
     let layers = image(41, 4, 5, 3, 0);
     let dst = image(43, 4, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
@@ -191,31 +329,13 @@ pub(super) fn run(q: &Queue) {
         views::uav_entry(Some(&dst), None).unwrap(),
         views::uav_entry(Some(&array), Some(&desc(&[42, 3, 1, 1, 3]))).unwrap(),
     ];
-    put(
-        &samplers,
-        0,
-        views::sampler_entry(&views::SamplerDesc {
-            filter: 1,
-            address: [3, 4, 4],
-            border: [1.; 4],
-            max_lod: 1.,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
     let out = buffer(&[GUARD; WORDS + 4]);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
     for bound in [true, false] {
         write(&out, &[GUARD; WORDS + 4]);
         list.begin(&alloc).unwrap();
-        list.set_compute_pipeline(p.clone());
-        list.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
-        list.compute_root.set_root_signature(rs.clone()).unwrap();
-        list.compute_root.set_table(0, heap.gpu_base).unwrap();
-        list.compute_root.set_table(1, samplers.gpu_base).unwrap();
-        list.compute_root.set_descriptor(2, out.gpu_va).unwrap();
-        list.dispatch(1, 1, 1).unwrap();
+        dispatch(&mut list, p.clone(), rs.clone(), &heap, &samplers, &out);
         list.close().unwrap();
         for (i, slot) in entries.into_iter().enumerate() {
             put(&heap, i, if bound { slot } else { NULL });

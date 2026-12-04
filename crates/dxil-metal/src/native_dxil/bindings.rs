@@ -54,6 +54,18 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
+    /// The declaration can use a scalar Metal depth view. The operation
+    /// selects this contract and the renderer must still prove D32 storage.
+    pub(crate) fn supports_depth(self) -> bool {
+        matches!(
+            self,
+            Self::Texture1d { component: 9 }
+                | Self::Texture1dArray { component: 9 }
+                | Self::Texture2d { component: 9 }
+                | Self::Texture2dArray { component: 9 }
+        )
+    }
+
     /// DXIL component type for ordinary color textures. The view must match
     /// both the dimension and numeric category. Signed = 4, unsigned = 5,
     /// float = 9, signed normalized = 13, unsigned normalized = 14.

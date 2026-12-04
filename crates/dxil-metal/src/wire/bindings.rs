@@ -249,25 +249,8 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     };
     let comparison = requirements & 1 != 0;
     let zero_bias = requirements & 2 != 0;
-    if let K::Texture1d { component } | K::Texture1dArray { component } = kind {
-        let srv = class == DescriptorRangeType::Srv;
-        if !matches!(component, 4 | 5 | 9 | 13 | 14)
-            || !matches!(binding, B::Table { .. } | B::Heap { .. })
-            || !(srv || class == DescriptorRangeType::Uav)
-            || atomic
-            || srv && access & 2 != 0
-            || access & 4 != 0 && (!srv || !matches!(component, 9 | 13 | 14))
-            || access & (4 | 8) != 0 && access & 1 == 0
-        {
-            return Err(bad("DXIL 1D texture contract"));
-        }
-    }
     let sampler = class == DescriptorRangeType::Sampler && kind == K::Sampler;
-    let depth = class == DescriptorRangeType::Srv
-        && matches!(
-            kind,
-            K::Texture2d { component: 9 } | K::Texture2dArray { component: 9 }
-        );
+    let depth = class == DescriptorRangeType::Srv && kind.supports_depth();
     if requirements & !3 != 0
         || comparison && !(sampler || depth)
         || zero_bias && (!sampler || comparison)
@@ -321,6 +304,20 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         texel_load: access & 8 != 0,
         atomic,
     };
+    if let K::Texture1d { component } | K::Texture1dArray { component } = kind {
+        let srv = class == DescriptorRangeType::Srv;
+        if !matches!(component, 4 | 5 | 9 | 13 | 14)
+            || !matches!(binding, B::Table { .. } | B::Heap { .. })
+            || !(srv || class == DescriptorRangeType::Uav)
+            || atomic && !matches!(component, 4 | 5)
+            || srv && record.write
+            || record.sampled && (!srv || !matches!(component, 9 | 13 | 14))
+            || (record.sampled || record.texel_load) && !record.read
+            || comparison && !record.sampled
+        {
+            return Err(bad("DXIL 1D texture contract"));
+        }
+    }
     record
         .check_uav_requirements()
         .map_err(|_| bad("DXIL UAV requirements"))?;
@@ -475,6 +472,24 @@ mod tests {
             ..heap.clone()
         };
         root_selectors(&table, &counter);
+        // The version applies to the whole plan. A counter on a different
+        // binding must not drop the logical 1D kind or its depth requirement.
+        for kind in [
+            K::Texture1d { component: 9 },
+            K::Texture1dArray { component: 9 },
+        ] {
+            let line = il::ResourceAccess {
+                kind,
+                comparison: true,
+                sampled: true,
+                ..table.clone()
+            };
+            let mixed = NativeBindings::Dxil(vec![counter.clone(), line]);
+            let mut bytes = Writer::default();
+            put(&mut bytes, &mixed);
+            assert_eq!(bytes.buf[0], DXIL_V4);
+            assert_eq!(decode(&bytes.buf).unwrap(), mixed);
+        }
         let extended = NativeBindings::Dxil(vec![table.clone(), counter]);
         let mut v4 = Writer::default();
         put(&mut v4, &extended);
@@ -635,12 +650,23 @@ mod tests {
             put(&mut out, &bindings);
             assert_eq!(out.buf, w.buf);
             // CBV, unknown component, sampled integer, root address, SRV write,
-            // missing read and an older format which never carried this kind.
+            // missing read.
             for (at, value) in [(9, 2), (22, 255), (22, 5), (26, 0), (35, 7), (35, 4)] {
                 let mut bad = w.buf.clone();
                 bad[at] = value;
                 assert!(decode(&bad).is_err(), "byte {at}");
             }
+            for (component, access) in [(13, 5), (9, 1)] {
+                let mut bad = w.buf.clone();
+                bad[22] = component;
+                bad[35] = access;
+                bad[48] = 1; // Comparison requires a sampled float view.
+                assert!(decode(&bad).is_err());
+            }
+            let mut bad = w.buf.clone();
+            bad[9] = 1; // UAV
+            bad[35] = 67; // Atomic read/write on a float texture.
+            assert!(decode(&bad).is_err());
             w.buf[0] = DXIL_V2;
             w.buf.pop();
             assert!(decode(&w.buf).is_err());
