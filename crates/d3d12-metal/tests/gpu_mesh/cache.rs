@@ -18,10 +18,16 @@ fn native_mesh_cache_round_trip() {
         grid::conditionally_defined_outputs();
         grid::authored_primitive_ids_reach_the_pixel_stage();
         bindings::closed_list_checks_every_stage_before_each_submission();
+        bindings::primitive_layer_and_viewport_route_and_reach_the_pixel_stage();
         let stats = pipe.stats();
+        // Every supported fixture contributes a distinct original program.
+        // A grouped policy can put shared partners under additional keys.
+        const PROGRAMS: u64 = 20;
+        assert_eq!(stats.compile_failures, 0, "{stats:?}");
+        assert_eq!(stats.disk_errors, 0, "{stats:?}");
         if pipe.backend() == BackendKind::CacheOnly {
             assert_eq!(stats.compiles, 0, "{stats:?}");
-            assert!(stats.disk_hits >= 9, "{stats:?}");
+            assert!(stats.disk_hits >= PROGRAMS, "{stats:?}");
             let (a, m, p) = (signed(AS), signed(MS), signed(PS));
             let root = root_signature();
             let opts = CompileOptions::default();
@@ -41,7 +47,7 @@ fn native_mesh_cache_round_trip() {
             assert!(err.to_string().contains("cache miss"), "{err:?}");
             assert_eq!(pipe.stats().compiles, 0);
         } else {
-            assert!(stats.compiles >= 9, "{stats:?}");
+            assert!(stats.compiles >= PROGRAMS, "{stats:?}");
         }
         eprintln!("{} {:?} {stats:?}", pipe.policy().as_str(), pipe.backend());
         return;
