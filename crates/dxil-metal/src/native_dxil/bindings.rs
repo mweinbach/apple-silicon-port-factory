@@ -85,6 +85,7 @@ pub(super) struct Resource {
     /// an unbounded range from a finite range ending at UINT_MAX.
     pub upper: Option<u32>,
     pub kind: ResourceKind,
+    pub comparison_sampler: bool,
     pub name: String,
 }
 
@@ -149,6 +150,13 @@ pub struct ResourceAccess {
     /// True for texture loads and typed buffer loads. A size query alone
     /// does not require a read/write Metal texture.
     pub texel_load: bool,
+    /// On a sampler require a comparison filter and its exact predicate.
+    /// On an SRV require an identity-mapped Depth32Float view. The 24-byte
+    /// slot cannot prove either property. Check the actual view and state.
+    pub comparison: bool,
+    /// Explicit gradients cannot also apply a separate sampler LOD bias.
+    /// Check the final sampler slot with `check_descriptor` before submission.
+    pub zero_bias: bool,
 }
 
 impl ResourceAccess {
@@ -193,6 +201,8 @@ impl ResourceAccess {
             atomic: false,
             sampled: false,
             texel_load: false,
+            comparison: r.comparison_sampler,
+            zero_bias: false,
         }
     }
 
@@ -233,10 +243,13 @@ impl ResourceAccess {
     /// establish matching view type, format/stride, sampler support, lifetime
     /// and residency. Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
-        if self.atomic && self.kind.texture_component().is_some()
+        if self.atomic
+            && self.kind.texture_component().is_some()
             && *slot != crate::runtime::DescriptorTableEntry::NULL
         {
-            return Err(unsupported("atomic texture requires a live view, format and ShaderAtomic usage check"));
+            return Err(unsupported(
+                "atomic texture requires a live view, format and ShaderAtomic usage check",
+            ));
         }
         self.check_slot(slot)
     }
@@ -282,6 +295,9 @@ impl ResourceAccess {
                 slot.gpu_va == 0 && slot.texture_view_id != 0 && high == 0
             }
             ResourceKind::Sampler => {
+                if self.zero_bias && f32::from_bits(low) != 0.0 {
+                    return Err(unsupported("nonzero sampler bias with explicit gradients"));
+                }
                 slot.gpu_va != 0
                     && slot.texture_view_id == 0
                     && high == 0
@@ -297,11 +313,11 @@ impl ResourceAccess {
                     return Ok(());
                 }
                 slot.gpu_va != 0
-                    && slot.gpu_va % 4 == 0
+                    && slot.gpu_va.is_multiple_of(4)
                     && slot.texture_view_id == 0
                     && high == 0
                     && unit != 0
-                    && low % unit == 0
+                    && low.is_multiple_of(unit)
             }
         };
         if ok {
@@ -390,7 +406,8 @@ impl Plan {
                     size_bytes,
                     name: if table { String::new() } else { r.name.clone() },
                 });
-            plan.access.push(ResourceAccess::declared(r, binding, flags, count));
+            plan.access
+                .push(ResourceAccess::declared(r, binding, flags, count));
         }
         Ok(plan)
     }
@@ -525,10 +542,7 @@ pub(super) fn candidates(
     }
     if r.class == Class::Sampler {
         for (i, s) in rs.desc().static_samplers.iter().enumerate() {
-            if visible(s.visibility)
-                && s.register_space == r.space
-                && contains(s.shader_register)
-            {
+            if visible(s.visibility) && s.register_space == r.space && contains(s.shader_register) {
                 singleton()?;
                 if s.flags != 0 {
                     return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));

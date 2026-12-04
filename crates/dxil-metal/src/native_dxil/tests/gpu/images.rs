@@ -38,7 +38,7 @@ pub(super) fn plane(t: &Texture, z: usize, mip: usize) -> (MTLRegion, usize) {
     }
 }
 
-fn put(t: &Texture, z: usize, mip: usize, data: &[[u32; 4]]) {
+pub(super) fn put(t: &Texture, z: usize, mip: usize, data: &[[u32; 4]]) {
     let (r, slice) = plane(t, z, mip);
     let n = r.size.width * r.size.height;
     assert_eq!(data.len(), n);
@@ -55,7 +55,7 @@ fn put(t: &Texture, z: usize, mip: usize, data: &[[u32; 4]]) {
     }
 }
 
-fn get(t: &Texture, z: usize) -> Vec<[u32; 4]> {
+pub(super) fn get(t: &Texture, z: usize) -> Vec<[u32; 4]> {
     let (r, slice) = plane(t, z, 0);
     let n = r.size.width * r.size.height;
     let mut data = vec![[0; 4]; n];
@@ -226,5 +226,244 @@ pub(super) fn cubes(g: &Gpu, reference: bool) {
         let report = g.buffer(&[0xcd; 6 * 32]);
         dispatch(g, &k, &rs, &[&single, &cubes], &report, 0., [1, 1, 1]);
         assert_eq!(read(&report), expected);
+    }
+}
+
+/// A bound R32 view supplies alpha one even on an out-of-bounds fetch.
+/// An unbound view returns all zeros. Invalid mip queries retain the level
+/// count but lose all three dimensions (D3D11.3 §22.4.6 and §22.4.14).
+pub(super) fn bounds(g: &Gpu) {
+    let rs = guard_root();
+    let l = rs.layout();
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(MTLTextureType::Type2DArray);
+    d.setPixelFormat(MTLPixelFormat::R32Uint);
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    unsafe {
+        d.setWidth(2);
+        d.setArrayLength(2);
+    }
+    let src = g.device.newTextureWithDescriptor(&d).unwrap();
+    for z in 0..2 {
+        let words = [0x70u32 + z as u32, 0x91];
+        // One complete 2 x 1 R32 slice from two words.
+        unsafe {
+            src.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region(2, 1),
+                0,
+                z,
+                NonNull::new(words.as_ptr().cast_mut().cast()).unwrap(),
+                8,
+                8,
+            );
+        }
+    }
+    for k in g.kernels(include_bytes!("../../fixtures/bounds.dxil"), &rs, false) {
+        for bound in [true, false] {
+            let report = g.buffer(&[0xcd; 17 * 16]);
+            let slot = if bound {
+                Slot::texture(rid(src.gpuResourceID()), 0., 0)
+            } else {
+                Slot::NULL
+            };
+            let table = g.table(&[slot, Slot::buffer(report.gpuAddress(), 16 * 16)]);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&report, &table], &[&src], [1, 1, 1]);
+            let mut expected = vec![];
+            for lane in 0..8 {
+                if !bound {
+                    expected.extend([0; 8]);
+                    continue;
+                }
+                expected.extend([if lane == 0 { 0x71 } else { 0 }, 0, 0, 1]);
+                expected.extend(if (1..=3).contains(&lane) {
+                    [0, 0, 0, 1]
+                } else {
+                    [2, 1, 2, 1]
+                });
+            }
+            expected.extend([0xcdcdcdcd; 4]);
+            assert_eq!(read(&report), expected, "bound={bound}");
+        }
+    }
+}
+
+pub(super) fn gradients(g: &Gpu, reference: bool) {
+    let rs = image_root(1);
+    let single = image(g, MTLTextureType::Type2D, false, 2);
+    let layers = image(g, MTLTextureType::Type2DArray, false, 2);
+    let at = |layer: usize, level: usize, x: usize, y: usize| {
+        color(100 * layer + 20 * level + 4 * y + x)
+    };
+    for (t, count, base) in [(&single, 1, 0), (&layers, 3, 1)] {
+        for layer in 0..count {
+            for level in 0..2 {
+                let width = 4 >> level;
+                let plane = (0..width * (2 >> level))
+                    .map(|i| at(base + layer, level, i % width, i / width))
+                    .collect::<Vec<_>>();
+                put(t, layer, level, &plane);
+            }
+        }
+    }
+    let mut expected = vec![];
+    for y in 0..2 {
+        for x in 0..4 {
+            let level = x & 1;
+            let a = at(0, level, x >> level, y >> level);
+            let layer = 1 + [0, 0, 2, 2][x];
+            let b = at(layer, y, ((x >> y) + 1).min((4 >> y) - 1), 0);
+            expected.extend([a[0], a[1], b[2], b[3]]);
+        }
+    }
+    expected.extend([0xcdcdcdcd; 4]);
+    for k in g.kernels(GRADIENTS, &rs, reference) {
+        let report = g.buffer(&[0xcd; 9 * 16]);
+        dispatch(g, &k, &rs, &[&single, &layers], &report, 0., [1; 3]);
+        assert_eq!(read(&report), expected);
+    }
+}
+
+fn depth(layer: usize, mip: usize, x: usize, y: usize) -> f32 {
+    // Constant level one isolates bias from the footprint of linear filtering.
+    if mip == 1 {
+        return if layer.is_multiple_of(2) { 0. } else { 1. };
+    }
+    ((x + 2 * y + layer) % 4) as f32 * 0.25
+}
+
+fn depth_image(g: &Gpu, array: bool) -> Texture {
+    let count = if array { 3 } else { 1 };
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(if array {
+        MTLTextureType::Type2DArray
+    } else {
+        MTLTextureType::Type2D
+    });
+    d.setPixelFormat(MTLPixelFormat::Depth32Float);
+    d.setStorageMode(MTLStorageMode::Private);
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    unsafe {
+        d.setWidth(4);
+        d.setHeight(2);
+        d.setArrayLength(count);
+        d.setMipmapLevelCount(2);
+    }
+    let t = g.device.newTextureWithDescriptor(&d).unwrap();
+    // Two padded 256-byte rows for each slice and mip.
+    let mut data = vec![0u32; count * 2 * 128];
+    for layer in 0..count {
+        for mip in 0..2 {
+            for y in 0..(2 >> mip) {
+                for x in 0..(4 >> mip) {
+                    data[(layer * 2 + mip) * 128 + y * 64 + x] = depth(layer, mip, x, y).to_bits();
+                }
+            }
+        }
+    }
+    let src = g.buffer(&bytes(&data));
+    g.submit([&src], || {}, &[&t], |enc| {
+        for layer in 0..count {
+            for mip in 0..2 {
+                let r = region(4 >> mip, 2 >> mip);
+                // Copy only the valid rectangle. Both allocations stay
+                // resident until the completion event.
+                unsafe {
+                    enc.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &src, (layer * 2 + mip) * 512, 256, 0, r.size, &t, layer, mip, r.origin,
+                    );
+                }
+            }
+        }
+    });
+    t
+}
+
+pub(super) fn comparison(g: &Gpu, reference: bool) {
+    let rs = image_root_with_samplers(1, 2);
+    let l = rs.layout();
+    let single = depth_image(g, false);
+    let layers = depth_image(g, true);
+    for k in g.kernels(COMPARE, &rs, reference) {
+        for reverse in [false, true] {
+            let d = MTLSamplerDescriptor::new();
+            d.setSupportArgumentBuffers(true);
+            d.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            d.setMagFilter(MTLSamplerMinMagFilter::Linear);
+            d.setMipFilter(MTLSamplerMipFilter::Nearest);
+            d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            let ordinary = g.device.newSamplerStateWithDescriptor(&d).unwrap();
+            d.setCompareFunction(if reverse {
+                MTLCompareFunction::Greater
+            } else {
+                MTLCompareFunction::LessEqual
+            });
+            let sampler = g.device.newSamplerStateWithDescriptor(&d).unwrap();
+            for (mip, bound) in [(0, true), (1, true), (0, false)] {
+                // The default reference does not apply separate sampler bias
+                // or guarantee zero dimensions for a null view.
+                if k.reference && (mip != 0 || !bound) {
+                    continue;
+                }
+                let report = g.buffer(&[0xcd; 17 * 16]);
+                let samplers = g.table(&[
+                    Slot::sampler(rid(sampler.gpuResourceID()), mip as f32),
+                    Slot::sampler(rid(ordinary.gpuResourceID()), 0.),
+                ]);
+                let slot = |t: &Texture| {
+                    if bound {
+                        Slot::texture(rid(t.gpuResourceID()), 0., 0)
+                    } else {
+                        Slot::NULL
+                    }
+                };
+                let resources = g.table(&[
+                    slot(&single),
+                    slot(&layers),
+                    Slot::buffer(report.gpuAddress(), 16 * 16),
+                ]);
+                let mut root = l.new_argument_buffer();
+                root.set_descriptor_table(l, 0, resources.gpuAddress());
+                root.set_descriptor_table(l, 1, samplers.gpuAddress());
+                g.dispatch(
+                    &k,
+                    &root.bytes,
+                    &[&resources, &samplers, &report],
+                    &[&single, &layers],
+                    [1; 3],
+                );
+                let mut expected = vec![];
+                for y in 0..2 {
+                    let threshold = (y + 1) as f32 * 0.25;
+                    let cmp = |layer, x| {
+                        let pass = threshold <= depth(layer, mip, x, y);
+                        u32::from(pass != reverse) as f32
+                    };
+                    for x in 0usize..4 {
+                        let layer = [0, 0, 2, 2][x];
+                        let a = cmp(0, x);
+                        let b = (a + cmp(0, (x + 1).min(3))) * 0.5;
+                        let c = cmp(layer, x.saturating_sub(1));
+                        let result = if bound { [a, b, c, 50.] } else { [0.; 4] };
+                        expected.extend(result.map(f32::to_bits));
+                        let values = if bound {
+                            [depth(0, 0, x, y), depth(1, 0, x, y), depth(1, 1, x, y), 0.]
+                        } else {
+                            [0.; 4]
+                        };
+                        expected.extend(values.map(f32::to_bits));
+                    }
+                }
+                expected.extend([0xcdcdcdcd; 4]);
+                assert_eq!(
+                    read(&report),
+                    expected,
+                    "comparison mip={mip} bound={bound} reverse={reverse}"
+                );
+            }
+        }
     }
 }
