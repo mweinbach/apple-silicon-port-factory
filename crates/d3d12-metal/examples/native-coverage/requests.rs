@@ -187,7 +187,7 @@ impl Cache {
         row: &mut Recipe,
         recipe: &PsoRecipe,
         blobs: &Blobs,
-        validator: &Validator,
+        validator: &mut Validator,
     ) -> Result<(), Blocker> {
         row.kind = recipe.kind_name();
         row.policy_key = policy_key(recipe);
@@ -214,7 +214,7 @@ impl Cache {
             // The adapter checks every root and library, retaining the graph
             // and any available profiles even when an individual blob is bad.
             row.renderer_recipe_key = Some(row.portable_recipe_key);
-            return crate::ray::inspect(row, state, blobs);
+            return crate::ray::inspect(row, state, blobs, validator);
         }
         let Some((rs_hash, slots)) = slots(recipe) else {
             verified?;
@@ -295,7 +295,7 @@ pub fn inspect(input: Input, requested: Phase, mixed: Result<Option<String>, Str
         Ok(fp) => report.mixed_compiler = fp,
         Err(e) => report.setup_errors.push(e),
     }
-    let validator = Validator::new(&mut report);
+    let mut validator = Validator::new(&mut report);
     let mut cache = Cache::default();
     let total = input.frames.len();
     let mut progress = Instant::now();
@@ -309,7 +309,7 @@ pub fn inspect(input: Input, requested: Phase, mixed: Result<Option<String>, Str
         }
         let mut row = Recipe::new(key, wire);
         row.blocker = recipe
-            .and_then(|r| cache.inspect(&mut row, &r, &input.blobs, &validator))
+            .and_then(|r| cache.inspect(&mut row, &r, &input.blobs, &mut validator))
             .err();
         report.recipes.push(row);
     }

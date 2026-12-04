@@ -59,17 +59,25 @@ fn mixed_identity() -> Result<String, String> {
     }
     let fp = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
     let fp = fp.trim();
-    if CompilerPolicy::from_namespace(fp) != Some(CompilerPolicy::PreferNative)
-        || !fp.starts_with("pf2-mixed-")
-    {
+    if CompilerPolicy::from_namespace(fp) != Some(CompilerPolicy::PreferNative) {
         return Err("expected the unfiltered mixed compiler identity".into());
     }
     Ok(fp.into())
 }
 
+fn require_build_mode() -> Result<(), String> {
+    if BackendKind::from_env() == Some(BackendKind::CacheOnly) {
+        return Err(
+            "build validation and mixed fingerprinting are disabled in cache-only mode".into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<u8, String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == "--print-mixed-identity" {
+        require_build_mode()?;
         if env::var_os("PORT_SHADER_SELECTION").is_some() {
             return Err("mixed identity requires no selection".into());
         }
@@ -107,11 +115,7 @@ pub fn run() -> Result<u8, String> {
         }
     }
     if requested >= Phase::Metallib || mixed {
-        if BackendKind::from_env() == Some(BackendKind::CacheOnly) {
-            return Err(
-                "build validation and mixed fingerprinting are disabled in cache-only mode".into(),
-            );
-        }
+        require_build_mode()?;
         let mut command = isolated_command(&env::current_exe().map_err(|e| e.to_string())?);
         if command
             .get_envs()

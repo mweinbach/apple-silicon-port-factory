@@ -86,8 +86,43 @@ fn geometry(c: &Capture) -> PsoRecipe {
     }
 }
 
+fn tessellation(c: &Capture, geometry: bool) -> PsoRecipe {
+    let vs = include_bytes!("../../../tests/fixtures/tess_tri.vs.dxil");
+    PsoRecipe::Tessellation {
+        rs_hash: c.put(&RootSignatureDesc::from_blob(vs).unwrap().to_rts0()),
+        vs_hash: c.signed(vs),
+        hs_hash: c.signed(include_bytes!("../../../tests/fixtures/tess_tri.hs.dxil")),
+        ds_hash: c.signed(include_bytes!("../../../tests/fixtures/tess_tri.ds.dxil")),
+        gs_hash: geometry.then(|| {
+            c.signed(include_bytes!(
+                "../../../tests/fixtures/tess_swizzle.gs.dxil"
+            ))
+        }),
+        ps_hash: Some(c.signed(include_bytes!("../../../tests/fixtures/tess_color.ps.dxil"))),
+        blend: blend(),
+        sample_mask: u32::MAX,
+        input_layout: vec![
+            element("POSITION", 2, 0, 0, 0),
+            element("COLOR", 2, 0, 16, 0),
+        ],
+        strip_cut: 0,
+        topology_type: topology_type::PATCH,
+        rtv_formats: vec![28],
+        dsv_format: 0,
+        sample_count: 1,
+        immut_opt: true,
+        pso_opt_v2: true,
+    }
+}
+
 pub fn recipes(c: &Capture) -> Vec<PsoRecipe> {
-    vec![mesh(c, false), mesh(c, true), geometry(c)]
+    vec![
+        mesh(c, false),
+        mesh(c, true),
+        geometry(c),
+        tessellation(c, false),
+        tessellation(c, true),
+    ]
 }
 
 #[test]
@@ -158,9 +193,77 @@ fn mixed_geometry_identity_includes_both_renderer_abis_and_the_compiler() {
         assert_eq!(row.mixed_group_key, Some(Key(expected)));
         for (stage, v) in row.stages.iter().zip(variants.iter()) {
             assert_eq!(stage.request_key, Some(Key(v.native().cache_key(""))));
+            assert_eq!(
+                stage.reference_request_key,
+                Some(Key(v.reference.cache_key("")))
+            );
+            assert_eq!(
+                stage.mixed_stage_key,
+                Some(Key(dxil_metal::cache::group_stage_key(
+                    expected,
+                    v.reference.cache_key(&fp)
+                )))
+            );
         }
         keys.push(expected);
     }
     assert_ne!(keys[0], keys[1]);
     assert_eq!(c.report().recipes[0].mixed_group_key, None);
+}
+
+#[test]
+fn mixed_lookup_preserves_distinct_tessellation_inputs_and_normalizes_icb() {
+    let c = Capture::new();
+    let amplified = mesh(&c, true);
+    let mut direct = amplified.clone();
+    let PsoRecipe::Mesh { with_icb, .. } = &mut direct else {
+        unreachable!()
+    };
+    *with_icb = false;
+    let records = [
+        c.compute(false),
+        c.render(false, false),
+        c.render(true, false),
+        direct,
+        amplified,
+        tessellation(&c, false),
+        tessellation(&c, true),
+    ];
+    c.write(&records.iter().map(frame).collect::<Vec<_>>());
+    let fp = format!("pf2-mixed-{:032x}", 1);
+    let report = inspect(Input::load(&c.0).unwrap(), Phase::Translate, Ok(Some(fp)));
+    assert_eq!(report.exit_code(true), 0);
+    let mut groups = std::collections::BTreeMap::new();
+    for row in &report.recipes {
+        let group = row.mixed_group_key.unwrap();
+        let stages: Vec<Key> = row
+            .stages
+            .iter()
+            .map(|s| s.mixed_stage_key.unwrap())
+            .collect();
+        let recipe = row.renderer_recipe_key.unwrap();
+        if row.kind == "compute" {
+            assert_eq!(group, recipe);
+        }
+        if row.kind == "tessellation" {
+            assert_ne!(
+                row.stages[0].request_key,
+                row.stages[0].reference_request_key
+            );
+        }
+        let identity = (group, stages);
+        assert_eq!(
+            groups.entry(recipe).or_insert_with(|| identity.clone()),
+            &identity
+        );
+    }
+    assert_eq!(groups.len(), 5);
+    assert_eq!(
+        groups
+            .values()
+            .map(|v| v.0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
 }

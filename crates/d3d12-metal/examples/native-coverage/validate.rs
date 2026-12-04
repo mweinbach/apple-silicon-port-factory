@@ -23,6 +23,7 @@ pub struct DeviceVariant {
     pub device_key: Key,
     pub icb: bool,
     pub outcome: &'static str,
+    pub evidence: &'static str,
 }
 
 pub struct Validator {
@@ -30,6 +31,7 @@ pub struct Validator {
     pipeline: Option<&'static ShaderPipeline>,
     device_ready: bool,
     mixed: Option<String>,
+    direct: Vec<DeviceVariant>,
 }
 
 fn strict_pipeline() -> Result<&'static ShaderPipeline, String> {
@@ -83,6 +85,7 @@ impl Validator {
             pipeline,
             device_ready: report.device.is_some(),
             mixed: report.mixed_compiler.clone(),
+            direct: vec![],
         }
     }
 
@@ -104,28 +107,16 @@ impl Validator {
                 "missing renderer identity",
             )
         })?;
-        if let Some(fp) = &self.mixed {
-            row.mixed_group_key = group.mixed_group_key(rs, key, fp)?;
-        }
+        group.lookup_keys(rs, key, self.mixed.as_deref(), requests, row)?;
         group
             .preflight()
             .map_err(|e| Blocker::compiler(Phase::Preflight, e))?;
         if let Some(b) = row.first_failure() {
             return Err(b);
         }
-        row.translation = Check::Passed;
-        if self.requested < Phase::Metallib {
+        let Some(p) = self.begin_build(row)? else {
             return Ok(());
-        }
-
-        let p = self.pipeline.ok_or_else(|| {
-            Blocker::new(
-                Category::Error,
-                Phase::Metallib,
-                "strict compiler unavailable (see setup_errors)",
-            )
-        })?;
-        row.metallib = Check::Failed;
+        };
         let shaders = group.build(p, key, requests, rs)?;
         if shaders.len() != requests.len() || shaders.len() != row.stages.len() {
             return Err(Blocker::new(
@@ -138,6 +129,8 @@ impl Validator {
             if !shader.producer.is_native()
                 || Some(shader.producer.as_str()) != info.producer
                 || Some(shader.stage) != req.expected_stage
+                || shader.reflection.stage != shader.stage
+                || shader.reflection.function_name != shader.function_name
                 || Some(shader.function_name.as_str()) != info.metal_entry.as_deref()
                 || shader.key != req.cache_key(p.converter_fingerprint())
                 || !shader.metallib.starts_with(b"MTLB")
@@ -152,18 +145,70 @@ impl Validator {
             info.artifact_key = Some(Key(shader.key));
             info.metallib_hash = Some(Key(hash128(&shader.metallib)));
         }
-        row.metallib = Check::Passed;
-        if self.requested != Phase::Link {
+        if !self.begin_link(row)? {
             return Ok(());
-        }
-        if !self.device_ready {
-            return Err(link_error("device unavailable (see setup_errors)"));
         }
 
         // Only warm in-memory entries from this invocation may reach the PSO.
         // A different request, generated helper or eviction must fail closed.
-        row.linked_pso = Check::Failed;
         objc2::rc::autoreleasepool(|_| run_cache_only(|| group.link(rs.clone(), &row.stages)))?;
+        row.linked_pso = Check::Passed;
+        Ok(())
+    }
+
+    pub fn begin_build(
+        &self,
+        row: &mut Recipe,
+    ) -> Result<Option<&'static ShaderPipeline>, Blocker> {
+        row.translation = Check::Passed;
+        if self.requested < Phase::Metallib {
+            return Ok(None);
+        }
+        let p = self.pipeline.ok_or_else(|| {
+            Blocker::new(
+                Category::Error,
+                Phase::Metallib,
+                "strict compiler unavailable (see setup_errors)",
+            )
+        })?;
+        row.metallib = Check::Failed;
+        Ok(Some(p))
+    }
+
+    pub fn begin_link(&self, row: &mut Recipe) -> Result<bool, Blocker> {
+        row.metallib = Check::Passed;
+        if self.requested != Phase::Link {
+            return Ok(false);
+        }
+        if !self.device_ready {
+            return Err(link_error("device unavailable (see setup_errors)"));
+        }
+        row.linked_pso = Check::Failed;
+        Ok(true)
+    }
+
+    pub fn record_state_build(
+        &mut self,
+        row: &mut Recipe,
+        key: Key,
+        before: dxil_metal::pso_cache::PipelineCacheStats,
+        after: dxil_metal::pso_cache::PipelineCacheStats,
+    ) -> Result<(), Blocker> {
+        if after.compiles != before.compiles + 1
+            || after.archive_hits != before.archive_hits
+            || after.memory_hits != before.memory_hits
+            || after.failures != before.failures
+        {
+            return Err(link_error("expected one isolated device pipeline build"));
+        }
+        row.required_icb_states = vec![false];
+        self.direct.push(DeviceVariant {
+            portable_recipe_key: row.portable_recipe_key,
+            device_key: key,
+            icb: false,
+            outcome: lifecycle::CacheOutcomeKind::Compiled.as_str(),
+            evidence: "state_object_and_device_build_counter",
+        });
         row.linked_pso = Check::Passed;
         Ok(())
     }
@@ -182,6 +227,7 @@ impl Validator {
         if !self.device_ready {
             return;
         }
+        report.device_variants = self.direct;
         let snapshot = lifecycle::take_window_snapshot().unwrap_or_else(|| {
             report
                 .setup_errors
@@ -201,6 +247,7 @@ impl Validator {
                     device_key: Key(device),
                     icb: c.variant.icb_enabled,
                     outcome: e.outcome.as_str(),
+                    evidence: "renderer_lifecycle",
                 });
             } else {
                 report
@@ -222,9 +269,18 @@ pub fn verify_device_keys(report: &mut Report) {
             compiled.insert(v.device_key);
         }
         if compiled.contains(&v.device_key)
-            && v.outcome != lifecycle::CacheOutcomeKind::ArchiveHit.as_str()
+            && [
+                lifecycle::CacheOutcomeKind::Compiled,
+                lifecycle::CacheOutcomeKind::MemoryHit,
+                lifecycle::CacheOutcomeKind::InFlightWaitHit,
+            ]
+            .iter()
+            .any(|kind| v.outcome == kind.as_str())
         {
-            variants.insert((v.portable_recipe_key, v.icb), v.device_key);
+            variants
+                .entry((v.portable_recipe_key, v.icb))
+                .or_insert_with(BTreeSet::new)
+                .insert(v.device_key);
         }
     }
     for r in &mut report.recipes {
@@ -234,12 +290,19 @@ pub fn verify_device_keys(report: &mut Report) {
         r.device_keys = r
             .required_icb_states
             .iter()
-            .filter_map(|&icb| variants.get(&(r.renderer_recipe_key?, icb)).copied())
+            .filter_map(|&icb| {
+                let keys = variants.get(&(r.renderer_recipe_key?, icb))?;
+                if keys.len() == 1 {
+                    keys.first().copied()
+                } else {
+                    None
+                }
+            })
             .collect();
         if r.device_keys.is_empty() || r.device_keys.len() != r.required_icb_states.len() {
             r.linked_pso = Check::Failed;
             r.blocker = Some(link_error(
-                "missing in-run build for a required device variant",
+                "missing or ambiguous in-run build for a required device variant",
             ));
         }
     }
@@ -260,6 +323,9 @@ pub fn check_linked<'a>(
             .ok_or_else(|| link_error("renderer skipped a recorded stage"))?;
         if !a.producer.is_native()
             || Some(a.producer.as_str()) != s.producer
+            || Some(a.stage) != s.expected_stage
+            || a.reflection.stage != a.stage
+            || a.reflection.function_name != a.function_name
             || Some(Key(a.key)) != s.artifact_key
             || Some(Key(hash128(&a.metallib))) != s.metallib_hash
             || Some(a.function_name.as_str()) != s.metal_entry.as_deref()
@@ -293,6 +359,7 @@ pub fn translate(req: &CompileRequest<'_>, info: &mut Stage) -> Result<(), Block
             "expected original-format native MSL for requested stage",
         ));
     }
+    info.expected_stage = Some(t.reflection.stage);
     info.source_entry = Some(t.source_entry);
     info.producer = Some(t.producer.as_str());
     info.metal_entry = Some(t.reflection.function_name);

@@ -1035,7 +1035,8 @@ impl GraphicsPipeline {
         Ok(prepared.key(blend, d, immut_opt, pso_opt_v2))
     }
 
-    pub(crate) fn new_tessellation_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_tessellation_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,

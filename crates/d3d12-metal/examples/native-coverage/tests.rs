@@ -452,6 +452,7 @@ fn missing_icb_archive_and_unproven_memory_hits_do_not_count() {
             device_key: Key(1),
             icb: false,
             outcome: "compiled",
+            evidence: "renderer_lifecycle",
         });
         if let Some(outcome) = extra {
             r.device_variants.push(DeviceVariant {
@@ -459,6 +460,7 @@ fn missing_icb_archive_and_unproven_memory_hits_do_not_count() {
                 device_key: Key(2),
                 icb: true,
                 outcome,
+                evidence: "renderer_lifecycle",
             });
         }
         verify_device_keys(&mut r);
@@ -547,6 +549,7 @@ fn strict_native_device_link() {
         frame(&c.render(false, true)),
     ];
     records.extend(advanced::recipes(&c).iter().map(frame));
+    records.push(frame(&ray::linked(&c)));
     c.write(&records);
     let r = inspect(Input::load(&c.0).unwrap(), Phase::Link, Ok(None));
     r.print();
@@ -606,5 +609,9 @@ fn strict_native_device_link() {
     assert!(check_linked(stages, []).is_err());
     let mut wrong = (*shader).clone();
     wrong.producer = ShaderProducer::Msc;
+    assert!(check_linked(stages, [&wrong]).is_err());
+    let mut wrong = (*shader).clone();
+    wrong.stage = ShaderStage::Vertex;
+    wrong.reflection.stage = ShaderStage::Vertex;
     assert!(check_linked(stages, [&wrong]).is_err());
 }
