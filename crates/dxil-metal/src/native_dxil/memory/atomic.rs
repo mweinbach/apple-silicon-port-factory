@@ -233,9 +233,14 @@ inline void pf_atomic_store(device uint* p, ulong size, ulong offset, uint bits)
 }
 "#;
 
-pub(in super::super) fn may_alias(plan: &Plan, r: &ResourceAccess) -> bool {
-    let buffer = |k| matches!(k, Kind::Raw | Kind::Structured { .. });
-    buffer(r.kind) && plan.access.iter().any(|a| a.atomic && buffer(a.kind))
+pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) -> bool {
+    let buffer = |k| {
+        matches!(
+            k,
+            Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { component: 4 | 5 }
+        )
+    };
+    buffer(r.kind) && stage.iter().any(|a| a.atomic && buffer(a.kind))
 }
 
 pub(in crate::native_dxil) struct Interlocked {
@@ -294,6 +299,7 @@ pub(in super::super) fn verify(
     let a = Interlocked::decode(ir, i, opcode)?;
     let count = match r.kind {
         Kind::Raw => 1,
+        Kind::TypedBuffer { component: 4 | 5 } => 1,
         Kind::Structured { stride } if stride >= 4 && stride % 4 == 0 => 2,
         k if k.texture_component().is_some() => texture::check(r, a.op)?,
         kind => return Err(unsupported(format!("atomic UAV view {kind:?}"))),
@@ -344,6 +350,9 @@ pub(in super::super) fn emit(
     buffer(s, r)?;
     match r.kind {
         Kind::Raw => writeln!(s, "    ulong offset = ulong({index});").unwrap(),
+        Kind::TypedBuffer { component } => {
+            super::super::typed_buffer::atomic::offset(s, component, &index)?;
+        }
         Kind::Structured { stride } => {
             let field = value(ir, a.coordinates[1])?;
             writeln!(

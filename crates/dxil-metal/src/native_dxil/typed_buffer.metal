@@ -113,7 +113,7 @@ inline vec<T, 4> load(constant Slot<T, A>& v, uint index) {
         if (offset < n && index < n - offset) return v.tex.read(index + offset);
         // D3D supplies format defaults on a miss, even with an SRV mapping.
         // A mapped Metal texture would apply its mapping to the defaults too.
-        uint storage = mapping(v.meta);
+        uint storage = mapping(v.meta) & 63u;
         if (storage != 0u) return decode(storage, nullptr, stride(storage), T(0));
         return v.tex.read(n);
     }

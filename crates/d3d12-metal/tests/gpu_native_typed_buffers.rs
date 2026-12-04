@@ -23,6 +23,8 @@ use dxil_metal::{
 use objc2_metal::MTLDevice;
 use std::{env, fs, path::Path, process::Command, sync::Arc};
 
+#[path = "native_typed/atomics.rs"]
+mod atomics;
 #[path = "native_typed/captured.rs"]
 mod captured;
 #[path = "native_typed/vectors.rs"]
@@ -41,6 +43,10 @@ const STORE_FLOAT: &[u8] =
     include_bytes!("../../dxil-metal/src/native_dxil/fixtures/typed_store_float.dxil");
 const GUARD: u8 = 0xa5;
 const REPORT_BYTES: usize = 8 * 40;
+
+fn strict_msc() -> bool {
+    env::var("PORT_TEST_STRICT_TYPED_MSC").as_deref() == Ok("1")
+}
 
 fn signature() -> Arc<RootSignature> {
     let param = |kind| RootParameter {
@@ -108,6 +114,15 @@ fn bytes(r: &mut Resource, offset: usize, len: usize) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(r.cpu_ptr().unwrap().add(offset), len) }
 }
 
+fn slot(e: views::Entry) -> Entry {
+    let word = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+    Entry {
+        gpu_va: word(0),
+        texture_view_id: word(8),
+        metadata: word(16),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct View {
     dxgi: u32,
@@ -155,12 +170,7 @@ impl View {
             d[8..12].copy_from_slice(&(0x1000 | self.map).to_le_bytes());
             views::srv_entry(Some(r), Some(&d)).unwrap()
         };
-        let word = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
-        Entry {
-            gpu_va: word(0),
-            texture_view_id: word(8),
-            metadata: word(16),
-        }
+        slot(e)
     }
 }
 
@@ -204,16 +214,28 @@ impl Gpu {
     }
 
     fn run(&self, src: Entry, dst: Entry, first: u32) -> [[u32; 10]; 8] {
+        let data = self.dispatch(Some(src), dst, first, REPORT_BYTES);
+        std::array::from_fn(|i| data[10 * i..10 * i + 10].try_into().unwrap())
+    }
+
+    fn dispatch(&self, src: Option<Entry>, dst: Entry, first: u32, len: usize) -> Vec<u32> {
         for (slot, class, entry) in [
             (2, DescriptorRangeType::Srv, src),
-            (5, DescriptorRangeType::Uav, dst),
+            (5, DescriptorRangeType::Uav, Some(dst)),
         ] {
-            self.access
+            let access = self
+                .access
                 .iter()
-                .find(|a| a.space == 1 && a.class == class)
-                .unwrap()
-                .check_descriptor(&entry)
-                .unwrap();
+                .filter(|a| a.space == 1 && a.class == class);
+            let Some(entry) = entry else {
+                assert_eq!(access.count(), 0);
+                continue;
+            };
+            assert!(access.clone().next().is_some());
+            for a in access {
+                assert_eq!(a.descriptor_range(6).unwrap(), slot as u32..slot as u32 + 1);
+                a.check_descriptor(&entry).unwrap();
+            }
             // The heap has six 24-byte slots and is idle between submissions.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -224,8 +246,8 @@ impl Gpu {
             };
         }
         descriptor::bump_desc_heap_gen();
-        let mut report = buffer(REPORT_BYTES + 16);
-        bytes(&mut report, 0, REPORT_BYTES + 16).fill(GUARD);
+        let mut report = buffer(len + 16);
+        bytes(&mut report, 0, len + 16).fill(GUARD);
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
         let mut list = CommandList::new(ListType::Direct).unwrap();
         list.begin(&alloc).unwrap();
@@ -242,14 +264,11 @@ impl Gpu {
         self.queue.submit(&[&list.cb]);
         self.queue.wait_idle();
         alloc.reset();
-        assert_eq!(bytes(&mut report, REPORT_BYTES, 16), &[GUARD; 16]);
-        let data = bytes(&mut report, 0, REPORT_BYTES);
-        std::array::from_fn(|i| {
-            std::array::from_fn(|j| {
-                let p = i * 40 + j * 4;
-                u32::from_le_bytes(data[p..p + 4].try_into().unwrap())
-            })
-        })
+        assert_eq!(bytes(&mut report, len, 16), &[GUARD; 16]);
+        bytes(&mut report, 0, len)
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect()
     }
 }
 
@@ -289,6 +308,7 @@ fn dispatch(file: &Path) {
         _ => unreachable!(),
     };
     let mut output = vectors::exercise(producer);
+    output.extend(atomics::exercise(producer));
     if let Some(dirs) = env::var_os("PORT_TYPED_BUFFER_CASES") {
         for dir in env::split_paths(&dirs) {
             output.extend(captured::dispatch_case(&dir, producer));
