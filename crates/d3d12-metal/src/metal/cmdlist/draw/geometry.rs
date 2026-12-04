@@ -38,8 +38,14 @@ pub(super) fn grid(
     instances: u32,
     indexed: Option<(u16, u64)>,
 ) -> Result<Grid, String> {
-    let primitive_topology = ir_primitive_type(topology)
-        .ok_or_else(|| format!("unsupported geometry-shader topology {topology}"))?;
+    // Native tag 8 is private to object.metal. The converter runtime has no
+    // triangle strip with adjacency tag.
+    let primitive_topology = if emu.native_fetch.is_some() && topology == d3d::TRIANGLESTRIP_ADJ {
+        8
+    } else {
+        ir_primitive_type(topology)
+            .ok_or_else(|| format!("unsupported geometry-shader topology {topology}"))?
+    };
     let (vertices, overlap, primitive) = match primitive_topology {
         0 => (1, 0, 1),
         1 => (2, 0, 2),
@@ -49,6 +55,7 @@ pub(super) fn grid(
         5 => (4, 0, 6),
         6 => (6, 0, 7),
         7 => (4, 3, 6),
+        8 => (6, 4, 7),
         _ => {
             return Err(format!(
                 "invalid geometry runtime primitive {primitive_topology}"
@@ -127,6 +134,8 @@ impl Grid {
     fn indirect_stride(&self) -> u32 {
         if self.native_cut != Some(0) || matches!(self.info.primitive_topology, 2 | 4 | 7) {
             1
+        } else if self.info.primitive_topology == 8 {
+            2
         } else {
             self.info.threads_per_patch.into()
         }

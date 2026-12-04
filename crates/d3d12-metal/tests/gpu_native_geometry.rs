@@ -129,15 +129,80 @@ fn upload(bytes: &[u8]) -> Resource {
     r
 }
 
-fn run(f: impl FnOnce(&mut CommandList)) {
+fn frame(
+    label: &str,
+    draw: impl FnOnce(&mut CommandList),
+    before_submit: impl FnOnce(&Queue, &CommandList),
+    expected: impl Fn(u32, u32) -> [u8; 4],
+) {
+    let rt = resource(
+        ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: u64::from(N),
+            Height: N,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Format: 28,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        heap_type::DEFAULT,
+    );
+    let rb = buffer((N * PITCH) as usize, heap_type::READBACK);
     let q = Queue::new(ListType::Direct, "geometry").unwrap();
     let a = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(&a).unwrap();
-    f(&mut l);
+    let rtv = TargetView::rtv(&rt, None).unwrap();
+    unsafe { l.clear_rtv(&rtv, [0.0; 4], &[]).unwrap() };
+    l.set_render_targets(vec![rtv], None);
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.,
+        originY: 0.,
+        width: N.into(),
+        height: N.into(),
+        znear: 0.,
+        zfar: 1.,
+    }]);
+    l.set_scissors(vec![Rect {
+        left: 0,
+        top: 0,
+        right: N as i32,
+        bottom: N as i32,
+    }]);
+    draw(&mut l);
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: 28,
+        width: N,
+        height: N,
+        depth: 1,
+        row_pitch: PITCH,
+        _pad: 0,
+    };
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb, fp),
+        [0; 3],
+        CopyLoc::Subresource(&rt, 0),
+        None,
+    )
+    .unwrap();
     l.close().unwrap();
+    before_submit(&q, &l);
     q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();
+    let data = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
+    for y in 0..N {
+        for x in 0..N {
+            let actual = unsafe {
+                data.add(((N - 1 - y) * PITCH + x * 4) as usize)
+                    .cast::<[u8; 4]>()
+                    .read()
+            };
+            assert_eq!(actual, expected(x, y), "{label} pixel ({x},{y})");
+        }
+    }
 }
 
 fn render(
@@ -159,21 +224,6 @@ fn render(
         .validate(&pso.vs, &pso.vs, pso.ps.as_deref())
         .is_err());
     assert!(contract.validate(&pso.vs, mesh, None).is_err());
-    let rt = resource(
-        ResourceDesc {
-            Dimension: dim::TEXTURE2D,
-            Width: u64::from(N),
-            Height: N,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleCount: 1,
-            Format: 28,
-            Flags: resource_flags::ALLOW_RENDER_TARGET,
-            ..Default::default()
-        },
-        heap_type::DEFAULT,
-    );
-    let rb = buffer((N * PITCH) as usize, heap_type::READBACK);
     let mut bytes = vec![];
     for &(x, y, tag) in vertices {
         // Pixel coordinates with lower-left origin. Poison padding and an
@@ -188,58 +238,19 @@ fn render(
         .flat_map(f32::to_le_bytes)
         .collect();
     let instance = upload(&shifts);
-    run(|l| {
-        let rtv = TargetView::rtv(&rt, None).unwrap();
-        unsafe { l.clear_rtv(&rtv, [0.0; 4], &[]).unwrap() };
-        l.set_render_targets(vec![rtv], None);
-        l.set_viewports(vec![MTLViewport {
-            originX: 0.,
-            originY: 0.,
-            width: N.into(),
-            height: N.into(),
-            znear: 0.,
-            zfar: 1.,
-        }]);
-        l.set_scissors(vec![Rect {
-            left: 0,
-            top: 0,
-            right: N as i32,
-            bottom: N as i32,
-        }]);
-        l.gfx_root.set_root_signature(rs.clone()).unwrap();
-        l.set_graphics_pipeline(pso.clone());
-        l.gfx.vbs[2] = (vb.gpu_va, bytes.len() as u32, 16);
-        l.gfx.vbs[5] = (instance.gpu_va, shifts.len() as u32, 8);
-        l.gfx_root.set_constants(0, 0, &[91]).unwrap();
-        draw(l);
-        let fp = PlacedFootprint {
-            offset: 0,
-            format: 28,
-            width: N,
-            height: N,
-            depth: 1,
-            row_pitch: PITCH,
-            _pad: 0,
-        };
-        l.copy_texture_region(
-            CopyLoc::Footprint(&rb, fp),
-            [0; 3],
-            CopyLoc::Subresource(&rt, 0),
-            None,
-        )
-        .unwrap();
-    });
-    let data = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
-    for y in 0..N {
-        for x in 0..N {
-            let actual = unsafe {
-                data.add(((N - 1 - y) * PITCH + x * 4) as usize)
-                    .cast::<[u8; 4]>()
-                    .read()
-            };
-            assert_eq!(actual, expected(x, y), "{label} pixel ({x},{y})");
-        }
-    }
+    frame(
+        label,
+        |l| {
+            l.gfx_root.set_root_signature(rs.clone()).unwrap();
+            l.set_graphics_pipeline(pso.clone());
+            l.gfx.vbs[2] = (vb.gpu_va, bytes.len() as u32, 16);
+            l.gfx.vbs[5] = (instance.gpu_va, shifts.len() as u32, 8);
+            l.gfx_root.set_constants(0, 0, &[91]).unwrap();
+            draw(l);
+        },
+        |_, _| {},
+        expected,
+    );
 }
 
 const STRIP: [(f32, f32, u8); 5] = [
@@ -518,6 +529,171 @@ fn index_restarts() {
     }
 }
 
+// Every stage reads t0 under a different visibility. After closing the list,
+// replace each view in turn. The queue must reject the complete submission
+// and be able to retry that very command buffer with the repaired descriptor.
+fn stage_bindings() {
+    use d3d12_metal::metal::{
+        descriptor::{self, heap_kind, DescriptorHeap},
+        views::{self, Entry},
+    };
+    use dxil_metal::{root_signature::flags, DescriptorRange, DescriptorRangeType};
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: [1, 4, 5]
+            .map(|visibility| RootParameter {
+                visibility,
+                kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                    range_type: DescriptorRangeType::Srv,
+                    num_descriptors: 1,
+                    base_shader_register: 0,
+                    register_space: 0,
+                    flags: flags::DESCRIPTORS_VOLATILE,
+                    offset_in_descriptors_from_table_start: 0,
+                }]),
+            })
+            .to_vec(),
+        static_samplers: vec![],
+        flags: 0,
+    });
+    let mut d = desc(3);
+    d.vs = shader!("Values");
+    d.ps = Some(shader!("Readback"));
+    d.input_layout.clear();
+    let p = Arc::new(
+        GraphicsPipeline::new_with_geometry(
+            rs.clone(),
+            &d,
+            shader!("Adjacent"),
+            "triangle adjacency",
+        )
+        .unwrap(),
+    );
+    let heap =
+        DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 3, true, "three visibility scopes").unwrap();
+    let views = [words(&[1, 2, 4, 8, 16, 32]), words(&[73]), words(&[149])];
+    let wrong = words(&[100, 200]);
+    let srv = |r: &Resource, stride: u32| {
+        let mut bytes = [0; 40];
+        let count = r.desc.Width as u32 / stride;
+        for (dst, v) in bytes
+            .chunks_exact_mut(4)
+            .zip([0, 1, 0x1688, 0, 0, 0, count, stride])
+        {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        views::srv_entry(Some(r), Some(&bytes)).unwrap()
+    };
+    let slots = views.each_ref().map(|r| srv(r, 4));
+    let wrong_slot = srv(&wrong, 8);
+    let set = |i: usize, slot: Entry| {
+        assert!(i < heap.count as usize);
+        unsafe { (heap.cpu_base as *mut Entry).add(i).write_unaligned(slot) };
+        descriptor::bump_desc_heap_gen();
+    };
+    let args = words(&[6, 1, 0, 0]);
+    let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+    for indirect in [false, true] {
+        for (i, &slot) in slots.iter().enumerate() {
+            set(i, slot);
+        }
+        frame(
+            "geometry descriptor admission",
+            |l| {
+                l.set_graphics_pipeline(p.clone());
+                l.gfx.topology = topo::TRIANGLELIST_ADJ;
+                l.set_descriptor_heaps(heap.gpu_base, 0);
+                l.gfx_root.set_root_signature(rs.clone()).unwrap();
+                for i in 0..3 {
+                    l.gfx_root
+                        .set_table(
+                            i,
+                            heap.gpu_base + u64::from(i * descriptor::RESOURCE_DESCRIPTOR_SIZE),
+                        )
+                        .unwrap();
+                }
+                if indirect {
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(6, 1, 0, 0).unwrap();
+                }
+            },
+            |q, l| {
+                for (i, stage) in ["Vertex", "Geometry", "Fragment"].into_iter().enumerate() {
+                    set(i, wrong_slot);
+                    let e = q.try_submit(&[&l.cb]).unwrap_err();
+                    assert!(
+                        e.contains("native descriptor admission") && e.contains(stage),
+                        "{e}"
+                    );
+                    set(i, slots[i]);
+                }
+            },
+            |x, y| {
+                if (x, y) == (16, 15) {
+                    [21, 42, 73, 149]
+                } else {
+                    CLEAR
+                }
+            },
+        );
+    }
+}
+
+fn adjacent_strips() {
+    let vertices = [(0., 0., 0); 16];
+    // D3D11 functional specification 13.10 gives the first three rows for
+    // an eleven-vertex strip. Vertex ten is dangling and must be ignored.
+    // In the indexed case a cut follows a dangling ninth vertex. The next
+    // strip has exactly one triangle and two boundary neighbors.
+    let ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, u32::MAX, 10, 11, 12, 13, 14, 15];
+    let ib = words(&ids);
+    let args = words(&[ids.len() as u32, 1, 0, 0, 1]);
+    let layout = IndirectLayout::new(20, &[(arg::DRAW_INDEXED, [0; 3])]).unwrap();
+    for indexed in [false, true] {
+        let mut d = desc(3);
+        let rows: [[u8; 6]; 3] = if indexed {
+            d.strip_cut = 2;
+            [
+                [0, 1, 2, 6, 4, 3],
+                [2, 5, 6, 7, 4, 0],
+                [10, 11, 12, 15, 14, 13],
+            ]
+        } else {
+            [[0, 1, 2, 6, 4, 3], [2, 5, 6, 8, 4, 0], [4, 2, 6, 9, 8, 7]]
+        };
+        render(
+            "triangle strip adjacency",
+            &d,
+            shader!("Ordered"),
+            &vertices,
+            |l| {
+                l.gfx.topology = topo::TRIANGLESTRIP_ADJ;
+                if indexed {
+                    l.gfx.ib = Some((ib.gpu_va, std::mem::size_of_val(&ids) as u32, 42));
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(11, 1, 0, 1).unwrap();
+                }
+            },
+            |x, y| {
+                if x < 6 && y < 3 {
+                    [
+                        rows[y as usize][x as usize] + 1,
+                        x as u8 + 1,
+                        y as u8 + 1,
+                        255,
+                    ]
+                } else {
+                    CLEAR
+                }
+            },
+        );
+    }
+}
+
 fn primitive_semantics() {
     let mut d = desc(3);
     d.ps = Some(shader!("PrimitiveColor"));
@@ -742,6 +918,8 @@ fn native_geometry() {
         index_restarts();
         indirect();
         primitive_semantics();
+        adjacent_strips();
+        stage_bindings();
         streams();
         rejects();
         return;
