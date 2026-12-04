@@ -23,6 +23,8 @@ use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release
 use crate::json_output::{exit_codes, JsonObj, JsonValue};
 use crate::vfs::WinFs;
 
+pub mod sm13;
+
 /// Options for [`run_pso_prewarm`].
 #[derive(Debug, Clone)]
 pub struct PsoPrewarmOptions {
@@ -33,7 +35,7 @@ pub struct PsoPrewarmOptions {
     pub game_dir: Option<PathBuf>,
     /// Explicit portable PSO manifest director(ies) (`records.p2m` + `blobs/`).
     pub pso_manifest_dirs: Vec<PathBuf>,
-    /// Explicit portable Tier-1 shader manifest directory (`records.aw2m` + `dxil/` + `rs/`).
+    /// Explicit portable Tier-1 shader manifest directory (`records.aw2m` and its input blobs).
     pub shader_manifest_dir: Option<PathBuf>,
     /// Override writable Tier-1 `.aw2s` shader cache root (`PORT_SHADER_CACHE`).
     pub shader_cache_dir: Option<PathBuf>,
