@@ -87,6 +87,86 @@ pub(super) fn dominates(parent: &[Option<usize>], def: usize, mut b: usize) -> b
     true
 }
 
+/// Postdominators are dominators of the reversed graph with a common exit.
+pub(super) fn joins(blocks: &[Block], pred: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let end = blocks.len();
+    let mut incoming: Vec<_> = blocks
+        .iter()
+        .map(|b| match b.exit {
+            Exit::Return => vec![end],
+            _ => b.exit.targets(),
+        })
+        .collect();
+    incoming.push(vec![]);
+    let mut stack = vec![(end, false)];
+    let mut seen = vec![false; end + 1];
+    let mut order = vec![];
+    while let Some((b, done)) = stack.pop() {
+        if done {
+            order.push(b);
+            continue;
+        }
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        stack.push((b, true));
+        if b == end {
+            stack.extend(
+                blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| matches!(b.exit, Exit::Return))
+                    .map(|(i, _)| (i, false)),
+            );
+        } else {
+            stack.extend(pred[b].iter().map(|&p| (p, false)));
+        }
+    }
+    order.reverse();
+    dominators(&order, &incoming)
+}
+
+/// A backward RPO edge must return to a dominating header. Otherwise a
+/// cycle has multiple entries and a single structured iteration cannot
+/// describe its active mask. Work only on reachable predecessors.
+pub(super) type Loops = BTreeMap<usize, BTreeSet<usize>>;
+
+pub(super) fn natural_loops(
+    blocks: &[Block],
+    order: &[usize],
+    pred: &[Vec<usize>],
+) -> Option<Loops> {
+    let parent = dominators(order, pred);
+    let mut seen = vec![false; blocks.len()];
+    let mut depth = vec![0; blocks.len()];
+    let mut members = Loops::new();
+    for &b in order {
+        seen[b] = true;
+        for h in blocks[b].exit.targets() {
+            if !seen[h] {
+                continue;
+            }
+            if !dominates(&parent, h, b) {
+                return None;
+            }
+            let set = members.entry(h).or_default();
+            let mut stack = vec![h, b];
+            while let Some(n) = stack.pop() {
+                if set.insert(n) {
+                    depth[n] += 1;
+                    if depth[n] > 64 {
+                        return None;
+                    }
+                    if n != h {
+                        stack.extend(pred[n].iter().copied().filter(|&p| parent[p].is_some()));
+                    }
+                }
+            }
+        }
+    }
+    Some(members)
+}
+
 pub(super) fn verify(ir: &Shader) -> Result<Vec<usize>> {
     if ir.blocks.len() > 4096 {
         return Err(unsupported("more than 4096 basic blocks"));

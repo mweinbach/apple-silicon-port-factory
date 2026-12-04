@@ -139,13 +139,19 @@ pub(super) fn geometry(
         .as_ref()
         .ok_or_else(|| invalid("missing geometry signature"))?;
     let info = stream::declare(s, gs, &g.outputs)?;
-    stream::begin(s, &heaps.helper);
+    stream::begin(s, &heaps.helper, &info);
     emit::body(s, ir, plan, stream::FINISH)?;
     s.push_str("}\n");
     Ok(info)
 }
 
-pub(super) fn entry(s: &mut String, stage: ShaderStage, name: &str, heaps: &HeapArgs) {
+pub(super) fn entry(
+    s: &mut String,
+    stage: ShaderStage,
+    name: &str,
+    heaps: &HeapArgs,
+    info: &StageInfo,
+) {
     let HeapArgs { entry, pass, .. } = heaps;
     writeln!(
         s,
@@ -164,14 +170,22 @@ static_assert(sizeof(PFGeometryPayload) == {PAYLOAD_BYTES}, "object payload ABI"
                 .as_str(),
         );
     } else {
+        let (draw, limits) = if stream::routed(info) {
+            (
+                ", constant ushort* pf_draw [[buffer(5)]]",
+                ", uint2(pf_draw[6], pf_draw[7])",
+            )
+        } else {
+            ("", "")
+        };
         writeln!(
             s,
             r#"
 [[mesh, max_total_threads_per_threadgroup(1), host_name("{name}")]]
 void pf_mesh_main(object_data const PFGeometryPayload& payload [[payload]],
                   uint3 group [[threadgroup_position_in_grid]],
-                  constant uint* root [[buffer(2)]]{entry}, PFGeometryMesh output) {{
-    pf_run_geometry(root{pass}, &payload.vertices[0], payload.primitiveID, group.x, output);
+                  constant uint* root [[buffer(2)]]{entry}{draw}, PFGeometryMesh output) {{
+    pf_run_geometry(root{pass}, &payload.vertices[0], payload.primitiveID, group.x, output{limits});
 }}"#
         )
         .unwrap();

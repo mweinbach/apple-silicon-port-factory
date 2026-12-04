@@ -186,7 +186,6 @@ pub(super) fn layout_with_inputs(ir: &Shader, inputs: &[(Id, u32)]) -> Result<La
             "threadgroup storage requires a stage with group dimensions",
         ));
     }
-    l.group_sync = barrier::check_convergence(ir)?;
     for (id, v) in ir.values.iter().enumerate() {
         if let Data::Address { base, bytes } = v.data {
             if (!ir.globals.contains_key(&base) && !l.borrowed.contains_key(&base))

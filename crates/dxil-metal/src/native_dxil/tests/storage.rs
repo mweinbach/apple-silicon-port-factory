@@ -171,7 +171,7 @@ fn rejects_divergent_sync_in_a_branch_or_loop_and_invalid_flags() {
 }
 
 #[test]
-fn a_block_selector_cannot_lower_group_sync() {
+fn crossing_arms_rejoin_before_group_sync() {
     let rs = root(vec![uav(0)]);
     let mut ir = imported(REDUCE);
     let branch = ir
@@ -204,7 +204,7 @@ fn a_block_selector_cannot_lower_group_sync() {
 
     // The default arm now branches into the middle of the other arm for
     // some lanes. Both arms still reach the group sync at the join. The
-    // source converges, but the selector fallback cannot guarantee that.
+    // scoped schedule visits each block once per source iteration.
     let crossing = ir.blocks.len();
     ir.blocks.push(ir::Block {
         code: vec![],
@@ -216,8 +216,36 @@ fn a_block_selector_cannot_lower_group_sync() {
         cases: vec![(0, no)],
     };
     let plan = verify::check(&ir, Some(&rs)).unwrap();
+    text.clear();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return;").unwrap(),
+        emit::ControlFlow::Scoped
+    );
+    assert!(text.contains("block_id") && text.contains("threadgroup_barrier("));
+
+    // Introduce an external entry to a cycle. No unique loop header can
+    // be used to preserve the invocation masks.
+    let other = ir.blocks.len();
+    ir.blocks.push(ir::Block {
+        code: vec![],
+        exit: ir::Exit::Branch {
+            cond,
+            yes: crossing,
+            no,
+        },
+    });
+    ir.blocks[crossing].exit = ir::Exit::Branch {
+        cond,
+        yes,
+        no: other,
+    };
+    ir.blocks[branch].exit = ir::Exit::Switch {
+        selector: lane,
+        default: crossing,
+        cases: vec![(0, other), (1, no)],
+    };
     assert!(
-        matches!(emit::source(&ir,&plan,"entry"),Err(Error::Unsupported(e)) if e.contains("structured control"))
+        matches!(verify::check(&ir, Some(&rs)), Err(Error::Unsupported(e)) if e.contains("reducible"))
     );
 }
 

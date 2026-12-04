@@ -51,6 +51,7 @@ impl Interface {
         Ok(Self {
             vertex,
             early_depth,
+            targets: None,
             inputs,
             outputs,
         })

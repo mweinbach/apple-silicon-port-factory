@@ -24,6 +24,14 @@ fn group_stage(kind: ProgramKind) -> bool {
     )
 }
 
+/// The same width that ComputeWaveRequirement checks on the final pipeline.
+pub(super) fn group_width(ir: &Shader) -> Option<u32> {
+    ir.wave
+        .profile
+        .filter(|p| group_stage(p.kind))
+        .map(|_| admission::WIDTH)
+}
+
 /// Uniform across one *converged* group invocation, independently of the
 /// input value. The barrier fixed point still taints results in divergent
 /// blocks and phis reached through varying edges. The final PSO admission

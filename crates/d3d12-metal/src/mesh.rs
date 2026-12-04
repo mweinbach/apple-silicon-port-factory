@@ -343,7 +343,7 @@ impl MeshPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<MeshPipeline, String> {
-        let (blend, mtl_rtvs, rtv_count) =
+        let (blend, mtl_rtvs, _) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(target: "d3d", "mesh PSO: unsupported logic ops {:?} (blending off)", blend.unsupported_logic_ops.as_slice());
@@ -391,6 +391,8 @@ impl MeshPipeline {
             (Some(p), Some(l)) => Some(shader_function_descriptor_with_tbuf(l, p, (init_r, init_w))),
             _ => None,
         };
+        let colors =
+            crate::metal::pipeline::NativeFragment::linked_colors(&mesh, pixel.as_deref())?;
         let build_desc = |icb_support: bool| -> Retained<MTL4MeshRenderPipelineDescriptor> {
             let desc = MTL4MeshRenderPipelineDescriptor::new();
             if let Some(f) = &obj_fn {
@@ -435,7 +437,14 @@ impl MeshPipeline {
                 desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
             }
             let ca = desc.colorAttachments();
-            crate::metal::pipeline::apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2);
+            crate::metal::pipeline::apply_color_attachments(
+                &ca,
+                &mtl_rtvs,
+                &d.rtv_formats,
+                &blend,
+                pso_opt_v2,
+                colors,
+            );
             unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
             desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
                 MTL4AlphaToCoverageState::Enabled

@@ -610,11 +610,20 @@ impl Import {
                 }
             }
         }
-        let types = types(module.one(TYPE_BLOCK_NEW)?)?;
+        let mut reader = Self::with_types(types(module.one(TYPE_BLOCK_NEW)?)?, library)?;
+        reader.functions(module)?;
+        for b in module.children(CONSTANTS_BLOCK) {
+            reader.constants(b)?;
+        }
+        reader.initializers(module)?;
+        Ok(reader)
+    }
+
+    fn with_types(types: Vec<Type>, library: bool) -> Result<Self> {
         let shapes = (0..types.len())
             .map(|i| shape(&types, i))
             .collect::<Result<_>>()?;
-        let mut reader = Import {
+        Ok(Self {
             library,
             definitions: vec![],
             types,
@@ -622,13 +631,7 @@ impl Import {
             value_types: vec![],
             expected: vec![],
             ir: Shader::default(),
-        };
-        reader.functions(module)?;
-        for b in module.children(CONSTANTS_BLOCK) {
-            reader.constants(b)?;
-        }
-        reader.initializers(module)?;
-        Ok(reader)
+        })
     }
 }
 

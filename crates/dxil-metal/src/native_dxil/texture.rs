@@ -250,10 +250,10 @@ pub(super) fn verify(
             if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
             }
-            // A lane-varying null check can split a derivative quad. Only
-            // explicit LOD is independent of neighboring fragment lanes.
+            // Implicit Sample and SampleBias check quad convergence once
+            // the whole binding plan is known. Keep the gather restriction.
             if ir.graphics.is_some()
-                && op != 62
+                && op == 73
                 && (r.nonuniform || plan.access[sampler].nonuniform)
             {
                 return Err(unsupported("nonuniform sampling with implicit derivatives"));

@@ -1106,6 +1106,22 @@ impl ShaderPipeline {
         if req.entry_point == Some("") {
             return Err(Error::InvalidInput("empty entry point name".into()));
         }
+        // A common renderer request can carry a native output contract. Keep
+        // historical MSC capture, worker frames and cache identity unchanged.
+        let (reference, options);
+        let req = if self.policy == CompilerPolicy::Msc && req.options.native_fragment.is_some() {
+            options = CompileOptions {
+                native_fragment: None,
+                ..req.options.clone()
+            };
+            reference = CompileRequest {
+                options: &options,
+                ..*req
+            };
+            &reference
+        } else {
+            req
+        };
         let dxil_hash = hash128(req.dxil);
         let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
         // Only a pipeline recipe can reconstruct a mixed group key. Recording a

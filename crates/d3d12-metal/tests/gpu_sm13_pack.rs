@@ -320,7 +320,13 @@ fn child(base: &Path, phase: &str, pack: &str) {
     .env("PORT_SHADER_MANIFEST", "0")
     .env("PORT_PSO_MANIFEST", "0")
     .env("METAL_IRCONVERTER_DYLIB", base.join("absent"))
-    .env("MTL_DEBUG_LAYER", "1");
+    .env("MTL_DEBUG_LAYER", "1")
+    // Shader validation can serialize a thin GPU image on macOS 27.3.
+    // Exercise it on the cold draw. Archive checks need the normal container.
+    .env(
+        "MTL_SHADER_VALIDATION",
+        if phase == "cold" { "1" } else { "0" },
+    );
     for k in [
         "PORT_PSO_MANIFEST_FALLBACK",
         "PORT_SHADER_MANIFEST_FALLBACK",

@@ -387,8 +387,15 @@ fn inspect_stages(
         limits.decline("mixed DXIL and DXBC stages");
     }
     validate_link(&vs.outputs, ps.as_ref().map_or(&[], |ps| ps.inputs.as_slice()), limits)?;
-    let fragment =
-        NativeFragment::new(ps.as_ref(), &d.rtv_formats, d.dsv_format, d.sample_count, limits)?;
+    let fragment = NativeFragment::new(
+        ps.as_ref(),
+        &d.blend,
+        blend,
+        &d.rtv_formats,
+        d.dsv_format,
+        d.sample_count,
+        limits,
+    )?;
     Ok(Contract { producer: vs.producer, inputs, fragment })
 }
 

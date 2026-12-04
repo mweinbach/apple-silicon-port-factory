@@ -9,7 +9,6 @@ use super::{
 use std::fmt::Write;
 
 mod flow;
-pub(super) use flow::joins;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -87,6 +86,8 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ControlFlow {
     Structured,
+    /// One guarded visit per source iteration, including crossing transfers.
+    Scoped,
     BlockSelector,
 }
 
@@ -141,7 +142,8 @@ pub(super) fn body_with(
         }
         blocks.push(text);
     }
-    let flow = flow::write(s, ir, &blocks, exit)?;
+    let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
+    let flow = flow::write(s, ir, &blocks, exit, convergent)?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported(
             "group synchronization requires structured control flow",
