@@ -2306,10 +2306,18 @@ impl CommandList {
         let ring = self.ring.clone().ok_or("command list is not open")?;
         let fault = if let Some(native) = &rt.native {
             crate::rt::native::validate_dispatch(desc)?;
+            if self.predication.is_some() {
+                return Err("predicated native DispatchRays is unsupported".into());
+            }
             if let Some(expected) = &so.desc.global_rs {
                 if self.compute_root.rs.as_ref().map(|rs| rs.hash()) != Some(expected.hash()) {
                     return Err("native DispatchRays global root signature mismatch".into());
                 }
+                self.record_native_bindings(true, expected, [native.shader.as_ref()], &[])?;
+            } else if !matches!(&native.shader.native_bindings,
+                Some(dxil_metal::native::NativeBindings::Dxil(access)) if access.is_empty())
+            {
+                return Err("native DispatchRays has global bindings without a global root".into());
             }
             let mut ring = ring.lock().unwrap();
             let (address, pending) = native.status.begin(&mut ring, so.clone())?;

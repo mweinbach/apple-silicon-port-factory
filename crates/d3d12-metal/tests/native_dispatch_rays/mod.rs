@@ -2,6 +2,10 @@
 //! words below come from the analytic triangle/plane geometry and HLSL.
 mod distance;
 use super::*;
+use d3d12_metal::metal::{
+    descriptor::{self, heap_kind, DescriptorHeap},
+    views,
+};
 use d3d12_metal::rt::{
     d3d::{AabbsDesc, GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION},
     pipeline::{DxilLibraryDesc, HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE},
@@ -290,17 +294,41 @@ impl Case {
     }
 }
 
+fn put(heap: &DescriptorHeap, index: usize, slot: [u8; 24]) {
+    assert!(index < heap.count as usize);
+    unsafe {
+        (heap.cpu_base as *mut [u8; 24])
+            .add(index)
+            .write_unaligned(slot)
+    };
+    descriptor::bump_desc_heap_gen();
+}
+
 struct Tables {
     bytes: [u8; 768],
-    scene_table: Buffer,
+    heap: DescriptorHeap,
     _keep: Vec<Buffer>,
 }
 impl Tables {
     fn new(scene: &TestScene, id: impl Fn(&str) -> [u8; 32], tag: u32) -> Self {
         let bias = shared(bytes_of(&[13u32]));
         let weights = shared(bytes_of(&[3u32]));
-        let local = shared(bytes_of(&[[0u64; 3], [weights.gpuAddress(), 0, 4]]));
-        let scene_table = shared(bytes_of(&[[0u64; 3], [0; 3], [scene.tlas_va, 0, 0]]));
+        let heap = DescriptorHeap::new(
+            heap_kind::CBV_SRV_UAV,
+            5,
+            true,
+            "ray globals and local weights",
+        )
+        .unwrap();
+        let mut view = [0u8; 40];
+        view[..32].copy_from_slice(bytes_of(&[0u32, 1, 0x1688, 0, 0, 0, 1, 4]));
+        let slot = views::srv_entry(Some(&weights.0), Some(&view)).unwrap();
+        put(
+            &heap,
+            2,
+            bytes_of(&[scene.tlas_va, 0, 0]).try_into().unwrap(),
+        );
+        put(&heap, 4, slot);
         let mut bytes = [0x9d; 768];
         // The dword following a tag is alignment padding, deliberately dirty.
         for (offset, name, value) in [
@@ -315,11 +343,11 @@ impl Tables {
             bytes[offset + 32..offset + 36].copy_from_slice(&value.to_le_bytes());
         }
         bytes[552..560].copy_from_slice(&bias.gpuAddress().to_le_bytes());
-        bytes[616..624].copy_from_slice(&local.gpuAddress().to_le_bytes());
+        bytes[616..624].copy_from_slice(&(heap.gpu_base + 3 * 24).to_le_bytes());
         Self {
             bytes,
-            scene_table,
-            _keep: vec![bias, weights, local],
+            heap,
+            _keep: vec![bias, weights],
         }
     }
     fn ranges(base: u64) -> DispatchRaysDesc {
@@ -424,10 +452,10 @@ impl Harness {
         edit(&mut dr);
         list.begin(alloc)?;
         list.set_raytracing_pipeline(self.0.clone());
+        list.set_descriptor_heaps(tables.heap.gpu_base, 0);
         list.compute_root
             .set_root_signature(self.0.desc.global_rs.clone().unwrap())?;
-        list.compute_root
-            .set_table(0, tables.scene_table.gpuAddress())?;
+        list.compute_root.set_table(0, tables.heap.gpu_base)?;
         list.compute_root.set_descriptor(1, out.gpuAddress())?;
         list.compute_root.set_constants(2, 0, &case.globals())?;
         list.dispatch_rays(&dr)?;
