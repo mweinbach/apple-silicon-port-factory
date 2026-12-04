@@ -256,9 +256,13 @@ pub(super) fn exercise(d: &GraphicsDesc<'_>, expected: ShaderProducer, vertices:
         for shader in [&pso.vs, pso.ps.as_ref().unwrap()] {
             assert!(shader.native_bindings.is_some());
         }
-        assert!(pso.vs_access.heap_indexed_or_unknown);
-        assert!(pso.ps_access.as_ref().unwrap().heap_indexed_or_unknown);
-        assert!(pso.writes_uav && !pso.sm66_narrowed);
+        // The SM4/5 control has only IA reads and b0. Its complete register
+        // declarations allow precise tracking. DXIL uses conservative access.
+        let opaque = expected == ShaderProducer::NativeDxil;
+        assert_eq!(pso.vs_access.heap_indexed_or_unknown, opaque);
+        assert_eq!(pso.ps_access.as_ref().unwrap().heap_indexed_or_unknown, opaque);
+        assert_eq!(pso.writes_uav, opaque);
+        assert!(!pso.sm66_narrowed);
     }
     for draw in [Draw::Direct, Draw::Indexed, Draw::Indirect, Draw::CountedIndexed] {
         render(pso.clone(), draw, vertices);

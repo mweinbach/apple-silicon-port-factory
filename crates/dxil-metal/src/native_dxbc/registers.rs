@@ -2,6 +2,7 @@
 //! owns the Metal entry, stage interfaces, primitive assembly and reflection.
 //! A decoded GS body alone is insufficient for a standalone Metal pipeline.
 mod writes;
+pub(super) use writes::check as check_writes;
 
 use super::Error::{Invalid, Unsupported};
 use super::{
@@ -45,7 +46,7 @@ pub fn decode(req: &CompileRequest<'_>) -> Result<Program, Error> {
 
 pub(super) fn translate(p: ir::Program, bindings: Vec<Binding>, entry: &str) -> Result<super::Translation, Error> {
     let program = Program { p, bindings };
-    writes::check(&program.p)?;
+    writes::check(&program.p, None)?;
     let (msl, info) = crate::native_dxil::geometry::legacy(&program, entry)?;
     Ok(super::Translation {
         msl,

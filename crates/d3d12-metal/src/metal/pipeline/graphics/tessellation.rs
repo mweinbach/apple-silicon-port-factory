@@ -123,7 +123,7 @@ impl<'a> TessellationRequests<'a> {
             hs_opts: opts(ShaderStage::Hull),
             ds_opts: opts(ShaderStage::Domain),
             gs_opts: opts(ShaderStage::Geometry),
-            ps_opts: pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask),
+            ps_opts: prepare::emulated_pixel_options(d, blend, native),
         }
     }
     /// Use the same ordered stages for capture, build, and cache-only lookup.

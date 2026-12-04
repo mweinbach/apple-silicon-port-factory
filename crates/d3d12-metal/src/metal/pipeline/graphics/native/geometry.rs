@@ -135,8 +135,16 @@ pub fn preflight_native_geometry(
     {
         limits.decline("geometry array indices as legacy pixel inputs");
     }
-    let fragment = NativeFragment::new(p.as_ref(), &d.rtv_formats, d.dsv_format, d.sample_count, &mut limits)
-        .map_err(Invalid)?;
+    let fragment = NativeFragment::new(
+        p.as_ref(),
+        &d.blend,
+        &blend,
+        &d.rtv_formats,
+        d.dsv_format,
+        d.sample_count,
+        &mut limits,
+    )
+    .map_err(Invalid)?;
     let fetch = Box::new(VertexFetch::new(d.vs, &d.input_layout).map_err(|e| {
         if e.is_unsupported() {
             Unsupported(e.to_string())

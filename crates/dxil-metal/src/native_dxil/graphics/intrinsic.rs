@@ -15,6 +15,7 @@ impl Interface {
         if ir.globals.values().any(|g| g.initial.is_none()) || super::uses(ir, 80) {
             return Err(unsupported("threadgroup storage or barrier in graphics"));
         }
+        self.linked_outputs()?;
         self.check_writes(ir)
     }
 
@@ -54,9 +55,8 @@ impl Interface {
         Ok((n, f, column))
     }
 
-    /// A DXIL return exposes the whole output struct. Intersect definitely
-    /// written lanes on incoming edges, including loop back edges. Decline
-    /// partial output paths instead of manufacturing their missing values.
+    /// Intersect definitely written lanes on surviving incoming edges, including
+    /// loop back edges. A standalone entry must provide every declared lane.
     fn check_writes(&self, ir: &Shader) -> Result<()> {
         if self.outputs.is_empty() {
             return Ok(());
@@ -64,13 +64,14 @@ impl Interface {
         let mut incoming = vec![None; ir.blocks.len()];
         incoming[0] = Some(vec![0u8; self.outputs.len()]);
         let mut todo = VecDeque::from([0]);
-        while let Some(b) = todo.pop_front() {
+        'block: while let Some(b) = todo.pop_front() {
             let mut set = incoming[b].as_ref().unwrap().clone();
             let complete = |set: &[u8], what: &str| -> Result<()> {
                 for (f, &mask) in self.outputs.iter().zip(set) {
-                    if mask != (1 << f.width) - 1 {
+                    let required = self.output_mask(f);
+                    if mask & required != required {
                         return Err(unsupported(format!(
-                            "block {b} may {what} incomplete {}{} (mask {mask:#x})",
+                            "block {b} may {what} incomplete {}{} (mask {mask:#x}, need {required:#x})",
                             f.name, f.index
                         )));
                     }
@@ -78,6 +79,12 @@ impl Interface {
                 Ok(())
             };
             for i in &ir.blocks[b].code {
+                // Only a proven discard kills an edge of this dataflow proof.
+                // Keep the original CFG, instruction checks and emission intact
+                // (including helper-lane work and effects *before* the discard).
+                if matches!(i.op, Op::Dx { opcode: 82, .. }) && ir.bits(i.args[0]) == Ok(1) {
+                    continue 'block;
+                }
                 if matches!(i.op, Op::Dx { opcode: 5, .. }) {
                     let (n, _, col) = self.field(ir, &i.args, false)?;
                     set[n] |= 1 << col;
@@ -206,11 +213,14 @@ pub(in crate::native_dxil) fn instruction(
         }
         5 => {
             let (_, f, col) = g.field(ir, a, false)?;
+            if g.output_mask(f) & (1 << col) == 0 {
+                return Ok(());
+            }
             let mut rhs = v(3)?;
             if f.component == Component::Int {
                 rhs = format!("as_type<int>({rhs})");
             }
-            writeln!(s, "pf_out.{} = {rhs};", f.lane(col)).unwrap();
+            writeln!(s, "pf_out.{} = {rhs};", f.lane(col, g.output_width(f))).unwrap();
             return Ok(());
         }
         60 | 61 => return texture::emit(s, ir, plan, i, op),

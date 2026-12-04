@@ -146,14 +146,94 @@ struct Arguments<'a> {
 }
 
 impl Arguments<'_> {
-    fn source(&self, stage: ShaderStage, a: &ResourceAccess) -> Result<Option<Source>, String> {
+    /// Only the recorded inline argument bytes are immutable. Leave every
+    /// selected descriptor in its original live heap until submission.
+    fn select(
+        &self,
+        stage: ShaderStage,
+        a: &ResourceAccess,
+        list: &[ResourceAccess],
+        changes: &[RootPatch],
+    ) -> Result<ResourceAccess, String> {
+        let Some(proof) = a.root_index else {
+            return Ok(a.clone());
+        };
+        if !proof.has_source(list) {
+            return Err("missing inline CBV read for native descriptor index".into());
+        }
+        let layout = self.rs.layout();
+        // source() also checks every inline CBV's register, space, word
+        // count and byte offset against this very same global signature.
+        let (param, word) = layout
+            .parameters
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| {
+                let Param::Constants {
+                    num_32bit_values, ..
+                } = p.kind
+                else {
+                    return None;
+                };
+                let delta = proof.offset.checked_sub(p.offset)?;
+                let word = delta / 4;
+                (visible(stage, p.visibility, layout.flags)
+                    && delta % 4 == 0
+                    && word < num_32bit_values)
+                    .then_some((i, word))
+            })
+            .ok_or("missing visible inline root word for native descriptor index")?;
+        if changes.iter().any(|p| {
+            p.param as usize == param
+                && word.checked_sub(p.dest_dword).is_some_and(|d| d < p.dwords)
+        }) {
+            // No assumption about GPU-written arguments. Validate the
+            // original full span, declining when no finite span is known.
+            return Ok(a.clone());
+        }
+        if !self
+            .root
+            .written
+            .as_ref()
+            .is_some_and(|w| w.contains(param, word))
+        {
+            return Err(format!(
+                "uninitialized native descriptor index at root parameter {param} word {word}"
+            ));
+        }
+        let at = proof.offset as usize;
+        let bytes = self
+            .root
+            .argument_image()
+            .and_then(|b| b.get(at..at + 4))
+            .ok_or("native descriptor index outside root image")?;
+        a.select_root_word(proof.offset, u32::from_le_bytes(bytes.try_into().unwrap()))
+            .map_err(|e| e.to_string())
+    }
+
+    fn source(
+        &self,
+        stage: ShaderStage,
+        a: &ResourceAccess,
+        selected: &ResourceAccess,
+    ) -> Result<Option<Source>, String> {
         if a.counter || a.globally_coherent {
             return Err("native counter or device-coherent UAV checks unavailable".into());
         }
         let layout = self.rs.layout();
-        let count = a.count.filter(|&n| n != 0).ok_or(
-            "empty or unbounded native descriptor selection has no provable stable extent",
-        )?;
+        // Match the original base against one logical range. For an
+        // unbounded table require coverage through the selected register.
+        // Direct heap records keep the same sentinel register. Only the
+        // selected physical span is passed on for live heap validation.
+        let count = match (a.count, selected.count) {
+            (None, Some(1)) => selected
+                .register
+                .checked_sub(a.register)
+                .and_then(|d| d.checked_add(1)),
+            (count, _) => count,
+        }
+        .filter(|&n| n != 0)
+        .ok_or("empty or unbounded native descriptor selection has no provable stable extent")?;
         let value = |off| {
             self.root
                 .argument_u64(off)
@@ -316,7 +396,8 @@ pub(in crate::metal) fn record<'a>(
         return Err("native indirect patches require the pipeline root signature".into());
     }
     for shader in shaders {
-        let mut add = |access: ResourceAccess,
+        let mut add = |original: &ResourceAccess,
+                       list: &[ResourceAccess],
                        needs_read_write: bool,
                        atomic_stage: Option<Arc<[ResourceAccess]>>|
          -> Result<(), String> {
@@ -325,7 +406,15 @@ pub(in crate::metal) fn record<'a>(
                     "native shader requires its pipeline root signature to be bound".into(),
                 );
             }
-            let source = args.source(shader.stage, &access).map_err(|e| {
+            let access = args
+                .select(shader.stage, original, list, changes)
+                .map_err(|e| {
+                    format!(
+                        "native {:?} {:032x} {original:?}: {e}",
+                        shader.stage, shader.key
+                    )
+                })?;
+            let source = args.source(shader.stage, original, &access).map_err(|e| {
                 format!(
                     "native {:?} {:032x} {access:?}: {e}",
                     shader.stage, shader.key
@@ -347,11 +436,11 @@ pub(in crate::metal) fn record<'a>(
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
                 let atomic = list.iter().any(|a| a.atomic).then(|| Arc::from(list.as_slice()));
                 for a in list {
-                    add(a.clone(), a.needs_texture_read_write(list), atomic.clone())?;
+                    add(a, list, a.needs_texture_read_write(list), atomic.clone())?;
                 }
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
-                for b in list { add(dxbc(b)?, b.read && b.write, None)?; }
+                for b in list { add(&dxbc(b)?, &[], b.read && b.write, None)?; }
             }
             _ => return Err(format!("native stage group has missing or inconsistent binding metadata for {:?} {:032x} ({:?})",
                 shader.stage, shader.key, shader.producer)),
