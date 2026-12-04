@@ -16,7 +16,10 @@ use dxil_metal::{
     CompileOptions, CompileRequest, InputTopology, RootSignature, RootSignatureDesc, ShaderStage,
     StageInMode,
 };
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 pub type Blobs = BTreeMap<Key, Result<Vec<u8>, String>>;
 
@@ -337,7 +340,16 @@ pub fn inspect(input: Input, requested: Phase) -> Report {
     let mut report = Report::new(&input, requested);
     let validator = Validator::new(&mut report);
     let mut cache = Cache::default();
+    let total = input.frames.len();
+    let mut progress = Instant::now();
     for (key, Frame { wire, recipe }) in input.frames {
+        if progress.elapsed() >= Duration::from_secs(60) {
+            eprintln!(
+                "Checked {} of {total} recipes, now processing {key}",
+                report.recipes.len()
+            );
+            progress = Instant::now();
+        }
         let mut row = Recipe::new(key, wire);
         row.blocker = recipe
             .and_then(|r| cache.inspect(&mut row, &r, &input.blobs, &validator))

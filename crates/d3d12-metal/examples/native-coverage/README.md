@@ -103,6 +103,12 @@ identifies the strict build used for validation. This tool writes no selection.
 Use only independently proven policy keys for promotion. Linking supplies no
 correctness or performance measurement.
 
+For a separately approved `PORT_SHADER_SELECTION`, the first two lines are
+`port-shader-selection-v1` and `compiler <mixed_compiler>`. Follow them with
+one `native <policy_key>` line per approved key, sorted and deduplicated.
+Use UTF-8 with LF after every line and no comments. Recompute the unfiltered
+identity for the exact build and target before consuming measured approvals.
+
 ## Tests
 
 ```sh
@@ -111,5 +117,7 @@ MTL_DEBUG_LAYER=1 cargo test --locked -p d3d12-metal --example native-coverage -
 cargo check --locked -p d3d12-metal --lib --example native-coverage --target aarch64-apple-ios
 ```
 
-The ignored test requires a physical GPU and Xcode Metal tools. It builds
-project-owned DXBC and DXIL fixtures and exercises actual renderer linking.
+The ignored test requires a physical GPU and Xcode Metal tools. It links
+project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, and
+a depth-only pipeline. It checks both variants of a lazy ICB recipe, including
+reuse of an earlier build in the same process.
