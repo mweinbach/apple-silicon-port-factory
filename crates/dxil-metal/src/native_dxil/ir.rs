@@ -169,6 +169,7 @@ pub(super) struct Shader {
     /// DXIL's DisableOptimizations flag also gates optional middle-end passes.
     pub disable_optimizations: bool,
     pub geometry: Option<super::geometry::State>,
+    pub tessellation: Option<super::tessellation::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub globals: std::collections::BTreeMap<Id, super::memory::Global>,

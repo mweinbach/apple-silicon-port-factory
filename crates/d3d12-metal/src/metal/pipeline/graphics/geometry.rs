@@ -240,7 +240,7 @@ impl Stages {
     }
 }
 
-fn reference_layout(
+pub(super) fn reference_layout(
     sp: &ShaderPipeline,
     d: &GraphicsDesc<'_>,
     vs: &CompiledShader,

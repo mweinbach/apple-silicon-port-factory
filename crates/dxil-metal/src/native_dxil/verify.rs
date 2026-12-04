@@ -12,6 +12,8 @@ use crate::{DescriptorRangeType as Class, RootSignature};
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     let visibility = if ir.geometry.is_some() {
         4
+    } else if let Some(t) = &ir.tessellation {
+        t.visibility()
     } else if let Some(m) = &ir.mesh {
         m.visibility()
     } else {
@@ -67,6 +69,9 @@ pub(super) fn check_with(
     }
     if let Some(g) = &ir.graphics {
         g.check_stage(ir)?;
+    }
+    if let Some(t) = &ir.tessellation {
+        t.check_body(ir, &plan)?;
     }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         if let Op::Dx {
@@ -268,6 +273,12 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
         97..=100 | 108 if ir.geometry.is_some() => {
             super::geometry::check(ir, i, op, signature)?;
+        }
+        op if super::tessellation::handles(op) && ir.tessellation.is_some() => {
+            ir.tessellation
+                .as_ref()
+                .unwrap()
+                .check(ir, i, op, signature)?;
         }
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
             if ir.geometry.is_some() && !matches!(op, 4 | 5) {

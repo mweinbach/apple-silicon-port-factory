@@ -105,6 +105,8 @@ fn visible(stage: ShaderStage, visibility: u32, flags: u32) -> bool {
         | ShaderStage::Intersection
         | ShaderStage::Callable => 0,
         ShaderStage::Vertex => 1,
+        ShaderStage::Hull => 2,
+        ShaderStage::Domain => 3,
         ShaderStage::Geometry => 4,
         ShaderStage::Fragment => 5,
         ShaderStage::Amplification => 6,

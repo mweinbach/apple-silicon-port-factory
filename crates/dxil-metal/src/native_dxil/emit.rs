@@ -293,6 +293,15 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         } if ir.geometry.is_some() => {
             return super::geometry::instruction(s, ir, i, op);
         }
+        Op::Dx { opcode, .. }
+            if super::tessellation::handles(opcode) && ir.tessellation.is_some() =>
+        {
+            return ir
+                .tessellation
+                .as_ref()
+                .unwrap()
+                .instruction(s, ir, i, opcode);
+        }
         Op::Dx { opcode: op @ 168..=173, .. } => {
             return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
                 .instruction(s, ir, i, op);

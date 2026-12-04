@@ -12,6 +12,7 @@ use std::ptr::NonNull;
 mod images;
 mod numeric;
 
+mod tessellation;
 mod atomics;
 mod memory_cases;
 mod storage;
