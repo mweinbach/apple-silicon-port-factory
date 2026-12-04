@@ -31,6 +31,7 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 pub(super) fn preamble() -> String {
     let mut s = String::from(HEADER);
     s.push_str(super::math::HELPERS);
+    s.push_str(super::typed_buffer::preamble());
     s
 }
 
@@ -225,6 +226,12 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             )
         }
         Op::Dx { opcode: 96, .. } => "local_index".into(),
+        Op::Dx {
+            opcode: op @ (68 | 69 | 72),
+            ..
+        } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
+            return super::typed_buffer::emit(s, ir, i, op, resource(0));
+        }
         Op::Dx {
             opcode: op @ (59 | 68 | 69 | 139 | 140),
             ..

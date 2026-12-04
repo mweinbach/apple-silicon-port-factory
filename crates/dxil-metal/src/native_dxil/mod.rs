@@ -18,6 +18,7 @@ mod ray_query;
 pub mod ray;
 mod stream;
 mod texture;
+mod typed_buffer;
 mod verify;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};

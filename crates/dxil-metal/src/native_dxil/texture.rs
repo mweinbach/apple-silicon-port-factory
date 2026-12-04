@@ -155,7 +155,7 @@ pub(super) fn verify(
         72 => {
             signature("getDimensions", Ty::Dimensions, &[H, UINT])?;
             match r.kind {
-                Kind::Raw | Kind::Structured { .. } => {
+                Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. } => {
                     absent(a[1])?;
                     if !matches!(plan.access[n].binding, Binding::Table { .. }) {
                         return Err(unsupported("GetDimensions on an unsized root address"));

@@ -209,7 +209,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             // use individual dwords. Never infer counter/coherence semantics.
             let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
             let matches = match r.kind {
-                Kind::Texture2d { component } => {
+                Kind::Texture2d { component } | Kind::TypedBuffer { component } => {
                     detail & 255 == component && (1..=4).contains(&(detail >> 8))
                 }
                 Kind::ConstantBuffer { bytes } => detail == bytes,
@@ -287,6 +287,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             }
             ir.defined(a[1])?;
             match r.kind {
+                Kind::TypedBuffer { component } => {
+                    super::typed_buffer::verify_access(ir, i, op, component, s)?;
+                    plan.access[n].texel_load |= load;
+                }
                 Kind::Raw if ir.undef(a[2]) => {}
                 Kind::Structured { .. } => ir.defined(a[2])?,
                 _ => return Err(invalid("buffer kind or element offset")),
