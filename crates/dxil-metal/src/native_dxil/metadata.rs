@@ -95,7 +95,7 @@ impl<'a> Metadata<'a> {
         ir.uint(v)
     }
 
-    fn properties(&self, ir: &Shader, id: u64) -> Result<BTreeMap<u32, u64>> {
+    pub fn properties(&self, ir: &Shader, id: u64) -> Result<BTreeMap<u32, u64>> {
         let mut props = BTreeMap::new();
         if id != 0 {
             let fields = self.node(id)?;
@@ -184,7 +184,7 @@ impl<'a> Metadata<'a> {
         })
     }
 
-    fn resources(&self, ir: &Shader, id: u64) -> Result<Vec<Resource>> {
+    pub fn resources(&self, ir: &Shader, id: u64) -> Result<Vec<Resource>> {
         if self.names.contains_key("dx.resources") && self.named("dx.resources")? != id {
             return Err(invalid("entry disagrees with !dx.resources"));
         }
