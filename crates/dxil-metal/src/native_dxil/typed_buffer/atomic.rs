@@ -36,6 +36,31 @@ pub(super) fn word_slot(component: u32, slot: &DescriptorTableEntry) -> bool {
         && slot.gpu_va.checked_add(bytes).is_some()
 }
 
+impl ResourceAccess {
+    /// Whether this stage accesses the buffer through device atomic words,
+    /// including ordinary loads and stores that could alias an interlocked
+    /// operation. Use the complete access list for this stage and the final
+    /// validated slot (None for a root address). This only identifies the
+    /// generated access path. Check provenance, residency, D3D aliasing
+    /// rules and actual byte ranges separately before allowing overlap.
+    pub fn uses_atomic_buffer_words(
+        &self,
+        stage: &[Self],
+        slot: Option<&DescriptorTableEntry>,
+    ) -> bool {
+        if !super::super::memory::atomic::may_alias(stage, self) {
+            return false;
+        }
+        match self.kind {
+            ResourceKind::Raw | ResourceKind::Structured { .. } => true,
+            ResourceKind::TypedBuffer { component } if self.class == Class::Uav => {
+                slot.is_some_and(|s| word_slot(component, s))
+            }
+            _ => false,
+        }
+    }
+}
+
 pub(in crate::native_dxil) fn check(
     r: &ResourceAccess,
     component: u32,

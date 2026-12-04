@@ -298,7 +298,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             ..
         } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
             let r = resource(0);
-            let atomic = super::memory::atomic::may_alias(plan, r);
+            let atomic = super::memory::atomic::may_alias(&plan.access, r);
             return super::typed_buffer::emit(s, ir, i, op, r, atomic);
         }
         Op::Dx {
@@ -308,7 +308,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             buffer(s, r)?;
-            let prefix = if super::memory::atomic::may_alias(plan, r) {
+            let prefix = if super::memory::atomic::may_alias(&plan.access, r) {
                 "pf_atomic"
             } else {
                 "pf"

@@ -220,14 +220,14 @@ inline void pf_atomic_store(device uint* p, ulong size, ulong offset, uint bits)
 }
 "#;
 
-pub(in super::super) fn may_alias(plan: &Plan, r: &ResourceAccess) -> bool {
+pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) -> bool {
     let buffer = |k| {
         matches!(
             k,
             Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { component: 4 | 5 }
         )
     };
-    buffer(r.kind) && plan.access.iter().any(|a| a.atomic && buffer(a.kind))
+    buffer(r.kind) && stage.iter().any(|a| a.atomic && buffer(a.kind))
 }
 
 struct Interlocked {

@@ -114,6 +114,18 @@ fn interlocked_requires_proven_word_views() {
         };
         assert_eq!(d.metadata, buffer_metadata_mapped(64, fmt) | (1 << 54));
         a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        assert!(!a.uses_atomic_buffer_words(&t.access, Some(&DescriptorTableEntry::NULL)));
+        let mut alias = a.clone();
+        alias.atomic = false;
+        assert!(alias.uses_atomic_buffer_words(&t.access, Some(&d)));
+        assert!(!alias.uses_atomic_buffer_words(std::slice::from_ref(&alias), Some(&d)));
+        alias.class = Class::Srv;
+        assert!(!alias.uses_atomic_buffer_words(&t.access, Some(&d)));
+        alias.kind = ResourceKind::Raw;
+        assert!(alias.uses_atomic_buffer_words(&t.access, None));
+        alias.kind = ResourceKind::Structured { stride: 4 };
+        assert!(alias.uses_atomic_buffer_words(&t.access, None));
         d.gpu_va += 1;
         assert!(a.check_descriptor(&d).is_err());
         d.gpu_va -= 1;
@@ -130,6 +142,7 @@ fn interlocked_requires_proven_word_views() {
         }
         d.texture_view_id = 0;
         a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
         for meta in [
             buffer_metadata_sw(64, other, DEFAULT_SWIZZLE),
             buffer_metadata_sw(64, R8G8B8A8Uint, DEFAULT_SWIZZLE),
@@ -138,6 +151,7 @@ fn interlocked_requires_proven_word_views() {
         ] {
             d.metadata = meta;
             assert!(a.check_descriptor(&d).is_err());
+            assert!(!a.uses_atomic_buffer_words(&t.access, Some(&d)));
         }
     }
 }
