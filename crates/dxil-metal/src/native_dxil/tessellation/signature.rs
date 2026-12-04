@@ -93,9 +93,9 @@ impl Interface {
             output: graphics::signature_rows(md, ir, output)?,
             patch: graphics::signature_rows(md, ir, patch)?,
         };
-        t.validate(&t.input, false)?;
-        t.validate(&t.output, false)?;
-        let factors = t.validate(&t.patch, true)?;
+        t.validate(&t.input, SignatureKind::Input)?;
+        t.validate(&t.output, SignatureKind::Output)?;
+        let factors = t.validate(&t.patch, SignatureKind::PatchConstant)?;
         if let Phase::Hull(h) = phase {
             let expected = match domain {
                 1 => 0b11,
@@ -116,7 +116,8 @@ impl Interface {
         Ok(t)
     }
 
-    fn validate(&self, fields: &[SignatureRow], patch: bool) -> Result<u32> {
+    fn validate(&self, fields: &[SignatureRow], kind: SignatureKind) -> Result<u32> {
+        let patch = kind == SignatureKind::PatchConstant;
         let mut occupied = [0u32; 32];
         let mut names = BTreeSet::new();
         let mut factors = 0;
@@ -137,6 +138,15 @@ impl Interface {
             match (patch, f.kind, name.as_str()) {
                 (_, 0, n) if !n.starts_with("SV_") => (),
                 (false, 3, "SV_POSITION") if f.component == 9 && f.width == 4 && f.index == 0 => (),
+                (false, 4, "SV_RENDERTARGETARRAYINDEX") | (false, 5, "SV_VIEWPORTARRAYINDEX")
+                    if kind == SignatureKind::Output
+                        && matches!(self.phase, Phase::Domain)
+                        && f.component == 5
+                        && f.width == 1
+                        && f.index == 0 =>
+                {
+                    ()
+                }
                 (true, 25, "SV_TESSFACTOR") | (true, 26, "SV_INSIDETESSFACTOR") => {
                     let count = if f.kind == 25 {
                         self.domain + 1
@@ -168,6 +178,7 @@ impl Interface {
     fn system(&self, f: &SignatureRow) -> u32 {
         match (f.kind, self.domain) {
             (3, _) => 1,
+            (4 | 5, _) => f.kind,
             (25, 1) => 16 - f.index, // isoline density first, detail second
             (25, 2) => 13,
             (26, 2) => 14,
@@ -226,6 +237,12 @@ impl Interface {
         } else {
             3
         };
+        if self.output.iter().any(|f| matches!(f.kind, 4 | 5))
+            && c.part(dxbc::FOURCC_SFI0).is_some()
+            && c.feature_flags() & 0x2000 == 0
+        {
+            return Err(invalid("SFI0 omits domain viewport or layer output"));
+        }
         if let Some(p) = c.part(dxbc::FOURCC_PSV0) {
             let word = |n: usize| -> Result<u32> {
                 let bytes = p
@@ -246,6 +263,6 @@ impl Interface {
                 return Err(invalid("PSV0 disagrees with tessellation state"));
             }
         }
-        Ok((stage, 0x2000))
+        Ok((stage, 0x2000 | 0x4))
     }
 }

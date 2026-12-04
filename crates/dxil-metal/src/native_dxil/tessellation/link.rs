@@ -66,26 +66,48 @@ fn size(fields: &[Param<'_>]) -> Result<u32> {
 enum Target {
     Packed,
     Geometry,
-    Fragment,
+    Fragment { geometry: bool },
 }
 
 fn connect(outputs: &[Param<'_>], inputs: &[Param<'_>], target: Target) -> Result<()> {
+    let fragment = matches!(target, Target::Fragment { .. });
+    let mut seen_id = false;
     for p in inputs {
-        if target == Target::Geometry && p.matches("SV_PrimitiveID", 0) && p.system_value_type == 7
+        if target != Target::Packed
+            && (p.system_value_type == 7 || p.semantic_name.eq_ignore_ascii_case("SV_PrimitiveID"))
         {
-            continue;
-        }
-        if target == Target::Fragment {
-            if p.matches("SV_PrimitiveID", 0) {
-                return Err(unsupported(
-                    "fragment SV_PrimitiveID requires the original patch ID",
-                ));
-            }
-            if (p.matches("SV_IsFrontFace", 0) && p.system_value_type == 9)
-                || (p.matches("SV_SampleIndex", 0) && p.system_value_type == 10)
+            let valid_location = if target == Target::Geometry {
+                p.register == u32::MAX && p.mask == 1
+            } else {
+                p.register < 32 && matches!(p.mask, 1 | 2 | 4 | 8)
+            };
+            if seen_id
+                || !p.matches("SV_PrimitiveID", 0)
+                || p.system_value_type != 7
+                || p.component_type != 1
+                || !valid_location
+                || p.stream != 0
+                || p.min_precision != 0
             {
+                return Err(invalid("invalid tessellation SV_PrimitiveID signature"));
+            }
+            seen_id = true;
+            // The tessellator supplies the patch ID to GS or directly to PS.
+            // After GS, only an explicit, matching GS output can supply it.
+            if !matches!(target, Target::Fragment { geometry: true }) {
                 continue;
             }
+            if !outputs.iter().any(|q| q.matches("SV_PrimitiveID", 0)) {
+                return Err(invalid(
+                    "pixel SV_PrimitiveID after GS requires an explicit GS output",
+                ));
+            }
+        }
+        if fragment
+            && ((p.matches("SV_IsFrontFace", 0) && p.system_value_type == 9)
+                || (p.matches("SV_SampleIndex", 0) && p.system_value_type == 10))
+        {
+            continue;
         }
         let q = outputs
             .iter()
@@ -106,7 +128,7 @@ fn connect(outputs: &[Param<'_>], inputs: &[Param<'_>], target: Target) -> Resul
                 "tessellation signature mismatch {q:?} -> {p:?}"
             )));
         }
-        if target == Target::Fragment && q.mask != p.mask {
+        if fragment && q.mask != p.mask {
             return Err(unsupported(format!(
                 "different raster varying widths for {}{}",
                 p.semantic_name, p.semantic_index
@@ -177,7 +199,13 @@ pub fn check_link(
     }
     if let Some(bytes) = ps {
         let ps = stage(bytes, Stage::Pixel)?;
-        connect(&raster, &signature(&ps, Kind::Input)?, Target::Fragment)?;
+        connect(
+            &raster,
+            &signature(&ps, Kind::Input)?,
+            Target::Fragment {
+                geometry: gs.is_some(),
+            },
+        )?;
     }
     Ok(Link {
         inputs,
