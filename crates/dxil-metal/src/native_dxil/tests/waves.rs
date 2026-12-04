@@ -122,18 +122,39 @@ fn verifier_checks_wave_signature_immediates_undef_and_mask_type() {
 fn selector_cannot_split_or_rejoin_a_wave() {
     let rs = wave_root();
     let mut ir = imported(WAVES);
-    // A single-destination switch still forces the generic block selector.
-    let dest = ir.blocks.len();
-    let key = ir
+    // Put the final ballot inside a cycle with two entry edges. A plain
+    // switch can be structured and is not evidence of lost convergence.
+    let a = ir.blocks.len();
+    let b = a + 1;
+    let cond = ir
         .values
         .iter()
-        .position(|v| v.ty == ir::UINT && matches!(v.data, Data::Bits(_)))
+        .position(|v| v.ty == ir::BOOL && matches!(v.data, Data::Bits(_) | Data::Zero))
         .unwrap();
-    ir.blocks.last_mut().unwrap().exit = ir::Exit::Switch {
-        selector: key,
-        default: dest,
-        cases: vec![],
+    let tail = ir.blocks.last_mut().unwrap();
+    let ballot = tail
+        .code
+        .iter()
+        .rposition(|i| matches!(i.op, Op::Dx { opcode: 116, .. }))
+        .unwrap();
+    let code = tail.code.split_off(ballot);
+    tail.exit = ir::Exit::Branch {
+        cond,
+        yes: a,
+        no: b,
     };
+    ir.blocks.push(ir::Block {
+        code: vec![],
+        exit: ir::Exit::Jump(b),
+    });
+    ir.blocks.push(ir::Block {
+        code,
+        exit: ir::Exit::Branch {
+            cond,
+            yes: a,
+            no: b + 1,
+        },
+    });
     ir.blocks.push(ir::Block::default());
     let plan = verify::check(&ir, Some(&rs)).unwrap();
     let e = emit::source(&ir, &plan, "selector").unwrap_err();
