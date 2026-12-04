@@ -148,6 +148,21 @@ fn native_group_rechecks_linkage_on_hits_and_never_switches_abi() {
             assert_eq!(shader.producer, ShaderProducer::NativeDxil);
         }
         let before = pipe.stats();
+        let empty_name = CompileOptions {
+            metal_function_name: Some(String::new()),
+            ..Default::default()
+        };
+        let bad_mesh = CompileRequest {
+            options: &empty_name,
+            ..m
+        };
+        let err = cache::run_cache_only(|| {
+            pipe.compile_mesh(17, Some(&a), &bad_mesh, Some(&p), || Ok(()))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput(ref e) if e.contains("empty mesh group Metal entry"))
+        );
         let invalid = || {
             Err(Error::InvalidInput(
                 "cache must recheck renderer state".into(),
@@ -159,6 +174,23 @@ fn native_group_rechecks_linkage_on_hits_and_never_switches_abi() {
             invalid().unwrap_err(),
         );
         assert_eq!(pipe.stats().compiles, before.compiles);
+        let named = CompileOptions {
+            metal_function_name: Some("requested_mesh".into()),
+            ..Default::default()
+        };
+        let renamed = CompileRequest {
+            options: &named,
+            ..m
+        };
+        let group = pipe
+            .compile_mesh(17, Some(&a), &renamed, Some(&p), || Ok(()))
+            .unwrap();
+        let cached = cache::run_cache_only(|| {
+            pipe.compile_mesh(17, Some(&a), &renamed, Some(&p), || Ok(()))
+        })
+        .unwrap();
+        assert_eq!(group.mesh.key, cached.mesh.key);
+        assert_eq!(cached.mesh.reflection.function_name, "requested_mesh");
     }
     let a = CompileRequest::new(
         include_bytes!("../../d3d12-metal/tests/fixtures/mesh_unbounded.as.dxil"),

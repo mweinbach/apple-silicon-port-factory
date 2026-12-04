@@ -13,8 +13,21 @@ fn invalid(s: impl Into<String>) -> Error {
 /// The portable part of the stage contract. Cross-check it with the bitcode
 /// when compiling and with the persisted reflection on every native lookup.
 pub(super) fn stage_info(c: &Container<'_>, kind: ProgramKind) -> Result<StageInfo, Error> {
-    if c.program().map(|p| p.kind) != Some(kind) {
+    let profile = c
+        .program()
+        .ok_or_else(|| invalid("missing mesh program header"))?;
+    if profile.kind != kind {
         return Err(invalid(format!("expected a {kind:?} program")));
+    }
+    if (profile.major, profile.minor) < (6, 5) || profile.dxil_version < 0x105 {
+        return Err(invalid("mesh stages require SM 6.5 and DXIL 1.5 or later"));
+    }
+    if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
+        return Err(Error::Unsupported(format!(
+            "mesh profile {} DXIL {:#x}",
+            profile.profile(),
+            profile.dxil_version
+        )));
     }
     let p = c
         .part(FOURCC_PSV0)
@@ -232,6 +245,19 @@ mod tests {
         assert!(matches!(
             check_link(None, DIRECT, Some(&bytes)),
             Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn link_rejects_a_pre_mesh_dxil_revision_without_importing_the_body() {
+        let c = Container::parse(DIRECT).unwrap();
+        let part = c.part(crate::dxbc::FOURCC_DXIL).unwrap();
+        let at = part.as_ptr() as usize - DIRECT.as_ptr() as usize + 12;
+        let mut bytes = DIRECT.to_vec();
+        bytes[at..at + 4].copy_from_slice(&0x104u32.to_le_bytes());
+        assert!(matches!(
+            check_link(None, &bytes, None),
+            Err(Error::InvalidInput(e)) if e.contains("DXIL 1.5")
         ));
     }
 }

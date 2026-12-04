@@ -33,6 +33,11 @@ pub use wave::ComputeWaveRequirement;
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
 
+// Portable mesh groups validate the exact requested exports on cache hits.
+pub(crate) const OBJECT_ENTRY: &str = "port_object";
+pub(crate) const MESH_ENTRY: &str = "port_mesh";
+pub(crate) const FRAGMENT_ENTRY: &str = "port_fragment";
+
 /// Only an explicit capability decline is eligible for a compatibility producer.
 /// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,9 +164,9 @@ fn compile(
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
         dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
         dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
-        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
-        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
-        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, FRAGMENT_ENTRY),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, MESH_ENTRY),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, OBJECT_ENTRY),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
     if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
