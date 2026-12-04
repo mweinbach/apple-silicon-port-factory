@@ -80,10 +80,11 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         }
         return Ok((Class::Sampler, Kind::Sampler));
     }
-    if basic & 0x1e000 != 0 {
-        return Err(unsupported(format!(
-            "direct heap annotation {basic:#x} requires raster ordering, coherence or a counter"
-        )));
+    if basic & (1 << 13) != 0 {
+        return Err(unsupported("rasterizer-ordered UAV requires raster ordering"));
+    }
+    if basic & (1 << 16) != 0 {
+        return Err(unsupported("reorder-coherent direct heap annotation"));
     }
     let shape = basic & 255;
     let class = if basic & (1 << 12) != 0 {
@@ -111,7 +112,14 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
             } else {
                 detail
             };
-            Ok((class, view_kind(class, shape, detail)?))
+            let kind = view_kind(class, shape, detail)?;
+            super::super::memory::uav::check(
+                class,
+                kind,
+                basic & (1 << 14) != 0,
+                basic & (1 << 15) != 0,
+            )?;
+            Ok((class, kind))
         }
     }
 }
@@ -132,6 +140,6 @@ mod tests {
         // Bit 15 on a UAV would require a different contract.
         assert!(direct(2 | 0x1000 | COMPARISON, 0x105)
             .unwrap_err()
-            .is_unsupported());
+            .to_string().contains("counter requires a structured buffer"));
     }
 }

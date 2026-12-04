@@ -16,6 +16,7 @@ use std::{
 
 pub(super) mod atomic;
 pub(super) mod barrier;
+pub(super) mod uav;
 
 pub(super) const PRIVATE: u32 = 0;
 pub(super) const SHARED: u32 = 3;
