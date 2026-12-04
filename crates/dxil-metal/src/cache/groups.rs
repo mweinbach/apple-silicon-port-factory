@@ -11,6 +11,7 @@ use std::{cell::LazyCell, sync::Arc};
 
 mod linked;
 pub use linked::{LinkedStages, StageVariants};
+mod ray;
 mod mesh;
 pub use mesh::MeshStages;
 

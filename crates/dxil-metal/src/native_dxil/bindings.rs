@@ -177,14 +177,14 @@ impl ResourceAccess {
             })
     }
 
-    pub(super) fn single(r: &Resource, binding: Binding, flags: u32) -> Self {
+    pub(super) fn declared(r: &Resource, binding: Binding, flags: u32, count: Option<u32>) -> Self {
         Self {
             class: r.class,
             space: r.space,
             register: r.register,
             kind: r.kind,
             binding,
-            count: Some(1),
+            count,
             index_value: None,
             nonuniform: false,
             flags,
@@ -378,10 +378,7 @@ impl Plan {
                     size_bytes,
                     name: if table { String::new() } else { r.name.clone() },
                 });
-            plan.access.push(ResourceAccess {
-                count,
-                ..ResourceAccess::single(r, binding, flags)
-            });
+            plan.access.push(ResourceAccess::declared(r, binding, flags, count));
         }
         Ok(plan)
     }
