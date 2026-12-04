@@ -1,8 +1,9 @@
 use crate::{
     cli::isolated_command,
+    group::Group,
     input::Input,
     report::{Blocker, Category, Check, Key, Phase, Report},
-    requests::{inspect, options, policy_key},
+    requests::{inspect, policy_key},
     validate::{check_linked, verify_device_keys, DeviceVariant},
 };
 use dxil_metal::{
@@ -21,6 +22,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod advanced;
 mod ray;
 
 struct Capture(PathBuf);
@@ -54,7 +56,7 @@ impl Capture {
         fs::write(self.0.join(RECORDS_FILE), frames.concat()).unwrap();
     }
     fn report(&self) -> Report {
-        inspect(Input::load(&self.0).unwrap(), Phase::Translate)
+        inspect(Input::load(&self.0).unwrap(), Phase::Translate, Ok(None))
     }
     fn compute(&self, pin_tg: bool) -> PsoRecipe {
         PsoRecipe::Compute {
@@ -202,11 +204,29 @@ fn graphics_policy_normalizes_only_icb_and_includes_real_pixel_options() {
         Some(Key(hash128(&encode_recipe(&eager))))
     );
     assert_ne!(policy_key(&eager), policy_key(&later));
+    let c = Capture::new();
+    let mut r = c.render(false, false);
+    let PsoRecipe::Graphics {
+        rtv_formats,
+        sample_count,
+        sample_mask,
+        ..
+    } = &mut r
+    else {
+        unreachable!()
+    };
+    *rtv_formats = vec![42];
+    *sample_count = 2;
+    *sample_mask = 1;
+    c.write(&[frame(&r)]);
+    let input = Input::load(&c.0).unwrap();
+    let d = Group::new(&r, &input.blobs).unwrap();
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering(&[]));
     assert_eq!(
-        options(&lazy, ShaderStage::Vertex).unwrap(),
+        d.options(&rs, ShaderStage::Vertex).unwrap(),
         CompileOptions::default()
     );
-    let ps = options(&lazy, ShaderStage::Fragment).unwrap();
+    let ps = d.options(&rs, ShaderStage::Fragment).unwrap();
     assert_eq!((ps.int_rt_mask, ps.sample_mask), (1, Some(1)));
 }
 
@@ -369,7 +389,7 @@ fn compiler_setup_failure_retains_translation_without_library_credit() {
     }
     let c = Capture::new();
     c.write(&[frame(&c.compute(false))]);
-    let r = inspect(Input::load(&c.0).unwrap(), Phase::Metallib);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Metallib, Ok(None));
     assert_eq!(r.exit_code(false), 4);
     assert!(r.inventory_complete && !r.coverage_complete && !r.setup_errors.is_empty());
     assert_eq!(r.summary.compile_attempts, 0);
@@ -382,24 +402,20 @@ fn compiler_setup_failure_retains_translation_without_library_credit() {
 }
 
 #[test]
-fn unvalidated_mesh_group_stays_visible_and_cannot_be_promoted() {
+fn unsupported_mesh_fragment_state_blocks_the_complete_group() {
     let c = Capture::new();
-    let mut ms = include_bytes!("../../tests/fixtures/mesh_direct.ms.dxil").to_vec();
-    sign_container(&mut ms).unwrap();
-    c.write(&[frame(&PsoRecipe::Mesh {
-        rs_hash: c.put(&RootSignatureDesc::covering(&[]).to_rts0()),
-        as_hash: None,
-        ms_hash: c.put(&ms),
-        ps_hash: None,
-        blend: PortableBlendDesc::default(),
-        sample_mask: u32::MAX,
-        rtv_formats: vec![],
-        dsv_format: 0,
-        sample_count: 1,
-        with_icb: false,
-        immut_opt: false,
-        pso_opt_v2: false,
-    })]);
+    let mut recipe = advanced::mesh(&c, false);
+    let PsoRecipe::Mesh {
+        sample_mask,
+        sample_count,
+        ..
+    } = &mut recipe
+    else {
+        unreachable!()
+    };
+    *sample_count = 2;
+    *sample_mask = 1;
+    c.write(&[frame(&recipe)]);
     let r = c.report();
     let row = &r.recipes[0];
     assert!(r.inventory_complete && !r.coverage_complete);
@@ -410,7 +426,8 @@ fn unvalidated_mesh_group_stays_visible_and_cannot_be_promoted() {
         row.blocker.as_ref().unwrap().category,
         Category::Unsupported
     );
-    assert_eq!(r.summary.first_blockers[0].distinct_shaders, 1);
+    assert_eq!(row.blocker.as_ref().unwrap().phase, Phase::Preflight);
+    assert_eq!(r.summary.first_blockers[0].distinct_shaders, 2);
     assert_eq!(r.summary.totals.translated, 0);
 }
 
@@ -521,15 +538,17 @@ fn strict_native_device_link() {
         pin_tg: false,
         immut_opt: false,
     };
-    c.write(&[
+    let mut records = vec![
         frame(&dxil_recipe),
         frame(&c.compute(false)),
         frame(&c.compute(true)),
         frame(&c.render(false, false)),
         frame(&c.render(true, false)),
         frame(&c.render(false, true)),
-    ]);
-    let r = inspect(Input::load(&c.0).unwrap(), Phase::Link);
+    ];
+    records.extend(advanced::recipes(&c).iter().map(frame));
+    c.write(&records);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Link, Ok(None));
     r.print();
     assert_eq!(r.exit_code(true), 0);
     assert_eq!(
@@ -538,15 +557,23 @@ fn strict_native_device_link() {
             r.summary.totals.linked_psos,
             r.summary.totals.dispatched
         ),
-        (6, 6, 0)
+        (records.len(), records.len(), 0)
     );
-    assert_eq!(r.device_variants.len(), 7);
-    assert_eq!(r.summary.compile_attempts, 5);
+    let required: usize = r
+        .recipes
+        .iter()
+        .map(|row| row.required_icb_states.len())
+        .sum();
+    assert_eq!(r.device_variants.len(), required);
+    assert_eq!(
+        r.summary.compile_attempts,
+        r.summary.distinct_requests as u64
+    );
     assert_eq!(r.summary.distinct_policy_keys, 5);
     let lazy = r
         .recipes
         .iter()
-        .find(|row| row.device_keys.len() == 2)
+        .find(|row| row.policy_key.is_some() && row.device_keys.len() == 2)
         .unwrap();
     let primary = r
         .recipes
@@ -557,7 +584,7 @@ fn strict_native_device_link() {
     assert_eq!(primary.device_keys, lazy.device_keys[..1]);
     assert_ne!(lazy.device_keys[0], lazy.device_keys[1]);
     let pipeline = ShaderPipeline::global().unwrap();
-    assert_eq!(pipeline.stats().compiles, 5);
+    assert_eq!(pipeline.stats().compiles, r.summary.compile_attempts);
     assert_eq!(pipeline.stats().disk_hits, 0);
     assert!(!dxil_metal::converter_available());
     let rs = RootSignature::new_deferred(root);

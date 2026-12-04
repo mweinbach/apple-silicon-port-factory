@@ -120,16 +120,8 @@ pub fn run() -> Result<u8, String> {
             return Err(command.args(&args).exec().to_string());
         }
     }
-    let mut report = inspect(Input::load(&dir)?, requested);
-    if mixed {
-        match mixed_identity() {
-            Ok(fp) => report.mixed_compiler = Some(fp),
-            Err(e) => {
-                report.setup_errors.push(e);
-                report.coverage_complete = false;
-            }
-        }
-    }
+    let input = Input::load(&dir)?;
+    let report = inspect(input, requested, mixed.then(mixed_identity).transpose());
     report.print();
     if json {
         let mut out = io::BufWriter::new(io::stdout().lock());

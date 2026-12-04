@@ -1,19 +1,16 @@
 //! Only explicit strict-native compilation earns a library. Link through
 //! the real renderer with further shader conversion forbidden.
-use crate::report::{Blocker, Category, Check, Key, Phase, Recipe, Report, Stage};
-use d3d12_metal::metal::{
-    pipeline::{
-        lifecycle, preflight_native_graphics, pso_cache, ComputePipeline, GraphicsDesc,
-        GraphicsPipeline,
-    },
-    pso_manifest::blend_from_portable,
+use crate::{
+    group::Group,
+    report::{Blocker, Category, Check, Key, Phase, Recipe, Report, Stage},
 };
+use d3d12_metal::metal::pipeline::{lifecycle, pso_cache};
 use dxil_metal::{
     cache::run_cache_only, dxbc::Container, hash::hash128, native::native_target,
-    pso_manifest::PsoRecipe, spirv_metal::ApplePlatform, translate_native, BackendKind,
-    CompileRequest, CompiledShader, CompilerPolicy, RootSignature, ShaderPipeline, ShaderProducer,
+    spirv_metal::ApplePlatform, translate_native, BackendKind, CompileRequest, CompiledShader,
+    CompilerPolicy, RootSignature, ShaderPipeline, ShaderProducer,
 };
-use objc2_metal::MTLRenderPipelineState;
+
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +29,7 @@ pub struct Validator {
     requested: Phase,
     pipeline: Option<&'static ShaderPipeline>,
     device_ready: bool,
+    mixed: Option<String>,
 }
 
 fn strict_pipeline() -> Result<&'static ShaderPipeline, String> {
@@ -84,13 +82,14 @@ impl Validator {
             requested,
             pipeline,
             device_ready: report.device.is_some(),
+            mixed: report.mixed_compiler.clone(),
         }
     }
 
     pub fn validate(
         &self,
         row: &mut Recipe,
-        recipe: &PsoRecipe,
+        group: &Group<'_>,
         rs: &Arc<RootSignature>,
         requests: &[CompileRequest<'_>],
     ) -> Result<(), Blocker> {
@@ -98,20 +97,19 @@ impl Validator {
         // partners. Apply the renderer's original-signature check to every
         // graphics recipe, even if several share the exact same stage requests.
         row.translation = Check::Failed;
-        let Some(key) = row.policy_key else {
-            return Err(row.first_failure().unwrap_or_else(|| {
-                Blocker::new(
-                    Category::Unsupported,
-                    Phase::Preflight,
-                    "no verified native path for this group and its generated helpers",
-                )
-            }));
-        };
-        let graphics = graphics_desc(recipe, requests)?;
-        if let Some(d) = &graphics {
-            preflight_native_graphics(d)
-                .map_err(|e| Blocker::compiler(Phase::Preflight, e.into()))?;
+        let key = row.renderer_recipe_key.ok_or_else(|| {
+            Blocker::new(
+                Category::Error,
+                Phase::Preflight,
+                "missing renderer identity",
+            )
+        })?;
+        if let Some(fp) = &self.mixed {
+            row.mixed_group_key = group.mixed_group_key(rs, key, fp)?;
         }
+        group
+            .preflight()
+            .map_err(|e| Blocker::compiler(Phase::Preflight, e))?;
         if let Some(b) = row.first_failure() {
             return Err(b);
         }
@@ -128,19 +126,7 @@ impl Validator {
             )
         })?;
         row.metallib = Check::Failed;
-        let failure = |e| Blocker::compiler(Phase::Metallib, e);
-        let shaders = if let Some(d) = &graphics {
-            let (vs, ps) = p
-                .compile_graphics(key.0, &requests[0], requests.get(1), || {
-                    preflight_native_graphics(d).map_err(Into::into)
-                })
-                .map_err(failure)?;
-            std::iter::once(vs).chain(ps).collect::<Vec<_>>()
-        } else {
-            vec![p
-                .compile_compute(key.0, &requests[0])
-                .map_err(|e| failure(e).at("cs"))?]
-        };
+        let shaders = group.build(p, key, requests, rs)?;
         if shaders.len() != requests.len() || shaders.len() != row.stages.len() {
             return Err(Blocker::new(
                 Category::Error,
@@ -177,17 +163,7 @@ impl Validator {
         // Only warm in-memory entries from this invocation may reach the PSO.
         // A different request, generated helper or eviction must fail closed.
         row.linked_pso = Check::Failed;
-        objc2::rc::autoreleasepool(|_| {
-            run_cache_only(|| {
-                link(
-                    recipe,
-                    rs.clone(),
-                    requests[0].dxil,
-                    graphics.as_ref(),
-                    &row.stages,
-                )
-            })
-        })?;
+        objc2::rc::autoreleasepool(|_| run_cache_only(|| group.link(rs.clone(), &row.stages)))?;
         row.linked_pso = Check::Passed;
         Ok(())
     }
@@ -258,7 +234,7 @@ pub fn verify_device_keys(report: &mut Report) {
         r.device_keys = r
             .required_icb_states
             .iter()
-            .filter_map(|&icb| variants.get(&(r.policy_key?, icb)).copied())
+            .filter_map(|&icb| variants.get(&(r.renderer_recipe_key?, icb)).copied())
             .collect();
         if r.device_keys.is_empty() || r.device_keys.len() != r.required_icb_states.len() {
             r.linked_pso = Check::Failed;
@@ -269,7 +245,7 @@ pub fn verify_device_keys(report: &mut Report) {
     }
 }
 
-fn link_error(e: impl Into<String>) -> Blocker {
+pub fn link_error(e: impl Into<String>) -> Blocker {
     Blocker::new(Category::Error, Phase::Link, e)
 }
 
@@ -322,95 +298,4 @@ pub fn translate(req: &CompileRequest<'_>, info: &mut Stage) -> Result<(), Block
     info.metal_entry = Some(t.reflection.function_name);
     info.msl_hash = Some(Key(hash128(t.msl.as_bytes())));
     Ok(())
-}
-
-fn graphics_desc<'a>(
-    recipe: &PsoRecipe,
-    requests: &[CompileRequest<'a>],
-) -> Result<Option<GraphicsDesc<'a>>, Blocker> {
-    match recipe {
-        PsoRecipe::Compute { .. } if requests.len() == 1 => Ok(None),
-        PsoRecipe::Graphics {
-            ps_hash,
-            blend,
-            sample_mask,
-            input_layout,
-            strip_cut,
-            topology_type,
-            rtv_formats,
-            dsv_format,
-            sample_count,
-            ..
-        } if requests.len() == 1 + usize::from(ps_hash.is_some()) => Ok(Some(GraphicsDesc {
-            vs: requests[0].dxil,
-            ps: requests.get(1).map(|r| r.dxil),
-            blend: blend_from_portable(*blend),
-            sample_mask: *sample_mask,
-            raster: Default::default(),
-            depth_stencil: Default::default(),
-            input_layout: input_layout.clone(),
-            strip_cut: *strip_cut,
-            topology_type: *topology_type,
-            rtv_formats: rtv_formats.clone(),
-            dsv_format: *dsv_format,
-            sample_count: *sample_count,
-        })),
-        _ => Err(Blocker::new(
-            Category::Error,
-            Phase::Preflight,
-            "incomplete native group request",
-        )),
-    }
-}
-
-fn link(
-    recipe: &PsoRecipe,
-    rs: Arc<RootSignature>,
-    first_shader: &[u8],
-    graphics: Option<&GraphicsDesc<'_>>,
-    stages: &[Stage],
-) -> Result<(), Blocker> {
-    let label = "native-coverage";
-    match recipe {
-        PsoRecipe::Compute {
-            pin_tg, immut_opt, ..
-        } => {
-            let p =
-                ComputePipeline::new_with_all_opts(rs, first_shader, label, *pin_tg, *immut_opt)
-                    .map_err(link_error)?;
-            check_linked(stages, [p.shader.as_ref()])
-        }
-        PsoRecipe::Graphics {
-            lazy_icb,
-            with_icb,
-            immut_opt,
-            pso_opt_v2,
-            ..
-        } => {
-            let d = graphics.ok_or_else(|| link_error("missing graphics descriptor"))?;
-            let p = GraphicsPipeline::new_with_pso_opts(
-                rs,
-                d,
-                label,
-                *lazy_icb,
-                *immut_opt,
-                *pso_opt_v2,
-            )
-            .map_err(link_error)?;
-            check_linked(
-                stages,
-                std::iter::once(p.vs.as_ref()).chain(p.ps.as_deref()),
-            )?;
-            if *with_icb
-                && !p
-                    .icb_pso()
-                    .map_err(link_error)?
-                    .supportIndirectCommandBuffers()
-            {
-                return Err(link_error("missing graphics ICB variant"));
-            }
-            Ok(())
-        }
-        _ => Err(link_error("missing native group link adapter")),
-    }
 }

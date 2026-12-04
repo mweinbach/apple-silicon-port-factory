@@ -29,7 +29,7 @@ appears first. Exit 1 covers usage and fatal I/O errors.
 | Field | Required evidence |
 | --- | --- |
 | `translation` | All original requests translate to native MSL with the expected producer and stage. Graphics must also pass the renderer's signature, input layout and state preflight. |
-| `metallib` | `--metallib` or `--pso` built the complete group through strict `compile_compute` or `compile_graphics`. Each library has the expected request key, entry, producer and stage. |
+| `metallib` | `--metallib` or `--pso` built the complete group under strict native policy. Each library has the expected request key, entry, producer and stage. |
 | `linked_pso` | `--pso` created the recorded variants on the local Metal device through the renderer. The returned stages match the strict libraries. Every required device key has a build in this process's lifecycle trace. |
 | `dispatch` | Always `not_run`. Recipes do not supply draw or dispatch inputs, expected pixels, execution counts or timing. |
 
@@ -43,11 +43,13 @@ libraries, elided stages and reference producers cannot pass. No captured bytes
 are re-signed, rewritten or implicitly converted. A cache-only caller can scan
 but cannot request compilation or compiler discovery.
 
-Only compute and ordinary graphics currently have complete group adapters.
-Mesh, geometry and tessellation retain ordered original stage probes. Even a
-successful individual probe cannot establish support for their linked stages
-and generated helpers. Unknown kinds stay in the denominator and make the
-inventory incomplete.
+Compute, ordinary graphics, mesh and geometry use the live renderer's group
+contracts. Mesh checks both amplification linkage and fragment state. Geometry
+uses the renderer's named object and mesh entries and validates the native
+reflection contract. The recorded PSO options are preserved at link. A
+portable recipe omits encoder-only state, so this cannot check that state.
+Tessellation retains stage probes while complete group validation is unavailable.
+Unknown kinds stay in the denominator and make the inventory incomplete.
 
 Ray tracing (kind 8) uses the full portable state as its group key. The
 reader verifies every global and local root and original library, checks the
@@ -77,8 +79,11 @@ unique recorded recipes, independent of invocation frequency.
 * `recipes[].portable_recipe_key` identifies the exact recorded payload.
   `policy_key` is its compute recipe hash or its graphics recipe hash with
   `with_icb = !lazy_icb`. Other kinds have no selection key. Join a renderer
-  frame's compute or graphics `portable_recipe_key` against **policy_key**.
-  Group duplicate policy keys before summing frame weights. A lazy ICB request
+  frame's `portable_recipe_key` against **renderer_recipe_key**. For compute
+  and ordinary graphics this equals `policy_key`. For mesh it identifies
+  the base recipe with `with_icb = false`. Other supported groups retain
+  their exact key. Group duplicate renderer keys before summing frame
+  weights and check the requested device variant. A lazy ICB request
   may have a separate recorded row. `required_icb_states` lists each needed
   variant. Successful `device_keys` follow that order. `device_variants` records
   renderer events, including in-run reuse. Device and artifact keys can change
@@ -96,10 +101,14 @@ unique recorded recipes, independent of invocation frequency.
   category, phase, stage and short reason, retaining affected recipe, request
   and shader counts and an example key. A group failure includes all stages in
   those distinct counts. Read `blocker.detail` for the original diagnostic.
+* With `--mixed-fingerprint`, geometry also reports `mixed_group_key` from
+  the renderer's paired reference and native request options and normalized
+  recipe key. This identifies a group in the **unfiltered** mixed namespace.
+  Computing it runs neither reference translation nor policy selection.
 
 ```sh
 jq '.summary.first_blockers[:10]' scan.json
-jq -r '.recipes[] | [.portable_recipe_key, .policy_key, .group_key,
+jq -r '.recipes[] | [.portable_recipe_key, .renderer_recipe_key, .policy_key, .group_key,
   .translation, .metallib, .linked_pso, .dispatch, .blocker.category] | @tsv' device.json
 ```
 
@@ -127,6 +136,7 @@ cargo check --locked -p d3d12-metal --lib --example native-coverage --target aar
 ```
 
 The ignored test requires a physical GPU and Xcode Metal tools. It links
-project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, and
-a depth-only pipeline. It checks both variants of a lazy ICB recipe, including
-reuse of an earlier build in the same process.
+project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
+depth-only pipeline, direct and amplified mesh pipelines and geometry. It
+checks both variants of lazy graphics and mesh ICB recipes, including reuse
+of an earlier build in the same process.

@@ -753,7 +753,8 @@ impl GraphicsPipeline {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_geometry_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_geometry_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
