@@ -47,9 +47,13 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             reflection: out.reflection,
         }
     } else if container.part(crate::dxbc::FOURCC_DXIL).is_some() {
-        return Err(Error::Unsupported(
-            "native DXIL translation is unavailable".into(),
-        ));
+        let out =
+            crate::native_dxil::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
+        NativeTranslation {
+            producer: ShaderProducer::NativeDxil,
+            msl: out.msl,
+            reflection: out.reflection,
+        }
     } else {
         return Err(Error::InvalidInput(
             "container has no DXIL or SM4/SM5 bytecode".into(),

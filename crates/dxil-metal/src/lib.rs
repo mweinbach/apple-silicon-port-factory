@@ -29,6 +29,7 @@ pub mod helper;
 pub mod manifest;
 pub mod native;
 pub mod native_dxbc;
+pub mod native_dxil;
 pub mod native_sm13;
 pub mod pe;
 pub mod precompiled;
