@@ -176,7 +176,9 @@ impl Stages {
             desc.setObjectFunctionDescriptor(Some(&shader_function_descriptor(&vlib, &self.vs)));
             desc.setMeshFunctionDescriptor(Some(&shader_function_descriptor(&glib, &self.gs)));
             desc.setPayloadMemoryLength(PAYLOAD_BYTES as usize);
-            desc.setMaxTotalThreadsPerObjectThreadgroup(1);
+            desc.setMaxTotalThreadsPerObjectThreadgroup(
+                dxil_metal::native_dxil::geometry::ASSEMBLY_THREADS,
+            );
             desc.setMaxTotalThreadsPerMeshThreadgroup(1);
             desc.setMaxTotalThreadgroupsPerMeshGrid(self.gs_instance_count as usize);
         } else {

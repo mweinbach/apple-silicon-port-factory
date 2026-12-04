@@ -308,6 +308,65 @@ fn triangles() {
     );
 }
 
+fn index_restarts() {
+    let vertices = [
+        (99., 99., 244),
+        (2., 2., 10),
+        (2., 8., 20),
+        (10., 2., 30),
+        (10., 8., 40),
+        (2., 14., 55),
+        (2., 20., 66),
+        (10., 14., 77),
+    ];
+    for (format, mode, cut, topology) in [
+        (57, 1, 0xffff, topo::TRIANGLESTRIP),
+        (42, 2, u32::MAX, topo::TRIANGLELIST),
+    ] {
+        let mut d = desc(3);
+        d.strip_cut = mode;
+        // Cross a scan tile, include adjacent cuts and abandon two vertices.
+        // Raw indices are compared before applying the negative base.
+        let mut ids = vec![cut; 64];
+        if topology == topo::TRIANGLESTRIP {
+            ids.extend([5, 6, 7, 8, cut, 8, 6, cut, 9, 10, 11, cut]);
+        } else {
+            ids.extend([5, 6, 7, 8, 5, cut, 6, 8, 7, 9, 10, 11, cut]);
+        }
+        ids.extend([cut; 70]);
+        let bytes: Vec<_> = ids
+            .iter()
+            .flat_map(|i| i.to_le_bytes()[..if mode == 1 { 2 } else { 4 }].to_vec())
+            .collect();
+        let ib = upload(&bytes);
+        render(
+            "indexed primitive restart",
+            &d,
+            shader!("Triangles"),
+            &vertices,
+            |l| {
+                l.gfx.topology = topology;
+                l.gfx.ib = Some((ib.gpu_va, bytes.len() as u32, format));
+                l.draw_indexed(ids.len() as u32 - 1, 1, 1, -4, 1).unwrap();
+            },
+            |x, y| {
+                let copy = (x / 16) as u8;
+                let x = x % 16;
+                if !(2..10).contains(&x) || !(2..8).contains(&(y % 12)) || y >= 20 {
+                    return CLEAR;
+                }
+                let first = (2 * x - 3) * 6 + (2 * (y % 12) - 3) * 8 < 96;
+                match (y < 12, first) {
+                    (true, true) => [15, 26, 1, 91 + copy],
+                    (true, false) => [26, 48, 2, 91 + copy],
+                    (false, true) => [64, 76, 3, 91 + copy],
+                    _ => CLEAR,
+                }
+            },
+        );
+    }
+}
+
 fn streams() {
     render(
         "two restarted strips",
@@ -471,6 +530,7 @@ fn native_geometry() {
             captured(std::path::Path::new(&dir));
         }
         triangles();
+        index_restarts();
         streams();
         rejects();
         return;

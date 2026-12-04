@@ -1,11 +1,13 @@
 //! Draw shape differs between MSC's batched payload and the native payload.
 //! The latter receives exactly one assembled primitive per object group.
+use crate::metal::binding::UploadRing;
 use crate::metal::pipeline::GeometryEmulation;
 use crate::topology::{d3d, ir_primitive_type, primitive_count};
 use dxil_metal::{runtime::RuntimeDrawInfo, StageInfo};
 
 pub(super) struct Grid {
-    pub info: RuntimeDrawInfo,
+    info: RuntimeDrawInfo,
+    native_cut: Option<u32>,
     pub groups: u32,
     pub object_threads: u32,
     pub mesh_threads: u32,
@@ -55,12 +57,22 @@ pub(super) fn grid(
         if input_primitive != primitive || topology >= d3d::PATCHLIST_1 {
             return Err(format!("geometry input primitive {input_primitive} conflicts with draw topology {topology}"));
         }
-        if indexed.is_some() && overlap != 0 && strip_cut != 0 {
-            return Err("native geometry indexed strip restart is unsupported".into());
-        }
+        // Compare raw indices before applying BaseVertexLocation. D3D11
+        // enables the width-specific cut even for lists and adjacency.
+        let cut = match (index_type, strip_cut) {
+            (0, _) | (_, 0) => 0,
+            (1, 1) => 0xffff,
+            (2, 2) => u32::MAX,
+            _ => {
+                return Err(
+                    "native geometry requires the cut value to match the index width".into(),
+                )
+            }
+        };
         info.gs_instance_count = emu.instance_count as u16;
         return Ok(Grid {
             info,
+            native_cut: Some(cut),
             groups: primitive_count(topology, count) as u32,
             object_threads: 1,
             mesh_threads: 1,
@@ -80,8 +92,34 @@ pub(super) fn grid(
     info.patches_per_object_threadgroup = patches as u16;
     Ok(Grid {
         info,
+        native_cut: None,
         groups: count.saturating_sub(overlap).div_ceil(stride),
         object_threads: stride + overlap,
         mesh_threads,
     })
+}
+
+impl Grid {
+    /// Return draw and optional assembly uniforms. The assembly map is GPU
+    /// scratch kept alive until the same command buffer retires. Each complete
+    /// primitive has a start index and a winding parity, shared by all instances.
+    pub fn upload(&self, ring: &mut UploadRing) -> Result<(u64, Option<u64>), String> {
+        let Some(cut) = self.native_cut else {
+            return Ok((ring.upload(&self.info.to_bytes(), 16)?, None));
+        };
+        let mut bytes = [0u8; 40];
+        bytes[..24].copy_from_slice(&self.info.to_bytes());
+        let prepare = if cut == 0 {
+            None
+        } else {
+            let (map, _) = ring.alloc(self.groups as usize * 8, 16)?;
+            bytes[24..32].copy_from_slice(&map.to_le_bytes());
+            bytes[32..36].copy_from_slice(&cut.to_le_bytes());
+            bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
+            let va = ring.upload(&bytes, 16)?;
+            bytes[36..40].fill(0);
+            Some(va)
+        };
+        Ok((ring.upload(&bytes, 16)?, prepare))
+    }
 }
