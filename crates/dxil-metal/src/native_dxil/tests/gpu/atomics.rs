@@ -1,6 +1,8 @@
 use super::super::atomics::{uav_root, SHARED, UAV};
 use super::*;
 
+mod views;
+
 const GUARD: u32 = 0xcdcd_cdcd;
 const NONE: u32 = u32::MAX;
 

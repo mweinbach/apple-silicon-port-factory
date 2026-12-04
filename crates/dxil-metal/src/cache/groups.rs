@@ -5,8 +5,9 @@
 //! sharing. Prewarm, live creation and coverage must all call these methods.
 use super::{Backend, ShaderPipeline};
 use crate::hash::KeyHasher;
+use crate::native::translate_for_dispatch;
 use crate::selection::Route;
-use crate::{translate_native, CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderStage};
+use crate::{CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderStage};
 use std::{cell::LazyCell, sync::Arc};
 
 type Pair = (Arc<CompiledShader>, Option<Arc<CompiledShader>>);
@@ -108,8 +109,8 @@ impl ShaderPipeline {
                     (*layout).clone()?;
                     // Check both before building either stage. An invalid stage
                     // remains an error even if its partner is unsupported.
-                    let vertex = translate_native(&vs);
-                    let pixel = ps.as_ref().map(translate_native).transpose();
+                    let vertex = translate_for_dispatch(&vs);
+                    let pixel = ps.as_ref().map(translate_for_dispatch).transpose();
                     match (vertex, pixel) {
                         (Ok(_), Ok(_)) => Ok(()),
                         (_, Err(e)) if !matches!(e, Error::Unsupported(_)) => Err(e),

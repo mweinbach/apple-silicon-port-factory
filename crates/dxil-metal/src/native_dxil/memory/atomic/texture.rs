@@ -1,19 +1,17 @@
-//! R32 integer Texture2D UAVs. The slot encodes a resource ID, but neither
+//! R32 integer texture UAVs. The slot encodes a resource ID, but neither
 //! the view format nor the Metal usage flags. Require the actual bound view.
 use super::super::super::texture::descriptor;
 use super::*;
 
 fn scalar(r: &ResourceAccess) -> Result<&'static str> {
-    match r.kind {
-        Kind::Texture2d { component: 4 } => Ok("int"),
-        Kind::Texture2d { component: 5 } => Ok("uint"),
-        _ => Err(unsupported(
-            "texture atomics require R32Sint or R32Uint Texture2D",
-        )),
+    match r.kind.texture_component() {
+        Some(4) => Ok("int"),
+        Some(5) => Ok("uint"),
+        _ => Err(unsupported("texture atomics require R32Sint or R32Uint")),
     }
 }
 
-pub(super) fn check(r: &ResourceAccess, op: Operation) -> Result<()> {
+pub(super) fn check(r: &ResourceAccess, op: Operation) -> Result<usize> {
     let incompatible = match scalar(r)? {
         "int" => matches!(op, Operation::UMin | Operation::UMax),
         _ => matches!(op, Operation::Min | Operation::Max),
@@ -23,18 +21,23 @@ pub(super) fn check(r: &ResourceAccess, op: Operation) -> Result<()> {
             "atomic min/max signedness differs from texture view",
         ));
     }
-    Ok(())
+    match r.kind {
+        Kind::Texture2d { .. } => Ok(2),
+        Kind::Texture2dArray { .. } | Kind::Texture3d { .. } => Ok(3),
+        kind => Err(unsupported(format!("atomic texture dimension {kind:?}"))),
+    }
 }
 
 #[cfg(feature = "metal")]
 impl ResourceAccess {
-    /// Check a non-null atomic Texture2D slot against its live Metal view.
+    /// Check a non-null atomic texture slot against its live Metal view.
     /// Pass the actual allocation descriptor's usage saved at creation.
     /// Some devices omit ShaderAtomic when querying the live texture.
     /// If creation provenance is unknown, decline the dispatch.
     /// The caller must do this for every possible slot at submission, keep
     /// the view resident and stable through completion and exclude overlapping
-    /// accesses through other texture views. Null uses check_descriptor.
+    /// accesses through other texture views. The bound mip, slices and full
+    /// depth must match the D3D view. Null uses check_descriptor.
     pub fn check_atomic_texture(
         &self,
         slot: &crate::runtime::DescriptorTableEntry,
@@ -50,6 +53,12 @@ impl ResourceAccess {
             "int" => MTLPixelFormat::R32Sint,
             _ => MTLPixelFormat::R32Uint,
         };
+        let shape = match self.kind {
+            Kind::Texture2d { .. } => MTLTextureType::Type2D,
+            Kind::Texture2dArray { .. } => MTLTextureType::Type2DArray,
+            Kind::Texture3d { .. } => MTLTextureType::Type3D,
+            _ => return Err(unsupported("atomic texture dimension")),
+        };
         let rw = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
         if !creation_usage.contains(rw | MTLTextureUsage::ShaderAtomic) {
             return Err(unsupported("atomic texture requires proof of ShaderRead, ShaderWrite and ShaderAtomic at creation"));
@@ -60,7 +69,7 @@ impl ResourceAccess {
         if slot.texture_view_id == 0
             || slot.texture_view_id != id
             || !view.device().supportsFamily(MTLGPUFamily::Apple6)
-            || view.textureType() != MTLTextureType::Type2D
+            || view.textureType() != shape
             || view.pixelFormat() != format
             || !view.usage().contains(rw)
             || view.isSparse()
@@ -76,13 +85,34 @@ impl ResourceAccess {
     }
 }
 
-fn begin(s: &mut String, r: &ResourceAccess, x: String, y: String) -> Result<()> {
+/// Keep array slices separate from volume coordinates in Metal. Check
+/// bounds before a read-modify-write, including the slice for an array.
+fn begin(s: &mut String, ir: &Shader, r: &ResourceAccess, coords: &[Id]) -> Result<&'static str> {
     let slot = descriptor(r)?;
-    writeln!(s, "  {{\n    constant auto& t = {slot};\n    uint2 xy = uint2({x}, {y});\n    if (!is_null_texture(t.tex)) {{").unwrap();
-    Ok(())
+    let x = value(ir, coords[0])?;
+    let y = value(ir, coords[1])?;
+    let (z, bound, args) = match r.kind {
+        Kind::Texture2d { .. } => ("0u".into(), "", "pos.xy"),
+        Kind::Texture2dArray { .. } => (
+            value(ir, coords[2])?,
+            " && pos.z < t.tex.get_array_size()",
+            "pos.xy, pos.z",
+        ),
+        Kind::Texture3d { .. } => (
+            value(ir, coords[2])?,
+            " && pos.z < t.tex.get_depth()",
+            "pos",
+        ),
+        _ => return Err(unsupported("atomic texture dimension")),
+    };
+    writeln!(s, "  {{\n    constant auto& t = {slot};\n    uint3 pos({x}, {y}, {z});\n    if (!is_null_texture(t.tex)) {{").unwrap();
+    writeln!(
+        s,
+        "      bool in_range = pos.x < t.tex.get_width() && pos.y < t.tex.get_height(){bound};"
+    )
+    .unwrap();
+    Ok(args)
 }
-
-const IN_RANGE: &str = "xy.x < t.tex.get_width() && xy.y < t.tex.get_height()";
 
 pub(super) fn emit(
     s: &mut String,
@@ -94,26 +124,21 @@ pub(super) fn emit(
     let ty = scalar(r)?;
     let id = i.result.unwrap();
     writeln!(s, "  v{id} = 0u;").unwrap();
-    begin(
-        s,
-        r,
-        value(ir, a.coordinates[0])?,
-        value(ir, a.coordinates[1])?,
-    )?;
+    let args = begin(s, ir, r, &a.coordinates)?;
     let new = value(ir, a.new)?;
     writeln!(
         s,
-        "      if ({IN_RANGE}) {{\n        {ty}4 desired(as_type<{ty}>({new}), 0, 0, 1);"
+        "      if (in_range) {{\n        {ty}4 desired(as_type<{ty}>({new}), 0, 0, 1);"
     )
     .unwrap();
     if let Some(compare) = a.compare {
         let expected = value(ir, compare)?;
-        writeln!(s, "        {ty}4 old(as_type<{ty}>({expected}), 0, 0, 1);\n        bool ok;\n        do {{\n          ok = t.tex.atomic_compare_exchange_weak(xy, &old, desired);\n        }} while (!ok && as_type<uint>(old.x) == {expected});\n        v{id} = as_type<uint>(old.x);").unwrap();
+        writeln!(s, "        {ty}4 old(as_type<{ty}>({expected}), 0, 0, 1);\n        bool ok;\n        do {{\n          ok = t.tex.atomic_compare_exchange_weak({args}, &old, desired);\n        }} while (!ok && as_type<uint>(old.x) == {expected});\n        v{id} = as_type<uint>(old.x);").unwrap();
     } else {
         let f = a.op.function();
         writeln!(
             s,
-            "        v{id} = as_type<uint>(t.tex.atomic_{f}(xy, desired).x);"
+            "        v{id} = as_type<uint>(t.tex.atomic_{f}({args}, desired).x);"
         )
         .unwrap();
     }
@@ -132,18 +157,17 @@ pub(in super::super::super) fn load_store(
     op: u32,
 ) -> Result<()> {
     let ty = scalar(r)?;
-    let v = |n: usize| value(ir, i.args[n]);
     if op == 66 {
         let id = i.result.unwrap();
         writeln!(s, "  v{id} = uint4(0u);").unwrap();
-        begin(s, r, v(2)?, v(3)?)?;
-        writeln!(s, "      v{id}.w = 1u;\n      if ({IN_RANGE}) v{id}.x = as_type<uint>(t.tex.atomic_load(xy).x);").unwrap();
+        let args = begin(s, ir, r, &i.args[2..5])?;
+        writeln!(s, "      v{id}.w = 1u;\n      if (in_range) v{id}.x = as_type<uint>(t.tex.atomic_load({args}).x);").unwrap();
     } else {
-        begin(s, r, v(1)?, v(2)?)?;
+        let args = begin(s, ir, r, &i.args[1..4])?;
         writeln!(
             s,
-            "      if ({IN_RANGE}) t.tex.atomic_store({ty}4(as_type<{ty}>({}), 0, 0, 1), xy);",
-            v(4)?
+            "      if (in_range) t.tex.atomic_store({ty}4(as_type<{ty}>({}), 0, 0, 1), {args});",
+            value(ir, i.args[4])?
         )
         .unwrap();
     }

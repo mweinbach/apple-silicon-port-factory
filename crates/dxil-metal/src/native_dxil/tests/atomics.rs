@@ -4,6 +4,15 @@ use memory::{atomic::Order, Access};
 
 pub(super) const SHARED: &[u8] = include_bytes!("../fixtures/shared_atomic.dxil");
 pub(super) const UAV: &[u8] = include_bytes!("../fixtures/uav_atomic.dxil");
+pub(super) const ALIAS: &[u8] = include_bytes!("../fixtures/alias.dxil");
+pub(super) const LAYERS: &[u8] = include_bytes!("../fixtures/layers_atomic.dxil");
+
+pub(super) fn alias_root() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        storage::uav(0),
+        Param::DescriptorTable(vec![range(Class::Uav, 1, 1, 0)]),
+    ])
+}
 
 pub(super) fn uav_root() -> std::sync::Arc<RootSignature> {
     root(vec![
@@ -136,7 +145,11 @@ fn texture_atomics_require_live_view_proof_even_for_write_only_source() {
     use crate::runtime::DescriptorTableEntry as Slot;
     let rs = texture_root();
     let opts = CompileOptions::default();
-    let t = translate(&CompileRequest::new(TEXTURE, Some(&rs), &opts)).unwrap();
+    let req = CompileRequest::new(TEXTURE, Some(&rs), &opts);
+    let t = translate(&req).unwrap();
+    assert!(crate::translate_native(&req).is_ok());
+    assert!(matches!(crate::native::translate_for_dispatch(&req),
+        Err(crate::Error::Unsupported(s)) if s.contains("ShaderAtomic")));
     let mut checked = 0;
     for r in &t.access {
         if r.register < 2 {
@@ -176,6 +189,8 @@ fn compile_memory_sdks() {
             (SHARED, single.clone()),
             (UAV, uav_root()),
             (TEXTURE, texture_root()),
+            (ALIAS, alias_root()),
+            (LAYERS, texture_root()),
         ] {
             let t = translate(&CompileRequest::new(dxil, Some(&rs), &opts)).unwrap();
             let library = tools.compile(&t.msl).unwrap();
@@ -183,4 +198,111 @@ fn compile_memory_sdks() {
             eprintln!("{} {target:?}, {} bytes", t.source_entry, library.len());
         }
     }
+}
+
+#[test]
+fn atomic_aliases_and_texture_coordinates() {
+    let opts = CompileOptions::default();
+    let rs = alias_root();
+    let t = translate(&CompileRequest::new(ALIAS, Some(&rs), &opts)).unwrap();
+    assert_eq!(t.access.iter().filter(|r| r.atomic).count(), 1);
+    // The other binding can alias that allocation even with a different
+    // descriptor type, offset and size.
+    assert!(t.msl.contains("pf_atomic_load(p, size") && t.msl.contains("pf_atomic_store(p, size"));
+    let rs = texture_root();
+    let t = translate(&CompileRequest::new(LAYERS, Some(&rs), &opts)).unwrap();
+    assert_eq!(t.access.iter().filter(|r| r.atomic).count(), 2);
+    assert!(t.msl.contains("pos.z < t.tex.get_array_size()"));
+    assert!(t.msl.contains("pos.z < t.tex.get_depth()"));
+    assert!(t
+        .msl
+        .contains("atomic_compare_exchange_weak(pos.xy, pos.z,"));
+    assert!(t.msl.contains("atomic_fetch_add(pos, desired)"));
+}
+
+#[test]
+fn loop_carried_pointer_keeps_one_allocation_across_bitcasts_and_cmpxchg() {
+    use ir::{Block, Exit, Inst, Location, Scalar, Value, BOOL, FLOAT, UINT};
+    use memory::{
+        atomic::{Operation, Shared},
+        Global, SHARED as SPACE,
+    };
+    let ptr = |s| Ty::Pointer {
+        space: SPACE,
+        scalar: Some(s),
+    };
+    let uint_ptr = ptr(Scalar::U32);
+    let object = || Global {
+        name: String::new(),
+        words: 2,
+        initial: None,
+    };
+    let values = [
+        (uint_ptr, Data::Address { base: 0, bytes: 0 }),
+        (uint_ptr, Data::Address { base: 0, bytes: 4 }),
+        (BOOL, Data::Bits(1)),
+        (UINT, Data::Zero),
+        (UINT, Data::Bits(1)),
+        (uint_ptr, Data::Result), // select
+        (uint_ptr, Data::Result), // loop phi
+        (ptr(Scalar::F32), Data::Result),
+        (FLOAT, Data::Result),
+        (uint_ptr, Data::Result),
+        (Ty::CompareExchange, Data::Result),
+        (BOOL, Data::Result),
+    ]
+    .into_iter()
+    .map(|(ty, data)| Value { ty, data })
+    .collect();
+    let inst = |block, instruction, id, op, args| Inst {
+        loc: Location { block, instruction },
+        result: Some(id),
+        op,
+        args,
+    };
+    let cmp = Access::Atomic(Shared {
+        op: Operation::CompareExchange,
+        order: Order::AcqRel,
+        failure: Some(Order::Acquire),
+    });
+    let mut ir = ir::Shader {
+        threads: [64, 1, 1],
+        globals: [(0, object())].into(),
+        values,
+        blocks: vec![
+            Block {
+                code: vec![inst(0, 0, 5, Op::Select, vec![2, 0, 1])],
+                exit: Exit::Jump(1),
+            },
+            Block {
+                code: vec![
+                    inst(1, 0, 6, Op::Phi(vec![0, 1]), vec![5, 9]),
+                    inst(1, 1, 7, Op::Memory(Access::Bitcast), vec![6]),
+                    inst(1, 2, 8, Op::Memory(Access::Load), vec![7]),
+                    inst(1, 3, 9, Op::Memory(Access::Bitcast), vec![7]),
+                    inst(1, 4, 10, Op::Memory(cmp), vec![9, 3, 4]),
+                    inst(1, 5, 11, Op::Extract(1), vec![10]),
+                ],
+                exit: Exit::Branch {
+                    cond: 11,
+                    yes: 1,
+                    no: 2,
+                },
+            },
+            Block::default(),
+        ],
+        ..Default::default()
+    };
+    // Inspect emission only. This graph tests type and alias tracking and
+    // makes no assertion about the initial contents of shared storage.
+    let plan = verify::check(&ir, None).unwrap();
+    let text = emit::source(&ir, &plan, "entry").unwrap();
+    assert!(text.contains("as_type<float>(") && text.contains("atomic_load_explicit(&pf_mem0"));
+    assert!(text.contains("v11 = (v10.y != 0u)"));
+    assert_eq!(text.matches("memory_order_seq_cst").count(), 2);
+    ir.values[1].data = Data::Address { base: 1, bytes: 0 };
+    ir.globals.insert(1, object());
+    assert!(
+        matches!(verify::check(&ir,None),Err(Error::Unsupported(e)) if e.contains("merges distinct allocations"))
+    );
 }

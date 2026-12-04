@@ -295,10 +295,7 @@ pub(in super::super) fn verify(
     let count = match r.kind {
         Kind::Raw => 1,
         Kind::Structured { stride } if stride >= 4 && stride % 4 == 0 => 2,
-        Kind::Texture2d { .. } => {
-            texture::check(r, a.op)?;
-            2
-        }
+        k if k.texture_component().is_some() => texture::check(r, a.op)?,
         kind => return Err(unsupported(format!("atomic UAV view {kind:?}"))),
     };
     for &id in &a.coordinates[..count] {
@@ -336,7 +333,7 @@ pub(in super::super) fn emit(
     r: &ResourceAccess,
 ) -> Result<()> {
     let a = Interlocked::decode(ir, i, opcode)?;
-    if matches!(r.kind, Kind::Texture2d { .. }) {
+    if r.kind.texture_component().is_some() {
         return texture::emit(s, ir, i, r, &a);
     }
     let id = i.result.unwrap();

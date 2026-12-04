@@ -28,7 +28,7 @@ fn image(g: &Gpu, ty: MTLTextureType, write: bool, mips: usize) -> Texture {
     g.device.newTextureWithDescriptor(&d).unwrap()
 }
 
-fn plane(t: &Texture, z: usize, mip: usize) -> (MTLRegion, usize) {
+pub(super) fn plane(t: &Texture, z: usize, mip: usize) -> (MTLRegion, usize) {
     let mut r = region(t.width() >> mip, t.height() >> mip);
     if t.textureType() == MTLTextureType::Type3D {
         r.origin.z = z;
