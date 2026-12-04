@@ -1,0 +1,306 @@
+use super::*;
+use Register::*;
+
+const END: u32 = 0xffff;
+const VS1: &[u32] = &[
+    0xfffe0101, 20, 0xc00f0000, 0x90e40000, 0xa0e40004, // m4x4 oPos, v0, c4
+    1, 0xe0030000, 0x90e40007, // mov oT0.xy, v7
+    END,
+];
+const PS1: &[u32] = &[
+    0xffff0101, 66, 0xb00f0000, // tex t0
+    5, 0x811f0000, 0xb0e40000, 0xa0e40002, // mul_x2_sat r0, t0, c2
+    END,
+];
+const VS2: &[u32] = &[
+    0xfffe0200, 0x0200001f, 0x80000000, 0x900f0002, // dcl_position v2
+    0x0200001f, 0x80000005, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40002, 0x02000001, 0xe0030000,
+    0x90e40000, END,
+];
+const PS2: &[u32] = &[
+    0xffff0200, 0x0200001f, 0x80000000, 0xb0030000, // dcl t0.xy
+    0x0200001f, 0x90000000, 0xa00f0803, // dcl_2d s3
+    0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40803, 0x02000001, 0x800f0800,
+    0x80c60000, // mov oC0, r0.zyxw
+    END,
+];
+const VS3: &[u32] = &[
+    0xfffe0300, 0x0200001f, 0x80000000, 0x900f0001, 0x0200001f, 0x80000000,
+    0xe00f0005, // position o5
+    0x0200001f, 0x80020005, 0xe0030000, // texcoord2 o0.xy
+    0x02000001, 0xe00f0005, 0x90e40001, 0x02000001, 0xe0030000, 0xa0e40003, END,
+];
+const PS3: &[u32] = &[
+    0xffff0300, 0x0200001f, 0x80020005, 0x90030004, // texcoord2 v4.xy
+    0x05000051, 0xa00f0004, 0x3f800000, 0, END, 0x80000000, // def c4
+    0x01000028, 0xe0e40801, // if b1
+    0x02000001, 0x800f0000, 0x90500004, // v4.xxyy
+    42, 0x02000001, 0x800f0000, 0xa0e40004, 43, 0x01000026, 0xf0e40002, // rep i2
+    0x03000002, 0x800f0000, 0x80e40000, 0xa0e40001, 39, 0x02000001, 0x800f0800, 0x80e40000, END,
+];
+
+fn bytes(w: &[u32]) -> Vec<u8> {
+    w.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[test]
+fn frame_only_at_instruction_boundaries() {
+    for fixture in [VS1, PS1, VS2, PS2, VS3, PS3] {
+        let mut w = vec![fixture[0], 0x0003fffe, 0x42415443, END, 0xffffffff];
+        w.extend(&fixture[1..]);
+        assert_eq!(collect_tokens(|n| Some(w[n])).unwrap(), w);
+        let t = translate(&bytes(&w)).unwrap();
+        assert_eq!(Some(t.version), detect(&bytes(&w)));
+        for end in 0..w.len() {
+            assert!(translate_words(&w[..end]).is_err(), "{end}");
+            assert!(collect_tokens(|n| w[..end].get(n).copied()).is_err());
+        }
+        w.push(END);
+        assert!(translate_words(&w)
+            .unwrap_err()
+            .message
+            .contains("trailing"));
+    }
+    assert!(translate(&[0, 1, 254, 255, 0]).is_err());
+    assert!(detect(b"DXBC").is_none());
+    assert_eq!(
+        collect_tokens(|i| Some(if i == 0 { 0xfffe0300 } else { 0 }))
+            .unwrap_err()
+            .word,
+        65536
+    );
+}
+
+#[test]
+fn stages_link_by_semantics_and_read_masks() {
+    let vs = translate_words(VS1).unwrap();
+    let ps = translate_words(PS1).unwrap();
+    assert_eq!(
+        vs.inputs[1],
+        Io {
+            register: Input(7),
+            semantic: None,
+            mask: 3
+        }
+    );
+    assert_eq!(vs.bindings.floats, [4, 5, 6, 7]);
+    assert!(vs.msl.contains("dot(v0, k.c[7])"));
+    assert_eq!(
+        ps.inputs[0],
+        Io {
+            register: Coord(0),
+            semantic: Some(Semantic::texcoord(0)),
+            mask: 3
+        }
+    );
+    assert!(ps.msl.contains("saturate(") && ps.msl.contains("* 2.0f"));
+    assert!(ps.uses_derivatives);
+    validate_link(&vs, &ps).unwrap();
+    let mut vs2 = translate_words(VS2).unwrap();
+    assert_eq!(vs2.inputs[1].semantic, Some(Semantic::POSITION));
+    let ps2 = translate_words(PS2).unwrap();
+    assert_eq!(
+        ps2.bindings.samplers,
+        [SamplerBinding {
+            register: 3,
+            dimension: Dimension::D2
+        }]
+    );
+    assert!(ps2.msl.contains("oC0 = r0.zyxw"));
+    validate_link(&vs2, &ps2).unwrap();
+    vs2.outputs[1].mask = 1;
+    assert!(validate_link(&vs2, &ps2).unwrap_err().contains("mask"));
+    let vs3 = translate_words(VS3).unwrap();
+    validate_link(&vs3, &translate_words(PS3).unwrap()).unwrap();
+    assert!(validate_link(&vs3, &ps2).is_err());
+    assert!(validate_link(&ps, &vs).is_err());
+}
+
+#[test]
+fn constants_keep_bits_and_pack_only_external_banks() {
+    let t = translate_words(PS3).unwrap();
+    assert!(t.msl.contains("as_type<float>(0x0000ffffu)"));
+    assert!(t.msl.contains("as_type<float>(0x80000000u)"));
+    assert!(t.msl.contains("if ((k.b[1] != 0))"));
+    assert_eq!(t.bindings.floats, [1]);
+    assert_eq!(t.bindings.ints, [2]);
+    assert_eq!(t.bindings.bools, [1]);
+    assert_eq!(t.bindings.constant_bytes(), 96);
+    assert!(t.bindings.pack_constants(&[], &[], &[]).is_err());
+    let b = t
+        .bindings
+        .pack_constants(&[[2.0; 4]; 2], &[[-7; 4]; 3], &[0, 1])
+        .unwrap();
+    assert_eq!(b[16..20], 2f32.to_le_bytes());
+    assert_eq!(b[64..68], (-7i32).to_le_bytes());
+    assert_eq!(b[84..88], 1i32.to_le_bytes());
+    assert_eq!(b[88..96], [0; 8]);
+}
+
+#[test]
+fn dead_write_removal_tracks_masks_and_preserves_discard() {
+    let w = [
+        0xffff0300, 0x02000001, 0x800f0000, 0xa0e40009, // overwritten in full
+        0x02000001, 0x80030000, 0xa0e40001, 0x02000001, 0x800c0000, 0xa0e40002, 0x01000041,
+        0x800f0000, 0x02000001, 0x800f0800, 0xa0e40000, END,
+    ];
+    let t = translate_words(&w).unwrap();
+    let original = translate_with_options(&bytes(&w), false).unwrap();
+    assert_eq!(original.bindings.floats, [0, 1, 2, 9]);
+    assert_eq!(t.eliminated, [1]);
+    assert_eq!(t.bindings.floats, [0, 1, 2]);
+    assert!(t.discards && t.msl.contains("discard_fragment()"));
+    assert_eq!(t, translate_words(&w).unwrap());
+    let mut bad = w;
+    bad[3] = 0x80e40009; // even dead instructions are checked
+    assert_eq!(translate_words(&bad).unwrap_err().word, 1);
+}
+
+#[test]
+fn sm14_uses_destination_sampler_and_loses_alpha_at_phase() {
+    let w = [
+        0xffff0104, 66, 0x800f0003, 0xb0e40001, 0xfffd, 66, 0x800f0000, 0x89e40003, END,
+    ];
+    let t = translate_words(&w).unwrap();
+    assert!(t.msl.contains("tex3.sample(s3, t1.xy)"));
+    assert!(t.msl.contains("tex0.sample(s0, (r3 / r3.z).xy)"));
+    let mut bad = w;
+    bad[7] = 0x8ae40003;
+    assert!(translate_words(&bad)
+        .unwrap_err()
+        .message
+        .contains("undefined"));
+}
+
+#[test]
+fn relative_constants_check_address_and_honor_local_definitions() {
+    let w = [
+        0xfffe0101, 81, 0xa00f0001, 0, 0, 0, 0, 1, 0xb0010000, 0x90000001, 1, 0xc00f0000,
+        0xa0e42000, END,
+    ];
+    let t = translate_words(&w).unwrap();
+    assert!(t.bindings.relative_floats);
+    assert_eq!(t.bindings.constant_bytes(), 4096);
+    assert!(t.msl.contains("if (index == 1) return c1"));
+    assert!(t.msl.contains("uint(index) < 256u"));
+    let mut bad = w;
+    bad[8] = 0x80010000;
+    assert!(translate_words(&bad)
+        .unwrap_err()
+        .message
+        .contains("undefined Address"));
+}
+
+#[test]
+fn errors_have_locations_and_do_not_accept_guessed_semantics() {
+    let cases: &[(&[u32], usize, ErrorKind)] = &[
+        (&[0xfffe0400, END], 0, ErrorKind::Unsupported),
+        (
+            &[0xffff0300, 0x01000001, 0x800f0800, END],
+            1,
+            ErrorKind::Invalid,
+        ),
+        (
+            &[0xffff0300, 0x03000001, 0x800f0800, 0xa0e40000, 0, END],
+            1,
+            ErrorKind::Invalid,
+        ),
+        (
+            &[0xffff0101, 0x40000001, 0x800f0000, 0x90e40000, END],
+            1,
+            ErrorKind::Unsupported,
+        ),
+        (&[0xffff0300, 0x10000001, END], 1, ErrorKind::Unsupported),
+        (&[0xffff0300, 0x00001234, END], 1, ErrorKind::Unsupported),
+        (
+            &[0xfffe0101, 1, 0xc00f0000, 0x10e40000, END],
+            3,
+            ErrorKind::Invalid,
+        ),
+        (
+            &[0xfffe0101, 1, 0xc00f0000, 0x90e40010, END],
+            3,
+            ErrorKind::Invalid,
+        ),
+        (
+            &[0xffff0200, 0x02000001, 0x800f0800, 0x90e40000, END],
+            1,
+            ErrorKind::Invalid,
+        ),
+        (
+            &[
+                0xffff0200, 0x03000042, 0x800f0000, 0xa0e40000, 0xa0e40800, END,
+            ],
+            1,
+            ErrorKind::Invalid,
+        ),
+        (&[0xffff0300, 42, END], 1, ErrorKind::Invalid),
+        (&[0xfffe0101, END], 1, ErrorKind::Invalid),
+    ];
+    for &(w, word, kind) in cases {
+        let e = translate_words(w).unwrap_err();
+        assert_eq!((e.word, e.kind), (word, kind), "{w:x?} {e}");
+        assert!(e.to_string().contains("byte "));
+    }
+    let mut missing_else = PS3.to_vec();
+    missing_else.drain(16..20);
+    assert!(translate_words(&missing_else).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Xcode Metal Toolchain"]
+fn metal_compiles_both_lowerings() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    for w in [
+        VS1,
+        PS1,
+        VS2,
+        PS2,
+        VS3,
+        PS3,
+        &[0xffff0104, 66, 0x800f0000, 0xb0e40000, END],
+        &[
+            0xfffe0101, 81, 0xa00f0001, 0, 0, 0, 0, 1, 0xb0010000, 0x90000001, 1, 0xc00f0000,
+            0xa0e42000, END,
+        ],
+    ] {
+        for optimize in [false, true] {
+            let t = translate_with_options(&bytes(w), optimize).unwrap();
+            let mut child = Command::new("xcrun")
+                .args([
+                    "-sdk",
+                    "macosx",
+                    "metal",
+                    "-std=metal4.0",
+                    "-fno-fast-math",
+                    "-c",
+                    "-x",
+                    "metal",
+                    "-",
+                    "-o",
+                    "/dev/null",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(t.msl.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                t.msl,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
