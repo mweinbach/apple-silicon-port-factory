@@ -1,3 +1,5 @@
+#ifndef PF_RAY_QUERY_MSL
+#define PF_RAY_QUERY_MSL
 // A DXIL allocation refers to one query throughout the invocation. Reuse the
 // same Metal object on TraceRayInline, even if the next trace changes TLAS.
 // Metal restricts intersection_query to function-local storage. Pass it by
@@ -81,3 +83,4 @@ template<uint fixed_flags> struct PFRayQuery {
         return header->contributions[q.get_committed_instance_id()];
     }
 };
+#endif

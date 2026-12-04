@@ -225,8 +225,8 @@ pub(super) fn verify(
         }
         Vector(width, _) => index(a[1], width, "component")?,
         Matrix(_) => {
-            // DXIL allows a variable row. Like all dynamic indexing, defined
-            // callers must keep it in bounds. The column is an i8 immediate.
+            // As with other dynamic indexing, callers must keep a variable
+            // row in bounds. This importer requires a constant i8 column.
             if !matches!(ir.value(a[1])?.data, Data::Result) {
                 index(a[1], 3, "matrix row")?;
             }
@@ -248,14 +248,17 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, opcode: u
         Allocate => return Ok(()),
         Trace => {
             let r = &plan.access[plan.handles[&a[1]]];
-            let address = match r.binding {
-                Binding::Root { offset } => format!(
-                    "reinterpret_cast<constant PFAddress*>(root + {})->data",
-                    offset / 4
-                ),
-                Binding::Table { .. } => format!("{}.data", emit::table(r, "PFBuffer")?),
-                _ => return Err(invalid("expected root or table acceleration structure SRV")),
-            };
+            let address =
+                match r.binding {
+                    Binding::Root { offset } => format!(
+                        "reinterpret_cast<constant PFAddress*>(root + {})->data",
+                        offset / 4
+                    ),
+                    Binding::Table { .. } => format!("{}.data", emit::table(r, "PFBuffer")?),
+                    _ => return Err(unsupported(
+                        "RayQuery requires a root or descriptor-table acceleration structure SRV",
+                    )),
+                };
             format!("v{id}.trace(q{id}, reinterpret_cast<const device PFAccelerationStructure*>({address}), {}, {}, metal::raytracing::ray(float3({}, {}, {}), float3({}, {}, {}), {}, {}))",
                 v(2)?, v(3)?, v(4)?, v(5)?, v(6)?, v(8)?, v(9)?, v(10)?, v(7)?, v(11)?)
         }

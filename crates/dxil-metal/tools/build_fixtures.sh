@@ -32,6 +32,7 @@ FIXTURES=(
     "../d3d12-metal/tests/fixtures/mesh.hlsl ../d3d12-metal/tests/fixtures/mesh.ps.dxil ps_6_5 mainPS"
     # d3d12-metal inline ray query GPU test (tests/gpu_rayquery.rs).
     "../d3d12-metal/tests/fixtures/rayquery.hlsl ../d3d12-metal/tests/fixtures/rayquery.cs.dxil cs_6_5 main"
+    "../d3d12-metal/tests/fixtures/rayquery_state.hlsl ../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil cs_6_6 main -Qstrip_debug -Qstrip_reflect"
     # d3d12-metal tessellation GPU test (tests/gpu_tessellation.rs), SM 6.6 with PSV0 v2.
     "../d3d12-metal/tests/fixtures/tessellation.hlsl ../d3d12-metal/tests/fixtures/tess_tri.vs.dxil vs_6_6 VS_Tri -validator-version 1.6"
     "../d3d12-metal/tests/fixtures/tessellation.hlsl ../d3d12-metal/tests/fixtures/tess_tri.hs.dxil hs_6_6 HS_Tri -validator-version 1.6"

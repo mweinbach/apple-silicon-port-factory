@@ -6,6 +6,9 @@ use ir::{Data, Inst, Op, Shader, Value, BYTE, UINT};
 
 const ORIGINAL: &[u8] = include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery.cs.dxil");
 
+const STATE: &[u8] =
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil");
+
 fn import(bytes: &[u8]) -> Shader {
     let c = dxbc::Container::parse(bytes).unwrap();
     let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
@@ -116,8 +119,12 @@ fn call(ir: &mut Shader, wanted: u32) -> &mut Inst {
 }
 
 fn rejected(edit: impl FnOnce(&mut Shader)) -> Error {
-    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(ORIGINAL).unwrap());
-    let mut ir = import(ORIGINAL);
+    reject(ORIGINAL, edit)
+}
+
+fn reject(bytes: &[u8], edit: impl FnOnce(&mut Shader)) -> Error {
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(bytes).unwrap());
+    let mut ir = import(bytes);
     edit(&mut ir);
     let err = verify::check(&ir, Some(&root))
         .err()
@@ -200,4 +207,113 @@ fn reject_wrong_kind_signature_component_and_flags() {
         );
     }
     assert!(matches!(flags(0,0x400), Error::Unsupported(s) if s.contains("outside DXR 1.1")));
+}
+
+#[test]
+fn sm66_state_input_exercises_every_inline_opcode_and_nonzero_table_offset() {
+    use std::collections::BTreeSet;
+    let ir = import(STATE);
+    let ops: BTreeSet<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter_map(|i| match i.op {
+            Op::Dx { opcode, .. } if super::is_opcode(opcode) => Some(opcode),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ops, (178..=212).chain([214, 215]).collect());
+    let t = translated(STATE).unwrap();
+    let table = t
+        .access
+        .iter()
+        .find(|r| r.space == 2 && r.register == 3)
+        .unwrap();
+    assert_eq!(table.kind, ResourceKind::AccelerationStructure);
+    assert_eq!(
+        table.binding,
+        Binding::Table {
+            offset: 0,
+            index: 2
+        }
+    );
+    assert!(table.read && !table.write);
+    assert_eq!(t.msl.matches("PFIntersectionQuery q").count(), 2);
+    assert_eq!(t.msl.matches(".trace(q").count(), 3);
+}
+
+#[test]
+fn reject_malformed_scene_annotation_and_transform_indices() {
+    for (arg, ty, value, diagnostic) in [
+        (1, UINT, 3, "matrix row 3"),
+        (2, BYTE, 4, "matrix column 4"),
+    ] {
+        let err = reject(STATE, |ir| {
+            let id = ir.values.len();
+            ir.values.push(Value {
+                ty,
+                data: Data::Bits(value),
+            });
+            call(ir, 186).args[arg] = id;
+        });
+        assert!(matches!(err, Error::Invalid(s) if s.contains(diagnostic)));
+    }
+
+    for (basic, detail) in [(11, 0), (16 | 0x100, 0), (16, 1)] {
+        let err = reject(STATE, |ir| {
+            let scene = call(ir, 179).args[1];
+            let properties = ir
+                .blocks
+                .iter()
+                .flat_map(|b| &b.code)
+                .find(|i| i.result == Some(scene))
+                .unwrap()
+                .args[1];
+            let n = ir.values.len();
+            for word in [basic, detail] {
+                ir.values.push(Value {
+                    ty: UINT,
+                    data: Data::Bits(word),
+                });
+            }
+            ir.values[properties].data = Data::Aggregate(vec![n, n + 1]);
+        });
+        assert!(
+            matches!(err, Error::Invalid(s) if s.contains("annotation") && s.contains("disagrees"))
+        );
+    }
+}
+
+#[test]
+fn initialization_must_hold_on_every_incoming_edge() {
+    let e = reject(STATE, |ir| {
+        // Limit the independent trace and its first (unused) Proceed to
+        // the conditional Abort arm. The query still dominates its reads
+        // after the loop, but the other path never initialized it.
+        let query = call(ir, 178).result.unwrap();
+        let arm = call(ir, 181).loc.block;
+        let mut moved = vec![];
+        for block in &mut ir.blocks {
+            let mut keep = vec![];
+            for i in block.code.drain(..) {
+                if matches!(
+                    i.op,
+                    Op::Dx {
+                        opcode: 179 | 180,
+                        ..
+                    }
+                ) && i.args[0] == query
+                    && moved.len() < 2
+                {
+                    moved.push(i);
+                } else {
+                    keep.push(i);
+                }
+            }
+            block.code = keep;
+        }
+        assert_eq!(moved.len(), 2);
+        ir.blocks[arm].code.extend(moved);
+    });
+    assert!(matches!(e, Error::Unsupported(s) if s.contains("before TraceRayInline")));
 }

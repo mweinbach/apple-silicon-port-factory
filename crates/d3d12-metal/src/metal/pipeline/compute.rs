@@ -426,6 +426,16 @@ impl ComputePipeline {
             }
         };
         let summary = ShaderStageSummary::new(dxil, &shader, &rs);
+        // The same portable library can be loaded on a different device.
+        // Check the hardware here, including on cache hits. D3D feature
+        // advertisement remains independently controlled by rt::enabled.
+        if shader.producer == dxil_metal::ShaderProducer::NativeDxil
+            && (summary.dxil_feature_flags() & (1 << 20) != 0
+                || summary.dxil_psv().is_some_and(|rs| rs.iter().any(|r| r.kind == 16)))
+            && !crate::metal::device().is_some_and(|d| d.dev.supportsRaytracing())
+        {
+            return Err("native DXIL inline RayQuery requires Metal ray tracing support".into());
+        }
         let (access, hk_profile) = summary.for_compute(dxil, &rs, &shader);
         let lib = library(&shader)?;
         let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
