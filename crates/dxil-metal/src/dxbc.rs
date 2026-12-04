@@ -167,7 +167,7 @@ impl<'a> Container<'a> {
             return Some(Vec::new());
         }
         let stride = rd32(d, q + 4)? as usize;
-        if stride < 16 || n > 1 << 16 {
+        if stride < 16 || n > 1 << 16 || n > d.get(q + 8..)?.len() / stride {
             return None;
         }
         (0..n)
@@ -198,18 +198,25 @@ impl<'a> Container<'a> {
             return self.legacy_declarations().ok().map(|d| d.resources);
         }
         let resources = self.psv_resources()?;
-        resources.iter().all(|r| (1..=9).contains(&r.res_type) && r.lower_bound <= r.upper_bound)
-            .then_some(resources)
+        // Inconsistent SRV/UAV kinds (e.g. Sampler) can otherwise turn into
+        // zero tracked handle kinds. A zero kind is legal for v0 records.
+        resources.iter().all(|r| {
+            r.lower_bound != u32::MAX && r.lower_bound <= r.upper_bound && match r.res_type {
+                1 => matches!(r.kind, 0 | 14),
+                2 => matches!(r.kind, 0 | 13),
+                3 | 6 => matches!(r.kind, 0..=10 | 15 | 17 | 18),
+                4 => matches!(r.kind, 0 | 11 | 16),
+                7 => matches!(r.kind, 0 | 11),
+                5 | 8 | 9 => matches!(r.kind, 0 | 12),
+                _ => false,
+            }
+        }).then_some(resources)
     }
 
     /// Every resource binding the shader declares, from SHDR/SHEX, PSV0 or library RDAT.
     pub fn resource_bindings(&self) -> Option<Vec<ResourceBinding>> {
-        let bindings = if self.is_sm4_bytecode() {
-            Some(self.legacy_declarations().ok()?.resources)
-        } else {
-            self.psv_resources()
-        };
-        if let Some(psv) = bindings {
+        if self.is_sm4_bytecode() || self.part(FOURCC_PSV0).is_some() {
+            let psv = self.declared_resources()?;
             return Some(
                 psv.iter()
                     .filter_map(|r| {

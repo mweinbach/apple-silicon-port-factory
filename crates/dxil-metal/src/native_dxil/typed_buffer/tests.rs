@@ -35,6 +35,16 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
     assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_sw(36, R32G32B32Uint, DEFAULT_SWIZZLE) | (63 << SW_FORMAT_OFFSET);
     assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_sw(u32::MAX.into(), R32G32B32Uint, DEFAULT_SWIZZLE);
+    assert!(srv
+        .check_descriptor(&d)
+        .unwrap_err()
+        .to_string()
+        .contains("saturated"));
+    d.metadata = buffer_metadata_sw(u32::MAX.into(), R8Uint, DEFAULT_SWIZZLE);
+    srv.check_descriptor(&d).unwrap();
+    d.gpu_va = u64::MAX;
+    assert!(srv.check_descriptor(&d).is_err());
 }
 
 #[test]
@@ -56,6 +66,8 @@ const TRANSFERS: &[(&[u8], u32)] = &[
     (include_bytes!("../fixtures/typed_uint.dxil"), 5),
     (include_bytes!("../fixtures/typed_sint.dxil"), 4),
     (include_bytes!("../fixtures/typed_float.dxil"), 9),
+    (include_bytes!("../fixtures/typed_snorm.dxil"), 13),
+    (include_bytes!("../fixtures/typed_unorm.dxil"), 14),
 ];
 
 fn import(bytes: &[u8]) -> Shader {
@@ -78,7 +90,71 @@ fn both_handle_encodings_record_distinct_read_and_write_effects() {
         assert_eq!(dst.kind, src.kind);
         assert!(src.read && src.texel_load && !src.write);
         assert!(dst.read && dst.texel_load && dst.write);
+        let opts = CompileOptions::default();
+        let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+        assert_eq!(t.msl.matches("pf_tb::load(").count(), 2);
+        assert_eq!(t.msl.matches("pf_tb::store(").count(), 1);
+        assert!(t.msl.contains("access::read_write"));
+        assert!(!t.reflection.needs_function_constants);
     }
+}
+
+#[test]
+fn unsupported_residency_and_root_addresses_are_diagnostic() {
+    use crate::{RootDescriptor, RootDescriptorKind, RootParameter, RootParameterKind};
+    let bytes = include_bytes!("../fixtures/typed_residency.dxil");
+    let opts = CompileOptions::default();
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let err = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap_err();
+    assert!(err.is_unsupported(), "{err}");
+    let mut desc = RootSignatureDesc::covering_dxil(WIDTH).unwrap();
+    desc.parameters.insert(
+        0,
+        RootParameter {
+            kind: RootParameterKind::Descriptor(
+                RootDescriptorKind::Srv,
+                RootDescriptor {
+                    shader_register: 3,
+                    register_space: 1,
+                    flags: 0,
+                },
+            ),
+            visibility: 0,
+        },
+    );
+    let root = RootSignature::new_deferred(desc);
+    let err = native_dxil::translate(&CompileRequest::new(WIDTH, Some(&root), &opts)).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("typed buffer requires a descriptor table"),
+        "{err}"
+    );
+}
+
+#[test]
+fn reject_inconsistent_signedness_and_view_mapping() {
+    let bytes = TRANSFERS[1].0;
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let mut ir = import(bytes);
+    ir.resources[0].kind = ResourceKind::TypedBuffer { component: 5 };
+    let Err(native_dxil::Error::Invalid(msg)) = native_dxil::verify::check(&ir, Some(&root)) else {
+        panic!("expected annotation mismatch");
+    };
+    assert!(
+        msg.contains("annotation") && msg.contains("block "),
+        "{msg}"
+    );
+    let mut d = DescriptorTableEntry::buffer(
+        0x2000,
+        buffer_metadata_sw(32, R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE),
+    );
+    check_descriptor(Class::Srv, 9, &d).unwrap();
+    assert!(check_descriptor(Class::Uav, 9, &d).is_err());
+    d.metadata = buffer_metadata_sw(32, R16Snorm, DEFAULT_SWIZZLE);
+    check_descriptor(Class::Uav, 13, &d).unwrap();
+    assert!(check_descriptor(Class::Uav, 14, &d).is_err());
+    d.gpu_va += 1;
+    assert!(check_descriptor(Class::Uav, 13, &d).is_err());
 }
 
 #[test]
@@ -145,8 +221,12 @@ fn compile_typed_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(WIDTH).unwrap());
-        let t = native_dxil::translate(&CompileRequest::new(WIDTH, Some(&root), &opts)).unwrap();
-        tools.compile(&t.msl).unwrap();
+        for bytes in std::iter::once(WIDTH).chain(TRANSFERS.iter().map(|&(bytes, _)| bytes)) {
+            let root =
+                RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+            let t =
+                native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+            tools.compile(&t.msl).unwrap();
+        }
     }
 }

@@ -4,7 +4,11 @@
 use super::operand::Local;
 use super::Error::{Invalid, Unsupported};
 use super::{Error, Scalar, Translation};
-use crate::{dxbc::Container, ShaderStage};
+use crate::{
+    dxbc::Container,
+    signature::{read_signature, SignatureKind},
+    ShaderStage,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureElement {
@@ -73,89 +77,67 @@ pub(super) fn suffix(mask: u8) -> String {
     lanes(mask).map(|i| b"xyzw"[i as usize] as char).collect()
 }
 
-fn u32_at(data: &[u8], at: usize) -> Result<u32, Error> {
-    let b = data.get(at..at + 4).ok_or_else(|| Invalid("truncated signature".into()))?;
-    Ok(u32::from_le_bytes(b.try_into().unwrap()))
-}
-
-pub(super) fn parse(c: &Container<'_>, input: bool) -> Result<Vec<SignatureElement>, Error> {
-    let mut found = None;
-    for part in &c.parts {
-        let (stream, precision) = match (&part.fourcc, input) {
-            (b"ISGN", true) | (b"OSGN", false) => (false, false),
-            (b"OSG5", false) => (true, false),
-            (b"ISG1", true) | (b"OSG1", false) => (true, true),
-            _ => continue,
-        };
-        if found.is_some() {
-            return Err(Invalid("duplicate signature chunk".into()));
-        }
-        let data = part.data;
-        let count = u32_at(data, 0)? as usize;
-        let start = u32_at(data, 4)? as usize;
-        let stride = 24 + usize::from(stream) * 4 + usize::from(precision) * 4;
-        let end = start + count * stride;
-        if start < 8 || end > data.len() || count > 128 {
-            return Err(Invalid(format!("invalid signature table offset {start} or count {count}")));
-        }
-        let mut out: Vec<SignatureElement> = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = start + i * stride;
-            if stream && u32_at(data, at)? != 0 {
-                return Err(Unsupported("multiple signature streams".into()));
-            }
-            let at = at + usize::from(stream) * 4;
-            if precision && u32_at(data, at + 24)? != 0 {
-                return Err(Unsupported("minimum-precision signature".into()));
-            }
-            let offset = u32_at(data, at)? as usize;
-            let name = data
-                .get(offset..)
-                .filter(|_| offset >= end)
-                .and_then(|b| b.iter().position(|&c| c == 0).map(|n| &b[..n]))
-                .ok_or_else(|| {
-                    Invalid(format!("signature row {i} has invalid semantic name offset {offset} or no terminator"))
-                })?;
-            if name.is_empty() || !name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
-                return Err(Invalid(format!("invalid signature semantic in row {i}")));
-            }
-            let semantic_name = String::from_utf8(name.to_vec()).unwrap();
-            let semantic_index = u32_at(data, at + 4)?;
-            let system_value = u32_at(data, at + 8)?;
-            let scalar = match u32_at(data, at + 12)? {
-                1 => Scalar::Uint,
-                2 => Scalar::Int,
-                3 => Scalar::Float,
-                t => return Err(Unsupported(format!("signature component type {t} for {semantic_name}"))),
-            };
-            let register = u32_at(data, at + 16)?;
-            let mask = data[at + 20];
-            let read_write_mask = data[at + 21];
-            if !(1..=15).contains(&mask) || read_write_mask > 15 || (register >= 32 && (input || register != u32::MAX))
-            {
-                return Err(Invalid(format!("invalid signature register or mask for {semantic_name}{semantic_index}")));
-            }
-            if out.iter().any(|s| {
-                (s.register == register && s.mask & mask != 0)
-                    || (s.semantic_index == semantic_index && s.semantic_name.eq_ignore_ascii_case(&semantic_name))
-            }) {
-                return Err(Invalid(format!("overlapping signature element {semantic_name}{semantic_index}")));
-            }
-            out.push(SignatureElement {
-                semantic_name,
-                semantic_index,
-                system_value,
-                scalar,
-                register,
-                mask,
-                read_write_mask,
-                declared_mask: 0,
-                interpolation: 0,
-            });
-        }
-        found = Some(out);
+pub(super) fn parse(c: &Container<'_>, stage: ShaderStage, input: bool) -> Result<Vec<SignatureElement>, Error> {
+    // Compute bytecode may omit both tables entirely. If present, the same
+    // checked decoder used for guest reflection must accept each empty table.
+    let kind = if input { SignatureKind::Input } else { SignatureKind::Output };
+    if stage == ShaderStage::Compute
+        && !c
+            .parts
+            .iter()
+            .any(|p| matches!((&p.fourcc, input), (b"ISGN" | b"ISG1", true) | (b"OSGN" | b"OSG1" | b"OSG5", false)))
+    {
+        return Ok(vec![]);
     }
-    Ok(found.unwrap_or_default())
+    let rows = read_signature(c, kind).map_err(|e| Invalid(e.to_string()))?;
+    let mut out: Vec<SignatureElement> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let semantic_name = row.semantic_name.to_owned();
+        let semantic_index = row.semantic_index;
+        let register = row.register;
+        let mask = row.mask;
+        if row.stream != 0 || row.min_precision != 0 {
+            return Err(Unsupported(format!(
+                "signature {semantic_name}{semantic_index} stream {} minimum precision {}",
+                row.stream, row.min_precision
+            )));
+        }
+        if !semantic_name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err(Unsupported(format!(
+                "semantic {semantic_name:?} cannot be represented as a Metal user attribute"
+            )));
+        }
+        let scalar = match row.component_type {
+            1 => Scalar::Uint,
+            2 => Scalar::Int,
+            3 => Scalar::Float,
+            t => return Err(Unsupported(format!("signature component type {t} for {semantic_name}"))),
+        };
+        if !(1..=15).contains(&mask) || (register >= 32 && (input || register != u32::MAX)) {
+            return Err(Invalid(format!("invalid signature register or mask for {semantic_name}{semantic_index}")));
+        }
+        if register == u32::MAX && !semantic_name.eq_ignore_ascii_case("SV_Depth") {
+            return Err(Unsupported(format!("special output {semantic_name}{semantic_index}")));
+        }
+        if out
+            .iter()
+            .any(|s| (s.register == register && s.mask & mask != 0) || row.matches(&s.semantic_name, s.semantic_index))
+        {
+            return Err(Invalid(format!("overlapping signature element {semantic_name}{semantic_index}")));
+        }
+        out.push(SignatureElement {
+            semantic_name,
+            semantic_index,
+            system_value: row.system_value_type,
+            scalar,
+            register,
+            mask,
+            read_write_mask: row.read_write_mask,
+            declared_mask: 0,
+            interpolation: 0,
+        });
+    }
+    Ok(out)
 }
 
 pub(super) fn declare(
