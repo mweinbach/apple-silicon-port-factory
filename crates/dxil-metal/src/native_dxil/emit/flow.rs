@@ -1,7 +1,7 @@
 //! Reconstruct diamonds, switches and natural loops with a single exit. For
 //! crossing regions and multiple loop exits, use a guarded block selector.
-//! Both paths execute identical SSA edge copies. The selector is only
-//! suitable for operations independent of subgroup convergence.
+//! Both paths execute identical SSA edge copies. A wave call in the selector
+//! must be outside every repeated interval. Group sync still needs structure.
 use super::super::cfg;
 use super::{invalid, value, Exit, Op, Result, Shader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,6 +131,12 @@ fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Resu
             active.push((b, last));
         }
         let depth = active.len();
+        // A guard outside every loop runs exactly once after all possible
+        // predecessors. Inside a repeated interval, separate visits can
+        // split or merge active masks. A flat sweep repeats every block.
+        if flat || depth != 0 {
+            super::wave::reject_repeated_selector(&ir.blocks[b])?;
+        }
         indented(&mut s, &format!("if (block_id == {b}u) {{"), depth);
         indented(&mut s, &blocks[b], depth + 1);
         let edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
@@ -408,8 +414,7 @@ mod tests {
         // Two back edges cross in this order. Either end may be reached on
         // the first sweep. Starting the inner interval only at its header
         // would incorrectly lose the transfer from block 0 directly to 3.
-        let mut ir = Shader::default();
-        ir.blocks = [
+        let blocks = [
             Exit::Branch {
                 cond: 0,
                 yes: 1,
@@ -435,6 +440,10 @@ mod tests {
             ..Default::default()
         })
         .collect();
+        let ir = Shader {
+            blocks,
+            ..Default::default()
+        };
         assert_eq!(
             intervals(&ir, &[0, 1, 2, 3, 4, 5]),
             [None, Some(4), Some(4), None, None, None]

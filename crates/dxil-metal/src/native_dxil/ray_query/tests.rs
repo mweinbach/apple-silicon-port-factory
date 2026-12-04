@@ -6,6 +6,13 @@ use ir::{Data, Inst, Op, Shader, Value, BYTE, UINT};
 
 const ORIGINAL: &[u8] = include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery.cs.dxil");
 
+const STATE: &[u8] =
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil");
+
+const TABLE: &[u8] =
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_table.cs.dxil");
+const HEAP: &[u8] = include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_heap.cs.dxil");
+
 fn import(bytes: &[u8]) -> Shader {
     let c = dxbc::Container::parse(bytes).unwrap();
     let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
@@ -55,7 +62,7 @@ fn original_query_uses_read_only_root_and_table_headers() {
         (1, Binding::Root { offset: 8 })
     );
     assert_eq!(t.msl.matches("PFIntersectionQuery q").count(), 2);
-    assert!(t.msl.contains("q.reset(r, h->scene"));
+    assert!(t.msl.contains("q.reset(world, header->scene"));
     assert!(t.msl.contains("get_committed_user_instance_id()"));
     assert!(t.msl.contains("get_committed_instance_id()"));
     let slot = Slot::buffer(0x1200, 0);
@@ -116,8 +123,12 @@ fn call(ir: &mut Shader, wanted: u32) -> &mut Inst {
 }
 
 fn rejected(edit: impl FnOnce(&mut Shader)) -> Error {
-    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(ORIGINAL).unwrap());
-    let mut ir = import(ORIGINAL);
+    reject(ORIGINAL, edit)
+}
+
+fn reject(bytes: &[u8], edit: impl FnOnce(&mut Shader)) -> Error {
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(bytes).unwrap());
+    let mut ir = import(bytes);
     edit(&mut ir);
     let err = verify::check(&ir, Some(&root))
         .err()
@@ -200,4 +211,208 @@ fn reject_wrong_kind_signature_component_and_flags() {
         );
     }
     assert!(matches!(flags(0,0x400), Error::Unsupported(s) if s.contains("outside DXR 1.1")));
+}
+
+#[test]
+fn sm66_state_input_exercises_every_inline_opcode_and_nonzero_table_offset() {
+    use std::collections::BTreeSet;
+    let ir = import(STATE);
+    let ops: BTreeSet<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter_map(|i| match i.op {
+            Op::Dx { opcode, .. } if super::is_opcode(opcode) => Some(opcode),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ops, (178..=212).chain([214, 215]).collect());
+    let t = translated(STATE).unwrap();
+    let table = t
+        .access
+        .iter()
+        .find(|r| r.space == 2 && r.register == 3)
+        .unwrap();
+    assert_eq!(table.kind, ResourceKind::AccelerationStructure);
+    assert_eq!(
+        table.binding,
+        Binding::Table {
+            offset: 0,
+            index: 2
+        }
+    );
+    assert!(table.read && !table.write);
+    assert_eq!(t.msl.matches("PFIntersectionQuery q").count(), 2);
+    assert_eq!(t.msl.matches(".trace(").count(), 3);
+}
+
+#[test]
+fn reject_malformed_scene_annotation_and_transform_indices() {
+    for (arg, ty, value, diagnostic) in [
+        (1, UINT, 3, "matrix row 3"),
+        (2, BYTE, 4, "matrix column 4"),
+    ] {
+        let err = reject(STATE, |ir| {
+            let id = ir.values.len();
+            ir.values.push(Value {
+                ty,
+                data: Data::Bits(value),
+            });
+            call(ir, 186).args[arg] = id;
+        });
+        assert!(matches!(err, Error::Invalid(s) if s.contains(diagnostic)));
+    }
+
+    for (basic, detail) in [(11, 0), (16 | 0x100, 0), (16, 1)] {
+        let err = reject(STATE, |ir| change_scene_annotation(ir, basic, detail));
+        assert!(
+            matches!(err, Error::Invalid(s) if s.contains("annotation") && s.contains("disagrees"))
+        );
+    }
+}
+
+fn change_scene_annotation(ir: &mut Shader, basic: u32, detail: u32) {
+    let scene = call(ir, 179).args[1];
+    let properties = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| i.result == Some(scene))
+        .unwrap()
+        .args[1];
+    let n = ir.values.len();
+    for word in [basic, detail] {
+        ir.values.push(Value {
+            ty: UINT,
+            data: Data::Bits(word.into()),
+        });
+    }
+    ir.values[properties].data = Data::Aggregate(vec![n, n + 1]);
+}
+
+#[test]
+fn indexed_scene_contracts_use_checked_absolute_selectors() {
+    for (bytes, space, register, binding) in [
+        (
+            TABLE,
+            2,
+            3,
+            Binding::Table {
+                offset: 8,
+                index: 2,
+            },
+        ),
+        (HEAP, u32::MAX, u32::MAX, Binding::Heap { index: 5 }),
+    ] {
+        let t = translated(bytes).unwrap();
+        let r = t
+            .access
+            .iter()
+            .find(|r| r.kind == ResourceKind::AccelerationStructure)
+            .unwrap();
+        assert_eq!((r.space, r.register, r.binding), (space, register, binding));
+        assert_eq!(r.count, Some(3));
+        assert!(r.nonuniform && r.index_value.is_some() && r.read && !r.write);
+        r.check_descriptor(&Slot::NULL).unwrap();
+        r.check_descriptor(&Slot::buffer(0x1000, 0)).unwrap();
+        assert!(r.check_descriptor(&Slot::buffer(0x1000, 32)).is_err());
+    }
+}
+
+#[test]
+fn direct_scene_requires_exact_srv_annotation_and_tier_evidence() {
+    for (basic, detail) in [(16 | 0x1000, 0), (16 | 0x100, 0), (16, 1), (11, 0)] {
+        let err = reject(HEAP, |ir| change_scene_annotation(ir, basic, detail));
+        assert!(matches!(err, Error::Invalid(s) if s.contains("acceleration structure")));
+    }
+    let c = dxbc::Container::parse(HEAP).unwrap();
+    let p = c.program().unwrap();
+    let mut ir = import(HEAP);
+    assert!(!super::has_scene(&ir));
+    let err = super::check_profile(&ir, p, &c, 1 << 30).unwrap_err();
+    assert!(matches!(err, Error::Invalid(s) if s.contains("shader flag")));
+    ir.blocks.clear();
+    let err = super::check_profile(&ir, p, &c, (1 << 30) | (1 << 25)).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(s) if s.contains("without")));
+}
+
+#[test]
+fn initialization_must_hold_on_every_incoming_edge() {
+    let e = reject(STATE, |ir| {
+        // Limit the independent trace and its first (unused) Proceed to
+        // the conditional Abort arm. The query still dominates its reads
+        // after the loop, but the other path never initialized it.
+        let query = call(ir, 178).result.unwrap();
+        let arm = call(ir, 181).loc.block;
+        let mut moved = vec![];
+        for block in &mut ir.blocks {
+            let mut keep = vec![];
+            for i in block.code.drain(..) {
+                if matches!(
+                    i.op,
+                    Op::Dx {
+                        opcode: 179 | 180,
+                        ..
+                    }
+                ) && i.args[0] == query
+                    && moved.len() < 2
+                {
+                    moved.push(i);
+                } else {
+                    keep.push(i);
+                }
+            }
+            block.code = keep;
+        }
+        assert_eq!(moved.len(), 2);
+        ir.blocks[arm].code.extend(moved);
+    });
+    assert!(matches!(e, Error::Unsupported(s) if s.contains("before TraceRayInline")));
+}
+
+#[test]
+fn optimizer_preserves_order_and_identity_even_with_unused_proceed_results() {
+    fn effects(ir: &Shader) -> Vec<(usize, usize, u32, usize)> {
+        ir.blocks
+            .iter()
+            .flat_map(|b| &b.code)
+            .filter_map(|i| match i.op {
+                Op::Dx { opcode, .. } if super::is_opcode(opcode) => Some((
+                    i.loc.block,
+                    i.loc.instruction,
+                    opcode,
+                    i.result.filter(|_| opcode == 178).unwrap_or(i.args[0]),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(STATE).unwrap());
+    let mut ir = import(STATE);
+    let before = effects(&ir);
+    let mut plan = verify::check(&ir, Some(&root)).unwrap();
+    optimize::run(&mut ir, Some(&root), &mut plan, Passes::default()).unwrap();
+    assert_eq!(effects(&ir), before);
+}
+
+#[test]
+fn constant_ray_domain_diagnostics() {
+    let edit = |values: &[(usize, f32)]| {
+        rejected(|ir| {
+            for &(arg, value) in values {
+                let id = ir.values.len();
+                ir.values.push(Value {
+                    ty: ir::FLOAT,
+                    data: Data::Bits(value.to_bits().into()),
+                });
+                call(ir, 179).args[arg] = id;
+            }
+        })
+    };
+    assert!(matches!(edit(&[(8, f32::NAN)]), Error::Invalid(s) if s.contains("NaN")));
+    assert!(
+        matches!(edit(&[(5, f32::INFINITY)]), Error::Unsupported(s) if s.contains("non-finite"))
+    );
+    assert!(matches!(edit(&[(7, -0.5)]), Error::Invalid(s) if s.contains("negative")));
+    assert!(matches!(edit(&[(7, 2.),(11, 1.)]), Error::Invalid(s) if s.contains("TMin exceeds")));
 }

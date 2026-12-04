@@ -39,10 +39,7 @@ impl ShaderPipeline {
             if let Some(Ok(p)) = GLOBAL_PIPELINE.get() {
                 return p.compile_sm13(bytes, expected, optimize);
             }
-            if BackendKind::from_env() == Some(BackendKind::CacheOnly)
-                || cfg!(target_os = "ios")
-                || precompiled::active().is_some()
-            {
+            if BackendKind::from_env() == Some(BackendKind::CacheOnly) {
                 return Self::global()?.compile_sm13(bytes, expected, optimize);
             }
             Self::with_backend(CacheConfig::from_env(), BackendKind::CacheOnly)?
@@ -67,7 +64,7 @@ impl ShaderPipeline {
         let original = hash128(bytes);
         let key = sm::request_key(ns, original, expected, optimize);
         let shader = if Self::sm13_requires_cache() || self.backend() == BackendKind::CacheOnly {
-            self.cache.lookup_exact(key).map_err(|e| Error::Io(format!(
+            self.cache.lookup_exact(key, self.backend() == BackendKind::CacheOnly).map_err(|e| Error::Io(format!(
                 "SM1–3 cache-only {expected:?} {original:032x}, optimize={optimize}, key {key:032x} in {ns}: {e}. Record this stage and rebuild the shader bundle"
             )))?
         } else {
@@ -83,22 +80,13 @@ impl ShaderPipeline {
                 Backend::CacheOnly => unreachable!(),
             })?
         };
-        let meta = shader.sm13_metadata()?;
-        if shader.key != key
-            || shader.stage != expected
-            || meta.original_hash != original
-            || meta.optimize != optimize
-            || Some(meta.translation.version) != sm::detect(bytes)
-            || meta.build.as_ref().is_none_or(|b| b.namespace != ns)
-            || meta
-                .translation
-                .eliminated
-                .last()
-                .is_some_and(|&at| at >= bytes.len() / 4)
-        {
-            return Err(Error::Io(format!(
-                "SM1–3 request and artifact {key:032x} disagree"
-            )));
+        shader.check_sm13_request(ns, bytes, expected, optimize, key)?;
+        if !Self::sm13_requires_cache() && self.backend() != BackendKind::CacheOnly {
+            if let Some(writer) = self.manifest() {
+                if let Err(e) = writer.record_sm13(bytes, expected, optimize) {
+                    log::warn!(target: "shaders", "SM1–3 shader manifest: {e}");
+                }
+            }
         }
         Ok(shader)
     }
@@ -107,20 +95,22 @@ impl ShaderPipeline {
 impl ShaderCache {
     /// A strict read must never delete a corrupt file, repair it from another
     /// directory or let a writable cache override an activated package.
-    fn lookup_exact(&self, key: u128) -> Result<Arc<CompiledShader>, Error> {
+    fn lookup_exact(&self, key: u128, player: bool) -> Result<Arc<CompiledShader>, Error> {
         let ns = self.namespace();
         let active = precompiled::active();
         if active.is_some_and(|b| b.namespace != ns) {
             return Err(Error::Io("active shader namespace mismatch".into()));
         }
-        if active.is_none() {
+        // A scoped verifier on a build host must prove the entry was persisted,
+        // even if live compilation already populated the memory cache.
+        let allow_memory = player && active.is_none();
+        if allow_memory {
             if let Some(hit) = self.memory.read().unwrap().get(&key) {
                 self.counters.memory_hits.fetch_add(1, Relaxed);
                 return Ok(hit.clone());
             }
         }
-        let hex = format!("{key:032x}");
-        let rel = Path::new(ns).join(&hex[..2]).join(format!("{hex}.aw2s"));
+        let rel = sm::artifact_path(ns, key);
         let roots = if let Some(b) = active {
             [Some(b.root.as_path()), None]
         } else {
@@ -145,7 +135,7 @@ impl ShaderCache {
                 .disk_bytes_read
                 .fetch_add(bytes.len() as u64, Relaxed);
             self.counters.disk_hits.fetch_add(1, Relaxed);
-            if active.is_none() {
+            if allow_memory {
                 self.insert_memory(key, &shader);
             }
             return Ok(shader);

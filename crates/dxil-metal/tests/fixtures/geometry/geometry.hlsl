@@ -1,6 +1,6 @@
 // Project-owned fixtures. For each entry below run
 // dxc -T <stage>_6_6 -E <entry> -Qstrip_debug -Qstrip_reflect -Fo <entry>.dxil geometry.hlsl
-// VS uses vs, Color uses ps, all other entries use gs.
+// VS and Values use vs. Color, PrimitiveColor and Readback use ps. Others use gs.
 struct Link {
     float4 p : SV_Position;
     nointerpolation uint tag : TAG;
@@ -77,4 +77,70 @@ void Multiple(point Link v[1], inout PointStream<Link> a, inout PointStream<Link
 
 float4 Color(Raster i) : SV_Target {
     return float4(i.data) / 255.0;
+}
+
+struct PrimitiveRaster {
+    float4 p : SV_Position;
+    nointerpolation uint id : SV_PrimitiveID;
+};
+
+[maxvertexcount(3)]
+void Forward(triangle Link v[3], uint primitive : SV_PrimitiveID,
+             inout TriangleStream<PrimitiveRaster> s) {
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        PrimitiveRaster o;
+        o.p = v[i].p;
+        o.id = 50 + primitive + 10 * i;
+        s.Append(o);
+    }
+}
+
+[maxvertexcount(1)]
+void Neighbors(lineadj Link v[4], uint primitive : SV_PrimitiveID,
+               inout PointStream<PrimitiveRaster> s) {
+    PrimitiveRaster o;
+    o.p = v[1].p;
+    o.id = v[0].tag + v[3].tag + primitive;
+    s.Append(o);
+}
+
+float4 PrimitiveColor(PrimitiveRaster i) : SV_Target {
+    return float4(i.id, 3, 4, 255) / 255.0;
+}
+
+// Visibility distinguishes three t0 tables. Only the geometry stage writes a
+// position. The primary and adjacent triples contribute to different channels.
+StructuredBuffer<uint> values : register(t0);
+struct Value { nointerpolation uint n : VALUE; };
+
+Value Values(uint vertex : SV_VertexID) {
+    Value v;
+    v.n = values[vertex];
+    return v;
+}
+
+[maxvertexcount(1)]
+void Adjacent(triangleadj Value v[6], uint primitive : SV_PrimitiveID,
+              inout PointStream<Raster> s) {
+    Raster o;
+    o.p = float4(1.0 / 32, -1.0 / 32, 0.5, 1);
+    o.data = uint4(v[0].n + v[2].n + v[4].n, v[1].n + v[3].n + v[5].n,
+                   values[0] + primitive, 0);
+    s.Append(o);
+}
+
+float4 Readback(Raster i) : SV_Target {
+    return float4(i.data.xyz, values[0]) / 255.0;
+}
+
+// Expose every input lane independently at one pixel per lane and primitive.
+[maxvertexcount(6)]
+void Ordered(triangleadj Link v[6], uint primitive : SV_PrimitiveID,
+             inout PointStream<Raster> s) {
+    [loop] for (uint i = 0; i < 6; ++i) {
+        Raster o;
+        o.p = float4((float2(i, primitive) + 0.5) / 16.0 - 1.0, 0.5, 1);
+        o.data = uint4(1 + v[i].tag, 1 + i, 1 + primitive, 255);
+        s.Append(o);
+    }
 }

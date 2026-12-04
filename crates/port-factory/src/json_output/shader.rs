@@ -348,6 +348,8 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("atomic", a.atomic)
                 .bool("sampled", a.sampled)
                 .bool("texel_load", a.texel_load)
+                .bool("comparison", a.comparison)
+                .bool("zero_bias", a.zero_bias)
                 .val("location", loc)
                 .build()
         })),
@@ -368,7 +370,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                 Kind::ConstantBuffer { vectors } => {
                     Obj::new().u64("constant_bytes", u64::from(vectors) * 16)
                 }
-                Kind::Texture2D(t) | Kind::Texture2DArray(t) | Kind::TypedBuffer(t) => {
+                Kind::Texture2D(t) | Kind::Texture2DArray(t) | Kind::TextureCube(t) | Kind::TypedBuffer(t) => {
                     Obj::new().str("scalar", format!("{t:?}"))
                 }
                 _ => Obj::new(),
@@ -471,6 +473,8 @@ mod tests {
             atomic: true,
             sampled: false,
             texel_load: false,
+            comparison: false,
+            zero_bias: false,
         }]);
         let report = bindings(&plan);
         let access = &report.as_array().unwrap()[0];

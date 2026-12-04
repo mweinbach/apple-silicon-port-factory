@@ -1,0 +1,355 @@
+//! Capture immutable facts. Never read mutable descriptor memory here.
+use crate::metal::{
+    binding::{self, RootState},
+    indirect::RootPatch,
+};
+use dxil_metal::{
+    native::NativeBindings,
+    native_dxbc as legacy,
+    native_dxil::{Binding, ResourceAccess, ResourceKind as Kind},
+    root_signature::flags,
+    runtime::DescriptorTableEntry as Slot,
+    CompiledShader, DescriptorRangeType as Class, RootDescriptorKind,
+    RootParameterLayoutKind as Param, RootSignature, ShaderProducer, ShaderStage,
+};
+use std::sync::Arc;
+
+pub(super) enum Source {
+    Root(u64),
+    Table { heap: u64, table: u64 },
+    Static(Slot),
+}
+
+pub(in crate::metal) struct Check {
+    pub(super) key: u128,
+    pub(super) stage: ShaderStage,
+    pub(super) access: ResourceAccess,
+    pub(super) needs_read_write: bool,
+    // Only stages with interlocked operations need the complete list again
+    // to identify the emitted access path for each final buffer view.
+    pub(super) atomic_stage: Option<Arc<[ResourceAccess]>>,
+    pub(super) source: Source,
+}
+
+impl Check {
+    pub(super) fn diagnostic(&self, reason: String) -> String {
+        format!(
+            "native descriptor admission for {:?} {:032x}, {:?}{} space {} {:?} {:?}: {reason}",
+            self.stage,
+            self.key,
+            self.access.class,
+            self.access.register,
+            self.access.space,
+            self.access.kind,
+            self.access.binding
+        )
+    }
+}
+
+// Both frontends use the same 24-byte ABI. DXBC records carry no distinct
+// query/load bit. Treat a typed read as a possible load.
+fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
+    use legacy::{Location as L, Resource as R, Scalar};
+    let component = |s| match s {
+        Scalar::Int => 4,
+        Scalar::Uint => 5,
+        Scalar::Float => 9,
+    };
+    let kind = match b.resource {
+        R::ConstantBuffer { vectors } => Kind::ConstantBuffer {
+            bytes: vectors
+                .checked_mul(16)
+                .ok_or("DXBC constant buffer size overflow")?,
+        },
+        R::RawBuffer => Kind::Raw,
+        R::StructuredBuffer { stride } => Kind::Structured { stride },
+        R::TypedBuffer(s) => Kind::TypedBuffer {
+            component: component(s),
+        },
+        R::Texture2D(s) => Kind::Texture2d {
+            component: component(s),
+        },
+        R::Texture2DArray(s) => Kind::Texture2dArray {
+            component: component(s),
+        },
+        R::TextureCube(s) => Kind::TextureCube { component: component(s) },
+        R::Sampler => Kind::Sampler,
+    };
+    let binding = match b.location {
+        L::Linear { .. } => return Err("standalone DXBC layout has no D3D root binding".into()),
+        L::Table { offset, index } => Binding::Table { offset, index },
+        L::StaticSampler { offset, index } => Binding::StaticSampler { offset, index },
+        L::RootDescriptor { offset } => Binding::Root { offset },
+        L::Constants { offset, words } => Binding::Constants { offset, words },
+    };
+    Ok(ResourceAccess {
+        class: b.class,
+        space: 0,
+        register: b.register,
+        kind,
+        binding,
+        count: Some(1),
+        index_value: None,
+        nonuniform: false,
+        flags: 0,
+        read: b.read,
+        write: b.write,
+        atomic: false,
+        sampled: false,
+        texel_load: b.read,
+        comparison: false,
+        zero_bias: false,
+    })
+}
+
+fn visible(stage: ShaderStage, visibility: u32, flags: u32) -> bool {
+    let v = match stage {
+        ShaderStage::Compute
+        | ShaderStage::RayGeneration
+        | ShaderStage::Miss
+        | ShaderStage::AnyHit
+        | ShaderStage::ClosestHit
+        | ShaderStage::Intersection
+        | ShaderStage::Callable => 0,
+        ShaderStage::Vertex => 1,
+        ShaderStage::Hull => 2,
+        ShaderStage::Domain => 3,
+        ShaderStage::Geometry => 4,
+        ShaderStage::Fragment => 5,
+        ShaderStage::Amplification => 6,
+        ShaderStage::Mesh => 7,
+        _ => return false,
+    };
+    let deny = match v {
+        0 => 0,
+        6 | 7 => 1 << (v + 2),
+        _ => 1 << v,
+    };
+    (visibility == 0 || visibility == v) && flags & deny == 0
+}
+
+fn root_class(kind: RootDescriptorKind) -> Class {
+    match kind {
+        RootDescriptorKind::Cbv => Class::Cbv,
+        RootDescriptorKind::Srv => Class::Srv,
+        RootDescriptorKind::Uav => Class::Uav,
+    }
+}
+
+struct Arguments<'a> {
+    rs: &'a RootSignature,
+    root: &'a RootState,
+    heaps: [u64; 2],
+}
+
+impl Arguments<'_> {
+    fn source(&self, stage: ShaderStage, a: &ResourceAccess) -> Result<Option<Source>, String> {
+        let layout = self.rs.layout();
+        let count = a.count.filter(|&n| n != 0).ok_or(
+            "empty or unbounded native descriptor selection has no provable stable extent",
+        )?;
+        let value = |off| {
+            self.root
+                .argument_u64(off)
+                .ok_or("root pointer outside the bound image")
+        };
+        let sampler = a.class == Class::Sampler;
+        let heap = self.heaps[usize::from(sampler)];
+        let matches = |reg, space| reg == a.register && space == a.space;
+        let visible = |v| visible(stage, v, layout.flags);
+        if !visible(0) || layout.flags & flags::LOCAL_ROOT_SIGNATURE != 0 {
+            return Err("root signature is local or denies this stage".into());
+        }
+        if (a.class == Class::Cbv) != matches!(a.kind, Kind::ConstantBuffer { .. })
+            || sampler != (a.kind == Kind::Sampler)
+            || a.zero_bias && !sampler
+            || a.comparison
+                && !sampler
+                && (a.class != Class::Srv || a.kind.texture_component() != Some(9))
+            || a.write && a.class != Class::Uav
+            || a.atomic && !a.write
+        {
+            return Err("inconsistent native descriptor class or access flags".into());
+        }
+        let offset = match a.binding {
+            Binding::Heap { .. } => {
+                let flag = if sampler {
+                    flags::SAMPLER_HEAP_DIRECTLY_INDEXED
+                } else {
+                    flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                };
+                if layout.flags & flag == 0 || !matches(u32::MAX, u32::MAX) {
+                    return Err("invalid direct heap binding".into());
+                }
+                return Ok(Some(Source::Table { heap, table: heap }));
+            }
+            Binding::StaticSampler { offset, index } => {
+                let s = self
+                    .rs
+                    .desc()
+                    .static_samplers
+                    .get(index as usize)
+                    .ok_or("static sampler index outside root signature")?;
+                if !sampler
+                    || count != 1
+                    || layout.static_samplers.is_none_or(|t| t.offset != offset)
+                    || !matches(s.shader_register, s.register_space)
+                    || !visible(s.visibility)
+                    || s.flags != 0
+                    || [s.address_u, s.address_v, s.address_w].contains(&4) && s.border_color > 2
+                {
+                    return Err("static sampler disagrees with the root signature".into());
+                }
+                let slot = binding::static_sampler_slot(self.rs.hash(), value(offset)?, index)
+                    .ok_or("missing immutable sampler table or mismatched address")?;
+                return Ok(Some(Source::Static(slot)));
+            }
+            Binding::Constants { offset, .. }
+            | Binding::Root { offset }
+            | Binding::Table { offset, .. } => offset,
+        };
+        let p = layout
+            .parameters
+            .iter()
+            .find(|p| p.offset == offset && visible(p.visibility))
+            .ok_or("missing visible parameter at the recorded root byte offset")?;
+        match (&p.kind, a.binding) {
+            (
+                Param::Constants {
+                    shader_register,
+                    register_space,
+                    num_32bit_values,
+                },
+                Binding::Constants { words, .. },
+            ) if a.class == Class::Cbv
+                && count == 1
+                && words == *num_32bit_values
+                && matches(*shader_register, *register_space) =>
+            {
+                Ok(None)
+            }
+            (
+                Param::Descriptor {
+                    kind,
+                    shader_register,
+                    register_space,
+                },
+                Binding::Root { .. },
+            ) if count == 1
+                && root_class(*kind) == a.class
+                && matches(*shader_register, *register_space) =>
+            {
+                Ok(Some(Source::Root(value(offset)?)))
+            }
+            (Param::DescriptorTable { sampler: s, ranges }, Binding::Table { index, .. })
+                if *s == sampler
+                    && ranges.iter().any(|r| {
+                        let Some(delta) = a.register.checked_sub(r.base_shader_register) else {
+                            return false;
+                        };
+                        r.range_type == a.class
+                            && r.register_space == a.space
+                            && r.descriptor_offset.checked_add(delta) == Some(index)
+                            && delta
+                                .checked_add(count)
+                                .is_some_and(|end| r.num_descriptors.is_none_or(|n| end <= n))
+                    }) =>
+            {
+                Ok(Some(Source::Table {
+                    heap,
+                    table: value(offset)?,
+                }))
+            }
+            _ => Err("binding does not match the actual root parameter or range".into()),
+        }
+    }
+}
+
+/// The indirect expander copies the recorded root image, then overwrites these
+/// dwords on the GPU. A CPU mirror of the argument buffer can already be stale.
+fn patches(rs: &RootSignature, patches: &[RootPatch]) -> Result<(), String> {
+    for patch in patches {
+        let p = rs
+            .layout()
+            .parameters
+            .get(patch.param as usize)
+            .ok_or("native indirect root patch outside signature")?;
+        let Param::Constants {
+            num_32bit_values, ..
+        } = p.kind
+        else {
+            return Err(format!(
+                "native indirect GPU-written root address at parameter {} cannot be validated",
+                patch.param
+            ));
+        };
+        if patch.dwords == 0
+            || patch
+                .dest_dword
+                .checked_add(patch.dwords)
+                .is_none_or(|n| n > num_32bit_values)
+        {
+            return Err("native indirect constant patch outside parameter".into());
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::metal) fn record<'a>(
+    out: &mut Vec<Check>,
+    root: &RootState,
+    heaps: [u64; 2],
+    rs: &RootSignature,
+    shaders: impl IntoIterator<Item = &'a CompiledShader>,
+    changes: &[RootPatch],
+) -> Result<(), String> {
+    patches(rs, changes)?;
+    let args = Arguments { rs, root, heaps };
+    let bound = root.rs.as_ref().is_some_and(|r| r.hash() == rs.hash());
+    if !changes.is_empty() && !bound {
+        return Err("native indirect patches require the pipeline root signature".into());
+    }
+    for shader in shaders {
+        let mut add = |access: ResourceAccess,
+                       needs_read_write: bool,
+                       atomic_stage: Option<Arc<[ResourceAccess]>>|
+         -> Result<(), String> {
+            if !bound {
+                return Err(
+                    "native shader requires its pipeline root signature to be bound".into(),
+                );
+            }
+            let source = args.source(shader.stage, &access).map_err(|e| {
+                format!(
+                    "native {:?} {:032x} {access:?}: {e}",
+                    shader.stage, shader.key
+                )
+            })?;
+            if let Some(source) = source {
+                out.push(Check {
+                    key: shader.key,
+                    stage: shader.stage,
+                    access,
+                    needs_read_write,
+                    atomic_stage,
+                    source,
+                });
+            }
+            Ok(())
+        };
+        match (shader.producer, &shader.native_bindings) {
+            (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
+                let atomic = list.iter().any(|a| a.atomic).then(|| Arc::from(list.as_slice()));
+                for a in list {
+                    add(a.clone(), a.needs_texture_read_write(list), atomic.clone())?;
+                }
+            }
+            (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
+                for b in list { add(dxbc(b)?, b.read && b.write, None)?; }
+            }
+            _ => return Err(format!("native stage group has missing or inconsistent binding metadata for {:?} {:032x} ({:?})",
+                shader.stage, shader.key, shader.producer)),
+        }
+    }
+    Ok(())
+}

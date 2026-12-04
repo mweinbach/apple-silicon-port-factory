@@ -5,9 +5,17 @@
 //! sharing. Prewarm, live creation and coverage must all call these methods.
 use super::{Backend, ShaderPipeline};
 use crate::hash::KeyHasher;
+use crate::native::translate_for_dispatch;
 use crate::selection::Route;
-use crate::{translate_native, CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderStage};
+use crate::{CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderStage};
 use std::{cell::LazyCell, sync::Arc};
+
+mod linked;
+pub use linked::{LinkedStages, StageVariants};
+mod mesh;
+mod ray;
+pub use ray::ray_dispatch_key;
+pub use mesh::MeshStages;
 
 type Pair = (Arc<CompiledShader>, Option<Arc<CompiledShader>>);
 
@@ -21,6 +29,73 @@ fn stage<'a>(req: &CompileRequest<'a>, stage: ShaderStage) -> Result<CompileRequ
         }
     }
     Ok((*req).stage(stage))
+}
+
+/// Mixed lookup group for an ordinary vertex and optional pixel pair.
+pub fn graphics_group_key(
+    recipe: u128,
+    fingerprint: &str,
+    vs: &CompileRequest<'_>,
+    ps: Option<&CompileRequest<'_>>,
+) -> u128 {
+    let mut group = KeyHasher::new("port-factory/linked-graphics/v1");
+    group.u128(recipe).u128(vs.cache_key(fingerprint));
+    if let Some(p) = ps {
+        group.u128(p.cache_key(fingerprint));
+    }
+    group.finish()
+}
+
+/// Mixed lookup group for mesh stages. Use the base recipe for both ICB variants.
+pub fn mesh_group_key(
+    recipe: u128,
+    fingerprint: &str,
+    amplification: Option<&CompileRequest<'_>>,
+    mesh: &CompileRequest<'_>,
+    pixel: Option<&CompileRequest<'_>>,
+) -> u128 {
+    let mut key = KeyHasher::new("port-factory/linked-mesh/v1");
+    key.u128(recipe);
+    for req in [amplification, Some(mesh), pixel] {
+        key.u32(u32::from(req.is_some()));
+        if let Some(req) = req {
+            key.u128(req.cache_key(fingerprint));
+        }
+    }
+    key.finish()
+}
+
+/// The exact on-disk stage key inside any mixed lookup group.
+pub fn group_stage_key(group: u128, request: u128) -> u128 {
+    KeyHasher::new("port-factory/recipe-stage/v1")
+        .u128(group)
+        .u128(request)
+        .finish()
+}
+
+// Evaluate all eligible members before committing to one ABI. A capability
+// decline in one stage must never hide malformed input in a later stage.
+fn choose_group(
+    recipe: u128,
+    approved: Option<bool>,
+    checks: impl IntoIterator<Item = Result<(), Error>>,
+) -> Result<Route, Error> {
+    let mut decline = None;
+    for check in checks {
+        match check {
+            Ok(()) => (),
+            Err(Error::Unsupported(reason)) if approved.is_none() => {
+                decline.get_or_insert(reason);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(reason) = decline {
+        log::info!(target: "shaders", "linked recipe {recipe:032x} uses MSC: {reason}");
+        Ok(Route::Reference)
+    } else {
+        Ok(Route::Native)
+    }
 }
 
 impl ShaderPipeline {
@@ -94,36 +169,19 @@ impl ShaderPipeline {
         let pair = if self.policy == CompilerPolicy::PreferNative {
             // Include both full requests. A caller can change a compile option
             // without changing the portable recipe (for example pixel exports).
-            let mut group = KeyHasher::new("port-factory/linked-graphics/v1");
-            group.u128(recipe_key).u128(vs.cache_key(&self.fingerprint));
-            if let Some(p) = &ps {
-                group.u128(p.cache_key(&self.fingerprint));
-            }
-            let key = group.finish();
+            let key = graphics_group_key(recipe_key, &self.fingerprint, &vs, ps.as_ref());
             let route = LazyCell::new(|| {
                 if self.approved(recipe_key) == Some(false) {
                     return Ok(Route::Reference);
                 }
-                let check = || {
-                    (*layout).clone()?;
-                    // Check both before building either stage. An invalid stage
-                    // remains an error even if its partner is unsupported.
-                    let vertex = translate_native(&vs);
-                    let pixel = ps.as_ref().map(translate_native).transpose();
-                    match (vertex, pixel) {
-                        (Ok(_), Ok(_)) => Ok(()),
-                        (_, Err(e)) if !matches!(e, Error::Unsupported(_)) => Err(e),
-                        (Err(e), _) | (_, Err(e)) => Err(e),
-                    }
-                };
-                match check() {
-                    Ok(()) => Ok(Route::Native),
-                    Err(Error::Unsupported(reason)) if self.approved(recipe_key).is_none() => {
-                        log::info!(target: "shaders", "graphics recipe {recipe_key:032x} uses MSC: {reason}");
-                        Ok(Route::Reference)
-                    }
-                    Err(e) => Err(e),
-                }
+                let stages = std::iter::once(&vs)
+                    .chain(ps.as_ref())
+                    .map(|s| translate_for_dispatch(s).map(drop));
+                choose_group(
+                    recipe_key,
+                    self.approved(recipe_key),
+                    std::iter::once((*layout).clone()).chain(stages),
+                )
             });
             let build =
                 |req: &CompileRequest<'_>| self.compile_routed(req, Some(key), || (*route).clone());

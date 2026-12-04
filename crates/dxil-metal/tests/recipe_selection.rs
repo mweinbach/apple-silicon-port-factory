@@ -56,6 +56,12 @@ fn exercise(dir: &Path, backend: BackendKind) -> String {
     };
     let p = ShaderPipeline::with_backend(config, backend).unwrap();
     assert_eq!(p.policy(), CompilerPolicy::PreferNative);
+    let recorded = dir.join("requests");
+    if backend != BackendKind::CacheOnly {
+        p.set_manifest(Some(std::sync::Arc::new(
+            manifest::ManifestWriter::open(&recorded).unwrap(),
+        )));
+    }
     let root = p.root_signature(&sampler_root().to_blob()).unwrap();
     let bytes = signed(include_bytes!("fixtures/static_samplers.cs.dxil"));
     let opts = CompileOptions::default();
@@ -99,6 +105,11 @@ fn exercise(dir: &Path, backend: BackendKind) -> String {
             assert_eq!(p.compile_compute(1, &req).unwrap().key, native.key);
         });
     }
+    // Both builders and the new cache-only process must agree on the only
+    // standalone request. The unselected VS was used solely in a linked pair.
+    let rows = manifest::Manifest::load_strict(&recorded).unwrap();
+    assert_eq!(rows.entries.len(), 1);
+    assert_eq!(rows.dxil(&rows.entries[0]).unwrap(), bytes);
     p.converter_fingerprint().to_owned()
 }
 

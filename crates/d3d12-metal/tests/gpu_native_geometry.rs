@@ -7,6 +7,7 @@ use std::{path::PathBuf, process::Command, sync::Arc};
 
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+use d3d12_metal::metal::indirect::{arg, IndirectLayout};
 use d3d12_metal::metal::pipeline::{
     preflight_native_geometry, GraphicsDesc, GraphicsPipeline, NativeGraphicsError,
 };
@@ -21,6 +22,10 @@ use dxil_metal::{
     RootSignatureVersion,
 };
 use objc2_metal::*;
+
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../../dxil-metal/tests/native_dxbc/fixtures.rs"]
+mod legacy;
 
 macro_rules! shader {
     ($name:literal) => {
@@ -128,15 +133,80 @@ fn upload(bytes: &[u8]) -> Resource {
     r
 }
 
-fn run(f: impl FnOnce(&mut CommandList)) {
+fn frame(
+    label: &str,
+    draw: impl FnOnce(&mut CommandList),
+    before_submit: impl FnOnce(&Queue, &CommandList),
+    expected: impl Fn(u32, u32) -> [u8; 4],
+) {
+    let rt = resource(
+        ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: u64::from(N),
+            Height: N,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Format: 28,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        heap_type::DEFAULT,
+    );
+    let rb = buffer((N * PITCH) as usize, heap_type::READBACK);
     let q = Queue::new(ListType::Direct, "geometry").unwrap();
     let a = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(&a).unwrap();
-    f(&mut l);
+    let rtv = TargetView::rtv(&rt, None).unwrap();
+    unsafe { l.clear_rtv(&rtv, [0.0; 4], &[]).unwrap() };
+    l.set_render_targets(vec![rtv], None);
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.,
+        originY: 0.,
+        width: N.into(),
+        height: N.into(),
+        znear: 0.,
+        zfar: 1.,
+    }]);
+    l.set_scissors(vec![Rect {
+        left: 0,
+        top: 0,
+        right: N as i32,
+        bottom: N as i32,
+    }]);
+    draw(&mut l);
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: 28,
+        width: N,
+        height: N,
+        depth: 1,
+        row_pitch: PITCH,
+        _pad: 0,
+    };
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb, fp),
+        [0; 3],
+        CopyLoc::Subresource(&rt, 0),
+        None,
+    )
+    .unwrap();
     l.close().unwrap();
-    q.submit(&[&l.cb]);
+    before_submit(&q, &l);
+    q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();
+    let data = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
+    for y in 0..N {
+        for x in 0..N {
+            let actual = unsafe {
+                data.add(((N - 1 - y) * PITCH + x * 4) as usize)
+                    .cast::<[u8; 4]>()
+                    .read()
+            };
+            assert_eq!(actual, expected(x, y), "{label} pixel ({x},{y})");
+        }
+    }
 }
 
 fn render(
@@ -158,21 +228,6 @@ fn render(
         .validate(&pso.vs, &pso.vs, pso.ps.as_deref())
         .is_err());
     assert!(contract.validate(&pso.vs, mesh, None).is_err());
-    let rt = resource(
-        ResourceDesc {
-            Dimension: dim::TEXTURE2D,
-            Width: u64::from(N),
-            Height: N,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleCount: 1,
-            Format: 28,
-            Flags: resource_flags::ALLOW_RENDER_TARGET,
-            ..Default::default()
-        },
-        heap_type::DEFAULT,
-    );
-    let rb = buffer((N * PITCH) as usize, heap_type::READBACK);
     let mut bytes = vec![];
     for &(x, y, tag) in vertices {
         // Pixel coordinates with lower-left origin. Poison padding and an
@@ -187,68 +242,48 @@ fn render(
         .flat_map(f32::to_le_bytes)
         .collect();
     let instance = upload(&shifts);
-    run(|l| {
-        let rtv = TargetView::rtv(&rt, None).unwrap();
-        unsafe { l.clear_rtv(&rtv, [0.0; 4], &[]).unwrap() };
-        l.set_render_targets(vec![rtv], None);
-        l.set_viewports(vec![MTLViewport {
-            originX: 0.,
-            originY: 0.,
-            width: N.into(),
-            height: N.into(),
-            znear: 0.,
-            zfar: 1.,
-        }]);
-        l.set_scissors(vec![Rect {
-            left: 0,
-            top: 0,
-            right: N as i32,
-            bottom: N as i32,
-        }]);
-        l.gfx_root.set_root_signature(rs.clone()).unwrap();
-        l.set_graphics_pipeline(pso.clone());
-        l.gfx.vbs[2] = (vb.gpu_va, bytes.len() as u32, 16);
-        l.gfx.vbs[5] = (instance.gpu_va, shifts.len() as u32, 8);
-        l.gfx_root.set_constants(0, 0, &[91]).unwrap();
-        draw(l);
-        let fp = PlacedFootprint {
-            offset: 0,
-            format: 28,
-            width: N,
-            height: N,
-            depth: 1,
-            row_pitch: PITCH,
-            _pad: 0,
-        };
-        l.copy_texture_region(
-            CopyLoc::Footprint(&rb, fp),
-            [0; 3],
-            CopyLoc::Subresource(&rt, 0),
-            None,
-        )
-        .unwrap();
-    });
-    let data = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
-    for y in 0..N {
-        for x in 0..N {
-            let actual = unsafe {
-                data.add(((N - 1 - y) * PITCH + x * 4) as usize)
-                    .cast::<[u8; 4]>()
-                    .read()
-            };
-            assert_eq!(actual, expected(x, y), "{label} pixel ({x},{y})");
-        }
+    frame(
+        label,
+        |l| {
+            l.gfx_root.set_root_signature(rs.clone()).unwrap();
+            l.set_graphics_pipeline(pso.clone());
+            l.gfx.vbs[2] = (vb.gpu_va, bytes.len() as u32, 16);
+            l.gfx.vbs[5] = (instance.gpu_va, shifts.len() as u32, 8);
+            l.gfx_root.set_constants(0, 0, &[91]).unwrap();
+            draw(l);
+        },
+        |_, _| {},
+        expected,
+    );
+}
+
+const STRIP: [(f32, f32, u8); 5] = [
+    (99., 99., 244),
+    (2., 2., 10),
+    (2., 8., 20),
+    (10., 2., 30),
+    (10., 8., 40),
+];
+
+fn strip_pixel(x: u32, y: u32, indexed: bool, salt: u8, instance: u8) -> [u8; 4] {
+    let copy = (x / 16) as u8;
+    let x = x % 16;
+    if !(2..10).contains(&x) || !(2..8).contains(&y) {
+        return CLEAR;
+    }
+    // No pixel center lies on this diagonal. The odd triangle's input order
+    // is 1,3,2 and its leading vertex supplies flat DATA.
+    let first = (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96;
+    let base = if indexed { 5 } else { 0 } + instance * 8;
+    if first {
+        [10 + base, 21 + base, 1, salt + copy]
+    } else {
+        [21 + base, 43 + base, 2, salt + copy]
     }
 }
 
 fn triangles() {
-    let vertices = [
-        (99., 99., 244),
-        (2., 2., 10),
-        (2., 8., 20),
-        (10., 2., 30),
-        (10., 8., 40),
-    ];
+    let vertices = STRIP;
     let d = desc(topology_type::TRIANGLE);
     for format in [0, 57, 42] {
         let indices: Vec<_> = [99u32, 5, 6, 7, 8]
@@ -271,20 +306,10 @@ fn triangles() {
                 }
             },
             |x, y| {
-                let copy = (x / 16) as u8;
-                let instance = (y / 12) as u8;
-                let (x, y) = (x % 16, y % 12);
-                if instance > 1 || !(2..10).contains(&x) || !(2..8).contains(&y) {
-                    return CLEAR;
-                }
-                // No pixel center lies on this diagonal. The odd triangle's
-                // input order is 1,3,2 and its leading vertex supplies flat DATA.
-                let first = (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96;
-                let base = if format == 0 { 0 } else { 5 } + instance * 8;
-                if first {
-                    [10 + base, 21 + base, 1, 91 + copy]
+                if y >= 24 {
+                    CLEAR
                 } else {
-                    [21 + base, 43 + base, 2, 91 + copy]
+                    strip_pixel(x, y % 12, format != 0, 91, (y / 12) as u8)
                 }
             },
         );
@@ -305,6 +330,147 @@ fn triangles() {
                 .contains("conflicts with draw topology"));
         },
         |_, _| CLEAR,
+    );
+}
+
+fn words(data: &[u32]) -> Resource {
+    upload(
+        &data
+            .iter()
+            .copied()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn indirect() {
+    let count = words(&[2]);
+    let zero = words(&[0, 0]);
+    for (indexed, restart) in [(false, false), (true, false), (true, true)] {
+        let mut d = desc(3);
+        d.strip_cut = u32::from(restart);
+        let mut ids = vec![999u16];
+        if restart {
+            ids.extend([0xffff; 62]);
+        }
+        ids.extend([5, 6, 7, 8]);
+        let next = ids.len() as u32;
+        if restart {
+            // This command reuses the prefix allocation with different cuts.
+            ids.extend([8, 7, 0xffff]);
+        }
+        ids.extend([5, 6, 7, 8]);
+        let ib_bytes: Vec<_> = ids.iter().copied().flat_map(u16::to_le_bytes).collect();
+        let ib = upload(&ib_bytes);
+        let (op, commands) = if indexed {
+            (
+                arg::DRAW_INDEXED,
+                vec![
+                    37,
+                    next - 1,
+                    1,
+                    1,
+                    (-4i32) as u32,
+                    1,
+                    63,
+                    ids.len() as u32 - next,
+                    1,
+                    next,
+                    (-4i32) as u32,
+                    2,
+                    200,
+                    next - 1,
+                    1,
+                    1,
+                    (-4i32) as u32,
+                    1,
+                ],
+            )
+        } else {
+            (
+                arg::DRAW,
+                vec![
+                    37, 4, 1, 1, 1, 999, 63, 4, 1, 1, 2, 999, 200, 4, 1, 1, 1, 999,
+                ],
+            )
+        };
+        let args = words(&commands);
+        let layout = IndirectLayout::new(24, &[(arg::CONSTANT, [0, 0, 1]), (op, [0; 3])]).unwrap();
+        render(
+            &format!("indirect indexed {indexed} restart {restart}"),
+            &d,
+            shader!("Triangles"),
+            &STRIP,
+            |l| {
+                l.gfx.topology = topo::TRIANGLESTRIP;
+                if indexed {
+                    l.gfx.ib = Some((ib.gpu_va, ib_bytes.len() as u32, 57));
+                }
+                // Command three would overwrite the first rectangle. First
+                // suppress it by count, then by predicate in a separate call.
+                l.execute_indirect(&layout, 3, args.gpu_va, None, Some(count.gpu_va))
+                    .unwrap();
+                l.set_predication(Some((zero.gpu_va, 0)));
+                l.execute_indirect(&layout, 1, args.gpu_va + 48, None, None)
+                    .unwrap();
+                l.set_predication(None);
+                // Patched constants reset to zero, so this must emit nothing.
+                l.draw(4, 1, 1, 1).unwrap();
+            },
+            |x, y| {
+                if y < 12 {
+                    strip_pixel(x, y, indexed, 37, 0)
+                } else {
+                    strip_pixel(x, y - 12, indexed, 63, 0)
+                }
+            },
+        );
+    }
+
+    // INCREMENTING_CONSTANT suppresses draw zero and supplies 1 to draw one.
+    // The trailing fourth vertex in the list must never form a primitive.
+    let args = words(&[4, 1, 1, 2, 4, 1, 1, 1]);
+    let layout = IndirectLayout::new(
+        16,
+        &[(arg::INCREMENTING_CONSTANT, [0; 3]), (arg::DRAW, [0; 3])],
+    )
+    .unwrap();
+    render(
+        "incrementing geometry constant",
+        &desc(3),
+        shader!("Triangles"),
+        &STRIP,
+        |l| {
+            l.gfx.topology = topo::TRIANGLELIST;
+            let view = IndirectLayout::new(
+                32,
+                &[(arg::VERTEX_BUFFER_VIEW, [0; 3]), (arg::DRAW, [0; 3])],
+            )
+            .unwrap();
+            assert!(l
+                .execute_indirect(&view, 1, args.gpu_va, None, None)
+                .unwrap_err()
+                .contains("per-command"));
+            let saved = std::mem::take(&mut l.gfx.vbs[5]);
+            assert!(l.draw(3, 1, 1, 1).unwrap_err().contains("slot 5"));
+            l.gfx.vbs[5] = saved;
+            let mut bad = layout.clone();
+            bad.patches[0].dest_dword = u32::MAX;
+            assert!(l
+                .execute_indirect(&bad, 1, args.gpu_va, None, None)
+                .unwrap_err()
+                .contains("constant patch"));
+            l.execute_indirect(&layout, 2, args.gpu_va, None, None)
+                .unwrap();
+        },
+        |x, y| {
+            let pixel = strip_pixel(x, y, false, 1, 0);
+            if pixel[2] == 1 {
+                pixel
+            } else {
+                CLEAR
+            }
+        },
     );
 }
 
@@ -361,6 +527,287 @@ fn index_restarts() {
                     (true, false) => [26, 48, 2, 91 + copy],
                     (false, true) => [64, 76, 3, 91 + copy],
                     _ => CLEAR,
+                }
+            },
+        );
+    }
+}
+
+// Every stage reads t0 under a different visibility. After closing the list,
+// replace each view in turn. The queue must reject the complete submission
+// and be able to retry that very command buffer with the repaired descriptor.
+fn stage_bindings() {
+    use d3d12_metal::metal::{
+        descriptor::{self, heap_kind, DescriptorHeap},
+        views::{self, Entry},
+    };
+    use dxil_metal::{root_signature::flags, DescriptorRange, DescriptorRangeType};
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: [1, 4, 5]
+            .map(|visibility| RootParameter {
+                visibility,
+                kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                    range_type: DescriptorRangeType::Srv,
+                    num_descriptors: 1,
+                    base_shader_register: 0,
+                    register_space: 0,
+                    flags: flags::DESCRIPTORS_VOLATILE,
+                    offset_in_descriptors_from_table_start: 0,
+                }]),
+            })
+            .to_vec(),
+        static_samplers: vec![],
+        flags: 0,
+    });
+    let mut d = desc(3);
+    d.vs = shader!("Values");
+    d.ps = Some(shader!("Readback"));
+    d.input_layout.clear();
+    let p = Arc::new(
+        GraphicsPipeline::new_with_geometry(
+            rs.clone(),
+            &d,
+            shader!("Adjacent"),
+            "triangle adjacency",
+        )
+        .unwrap(),
+    );
+    let heap =
+        DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 3, true, "three visibility scopes").unwrap();
+    let views = [words(&[1, 2, 4, 8, 16, 32]), words(&[73]), words(&[149])];
+    let wrong = words(&[100, 200]);
+    let srv = |r: &Resource, stride: u32| {
+        let mut bytes = [0; 40];
+        let count = r.desc.Width as u32 / stride;
+        for (dst, v) in bytes
+            .chunks_exact_mut(4)
+            .zip([0, 1, 0x1688, 0, 0, 0, count, stride])
+        {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        views::srv_entry(Some(r), Some(&bytes)).unwrap()
+    };
+    let slots = views.each_ref().map(|r| srv(r, 4));
+    let wrong_slot = srv(&wrong, 8);
+    let set = |i: usize, slot: Entry| {
+        assert!(i < heap.count as usize);
+        unsafe { (heap.cpu_base as *mut Entry).add(i).write_unaligned(slot) };
+        descriptor::bump_desc_heap_gen();
+    };
+    let args = words(&[6, 1, 0, 0]);
+    let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+    for indirect in [false, true] {
+        for (i, &slot) in slots.iter().enumerate() {
+            set(i, slot);
+        }
+        frame(
+            "geometry descriptor admission",
+            |l| {
+                l.set_graphics_pipeline(p.clone());
+                l.gfx.topology = topo::TRIANGLELIST_ADJ;
+                l.set_descriptor_heaps(heap.gpu_base, 0);
+                l.gfx_root.set_root_signature(rs.clone()).unwrap();
+                for i in 0..3 {
+                    l.gfx_root
+                        .set_table(
+                            i,
+                            heap.gpu_base + u64::from(i * descriptor::RESOURCE_DESCRIPTOR_SIZE),
+                        )
+                        .unwrap();
+                }
+                if indirect {
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(6, 1, 0, 0).unwrap();
+                }
+            },
+            |q, l| {
+                for (i, stage) in ["Vertex", "Geometry", "Fragment"].into_iter().enumerate() {
+                    set(i, wrong_slot);
+                    let e = q.try_submit(&[&l.cb]).unwrap_err();
+                    assert!(
+                        e.contains("native descriptor admission") && e.contains(stage),
+                        "{e}"
+                    );
+                    set(i, slots[i]);
+                }
+            },
+            |x, y| {
+                if (x, y) == (16, 15) {
+                    [21, 42, 73, 149]
+                } else {
+                    CLEAR
+                }
+            },
+        );
+    }
+}
+
+fn adjacent_strips() {
+    let vertices = [(0., 0., 0); 16];
+    // D3D11 functional specification 13.10 gives the first three rows for
+    // an eleven-vertex strip. Vertex ten is dangling and must be ignored.
+    // In the indexed case a cut follows a dangling ninth vertex. The next
+    // strip has exactly one triangle and two boundary neighbors.
+    let ids = [0, 1, 2, 3, 4, 5, 6, 7, 8, u32::MAX, 10, 11, 12, 13, 14, 15];
+    let ib = words(&ids);
+    let args = words(&[ids.len() as u32, 1, 0, 0, 1]);
+    let layout = IndirectLayout::new(20, &[(arg::DRAW_INDEXED, [0; 3])]).unwrap();
+    for indexed in [false, true] {
+        let mut d = desc(3);
+        let rows: [[u8; 6]; 3] = if indexed {
+            d.strip_cut = 2;
+            [
+                [0, 1, 2, 6, 4, 3],
+                [2, 5, 6, 7, 4, 0],
+                [10, 11, 12, 15, 14, 13],
+            ]
+        } else {
+            [[0, 1, 2, 6, 4, 3], [2, 5, 6, 8, 4, 0], [4, 2, 6, 9, 8, 7]]
+        };
+        render(
+            "triangle strip adjacency",
+            &d,
+            shader!("Ordered"),
+            &vertices,
+            |l| {
+                l.gfx.topology = topo::TRIANGLESTRIP_ADJ;
+                if indexed {
+                    l.gfx.ib = Some((ib.gpu_va, std::mem::size_of_val(&ids) as u32, 42));
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(11, 1, 0, 1).unwrap();
+                }
+            },
+            |x, y| {
+                if x < 6 && y < 3 {
+                    [
+                        rows[y as usize][x as usize] + 1,
+                        x as u8 + 1,
+                        y as u8 + 1,
+                        255,
+                    ]
+                } else {
+                    CLEAR
+                }
+            },
+        );
+    }
+}
+
+fn primitive_semantics() {
+    let mut d = desc(3);
+    d.ps = Some(shader!("PrimitiveColor"));
+    render(
+        "forwarded primitive ID",
+        &d,
+        shader!("Forward"),
+        &[(2., 2., 10), (2., 8., 20), (10., 2., 30), (10., 8., 40)],
+        |l| {
+            l.gfx.topology = topo::TRIANGLESTRIP;
+            l.draw(4, 1, 0, 1).unwrap();
+        },
+        |x, y| {
+            if !(2..10).contains(&x) || !(2..8).contains(&y) {
+                return CLEAR;
+            }
+            [
+                if (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96 {
+                    50
+                } else {
+                    51
+                },
+                3,
+                4,
+                255,
+            ]
+        },
+    );
+    d.topology_type = 2;
+    render(
+        "line strip adjacency",
+        &d,
+        shader!("Neighbors"),
+        &[
+            (0., 0., 7),
+            (2.5, 4.5, 8),
+            (19.5, 17.5, 9),
+            (3., 3., 10),
+            (4., 4., 11),
+        ],
+        |l| {
+            l.gfx.topology = topo::LINESTRIP_ADJ;
+            l.draw(5, 1, 0, 1).unwrap();
+        },
+        |x, y| match (x, y) {
+            (2, 4) => [20, 3, 4, 255],   // (7+0) + (10+3) + primitive 0
+            (19, 17) => [25, 3, 4, 255], // (8+1) + (11+4) + primitive 1
+            _ => CLEAR,
+        },
+    );
+    let mut unlinked = desc(3);
+    unlinked.ps = Some(shader!("PrimitiveColor"));
+    assert!(matches!(
+        preflight_native_geometry(&unlinked, shader!("Triangles")),
+        Err(NativeGraphicsError::Invalid(_))
+    ));
+}
+
+fn legacy_instances(native: bool, combined: bool, format: u32) {
+    let vs = legacy::guest_vs();
+    let gs = legacy::instanced_geometry(2, combined);
+    let ps = legacy::solid_cyan();
+    let mut d = desc(1);
+    d.vs = &vs;
+    d.ps = Some(&ps);
+    d.input_layout.truncate(1);
+    d.input_layout[0].format = format;
+    d.input_layout[0].input_slot_class = 1;
+    d.input_layout[0].instance_data_step_rate = 1;
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![],
+        static_samplers: vec![],
+        flags: 1,
+    });
+    let p = Arc::new(
+        GraphicsPipeline::new_with_geometry(rs.clone(), &d, &gs, "SM5 instances").unwrap(),
+    );
+    let geometry = p.gs_emu.as_ref().unwrap();
+    for stage in [&p.vs, &geometry.gs, p.ps.as_ref().unwrap()] {
+        assert_eq!(stage.producer.is_native(), native);
+    }
+    assert_eq!(geometry.stage_in.is_none(), native);
+    // Draw instances move the triangles up by 0, 2 and 4 pixels. The two
+    // GS instances move them up by 0 and 8, independently of the draw count.
+    let mut data = [0; 12];
+    (data[4], data[8]) = match format {
+        2 => (0.5f32.to_bits(), 1f32.to_bits()),
+        24 => (512, 1023),
+        _ => unreachable!(),
+    };
+    let vb = words(&data);
+    for instances in [1, 3] {
+        frame(
+            "SM5 primitive and instance registers",
+            |l| {
+                l.set_graphics_pipeline(p.clone());
+                l.gfx.topology = topo::POINTLIST;
+                l.gfx.vbs[2] = (vb.gpu_va, 48, 16);
+                l.gfx_root.set_root_signature(rs.clone()).unwrap();
+                l.draw(3, instances, 0, 0).unwrap();
+            },
+            |_, _| {},
+            |x, y| {
+                if matches!(x, 8 | 16 | 24)
+                    && (0..instances).any(|i| y == 8 + 2 * i || y == 16 + 2 * i)
+                {
+                    [0, 255, 255, 255]
+                } else {
+                    CLEAR
                 }
             },
         );
@@ -517,11 +964,13 @@ fn captured(dir: &std::path::Path) {
 #[ignore = "requires a physical Metal 4 GPU and the Xcode Metal toolchain"]
 fn native_geometry() {
     if let Ok(dir) = std::env::var("PF_GEOMETRY_TEST_CHILD") {
+        let policy = std::env::var("PORT_SHADER_COMPILER").unwrap();
         if std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
             let dirs = [PathBuf::from(dir)];
             let p =
                 pso_manifest::prewarm_for_current_device_dirs(Some(&dirs), Some(1), false).unwrap();
-            assert!(p.pso_total >= 4 && p.pso_failed == 0, "{p:?}");
+            let minimum = if policy == "msc" { 1 } else { 13 };
+            assert!(p.pso_total >= minimum && p.pso_failed == 0, "{p:?}");
             let v =
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
@@ -529,12 +978,38 @@ fn native_geometry() {
         } else {
             captured(std::path::Path::new(&dir));
         }
+        legacy_instances(policy != "msc", false, 2);
+        // Both encodings must produce the same pixels. MSC 4.0.1
+        // produces a blank image for the combined instruction on M3 Ultra.
+        // Keep the CPU assertion intact when probing a newer converter.
+        if policy != "msc" || std::env::var_os("PORT_GEOMETRY_TEST_MSC_COMBINED").is_some() {
+            legacy_instances(policy != "msc", true, 2);
+        }
+        if policy == "msc" {
+            return;
+        }
         triangles();
         index_restarts();
+        indirect();
+        primitive_semantics();
+        adjacent_strips();
+        stage_bindings();
         streams();
-        rejects();
+        if policy == "native" {
+            rejects();
+        }
         return;
     }
+    replay("native");
+}
+
+#[test]
+#[ignore = "requires Metal 4 and the reference SM5 and Metal converters"]
+fn reference_geometry() {
+    replay("msc");
+}
+
+fn replay(policy: &str) {
     let dir = std::env::temp_dir().join(format!(
         "pf-geometry-{}-{}",
         std::process::id(),
@@ -545,7 +1020,8 @@ fn native_geometry() {
     ));
     let recipes = dir.join("recipes");
     for backend in ["inprocess", "cache-only"] {
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "--ignored",
                 "--exact",
@@ -555,7 +1031,7 @@ fn native_geometry() {
             ])
             .env("PF_GEOMETRY_TEST_CHILD", &recipes)
             .env("MTL_DEBUG_LAYER", "1")
-            .env("PORT_SHADER_COMPILER", "native")
+            .env("PORT_SHADER_COMPILER", policy)
             .env("PORT_SHADER_BACKEND", backend)
             .env("PORT_SHADER_CACHE", dir.join("shaders"))
             .env("PORT_PSO_CACHE", dir.join(backend))
@@ -564,10 +1040,11 @@ fn native_geometry() {
             .env("PORT_SHADER_CACHE_FALLBACK", "0")
             .env("PORT_PSO_MANIFEST_FALLBACK", "0")
             .env_remove("PORT_SHADER_FINGERPRINT")
-            .env_remove("PORT_SHADER_SELECTION")
-            .env("METAL_IRCONVERTER_DYLIB", dir.join("missing-converter"))
-            .status()
-            .unwrap();
+            .env_remove("PORT_SHADER_SELECTION");
+        if policy == "native" || backend == "cache-only" {
+            child.env("METAL_IRCONVERTER_DYLIB", dir.join("missing-converter"));
+        }
+        let status = child.status().unwrap();
         assert!(
             status.success(),
             "{backend} child failed, artifacts in {}",

@@ -85,6 +85,21 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
     Ok(translated)
 }
 
+/// Apply the same dispatch admission in linked preflight and single-stage
+/// builds, before mixed policy picks a producer. Direct translation exposes
+/// the contract to callers that validate every possible live texture view.
+pub fn translate_for_dispatch(req: &CompileRequest<'_>) -> Result<NativeTranslation, Error> {
+    let t = translate_native(req)?;
+    if matches!(&t.bindings, NativeBindings::Dxil(views)
+        if views.iter().any(|r| r.atomic && r.kind.texture_component().is_some()))
+    {
+        return Err(Error::Unsupported(
+            "automatic dispatch cannot verify atomic texture format and ShaderAtomic usage".into(),
+        ));
+    }
+    Ok(t)
+}
+
 fn version(s: &str) -> Result<(u16, u16), Error> {
     let bad = || {
         Error::InvalidInput(format!(
@@ -228,6 +243,10 @@ impl DirectCompiler {
         self.policy
     }
 
+    pub(crate) fn compile_linked_msl(&self, source: &str) -> Result<Vec<u8>, Error> {
+        self.native_tools()?.compile(source)
+    }
+
     pub(crate) fn native_tools(&self) -> Result<&MetalToolchain, Error> {
         self.native.as_ref().map(|(_, tools)| tools).ok_or_else(|| {
             Error::Unsupported("this stage requires a native Metal toolchain".into())
@@ -277,7 +296,7 @@ impl DirectCompiler {
                 "linked stages require a group decision".into(),
             ))
         } else {
-            translate_native(req)
+            translate_for_dispatch(req)
         };
         let translated = match candidate {
             Err(Error::Unsupported(reason)) if mixed => {

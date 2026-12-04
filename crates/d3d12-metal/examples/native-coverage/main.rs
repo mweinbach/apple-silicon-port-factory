@@ -4,7 +4,11 @@
 #[cfg(target_os = "macos")]
 mod cli;
 #[cfg(target_os = "macos")]
+mod group;
+#[cfg(target_os = "macos")]
 mod input;
+#[cfg(target_os = "macos")]
+mod ray;
 #[cfg(target_os = "macos")]
 mod report;
 #[cfg(target_os = "macos")]

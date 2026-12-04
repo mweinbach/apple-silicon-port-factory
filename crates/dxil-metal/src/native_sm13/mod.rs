@@ -17,8 +17,10 @@ mod ir;
 mod verify;
 
 pub use decode::collect_tokens;
-pub use artifact::{artifact_key, compile_offline, Build, StageMetadata};
-pub(crate) use artifact::{compile_for_namespace, decode_metadata, encode_metadata, request_key};
+pub use artifact::{artifact_key, compile_offline, read_artifact, Build, StageMetadata};
+pub(crate) use artifact::{
+    artifact_path, compile_for_namespace, decode_metadata, encode_metadata, request_key,
+};
 #[cfg(test)]
 mod tests;
 

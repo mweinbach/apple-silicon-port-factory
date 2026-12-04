@@ -469,6 +469,33 @@ fn get_and_set_blob_part_roundtrip_and_resign() {
 }
 
 #[test]
+fn reflect_rejects_truncated_or_duplicate_signature_tables_without_returning_a_prefix() {
+    let valid = build_synthetic_sig1(&[("POSITION", 0, 0, 0, 3, 15, 15, 0, 0)]);
+    let mut truncated = valid.clone();
+    truncated[..4].copy_from_slice(&2u32.to_le_bytes());
+    for bytes in [
+        build_test_dxbc(&[(*b"ISG1", &truncated)]),
+        build_test_dxbc(&[(*b"ISG1", &valid), (*b"ISG1", &valid)]),
+    ] {
+        let mut unaligned = vec![0];
+        unaligned.extend_from_slice(&bytes);
+        for iid in [IID_ID3D11_SHADER_REFLECTION_47, IID_ID3D12_SHADER_REFLECTION] {
+            let mut out = std::ptr::dangling_mut();
+            let hr = unsafe {
+                D3DReflect(
+                    unaligned[1..].as_ptr().cast(),
+                    bytes.len(),
+                    (&iid as *const Guid).cast(),
+                    &mut out,
+                )
+            };
+            assert_eq!(hr, E_FAIL);
+            assert!(out.is_null());
+        }
+    }
+}
+
+#[test]
 fn reflect_sm51_dxbc_com_interfaces_and_d3d11_vs_d3d12_layouts() {
     let rdef = build_synthetic_rdef_sm51();
     let isg1 = build_synthetic_sig1(&[

@@ -1,6 +1,7 @@
 //! Translation of the original SHDR/SHEX token stream. This module has no host
 //! tool or GPU dependency. Compile the returned MSL with fast math disabled.
 //! Keep the input container for guest reflection (including RDEF and signatures).
+//! See `src/native_dxbc/README.md` for the binding contract and verification commands.
 
 mod alu;
 mod binding;
@@ -42,6 +43,7 @@ pub enum Resource {
     TypedBuffer(Scalar),
     Texture2D(Scalar),
     Texture2DArray(Scalar),
+    TextureCube(Scalar),
     Sampler,
 }
 

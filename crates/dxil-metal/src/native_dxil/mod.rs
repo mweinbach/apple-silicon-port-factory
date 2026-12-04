@@ -1,12 +1,6 @@
-//! Native translation of original DXIL into inspectable Metal source.
-//!
-//! The compiler is pure Rust. Use [`crate::RootSignature::new_deferred`] and
-//! the original bytecode (before any compatibility transforms). Compile the
-//! result with fast math and implicit contraction disabled. Bind the existing
-//! root image at buffer 2 and keep the runtime's conservative hazard tracking.
-//! No library compilation, caching, fallback or resource lifetime management
-//! happens here.
+#![doc = include_str!("README.md")]
 
+mod arrays;
 mod bindings;
 mod cfg;
 mod decode;
@@ -16,6 +10,7 @@ mod graphics;
 mod guards;
 mod ir;
 mod math;
+pub(crate) mod mesh;
 mod memory;
 mod metadata;
 mod optimize;
@@ -23,8 +18,10 @@ pub mod ray;
 mod ray_query;
 mod request;
 mod stream;
+pub mod tessellation;
 mod texture;
 mod typed_buffer;
+mod unsigned64;
 mod verify;
 mod wave;
 
@@ -160,7 +157,11 @@ fn compile(
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
+        dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
+        dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
     if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
@@ -185,7 +186,6 @@ fn compile(
     if let Some(e) = req.entry_point {
         request::entry(&module, e)?;
     }
-    let mut ir = decode::import(&module, &c, profile)?;
     let opts = req.options;
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -217,11 +217,18 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
-    let mut plan = verify::check(&ir, req.root_signature)?;
-    let before = dumps.as_ref().map(|_| ir.dump());
-    let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
-    if let Some(dumps) = dumps {
-        *dumps = (before.unwrap(), ir.dump());
+    if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
+        if helper.is_some() {
+            return Err(invalid(
+                "geometry helper requested for a tessellation entry",
+            ));
+        }
+        return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
+    }
+    let mut ir = decode::import(&module, &c, profile)?;
+    let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if helper.is_none() && tessellation::is_adapter(req, stage) {
+        return tessellation::adapter(req, &ir, stage, plan, optimizations);
     }
     if helper.is_some()
         || stage == ShaderStage::Geometry
@@ -229,11 +236,13 @@ fn compile(
     {
         return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
     }
-    let info = match &ir.graphics {
-        Some(graphics) => graphics.reflection(&ir, opts)?,
-        None => StageInfo::Compute {
+    let info = match (&ir.graphics, &ir.mesh) {
+        (Some(graphics), None) => graphics.reflection(&ir, opts)?,
+        (None, Some(mesh)) => mesh.reflection(opts)?,
+        (None, None) => StageInfo::Compute {
             threadgroup_size: ir.threads,
         },
+        _ => return Err(invalid("multiple stage interfaces")),
     };
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
@@ -251,6 +260,25 @@ fn compile(
         source_entry: ir.entry,
         optimizations,
     })
+}
+
+/// Hull and patch share a module but have independent SSA and binding plans.
+/// Append both functions when the caller requests the verified dumps.
+fn lower(
+    ir: &mut ir::Shader,
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    mut dumps: Option<&mut (String, String)>,
+) -> Result<(bindings::Plan, Vec<Optimization>)> {
+    let mut plan = verify::check(ir, req.root_signature)?;
+    if let Some(d) = dumps.as_deref_mut() {
+        d.0.push_str(&ir.dump());
+    }
+    let changes = optimize::run(ir, req.root_signature, &mut plan, passes)?;
+    if let Some(d) = dumps {
+        d.1.push_str(&ir.dump());
+    }
+    Ok((plan, changes))
 }
 
 #[cfg(test)]

@@ -1,0 +1,112 @@
+//! DXIL 1.6 ResourceProperties. A declared handle must agree with metadata.
+//! A direct handle has no declaration, so its checked annotation is the type.
+use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
+
+pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Result<Kind> {
+    match shape {
+        10 => super::super::typed_buffer::kind(detail),
+        11 if detail == 0 => Ok(Kind::Raw),
+        12 if (4..=2048).contains(&detail) && detail % 4 == 0 => {
+            Ok(Kind::Structured { stride: detail })
+        }
+        12 => Err(unsupported(format!("structure stride {detail}"))),
+        2 | 4 | 5 | 7 | 9 => {
+            let component = detail;
+            if !matches!(component, 4 | 5 | 9 | 13 | 14) {
+                return Err(unsupported(format!("texture component {component}")));
+            }
+            Ok(match shape {
+                2 => Kind::Texture2d { component },
+                4 => Kind::Texture3d { component },
+                7 => Kind::Texture2dArray { component },
+                5 if class == Class::Srv => Kind::TextureCube { component },
+                9 if class == Class::Srv => Kind::TextureCubeArray { component },
+                _ => return Err(invalid("cube UAV")),
+            })
+        }
+        _ => Err(unsupported(format!("resource kind {shape}"))),
+    }
+}
+
+pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
+    // Bits 8..11 may specify stronger base alignment. We never use it to
+    // widen accesses. All other bits (including coherency and counters) matter.
+    let expected = r.kind.dxil()
+        | if r.class == Class::Uav {
+            1 << 12
+        } else if r.kind == Kind::Sampler && r.comparison {
+            1 << 15
+        } else {
+            0
+        };
+    let mask = if matches!(
+        r.kind,
+        Kind::AccelerationStructure | Kind::Sampler | Kind::ConstantBuffer { .. }
+    ) {
+        0
+    } else {
+        0xf00
+    };
+    let matches = match r.kind {
+        Kind::ConstantBuffer { bytes } => detail == bytes,
+        Kind::Structured { stride } => detail == stride,
+        Kind::Sampler | Kind::Raw | Kind::AccelerationStructure => detail == 0,
+        kind => {
+            let component = match kind {
+                Kind::TypedBuffer { component } => Some(component),
+                _ => kind.texture_component(),
+            };
+            component == Some(detail & 255) && (1..=4).contains(&(detail >> 8))
+        }
+    };
+    if basic & !mask != expected || !matches {
+        return Err(invalid(format!(
+            "annotation ({basic:#x}, {detail:#x}) disagrees with {r:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
+    if basic & !0x1ffff != 0 {
+        return Err(invalid("reserved direct heap annotation bits"));
+    }
+    // Bit 15 on a sampler denotes comparison. On a UAV the same bit has a different meaning.
+    if basic == (14 | 1 << 15) && detail == 0 {
+        return Ok((Class::Sampler, Kind::Sampler));
+    }
+    if basic & 0x1e000 != 0 {
+        return Err(unsupported(format!(
+            "direct heap annotation {basic:#x} requires raster ordering, coherence, a counter or comparison sampling"
+        )));
+    }
+    let shape = basic & 255;
+    let class = if basic & (1 << 12) != 0 {
+        Class::Uav
+    } else {
+        Class::Srv
+    };
+    match shape {
+        13 if basic == 13 && (1..=65536).contains(&detail) => {
+            Ok((Class::Cbv, Kind::ConstantBuffer { bytes: detail }))
+        }
+        14 if basic == 14 && detail == 0 => Ok((Class::Sampler, Kind::Sampler)),
+        13 | 14 => Err(invalid("malformed direct CBV or sampler annotation")),
+        11 if detail != 0 => Err(invalid("unexpected raw buffer annotation payload")),
+        16 if basic == 16 && detail == 0 => Ok((Class::Srv, Kind::AccelerationStructure)),
+        16 => Err(invalid("malformed direct acceleration structure SRV annotation")),
+        _ => {
+            let detail = if matches!(shape, 2 | 4 | 5 | 7 | 9 | 10) {
+                if !(1..=4).contains(&(detail >> 8)) {
+                    return Err(invalid(
+                        "invalid direct typed component count or sample fields",
+                    ));
+                }
+                detail & 255
+            } else {
+                detail
+            };
+            Ok((class, view_kind(class, shape, detail)?))
+        }
+    }
+}
