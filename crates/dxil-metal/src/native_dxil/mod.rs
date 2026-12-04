@@ -8,6 +8,7 @@
 //! happens here.
 
 mod bindings;
+mod cfg;
 mod decode;
 mod emit;
 mod ir;
