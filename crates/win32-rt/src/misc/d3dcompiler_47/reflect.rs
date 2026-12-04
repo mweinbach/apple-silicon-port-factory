@@ -651,61 +651,28 @@ fn parse_rdef(rdef: &[u8], out: &mut ParsedReflection) {
     }
 }
 
-fn parse_signature_chunk(fourcc: [u8; 4], data: &[u8]) -> Vec<ParsedSigParam> {
-    let mut out = Vec::new();
-    if data.len() < 8 {
-        return out;
+// Stripped shaders may omit a table. A present table must be complete and
+// unambiguous. Returning a prefix would misreport the guest parameter count.
+fn signature_params(dxbc: &ParsedDxbc<'_>, tags: &[[u8; 4]]) -> Option<Vec<ParsedSigParam>> {
+    let mut tables = dxbc.parts.iter().filter(|(tag, _)| tags.contains(tag));
+    let Some(&(tag, data)) = tables.next() else { return Some(Vec::new()) };
+    if tables.next().is_some() {
+        log::warn!("D3DReflect: multiple signature tables for {:?}", String::from_utf8_lossy(&tag));
+        return None;
     }
-    let count = le_u32(data, 0).unwrap_or(0) as usize;
-    let param_off = le_u32(data, 4).unwrap_or(8) as usize;
-    let has_stream = matches!(&fourcc, b"ISG1" | b"OSG1" | b"PSG1" | b"OSG5");
-    let has_min_prec = matches!(&fourcc, b"ISG1" | b"OSG1" | b"PSG1");
-    let stride = if has_min_prec {
-        32usize
-    } else if has_stream {
-        28usize
-    } else {
-        24usize
-    };
-
-    for i in 0..count.min(4096) {
-        let Some(o) = param_off.checked_add(i.saturating_mul(stride)) else {
-            break;
-        };
-        if o.checked_add(stride).is_none_or(|end| end > data.len()) {
-            break;
-        }
-        let (stream, base) = if has_stream {
-            (le_u32(data, o).unwrap_or(0), o + 4)
-        } else {
-            (0, o)
-        };
-        let name_off = le_u32(data, base).unwrap_or(0) as usize;
-        let semantic_index = le_u32(data, base + 4).unwrap_or(0);
-        let system_value_type = le_u32(data, base + 8).unwrap_or(0);
-        let component_type = le_u32(data, base + 12).unwrap_or(0);
-        let register = le_u32(data, base + 16).unwrap_or(0);
-        let mask = data[base + 20];
-        let read_write_mask = data[base + 21];
-        let min_precision = if has_min_prec {
-            le_u32(data, base + 24).unwrap_or(0)
-        } else {
-            0
-        };
-        let semantic_name = rd_cstr(data, name_off).unwrap_or_default();
-        out.push(ParsedSigParam {
-            semantic_name,
-            semantic_index,
-            register,
-            system_value_type,
-            component_type,
-            mask,
-            read_write_mask,
-            stream,
-            min_precision,
-        });
-    }
-    out
+    let params = dxil_metal::signature::parse_signature_chunk(tag, data)
+        .inspect_err(|e| log::warn!("D3DReflect: {e}")).ok()?;
+    Some(params.into_iter().map(|p| ParsedSigParam {
+        semantic_name: p.semantic_name.into(),
+        semantic_index: p.semantic_index,
+        register: p.register,
+        system_value_type: p.system_value_type,
+        component_type: p.component_type,
+        mask: p.mask,
+        read_write_mask: p.read_write_mask,
+        stream: p.stream,
+        min_precision: p.min_precision,
+    }).collect())
 }
 
 fn is_dxil_program_header(data: &[u8]) -> bool {
@@ -1290,15 +1257,9 @@ pub(super) fn parse_shader_reflection(bytes: &[u8]) -> Option<ParsedReflection> 
         parse_rdef(rdef, &mut out);
     }
 
-    if let Some((fcc, data)) = dxbc.first_of(&[b"ISG1", b"ISGN"]) {
-        out.input_params = parse_signature_chunk(fcc, data);
-    }
-    if let Some((fcc, data)) = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]) {
-        out.output_params = parse_signature_chunk(fcc, data);
-    }
-    if let Some((fcc, data)) = dxbc.first_of(&[b"PSG1", b"PCSG"]) {
-        out.patch_constant_params = parse_signature_chunk(fcc, data);
-    }
+    out.input_params = signature_params(&dxbc, &[*b"ISG1", *b"ISGN"])?;
+    out.output_params = signature_params(&dxbc, &[*b"OSG1", *b"OSG5", *b"OSGN"])?;
+    out.patch_constant_params = signature_params(&dxbc, &[*b"PSG1", *b"PCSG"])?;
 
     let has_fxc_stat = dxbc
         .part(b"STAT")

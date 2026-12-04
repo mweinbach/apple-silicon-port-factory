@@ -797,10 +797,7 @@ fn initial_data_uav_clear_queries_state_getters_and_dxgi_surface() {
 
 #[test]
 fn sm5_compute_shader_dispatch_end_to_end_on_metal() {
-    if d3d12_metal::metal::device().is_none()
-        || !dxil_metal::converter_available()
-        || !dxil_metal::dxilconv::available()
-    {
+    if !gpu_sm5_ready() {
         return;
     }
     // Minimal hand-assembled SM5 compute shader (`cs_5_0`):
@@ -943,10 +940,7 @@ fn sm5_compute_shader_dispatch_end_to_end_on_metal() {
 
 #[test]
 fn sm5_graphics_vs_ps_draw_and_dxgi_factory_swapchain_on_metal() {
-    if d3d12_metal::metal::device().is_none()
-        || !dxil_metal::converter_available()
-        || !dxil_metal::dxilconv::available()
-    {
+    if !gpu_sm5_ready() {
         return;
     }
     let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
@@ -1318,9 +1312,18 @@ fn sm5_cs_uav_increment_counter() -> Vec<u8> {
 }
 
 fn gpu_sm5_ready() -> bool {
-    d3d12_metal::metal::device().is_some()
-        && dxil_metal::converter_available()
-        && dxil_metal::dxilconv::available()
+    use dxil_metal::{BackendKind, CompilerPolicy, ShaderPipeline};
+    let gpu = d3d12_metal::metal::device().is_some();
+    // A cache-only player can infer native policy from its namespace. Never
+    // probe the converter dylibs to decide whether such a test should run.
+    if CompilerPolicy::from_env().unwrap() != CompilerPolicy::Msc
+        || BackendKind::from_env() == Some(BackendKind::CacheOnly)
+        || ShaderPipeline::backend_if_initialized() == Some(BackendKind::CacheOnly)
+    {
+        assert!(gpu, "the requested D3D11 shader run needs a Metal device");
+        return true;
+    }
+    gpu && dxil_metal::converter_available() && dxil_metal::dxilconv::available()
 }
 
 unsafe fn make_test_device() -> (*mut c_void, *mut c_void) {
@@ -3574,14 +3577,7 @@ fn timestamp_query_pool_supports_256_concurrent_queries_on_metal() {
     }
 }
 
-#[test]
-fn sm5_geometry_shader_emulation_draw_on_metal() {
-    let native = dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native;
-    if d3d12_metal::metal::device().is_none()
-        || (!native && (!dxil_metal::converter_available() || !dxil_metal::dxilconv::available()))
-    {
-        return;
-    }
+fn geometry_shaders() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
     const EMPTY_SIG: [u8; 8] = [0, 0, 0, 0, 8, 0, 0, 0];
 
@@ -3652,6 +3648,15 @@ fn sm5_geometry_shader_emulation_draw_on_metal() {
         (*b"SHEX", &ps_shex),
     ]);
 
+    (vs_dxbc, gs_dxbc, ps_dxbc)
+}
+
+#[test]
+fn sm5_geometry_shader_emulation_draw_on_metal() {
+    if !gpu_sm5_ready() {
+        return;
+    }
+    let (vs_dxbc, gs_dxbc, ps_dxbc) = geometry_shaders();
     unsafe {
         let mut dev: *mut c_void = std::ptr::null_mut();
         let mut ctx: *mut c_void = std::ptr::null_mut();
@@ -4252,14 +4257,7 @@ fn d3d11_device_context_state_class_linkage_and_counters() {
     }
 }
 
-#[test]
-fn sm5_hull_domain_tessellation_draw_and_pipeline_stats_on_metal() {
-    if d3d12_metal::metal::device().is_none()
-        || !dxil_metal::converter_available()
-        || !dxil_metal::dxilconv::available()
-    {
-        return;
-    }
+fn tessellation_shaders() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
     let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
     const EMPTY_SIG: [u8; 8] = [0, 0, 0, 0, 8, 0, 0, 0];
 
@@ -4286,8 +4284,7 @@ fn sm5_hull_domain_tessellation_draw_and_pipeline_stats_on_metal() {
 
     // hs_5_0: 3-control-point triangle domain pass-through hull shader, tess factor = 2.0
     #[rustfmt::skip]
-    let hs_shex = words(&[
-        0x0003_0050, 47,
+    let hs_shex = build_shex(0x0003_0050, &[
         0x0100_0071,                          // hs_decls
         0x0100_1893,                          // dcl_input_control_point_count 3
         0x0100_1894,                          // dcl_output_control_point_count 3
@@ -4366,6 +4363,15 @@ fn sm5_hull_domain_tessellation_draw_and_pipeline_stats_on_metal() {
         (*b"SHEX", &ps_shex),
     ]);
 
+    (vs_dxbc, hs_dxbc, ds_dxbc, ps_dxbc)
+}
+
+#[test]
+fn sm5_hull_domain_tessellation_draw_and_pipeline_stats_on_metal() {
+    if !gpu_sm5_ready() {
+        return;
+    }
+    let (vs_dxbc, hs_dxbc, ds_dxbc, ps_dxbc) = tessellation_shaders();
     unsafe {
         let mut dev: *mut c_void = std::ptr::null_mut();
         let mut ctx: *mut c_void = std::ptr::null_mut();
@@ -5031,7 +5037,7 @@ fn df_plain_registration_audit_and_pso_key_compactness() {
 
 #[test]
 fn hot_path_pso_reuse_dynamic_pool_and_frame_stats_on_metal() {
-    if d3d12_metal::metal::device().is_none() || !dxil_metal::converter_available() || !dxil_metal::dxilconv::available() {
+    if !gpu_sm5_ready() {
         return;
     }
     unsafe {
@@ -5231,6 +5237,22 @@ fn hot_path_pso_reuse_dynamic_pool_and_frame_stats_on_metal() {
             1,
             "ScissorEnable, BlendFactor, StencilRef, and DSV-less DepthStencilState must share 1 PSO"
         );
+        if dxil_metal::ShaderPipeline::global().unwrap().policy() == dxil_metal::CompilerPolicy::Native {
+            use d3d12_metal::metal::pipeline::ComputeBind;
+            let cache = dev_core.gfx_psos.lock().unwrap();
+            let cached = cache.values().next().unwrap();
+            assert_eq!(cached.pso.vs.producer, dxil_metal::ShaderProducer::NativeDxbc);
+            assert_eq!(cached.pso.ps.as_ref().unwrap().producer, dxil_metal::ShaderProducer::NativeDxbc);
+            // The pixel b0 is at the head of parameter 2. Parameter 0 is
+            // also a valid b0 table, but is visible only to the vertex stage.
+            assert_eq!(cached.usage.vs.cbv_mask, 0);
+            assert_eq!(cached.usage.ps.cbv_mask, 1);
+            assert_eq!(cached.pso.vs_access.read_slots, Some(vec![]));
+            assert_eq!(
+                cached.pso.ps_access.as_ref().unwrap().read_slots,
+                Some(vec![ComputeBind::TableEntry { param: 2, byte_offset: 0 }])
+            );
+        }
 
         // 2. Verify pooled dynamic buffer (> 64 KiB) Map(WRITE_DISCARD) + CopyResource readback.
         let big_len = 96 * 1024u32;
@@ -6042,9 +6064,8 @@ fn class_linkage_and_class_instance_full_lifecycle() {
         assert_eq!(got_cis[0], ci3);
         com_release(got_cis[0]);
 
-        // If shader converters are installed, also execute end-to-end Metal 4 GPU draws with `linked_ps`
-        // switching between `ci1` (DiffuseShader @ cb1[4]) and `ci3` (SpecularShader @ cb0[1])!
-        if dxil_metal::converter_available() && dxil_metal::dxilconv::available() {
+        // Exercise linked_ps with both class instances on the selected compiler.
+        if gpu_sm5_ready() {
             let create_tex2d: unsafe extern "win64" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void) -> HRESULT =
                 std::mem::transmute(vtbl_slot(dev, 5));
             let create_rtv_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const D3D11_RENDER_TARGET_VIEW_DESC, *mut *mut c_void) -> HRESULT =
@@ -6167,9 +6188,11 @@ fn class_linkage_and_class_instance_full_lifecycle() {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
-        assert_eq!(create_gs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut gs), S_OK);
-        assert_eq!(create_hs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut hs), S_OK);
-        assert_eq!(create_ds(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut ds), S_OK);
+        let (_, gs_bc, _) = geometry_shaders();
+        let (_, hs_bc, ds_bc, _) = tessellation_shaders();
+        assert_eq!(create_gs(dev, gs_bc.as_ptr().cast(), gs_bc.len(), linkage, &mut gs), S_OK);
+        assert_eq!(create_hs(dev, hs_bc.as_ptr().cast(), hs_bc.len(), linkage, &mut hs), S_OK);
+        assert_eq!(create_ds(dev, ds_bc.as_ptr().cast(), ds_bc.len(), linkage, &mut ds), S_OK);
         assert_eq!(create_cs(dev, cs_bc.as_ptr() as *const c_void, cs_bc.len(), linkage, &mut cs), S_OK);
         for (set_slot, get_slot, sh) in [
             (23usize, 82usize, gs),
@@ -7294,10 +7317,7 @@ fn pipeline_statistics_snapshot_race_and_unflushed_ib_regression() {
 
 #[test]
 fn stream_output_capture_append_and_draw_auto_roundtrip() {
-    if d3d12_metal::metal::device().is_none()
-        || !dxil_metal::converter_available()
-        || !dxil_metal::dxilconv::available()
-    {
+    if !gpu_sm5_ready() {
         return;
     }
     unsafe {
@@ -7802,10 +7822,7 @@ fn stream_output_capture_append_and_draw_auto_roundtrip() {
 
 #[test]
 fn pipeline_statistics_full_counters_and_indirect_readback() {
-    if d3d12_metal::metal::device().is_none()
-        || !dxil_metal::converter_available()
-        || !dxil_metal::dxilconv::available()
-    {
+    if !gpu_sm5_ready() {
         return;
     }
     unsafe {
