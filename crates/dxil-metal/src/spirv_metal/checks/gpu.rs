@@ -45,10 +45,14 @@ impl Gpu {
         opts: &ShaderOptions,
     ) -> (Library, CompiledShader, ShaderTranslation) {
         let (compiled, t) = compile(source, opts, &self.tools).unwrap();
-        let file = self.files.0.join(format!("{:032x}.metallib", compiled.key));
-        std::fs::write(&file, &compiled.metallib).unwrap();
-        let lib = library_from_file(&self.device, &file).unwrap();
+        let lib = self.load(compiled.key, &compiled.metallib);
         (lib, compiled, t)
+    }
+
+    fn load(&self, key: u128, bytes: &[u8]) -> Library {
+        let file = self.files.0.join(format!("{key:032x}.metallib"));
+        std::fs::write(&file, bytes).unwrap();
+        library_from_file(&self.device, &file).unwrap()
     }
 
     fn buffer(&self, words: &[u32]) -> Buffer {
@@ -128,6 +132,38 @@ impl Gpu {
             "GPU timeout"
         );
     }
+
+    fn kernel(
+        &self,
+        (lib, name): (&Library, &str),
+        table: &ProtocolObject<dyn MTL4ArgumentTable>,
+        memory: &[ThreadgroupMemory],
+        (groups, threads): (usize, usize),
+        buffers: &[&Buffer],
+        textures: &[&Texture],
+    ) {
+        let pipeline = self
+            .pipelines
+            .compute_pipeline_from_function(None, lib, name)
+            .unwrap();
+        let line = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        self.run(buffers, textures, |cb| {
+            let enc = cb.computeCommandEncoder().unwrap();
+            enc.setComputePipelineState(&pipeline);
+            enc.setArgumentTable(Some(table));
+            for arg in memory {
+                unsafe {
+                    enc.setThreadgroupMemoryLength_atIndex(arg.length as usize, arg.index.into())
+                }
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(line(groups), line(threads));
+            enc.endEncoding();
+        });
+    }
 }
 
 fn dispatch(gpu: &Gpu, source: ShaderSource<'_>, mut opts: ShaderOptions, extra: bool) {
@@ -135,10 +171,6 @@ fn dispatch(gpu: &Gpu, source: ShaderSource<'_>, mut opts: ShaderOptions, extra:
     opts.bindings.sizes_buffer = 11;
     opts.bindings.push_constant_buffer = 12;
     let (lib, shader, t) = gpu.shader(source, &opts);
-    let pipeline = gpu
-        .pipelines
-        .compute_pipeline_from_function(None, &lib, &shader.function_name)
-        .unwrap();
     let threads = shader.reflection.threadgroup_size().unwrap();
     assert_eq!(threads, [8, 1, 1]);
     let table = gpu.table();
@@ -172,24 +204,14 @@ fn dispatch(gpu: &Gpu, source: ShaderSource<'_>, mut opts: ShaderOptions, extra:
     }
     let sizes = gpu.buffer(&sizes);
     bind(plan.sizes_buffer.unwrap(), &sizes);
-    gpu.run(&[&bias, &input, &output, &sizes], &[], |cb| {
-        let enc = cb.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&pipeline);
-        enc.setArgumentTable(Some(&table));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: 2,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: threads[0] as usize,
-                height: 1,
-                depth: 1,
-            },
-        );
-        enc.endEncoding();
-    });
+    gpu.kernel(
+        (&lib, &shader.function_name),
+        &table,
+        &plan.threadgroup_memory,
+        (2, threads[0] as usize),
+        &[&bias, &input, &output, &sizes],
+        &[],
+    );
     // GPU completion precedes this read of the entire shared allocation.
     let actual =
         unsafe { std::slice::from_raw_parts(output.contents().as_ptr().cast::<u32>(), 16) };
@@ -435,6 +457,12 @@ fn independent_spirv_dxc_readback() {
     let cs = generate("cs_6_0", "main");
     let vs = generate("vs_6_0", "vs");
     let fs = generate("ps_6_0", "fs");
+    let offset = generate("ps_6_0", "offset_load");
+    let err = translate_test(ShaderSource::Spirv(&offset), &selected("offset_load")).unwrap_err();
+    assert!(
+        err.to_string().contains("ImageFetch image operands"),
+        "{err}"
+    );
     for optimize in [false, true] {
         let mut opts = selected("main");
         opts.optimize = optimize;
@@ -445,5 +473,128 @@ fn independent_spirv_dxc_readback() {
             ShaderSource::Spirv(&fs),
             optimize,
         );
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU and the offline compiler"]
+fn native_msl_math_readback() {
+    let gpu = Gpu::new();
+    let source = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void arithmetic(device uint *p [[buffer(0)]]) {
+            float a = as_type<float>(p[0]), b = as_type<float>(p[1]), c = as_type<float>(p[2]);
+            p[4] = as_type<uint>(a * b + c);
+            p[5] = as_type<uint>(fma(a, b, c));
+            p[6] = isnan(as_type<float>(p[3])) ? 1u : 0u;
+        }
+    "#;
+    let lib = gpu.load(gpu.tools.key(source), &gpu.tools.compile(source).unwrap());
+    // (1+epsilon)*(1-epsilon) rounds to 1 in f32. Only the explicit
+    // single-rounding fma should preserve -epsilon^2 after subtracting 1.
+    let a = 1.0 + f32::EPSILON;
+    let b = 1.0 - f32::EPSILON;
+    let buf = gpu.buffer(&[
+        a.to_bits(),
+        b.to_bits(),
+        (-1f32).to_bits(),
+        f32::NAN.to_bits(),
+        !0,
+        !0,
+        !0,
+    ]);
+    let table = gpu.table();
+    unsafe { table.setAddress_atIndex(buf.gpuAddress(), 0) }
+    gpu.kernel((&lib, "arithmetic"), &table, &[], (1, 1), &[&buf], &[]);
+    let result = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u32>(), 7) };
+    assert_eq!(&result[4..], &[0, a.mul_add(b, -1.).to_bits(), 1]);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU and the offline compiler"]
+fn barrier_atomic_and_storage_texture_readback() {
+    let gpu = Gpu::new();
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(1) var image: texture_storage_2d<rgba8unorm, read_write>;
+        @group(0) @binding(2) var<storage,read_write> count: atomic<u32>;
+        override mode: u32 = 2;
+        var<workgroup> tile: array<u32,5>;
+        var<workgroup> shift: u32;
+        @compute @workgroup_size(4) fn main(@builtin(local_invocation_index) i: u32) {
+            tile[i] = i + 1u;
+            if i == 0u { shift = 1u; tile[4] = 9u; }
+            workgroupBarrier();
+            let n = tile[(i + shift) % 4u] + tile[4];
+            switch mode {
+                case 1u: { atomicAdd(&count, 100u); }
+                case 2u, 3u: { atomicAdd(&count, n); break; }
+                default: { atomicAdd(&count, 1000u); }
+            }
+            textureStore(image, vec2<i32>(i32(i % 2u), i32(i / 2u)), vec4<f32>(f32(n)/255.,0.,0.,1.));
+        }
+    "#,
+    );
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, shader, t) = gpu.shader(source, &opts);
+        assert_eq!(t.optimization().write_only_textures, usize::from(optimize));
+        assert_eq!(t.optimization().branches_folded, usize::from(optimize));
+        let count = gpu.buffer(&[0]);
+        let texture = gpu.texture(
+            2,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+        );
+        let table = gpu.table();
+        for r in &t.bindings().resources {
+            match r.slot {
+                MetalSlot::Buffer(i) => unsafe {
+                    table.setAddress_atIndex(count.gpuAddress(), i.into())
+                },
+                MetalSlot::Texture(i) => unsafe {
+                    table.setTexture_atIndex(texture.gpuResourceID(), i.into())
+                },
+                other => panic!("unexpected binding {other:?}"),
+            }
+        }
+        assert_eq!(
+            t.bindings().threadgroup_memory,
+            [
+                ThreadgroupMemory {
+                    name: "tile".into(),
+                    index: 0,
+                    length: 32
+                },
+                ThreadgroupMemory {
+                    name: "shift".into(),
+                    index: 1,
+                    length: 16
+                },
+            ]
+        );
+        gpu.kernel(
+            (&lib, &shader.function_name),
+            &table,
+            &t.bindings().threadgroup_memory,
+            (1, 4),
+            &[&count],
+            &[&texture],
+        );
+        let sum = unsafe { *count.contents().as_ptr().cast::<u32>() };
+        assert_eq!(sum, 46);
+        let mut pixels = [[0u8; 4]; 4];
+        unsafe {
+            texture.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::from(&mut pixels).cast(),
+                8,
+                square(2),
+                0,
+            )
+        }
+        assert_eq!(pixels, [11, 12, 13, 10].map(|v| [v, 0, 0, 255]));
     }
 }

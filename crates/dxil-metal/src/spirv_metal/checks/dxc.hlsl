@@ -18,3 +18,8 @@ Raster vs([[vk::location(2)]] float2 p : POSITION) {
 [[vk::binding(4, 1)]] Texture2D<float4> tex;
 [[vk::binding(4, 2)]] SamplerState samp;
 float4 fs(Raster r) : SV_Target0 { return tex.SampleLevel(samp, r.uv, 0.); }
+
+// A valid negative case. The pinned importer would ignore this fetch offset.
+float4 offset_load(float4 p : SV_Position) : SV_Target0 {
+    return tex.Load(int3(p.xy, 0), int2(1, 0));
+}

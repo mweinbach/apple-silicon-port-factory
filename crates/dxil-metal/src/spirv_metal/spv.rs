@@ -84,6 +84,50 @@ fn decoration(word: u32, at: usize) -> Result<D, Error> {
     }
 }
 
+// The pinned SPIR-V reader warns and skips unknown image operands. Reject
+// them before import so offsets, mip selection and memory flags cannot vanish.
+fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
+    use spirv::ImageOperands as I;
+    let (index, allowed, explicit_lod) = match op {
+        Op::ImageWrite => (4, I::empty(), false),
+        Op::ImageRead | Op::ImageFetch => (5, I::LOD | I::SAMPLE, false),
+        Op::ImageGather | Op::ImageDrefGather => (6, I::CONST_OFFSET, false),
+        Op::ImageSampleImplicitLod | Op::ImageSampleProjImplicitLod => {
+            (5, I::BIAS | I::CONST_OFFSET, false)
+        }
+        Op::ImageSampleDrefImplicitLod | Op::ImageSampleProjDrefImplicitLod => {
+            (6, I::BIAS | I::CONST_OFFSET, false)
+        }
+        Op::ImageSampleExplicitLod | Op::ImageSampleProjExplicitLod => {
+            (5, I::LOD | I::GRAD | I::CONST_OFFSET, true)
+        }
+        // Naga assumes the comparison LOD is zero, including for gradients.
+        Op::ImageSampleDrefExplicitLod | Op::ImageSampleProjDrefExplicitLod => {
+            return Err(unsupported(format!(
+                "SPIR-V {op:?} at word {at}: explicit depth comparison LOD cannot be preserved"
+            )))
+        }
+        _ => return Ok(()),
+    };
+    let bits = w.get(index).copied().unwrap_or(0);
+    if bits & !allowed.bits() != 0 {
+        return Err(unsupported(format!(
+            "SPIR-V {op:?} image operands {bits:#x} at word {at}"
+        )));
+    }
+    let mask = I::from_bits_truncate(bits);
+    // Each supported bit consumes one ID except Grad, which consumes two.
+    let count = bits.count_ones() as usize + usize::from(mask.contains(I::GRAD));
+    if w.len() != index + usize::from(w.len() > index) + count
+        || (explicit_lod && mask.contains(I::LOD) == mask.contains(I::GRAD))
+    {
+        return Err(invalid(format!(
+            "malformed {op:?} image operands at word {at}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Scalars {
     types: BTreeSet<u32>,
@@ -271,8 +315,10 @@ fn parse(
                 _ => {}
             },
             (Some(Op::MemberDecorate), [_, _, _, kind, ..]) => {
-                if strict {
-                    decoration(*kind, at)?;
+                if strict && decoration(*kind, at)? == D::Coherent {
+                    return Err(unsupported(format!(
+                        "SPIR-V member Coherent decoration at word {at}"
+                    )));
                 }
             }
             (Some(Op::TypeInt), [_, id, 32, _]) => {
@@ -339,7 +385,7 @@ fn parse(
         if op == Op::SpecConstantComposite && w.get(2).copied() == builtin_id {
             if let (Some((scalar, size)), [_, ty, id, _, _, _]) = (builtin, w) {
                 let base = normalized[3];
-                if base > 0x0040_0000 - 3 {
+                if base > super::MAX_ID_BOUND - 3 {
                     return Err(unsupported(
                         "SPIR-V ID bound leaves no room for WorkgroupSize",
                     ));
@@ -401,6 +447,7 @@ fn parse(
         }
         if strict {
             scalars.check_memory(op, w, at)?;
+            check_image(op, w, at)?;
         }
         normalized.extend_from_slice(w);
     }

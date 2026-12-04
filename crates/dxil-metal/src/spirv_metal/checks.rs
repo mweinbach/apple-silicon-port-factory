@@ -303,6 +303,20 @@ fn graphics_selects_by_stage_and_uses_disjoint_resource_namespaces() {
     assert_ne!(fs.request_key(), vs.request_key());
     assert!(fs.translation().msl_source.contains("[[texture(3)]]"));
     assert!(fs.translation().msl_source.contains("[[sampler(3)]]"));
+    assert!(fs.bindings().resources.iter().any(|r| r.ty
+        == MetalBindingType::Texture {
+            dimension: ImageDimension::D2,
+            arrayed: false,
+            class: ImageClass::Sampled {
+                kind: ScalarKind::Float,
+                multi: false
+            },
+        }));
+    assert!(fs
+        .bindings()
+        .resources
+        .iter()
+        .any(|r| r.ty == MetalBindingType::Sampler { comparison: false }));
     opts.stage = Some(ShaderStage::Compute);
     assert!(translate_test(source, &opts).is_err());
 }
@@ -347,6 +361,17 @@ fn texture_narrowing_requires_transitive_write_only_use() {
     let fill = translate_test(source, &selected("fill")).unwrap();
     assert_eq!(fill.optimization().write_only_textures, 1);
     assert!(fill.translation().msl_source.contains("access::write"));
+    assert_eq!(
+        fill.bindings().resources[0].ty,
+        MetalBindingType::Texture {
+            dimension: ImageDimension::D2,
+            arrayed: false,
+            class: ImageClass::Storage {
+                format: StorageFormat::Rgba32Uint,
+                access: StorageAccess::STORE
+            },
+        }
+    );
     let mut opts = selected("fill");
     opts.optimize = false;
     assert!(translate_test(source, &opts)
@@ -416,8 +441,26 @@ fn canonical_keys_cover_effective_options_and_cache_only_misses() {
 }
 
 #[test]
-#[ignore = "requires the macOS Metal toolchain"]
+#[ignore = "requires the macOS Metal toolchain and Python 3"]
 fn library_keys_and_disk_replay_match_without_tools() {
+    const REPLAY: &str = "PORT_TEST_SPIRV_REPLAY_KEY";
+    if let Ok(value) = std::env::var(REPLAY) {
+        let key = u128::from_str_radix(&value, 16).unwrap();
+        assert!(toolchain::cache_only());
+        assert!(MetalToolchain::discover(MetalTarget::macos(26, 0)).is_err());
+        let config = CacheConfig {
+            disk_dir: Some(std::env::current_dir().unwrap()),
+            ..CacheConfig::memory_only()
+        };
+        let cache = ShaderCache::new(config, "native-test");
+        let hit = load_cached(&cache, key).unwrap();
+        assert_eq!(hit.key, key);
+        assert!(load_cached(&cache, key ^ 1).is_err());
+        assert_eq!(cache.stats().disk_hits, 1);
+        assert_eq!(cache.stats().compiles, 0);
+        std::fs::write("replayed.metallib", &hit.metallib).unwrap();
+        return;
+    }
     let dir = toolchain::Scratch::new().unwrap();
     let config = CacheConfig {
         disk_dir: Some(dir.0.clone()),
@@ -433,6 +476,61 @@ fn library_keys_and_disk_replay_match_without_tools() {
     assert_eq!(compiled.key, key);
     assert_eq!(cache.stats().compiles, 1);
     assert!(compiled.reflection.json.contains(tools.identity()));
+    // Start with no process-local producer or cached value, no tool search
+    // path and no fallback directory. Only the packaged key and namespace travel.
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "spirv_metal::checks::library_keys_and_disk_replay_match_without_tools",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .current_dir(&dir.0)
+        .env("HOME", &dir.0)
+        .env("PATH", &dir.0)
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env("PORT_SHADER_BACKEND", "cache-only")
+        .env(REPLAY, format!("{key:032x}"))
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join("replayed.metallib")).unwrap(),
+        compiled.metallib
+    );
+    // Parse as an independent cache consumer, including the compiler identity
+    // and both texture namespaces. Avoid a production JSON dependency.
+    let fragment = translate_test(ShaderSource::Wgsl(GRAPHICS), &selected("fs")).unwrap();
+    let parsed = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import json, sys
+compute, fragment = map(json.loads, sys.argv[1:])
+assert len(compute["request_key"]) == 32 and "compiler=" in compute["toolchain"]
+assert compute["binding_abi"] == "direct-metal-v1"
+assert compute["sizes_word_count"] == 1
+assert any(r.get("size_index") == 0 and r["write"] for r in compute["bindings"])
+by_slot = {r["metal"]: r for r in fragment["bindings"]}
+assert by_slot["texture"]["sample_type"] == "Float"
+assert by_slot["texture"]["dimension"] == "D2"
+assert by_slot["sampler"]["comparison"] is False
+"#,
+        )
+        .arg(&compiled.reflection.json)
+        .arg(&fragment.translation().reflection.json)
+        .output()
+        .unwrap();
+    assert!(
+        parsed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parsed.stderr)
+    );
     let other = ShaderCache::new(config, "native-test");
     crate::cache::run_cache_only(|| {
         let hit = load_cached(&other, key).unwrap();
@@ -514,6 +612,9 @@ fn binary_pass_preserves_original_words_and_references() {
     use spirv::Op;
     let mut original = compute_spirv();
     let bytes_le = bytes(&original);
+    let embedded = extract_pe_spirv_shaders("fixture", &bytes_le);
+    assert_eq!(embedded.len(), 1);
+    assert_eq!(embedded[0].spirv_bytes, bytes_le);
     let result = optimize_spirv(&bytes_le).unwrap();
     assert!(result.changed());
     assert_eq!(
@@ -589,6 +690,7 @@ fn validate_spirv(module: &[u8]) {
 #[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
 fn independent_spirv_validation() {
     for original in [
+        sample_vulkan_compute_spirv(),
         bytes(&compute_spirv()),
         bytes(&composite_spirv()),
         bytes(&graphics_spirv()),
@@ -720,4 +822,128 @@ fn memory_operations_are_preserved_or_rejected_before_emission() {
     let err =
         translate_test(ShaderSource::Spirv(&bytes(&add)), &ShaderOptions::default()).unwrap_err();
     assert!(err.to_string().contains("ordering"), "{err}");
+}
+
+#[test]
+fn specialized_threadgroup_memory_is_padded_and_bounded() {
+    let src = ShaderSource::Wgsl(
+        r#"
+        override count: u32 = 5;
+        var<workgroup> sparse: array<u32, count>;
+        var<workgroup> unused: u32;
+        var<workgroup> counter: atomic<u32>;
+        @compute @workgroup_size(1) fn main() {
+            sparse[0] = 1u;
+            atomicAdd(&counter, sparse[0]);
+        }
+    "#,
+    );
+    let mut opts = ShaderOptions::default();
+    let t = translate_test(src, &opts).unwrap();
+    assert_eq!(
+        t.bindings().threadgroup_memory,
+        [
+            ThreadgroupMemory {
+                name: "sparse".into(),
+                index: 0,
+                length: 32
+            },
+            ThreadgroupMemory {
+                name: "counter".into(),
+                index: 1,
+                length: 16
+            },
+        ]
+    );
+    assert!(t
+        .translation()
+        .reflection
+        .json
+        .contains(r#""threadgroup_memory":[{"name":"sparse","index":0,"length":32}"#));
+    opts.constants.insert("count".into(), 4.);
+    assert_eq!(
+        translate_test(src, &opts)
+            .unwrap()
+            .bindings()
+            .threadgroup_memory[0]
+            .length,
+        16
+    );
+    opts.constants.insert("count".into(), 8192.);
+    let err = translate_test(src, &opts).unwrap_err();
+    assert!(err.to_string().contains("32 KiB"), "{err}");
+}
+
+#[test]
+fn selected_switch_keeps_break_and_discards_only_unreachable_cases() {
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(0) var<storage,read_write> a: u32;
+        @group(0) @binding(1) var<storage,read_write> b: u32;
+        override mode: i32 = -1;
+        @compute @workgroup_size(1) fn main() {
+            for (var i = 0u; i < 2u; i++) {
+                switch mode {
+                    case -1, 0: { a += 1u; break; }
+                    default: { b += 1u; }
+                }
+            }
+        }
+    "#,
+    );
+    for (mode, binding) in [(-1., 0), (0., 0), (1., 1)] {
+        let mut opts = ShaderOptions::default();
+        opts.constants.insert("mode".into(), mode);
+        let t = translate_test(source, &opts).unwrap();
+        assert_eq!(t.optimization().branches_folded, 1);
+        assert_eq!(t.bindings().resources.len(), 1);
+        assert_eq!(t.bindings().resources[0].source.slot, binding);
+        opts.optimize = false;
+        assert_eq!(
+            translate_test(source, &opts)
+                .unwrap()
+                .bindings()
+                .resources
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn image_operands_and_lod_gaps_are_diagnostics() {
+    let mut words = graphics_spirv();
+    let at = spv::instructions(&words)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ImageSampleExplicitLod))
+        .unwrap()
+        .0;
+    words[at + 5] |= spirv::ImageOperands::MIN_LOD.bits();
+    let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("fs")).unwrap_err();
+    assert!(err.to_string().contains("image operands"), "{err}");
+
+    for (source, expected) in [
+        (
+            r#"
+            @group(0) @binding(0) var tex: texture_1d<f32>;
+            @group(0) @binding(1) var samp: sampler;
+            @fragment fn fs() -> @location(0) vec4<f32> {
+                return textureSampleLevel(tex, samp, 0.5, 2.0);
+            }
+        "#,
+            "1D Metal texture",
+        ),
+        (
+            r#"
+            @group(0) @binding(0) var tex: texture_depth_2d;
+            @group(0) @binding(1) var samp: sampler_comparison;
+            @fragment fn fs() -> @location(0) f32 {
+                return textureSampleCompareLevel(tex, samp, vec2(0.5), 0.0);
+            }
+        "#,
+            "comparison LOD",
+        ),
+    ] {
+        let err = translate_test(ShaderSource::Wgsl(source), &selected("fs")).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
 }
