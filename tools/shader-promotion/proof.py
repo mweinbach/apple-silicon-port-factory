@@ -159,14 +159,24 @@ def inventory(manifest):
         "verified_blobs": int(blobs),
         "recipes": {},
         "aliases": {},
+        "excluded": {},
     }
+    seen = set()
     for row in rows:
+        if row.startswith("excluded "):
+            _, raw, kind = row.split()
+            seen.add(hex_id(raw))
+            require(result["excluded"].setdefault(raw, kind) == kind, f"ambiguous excluded key {raw}")
+            continue
         tag, raw, key, kind, root, *stages = row.split()
         require(tag == "recipe" and kind in ("compute", "graphics"), "invalid recipe response")
+        seen.add(hex_id(raw))
         data = {"kind": kind, "root": root, "inputs": dict(s.split("=") for s in stages)}
         require(result["recipes"].setdefault(key, data) == data, f"ambiguous policy key {key}")
         for alias in (raw, key):
             require(result["aliases"].setdefault(alias, key) == key, f"ambiguous recipe {alias}")
+    require(len(seen) == result["records"], "incomplete recipe inventory")
+    require(result["excluded"].keys().isdisjoint(result["aliases"]), "excluded recipe aliases a policy key")
     return result
 
 
@@ -206,24 +216,25 @@ def selection(compiler, keys):
 def verify_entries(expected, hashes, caches):
     """Bind report stage keys to immutable input bytes and the recorded producer.
 
-    expected maps key to (arm, namespace, stage). Only decode a copy because the
-    player's cache reader may remove an entry that fails its internal checksum.
+    expected maps key to (arm, namespace, stage, threadgroup). Only decode a copy
+    because the player's cache reader may remove an entry that fails its checksum.
     """
     fields(hashes, expected)
     require(expected, "no observed cache entries")
     with tempfile.TemporaryDirectory() as scratch:
-        for key, (arm, namespace, _) in expected.items():
+        for key, (arm, namespace, _, _) in expected.items():
             file = caches[arm] / namespace / key[:2] / (key + ".aw2s")
             data = file.read_bytes()
             require(sha(data) == hex_id(hashes[key], 64), f"saved shader changed: {file}")
             (Path(scratch) / file.name).write_bytes(data)
         seen = set()
         for line in bridge("entries", scratch, stdin="".join(k + "\n" for k in sorted(expected))):
-            key, stage, producer = line.split()
-            arm, _, wanted = expected[key]
+            key, stage, producer, group = line.split()
+            arm, _, wanted, dimensions = expected[key]
             require(key not in seen and stage == wanted, f"duplicate or incorrect stage for {key}")
+            require(group == dimensions, f"reflected threadgroup differs from timed variant for {key}")
             allowed = {"msc"} if arm == "A" else {"native-dxil", "native-dxbc"}
             require(producer in allowed, f"{arm} {stage} {key} has producer {producer}")
-            print(f"  {arm} {stage} {key} {producer} sha256={hashes[key]}")
+            print(f"  {arm} {stage} {key} {producer} threadgroup={group} sha256={hashes[key]}")
             seen.add(key)
         require(seen == set(expected), "missing decoded stage receipts")

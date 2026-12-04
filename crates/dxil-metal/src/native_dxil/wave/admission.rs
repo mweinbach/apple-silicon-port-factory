@@ -44,6 +44,7 @@ impl ComputeWaveRequirement {
 pub(in super::super) struct Context {
     pub(super) profile: Option<dxbc::ProgramInfo>,
     size: Option<(u32, u32)>,
+    declared: bool,
 }
 
 fn size(min: u32, max: u32, preferred: u32) -> Result<(u32, u32)> {
@@ -95,9 +96,16 @@ pub(in super::super) fn entry(
     if size.is_some() && profile.kind != dxbc::ProgramKind::Compute {
         return Err(unsupported("WaveSize outside a compute entry"));
     }
+    // The common reader consumes the flags property independently. Retain
+    // the wave declaration until the function body is available to check.
+    let declared = match props.get(&0) {
+        Some(&id) => ir.bits(md.value(id)?)? & SHADER_FLAG != 0,
+        None => false,
+    };
     Ok(Context {
         profile: Some(profile),
         size,
+        declared,
     })
 }
 
@@ -118,8 +126,11 @@ pub(in super::super) fn check_module(
             )));
         }
     }
-    // IsHelperLane is a pixel query and does not require SFI0 WaveOps.
+    // IsHelperLane is a pixel query and does not require WaveOps.
     if let Some((i, _)) = super::calls(ir).find(|(_, op)| *op != 221) {
+        if !ir.wave.declared {
+            return Err(invalid("entry shader flags omit WaveOps").at(i.loc));
+        }
         if c.part(dxbc::FOURCC_SFI0).is_some() && c.feature_flags() & FEATURE == 0 {
             return Err(invalid("SFI0 omits WaveOps").at(i.loc));
         }
@@ -141,6 +152,18 @@ pub(in super::super) fn check_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_and_container_declarations_are_independent() {
+        let c = dxbc::Container::parse(include_bytes!("../fixtures/waves.dxil")).unwrap();
+        let bitcode =
+            crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+        let module = stream::module(bitcode).unwrap();
+        let mut ir = crate::native_dxil::decode::import(&module, &c, c.program().unwrap()).unwrap();
+        ir.wave.declared = false;
+        let err = check_module(&ir, &c, &module).unwrap_err();
+        assert!(!err.is_unsupported() && err.to_string().contains("flags omit WaveOps"));
+    }
 
     #[test]
     fn checked_wave_size_encodings() {

@@ -5,18 +5,23 @@ use dxil_metal::{
     hash::hash128,
     native::{compiler_fingerprint, native_target},
     pso_manifest::{encode_recipe, PortablePsoManifest, PsoRecipe},
-    BackendKind, CacheConfig, CompilerPolicy, ShaderCache, ShaderPipeline, ShaderStage,
+    BackendKind, CacheConfig, CompilerPolicy, ShaderCache, ShaderPipeline, ShaderStage, StageInfo,
 };
 use std::{env, io::BufRead, path::Path};
 
 fn policy_key(recipe: &PsoRecipe) -> Option<u128> {
+    if !matches!(
+        recipe,
+        PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. }
+    ) {
+        return None;
+    }
     let mut normalized = recipe.clone();
-    match &mut normalized {
-        PsoRecipe::Compute { .. } => (),
-        PsoRecipe::Graphics {
-            lazy_icb, with_icb, ..
-        } => *with_icb = !*lazy_icb,
-        _ => return None,
+    if let PsoRecipe::Graphics {
+        lazy_icb, with_icb, ..
+    } = &mut normalized
+    {
+        *with_icb = !*lazy_icb;
     }
     Some(hash128(&encode_recipe(&normalized)))
 }
@@ -42,6 +47,9 @@ fn inventory(dir: &Path) -> Result<(), String> {
     );
     for entry in manifest.entries {
         let Some(policy) = policy_key(&entry.recipe) else {
+            // The manifest codec verified every referenced input, including
+            // resolved ray graphs. Only the two policy kinds have stage rows.
+            println!("excluded {:032x} {}", entry.key, entry.recipe.kind_name());
             continue;
         };
         let root = entry.recipe.root_sig_hash();
@@ -93,6 +101,26 @@ fn compiler() -> Result<(), String> {
     Ok(())
 }
 
+fn selectable_stage(
+    stage: ShaderStage,
+    info: &StageInfo,
+) -> Result<(&'static str, String), String> {
+    match (stage, info) {
+        (
+            ShaderStage::Compute,
+            StageInfo::Compute {
+                threadgroup_size: [x, y, z],
+            },
+        ) if *x > 0 && *y > 0 && *z > 0 => Ok(("cs", format!("{x},{y},{z}"))),
+        // The synthesized DXR dispatch kernel also has stage Compute. It has
+        // no compute reflection and cannot stand in for a portable compute PSO.
+        (ShaderStage::Compute, _) => Err("need reflected compute threadgroup dimensions".into()),
+        (ShaderStage::Vertex, _) => Ok(("vs", "-".into())),
+        (ShaderStage::Fragment, _) => Ok(("ps", "-".into())),
+        _ => Err(format!("unsupported stage {stage:?}")),
+    }
+}
+
 fn entries(dir: &Path) -> Result<(), String> {
     // The cache evicts corrupt entries. Decode only private copies in a fresh
     // subdirectory. Never point it at the caller's cache or a packaged game.
@@ -119,13 +147,12 @@ fn entries(dir: &Path) -> Result<(), String> {
         if !shader.metallib.starts_with(b"MTLB") || shader.function_name.is_empty() {
             return Err(format!("missing library or entry point for {key:032x}"));
         }
-        let stage = match shader.stage {
-            ShaderStage::Compute => "cs",
-            ShaderStage::Vertex => "vs",
-            ShaderStage::Fragment => "ps",
-            _ => return Err(format!("unsupported stage for {key:032x}")),
-        };
-        println!("{key:032x} {stage} {}", shader.producer.as_str());
+        if shader.reflection.stage != shader.stage {
+            return Err(format!("inconsistent reflected stage for {key:032x}"));
+        }
+        let (stage, group) = selectable_stage(shader.stage, &shader.reflection.info)
+            .map_err(|e| format!("{key:032x}: {e}"))?;
+        println!("{key:032x} {stage} {} {group}", shader.producer.as_str());
     }
     Ok(())
 }
@@ -143,6 +170,22 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_and_generated_ray_artifacts_cannot_be_selected_stage_receipts() {
+        for stage in [
+            ShaderStage::AnyHit,
+            ShaderStage::Intersection,
+            ShaderStage::RayGeneration,
+        ] {
+            assert!(selectable_stage(stage, &StageInfo::None).is_err());
+        }
+        assert!(selectable_stage(ShaderStage::Compute, &StageInfo::None).is_err());
+        let invalid = StageInfo::Compute {
+            threadgroup_size: [1, 0, 1],
+        };
+        assert!(selectable_stage(ShaderStage::Compute, &invalid).is_err());
+    }
 
     fn graphics(lazy_icb: bool, with_icb: bool) -> PsoRecipe {
         PsoRecipe::Graphics {

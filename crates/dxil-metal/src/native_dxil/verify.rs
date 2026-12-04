@@ -10,25 +10,48 @@ use super::{
 use crate::{DescriptorRangeType as Class, RootSignature};
 
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
+    let visibility = if ir.geometry.is_some() {
+        4
+    } else if let Some(t) = &ir.tessellation {
+        t.visibility()
+    } else if let Some(m) = &ir.mesh {
+        m.visibility()
+    } else {
+        ir.graphics.as_ref().map_or(0, |g| g.visibility())
+    };
+    check_with(
+        ir,
+        Plan::new(&ir.resources, root, visibility)?,
+        root,
+        &[],
+        |_, _| Ok(false),
+    )
+}
+
+/// Stage-specific operations and bindings still pass through the common
+/// dominance, edge, operand and resource-result checks.
+pub(super) fn check_with(
+    ir: &Shader,
+    mut plan: Plan,
+    root: Option<&RootSignature>,
+    inputs: &[(Id, u32)],
+    mut stage: impl FnMut(&Inst, &mut Plan) -> Result<bool>,
+) -> Result<Plan> {
     let mut order = super::cfg::verify(ir)?;
     let mut reachable = vec![false; ir.blocks.len()];
     for &b in &order {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let visibility = if ir.geometry.is_some() {
-        4
-    } else {
-        ir.mesh.as_ref().map(|m| m.visibility())
-        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0)
-    };
-    let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
-        instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
+        if !stage(inst, &mut plan).map_err(|e| e.at(inst.loc))? {
+            instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
+        }
     }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir, &order)?;
     super::wave::check_layout(ir)?;
+    super::texture::check_sampling(ir, &plan, root)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
@@ -50,6 +73,9 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     if let Some(g) = &ir.graphics {
         g.check_stage(ir)?;
     }
+    if let Some(t) = &ir.tessellation {
+        t.check_body(ir, &plan)?;
+    }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         if let Op::Dx {
             opcode: 59 | 68 | 139,
@@ -61,7 +87,11 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         }
     }
     super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
-    plan.memory = super::memory::layout(ir)?;
+    plan.memory = if inputs.is_empty() {
+        super::memory::layout(ir)?
+    } else {
+        super::memory::layout_with_inputs(ir, inputs)?
+    };
     if let Some(m) = &ir.mesh {
         m.check_flow(ir, &plan.memory)?;
     }
@@ -244,12 +274,21 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
     }
     match op {
         168..=173 => {
-            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            let mesh = ir
+                .mesh
+                .as_ref()
+                .ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
             mesh.check(ir, i, op, name, signature)?;
         }
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
         97..=100 | 108 if ir.geometry.is_some() => {
             super::geometry::check(ir, i, op, signature)?;
+        }
+        op if super::tessellation::handles(op) && ir.tessellation.is_some() => {
+            ir.tessellation
+                .as_ref()
+                .unwrap()
+                .check(ir, i, op, signature)?;
         }
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
             if ir.geometry.is_some() && !matches!(op, 4 | 5) {
@@ -362,12 +401,16 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
+        62 | 63 | 65 | 66 | 67 | 72 | 73 => {
+            return super::texture::verify(ir, plan, i, op, signature)
+        }
         op if super::ray_query::is_opcode(op) => {
             return super::ray_query::verify(ir, plan, i, op, signature)
         }
         _ if name.starts_with("dx.op.rayQuery_") || name.starts_with("dx.op.allocateRayQuery") => {
-            return Err(unsupported("RayQuery operation outside the DXR 1.1 inline set"))
+            return Err(unsupported(
+                "RayQuery operation outside the DXR 1.1 inline set",
+            ))
         }
         _ => return Err(unsupported("DXIL intrinsic")),
     }

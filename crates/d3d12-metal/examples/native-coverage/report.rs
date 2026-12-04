@@ -1,5 +1,8 @@
 use crate::input::{Input, Wire};
-use dxil_metal::{pso_manifest::compute_keys_digest, Error};
+use dxil_metal::{
+    pso_manifest::{compute_keys_digest, KIND_RAYTRACING, RECORD_VERSION},
+    Error,
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -121,6 +124,8 @@ pub enum Check {
 #[derive(Clone, Debug, Serialize)]
 pub struct Stage {
     pub stage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub export_name: Option<String>,
     pub shader_hash: Key,
     pub profile: Option<String>,
     pub source_entry: Option<String>,
@@ -137,6 +142,7 @@ impl Stage {
     pub fn new(stage: &'static str, shader_hash: Key) -> Self {
         Self {
             stage,
+            export_name: None,
             shader_hash,
             profile: None,
             source_entry: None,
@@ -165,6 +171,8 @@ pub struct Recipe {
     pub blob_hashes: Vec<Key>,
     pub inputs_verified: bool,
     pub stages: Vec<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ray_state: Option<crate::ray::RayState>,
     pub translation: Check,
     pub metallib: Check,
     pub linked_pso: Check,
@@ -174,10 +182,17 @@ pub struct Recipe {
 
 impl Recipe {
     pub fn new(portable_recipe_key: Key, wire: Wire) -> Self {
+        // Ray state has an independently versioned inner graph. Retain its
+        // known outer kind when this reader cannot decode the inner version.
+        let kind = if wire.version == Some(RECORD_VERSION) && wire.kind == Some(KIND_RAYTRACING) {
+            "raytracing"
+        } else {
+            "unknown"
+        };
         Self {
             portable_recipe_key,
             wire,
-            kind: "unknown",
+            kind,
             policy_key: None,
             group_key: None,
             group_recipes: 0,
@@ -187,6 +202,7 @@ impl Recipe {
             blob_hashes: vec![],
             inputs_verified: false,
             stages: vec![],
+            ray_state: None,
             translation: Check::NotRun,
             metallib: Check::NotRun,
             linked_pso: Check::NotRun,
@@ -431,7 +447,7 @@ impl Report {
             self.manifest_digest, s.frames, s.verified_blobs, s.distinct_requests
         );
         eprintln!(
-            "{} distinct policy keys   {} stage groups   target {}",
+            "{} distinct policy keys   {} request groups   target {}",
             s.distinct_policy_keys, s.distinct_groups, self.target
         );
         if !s.distinct_shaders_by_profile.is_empty() {

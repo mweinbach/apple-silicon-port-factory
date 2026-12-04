@@ -21,6 +21,8 @@ compiler and cache decoder. The Python driver runs it with Cargo locked and
 offline. Populate dependencies once if necessary. Run from the repo root on the
 build Mac with the same sources, SDK, converter libraries and deployment target
 as the runner. Use an isolated working directory outside tracked sources.
+When changing `dxil-metal` dependencies, refresh this tool's separate
+`Cargo.lock` against the workspace versions and rerun the host tests.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4
@@ -48,6 +50,14 @@ Graphics hashes the same recipe after setting `with_icb = !lazy_icb`. Both
 ICB forms therefore share a decision. Use the full 32 lowercase hex digits.
 Shader hashes, compiled stage keys, PSO device keys and shortened profiler
 labels are different identifiers.
+
+`excluded` maps the other raw recipe keys to their manifest kinds. A reader
+with the DXR codec inventories kind 8 as `raytracing` and checks its referenced
+roots and libraries along with the other input blobs. An older reader refuses
+the incomplete decode. Upgrade it before studying a mixed manifest. A full ray
+state cannot be selected or split into independent stages by this tool. Inline
+queries still follow the enclosing compute or graphics recipe and must pass
+the same checks as any other candidate.
 
 Make a **private trial** for B by hand before collecting data. Use the
 `compiler` value printed with the selection unset. This is the exact unfiltered
@@ -201,22 +211,39 @@ esac
    reproduces the intended gameplay through the end of the window.
 
 ```sh
-# Set run to a fresh directory for this process, first and count from SCENE.
+# Set run to a fresh directory, scene to the plan's exact scene name,
+# and first and count to that scene's frame window.
 unset MTL_DEBUG_LAYER MTL_SHADER_VALIDATION PORT_PASS_TIMING AW2_PASS_TIMING AW2_PC_SAMPLE
 export PORT_FRAME_BREAKDOWN_PC_HZ=0
 end=$((first + count))
 PORT_FRAME_BREAKDOWN="$run/frames.json" PORT_FRAME_BREAKDOWN_RANGE="$first..$end" \
   "$runner" --manifest "$GAME_MANIFEST" --game-dir "$GAME_DIR" \
   --max-frames "$end" > "$run/run.log" 2>&1
-"$factory" frame-report "$run/frames.json" --json > "$run/report.json"
-"$tool" inspect "$run/frames.json" --pso-manifest "$PSOS"
+"$factory" frame-report "$run/frames.json" --pso-manifest "$PSOS" \
+  --scene "$scene" --json > "$run/report.json"
+"$tool" inspect "$run/report.json" --pso-manifest "$PSOS"
 ```
 
 `inspect` reads either the raw breakdown or the complete successful v1
 `frame-report --json` envelope. It prints the report reference, window, metrics,
-blockers and contributor rows. The optional verified join adds `policy_key`
-(null for unmatched or ineligible rows). Neither a single frame from `--frame`
-nor a rounded text summary can qualify.
+blockers, optional join identity and contributor rows. With `--pso-manifest`
+each row gains a normalized `policy_key` (null for unmatched or excluded rows),
+`excluded_kind` and `attribution_error`. Use this last field to identify partial
+timings and other problems before collecting more runs. Null means this one
+row cleared the single-report attribution checks. The window may still be
+blocked. Only `evaluate` checks the plan, joint group and measured evidence.
+Single-frame output from `--frame` and rounded text summaries cannot qualify.
+
+The [factory recipe join](../../docs/FRAME_RECIPE_REPORT.md) can locate
+dispatch examples and conflicting contributors. Keep its full JSON when
+available. If `data.pso_join` is present, `evaluate` requires a window join,
+the exact plan scene label and manifest digest, and agreement with the raw
+target, window, selected rows, stage inputs, device identities, dispatch counts
+and times.
+An ambiguous or partial joined row for the group blocks approval. The join
+is another view of the same capture and contributes no additional samples.
+Plain envelopes and raw breakdowns remain supported. A scene label alone
+cannot establish that the recorded route was followed.
 
 ### Evidence record
 
@@ -277,8 +304,12 @@ contributors across both arms. For each key `K` hash
 those trees. The tool verifies the digest, copies the bytes into a scratch
 cache and asks the runtime's cache-only decoder to check key, checksum, stage
 and producer. A must record MSC. B must record native DXIL or native DXBC for
-every linked stage. An older unrecorded producer, missing entry, elided stage,
-fallback or mismatched stage blocks approval.
+every linked stage. Compute reflection must report the same threadgroup as
+the timed variant. This also excludes generated ray dispatch kernels that
+carry a compute stage tag without ordinary compute reflection. Fused hit
+functions and intersection wrappers are outside the accepted stages. An
+older unrecorded producer, missing entry, elided stage, fallback or mismatched
+stage blocks approval.
 
 ### What the reviewer must establish
 
@@ -296,12 +327,24 @@ review fields. Record how each check was established in `notes`.
   Confirm that B actually ran the whole selected group, that everything else
   stayed on the reference path, and that every relevant variant was observed.
   A changed cache namespace can change keys even for unchanged reference code.
+- If a scene uses [full DXR](../../docs/design/DXR_SHADER_PIPELINE.md), verify
+  the unchanged linked state separately on each side. Check visible exports,
+  fused intersection/any-hit functions,
+  generated dispatch and intersection helpers, function tables and the device
+  link. Include every artifact when preparing and verifying the caches. The
+  standalone shader manifest can omit fused and generated artifacts. This
+  inventory verifies portable inputs only. It cannot certify the ray link or
+  its output. Decline if a change there could explain the result.
 - The [profiler](../../crates/port-loader/src/frame_breakdown.rs) can limit the
   contributor rollup and sample only slow frames in `correlated_frames`.
   Check independent traces for missing contributors, other variants, indirect
-  work and unresolved IDs. The tool rejects missing or duplicate selected rows,
-  changes to variant or work counts and contradictory sampled identities.
-  It cannot prove completeness from a ranked table. Decline if uncertain.
+  work and unresolved IDs. The tool requires exactly one identified contributor
+  per selected recipe in each window. A second ID in samples or build events
+  can reveal omitted work even when both creations share a device key. Either
+  that discrepancy or conflicting definitions for one ID block approval. IDs
+  are local to a report. The tool compares device variants and work counts
+  across runs. It cannot prove completeness from a ranked table. Decline if
+  uncertain.
 - Confirm that the Direct-queue meter covers the affected frame and that
   command-stream encode time covers the CPU work. Both are proxies. Check
   async queues, overlap, barriers, MetalFX, copies, host waits, JIT, conversion,
@@ -390,12 +433,18 @@ local and cache-only players independent of this build-host tool.
 ```sh
 python3 -m unittest discover -s tools/shader-promotion -v
 cargo test --locked --manifest-path tools/shader-promotion/Cargo.toml -- --test-threads=1
-# On a macOS 27 build host with MSC and Metal tools, also decode both real producers.
+# On a macOS 27 build host with MSC and Metal tools, also test both real producers.
+unset PORT_SHADER_SELECTION PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 PORT_SHADER_CACHE_FALLBACK=0 MTL_DEBUG_LAYER=1 cargo test --locked \
   --manifest-path tools/shader-promotion/Cargo.toml -- --include-ignored --test-threads=1
 ```
 
 Python tests use temporary artificial vectors, mock the compiler bridge and
-intercept policy publication. The opt-in Rust test compiles the repository's
-sampler input through both compilers and checks cache decoding and corruption
-handling. None of these tests supplies gameplay evidence or approves a recipe.
+intercept policy publication. Rust tests check mixed manifests, including
+blob verification and explicit exclusion of ray state. The opt-in tests pass
+Python's canonical private trial for an authored sampler fixture through
+the runtime parser. They check selected, unlisted and standalone routing,
+stale identity rejection, cache decoding, threadgroup reflection and corruption
+handling. They also compile a fused procedural hit function and all three
+generated ray helpers and verify that none qualifies as a selectable stage.
+These tests supply no gameplay measurements or approvals.

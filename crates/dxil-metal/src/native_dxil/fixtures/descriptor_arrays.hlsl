@@ -2,6 +2,7 @@
 // dxc -T cs_6_6 -E Tables -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo tables66.dxil descriptor_arrays.hlsl
 // dxc -T cs_6_6 -E Direct -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo direct66.dxil descriptor_arrays.hlsl
 // dxc -T ps_6_6 -E DirectPixel -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo direct_pixel66.dxil descriptor_arrays.hlsl
+// dxc -T ps_6_6 -E Implicit -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo implicit66.dxil descriptor_arrays.hlsl
 // dxc -T cs_6_6 -E Coherent -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo coherent66.dxil descriptor_arrays.hlsl
 
 struct Params { uint salt; };
@@ -40,6 +41,13 @@ float4 DirectPixel(float4 pos : SV_Position) : SV_Target
 {
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(uint(pos.x) & 3)];
     return t.Load(int3(0, 0, 0));
+}
+
+float4 Implicit(float4 pos : SV_Position) : SV_Target
+{
+    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(uint(pos.x) & 3)];
+    SamplerState s = SamplerDescriptorHeap[0];
+    return t.Sample(s, pos.xy);
 }
 
 [numthreads(1, 1, 1)]

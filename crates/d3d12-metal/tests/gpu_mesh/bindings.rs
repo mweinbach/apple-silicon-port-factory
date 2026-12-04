@@ -94,7 +94,28 @@ pub(super) fn closed_list_checks_every_stage_before_each_submission() {
             .write_unaligned([1; 4])
     };
     let layout = IndirectLayout::new(12, &[(arg::DISPATCH_MESH, [0; 3])]).unwrap();
-    for mode in ["direct", "indirect", "counted"] {
+    let short_count = buffer(heap_type::UPLOAD, 2);
+    let short_predicate = buffer(heap_type::UPLOAD, 4);
+    #[derive(Clone, Copy, Debug)]
+    enum Mode {
+        Direct,
+        Predicated,
+        Indirect,
+        Counted,
+        ShortArguments,
+        ShortCount,
+        ShortPredicate,
+    }
+    use Mode::*;
+    for mode in [
+        Direct,
+        Predicated,
+        Indirect,
+        Counted,
+        ShortArguments,
+        ShortCount,
+        ShortPredicate,
+    ] {
         let target = resource(
             heap_type::DEFAULT,
             ResourceDesc {
@@ -120,12 +141,45 @@ pub(super) fn closed_list_checks_every_stage_before_each_submission() {
         list.set_descriptor_heaps(heap.gpu_base, 0);
         list.gfx_root.set_root_signature(rs.clone()).unwrap();
         list.set_mesh_pipeline(pipeline.clone());
-        if mode == "direct" {
-            list.dispatch_mesh(1, 1, 1).unwrap();
-        } else {
-            let count = (mode == "counted").then_some(args.gpu_va + 12);
-            list.execute_indirect(&layout, 1, args.gpu_va, None, count)
-                .unwrap();
+        let bad_extent = match mode {
+            Direct => {
+                list.dispatch_mesh(1, 1, 1).unwrap();
+                None
+            }
+            Predicated | ShortPredicate => {
+                let short = matches!(mode, ShortPredicate);
+                let predicate = if short {
+                    short_predicate.gpu_va
+                } else {
+                    args.gpu_va
+                };
+                list.set_predication(Some((predicate, 0)));
+                list.dispatch_mesh(1, 1, 1).unwrap();
+                short.then_some("predicate")
+            }
+            Indirect | Counted | ShortArguments | ShortCount => {
+                // Even a count of one cannot excuse an absent second record.
+                // The expander may read every candidate.
+                let (max, count, error) = match mode {
+                    Indirect => (1, None, None),
+                    Counted => (1, Some(args.gpu_va + 12), None),
+                    ShortArguments => (2, Some(args.gpu_va + 12), Some("arguments")),
+                    ShortCount => (1, Some(short_count.gpu_va), Some("count")),
+                    _ => unreachable!(),
+                };
+                list.execute_indirect(&layout, max, args.gpu_va, None, count)
+                    .unwrap();
+                error
+            }
+        };
+        if let Some(name) = bad_extent {
+            list.close().unwrap();
+            let e = queue.try_submit(&[&list.cb]).unwrap_err();
+            assert!(
+                e.contains(&format!("indirect {name}")) && e.contains("outside"),
+                "{mode:?}: {e}"
+            );
+            continue;
         }
         list.barrier_list(&[Barrier::Transition(
             &target as *const Resource as usize,
@@ -154,17 +208,19 @@ pub(super) fn closed_list_checks_every_stage_before_each_submission() {
             let e = queue.try_submit(&[&list.cb]).unwrap_err();
             assert!(
                 e.contains("native descriptor admission") && e.contains(&format!("slot {slot}")),
-                "{mode}: {e}"
+                "{mode:?}: {e}"
             );
             put(&heap, slot, entry);
         }
         queue.try_execute_command_lists(&mut [&mut list]).unwrap();
         queue.wait_idle();
+        let repeated = queue.try_submit(&[&list.cb]).unwrap_err();
+        assert!(repeated.contains("already submitted"), "{repeated}");
         let px = unsafe {
             std::slice::from_raw_parts(read.cpu_ptr().unwrap().cast::<[u8; 4]>(), SIZE * SIZE)
         };
         for (i, pixel) in px.iter().enumerate() {
-            assert_eq!(*pixel, [17, 64, 203, 255], "{mode} pixel {i}");
+            assert_eq!(*pixel, [17, 64, 203, 255], "{mode:?} pixel {i}");
         }
     }
 }

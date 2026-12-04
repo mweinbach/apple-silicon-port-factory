@@ -1,10 +1,9 @@
 //! Mesh stages share one payload and raster ABI. Keep the producer decision
 //! lazy so a cache-only player never has to import LLVM or probe build tools.
-use super::stage;
+use super::{mesh_group_key, stage};
 use crate::{
-    hash::KeyHasher, native_dxil::mesh::check_link, selection::Route, translate_native,
-    CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer,
-    ShaderStage,
+    native_dxil::mesh::check_link, selection::Route, native::translate_for_dispatch, CompileRequest,
+    CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer, ShaderStage,
 };
 use std::{cell::LazyCell, sync::Arc};
 
@@ -50,17 +49,8 @@ impl ShaderPipeline {
             )
         });
         let state = LazyCell::new(preflight);
-        let group = (self.policy == CompilerPolicy::PreferNative).then(|| {
-            let mut key = KeyHasher::new("port-factory/linked-mesh/v1");
-            key.u128(recipe_key);
-            for req in requests {
-                key.u32(u32::from(req.is_some()));
-                if let Some(req) = req {
-                    key.u128(req.cache_key(&self.fingerprint));
-                }
-            }
-            key.finish()
-        });
+        let group = (self.policy == CompilerPolicy::PreferNative)
+            .then(|| mesh_group_key(recipe_key, &self.fingerprint, a.as_ref(), &m, p.as_ref()));
         let route = LazyCell::new(|| {
             let approved = self.approved(recipe_key);
             if approved == Some(false) {
@@ -72,7 +62,7 @@ impl ShaderPipeline {
             let stages = requests
                 .into_iter()
                 .flatten()
-                .map(|r| translate_native(r).map(|_| ()));
+                .map(|r| translate_for_dispatch(r).map(|_| ()));
             let abi = link.as_ref().map(|_| ()).map_err(Clone::clone);
             for check in [abi, (*state).clone()].into_iter().chain(stages) {
                 match check {

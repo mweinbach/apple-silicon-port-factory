@@ -21,6 +21,11 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
+#[path = "gpu_rayquery/render.rs"]
+mod render;
+#[path = "gpu_rayquery/state.rs"]
+mod state;
+
 const CS: &[u8] = include_bytes!("fixtures/rayquery.cs.dxil");
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -67,6 +72,12 @@ fn pipeline(bytes: &[u8], label: &str) -> ComputePipeline {
     let p = ComputePipeline::new(rs, &signed(bytes), label).expect("compute pipeline");
     if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Native {
         assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+        let Some(dxil_metal::native::NativeBindings::Dxil(access)) = &p.shader.native_bindings else {
+            panic!("missing native binding plan for {label}");
+        };
+        let mut scenes = access.iter().filter(|r| r.kind == dxil_metal::native_dxil::ResourceKind::AccelerationStructure);
+        assert_eq!(scenes.clone().count(), 2);
+        assert!(scenes.all(|r| r.read && !r.write && !r.atomic && !r.sampled && !r.texel_load));
     }
     eprintln!("{label} on {} via {}", d3d12_metal::metal::device().unwrap().dev.name(), p.shader.producer.as_str());
     p
@@ -538,6 +549,17 @@ fn rayquery_via_rt_accel() {
     drop(keep);
 }
 
+fn mk_buf(bytes: &[u8]) -> d3d12_metal::metal::resource::Resource {
+    use d3d12_metal::metal::resource::Resource;
+    use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+    let len = bytes.len().max(256) as u64;
+    let d = ResourceDesc { Dimension: dim::BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleCount: 1, Layout: 1, Flags: resource_flags::ALLOW_UNORDERED_ACCESS, ..Default::default() };
+    let hp = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };
+    let r = Resource::new_committed(&d, &hp, MTLTextureUsage::empty(), "rt buf").expect("buffer");
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), r.cpu_ptr().unwrap(), bytes.len()) };
+    r
+}
+
 #[test]
 fn rayquery_via_command_list() {
     if !ready() {
@@ -546,11 +568,9 @@ fn rayquery_via_command_list() {
     use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList};
     use d3d12_metal::metal::descriptor::{heap_kind, DescriptorHeap};
     use d3d12_metal::metal::queue::{ListType, Queue};
-    use d3d12_metal::metal::resource::Resource;
     use d3d12_metal::metal::views::srv_entry;
     use d3d12_metal::rt::accel::{entry_info, prebuild_info, result_size, BuildArgs};
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, BuildInputs, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc, TYPE_BOTTOM_LEVEL};
-    use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 
     let p = Arc::new(pipeline(CS, "gpu_rayquery_cmdlist"));
     let rs = Arc::clone(&p.rs);
@@ -558,15 +578,6 @@ fn rayquery_via_command_list() {
     let q = Queue::new(ListType::Direct, "rt test queue").expect("queue");
     let alloc = CommandAllocator::new(ListType::Direct).expect("allocator");
     let mut list = CommandList::new(ListType::Direct).expect("command list");
-
-    let mk_buf = |bytes: &[u8]| -> Resource {
-        let len = bytes.len().max(256) as u64;
-        let d = ResourceDesc { Dimension: dim::BUFFER, Width: len, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleCount: 1, Layout: 1, Flags: resource_flags::ALLOW_UNORDERED_ACCESS, ..Default::default() };
-        let hp = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };
-        let r = Resource::new_committed(&d, &hp, MTLTextureUsage::empty(), "rt buf").expect("buffer");
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), r.cpu_ptr().unwrap(), bytes.len()) };
-        r
-    };
 
     let verts: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
     let indices: [u16; 6] = [0, 1, 2, 1, 3, 2];

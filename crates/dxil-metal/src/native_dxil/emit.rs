@@ -100,13 +100,27 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
 /// Wrappers with cooperative epilogues declare group storage outside the
 /// scope that implements per-invocation returns.
 pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    body_with(s, ir, plan, exit, |_, _, _| Ok(false))
+}
+
+/// Keep CFG emission and simultaneous phi copies common to all stages.
+pub(super) fn body_with(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+    mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
+) -> Result<ControlFlow> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
-    super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
+    let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
         for i in &b.code {
+            if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
+                continue;
+            }
             if let Some(id) = i.result {
                 if plan.load_lanes.get(&id) == Some(&0) {
                     continue;
@@ -115,6 +129,10 @@ pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str
                 if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if leader_only.contains(&id) {
+                    // Only the elected lane contributes to the broadcast. Its
+                    // edge always overwrites this initializer before the call.
+                    writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
@@ -128,9 +146,6 @@ pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str
         return Err(unsupported(
             "group synchronization requires structured control flow",
         ));
-    }
-    if flow == ControlFlow::BlockSelector {
-        wave::reject_selector(ir)?;
     }
     Ok(flow)
 }
@@ -261,7 +276,7 @@ fn compare(pred: u32, x: &str, y: &str) -> String {
     }
 }
 
-fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
+pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
@@ -283,6 +298,15 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             ..
         } if ir.geometry.is_some() => {
             return super::geometry::instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode, .. }
+            if super::tessellation::handles(opcode) && ir.tessellation.is_some() =>
+        {
+            return ir
+                .tessellation
+                .as_ref()
+                .unwrap()
+                .instruction(s, ir, i, opcode);
         }
         Op::Dx { opcode: op @ 168..=173, .. } => {
             return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
@@ -325,7 +349,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             opcode: op @ (68 | 69 | 72),
             ..
         } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
-            return super::typed_buffer::emit(s, ir, i, op, resource(0));
+            return super::typed_buffer::emit(s, ir, i, op, resource(0), &plan.access);
         }
         Op::Dx {
             opcode: 59 | 68 | 69 | 139 | 140,
@@ -334,7 +358,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             buffer(s, r)?;
-            let prefix = if super::memory::atomic::may_alias(plan, r) {
+            let prefix = if super::memory::atomic::may_alias(&plan.access, r) {
                 "pf_atomic"
             } else {
                 "pf"
@@ -387,7 +411,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             return Ok(());
         }
         Op::Dx {
-            opcode: op @ (62 | 66 | 67 | 72 | 73),
+            opcode: op @ (62 | 63 | 65 | 66 | 67 | 72 | 73),
             ..
         } => return super::texture::emit(s, ir, plan, i, op),
         Op::Dx { opcode, .. } if super::ray_query::is_opcode(opcode) => {
