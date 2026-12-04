@@ -4,6 +4,7 @@
 //!   live runs, usage errors (`2`), runtime errors (`1`), and timeouts (`124`)
 //! - `--timeout-secs` wall-clock termination with exit code `124`
 //! - `--max-frames` flag validation and live run summary
+//! - `--knobs` reporting, manifest precedence and private worker arguments
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
@@ -252,6 +253,77 @@ fn run_runner(drive_c: &PathBuf, args: &[&str]) -> (i32, String, String) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+#[test]
+fn shader_knobs_report_startup_inputs_without_opening_a_compiler() {
+    let dir = unique_temp_dir("shader_knobs");
+    let manifest = dir.join("game.toml");
+    let mut runner = Command::new(env!("CARGO_BIN_EXE_port-runner"));
+    runner
+        .env_clear()
+        .env("HOME", &dir)
+        .current_dir(&dir)
+        .args(["--knobs", "--manifest"])
+        .arg(&manifest);
+    std::fs::write(
+        &manifest,
+        r#"[knobs]
+            PORT_GL_PROGRAMMABLE = true
+            PORT_SHADER_BACKEND = "inprocess"
+            PORT_SHADER_COMPILER = "prefer-native"
+            PORT_SHADER_TARGET = "macos-27.0"
+            PORT_SHADER_SELECTION = "absent selection.txt"
+        "#,
+    )
+    .unwrap();
+    // This file deliberately does not exist. Listing settings must work on
+    // a player without the build machine's tools or recipe selection file.
+    runner.env("AW2_SHADER_BACKEND", "cache-only");
+    let table = runner.output().unwrap();
+    assert!(table.status.success(), "{table:?}");
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.contains("absent selection.txt"));
+    assert!(table.contains("env (AW2_SHADER_BACKEND)"));
+
+    let json = runner.arg("--json").output().unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let report = parse_json(std::str::from_utf8(&json.stdout).unwrap()).unwrap();
+    let rows = report.get("knobs").unwrap().as_array().unwrap();
+    for (name, value, source) in [
+        ("PORT_GL_PROGRAMMABLE", "1", "game.toml"),
+        ("PORT_SHADER_BACKEND", "cache-only", "env_alias"),
+        ("PORT_SHADER_COMPILER", "prefer-native", "game.toml"),
+        ("PORT_SHADER_TARGET", "macos-27.0", "game.toml"),
+        ("PORT_SHADER_SELECTION", "absent selection.txt", "game.toml"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.get("name").and_then(JsonValue::as_str) == Some(name))
+            .unwrap();
+        assert_eq!(row.get("value").and_then(JsonValue::as_str), Some(value));
+        assert_eq!(row.get("source").and_then(JsonValue::as_str), Some(source));
+        assert_eq!(
+            row.get("affects_aot_key").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+    }
+
+    // The factory supplies the replay root only to its own prewarm process.
+    let private = "PORT_PRECOMPILED_REPLAY_ROOT";
+    assert!(!table.contains(private));
+    std::fs::write(&manifest, format!("[knobs]\n{private} = \"elsewhere\"\n")).unwrap();
+    let invalid = runner.output().unwrap();
+    assert_eq!(invalid.status.code(), Some(exit_codes::RUNTIME_ERROR));
+    let error = parse_and_check_envelope(
+        exit_codes::RUNTIME_ERROR,
+        std::str::from_utf8(&invalid.stdout).unwrap(),
+        std::str::from_utf8(&invalid.stderr).unwrap(),
+        &["--knobs", "--manifest", "game.toml", "--json"],
+    );
+    let message = error.get("error").and_then(JsonValue::as_str).unwrap();
+    assert!(message.contains("unknown knob") && message.contains(private));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn parse_and_check_envelope(code: i32, stdout: &str, stderr: &str, args: &[&str]) -> JsonValue {
