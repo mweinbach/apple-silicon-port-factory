@@ -10,28 +10,49 @@ use super::*;
 use crate::StageInfo;
 use std::fmt::Write;
 
-pub(in crate::native_dxil) fn vertex(req: &CompileRequest<'_>, ir: &Shader) -> Result<Translation> {
-    if req.options.stage_in_mode != StageInMode::SeparateFunction
+pub(in crate::native_dxil) fn is_adapter(req: &CompileRequest<'_>, stage: ShaderStage) -> bool {
+    let opts = req.options;
+    opts.geometry_tessellation_emulation
+        && match stage {
+            ShaderStage::Vertex => opts.input_topology == Some(InputTopology::Patch),
+            ShaderStage::Geometry => opts.metal_function_name.as_deref() == Some(GEOMETRY_ENTRY),
+            _ => false,
+        }
+}
+
+pub(in crate::native_dxil) fn adapter(
+    req: &CompileRequest<'_>,
+    ir: &Shader,
+    stage: ShaderStage,
+    plan: Plan,
+    optimizations: Vec<Optimization>,
+) -> Result<Translation> {
+    let name = if stage == ShaderStage::Vertex {
+        VERTEX_ENTRY
+    } else {
+        GEOMETRY_ENTRY
+    };
+    if (stage == ShaderStage::Vertex && req.options.stage_in_mode != StageInMode::SeparateFunction)
         || req
             .options
             .metal_function_name
             .as_deref()
-            .is_some_and(|n| n != VERTEX_ENTRY)
+            .is_some_and(|n| n != name)
     {
         return Err(unsupported(
-            "tessellation requires the linked vertex fetch ABI",
+            "incompatible linked tessellation adapter options",
         ));
     }
     if ir.globals.values().any(|g| g.initial.is_none()) {
-        return Err(unsupported("group storage in tessellation vertex"));
+        return Err(unsupported("group storage in tessellation"));
     }
-    let mut t = geometry::translate(
-        req,
-        ir,
-        ShaderStage::Vertex,
-        VERTEX_ENTRY,
-        Some(ShaderStage::Vertex),
-    )?;
+    let mut t = geometry::translate(req, ir, stage, name, Some(stage), plan, optimizations)?;
+    t.reflection.function_name = name.into();
+    if stage == ShaderStage::Geometry {
+        payload(&mut t.msl);
+        t.msl.push_str(include_str!("geometry.metal"));
+        return Ok(t);
+    }
     t.msl.push_str(
         r#"
 extern "C" [[visible]] PFRegisters pf_tess_vertex(constant uint* root, constant PFVertexInputs& ia,
@@ -40,7 +61,6 @@ extern "C" [[visible]] PFRegisters pf_tess_vertex(constant uint* root, constant 
 }
 "#,
     );
-    t.reflection.function_name = VERTEX_ENTRY.into();
     Ok(t)
 }
 
@@ -64,11 +84,6 @@ static_assert(sizeof(PFTessPayload) == {PAYLOAD_BYTES}, "tessellation payload AB
     .unwrap();
 }
 
-pub(in crate::native_dxil) fn append_geometry(t: &mut Translation) {
-    payload(&mut t.msl);
-    t.msl.push_str(include_str!("geometry.metal"));
-}
-
 fn body(s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
     s.push_str("PFRegisters result = {};\n");
     emit::body(s, ir, plan, "return result;")?;
@@ -90,7 +105,7 @@ impl Interface {
         let mut s = emit::preamble();
         payload(&mut s);
         s.push_str(geometry::VERTEX_FETCH_MSL);
-        s.push_str(include_str!("../geometry/draw.metal"));
+        s.push_str(include_str!("draw.metal"));
         let stride = signature::rows(&self.output);
         let patch_rows = signature::rows(&self.patch);
         for (name, n) in [

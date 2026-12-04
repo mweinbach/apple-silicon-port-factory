@@ -1,7 +1,11 @@
 //! Serial Metal 4 execution. No disk cache or game installation. Only the
 //! explicitly selected differential test opens either reference converter.
+#[path = "arithmetic.rs"]
+mod arithmetic;
 #[path = "capture.rs"]
 mod capture;
+#[path = "views.rs"]
+mod views;
 
 use super::*;
 use dxil_metal::runtime::{self, BufferView, DescriptorTableEntry as Entry};
@@ -19,6 +23,7 @@ type Function = Retained<MTL4FunctionDescriptor>;
 enum Scene {
     Guest,
     GuestSample,
+    Static,
     Textured,
     Coarse,
     Ids,
@@ -27,6 +32,12 @@ enum Scene {
 struct Gpu {
     dev: Retained<Obj<dyn MTLDevice>>,
     compiler: Retained<Obj<dyn MTL4Compiler>>,
+}
+
+pub(super) fn check_source(t: &native_dxbc::Translation) {
+    if let Some(g) = Gpu::new() {
+        g.native(t);
+    }
 }
 
 fn id(v: MTLResourceID) -> u64 {
@@ -55,15 +66,19 @@ impl Gpu {
     }
 
     fn native(&self, t: &native_dxbc::Translation) -> Function {
+        self.source(&t.msl, &t.reflection.function_name)
+    }
+
+    fn source(&self, source: &str, entry: &str) -> Function {
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
         opts.setMathMode(MTLMathMode::Safe);
         opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
         let desc = MTL4LibraryDescriptor::new();
-        desc.setSource(Some(&NSString::from_str(&t.msl)));
+        desc.setSource(Some(&NSString::from_str(source)));
         desc.setOptions(Some(&opts));
         let lib = self.compiler.newLibraryWithDescriptor_error(&desc).expect("native MSL");
-        let name = NSString::from_str(&t.reflection.function_name);
+        let name = NSString::from_str(entry);
         lib.newFunctionWithName(&name).expect("reflected Metal entry");
         let f = MTL4LibraryFunctionDescriptor::new();
         f.setLibrary(Some(&lib));
@@ -74,6 +89,7 @@ impl Gpu {
     fn reference(&self, bytes: &[u8], rs: &RootSignature) -> Function {
         let sh = compile_uncached(&CompileRequest::new(bytes, Some(rs), &CompileOptions::default()))
             .expect("DXILConv + MSC reference");
+        assert_eq!(sh.producer, ShaderProducer::Msc, "the reference must be independent");
         let file = std::env::temp_dir().join(format!("port-dxbc-ref-{}-{:032x}.metallib", std::process::id(), sh.key));
         std::fs::write(&file, &sh.metallib).unwrap();
         let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
@@ -248,10 +264,32 @@ impl Gpu {
     }
 
     fn render(&self, reference: bool, scene: Scene) -> Vec<[f32; 4]> {
-        let rs = graphics_root();
+        let rs = if scene == Scene::Static {
+            let mut srv = range(Class::Srv, 1);
+            srv.offset_in_descriptors_from_table_start = 3;
+            let mut d = desc(vec![
+                RootParameter {
+                    visibility: 5,
+                    kind: RootParameterKind::Constants { shader_register: 0, register_space: 0, num_32bit_values: 3 },
+                },
+                table(5, vec![srv]),
+            ]);
+            let state = StaticSampler {
+                filter: 0,
+                address_u: 3,
+                address_v: 3,
+                address_w: 3,
+                visibility: 5,
+                ..Default::default()
+            };
+            d.static_samplers = vec![StaticSampler { shader_register: 3, ..state }, state];
+            RootSignature::new_deferred(d)
+        } else {
+            graphics_root()
+        };
         let (v, p) = match scene {
             Scene::Guest => (guest_vs(), guest_ps()),
-            Scene::GuestSample => (guest_vs(), guest_sample_ps()),
+            Scene::GuestSample | Scene::Static => (guest_vs(), guest_sample_ps()),
             Scene::Textured => textured(),
             Scene::Ids => system_ids(),
             Scene::Coarse => coarse(),
@@ -303,16 +341,23 @@ impl Gpu {
         let sd = MTLSamplerDescriptor::new();
         sd.setSupportArgumentBuffers(true);
         let sampler = self.dev.newSamplerStateWithDescriptor(&sd).unwrap();
-        let samplers = self.table(&[Entry::sampler(id(sampler.gpuResourceID()), 0.0)]);
+        let entry = Entry::sampler(id(sampler.gpuResourceID()), 0.0);
+        let samplers = if scene == Scene::Static { self.table(&[Entry::NULL, entry]) } else { self.table(&[entry]) };
         let color = [0.25, 0.75, 0.5, 1.0];
         let constants = self.buffer(&rgba(&[color]));
         let mut entries = [Entry::NULL; 150];
         entries[0] = Entry::buffer(constants.gpuAddress(), 16);
-        entries[14] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
+        entries[if scene == Scene::Static { 3 } else { 14 }] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
         let resources = self.table(&entries);
         let mut root = rs.layout().new_argument_buffer();
-        root.set_descriptor_table(rs.layout(), 2, resources.gpuAddress());
-        root.set_descriptor_table(rs.layout(), 3, samplers.gpuAddress());
+        if scene == Scene::Static {
+            root.set_constants(rs.layout(), 0, 0, &color.map(f32::to_bits)[..3]);
+            root.set_descriptor_table(rs.layout(), 1, resources.gpuAddress());
+            root.set_static_sampler_table(rs.layout(), samplers.gpuAddress());
+        } else {
+            root.set_descriptor_table(rs.layout(), 2, resources.gpuAddress());
+            root.set_descriptor_table(rs.layout(), 3, samplers.gpuAddress());
+        }
         let root = self.buffer(&root.bytes);
         let pass = MTL4RenderPassDescriptor::new();
         let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -362,7 +407,7 @@ impl Gpu {
             let texel = texels[(i / 32) * 2 + (i % 8) / 4];
             let want = match scene {
                 Scene::Guest => color,
-                Scene::GuestSample => texels[2],
+                Scene::GuestSample | Scene::Static => texels[2],
                 Scene::Textured => std::array::from_fn(|j| texel[j] * color[j]),
                 Scene::Ids => [0., 0., 1., 1.],
                 Scene::Coarse => [1., 0., 0., 1.],
@@ -376,12 +421,16 @@ impl Gpu {
 #[test]
 fn native_guest_and_textured_readback() {
     let Some(g) = Gpu::new() else { return };
+    g.gather_readback(false, [63, 65]);
+    for direct in [false, true] {
+        g.group_readback(false, direct);
+    }
     for software in [false, true] {
         for first in [0, 1] {
             g.guest_compute(false, software, first);
         }
     }
-    for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured, Scene::Ids] {
+    for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured, Scene::Ids, Scene::Static] {
         g.render(false, scene);
     }
 }
@@ -390,6 +439,10 @@ fn native_guest_and_textured_readback() {
 #[ignore = "requires physical Metal 4, DXILConv and Metal Shader Converter"]
 fn differential_guest_and_textured_readback() {
     let g = Gpu::new().expect("Metal device");
+    assert_eq!(g.gather_readback(false, [u32::MAX, 1]), g.gather_readback(true, [u32::MAX, 1]));
+    for direct in [false, true] {
+        assert_eq!(g.group_readback(false, direct), g.group_readback(true, direct));
+    }
     for software in [false, true] {
         assert_eq!(g.guest_compute(false, software, 0), g.guest_compute(true, software, 0));
     }
@@ -400,5 +453,179 @@ fn differential_guest_and_textured_readback() {
         for software in [true, false] {
             assert_eq!(g.guest_compute(false, software, 1), g.guest_compute(true, software, 1));
         }
+    }
+}
+
+impl Gpu {
+    fn group_readback(&self, reference: bool, direct: bool) -> Vec<u32> {
+        let bytes = grouped();
+        let rs = if direct {
+            let mut params = vec![RootParameter {
+                visibility: 0,
+                kind: RootParameterKind::Constants { shader_register: 0, register_space: 0, num_32bit_values: 32 },
+            }];
+            for kind in [RootDescriptorKind::Srv, RootDescriptorKind::Uav] {
+                params.push(RootParameter {
+                    visibility: 0,
+                    kind: RootParameterKind::Descriptor(
+                        kind,
+                        RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+                    ),
+                });
+            }
+            RootSignature::new_deferred(desc(params))
+        } else {
+            compute_root()
+        };
+        let t = run(&bytes, Some(&rs)).unwrap();
+        let f = if reference { self.reference(&bytes, &rs) } else { self.native(&t) };
+        let constants: Vec<u32> = (0..8).flat_map(|i| [999, 3 * i, 999, 999]).collect();
+        let cb = self.buffer(&words(&constants));
+        let src = self.buffer(&words(&(0..8).flat_map(|i| [999, 5 * i + 2]).collect::<Vec<_>>()));
+        let out = self.buffer(&[0xcd; 144]);
+        let mut items = [Entry::NULL; 150];
+        items[0] = Entry::buffer(cb.gpuAddress(), 128);
+        items[14] = Entry::buffer(src.gpuAddress(), 64);
+        items[142] = Entry::buffer(out.gpuAddress(), 128);
+        let table = self.table(&items);
+        let mut root = rs.layout().new_argument_buffer();
+        if direct {
+            root.set_constants(rs.layout(), 0, 0, &constants);
+            root.set_root_descriptor(rs.layout(), 1, src.gpuAddress());
+            root.set_root_descriptor(rs.layout(), 2, out.gpuAddress());
+        } else {
+            root.set_descriptor_table(rs.layout(), 0, table.gpuAddress());
+        }
+        let root = self.buffer(&root.bytes);
+        self.dispatch(
+            &f,
+            size(8, 1),
+            &root,
+            &[Obj::from_ref(&*table), Obj::from_ref(&*cb), Obj::from_ref(&*src), Obj::from_ref(&*out)],
+        );
+        let got = read_words(&out);
+        let lane = |i: u32| 8 * i + 2;
+        for i in 0..8usize {
+            let sum = ((i as u32 & 1)..8).step_by(2).map(lane).sum::<u32>();
+            let v = lane((7 - i) as u32);
+            let z = match i & 3 {
+                0 => v + 17,
+                1 => v << 2,
+                _ => v ^ 0xabcd,
+            };
+            assert_eq!(
+                &got[4 * i..4 * i + 4],
+                &[lane(i as u32), sum, z, (v >> 1) & 15],
+                "thread {i}, reference={reference} direct={direct}"
+            );
+        }
+        assert_eq!(&got[32..], &[0xcdcdcdcd; 4]);
+        got
+    }
+}
+
+fn read_words(b: &Buffer) -> Vec<u32> {
+    assert_eq!(b.length() % 4, 0);
+    // StorageModeShared, called only after waiting on the submission event.
+    unsafe { std::slice::from_raw_parts(b.contents().as_ptr().cast::<u32>(), b.length() / 4) }.to_vec()
+}
+
+// Exercise the VS and GS register bodies in a single library. A kernel
+// captures emit/cut events directly, independently of mesh rasterization.
+#[test]
+fn linked_register_body_events() {
+    use native_dxbc::registers::decode;
+    let Some(g) = Gpu::new() else { return };
+    let rs = geometry_root();
+    let opts = CompileOptions::default();
+    let vs = decode(&CompileRequest::new(&guest_vs(), Some(&rs), &opts))
+        .unwrap()
+        .emit("v0=uint4(x,10u,20u,30u);", "return o0;", "", "")
+        .unwrap();
+    let gs = decode(&CompileRequest::new(&geometry(0, 0), Some(&rs), &opts))
+        .unwrap()
+        .emit(
+            "for(uint i=0;i<3;++i) v0[i]=vs::run(i);",
+            "return;",
+            "sink[n++]=uint4(o0.xyz,o1.x);",
+            "sink[n++]=uint4(123u);",
+        )
+        .unwrap();
+    let source = format!(
+        r#"#include <metal_stdlib>
+using namespace metal;
+namespace vs {{
+{}
+uint4 run(uint x) {{ {} }}
+}}
+namespace gs {{
+{}
+constant uint params[]={{77u}};
+void run(device uint4 *sink) {{
+    constant uint *root=params;
+    uint n=0;
+    {}
+}}
+}}
+kernel void events(device uint4 *sink [[buffer(2)]]) {{ gs::run(sink); }}
+"#,
+        vs.prelude, vs.body, gs.prelude, gs.body
+    );
+    let f = g.source(&source, "events");
+    let sink = g.buffer(&[0xcd; 80]);
+    g.dispatch(&f, size(1, 1), &sink, &[]);
+    assert_eq!(
+        read_words(&sink),
+        [
+            2, 10, 20, 77, 1, 10, 20, 77, 0, 10, 20, 77, 123, 123, 123, 123, 0xcdcdcdcd, 0xcdcdcdcd, 0xcdcdcdcd,
+            0xcdcdcdcd
+        ]
+    );
+}
+
+impl Gpu {
+    fn gather_readback(&self, reference: bool, offsets: [u32; 2]) -> Vec<u32> {
+        let rs = compute_root();
+        let bytes = gather(offsets[0], offsets[1], &[]);
+        let t = run(&bytes, Some(&rs)).unwrap();
+        let f = if reference { self.reference(&bytes, &rs) } else { self.native(&t) };
+        let tex = self.texture(4, 4, MTLTextureUsage::ShaderRead);
+        let data = rgba(&(0..16).map(|i| [999., i as f32, 999., 999.]).collect::<Vec<_>>());
+        unsafe {
+            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(4, 4),
+                0,
+                NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                64,
+            );
+        }
+        let sd = MTLSamplerDescriptor::new();
+        sd.setSupportArgumentBuffers(true);
+        let sampler = self.dev.newSamplerStateWithDescriptor(&sd).unwrap();
+        let samplers = self.table(&[Entry::sampler(id(sampler.gpuResourceID()), 0.0)]);
+        let out = self.buffer(&[0xcd; 48]);
+        let mut entries = [Entry::NULL; 150];
+        entries[14] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
+        entries[142] = Entry::buffer(out.gpuAddress(), 32);
+        let table = self.table(&entries);
+        let mut root = rs.layout().new_argument_buffer();
+        root.set_descriptor_table(rs.layout(), 0, table.gpuAddress());
+        root.set_descriptor_table(rs.layout(), 1, samplers.gpuAddress());
+        let root = self.buffer(&root.bytes);
+        self.dispatch(
+            &f,
+            size(2, 1),
+            &root,
+            &[Obj::from_ref(&*table), Obj::from_ref(&*samplers), Obj::from_ref(&*tex), Obj::from_ref(&*out)],
+        );
+        let got = read_words(&out);
+        // Lower left, lower right, upper right, upper left.
+        assert_eq!(
+            got[..8].iter().copied().map(f32::from_bits).collect::<Vec<_>>(),
+            [8., 9., 5., 4., 10., 11., 7., 6.],
+            "reference={reference}, offsets={offsets:?}"
+        );
+        assert_eq!(got[8..], [0xcdcdcdcd; 4]);
+        got
     }
 }

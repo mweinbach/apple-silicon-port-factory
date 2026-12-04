@@ -14,10 +14,10 @@ use super::{
     invalid,
     ir::*,
     metadata::{self, Metadata},
-    stream, unsupported, verify, Result, Translation,
+    stream, unsupported, Optimization, Passes, Result, Translation,
 };
 use crate::{CompileRequest, InputTopology, ShaderReflection, ShaderStage, StageInMode, Tristate};
-pub(super) use codegen::{append_geometry, vertex};
+pub(super) use codegen::{adapter, is_adapter};
 pub(super) use intrinsic::handles;
 
 /// Object calls this visible vertex function. The ordinary mesh variants
@@ -35,9 +35,9 @@ const _: () = assert!(PRIMITIVES_PER_GROUP * GROUPS_PER_OBJECT >= MAX_PRIMITIVES
 const CONTROL_ROWS: u32 = 960;
 pub const PAYLOAD_BYTES: u32 = CONTROL_ROWS * 16 + 512 + 160 + 16;
 
-/// The original requests are also the reference cache ABI. The renderer
-/// supplies attachment-specific pixel options separately.
-pub fn stage_options(stage: ShaderStage) -> crate::CompileOptions {
+/// Historical reference cache requests. The renderer supplies the pixel
+/// options, which depend on render state, separately.
+pub fn reference_options(stage: ShaderStage) -> crate::CompileOptions {
     let mut options = crate::CompileOptions::default();
     options.geometry_tessellation_emulation = matches!(
         stage,
@@ -50,6 +50,23 @@ pub fn stage_options(stage: ShaderStage) -> crate::CompileOptions {
         options.stage_in_mode = StageInMode::SeparateFunction;
     }
     options
+}
+
+/// Exact linked native requests. Distinct entry names also separate their
+/// manifests from reference requests made with the same source.
+pub fn stage_options(stage: ShaderStage) -> crate::CompileOptions {
+    let mut opts = reference_options(stage);
+    opts.metal_function_name = Some(
+        match stage {
+            ShaderStage::Vertex => VERTEX_ENTRY,
+            ShaderStage::Hull => OBJECT_ENTRY,
+            ShaderStage::Domain => DOMAIN_ENTRY,
+            ShaderStage::Geometry => GEOMETRY_ENTRY,
+            _ => return opts,
+        }
+        .into(),
+    );
+    opts
 }
 
 /// Select one of the domain library's raster entries using HS reflection.
@@ -113,6 +130,8 @@ pub(super) fn translate(
     c: &dxbc::Container<'_>,
     profile: dxbc::ProgramInfo,
     name: &str,
+    passes: Passes,
+    mut dumps: Option<&mut (String, String)>,
 ) -> Result<Translation> {
     let hull = profile.kind == dxbc::ProgramKind::Hull;
     let opts = req.options;
@@ -136,12 +155,6 @@ pub(super) fn translate(
     let mut reader = decode::Import::module(module)?;
     md.entry(&mut reader.ir, profile, entry)?;
     metadata::check_container(c, &reader.ir)?;
-    if req.entry_point.is_some_and(|n| n != reader.ir.entry) {
-        return Err(invalid(format!(
-            "requested entry differs from {}",
-            reader.ir.entry
-        )));
-    }
     let t = reader
         .ir
         .tessellation
@@ -161,6 +174,8 @@ pub(super) fn translate(
         }
         let mut pc = decode::Import::module(module)?;
         pc.ir.resources = reader.ir.resources.clone();
+        pc.ir.wave = reader.ir.wave;
+        pc.ir.disable_optimizations = reader.ir.disable_optimizations;
         pc.ir.tessellation = Some(Interface {
             phase: Phase::Patch(h),
             ..t.clone()
@@ -172,20 +187,27 @@ pub(super) fn translate(
         let pc = pc
             .read_void(module, h.patch)
             .map_err(|e| e.at("patch constant"))?;
-        let plan = verify::check(&pc, req.root_signature).map_err(|e| e.at("patch constant"))?;
-        Some((pc, plan))
+        Some(pc)
     } else {
         if reader.definitions.as_slice() != [entry] {
             return Err(unsupported("additional domain module functions"));
         }
         None
     };
-    let ir = reader.read_void(module, entry)?;
-    let plan = verify::check(&ir, req.root_signature)?;
+    let mut ir = reader.read_void(module, entry)?;
+    super::wave::check_module(&ir, c, module)?;
+    let (plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
     let t = ir.tessellation.as_ref().unwrap();
     let mut access = plan.access.clone();
     let mut resources = plan.locations();
-    let (stage, msl, info) = if let Some((pc, pc_plan)) = patch {
+    let (stage, msl, info) = if let Some(mut pc) = patch {
+        super::wave::check_module(&pc, c, module)?;
+        let (pc_plan, changes) =
+            super::lower(&mut pc, req, passes, dumps).map_err(|e| e.at("patch constant"))?;
+        optimizations.extend(changes.into_iter().map(|mut change| {
+            change.reason = format!("patch constant {}: {}", pc.entry, change.reason);
+            change
+        }));
         // Each body has independent handles, including any dynamic indices.
         // Keep distinct reads instead of assuming identical access order.
         for a in pc_plan.access.iter().filter(|a| a.read || a.write) {
@@ -208,6 +230,7 @@ pub(super) fn translate(
     Ok(Translation {
         msl,
         access,
+        optimizations,
         source_entry: ir.entry,
         reflection: ShaderReflection {
             stage,

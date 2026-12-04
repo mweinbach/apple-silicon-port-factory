@@ -1,4 +1,4 @@
-// Separate mesh entry in the GS library. The domain function comes from a
+// Linked mesh entry in the GS library. The domain function comes from a
 // static link. It returns the same packed rows a standalone GS gets from VS.
 extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint*, object_data const PFTessPayload&, uint2);
 [[mesh, max_total_threads_per_threadgroup(1)]]

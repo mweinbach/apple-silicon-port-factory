@@ -1,0 +1,123 @@
+# Native coverage of portable pipeline recipes
+
+Run this macOS example against a read-only portable PSO manifest. Give it
+`records.p2m` or the directory containing that file and `blobs/`. A packaged
+cache normally keeps these under `ShaderCache/pso/pso_manifest`. Keep reports
+local. They contain identifiers, entries and compiler diagnostics.
+
+```sh
+export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked -p d3d12-metal --target aarch64-apple-darwin --example native-coverage
+tool="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/examples/native-coverage"
+manifest="$SHADER_CACHE/pso/pso_manifest"
+
+PORT_SHADER_BACKEND=cache-only "$tool" --json "$manifest" >scan.json
+"$tool" --metallib --json "$manifest" >libraries.json
+MTL_DEBUG_LAYER=1 "$tool" --pso --mixed-fingerprint --json "$manifest" >device.json
+```
+
+Set `SHADER_CACHE` to your capture root first. Save the checkout revision with
+each run. The human summary goes to stderr. `--json` writes one schema v1
+object to stdout, including on a partial scan. Exit 0 allows ordinary
+unsupported cases. `--require-all` also fails those. Exit 4 means incomplete
+inventory, invalid input, a build or setup error, or a failed requirement.
+A later invalid stage or tool error still fails the run if a different blocker
+appears first. Exit 1 covers usage and fatal I/O errors.
+
+## What a pass establishes
+
+| Field | Required evidence |
+| --- | --- |
+| `translation` | All original requests translate to native MSL with the expected producer and stage. Graphics must also pass the renderer's signature, input layout and state preflight. |
+| `metallib` | `--metallib` or `--pso` built the complete group through strict `compile_compute` or `compile_graphics`. Each library has the expected request key, entry, producer and stage. |
+| `linked_pso` | `--pso` created the recorded variants on the local Metal device through the renderer. The returned stages match the strict libraries. Every required device key has a build in this process's lifecycle trace. |
+| `dispatch` | Always `not_run`. Recipes do not supply draw or dispatch inputs, expected pixels, execution counts or timing. |
+
+Translation needs no external converter, Apple compiler or GPU. For library
+validation install the Xcode Metal tools. `PORT_SHADER_TARGET` selects the
+offline target, for example `ios-26.0` for a cross-build. Device linking requires
+the macOS target and a Metal 4 device. Validation re-executes with strict native
+policy, no selection, in-process compilation, memory-only caches and manifest
+writes disabled. Link runs with further shader compilation forbidden. Missing
+libraries, elided stages and reference producers cannot pass. No captured bytes
+are re-signed, rewritten or implicitly converted. A cache-only caller can scan
+but cannot request compilation or compiler discovery.
+
+Only compute and ordinary graphics currently have complete group adapters.
+Mesh, geometry and tessellation retain ordered original stage probes. Even a
+successful individual probe cannot establish support for their linked stages
+and generated helpers. Unknown kinds, including ray tracing without an adapter,
+remain in the denominator and make the inventory incomplete. A newer shared
+codec can expose their kind and blob references before a group adapter exists.
+
+## Joining and comparing reports
+
+All keys are 32 lowercase hex digits. Use full keys across tools. Counts are
+unique recorded recipes, independent of invocation frequency.
+
+* `records_hash` hashes the entire file. `manifest_digest` hashes the sorted
+  unique verified frame keys. It describes only the inventoried set on a partial
+  scan. Each frame must pass length and XXH64 checks. Opaque or malformed
+  checksummed frames retain their raw payload hash, version, kind, first offset,
+  framed size and occurrence count in the original file. Scanning continues
+  after them. An untrustworthy frame stops the scan and reports the remaining
+  byte count. All decodable blob references must match their content addresses.
+  Known stage adapters also check the original container checksum, profile and
+  canonical root image. `inventory_complete` and `coverage_complete` separately
+  describe input accounting and success at the requested level.
+* `recipes[].portable_recipe_key` identifies the exact recorded payload.
+  `policy_key` is its compute recipe hash or its graphics recipe hash with
+  `with_icb = !lazy_icb`. Other kinds have no selection key. Join a renderer
+  frame's compute or graphics `portable_recipe_key` against **policy_key**.
+  Group duplicate policy keys before summing frame weights. A lazy ICB request
+  may have a separate recorded row. `required_icb_states` lists each needed
+  variant. Successful `device_keys` follow that order. `device_variants` records
+  renderer events, including in-run reuse. Device and artifact keys can change
+  with the compiler namespace, device, OS or runtime specialization.
+* `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
+  for the original bytes, root, implicit entry and renderer options.
+  `group_key` hashes ordered stage names and request keys using
+  `native-coverage/stage-requests/v1`. Equal groups can still differ in fixed
+  state, layout, policy or link outcome. Compare `profile`, `source_entry`,
+  `msl_hash`, `producer`, `metal_entry`, `artifact_key` and `metallib_hash` where
+  available. `summary.compile_attempts` counts actual stage builds before reuse.
+* `blocker` records the first failing phase and typed category
+  (`unsupported`, `invalid` or `error`). Stage diagnostics remain separately
+  available even for rejected groups. `summary.first_blockers` groups by
+  category, phase, stage and short reason, retaining affected recipe, request
+  and shader counts and an example key. A group failure includes all stages in
+  those distinct counts. Read `blocker.detail` for the original diagnostic.
+
+```sh
+jq '.summary.first_blockers[:10]' scan.json
+jq -r '.recipes[] | [.portable_recipe_key, .policy_key, .group_key,
+  .translation, .metallib, .linked_pso, .dispatch, .blocker.category] | @tsv' device.json
+```
+
+Optional `--mixed-fingerprint` calls
+`dxil_metal::native::compiler_fingerprint(CompilerPolicy::PreferNative)` with
+`PORT_SHADER_SELECTION` removed in a separate process. It requires reference
+tools and the macOS target. The resulting `mixed_compiler` identifies the
+unfiltered mixed build for an independent measurement gate. `native_compiler`
+identifies the strict build used for validation. This tool writes no selection.
+Use only independently proven policy keys for promotion. Linking supplies no
+correctness or performance measurement.
+
+For a separately approved `PORT_SHADER_SELECTION`, the first two lines are
+`port-shader-selection-v1` and `compiler <mixed_compiler>`. Follow them with
+one `native <policy_key>` line per approved key, sorted and deduplicated.
+Use UTF-8 with LF after every line and no comments. Recompute the unfiltered
+identity for the exact build and target before consuming measured approvals.
+
+## Tests
+
+```sh
+cargo test --locked -p d3d12-metal --example native-coverage --target aarch64-apple-darwin -- --test-threads=1
+MTL_DEBUG_LAYER=1 cargo test --locked -p d3d12-metal --example native-coverage --target aarch64-apple-darwin -- --ignored --test-threads=1
+cargo check --locked -p d3d12-metal --lib --example native-coverage --target aarch64-apple-ios
+```
+
+The ignored test requires a physical GPU and Xcode Metal tools. It links
+project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, and
+a depth-only pipeline. It checks both variants of a lazy ICB recipe, including
+reuse of an earlier build in the same process.

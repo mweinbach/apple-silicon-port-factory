@@ -327,11 +327,20 @@ pub(crate) fn put_shader(w: &mut Writer, s: &CompiledShader) {
     w.u32(s.stage.to_raw()).str(&s.function_name);
     put_reflection(w, &s.reflection);
     w.bytes(&s.metallib);
+    if let Some(entries) = &s.native_bindings {
+        bindings::put(w, entries);
+    }
 }
+
+mod bindings;
 
 pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Error> {
     let producer = crate::ShaderProducer::decode(r.u8()?)?;
-    get_shader_body(r, key, producer)
+    let mut shader = get_shader_body(r, key, producer)?;
+    if r.remaining() != 0 {
+        shader.native_bindings = Some(bindings::get(r, producer)?);
+    }
+    Ok(shader)
 }
 
 pub(crate) fn get_shader_body(
@@ -343,7 +352,7 @@ pub(crate) fn get_shader_body(
     let function_name = r.string()?;
     let reflection = get_reflection(r)?;
     let metallib = r.bytes()?.to_vec();
-    Ok(CompiledShader { producer, metallib, function_name, stage, reflection, key })
+    Ok(CompiledShader { producer, native_bindings: None, metallib, function_name, stage, reflection, key })
 }
 
 // ---- errors -----------------------------------------------------------------------------------
@@ -526,7 +535,7 @@ mod tests {
             },
             json: "{}".into(),
         };
-        let s = CompiledShader { producer: crate::ShaderProducer::NativeDxil, metallib: vec![1, 2, 3], function_name: "vs".into(), stage: ShaderStage::Vertex, reflection: refl, key: 7 };
+        let s = CompiledShader { producer: crate::ShaderProducer::NativeDxil, native_bindings: None, metallib: vec![1, 2, 3], function_name: "vs".into(), stage: ShaderStage::Vertex, reflection: refl, key: 7 };
         let mut w = Writer::default();
         put_shader(&mut w, &s);
         assert_eq!(get_shader(&mut Reader::new(&w.buf), 7).unwrap(), s);

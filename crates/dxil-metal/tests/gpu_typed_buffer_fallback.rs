@@ -9,6 +9,11 @@
 //!   on Apple7–9), `R16_UINT`, `R32_UINT`, `R8G8B8A8_UNORM`, `R10G10B10A2_UNORM`, `R11G11B10_FLOAT`,
 //!   `R16G16B16A16_FLOAT`, `R8G8B8A8_SNORM`, custom 12-bit `Shader4ComponentMapping` swizzles,
 //!   out-of-bounds zero reads / dropped writes, and `get_width()`.
+//!
+//! These are codec tests with hand-built descriptors. In particular, the sRGB
+//! codecs and RGB32 writes do not grant D3D buffer view support. See the
+//! d3d12-metal gpu_buffer_views test for guest validation and the WARP comparison
+//! of missing channels on out-of-range reads.
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
 use std::path::PathBuf;
@@ -446,35 +451,55 @@ fn air_tbuf_rewriter_native_and_software_formats_execute_on_metal_gpu() {
         let packed_u10: u32 = 1023u32 | (511u32 << 10) | (255u32 << 20) | (3u32 << 30);
         std::ptr::write_unaligned(u10_src.contents().as_ptr() as *mut u32, packed_u10);
     }
-    let (rf4, ru4, _, _) = run_case(
-        [
-            sw_desc(&srgb_src, 4, SwTypedFormat::R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE),
-            sw_desc(&snorm_dst, 4, SwTypedFormat::R8G8B8A8Snorm, DEFAULT_SWIZZLE),
-        ],
-        [
-            sw_desc(&u10_src, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
-            sw_desc(&u10_dst, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
-        ],
-        [
-            sw_desc(&src_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
-            sw_desc(&dst_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
-        ],
-        &[
-            ProtocolObject::from_ref(&*srgb_src),
-            ProtocolObject::from_ref(&*snorm_dst),
-            ProtocolObject::from_ref(&*u10_src),
-            ProtocolObject::from_ref(&*u10_dst),
-            ProtocolObject::from_ref(&*src_s),
-            ProtocolObject::from_ref(&*dst_s),
-        ],
-        1,
-    );
+    let run_srgb = |fmt, mapping, threads| {
+        run_case(
+            [
+                sw_desc(&srgb_src, 4, fmt, mapping),
+                sw_desc(&snorm_dst, 4, SwTypedFormat::R8G8B8A8Snorm, DEFAULT_SWIZZLE),
+            ],
+            [
+                sw_desc(&u10_src, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
+                sw_desc(&u10_dst, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
+            ],
+            [
+                sw_desc(&src_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+                sw_desc(&dst_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+            ],
+            &[
+                ProtocolObject::from_ref(&*srgb_src),
+                ProtocolObject::from_ref(&*snorm_dst),
+                ProtocolObject::from_ref(&*u10_src),
+                ProtocolObject::from_ref(&*u10_dst),
+                ProtocolObject::from_ref(&*src_s),
+                ProtocolObject::from_ref(&*dst_s),
+            ],
+            threads,
+        )
+    };
+    let (rf4, ru4, _, _) = run_srgb(SwTypedFormat::R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE, 1);
     assert!(rf4[0][0].abs() < 1e-4);
     assert!((rf4[0][1] - 0.215_860_5).abs() < 1e-3, "sRGB->linear mismatch: {:?}", rf4[0]);
     assert!((rf4[0][2] - 1.0).abs() < 1e-3);
     assert!((rf4[0][3] - (128.0 / 255.0)).abs() < 1e-3);
     assert_eq!(ru4[0], [1023, 511, 255, 3]);
     assert_eq!(unsafe { *(u10_dst.contents().as_ptr() as *const u32) }, 1023 | (511 << 10) | (255 << 20) | (3 << 30));
+
+    // BGRA sRGB is another internal codec. The mapping A,G,B,R is applied
+    // after channel order and color conversion. Alpha remains linear. Leave
+    // a guard texel after the declared range in both source and destination.
+    unsafe {
+        let p = srgb_src.contents().as_ptr().cast::<[u8; 4]>();
+        p.add(1).write([255; 4]);
+        snorm_dst.contents().as_ptr().cast::<[u8; 4]>().add(1).write([0xa5; 4]);
+    }
+    let agbr = 3 | (1 << 3) | (2 << 6);
+    let (bgra, _, _, widths) = run_srgb(SwTypedFormat::B8G8R8A8UnormSrgb, agbr, 2);
+    assert_eq!(widths[0], 1);
+    assert!((bgra[0][0] - 128.0 / 255.0).abs() < 1e-6, "linear alpha {:?}", bgra[0]);
+    assert!((bgra[0][1] - 0.215_860_5).abs() < 1e-4, "decoded green {:?}", bgra[0]);
+    assert_eq!(&bgra[0][2..], &[0.0, 1.0]);
+    assert_eq!(bgra[1], [0.0; 4]);
+    assert_eq!(unsafe { snorm_dst.contents().as_ptr().cast::<[u8; 4]>().add(1).read() }, [0xa5; 4]);
 
     let (rf5, _, _, _) = run_case(
         [

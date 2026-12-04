@@ -30,7 +30,8 @@ struct Colors {
 
 Colors PS(ToPixel i, bool front : SV_IsFrontFace) {
     Colors o;
-    float red = source.Sample(pointSampler, i.uv).r;
+    float red = source.Sample(pointSampler, i.uv, int2(0, 0), params.z).r;
+    red += 0.125 * source.SampleBias(pointSampler, i.uv, params.w, int2(1, -1), params.z).r;
     o.color = float4(red * params.x, i.uv.x, i.perspectiveUV.y, i.position.w);
     o.ids = uint4(i.ids, asuint(i.tag), front ? 7u : 13u);
     float xy = i.position.x * i.position.y;

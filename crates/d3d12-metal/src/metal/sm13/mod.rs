@@ -63,11 +63,7 @@ impl Shader {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(&t.msl), Some(&opts))
             .map_err(|e| format!("{} MSL compilation: {e}", t.version))?;
-        let key = KeyHasher::new("native-sm13-msl4-safe-precise")
-            .u32(sm::ABI_VERSION)
-            .bytes(bytes)
-            .bytes(t.msl.as_bytes())
-            .finish();
+        let key = t.stage_key(bytes);
         Ok(Self {
             translation: t,
             library,
@@ -279,16 +275,22 @@ impl Geometry {
 }
 
 impl Raster {
-    fn blend_state(&self, key: &mut KeyHasher) -> Result<state::ColorBlend> {
+    fn blend_state(&self, key: &mut KeyHasher, format: u32) -> Result<state::ColorBlend> {
         if self.write_mask > 15 {
             return Err("invalid D3DCOLORWRITEENABLE mask".into());
         }
+        // X8 shares BGRA storage with A8. Keep the uploaded opaque alpha
+        // intact for destination blending between primitives in this draw.
+        let mask = match format {
+            21 => self.write_mask,
+            22 => self.write_mask & 7,
+            _ => return Err(format!("unsupported render target D3DFORMAT {format}")),
+        };
         let mut color = state::ColorBlend {
-            write_mask: state::write_mask(self.write_mask),
+            write_mask: state::write_mask(mask),
             ..Default::default()
         };
-        key.u32(self.write_mask.into())
-            .u32(self.blend.is_some() as u32);
+        key.u32(mask.into()).u32(self.blend.is_some() as u32);
         if let Some(b) = self.blend {
             let mut channel = |[src, dst, op]: [u32; 3]| {
                 key.u32(src).u32(dst).u32(op);
@@ -360,6 +362,7 @@ fn pipeline(
     ps: &Shader,
     geometry: &Geometry,
     raster: &Raster,
+    format: u32,
 ) -> Result<Object<dyn MTLRenderPipelineState>> {
     sm::validate_link(vs.translation(), ps.translation())?;
     if ps.translation.outputs.len() != 1
@@ -372,7 +375,7 @@ fn pipeline(
     let mut key = KeyHasher::new("sm13-bgra8-single-sample");
     key.u128(vs.key).u128(ps.key);
     let layout = geometry.descriptor(vs.translation(), &mut key)?;
-    let color = raster.blend_state(&mut key)?;
+    let color = raster.blend_state(&mut key, format)?;
     let desc = MTL4RenderPipelineDescriptor::new();
     desc.setVertexFunctionDescriptor(Some(&pipeline::function_descriptor(
         &vs.library,
@@ -411,9 +414,12 @@ fn draw_inner(
     raster: &Raster,
     target: Target<'_>,
 ) -> Result<()> {
+    // The caller may enter a strict replay scope after creating the stages.
+    // Building the pair would otherwise compile a new, unsealed PSO.
+    live_compilation()?;
     let d = gpu()?;
     let (viewport, scissor, cull) = raster.regions(&target)?;
-    let pso = pipeline(vs.shader, ps.shader, geometry, raster)?;
+    let pso = pipeline(vs.shader, ps.shader, geometry, raster, target.format)?;
     let mut upload = upload::Upload::new(d)?;
     let rt = upload.target(&target)?;
     let vertex = upload.table(vs, &geometry.streams)?;

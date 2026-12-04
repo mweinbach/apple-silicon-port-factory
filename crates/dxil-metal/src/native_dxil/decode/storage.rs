@@ -1,5 +1,6 @@
 //! DXIL's LLVM 3.7-style storage records. Check exact type IDs while the
 //! table is available. Both forms of GEP use the same layout calculation.
+use super::super::memory::atomic::{Operation, Order, Shared};
 use super::super::memory::{Access, Global, PRIVATE, SHARED};
 use super::*;
 use std::collections::BTreeMap;
@@ -452,6 +453,51 @@ pub(super) fn instruction(
                 (void()?, Access::Store)
             }
         }
+        // DXIL's LLVM dialect uses a typed pointer for both records. The
+        // comparison carries its own type on a forward reference. The new
+        // value always inherits the pointee type.
+        38 | 46 => {
+            let (id, ptr) = p.pair()?;
+            let (elem, space) = pointer(types, ptr)?;
+            if space != SHARED || !matches!(get(types, elem)?, Type::Plain(UINT)) {
+                return Err(unsupported("LLVM atomics require i32 addrspace(3)*"));
+            }
+            args.push(id);
+            if code == 46 {
+                let (compare, ty) = p.pair()?;
+                if ty != elem {
+                    return Err(invalid("cmpxchg comparison differs from pointee"));
+                }
+                args.push(compare);
+            }
+            args.push(p.typed(elem)?);
+            let op = if code == 38 {
+                Operation::llvm(p.u32()?)?
+            } else {
+                Operation::CompareExchange
+            };
+            if p.word()? != 0 {
+                return Err(unsupported("volatile LLVM atomic"));
+            }
+            let order = Order::llvm(p.u32()?)?;
+            if p.word()? != 1 {
+                return Err(unsupported("LLVM atomic requires cross-thread scope"));
+            }
+            let (ty, failure) = if code == 46 {
+                let failure = Order::llvm(p.u32()?)?;
+                if p.word()? != 0 {
+                    return Err(unsupported("weak LLVM cmpxchg"));
+                }
+                let ty = types.iter().position(|t| {
+                    matches!(t,Type::Struct(name, fields) if name.is_empty()
+                        && matches!(&fields[..], [a,b] if *a == elem && matches!(types.get(*b),Some(Type::Plain(BOOL)))))
+                }).ok_or_else(|| invalid("missing {i32,i1} cmpxchg result type"))?;
+                (ty, Some(failure))
+            } else {
+                (elem, None)
+            };
+            (ty, Access::Atomic(Shared { op, order, failure }))
+        }
         _ => return Err(unsupported(format!("storage instruction record {code}"))),
     };
     Ok((ty, Op::Memory(access)))
@@ -460,6 +506,68 @@ pub(super) fn instruction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_llvm_atomic_record_fields_before_erasing_types() {
+        let decode = |code, words: &[u64], space, scalar| -> Result<_> {
+            let types = [
+                Type::Plain(scalar),
+                Type::Plain(BOOL),
+                Type::Pointer(0, space),
+                Type::Struct(String::new(), vec![0, 1]),
+            ];
+            let mut p = Operands {
+                words,
+                types: &[2, 0, 0],
+                expected: &mut vec![],
+                loc: Location {
+                    block: 0,
+                    instruction: 0,
+                },
+            };
+            let mut args = vec![];
+            let (ty, op) = instruction(&types, &Shader::default(), code, &mut p, &mut args)?;
+            assert!(p.words.is_empty());
+            Ok((ty, op, args))
+        };
+        let cmp = [3, 2, 1, 0, 6, 1, 6, 0];
+        let (ty, _, args) = decode(46, &cmp, SHARED, UINT).unwrap();
+        assert_eq!((ty, args), (3, vec![0, 1, 2]));
+        for (field, bad, why) in [
+            (3, 1, "volatile"),
+            (4, 1, "ordering"),
+            (5, 0, "scope"),
+            (6, 7, "ordering"),
+            (7, 1, "weak"),
+        ] {
+            let mut words = cmp;
+            words[field] = bad;
+            let err = decode(46, &words, SHARED, UINT).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        }
+        assert!(decode(46, &cmp[..7], SHARED, UINT).is_err());
+        assert!(decode(46, &cmp, PRIVATE, UINT)
+            .unwrap_err()
+            .is_unsupported());
+        assert!(decode(46, &cmp, SHARED, Ty::Scalar(Scalar::U64))
+            .unwrap_err()
+            .is_unsupported());
+        for op in [2, 4, 11] {
+            assert!(decode(38, &[3, 1, op, 0, 2, 1], SHARED, UINT)
+                .unwrap_err()
+                .is_unsupported());
+        }
+        let (_, op, args) = decode(38, &[3, 1, 8, 0, 2, 1], SHARED, UINT).unwrap();
+        assert!(matches!(
+            op,
+            Op::Memory(Access::Atomic(Shared {
+                op: Operation::Min,
+                order: Order::Monotonic,
+                failure: None
+            }))
+        ));
+        assert_eq!(args, [0, 2]);
+    }
 
     #[test]
     fn nested_chain_preserves_signed_indices_and_checks_the_selected_field() {

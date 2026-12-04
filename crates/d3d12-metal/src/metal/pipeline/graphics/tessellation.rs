@@ -4,11 +4,13 @@
 use super::*;
 use dxil_metal::{
     native_dxil::{self, geometry::VertexFetch, tessellation as tess},
-    CompilerPolicy,
+    CompileRequest, CompilerPolicy,
 };
 
-struct Contract {
-    fetch: VertexFetch,
+/// Portable expectations for the whole linked group, including absent stages.
+#[derive(Debug)]
+pub struct NativeTessellation {
+    fetch: Box<VertexFetch>,
     link: tess::Link,
     fragment: NativeFragment,
 }
@@ -20,16 +22,24 @@ fn error(e: native_dxil::Error) -> NativeGraphicsError {
     }
 }
 
-fn inspect(
+/// Validate original signatures, topology, input layout and portable output
+/// state without a compiler or a Metal device.
+pub fn preflight_native_tessellation(
     d: &GraphicsDesc<'_>,
     hs: &[u8],
     ds: &[u8],
     gs: Option<&[u8]>,
-) -> Result<Contract, NativeGraphicsError> {
+) -> Result<NativeTessellation, NativeGraphicsError> {
     if d.topology_type != crate::topology::topology_type::PATCH {
         return Err(NativeGraphicsError::Invalid(
             "tessellation requires patch topology".into(),
         ));
+    }
+    if d.strip_cut > 2 {
+        return Err(NativeGraphicsError::Invalid(format!(
+            "invalid strip cut {}",
+            d.strip_cut
+        )));
     }
     let link = tess::check_link(d.vs, hs, ds, gs, d.ps).map_err(error)?;
     let fetch = VertexFetch::new(d.vs, &d.input_layout).map_err(error)?;
@@ -41,22 +51,100 @@ fn inspect(
         d.sample_count,
         d.sample_mask,
     )?;
-    Ok(Contract {
+    Ok(NativeTessellation {
         link,
-        fetch,
+        fetch: Box::new(fetch),
         fragment,
     })
 }
 
-/// Check original signatures, topology, input layout and portable output
-/// state. Instruction translation and Metal static linking are separate.
-pub fn preflight_native_tessellation(
-    d: &GraphicsDesc<'_>,
-    hs: &[u8],
-    ds: &[u8],
-    gs: Option<&[u8]>,
-) -> Result<(), NativeGraphicsError> {
-    inspect(d, hs, ds, gs).map(drop)
+impl NativeTessellation {
+    pub fn vertex_fetch(&self) -> &VertexFetch {
+        &self.fetch
+    }
+
+    /// Check artifact producers, reflection and the complete link ABI on both
+    /// cold compilation and cache hits.
+    pub fn validate(
+        &self,
+        vs: &CompiledShader,
+        hs: &CompiledShader,
+        ds: &CompiledShader,
+        gs: Option<&CompiledShader>,
+        ps: Option<&CompiledShader>,
+    ) -> Result<(), String> {
+        self.link
+            .validate(vs, hs, ds, gs)
+            .map_err(|e| e.to_string())?;
+        self.fragment.validate(ps)
+    }
+}
+
+/// Stage requests shared by native selection, reference replay and live builds.
+/// The reference path additionally uses its historical stage-in request.
+pub struct TessellationRequests<'a> {
+    rs: &'a RootSignature,
+    vs: &'a [u8],
+    hs: &'a [u8],
+    ds: &'a [u8],
+    gs: Option<&'a [u8]>,
+    ps: Option<&'a [u8]>,
+    vs_opts: CompileOptions,
+    hs_opts: CompileOptions,
+    ds_opts: CompileOptions,
+    gs_opts: CompileOptions,
+    ps_opts: CompileOptions,
+}
+
+impl<'a> TessellationRequests<'a> {
+    /// Pass the resolved blend state. Select a single ABI for the entire group.
+    pub fn new(
+        d: &GraphicsDesc<'a>,
+        hs: &'a [u8],
+        ds: &'a [u8],
+        gs: Option<&'a [u8]>,
+        rs: &'a RootSignature,
+        blend: &BlendState,
+        native: bool,
+    ) -> Self {
+        let opts = if native {
+            tess::stage_options
+        } else {
+            tess::reference_options
+        };
+        Self {
+            rs,
+            vs: d.vs,
+            hs,
+            ds,
+            gs,
+            ps: d.ps,
+            vs_opts: opts(ShaderStage::Vertex),
+            hs_opts: opts(ShaderStage::Hull),
+            ds_opts: opts(ShaderStage::Domain),
+            gs_opts: opts(ShaderStage::Geometry),
+            ps_opts: pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask),
+        }
+    }
+    pub fn vertex(&self) -> CompileRequest<'_> {
+        CompileRequest::new(self.vs, Some(self.rs), &self.vs_opts).stage(ShaderStage::Vertex)
+    }
+    pub fn hull(&self) -> CompileRequest<'_> {
+        CompileRequest::new(self.hs, Some(self.rs), &self.hs_opts).stage(ShaderStage::Hull)
+    }
+    pub fn domain(&self) -> CompileRequest<'_> {
+        CompileRequest::new(self.ds, Some(self.rs), &self.ds_opts).stage(ShaderStage::Domain)
+    }
+    pub fn geometry(&self) -> Option<CompileRequest<'_>> {
+        self.gs.map(|b| {
+            CompileRequest::new(b, Some(self.rs), &self.gs_opts).stage(ShaderStage::Geometry)
+        })
+    }
+    pub fn fragment(&self) -> Option<CompileRequest<'_>> {
+        self.ps.map(|b| {
+            CompileRequest::new(b, Some(self.rs), &self.ps_opts).stage(ShaderStage::Fragment)
+        })
+    }
 }
 
 pub(super) struct Prepared {
@@ -67,58 +155,6 @@ pub(super) struct Prepared {
     pub needs_draw_params: bool,
 }
 
-fn reference_input(
-    sp: &ShaderPipeline,
-    d: &GraphicsDesc<'_>,
-    vs: &CompiledShader,
-    inputs: &[dxil_metal::VertexAttribute],
-    opts: &CompileOptions,
-) -> Result<(Option<Arc<CompiledShader>>, u32), String> {
-    let mut layout = d.input_layout.clone();
-    dxil_metal::compiler::resolve_append_aligned(
-        &mut layout,
-        crate::format_ext::vertex_format_size,
-    );
-    let mut slots = 0;
-    for inp in inputs {
-        let slot = if let Some(e) = layout
-            .iter()
-            .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-        {
-            e.input_slot
-        } else {
-            layout.push(InputElement {
-                semantic_name: inp.name.clone(),
-                semantic_index: 0,
-                format: infer_vertex_input_format(d.vs, &inp.name),
-                input_slot: MAX_VERTEX_SLOTS - 1,
-                aligned_byte_offset: 0,
-                input_slot_class: 1,
-                instance_data_step_rate: 0,
-            });
-            MAX_VERTEX_SLOTS - 1
-        };
-        if slot < MAX_VERTEX_SLOTS {
-            slots |= 1 << slot;
-        }
-    }
-    let stage_in = match sp.stage_in(vs, &layout, opts) {
-        Ok(si) => Some(si),
-        // Some reference libraries have no stage-in when the IA is empty.
-        // A cache load error must still fail in both live and expected paths.
-        Err(e)
-            if inputs.is_empty()
-                && layout.is_empty()
-                && !matches!(e, dxil_metal::Error::Load(_)) =>
-        {
-            None
-        }
-        Err(e) => return Err(format!("stage-in synthesis: {e}")),
-    };
-    validate_stage_in(stage_in.as_deref())?;
-    Ok((stage_in, slots))
-}
-
 impl Prepared {
     pub(super) fn new(
         rs: &RootSignature,
@@ -127,46 +163,32 @@ impl Prepared {
         ds_dxil: &[u8],
         gs_dxil: Option<&[u8]>,
         blend: &BlendState,
+        coverage: bool,
     ) -> Result<Self, String> {
         let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        let contract = if sp.policy() == CompilerPolicy::Native {
-            Some(inspect(d, hs_dxil, ds_dxil, gs_dxil).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        let compile = |stage, bytes: &[u8], opts: &CompileOptions| {
-            if contract.is_some() {
-                sp.compile_stage(stage, bytes, Some(rs), opts)
-                    .map_err(|e| format!("tessellation {stage:?}: {e}"))
-            } else {
-                compile_msc_link_stage(stage, bytes, rs, opts)
+        let contract = (sp.policy() == CompilerPolicy::Native)
+            .then(|| preflight_native_tessellation(d, hs_dxil, ds_dxil, gs_dxil))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let requests =
+            TessellationRequests::new(d, hs_dxil, ds_dxil, gs_dxil, rs, blend, contract.is_some());
+        let compile = |req: CompileRequest<'_>| {
+            let stage = req
+                .expected_stage
+                .expect("tessellation requests always specify their stage");
+            let shader = sp
+                .compile(&req)
+                .map_err(|e| format!("tessellation {stage:?}: {e}"))?;
+            if contract.is_none() {
+                require_msc_link_stage(&shader, stage)?;
             }
+            Ok::<_, String>(shader)
         };
-        let vs_opts = tess::stage_options(ShaderStage::Vertex);
-        let vs = compile(ShaderStage::Vertex, d.vs, &vs_opts)?;
-        let hs = compile(
-            ShaderStage::Hull,
-            hs_dxil,
-            &tess::stage_options(ShaderStage::Hull),
-        )?;
-        let ds = compile(
-            ShaderStage::Domain,
-            ds_dxil,
-            &tess::stage_options(ShaderStage::Domain),
-        )?;
-        let gs = gs_dxil
-            .map(|b| {
-                compile(
-                    ShaderStage::Geometry,
-                    b,
-                    &tess::stage_options(ShaderStage::Geometry),
-                )
-            })
-            .transpose()?;
-        let ps_opts = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
-        let ps =
-            d.ps.map(|b| compile(ShaderStage::Fragment, b, &ps_opts))
-                .transpose()?;
+        let vs = compile(requests.vertex())?;
+        let hs = compile(requests.hull())?;
+        let ds = compile(requests.domain())?;
+        let gs = requests.geometry().map(compile).transpose()?;
+        let ps = requests.fragment().map(compile).transpose()?;
 
         let StageInfo::Vertex {
             needs_draw_params,
@@ -178,14 +200,18 @@ impl Prepared {
             return Err("tessellation PSO lacks vertex reflection".into());
         };
         let (native_fetch, stage_in, vertex_slots) = if let Some(c) = contract {
-            c.link
-                .validate(&vs, &hs, &ds, gs.as_deref())
-                .map_err(|e| e.to_string())?;
-            c.fragment.validate(ps.as_deref())?;
+            c.validate(&vs, &hs, &ds, gs.as_deref(), ps.as_deref())?;
             let slots = c.fetch.slots;
-            (Some(Box::new(c.fetch)), None, slots)
+            (Some(c.fetch), None, slots)
         } else {
-            let (si, slots) = reference_input(sp, d, &vs, inputs, &vs_opts)?;
+            let (si, slots) = geometry::reference_layout(
+                sp,
+                d,
+                &vs,
+                inputs,
+                requests.vertex().options,
+                coverage,
+            )?;
             (None, si, slots)
         };
         let StageInfo::Hull {
@@ -287,7 +313,7 @@ impl Prepared {
             desc.setObjectStaticLinkingDescriptor(Some(&linking));
             if let Some(g) = &e.gs {
                 let gs = library(g)?;
-                let function = Retained::into_super(function_descriptor(&gs, tess::GEOMETRY_ENTRY));
+                let function = shader_function_descriptor(&gs, g);
                 desc.setMeshFunctionDescriptor(Some(&function));
                 let linking = MTL4StaticLinkingDescriptor::new();
                 linking.setFunctionDescriptors(Some(&NSArray::from_retained_slice(&[

@@ -13,16 +13,26 @@ mod decode;
 mod emit;
 pub mod geometry;
 mod graphics;
+mod guards;
 mod ir;
 mod math;
 mod memory;
 mod metadata;
+mod optimize;
+pub mod ray;
+mod ray_query;
+mod request;
 mod stream;
 pub mod tessellation;
 mod texture;
+mod typed_buffer;
 mod verify;
+mod wave;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use optimize::{Optimization, Passes};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
@@ -76,25 +86,65 @@ pub struct Translation {
     /// non-aliasing, residency, descriptor stability or barrier elision.
     pub access: Vec<ResourceAccess>,
     pub source_entry: String,
+    /// Ordered explanations of the optional changes applied to checked SSA.
+    pub optimizations: Vec<Optimization>,
 }
 
 /// Translate a single original shader. An omitted stage or entry is derived
 /// from the container and its entry metadata. No external compiler is loaded.
+/// Before compute dispatch, check the final pipeline width against
+/// [`ComputeWaveRequirement::from_dxil`] for this same input.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
-    translate_as(req, None)
+    translate_with_passes(req, Passes::default())
+}
+
+/// Same importer, verification, ABI and emitter, without optional passes.
+pub fn translate_unoptimized(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::NONE)
+}
+
+/// Select individual transformations for differential tests. A source
+/// DisableOptimizations flag suppresses all optional transformations.
+pub fn translate_with_passes(req: &CompileRequest<'_>, passes: Passes) -> Result<Translation> {
+    compile(req, passes, None, None)
+}
+
+/// Debug output for offline inspection. The IR spelling is intentionally
+/// unstable and must not be used as a cache key or a serialization format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inspection {
+    pub input_ir: String,
+    pub output_ir: String,
+    pub translation: Translation,
+}
+
+/// Return verified SSA dumps as well as bindings, MSL and pass explanations.
+pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
+    let mut dumps = (String::new(), String::new());
+    let translation = compile(req, passes, Some(&mut dumps), None)?;
+    Ok(Inspection {
+        input_ir: dumps.0,
+        output_ir: dumps.1,
+        translation,
+    })
 }
 
 fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result<Translation> {
+    compile(req, Passes::default(), None, helper)
+}
+
+fn compile(
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    dumps: Option<&mut (String, String)>,
+    helper: Option<ShaderStage>,
+) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
+    request::container(req.dxil, &c, req.expected_stage)?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
     }
-    for tag in [
-        dxbc::FOURCC_DXIL,
-        dxbc::FOURCC_PSV0,
-        dxbc::FOURCC_SFI0,
-        dxbc::FOURCC_RTS0,
-    ] {
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0, dxbc::FOURCC_RTS0] {
         if c.parts.iter().filter(|p| p.fourcc == tag).count() > 1 {
             return Err(invalid(format!(
                 "duplicate {} part",
@@ -111,8 +161,8 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
-        dxbc::ProgramKind::Hull => (ShaderStage::Hull, "pf_tess_object"),
-        dxbc::ProgramKind::Domain => (ShaderStage::Domain, "pf_tess_domain"),
+        dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
+        dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
@@ -135,6 +185,9 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
+    if let Some(e) = req.entry_point {
+        request::entry(&module, e)?;
+    }
     let opts = req.options;
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -145,7 +198,9 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
     if opts.function_constant_space.is_some()
         || opts.framebuffer_fetch_space.is_some()
         || opts.compatibility_flags
-            & !(crate::compat::BOUNDS_CHECK | crate::compat::DISABLE_NAN_INF_OPTIMIZATION)
+            & !(crate::compat::BOUNDS_CHECK
+                | crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+                | crate::compat::SAMPLER_LOD_BIAS)
             != 0
         || opts.validation_flags != 0
         || !opts.ignore_debug_info
@@ -170,40 +225,18 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
                 "geometry helper requested for a tessellation entry",
             ));
         }
-        return tessellation::translate(req, &module, &c, profile, function_name);
+        return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
-    let ir = decode::import(&module, &c, profile)?;
-    if let Some(e) = req.entry_point {
-        if e != ir.entry {
-            return Err(invalid(format!(
-                "requested entry {e:?}, module defines {:?}",
-                ir.entry
-            )));
-        }
-    }
-    if helper.is_none()
-        && stage == ShaderStage::Vertex
-        && opts.geometry_tessellation_emulation
-        && opts.input_topology == Some(crate::InputTopology::Patch)
-    {
-        return tessellation::vertex(req, &ir);
+    let mut ir = decode::import(&module, &c, profile)?;
+    let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if helper.is_none() && tessellation::is_adapter(req, stage) {
+        return tessellation::adapter(req, &ir, stage, plan, optimizations);
     }
     if helper.is_some()
         || stage == ShaderStage::Geometry
         || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
     {
-        let mut t = geometry::translate(req, &ir, stage, function_name, helper)?;
-        if helper.is_none()
-            && stage == ShaderStage::Geometry
-            && opts.geometry_tessellation_emulation
-            && opts.metal_function_name.is_none()
-        {
-            if ir.globals.values().any(|g| g.initial.is_none()) {
-                return Err(unsupported("group storage in tessellation geometry"));
-            }
-            tessellation::append_geometry(&mut t);
-        }
-        return Ok(t);
+        return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
     }
     let info = match &ir.graphics {
         Some(graphics) => graphics.reflection(&ir, opts)?,
@@ -211,7 +244,6 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
             threadgroup_size: ir.threads,
         },
     };
-    let plan = verify::check(&ir, req.root_signature)?;
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,
@@ -226,7 +258,27 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
         },
         access: plan.access,
         source_entry: ir.entry,
+        optimizations,
     })
+}
+
+/// Hull and patch share a module but have independent SSA and binding plans.
+/// Append both functions when the caller requests the verified dumps.
+fn lower(
+    ir: &mut ir::Shader,
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    mut dumps: Option<&mut (String, String)>,
+) -> Result<(bindings::Plan, Vec<Optimization>)> {
+    let mut plan = verify::check(ir, req.root_signature)?;
+    if let Some(d) = dumps.as_deref_mut() {
+        d.0.push_str(&ir.dump());
+    }
+    let changes = optimize::run(ir, req.root_signature, &mut plan, passes)?;
+    if let Some(d) = dumps {
+        d.1.push_str(&ir.dump());
+    }
+    Ok((plan, changes))
 }
 
 #[cfg(test)]

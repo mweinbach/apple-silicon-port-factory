@@ -5,7 +5,7 @@ use crate::signature::{read_signature, SignatureKind as Kind, SignatureParameter
 use crate::{CompiledShader, ShaderProducer, StageInfo};
 use dxbc::{Container, ProgramKind as Stage};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub inputs: u32,
     pub outputs: u32,
@@ -13,6 +13,8 @@ pub struct Link {
     pub topology: u32,
     stride: u32,
     patch_bytes: u32,
+    geometry: bool,
+    attributes: Vec<String>,
 }
 
 fn stage(bytes: &[u8], expected: Stage) -> Result<Container<'_>> {
@@ -137,6 +139,9 @@ pub fn check_link(
         return Err(invalid(format!("incompatible tessellation domains or control point counts (HS {inputs}->{outputs} domain {domain}, DS {count} domain {ds_domain})")));
     }
     mesh_entry(topology)?;
+    if (domain == 1 && topology > 2) || (domain != 1 && topology == 2) {
+        return Err(invalid("incompatible tessellation domain and topology"));
+    }
     let points = signature(&hs, Kind::Output)?;
     let patch = signature(&hs, Kind::PatchConstant)?;
     connect(
@@ -181,6 +186,12 @@ pub fn check_link(
         topology,
         stride: size(&points)?,
         patch_bytes: size(&patch)?,
+        geometry: gs.is_some(),
+        attributes: signature(&vs, Kind::Input)?
+            .iter()
+            .filter(|p| p.system_value_type == 0)
+            .map(|p| format!("{}{}", p.semantic_name, p.semantic_index))
+            .collect(),
     })
 }
 
@@ -197,6 +208,10 @@ impl Link {
         let check = |s: &CompiledShader, stage, name: &str| {
             let r = &s.reflection;
             if s.producer != ShaderProducer::NativeDxil
+                || !matches!(
+                    s.native_bindings,
+                    Some(crate::native::NativeBindings::Dxil(_))
+                )
                 || s.stage != stage
                 || r.stage != stage
                 || s.function_name != name
@@ -212,14 +227,31 @@ impl Link {
         check(vs, ShaderStage::Vertex, VERTEX_ENTRY)?;
         check(hs, ShaderStage::Hull, OBJECT_ENTRY)?;
         check(ds, ShaderStage::Domain, DOMAIN_ENTRY)?;
-        if !matches!(
-            vs.reflection.info,
-            StageInfo::Vertex {
-                vertex_output_size_in_bytes: 512,
-                ..
-            }
-        ) {
+        if gs.is_some() != self.geometry {
+            return Err(invalid("missing or unexpected linked geometry stage"));
+        }
+        let StageInfo::Vertex {
+            vertex_output_size_in_bytes: 512,
+            needs_draw_params: true,
+            inputs,
+            ..
+        } = &vs.reflection.info
+        else {
             return Err(invalid("linked vertex register ABI"));
+        };
+        if inputs.len() != self.attributes.len()
+            || inputs.iter().enumerate().any(|(i, a)| {
+                usize::from(a.attribute_index) != i
+                    || inputs[..i]
+                        .iter()
+                        .any(|b| b.name.eq_ignore_ascii_case(&a.name))
+                    || !self
+                        .attributes
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&a.name))
+            })
+        {
+            return Err(invalid("linked vertex input reflection"));
         }
         if !matches!(hs.reflection.info, StageInfo::Hull {
             input_control_point_count, output_control_point_count, tessellator_domain, tessellator_output_primitive,
@@ -247,7 +279,7 @@ impl Link {
             ));
         }
         if let Some(g) = gs {
-            check(g, ShaderStage::Geometry, "port_geometry")?;
+            check(g, ShaderStage::Geometry, GEOMETRY_ENTRY)?;
             if !matches!(g.reflection.info,StageInfo::Geometry {input_primitive,instance_count:1..=32,max_input_primitives_per_mesh_threadgroup:1,..}
                 if input_primitive==self.topology.min(3))
             {

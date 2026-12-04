@@ -2,6 +2,7 @@
 //! before either result is written (including masked self moves and imul).
 use super::ir::{Condition, Dest, Jump, Op, Program};
 use super::operand::{Index, Local, Modifier, Operand, Reg};
+use super::registers::Source;
 use super::resource_msl;
 use super::signature::suffix;
 use super::stage::Stage;
@@ -36,10 +37,7 @@ fn index(i: Index) -> String {
     }
 }
 
-/// Return the selected vector's bit pattern. Float move modifiers affect
-/// only the sign bit, including on NaNs and subnormal values. Integer negate
-/// is modulo 2^32, even for INT_MIN.
-pub(super) fn bits(a: Operand, float_modifier: bool) -> String {
+fn selected(a: Operand) -> String {
     let mut v = match a.reg {
         Reg::Local(local) => local.name(),
         Reg::Literal(v) => literal(v),
@@ -48,14 +46,33 @@ pub(super) fn bits(a: Operand, float_modifier: bool) -> String {
         _ => unreachable!("validated source"),
     };
     v.push_str(&swizzle(a.lanes().expect("validated source swizzle")));
-    match (a.modifier, float_modifier) {
-        (Modifier::None, _) => v,
-        (Modifier::Neg, true) => format!("({v} ^ 0x80000000u)"),
-        (Modifier::Abs, true) => format!("({v} & 0x7fffffffu)"),
-        (Modifier::AbsNeg, true) => format!("({v} | 0x80000000u)"),
-        (Modifier::Neg, false) => format!("(0u - {v})"),
-        (Modifier::Abs, false) => format!("abs(as_type<int4>({v}))"),
-        (Modifier::AbsNeg, false) => format!("(0u - abs(as_type<int4>({v})))"),
+    v
+}
+
+// Float modifiers affect only the sign bit, including on NaNs, signed zero
+// and packed half values passed to f16tof32.
+fn float_bits(a: Operand, sign: u32) -> String {
+    let v = selected(a);
+    match a.modifier {
+        Modifier::None => v,
+        Modifier::Neg => format!("({v} ^ {sign:#x}u)"),
+        Modifier::Abs => format!("({v} & {:#x}u)", !sign),
+        Modifier::AbsNeg => format!("({v} | {sign:#x}u)"),
+    }
+}
+
+/// Return the selected vector's bit pattern. Integer negate is modulo
+/// 2^32, even for INT_MIN.
+pub(super) fn bits(a: Operand, float_modifier: bool) -> String {
+    if float_modifier {
+        return float_bits(a, 0x80000000);
+    }
+    let v = selected(a);
+    match a.modifier {
+        Modifier::None => v,
+        Modifier::Neg => format!("(0u - {v})"),
+        Modifier::Abs => format!("abs(as_type<int4>({v}))"),
+        Modifier::AbsNeg => format!("(0u - abs(as_type<int4>({v})))"),
     }
 }
 
@@ -79,7 +96,42 @@ pub(super) fn generate(
     opts: &CompileOptions,
 ) -> Result<Translation, Error> {
     let stage = Stage::build(&p, entry, opts, !bindings.is_empty())?;
-    let mut msl = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
+    let code = body(&p, &bindings, &stage.init, &stage.finish, "", "")?;
+    let mut msl = String::from("#include <metal_stdlib>\n");
+    msl.push_str(&code.prelude);
+    msl.push_str(&stage.header);
+    msl.push_str(&code.body);
+    msl.push_str("}\n");
+    Ok(Translation {
+        msl,
+        optimizations: p.optimizations,
+        reflection: ShaderReflection {
+            stage: p.stage,
+            function_name: entry.into(),
+            info: stage.info,
+            resources: bindings.iter().map(Binding::reflect).collect(),
+            needs_function_constants: false,
+            function_constants: vec![],
+            json: String::new(),
+        },
+        bindings,
+        inputs: p.inputs,
+        outputs: p.outputs,
+    })
+}
+
+pub(super) fn body(
+    p: &Program,
+    bindings: &[Binding],
+    input_init: &str,
+    on_return: &str,
+    on_emit: &str,
+    on_cut: &str,
+) -> Result<Source, Error> {
+    if on_return.trim().is_empty() {
+        return Err(Error::Invalid("missing return hook".into()));
+    }
+    let mut msl = String::from("using namespace metal;\n");
     msl.push_str(include_str!("math.metal"));
     if !p.immediate.is_empty() {
         msl.push_str("constant uint4 pf_icb[] = {\n");
@@ -94,19 +146,26 @@ pub(super) fn generate(
         .unwrap();
     }
     let mut init = String::new();
-    resource_msl::declarations(&bindings, &mut msl, &mut init);
-    msl.push_str(&stage.header);
-    msl.push_str(&init);
+    resource_msl::declarations(bindings, &mut msl, &mut init);
+    let prelude = msl;
+    let mut msl = init;
     for (&id, g) in &p.shared {
         let ty = if g.atomic { "atomic_uint" } else { "uint" };
         writeln!(msl, "  threadgroup {ty} g{id}[{}];", g.bytes / 4).unwrap();
     }
     for local in p.locals.keys() {
-        if matches!(local, Local::Temp(_) | Local::Input(_) | Local::Output(_) | Local::Depth) {
+        if matches!(local, Local::Input(_)) && p.stage == crate::ShaderStage::Geometry {
+            writeln!(msl, "  uint4 {}[{}] = {{}};", local.name(), p.geometry.info.input_vertices).unwrap();
+        } else if matches!(
+            local,
+            Local::Temp(_) | Local::ConstantValue(..) | Local::Input(_) | Local::Output(_) | Local::Depth
+        ) {
             writeln!(msl, "  uint4 {} = uint4(0);", local.name()).unwrap();
         }
     }
-    msl.push_str(&stage.init);
+    msl.push_str(input_init);
+    msl.push('\n');
+    let finish = format!("{{ {on_return} }}");
     let mut indent = 1;
     for step in &p.code {
         if matches!(step.op, Op::Else | Op::End) {
@@ -120,6 +179,7 @@ pub(super) fn generate(
                     let v = match ty {
                         Scalar::Float => float(a),
                         Scalar::Int => format!("as_type<int4>({})", bits(a, false)),
+                        Scalar::Uint if *op == super::alu::Alu::F16to32 => float_bits(a, 0x8000),
                         Scalar::Uint => bits(a, op.move_bits(i)),
                     };
                     writeln!(s, "const auto {} = {v};", b"abcd"[i] as char).unwrap();
@@ -138,7 +198,7 @@ pub(super) fn generate(
             }
             Op::Memory(m) => {
                 s.push_str("{\n");
-                resource_msl::emit(&p, &bindings, m, &mut s).map_err(|e| e.at(step.word, step.opcode))?;
+                resource_msl::emit(p, bindings, m, &mut s).map_err(|e| e.at(step.word, step.opcode))?;
                 s.push('}');
             }
             Op::If(c) => write!(s, "if ({}) {{", test(c)).unwrap(),
@@ -149,6 +209,17 @@ pub(super) fn generate(
             Op::Case(None) => s.push_str("default: ;"),
             Op::End => s.push('}'),
             Op::GroupBarrier => s.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);"),
+            Op::Stream { emit, cut } => {
+                for (active, kind, hook) in [(*emit, "emit", on_emit), (*cut, "cut", on_cut)] {
+                    if active {
+                        if hook.trim().is_empty() {
+                            return Err(Error::Unsupported(format!("geometry body needs {kind} hook"))
+                                .at(step.word, step.opcode));
+                        }
+                        writeln!(s, "{{ {hook} }}").unwrap();
+                    }
+                }
+            }
             Op::Jump(j, c) => {
                 if let Some(c) = c {
                     write!(s, "if ({}) ", test(c)).unwrap();
@@ -156,7 +227,7 @@ pub(super) fn generate(
                 s.push_str(match j {
                     Jump::Break => "break;",
                     Jump::Continue => "continue;",
-                    Jump::Return => &stage.finish,
+                    Jump::Return => &finish,
                     Jump::Discard => "discard_fragment();",
                 });
             }
@@ -172,20 +243,5 @@ pub(super) fn generate(
             indent += 1;
         }
     }
-    msl.push_str("}\n");
-    Ok(Translation {
-        msl,
-        reflection: ShaderReflection {
-            stage: p.stage,
-            function_name: entry.into(),
-            info: stage.info,
-            resources: bindings.iter().map(Binding::reflect).collect(),
-            needs_function_constants: false,
-            function_constants: vec![],
-            json: String::new(),
-        },
-        bindings,
-        inputs: p.inputs,
-        outputs: p.outputs,
-    })
+    Ok(Source { prelude, body: msl })
 }

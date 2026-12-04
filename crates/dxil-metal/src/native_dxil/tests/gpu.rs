@@ -9,9 +9,14 @@ use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
+mod images;
+mod numeric;
 
 mod tessellation;
+mod atomics;
+mod memory_cases;
 mod storage;
+mod waves;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;
@@ -133,7 +138,10 @@ impl Gpu {
     fn kernels(&self, dxil: &[u8], rs: &RootSignature, reference: bool) -> Vec<Kernel> {
         let opts = CompileOptions::default();
         let req = CompileRequest::new(dxil, Some(rs), &opts);
-        let mut kernels = vec![self.native(&translate(&req).unwrap())];
+        let mut kernels = vec![
+            self.native(&translate_unoptimized(&req).unwrap()),
+            self.native(&translate(&req).unwrap()),
+        ];
         if reference {
             kernels.push(self.reference(&req));
         }
@@ -360,9 +368,24 @@ fn control(g: &Gpu, reference: bool) {
 
 fn run(reference: bool) {
     let g = Gpu::new();
+    // The public entry name is looked up in the library exactly, including
+    // names that would be keywords if used as MSL source identifiers.
+    let opts = CompileOptions {
+        metal_function_name: Some("kernel".into()),
+        ..Default::default()
+    };
+    let rs = control_root();
+    let t = translate(&CompileRequest::new(CONTROL, Some(&rs), &opts)).unwrap();
+    assert_eq!(t.reflection.function_name, "kernel");
+    g.native(&t);
     samplers(&g, reference);
     control(&g, reference);
     texels(&g, reference);
+    images::layers(&g, reference);
+    images::cubes(&g, reference);
+    numeric::run(&g, reference);
+    guarded(&g, reference);
+    paths(&g, reference);
 }
 
 #[test]
@@ -484,5 +507,239 @@ fn texels(g: &Gpu, reference: bool) {
                 "UAV read after write, dimensions, null={null}"
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "requires PORT_NATIVE_DXIL_MANIFEST and a physical Metal 4 device"]
+fn compile_manifest() {
+    let g = Gpu::new();
+    super::corpus::replay(|t| {
+        objc2::rc::autoreleasepool(|_| {
+            let k = g.native(t);
+            let count = k.threads.into_iter().product::<u32>();
+            assert!(count as usize <= k.pso.maxTotalThreadsPerThreadgroup());
+        })
+    });
+}
+
+/// The caller supplies a trusted original kernel whose documented contract
+/// copies one color texel per XY invocation. No lookup by shader identity
+/// occurs in the compiler. Use the actual recipe root and original bytecode.
+fn captured_copy(reference: bool) {
+    use crate::pso_manifest::{PortablePsoManifest, PsoRecipe};
+    use std::collections::BTreeMap;
+    let manifest = PortablePsoManifest::load(
+        std::env::var_os("PORT_NATIVE_DXIL_MANIFEST").expect("portable recipe directory"),
+    )
+    .unwrap();
+    let hash = u128::from_str_radix(
+        &std::env::var("PORT_NATIVE_DXIL_COPY").expect("original copy shader blob hash"),
+        16,
+    )
+    .unwrap();
+    let roots = manifest
+        .entries
+        .iter()
+        .filter_map(|e| match e.recipe {
+            PsoRecipe::Compute {
+                cs_hash, rs_hash, ..
+            } if cs_hash == hash => Some(rs_hash),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        roots.len(),
+        1,
+        "expected a unique original shader/root pair"
+    );
+    let bytes = manifest.read_blob(hash).unwrap();
+    let blob = manifest.read_blob(*roots.first().unwrap()).unwrap();
+    let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&blob).unwrap());
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(&bytes, Some(&rs), &opts)).unwrap();
+    let [src, dst] = t.access.as_slice() else {
+        panic!("expected one SRV and one UAV")
+    };
+    assert_eq!((src.class, dst.class), (Class::Srv, Class::Uav));
+    assert!(src.texel_load && !src.sampled && !src.write && dst.write && !dst.read);
+    assert_eq!(src.kind, dst.kind);
+    let format = match src.kind {
+        ResourceKind::Texture2d { component: 9 } => MTLPixelFormat::RGBA32Float,
+        ResourceKind::Texture2d { component: 4 } => MTLPixelFormat::RGBA32Sint,
+        ResourceKind::Texture2d { component: 5 } => MTLPixelFormat::RGBA32Uint,
+        _ => panic!("expected an ordinary 32-bit color texture pair"),
+    };
+    let g = Gpu::new();
+    for k in g.kernels(&bytes, &rs, reference) {
+        let [x, y, z] = k.threads;
+        assert_eq!(z, 1);
+        let (w, h) = ((2 * x + 1) as usize, (3 * y + 1) as usize);
+        let input = g.texture(format, w, h, MTLTextureUsage::ShaderRead);
+        let output = g.texture(format, w, h, MTLTextureUsage::ShaderWrite);
+        let data: Vec<u32> = (0..w * h * 4)
+            .map(|i| ((i as f32 - 121.) / 16.).to_bits())
+            .collect();
+        let mut expected = vec![0xcdcdcdcd; data.len()];
+        upload(&input, &data);
+        upload(&output, &expected);
+        for j in 0..h - 1 {
+            let row = j * w * 4..(j * w + w - 1) * 4;
+            expected[row.clone()].copy_from_slice(&data[row]);
+        }
+        let mut tables = BTreeMap::<u32, Vec<Slot>>::new();
+        for (r, tex) in [(src, &input), (dst, &output)] {
+            let Binding::Table { offset, index } = r.binding else {
+                panic!("table required")
+            };
+            assert!(index < 65536);
+            let slot = Slot::texture(rid(tex.gpuResourceID()), 0., 0);
+            r.check_descriptor(&slot).unwrap();
+            let slots = tables.entry(offset).or_default();
+            slots.resize(slots.len().max(index as usize + 1), Slot::NULL);
+            assert_eq!(
+                std::mem::replace(&mut slots[index as usize], slot),
+                Slot::NULL
+            );
+        }
+        let l = rs.layout();
+        let mut root = l.new_argument_buffer();
+        let mut buffers = vec![];
+        for (offset, slots) in tables {
+            let p = l
+                .parameters
+                .iter()
+                .position(|p| p.offset == offset)
+                .unwrap();
+            let b = g.table(&slots);
+            root.set_descriptor_table(l, p, b.gpuAddress());
+            buffers.push(b);
+        }
+        g.dispatch(
+            &k,
+            &root.bytes,
+            &buffers.iter().collect::<Vec<_>>(),
+            &[&input, &output],
+            [2, 3, 1],
+        );
+        assert_eq!(
+            read_texture(&output),
+            expected,
+            "full destination and guard row/column"
+        );
+        assert_eq!(read_texture(&input), data, "unchanged source");
+        eprintln!(
+            "copy {hash:032x}, {} texels plus guards, reference={}",
+            (w - 1) * (h - 1),
+            k.reference
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a trusted PORT_NATIVE_DXIL_COPY, its manifest and Metal 4"]
+fn copy_from_manifest() {
+    captured_copy(false);
+}
+
+#[test]
+#[ignore = "requires a trusted PORT_NATIVE_DXIL_COPY, its manifest, Metal 4 and the reference converter"]
+fn compare_copy_from_manifest() {
+    captured_copy(true);
+}
+
+fn guarded(g: &Gpu, reference: bool) {
+    let rs = guard_root();
+    let l = rs.layout();
+    let words = [0, 3, 6, 1, 0, 7, 2, 0];
+    let src = g.buffer(&bytes(&words));
+    for k in g.kernels(GUARD, &rs, reference) {
+        for (read_count, write_count) in [(8, 16), (5, 13), (0, 16), (8, 0)] {
+            // The compatibility producer was built with default unchecked
+            // buffer options. Only submit in-view accesses on that path.
+            if k.reference && (read_count, write_count) != (8, 16) {
+                continue;
+            }
+            let out = g.buffer(&[0xcd; 18 * 4]);
+            let slot = |b: &Buffer, n: usize| {
+                if n == 0 {
+                    Slot::NULL
+                } else {
+                    Slot::buffer(b.gpuAddress(), (n * 4) as u64)
+                }
+            };
+            let table = g.table(&[slot(&src, read_count), slot(&out, write_count)]);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&src, &out, &table], &[], [1, 1, 1]);
+            let load = |i: usize| words[..read_count].get(i).copied().unwrap_or(0);
+            let mut expected = [0xcdcdcdcd; 18];
+            for lane in 0..8 {
+                let key = load(lane);
+                if 2 * lane < write_count {
+                    expected[2 * lane] = u32::from(key != 0);
+                }
+                if key != 0 && lane % 2 != 0 && 2 * lane + 1 < write_count {
+                    expected[2 * lane + 1] = load(key as usize).pow(2);
+                }
+            }
+            assert_eq!(
+                read(&out),
+                expected,
+                "view words {read_count}/{write_count}"
+            );
+        }
+    }
+}
+
+fn paths(g: &Gpu, reference: bool) {
+    fn oracle(lane: u32, mut x: u32) -> u32 {
+        for i in 0..(lane & 7) {
+            let mut j = 0;
+            while j < (x & 7) {
+                match (x >> 8) & 3 {
+                    0 => x = x.wrapping_mul(13).wrapping_add(i),
+                    1 => x ^= j * 0x8888 + 75,
+                    2 => {
+                        x = x.wrapping_mul(29).wrapping_sub(j);
+                        j += 1;
+                        continue;
+                    }
+                    _ => return x ^ 0x5afed029,
+                }
+                if x & 64 != 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if x & 16 != 0 {
+                break;
+            }
+            x = (x << 3) ^ i;
+        }
+        x
+    }
+    let rs = guard_root();
+    let l = rs.layout();
+    let data: Vec<_> = (0..4096u32)
+        .map(|i| i.wrapping_mul(0x9e3779b9) ^ (i >> 4))
+        .collect();
+    let src = g.buffer(&bytes(&data));
+    let mut expected: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| oracle(i as u32, x))
+        .collect();
+    expected.extend([0xcdcdcdcd; 4]);
+    for k in g.kernels(PATHS, &rs, reference) {
+        let dst = g.buffer(&vec![0xcd; expected.len() * 4]);
+        let table = g.table(&[
+            Slot::buffer(src.gpuAddress(), src.length() as u64),
+            Slot::buffer(dst.gpuAddress(), dst.length() as u64),
+        ]);
+        let mut root = l.new_argument_buffer();
+        root.set_descriptor_table(l, 0, table.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&src, &dst, &table], &[], [512, 1, 1]);
+        assert_eq!(read(&dst), expected);
     }
 }

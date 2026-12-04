@@ -34,7 +34,7 @@ impl Field {
             Semantic::Target => format!("color({})", self.index),
             Semantic::Depth(mode) => format!("depth({mode})"),
             Semantic::Coverage => "sample_mask".into(),
-            _ => unreachable!("system inputs are function arguments"),
+            _ => return Err(unsupported(format!("{} is a system argument", self.name))),
         };
         Ok(format!(
             "  {scalar}{width} {} [[{attribute}]];\n",
@@ -111,6 +111,9 @@ impl Interface {
             if needed {
                 args.push(declaration.into());
             }
+        }
+        if let Some(params) = super::super::wave::parameters(ir).strip_prefix(", ") {
+            args.push(params.into());
         }
         let result = if self.outputs.is_empty() {
             "void"

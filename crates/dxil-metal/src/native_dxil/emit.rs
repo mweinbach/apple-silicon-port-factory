@@ -4,11 +4,12 @@ use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     invalid,
     ir::*,
-    unsupported, Result,
+    unsupported, wave, Result,
 };
 use std::fmt::Write;
 
 mod flow;
+pub(super) use flow::joins;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -28,19 +29,41 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 }
 "#;
 
-pub(super) fn preamble() -> String {
+fn common_preamble() -> String {
     let mut s = String::from(HEADER);
     s.push_str(super::math::HELPERS);
+    s.push_str(super::memory::atomic::HELPERS);
     s
 }
 
+/// Includes helpers for linked stages whose plans may differ.
+pub(super) fn preamble() -> String {
+    let mut s = common_preamble();
+    s.push_str(super::typed_buffer::preamble());
+    s
+}
+
+pub(super) fn preamble_for(plan: &Plan) -> String {
+    if plan.access.iter().any(|r| matches!(r.kind, Kind::TypedBuffer { .. })) {
+        preamble()
+    } else {
+        common_preamble()
+    }
+}
+
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
-    let mut s = preamble();
+    let mut s = preamble_for(plan);
+    super::ray_query::preamble(&mut s, ir);
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT).unwrap();
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    writeln!(s, "kernel void pf_compute_impl(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+        crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::compute_parameters(ir), wave::parameters(ir)).unwrap();
+    wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
     Ok(s)
@@ -55,14 +78,23 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    // Linked stages can have their own semantic verifier. Never omit an
+    // undefined edge copy without the same proof on the final graph.
+    super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
     super::memory::declarations(s, ir, &plan.memory);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
         for i in &b.code {
             if let Some(id) = i.result {
+                if plan.load_lanes.get(&id) == Some(&0) {
+                    continue;
+                }
                 let ty = ir.ty(id)?;
-                if ty != Ty::Handle {
+                if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
+                    writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
+                    writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
             }
@@ -70,17 +102,27 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
         }
         blocks.push(text);
     }
-    flow::write(s, ir, &blocks, exit)
+    let flow = flow::write(s, ir, &blocks, exit)?;
+    if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
+        return Err(unsupported(
+            "group synchronization requires structured control flow",
+        ));
+    }
+    if flow == ControlFlow::BlockSelector {
+        wave::reject_selector(ir)?;
+    }
+    Ok(flow)
 }
 
 pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
         Ty::Pointer { .. } => "uint",
+        Ty::CompareExchange => "uint2",
         UINT => "uint",
         FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
-        Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions => "uint4",
+        Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
         _ => return Err(unsupported(format!("MSL value type {ty:?}"))),
     })
 }
@@ -167,9 +209,10 @@ fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
 fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
     Ok(match code {
         0 => format!("(({x} & 1u) != 0u)"),
-        1 | 3 => format!("uint({x})"),
+        1 => format!("uint({x})"),
         2 => format!("(0u - uint({x}))"),
-        4 => format!("as_type<uint>(int({x}))"),
+        3 => format!("pf_ftou({x})"),
+        4 => format!("pf_ftoi({x})"),
         5 => format!("float({x})"),
         6 => format!("float(as_type<int>({x}))"),
         11 => format!("as_type<{}>({x})", msl_type(ty)?),
@@ -217,11 +260,8 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
+        Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
-        Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
-            let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
-            super::math::expression(opcode, &args)?
-        }
         Op::Dx {
             opcode: op @ (4 | 5 | 97..=100 | 108),
             ..
@@ -237,8 +277,25 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
                 .unwrap()
                 .instruction(s, ir, i, opcode);
         }
+        Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
+        }
+        Op::Dx {
+            opcode: op @ (78 | 79),
+            ..
+        } => {
+            return super::memory::atomic::emit(s, ir, i, op, resource(0));
+        }
+        Op::Dx {
+            opcode: op @ (80 | 244 | 245),
+            ..
+        } => {
+            return super::memory::barrier::emit(s, ir, i, op);
+        }
+        Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
+            let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
+            super::math::expression(opcode, &args)?
         }
         Op::Dx {
             opcode: 93..=95, ..
@@ -254,12 +311,23 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         }
         Op::Dx { opcode: 96, .. } => "local_index".into(),
         Op::Dx {
-            opcode: op @ (59 | 68 | 69 | 139 | 140),
+            opcode: op @ (68 | 69 | 72),
+            ..
+        } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
+            return super::typed_buffer::emit(s, ir, i, op, resource(0));
+        }
+        Op::Dx {
+            opcode: 59 | 68 | 69 | 139 | 140,
             ..
         } => {
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             buffer(s, r)?;
+            let prefix = if super::memory::atomic::may_alias(plan, r) {
+                "pf_atomic"
+            } else {
+                "pf"
+            };
             let base = match r.kind {
                 Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
                 Kind::Raw => format!("ulong({})", v(1)?),
@@ -270,7 +338,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             };
             writeln!(s, "    ulong base = {base};").unwrap();
             if let Some(id) = i.result {
-                let mask = if op == 139 { ir.uint(a[3])? } else { 15 };
+                let mask = *plan
+                    .load_lanes
+                    .get(&id)
+                    .ok_or_else(|| invalid("missing verified load lanes"))?;
                 for j in 0..4 {
                     if mask & (1 << j) != 0 {
                         let component =
@@ -281,7 +352,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
                             };
                         writeln!(
                             s,
-                            "    v{id}[{j}] = as_type<{component}>(pf_load(p, size, base + {}ul));",
+                            "    v{id}[{j}] = as_type<{component}>({prefix}_load(p, size, base + {}ul));",
                             j * 4
                         )
                         .unwrap();
@@ -293,7 +364,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
                     if mask & (1 << j) != 0 {
                         writeln!(
                             s,
-                            "    pf_store(p, size, base + {}ul, as_type<uint>({}));",
+                            "    {prefix}_store(p, size, base + {}ul, as_type<uint>({}));",
                             j * 4,
                             v(3 + j)?
                         )
@@ -305,9 +376,12 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             return Ok(());
         }
         Op::Dx {
-            opcode: op @ (62 | 66 | 67 | 72),
+            opcode: op @ (62 | 66 | 67 | 72 | 73),
             ..
         } => return super::texture::emit(s, ir, plan, i, op),
+        Op::Dx { opcode, .. } if super::ray_query::is_opcode(opcode) => {
+            return super::ray_query::emit(s, ir, plan, i, opcode)
+        }
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),
     };
     writeln!(

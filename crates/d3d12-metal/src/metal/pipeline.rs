@@ -36,8 +36,9 @@ pub use dxil_hk::{
     DxilHkDetail, DxilSrvRangeHk, HandleKindProfile,
 };
 pub use graphics::{
+    preflight_native_geometry, GeometryRequests, NativeGeometry,
     depth_stencil_state, infer_vertex_input_format, preflight_native_fragment, preflight_native_graphics,
-    preflight_native_tessellation,
+    preflight_native_tessellation, NativeTessellation, TessellationRequests,
     vertex_buffer_index, GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeFragment, NativeGraphicsError,
     TessellationEmulation, MAX_VERTEX_SLOTS,
 };
@@ -61,6 +62,7 @@ pub(crate) use slot_plan::{
     StageSlotPlans, TableRunSnap, MAX_STAGE_TRACKED_PARAMS,
 };
 pub use reflection::{
+    declarations_cover_native_bindings,
     metallib_res_desc_heap_unused, metallib_uses_rov_uniform, msc_resource_usages,
     msc_stage_may_read_cbv_from_reflection,
     msc_used_resources, shader_uses_uav, shader_writes_buf_uav, shader_writes_uav,
@@ -72,6 +74,24 @@ pub use reflection::{
 pub type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
 pub type MtlComputePipeline = ProtocolObject<dyn MTLComputePipelineState>;
 pub type MtlRenderPipeline = ProtocolObject<dyn MTLRenderPipelineState>;
+
+/// Reconstruct a portable pixel request without opening a device. Use the same
+/// capabilities as native graphics preflight. Live creation checks the device.
+pub fn portable_pixel_options(
+    blend: &crate::state::BlendDesc,
+    formats: &[u32],
+    samples: u32,
+    mask: u32,
+) -> Result<CompileOptions, String> {
+    let (state, _, _) = graphics::resolve_render_targets_and_blend_with(
+        blend,
+        formats,
+        samples,
+        true,
+        |n| n.is_power_of_two() && n <= 32,
+    )?;
+    Ok(pixel_options(&state, formats, samples, mask))
+}
 
 struct Cache(PipelineCache);
 unsafe impl Send for Cache {}

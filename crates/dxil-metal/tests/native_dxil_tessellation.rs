@@ -98,9 +98,38 @@ fn separate_definitions_and_link_abi() {
              if (tessellator_domain,input_control_point_count)==(domain,n))
         );
     }
-    assert!(translate(GS).unwrap().msl.contains(tess::GEOMETRY_ENTRY));
+    let gs = translate(GS).unwrap();
+    assert_eq!(gs.reflection.function_name, tess::GEOMETRY_ENTRY);
+    assert!(gs.msl.contains(tess::GEOMETRY_ENTRY));
     assert!(translate(include_bytes!("fixtures/entry_hull_v2.hs.dxil")).is_ok());
     assert!(translate(include_bytes!("fixtures/entry_hull_passthrough.hs.dxil")).is_ok());
+}
+
+#[test]
+fn optimization_and_inspection_cover_both_functions() {
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(VS).unwrap());
+    let opts = tess::stage_options(ShaderStage::Hull);
+    let req = CompileRequest::new(LINE_HS, Some(&root), &opts).stage(ShaderStage::Hull);
+    let before = native_dxil::inspect(&req, native_dxil::Passes::NONE).unwrap();
+    let after = native_dxil::inspect(&req, native_dxil::Passes::default()).unwrap();
+    assert_eq!(before.input_ir, before.output_ir);
+    assert_eq!(before.input_ir, after.input_ir);
+    assert!(before.translation.optimizations.is_empty());
+    assert_eq!(before.translation.reflection, after.translation.reflection);
+    assert_eq!(after.translation, translate(LINE_HS).unwrap());
+    let StageInfo::Hull {
+        patch_constant_function,
+        ..
+    } = &after.translation.reflection.info
+    else {
+        panic!()
+    };
+    for dump in [&after.input_ir, &after.output_ir] {
+        let entries: Vec<_> = dump.lines().filter(|s| s.starts_with("entry ")).collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].contains(&after.translation.source_entry));
+        assert!(entries[1].starts_with(&format!("entry {patch_constant_function:?} ")));
+    }
 }
 
 fn replace_word(bytes: &[u8], tag: [u8; 4], offset: usize, value: u32) -> Vec<u8> {

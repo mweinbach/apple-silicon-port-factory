@@ -1,6 +1,5 @@
 // RuntimeDrawInfo and RuntimeDrawParams use the same binding points as the
-// reference path. The native encoder dispatches one group per complete input
-// primitive per draw instance. Its gsInstances comes from GS reflection.
+// reference path. Each object processes one patch or a batch of its GS work.
 struct PFDrawInfo {
     ushort indexType;
     uchar topology, vertices;

@@ -175,6 +175,32 @@ fn system_values_are_builtins_and_integer_varyings_are_flat() {
 }
 
 #[test]
+fn sparse_targets_depth_and_discard_have_native_reflection() {
+    let mut b = vec![];
+    inst(&mut b, 101, &[0x1020f2, 0]);
+    inst(&mut b, 101, &[0x102012, 3]);
+    inst(&mut b, 101, &[0xc001]);
+    inst(&mut b, 13, &[0x4001, 1]);
+    inst(&mut b, 54, &[0x1020f2, 0, 0x4001, 0]);
+    inst(&mut b, 54, &[0x102012, 3, 0x4001, 9]);
+    inst(&mut b, 54, &[0xc001, 0x4001, 0x3f000000]);
+    inst(&mut b, 62, &[]);
+    let outputs = [COLOR, ("SV_Target", 3, 64, 1, 3, 1, 14), ("SV_Depth", 0, 65, 3, u32::MAX, 1, 14)];
+    let bytes = shader(0x50, &[], &outputs, &b);
+    let mut opts = CompileOptions { int_rt_mask: 8, sample_mask: Some(5), ..Default::default() };
+    let t = translate(&CompileRequest::new(&bytes, None, &opts)).unwrap();
+    assert_eq!(t.reflection.info, StageInfo::Fragment { num_render_targets: 2, rt_index_int: 8, discards: true });
+    for attr in ["color(0)", "color(3)", "depth(any)", "sample_mask"] {
+        assert!(t.msl.contains(&format!("[[{attr}]]")));
+    }
+    assert!(t.msl.contains("discard_fragment()"));
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    gpu::check_source(&t);
+    opts.int_rt_mask = 9;
+    assert!(translate(&CompileRequest::new(&bytes, None, &opts)).unwrap_err().is_unsupported());
+}
+
+#[test]
 fn corrupted_containers_cannot_request_reference_fallback() {
     let mut stale = guest_vs();
     stale[4] ^= 1;
@@ -190,6 +216,30 @@ fn corrupted_containers_cannot_request_reference_fallback() {
     // A well-framed unsupported opcode must not hide truncation at the end.
     let bad = shader(0x50050, &[], &[], &[0x010040be, 0x0400009b]);
     assert!(!run(&bad, None).unwrap_err().is_unsupported());
+    let opts = CompileOptions { stage_in_mode: StageInMode::SeparateFunction, ..Default::default() };
+    assert!(!translate(&CompileRequest::new(&bad, None, &opts)).unwrap_err().is_unsupported());
+    for reserved in [107, 112, 209, 218, 235, 0x7ff] {
+        let bad = shader(0x50050, &[], &[], &[0x010040be, 0x01000000 | reserved, 0x0100003e]);
+        let error = run(&bad, None).unwrap_err();
+        assert!(!error.is_unsupported());
+        assert!(error.to_string().contains("reserved opcode"));
+    }
+}
+
+#[test]
+fn invalid_relative_index_is_never_a_reference_candidate() {
+    // cb0[thread_id.x] is malformed. SM5 requires first copying the ID
+    // into a temporary, as in the grouped workload.
+    let mut b = vec![];
+    inst(&mut b, 0x859, &[0x208e46, 0, 8]);
+    inst(&mut b, 95, &[0x22012]);
+    inst(&mut b, 104, &[1]);
+    inst(&mut b, 155, &[8, 1, 1]);
+    inst(&mut b, 54, &[0x100012, 0, 0x420801a, 0, 0x2200a]);
+    inst(&mut b, 62, &[]);
+    let error = run(&shader(0x50050, &[], &[], &b), None).unwrap_err();
+    assert!(!error.is_unsupported());
+    assert!(error.to_string().contains("relative index must use a temporary"));
 }
 
 #[test]
@@ -214,4 +264,159 @@ fn switch_scope_and_exit_validation() {
     for malformed in [&duplicate[..], &bad_continue[..], &good[..11], &good[3..], &good[11..]] {
         assert!(!cs(malformed).unwrap_err().is_unsupported());
     }
+}
+
+#[test]
+fn shared_signature_tables_retain_high_bits_and_check_precision() {
+    let vs = guest_vs();
+    let c = dxbc::Container::parse(&vs).unwrap();
+    let mut input = words(&[1, 8, 0, 40, 0, 0, 3, 0, 0xf00f, 0]);
+    input.extend_from_slice(b"POSITION\0\0\0\0");
+    // Output signature with a stream word but no precision word.
+    let mut output = words(&[1, 8, 0, 36, 0, 1, 3, 0, 0xf00f]);
+    output.extend_from_slice(b"SV_Position\0");
+    let build =
+        |i: &[u8]| dxbc::build_container(&[(*b"ISG1", i), (*b"OSG5", &output), (*b"SHEX", c.part(*b"SHEX").unwrap())]);
+    let t = run(&build(&input), None).unwrap();
+    assert_eq!(t.inputs[0].read_write_mask, 0xf0);
+    assert_eq!(t.outputs[0].read_write_mask, 0xf0);
+    input[36] = 1;
+    assert!(run(&build(&input), None).unwrap_err().is_unsupported());
+    input[12] = 255;
+    assert!(!run(&build(&input), None).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn grouped_access_facts_come_from_instructions() {
+    let t = run(&grouped(), Some(&compute_root())).unwrap();
+    assert_eq!(t.reflection.threadgroup_size(), Some([8, 1, 1]));
+    assert_eq!(t.bindings.len(), 3);
+    for b in &t.bindings {
+        match b.class {
+            Class::Cbv => assert_eq!(b.resource, Resource::ConstantBuffer { vectors: 8 }),
+            Class::Srv => assert_eq!(b.resource, Resource::StructuredBuffer { stride: 8 }),
+            Class::Uav => assert_eq!(b.resource, Resource::RawBuffer),
+            Class::Sampler => panic!("unexpected sampler"),
+        }
+        assert_eq!((b.read, b.write), (b.class != Class::Uav, b.class == Class::Uav));
+    }
+    assert_eq!(t.msl.matches("threadgroup_barrier(").count(), 2);
+}
+
+#[test]
+fn constant_reuse_is_local_and_requires_a_fixed_address() {
+    let mut b = vec![];
+    inst(&mut b, 0x406a, &[]);
+    inst(&mut b, 0x859, &[0x208e46, 0, 4]);
+    inst(&mut b, 157, &[0x11e000, 0]);
+    inst(&mut b, 104, &[2]);
+    inst(&mut b, 155, &[1, 1, 1]);
+    inst(&mut b, 54, &[0x100012, 1, 0x4001, 0]);
+    let fixed = [0x1000f2, 0, 0x208e46, 0, 2];
+    let dynamic = [0x1000f2, 0, 0x4208e46, 0, 0x10000a, 1];
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 31, &[0x10000a, 1]);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 21, &[]);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 166, &[0x11e0f2, 0, 0x4001, 0, 0x100e46, 0]);
+    inst(&mut b, 54, &fixed);
+    inst(&mut b, 54, &dynamic);
+    inst(&mut b, 54, &dynamic);
+    inst(&mut b, 62, &[]);
+    let t = run(&shader(0x50050, &[], &[], &b), Some(&compute_root())).unwrap();
+    assert_eq!(t.optimizations.reused_constant_loads, 1);
+    assert_eq!(t.msl.matches("pf_cb(b0_data, b0_words, 2u)").count(), 4);
+    assert_eq!(t.msl.matches("pf_cb(b0_data, b0_words, (0u + r1.x))").count(), 2);
+}
+
+#[test]
+fn geometry_uses_the_checked_body_and_requires_all_events() {
+    use native_dxbc::registers::{decode, Geometry};
+    let rs = geometry_root();
+    let opts = CompileOptions { geometry_tessellation_emulation: true, ..Default::default() };
+    let body = |b: &[u8]| decode(&CompileRequest::new(b, Some(&rs), &opts));
+    let bytes = geometry(0, 0);
+    let translated = run(&bytes, Some(&rs)).unwrap();
+    assert!(translated.msl.contains("[[mesh,"));
+    assert!(translated.msl.contains("render_target_array_index"));
+    let gs = body(&bytes).unwrap();
+    assert_eq!(gs.stage(), ShaderStage::Geometry);
+    assert_eq!(
+        gs.geometry(),
+        Some(Geometry { input_primitive: 3, input_vertices: 3, output_topology: 5, max_output_vertices: 3 })
+    );
+    assert_eq!(gs.inputs().len(), 1);
+    assert_eq!(gs.outputs().len(), 2);
+    assert_eq!(gs.bindings()[0].location, Location::Constants { offset: 0, words: 1 });
+    assert!(gs.emit("", "return;", "", "").unwrap_err().is_unsupported());
+    assert!(gs.emit("", "return;", "snapshot();", "").unwrap_err().is_unsupported());
+    let s = gs.emit("setup();", "return;", "snapshot();", "cut();").unwrap();
+    assert_eq!(s.body.matches("snapshot();").count(), 3);
+    assert_eq!(s.body.matches("cut();").count(), 1);
+    assert!(!body(&geometry(3, 0)).unwrap_err().is_unsupported());
+    assert!(body(&geometry(0, 1)).unwrap_err().is_unsupported());
+    let vs = body(&guest_vs()).unwrap();
+    assert!(vs.geometry().is_none());
+    assert!(vs.emit("v0=position;", "return o0;", "", "").unwrap().body.contains("return o0;"));
+}
+
+#[test]
+fn offsets_require_a_proof_for_both_lanes_at_the_use() {
+    for (a, b) in [(u32::MAX, 1), (63, 65), (56, 7), (0, 0)] {
+        let t = run(&gather(a, b, &[]), Some(&compute_root())).unwrap();
+        assert!(t.optimizations.folded_instructions >= 1);
+        assert!(t.optimizations.removed_instructions >= 1);
+        assert_eq!(t.optimizations.proven_gather_offsets, 1);
+    }
+    let write = [0x04000036, 0x100022, 0, 0x2000a]; // r0.y no longer known
+    let branch = [0x0204001f, 0x2000a, 0x05000036, 0x100012, 0, 0x4001, 0, 0x01000015];
+    let load = [0x0a00002d, 0x100012, 0, 0x4002, 0, 0, 0, 0, 0x107e46, 0];
+    for bytes in
+        [gather(55, 1, &[]), gather(0, 8, &[]), gather(0, 1, &write), gather(0, 1, &branch), gather(0, 1, &load)]
+    {
+        let e = run(&bytes, Some(&compute_root())).unwrap_err();
+        assert!(e.is_unsupported(), "{e}");
+        assert!(e.to_string().contains("gather4_po"), "{e}");
+    }
+}
+
+#[test]
+fn geometry_tracks_writes_across_branches_emits_and_back_edges() {
+    let gs = |ops: &[u32]| {
+        let mut body = vec![
+            0x0100085d, // point
+            0x0100085c, // point list
+            0x0200005e, 2,
+            0x04000067, 0x1020f2, 0, 1,
+        ];
+        body.extend(ops);
+        body.push(0x0100003e);
+        shader(0x20050, &[], &[CLIP], &body)
+    };
+    let store = [0x05000036, 0x1020f2, 0, 0x4001, 0x3f800000];
+    let branch = [0x0304001f, 0x4001, 1];
+    let emit = 0x01000013;
+    let both = [&branch[..], &store, &[0x01000012], &store, &[0x01000015, emit]].concat();
+    let translated = run(&gs(&both), None).unwrap();
+    assert!(translated.msl.contains("topology::point"));
+    for ops in [
+        [&branch[..], &store, &[0x01000015, emit]].concat(),
+        [&store[..], &[emit, 0x01000014]].concat(),
+        // A conditional break permits a second iteration after the emit.
+        [&store[..], &[0x01000030, emit, 0x03040003, 0x4001, 1, 0x01000016]].concat(),
+    ] {
+        let e = run(&gs(&ops), None).unwrap_err();
+        assert!(e.is_unsupported() && e.to_string().contains("incomplete SV_Position"), "{e}");
+    }
+
+    let opts = CompileOptions {
+        geometry_tessellation_emulation: true,
+        metal_function_name: Some(native_dxil::geometry::OBJECT_ENTRY.into()),
+        ..Default::default()
+    };
+    let vs = translate(&CompileRequest::new(&guest_vs(), None, &opts)).unwrap();
+    assert!(vs.msl.contains("[[object,") && vs.msl.contains("pf_fetch(ia, 0u"));
+    assert!(matches!(vs.reflection.info, StageInfo::Vertex { needs_draw_params: true, .. }));
 }
