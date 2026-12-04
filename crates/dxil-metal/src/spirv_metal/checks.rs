@@ -508,3 +508,86 @@ fn cross_compile_frontends() {
         }
     }
 }
+
+#[test]
+fn binary_pass_preserves_original_words_and_references() {
+    use spirv::Op;
+    let mut original = compute_spirv();
+    let bytes_le = bytes(&original);
+    let result = optimize_spirv(&bytes_le).unwrap();
+    assert!(result.changed());
+    assert_eq!(
+        (result.removed_nops, result.removed_dead_instructions),
+        (1, 2)
+    );
+
+    // The last live instruction is the store. Preserve the exact header,
+    // specialization, body through that store and the two terminating words.
+    let store_end = spv::instructions(&original)
+        .find_map(|(at, op, w)| (op == Some(Op::Store)).then_some(at + w.len()))
+        .unwrap();
+    let mut expected = original[..store_end].to_vec();
+    expected.extend_from_slice(&original[original.len() - 2..]);
+    assert_eq!(result.bytes, bytes(&expected));
+    let again = optimize_spirv(&result.bytes).unwrap();
+    assert!(!again.changed());
+    assert_eq!(again.bytes, result.bytes);
+    let be = |w: &[u32]| w.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+    assert_eq!(optimize_spirv(&be(&original)).unwrap().bytes, be(&expected));
+
+    // Renumber the dead sum to 28. The BuiltIn GlobalInvocationId literal
+    // elsewhere in the module is also 28, so retain that sum conservatively.
+    let mut collision = original.clone();
+    collision[store_end + 2] = 28;
+    collision[store_end + 5 + 3] = 28;
+    let kept = optimize_spirv(&bytes(&collision)).unwrap();
+    assert_eq!(kept.removed_dead_instructions, 1);
+
+    // A debug name keeps the otherwise unreferenced final product and its
+    // operand live. Only the Nop may be deleted.
+    let first_decoration = spv::instructions(&original)
+        .find(|(_, op, _)| *op == Some(Op::Decorate))
+        .unwrap()
+        .0;
+    original.splice(
+        first_decoration..first_decoration,
+        [(3 << 16) | Op::Name as u32, 29, b'x' as u32],
+    );
+    let named = optimize_spirv(&bytes(&original)).unwrap();
+    assert_eq!(
+        (named.removed_nops, named.removed_dead_instructions),
+        (1, 0)
+    );
+    assert_eq!(named.bytes.len(), original.len() * 4 - 4);
+
+    let graphics = bytes(&graphics_spirv());
+    let unchanged = optimize_spirv(&graphics).unwrap();
+    assert!(!unchanged.changed());
+    assert_eq!(unchanged.bytes, graphics);
+    assert!(optimize_spirv(&bytes_le[..bytes_le.len() - 1]).is_err());
+    original[5] = Op::Nop as u32;
+    assert!(optimize_spirv(&bytes(&original)).is_err());
+}
+
+#[test]
+#[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
+fn independent_spirv_validation() {
+    let dir = toolchain::Scratch::new().unwrap();
+    let file = dir.0.join("shader.spv");
+    for original in [bytes(&compute_spirv()), bytes(&graphics_spirv())] {
+        let optimized = optimize_spirv(&original).unwrap();
+        for module in [&original, &optimized.bytes] {
+            std::fs::write(&file, module).unwrap();
+            let check = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3"])
+                .arg(&file)
+                .output()
+                .expect("install Khronos SPIRV-Tools and add spirv-val to PATH");
+            assert!(
+                check.status.success(),
+                "spirv-val: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+    }
+}

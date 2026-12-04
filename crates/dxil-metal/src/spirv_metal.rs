@@ -10,6 +10,7 @@ mod frontend;
 mod metadata;
 mod optimize;
 mod spv;
+mod spv_opt;
 mod toolchain;
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub use frontend::{
     ShaderOptions, ShaderSource, ShaderTranslation,
 };
 pub use optimize::OptimizationReport;
+pub use spv_opt::{optimize_spirv, SpirvOptimization};
 pub use toolchain::{
     compile_msl_to_metallib_for_target, ApplePlatform, MetalTarget, MetalToolchain,
 };

@@ -221,6 +221,8 @@ fn dispatch(gpu: &Gpu, source: ShaderSource<'_>, mut opts: ShaderOptions, extra:
 fn compute_readback() {
     let gpu = Gpu::new();
     let spv = bytes(&compute_spirv());
+    let cleaned = optimize_spirv(&spv).unwrap();
+    assert!(cleaned.changed());
     for optimize in [false, true] {
         let mut opts = selected("main");
         opts.optimize = optimize;
@@ -235,6 +237,12 @@ fn compute_readback() {
         );
         opts.constants.insert("7".into(), 8.0);
         dispatch(&gpu, ShaderSource::Spirv(&spv), opts.clone(), false);
+        dispatch(
+            &gpu,
+            ShaderSource::Spirv(&cleaned.bytes),
+            opts.clone(),
+            false,
+        );
         opts.constants.clear();
         opts.constants.insert("3".into(), 8.0);
         for extra in [false, true] {
