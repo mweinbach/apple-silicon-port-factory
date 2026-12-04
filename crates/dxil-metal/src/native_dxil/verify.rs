@@ -21,10 +21,12 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
     }
     super::guards::verify(ir, &order)?;
+    super::texture::check_sampling(ir, &plan, root)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
             Op::Dx { opcode: 139, .. } => lanes[i.result.unwrap()] = ir.uint(i.args[3])?,
+            Op::Dx { opcode: 65, .. } => lanes[i.result.unwrap()] = 1,
             Op::Dx { opcode: 72, .. } => {
                 let r = &plan.access[plan.handles[&i.args[0]]];
                 lanes[i.result.unwrap()] = super::texture::dimension_mask(r);
@@ -247,7 +249,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             let [basic, detail] = fields(ir, a[1], [UINT, UINT])?;
             // Bits 8..11 describe an optional stronger alignment. All loads
             // use individual dwords. Never infer counter/coherence semantics.
-            let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
+            let mut expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
+            if r.kind == Kind::Sampler && r.comparison {
+                expected |= 1 << 15;
+            }
             let matches = match r.kind {
                 Kind::Texture2d { component }
                 | Kind::Texture2dArray { component }
@@ -359,7 +364,9 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
+        62 | 63 | 65 | 66 | 67 | 72 | 73 => {
+            return super::texture::verify(ir, plan, i, op, signature)
+        }
         _ => return Err(unsupported("DXIL intrinsic")),
     }
     Ok(())

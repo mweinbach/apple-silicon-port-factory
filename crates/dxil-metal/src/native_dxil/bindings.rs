@@ -72,6 +72,7 @@ pub(super) struct Resource {
     pub space: u32,
     pub register: u32,
     pub kind: ResourceKind,
+    pub comparison_sampler: bool,
     pub name: String,
 }
 
@@ -102,6 +103,13 @@ pub struct ResourceAccess {
     /// True if texels are read with TextureLoad. Querying size alone does
     /// not require a read/write Metal texture.
     pub texel_load: bool,
+    /// On a sampler require a comparison filter and its exact predicate.
+    /// On an SRV require an identity-mapped Depth32Float view. The 24-byte
+    /// slot cannot prove either property. Check the actual view and state.
+    pub comparison: bool,
+    /// Explicit gradients cannot also apply a separate sampler LOD bias.
+    /// Check the final sampler slot with `check_descriptor` before submission.
+    pub zero_bias: bool,
 }
 
 impl ResourceAccess {
@@ -133,6 +141,9 @@ impl ResourceAccess {
                 slot.gpu_va == 0 && slot.texture_view_id != 0 && high == 0
             }
             ResourceKind::Sampler => {
+                if self.zero_bias && f32::from_bits(low) != 0.0 {
+                    return Err(unsupported("nonzero sampler bias with explicit gradients"));
+                }
                 slot.gpu_va != 0
                     && slot.texture_view_id == 0
                     && high == 0
@@ -236,6 +247,8 @@ impl Plan {
                 write: false,
                 sampled: false,
                 texel_load: false,
+                comparison: r.comparison_sampler,
+                zero_bias: false,
             });
         }
         Ok(plan)

@@ -185,10 +185,36 @@ impl Gpu {
     ) {
         let d = &self.device;
         let root = self.buffer(root);
+        let desc = MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(3);
+        let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
+        // Slot 2 is in range. The root and all indirect allocations stay
+        // resident and alive until the shared event signals completion.
+        unsafe {
+            args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
+        }
+        self.submit(
+            std::iter::once(&root).chain(buffers.iter().copied()),
+            textures,
+            |enc| {
+                enc.setComputePipelineState(&k.pso);
+                enc.setArgumentTable(Some(&args));
+                enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
+            },
+        );
+    }
+
+    fn submit<'a>(
+        &self,
+        buffers: impl IntoIterator<Item = &'a Buffer>,
+        textures: &[&Texture],
+        encode: impl FnOnce(&Obj<dyn MTL4ComputeCommandEncoder>),
+    ) {
+        let d = &self.device;
         let set = d
             .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
             .unwrap();
-        for b in std::iter::once(&root).chain(buffers.iter().copied()) {
+        for b in buffers {
             set.addAllocation(Obj::from_ref(&**b));
         }
         for t in textures {
@@ -200,18 +226,8 @@ impl Gpu {
         let allocator = d.newCommandAllocator().unwrap();
         let cb = d.newCommandBuffer().unwrap();
         cb.beginCommandBufferWithAllocator(&allocator);
-        let desc = MTL4ArgumentTableDescriptor::new();
-        desc.setMaxBufferBindCount(3);
-        let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
-        // Slot 2 is in range. The root and all indirect allocations stay
-        // resident and alive until the shared event signals completion.
-        unsafe {
-            args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
-        }
         let enc = cb.computeCommandEncoder().unwrap();
-        enc.setComputePipelineState(&k.pso);
-        enc.setArgumentTable(Some(&args));
-        enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
+        encode(&enc);
         enc.endEncoding();
         cb.endCommandBuffer();
         let done = d.newSharedEvent().unwrap();
@@ -378,6 +394,8 @@ fn run(reference: bool) {
     images::layers(&g, reference);
     images::cubes(&g, reference);
     images::bounds(&g);
+    images::gradients(&g, reference);
+    images::comparison(&g, reference);
     numeric::run(&g, reference);
     guarded(&g, reference);
     paths(&g, reference);

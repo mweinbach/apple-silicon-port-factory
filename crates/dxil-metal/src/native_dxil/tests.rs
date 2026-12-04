@@ -555,3 +555,72 @@ fn invalid_arity_and_result_type_are_diagnostics() {
         matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("extraction result type"))
     );
 }
+
+const COMPARE: &[u8] = include_bytes!("fixtures/compare.dxil");
+const GRADIENTS: &[u8] = include_bytes!("fixtures/gradients.dxil");
+
+#[test]
+fn explicit_sampling_contracts() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    let opts = CompileOptions::default();
+    let rs = image_root(1);
+    let t = translate(&CompileRequest::new(COMPARE, Some(&rs), &opts)).unwrap();
+    for r in &t.access {
+        assert_eq!(r.comparison, matches!(r.class, Class::Srv | Class::Sampler));
+        assert!(!r.zero_bias);
+    }
+    assert!(t.msl.contains("depth2d_array<float") && t.msl.contains(".sample_compare("));
+    let t = translate(&CompileRequest::new(GRADIENTS, Some(&rs), &opts)).unwrap();
+    assert!(t.msl.contains("gradient2d("));
+    for r in &t.access {
+        assert!(!r.comparison);
+        assert_eq!(r.zero_bias, r.class == Class::Sampler);
+        if r.zero_bias {
+            r.check_descriptor(&Slot::sampler(1, -0.0)).unwrap();
+            assert!(r
+                .check_descriptor(&Slot::sampler(1, -0.25))
+                .unwrap_err()
+                .is_unsupported());
+        }
+    }
+    let mut desc = rs.desc().clone();
+    desc.parameters.pop();
+    desc.static_samplers.push(StaticSampler {
+        filter: 0,
+        mip_lod_bias: 1.,
+        ..Default::default()
+    });
+    let static_rs = RootSignature::new_deferred(desc.clone());
+    assert!(
+        translate(&CompileRequest::new(GRADIENTS, Some(&static_rs), &opts))
+            .unwrap_err()
+            .is_unsupported()
+    );
+    assert!(
+        matches!(translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)), Err(Error::Invalid(s)) if s.contains("comparison filter"))
+    );
+    desc.static_samplers[0].filter = 0x94;
+    desc.static_samplers[0].comparison_func = 4;
+    let static_rs = RootSignature::new_deferred(desc);
+    translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)).unwrap();
+
+    let mut ir = imported(GRADIENTS);
+    let grad = ir.blocks[0]
+        .code
+        .iter_mut()
+        .find(|i| matches!(i.op, ir::Op::Dx { opcode: 63, .. }))
+        .unwrap();
+    grad.args[15] = grad.args[9];
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("per-sample LOD clamp"))
+    );
+    let mut ir = imported(COMPARE);
+    ir.resources
+        .iter_mut()
+        .find(|r| r.class == Class::Sampler)
+        .unwrap()
+        .comparison_sampler = false;
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("annotation"))
+    );
+}

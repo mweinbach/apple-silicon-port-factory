@@ -290,7 +290,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             return Ok(());
         }
         Op::Dx {
-            opcode: op @ (62 | 66 | 67 | 72 | 73),
+            opcode: op @ (62 | 63 | 65 | 66 | 67 | 72 | 73),
             ..
         } => return super::texture::emit(s, ir, plan, i, op),
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),

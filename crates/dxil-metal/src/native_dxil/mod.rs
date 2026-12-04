@@ -1,11 +1,4 @@
-//! Native translation of original DXIL into inspectable Metal source.
-//!
-//! The compiler is pure Rust. Use [`crate::RootSignature::new_deferred`] and
-//! the original bytecode (before any compatibility transforms). Compile the
-//! result with fast math and implicit contraction disabled. Bind the existing
-//! root image at buffer 2 and keep the runtime's conservative hazard tracking.
-//! No library compilation, caching, fallback or resource lifetime management
-//! happens here.
+#![doc = include_str!("README.md")]
 
 mod bindings;
 mod cfg;

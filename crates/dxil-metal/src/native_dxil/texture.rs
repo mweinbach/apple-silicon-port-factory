@@ -1,4 +1,4 @@
-//! Color textures and size queries. Keep sampler identity dynamic even for
+//! Textures and size queries. Keep sampler identity dynamic even for
 //! static samplers. The runtime stores bias separately from the sampler state.
 //! See ResourceAccess::check_descriptor for required dispatch checks.
 use super::{
@@ -12,6 +12,9 @@ use super::{
 };
 use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
+
+mod explicit;
+pub(super) use explicit::check_sampling;
 
 /// Coordinate arity, offset arity and the array axis are independent. For
 /// example a 2D array takes three coordinates but only two address offsets.
@@ -171,6 +174,7 @@ pub(super) fn verify(
     let r = &plan.access[n];
     let srv = r.class == Class::Srv;
     match op {
+        63 | 65 => return explicit::verify(ir, plan, i, op, signature),
         62 | 73 => {
             let s = shape(r.kind)?;
             let scalar = component(r.kind)?.0;
@@ -275,6 +279,9 @@ pub(super) fn verify(
 }
 
 pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
+    if r.comparison {
+        return explicit::depth_descriptor(r);
+    }
     let (_, component) = component(r.kind)?;
     let access = if r.sampled {
         "sample"
@@ -333,6 +340,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     }
     writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
+        63 | 65 => explicit::emit(s, ir, plan, i, op)?,
         62 | 73 => {
             writeln!(
                 s,
