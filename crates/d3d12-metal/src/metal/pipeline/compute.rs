@@ -582,6 +582,7 @@ impl ComputePipeline {
         );
         let shader = Arc::new(CompiledShader {
             producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: fn_name.to_string(),
             stage: ShaderStage::Compute,

@@ -2485,6 +2485,7 @@ impl GraphicsPipeline {
         );
         let dummy_vs = Arc::new(CompiledShader {
             producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: vs_name.to_string(),
             stage: ShaderStage::Vertex,
@@ -2507,6 +2508,7 @@ impl GraphicsPipeline {
         });
         let dummy_ps = Arc::new(CompiledShader {
             producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: fs_name.to_string(),
             stage: ShaderStage::Fragment,

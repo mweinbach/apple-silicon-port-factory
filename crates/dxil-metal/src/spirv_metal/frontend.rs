@@ -293,6 +293,7 @@ impl ShaderTranslation {
         metadata::add_producer(&mut reflection.json, tools.identity(), self.request_key);
         Ok(CompiledShader {
             producer: crate::ShaderProducer::Naga,
+            native_bindings: None,
             metallib: tools.compile(&self.output.msl_source)?,
             function_name: self.output.metal_function_name.clone(),
             stage: self.output.stage,
