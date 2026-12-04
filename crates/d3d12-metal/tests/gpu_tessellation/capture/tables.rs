@@ -65,6 +65,27 @@ fn texture(kind: &str, data: &[u8]) -> (Resource, Entry) {
     (tex, view)
 }
 
+pub(crate) fn sampled_texel(rgba: [f32; 4]) -> (Resource, Entry) {
+    texture(
+        "rgba",
+        &rgba
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(crate) fn sampler() -> Entry {
+    views::sampler_entry(&views::SamplerDesc {
+        address: [3; 3],
+        max_anisotropy: 1,
+        comparison: 1,
+        max_lod: f32::MAX,
+        ..Default::default()
+    })
+    .unwrap()
+}
+
 pub(super) struct Tables {
     heaps: [DescriptorHeap; 2],
     bases: Vec<(u32, u64)>,
@@ -121,14 +142,7 @@ impl Tables {
                     resources.push(r);
                     view
                 }
-                "sampler" if data.is_empty() => views::sampler_entry(&views::SamplerDesc {
-                    address: [3; 3],
-                    max_anisotropy: 1,
-                    comparison: 1,
-                    max_lod: f32::MAX,
-                    ..Default::default()
-                })
-                .unwrap(),
+                "sampler" if data.is_empty() => sampler(),
                 _ => panic!("unknown probe descriptor {name:?}"),
             };
             let heap = usize::from(kind == "sampler");

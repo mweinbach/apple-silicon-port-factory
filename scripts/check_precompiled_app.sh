@@ -53,6 +53,15 @@ run() {
     expect shader_namespace "$namespace"
     expect shader_compiler "$compiler"
     expect shader_backend cache-only
+    if [ "$mode" = --verify-pso-cache ]; then
+      expect verify.tier1_total "$requests"
+      expect verify.tier1_hits "$requests"
+      expect verify.tier1_misses 0
+    else
+      expect tier1_total "$requests"
+      expect tier1_compiled "$requests"
+      expect tier1_failed 0
+    fi
   fi
   expect tier1_new_compiles 0
   if [ "$mode" = --verify-pso-cache ]; then

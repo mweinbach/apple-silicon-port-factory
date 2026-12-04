@@ -4,13 +4,13 @@ use crate::metal::{
     indirect::RootPatch,
 };
 use dxil_metal::{
+    CompiledShader, DescriptorRangeType as Class, RootDescriptorKind,
+    RootParameterLayoutKind as Param, RootSignature, ShaderProducer, ShaderStage,
     native::NativeBindings,
     native_dxbc as legacy,
     native_dxil::{Binding, ResourceAccess, ResourceKind as Kind},
     root_signature::flags,
     runtime::DescriptorTableEntry as Slot,
-    CompiledShader, DescriptorRangeType as Class, RootDescriptorKind,
-    RootParameterLayoutKind as Param, RootSignature, ShaderProducer, ShaderStage,
 };
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ pub(super) enum Source {
 
 pub(in crate::metal) struct Check {
     pub(super) key: u128,
+    pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
     pub(super) needs_read_write: bool,
@@ -72,7 +73,9 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         R::Texture2DArray(s) => Kind::Texture2dArray {
             component: component(s),
         },
-        R::TextureCube(s) => Kind::TextureCube { component: component(s) },
+        R::TextureCube(s) => Kind::TextureCube {
+            component: component(s),
+        },
         R::Sampler => Kind::Sampler,
     };
     let binding = match b.location {
@@ -217,8 +220,14 @@ impl Arguments<'_> {
         a: &ResourceAccess,
         selected: &ResourceAccess,
     ) -> Result<Option<Source>, String> {
-        if a.counter || a.globally_coherent {
-            return Err("native counter or device-coherent UAV checks unavailable".into());
+        if a.globally_coherent {
+            return Err("native device-coherent UAV checks unavailable".into());
+        }
+        if a.counter
+            && (stage != ShaderStage::Compute
+                || !matches!(a.binding, Binding::Table { .. } | Binding::Heap { .. }))
+        {
+            return Err("native counter requires a compute UAV slot".into());
         }
         let layout = self.rs.layout();
         // Match the original base against one logical range. For an
@@ -423,6 +432,7 @@ pub(in crate::metal) fn record<'a>(
             if let Some(source) = source {
                 out.push(Check {
                     key: shader.key,
+                    producer: shader.producer,
                     stage: shader.stage,
                     access,
                     needs_read_write,
@@ -434,16 +444,25 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
-                let atomic = list.iter().any(|a| a.atomic).then(|| Arc::from(list.as_slice()));
+                let atomic = list
+                    .iter()
+                    .any(|a| a.atomic)
+                    .then(|| Arc::from(list.as_slice()));
                 for a in list {
                     add(a, list, a.needs_texture_read_write(list), atomic.clone())?;
                 }
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
-                for b in list { add(&dxbc(b)?, &[], b.read && b.write, None)?; }
+                for b in list {
+                    add(&dxbc(b)?, &[], b.read && b.write, None)?;
+                }
             }
-            _ => return Err(format!("native stage group has missing or inconsistent binding metadata for {:?} {:032x} ({:?})",
-                shader.stage, shader.key, shader.producer)),
+            _ => {
+                return Err(format!(
+                    "native stage group has missing or inconsistent binding metadata for {:?} {:032x} ({:?})",
+                    shader.stage, shader.key, shader.producer
+                ));
+            }
         }
     }
     Ok(())

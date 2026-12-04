@@ -23,7 +23,7 @@ pub enum ManifestKind {
 }
 
 impl ManifestEntry {
-    pub(super) fn input_path(&self) -> PathBuf {
+    pub(crate) fn input_path(&self) -> PathBuf {
         if self.kind == ManifestKind::Direct3D {
             return super::dxil_path(std::path::Path::new(""), self.dxil_hash);
         }

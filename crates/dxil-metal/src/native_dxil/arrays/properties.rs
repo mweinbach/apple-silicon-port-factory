@@ -38,7 +38,11 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
     // widen accesses. All other bits (including coherency and counters) matter.
     let expected = r.kind.dxil()
         | if r.class == Class::Uav {
+            // A data-only annotation may omit the counter. The update
+            // verifier checks bit 15 on the specific SSA handle.
             1 << 12
+                | (r.globally_coherent as u32) << 14
+                | if r.counter { basic & (1 << 15) } else { 0 }
         } else if r.kind == Kind::Sampler && r.comparison {
             COMPARISON
         } else {
@@ -83,7 +87,9 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         return Ok((Class::Sampler, Kind::Sampler));
     }
     if basic & (1 << 13) != 0 {
-        return Err(unsupported("rasterizer-ordered UAV requires raster ordering"));
+        return Err(unsupported(
+            "rasterizer-ordered UAV requires raster ordering",
+        ));
     }
     if basic & (1 << 16) != 0 {
         return Err(unsupported("reorder-coherent direct heap annotation"));

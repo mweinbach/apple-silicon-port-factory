@@ -2,7 +2,7 @@
 //! directories are shared. Read the installed stage and the serialized entry
 //! independently so a requested policy or a namespace alone can never pass.
 
-use dxil_metal::{CacheConfig, CompilerPolicy, ShaderCache, ShaderStage};
+use dxil_metal::{BackendKind, CacheConfig, CompilerPolicy, ShaderCache, ShaderStage};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ type Evidence = (String, BTreeSet<(ShaderStage, String, u128)>);
 fn evidence(
     log: &str,
     policy: CompilerPolicy,
-    replay: bool,
+    required_backend: Option<BackendKind>,
     expected: &[&str],
 ) -> Result<Evidence, String> {
     let mut namespace = None;
@@ -90,12 +90,16 @@ fn evidence(
         if !valid {
             return Err(format!("unexpected producer for {stage}: {producer}"));
         }
-        let backend = field("backend=")?;
-        if !matches!(
-            (replay, backend),
-            (true, "CacheOnly") | (false, "InProcess" | "Helper")
-        ) {
-            return Err(format!("unexpected backend {backend} (replay={replay})"));
+        let backend = match field("backend=")? {
+            "CacheOnly" => BackendKind::CacheOnly,
+            "InProcess" => BackendKind::InProcess,
+            "Helper" => BackendKind::Helper,
+            other => return Err(format!("unknown backend {other}")),
+        };
+        if required_backend.map_or(backend == BackendKind::CacheOnly, |want| backend != want) {
+            return Err(format!(
+                "unexpected backend {backend:?} (required {required_backend:?})"
+            ));
         }
         let ns = field("namespace=")?;
         let expected_policy = (policy != CompilerPolicy::Msc).then_some(policy);
@@ -176,14 +180,32 @@ pub(super) fn run_guest(
     check: impl Fn(&str, &Path),
 ) {
     let policy = super::guest_policy();
+    let cold_backend = if std::env::var_os("PORT_SHADER_BACKEND").is_some() {
+        BackendKind::from_env()
+    } else {
+        Some(BackendKind::InProcess)
+    };
+    assert_ne!(
+        cold_backend,
+        Some(BackendKind::CacheOnly),
+        "the cold pass needs a compiler"
+    );
     let cache = dir.join("shaders");
     assert!(!cache.exists(), "guest requires a cold private cache");
     verify_sandbox(dir);
     let mut cold: Option<Evidence> = None;
     for replay in [false, true] {
         let pass = if replay { "cache-only" } else { "cold" };
+        let backend = if replay {
+            Some(BackendKind::CacheOnly)
+        } else {
+            cold_backend
+        };
         let work = dir.join(pass);
-        eprintln!("D3D11 {pass}, policy={}", policy.as_str());
+        eprintln!(
+            "D3D11 {pass}, policy={}, required backend={backend:?}",
+            policy.as_str()
+        );
         let (log, ctl) = launch(
             &work,
             dir,
@@ -199,7 +221,7 @@ pub(super) fn run_guest(
         {
             eprintln!("{line}");
         }
-        let actual = evidence(&log, policy, replay, expected)
+        let actual = evidence(&log, policy, backend, expected)
             .unwrap_or_else(|e| panic!("{pass}: {e}\n{log}"));
         check_entries(&cache, &actual);
         if let Some(first) = &cold {
@@ -324,18 +346,21 @@ fn launch(
 fn required_native_needs_all_installed_stages_and_rejects_mixed_or_stale_evidence() {
     let ns = "pf2-native-0123456789abcdef0123456789abcdef";
     let line = format!("[time DEBUG d3d11_shader] D3D11_PSO stage=cs producer=native-dxbc key=00000000000000000000000000000001 backend=InProcess namespace={ns}");
-    let check = |s: &str| evidence(s, CompilerPolicy::Native, false, &["cs"]);
+    let local = Some(BackendKind::InProcess);
+    let check = |s: &str| evidence(s, CompilerPolicy::Native, local, &["cs"]);
     assert!(check(&line).is_ok());
     assert!(check("PORT_SHADER_COMPILER=native\nD3D11_E2E: PASS ALL").is_err());
-    assert!(evidence(&line, CompilerPolicy::Native, false, &["cs", "ps"]).is_err());
+    assert!(evidence(&line, CompilerPolicy::Native, local, &["cs", "ps"]).is_err());
     assert!(evidence(
         &format!("{line}\n{line}"),
         CompilerPolicy::Native,
-        false,
+        local,
         &["cs", "cs"]
     )
     .is_err());
-    assert!(evidence(&line, CompilerPolicy::Native, true, &["cs"]).is_err());
+    for other in [BackendKind::CacheOnly, BackendKind::Helper] {
+        assert!(evidence(&line, CompilerPolicy::Native, Some(other), &["cs"]).is_err());
+    }
     for wrong in ["msc", "unrecorded", "native-dxil"] {
         assert!(check(&format!("{line}\n{}", line.replace("native-dxbc", wrong))).is_err());
     }

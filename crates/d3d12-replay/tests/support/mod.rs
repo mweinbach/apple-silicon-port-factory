@@ -1,6 +1,7 @@
 //! Project-owned GPU inputs shared by the executable example and integration test.
 pub mod arrays;
 pub mod atomic_words;
+pub mod depth;
 pub mod volume;
 use d3d12_metal::{
     layout::copyable_footprints,
@@ -195,6 +196,9 @@ pub fn record(case: &str) -> Result<(), String> {
 pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(), String> {
     if case == "words" {
         return atomic_words::record();
+    }
+    if matches!(case, "planes" | "compare") {
+        return depth::record(case == "compare");
     }
     if matches!(case, "arrays" | "late-array" | "late-origin") {
         return arrays::record(case);

@@ -117,6 +117,43 @@ General D3D closed-list replay would require re-encoding the whole command strea
   partial 3D UAV depth ranges and unsupported typed access are declined. The
   checks do not establish parity for arbitrary shader math or texture operations.
 
+## Packed R11G11B10_FLOAT read and write
+
+Apple's [Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+list writes for ordinary RG11B10Float textures. The texture-buffer table lists
+separate read and write access. The format is absent from Apple's
+[Tier 2 read/write list](https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier2).
+An operation that loads an old pixel and stores its replacement through the
+same UAV really needs `access::read_write`. A write-only handle cannot express
+that load. Reinterpreting storage as R32_UINT would require a compatible view,
+explicit conversion and separate alias checks.
+
+There is one measured exception. Native DXIL compute may use a single table
+slot that both loads and stores a whole, single-mip, single-sample, non-array
+2D float UAV with matching packed storage. The renderer checks the **execution**
+device at submission, including on cache-only players. It requires Tier 2 and
+the exact identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)` on arm64
+macOS. An unknown build, localized identity mismatch or unproved view fails
+admission with a diagnostic. No device approval travels in the library.
+Texture buffers, other stages and the public D3D format bits keep their
+existing limits. Microsoft defines this as an
+[individually optional typed load format](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
+
+To qualify another execution device, run the independent reference test below
+and the native test with a candidate identity locally. Require exact guarded
+readback on that device under Metal validation, both fresh and cache-only.
+Retain the unsupported-device and invalid late-view controls. The fixture
+checks packed words, both loads around the store, default alpha and neighboring
+pixels. Its vectors cover negative clamp, finite overflow, infinity,
+subnormals and NaN classification. Replacing the final slot with a partial mip
+or another unsupported packed format must fail before either output changes.
+Rounding matters. The
+[MSL specification, section 1.6.7](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+leaves the default texture write mode to hardware. The halfway control checks
+the truncation required for narrowing by the
+[D3D conversion rules, section 3.2.2](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
+The measured result does not establish a family-wide capability.
+
 ## Reproduce
 
 Run on a physical Metal 4 Mac with the offline Metal tools installed.
@@ -150,6 +187,8 @@ Metal Shader Converter.
 ```sh
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/contract-shaders" PORT_SHADER_CACHE_FALLBACK=0
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/contract-psos"
+PORT_SHADER_COMPILER=msc PORT_SHADER_BACKEND=inprocess MTL_SHADER_VALIDATION=1 \
+  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --ignored packed::reference --test-threads=1 --nocapture
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- texture_atomics_require_live_view_proof_even_for_write_only_source --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- --ignored dispatch_cached_memory dispatch_texture_atomics_native dispatch_texture_atomics_reference --test-threads=1
 PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess PORT_TEST_STRICT_WARP=1 \

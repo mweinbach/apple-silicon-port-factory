@@ -99,9 +99,12 @@ linking a group does not prove that its descriptors or draw arguments are valid.
 * HS, patch and DS use the shared scalar, control flow and supported read
   operations. Group storage, execution barriers, writes, wave-dependent
   evaluation and unrecognized stage operations are declined. Direct heaps
-  work for the checked HS, patch and DS accesses. Other stages still have
-  their own restrictions. Compilation alone cannot establish that all
-  possible descriptor selections will be valid at submission.
+  work across the linked group. The visible vertex and domain imports pass
+  both heaps because the importing library can be reused with a different
+  callee. Each body receives the heaps its plan reads. Standalone geometry
+  helpers keep their existing signatures. A verified index from an immutable
+  root word narrows the candidates for that command. Indirect patches to that
+  word still require validation of the whole reachable interval.
 
 ## Fixed-function patterns
 

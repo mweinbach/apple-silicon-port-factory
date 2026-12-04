@@ -941,8 +941,9 @@ fn primitive_semantics() {
     ));
 }
 
-fn layered_strip() {
+fn layered_strip<const BYTES: usize>(format: u32) {
     let mut d = desc(1);
+    d.rtv_formats = vec![format];
     d.ps = Some(shader!("RoutedColor"));
     let rs = root();
     let p = Arc::new(
@@ -950,13 +951,21 @@ fn layered_strip() {
             .unwrap(),
     );
     assert!(p.gs_emu.as_ref().unwrap().gs.producer.is_native());
+    let dxil_metal::StageInfo::LinkedFragment { outputs, .. } =
+        p.ps.as_ref().unwrap().reflection.info
+    else {
+        panic!("routed fragment lost the pipeline export options");
+    };
+    let export = outputs.colors[0].unwrap();
+    assert_eq!(export.width as usize, BYTES);
+    assert_eq!(export.mask, (1 << BYTES) - 1);
     let vb = words(&[0, 0, 23, 0]);
     let args = words(&[1, 1, 0, 0]);
     let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
     for mode in 0..3 {
-        pixels(
+        pixels::<BYTES>(
             "leading layer, viewport and winding",
-            28,
+            format,
             2,
             |l| {
                 l.set_graphics_pipeline(p.clone());
@@ -997,7 +1006,7 @@ fn layered_strip() {
             |_, _| {},
             |x, y, layer| {
                 if !(2..10).contains(&(x % 16)) || !(2..8).contains(&y) {
-                    return CLEAR;
+                    return [0; BYTES];
                 }
                 let n = u32::from((2 * (x % 16) - 3) * 6 + (2 * y - 3) * 8 >= 96);
                 // Outside the array or the 16 viewport slots, rasterize at
@@ -1005,13 +1014,14 @@ fn layered_strip() {
                 // only its own primitive. The second triangle still completes.
                 let (slice, viewport, raw_layer, raw_view) = match mode {
                     1 => (0, 0, 5 + n, 21 - n),
-                    2 if n == 0 => return CLEAR,
+                    2 if n == 0 => return [0; BYTES],
                     _ => (n, 1 - n, n, 1 - n),
                 };
                 if layer != slice || x / 16 != viewport {
-                    return CLEAR;
+                    return [0; BYTES];
                 }
-                [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255]
+                let rgba = [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255];
+                std::array::from_fn(|i| rgba[i])
             },
         );
     }
@@ -1076,6 +1086,32 @@ fn legacy_instances(native: bool, combined: bool, format: u32) {
 }
 
 fn streams() {
+    // DXIL opcode 99 completes the first triangle, then cuts before the
+    // fourth vertex. An emit alone would fill the other half of this box.
+    // The SM5 fragment stage also exercises a link across the two importers.
+    let cyan = legacy::solid_cyan();
+    let mut d = desc(1);
+    d.ps = Some(&cyan);
+    render(
+        "DXIL emit then cut",
+        &d,
+        shader!("Combined"),
+        &[(4., 2., 0)],
+        |l| {
+            l.gfx.topology = topo::POINTLIST;
+            l.draw(1, 1, 0, 1).unwrap();
+        },
+        |x, y| {
+            if (4..20).contains(&x)
+                && (2..8).contains(&y)
+                && (2 * x - 7) * 6 + (2 * y - 3) * 16 < 192
+            {
+                [0, 255, 255, 255]
+            } else {
+                CLEAR
+            }
+        },
+    );
     render(
         "two restarted strips",
         &desc(1),
@@ -1155,11 +1191,47 @@ fn rejects() {
 }
 
 #[test]
+fn routing_preserves_the_group_pixel_options() {
+    use d3d12_metal::metal::pipeline::GeometryRequests;
+    use dxil_metal::native_dxil::geometry::ROUTED_FRAGMENT_ENTRY;
+
+    let rs = root();
+    let mut d = desc(1);
+    d.sample_count = 4;
+    d.sample_mask = 5;
+    let blend = d3d12_metal::state::blend_state(&d.blend);
+    let ordinary = |native| {
+        GeometryRequests::new(&d, shader!("Quads"), &rs, &blend, native)
+            .fragment()
+            .unwrap()
+            .options
+            .clone()
+    };
+    let reference_options = ordinary(false);
+    let mut native_options = ordinary(true);
+    assert_eq!(reference_options.sample_mask, Some(5));
+    assert_eq!(native_options.sample_mask, Some(5));
+    assert_eq!(reference_options.native_fragment, None);
+    assert_eq!(native_options.native_fragment.unwrap()[0].unwrap().mask, 15);
+    native_options.geometry_tessellation_emulation = true;
+    native_options.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
+
+    d.ps = Some(shader!("RoutedColor"));
+    let reference = GeometryRequests::new(&d, shader!("Route"), &rs, &blend, false);
+    let native = GeometryRequests::new(&d, shader!("Route"), &rs, &blend, true);
+    let pixel = reference.variants(&native).pixel.unwrap();
+    assert_eq!(pixel.reference.options, &reference_options);
+    assert_eq!(pixel.native_options, &native_options);
+}
+
+#[test]
 fn original_links_are_checked_without_a_device_or_compiler() {
     let mut d = desc(3);
     let c = preflight_native_geometry(&d, shader!("Triangles")).unwrap();
     assert_eq!(c.vertex_fetch().slots, (1 << 2) | (1 << 5));
-    d.sample_mask = 0;
+    // Unsupported packed conversion may select a reference group. A missing
+    // semantic must still fail the original link in that same layout.
+    d.input_layout[0].format = 24;
     assert!(matches!(
         preflight_native_geometry(&d, shader!("Triangles")),
         Err(NativeGraphicsError::Unsupported(_))
@@ -1170,7 +1242,6 @@ fn original_links_are_checked_without_a_device_or_compiler() {
         Err(NativeGraphicsError::Invalid(_))
     ));
     d.ps = None;
-    d.sample_mask = u32::MAX;
     d.input_layout = desc(3).input_layout;
     preflight_native_geometry(&d, shader!("Triangles")).unwrap();
     let mut broken = shader!("Triangles").to_vec();
@@ -1201,17 +1272,17 @@ fn captured(dir: &std::path::Path) {
     let m = PortablePsoManifest::load(PathBuf::from(source)).unwrap();
     assert!(m.clean_tail);
     let mut records = vec![];
-    let mut count = 0;
+    let mut keys = std::collections::HashSet::new();
     for e in &m.entries {
-        if !matches!(e.recipe, PsoRecipe::Geometry { .. }) {
+        if !matches!(e.recipe, PsoRecipe::Geometry { .. }) || !keys.insert(e.key) {
             continue;
         }
         for hash in e.recipe.blob_hashes() {
             write_atomic_once(&blob_path(dir, hash), &m.read_blob(hash).unwrap()).unwrap();
         }
         records.extend(encode_framed_payload(&encode_recipe(&e.recipe)));
-        count += 1;
     }
+    let count = keys.len();
     assert!(count > 0, "no geometry recipes in PORT_GEOMETRY_MANIFEST");
     write_atomic_once(&dir.join(RECORDS_FILE), &records).unwrap();
     let p = pso_manifest::prewarm_for_current_device_dirs(Some(&[dir.to_owned()]), Some(1), false)
@@ -1226,17 +1297,44 @@ fn captured(dir: &std::path::Path) {
 fn native_geometry() {
     if let Ok(dir) = std::env::var("PF_GEOMETRY_TEST_CHILD") {
         let policy = std::env::var("PORT_SHADER_COMPILER").unwrap();
-        if std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
+        let cached = std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only";
+        if cached || policy == "native" {
+            assert!(!dxil_metal::converter_available());
+            assert!(!dxil_metal::dxilconv::available());
+        }
+        if cached {
             let dirs = [PathBuf::from(dir)];
+            let recipes = dxil_metal::pso_manifest::PortablePsoManifest::load(&dirs[0])
+                .unwrap()
+                .inspect(true);
+            let minimum = match policy.as_str() {
+                "msc" => 1,
+                "native" => 18,
+                "prefer-native" => 19,
+                _ => unreachable!(),
+            };
+            assert!(
+                recipes.clean_tail && recipes.geometry >= minimum,
+                "{recipes:?}"
+            );
+            assert_eq!(recipes.geometry, recipes.unique_recipes, "{recipes:?}");
+            assert_eq!(
+                recipes.missing_blobs + recipes.corrupt_blobs,
+                0,
+                "{recipes:?}"
+            );
             let p =
                 pso_manifest::prewarm_for_current_device_dirs(Some(&dirs), Some(1), false).unwrap();
-            let minimum = if policy == "msc" { 1 } else { 13 };
-            assert!(p.pso_total >= minimum && p.pso_failed == 0, "{p:?}");
+            assert_eq!(p.pso_total, recipes.geometry, "{p:?}");
+            assert_eq!(p.pso_failed, 0, "{p:?}");
             let v =
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
             assert_eq!(v.archive_hits + v.memory_hits, v.pso_total as u64, "{v:?}");
-            assert!(v.archive_hits > 0, "{v:?}");
+            // Several portable descriptions can share one native PSO.
+            // A fresh cache must open every distinct key from the archive.
+            assert!(v.indexed_keys > 0, "{v:?}");
+            assert_eq!(v.archive_hits as usize, v.indexed_keys, "{v:?}");
             if policy == "prefer-native" {
                 // A linked selection is replayed only under the recipe's
                 // group key. A standalone stage row would use a different key.
@@ -1268,7 +1366,8 @@ fn native_geometry() {
         index_restarts();
         indirect();
         primitive_semantics();
-        layered_strip();
+        layered_strip::<4>(28); // RGBA8
+        layered_strip::<1>(61); // Same PS, R8 only
         adjacent_strips();
         stage_bindings(false);
         stage_bindings(true);

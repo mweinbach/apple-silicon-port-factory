@@ -410,6 +410,11 @@ pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &Compil
                 })
         }),
         (Some(NativeBindings::Dxil(bindings)), ShaderProducer::NativeDxil) => bindings.iter().all(|b| {
+            // The additional writable texture can refer to a different
+            // allocation. A structured declaration cannot narrow its hazards.
+            if b.counter {
+                return false;
+            }
             // A dynamic selection can touch every candidate. Checking just
             // the first register can drop dependencies on the rest of a table.
             if matches!(b.binding, Binding::Heap { .. }) || (b.write && b.class != DescriptorRangeType::Uav) {

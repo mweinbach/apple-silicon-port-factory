@@ -50,6 +50,17 @@ pub(super) fn check_with(
             instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
         }
     }
+    if plan.access.iter().any(|r| r.counter || r.globally_coherent)
+        && (ir.threads.contains(&0)
+            || ir.graphics.is_some()
+            || ir.geometry.is_some()
+            || ir.mesh.is_some()
+            || ir.tessellation.is_some())
+    {
+        return Err(unsupported(
+            "native UAV counters and device coherence require compute",
+        ));
+    }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir, &order)?;
     super::wave::check_layout(ir)?;
@@ -130,6 +141,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         }
     }
     match i.op {
+        Op::Vector(_) => return Err(invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => super::memory::check(ir, i, ty, op)?,
         Op::Compare { predicate, flags } => {
             let t = ir.ty(a[0])?;
@@ -302,6 +314,26 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         }
         80 | 244..=246 if ir.graphics.is_some() => {
             return Err(unsupported("barrier in vertex or pixel stage"));
+        }
+        70 => {
+            signature("bufferUpdateCounter", UINT, &[H, BYTE])?;
+            let n = handle(plan, a[0])?;
+            let r = &mut plan.access[n];
+            if !r.counter
+                || !plan.selections.counter_handles.contains(&a[0])
+                || !matches!(
+                    r.binding,
+                    super::Binding::Table { .. } | super::Binding::Heap { .. }
+                )
+            {
+                return Err(invalid(
+                    "bufferUpdateCounter requires a structured UAV with a counter",
+                ));
+            }
+            super::memory::uav::increment(ir, i)?;
+            r.read = true;
+            r.write = true;
+            r.atomic = true;
         }
         78 | 79 => super::memory::atomic::verify(ir, plan, i, op, ty, signature)?,
         80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
