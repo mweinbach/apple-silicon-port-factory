@@ -186,6 +186,20 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
 
 pub(super) use super::arrays::table;
 
+/// The linked ray emitter checks GPU-supplied local root addresses against
+/// resident ranges using the very same offset as the memory operation.
+pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String> {
+    let v = |n: usize| value(ir, i.args[n]);
+    Ok(match kind {
+        Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
+        Kind::Raw => format!("ulong({})", v(1)?),
+        Kind::Structured { stride } => {
+            format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
+        }
+        _ => return Err(invalid("non-buffer binding")),
+    })
+}
+
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
         Binding::Constants { offset, words } => {
@@ -363,14 +377,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else {
                 "pf"
             };
-            let base = match r.kind {
-                Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
-                Kind::Raw => format!("ulong({})", v(1)?),
-                Kind::Structured { stride } => {
-                    format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
-                }
-                _ => return Err(invalid("non-buffer binding")),
-            };
+            let base = buffer_offset(ir, i, r.kind)?;
             writeln!(s, "    ulong base = {base};").unwrap();
             if let Some(id) = i.result {
                 let mask = *plan

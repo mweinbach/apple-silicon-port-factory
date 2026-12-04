@@ -1,6 +1,6 @@
 //! Statically link verified stage functions. Template depth specializes only
 //! reachable TraceRay levels. Record selection and local arguments stay dynamic.
-use super::super::{emit as common, ir::*, Binding, ACCELERATION_STRUCTURE_MSL};
+use super::super::{emit as common, ir::*, ray_query, Binding};
 use super::{
     import::{Checked, RayOp},
     invalid,
@@ -40,14 +40,14 @@ fn exit(kind: ProgramKind) -> &'static str {
 
 pub(super) fn source(p: &Pipeline<'_>, layout: &Layout, bodies: &str) -> String {
     let mut s = common::preamble();
-    s.push_str(ACCELERATION_STRUCTURE_MSL);
+    ray_query::traversal_preamble(&mut s);
     writeln!(
         s,
         "constant uint PFMaxDepth = {}u, PFPipelineFlags = {}u;",
         p.max_trace_depth, p.flags
     )
     .unwrap();
-    s.push_str(include_str!("dispatch.metal"));
+    s.push_str(super::abi::DISPATCH);
     s.push_str("\ninline bool pf_identifier(thread PFContext& ctx, constant ulong* id, PFTableKind kind, ulong bytes) {\n  switch (id[1]) {\n");
     for record in &p.records {
         let [any, slot, _, stamp] = layout.identifiers[record.name];
@@ -119,7 +119,7 @@ fn declare(s: &mut String, ir: &Shader, i: &Inst) -> Result<()> {
 
 /// Validate at the operation, so untaken paths never read an unbound slot.
 /// Local records can contain GPU-authored descriptor table addresses.
-fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Result<()> {
+fn check_binding(s: &mut String, stage: &Checked, n: usize, i: &Inst, done: &str) -> Result<()> {
     use super::super::ResourceKind as Kind;
     let r = &stage.plan.access[n];
     let local = stage.local[n];
@@ -176,17 +176,46 @@ fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Resul
             )))
         }
     };
+    let permission = super::abi::buffer_permission(r.class);
     let check = match r.binding {
         Binding::Constants { .. } => return Ok(()),
         Binding::Root { offset } => {
             let va = address(offset);
             let mask = if cbv { 255 } else { 3 };
-            format!("({va} & {mask}ul) || !pf_range(ctx.args->admission, {va}, {bytes}ul)")
+            let span = if !cbv
+                && matches!(
+                    i.op,
+                    Op::Dx {
+                        opcode: 68 | 69 | 139 | 140,
+                        ..
+                    }
+                ) {
+                // A root SRV/UAV has no size field. Cover the highest live
+                // dword in this access, including dynamic structure indices.
+                let lanes = match i.result {
+                    Some(id) => *stage
+                        .plan
+                        .load_lanes
+                        .get(&id)
+                        .ok_or_else(|| invalid("missing local root load lanes"))?,
+                    None => stage.ir.uint(i.args[7])?,
+                };
+                let end = (32 - lanes.leading_zeros()) * 4;
+                format!("{} + {end}ul", common::buffer_offset(&stage.ir, i, r.kind)?)
+            } else {
+                format!("{bytes}ul")
+            };
+            format!(
+                "({va} & {mask}ul) || !pf_range(ctx.args->admission, {va}, {span}, {permission}ul)"
+            )
         }
         Binding::Table { offset, index } => {
             let va = address(offset);
             let tag = super::abi::view_tag(r.class, stride);
-            format!("!pf_local_slot(ctx, {va}, {}, {cbv}, {tag}ul)", slot(index))
+            format!(
+                "!pf_local_slot(ctx, {va}, {}, {cbv}, {tag}ul, {permission}ul)",
+                slot(index)
+            )
         }
         _ => {
             return Err(super::unsupported(
@@ -241,7 +270,7 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
         }
         if matches!(i.op, Op::Dx { .. }) {
             for &n in i.args.iter().filter_map(|id| stage.plan.handles.get(id)) {
-                check_binding(text, stage, n, done)?;
+                check_binding(text, stage, n, i, done)?;
             }
         }
         let Some(op) = stage.ops.get(&(i.loc.block, i.loc.instruction)) else {

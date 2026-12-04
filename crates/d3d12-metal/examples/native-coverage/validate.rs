@@ -6,9 +6,13 @@ use crate::{
 };
 use d3d12_metal::metal::pipeline::{lifecycle, pso_cache};
 use dxil_metal::{
-    cache::run_cache_only, dxbc::Container, hash::hash128, native::native_target,
-    spirv_metal::ApplePlatform, translate_native, BackendKind, CompileRequest, CompiledShader,
-    CompilerPolicy, RootSignature, ShaderPipeline, ShaderProducer,
+    cache::run_cache_only,
+    dxbc::Container,
+    hash::hash128,
+    native::{native_target, translate_for_dispatch},
+    spirv_metal::ApplePlatform,
+    BackendKind, CompileRequest, CompiledShader, CompilerPolicy, RootSignature, ShaderPipeline,
+    ShaderProducer,
 };
 
 use serde::Serialize;
@@ -30,7 +34,7 @@ pub struct Validator {
     requested: Phase,
     pipeline: Option<&'static ShaderPipeline>,
     device_ready: bool,
-    mixed: Option<String>,
+    pub mixed: Option<String>,
     direct: Vec<DeviceVariant>,
 }
 
@@ -187,12 +191,13 @@ impl Validator {
         Ok(true)
     }
 
-    pub fn record_state_build(
+    pub fn record_direct_build(
         &mut self,
         row: &mut Recipe,
         key: Key,
         before: dxil_metal::pso_cache::PipelineCacheStats,
         after: dxil_metal::pso_cache::PipelineCacheStats,
+        evidence: &'static str,
     ) -> Result<(), Blocker> {
         if after.compiles != before.compiles + 1
             || after.archive_hits != before.archive_hits
@@ -207,7 +212,7 @@ impl Validator {
             device_key: key,
             icb: false,
             outcome: lifecycle::CacheOutcomeKind::Compiled.as_str(),
-            evidence: "state_object_and_device_build_counter",
+            evidence,
         });
         row.linked_pso = Check::Passed;
         Ok(())
@@ -347,7 +352,7 @@ pub fn translate(req: &CompileRequest<'_>, info: &mut Stage) -> Result<(), Block
     } else {
         ShaderProducer::NativeDxil
     };
-    let t = translate_native(req).map_err(failure)?;
+    let t = translate_for_dispatch(req).map_err(failure)?;
     if t.producer != expected
         || Some(t.reflection.stage) != req.expected_stage
         || t.msl.is_empty()

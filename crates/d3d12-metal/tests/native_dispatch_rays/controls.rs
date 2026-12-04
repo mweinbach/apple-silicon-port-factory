@@ -202,3 +202,70 @@ fn null_records_and_checked_dynamic_faults() {
     }
     state.0.check_dispatch_status().unwrap();
 }
+
+#[test]
+#[ignore = "requires Metal 4 ray tracing and native shader policy"]
+fn local_buffer_permissions_and_dynamic_extent() {
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    let scene = scene(&alloc, &mut list);
+    let case = Case {
+        call: 1,
+        mask: 0,
+        ..FIRST
+    };
+    let uav = resource_flags::ALLOW_UNORDERED_ACCESS;
+    let deny = resource_flags::DENY_SHADER_RESOURCE;
+    for (store, flags, offset, valid) in [
+        (false, 0, 0, true),
+        (false, deny, 0, false),
+        (true, uav, 0, true),
+        (true, 0, 0, false),
+        // Only lane zero fits in the last word. The initial address is live.
+        (true, uav, 252, false),
+    ] {
+        let mut d = desc(1, 0);
+        let mut params = d.export_local_rs["Mix"].desc().clone();
+        params.parameters[1].kind = RootParameterKind::Descriptor(
+            RootDescriptorKind::Srv,
+            RootDescriptor {
+                shader_register: 4,
+                register_space: 2,
+                flags: 0,
+            },
+        );
+        d.export_local_rs
+            .insert("Mix".into(), RootSignature::new_deferred(params));
+        let state = Harness::new(d);
+        let mut t = Tables::new(&scene, |name| state.id(name), case.tag);
+        let buf = shared_with_flags(bytes_of(&[3u32; 64]), flags);
+        let arg = if store {
+            t.bytes[576..608].copy_from_slice(&state.id("Store"));
+            608
+        } else {
+            616
+        };
+        t.bytes[arg..arg + 8].copy_from_slice(&(buf.gpuAddress() + offset).to_le_bytes());
+        let result = state.dispatch(&alloc, &mut list, &t, case, |_| {});
+        // SAFETY: dispatch collected the queue and the shared buffer has 64 words.
+        let actual =
+            unsafe { std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u32>(), 64) };
+        if valid && store {
+            result.unwrap();
+            for (i, &word) in actual[..LANES].iter().enumerate() {
+                assert_eq!(word, case.tag + i as u32 + 17);
+            }
+            assert_eq!(actual[LANES], 3);
+        } else if valid {
+            for (lane, &word) in result.unwrap()[..LANES].iter().enumerate() {
+                assert_eq!(word, case.expected(lane as u32, 0));
+            }
+        } else {
+            let err = result.unwrap_err();
+            assert!(err.contains("descriptor"), "{err}");
+            if offset == 0 {
+                assert_eq!(actual, [3u32; 64]);
+            }
+        }
+    }
+}

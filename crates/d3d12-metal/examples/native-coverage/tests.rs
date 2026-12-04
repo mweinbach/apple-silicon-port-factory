@@ -24,6 +24,7 @@ use std::{
 
 mod advanced;
 mod ray;
+mod sm13;
 
 struct Capture(PathBuf);
 
@@ -139,6 +140,39 @@ fn graphics(lazy_icb: bool, with_icb: bool) -> PsoRecipe {
         immut_opt: false,
         pso_opt_v2: false,
     }
+}
+
+#[test]
+fn translation_follows_dispatch_admission_even_when_msl_is_available() {
+    let c = Capture::new();
+    let mut dxil =
+        include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/texture_atomic.dxil").to_vec();
+    sign_container(&mut dxil).unwrap();
+    let root = RootSignatureDesc::covering_dxil(&dxil).unwrap();
+    c.write(&[frame(&PsoRecipe::Compute {
+        rs_hash: c.put(&root.to_rts0()),
+        cs_hash: c.put(&dxil),
+        pin_tg: false,
+        immut_opt: false,
+    })]);
+    let rs = RootSignature::new_deferred(root);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(&dxil, Some(&rs), &opts).stage(ShaderStage::Compute);
+    assert!(dxil_metal::translate_native(&req).is_ok());
+    let report = c.report();
+    let row = &report.recipes[0];
+    // Follow the production gate when live texture validation becomes available.
+    match dxil_metal::native::translate_for_dispatch(&req) {
+        Ok(_) => assert_eq!(row.translation, Check::Passed),
+        Err(Error::Unsupported(msg)) => {
+            assert_eq!(row.translation, Check::Failed);
+            let b = row.blocker.as_ref().unwrap();
+            assert_eq!(b.category, Category::Unsupported);
+            assert!(b.detail.contains(&msg));
+        }
+        Err(e) => panic!("unexpected dispatch result {e}"),
+    }
+    assert_eq!(row.dispatch, Check::NotRun);
 }
 
 #[test]
@@ -561,6 +595,7 @@ fn strict_native_device_link() {
     ];
     records.extend(advanced::recipes(&c).iter().map(frame));
     records.push(frame(&ray::linked(&c)));
+    records.push(frame(&sm13::pair(&c)));
     c.write(&records);
     let r = inspect(Input::load(&c.0).unwrap(), Phase::Link, Ok(None));
     r.print();
@@ -601,6 +636,7 @@ fn strict_native_device_link() {
     assert_eq!(pipeline.stats().compiles, r.summary.compile_attempts);
     assert_eq!(pipeline.stats().disk_hits, 0);
     assert!(!dxil_metal::converter_available());
+    sm13::verify_device_pair(&c, &r, pipeline);
     let rs = RootSignature::new_deferred(root);
     let shader = pipeline
         .compile_stage(

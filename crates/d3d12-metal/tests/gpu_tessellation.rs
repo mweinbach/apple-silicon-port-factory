@@ -29,6 +29,8 @@ use dxil_metal::dxbc;
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::{BackendKind, CompilerPolicy, InputElement, ShaderPipeline};
 
+#[path = "gpu_tessellation/capture_depth.rs"]
+mod capture_depth;
 #[path = "gpu_tessellation/native.rs"]
 mod native;
 use objc2_metal::*;
@@ -494,7 +496,9 @@ fn tessellation_with_geometry_shader() {
 
 #[test]
 fn tessellation_depth_only() {
+    let probe = std::env::var_os("PORT_TEST_TESS_DEPTH");
     if !ready() {
+        assert!(probe.is_none(), "requested depth probe needs Metal 4 and its selected compiler");
         return;
     }
     let (vs, hs, ds) = (signed(VS_TRI), signed(HS_TRI), signed(DS_TRI));
@@ -513,6 +517,25 @@ fn tessellation_depth_only() {
     ];
     let vb = upload_buf(&verts, "tess_depth_vb");
     let srv_buf = upload_buf(&[[0.0f32; 4]], "tess_depth_srv");
+    let rb = render_depth(&pso, &rs, |l| {
+        l.gfx.vbs[0] = (vb.gpu_va, std::mem::size_of_val(&verts) as u32, std::mem::size_of::<Vertex>() as u32);
+        l.gfx.topology = topo::PATCHLIST_1 + 2;
+        l.gfx_root.set_constants(0, 0, &f32s_to_u32s([2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0])).unwrap();
+        l.gfx_root.set_descriptor(1, srv_buf.gpu_va).unwrap();
+        l.draw(3, 1, 0, 0).unwrap();
+    });
+    let depth = read_f32(&rb, SIZE / 2, SIZE / 2);
+    assert!((depth - 0.25).abs() < 1e-4, "depth-only tessellation must write z=0.25, got {depth}");
+    if let Some(dir) = probe {
+        capture_depth::verify(std::path::Path::new(&dir));
+    }
+}
+
+fn render_depth(
+    pso: &Arc<GraphicsPipeline>,
+    rs: &Arc<RootSignature>,
+    draw: impl FnOnce(&mut CommandList),
+) -> Resource {
     let dsv_tex = dsv_texture("tess_depth_dsv");
     let rb = readback_buf((ROW_PITCH * SIZE) as u64, "tess_depth_rb");
 
@@ -531,11 +554,7 @@ fn tessellation_depth_only() {
         l.set_scissors(vec![Rect { left: 0, top: 0, right: SIZE as i32, bottom: SIZE as i32 }]);
         l.gfx_root.set_root_signature(rs.clone()).unwrap();
         l.set_graphics_pipeline(pso.clone());
-        l.gfx.vbs[0] = (vb.gpu_va, std::mem::size_of_val(&verts) as u32, std::mem::size_of::<Vertex>() as u32);
-        l.gfx.topology = topo::PATCHLIST_1 + 2;
-        l.gfx_root.set_constants(0, 0, &f32s_to_u32s([2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0])).unwrap();
-        l.gfx_root.set_descriptor(1, srv_buf.gpu_va).unwrap();
-        l.draw(3, 1, 0, 0).unwrap();
+        draw(l);
         let fp = PlacedFootprint {
             offset: 0,
             format: DXGI_FORMAT_D32_FLOAT,
@@ -548,6 +567,5 @@ fn tessellation_depth_only() {
         l.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&dsv_tex, 0), None)
             .unwrap();
     });
-    let depth = read_f32(&rb, SIZE / 2, SIZE / 2);
-    assert!((depth - 0.25).abs() < 1e-4, "depth-only tessellation must write z=0.25, got {depth}");
+    rb
 }

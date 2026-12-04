@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::metal::clear::ClearValue;
@@ -187,6 +187,9 @@ const STAGE_CS: usize = 5;
 
 pub struct ImmediateExec {
     queue: Arc<Queue>,
+    // Only upgrade on failure. The device owns this executor.
+    pub(super) device: Weak<DeviceCore>,
+    rejected: bool,
     allocs: Vec<CommandAllocator>,
     ring_vals: [u64; ALLOC_RING],
     ring_idx: usize,
@@ -261,6 +264,8 @@ impl ImmediateExec {
         ];
         Ok(Self {
             queue,
+            device: Weak::new(),
+            rejected: false,
             allocs,
             ring_vals: [0; ALLOC_RING],
             ring_idx: 0,
@@ -327,6 +332,9 @@ impl ImmediateExec {
     }
 
     pub(super) fn ensure_open(&mut self) -> Result<(), String> {
+        if self.rejected {
+            return Err("D3D11 device removed".into());
+        }
         if self.open {
             return Ok(());
         }
@@ -478,6 +486,35 @@ impl ImmediateExec {
         }
     }
 
+    // Draw, Dispatch and Flush have no HRESULT. A rejected native recording
+    // cannot be retried by the guest after its immediate state has advanced.
+    // Keep the first diagnostic and surface the failure at sync/readback.
+    fn reject_recording(&mut self, reason: HRESULT, error: &str) {
+        if self.rejected {
+            return;
+        }
+        self.rejected = true;
+        if let Some(device) = self.device.upgrade() {
+            *device.removed_reason.lock().unwrap() = reason;
+        }
+        log::error!(target: "d3d", "D3D11 rejected recording: {error}");
+    }
+
+    fn check_recording(&mut self, native: bool, result: Result<(), String>) -> Result<(), String> {
+        if native {
+            if let Err(e) = &result {
+                self.reject_recording(DXGI_ERROR_DRIVER_INTERNAL_ERROR, e);
+            }
+        }
+        result
+    }
+
+    fn pipeline_failed(&mut self, error: &str) {
+        if require_pipeline().unwrap_or(true) {
+            self.reject_recording(DXGI_ERROR_DRIVER_INTERNAL_ERROR, error);
+        }
+    }
+
     pub fn flush(&mut self) -> u64 {
         if !self.open {
             return self.queue.last_submitted();
@@ -495,8 +532,23 @@ impl ImmediateExec {
             self.has_work = false;
             return self.queue.last_submitted();
         }
-        let v = self.queue.submit_immediate_list(&mut self.cl);
-        self.frame_stats.flushes += 1;
+        let submitted = if !self.rejected {
+            match self.queue.try_submit_immediate_list(&mut self.cl) {
+                Ok(v) => {
+                    self.frame_stats.flushes += 1;
+                    Some(v)
+                }
+                Err(e) => {
+                    self.reject_recording(DXGI_ERROR_INVALID_CALL, &e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Rejected lists own no GPU work. Keep resources through earlier
+        // submissions and never wait on or publish an invented query value.
+        let v = submitted.unwrap_or_else(|| self.queue.last_submitted());
         self.cmdbuf_epoch = self.cmdbuf_epoch.wrapping_add(1);
         let i = self.ring_idx;
         self.ring_vals[i] = v;
@@ -557,10 +609,14 @@ impl ImmediateExec {
             }
         }
 
-        for q in std::mem::take(&mut self.pending_queries) {
-            let mut rt = q.rt.lock().unwrap();
-            rt.submitted = true;
-            rt.timeline_value = v;
+        if let Some(v) = submitted {
+            for q in std::mem::take(&mut self.pending_queries) {
+                let mut rt = q.rt.lock().unwrap();
+                rt.submitted = true;
+                rt.timeline_value = v;
+            }
+        } else {
+            self.pending_queries.clear();
         }
         v
     }
@@ -1135,7 +1191,8 @@ unsafe fn populate_stage_table_masked(
     bind: &StageBindings,
     uavs: Option<&[UavSlot]>,
     usage: StageUsage,
-) {
+) -> Result<(), String> {
+    let mut error = None;
     let active_count =
         usage.cbv_mask.count_ones() + usage.srv_mask.count_ones() + usage.uav_mask.count_ones();
     if usage.res_table_len > active_count {
@@ -1180,7 +1237,7 @@ unsafe fn populate_stage_table_masked(
                     e
                 }
                 Err(e) => {
-                    log::warn!(target: "d3d", "d3d11 SRV slot {i}: {e}");
+                    error.get_or_insert_with(|| format!("D3D11 SRV slot {i}: {e}"));
                     [0u8; 24]
                 }
             }
@@ -1206,7 +1263,7 @@ unsafe fn populate_stage_table_masked(
                         e
                     }
                     Err(e) => {
-                        log::warn!(target: "d3d", "d3d11 UAV slot {i}: {e}");
+                        error.get_or_insert_with(|| format!("D3D11 UAV slot {i}: {e}"));
                         [0u8; 24]
                     }
                 }
@@ -1216,6 +1273,7 @@ unsafe fn populate_stage_table_masked(
             write_desc_entry(cpu_base, uav_off + i, entry);
         }
     }
+    error.map_or(Ok(()), Err)
 }
 
 unsafe fn populate_sampler_table_masked(cpu_base: usize, bind: &StageBindings, usage: StageUsage) {
@@ -1245,9 +1303,10 @@ unsafe fn resolve_stage_res_table(
     uav_gen: u64,
     usage: StageUsage,
     allow_cache: bool,
-) -> (u64, bool) {
+    native: bool,
+) -> Result<(u64, bool), String> {
     if usage.res_table_len == 0 {
-        return (exec.dummy_res_gpu(), false);
+        return Ok((exec.dummy_res_gpu(), false));
     }
     let combined_gen = bind.res_gen ^ uav_gen.rotate_left(17);
     let dev_ver = device.desc_resource_version();
@@ -1261,17 +1320,27 @@ unsafe fn resolve_stage_res_table(
             && (usage.uav_mask & !c.uav_mask) == 0
         {
             if c.dev_ver == dev_ver {
-                return (c.gpu_va, false);
+                return Ok((c.gpu_va, false));
             }
             let sig = compute_stage_slots_sig(bind, uavs, usage);
             if sig == c.slots_sig {
                 exec.stage_res_cache[stage_idx].dev_ver = dev_ver;
-                return (c.gpu_va, false);
+                return Ok((c.gpu_va, false));
             }
         }
     }
     let (cpu, gpu) = exec.alloc_res_slots_unchecked(usage.res_table_len);
-    populate_stage_table_masked(exec, cpu, bind, uavs, usage);
+    if let Err(e) = populate_stage_table_masked(exec, cpu, bind, uavs, usage) {
+        // A failed view must never look like an intentionally null resource
+        // at native submission. Keep legacy diagnostics and avoid caching
+        // the incomplete table across a producer change.
+        if native {
+            exec.reject_recording(DXGI_ERROR_DRIVER_INTERNAL_ERROR, &e);
+            return Err(e);
+        }
+        log::warn!(target: "d3d", "{e}");
+        return Ok((gpu, true));
+    }
     if allow_cache {
         let sig = compute_stage_slots_sig(bind, uavs, usage);
         exec.stage_res_cache[stage_idx] = StageResCache {
@@ -1286,7 +1355,7 @@ unsafe fn resolve_stage_res_table(
             gpu_va: gpu,
         };
     }
-    (gpu, true)
+    Ok((gpu, true))
 }
 
 unsafe fn resolve_stage_samp_table(
@@ -1477,7 +1546,7 @@ fn get_or_build_gfx_pso(
     } else {
         format!("d3d11_gfx_{:016x}", vs.hash as u64)
     };
-    let pso = Arc::new(match (hs_bc.as_deref(), ds_bc.as_deref(), gs_bc.as_deref()) {
+    let pipeline = match (hs_bc.as_deref(), ds_bc.as_deref(), gs_bc.as_deref()) {
         (Some(h), Some(d), g) => GraphicsPipeline::new_with_tessellation(
             device.gfx_rs.clone(),
             &gdesc,
@@ -1485,19 +1554,20 @@ fn get_or_build_gfx_pso(
             d,
             g,
             &label,
-        )?,
+        ),
         (Some(_), None, _) | (None, Some(_), _) => {
             return Err("D3D11 tessellation requires both Hull and Domain shaders to be bound".into());
         }
         (None, None, Some(g)) => {
-            GraphicsPipeline::new_with_geometry(device.gfx_rs.clone(), &gdesc, g, &label)?
+            GraphicsPipeline::new_with_geometry(device.gfx_rs.clone(), &gdesc, g, &label)
         }
-        (None, None, None) => GraphicsPipeline::new(device.gfx_rs.clone(), &gdesc, &label)?,
-    });
+        (None, None, None) => GraphicsPipeline::new(device.gfx_rs.clone(), &gdesc, &label),
+    };
+    let pso = Arc::new(pipeline.inspect_err(|e| exec.pipeline_failed(e))?);
     // Reflect exactly the specialized stage bytes supplied to the PSO.
     let usage = GfxPsoUsage::for_draw(&pso, [
         Some(&vs_bc), ps_bc.as_deref(), gs_bc.as_deref(), hs_bc.as_deref(), ds_bc.as_deref(),
-    ])?;
+    ]).inspect_err(|e| exec.pipeline_failed(e))?;
     let cached = Arc::new(CachedGfxPso { pso, usage });
     device.gfx_psos.lock().unwrap().insert(key, cached.clone());
     if live_state {
@@ -2056,9 +2126,10 @@ unsafe fn prepare_gfx_draw(
     live_state: bool,
     indexed: bool,
     indirect_arg: Option<(&ResourceCore, &Arc<MtlResource>)>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let cached = get_or_build_gfx_pso(device, exec, st, indexed, live_state)?;
     let pso = &cached.pso;
+    let native = GfxPsoUsage::shaders(pso).into_iter().flatten().any(|sh| sh.producer.is_native());
     let usage = cached.usage;
 
     // Pre-reserve worst-case descriptor space BEFORE allocating any stage tables so
@@ -2078,7 +2149,7 @@ unsafe fn prepare_gfx_draw(
 
     // Resolve per-stage resource & sampler descriptor tables (reusing cached tables when unchanged).
     let (vs_res_gpu, mut wrote_res) =
-        resolve_stage_res_table(device, exec, STAGE_VS, &st.vs_bind, None, 0, usage.vs, live_state);
+        resolve_stage_res_table(device, exec, STAGE_VS, &st.vs_bind, None, 0, usage.vs, live_state, native)?;
     let (ps_res_gpu, w) = resolve_stage_res_table(
         device,
         exec,
@@ -2088,12 +2159,13 @@ unsafe fn prepare_gfx_draw(
         st.om_uavs_gen,
         usage.ps,
         live_state,
-    );
+        native,
+    )?;
     wrote_res |= w;
     let vs_samp_gpu = resolve_stage_samp_table(exec, STAGE_VS, &st.vs_bind, usage.vs, live_state);
     let ps_samp_gpu = resolve_stage_samp_table(exec, STAGE_PS, &st.ps_bind, usage.ps, live_state);
     let gs_tables = if st.gs.is_some() {
-        let (r, w) = resolve_stage_res_table(device, exec, STAGE_GS, &st.gs_bind, None, 0, usage.gs, live_state);
+        let (r, w) = resolve_stage_res_table(device, exec, STAGE_GS, &st.gs_bind, None, 0, usage.gs, live_state, native)?;
         wrote_res |= w;
         let s = resolve_stage_samp_table(exec, STAGE_GS, &st.gs_bind, usage.gs, live_state);
         Some((r, s))
@@ -2101,7 +2173,7 @@ unsafe fn prepare_gfx_draw(
         None
     };
     let hs_tables = if st.hs.is_some() {
-        let (r, w) = resolve_stage_res_table(device, exec, STAGE_HS, &st.hs_bind, None, 0, usage.hs, live_state);
+        let (r, w) = resolve_stage_res_table(device, exec, STAGE_HS, &st.hs_bind, None, 0, usage.hs, live_state, native)?;
         wrote_res |= w;
         let s = resolve_stage_samp_table(exec, STAGE_HS, &st.hs_bind, usage.hs, live_state);
         Some((r, s))
@@ -2109,7 +2181,7 @@ unsafe fn prepare_gfx_draw(
         None
     };
     let ds_tables = if st.ds.is_some() {
-        let (r, w) = resolve_stage_res_table(device, exec, STAGE_DS, &st.ds_bind, None, 0, usage.ds, live_state);
+        let (r, w) = resolve_stage_res_table(device, exec, STAGE_DS, &st.ds_bind, None, 0, usage.ds, live_state, native)?;
         wrote_res |= w;
         let s = resolve_stage_samp_table(exec, STAGE_DS, &st.ds_bind, usage.ds, live_state);
         Some((r, s))
@@ -2381,7 +2453,7 @@ unsafe fn prepare_gfx_draw(
     } else {
         exec.cl.gfx.ib = None;
     }
-    Ok(())
+    Ok(native)
 }
 
 fn is_so_query_kind(q: u32) -> bool {
@@ -3726,7 +3798,7 @@ unsafe fn exec_draw(
     };
 
     if !rasterization_disabled {
-        prepare_gfx_draw(device, exec, st, live_state, indexed_start.is_some(), None)?;
+        let native = prepare_gfx_draw(device, exec, st, live_state, indexed_start.is_some(), None)?;
         // Measure real hardware PS passing-sample count via Apple Silicon MTLVisibilityResultMode::Counting
         // whenever a PIPELINE_STATISTICS query is active, PS is bound, and no user occlusion query is active.
         let ps_vis = if !exec.active_pipeline_stats.is_empty()
@@ -3754,7 +3826,7 @@ unsafe fn exec_draw(
                 }
             }
         }
-        draw_res?;
+        exec.check_recording(native, draw_res)?;
         exec.has_work = true;
     }
 
@@ -3937,7 +4009,7 @@ unsafe fn exec_draw_indirect(
     };
 
     arg_b.mtl.register_ptr();
-    prepare_gfx_draw(device, exec, st, live_state, indexed, Some((args, &arg_b.mtl)))?;
+    let native = prepare_gfx_draw(device, exec, st, live_state, indexed, Some((args, &arg_b.mtl)))?;
     let layout = IndirectLayout {
         stride: arg_size as u32,
         work: if indexed { Work::DrawIndexed } else { Work::Draw },
@@ -3967,7 +4039,7 @@ unsafe fn exec_draw_indirect(
             }
         }
     }
-    exec_res?;
+    exec.check_recording(native, exec_res)?;
     exec.keep_mtl(&arg_b.mtl);
 
     if let Some(pending) = pending_stat {
@@ -3991,7 +4063,7 @@ unsafe fn prepare_compute_dispatch(
         return Err("no compute shader bound".into());
     };
     let cs_ci = stage_class_instances_inner(&st.cs_class_instances);
-    let cached = cs.pipeline_for_instances(&cs_ci)?;
+    let cached = cs.pipeline_for_instances(&cs_ci).inspect_err(|e| exec.pipeline_failed(e))?;
     let usage = cached.usage;
 
     exec.ensure_res_space(usage.res_table_len)?;
@@ -4006,7 +4078,8 @@ unsafe fn prepare_compute_dispatch(
         st.cs_uavs_gen,
         usage,
         live_state,
-    );
+        cached.pso.shader.producer.is_native(),
+    )?;
     let samp_gpu = resolve_stage_samp_table(exec, STAGE_CS, &st.cs_bind, usage, live_state);
     if wrote_res {
         bump_desc_heap_gen();
@@ -4045,7 +4118,8 @@ unsafe fn exec_dispatch(
     }
     let cached = prepare_compute_dispatch(device, exec, st, live_state)?;
     exec.cl.barrier();
-    exec.cl.dispatch(x, y, z)?;
+    let result = exec.cl.dispatch(x, y, z);
+    exec.check_recording(cached.pso.shader.producer.is_native(), result)?;
     exec.cl.barrier();
     let mut um = cached.usage.uav_mask;
     while um != 0 {
@@ -4114,7 +4188,8 @@ unsafe fn exec_dispatch_indirect(
         ib_offset: None,
     };
     exec.cl.barrier();
-    exec.cl.execute_indirect(&layout, 1, arg_b.mtl.gpu_va + arg_b.offset + off, None, None)?;
+    let result = exec.cl.execute_indirect(&layout, 1, arg_b.mtl.gpu_va + arg_b.offset + off, None, None);
+    exec.check_recording(cached.pso.shader.producer.is_native(), result)?;
     exec.cl.barrier();
     let mut um = cached.usage.uav_mask;
     while um != 0 {
@@ -5311,6 +5386,10 @@ unsafe extern "win64" fn map(
     }
     let ctx = Obj::get(this);
     let writable = mtype != map_type::READ;
+    if ctx.device.is_removed() {
+        clear_mapped_pdata(out);
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
 
     if ctx.deferred {
         if !matches!(mtype, map_type::WRITE_DISCARD | map_type::WRITE_NO_OVERWRITE) {
@@ -5397,6 +5476,10 @@ unsafe extern "win64" fn map(
         } else {
             if mtype != map_type::WRITE_NO_OVERWRITE {
                 ctx.device.flush_and_wait_idle();
+                if ctx.device.is_removed() {
+                    clear_mapped_pdata(out);
+                    return DXGI_ERROR_DEVICE_REMOVED;
+                }
             }
             let b = res.current_backing();
             let Some(base) = b.mtl.cpu_ptr() else {
@@ -5457,6 +5540,10 @@ unsafe extern "win64" fn map(
     } else if had_staging && mtype != map_type::WRITE_NO_OVERWRITE {
         // Ensure any earlier GPU upload from `staging_buf` has completed before CPU overwrites it.
         ctx.device.flush_and_wait_idle();
+    }
+    if ctx.device.is_removed() {
+        clear_mapped_pdata(out);
+        return DXGI_ERROR_DEVICE_REMOVED;
     }
     let Some(base_ptr) = staging_buf.cpu_ptr() else {
         return d11_failed!(E_FAIL, "Map texture: staging buffer has no cpu_ptr");
@@ -6051,6 +6138,9 @@ unsafe extern "win64" fn get_data(
     if ctx.deferred {
         return DXGI_ERROR_INVALID_CALL;
     }
+    if ctx.device.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let Some(q) = query_from_ptr(async_ptr) else {
         return E_INVALIDARG;
     };
@@ -6069,7 +6159,11 @@ unsafe extern "win64" fn get_data(
         if flags & async_getdata_flag::DO_NOT_FLUSH != 0 {
             return S_FALSE;
         }
-        ctx.device.flush_immediate()
+        let tv = ctx.device.flush_immediate();
+        if ctx.device.is_removed() {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        tv
     } else {
         tv
     };

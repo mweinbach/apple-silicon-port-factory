@@ -25,6 +25,16 @@ pub enum ResourceKind {
     TypedBuffer {
         component: u32,
     },
+    /// Logical D3D dimension. Native shaders require a height-one Metal 2D
+    /// view for mipmaps, filtering and offsets. Keep this distinct from a
+    /// D3D Texture2D even if the physical extent is identical.
+    Texture1d {
+        component: u32,
+    },
+    /// A height-one Metal 2D array view. The second DXIL coordinate is a slice.
+    Texture1dArray {
+        component: u32,
+    },
     /// Component type from DXIL metadata (signed, unsigned, float, normalized).
     Texture2d {
         component: u32,
@@ -49,7 +59,9 @@ impl ResourceKind {
     /// float = 9, signed normalized = 13, unsigned normalized = 14.
     pub fn texture_component(self) -> Option<u32> {
         match self {
-            Self::Texture2d { component }
+            Self::Texture1d { component }
+            | Self::Texture1dArray { component }
+            | Self::Texture2d { component }
             | Self::Texture2dArray { component }
             | Self::Texture3d { component }
             | Self::TextureCube { component }
@@ -65,10 +77,12 @@ impl ResourceKind {
             Self::Structured { .. } => 12,
             Self::ConstantBuffer { .. } => 13,
             Self::Sampler => 14,
+            Self::Texture1d { .. } => 1,
             Self::Texture2d { .. } => 2,
             Self::TypedBuffer { .. } => 10,
             Self::Texture3d { .. } => 4,
             Self::TextureCube { .. } => 5,
+            Self::Texture1dArray { .. } => 6,
             Self::Texture2dArray { .. } => 7,
             Self::TextureCubeArray { .. } => 9,
         }
@@ -86,6 +100,8 @@ pub(super) struct Resource {
     pub upper: Option<u32>,
     pub kind: ResourceKind,
     pub comparison_sampler: bool,
+    pub globally_coherent: bool,
+    pub counter: bool,
     pub name: String,
 }
 
@@ -145,6 +161,12 @@ pub struct ResourceAccess {
     /// Includes a read-modify-write. Check the actual format and capabilities
     /// of the backing memory path (buffer words or a Metal texture).
     pub atomic: bool,
+    /// Device-coherent UAV memory. This changes visibility independently
+    /// of the synchronization scope of each source barrier.
+    pub globally_coherent: bool,
+    /// Requires a live structured UAV counter at every possible slot.
+    /// Updates contribute to read/write/atomic even when the ticket is dead.
+    pub counter: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
     /// True for texture loads and typed buffer loads. A size query alone
@@ -204,6 +226,8 @@ impl ResourceAccess {
             read: false,
             write: false,
             atomic: false,
+            globally_coherent: r.globally_coherent,
+            counter: r.counter,
             sampled: false,
             texel_load: false,
             comparison: r.comparison_sampler,
@@ -244,6 +268,11 @@ impl ResourceAccess {
     /// establish matching view type, format/stride, sampler support, lifetime
     /// and residency. Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        if self.counter {
+            return Err(unsupported(
+                "structured UAV counter requires a live atomic counter view",
+            ));
+        }
         if self.atomic
             && self.kind.texture_component().is_some()
             && *slot != crate::runtime::DescriptorTableEntry::NULL
@@ -514,6 +543,9 @@ pub(super) fn candidates(
                 };
                 if class == r.class {
                     singleton()?;
+                    if r.counter {
+                        return Err(invalid("a UAV counter cannot use a root address"));
+                    }
                     if r.kind.texture_component().is_some() {
                         return Err(invalid("texture requires a table"));
                     }

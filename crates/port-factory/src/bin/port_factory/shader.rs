@@ -6,9 +6,11 @@ use super::{emit_json, usage_err};
 use anyhow::{bail, Context, Result};
 use dxil_metal::{
     formats::{
-        self, OfflineAction, OfflineOptions, OfflineShader, RootSelection, ShaderFormatId as Format,
+        self, GlslProfile, OfflineAction, OfflineOptions, OfflineShader, RootSelection,
+        ShaderFormatId as Format,
     },
     hash::hash128,
+    native::NativeBindings,
     spirv_metal::optimize_spirv,
     CompilerPolicy, Error, ErrorCode, ShaderProducer,
 };
@@ -39,7 +41,7 @@ pub(super) fn help(args: &[String], command: &str, text: &str) -> Option<i32> {
 }
 
 pub fn inspect(args: &[String]) -> Result<i32> {
-    let usage = "usage: port-factory shader-inspect FILE_OR_DIR... [--json]\n       port-factory shader-inspect PE --offset N [--source-out FILE] [--json]\nInspect shader headers and public functions. Verify .aw2s checksums and report recorded metadata.";
+    let usage = "usage: port-factory shader-inspect FILE_OR_DIR... [--json]\n       port-factory shader-inspect PE --offset N [--source-out FILE] [--json]\nInspect shader headers and public functions. Verify .aw2s checksums and report recorded metadata.\nFor desktop OpenGL source, use shader-convert --compiler opengl --msl-only --json with the stage.";
     if let Some(code) = help(args, "shader-inspect", usage) {
         return Ok(code);
     }
@@ -152,6 +154,20 @@ fn diagnostic(e: &Error) -> &'static str {
 }
 
 fn configure(args: &args::Args<'_>, format: Format) -> Result<()> {
+    if args.compiler == Some("opengl") {
+        if format != Format::GlslSource {
+            return Err(usage_err("--compiler opengl requires GLSL source"));
+        }
+        if let Some(flag) = args.naga_option {
+            return Err(usage_err(format!(
+                "{flag} cannot override the OpenGL binding or coordinate conventions"
+            )));
+        }
+        if let Some((target, _)) = &args.target {
+            std::env::set_var("PORT_SHADER_TARGET", target);
+        }
+        return Ok(());
+    }
     if let Some(flag) = args.naga_option {
         if !matches!(
             format,
@@ -193,6 +209,11 @@ fn configure(args: &args::Args<'_>, format: Format) -> Result<()> {
             }
         };
         if name != expected {
+            if format == Format::GlslSource {
+                return Err(usage_err(
+                    "GLSL requires --compiler naga or --compiler opengl",
+                ));
+            }
             return Err(usage_err(format!(
                 "{} requires --compiler {expected}",
                 format.code()
@@ -215,6 +236,7 @@ fn configure(args: &args::Args<'_>, format: Format) -> Result<()> {
 fn input_report(args: &args::Args<'_>, input: &ShaderInput, report: JsonObj) -> JsonObj {
     report
         .str("input", args.input.display().to_string())
+        .opt_str("compiler_requested", args.compiler.map(str::to_owned))
         .val(
             "file_offset",
             input
@@ -308,6 +330,13 @@ fn summary(args: &args::Args<'_>, input: &ShaderInput, s: &OfflineShader) {
         if let Some(reason) = &d.fallback {
             println!("{reason}");
         }
+    }
+    if let Some(NativeBindings::OpenGl(gl)) = s.native_bindings() {
+        println!(
+            "OpenGL stage with {} uniforms and {} blocks. Use --json for the guest layout and Metal slots",
+            gl.uniforms.len(),
+            gl.blocks.len()
+        );
     }
     if matches!(s.producer(), ShaderProducer::Msl | ShaderProducer::Metallib) {
         println!("Only the public entry and stage are available");
@@ -414,6 +443,11 @@ pub fn convert(argv: &[String]) -> Result<i32> {
     let opts = OfflineOptions {
         shader: args.shader.clone(),
         root,
+        glsl: if args.compiler == Some("opengl") {
+            GlslProfile::OpenGl
+        } else {
+            GlslProfile::Vulkan
+        },
         msl_only: args.msl_only,
         legacy_naga: args.legacy_naga,
         target: args.target.as_ref().map(|t| t.1),

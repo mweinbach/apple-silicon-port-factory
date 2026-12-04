@@ -119,6 +119,10 @@ fn ready() -> bool {
 }
 
 fn shared(bytes: &[u8]) -> Buffer {
+    shared_with_flags(bytes, resource_flags::ALLOW_UNORDERED_ACCESS)
+}
+
+fn shared_with_flags(bytes: &[u8], flags: u32) -> Buffer {
     let desc = ResourceDesc {
         Dimension: dim::BUFFER,
         Width: bytes.len().max(256) as u64,
@@ -127,7 +131,7 @@ fn shared(bytes: &[u8]) -> Buffer {
         MipLevels: 1,
         SampleCount: 1,
         Layout: 1,
-        Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+        Flags: flags,
         ..Default::default()
     };
     let hp = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };

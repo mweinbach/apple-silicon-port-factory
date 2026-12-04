@@ -1,5 +1,5 @@
 //! Reconstruct the same implicit-entry requests used in renderer PSO creation.
-//! Only original, hash-verified bytes enter translate_native.
+//! Only original, hash-verified bytes enter native dispatch preflight.
 use crate::{
     group::Group,
     input::{Frame, Input},
@@ -8,7 +8,7 @@ use crate::{
 };
 use dxil_metal::{
     dxbc::{self, Container, ProgramKind},
-    hash::{hash128, KeyHasher},
+    hash::hash128,
     pso_manifest::{encode_recipe, PsoRecipe},
     CompileRequest, RootSignature, RootSignatureDesc, ShaderStage,
 };
@@ -210,6 +210,9 @@ impl Cache {
             .blob_hashes
             .iter()
             .try_for_each(|h| blob(blobs, h.0).map(|_| ()));
+        if let PsoRecipe::Sm13 { state } = recipe {
+            return crate::sm13::inspect(row, state, blobs, validator);
+        }
         if let PsoRecipe::Raytracing { state } = recipe {
             // The adapter checks every root and library, retaining the graph
             // and any available profiles even when an individual blob is bad.
@@ -229,7 +232,6 @@ impl Cache {
         row.root_hash = Some(Key(rs_hash));
         let rs = root(blobs, rs_hash);
         let mut inputs = Vec::new();
-        let mut group = KeyHasher::new("native-coverage/stage-requests/v1");
         for (kind, stage, hash) in slots {
             let name = kind.short_name();
             let mut info = self
@@ -253,7 +255,6 @@ impl Cache {
                         let req = CompileRequest::new(bytes, Some(rs), &opts).stage(stage);
                         let key = Key(req.cache_key(""));
                         info.request_key = Some(key);
-                        group.bytes(name.as_bytes()).u128(key.0);
                         if info.blocker.is_none() && verified.is_ok() {
                             info = self
                                 .stages
@@ -274,9 +275,7 @@ impl Cache {
         verified?;
         let rs = rs?;
         let descriptor = descriptor?;
-        if row.stages.iter().all(|s| s.request_key.is_some()) {
-            row.group_key = Some(Key(group.finish()));
-        }
+        row.group_key = row.stage_group_key();
         if let Some(b) = row.first_failure().filter(|b| b.phase == Phase::Input) {
             return Err(b);
         }

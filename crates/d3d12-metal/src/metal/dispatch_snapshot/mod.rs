@@ -20,7 +20,7 @@ pub(crate) use capture::{
 pub use capture::{slots, wait_for_capture};
 use dxil_metal::{CompiledShader, FunctionConstant, ShaderStage, StageInfo};
 pub(super) use execute::registering_native_replay;
-pub use execute::{execute, execute_native, Layout};
+pub use execute::{execute, execute_native, GpuInterval, Layout, TimedReplay};
 pub use plan::{binding_plan, Slot, Source};
 
 /// Combined staging budget, including pitched texture rows and the two images.

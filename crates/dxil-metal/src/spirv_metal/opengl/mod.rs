@@ -485,11 +485,33 @@ pub struct ProgramLayout {
 /// implicit varying subset requires identical assigned locations in both
 /// stages, since each stage can be loaded independently in a sealed player.
 pub fn link(stages: &[&CompiledShader]) -> Result<ProgramLayout, Error> {
+    let interfaces = stages
+        .iter()
+        .map(|s| metadata(s).map(|m| (s.stage, m)))
+        .collect::<Result<Vec<_>, _>>()?;
+    link_metadata(&interfaces)
+}
+
+/// Check the original stage interfaces without constructing a library or
+/// discovering Metal tools. Translation, capture checks and GPU linking all
+/// use this same OpenGL interface and location assignment.
+pub fn link_metadata(stages: &[(ShaderStage, &StageMetadata)]) -> Result<ProgramLayout, Error> {
+    for &(stage, meta) in stages {
+        meta.validate(stage)?;
+    }
     let attributes = match stages {
-        [cs] if cs.stage == ShaderStage::Compute => Vec::new(),
-        [vs, fs] if vs.stage == ShaderStage::Vertex && fs.stage == ShaderStage::Fragment => {
-            let v = metadata(vs)?;
-            for input in &metadata(fs)?.inputs {
+        [(ShaderStage::Compute, _)] => Vec::new(),
+        [(ShaderStage::Vertex, v), (ShaderStage::Fragment, f)] => {
+            match (&v.build, &f.build) {
+                (None, None) => (),
+                (Some(a), Some(b)) if a.namespace == b.namespace && a.target == b.target => (),
+                _ => {
+                    return Err(invalid(
+                        "stages have different compiler namespaces or targets",
+                    ))
+                }
+            }
+            for input in &f.inputs {
                 if !v.outputs.iter().any(|out| {
                     out.location == input.location
                         && out.lanes == input.lanes
@@ -509,8 +531,7 @@ pub fn link(stages: &[&CompiledShader]) -> Result<ProgramLayout, Error> {
     };
     let mut named = BTreeMap::new();
     let mut blocks = BTreeMap::new();
-    for stage in stages {
-        let m = metadata(stage)?;
+    for &(_, m) in stages {
         for b in &m.blocks {
             let spec = (b.layout_hash, b.binding);
             if blocks

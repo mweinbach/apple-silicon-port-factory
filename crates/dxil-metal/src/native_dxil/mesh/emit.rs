@@ -151,6 +151,9 @@ impl Interface {
         )
         .unwrap();
         wave::compute_ids(s, ir)?;
+        // Quad remapping can synthesize this local even for stages that
+        // read only group-relative IDs.
+        s.push_str("  (void)tid;\n");
         memory::declarations(s, ir, &plan.memory);
         Ok(())
     }

@@ -1,6 +1,8 @@
 //! The same reflection and provenance fields are used for freshly built
 //! libraries and verified cache entries. Unknown facts remain null.
 
+mod opengl;
+
 use super::{parse_json, JsonObj as Obj, JsonValue as Value};
 use dxil_metal::{
     formats::{
@@ -273,23 +275,7 @@ fn location(kind: &str, offset: u32, index: Option<u32>, words: Option<u32>) -> 
 
 fn bindings(plan: &NativeBindings) -> Value {
     match plan {
-        NativeBindings::OpenGl(m) => {
-            let build = m.build.as_ref().map_or(Value::Null, |b| {
-                Obj::new()
-                    .str("namespace", &b.namespace)
-                    .str("compiler", &b.compiler)
-                    .str("tools_hash", hash(b.tools_hash))
-                    .str("target", &b.target)
-                    .str("library_hash", hash(b.library_hash))
-                    .build()
-            });
-            Obj::new()
-                .str("kind", "opengl")
-                .str("original_hash", hash(m.original_hash))
-                .bool("optimize", m.optimize)
-                .val("build", build)
-                .build()
-        }
+        NativeBindings::OpenGl(m) => opengl::bindings(m),
         // SM1–3 has a register image instead of D3D12 descriptor ranges.
         // The common StageMetadata reflection already spells out that layout
         // in reflection.producer_metadata. Preserve the associated identities.
@@ -367,6 +353,8 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("texel_load", a.texel_load)
                 .bool("comparison", a.comparison)
                 .bool("zero_bias", a.zero_bias)
+                .bool("counter", a.counter)
+                .bool("globally_coherent", a.globally_coherent)
                 .val("location", loc)
                 .build()
         })),
@@ -387,9 +375,10 @@ fn bindings(plan: &NativeBindings) -> Value {
                 Kind::ConstantBuffer { vectors } => {
                     Obj::new().u64("constant_bytes", u64::from(vectors) * 16)
                 }
-                Kind::Texture2D(t) | Kind::Texture2DArray(t) | Kind::TextureCube(t) | Kind::TypedBuffer(t) => {
-                    Obj::new().str("scalar", format!("{t:?}"))
-                }
+                Kind::Texture2D(t)
+                | Kind::Texture2DArray(t)
+                | Kind::TextureCube(t)
+                | Kind::TypedBuffer(t) => Obj::new().str("scalar", format!("{t:?}")),
                 _ => Obj::new(),
             };
             obj.str("class", format!("{:?}", a.class))
@@ -423,6 +412,18 @@ fn direct(d: &DirectDetails) -> Value {
 /// Add input paths and written outputs in the command, outside compiler identity.
 pub fn report(s: &OfflineShader) -> Obj {
     let lib = s.compiled();
+    let reflection = reflection(s.reflection(), s.producer());
+    let toolchain = s.toolchain.clone().or_else(|| match s.native_bindings() {
+        Some(NativeBindings::Sm13(m)) => Some(m.build.as_ref()?.toolchain.clone()),
+        _ if s.producer() == ShaderProducer::Naga => Some(
+            reflection
+                .get("producer_metadata")?
+                .get("toolchain")?
+                .as_str()?
+                .to_owned(),
+        ),
+        _ => None,
+    });
     let converted = match s.action {
         OfflineAction::Pipeline => Value::Null,
         action => Value::Bool(matches!(
@@ -436,7 +437,7 @@ pub fn report(s: &OfflineShader) -> Obj {
         .val("converted", converted)
         .str("producer", s.producer().as_str())
         .opt_str("source_entry", s.source_entry.clone())
-        .val("reflection", reflection(s.reflection(), s.producer()))
+        .val("reflection", reflection)
         .val(
             "native_bindings",
             s.native_bindings().map_or(Value::Null, bindings),
@@ -453,7 +454,7 @@ pub fn report(s: &OfflineShader) -> Obj {
             "library_target",
             target(lib.and_then(|l| library_target(&l.metallib))),
         )
-        .opt_str("toolchain", s.toolchain.clone())
+        .opt_str("toolchain", toolchain)
         .opt_str(
             "key",
             lib.filter(|_| s.source_format != ShaderFormatId::MetalMetallib)
@@ -492,6 +493,8 @@ mod tests {
             texel_load: false,
             comparison: false,
             zero_bias: false,
+            counter: false,
+            globally_coherent: false,
         }]);
         let report = bindings(&plan);
         let access = &report.as_array().unwrap()[0];

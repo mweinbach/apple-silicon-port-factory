@@ -85,6 +85,34 @@ fn portable_metadata_keeps_each_register_file_without_source() {
 }
 
 #[test]
+fn portable_metadata_rejects_impossible_stage_interfaces() {
+    use crate::wire::{Reader, Writer};
+    let input = bytes(PS3);
+    let m = translate(&input).unwrap().metadata(&input, true);
+    let changes: &[fn(&mut Translation)] = &[
+        |t| t.outputs[0].mask = 1,
+        |t| t.inputs[0].semantic = Some(Semantic::POSITION),
+        |t| {
+            t.inputs.push(Io {
+                register: Register::Input(5),
+                ..t.inputs[0]
+            })
+        },
+        |t| t.bindings.relative_floats = true,
+        |t| t.bindings.ints = vec![16],
+        |t| t.bindings.bools = vec![1, 1],
+        |t| t.bindings.floats = vec![2, 1],
+    ];
+    for change in changes {
+        let mut bad = m.clone();
+        change(&mut bad.translation);
+        let mut w = Writer::default();
+        encode_metadata(&mut w, &bad);
+        assert!(decode_metadata(&mut Reader::new(&w.buf)).is_err());
+    }
+}
+
+#[test]
 fn portable_key_separates_requests_even_when_the_msl_matches() {
     let input = bytes(VS1);
     let key = artifact_key("a", &input, ShaderStage::Vertex, true);
@@ -98,7 +126,10 @@ fn portable_key_separates_requests_even_when_the_msl_matches() {
         translate(&input).unwrap().msl,
         translate(&commented).unwrap().msl
     );
-    assert_ne!(key, artifact_key("a", &commented, ShaderStage::Vertex, true));
+    assert_ne!(
+        key,
+        artifact_key("a", &commented, ShaderStage::Vertex, true)
+    );
 }
 
 #[test]

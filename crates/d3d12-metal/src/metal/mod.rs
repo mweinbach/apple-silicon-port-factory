@@ -20,6 +20,7 @@ pub mod linear;
 pub mod m41;
 pub mod metalfx;
 mod native;
+pub mod opengl;
 mod temporal_queue;
 pub mod passtiming;
 pub mod pipeline;

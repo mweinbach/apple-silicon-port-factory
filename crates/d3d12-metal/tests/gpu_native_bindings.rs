@@ -35,6 +35,8 @@ mod capture;
 mod comparison;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
+#[path = "gpu_native_bindings/texture1d.rs"]
+mod texture1d;
 // The shared fixture also has helpers gated by the sibling crate metal feature.
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../dxil-metal/tests/native_dxbc/fixtures.rs"]
@@ -60,6 +62,7 @@ fn native_descriptor_submission() {
         atomics::run(&q);
         comparison::run(&q, false);
         comparison::run(&q, true);
+        texture1d::run(&q);
         if env::var_os("PORT_TEST_UAV_MANIFEST").is_some() {
             capture::run(&q, true);
         }

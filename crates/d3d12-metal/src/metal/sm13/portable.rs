@@ -14,19 +14,25 @@ use dxil_metal::{
 };
 use objc2_foundation::{NSProcessInfo, NSString};
 use objc2_metal::*;
-use std::{collections::HashSet, path::PathBuf, sync::OnceLock};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 
 pub(super) enum Origin {
     Live(Box<[u8]>),
     Portable {
-        namespace: String,
-        target: MetalTarget,
-        // Raw, unactivated captures can vary between scoped verification runs.
-        pairs: OnceLock<Result<HashSet<u128>>>,
+        profile: u128,
+        sealed: bool,
+        pairs: OnceLock<Result<Arc<Pairs>>>,
     },
 }
 
 fn check_target(target: MetalTarget) -> Result<()> {
+    if cfg!(target_abi = "macabi") {
+        return Err("SM1–3 has no Mac Catalyst deployment profile".into());
+    }
     let platform = if cfg!(all(target_os = "ios", target_abi = "sim")) {
         ApplePlatform::IosSimulator
     } else if cfg!(target_os = "ios") {
@@ -44,20 +50,12 @@ fn check_target(target: MetalTarget) -> Result<()> {
             target.platform, os.majorVersion, os.minorVersion
         ));
     }
-    if std::env::var_os("PORT_SHADER_TARGET").is_some() {
-        let requested = dxil_metal::native::native_target().map_err(|e| e.to_string())?;
-        if target != requested {
-            return Err(format!(
-                "SM1–3 deployment {target:?} differs from requested {requested:?}"
-            ));
-        }
-    }
     Ok(())
 }
 
 fn identity(s: &CompiledShader) -> Result<(&sm::StageMetadata, &sm::Build, u128)> {
     let meta = s.sm13_metadata().map_err(|e| e.to_string())?;
-    let build = meta.build.as_ref().ok_or("missing SM1–3 build evidence")?;
+    let build = s.sm13_build().map_err(|e| e.to_string())?;
     check_target(build.target)?;
     let key = KeyHasher::new("port-factory/sm13-library/v1")
         .u128(s.key)
@@ -101,8 +99,8 @@ impl Shader {
                 optimize: meta.optimize,
             },
             origin: Origin::Portable {
-                namespace: build.namespace.clone(),
-                target: build.target,
+                profile: build.profile_key(),
+                sealed: precompiled::active().is_some(),
                 pairs: OnceLock::new(),
             },
         })
@@ -127,10 +125,32 @@ fn raw_recipe_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn recorded_pairs(dirs: Vec<PathBuf>) -> Result<HashSet<u128>> {
+pub(super) struct Pairs {
+    dirs: Vec<PathBuf>,
+    sealed: bool,
+    keys: HashSet<u128>,
+}
+
+fn recorded_pairs() -> Result<Arc<Pairs>> {
+    // Activation fixes a single verified package. A writable or fallback
+    // directory must never add another pair to it.
+    let (dirs, sealed) = match precompiled::active() {
+        Some(bundle) => (vec![bundle.root.join(precompiled::RECIPES)], true),
+        None => (raw_recipe_dirs(), false),
+    };
+    // Share one checked index across vertex handles, without pinning a raw
+    // capture after those handles have gone away.
+    static CURRENT: Mutex<Weak<Pairs>> = Mutex::new(Weak::new());
+    let mut current = CURRENT.lock().unwrap();
+    if let Some(index) = current
+        .upgrade()
+        .filter(|index| index.sealed == sealed && index.dirs == dirs)
+    {
+        return Ok(index);
+    }
     let mut keys = HashSet::new();
-    for dir in dirs {
-        let m = PortablePsoManifest::load(&dir)?;
+    for dir in &dirs {
+        let m = PortablePsoManifest::load(dir)?;
         if !m.clean_tail {
             return Err(format!(
                 "torn or corrupt SM1–3 recipe manifest {}",
@@ -149,19 +169,17 @@ fn recorded_pairs(dirs: Vec<PathBuf>) -> Result<HashSet<u128>> {
             }
         }
     }
-    Ok(keys)
+    let index = Arc::new(Pairs { dirs, sealed, keys });
+    *current = Arc::downgrade(&index);
+    Ok(index)
 }
 
-fn require_pair(pairs: &OnceLock<Result<HashSet<u128>>>, key: u128) -> Result<()> {
-    // Activation fixes a single verified package for the lifetime of the player.
-    // No writable or fallback directory may add an uncaptured pair to it.
-    let result = if let Some(bundle) = precompiled::active() {
-        static SEALED: OnceLock<Result<HashSet<u128>>> = OnceLock::new();
-        SEALED.get_or_init(|| recorded_pairs(vec![bundle.root.join(precompiled::RECIPES)]))
-    } else {
-        pairs.get_or_init(|| recorded_pairs(raw_recipe_dirs()))
-    };
-    if !result.as_ref().map_err(Clone::clone)?.contains(&key) {
+fn require_pair(pairs: &OnceLock<Result<Arc<Pairs>>>, key: u128) -> Result<()> {
+    let index = pairs
+        .get_or_init(recorded_pairs)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    if !index.keys.contains(&key) {
         return Err(format!("missing exact SM1–3 pair/layout {key:032x} in records.p2m (cache-only or archive-only)"));
     }
     Ok(())
@@ -291,21 +309,51 @@ pub(super) fn draw_pipeline(
         }
         (
             Origin::Portable {
-                namespace,
-                target,
+                profile,
+                sealed,
                 pairs,
             },
             Origin::Portable {
-                namespace: p,
-                target: t,
+                profile: p,
+                sealed: s,
                 ..
             },
-        ) if namespace == p && target == t => {
+        ) if profile == p && sealed == s && *sealed == precompiled::active().is_some() => {
             require_pair(pairs, key)?;
             create(pipeline::pso_cache()?, state, key, vs, ps)
         }
         _ => Err("incompatible SM1–3 stage origins or deployment targets".into()),
     }
+}
+
+/// Link two prepared native libraries through the real draw descriptor and
+/// return the device key. This offline check does not establish that a package
+/// contains these artifacts. Sealed replay still loads every dependency.
+pub fn link_prepared(
+    cache: &PipelineCache,
+    state: &Sm13Recipe,
+    vs: &CompiledShader,
+    ps: &CompiledShader,
+) -> Result<u128> {
+    let (_, v, _) = identity(vs)?;
+    let (_, p, _) = identity(ps)?;
+    if v.namespace != p.namespace
+        || v.target != p.target
+        || v.library_hash != hash128(&vs.metallib)
+        || p.library_hash != hash128(&ps.metallib)
+        || vs.stage != ShaderStage::Vertex
+        || ps.stage != ShaderStage::Fragment
+    {
+        return Err("incompatible prepared SM1–3 libraries".into());
+    }
+    let vs = Shader::from_artifact(vs)?;
+    let ps = Shader::from_artifact(ps)?;
+    if vs.request != state.vs || ps.request != state.ps {
+        return Err("prepared SM1–3 stage requests differ from the recipe".into());
+    }
+    let key = hash128(&state.payload());
+    create(cache, state, key, &vs, &ps)?;
+    Ok(render_key(key, vs.key, ps.key))
 }
 
 pub(crate) fn expected_key(
