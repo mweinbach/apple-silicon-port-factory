@@ -35,12 +35,23 @@ fn build(msl: &str) -> Result<(u128, Vec<u8>), dxil_metal::Error> {
   checks the destination encoded in the library. Device execution requires a
   separate test.
 
-On a build Mac with the three SDKs, run
+On a build Mac with a physical Metal 4 GPU, the three 26.0 or newer SDKs
+and the Metal tools, run
 
 ```sh
-CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 cargo test -p dxil-metal --lib \
+CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 \
+  cargo test --locked -p dxil-metal --lib \
   --target aarch64-apple-darwin -- spirv_metal --include-ignored --test-threads=1
 ```
+
+Omit `--include-ignored` for the ordinary unit tests. The opt-in readbacks
+load the emitted macOS libraries, create pipelines with `MTL4Compiler` and
+submit Metal 4 command buffers. Compute checks specialization, direct slots,
+push constants and guarded runtime arrays. A draw samples four distinct
+texels through interpolated coordinates and compares all 16 RGBA pixels.
+Both run the three authored input formats with the optional passes enabled
+and disabled. Separate tests compile all three stages for iOS and Simulator
+and inspect the library headers without running on either destination.
 
 ## Translating SPIR-V, WGSL and GLSL
 
