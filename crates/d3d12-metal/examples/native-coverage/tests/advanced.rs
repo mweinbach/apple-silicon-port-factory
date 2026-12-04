@@ -192,6 +192,10 @@ fn mixed_geometry_identity_includes_both_renderer_abis_and_the_compiler() {
         let expected = variants.mixed_key(row.portable_recipe_key.0, &fp).unwrap();
         assert_eq!(row.mixed_group_key, Some(Key(expected)));
         for (stage, v) in row.stages.iter().zip(variants.iter()) {
+            if stage.stage == "ps" {
+                assert!(v.native_options.native_fragment.is_some());
+                assert!(v.reference.options.native_fragment.is_none());
+            }
             assert_eq!(stage.request_key, Some(Key(v.native().cache_key(""))));
             assert_eq!(
                 stage.reference_request_key,
@@ -266,4 +270,113 @@ fn mixed_lookup_preserves_distinct_tessellation_inputs_and_normalizes_icb() {
             .len(),
         5
     );
+}
+
+#[test]
+fn specialized_targets_split_native_and_mixed_pixels_but_preserve_msc_requests() {
+    use dxil_metal::cache::{graphics_group_key, group_stage_key, mesh_group_key};
+    let c = Capture::new();
+    let fp = format!("pf2-mixed-{:032x}", 7);
+    for wide in [c.render(false, false), mesh(&c, false)] {
+        let mut narrow = wide.clone();
+        match &mut narrow {
+            PsoRecipe::Graphics { rtv_formats, .. } | PsoRecipe::Mesh { rtv_formats, .. } => {
+                rtv_formats[0] = 41
+            } // R32_FLOAT instead of four normalized lanes.
+            _ => unreachable!(),
+        }
+        c.write(&[frame(&wide), frame(&narrow)]);
+        let input = Input::load(&c.0).unwrap();
+        let report = inspect(
+            Input::load(&c.0).unwrap(),
+            Phase::Translate,
+            Ok(Some(fp.clone())),
+        );
+        assert_eq!(report.exit_code(true), 0);
+        let mut native_pixels = std::collections::BTreeSet::new();
+        let mut reference_pixels = std::collections::BTreeSet::new();
+        for row in &report.recipes {
+            let key = row.portable_recipe_key;
+            let recipe = input.frames[&key].recipe.as_ref().unwrap();
+            let g = Group::new(recipe, &input.blobs).unwrap();
+            let rs = crate::requests::root(&input.blobs, row.root_hash.unwrap().0).unwrap();
+            let bytes = |i: usize| {
+                crate::requests::blob(&input.blobs, row.stages[i].shader_hash.0).unwrap()
+            };
+            let legacy = CompileOptions::default();
+            let options = g.options(&rs, ShaderStage::Fragment).unwrap();
+            assert!(options.native_fragment.is_some());
+            let old =
+                CompileRequest::new(bytes(1), Some(&rs), &legacy).stage(ShaderStage::Fragment);
+            let ps =
+                CompileRequest::new(bytes(1), Some(&rs), &options).stage(ShaderStage::Fragment);
+            let first = CompileRequest::new(bytes(0), Some(&rs), &legacy);
+            let group = match g {
+                Group::Graphics { .. } => {
+                    graphics_group_key(key.0, &fp, &first.stage(ShaderStage::Vertex), Some(&ps))
+                }
+                Group::Mesh { .. } => {
+                    mesh_group_key(key.0, &fp, None, &first.stage(ShaderStage::Mesh), Some(&ps))
+                }
+                _ => unreachable!(),
+            };
+            let pixel = &row.stages[1];
+            assert_eq!(pixel.request_key, Some(Key(ps.cache_key(""))));
+            assert_eq!(pixel.reference_request_key, Some(Key(old.cache_key(""))));
+            assert_eq!(row.mixed_group_key, Some(Key(group)));
+            assert_eq!(
+                pixel.mixed_stage_key,
+                Some(Key(group_stage_key(group, ps.cache_key(&fp))))
+            );
+            native_pixels.insert(pixel.request_key);
+            reference_pixels.insert(pixel.reference_request_key);
+        }
+        assert_eq!(native_pixels.len(), 2);
+        assert_eq!(reference_pixels.len(), 1);
+    }
+}
+
+#[test]
+fn tessellation_keeps_the_unspecialized_pixel_as_mixed_lookup_anchor() {
+    use dxil_metal::cache::group_stage_key;
+    let c = Capture::new();
+    c.write(&[
+        frame(&tessellation(&c, true)),
+        frame(&tessellation(&c, false)),
+    ]);
+    let input = Input::load(&c.0).unwrap();
+    let fp = format!("pf2-mixed-{:032x}", 8);
+    let report = inspect(
+        Input::load(&c.0).unwrap(),
+        Phase::Translate,
+        Ok(Some(fp.clone())),
+    );
+    assert_eq!(report.exit_code(true), 0);
+    for row in &report.recipes {
+        let recipe = input.frames[&row.portable_recipe_key]
+            .recipe
+            .as_ref()
+            .unwrap();
+        let g = Group::new(recipe, &input.blobs).unwrap();
+        let rs = crate::requests::root(&input.blobs, row.root_hash.unwrap().0).unwrap();
+        let pixel = row.stages.iter().find(|s| s.stage == "ps").unwrap();
+        let bytes = crate::requests::blob(&input.blobs, pixel.shader_hash.0).unwrap();
+        let native = g.options(&rs, ShaderStage::Fragment).unwrap();
+        assert!(native.native_fragment.is_some());
+        let mut legacy = native.clone();
+        legacy.native_fragment = None;
+        let reference = CompileRequest::new(bytes, Some(&rs), &legacy).stage(ShaderStage::Fragment);
+        assert_ne!(pixel.request_key, pixel.reference_request_key);
+        assert_eq!(
+            pixel.reference_request_key,
+            Some(Key(reference.cache_key("")))
+        );
+        assert_eq!(
+            pixel.mixed_stage_key,
+            Some(Key(group_stage_key(
+                row.mixed_group_key.unwrap().0,
+                reference.cache_key(&fp)
+            )))
+        );
+    }
 }

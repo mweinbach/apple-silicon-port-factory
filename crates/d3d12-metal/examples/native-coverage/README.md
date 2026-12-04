@@ -155,7 +155,9 @@ unique recorded recipes, independent of invocation frequency.
 * For DXBC and DXIL stage groups, `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
   for the original bytes, root, implicit entry and native renderer options.
   `reference_request_key` retains the historical lookup request where the
-  two sets of options differ.
+  two sets of options differ. In particular it omits the native fragment
+  target projection. Changes to color width or live output lanes can split
+  native requests that share one reference key.
   For ordinary stage groups, `group_key` hashes ordered stage names and request keys using
   `native-coverage/stage-requests/v1`. Equal groups can still differ in fixed
   state, layout, policy or link outcome. Compare `profile`, `source_entry`,
@@ -169,7 +171,8 @@ unique recorded recipes, independent of invocation frequency.
   those distinct counts. Read `blocker.detail` for the original diagnostic.
 * With `--mixed-fingerprint`, the raster and compute rows also give the
   compiler's `mixed_group_key` and each stage's exact `mixed_stage_key`
-  for the **unfiltered** mixed namespace. Geometry and tessellation include
+  for the **unfiltered** mixed namespace. Ordinary graphics and mesh keep
+  the specialized pixel request in both keys. Geometry and tessellation include
   both request variants in the group identity and use the reference request
   for the stage lookup. For whole ray states, `ray_state.mixed_dispatch_key`
   identifies the single dispatch library. These are predicted lookup keys. Computing them
