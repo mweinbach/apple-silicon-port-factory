@@ -254,13 +254,15 @@ fn grouped_access_facts_come_from_instructions() {
 }
 
 #[test]
-fn geometry_is_a_body_only_and_requires_all_events() {
+fn geometry_uses_the_checked_body_and_requires_all_events() {
     use native_dxbc::registers::{decode, Geometry};
     let rs = geometry_root();
     let opts = CompileOptions { geometry_tessellation_emulation: true, ..Default::default() };
     let body = |b: &[u8]| decode(&CompileRequest::new(b, Some(&rs), &opts));
     let bytes = geometry(0, 0);
-    assert!(run(&bytes, Some(&rs)).unwrap_err().is_unsupported());
+    let translated = run(&bytes, Some(&rs)).unwrap();
+    assert!(translated.msl.contains("[[mesh,"));
+    assert!(translated.msl.contains("render_target_array_index"));
     let gs = body(&bytes).unwrap();
     assert_eq!(gs.stage(), ShaderStage::Geometry);
     assert_eq!(
@@ -280,4 +282,43 @@ fn geometry_is_a_body_only_and_requires_all_events() {
     let vs = body(&guest_vs()).unwrap();
     assert!(vs.geometry().is_none());
     assert!(vs.emit("v0=position;", "return o0;", "", "").unwrap().body.contains("return o0;"));
+}
+
+#[test]
+fn geometry_tracks_writes_across_branches_emits_and_back_edges() {
+    let gs = |ops: &[u32]| {
+        let mut body = vec![
+            0x0100085d, // point
+            0x0100085c, // point list
+            0x0200005e, 2,
+            0x04000067, 0x1020f2, 0, 1,
+        ];
+        body.extend(ops);
+        body.push(0x0100003e);
+        shader(0x20050, &[], &[CLIP], &body)
+    };
+    let store = [0x05000036, 0x1020f2, 0, 0x4001, 0x3f800000];
+    let branch = [0x0304001f, 0x4001, 1];
+    let emit = 0x01000013;
+    let both = [&branch[..], &store, &[0x01000012], &store, &[0x01000015, emit]].concat();
+    let translated = run(&gs(&both), None).unwrap();
+    assert!(translated.msl.contains("topology::point"));
+    for ops in [
+        [&branch[..], &store, &[0x01000015, emit]].concat(),
+        [&store[..], &[emit, 0x01000014]].concat(),
+        // A conditional break permits a second iteration after the emit.
+        [&store[..], &[0x01000030, emit, 0x03040003, 0x4001, 1, 0x01000016]].concat(),
+    ] {
+        let e = run(&gs(&ops), None).unwrap_err();
+        assert!(e.is_unsupported() && e.to_string().contains("incomplete SV_Position"), "{e}");
+    }
+
+    let opts = CompileOptions {
+        geometry_tessellation_emulation: true,
+        metal_function_name: Some(native_dxil::geometry::OBJECT_ENTRY.into()),
+        ..Default::default()
+    };
+    let vs = translate(&CompileRequest::new(&guest_vs(), None, &opts)).unwrap();
+    assert!(vs.msl.contains("[[object,") && vs.msl.contains("pf_fetch(ia, 0u"));
+    assert!(matches!(vs.reflection.info, StageInfo::Vertex { needs_draw_params: true, .. }));
 }

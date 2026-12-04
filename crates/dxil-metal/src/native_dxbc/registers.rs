@@ -1,6 +1,8 @@
 //! Register-file bodies for linked vertex and geometry lowering. The caller
 //! owns the Metal entry, stage interfaces, primitive assembly and reflection.
 //! A decoded GS body alone is insufficient for a standalone Metal pipeline.
+mod writes;
+
 use super::Error::{Invalid, Unsupported};
 use super::{
     emit, ir,
@@ -39,6 +41,27 @@ pub struct Source {
 pub fn decode(req: &CompileRequest<'_>) -> Result<Program, Error> {
     let (p, bindings) = super::decode(req, true)?;
     Ok(Program { p, bindings })
+}
+
+pub(super) fn translate(p: ir::Program, bindings: Vec<Binding>, entry: &str) -> Result<super::Translation, Error> {
+    let program = Program { p, bindings };
+    writes::check(&program.p)?;
+    let (msl, info) = crate::native_dxil::geometry::legacy(&program, entry)?;
+    Ok(super::Translation {
+        msl,
+        reflection: crate::ShaderReflection {
+            stage: program.stage(),
+            function_name: entry.into(),
+            info,
+            resources: program.bindings.iter().map(Binding::reflect).collect(),
+            needs_function_constants: false,
+            function_constants: vec![],
+            json: String::new(),
+        },
+        bindings: program.bindings,
+        inputs: program.p.inputs,
+        outputs: program.p.outputs,
+    })
 }
 
 impl Program {

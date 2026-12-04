@@ -17,6 +17,8 @@ static_assert(sizeof(PFRegisters) == 512, "pre-raster register ABI");
 "#;
 
 mod codegen;
+mod legacy;
+pub(crate) use legacy::legacy;
 mod stream;
 
 use super::{
