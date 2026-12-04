@@ -152,9 +152,46 @@ pub fn verify(s: &Snapshot) {
     let native = runner.compile_native().unwrap();
     let cached = dxil_metal::cache::run_cache_only(|| runner.compile_native()).unwrap();
     assert_eq!(native.native_bindings, cached.native_bindings);
+    let Some(NativeBindings::Dxil(access)) = &cached.native_bindings else {
+        unreachable!()
+    };
+    assert!(access.iter().any(|a| a.counter && !a.atomic));
     for shader in [&native, &cached] {
         let result = runner.run_native(shader).unwrap();
         assert!(result.passed(), "{result}");
+    }
+
+    if s.bindings.len() == 1 {
+        // A single non-indexed slot can alias itself through its counter.
+        // Put the word at the start of the data in one allocation. Even
+        // the complete, self-consistent descriptor must fail admission.
+        let mut alias = s.clone();
+        alias.resources = vec![s.resources[*resource as usize].clone()];
+        let Binding::Table {
+            descriptor:
+                Descriptor::Buffer {
+                    resource,
+                    offset,
+                    texture: Some(view),
+                    origin: Some(ViewDesc::Explicit(w)),
+                    ..
+                },
+            ..
+        } = &mut alias.bindings[0]
+        else {
+            unreachable!()
+        };
+        *resource = 0;
+        *offset = 0;
+        view.resource = 0;
+        view.view.offset = 0;
+        w[2] = 0;
+        w[6] = 0;
+        let e = Runner::new(&alias)
+            .unwrap()
+            .run_native(&cached)
+            .unwrap_err();
+        assert!(e.contains("counter overlaps shader-visible data"), "{e}");
     }
 
     // Check the internal element bias with a synthetic CPU postimage.
@@ -229,4 +266,70 @@ pub fn verify(s: &Snapshot) {
     access.iter_mut().find(|a| a.counter).unwrap().counter = false;
     let e = runner.run_native(&wrong).unwrap_err();
     assert!(e.contains("wrong native counter requirement"), "{e}");
+}
+
+// The views fixture places its counter at byte zero of an independent
+// allocation. An ordinary raw SRV cannot include that word, even if the
+// counter is the only atomic operation in the shader.
+pub fn check_view_aliases(
+    s: &Snapshot,
+    native: &dxil_metal::CompiledShader,
+    overlapping_reads: bool,
+) {
+    let word = s
+        .bindings
+        .iter()
+        .find_map(|b| match b {
+            Binding::Table {
+                index: 8,
+                descriptor:
+                    Descriptor::Buffer {
+                        texture: Some(t), ..
+                    },
+            } => Some(t.resource),
+            _ => None,
+        })
+        .unwrap();
+    let mut alias = s.clone();
+    let raw = alias
+        .bindings
+        .iter_mut()
+        .find(|b| matches!(b, Binding::Table { index: 3, .. }))
+        .unwrap();
+    let Binding::Table {
+        descriptor:
+            Descriptor::Buffer {
+                resource,
+                offset,
+                origin: Some(ViewDesc::Explicit(w)),
+                ..
+            },
+        ..
+    } = raw
+    else {
+        unreachable!()
+    };
+    *resource = word;
+    *offset = 0;
+    w[4] = 0;
+    let e = Runner::new(&alias).unwrap().run_native(native).unwrap_err();
+    assert!(e.contains("counter overlaps shader-visible data"), "{e}");
+
+    if overlapping_reads {
+        // Simulate the previous access requirements. The old kernel
+        // used atomic raw loads, which must still be kept separate from
+        // overlapping typed reads. Admission must fail before execution.
+        let mut old = native.clone();
+        let Some(NativeBindings::Dxil(rows)) = &mut old.native_bindings else {
+            unreachable!()
+        };
+        let c = rows.iter_mut().find(|a| a.counter).unwrap();
+        assert!(!c.atomic);
+        c.atomic = true;
+        let e = Runner::new(s).unwrap().run_native(&old).unwrap_err();
+        assert!(
+            e.contains("incompatible overlapping buffer") && e.contains("AtomicRead"),
+            "{e}"
+        );
+    }
 }

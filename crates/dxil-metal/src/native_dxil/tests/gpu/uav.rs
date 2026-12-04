@@ -168,14 +168,47 @@ fn transfer(g: &Gpu, reference: bool) {
     }
 }
 
+// One descriptor updates two independent words. Allocation order and
+// data RMW order can differ, so check the multiset of returned old values.
+fn data_interlocked(g: &Gpu, reference: bool) {
+    let rs = fixtures::table_root(1);
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(fixtures::DATA_RMW, Some(&rs), &opts)).unwrap();
+    for k in g.kernels(fixtures::DATA_RMW, &rs, reference) {
+        let mut init = [GUARD; N + 3];
+        init[1] = 3;
+        let data = g.buffer(&bytes(&init));
+        let words = g.buffer(&bytes(&[0, GUARD]));
+        let (texture, view) = counter_texture(&words, 0, 1);
+        let slot = counter_slot(&data, 1, (N + 1) as u64, &texture, 0);
+        assert_eq!(
+            t.access[0].check_counter_descriptor(&slot, view).unwrap(),
+            words.gpuAddress()
+        );
+        let table = g.table(&[slot]);
+        let mut root = rs.layout().new_argument_buffer();
+        root.set_descriptor_table(rs.layout(), 0, table.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&table, &data, &words], &[], [4, 1, 1]);
+        assert_eq!(read(&words), [N as u32, GUARD]);
+        let mut got = read(&data);
+        assert_eq!([got[0], got[1], got[N + 2]], [GUARD, 3 + N as u32, GUARD]);
+        got[2..N + 2].sort_unstable();
+        assert!(got[2..N + 2].iter().copied().eq(3..3 + N as u32));
+    }
+}
+
 #[test]
 #[ignore = "requires Metal 4"]
 fn dispatch_counters() {
-    transfer(&Gpu::new(), false);
+    let g = Gpu::new();
+    transfer(&g, false);
+    data_interlocked(&g, false);
 }
 
 #[test]
 #[ignore = "requires Metal 4 and the reference converter"]
 fn compare_counters() {
-    transfer(&Gpu::new(), true);
+    let g = Gpu::new();
+    transfer(&g, true);
+    data_interlocked(&g, true);
 }

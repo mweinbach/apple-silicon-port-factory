@@ -334,9 +334,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 ));
             }
             super::memory::uav::increment(ir, i)?;
+            // This RMW is on the separate counter texture. Only an actual
+            // data RMW (below) needs atomic words on possible data aliases.
             r.read = true;
             r.write = true;
-            r.atomic = true;
         }
         78 | 79 => super::memory::atomic::verify(ir, plan, i, op, ty, signature)?,
         80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,

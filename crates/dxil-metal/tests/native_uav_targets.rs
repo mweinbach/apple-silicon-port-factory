@@ -11,7 +11,11 @@ use dxil_metal::{
 #[test]
 #[ignore = "requires the macOS and iPhoneOS Metal toolchains"]
 fn link_extended_uav_targets() {
-    let fixtures: [(&str, &[u8]); 8] = [
+    let fixtures: [(&str, &[u8]); 9] = [
+        (
+            "counter and data atomics",
+            include_bytes!("../src/native_dxil/fixtures/counter_data.dxil"),
+        ),
         (
             "counter65",
             include_bytes!("../src/native_dxil/fixtures/counters65.dxil"),

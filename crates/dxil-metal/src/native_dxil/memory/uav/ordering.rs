@@ -20,7 +20,8 @@ impl Pending {
 }
 
 pub(in crate::native_dxil) fn verify_publication(ir: &Shader, plan: &Plan) -> Result<()> {
-    if !plan.access.iter().any(|r| r.atomic) {
+    // A hidden counter can signal even when the data uses ordinary loads.
+    if !plan.access.iter().any(|r| r.atomic || r.counter) {
         return Ok(());
     }
     let coherent = |i: &Inst| plan.access[plan.handles[&i.args[0]]].globally_coherent;

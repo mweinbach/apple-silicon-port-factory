@@ -495,6 +495,23 @@ mod tests {
         put(&mut v4, &extended);
         assert_eq!(v4.buf[0], DXIL_V4);
         assert_eq!(decode(&v4.buf).unwrap(), extended);
+        // The first counter kernels used atomic data words even for a
+        // counter-only RMW. Keep their original path after decoding. New
+        // kernels can clear just that bit and keep full counter admission.
+        let mut ordinary = v4.buf.clone();
+        ordinary[35 + 41] &= !(1 << 6);
+        for (bytes, words) in [(&v4.buf, true), (&ordinary, false)] {
+            let NativeBindings::Dxil(rows) = decode(bytes).unwrap() else {
+                unreachable!()
+            };
+            assert!(rows[1].counter);
+            assert_eq!(rows[1].atomic, words);
+            assert_eq!(rows[0].uses_atomic_buffer_words(&rows, None), words);
+            assert_eq!(rows[1].uses_atomic_buffer_words(&rows, None), words);
+            assert!(rows[1]
+                .check_descriptor(&crate::runtime::DescriptorTableEntry::NULL)
+                .is_err());
+        }
         for (index, byte) in [(0, DXIL_V3), (49, 1), (90, 0), (90, 4), (62, 11)] {
             let mut corrupt = v4.buf.clone();
             corrupt[index] = byte;
