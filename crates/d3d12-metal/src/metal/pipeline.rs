@@ -36,8 +36,8 @@ pub use dxil_hk::{
     DxilHkDetail, DxilSrvRangeHk, HandleKindProfile,
 };
 pub use graphics::{
-    depth_stencil_state, infer_vertex_input_format, preflight_native_graphics, vertex_buffer_index,
-    GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeGraphicsError,
+    depth_stencil_state, infer_vertex_input_format, preflight_native_fragment, preflight_native_graphics,
+    vertex_buffer_index, GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeFragment, NativeGraphicsError,
     TessellationEmulation, MAX_VERTEX_SLOTS,
 };
 pub(crate) use graphics::{
