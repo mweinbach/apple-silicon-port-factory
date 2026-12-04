@@ -48,9 +48,7 @@ fn parse_macro_ident_list(block: &str, names: &mut Vec<String>) {
     }
 }
 
-fn scan(file: &Path) -> Vec<String> {
-    let src = fs::read_to_string(file).unwrap_or_default();
-    let src = src.split("#[cfg(test)]").next().unwrap_or("");
+fn scan_exports(src: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in src.lines() {
         let t = line.trim_start();
@@ -99,6 +97,110 @@ fn scan(file: &Path) -> Vec<String> {
         }
     }
     names
+}
+
+fn contains_ident(line: &str, ident: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = ident.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut off = 0;
+    while let Some(pos) = line[off..].find(ident) {
+        let start = off + pos;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_id(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_id(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        off = start + 1;
+    }
+    false
+}
+
+fn find_first_cfg_test_attr(src: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in src.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("//") {
+            let code = trimmed.split("//").next().unwrap_or("");
+            if let Some(pos) = code.find("#[cfg(test)]") {
+                let lead = line.len() - trimmed.len();
+                return Some(offset + lead + pos);
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn check_forbidden_imports(file: &Path, src: &str) {
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or("");
+        for forbidden in ["objc2_metal", "aw2_data"] {
+            if contains_ident(code, forbidden) {
+                panic!(
+                    "win32-rt build.rs: forbidden `{forbidden}` reference in {}:{} — Metal 4 calls belong in d3d12-metal and AW2 data belongs in games/alan-wake-2",
+                    file.display(),
+                    idx + 1
+                );
+            }
+        }
+    }
+}
+
+fn check_misc_contract(file: &Path, before_test: &str, misc_mod_src: &str, stem: &str) {
+    let has_const_or_static = |name: &str| {
+        before_test.lines().any(|line| {
+            let t = line.trim_start();
+            !t.starts_with("//")
+                && (t.starts_with(&format!("pub static {name}"))
+                    || t.starts_with(&format!("pub const {name}")))
+        })
+    };
+    if !has_const_or_static("EXTRA_EXPORTS") {
+        panic!(
+            "win32-rt build.rs: {} is missing `pub static/const EXTRA_EXPORTS` before #[cfg(test)]",
+            file.display()
+        );
+    }
+    if !has_const_or_static("ORDINALS") {
+        panic!(
+            "win32-rt build.rs: {} is missing `pub static/const ORDINALS` before #[cfg(test)]",
+            file.display()
+        );
+    }
+    let mod_decl = format!("pub mod {stem};");
+    if !misc_mod_src.lines().any(|l| l.trim() == mod_decl) {
+        panic!(
+            "win32-rt build.rs: `{mod_decl}` not found in crates/win32-rt/src/misc/mod.rs for {}",
+            file.display()
+        );
+    }
+}
+
+fn scan(file: &Path) -> Vec<String> {
+    let src = fs::read_to_string(file).unwrap_or_default();
+    check_forbidden_imports(file, &src);
+    let (before_test, after_test) = match find_first_cfg_test_attr(&src) {
+        Some(pos) => (&src[..pos], &src[pos + "#[cfg(test)]".len()..]),
+        None => (src.as_str(), ""),
+    };
+    if !after_test.is_empty() {
+        let lost = scan_exports(after_test);
+        if !lost.is_empty() {
+            panic!(
+                "win32-rt build.rs: {} export(s) appear AFTER #[cfg(test)] in {} and would be silently dropped: {}. Move #[cfg(test)] to the bottom of the file.",
+                lost.len(),
+                file.display(),
+                lost.join(", ")
+            );
+        }
+    }
+    scan_exports(before_test)
 }
 
 fn write_if_changed(path: PathBuf, content: String) {
@@ -153,12 +255,21 @@ fn main() {
     table(&out, &root, "user32", &rs_files(&root.join("user32")));
 
     // misc/<dll>.rs -> one table per DLL plus a list for misc::dlls().
+    let misc_mod_path = root.join("misc/mod.rs");
+    println!("cargo:rerun-if-changed={}", misc_mod_path.display());
+    let misc_mod_src = fs::read_to_string(&misc_mod_path).unwrap_or_default();
     let mut list = String::from("&[\n");
     for f in rs_files(&root.join("misc")) {
         let stem = f.file_stem().unwrap().to_string_lossy().into_owned();
         if stem == "mod" {
             continue;
         }
+        let raw_misc = fs::read_to_string(&f).unwrap_or_default();
+        let before_test = match find_first_cfg_test_attr(&raw_misc) {
+            Some(pos) => &raw_misc[..pos],
+            None => raw_misc.as_str(),
+        };
+        check_misc_contract(&f, before_test, &misc_mod_src, &stem);
         table(&out, &root, &format!("misc_{stem}"), &[f.clone()]);
         writeln!(
             list,

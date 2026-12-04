@@ -159,13 +159,15 @@ fn parse_pad_buttons(spec: &str) -> u16 {
             "rb" | "r1" => mask |= btn::RIGHT_SHOULDER,
             "start" => mask |= btn::START,
             "back" | "select" | "view" => mask |= btn::BACK,
-            "ls" | "l3" => mask |= btn::LEFT_THUMB,
-            "rs" | "r3" => mask |= btn::RIGHT_THUMB,
+            "ls" | "l3" | "lthumb" => mask |= btn::LEFT_THUMB,
+            "rs" | "r3" | "rthumb" => mask |= btn::RIGHT_THUMB,
             "up" | "dup" => mask |= btn::DPAD_UP,
             "down" | "ddown" => mask |= btn::DPAD_DOWN,
             "left" | "dleft" => mask |= btn::DPAD_LEFT,
             "right" | "dright" => mask |= btn::DPAD_RIGHT,
-            _ => {}
+            other => {
+                log::warn!("live_ctl: ignoring unknown gamepad button token {other:?}");
+            }
         }
     }
     mask
@@ -630,6 +632,7 @@ mod tests {
         assert_eq!(key_spec("esc"), Some((0x35, vec![0x1B])));
         assert_eq!(key_spec("up"), Some((0x7E, vec![])));
         assert_eq!(parse_pad_buttons("a+rb,start"), btn::A | btn::RIGHT_SHOULDER | btn::START);
+        assert_eq!(parse_pad_buttons("lthumb+rthumb"), btn::LEFT_THUMB | btn::RIGHT_THUMB);
         assert_eq!(parse_pad_buttons("none"), 0);
     }
 

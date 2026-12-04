@@ -1140,6 +1140,10 @@ fn update_endpoint_sw_gain(ep_id: &str, f: impl FnOnce(&mut EndpointSoftwareGain
 
 #[cfg(test)]
 pub(super) fn reset_endpoint_software_gains_for_test() {
+    debug_assert!(
+        super::audio_test_lock_held(),
+        "audio::mmdevapi::reset_endpoint_software_gains_for_test called without audio::audio_test_lock()"
+    );
     let dropped = std::mem::take(&mut *ENDPOINT_SW_GAINS.lock().unwrap());
     for g in dropped.values() {
         g.atomic.sw_muted.store(false, Ordering::Release);
@@ -1152,6 +1156,10 @@ pub(super) fn reset_endpoint_software_gains_for_test() {
 
 #[cfg(test)]
 pub(super) fn reset_sessions_for_test() {
+    debug_assert!(
+        super::audio_test_lock_held(),
+        "audio::mmdevapi::reset_sessions_for_test called without audio::audio_test_lock()"
+    );
     SESSIONS.lock().unwrap().clear();
 }
 
@@ -1710,6 +1718,7 @@ mod tests {
 
     #[test]
     fn channel_volume_rebalances_hal_master_and_software_gains_above_prior_master() {
+        let _audio_lock = crate::audio::audio_test_lock();
         reset_endpoint_software_gains_for_test();
         let ep = Arc::new(Endpoint::new(backend::null_device()));
         let st = EndpointVolumeState::new(ep.clone());

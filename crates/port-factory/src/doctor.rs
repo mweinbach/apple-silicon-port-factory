@@ -556,7 +556,7 @@ fn check_catalogs(
         fix,
     )?;
 
-    if let Some(doc) = status_doc {
+    if let Some(doc) = status_doc.filter(|p| p.is_file()) {
         let a64_rows = |file: &str| -> Result<usize> {
             let path = db_dir.join(file);
             Ok(fs::read_to_string(&path)

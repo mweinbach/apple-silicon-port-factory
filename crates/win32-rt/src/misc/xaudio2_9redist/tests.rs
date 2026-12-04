@@ -2737,6 +2737,8 @@ fn mastering_voice_writes_tap_wav() {
 
 #[test]
 fn submit_source_buffer_validation_and_loop_before_play_begin() {
+    let _audio_lock = crate::audio::audio_test_lock();
+    crate::audio::backend::force_backend(Some(crate::audio::backend::Backend::Null));
     unsafe {
         let mut xa2: *mut XAudio2Engine = std::ptr::null_mut();
         assert_eq!(XAudio2Create(&mut xa2, 0, 1), S_OK);

@@ -5647,4 +5647,218 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn games_manifests_parse_cleanly_and_enforce_universal_rules() {
+        let root = workspace_root();
+        let games_dir = root.join("games");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&games_dir).expect("read games/") {
+            let entry = entry.unwrap();
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let manifest_path = entry.path().join("game.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&manifest_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+            let m = GameManifest::parse(&raw);
+            if dir_name != "_template" {
+                assert_eq!(
+                    m.id.as_deref(),
+                    Some(dir_name.as_str()),
+                    "{}: [app].id ({:?}) must match directory name {:?}",
+                    manifest_path.display(),
+                    m.id,
+                    dir_name
+                );
+                assert!(
+                    m.exe.as_deref().is_some_and(|e| !e.is_empty()),
+                    "{}: [app].exe must be non-empty",
+                    manifest_path.display()
+                );
+                if dir_name != "alan-wake-2" {
+                    assert_ne!(
+                        m.legacy_remedy_migration,
+                        Some(true),
+                        "{}: legacy_remedy_migration must be false outside games/alan-wake-2/",
+                        manifest_path.display()
+                    );
+                }
+            }
+            let errs = validate_manifest_knobs(&m.knobs);
+            assert!(
+                errs.is_empty(),
+                "{}: invalid [knobs]: {}",
+                manifest_path.display(),
+                errs.join("; ")
+            );
+            checked += 1;
+        }
+        assert!(checked >= 3, "expected at least 3 game.toml manifests, found {checked}");
+    }
+
+    #[test]
+    fn default_builtin_overrides_never_stub_decompressors_or_physx() {
+        for &dll in crate::dll_map::DEFAULT_BUILTIN_OVERRIDES {
+            let lc = dll.to_ascii_lowercase();
+            assert!(
+                !lc.starts_with("oo2core")
+                    && !lc.starts_with("zstd")
+                    && !lc.starts_with("libzstd")
+                    && !lc.starts_with("physx")
+                    && lc != "nrd.dll",
+                "DEFAULT_BUILTIN_OVERRIDES must not override proprietary decompressor/PhysX/NRD DLL: {dll}"
+            );
+        }
+    }
+
+    #[test]
+    fn d3d12_opts_defaults_match_knobs_and_barrier_shortcuts_default_off() {
+        // Engine-specific barrier shortcuts and experimental Metal 4.1 flags must stay OFF by default.
+        for must_be_off in [
+            "PORT_IB_BINDLESS_WAR",
+            "PORT_BARRIER_UAV0_KEEP",
+            "PORT_BARRIER_TIGHT_V2",
+            "PORT_LIST_BARRIER_TIGHT",
+            "PORT_PS_TO_CS_HK_OVERLAP",
+            "PORT_DESC_TABLE_CS_FAST",
+        ] {
+            let spec = lookup(must_be_off)
+                .unwrap_or_else(|| panic!("expected knob {must_be_off} to be registered"));
+            assert_eq!(
+                spec.default, "0",
+                "{must_be_off} must stay OFF (\"0\") by default"
+            );
+        }
+        for spec in KNOBS {
+            if spec.name.starts_with("PORT_METAL41") {
+                assert!(
+                    matches!(spec.default, "0" | ""),
+                    "experimental Metal 4.1 knob {} must default OFF, got {:?}",
+                    spec.name,
+                    spec.default
+                );
+            }
+        }
+
+        // Every opt_default_*! / pso_default_*! macro in d3d12-metal must match KNOBS default.
+        let root = workspace_root();
+        let macros = [
+            ("opt_default_on!(", "1"),
+            ("opt_dual_default_on!(", "1"),
+            ("pso_default_on_opt!(", "1"),
+            ("opt_default_off_nonzero!(", "0"),
+            ("opt_default_off!(", "0"),
+            ("opt_dual_default_off!(", "0"),
+            ("pso_default_off_opt!(", "0"),
+        ];
+        let mut checked = 0usize;
+        for rel in [
+            "crates/d3d12-metal/src/metal/cmdlist/opts.rs",
+            "crates/d3d12-metal/src/metal/pipeline/opts.rs",
+        ] {
+            let src = std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            for (pat, expected_default) in macros {
+                let mut rest = src.as_str();
+                while let Some(pos) = rest.find(pat) {
+                    let after = &rest[pos + pat.len()..];
+                    let Some(end) = after.find(");") else {
+                        break;
+                    };
+                    let body = &after[..end];
+                    // Extract double-quoted env-var literals inside the macro call.
+                    let mut b = body;
+                    while let Some(q1) = b.find('"') {
+                        let rem = &b[q1 + 1..];
+                        let Some(q2) = rem.find('"') else {
+                            break;
+                        };
+                        let lit = &rem[..q2];
+                        b = &rem[q2 + 1..];
+                        if lit.starts_with("PORT_") || lit.starts_with("AW2_") {
+                            let spec = lookup(lit).unwrap_or_else(|| {
+                                panic!("{rel}: {pat}{lit}) is not registered in knobs.rs")
+                            });
+                            assert_eq!(
+                                spec.default, expected_default,
+                                "{rel}: {pat}{lit}) code default {expected_default:?} != knobs.rs default {:?}",
+                                spec.default
+                            );
+                            checked += 1;
+                        }
+                    }
+                    rest = &after[end + 2..];
+                }
+            }
+        }
+        assert!(checked >= 50, "expected >=50 d3d12 opts macro checks, got {checked}");
+    }
+
+    #[test]
+    fn ios_bridging_header_matches_ios_host_exports_and_aot_version() {
+        let root = workspace_root();
+        let host_src = std::fs::read_to_string(root.join("crates/port-loader/src/ios_host.rs"))
+            .expect("read ios_host.rs");
+        let header_src =
+            std::fs::read_to_string(root.join("ios/PortHost/PortHost-Bridging-Header.h"))
+                .expect("read PortHost-Bridging-Header.h");
+        let exec_mem_src = std::fs::read_to_string(root.join("crates/x86-runtime/src/emu/exec_mem.rs"))
+            .expect("read exec_mem.rs");
+
+        // Every #[no_mangle] extern "C" fn in ios_host.rs must be declared in PortHost-Bridging-Header.h.
+        let mut exports = Vec::new();
+        let mut saw_no_mangle = false;
+        for line in host_src.lines() {
+            let t = line.trim();
+            if t == "#[no_mangle]" {
+                saw_no_mangle = true;
+                continue;
+            }
+            if saw_no_mangle {
+                if let Some(rest) = t
+                    .strip_prefix("pub unsafe extern \"C\" fn ")
+                    .or_else(|| t.strip_prefix("pub extern \"C\" fn "))
+                {
+                    let sym: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !sym.is_empty() {
+                        exports.push(sym);
+                    }
+                }
+                if !t.starts_with("#[") && !t.starts_with("//") && !t.is_empty() {
+                    saw_no_mangle = false;
+                }
+            }
+        }
+        assert!(
+            exports.len() >= 10,
+            "expected >=10 C ABI exports in ios_host.rs, found {:?}",
+            exports
+        );
+        for sym in &exports {
+            assert!(
+                header_src.contains(&format!("{sym}(")),
+                "ios_host.rs export `{sym}` is missing from ios/PortHost/PortHost-Bridging-Header.h"
+            );
+        }
+
+        // STATIC_AOT_DESC_VERSION in exec_mem.rs must match PortHost-Bridging-Header.h.
+        let rust_ver = exec_mem_src
+            .lines()
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("pub const STATIC_AOT_DESC_VERSION: u32 = ")
+                    .and_then(|r| r.strip_suffix(';'))
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            })
+            .expect("find STATIC_AOT_DESC_VERSION in exec_mem.rs");
+        assert!(
+            header_src.contains(&format!("STATIC_AOT_DESC_VERSION = {rust_ver}u")),
+            "PortHost-Bridging-Header.h STATIC_AOT_DESC_VERSION out of sync with exec_mem.rs ({rust_ver})"
+        );
+    }
 }

@@ -76,6 +76,16 @@ pub fn hr(h: HRESULT) -> String {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static AUDIO_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn audio_test_lock_held() -> bool {
+    AUDIO_LOCK_HELD.with(|c| c.get())
+}
+
+#[cfg(test)]
 pub(crate) struct AudioTestGuard {
     _guard: std::sync::MutexGuard<'static, ()>,
 }
@@ -83,19 +93,24 @@ pub(crate) struct AudioTestGuard {
 #[cfg(test)]
 impl Drop for AudioTestGuard {
     fn drop(&mut self) {
+        devnotify::flush();
         tap::override_next(None);
         backend::force_output_devices(None);
         backend::force_input_devices(None);
         backend::force_backend(None);
+        backend::clear_oversized_slice_for_test();
+        mmdevapi::reset_endpoint_software_gains_for_test();
+        mmdevapi::reset_sessions_for_test();
         devnotify::clear_removed_for_test();
         #[cfg(feature = "wwise-bridge")]
         akrec::set_native_mode(None);
+        AUDIO_LOCK_HELD.with(|c| c.set(false));
     }
 }
 
 /// Serializes unit tests that mutate shared process-global audio singletons
-/// (`backend::FORCED*`, `tap::OVERRIDE`, `devnotify`, `akrec`), resetting all
-/// overrides automatically on drop (including on panic).
+/// (`backend::FORCED*`, `tap::OVERRIDE`, `devnotify`, `mmdevapi`, `akrec`),
+/// resetting all overrides automatically on drop (including on panic).
 ///
 /// Lock order rule: if a test also acquires `crate::user32::TEST_SERIAL`,
 /// acquire `TEST_SERIAL` *before* calling `audio_test_lock()`.
@@ -103,6 +118,7 @@ impl Drop for AudioTestGuard {
 pub(crate) fn audio_test_lock() -> AudioTestGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    AUDIO_LOCK_HELD.with(|c| c.set(true));
     AudioTestGuard { _guard: guard }
 }
 

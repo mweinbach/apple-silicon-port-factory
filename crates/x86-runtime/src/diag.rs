@@ -277,7 +277,7 @@ impl NanTraceConfig {
             };
             let v = v.trim();
             match k.trim().to_ascii_lowercase().as_str() {
-                "on" | "active" => cfg.initial_on = v != "0" && !v.eq_ignore_ascii_case("false"),
+                "on" | "active" | "armed" => cfg.initial_on = v != "0" && !v.eq_ignore_ascii_case("false"),
                 "out" | "log" => {
                     if !v.is_empty() {
                         cfg.out_path = PathBuf::from(v);
@@ -286,6 +286,15 @@ impl NanTraceConfig {
                 "dump_dir" | "dump" => {
                     if !v.is_empty() {
                         cfg.dump_dir = Some(PathBuf::from(v));
+                    }
+                }
+                "module" | "modules" => {
+                    for m in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                        cfg.ranges.push(VaRange::Mod {
+                            module_lc: m.to_ascii_lowercase(),
+                            rva_lo: 0,
+                            rva_hi: u64::MAX,
+                        });
                     }
                 }
                 "range" | "ranges" => {
@@ -302,7 +311,18 @@ impl NanTraceConfig {
                         cfg.watch_mem = Some((lo, hi));
                     }
                 }
-                "host" => cfg.host = v != "0" && !v.eq_ignore_ascii_case("false"),
+                "host" => {
+                    if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+                        cfg.host = false;
+                    } else if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+                        cfg.host = true;
+                    } else {
+                        cfg.host = true;
+                        for sym in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                            cfg.host_syms.push(sym.to_ascii_lowercase());
+                        }
+                    }
+                }
                 "host_sym" | "host_syms" => {
                     for sym in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
                         cfg.host_syms.push(sym.to_ascii_lowercase());
@@ -314,12 +334,14 @@ impl NanTraceConfig {
                         cfg.max_per_ip = n.max(1);
                     }
                 }
-                "max_total" => {
+                "max_total" | "max" => {
                     if let Ok(n) = v.parse::<u64>() {
                         cfg.max_total = n.max(1);
                     }
                 }
-                _ => {}
+                other => {
+                    log::warn!("diag: ignoring unknown PORT_NAN_TRACE option {other:?}");
+                }
             }
         }
         Some(cfg)

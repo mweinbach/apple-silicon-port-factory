@@ -1395,6 +1395,8 @@ fn ds7_compat_controls_format_listener_orientation_doppler_and_notify_offset() {
 
 #[test]
 fn dsound8_set_fx_get_object_in_path_and_dsp_processing() {
+    let _audio_lock = crate::audio::audio_test_lock();
+    crate::audio::backend::force_backend(Some(crate::audio::backend::Backend::Null));
     unsafe {
         let ds = make_paused_ds8();
         let wfx = float_wfx(2, 48_000);

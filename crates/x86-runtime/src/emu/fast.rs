@@ -479,6 +479,11 @@ pub(super) struct FastOp {
     pub x: u8,
 }
 
+const _: () = assert!(
+    core::mem::size_of::<FastOp>() == 32,
+    "FastOp must remain exactly 32 bytes (2 per cache line)"
+);
+
 impl Default for FastOp {
     fn default() -> Self {
         Self { ip: 0, disp: 0, imm: 0, kind: K_GENERIC, len: 0, w: 0, r0: 0, r1: 0, base: RNONE, index: RNONE, x: 0 }

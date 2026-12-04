@@ -73,12 +73,20 @@ pub fn force_backend(b: Option<Backend>) {
 /// Override the enumerated output device list (tests only). `None` = automatic.
 #[cfg(test)]
 pub fn force_output_devices(devs: Option<Vec<DeviceInfo>>) {
+    debug_assert!(
+        super::audio_test_lock_held(),
+        "audio::backend::force_output_devices called without audio::audio_test_lock()"
+    );
     *FORCED_OUTPUT_DEVICES.lock().unwrap() = devs;
 }
 
 /// Override the enumerated capture/input device list (tests only). `None` = automatic.
 #[cfg(test)]
 pub fn force_input_devices(devs: Option<Vec<DeviceInfo>>) {
+    debug_assert!(
+        super::audio_test_lock_held(),
+        "audio::backend::force_input_devices called without audio::audio_test_lock()"
+    );
     *FORCED_INPUT_DEVICES.lock().unwrap() = devs;
 }
 

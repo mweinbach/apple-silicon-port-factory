@@ -551,4 +551,31 @@ mod tests {
             "module=game.exe;dump_dir=out/snaps;log=out/nan.jsonl;stores=1;max=500;armed=0"
         );
     }
+
+    #[test]
+    fn nan_trace_spec_roundtrips_through_x86_runtime_parser() {
+        let s = NanTraceSpec {
+            modules: vec!["PhysX3_x64.dll".into()],
+            ranges: vec!["0x140001000..0x140002000".into()],
+            watch_mem: Some("0x50000:0x40".into()),
+            host_filter: Some("NvCloth,PhysX".into()),
+            dump_dir: Some(PathBuf::from("out/snaps")),
+            log_file: Some(PathBuf::from("out/nan.jsonl")),
+            trace_stores: true,
+            max_events: Some(250),
+            start_armed: false,
+        };
+        let env = s.to_env_string();
+        let parsed = x86_runtime::diag::NanTraceConfig::parse(&env)
+            .expect("NanTraceSpec output must parse in x86_runtime::diag");
+        assert!(!parsed.initial_on);
+        assert_eq!(parsed.out_path, PathBuf::from("out/nan.jsonl"));
+        assert_eq!(parsed.dump_dir, Some(PathBuf::from("out/snaps")));
+        assert_eq!(parsed.ranges.len(), 2);
+        assert_eq!(parsed.watch_mem, Some((0x50000, 0x50040)));
+        assert!(parsed.host);
+        assert_eq!(parsed.host_syms, vec!["nvcloth", "physx"]);
+        assert!(parsed.stores);
+        assert_eq!(parsed.max_total, 250);
+    }
 }

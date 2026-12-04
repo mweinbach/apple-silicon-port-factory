@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Audit submodules, db storage, crate boundaries, tracked binaries and personal paths
-        run: .agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh
+        run: scripts/audit_repo_hygiene.sh
       - name: Unit tests for tools/port-acquire (offline mocked backends)
         run: python3 -m unittest discover -s tools/port_acquire/tests -v
 
@@ -88,9 +88,9 @@ jobs:
       # The library tests and the AOT integration test run from one cargo invocation so the
       # large crates are compiled once for both. Running the AOT test on its own resolves a
       # different feature set and rebuilds win32-rt, x86-runtime and d3d12-metal.
-      - name: Unit tests, AOT multi-module verification and headless Win32 guest corpus
+      - name: Unit tests, AOT multi-module verification, dxil-metald lifecycle and headless Win32 guest corpus
         run: >-
-          cargo factory-test --test aot_multi_module_verify --test os_guest_corpus --
+          cargo factory-test --test aot_multi_module_verify --test os_guest_corpus --test worker_lifecycle --
           --test-threads=1
       - name: Static readiness against synthetic PEs and Zig guests
         env:
@@ -99,8 +99,10 @@ jobs:
         run: >-
           cargo factory-test --test audit_game_cli --test readiness_guest --
           readiness_ --include-ignored --test-threads=1
-      - name: Check the Alan Wake 2 crate against shared signatures
-        run: cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin
+      - name: Check the Alan Wake 2 crate and hook lints against shared signatures
+        run: |
+          cargo check -p aw2-game --no-default-features --target aarch64-apple-darwin
+          cargo check -p port-loader --features aw2-core --target aarch64-apple-darwin
       - name: Compiler cache statistics
         if: always()
         run: sccache --show-stats
