@@ -2,10 +2,27 @@
 //! tool or GPU dependency. Compile the returned MSL with fast math disabled.
 //! Keep the input container for guest reflection (including RDEF and signatures).
 
+mod alu;
+mod binding;
+mod emit;
+mod ir;
+mod memory;
+mod operand;
+pub mod registers;
+mod resource_msl;
+mod signature;
+mod stage;
 mod tokens;
+mod typed;
 
-use crate::{CompileRequest, DescriptorRangeType, ShaderReflection, ShaderStage, StageInfo};
+pub use signature::{validate_pair, SignatureElement};
+
+use crate::{
+    CompileRequest, DescriptorRangeType, RootSignature, RootSignatureDesc, ShaderReflection, StageInMode, Tristate,
+};
 use std::fmt;
+
+type Key = (DescriptorRangeType, u32);
 
 /// The registers are bit containers. Types come from operations and signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +39,7 @@ pub enum Resource {
     StructuredBuffer { stride: u32 },
     TypedBuffer(Scalar),
     Texture2D(Scalar),
+    Texture2DArray(Scalar),
     Sampler,
 }
 
@@ -29,10 +47,26 @@ pub enum Resource {
 /// are bytes. Table indices count 24-byte DescriptorTableEntry records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
-    Table { offset: u32, index: u32 },
-    StaticSampler { offset: u32, index: u32 },
-    RootDescriptor { offset: u32 },
-    Constants { offset: u32, words: u32 },
+    /// Standalone layout when no root signature is given. The descriptor
+    /// itself lives at this offset in buffer 2.
+    Linear {
+        offset: u32,
+    },
+    Table {
+        offset: u32,
+        index: u32,
+    },
+    StaticSampler {
+        offset: u32,
+        index: u32,
+    },
+    RootDescriptor {
+        offset: u32,
+    },
+    Constants {
+        offset: u32,
+        words: u32,
+    },
 }
 
 /// Potential accesses, including conditional paths. SM4/5.0 registers use space 0.
@@ -53,6 +87,8 @@ pub struct Translation {
     /// native reflection cannot be passed to MSC's stage-in synthesizer.
     pub reflection: ShaderReflection,
     pub bindings: Vec<Binding>,
+    pub inputs: Vec<SignatureElement>,
+    pub outputs: Vec<SignatureElement>,
 }
 
 /// Only Unsupported permits a caller to try a compatibility compiler.
@@ -90,72 +126,81 @@ impl std::error::Error for Error {}
 /// Translate a single legacy entry, deriving the stage from the program token.
 /// The root signature can be created with RootSignature::new_deferred.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation, Error> {
-    let container =
-        crate::dxbc::Container::parse(req.dxil).map_err(|e| Error::Invalid(e.to_string()))?;
-    let (stage, words) = tokens::program(&container, req.expected_stage)?;
-    if !matches!(req.entry_point, None | Some("main")) {
-        return Err(Error::Invalid(
-            "legacy bytecode has one implicit entry (main)".into(),
-        ));
-    }
+    let (p, bindings) = decode(req, false)?;
     let opts = req.options;
-    if req.local_root_signature.is_some()
-        || opts.ray_tracing.is_some()
-        || opts.hit_group_type.is_some()
-        || opts.geometry_tessellation_emulation
-        || opts.function_constant_space.is_some()
-        || opts.framebuffer_fetch_space.is_some()
-        || opts.compatibility_flags != 0
-        || opts.validation_flags != 0
+    let entry = opts.metal_function_name.as_deref().unwrap_or("port_dxbc_main");
+    if !entry.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !entry.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(Error::Unsupported(
-            "requested compiler options require the reference path".into(),
-        ));
+        return Err(Error::Invalid(format!("invalid Metal entry identifier {entry:?}")));
     }
-    let entry = opts
-        .metal_function_name
-        .as_deref()
-        .unwrap_or("port_dxbc_main");
-    if !entry.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !entry
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    emit::generate(p, bindings, entry, opts)
+}
+
+fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program, Vec<Binding>), Error> {
+    use crate::ShaderStage;
+    let container = tokens::container(req.dxil)?;
+    let (stage, words) = tokens::program(&container, req.expected_stage)?;
+    if (register_body && !matches!(stage, ShaderStage::Vertex | ShaderStage::Geometry))
+        || (!register_body && !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment))
     {
-        return Err(Error::Invalid(format!(
-            "invalid Metal entry identifier {entry:?}"
+        tokens::instructions(&words)?;
+        return Err(Error::Unsupported(format!(
+            "{stage:?} stage for {}",
+            if register_body { "register body" } else { "standalone MSL" }
         )));
     }
-    let instructions = tokens::instructions(&words)?;
-    if stage != ShaderStage::Compute {
-        return Err(Error::Unsupported(format!("{stage:?} program")));
+    if !matches!(req.entry_point, None | Some("main")) {
+        return Err(Error::Invalid("legacy bytecode has one implicit entry (main)".into()));
     }
-    let mut group = None;
-    let mut body = String::new();
-    for i in instructions {
-        match i.words {
-            [0x0400009b, x, y, z] if group.is_none() => {
-                group = Some(tokens::group_size([*x, *y, *z])?)
-            }
-            [0x0100003e] => body.push_str("  return;\n"),
-            [0x0100003a] => (),
-            _ => return Err(Error::Unsupported("instruction".into()).at(i.word, i.opcode())),
-        }
+    let opts = req.options;
+    if req.local_root_signature.is_some() || opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
+        return Err(Error::Unsupported("local roots and ray tracing".into()));
     }
-    let threadgroup_size =
-        group.ok_or_else(|| Error::Invalid("missing dcl_thread_group".into()))?;
-    Ok(Translation {
-        msl: format!(
-            "#include <metal_stdlib>\nusing namespace metal;\nkernel void {entry}() {{\n{body}}}\n"
-        ),
-        reflection: ShaderReflection {
-            stage,
-            function_name: entry.into(),
-            resources: vec![],
-            needs_function_constants: false,
-            function_constants: vec![],
-            info: StageInfo::Compute { threadgroup_size },
-            json: String::new(),
-        },
-        bindings: vec![],
-    })
+    if !register_body && (opts.geometry_tessellation_emulation || opts.stage_in_mode != StageInMode::MetalVertexFetch) {
+        return Err(Error::Unsupported("geometry, tessellation or separate stage-in".into()));
+    }
+    if opts.dual_source_blending == Tristate::ForceEnabled
+        || opts.depth_feedback == Tristate::ForceEnabled
+        || opts.function_constant_space.is_some()
+        || opts.framebuffer_fetch_space.is_some()
+    {
+        return Err(Error::Unsupported("dual source, depth feedback, function constants or framebuffer fetch".into()));
+    }
+    if opts.compatibility_flags != 0 || opts.validation_flags != 0 {
+        return Err(Error::Unsupported(format!(
+            "compiler compatibility flags {:#x}, validation flags {:#x}",
+            opts.compatibility_flags, opts.validation_flags
+        )));
+    }
+    let p = ir::Program::decode(stage, &container, &words)?;
+    let embedded = if !opts.ignore_embedded_root_signature {
+        container
+            .part(crate::dxbc::FOURCC_RTS0)
+            .map(|bytes| {
+                let desc = RootSignatureDesc::from_rts0(bytes).map_err(|e| Error::Invalid(e.to_string()))?;
+                // Bound the inline sizes before layout() performs u32 arithmetic.
+                let cost: u64 = desc
+                    .parameters
+                    .iter()
+                    .map(|p| match p.kind {
+                        crate::RootParameterKind::Constants { num_32bit_values, .. } => u64::from(num_32bit_values),
+                        crate::RootParameterKind::Descriptor(..) => 2,
+                        crate::RootParameterKind::DescriptorTable(..) => 1,
+                    })
+                    .sum();
+                if cost > 64 {
+                    return Err(Error::Invalid(format!("embedded root costs {cost} words")));
+                }
+                if req.root_signature.is_some_and(|rs| rs.hash() != desc.canonical_hash()) {
+                    return Err(Error::Invalid("embedded and supplied root signatures differ".into()));
+                }
+                Ok(RootSignature::new_deferred(desc))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let bindings = p.bindings(req.root_signature.or(embedded.as_deref()))?;
+    Ok((p, bindings))
 }

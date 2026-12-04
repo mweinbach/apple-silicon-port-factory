@@ -1,0 +1,297 @@
+//! Checked storage shared by stage importers. A pointer is an allocation and
+//! a wrapping 32-bit byte offset. Only the offset is a runtime SSA value.
+//! Keep a single word representation across type punning and all aliases.
+//! The source must obey DXIL's bounds and initialization rules for local
+//! memory. Never invent initial values for threadgroup or alloca storage.
+use super::{
+    emit::{msl_type, value},
+    invalid,
+    ir::*,
+    unsupported, Result,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+pub(super) mod atomic;
+pub(super) mod barrier;
+
+pub(super) const PRIVATE: u32 = 0;
+pub(super) const SHARED: u32 = 3;
+
+#[derive(Debug)]
+pub(super) struct Global {
+    pub name: String,
+    pub words: u32,
+    /// AS0 immutable data, stored as the original bit patterns. AS3 is uninitialized.
+    pub initial: Option<Vec<u32>>,
+}
+
+#[derive(Debug)]
+pub(super) enum Access {
+    Alloca {
+        words: u32,
+    },
+    /// The base is args[0]. Each remaining i32 operand has a byte stride.
+    Offset {
+        bytes: u32,
+        strides: Vec<u32>,
+    },
+    Bitcast,
+    Load,
+    Store,
+    Atomic(atomic::Shared),
+    /// A checked llvm.lifetime.start/end marker conveys an optimization
+    /// opportunity. Keeping storage live for the entire invocation is legal.
+    Lifetime,
+}
+
+fn pointer(ty: Ty) -> Result<(u32, Option<Scalar>)> {
+    match ty {
+        Ty::Pointer {
+            space: space @ (PRIVATE | SHARED),
+            scalar,
+        } => Ok((space, scalar)),
+        Ty::Pointer { space, .. } => Err(unsupported(format!("pointer address space {space}"))),
+        _ => Err(invalid(format!("expected storage pointer, got {ty:?}"))),
+    }
+}
+
+pub(super) fn check(ir: &Shader, i: &Inst, ty: Ty, op: &Access) -> Result<()> {
+    let mismatch = || invalid(format!("storage operand or result type for {op:?}"));
+    match (op, &i.args[..]) {
+        (Access::Alloca { words }, []) if pointer(ty)?.0 == PRIVATE => {
+            if i.loc.block != 0 || *words == 0 {
+                return Err(unsupported("empty or non-entry alloca"));
+            }
+        }
+        (Access::Bitcast, [id]) if pointer(ty)?.0 == pointer(ir.ty(*id)?)?.0 => (),
+        (Access::Offset { bytes, strides }, [base, indices @ ..])
+            if pointer(ty)?.0 == pointer(ir.ty(*base)?)?.0
+                && indices.len() == strides.len()
+                && bytes % 4 == 0 =>
+        {
+            for (&id, &stride) in indices.iter().zip(strides) {
+                if ir.ty(id)? != UINT || stride == 0 || stride % 4 != 0 {
+                    return Err(mismatch());
+                }
+            }
+        }
+        (Access::Load, [ptr]) | (Access::Store, [ptr, _]) => {
+            let word = match pointer(ir.ty(*ptr)?)?.1 {
+                Some(s @ (Scalar::U32 | Scalar::F32)) => Ty::Scalar(s),
+                _ => return Err(unsupported("pointer access requires an i32 or f32 pointee")),
+            };
+            let valid = if i.args.len() == 1 {
+                ty == word
+            } else {
+                ty == Ty::Void && ir.ty(i.args[1])? == word
+            };
+            if !valid {
+                return Err(mismatch());
+            }
+        }
+        (Access::Atomic(a), _) => a.check(ir, i, ty)?,
+        (Access::Lifetime, [size, ptr])
+            if ty == Ty::Void
+                && ir.ty(*size)? == Ty::Scalar(Scalar::U64)
+                && pointer(ir.ty(*ptr)?)? == (PRIVATE, Some(Scalar::U8)) =>
+        {
+            ir.bits(*size)?;
+        }
+        _ => return Err(mismatch()),
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Layout {
+    /// Every executable alias, including loop-carried pointers, resolves to
+    /// a single allocation. Pointers to unrelated objects cannot be merged.
+    pub origins: BTreeMap<Id, Id>,
+    pub group_sync: bool,
+    locals: BTreeMap<Id, u32>,
+    /// An allocation with even one atomic alias must use the same atomic
+    /// word type for every access, including initialization and final reads.
+    atomics: BTreeSet<Id>,
+}
+
+pub(super) fn layout(ir: &Shader) -> Result<Layout> {
+    let mut l = Layout::default();
+    let mut shared = 0u64;
+    let mut private = 0u64;
+    for (&base, g) in &ir.globals {
+        if g.words == 0
+            || !matches!(ir.value(base)?.data, Data::Address { base: id, bytes: 0 } if id == base)
+        {
+            return Err(invalid(format!("bad global allocation %{base}")));
+        }
+        match (pointer(ir.ty(base)?)?.0, &g.initial) {
+            (SHARED, None) => shared += u64::from(g.words),
+            (PRIVATE, Some(v)) if v.len() == g.words as usize => (),
+            _ => {
+                return Err(invalid(format!(
+                    "global %{base} initializer or storage class"
+                )))
+            }
+        }
+    }
+    if shared > 8192 {
+        return Err(unsupported(format!(
+            "{} bytes of threadgroup storage exceeds 32 KiB",
+            shared * 4
+        )));
+    }
+    if shared != 0 && ir.threads.contains(&0) {
+        return Err(unsupported(
+            "threadgroup storage requires a stage with group dimensions",
+        ));
+    }
+    l.group_sync = barrier::check_convergence(ir)?;
+    for (id, v) in ir.values.iter().enumerate() {
+        if let Data::Address { base, bytes } = v.data {
+            if !ir.globals.contains_key(&base)
+                || pointer(v.ty)?.0 != pointer(ir.ty(base)?)?.0
+                || bytes % 4 != 0
+            {
+                return Err(invalid(format!("bad constant address %{id}")));
+            }
+            l.origins.insert(id, base);
+        }
+    }
+    let instructions = || ir.blocks.iter().flat_map(|b| &b.code);
+    let mut aliases = BTreeMap::<Id, Vec<Id>>::new();
+    for i in instructions() {
+        let Some(id) = i.result else { continue };
+        if !matches!(ir.ty(id)?, Ty::Pointer { .. }) {
+            continue;
+        }
+        let sources = match i.op {
+            Op::Memory(Access::Alloca { words }) => {
+                private += u64::from(words);
+                l.locals.insert(id, words);
+                l.origins.insert(id, id);
+                continue;
+            }
+            Op::Memory(Access::Offset { .. } | Access::Bitcast) => &i.args[..1],
+            Op::Phi(_) => &i.args[..],
+            Op::Select => &i.args[1..],
+            _ => return Err(unsupported("unknown pointer producer").at(i.loc)),
+        };
+        for &src in sources {
+            aliases.entry(src).or_default().push(id);
+        }
+    }
+    if private > 1 << 18 {
+        return Err(unsupported("private storage expansion limit"));
+    }
+    let mut queue: Vec<_> = l.origins.keys().copied().collect();
+    while let Some(src) = queue.pop() {
+        let base = l.origins[&src];
+        for &alias in aliases.get(&src).into_iter().flatten() {
+            match l.origins.insert(alias, base) {
+                None => queue.push(alias),
+                Some(old) if old != base => {
+                    return Err(unsupported(format!(
+                        "pointer %{alias} merges distinct allocations"
+                    )))
+                }
+                Some(_) => (),
+            }
+        }
+    }
+    for i in instructions() {
+        for &id in &i.args {
+            if matches!(ir.ty(id)?, Ty::Pointer { .. }) && !l.origins.contains_key(&id) {
+                return Err(
+                    unsupported(format!("pointer %{id} without a known allocation")).at(i.loc),
+                );
+            }
+        }
+        if matches!(i.op, Op::Memory(Access::Atomic(_))) {
+            l.atomics.insert(l.origins[&i.args[0]]);
+        }
+        if matches!(i.op, Op::Memory(Access::Store)) {
+            let base = l.origins[&i.args[0]];
+            if ir.globals.get(&base).is_some_and(|g| g.initial.is_some()) {
+                return Err(invalid(format!("store through immutable global %{base}")).at(i.loc));
+            }
+        }
+    }
+    Ok(l)
+}
+
+pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
+    for (&id, g) in &ir.globals {
+        if let Some(data) = &g.initial {
+            write!(s, "  const uint pf_mem{id}[] = {{").unwrap();
+            for word in data {
+                write!(s, "0x{word:08x}u,").unwrap();
+            }
+            s.push_str("};\n");
+        } else {
+            let word = if l.atomics.contains(&id) {
+                "atomic_uint"
+            } else {
+                "uint"
+            };
+            writeln!(s, "  threadgroup {word} pf_mem{id}[{}];", g.words).unwrap();
+        }
+    }
+    for (&id, words) in &l.locals {
+        writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
+    }
+}
+
+pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
+    let v = |n: usize| value(ir, i.args[n]);
+    let expr = match op {
+        Access::Lifetime => return Ok(()),
+        Access::Alloca { .. } => "0u".into(),
+        Access::Bitcast => v(0)?,
+        Access::Offset { bytes, strides } => {
+            let mut offset = format!("{} + {bytes}u", v(0)?);
+            for (n, stride) in strides.iter().enumerate() {
+                write!(offset, " + {} * {stride}u", v(n + 1)?).unwrap();
+            }
+            offset
+        }
+        Access::Load | Access::Store | Access::Atomic(_) => {
+            let base = l.origins[&i.args[0]];
+            let words = ir
+                .globals
+                .get(&base)
+                .map(|g| g.words)
+                .unwrap_or_else(|| l.locals[&base]);
+            let index = format!("(({}) >> 2)", v(0)?);
+            let valid = format!("{index} < {words}u");
+            let cell = format!("pf_mem{base}[{index}]");
+            let atomic = l.atomics.contains(&base);
+            match op {
+                Access::Load => {
+                    let ty = msl_type(ir.ty(i.result.unwrap())?)?;
+                    let load = if atomic {
+                        format!("atomic_load_explicit(&{cell}, memory_order_relaxed)")
+                    } else {
+                        cell
+                    };
+                    format!("as_type<{ty}>({valid} ? {load} : 0u)")
+                }
+                Access::Store => {
+                    let bits = format!("as_type<uint>({})", v(1)?);
+                    if atomic {
+                        writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
+                    } else {
+                        writeln!(s, "  if ({valid}) {cell} = {bits};").unwrap();
+                    }
+                    return Ok(());
+                }
+                Access::Atomic(a) => return a.emit(s, ir, i, &cell, &valid),
+                _ => unreachable!(),
+            }
+        }
+    };
+    writeln!(s, "  v{} = {expr};", i.result.unwrap()).unwrap();
+    Ok(())
+}
