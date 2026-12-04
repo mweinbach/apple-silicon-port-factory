@@ -10,6 +10,7 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 mod case;
+mod convergence;
 mod images;
 mod numeric;
 
@@ -154,6 +155,10 @@ impl Gpu {
     }
 
     fn native(&self, t: &Translation) -> Kernel {
+        self.pipeline(&self.native_library(t), &t.reflection)
+    }
+
+    fn native_library(&self, t: &Translation) -> Retained<Obj<dyn MTLLibrary>> {
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
         opts.setMathMode(MTLMathMode::Safe);
@@ -161,15 +166,13 @@ impl Gpu {
         let desc = MTL4LibraryDescriptor::new();
         desc.setSource(Some(&NSString::from_str(&t.msl)));
         desc.setOptions(Some(&opts));
-        let lib = self
-            .compiler
+        self.compiler
             .compiler()
             .newLibraryWithDescriptor_error(&desc)
-            .unwrap_or_else(|e| panic!("Metal compile of {} failed: {e}", t.source_entry));
-        self.pipeline(&lib, &t.reflection)
+            .unwrap_or_else(|e| panic!("Metal compile of {} failed: {e}", t.source_entry))
     }
 
-    fn reference(&self, req: &CompileRequest<'_>) -> Kernel {
+    fn reference_shader(&self, req: &CompileRequest<'_>) -> crate::CompiledShader {
         let mut signed = req.dxil.to_vec();
         dxbc::sign_container(&mut signed).unwrap();
         let shader = crate::compile_uncached(&CompileRequest {
@@ -177,6 +180,12 @@ impl Gpu {
             ..*req
         })
         .unwrap();
+        assert_eq!(shader.producer, crate::ShaderProducer::Msc);
+        shader
+    }
+
+    fn reference(&self, req: &CompileRequest<'_>) -> Kernel {
+        let shader = self.reference_shader(req);
         Kernel {
             reference: true,
             ..self.metallib(&shader)
@@ -184,6 +193,10 @@ impl Gpu {
     }
 
     fn metallib(&self, shader: &crate::CompiledShader) -> Kernel {
+        self.pipeline(&self.load_library(shader), &shader.reflection)
+    }
+
+    fn load_library(&self, shader: &crate::CompiledShader) -> Retained<Obj<dyn MTLLibrary>> {
         let dir = std::env::temp_dir().join(format!(
             "native-dxil-library-{}-{:032x}",
             std::process::id(),
@@ -196,7 +209,7 @@ impl Gpu {
         let lib = self.device.newLibraryWithURL_error(&url);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
-        self.pipeline(&lib.unwrap(), &shader.reflection)
+        lib.unwrap()
     }
 
     fn kernels(&self, dxil: &[u8], rs: &RootSignature, reference: bool) -> Vec<Kernel> {
@@ -347,18 +360,18 @@ fn region(w: usize, h: usize) -> MTLRegion {
 }
 
 fn row_words(t: &Texture) -> usize {
-    let channels = match t.pixelFormat() {
-        MTLPixelFormat::R32Sint | MTLPixelFormat::R32Uint => 1,
+    let words = match t.pixelFormat() {
+        MTLPixelFormat::R32Sint | MTLPixelFormat::R32Uint | MTLPixelFormat::RG11B10Float => 1,
         MTLPixelFormat::RG32Uint => 2,
         MTLPixelFormat::RGBA32Float | MTLPixelFormat::RGBA32Uint | MTLPixelFormat::RGBA32Sint => 4,
         format => panic!("unexpected fixture format {format:?}"),
     };
-    t.width() * channels
+    t.width() * words
 }
 
 fn upload(texture: &Texture, data: &[u32]) {
     assert_eq!(row_words(texture) * texture.height(), data.len());
-    // Tightly packed 32-bit channels in shared storage.
+    // Tightly packed 32-bit words in shared storage.
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region(texture.width(), texture.height()),

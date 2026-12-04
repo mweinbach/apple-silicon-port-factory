@@ -14,6 +14,55 @@ pub(super) fn pixel_root() -> std::sync::Arc<RootSignature> {
     ])
 }
 
+/// Compare the containing block, source location and opcode independently
+/// of SSA operand renaming. Only explicit pruning can remove a whole block
+/// and renumber its successors. Hardware readback checks dynamic behavior.
+pub(super) fn check_sites(req: &CompileRequest<'_>, raw: &Translation, opt: &Translation) -> usize {
+    let sites = |ir: &ir::Shader| {
+        ir.blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| block.code.iter().map(move |i| (b, i)))
+            .filter_map(|(b, i)| {
+                let Op::Dx { opcode, .. } = i.op else {
+                    return None;
+                };
+                (graphics::derivative(i)
+                    || wave::is_opcode(opcode)
+                    || matches!(opcode, 80 | 82 | 244 | 245))
+                .then_some((b, i.loc.block, i.loc.instruction, opcode))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut ir = imported(req.dxil);
+    let mut expected = sites(&ir);
+    let (_, changes) = lower(&mut ir, req, Passes::default(), None).unwrap();
+    assert_eq!(changes, opt.optimizations);
+    let removed: std::collections::BTreeSet<_> = changes
+        .iter()
+        .filter(|c| c.pass == "prune_control_flow" && c.reason == "unreachable block")
+        .map(|c| c.block)
+        .collect();
+    expected.retain(|&(b, ..)| !removed.contains(&b));
+    for (b, ..) in &mut expected {
+        *b -= removed.range(..*b).count();
+    }
+    assert_eq!(sites(&ir), expected);
+    if changes.iter().all(|c| c.pass != "prune_control_flow") {
+        // Include exact memory flags and scopes in the generated comparison.
+        fn fences(s: &str) -> Vec<&str> {
+            s.lines()
+                .map(str::trim)
+                .filter(|s| {
+                    s.starts_with("threadgroup_barrier(") || s.starts_with("atomic_thread_fence(")
+                })
+                .collect()
+        }
+        assert_eq!(fences(&raw.msl), fences(&opt.msl));
+    }
+    expected.len()
+}
+
 #[test]
 fn both_modes_preserve_effects_at_the_source_sites() {
     let group = waves::wave_root();
@@ -28,6 +77,7 @@ fn both_modes_preserve_effects_at_the_source_sites() {
         let req = CompileRequest::new(dxil, Some(rs), &opts);
         let raw = translate_unoptimized(&req).unwrap();
         let opt = translate(&req).unwrap();
+        assert_eq!(check_sites(&req, &raw, &opt) == 0, dxil == TRIANGLES);
         assert_eq!(raw.reflection, opt.reflection);
         assert_eq!(raw.access, opt.access);
         assert!(raw.optimizations.is_empty());
@@ -263,6 +313,57 @@ fn reject_mutable_or_lane_indexed_descriptor_sources() {
     code[shift].args[0] = x.result.unwrap();
     code.insert(shift, x);
     rejected(&ir, &rs, "implicit derivatives");
+}
+
+#[test]
+fn implicit_samples_check_the_sampler_index_too() {
+    let rs = root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 3, 0)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 4, 0)]),
+    ]);
+    let mut ir = imported(GRADIENTS);
+    ir.resources
+        .iter_mut()
+        .find(|r| r.class == Class::Sampler)
+        .unwrap()
+        .upper = Some(3);
+    let mut code = ir.blocks.iter().flat_map(|b| &b.code);
+    let sample = code
+        .clone()
+        .find(|i| matches!(i.op, Op::Dx { opcode: 60, .. }))
+        .unwrap();
+    let (texture, sampler) = (sample.args[0], sample.args[1]);
+    let marked = code.find(|i| i.result == Some(texture)).unwrap().args[3];
+    let entry = &mut ir.blocks[0];
+    let lane = entry.exit.operand().unwrap(); // uint(position.x) & 3
+    let flat = entry
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Binary { code: 10, .. }))
+        .unwrap()
+        .result
+        .unwrap(); // indices[primitive] & 1
+    let mut sampler = entry.code.remove(
+        entry
+            .code
+            .iter()
+            .position(|i| i.result == Some(sampler))
+            .unwrap(),
+    );
+    let unmarked = sampler.args[3];
+    sampler.args[2] = flat;
+    sampler.args[3] = marked;
+    entry.code.push(sampler);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    emit::source(&ir, &plan, "gradients").unwrap();
+    // The texture remains marked. Neither spelling of the sampler flag
+    // proves quad agreement at a varying sampler index.
+    for flag in [marked, unmarked] {
+        let sampler = ir.blocks[0].code.last_mut().unwrap();
+        sampler.args[2] = lane;
+        sampler.args[3] = flag;
+        rejected(&ir, &rs, "implicit derivatives");
+    }
 }
 
 #[test]

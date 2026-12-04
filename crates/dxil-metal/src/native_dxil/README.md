@@ -58,11 +58,12 @@ loads, uses safe math and honors separate sampler bias.
   symbolically. An unsupported instruction is checked even if later passes
   could remove it.
 - `emit::body` accepts a stage-specific return statement. It emits parallel
-  edge copies, diamonds, switches and natural loops. For crossing regions it
-  guards blocks with a selector and revisits backward transfers. Stages with
-  convergence requirements must check the returned control flow and reject
-  selector lowering when reconvergence matters. A missing phi input is
-  omitted only after proving it cannot be observed on that edge.
+  edge copies, diamonds, switches and natural loops. Crossing regions can
+  use guarded blocks. For group rendezvous and fragment gradients the
+  [convergence checks](../../../../docs/design/NATIVE_DXIL_CONVERGENCE.md)
+  require matching source iterations and preserve the original sites.
+  A missing phi input is omitted only after proving it cannot be observed
+  on that edge.
 - Compute operations include thread and group IDs, scalar Boolean, 32-bit
   integer and float operations, comparisons, casts, bit operations, dot
   products, selected math intrinsics and legacy packed half conversions.
