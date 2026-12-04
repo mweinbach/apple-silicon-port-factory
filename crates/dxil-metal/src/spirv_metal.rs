@@ -893,6 +893,7 @@ pub fn compile_spirv_uncached_with_opts(
     let key = kh.finish();
     Ok((
         CompiledShader {
+            producer: crate::ShaderProducer::Naga,
             metallib,
             function_name: trans.metal_function_name,
             stage: trans.stage,
@@ -931,6 +932,7 @@ pub fn compile_wgsl_uncached_with_opts(
     let key = kh.finish();
     Ok((
         CompiledShader {
+            producer: crate::ShaderProducer::Naga,
             metallib,
             function_name: trans.metal_function_name,
             stage: trans.stage,

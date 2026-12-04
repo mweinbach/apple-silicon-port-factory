@@ -323,17 +323,27 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
 
 /// Shader body (everything but the key).
 pub(crate) fn put_shader(w: &mut Writer, s: &CompiledShader) {
+    w.u8(s.producer as u8);
     w.u32(s.stage.to_raw()).str(&s.function_name);
     put_reflection(w, &s.reflection);
     w.bytes(&s.metallib);
 }
 
 pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Error> {
+    let producer = crate::ShaderProducer::decode(r.u8()?)?;
+    get_shader_body(r, key, producer)
+}
+
+pub(crate) fn get_shader_body(
+    r: &mut Reader,
+    key: u128,
+    producer: crate::ShaderProducer,
+) -> Result<CompiledShader, Error> {
     let stage = ShaderStage::from_raw(r.u32()?);
     let function_name = r.string()?;
     let reflection = get_reflection(r)?;
     let metallib = r.bytes()?.to_vec();
-    Ok(CompiledShader { metallib, function_name, stage, reflection, key })
+    Ok(CompiledShader { producer, metallib, function_name, stage, reflection, key })
 }
 
 // ---- errors -----------------------------------------------------------------------------------
@@ -347,6 +357,7 @@ pub(crate) fn put_error(w: &mut Writer, e: &Error) {
         Error::Io(m) => w.u8(4).str(m),
         Error::Helper(m) => w.u8(5).str(m),
         Error::Metal(m) => w.u8(6).str(m),
+        Error::Unsupported(m) => w.u8(7).str(m),
     };
 }
 
@@ -359,6 +370,7 @@ pub(crate) fn get_error(r: &mut Reader) -> Result<Error, Error> {
         4 => Error::Io(r.string()?),
         5 => Error::Helper(r.string()?),
         6 => Error::Metal(r.string()?),
+        7 => Error::Unsupported(r.string()?),
         _ => return Err(bad("error tag")),
     })
 }
@@ -514,7 +526,7 @@ mod tests {
             },
             json: "{}".into(),
         };
-        let s = CompiledShader { metallib: vec![1, 2, 3], function_name: "vs".into(), stage: ShaderStage::Vertex, reflection: refl, key: 7 };
+        let s = CompiledShader { producer: crate::ShaderProducer::NativeDxil, metallib: vec![1, 2, 3], function_name: "vs".into(), stage: ShaderStage::Vertex, reflection: refl, key: 7 };
         let mut w = Writer::default();
         put_shader(&mut w, &s);
         assert_eq!(get_shader(&mut Reader::new(&w.buf), 7).unwrap(), s);
@@ -523,6 +535,7 @@ mod tests {
             Error::Convert { code: ErrorCode::UnsupportedInstruction, message: "x".into() },
             Error::StageMismatch { expected: ShaderStage::Vertex, actual: ShaderStage::Fragment },
             Error::Helper("crashed".into()),
+            Error::Unsupported("nonuniform texture index".into()),
         ] {
             let mut w = Writer::default();
             put_error(&mut w, &e);

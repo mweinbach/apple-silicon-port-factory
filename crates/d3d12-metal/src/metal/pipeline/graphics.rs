@@ -2664,6 +2664,7 @@ impl GraphicsPipeline {
             format!("test-msl-ps:{label}:{fs_name}:{msl}").as_bytes(),
         );
         let dummy_vs = Arc::new(CompiledShader {
+            producer: dxil_metal::ShaderProducer::Msc,
             metallib: Vec::new(),
             function_name: vs_name.to_string(),
             stage: ShaderStage::Vertex,
@@ -2685,6 +2686,7 @@ impl GraphicsPipeline {
             key: vs_key,
         });
         let dummy_ps = Arc::new(CompiledShader {
+            producer: dxil_metal::ShaderProducer::Msc,
             metallib: Vec::new(),
             function_name: fs_name.to_string(),
             stage: ShaderStage::Fragment,
