@@ -661,7 +661,8 @@ pub(super) fn static_sampler_entries(rs: &RootSignature) -> Result<(u64, Vec<Des
 pub struct RootState {
     pub rs: Option<Arc<RootSignature>>,
     args: Option<TopLevelArgumentBuffer>,
-    pub(super) linear_written: Option<super::linear::Written>,
+    // Shared by linear argument encoding and native descriptor selection.
+    pub(super) written: Option<super::linear::Written>,
     dirty: bool,
     /// GPU address of the last uploaded image.
     pub bound: u64,
@@ -690,7 +691,7 @@ impl Default for RootState {
         Self {
             rs: None,
             args: None,
-            linear_written: None,
+            written: None,
             dirty: false,
             bound: 0,
             bind_gen: 0,
@@ -716,7 +717,7 @@ impl RootState {
     }
 
     pub(super) fn linear_heap_change(&mut self) {
-        if let Some(written) = &mut self.linear_written {
+        if let Some(written) = &mut self.written {
             written.invalidate_tables(self.param_table_mask);
         }
     }
@@ -757,7 +758,7 @@ impl RootState {
         self.param_desc_mask = desc_mask;
         self.param_offsets = offsets;
         self.rs_hash = rs.hash();
-        self.linear_written = super::linear::track_bindings()
+        self.written = (super::linear::track_bindings() || super::native::enabled())
             .then(|| super::linear::Written::new(rs.layout().parameters.len()));
         self.args = Some(args);
         self.rs = Some(rs);
@@ -770,7 +771,7 @@ impl RootState {
     pub fn set_table(&mut self, i: u32, gpu_handle: u64) -> Result<(), String> {
         let idx = i as usize;
         if idx < 64 && (self.param_table_mask & (1u64 << idx)) != 0 {
-            if let Some(written) = &mut self.linear_written {
+            if let Some(written) = &mut self.written {
                 written.mark(idx, 0, 2);
             }
             if self.dedup && self.param_u64_vals[idx] == gpu_handle {
@@ -822,7 +823,7 @@ impl RootState {
     pub fn set_descriptor(&mut self, i: u32, va: u64) -> Result<(), String> {
         let idx = i as usize;
         if idx < 64 && (self.param_desc_mask & (1u64 << idx)) != 0 {
-            if let Some(written) = &mut self.linear_written {
+            if let Some(written) = &mut self.written {
                 written.mark(idx, 0, 2);
             }
             if self.dedup && self.param_u64_vals[idx] == va {
@@ -888,7 +889,7 @@ impl RootState {
         if values.is_empty() {
             return Ok(());
         }
-        if let Some(written) = &mut self.linear_written {
+        if let Some(written) = &mut self.written {
             written.mark(idx, dest, values.len() as u32);
         }
         if dedup {

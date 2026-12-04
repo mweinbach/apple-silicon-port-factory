@@ -17,8 +17,7 @@ use crate::metal::resource::{self, MtlBuffer, ResRegistry};
 use crate::metal::views;
 
 // Track explicit writes even when RootState deduplicates an identical value. A zero
-// in its initial image is not proof the caller supplied a constant. Invalidating a
-// whole parameter after an indirect patch is deliberately conservative.
+// in its initial image is not proof the caller supplied a constant.
 pub(in crate::metal) struct Written(Box<[u64]>);
 
 fn low_bits(n: u32) -> u64 {
@@ -32,6 +31,18 @@ impl Written {
 
     pub(in crate::metal) fn mark(&mut self, param: usize, dest: u32, count: u32) {
         self.0[param] |= low_bits(count).checked_shl(dest).unwrap_or(0);
+    }
+
+    pub(in crate::metal) fn contains(&self, param: usize, word: u32) -> bool {
+        self.0
+            .get(param)
+            .is_some_and(|bits| bits & 1u64.checked_shl(word).unwrap_or(0) != 0)
+    }
+
+    pub(in crate::metal) fn forget(&mut self, param: usize, dest: u32, count: u32) {
+        if let Some(bits) = self.0.get_mut(param) {
+            *bits &= !low_bits(count).checked_shl(dest).unwrap_or(0);
+        }
     }
 
     pub(in crate::metal) fn invalidate(&mut self, param: usize) {
@@ -260,7 +271,7 @@ impl LinearEncoder {
         }
         let bytes = root.argument_image().ok_or("missing compute root image")?;
         let written = root
-            .linear_written
+            .written
             .as_ref()
             .ok_or("missing root write tracking")?;
         for &(i, mask) in &self.required {
@@ -301,6 +312,12 @@ mod tests {
         assert_eq!(w.0[0], 0);
         w.mark(63, 0, 63);
         assert_eq!(w.0[63], u64::MAX);
+        w.forget(63, 62, 1);
+        assert!(w.contains(63, 61) && !w.contains(63, 62) && w.contains(63, 63));
+        assert!(!w.contains(63, 64) && !w.contains(64, 0));
+        w.forget(63, 0, 64);
+        assert_eq!(w.0[63], 0);
+        w.mark(63, 0, 64);
         w.invalidate(63);
         assert_eq!(w.0[63], 0);
     }
