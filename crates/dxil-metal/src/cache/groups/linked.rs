@@ -119,7 +119,7 @@ impl ShaderPipeline {
                         }
                         let checks = stages
                             .iter()
-                            .map(|s| translate_native(&s.native()).map(drop));
+                            .map(|s| translate_for_dispatch(&s.native()).map(drop));
                         let mut decline = None;
                         for check in std::iter::once((*layout).clone()).chain(checks) {
                             match check {

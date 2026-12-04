@@ -1,10 +1,12 @@
-//! Typed buffer operations use the renderer's 24-byte descriptor. A native
-//! texture includes an alignment prefix. A software view starts at the first
-//! visible byte and carries its storage format and component mapping instead.
+//! Typed buffer operations use the renderer's 24-byte descriptor. Native
+//! textures now start at the exact byte, though legacy identity views may
+//! include an alignment prefix. Software views carry a format and mapping.
 //! Never specialize a pipeline on the descriptors present when it is built.
 use super::{emit, invalid, ir::*, unsupported, ResourceAccess, ResourceKind, Result};
 use crate::{runtime::*, DescriptorRangeType as Class};
 use std::{fmt::Write, sync::OnceLock};
+
+pub(super) mod atomic;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Channels {
@@ -163,6 +165,9 @@ pub(super) fn check_descriptor(
     if slot == &DescriptorTableEntry::NULL {
         return Ok(());
     }
+    if class == Class::Uav && atomic::word_slot(component, slot) {
+        return Ok(());
+    }
     let meta = slot.metadata;
     let size = meta & BUF_SIZE_MASK;
     let tag = (meta >> SW_FORMAT_OFFSET) & SW_FORMAT_MASK;
@@ -259,10 +264,25 @@ pub(super) fn emit(
     op: u32,
     r: &ResourceAccess,
     stage: &[ResourceAccess],
+    may_alias_word: bool,
 ) -> Result<()> {
     let ResourceKind::TypedBuffer { component } = r.kind else {
         return Err(invalid("expected typed buffer"));
     };
+    if may_alias_word && r.class == Class::Uav && matches!(component, 4 | 5) {
+        return atomic::ordinary(s, ir, i, op, r, component);
+    }
+    emit_view(s, ir, i, op, r, component)
+}
+
+fn emit_view(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    op: u32,
+    r: &ResourceAccess,
+    component: u32,
+) -> Result<()> {
     let t = Channels::from_dxil(component)?.msl();
     let vector = if t == "float" { "float4" } else { "uint4" };
     let access = if r.needs_texture_read_write(stage) {

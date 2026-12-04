@@ -107,7 +107,7 @@ impl Cases {
                     // A mapped native texture applies the mapping to defaults.
                     // Accept only these specific reference results. Every
                     // native lane must match the independent CPU expectation.
-                    if self.msc && got != miss {
+                    if self.msc && !strict_msc() && got != miss {
                         let legacy = if entry.texture_view_id == 0 {
                             [0; 4]
                         } else {
