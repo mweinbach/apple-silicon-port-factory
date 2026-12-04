@@ -146,6 +146,16 @@ pub(crate) fn build_disabled() -> bool {
         || crate::precompiled::active().is_some()
 }
 
+/// Check policy before discovering tools or compiling auxiliary Metal source.
+/// Observing a resolved cache-only backend must not initialize a converter.
+pub fn source_compilation_disabled() -> bool {
+    #[cfg(feature = "metal")]
+    if crate::pso_cache::is_archive_only_mode() {
+        return true;
+    }
+    build_disabled() || ShaderPipeline::backend_if_initialized() == Some(BackendKind::CacheOnly)
+}
+
 /// Memory + disk cache keyed by a 128-bit content key.
 pub struct ShaderCache {
     config: CacheConfig,
