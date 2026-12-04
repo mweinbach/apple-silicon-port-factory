@@ -367,6 +367,64 @@ fn index_restarts() {
     }
 }
 
+fn primitive_semantics() {
+    let mut d = desc(3);
+    d.ps = Some(shader!("PrimitiveColor"));
+    render(
+        "forwarded primitive ID",
+        &d,
+        shader!("Forward"),
+        &[(2., 2., 10), (2., 8., 20), (10., 2., 30), (10., 8., 40)],
+        |l| {
+            l.gfx.topology = topo::TRIANGLESTRIP;
+            l.draw(4, 1, 0, 1).unwrap();
+        },
+        |x, y| {
+            if !(2..10).contains(&x) || !(2..8).contains(&y) {
+                return CLEAR;
+            }
+            [
+                if (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96 {
+                    50
+                } else {
+                    51
+                },
+                3,
+                4,
+                255,
+            ]
+        },
+    );
+    d.topology_type = 2;
+    render(
+        "line strip adjacency",
+        &d,
+        shader!("Neighbors"),
+        &[
+            (0., 0., 7),
+            (2.5, 4.5, 8),
+            (19.5, 17.5, 9),
+            (3., 3., 10),
+            (4., 4., 11),
+        ],
+        |l| {
+            l.gfx.topology = topo::LINESTRIP_ADJ;
+            l.draw(5, 1, 0, 1).unwrap();
+        },
+        |x, y| match (x, y) {
+            (2, 4) => [20, 3, 4, 255],   // (7+0) + (10+3) + primitive 0
+            (19, 17) => [25, 3, 4, 255], // (8+1) + (11+4) + primitive 1
+            _ => CLEAR,
+        },
+    );
+    let mut unlinked = desc(3);
+    unlinked.ps = Some(shader!("PrimitiveColor"));
+    assert!(matches!(
+        preflight_native_geometry(&unlinked, shader!("Triangles")),
+        Err(NativeGraphicsError::Invalid(_))
+    ));
+}
+
 fn streams() {
     render(
         "two restarted strips",
@@ -531,6 +589,7 @@ fn native_geometry() {
         }
         triangles();
         index_restarts();
+        primitive_semantics();
         streams();
         rejects();
         return;

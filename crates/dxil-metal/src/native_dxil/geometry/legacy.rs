@@ -34,6 +34,7 @@ fn field(f: &Row, id: usize, geometry_output: bool) -> Result<Field, Error> {
     ) {
         (0, _, _, _, _) if !name.starts_with("SV_") => Semantic::Varying,
         (1, "SV_POSITION", 0, Scalar::Float, 15) => Semantic::Position,
+        (7, "SV_PRIMITIVEID", 0, Scalar::Uint, 1) if geometry_output => Semantic::PrimitiveId,
         (4, "SV_RENDERTARGETARRAYINDEX", 0, Scalar::Uint, 1) if geometry_output => Semantic::Layer,
         (5, "SV_VIEWPORTARRAYINDEX", 0, Scalar::Uint, 1) if geometry_output => Semantic::Viewport,
         _ => return Err(Unsupported(format!("linked semantic {f:?}"))),

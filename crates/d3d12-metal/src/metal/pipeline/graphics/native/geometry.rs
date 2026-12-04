@@ -37,13 +37,9 @@ fn link(
         {
             continue;
         }
-        if raster && scalar_system(p, 7, "SV_PrimitiveID") {
-            // Metal primitive_id numbers the mesh output. The D3D GS must
-            // explicitly forward or assign this value for a consuming PS.
-            limits.decline("geometry to fragment SV_PrimitiveID");
-            continue;
-        }
-        if !(ordinary(p) || position(p)) {
+        // A consuming fragment stage requires an explicit geometry output.
+        // Metal mesh primitive_id is assigned from the leading GS vertex.
+        if !(ordinary(p) || position(p) || raster && scalar_system(p, 7, "SV_PrimitiveID")) {
             limits.decline(format!("{label} system input {p:?}"));
             continue;
         }

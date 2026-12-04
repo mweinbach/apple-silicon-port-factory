@@ -232,7 +232,7 @@ fn fields(
             (_, _, 3, "SV_POSITION") if geometry => Position,
             (_, false, 4, "SV_RENDERTARGETARRAYINDEX") if geometry => Layer,
             (_, false, 5, "SV_VIEWPORTARRAYINDEX") if geometry => Viewport,
-            (_, true, 10, "SV_PRIMITIVEID") if geometry => PrimitiveId,
+            (_, _, 10, "SV_PRIMITIVEID") if geometry => PrimitiveId,
             _ if geometry => return Err(unsupported(format!("geometry semantic {name}{index}"))),
             (true, false, 0, _) | (false, true, 0, _) => Varying,
             (true, true, 1, "SV_VERTEXID") => VertexId,
@@ -277,7 +277,7 @@ fn fields(
             }
         }
         let (register, mask) = if matches!(semantic, Depth(_) | Coverage | SampleIndex)
-            || geometry && semantic == PrimitiveId
+            || geometry && input && semantic == PrimitiveId
         {
             if register != u32::MAX || column != 255 {
                 return Err(invalid(format!("allocated special semantic {name}")));
