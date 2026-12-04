@@ -1,8 +1,10 @@
 //! The final slot and its live backing must both satisfy the compiled access.
 use super::{
+    aliases::{Aliases, Mode},
     record::{Check, Source},
     registry::{Pins, Registry},
     views::View,
+    Plan,
 };
 use crate::{
     format::{self, Num},
@@ -15,26 +17,230 @@ use dxil_metal::{
 };
 use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier, MTLTextureType as Texture};
 
-impl Check {
-    pub(super) fn admit(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
-        match self.source {
-            Source::Root(va) => root(&self.access, va, live, keep),
-            Source::Static(slot) => {
-                descriptor(&self.access, self.needs_read_write, slot, live, keep)
+impl Plan {
+    pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
+        let mut start = 0;
+        for &end in &self.group_ends {
+            let group = &self.checks[start..end];
+            let mut aliases = Aliases::for_group(group);
+            for check in group {
+                check
+                    .admit(live, keep, &mut aliases)
+                    .map_err(|e| check.diagnostic(e))?;
             }
+            aliases.finish().map_err(|e| group[0].diagnostic(e))?;
+            start = end;
+        }
+        if start != self.checks.len() {
+            return Err("incomplete native descriptor admission group".into());
+        }
+        Ok(())
+    }
+}
+
+impl Check {
+    fn admit(&self, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
+        match self.source {
+            Source::Root(va) => self.root(va, live, keep, aliases),
+            Source::Static(slot) => self.descriptor(slot, live, keep, aliases),
             Source::Table { heap, table } => {
                 for (index, slot) in live.slots(heap, table, &self.access, keep)? {
-                    descriptor(&self.access, self.needs_read_write, slot, live, keep).map_err(
-                        |e| format!("heap {heap:#x} table {table:#x} slot {index}: {e}"),
-                    )?;
+                    self.descriptor(slot, live, keep, aliases).map_err(|e| {
+                        format!("heap {heap:#x} table {table:#x} slot {index}: {e}")
+                    })?;
                 }
                 Ok(())
             }
         }
     }
+
+    fn words(&self, slot: Option<&Slot>) -> bool {
+        self.atomic_stage
+            .as_ref()
+            .is_some_and(|stage| self.access.uses_atomic_buffer_words(stage, slot))
+    }
+
+    fn mode(&self, words: bool) -> Result<Mode, String> {
+        if self.access.atomic && !words {
+            return Err("unproved device word access for buffer atomic".into());
+        }
+        Ok(match (self.access.class == Class::Uav, words) {
+            (false, false) => Mode::Read,
+            (false, true) => Mode::AtomicRead,
+            (true, false) => Mode::Uav,
+            (true, true) => Mode::AtomicUav,
+        })
+    }
+
+    fn root(
+        &self,
+        va: u64,
+        live: &Registry,
+        keep: &mut Pins,
+        aliases: &mut Aliases,
+    ) -> Result<(), String> {
+        // Root addresses have no descriptor length. Prove the first complete
+        // element and conservatively include the whole tail in alias checks.
+        let bytes = match self.access.kind {
+            Kind::AccelerationStructure if self.access.class == Class::Srv => {
+                return tlas(va, live, keep, aliases)
+            }
+            Kind::ConstantBuffer { bytes } if bytes <= 65536 => bytes,
+            Kind::Raw => 4,
+            Kind::Structured { stride } if stride % 4 == 0 && stride <= 2048 => stride,
+            _ => return Err("unsupported native root descriptor kind or size".into()),
+        };
+        if va == 0 || va % 4 != 0 {
+            return Err(format!("null or misaligned root address {va:#x}"));
+        }
+        let allocation_end = live.buffer_end(va, bytes.into(), keep)?;
+
+        let end = if self.access.class == Class::Cbv {
+            va + u64::from(bytes)
+        } else {
+            allocation_end
+        };
+        aliases.buffer(va, end, self.mode(self.words(None))?);
+
+        Ok(())
+    }
+
+    fn descriptor(
+        &self,
+        slot: Slot,
+        live: &Registry,
+        keep: &mut Pins,
+        aliases: &mut Aliases,
+    ) -> Result<(), String> {
+        let a = &self.access;
+        // Non-null texture atomics require the stronger check_atomic_texture
+        // below. It includes the compiler's normal slot checks.
+        if slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none() {
+            a.check_descriptor(&slot).map_err(|e| e.to_string())?;
+        }
+        if slot == Slot::NULL {
+            return Ok(());
+        }
+        match a.kind {
+            Kind::Sampler => {
+                let comparison = live
+                    .samplers
+                    .get(&slot)
+                    .ok_or("unknown Metal sampler or altered bias")?
+                    .map_err(String::from)?;
+                if comparison != a.comparison {
+                    return Err("sampler comparison mode disagrees with the shader".into());
+                }
+                return Ok(());
+            }
+            Kind::AccelerationStructure => return tlas(slot.gpu_va, live, keep, aliases),
+            Kind::ConstantBuffer { .. } => {
+                if slot.metadata > 65536 {
+                    return Err("CBV exceeds 64 KiB".into());
+                }
+                live.buffer(slot.gpu_va, slot.metadata, keep)?;
+
+                aliases.buffer(slot.gpu_va, slot.gpu_va + slot.metadata, Mode::Read);
+
+                return Ok(());
+            }
+            _ => {}
+        }
+        let (owner, view) = live.view(a.class, slot, keep)?;
+        let words = self.words(Some(&slot));
+        let bytes = match (a.kind, view) {
+            (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
+            (Kind::Structured { stride }, View::Structured(s)) if stride == *s => {
+                u64::from(slot.metadata as u32)
+            }
+            (
+                Kind::TypedBuffer { component },
+                View::Typed {
+                    dxgi,
+                    bytes,
+                    allow_uav,
+                },
+            ) => {
+                if words
+                    && (!*allow_uav
+                        || !matches!((component, *dxgi), (5, 42) | (4, 43))
+                        || *bytes != u64::from(slot.metadata as u32)
+                        || slot.gpu_va % 4 != 0)
+                {
+                    return Err(
+                        "atomic buffer words require an exact writable R32 integer UAV".into(),
+                    );
+                }
+                format(
+                    a,
+                    component,
+                    *dxgi,
+                    self.needs_read_write && slot.texture_view_id != 0 && !words,
+                )?;
+                *bytes
+            }
+            (
+                kind,
+                View::Texture {
+                    ty,
+                    dxgi,
+                    depth,
+                    mips,
+                    slices,
+                    atomic,
+                },
+            ) if matches!(
+                (kind, *ty),
+                (Kind::Texture2d { .. }, Texture::Type2D)
+                    | (Kind::Texture2dArray { .. }, Texture::Type2DArray)
+                    | (Kind::Texture3d { .. }, Texture::Type3D)
+                    | (Kind::TextureCube { .. }, Texture::TypeCube)
+                    | (Kind::TextureCubeArray { .. }, Texture::TypeCubeArray)
+            ) =>
+            {
+                if *depth != a.comparison {
+                    return Err("comparison sampling requires a D32 view and ordinary color access requires a color view".into());
+                }
+                if a.atomic {
+                    let t = atomic
+                        .as_ref()
+                        .ok_or("no ShaderAtomic allocation provenance")?;
+                    a.check_atomic_texture(&slot, &t.view, t.usage)
+                        .map_err(|e| e.to_string())?;
+                }
+
+                let mode = if a.atomic {
+                    Mode::AtomicTexture(slot.texture_view_id)
+                } else if a.class == Class::Uav {
+                    Mode::TextureUav(slot.texture_view_id, self.stage)
+                } else {
+                    Mode::Read
+                };
+                aliases.texture(owner, *mips, *slices, mode);
+
+                return format(
+                    a,
+                    kind.texture_component().unwrap(),
+                    *dxgi,
+                    self.needs_read_write,
+                );
+            }
+            _ => return Err(format!("incompatible live view {view:?}")),
+        };
+        live.buffer(slot.gpu_va, bytes, keep)?;
+
+        let mode = if !words && a.class == Class::Uav && slot.texture_view_id != 0 {
+            Mode::TextureUav(slot.texture_view_id, self.stage)
+        } else {
+            self.mode(words)?
+        };
+        aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
+
+        Ok(())
+    }
 }
 
-fn tlas(va: u64, live: &Registry, keep: &mut Pins) -> Result<(), String> {
+fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
     if va == 0 {
         return Ok(());
     } // Null AS is a defined miss.
@@ -49,79 +255,12 @@ fn tlas(va: u64, live: &Registry, keep: &mut Pins) -> Result<(), String> {
     // The AS registry retires the private Metal objects on all queue
     // timelines when their D3D result buffers die. Keep the public header
     // and per-instance contributions resident on this timeline too.
-    live.buffer(va, accel::result_size(instances), keep)
-}
+    let bytes = accel::result_size(instances);
+    live.buffer(va, bytes, keep)?;
 
-fn root(a: &ResourceAccess, va: u64, live: &Registry, keep: &mut Pins) -> Result<(), String> {
-    // D3D root addresses have no descriptor length. Check the first complete
-    // element (the declared cbuffer for a CBV). The caller must keep dynamic
-    // raw/structured indices in range for the lifetime of the command.
-    let bytes = match a.kind {
-        Kind::AccelerationStructure if a.class == Class::Srv => return tlas(va, live, keep),
-        Kind::ConstantBuffer { bytes } if bytes <= 65536 => bytes,
-        Kind::Raw => 4,
-        Kind::Structured { stride } if stride % 4 == 0 && stride <= 2048 => stride,
-        _ => return Err("unsupported native root descriptor kind or size".into()),
-    };
-    if va == 0 || va % 4 != 0 {
-        return Err(format!("null or misaligned root address {va:#x}"));
-    }
-    live.buffer(va, bytes.into(), keep)
-}
+    aliases.buffer(va, va + bytes, Mode::Read);
 
-fn descriptor(
-    a: &ResourceAccess,
-    rw: bool,
-    slot: Slot,
-    live: &Registry,
-    keep: &mut Pins,
-) -> Result<(), String> {
-    a.check_descriptor(&slot).map_err(|e| e.to_string())?;
-    if slot == Slot::NULL {
-        // The compiler checks sampler validity above. Null resources read
-        // zero, discard writes and need no residency.
-        return Ok(());
-    }
-    match a.kind {
-        Kind::Sampler => {
-            return live
-                .samplers
-                .get(&slot)
-                .ok_or("unknown Metal sampler or altered bias")?
-                .map_err(String::from)
-        }
-        Kind::AccelerationStructure => return tlas(slot.gpu_va, live, keep),
-        Kind::ConstantBuffer { .. } => {
-            if slot.metadata > 65536 {
-                return Err("CBV exceeds 64 KiB".into());
-            }
-            return live.buffer(slot.gpu_va, slot.metadata, keep);
-        }
-        _ => {}
-    }
-    let view = live.view(a.class, slot, keep)?;
-    match (a.kind, view) {
-        (Kind::Raw, View::Raw) => {}
-        (Kind::Structured { stride }, View::Structured(s)) if stride == s => {}
-        (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes }) => {
-            format(a, component, dxgi, rw && slot.texture_view_id != 0)?;
-            return live.buffer(slot.gpu_va, bytes, keep);
-        }
-        (kind, View::Texture(ty, dxgi))
-            if matches!(
-                (kind, ty),
-                (Kind::Texture2d { .. }, Texture::Type2D)
-                    | (Kind::Texture2dArray { .. }, Texture::Type2DArray)
-                    | (Kind::Texture3d { .. }, Texture::Type3D)
-                    | (Kind::TextureCube { .. }, Texture::TypeCube)
-                    | (Kind::TextureCubeArray { .. }, Texture::TypeCubeArray)
-            ) =>
-        {
-            return format(a, kind.texture_component().unwrap(), dxgi, rw);
-        }
-        _ => return Err(format!("incompatible live view {view:?}")),
-    }
-    live.buffer(slot.gpu_va, u64::from(slot.metadata as u32), keep)
+    Ok(())
 }
 
 fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(), String> {
@@ -139,9 +278,6 @@ fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(),
             "incompatible numeric format {} for component {component}",
             info.name
         ));
-    }
-    if a.atomic {
-        return Err("typed atomics require a validated atomic-capable Metal view".into());
     }
     let (support, extra) = format::support(dxgi);
     if rw {
