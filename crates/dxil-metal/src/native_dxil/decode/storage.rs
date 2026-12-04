@@ -235,14 +235,16 @@ impl Import {
                 0,
             ),
             (Type::Plain(UINT | FLOAT), Data::Bits(_)) => out.push(self.ir.uint(id)?),
-            (Type::Array(elem, n), Data::Packed(words))
+            (Type::Array(elem, n) | Type::Vector(elem, n), Data::Packed(words))
                 if *n == words.len() as u64 && matches!(self.shape(*elem)?, UINT | FLOAT) =>
             {
                 for &x in words {
                     out.push(x.try_into().map_err(|_| invalid("oversized DATA word"))?);
                 }
             }
-            (Type::Array(elem, n), Data::Aggregate(fields)) if *n == fields.len() as u64 => {
+            (Type::Array(elem, n) | Type::Vector(elem, n), Data::Aggregate(fields))
+                if *n == fields.len() as u64 =>
+            {
                 for &v in fields {
                     self.initializer(*elem, v, out)?;
                 }
@@ -605,6 +607,48 @@ pub(super) fn instruction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_of_vector_constants_preserves_lane_bits_and_checks_shape() {
+        let mut r = Import::with_types(
+            vec![
+                Type::Plain(FLOAT),
+                Type::Vector(0, 2),
+                Type::Array(1, 3),
+                Type::Vector(0, 3),
+            ],
+            true,
+        )
+        .unwrap();
+        let neg_zero = r.push(0, Data::Bits(0x8000_0000)).unwrap();
+        let nan = r.push(0, Data::Bits(0x7fc0_0123)).unwrap();
+        let a = r.push(1, Data::Aggregate(vec![neg_zero, nan])).unwrap();
+        let b = r.push(1, Data::Packed(vec![0x3f80_0000, 1])).unwrap();
+        let z = r.push(1, Data::Zero).unwrap();
+        let all = r.push(2, Data::Aggregate(vec![a, z, b])).unwrap();
+        let mut words = vec![];
+        r.initializer(2, all, &mut words).unwrap();
+        assert_eq!(words, [0x8000_0000, 0x7fc0_0123, 0, 0, 0x3f80_0000, 1]);
+        assert_eq!(storage_bytes(&r.types, 2).unwrap(), 24);
+        // A padded float3 cannot use this tightly packed storage path.
+        assert!(storage_bytes(&r.types, 3).unwrap_err().is_unsupported());
+        for bad in [
+            Data::Packed(vec![1]),
+            Data::Packed(vec![0, 1 << 32]),
+            Data::Aggregate(vec![a, b]),
+        ] {
+            let id = r.push(1, bad).unwrap();
+            assert!(!r
+                .initializer(1, id, &mut vec![])
+                .unwrap_err()
+                .is_unsupported());
+        }
+        let undef = r.push(1, Data::Undef).unwrap();
+        assert!(r
+            .initializer(1, undef, &mut vec![])
+            .unwrap_err()
+            .is_unsupported());
+    }
 
     #[test]
     fn checks_llvm_atomic_record_fields_before_erasing_types() {
