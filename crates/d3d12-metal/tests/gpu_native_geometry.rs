@@ -23,6 +23,10 @@ use dxil_metal::{
 };
 use objc2_metal::*;
 
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../../dxil-metal/tests/native_dxbc/fixtures.rs"]
+mod legacy;
+
 macro_rules! shader {
     ($name:literal) => {
         include_bytes!(concat!(
@@ -752,6 +756,64 @@ fn primitive_semantics() {
     ));
 }
 
+fn legacy_instances(native: bool, combined: bool, format: u32) {
+    let vs = legacy::guest_vs();
+    let gs = legacy::instanced_geometry(2, combined);
+    let ps = legacy::solid_cyan();
+    let mut d = desc(1);
+    d.vs = &vs;
+    d.ps = Some(&ps);
+    d.input_layout.truncate(1);
+    d.input_layout[0].format = format;
+    d.input_layout[0].input_slot_class = 1;
+    d.input_layout[0].instance_data_step_rate = 1;
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![],
+        static_samplers: vec![],
+        flags: 1,
+    });
+    let p = Arc::new(
+        GraphicsPipeline::new_with_geometry(rs.clone(), &d, &gs, "SM5 instances").unwrap(),
+    );
+    let geometry = p.gs_emu.as_ref().unwrap();
+    for stage in [&p.vs, &geometry.gs, p.ps.as_ref().unwrap()] {
+        assert_eq!(stage.producer.is_native(), native);
+    }
+    assert_eq!(geometry.stage_in.is_none(), native);
+    // Draw instances move the triangles up by 0, 2 and 4 pixels. The two
+    // GS instances move them up by 0 and 8, independently of the draw count.
+    let mut data = [0; 12];
+    (data[4], data[8]) = match format {
+        2 => (0.5f32.to_bits(), 1f32.to_bits()),
+        24 => (512, 1023),
+        _ => unreachable!(),
+    };
+    let vb = words(&data);
+    for instances in [1, 3] {
+        frame(
+            "SM5 primitive and instance registers",
+            |l| {
+                l.set_graphics_pipeline(p.clone());
+                l.gfx.topology = topo::POINTLIST;
+                l.gfx.vbs[2] = (vb.gpu_va, 48, 16);
+                l.gfx_root.set_root_signature(rs.clone()).unwrap();
+                l.draw(3, instances, 0, 0).unwrap();
+            },
+            |_, _| {},
+            |x, y| {
+                if matches!(x, 8 | 16 | 24)
+                    && (0..instances).any(|i| y == 8 + 2 * i || y == 16 + 2 * i)
+                {
+                    [0, 255, 255, 255]
+                } else {
+                    CLEAR
+                }
+            },
+        );
+    }
+}
+
 fn streams() {
     render(
         "two restarted strips",
@@ -902,17 +964,29 @@ fn captured(dir: &std::path::Path) {
 #[ignore = "requires a physical Metal 4 GPU and the Xcode Metal toolchain"]
 fn native_geometry() {
     if let Ok(dir) = std::env::var("PF_GEOMETRY_TEST_CHILD") {
+        let policy = std::env::var("PORT_SHADER_COMPILER").unwrap();
         if std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
             let dirs = [PathBuf::from(dir)];
             let p =
                 pso_manifest::prewarm_for_current_device_dirs(Some(&dirs), Some(1), false).unwrap();
-            assert!(p.pso_total >= 4 && p.pso_failed == 0, "{p:?}");
+            let minimum = if policy == "msc" { 1 } else { 13 };
+            assert!(p.pso_total >= minimum && p.pso_failed == 0, "{p:?}");
             let v =
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
             eprintln!("Geometry cache verification {v:?}");
         } else {
             captured(std::path::Path::new(&dir));
+        }
+        legacy_instances(policy != "msc", false, 2);
+        // Both encodings must produce the same pixels. MSC 4.0.1
+        // produces a blank image for the combined instruction on M3 Ultra.
+        // Keep the CPU assertion intact when probing a newer converter.
+        if policy != "msc" || std::env::var_os("PORT_GEOMETRY_TEST_MSC_COMBINED").is_some() {
+            legacy_instances(policy != "msc", true, 2);
+        }
+        if policy == "msc" {
+            return;
         }
         triangles();
         index_restarts();
@@ -921,9 +995,21 @@ fn native_geometry() {
         adjacent_strips();
         stage_bindings();
         streams();
-        rejects();
+        if policy == "native" {
+            rejects();
+        }
         return;
     }
+    replay("native");
+}
+
+#[test]
+#[ignore = "requires Metal 4 and the reference SM5 and Metal converters"]
+fn reference_geometry() {
+    replay("msc");
+}
+
+fn replay(policy: &str) {
     let dir = std::env::temp_dir().join(format!(
         "pf-geometry-{}-{}",
         std::process::id(),
@@ -934,7 +1020,8 @@ fn native_geometry() {
     ));
     let recipes = dir.join("recipes");
     for backend in ["inprocess", "cache-only"] {
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child
             .args([
                 "--ignored",
                 "--exact",
@@ -944,7 +1031,7 @@ fn native_geometry() {
             ])
             .env("PF_GEOMETRY_TEST_CHILD", &recipes)
             .env("MTL_DEBUG_LAYER", "1")
-            .env("PORT_SHADER_COMPILER", "native")
+            .env("PORT_SHADER_COMPILER", policy)
             .env("PORT_SHADER_BACKEND", backend)
             .env("PORT_SHADER_CACHE", dir.join("shaders"))
             .env("PORT_PSO_CACHE", dir.join(backend))
@@ -953,10 +1040,11 @@ fn native_geometry() {
             .env("PORT_SHADER_CACHE_FALLBACK", "0")
             .env("PORT_PSO_MANIFEST_FALLBACK", "0")
             .env_remove("PORT_SHADER_FINGERPRINT")
-            .env_remove("PORT_SHADER_SELECTION")
-            .env("METAL_IRCONVERTER_DYLIB", dir.join("missing-converter"))
-            .status()
-            .unwrap();
+            .env_remove("PORT_SHADER_SELECTION");
+        if policy == "native" || backend == "cache-only" {
+            child.env("METAL_IRCONVERTER_DYLIB", dir.join("missing-converter"));
+        }
+        let status = child.status().unwrap();
         assert!(
             status.success(),
             "{backend} child failed, artifacts in {}",

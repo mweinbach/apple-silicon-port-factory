@@ -12,6 +12,8 @@ pub(super) enum Local {
     ConstantValue(u32, u32),
     Input(u32),
     Vertex(u32, u32),
+    PrimitiveId,
+    GsInstanceId,
     Output(u32),
     Depth,
     Dispatch,
@@ -27,6 +29,8 @@ impl Local {
             Self::ConstantValue(slot, vector) => format!("pf_b{slot}_v{vector}"),
             Self::Input(i) => format!("v{i}"),
             Self::Vertex(v, i) => format!("v{i}[{v}]"),
+            Self::PrimitiveId => "uint4(primitiveID)".into(),
+            Self::GsInstanceId => "uint4(gsInstanceID)".into(),
             Self::Output(i) => format!("o{i}"),
             Self::Depth => "depth_out".into(),
             Self::Dispatch => "dispatch_id".into(),
@@ -91,7 +95,10 @@ impl Operand {
         self.plain()?;
         match self.select {
             Select::Mask(mask @ 1..=15) => Ok(mask),
-            Select::Scalar if matches!(self.reg, Reg::Local(Local::Depth | Local::Flat)) => Ok(1),
+            Select::Scalar if matches!(
+                self.reg,
+                Reg::Local(Local::Depth | Local::Flat | Local::PrimitiveId | Local::GsInstanceId)
+            ) => Ok(1),
             _ => Err(Invalid(format!("expected a write mask on {:?}", self.reg))),
         }
     }
@@ -168,7 +175,7 @@ impl Reader<'_> {
             1 if dimensions == 2 => 2,
             0..=2 | 6 | 7 | 9 | 16 | 30 | 31 => 1,
             8 => 2,
-            4 | 12 | 13 | 32..=34 | 36 => 0,
+            4 | 11..=13 | 32..=34 | 36 | 37 => 0,
             _ => return Err(Unsupported(format!("operand register file {kind}"))),
         };
         if dimensions != expected {
@@ -221,6 +228,7 @@ impl Reader<'_> {
             7 => Reg::Handle((Class::Srv, slot)),
             8 => Reg::Constant(slot, indices[1]),
             9 => Reg::ImmediateBuffer(indices[0]),
+            11 => Reg::Local(Local::PrimitiveId),
             12 => Reg::Local(Local::Depth),
             13 => Reg::Null,
             16 => Reg::Stream(slot),
@@ -230,6 +238,7 @@ impl Reader<'_> {
             33 => Reg::Local(Local::Group),
             34 => Reg::Local(Local::Thread),
             36 => Reg::Local(Local::Flat),
+            37 => Reg::Local(Local::GsInstanceId),
             _ => unreachable!("checked register file"),
         };
         Ok(Operand { reg, select, modifier })

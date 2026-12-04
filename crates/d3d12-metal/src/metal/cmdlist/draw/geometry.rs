@@ -35,7 +35,6 @@ pub(super) fn grid(
     topology: u32,
     strip_cut: u32,
     count: u32,
-    instances: u32,
     indexed: Option<(u16, u64)>,
 ) -> Result<Grid, String> {
     // Native tag 8 is private to object.metal. The converter runtime has no
@@ -67,6 +66,10 @@ pub(super) fn grid(
         index_type,
         index_buffer,
         primitive_topology,
+        // The draw instance count controls the object grid height. Each
+        // primitive in each row launches the shader's declared GS count.
+        gs_instance_count: u16::try_from(emu.instance_count)
+            .map_err(|_| "geometry shader instance count out of range")?,
         threads_per_patch: vertices as u8,
         input_control_points_per_patch: vertices as u16,
         ..Default::default()
@@ -93,7 +96,6 @@ pub(super) fn grid(
                 )
             }
         };
-        info.gs_instance_count = emu.instance_count as u16;
         let complete = primitive_count(topology, count) as u32;
         return Ok(Grid {
             info,
@@ -117,7 +119,6 @@ pub(super) fn grid(
     info.max_input_primitives_per_mesh_threadgroup = mesh_threads as u16;
     info.object_threadgroup_vertex_stride = stride as u16;
     info.mesh_threadgroup_primitive_stride = mesh_threads as u16;
-    info.gs_instance_count = instances.min(u32::from(u16::MAX)) as u16;
     info.patches_per_object_threadgroup = patches as u16;
     Ok(Grid {
         info,

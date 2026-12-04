@@ -1577,7 +1577,7 @@ impl CommandList {
         }
         let p = self.gfx.pso.clone().ok_or("geometry draw without a graphics PSO")?;
         let emu = p.gs_emu.as_ref().ok_or("not a geometry-emulation PSO")?;
-        let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
+        let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, indexed)?;
         if grid.groups == 0 {
             return Ok(());
         }

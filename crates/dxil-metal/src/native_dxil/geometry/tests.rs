@@ -33,6 +33,13 @@ fn imported() -> Shader {
 }
 
 #[test]
+fn output_vertex_budget_includes_every_instance() {
+    State::parse_fields(1, 32, 1, 1, 32).unwrap();
+    let e = State::parse_fields(1, 33, 1, 1, 32).unwrap_err();
+    assert!(!e.is_unsupported() && e.to_string().contains("1024"));
+}
+
+#[test]
 fn original_stages_and_helper_contracts() {
     let root = root(4);
     let opts = CompileOptions::default();

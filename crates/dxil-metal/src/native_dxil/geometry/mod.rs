@@ -86,6 +86,11 @@ impl State {
         if !(1..=32).contains(&instances) || max_vertices == 0 || max_vertices > 1024 {
             return Err(invalid("geometry instance or maximum vertex count"));
         }
+        if instances * max_vertices > 1024 {
+            return Err(invalid(
+                "geometry instances exceed 1024 output vertices per input primitive",
+            ));
+        }
         if max_vertices > 256 {
             return Err(unsupported(
                 "geometry output exceeds the 256 vertex Metal mesh limit",

@@ -138,6 +138,14 @@ impl Program {
         }
         if stage == ShaderStage::Geometry {
             p.geometry.validate()?;
+            if (words[0] & 0xffff) < 0x50
+                && (p.geometry.has_instances() || p.locals.contains_key(&Local::GsInstanceId))
+            {
+                return Err(Invalid("geometry instancing requires SM5".into()));
+            }
+            if p.locals.contains_key(&Local::GsInstanceId) && !p.geometry.has_instances() {
+                return Err(Invalid("vGSInstanceID requires dcl_gsinstances".into()));
+            }
         }
         if stage == ShaderStage::Compute {
             if p.group.is_none() {
@@ -382,6 +390,21 @@ impl Program {
                 let a = r.operand()?;
                 let mask = a.mask()?;
                 let Reg::Local(local) = a.reg else { return Err(Invalid("invalid stage register".into())) };
+                if self.stage == ShaderStage::Geometry
+                    && matches!(local, Local::PrimitiveId | Local::GsInstanceId)
+                {
+                    if op != 95 || a.select != Select::Scalar || self.locals.insert(local, mask).is_some() {
+                        return Err(Invalid(format!("invalid or duplicate geometry system input {local:?}")));
+                    }
+                    // These registers stand outside the per-vertex array.
+                    // Some containers also list vPrim in the input signature.
+                    if local == Local::PrimitiveId {
+                        if let Some(row) = self.inputs.iter_mut().find(|s| s.register == u32::MAX) {
+                            row.declared_mask = 1;
+                        }
+                    }
+                    return Ok(());
+                }
                 let local = if self.stage == ShaderStage::Geometry && input {
                     let Local::Vertex(n, reg) = local else {
                         return Err(Invalid("geometry input requires a primitive vertex count".into()));
@@ -521,6 +544,10 @@ impl Program {
 
     fn local(&mut self, local: Local, mask: u8) -> Result<(), Error> {
         let local = match (self.stage, local) {
+            // dcl_gsinstances itself makes this scalar available. Some
+            // producers additionally declare it with dcl_input.
+            (ShaderStage::Geometry, Local::GsInstanceId)
+                if self.geometry.has_instances() && mask == 1 => return Ok(()),
             (ShaderStage::Geometry, Local::Vertex(i, reg)) if i < self.geometry.info.input_vertices => {
                 Local::Input(reg)
             }
