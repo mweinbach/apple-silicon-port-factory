@@ -433,6 +433,13 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
                     invalid_link(&v, &p);
                 }
             }
+            // SM4 uses a separate register emitter. Prove that an RGB return
+            // links against four physical channels and preserves destination A.
+            let (v, p) = legacy::pair_with_mask(4, 7);
+            let mut d = legacy::desc(&v, &p, 2);
+            rejection(&d, "needs lanes");
+            d.blend.RenderTarget[0].RenderTargetWriteMask = 7;
+            exercise(&d, ShaderProducer::NativeDxbc, Vertices::LegacyRgb);
             strict_declines(vs, ps);
         }
         "mixed" => mixed(dir, replay, vs, ps),
