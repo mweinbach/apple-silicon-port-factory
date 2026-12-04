@@ -11,6 +11,7 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 mod case;
 mod convergence;
+mod gather;
 mod images;
 mod numeric;
 

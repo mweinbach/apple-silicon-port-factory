@@ -443,6 +443,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         62 | 63 | 65 | 66 | 67 | 72 | 73 => {
             return super::texture::verify(ir, plan, i, op, signature)
         }
+        74 => return Err(unsupported(
+            "comparison gather requires D3D denormal handling on both reference and depth texels",
+        )),
+        223 => return Err(unsupported("raw texture gather")),
         op if super::ray_query::is_opcode(op) => {
             return super::ray_query::verify(ir, plan, i, op, signature)
         }

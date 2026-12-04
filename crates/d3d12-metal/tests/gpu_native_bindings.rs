@@ -33,6 +33,8 @@ mod batches;
 mod capture;
 #[path = "gpu_native_bindings/comparison.rs"]
 mod comparison;
+#[path = "gpu_native_bindings/gather.rs"]
+mod gather;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
 #[path = "gpu_native_bindings/packed.rs"]
@@ -79,6 +81,7 @@ fn native_descriptor_submission() {
         atomics::run(&q);
         comparison::run(&q, false);
         comparison::run(&q, true);
+        gather::draw(&q);
         texture1d::run(&q);
         if env::var_os("PORT_TEST_UAV_MANIFEST").is_some() {
             capture::run(&q, true);
