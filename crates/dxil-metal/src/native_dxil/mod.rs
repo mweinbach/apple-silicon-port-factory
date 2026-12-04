@@ -26,6 +26,7 @@ mod verify;
 mod wave;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use memory::uav::CounterView;
 pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 pub use wave::ComputeWaveRequirement;

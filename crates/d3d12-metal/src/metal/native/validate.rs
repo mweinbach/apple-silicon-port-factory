@@ -45,13 +45,37 @@ impl Check {
             Source::Static(slot) => self.descriptor(slot, live, keep, aliases),
             Source::Table { heap, table } => {
                 for (index, slot) in live.slots(heap, table, &self.access, keep)? {
-                    self.descriptor(slot, live, keep, aliases).map_err(|e| {
+                    let result = if self.access.counter {
+                        let address = table
+                            .checked_add(u64::from(index) * size_of::<Slot>() as u64)
+                            .ok_or("counter slot address overflow")?;
+                        self.counter(address, slot, live, keep, aliases)
+                    } else {
+                        self.descriptor(slot, live, keep, aliases)
+                    };
+                    result.map_err(|e| {
                         format!("heap {heap:#x} table {table:#x} slot {index}: {e}")
                     })?;
                 }
                 Ok(())
             }
         }
+    }
+
+    fn counter(
+        &self,
+        address: u64,
+        slot: Slot,
+        live: &Registry,
+        keep: &mut Pins,
+        aliases: &mut Aliases,
+    ) -> Result<(), String> {
+        let word = live.counter(&self.access, slot, keep)?;
+        let bytes = u64::from(slot.metadata as u32);
+        let mode = self.buffer_mode(self.words(Some(&slot)), 0)?;
+        aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
+        aliases.buffer(word, word + 4, Mode::Counter(address));
+        Ok(())
     }
 
     fn words(&self, slot: Option<&Slot>) -> bool {

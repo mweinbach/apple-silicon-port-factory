@@ -439,9 +439,17 @@ fn buffer_entry(
             if !aligned.is_multiple_of(4) || el_off > u64::from(u8::MAX) {
                 return Err(format!("cannot encode UAV counter offset {coff} with alignment {align}"));
             }
-            let tv_id = cr
-                .buffer_texture_view_id(MTLPixelFormat::R32Uint, aligned, 1 + el_off, true)
-                .ok_or("UAV counter texture buffer view creation failed")?;
+            let native = match (&r.native, &cr.native) {
+                (Some(_), Some(_)) => cr.counter_texture(aligned, 1 + el_off),
+                _ => None,
+            };
+            // Reference shaders retain their existing path even when Metal
+            // cannot supply the stronger native proof.
+            let tv_id = match native {
+                Some((id, _)) => id,
+                None => cr.buffer_texture_view_id(MTLPixelFormat::R32Uint, aligned, 1 + el_off, true)
+                    .ok_or("UAV counter texture buffer view creation failed")?,
+            };
             let v = BufferView {
                 gpu_va: base + off,
                 size,
@@ -449,7 +457,11 @@ fn buffer_entry(
                 texture_view_offset_in_elements: el_off as u32,
                 typed_buffer: false,
             };
-            return Ok(DescriptorTableEntry::buffer_view(&v).to_bytes());
+            let entry = DescriptorTableEntry::buffer_view(&v);
+            if let Some((_, view)) = native {
+                super::native::note_counter(r, cr, entry, first, num, stride, coff, view);
+            }
+            return Ok(entry.to_bytes());
         }
         let entry = DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false));
         super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);

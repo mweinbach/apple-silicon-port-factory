@@ -15,7 +15,7 @@ mod views;
 pub(super) use views::sampler_fact;
 
 pub(super) use record::record;
-pub(super) use registry::{enabled, register_heap, unregister_heap, Registration};
+pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Registration};
 pub(super) use submission::{admit, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 

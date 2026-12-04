@@ -146,8 +146,11 @@ struct Arguments<'a> {
 
 impl Arguments<'_> {
     fn source(&self, stage: ShaderStage, a: &ResourceAccess) -> Result<Option<Source>, String> {
-        if a.counter || a.globally_coherent {
-            return Err("native counter or device-coherent UAV checks unavailable".into());
+        if a.globally_coherent {
+            return Err("native device-coherent UAV checks unavailable".into());
+        }
+        if a.counter && (stage != ShaderStage::Compute || !matches!(a.binding, Binding::Table { .. } | Binding::Heap { .. })) {
+            return Err("native counter requires a compute UAV slot".into());
         }
         let layout = self.rs.layout();
         let count = a.count.filter(|&n| n != 0).ok_or(
