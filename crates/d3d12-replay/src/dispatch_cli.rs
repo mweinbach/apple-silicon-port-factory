@@ -79,11 +79,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     println!("replay_device={:?}", dxil_metal::pso_cache::device_identity(&device.dev));
     let runner = Runner::new(&s).map_err(|e| anyhow!(e))?;
     report("recorded library", runner.reference())?;
-    if linear {
-        report("linear MSC", runner.linear_msc())?;
-    }
-    if native {
-        let shader = runner.compile_native().map_err(|e| anyhow!(e))?;
+    if linear || native {
+        let shader = if native { runner.compile_native() } else { runner.compile_linear_msc() }
+            .map_err(|e| anyhow!(e))?;
         println!(
             "producer={} key={:032x} candidate={:032x} entry={}",
             shader.producer.as_str(),
@@ -91,7 +89,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             hash128(&shader.metallib),
             shader.function_name
         );
-        report("native DXIL", runner.run_native(&shader))?;
+        if native {
+            report("native DXIL", runner.run_native(&shader))?;
+        } else {
+            report("linear MSC", runner.run_linear(&shader))?;
+        }
     }
     if let (Some(path), Some(entry)) = (library, entry) {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {path}"))?;

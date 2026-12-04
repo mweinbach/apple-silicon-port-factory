@@ -357,16 +357,8 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
     assert!(runner.run(&candidate, Layout::Compatible).unwrap_err().contains("mistyped"));
 
     if !stat {
-        // Exercise admission independently of indexed translation. Describe
-        // the two actual samplers as one possible span. Only the last slot
-        // changes to a comparison sampler, which must fail before dispatch.
-        let mut span = (*native).clone();
-        let Some(NativeBindings::Dxil(access)) = &mut span.native_bindings else { unreachable!() };
-        access.retain(|a| a.class != Class::Sampler || a.register == 0);
-        let a = access.iter_mut().find(|a| a.class == Class::Sampler).unwrap();
-        a.count = Some(2);
-        a.nonuniform = true;
-        assert!(runner.run_native(&span).unwrap().passed());
+        // Metal may intern this unsupported comparison sampler with the
+        // original state. A rejected replay must not spoil the next run.
         let mut bad = s.clone();
         let second =
             bad.slots().unwrap().iter().position(|p| p.class == Class::Sampler && p.register == 1).unwrap();
@@ -374,8 +366,9 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
             unreachable!()
         };
         words[0] |= 0x80;
-        let err = Runner::new(&bad).unwrap().run_native(&span).unwrap_err();
-        assert!(err.contains("command buffer 0") && err.contains("sampler filters"), "{err}");
+        let err = Runner::new(&bad).unwrap().run_native(&native).unwrap_err();
+        assert!(err.contains("register: 1") && err.contains("sampler filters"), "{err}");
+        assert!(runner.run_native(&native).unwrap().passed());
 
         // A second negative control changes the two actual sampler values,
         // keeping the recorded library, output oracle and table indices fixed.
@@ -446,10 +439,27 @@ fn verify(case: &str, file: &Path) {
     assert!(trivial.passed() && trivial.to_string().contains("no bytes changed"));
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
-    if case == "volume" {
+    if matches!(case, "volume" | "arrays") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");
+        if case == "arrays" {
+            // The final indexed SRV's plane is absent from the 24-byte
+            // Metal entry. A valid first slot cannot admit this second one.
+            let mut bad = s.clone();
+            let i =
+                bad.slots().unwrap().iter().position(|p| p.class == Class::Srv && p.register == 5).unwrap();
+            let Binding::Table {
+                descriptor: Descriptor::Texture { origin: Some(ViewDesc::Explicit(words)), .. },
+                ..
+            } = &mut bad.bindings[i]
+            else {
+                unreachable!()
+            };
+            words[8] = 1;
+            let err = Runner::new(&bad).unwrap().run_native(&native).unwrap_err();
+            assert!(err.contains("command buffer 0") && err.contains("unsupported SRV plane"), "{err}");
+        }
     }
     assert_eq!(reference, r.reference().unwrap());
     let mut k = s.kernel.clone();

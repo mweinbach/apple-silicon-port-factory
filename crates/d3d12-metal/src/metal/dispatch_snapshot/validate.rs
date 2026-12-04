@@ -16,6 +16,21 @@ fn valid_swizzle(swizzle: u32) -> bool {
     swizzle.to_le_bytes().iter().all(|&c| c <= 5)
 }
 
+// A mapped hardware SRV carries its underlying format for out-of-range
+// channel defaults. BGRX and BGRA share a Metal format and have different
+// defaults. Never pick one by reverse lookup alone.
+fn mapped_metadata(pixel: MTLPixelFormat, origin: Option<ViewDesc>, size: u64, meta: u64) -> bool {
+    format::TABLE
+        .iter()
+        .filter(|f| {
+            f.mtl == pixel && !matches!(origin, Some(ViewDesc::Explicit(words)) if words[0] != f.dxgi)
+        })
+        .filter_map(|f| runtime::SwTypedFormat::from_dxgi(f.dxgi))
+        .any(|(fmt, _)| {
+            fmt != runtime::SwTypedFormat::Native && meta == runtime::buffer_metadata_mapped(size, fmt)
+        })
+}
+
 fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Result<(), String> {
     let ty = match slot.psv_kind {
         2 => MTLTextureType::Type2D,
@@ -81,15 +96,15 @@ impl Resources<'_> {
     }
 
     fn descriptor(&mut self, slot: Slot, d: &Descriptor) -> Result<(), String> {
-        let (id, offset, meta, texture) = match *d {
+        let (id, offset, meta, texture, origin) = match *d {
             Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
             Descriptor::Texture { resource, view, metadata, .. } => {
                 return check_texture(self.get(resource)?, view, metadata, slot)
             }
-            Descriptor::Buffer { resource, offset, metadata, texture, .. }
+            Descriptor::Buffer { resource, offset, metadata, texture, origin }
                 if matches!(slot.psv_kind, 10..=13) =>
             {
-                (resource, offset, metadata, texture)
+                (resource, offset, metadata, texture, origin)
             }
             _ => return Err("wrong descriptor kind".into()),
         };
@@ -116,21 +131,13 @@ impl Resources<'_> {
             }
             return Ok(());
         }
-        // A hardware SRV with a component mapping also carries its
-        // underlying format for the out-of-range channel defaults.
-        let mapped = typed
-            && slot.class == Class::Srv
-            && texture.is_some_and(|t| {
-                format::typed_for_mtl(MTLPixelFormat(t.view.format))
-                    .and_then(|f| runtime::SwTypedFormat::from_dxgi(f.dxgi))
-                    .is_some_and(|(fmt, _)| {
-                        fmt != runtime::SwTypedFormat::Native
-                            && meta == runtime::buffer_metadata_mapped(size, fmt)
-                    })
-            });
-        if (!mapped && meta != runtime::buffer_metadata(size, element as u32, typed))
-            || texture.is_some() != (typed || counter)
-        {
+        let ordinary = meta == runtime::buffer_metadata(size, element as u32, typed);
+        let mapped = || {
+            typed
+                && slot.class == Class::Srv
+                && texture.is_some_and(|t| mapped_metadata(MTLPixelFormat(t.view.format), origin, size, meta))
+        };
+        if (!ordinary && !mapped()) || texture.is_some() != (typed || counter) {
             return Err("inconsistent typed buffer or UAV counter metadata".into());
         }
         let Some(t) = texture else {
@@ -259,5 +266,21 @@ impl Snapshot {
             return Err("unreferenced resource in snapshot".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_texture_buffer_keeps_the_original_channel_defaults() {
+        let pixel = MTLPixelFormat::BGRA8Unorm;
+        let origin = |dxgi| Some(ViewDesc::Explicit([dxgi, 1, 0x1681, 0, 0, 0, 2, 0, 0, 0]));
+        let meta = runtime::buffer_metadata_mapped(8, runtime::SwTypedFormat::B8G8R8X8Unorm);
+        assert!(mapped_metadata(pixel, origin(88), 8, meta));
+        assert!(mapped_metadata(pixel, None, 8, meta));
+        assert!(!mapped_metadata(pixel, origin(87), 8, meta));
+        assert!(!mapped_metadata(MTLPixelFormat::R8Uint, origin(88), 8, meta));
     }
 }

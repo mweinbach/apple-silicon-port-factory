@@ -165,7 +165,7 @@ impl<'a> Runner<'a> {
 
     /// Optional automatic linear-layout control, respecting the configured
     /// conversion backend (including cache-only misses).
-    pub fn linear_msc(&self) -> Result<Comparison, String> {
+    pub fn compile_linear_msc(&self) -> Result<Arc<CompiledShader>, String> {
         let opts = CompileOptions { ignore_embedded_root_signature: true, ..Default::default() };
         let pipe = ShaderPipeline::global().map_err(|e| format!("compiling linear control: {e}"))?;
         if pipe.policy() != CompilerPolicy::Msc {
@@ -177,7 +177,16 @@ impl<'a> Runner<'a> {
         if !CompilerPolicy::Msc.accepts(shader.producer) {
             return Err(format!("unexpected linear control producer {:?}", shader.producer));
         }
-        let k = Kernel::from_compiled(&shader, self.snapshot.kernel.tbuf_masks)?;
+        Ok(shader)
+    }
+
+    pub fn run_linear(&self, shader: &CompiledShader) -> Result<Comparison, String> {
+        let k = Kernel::from_compiled(shader, self.snapshot.kernel.tbuf_masks)?;
         self.run(&k, Layout::Linear(&shader.reflection.resources))
+    }
+
+    pub fn linear_msc(&self) -> Result<Comparison, String> {
+        let shader = self.compile_linear_msc()?;
+        self.run_linear(&shader)
     }
 }

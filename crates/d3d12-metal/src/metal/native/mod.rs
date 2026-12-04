@@ -10,6 +10,9 @@ mod submission;
 mod validate;
 mod views;
 
+#[cfg(target_os = "macos")]
+pub(super) use views::sampler_fact;
+
 pub(super) use record::{record, Check};
 pub(super) use registry::{register_heap, unregister_heap, Registration};
 pub(super) use submission::{admit, attach, begin};

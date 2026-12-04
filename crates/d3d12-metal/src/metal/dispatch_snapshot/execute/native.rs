@@ -76,10 +76,26 @@ pub(super) fn coverage(slots: &[Slot], access: &[ResourceAccess]) -> Result<(), 
     Ok(())
 }
 
-// The sampler may already be cached from reference replay, before this
-// scope enabled registration. Register the actual state even on a cache hit.
-pub(super) fn sampler(d: &views::SamplerDesc) -> Result<(), String> {
-    crate::metal::native::note_sampler(d, &*views::sampler_state(d)?);
+// Check private sampler descriptions before creating any states. Metal
+// may intern a rejected comparison sampler with a valid ordinary sampler.
+// Publishing that ambiguity to the live registry would invalidate a later
+// run of the original. The queue still checks the final IDs and biases.
+pub(super) fn samplers(s: &Snapshot, rs: &RootSignature, slots: &[Slot]) -> Result<(), String> {
+    for (slot, b) in slots.iter().zip(&s.bindings) {
+        let d = match (slot.source, b) {
+            (Source::StaticSampler(i), Binding::Embedded) => {
+                binding::static_sampler_desc(&rs.desc().static_samplers[i])
+            }
+            (_, Binding::Table { descriptor: Descriptor::Sampler(words), .. }) => unsafe {
+                std::mem::transmute::<[u32; 13], views::SamplerDesc>(*words)
+            },
+            _ => continue,
+        };
+        crate::metal::native::sampler_fact(&d).map_err(|e| format!("{slot:?}: {e}"))?;
+        // Reference replay may already have cached the state outside this
+        // registration scope. Register it even on a cache hit.
+        crate::metal::native::note_sampler(&d, &*views::sampler_state(&d)?);
+    }
     Ok(())
 }
 
@@ -93,9 +109,7 @@ pub(super) fn recreate(
         return Ok(());
     }
     let (resource, origin) = match desc {
-        Descriptor::Sampler(words) => {
-            return sampler(&unsafe { std::mem::transmute::<[u32; 13], views::SamplerDesc>(*words) });
-        }
+        Descriptor::Sampler(_) => return Ok(()),
         Descriptor::Buffer { resource, origin, .. } | Descriptor::Texture { resource, origin, .. } => {
             (*resource, *origin)
         }
@@ -108,9 +122,7 @@ pub(super) fn recreate(
     let origin = origin.ok_or("missing or ambiguous original D3D view, recapture with view descriptions")?;
     let bytes = match origin {
         ViewDesc::Default => None,
-        ViewDesc::Explicit(words) => {
-            Some(unsafe { std::mem::transmute::<[u32; 10], [u8; 40]>(words.map(u32::to_le)) })
-        }
+        ViewDesc::Explicit(words) => Some(std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4])),
     };
     if ViewDesc::from_d3d(uav, bytes.as_ref()) != Some(origin) {
         return Err("invalid original D3D view description".into());

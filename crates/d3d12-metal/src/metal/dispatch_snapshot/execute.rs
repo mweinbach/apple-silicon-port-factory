@@ -207,6 +207,9 @@ fn compatible(
     }
     let heaps = heaps(count)?;
     let mut state = binding::RootState::default();
+    if native {
+        native::samplers(s, rs, slots)?;
+    }
     state.set_root_signature(rs.clone())?;
     for (i, p) in rs.layout().parameters.iter().enumerate() {
         if matches!(p.kind, dxil_metal::RootParameterLayoutKind::Constants { .. }) {
@@ -240,9 +243,6 @@ fn compatible(
                 };
                 state
                     .set_table(parameter as u32, heap.gpu_base + u64::from(index - offset) * ENTRY as u64)?;
-            }
-            (Source::StaticSampler(i), Binding::Embedded) if native => {
-                native::sampler(&binding::static_sampler_desc(&rs.desc().static_samplers[i]))?;
             }
             (Source::Constants(_) | Source::StaticSampler(_), Binding::Embedded) => {}
             _ => return Err("inconsistent relocation".into()),

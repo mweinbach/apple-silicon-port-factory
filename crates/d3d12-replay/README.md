@@ -152,7 +152,10 @@ fn check(file: &std::path::Path, library: Vec<u8>, entry: &str) -> Result<(), St
   depend on the original shader respecting its allocation bounds.
 * For a compatible converted stage, `Kernel::from_compiled(&shader, s.kernel.tbuf_masks)`
   carries reflection and the runtime's zero defaults for ordinary constants.
-  `Runner::linear_msc()` runs the automatic control. `Runner::readback`
+  `Runner::linear_msc()` runs the automatic control. Use
+  `Runner::compile_linear_msc()` and `Runner::run_linear(&shader)` separately
+  to inspect the producer, key and reflection. The CLI prints producer, key,
+  entry and library hash for both compiled candidates. `Runner::readback`
   returns all packed postimages for custom analysis. `compare(&s, &images)`
   checks outputs from another executor. A completed unequal run returns a
   `Comparison` with `passed() == false`. Invalid input or GPU failure returns
@@ -288,9 +291,11 @@ submission. The runtime must see the update and the recorder must reject
 the stale mapping. `volume` reads a swizzled BC1 mip smaller than a block,
 samples cube and cube-array views of twelve faces, and updates the middle
 mip of a 3D UAV. The checks include untouched mips and every Z plane.
-The native tests cover the sampler and volume cases. Recording a fixture
-does not imply compiler support. For example, a translator without UAV
-counters or indexed SRVs will reject the corresponding view or array case.
+The native tests cover both sampler cases, indexed arrays and the volume.
+Changing only the D3D plane of the last indexed SRV leaves its Metal entry
+unchanged. The checked queue must reject that submission. The view fixtures
+with UAV counters work as reference and linear controls. Native replay
+currently rejects counter UAVs.
 
 The small HLSL sources next to the DXIL fixtures include DXC rebuild commands.
 The harness signs those containers in memory before creating pipelines.
