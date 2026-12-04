@@ -261,6 +261,15 @@ pub(super) fn swizzle(mapping: u32, dxgi: u32) -> u32 {
 
 const DEFAULT_MAPPING: u32 = 0x1688;
 
+// Metal leaves unused depth channels undefined. Keep the actual depth plane
+// (including its filtering and comparison support), but supply the channel
+// defaults of the D3D R32_FLOAT SRV to ordinary texture2d<float> operations.
+pub(super) const R32_DEPTH_SWIZZLE: u32 = 0x0100_0002; // red, zero, zero, one
+
+pub(super) fn r32_depth_srv(fmt: MTLPixelFormat, dxgi: u32, dimension: u32, mapping: u32) -> bool {
+    fmt == MTLPixelFormat::Depth32Float && dxgi == 41 && dimension == 4 && mapping == DEFAULT_MAPPING
+}
+
 fn mip_range(r: &Resource, most_detailed: u32, levels: u32) -> (u32, u32) {
     let total = r.desc.mip_levels();
     let first = most_detailed.min(total.saturating_sub(1));
@@ -596,7 +605,7 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry
         let ty = t.textureType();
         let view = r.texture_view_id(fmt, ty, (0, r.desc.mip_levels()), (0, r.desc.array_size()));
         return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
-            r, None, false, *e, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()),
+            r, None, false, *e, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
         ));
     };
     let dxgi = u32s(d, 0);
@@ -631,9 +640,14 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry
     }
     let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
+    let swz = if r.native.is_some() && r32_depth_srv(fmt, dxgi, dimension, mapping) {
+        R32_DEPTH_SWIZZLE
+    } else {
+        swz
+    };
     // Single-slice 2D views of an array texture keep their slice.
     let view = r.texture_view_id_swizzled_min_lod(fmt, physical, mips, slices, swz, min_lod);
-    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, physical, fmt, mips, slices))
+    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, physical, fmt, mips, slices, swz))
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc)`; `desc` = the
@@ -682,7 +696,7 @@ fn make_uav_entry(
         let t = r.texture().ok_or("no texture")?;
         let view = r.texture_view_id(r.mtl_format, t.textureType(), (0, 1), (0, r.desc.array_size()));
         return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
-            r, None, true, *e, t.textureType(), r.mtl_format, (0, 1), (0, r.desc.array_size()),
+            r, None, true, *e, t.textureType(), r.mtl_format, (0, 1), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
         ));
     };
     let dxgi = u32s(d, 0);
@@ -730,7 +744,7 @@ fn make_uav_entry(
     let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let view = r.texture_view_id(fmt, physical, (mip, 1), slices);
-    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, physical, fmt, (mip, 1), slices))
+    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, physical, fmt, (mip, 1), slices, SWIZZLE_IDENTITY))
 }
 
 #[cfg(test)]

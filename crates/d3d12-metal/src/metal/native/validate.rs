@@ -206,6 +206,7 @@ impl Check {
                     dxgi,
                     depth,
                     plane_source,
+                    ordinary_depth,
                     whole_packed_uav,
                     mips,
                     slices,
@@ -250,8 +251,19 @@ impl Check {
                     aliases.texture(owner, *mips, *slices, Mode::Read);
                     return Ok(());
                 }
-                if *depth != a.comparison {
-                    return Err("comparison sampling requires a D32 view and ordinary color access requires a color view".into());
+                if a.comparison && !*depth {
+                    return Err("comparison sampling requires a D32 view".into());
+                }
+                if *depth
+                    && !a.comparison
+                    && !(*ordinary_depth
+                        && a.class == Class::Srv
+                        && matches!(kind, Kind::Texture2d { component: 9 }))
+                {
+                    return Err(
+                        "ordinary depth access requires a 2D float SRV with R32 channel defaults"
+                            .into(),
+                    );
                 }
                 if a.atomic {
                     let t = atomic

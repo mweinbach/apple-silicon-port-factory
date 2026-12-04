@@ -181,8 +181,23 @@ fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; 
     Ok(e.to_bytes())
 }
 
+// Compatible timing reuses one heap. Preserve the exact recorded view for
+// the reference when native needs explicit R32 channel defaults.
+struct DepthSlot {
+    index: u32,
+    recorded: [u8; ENTRY],
+    native: [u8; ENTRY],
+}
+
+fn write_slot(heap: &DescriptorHeap, index: u32, bytes: [u8; ENTRY]) {
+    assert!(index < heap.count);
+    // Private heap, populated before submission or between completed runs.
+    unsafe { (heap.cpu_base as *mut [u8; ENTRY]).add(index as usize).write(bytes) };
+}
+
 struct Arguments {
     heaps: [DescriptorHeap; 2],
+    depth_slots: Vec<DepthSlot>,
     root: Shared,
     state: binding::RootState,
     // Inline constants become resident CBVs under the linear ABI.
@@ -238,6 +253,7 @@ fn compatible(
         }
     }
     let heaps = heaps(count)?;
+    let mut depth_slots = vec![];
     let mut state = binding::RootState::default();
     if let Some(shader) = shader {
         let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
@@ -262,20 +278,17 @@ fn compatible(
             }
             (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
-                let bytes = entry(descriptor, images, shader.is_some() && slot.psv_type == 9)?;
+                let mut bytes = entry(descriptor, images, shader.is_some() && slot.psv_type == 9)?;
                 if shader.is_some() {
+                    if let Some(d) = native::r32_depth(slot, descriptor) {
+                        let recorded = bytes;
+                        bytes = entry(&d, images, false)?;
+                        depth_slots.push(DepthSlot { index: *index, recorded, native: bytes });
+                    }
                     native::recreate(s, rs, slot, descriptor, images, bytes)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
                 }
-                let start = *index as usize * ENTRY;
-                // Newly allocated private heap sized from exactly these indices.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        (heap.cpu_base as *mut u8).add(start),
-                        ENTRY,
-                    )
-                };
+                write_slot(heap, *index, bytes);
                 state
                     .set_table(parameter as u32, heap.gpu_base + u64::from(index - offset) * ENTRY as u64)?;
             }
@@ -285,7 +298,7 @@ fn compatible(
     }
     // The exact root image seen by record_native_bindings is uploaded.
     let root = Shared::upload(state.argument_image().ok_or("missing relocated root image")?)?;
-    Ok(Arguments { heaps, root, state, _constants: vec![] })
+    Ok(Arguments { heaps, depth_slots, root, state, _constants: vec![] })
 }
 
 fn linear_offsets(slots: &[Slot], locations: &[ResourceLocation]) -> Result<Vec<usize>, String> {
@@ -372,6 +385,7 @@ fn linear(
     }
     Ok(Arguments {
         heaps: heaps([1, 1])?,
+        depth_slots: vec![],
         state: binding::RootState::default(),
         root: Shared::upload(&flat)?,
         _constants: constants,
@@ -481,6 +495,46 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_r32_depth_relocation_changes_only_the_native_channel_map() {
+        let slot = Slot {
+            class: Class::Srv,
+            space: 0,
+            register: 0,
+            first_register: 0,
+            count: 1,
+            psv_type: 3,
+            psv_kind: 2,
+            source: Source::Table { parameter: 0, offset: 0 },
+        };
+        let original = ViewKey {
+            format: MTLPixelFormat::Depth32Float.0,
+            ty: MTLTextureType::Type2D.0,
+            mips: (1, 2),
+            slices: (0, 1),
+            swizzle: crate::metal::resource::SWIZZLE_IDENTITY,
+            min_lod_bits: 0,
+        };
+        let mapped = ViewKey { swizzle: views::R32_DEPTH_SWIZZLE, ..original };
+        let origin = |fmt, dim, map| Some(ViewDesc::Explicit([fmt, dim, map, 0, 1, 2, 0, 0, 0, 0]));
+        let identity = origin(41, 4, 0x1688);
+        let srv = |view, origin| Descriptor::Texture { resource: 3, view, metadata: 0, origin };
+        assert_eq!(native::r32_depth(slot, &srv(original, identity)), Some(srv(mapped, identity)));
+        for other in [
+            srv(original, None),
+            srv(original, Some(ViewDesc::Default)),
+            srv(original, origin(39, 4, 0x1688)),
+            srv(original, origin(41, 5, 0x1688)),
+            srv(original, origin(41, 4, 0x1681)),
+            srv(mapped, identity),
+            srv(ViewKey { format: MTLPixelFormat::R32Float.0, ..original }, identity),
+            srv(ViewKey { format: MTLPixelFormat::Depth32Float_Stencil8.0, ..original }, identity),
+            srv(ViewKey { ty: MTLTextureType::Type2DArray.0, ..original }, identity),
+        ] {
+            assert_eq!(native::r32_depth(slot, &other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn linear_arrays_require_complete_contiguous_locations() {

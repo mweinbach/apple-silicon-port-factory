@@ -46,9 +46,10 @@ struct Variant {
     linear: Option<Bound>,
 }
 
-/// Prepared PFCDSP replay. Every variant sees the same allocations, views
-/// and preimages. Compatible variants also share the exact heap and root
-/// addresses. Prepare variants before sampling to keep those addresses fixed.
+/// Prepared PFCDSP replay. Every variant sees the same allocations and
+/// preimages. Compatible variants share heap and root addresses. Only native
+/// R32 depth reads can require a different physical channel swizzle.
+/// Prepare variants before sampling to keep those addresses fixed.
 /// The caller must check all returned bytes before using times.
 pub struct TimedReplay<'a> {
     snapshot: &'a Snapshot,
@@ -150,6 +151,10 @@ impl<'a> TimedReplay<'a> {
             }
             self.started = true;
             let bound = v.linear.as_mut().or(self.compatible.as_mut()).expect("live replay arguments");
+            for d in &bound.args.depth_slots {
+                let bytes = if v.native.is_some() { d.native } else { d.recorded };
+                write_slot(&bound.args.heaps[0], d.index, bytes);
+            }
             submit(&self.queue, None, |e| {
                 for i in &self.images {
                     i.footprint.copy(e, &i.resource.backing, &i.upload, true);

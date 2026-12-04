@@ -140,6 +140,29 @@ pub(super) fn samplers(
     Ok(())
 }
 
+// Older recordings and the default converter use the unswizzled Metal
+// depth view. Adapt only its missing channels for native. Recreate still
+// has to match the resulting physical slot exactly, including ranges and
+// metadata. Never infer the D3D view from a bare Metal depth format.
+pub(super) fn r32_depth(slot: Slot, d: &Descriptor) -> Option<Descriptor> {
+    let Descriptor::Texture { resource, view, metadata, origin: Some(ViewDesc::Explicit(w)) } = *d else {
+        return None;
+    };
+    if slot.class != Class::Srv
+        || view.ty != MTLTextureType::Type2D.0
+        || view.swizzle != crate::metal::resource::SWIZZLE_IDENTITY
+        || !views::r32_depth_srv(MTLPixelFormat(view.format), w[0], w[1], w[2])
+    {
+        return None;
+    }
+    Some(Descriptor::Texture {
+        resource,
+        view: ViewKey { swizzle: views::R32_DEPTH_SWIZZLE, ..view },
+        metadata,
+        origin: Some(ViewDesc::Explicit(w)),
+    })
+}
+
 pub(super) fn recreate(
     snapshot: &Snapshot,
     rs: &RootSignature,
