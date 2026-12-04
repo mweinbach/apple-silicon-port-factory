@@ -90,6 +90,9 @@ fn reason(detail: &str) -> String {
         "unsupported native DXBC: ",
         "invalid DXIL request: ",
         "invalid DXBC: ",
+        // Both mesh and ordinary draw paths wrap the same Metal link error.
+        "mesh render pipeline: metal: ",
+        "render pipeline: metal: ",
     ] {
         s = s.strip_prefix(prefix).unwrap_or(s);
     }
@@ -252,6 +255,16 @@ impl Recipe {
         Some(Key(group.finish()))
     }
 
+    fn passed(&self, phase: Phase) -> bool {
+        self.blocker.is_none()
+            && match phase {
+                Phase::Translate => self.translation == Check::Passed,
+                Phase::Metallib => self.metallib == Check::Passed,
+                Phase::Link => self.linked_pso == Check::Passed,
+                Phase::Input | Phase::Preflight => false,
+            }
+    }
+
     pub fn first_failure(&self) -> Option<Blocker> {
         self.stages
             .iter()
@@ -329,6 +342,8 @@ pub struct Summary {
 pub struct Report {
     pub schema_version: u32,
     pub requested: Phase,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub build_recipes: BTreeSet<Key>,
     pub target: String,
     pub gpu_family: String,
     pub native_compiler: Option<String>,
@@ -347,7 +362,7 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn new(input: &Input, requested: Phase) -> Self {
+    pub fn new(input: &Input, requested: Phase, build_recipes: BTreeSet<Key>) -> Self {
         let blob_errors: BTreeMap<_, _> = input
             .blobs
             .iter()
@@ -357,6 +372,7 @@ impl Report {
         Self {
             schema_version: 1,
             requested,
+            build_recipes,
             target: std::env::var("PORT_SHADER_TARGET")
                 .unwrap_or_else(|_| format!("macos-{}", dxil_metal::compiler::DEFAULT_MIN_MACOS)),
             gpu_family: format!("{:?}", dxil_metal::CompileOptions::default().min_gpu_family),
@@ -451,15 +467,7 @@ impl Report {
         self.coverage_complete = self.inventory_complete
             && self.setup_errors.is_empty()
             && !self.recipes.is_empty()
-            && self.recipes.iter().all(|r| {
-                r.blocker.is_none()
-                    && match self.requested {
-                        Phase::Translate => r.translation == Check::Passed,
-                        Phase::Metallib => r.metallib == Check::Passed,
-                        Phase::Link => r.linked_pso == Check::Passed,
-                        Phase::Input | Phase::Preflight => false,
-                    }
-            });
+            && self.recipes.iter().all(|r| r.passed(self.requested));
     }
 
     fn first_error(&self) -> Option<(Key, &Blocker)> {
@@ -478,6 +486,9 @@ impl Report {
         if !self.inventory_complete
             || !self.setup_errors.is_empty()
             || self.first_error().is_some()
+            || self.recipes.iter().any(|r| {
+                self.build_recipes.contains(&r.portable_recipe_key) && !r.passed(self.requested)
+            })
             || (require_all && !self.coverage_complete)
         {
             4
@@ -514,6 +525,9 @@ impl Report {
                 "{} library builds attempted, {} failed",
                 s.compile_attempts, s.compile_failures
             );
+        }
+        if !self.build_recipes.is_empty() {
+            eprintln!("Library and device checks limited to {} named records. Counts include the entire manifest.", self.build_recipes.len());
         }
         if let Some(fp) = &self.mixed_compiler {
             eprintln!("Unfiltered mixed identity {fp}");

@@ -13,7 +13,7 @@ use dxil_metal::{
     CompileRequest, RootSignature, RootSignatureDesc, ShaderStage,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
@@ -200,10 +200,7 @@ impl Cache {
             } => vec![false, true],
             PsoRecipe::Graphics { lazy_icb, .. } => vec![!*lazy_icb],
             PsoRecipe::Mesh { with_icb: true, .. } => vec![false, true],
-            PsoRecipe::Mesh { .. }
-            | PsoRecipe::Geometry { .. }
-            | PsoRecipe::Tessellation { .. } => vec![false],
-            _ => vec![],
+            _ => vec![false],
         };
         recipe.visit_blob_hashes(|h| row.blob_hashes.push(Key(h)));
         let verified = row
@@ -211,6 +208,7 @@ impl Cache {
             .iter()
             .try_for_each(|h| blob(blobs, h.0).map(|_| ()));
         if let PsoRecipe::Sm13 { state } = recipe {
+            row.renderer_recipe_key = Some(row.portable_recipe_key);
             return crate::sm13::inspect(row, state, blobs, validator);
         }
         if let PsoRecipe::Raytracing { state } = recipe {
@@ -220,6 +218,7 @@ impl Cache {
             return crate::ray::inspect(row, state, blobs, validator);
         }
         let Some((rs_hash, slots)) = slots(recipe) else {
+            row.required_icb_states.clear();
             verified?;
             return Err(Blocker::new(
                 Category::Unsupported,
@@ -288,8 +287,13 @@ impl Cache {
     }
 }
 
-pub fn inspect(input: Input, requested: Phase, mixed: Result<Option<String>, String>) -> Report {
-    let mut report = Report::new(&input, requested);
+pub fn inspect(
+    input: Input,
+    requested: Phase,
+    mixed: Result<Option<String>, String>,
+    build_recipes: BTreeSet<Key>,
+) -> Report {
+    let mut report = Report::new(&input, requested, build_recipes);
     match mixed {
         Ok(fp) => report.mixed_compiler = fp,
         Err(e) => report.setup_errors.push(e),

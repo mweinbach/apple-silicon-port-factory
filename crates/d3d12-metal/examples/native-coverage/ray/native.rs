@@ -4,15 +4,12 @@ use crate::{
     report::{Blocker, Category, Check, Key, Phase, Recipe},
     validate::{link_error, Validator},
 };
-use d3d12_metal::{
-    metal::pipeline::pso_cache,
-    rt::{
-        native,
-        pipeline::{StateObject, StateObjectDesc},
-    },
+use d3d12_metal::rt::{
+    native,
+    pipeline::{StateObject, StateObjectDesc},
 };
 use dxil_metal::{
-    cache::{ray_dispatch_key, run_cache_only},
+    cache::ray_dispatch_key,
     dxbc::ProgramKind,
     hash::hash128,
     native_dxil::{self, ray},
@@ -159,13 +156,8 @@ pub(super) fn validate(
         return Ok(());
     }
 
-    // DXR uses PipelineCache directly, outside raster/compute lifecycle
-    // tracing. The scanner is serial and isolated. Require exactly one new
-    // device build during this StateObject::new call and compare its result.
-    let cache = pso_cache().map_err(link_error)?;
-    let before = cache.stats();
-    let device_key = objc2::rc::autoreleasepool(|_| {
-        let object = run_cache_only(|| StateObject::new(desc)).map_err(link_error)?;
+    validator.link_direct(row, "state_object_and_device_build_counter", |_| {
+        let object = StateObject::new(desc).map_err(link_error)?;
         let linked = object
             .pipeline
             .as_ref()
@@ -191,12 +183,5 @@ pub(super) fn validate(
             ));
         }
         Ok(Key(linked.cache_key))
-    })?;
-    validator.record_direct_build(
-        row,
-        device_key,
-        before,
-        cache.stats(),
-        "state_object_and_device_build_counter",
-    )
+    })
 }

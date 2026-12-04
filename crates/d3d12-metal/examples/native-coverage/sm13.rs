@@ -5,9 +5,8 @@ use crate::{
     requests::{blob, Blobs},
     validate::{check_linked, link_error, Validator},
 };
-use d3d12_metal::metal::{pipeline::pso_cache, sm13::link_prepared};
+use d3d12_metal::metal::sm13::link_prepared;
 use dxil_metal::{
-    cache::run_cache_only,
     hash::hash128,
     manifest::{ManifestEntry, ManifestKind},
     native_sm13 as sm,
@@ -114,7 +113,6 @@ pub fn inspect(
     blobs: &Blobs,
     validator: &mut Validator,
 ) -> Result<(), Blocker> {
-    row.renderer_recipe_key = Some(row.portable_recipe_key);
     let mut probe = |name, request: StageRequest, expected| {
         let mut info = Stage::new(name, Key(request.hash));
         let result = stage(
@@ -171,16 +169,9 @@ pub fn inspect(
         return Ok(());
     }
     check_linked(&row.stages, [vs.as_ref(), ps.as_ref()])?;
-    let cache = pso_cache().map_err(link_error)?;
-    let before = cache.stats();
-    let key =
-        objc2::rc::autoreleasepool(|_| run_cache_only(|| link_prepared(cache, state, &vs, &ps)))
-            .map_err(link_error)?;
-    validator.record_direct_build(
-        row,
-        Key(key),
-        before,
-        cache.stats(),
-        "sm13_pair_and_device_build_counter",
-    )
+    validator.link_direct(row, "sm13_pair_and_device_build_counter", |cache| {
+        link_prepared(cache, state, &vs, &ps)
+            .map(Key)
+            .map_err(link_error)
+    })
 }
