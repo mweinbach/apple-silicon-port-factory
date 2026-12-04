@@ -227,7 +227,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 .unannotated
                 .get(&a[0])
                 .ok_or_else(|| invalid("annotation without a binding handle"))?;
-            let r = &ir.resources[n];
+            let r = &plan.access[n];
             let [basic, detail] = fields(ir, a[1], [UINT, UINT])?;
             // Bits 8..11 describe an optional stronger alignment. All loads
             // use individual dwords. Never infer counter/coherence semantics.
@@ -276,7 +276,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 &[H, UINT],
             )?;
             let n = handle(plan, a[0])?;
-            if ir.resources[n].class != Class::Cbv {
+            if plan.access[n].class != Class::Cbv {
                 return Err(invalid("expected CBV"));
             }
             ir.defined(a[1])?;
@@ -313,7 +313,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 &params,
             )?;
             let n = handle(plan, a[0])?;
-            let r = &ir.resources[n];
+            let r = &plan.access[n];
             if !load && r.class != Class::Uav {
                 return Err(invalid("store through non-UAV"));
             }

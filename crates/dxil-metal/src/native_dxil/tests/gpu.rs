@@ -10,6 +10,7 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 mod images;
+mod numeric;
 
 mod storage;
 
@@ -370,6 +371,7 @@ fn run(reference: bool) {
     texels(&g, reference);
     images::layers(&g, reference);
     images::cubes(&g, reference);
+    numeric::run(&g, reference);
 }
 
 #[test]

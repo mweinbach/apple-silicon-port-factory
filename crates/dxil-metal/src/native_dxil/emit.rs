@@ -176,9 +176,10 @@ fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
 fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
     Ok(match code {
         0 => format!("(({x} & 1u) != 0u)"),
-        1 | 3 => format!("uint({x})"),
+        1 => format!("uint({x})"),
         2 => format!("(0u - uint({x}))"),
-        4 => format!("as_type<uint>(int({x}))"),
+        3 => format!("pf_ftou({x})"),
+        4 => format!("pf_ftoi({x})"),
         5 => format!("float({x})"),
         6 => format!("float(as_type<int>({x}))"),
         11 => format!("as_type<{}>({x})", msl_type(ty)?),
