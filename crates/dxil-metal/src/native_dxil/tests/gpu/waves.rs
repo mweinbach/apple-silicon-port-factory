@@ -358,45 +358,52 @@ fn dispatch_crossing_forward_edges() {
 }
 
 fn append(reference: bool) {
+    use super::super::waves::{CONDITIONAL, LEADER};
     let g = Gpu::new();
     let rs = wave_root();
-    let l = rs.layout();
-    for k in g.kernels(super::super::waves::LEADER, &rs, reference) {
-        assert_eq!(k.pso.threadExecutionWidth(), 32);
-        for pattern in 0..3 {
-            let data: Vec<u32> = (0..94)
-                .map(|i| match pattern {
-                    0 => i % 7, // holes, including the first physical lane
-                    1 => 1,     // every wave reserves zero selected entries
-                    _ => 3,     // both lists contain every invocation
-                })
-                .collect();
-            let src = g.buffer(&bytes(&data));
-            let mut want = vec![GUARD; 384];
-            want[0] = 3;
-            want[1] = 5;
-            let dst = g.buffer(&bytes(&want));
-            let mut root = l.new_argument_buffer();
-            root.set_root_descriptor(l, 0, src.gpuAddress());
-            root.set_root_descriptor(l, 1, dst.gpuAddress());
-            g.dispatch(&k, &root.bytes, &[&src, &dst], &[], [2, 1, 1]);
-            assert_eq!(read(&src), data);
-            let mut got = read(&dst);
-            // Reservation order between waves is unspecified. Check each
-            // counter, the exact multiset and every guard independently.
-            for (counter, base, bits) in [(0, 4, 3), (1, 256, 1)] {
-                let start = base + want[counter] as usize;
-                for (i, &x) in data.iter().enumerate() {
-                    if x & bits == bits {
-                        let slot = base + want[counter] as usize;
-                        want[slot] = i as u32;
-                        want[counter] += 1;
-                    }
-                }
-                got[start..base + want[counter] as usize].sort_unstable();
-            }
-            assert_eq!(got, want, "pattern {pattern}, reference {}", k.reference);
+    for (dxil, lists) in [(LEADER, 2), (CONDITIONAL, 1)] {
+        for k in g.kernels(dxil, &rs, reference) {
+            check_append(&g, &rs, &k, lists);
         }
+    }
+}
+
+fn check_append(g: &Gpu, rs: &RootSignature, k: &Kernel, lists: usize) {
+    let l = rs.layout();
+    assert_eq!(k.pso.threadExecutionWidth(), 32);
+    for pattern in 0..3 {
+        let data: Vec<u32> = (0..94)
+            .map(|i| match pattern {
+                0 => i % 7, // holes, including the first physical lane
+                1 => 1,     // every wave reserves zero selected entries
+                _ => 3,     // both lists contain every invocation
+            })
+            .collect();
+        let src = g.buffer(&bytes(&data));
+        let mut want = vec![GUARD; 384];
+        want[0] = 3;
+        want[1] = 5;
+        let dst = g.buffer(&bytes(&want));
+        let mut root = l.new_argument_buffer();
+        root.set_root_descriptor(l, 0, src.gpuAddress());
+        root.set_root_descriptor(l, 1, dst.gpuAddress());
+        g.dispatch(k, &root.bytes, &[&src, &dst], &[], [2, 1, 1]);
+        assert_eq!(read(&src), data);
+        let mut got = read(&dst);
+        // Reservation order between waves is unspecified. Check each
+        // counter, the exact multiset and every guard independently.
+        for (counter, base, bits) in [(0, 4, 3), (1, 256, 1)].into_iter().take(lists) {
+            let start = base + want[counter] as usize;
+            for (i, &x) in data.iter().enumerate() {
+                if x & bits == bits {
+                    let slot = base + want[counter] as usize;
+                    want[slot] = i as u32;
+                    want[counter] += 1;
+                }
+            }
+            got[start..base + want[counter] as usize].sort_unstable();
+        }
+        assert_eq!(got, want, "pattern {pattern}, reference {}", k.reference);
     }
 }
 

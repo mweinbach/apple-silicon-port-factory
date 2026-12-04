@@ -312,6 +312,7 @@ fn compile_waves_for_both_platforms() {
             PARTIAL,
             PARTITIONS,
             LEADER,
+            CONDITIONAL,
             FALLTHROUGH,
             SINGLE_SYNC,
             WIDTH_SYNC,
@@ -328,7 +329,79 @@ fn compile_waves_for_both_platforms() {
 }
 
 pub(super) const LEADER: &[u8] = include_bytes!("../fixtures/leader.dxil");
+pub(super) const CONDITIONAL: &[u8] = include_bytes!("../fixtures/conditional.dxil");
 pub(super) const FALLTHROUGH: &[u8] = include_bytes!("../fixtures/fallthrough.dxil");
+
+#[test]
+fn an_empty_election_requires_guarded_uses() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(CONDITIONAL, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert_eq!(t.msl.matches("leader-only phi").count(), 1);
+    }
+    for change in 0..3 {
+        let mut ir = imported(CONDITIONAL);
+        let join = ir
+            .blocks
+            .iter()
+            .position(|b| {
+                b.code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+            })
+            .unwrap();
+        let ir::Exit::Branch { yes, .. } = ir.blocks[join].exit else {
+            unreachable!()
+        };
+        // Some compilers put the wrapping index addition before the keep
+        // branch. Its result must obey the same restriction as the broadcast.
+        let add = ir.blocks[yes].code.remove(0);
+        assert!(matches!(add.op, Op::Binary { code: 0, .. }));
+        ir.blocks[join].code.push(add);
+        verify::check(&ir, Some(&rs)).unwrap();
+
+        match change {
+            0 => {
+                // The store would execute when no reservation was made.
+                let ir::Exit::Branch { yes, no, .. } = &mut ir.blocks[join].exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+            1 => {
+                // A count of a different predicate cannot protect this use.
+                let ir::Exit::Branch { cond, .. } = ir.blocks[0].exit else {
+                    unreachable!()
+                };
+                let count = ir
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.code)
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 135, .. }))
+                    .unwrap();
+                count.args[0] = cond;
+            }
+            _ => {
+                // The derived index now escapes to another operation in
+                // the unguarded join. Only wrapping addition is proven.
+                let shift = ir.blocks[yes].code.remove(0);
+                assert!(matches!(shift.op, Op::Binary { code: 7, .. }));
+                ir.blocks[join].code.push(shift);
+            }
+        }
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("unguarded broadcast");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("possibly live undef"),
+            "{change}: {e}"
+        );
+    }
+}
 
 #[test]
 fn prove_only_immediate_first_lane_broadcasts() {

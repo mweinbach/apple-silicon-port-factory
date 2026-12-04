@@ -76,9 +76,17 @@ A group shader may broadcast this phi immediately after reconvergence when
 the verifier proves the first active lane took the defining arm. It recognizes
 `WaveIsFirstLane` and an exclusive bit count compared with zero. It checks a
 single-entry arm, an unconditional join and every use of the phi. The emitter
-initializes the nonleader storage because Metal passes it by value. The
-contributing lane always overwrites that initializer. A later broadcast with
-a different mask or an ordinary use of the undefined input still fails.
+initializes storage because Metal passes it by value. The contributing lane
+overwrites that initializer for every observable broadcast. A later
+broadcast with a different mask or an ordinary use of the undefined input
+still fails.
+
+An election may also require `WaveActiveCountBits(keep) != 0`. If no lane
+wants an item, there is no reservation to broadcast. The verifier accepts
+this case only when the same `keep` predicate guards every observable use.
+It allows wrapping integer index additions before this branch and checks
+their uses too. Reversing the branch or counting a different predicate
+invalidates the proof.
 
 The append test compares the exact output multiset and guard words. Atomic
 reservation order between waves is intentionally unspecified.
