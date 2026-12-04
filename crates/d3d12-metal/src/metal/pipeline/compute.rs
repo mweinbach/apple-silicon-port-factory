@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use dxil_metal::native_dxil::ComputeWaveRequirement;
 use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::{CompileOptions, CompileRequest, CompiledShader, CompilerPolicy, ShaderPipeline, ShaderStage, StageInfo};
@@ -149,6 +150,7 @@ pub fn compute_pipeline_from_function_tg_opts(
 /// Lazy re-specialization state for compute pipelines whose shader uses `dxil_metal::air_tbuf`
 /// function constants. Allocated only for shaders with typed-buffer operations (~9% of PSOs).
 pub(crate) struct ComputeTbufSpec {
+    wave: Option<ComputeWaveRequirement>,
     has_read: bool,
     has_write: bool,
     read_volatile: bool,
@@ -284,6 +286,9 @@ impl ComputePipeline {
         let (new_pso, build_meta) = pso_cache()?
             .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline (tbuf respec): {e}"))?;
+        if let Some(wave) = spec.wave {
+            wave.check(new_pso.threadExecutionWidth()).map_err(|e| e.to_string())?;
+        }
         let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
         let mut variant_key = spec.base_contrib.clone();
         variant_key.device_key = Some(cache_key);
@@ -478,6 +483,15 @@ impl ComputePipeline {
         let (pso, build_meta) = cache
             .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline: {e}"))?;
+        // Check the actual pipeline, including archive hits. The portable
+        // library alone cannot establish the destination execution width.
+        let wave = if shader.producer == dxil_metal::ShaderProducer::NativeDxil {
+            let req = ComputeWaveRequirement::from_dxil(dxil).map_err(|e| e.to_string())?;
+            req.check(pso.threadExecutionWidth()).map_err(|e| e.to_string())?;
+            Some(req)
+        } else {
+            None
+        };
         let uid = super::next_pso_uid();
         let portable_recipe_key =
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
@@ -522,6 +536,7 @@ impl ComputePipeline {
         let tbuf_spec =
             needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
                 Arc::new(ComputeTbufSpec {
+                    wave,
                     has_read: has_tbuf_r,
                     has_write: has_tbuf_w,
                     read_volatile: read_vol,
@@ -707,6 +722,7 @@ impl ComputePipeline {
         let tbuf_spec =
             needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
                 Arc::new(ComputeTbufSpec {
+                    wave: None,
                     has_read: has_tbuf_r,
                     has_write: has_tbuf_w,
                     read_volatile: read_vol,

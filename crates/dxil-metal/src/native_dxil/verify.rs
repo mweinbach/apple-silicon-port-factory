@@ -109,6 +109,11 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                 return Err(unsupported(format!("cast {code} from {src:?} to {ty:?}")));
             }
         }
+        Op::Extract(index) if ir.ty(a[0])? == Ty::Mask => {
+            if index >= 4 || ty != UINT {
+                return Err(invalid("wave mask extraction requires a word in 0..4"));
+            }
+        }
         Op::Extract(index) => {
             if index >= 4 {
                 return Err(unsupported("resource residency status"));
@@ -157,6 +162,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             .ok_or_else(|| invalid(format!("unresolved handle %{id}")))
     };
     match op {
+        op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
         57 => {
             signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
             let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;

@@ -26,6 +26,8 @@ pub(super) enum Ty {
     Resource(Scalar),
     CBuffer(Scalar),
     Dimensions,
+    /// DXIL's four-word wave mask. Never a resource result or a residency mask.
+    Mask,
     /// An opaque declaration or metadata-only type. Cannot be executed.
     Other,
 }
@@ -141,6 +143,7 @@ pub(super) struct Block {
 #[derive(Debug, Default)]
 pub(super) struct Shader {
     pub entry: String,
+    pub wave: super::wave::Context,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub values: Vec<Value>,

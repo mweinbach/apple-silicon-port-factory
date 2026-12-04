@@ -92,6 +92,7 @@ fn shape(types: &[Type], id: usize) -> Result<Ty> {
         ("dx.types.CBufRet.i32", [UINT, UINT, UINT, UINT]) => Ty::CBuffer(Scalar::U32),
         ("dx.types.CBufRet.f32", [FLOAT, FLOAT, FLOAT, FLOAT]) => Ty::CBuffer(Scalar::F32),
         ("dx.types.Dimensions", [UINT, UINT, UINT, UINT]) => Ty::Dimensions,
+        ("dx.types.fouri32", [UINT, UINT, UINT, UINT]) => Ty::Mask,
         _ => Ty::Other,
     };
     Ok(t)
@@ -523,5 +524,6 @@ pub(super) fn import(
     metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     reader.body(module.one(FUNCTION_BLOCK)?)?;
+    super::wave::check_module(&reader.ir, c, module)?;
     Ok(reader.ir)
 }
