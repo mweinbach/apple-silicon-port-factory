@@ -441,3 +441,113 @@ fn layers_viewports_and_flat_leading_vertex() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires strict native and a physical Metal 4 device"]
+fn direct_heap_covers_patch_candidates_and_linked_domain() {
+    use d3d12_metal::metal::{
+        descriptor::{self, heap_kind, DescriptorHeap},
+        views,
+    };
+    native();
+    let hs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/heaps.hs.dxil"
+    ));
+    let ds = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/heaps.ds.dxil"
+    ));
+    let (vs, ps, gs) = (signed(VS_TRI), signed(PS_COLOR), signed(GS_SWIZZLE));
+    let rs = ShaderPipeline::global()
+        .unwrap()
+        .root_signature(&hs)
+        .unwrap();
+    let d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    let verts = [[-1., -1.], [-1., 3.], [3., -1.]].map(|[x, y]| Vertex {
+        pos: [x, y, 0.5, 1.],
+        col: [0.; 4],
+    });
+    let vb = upload_buf(&verts, "positions");
+    let values =
+        [[0.25f32, 0.], [1., 0.5], [2., 1.], [0.75, 0.]].map(|v| upload_buf(&v, "heap data"));
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "patch heap").unwrap();
+    let put = |i: usize, slot: views::Entry| {
+        assert!(i < heap.count as usize);
+        // No GPU work can consume this descriptor while the CPU updates it.
+        unsafe {
+            (heap.cpu_base as *mut views::Entry)
+                .add(i)
+                .write_unaligned(slot)
+        };
+        descriptor::bump_desc_heap_gen();
+    };
+    // Two dwords in a raw R32_TYPELESS SRV.
+    let mut desc = [0; 40];
+    for (dst, word) in desc
+        .chunks_exact_mut(4)
+        .zip([39u32, 1, 0x1688, 0, 0, 0, 2, 0, 1])
+    {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    let entries = values
+        .each_ref()
+        .map(|r| views::srv_entry(Some(r), Some(&desc)).unwrap());
+    for (i, entry) in entries.iter().enumerate() {
+        put(i, *entry);
+    }
+    let rt = rt_texture("heap result");
+    let rb = readback_buf((ROW_PITCH * SIZE) as u64, "heap readback");
+    let q = Queue::new(ListType::Direct, "linked heap checks").unwrap();
+    for geometry in [false, true] {
+        let p = Arc::new(
+            GraphicsPipeline::new_with_tessellation(
+                rs.clone(),
+                &d,
+                &hs,
+                &ds,
+                geometry.then_some(gs.as_slice()),
+                "heap",
+            )
+            .unwrap(),
+        );
+        let a = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.begin(&a).unwrap();
+        setup_rt_pass(&mut l, &rt, &p, &rs);
+        l.set_descriptor_heaps(heap.gpu_base, 0);
+        l.gfx_root
+            .set_constants(0, 0, &[u32::from(geometry)])
+            .unwrap();
+        l.gfx.vbs[0] = (vb.gpu_va, size_of_val(&verts) as u32, 32);
+        l.gfx.topology = topo::PATCHLIST_1 + 2;
+        l.draw(3, 1, 0, 0).unwrap();
+        copy_back_rgba(&mut l, &rb, &rt);
+        l.close().unwrap();
+
+        // The changed slot is never selected for this draw. It is reachable
+        // in the patch function and must be checked at each submission.
+        let other = if geometry { 1 } else { 2 };
+        put(other, [0xff; 24]);
+        let e = q.try_submit(&[&l.cb]).unwrap_err();
+        assert!(
+            e.contains("admission for Hull") && e.contains(&format!("slot {other}")),
+            "{e}"
+        );
+        put(other, entries[other]);
+        q.try_submit(&[&l.cb]).unwrap();
+        q.wait_idle();
+        let expected = if geometry {
+            [191, 255, 64, 255]
+        } else {
+            [64, 128, 191, 255]
+        };
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                assert_eq!(
+                    read_rgba(&rb, x, y),
+                    expected,
+                    "geometry={geometry} ({x},{y})"
+                );
+            }
+        }
+    }
+}

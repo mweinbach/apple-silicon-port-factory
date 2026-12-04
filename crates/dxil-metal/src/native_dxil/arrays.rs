@@ -332,6 +332,18 @@ fn heap_name(sampler: bool) -> (&'static str, u64) {
     }
 }
 
+fn parameter(sampler: bool) -> String {
+    let (name, slot) = heap_name(sampler);
+    format!("constant ulong* {name} [[buffer({slot})]]")
+}
+
+/// Separately cached stages cannot specialize a caller's arguments to a
+/// callee's accesses. Pass both heaps in the linked ABI. Admission still
+/// checks only the actual accesses of each original stage.
+pub(super) fn linked_parameters() -> String {
+    [false, true].map(parameter).join(", ")
+}
+
 /// Append these parameters to every stage wrapper using the common body.
 pub(super) fn parameters(plan: &Plan) -> Vec<String> {
     [false, true]
@@ -341,10 +353,7 @@ pub(super) fn parameters(plan: &Plan) -> Vec<String> {
                 matches!(r.binding, Binding::Heap { .. }) && (r.class == Class::Sampler) == sampler
             })
         })
-        .map(|sampler| {
-            let (name, slot) = heap_name(sampler);
-            format!("constant ulong* {name} [[buffer({slot})]]")
-        })
+        .map(parameter)
         .collect()
 }
 

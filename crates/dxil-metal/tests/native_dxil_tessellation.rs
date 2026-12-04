@@ -18,9 +18,18 @@ const LAYER_VS: &[u8] = include_bytes!("fixtures/tessellation/layer.vs.dxil");
 const LAYER_HS: &[u8] = include_bytes!("fixtures/tessellation/layer.hs.dxil");
 const LAYER_DS: &[u8] = include_bytes!("fixtures/tessellation/layer.ds.dxil");
 const LAYER_PS: &[u8] = include_bytes!("fixtures/tessellation/layer.ps.dxil");
+const HEAP_HS: &[u8] = include_bytes!("fixtures/tessellation/heaps.hs.dxil");
+const HEAP_DS: &[u8] = include_bytes!("fixtures/tessellation/heaps.ds.dxil");
 
 fn translate(bytes: &[u8]) -> Result<native_dxil::Translation, native_dxil::Error> {
-    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(VS).unwrap());
+    translate_with_root(bytes, VS)
+}
+
+fn translate_with_root(
+    bytes: &[u8],
+    root: &[u8],
+) -> Result<native_dxil::Translation, native_dxil::Error> {
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(root).unwrap());
     let stage = match dxbc::Container::parse(bytes)
         .unwrap()
         .program()
@@ -178,6 +187,36 @@ fn independent_metadata_and_visibility_are_enforced() {
 }
 
 #[test]
+fn separate_heap_selections_and_profile_checks() {
+    use native_dxil::Binding;
+    let h = translate_with_root(HEAP_HS, HEAP_HS).unwrap();
+    let d = translate_with_root(HEAP_DS, HEAP_HS).unwrap();
+    let ranges = |t: &native_dxil::Translation| {
+        t.access
+            .iter()
+            .filter_map(|a| match a.binding {
+                Binding::Heap { index } if a.read => {
+                    Some((index, a.count, a.index_value.is_some()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ranges(&h), [(0, Some(1), false), (1, Some(2), true)]);
+    assert_eq!(ranges(&d), [(3, Some(1), false)]);
+    for bytes in [HEAP_HS, HEAP_DS] {
+        assert!(
+            matches!(translate(bytes), Err(native_dxil::Error::Invalid(e)) if e.contains("root flag"))
+        );
+        let missing = replace_word(bytes, *b"SFI0", 0, 0);
+        assert!(matches!(
+            translate_with_root(&missing, HEAP_HS),
+            Err(native_dxil::Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
 #[ignore = "requires the Apple Metal compiler"]
 fn original_stage_libraries() {
     use spirv_metal::{MetalTarget, MetalToolchain};
@@ -194,6 +233,11 @@ fn original_stage_libraries() {
         let t = translate(bytes).unwrap();
         eprintln!("building {}", t.source_entry);
         tools.compile(&t.msl).unwrap();
+    }
+    for bytes in [HEAP_HS, HEAP_DS] {
+        tools
+            .compile(&translate_with_root(bytes, HEAP_HS).unwrap().msl)
+            .unwrap();
     }
 }
 

@@ -2,6 +2,7 @@
 //! and mesh libraries may be cached separately. Only the object knows the
 //! control-point stride, so it travels with the patch.
 use super::super::{
+    arrays,
     bindings::Plan,
     emit,
     graphics::{Component, Field, Semantic},
@@ -46,7 +47,7 @@ pub(in crate::native_dxil) fn adapter(
     if ir.globals.values().any(|g| g.initial.is_none()) {
         return Err(unsupported("group storage in tessellation"));
     }
-    if !super::super::arrays::parameters(&plan).is_empty() {
+    if !arrays::parameters(&plan).is_empty() {
         return Err(unsupported(
             "direct heaps in linked tessellation vertex or geometry",
         ));
@@ -55,7 +56,12 @@ pub(in crate::native_dxil) fn adapter(
     t.reflection.function_name = name.into();
     if stage == ShaderStage::Geometry {
         payload(&mut t.msl);
-        t.msl.push_str(include_str!("geometry.metal"));
+        t.msl.push_str(
+            &include_str!("geometry.metal")
+                .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_DOMAIN", DOMAIN_ENTRY)
+                .replace("PF_GEOMETRY", GEOMETRY_ENTRY),
+        );
         return Ok(t);
     }
     t.msl.push_str(
@@ -123,9 +129,9 @@ impl Interface {
         ] {
             writeln!(s, "constant constexpr uint pf{name} = {n}u;").unwrap();
         }
-        s.push_str("inline PFRegisters pf_hull(constant uint* root, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
+        s.push_str("inline PFRegisters pf_hull(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
         body(&mut s, ir, plan)?;
-        s.push_str("inline PFRegisters pf_patch(constant uint* root, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
+        s.push_str("inline PFRegisters pf_patch(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
         body(&mut s, pc, pc_plan)?;
         s.push_str("inline PFPattern pf_factors(thread const PFRegisters& c) {\n  float factors[6] = {};\n");
         for f in &self.patch {
@@ -147,7 +153,7 @@ impl Interface {
             h.limit.to_bits()
         )
         .unwrap();
-        s.push_str(include_str!("object.metal"));
+        s.push_str(&include_str!("object.metal").replace("PF_HEAPS", &arrays::linked_parameters()));
         Ok((
             s,
             StageInfo::Hull {
@@ -173,16 +179,16 @@ impl Interface {
         let mut s = emit::preamble();
         payload(&mut s);
         s.push_str(r#"
-inline PFRegisters pf_domain(constant uint* root, object_data const PFTessPayload& payload, uint2 uv) {
+inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
     [[maybe_unused]] uint patchID = payload.patchID;
     [[maybe_unused]] float3 location = float3(uv.x, uv.y, 65536u - uv.x - uv.y) * (1.0f / 65536.0f);
 "#);
         body(&mut s, ir, plan)?;
-        s.push_str(r#"
-extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_data const PFTessPayload& payload, uint2 uv) {
-    return pf_domain(root, payload, uv);
+        s.push_str(&r#"
+extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
+    return pf_domain(root, pf_resources, pf_samplers, payload, uv);
 }
-"#);
+"#.replace("PF_DOMAIN", DOMAIN_ENTRY));
         // A preceding domain function may omit position when GS supplies
         // it. Only create raster entries when the output can be rasterized.
         if self.output.iter().any(|f| f.kind == 3) {
@@ -286,6 +292,7 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
         s.push_str(
             &include_str!("mesh.metal")
                 .replace("PF_ENTRY", mesh_entry(width)?)
+                .replace("PF_HEAPS", &arrays::linked_parameters())
                 .replace("PF_VERTEX", &vertex)
                 .replace("PF_ROUTE", &route)
                 .replace("PF_WIDTH", &format!("{width}u"))

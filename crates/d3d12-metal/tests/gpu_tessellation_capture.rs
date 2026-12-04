@@ -23,7 +23,9 @@ use dxil_metal::{
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn admitted(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<(), String> {
+// Count unbounded accesses separately. They can link, but queue admission
+// has no finite set of descriptors to validate for the draw.
+fn has_unbounded_access(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<bool, String> {
     let PsoRecipe::Tessellation {
         rs_hash,
         vs_hash,
@@ -67,6 +69,7 @@ fn admitted(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<(), String> {
         Err(NativeGraphicsError::Unsupported(e)) => return Err(e),
         Err(e) => panic!("invalid original group: {e}"),
     }
+    let mut unbounded = false;
     for (stage, bytes) in [
         (ShaderStage::Vertex, Some(vs)),
         (ShaderStage::Hull, Some(hs)),
@@ -87,12 +90,18 @@ fn admitted(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<(), String> {
             stage_options(stage)
         };
         match translate_native(&CompileRequest::new(&bytes, Some(&rs), &opts).stage(stage)) {
-            Ok(_) => (),
+            Ok(t) => {
+                if let dxil_metal::native::NativeBindings::Dxil(access) = t.bindings {
+                    unbounded |= access
+                        .iter()
+                        .any(|a| (a.read || a.write) && a.count.is_none());
+                }
+            }
             Err(dxil_metal::Error::Unsupported(e)) => return Err(format!("{stage:?} {e}")),
             Err(e) => panic!("{stage:?} import failed: {e}"),
         }
     }
-    Ok(())
+    Ok(unbounded)
 }
 
 #[test]
@@ -130,6 +139,7 @@ fn verify(pre_raster: bool) {
     let mut declines = BTreeMap::new();
     let mut total = 0;
     let mut accepted = 0;
+    let mut unbounded = 0;
     for entry in &m.entries {
         let mut recipe = entry.recipe.clone();
         let PsoRecipe::Tessellation {
@@ -151,9 +161,12 @@ fn verify(pre_raster: bool) {
             *dsv_format = 40; // D32_FLOAT
         }
         total += 1;
-        if let Err(reason) = admitted(&m, &recipe) {
-            *declines.entry(reason).or_insert(0usize) += 1;
-            continue;
+        match has_unbounded_access(&m, &recipe) {
+            Ok(b) => unbounded += usize::from(b),
+            Err(reason) => {
+                *declines.entry(reason).or_insert(0usize) += 1;
+                continue;
+            }
         }
         accepted += 1;
         let bytes = encode_recipe(&recipe);
@@ -171,7 +184,7 @@ fn verify(pre_raster: bool) {
         "original complete recipes"
     };
     eprintln!(
-        "{label} admitted {accepted}/{total}, {} distinct",
+        "{label} accepted for linking {accepted}/{total}, {} distinct, {unbounded} with unbounded descriptor selections",
         seen.len()
     );
     for (why, n) in declines {
