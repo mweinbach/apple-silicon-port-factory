@@ -41,6 +41,7 @@ pub mod reflection;
 pub mod rfx;
 pub mod root_signature;
 pub mod runtime;
+mod selection;
 pub mod spirv_metal;
 mod wire;
 

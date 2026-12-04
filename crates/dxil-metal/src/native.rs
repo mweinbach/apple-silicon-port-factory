@@ -2,6 +2,7 @@
 //! binding description require neither a loaded converter nor a Metal device.
 use crate::dxbc::{Container, ProgramKind};
 use crate::hash::{hash128, KeyHasher};
+use crate::selection::{Route, Selection};
 use crate::spirv_metal::{ApplePlatform, MetalTarget, MetalToolchain};
 use crate::{
     CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderProducer, ShaderReflection,
@@ -128,14 +129,21 @@ fn parse_target(raw: &str) -> Result<MetalTarget, Error> {
 pub(crate) struct DirectCompiler {
     policy: CompilerPolicy,
     fingerprint: String,
+    pub(crate) selection: Option<Selection>,
     native: Option<(MetalTarget, MetalToolchain)>,
 }
 
 impl DirectCompiler {
     pub(crate) fn open(policy: CompilerPolicy) -> Result<Self, Error> {
+        if crate::cache::build_disabled() {
+            return Err(Error::Load(
+                "compiler discovery is disabled during cache-only execution".into(),
+            ));
+        }
         if policy == CompilerPolicy::Msc {
             return Ok(Self {
                 policy,
+                selection: Selection::load(policy, "")?,
                 fingerprint: crate::ffi::api()?.fingerprint.clone(),
                 native: None,
             });
@@ -156,16 +164,26 @@ impl DirectCompiler {
         } else {
             key.bytes(crate::ffi::api()?.fingerprint.as_bytes());
             if let Some(file) = crate::dxilconv::library_path() {
-                let bytes = std::fs::read(file)
-                    .map_err(|e| Error::Io(format!("fingerprinting DXILConv: {e}")))?;
-                key.u128(hash128(&bytes));
+                if let Some(uuid) = crate::ffi::macho_uuid(file) {
+                    key.bytes(b"dxilconv-uuid").bytes(&uuid);
+                } else {
+                    let bytes = std::fs::read(file)
+                        .map_err(|e| Error::Io(format!("fingerprinting DXILConv: {e}")))?;
+                    key.bytes(b"dxilconv-content").u128(hash128(&bytes));
+                }
             }
             "mixed"
         };
         let fingerprint = format!("pf2-{kind}-{:032x}", key.finish());
+        let selection = Selection::load(policy, &fingerprint)?;
+        let fingerprint = selection
+            .as_ref()
+            .map(Selection::fingerprint)
+            .unwrap_or(fingerprint);
         Ok(Self {
             policy,
             fingerprint,
+            selection,
             native: Some((target, tools)),
         })
     }
@@ -178,10 +196,27 @@ impl DirectCompiler {
         self.policy
     }
 
-    pub(crate) fn compile(&self, req: &CompileRequest<'_>) -> Result<CompiledShader, Error> {
+    pub(crate) fn compile(
+        &self,
+        req: &CompileRequest<'_>,
+        route: Route,
+    ) -> Result<CompiledShader, Error> {
+        if route != Route::Default && self.policy != CompilerPolicy::PreferNative {
+            return Err(Error::InvalidInput(
+                "a forced group route requires a mixed compiler".into(),
+            ));
+        }
         let Some((target, tools)) = &self.native else {
             return crate::compile_uncached(req);
         };
+        let reference = || {
+            let mut shader = crate::compile_uncached(req)?;
+            shader.key = req.cache_key(self.fingerprint());
+            Ok(shader)
+        };
+        if route == Route::Reference || (route == Route::Default && self.selection.is_some()) {
+            return reference();
+        }
         if target.platform == ApplePlatform::MacOS {
             if let Some(os) = req.options.min_macos.as_deref() {
                 if version(os)? != target.min_os {
@@ -194,7 +229,7 @@ impl DirectCompiler {
         }
         // Mixed builds opt in by complete group. Until a linked group is
         // approved together, keep all its stages and synthesized helpers on MSC.
-        let mixed = self.policy == CompilerPolicy::PreferNative;
+        let mixed = self.policy == CompilerPolicy::PreferNative && route == Route::Default;
         let candidate = if mixed
             && Container::parse(req.dxil)?
                 .program()
@@ -209,9 +244,7 @@ impl DirectCompiler {
         let translated = match candidate {
             Err(Error::Unsupported(reason)) if mixed => {
                 log::info!(target: "shaders", "using MSC for {:032x}: {reason}", hash128(req.dxil));
-                let mut shader = crate::compile_uncached(req)?;
-                shader.key = req.cache_key(self.fingerprint());
-                return Ok(shader);
+                return reference();
             }
             other => other?,
         };
