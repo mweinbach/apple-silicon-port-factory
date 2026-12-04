@@ -7,6 +7,7 @@ use super::signature::{suffix, SignatureElement};
 use super::Error::{Invalid, Unsupported};
 use super::{Error, Scalar};
 use crate::{runtime::STAGE_IN_ATTRIBUTE_START_INDEX, CompileOptions, ShaderStage, StageInfo, VertexAttribute};
+use crate::{FragmentComponent, FragmentDepth, FragmentOutputs};
 use std::fmt::Write;
 
 pub(super) struct Stage {
@@ -150,8 +151,13 @@ impl Stage {
         let mut fields = String::new();
         let mut values = vec![];
         let (mut targets, mut integers, mut position) = (0u8, 0u8, false);
+        let mut outputs = FragmentOutputs::default();
+        if opts.native_fragment.is_some() && p.outputs.iter().any(|s| s.declared_mask == 0) {
+            return Err(Unsupported("undeclared pixel signature row".into()));
+        }
         let (mut size, mut alignment) = (0u32, 1u32);
         for (i, s) in p.outputs.iter().enumerate().filter(|(_, s)| s.declared_mask != 0) {
+            let mut mask = s.mask;
             let ty = s.scalar.vector(width(s));
             let local = s.local(false);
             let semantic = s.semantic_name.to_ascii_lowercase();
@@ -177,6 +183,7 @@ impl Stage {
                 && s.scalar == Scalar::Float
                 && s.mask == 1
             {
+                outputs.depth = FragmentDepth::Any;
                 "depth(any)".into()
             } else if semantic == "sv_target"
                 && matches!(s.system_value, 0 | 64)
@@ -184,6 +191,24 @@ impl Stage {
                 && s.register < 8
                 && matches!(s.mask, 1 | 3 | 7 | 15)
             {
+                if let Some(slots) = &opts.native_fragment {
+                    let slot = s.register as usize;
+                    let Some(target) = slots[slot] else { continue };
+                    let component = match s.scalar {
+                        Scalar::Float => FragmentComponent::Float,
+                        Scalar::Int => FragmentComponent::Sint,
+                        Scalar::Uint => FragmentComponent::Uint,
+                    };
+                    let available = s.declared_mask & !s.read_write_mask;
+                    let Some(export) = target
+                        .export(s.register, component, available)
+                        .map_err(Unsupported)?
+                    else {
+                        continue;
+                    };
+                    outputs.colors[slot] = Some(export);
+                    mask = (1 << export.width) - 1;
+                }
                 let bit = 1u8 << s.register;
                 targets |= bit;
                 if s.scalar != Scalar::Float {
@@ -193,8 +218,9 @@ impl Stage {
             } else {
                 return Err(bad());
             };
+            let ty = s.scalar.vector(mask.count_ones());
             writeln!(fields, "  {ty} o{i} [[{attr}]];").unwrap();
-            values.push(format!("as_type<{ty}>({}.{})", local.name(), suffix(s.mask)));
+            values.push(format!("as_type<{ty}>({}.{})", local.name(), suffix(mask)));
             let bytes = 4 * width(s).next_power_of_two();
             size = size.next_multiple_of(bytes) + bytes;
             alignment = alignment.max(bytes);
@@ -217,11 +243,20 @@ impl Stage {
             if let Some(mask) = opts.sample_mask {
                 fields.push_str("  uint coverage [[sample_mask]];\n");
                 values.push(format!("{mask}u"));
+                outputs.coverage = true;
             }
-            StageInfo::Fragment {
-                num_render_targets: targets.count_ones() as i32,
-                rt_index_int: integers,
-                discards: p.discards,
+            if opts.native_fragment.is_some() {
+                super::registers::check_writes(p, Some(&outputs))?;
+                StageInfo::LinkedFragment {
+                    outputs,
+                    discards: p.discards,
+                }
+            } else {
+                StageInfo::Fragment {
+                    num_render_targets: targets.count_ones() as i32,
+                    rt_index_int: integers,
+                    discards: p.discards,
+                }
             }
         };
         let (ret, finish) = if fields.is_empty() {

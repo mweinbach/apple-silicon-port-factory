@@ -85,16 +85,23 @@ fn edges(p: &Program) -> Vec<Vec<usize>> {
     next
 }
 
-pub(super) fn check(p: &Program) -> Result<(), Error> {
+pub(in crate::native_dxbc) fn check(
+    p: &Program,
+    pixel: Option<&crate::FragmentOutputs>,
+) -> Result<(), Error> {
     // Every destination must be covered by an original output declaration.
-    if p.outputs.iter().any(|f| f.register >= 32) {
+    if p.outputs
+        .iter()
+        .any(|f| f.register >= 32 && !(pixel.is_some() && f.local(false) == Local::Depth))
+    {
         return Err(Error::Unsupported(
             "linked outputs require registers o0 through o31".into(),
         ));
     }
     let next = edges(p);
     let mut incoming = vec![None; p.code.len() + 1];
-    incoming[0] = Some([0u8; 32]);
+    // The separate scalar depth register never aliases an ordinary o#.
+    incoming[0] = Some([0u8; 33]);
     let mut pending = VecDeque::from([0]);
     while let Some(i) = pending.pop_front() {
         let step = p
@@ -103,8 +110,10 @@ pub(super) fn check(p: &Program) -> Result<(), Error> {
             .ok_or_else(|| Error::Invalid("linked entry falls through without ret".into()))?;
         let mut written = incoming[i].unwrap();
         let mut write = |d: &Dest| {
-            if let Local::Output(n) = d.local {
-                written[n as usize] |= d.mask;
+            match d.local {
+                Local::Output(n) => written[n as usize] |= d.mask,
+                Local::Depth => written[32] |= d.mask,
+                _ => (),
             }
         };
         match &step.op {
@@ -117,7 +126,16 @@ pub(super) fn check(p: &Program) -> Result<(), Error> {
             Op::Jump(Jump::Return, _) if p.stage == ShaderStage::Geometry => (),
             Op::Stream { emit: true, .. } | Op::Jump(Jump::Return, _) => {
                 for f in &p.outputs {
-                    if written[f.register as usize] & f.mask != f.mask {
+                    let i = if f.local(false) == Local::Depth {
+                        32
+                    } else {
+                        f.register as usize
+                    };
+                    let required = match pixel {
+                        Some(o) if i < 8 => o.colors[i].map_or(0, |t| t.mask),
+                        _ => f.mask,
+                    };
+                    if written[i] & required != required {
                         return Err(Error::Unsupported(format!(
                             "word {} can publish incomplete {}{}",
                             step.word, f.semantic_name, f.semantic_index

@@ -6,15 +6,19 @@ use std::fmt::Write;
 
 impl Field {
     pub(in crate::native_dxil) fn declaration(&self, fragment_input: bool) -> Result<String> {
+        self.declaration_with_width(fragment_input, self.width)
+    }
+
+    fn declaration_with_width(&self, fragment_input: bool, width: u32) -> Result<String> {
         let scalar = match self.component {
             Component::Float => "float",
             Component::Int => "int",
             Component::Uint => "uint",
         };
-        let width = if self.width == 1 {
+        let width = if width == 1 {
             String::new()
         } else {
-            self.width.to_string()
+            width.to_string()
         };
         let attribute = match self.semantic {
             Semantic::Attribute(n) => format!(
@@ -55,9 +59,9 @@ impl Field {
             Layer => "pf_layer".into(),
             Viewport => "pf_viewport".into(),
             Attribute(_) | Varying if self.component == Component::Int => {
-                format!("as_type<uint>(pf_in.{})", self.lane(column))
+                format!("as_type<uint>(pf_in.{})", self.lane(column, self.width))
             }
-            Attribute(_) | Varying => format!("pf_in.{}", self.lane(column)),
+            Attribute(_) | Varying => format!("pf_in.{}", self.lane(column, self.width)),
             _ => unreachable!("verified loadInput"),
         }
     }
@@ -118,12 +122,16 @@ impl Interface {
         if let Some(params) = super::super::wave::parameters(ir).strip_prefix(", ") {
             args.push(params.into());
         }
-        let result = if self.outputs.is_empty() {
+        let has_outputs = self.outputs.iter().any(|f| self.output_mask(f) != 0);
+        let result = if !has_outputs {
             "void"
         } else {
             s.push_str("struct PFOutput {\n");
             for f in &self.outputs {
-                s.push_str(&f.declaration(false)?);
+                let width = self.output_width(f);
+                if width != 0 {
+                    s.push_str(&f.declaration_with_width(false, width)?);
+                }
             }
             s.push_str("};\n");
             "PFOutput"
@@ -140,10 +148,16 @@ impl Interface {
             args.join(", ")
         )
         .unwrap();
-        let exit = if self.outputs.is_empty() {
+        let exit = if !has_outputs {
             "return;"
         } else {
-            s.push_str("  PFOutput pf_out;\n");
+            if self.targets.is_some() || super::uses(ir, 82) {
+                // Only discarded lanes and unobservable vector padding may still
+                // contain this initializer. check_writes proves every live store.
+                s.push_str("  PFOutput pf_out = {};\n");
+            } else {
+                s.push_str("  PFOutput pf_out;\n");
+            }
             "return pf_out;"
         };
         let flow = emit::body(s, ir, plan, exit)?;

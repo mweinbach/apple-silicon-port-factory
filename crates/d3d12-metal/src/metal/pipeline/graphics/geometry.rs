@@ -42,11 +42,11 @@ impl<'a> GeometryRequests<'a> {
                 metal_function_name: native.then(|| MESH_ENTRY.into()),
                 ..Default::default()
             },
-            ps_opts: pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask),
+            ps_opts: prepare::emulated_pixel_options(d, blend, native),
         }
     }
 
-    /// Pair both ABIs for a single cache decision. The pixel options are identical.
+    /// Pair both ABIs for a single cache decision.
     pub fn variants<'b>(&'b self, native: &'b Self) -> LinkedStages<StageVariants<'b>> {
         LinkedStages {
             vertex: StageVariants {

@@ -171,6 +171,14 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     // options the native stage wrapper cannot represent.
     let mut p = ir::Program::decode(stage, &container, &words)?;
     let opts = req.options;
+    if let Some(targets) = &opts.native_fragment {
+        if stage != ShaderStage::Fragment {
+            return Err(Error::Invalid(
+                "fragment targets on a non-pixel stage".into(),
+            ));
+        }
+        crate::fragment::validate(targets, opts.int_rt_mask).map_err(Error::Invalid)?;
+    }
     if req.local_root_signature.is_some() || opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
         return Err(Error::Unsupported("local roots and ray tracing".into()));
     }

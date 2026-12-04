@@ -124,7 +124,7 @@ impl ShaderPipeline {
             if stages.amplification.as_ref().map(|s| &s.reflection.info) != a.as_ref()
                 || &stages.mesh.reflection.info != m
                 || stages.pixel.as_ref().is_some_and(|s| {
-                    !matches!(s.reflection.info, crate::StageInfo::Fragment { .. })
+                    s.reflection.info.fragment_summary().is_none()
                 })
             {
                 return Err(Error::Io(
