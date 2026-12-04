@@ -11,6 +11,7 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 
 mod atomics;
+mod memory_cases;
 mod storage;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
