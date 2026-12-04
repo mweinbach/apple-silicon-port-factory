@@ -1,18 +1,14 @@
-//! Native Vulkan `SPIR-V` (`.spv`) and WebGPU `WGSL` (`.wgsl`) -> Metal Shading Language (`.msl`)
-//! -> Apple Metal Library (`.metallib`) conversion pipeline.
+//! Offline shader translation and Apple library compilation.
 //!
-//! Completes the dual-backend native shader pipeline alongside `libmetalirconverter.dylib` (DirectX 12
-//! `DXIL`) and `libdxilconv.dylib` (DirectX 11 `DXBC` SM 4.0/5.x):
-//! - **DirectX 12 (`DXIL` SM 6.x)**: `DXBC(DXIL)` -> `libmetalirconverter.dylib` -> `.metallib`
-//! - **DirectX 10/11 (`DXBC` SM 4.0/5.x)**: `DXBC(SHEX/SHDR)` -> `libdxilconv.dylib` -> `DXIL` -> `.metallib`
-//! - **Vulkan / OpenGL (`SPIR-V` 1.0–1.6)**: `SPIR-V` (`0x07230203`) -> `naga` (`spv-in` -> IR -> `msl-out`)
-//!   -> `xcrun -sdk macosx metal` (`.air`) -> `xcrun -sdk macosx metallib` (`.metallib`)
-//! - **WebGPU (`WGSL`)**: `.wgsl` -> `naga` (`wgsl-in` -> IR -> `msl-out`) -> `.metallib`
-//! - **Metal Source (`.metal` / `.msl`)**: `.metal` -> `xcrun -sdk macosx metal` -> `.metallib`
+//! Use [`MetalToolchain::discover`] for a batch or
+//! [`compile_msl_to_metallib_for_target`] for one MSL translation unit.
+//! These explicit SDK targets are shared with native Direct3D emitters.
+//! The legacy helpers retain their macOS defaults.
 
-use std::path::PathBuf;
+mod toolchain;
+pub use toolchain::{compile_msl_to_metallib_for_target, ApplePlatform, MetalTarget, MetalToolchain};
+
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::ShaderCache;
@@ -705,6 +701,7 @@ pub fn translate_wgsl_to_msl_with_opts(
 /// Returns the version string of the host Apple Metal compiler (`xcrun -sdk macosx metal --version`),
 /// if available.
 pub fn metal_toolchain_version() -> Option<&'static str> {
+    toolchain::require_host().ok()?;
     static VER: OnceLock<Option<String>> = OnceLock::new();
     VER.get_or_init(|| {
         let out = Command::new("xcrun")
@@ -738,12 +735,18 @@ fn probe_metal_std(std_ver: &str) -> bool {
 
 /// True when the host Metal CLI toolchain supports `-std=metal4.1`.
 pub fn metal_toolchain_supports_4_1() -> bool {
+    if toolchain::require_host().is_err() {
+        return false;
+    }
     static SUPPORTS: OnceLock<bool> = OnceLock::new();
     *SUPPORTS.get_or_init(|| metal_toolchain_available() && probe_metal_std("metal4.1"))
 }
 
 /// True when the host Metal CLI toolchain supports `-std=metal4.0`.
 pub fn metal_toolchain_supports_4_0() -> bool {
+    if toolchain::require_host().is_err() {
+        return false;
+    }
     static SUPPORTS: OnceLock<bool> = OnceLock::new();
     *SUPPORTS.get_or_init(|| metal_toolchain_available() && probe_metal_std("metal4.0"))
 }
@@ -783,86 +786,7 @@ pub fn compile_msl_to_metallib_with_opts(
     msl_source: &str,
     opts: MslCompileOptions,
 ) -> Result<Vec<u8>, Error> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !metal_toolchain_available() {
-        return Err(Error::Load(
-            "Apple Metal compiler toolchain (`xcrun -sdk macosx metal`) is not available on this host"
-                .into(),
-        ));
-    }
-
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_dir = std::env::temp_dir().join(format!("aw2-spirv-metal-{pid}-{id}"));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| Error::Io(format!("create temp dir: {e}")))?;
-
-    let msl_path = tmp_dir.join("shader.metal");
-    let air_path = tmp_dir.join("shader.air");
-    let lib_path = tmp_dir.join("shader.metallib");
-
-    let cleanup = |dir: &PathBuf| {
-        let _ = std::fs::remove_dir_all(dir);
-    };
-
-    if let Err(e) = std::fs::write(&msl_path, msl_source) {
-        cleanup(&tmp_dir);
-        return Err(Error::Io(format!("write temp .metal: {e}")));
-    }
-
-    let std_ver = effective_metal_std(opts.std_version);
-    let std_flag = format!("-std={std_ver}");
-    let mut cmd = Command::new("xcrun");
-    cmd.args(["-sdk", "macosx", "metal", &std_flag, "-O2", "-Wno-unused-variable"]);
-    if opts.rtz_fp_conversion && std_ver == "metal4.1" {
-        cmd.arg("-fmetal-rtz-fp-conversion");
-    }
-    let metal_out = cmd
-        .arg("-c")
-        .arg(&msl_path)
-        .arg("-o")
-        .arg(&air_path)
-        .output()
-        .map_err(|e| {
-            cleanup(&tmp_dir);
-            Error::Io(format!("spawn xcrun metal: {e}"))
-        })?;
-
-    if !metal_out.status.success() {
-        let stderr = String::from_utf8_lossy(&metal_out.stderr).trim().to_string();
-        cleanup(&tmp_dir);
-        return Err(Error::Convert {
-            code: ErrorCode::Unknown,
-            message: format!("xcrun metal compilation failed: {stderr}"),
-        });
-    }
-
-    let lib_out = Command::new("xcrun")
-        .args(["-sdk", "macosx", "metallib"])
-        .arg(&air_path)
-        .arg("-o")
-        .arg(&lib_path)
-        .output()
-        .map_err(|e| {
-            cleanup(&tmp_dir);
-            Error::Io(format!("spawn xcrun metallib: {e}"))
-        })?;
-
-    if !lib_out.status.success() {
-        let stderr = String::from_utf8_lossy(&lib_out.stderr).trim().to_string();
-        cleanup(&tmp_dir);
-        return Err(Error::Convert {
-            code: ErrorCode::Unknown,
-            message: format!("xcrun metallib linking failed: {stderr}"),
-        });
-    }
-
-    let metallib = std::fs::read(&lib_path).map_err(|e| {
-        cleanup(&tmp_dir);
-        Error::Io(format!("read compiled .metallib: {e}"))
-    })?;
-
-    cleanup(&tmp_dir);
-    Ok(metallib)
+    toolchain::legacy_tools(opts)?.compile(msl_source)
 }
 
 /// Compiles a Vulkan `SPIR-V` binary module into a [`CompiledShader`] (`.metallib` + `ShaderReflection`).
