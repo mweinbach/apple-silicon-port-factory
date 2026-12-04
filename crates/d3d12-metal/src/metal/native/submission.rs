@@ -142,11 +142,10 @@ pub(in crate::metal) fn admit<'a>(
             live.buffer(va, bytes, &mut hold.pins)
                 .map_err(|e| format!("command buffer {i}, native indirect {name}: {e}"))?;
         }
-        for check in &recorded.plan.checks {
-            check
-                .admit(&live, &mut hold.pins)
-                .map_err(|e| format!("command buffer {i}, {}", check.diagnostic(e)))?;
-        }
+        recorded
+            .plan
+            .admit_groups(&live, &mut hold.pins)
+            .map_err(|e| format!("command buffer {i}, {e}"))?;
         admit_rays(&recorded.plan.rays, &live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
     }
