@@ -495,6 +495,8 @@ impl Program {
                         let resource = match flags >> 11 {
                             1 => Resource::TypedBuffer(t),
                             3 => Resource::Texture2D(t),
+                            6 if op == 88 => Resource::TextureCube(t),
+                            6 => return Err(Invalid("a cube cannot be bound as a UAV".into())),
                             8 => Resource::Texture2DArray(t),
                             n => return Err(Unsupported(format!("typed resource dimension {n}"))),
                         };

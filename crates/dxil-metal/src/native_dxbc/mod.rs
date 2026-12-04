@@ -42,6 +42,7 @@ pub enum Resource {
     TypedBuffer(Scalar),
     Texture2D(Scalar),
     Texture2DArray(Scalar),
+    TextureCube(Scalar),
     Sampler,
 }
 
