@@ -315,8 +315,16 @@ impl<'a> Metadata<'a> {
             if profile.minor >= 5 && (super::ray_query::has_scene(ir) || resource_heap) {
                 known |= 1 << 25; // RaytracingTier1_1
             }
-            if flags & !known != 0 {
-                return Err(unsupported(format!("shader flags {:#x}", flags & !known)));
+            let extra = flags & !known;
+            if extra != 0 {
+                // DXIL shader flag 34 is checked before individual operations.
+                // A raw gather therefore normally stops here, before opcode 223.
+                let detail = if extra & (1 << 34) != 0 {
+                    " (AdvancedTextureOps, including raw gather)"
+                } else {
+                    ""
+                };
+                return Err(unsupported(format!("shader flags {extra:#x}{detail}")));
             }
         }
         if profile.kind == dxbc::ProgramKind::Compute {

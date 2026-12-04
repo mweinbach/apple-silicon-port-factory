@@ -2,6 +2,7 @@
 //! static samplers. The runtime stores bias separately from the sampler state.
 //! See ResourceAccess::check_descriptor for required dispatch checks.
 //! See texture/README.md for the logical 1D and physical Metal view contract.
+//! See texture/GATHER.md for programmable offsets, the snap rule and replay.
 use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     emit::{buffer, table, value},
@@ -15,7 +16,9 @@ use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
 
 mod explicit;
+mod gather;
 pub(super) use explicit::check_sampling;
+pub(super) use gather::declarations as gather_declarations;
 
 /// Coordinate arity, offset arity and the array axis are independent. For
 /// example a 2D array takes three coordinates but only two address offsets.
@@ -147,6 +150,11 @@ impl Shape {
             .collect::<Result<Vec<_>>>()?
             .join(", ");
         let mut args = self.spatial("float", &coords, "0.5f");
+        self.append_layer(&mut args, ir, ids)?;
+        Ok(args)
+    }
+
+    fn append_layer(self, args: &mut String, ir: &Shader, ids: &[Id]) -> Result<()> {
         if self.array {
             // D3D rounds a floating array index to nearest-even and clamps
             // to the view. Texel loads use integer indices without this clamp.
@@ -157,7 +165,7 @@ impl Shape {
             )
             .unwrap();
         }
-        Ok(args)
+        Ok(())
     }
 
     fn texel_coords(self, ir: &Shader, ids: &[Id], offsets: &[i32]) -> Result<String> {
@@ -202,50 +210,33 @@ pub(super) fn verify(
     let srv = r.class == Class::Srv;
     match op {
         63 | 65 => return explicit::verify(ir, plan, i, op, signature),
+        73 => return gather::verify(ir, plan, i, n, signature),
         // Graphics validates the stage before forwarding implicit-LOD 60/61.
-        60..=62 | 73 => {
+        60..=62 => {
             let s = shape(r.kind)?;
             let scalar = component(r.kind)?.0;
-            if op != 73 {
-                if scalar != Scalar::F32 {
-                    return Err(unsupported("integer texture sampling"));
-                }
-                let (family, len) = match op {
-                    60 => ("sample.f32", 10),
-                    61 => ("sampleBias.f32", 11),
-                    _ => ("sampleLevel.f32", 10),
-                };
-                let params = [
-                    H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT, FLOAT,
-                ];
-                signature(family, Ty::Resource(scalar), &params[..len])?;
-                if op != 60 {
-                    ir.defined(a[9])?; // bias or explicit level
-                }
-                if op != 62 && !ir.undef(a[len - 1]) {
-                    ir.defined(a[len - 1])?; // optional instruction LOD clamp
-                    if s.axes == 1 {
-                        return Err(unsupported("1D sample with per-sample LOD clamp"));
-                    }
-                }
-                s.offsets(ir, &a[6..9])?;
-            } else {
-                if s.axes == 1 {
-                    return Err(invalid("gather on a 1D texture"));
-                }
-                if s.axes == 3 && !s.cube {
-                    return Err(invalid("gather on a volume"));
-                }
-                signature(
-                    &format!("textureGather.{}", overload(Ty::Scalar(scalar))?.1),
-                    Ty::Resource(scalar),
-                    &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT],
-                )?;
-                if ir.uint(a[8])? > 3 {
-                    return Err(invalid("gather channel"));
-                }
-                s.offsets(ir, &a[6..8])?;
+            if scalar != Scalar::F32 {
+                return Err(unsupported("integer texture sampling"));
             }
+            let (family, len) = match op {
+                60 => ("sample.f32", 10),
+                61 => ("sampleBias.f32", 11),
+                _ => ("sampleLevel.f32", 10),
+            };
+            let params = [
+                H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT, FLOAT,
+            ];
+            signature(family, Ty::Resource(scalar), &params[..len])?;
+            if op != 60 {
+                ir.defined(a[9])?; // bias or explicit level
+            }
+            if op != 62 && !ir.undef(a[len - 1]) {
+                ir.defined(a[len - 1])?; // optional instruction LOD clamp
+                if s.axes == 1 {
+                    return Err(unsupported("1D sample with per-sample LOD clamp"));
+                }
+            }
+            s.offsets(ir, &a[6..9])?;
             let sampler = handle(a[1])?;
             if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
@@ -411,7 +402,8 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
         63 | 65 => explicit::emit(s, ir, plan, i, op)?,
-        60..=62 | 73 => {
+        73 => gather::emit(s, ir, plan, i, dim, vector)?,
+        60..=62 => {
             writeln!(
                 s,
                 "      constant auto& smp = {};",
@@ -419,8 +411,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             )
             .unwrap();
             let mut args = dim.sample_coords(ir, &a[2..6])?;
-            let end = if op == 73 { 8 } else { 9 };
-            let offset = dim.offsets(ir, &a[6..end])?;
+            let offset = dim.offsets(ir, &a[6..9])?;
             if op == 62 {
                 writeln!(
                     s,
@@ -445,20 +436,13 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             if !dim.cube {
                 write!(args, ", {}", dim.sample_offset(&offset)).unwrap();
             }
-            let method = if op == 73 {
-                let channel = ["x", "y", "z", "w"][ir.uint(a[8])? as usize];
-                write!(args, ", component::{channel}").unwrap();
-                "gather"
-            } else {
-                "sample"
-            };
             let id = i.result.unwrap();
             if r.comparison {
                 writeln!(s, "      v{id}.x = t.tex.sample(smp.state, {args});").unwrap();
             } else {
                 writeln!(
                     s,
-                    "      v{id} = as_type<{vector}>(t.tex.{method}(smp.state, {args}));"
+                    "      v{id} = as_type<{vector}>(t.tex.sample(smp.state, {args}));"
                 )
                 .unwrap();
             }

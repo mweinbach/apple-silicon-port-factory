@@ -10,6 +10,7 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 mod case;
+mod gather;
 mod images;
 mod numeric;
 

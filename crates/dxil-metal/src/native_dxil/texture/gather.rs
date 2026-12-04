@@ -1,0 +1,112 @@
+//! DXIL gathers have a fixed view-relative mip and signed six-bit offsets.
+//! The coordinate proof and the comparison-gather counterexample are in GATHER.md.
+use super::*;
+
+pub(super) fn verify(
+    ir: &Shader,
+    plan: &mut Plan,
+    i: &Inst,
+    texture: usize,
+    signature: impl Fn(&str, Ty, &[Ty]) -> Result<()>,
+) -> Result<()> {
+    use Ty::Handle as H;
+    let a = &i.args;
+    let r = &plan.access[texture];
+    let dim = shape(r.kind)?;
+    if dim.axes != 2 && !dim.cube {
+        return Err(invalid(
+            "gather requires a 2D or cube texture, optionally arrayed",
+        ));
+    }
+    let scalar = component(r.kind)?.0;
+    signature(
+        &format!("textureGather.{}", overload(Ty::Scalar(scalar))?.1),
+        Ty::Resource(scalar),
+        &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT],
+    )?;
+    let sampler = *plan
+        .handles
+        .get(&a[1])
+        .ok_or_else(|| invalid("unresolved gather sampler"))?;
+    let smp = &plan.access[sampler];
+    if r.class != Class::Srv || smp.kind != Kind::Sampler || smp.comparison {
+        return Err(invalid("gather requires an SRV and ordinary sampler"));
+    }
+    dim.coordinates(ir, &a[2..6])?;
+    if ir.uint(a[8])? > 3 {
+        return Err(invalid("gather channel"));
+    }
+    if dim.cube {
+        absent(ir, a[6])?;
+        absent(ir, a[7])?;
+        if ir.graphics.is_some() && (r.nonuniform || smp.nonuniform) {
+            return Err(unsupported("nonuniform graphics cube gather"));
+        }
+    } else if !(ir.undef(a[6]) && ir.undef(a[7])) {
+        ir.defined(a[6])?;
+        ir.defined(a[7])?;
+    }
+    plan.access[texture].read = true;
+    plan.access[texture].sampled = true;
+    plan.access[sampler].read = true;
+    Ok(())
+}
+
+/// Keep one local helper in each body that uses it. Linked shaders can
+/// have distinct resource plans and share their global MSL preamble.
+pub(in crate::native_dxil) fn declarations(s: &mut String, ir: &Shader, plan: &Plan) {
+    let needed = ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
+        matches!(i.op, Op::Dx { opcode: 73, .. })
+            && i.args
+                .first()
+                .and_then(|id| plan.handles.get(id))
+                .is_some_and(|&n| {
+                    matches!(
+                        plan.access[n].kind,
+                        Kind::Texture2d { .. } | Kind::Texture2dArray { .. }
+                    )
+                })
+    });
+    if needed {
+        s.push_str(include_str!("gather.metal"));
+    }
+}
+
+/// Called inside the null texture guard. The original sampler addresses
+/// the four taps, in the same order on Metal and D3D.
+pub(super) fn emit(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    dim: Shape,
+    vector: &str,
+) -> Result<()> {
+    let a = &i.args;
+    let v = |j: usize| value(ir, a[j]);
+    let smp = table(&plan.access[plan.handles[&a[1]]], "PFSampler")?;
+    let args = if dim.cube {
+        dim.sample_coords(ir, &a[2..6])?
+    } else {
+        let offset = if ir.undef(a[6]) {
+            "uint2(0)".to_owned()
+        } else {
+            format!("uint2({}, {})", v(6)?, v(7)?)
+        };
+        let mut coords = format!(
+            "pf_gather_coord(float2({}, {}), float2(t.tex.get_width(), t.tex.get_height()), {offset})",
+            v(2)?, v(3)?
+        );
+        dim.append_layer(&mut coords, ir, &a[2..6])?;
+        coords.push_str(", int2(0)");
+        coords
+    };
+    let channel = ["x", "y", "z", "w"][ir.uint(a[8])? as usize];
+    let id = i.result.unwrap();
+    writeln!(
+        s,
+        "      v{id} = as_type<{vector}>(t.tex.gather({smp}.state, {args}, component::{channel}));"
+    )
+    .unwrap();
+    Ok(())
+}

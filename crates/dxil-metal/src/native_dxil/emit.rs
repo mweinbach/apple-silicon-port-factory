@@ -114,6 +114,7 @@ pub(super) fn body_with(
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
+    super::texture::gather_declarations(s, ir, plan);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
