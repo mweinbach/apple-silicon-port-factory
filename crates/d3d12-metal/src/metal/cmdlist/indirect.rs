@@ -1257,6 +1257,10 @@ impl CommandList {
             return Ok(());
         }
         let compute = l.work == Work::Dispatch;
+        #[cfg(target_os = "macos")]
+        if compute && crate::metal::dispatch_snapshot::armed() {
+            crate::metal::dispatch_snapshot::note_indirect();
+        }
         stats::inc(&stats::c::ei_calls);
         stats::add(&stats::c::ei_max_count, max_count as u64);
         // Validate the work state before encoding anything.

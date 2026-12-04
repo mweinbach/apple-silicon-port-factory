@@ -33,6 +33,7 @@ pub fn buffer_va_range() -> Option<(u64, u64)> {
 pub type MtlBuffer = ProtocolObject<dyn MTLBuffer>;
 pub type MtlTexture = ProtocolObject<dyn MTLTexture>;
 
+#[derive(Clone)]
 pub enum Backing {
     Buffer(Retained<MtlBuffer>),
     Texture(Retained<MtlTexture>),
@@ -768,12 +769,12 @@ pub fn is_texture_buffer_format_supported(dev: &super::Device, fmt: MTLPixelForm
 
 /// Key of a cached texture-buffer view of a buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct BufferViewKey {
-    format: usize,
-    offset: u64,
-    elements: u64,
-    writable: bool,
-    swizzle: u32,
+pub struct BufferViewKey {
+    pub format: usize,
+    pub offset: u64,
+    pub elements: u64,
+    pub writable: bool,
+    pub swizzle: u32,
 }
 
 /// 16-bit DXIL `@dx.op.annotateHandle` / D3D12 resource handle-kind bitmask (`g50_A`).
@@ -1270,6 +1271,8 @@ impl Resource {
         r.set_label(label);
         d.add_resident(r.allocation());
         r.native = super::native::Registration::new(&r, true, None);
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::record_resource(&r, None);
         Ok(r)
     }
 
@@ -1419,6 +1422,8 @@ impl Resource {
             d.add_resident(r.allocation());
         }
         r.native = super::native::Registration::new(&r, r.explicit_resident, r.placed_alias.clone());
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::record_resource(&r, Some((std::sync::Arc::as_ptr(heap) as usize, lo, hi)));
         Ok(r)
     }
 
@@ -1691,6 +1696,8 @@ impl Resource {
         if rk != 0 {
             res_registry().write().unwrap().insert_tex_id(mtl_tex_id(&view), rk);
         }
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::record_view(self, key, || mtl_tex_id(&view));
         v.insert(key, view.clone());
         Some(view)
     }
@@ -1733,6 +1740,8 @@ impl Resource {
         if rk != 0 {
             res_registry().write().unwrap().insert_tex_id(mtl_tex_id(&t), rk);
         }
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::record_view(self, key, || mtl_tex_id(&t));
         v.insert(key, t.clone());
         Some(t)
     }
@@ -1808,6 +1817,8 @@ impl Resource {
                 if rk != 0 {
                     res_registry().write().unwrap().insert_tex_id(pv.id, rk);
                 }
+                #[cfg(target_os = "macos")]
+                super::dispatch_snapshot::record_view(self, key, || pv.id);
                 pv_map.insert(key, pv);
                 return Some(pv.id);
             }
@@ -1858,6 +1869,8 @@ impl Resource {
                     if rk != 0 {
                         res_registry().write().unwrap().insert_tex_id(pv.id, rk);
                     }
+                    #[cfg(target_os = "macos")]
+                    super::dispatch_snapshot::record_view(self, key, || pv.id);
                     pbv_map.insert(key, pv);
                     return Some(pv.id);
                 }
@@ -1960,7 +1973,7 @@ pub(crate) fn resolve_view_min_lod(mips: (u32, u32), min_lod: f32) -> f32 {
     min_lod.min(max_abs_lod)
 }
 
-fn texture_buffer_bpe(fmt: MTLPixelFormat) -> u64 {
+pub(crate) fn texture_buffer_bpe(fmt: MTLPixelFormat) -> u64 {
     if fmt == MTLPixelFormat::Invalid {
         return 0;
     }
@@ -1974,6 +1987,8 @@ fn texture_buffer_bpe(fmt: MTLPixelFormat) -> u64 {
 
 impl Drop for Resource {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::forget_resource(self);
         let uav_key = self.uav_tracked_key.load(Ordering::Relaxed);
         if uav_key != 0 {
             super::descriptor::forget_uav_resource(uav_key);

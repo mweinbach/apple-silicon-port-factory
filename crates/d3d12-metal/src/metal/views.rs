@@ -141,9 +141,8 @@ pub fn compare_function(f: u32) -> MTLCompareFunction {
 /// The sampler state for `d` (cached; never freed: descriptor heaps may
 /// reference it at any time).
 pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>, String> {
-    static C: OnceLock<SamplerCache> = OnceLock::new();
     let key: [u32; 13] = unsafe { std::mem::transmute(*d) };
-    let cache = C.get_or_init(|| SamplerCache(Mutex::new(HashMap::new())));
+    let cache = SAMPLERS.get_or_init(|| SamplerCache(Mutex::new(HashMap::new())));
     let mut m = cache.0.lock().unwrap();
     if let Some(s) = m.get(&key) {
         return Ok(s.clone());
@@ -175,6 +174,19 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
     super::native::note_sampler(d, &s);
     m.insert(key, s.clone());
     Ok(s)
+}
+
+static SAMPLERS: OnceLock<SamplerCache> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sampler_words(id: u64, bias: u64) -> Option<[u32; 13]> {
+    // Metal may share a state across descriptions (LOD bias lives in the descriptor).
+    let cache = SAMPLERS.get()?.0.lock().unwrap();
+    let matching = cache.iter().filter_map(|(words, state)| {
+        let actual = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
+        (actual == id && u64::from(words[4]) == bias).then_some(*words)
+    });
+    super::dispatch_snapshot::resolve_sampler(matching)
 }
 
 pub fn sampler_entry(d: &SamplerDesc) -> Result<Entry, String> {
@@ -490,6 +502,18 @@ fn u64at(d: &[u8], off: usize) -> u64 {
 /// `CreateShaderResourceView(resource, desc)`; `desc` = the 40-byte
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` or `None` (whole resource).
 pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry, String> {
+    #[cfg(target_os = "macos")]
+    if super::dispatch_snapshot::armed() {
+        return make_srv_entry(r, desc).inspect(|e| {
+            if let Some(r) = r {
+                super::dispatch_snapshot::record_descriptor(r, false, *e, desc);
+            }
+        });
+    }
+    make_srv_entry(r, desc)
+}
+
+fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry, String> {
     let Some(r) = r else {
         // NULL resource: null descriptor (acceleration structures excepted).
         if let Some(d) = desc {
@@ -552,6 +576,22 @@ pub fn uav_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
 /// [`uav_entry`] with an optional `(counter_buffer, counter_byte_offset)` for
 /// append/consume and structured-counter UAVs.
 pub fn uav_entry_with_counter(
+    r: Option<&Resource>,
+    counter: Option<(&Resource, u64)>,
+    desc: Option<&[u8; 40]>,
+) -> Result<Entry, String> {
+    #[cfg(target_os = "macos")]
+    if super::dispatch_snapshot::armed() {
+        return make_uav_entry(r, counter, desc).inspect(|e| {
+            if let Some(r) = r {
+                super::dispatch_snapshot::record_descriptor(r, true, *e, desc);
+            }
+        });
+    }
+    make_uav_entry(r, counter, desc)
+}
+
+fn make_uav_entry(
     r: Option<&Resource>,
     counter: Option<(&Resource, u64)>,
     desc: Option<&[u8; 40]>,

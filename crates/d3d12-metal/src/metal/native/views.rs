@@ -184,13 +184,8 @@ pub(in crate::metal) fn note_texture(
     reg.view(class(writable), slot(bytes), fact);
 }
 
-pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn MTLSamplerState>) {
-    if !registry::enabled() {
-        return;
-    }
-    let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
-    let slot = Slot::sampler(id, d.mip_lod_bias);
-    let fact = if d.filter & !0x15 != 0 {
+pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<(), &'static str> {
+    if d.filter & !0x15 != 0 {
         Err("only ordinary point/linear sampler filters are admitted")
     } else if d.address.iter().any(|a| !(1..=5).contains(a)) {
         Err("unsupported sampler address mode")
@@ -202,7 +197,16 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
         Err("invalid sampler LOD interval")
     } else {
         Ok(())
-    };
+    }
+}
+
+pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn MTLSamplerState>) {
+    if !registry::enabled() {
+        return;
+    }
+    let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
+    let slot = Slot::sampler(id, d.mip_lod_bias);
+    let fact = sampler_fact(d);
     // Metal may intern distinct D3D descriptions to the same sampler ID.
     // An approximated description must never be admitted via that collision.
     let mut live = registry::registry().write().unwrap();
