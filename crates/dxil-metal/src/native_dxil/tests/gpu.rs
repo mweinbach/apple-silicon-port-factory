@@ -23,6 +23,7 @@ struct Gpu {
 struct Kernel {
     pso: Retained<Obj<dyn MTLComputePipelineState>>,
     threads: [u32; 3],
+    reference: bool,
 }
 
 fn size([x, y, z]: [u32; 3]) -> MTLSize {
@@ -82,6 +83,7 @@ impl Gpu {
         Kernel {
             pso,
             threads: threadgroup_size,
+            reference: false,
         }
     }
 
@@ -121,7 +123,10 @@ impl Gpu {
         let lib = self.device.newLibraryWithURL_error(&url);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
-        self.pipeline(&lib.unwrap(), &shader.reflection)
+        Kernel {
+            reference: true,
+            ..self.pipeline(&lib.unwrap(), &shader.reflection)
+        }
     }
 
     fn kernels(&self, dxil: &[u8], rs: &RootSignature, reference: bool) -> Vec<Kernel> {
@@ -356,6 +361,7 @@ fn run(reference: bool) {
     let g = Gpu::new();
     samplers(&g, reference);
     control(&g, reference);
+    texels(&g, reference);
 }
 
 #[test]
@@ -368,4 +374,114 @@ fn dispatch_native() {
 #[ignore = "requires a physical Metal 4 device and the reference converter"]
 fn dispatch_against_reference() {
     run(true)
+}
+
+fn read_texture(t: &Texture) -> Vec<u32> {
+    let mut data = vec![0; t.width() * t.height() * 4];
+    // Shared RGBA32 storage, after the completion event.
+    unsafe {
+        t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::new(data.as_mut_ptr().cast()).unwrap(),
+            t.width() * 16,
+            region(t.width(), t.height()),
+            0,
+        );
+    }
+    data
+}
+
+fn texels(g: &Gpu, reference: bool) {
+    let rs = texel_root();
+    let l = rs.layout();
+    let src = g.texture(
+        MTLPixelFormat::RGBA32Sint,
+        5,
+        3,
+        MTLTextureUsage::ShaderRead,
+    );
+    let dst = g.texture(
+        MTLPixelFormat::RGBA32Sint,
+        7,
+        3,
+        MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+    );
+    let data: Vec<_> = (0..15u32)
+        .map(|i| {
+            [
+                i.wrapping_mul(0x93c74051),
+                i.wrapping_sub(11),
+                8u32.wrapping_sub(i),
+                i * 123,
+            ]
+        })
+        .collect();
+    upload(&src, data.as_flattened());
+    let n = 8 * 4 * 8;
+    for k in g.kernels(TEXELS, &rs, reference) {
+        for null in [false, true] {
+            upload(&dst, &[0xcdcdcdcd; 7 * 3 * 4]);
+            let out = g.buffer(&bytes(&vec![0xcdcdcdcd; n + 4]));
+            let slots = [
+                if null {
+                    Slot::NULL
+                } else {
+                    Slot::texture(rid(src.gpuResourceID()), 0., 0)
+                },
+                Slot::texture(rid(dst.gpuResourceID()), 0., 0),
+                Slot::buffer(out.gpuAddress(), (n * 4) as u64),
+            ];
+            let table = g.table(&slots);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&table, &out], &[&src, &dst], [2, 2, 1]);
+            let mut image = vec![];
+            let mut echo = vec![];
+            for y in 0..4 {
+                for x in 0..8 {
+                    let [a, b, c, d] = if !null && (1..=5).contains(&x) && y < 2 {
+                        data[(y + 1) * 5 + x - 1]
+                    } else {
+                        [0; 4]
+                    };
+                    let hi = if a == 0 {
+                        u32::MAX
+                    } else {
+                        31 - a.leading_zeros()
+                    };
+                    let lo = if a == 0 { u32::MAX } else { a.trailing_zeros() };
+                    let mask = a.reverse_bits() ^ hi.wrapping_mul(257) ^ lo;
+                    let rgba = [(b as i32).min(c as i32) as u32, mask, a.count_ones(), d];
+                    if x < 7 && y < 3 {
+                        image.extend(rgba);
+                        echo.extend(rgba);
+                    } else {
+                        echo.extend([0; 4]);
+                    }
+                    echo.extend([
+                        if null { 0 } else { 5 | 3 << 16 },
+                        u32::from(!null),
+                        7 | 3 << 16,
+                        (n * 4) as u32,
+                    ]);
+                }
+            }
+            echo.extend([0xcdcdcdcd; 4]);
+            assert_eq!(read_texture(&dst), image, "signed texels, null={null}");
+            let actual = read(&out);
+            if k.reference && null && actual.get(4..6) == Some(&[65537, 1]) {
+                // D3D11.3 §22.4.14 requires all zero dimensions on an
+                // unbound texture. The reference can expose a 1x1 dummy
+                // instead. Diagnose just that exact discrepancy. Still
+                // compare every lane and guard. Native must always give zero.
+                eprintln!("reference divergence: null SRV reports 1x1, one mip");
+                for lane in echo[..n].chunks_exact_mut(8) {
+                    lane[4..6].copy_from_slice(&[65537, 1]);
+                }
+            }
+            assert_eq!(
+                actual, echo,
+                "UAV read after write, dimensions, null={null}"
+            );
+        }
+    }
 }

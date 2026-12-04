@@ -22,14 +22,19 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     }
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if let Op::Dx { opcode: 139, .. } = i.op {
-            lanes[i.result.unwrap()] = ir.uint(i.args[3])?;
+        match i.op {
+            Op::Dx { opcode: 139, .. } => lanes[i.result.unwrap()] = ir.uint(i.args[3])?,
+            Op::Dx { opcode: 72, .. } => {
+                let r = &plan.access[plan.handles[&i.args[0]]];
+                lanes[i.result.unwrap()] = super::texture::dimension_mask(r);
+            }
+            _ => {}
         }
     }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         if let Op::Extract(lane) = i.op {
             if lanes[i.args[0]] & (1 << lane) == 0 {
-                return Err(invalid("extract of a masked-out resource lane").at(i.loc));
+                return Err(invalid("extract of an unavailable resource lane").at(i.loc));
             }
         }
     }
@@ -105,6 +110,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                     | (1 | 2, BOOL, UINT)
                     | (3 | 4 | 11, FLOAT, UINT)
                     | (5 | 6 | 11, UINT, FLOAT)
+                    | (5, BOOL, FLOAT)
             ) {
                 return Err(unsupported(format!("cast {code} from {src:?} to {ty:?}")));
             }
@@ -161,6 +167,13 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             .copied()
             .ok_or_else(|| invalid(format!("unresolved handle %{id}")))
     };
+    if let Some((family, ret, params)) = super::math::signature(op) {
+        signature(family, ret, params)?;
+        for &id in a {
+            ir.defined(id)?;
+        }
+        return Ok(());
+    }
     match op {
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
         57 => {
@@ -308,40 +321,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 => {
-            signature(
-                "sampleLevel.f32",
-                Ty::Resource(Scalar::F32),
-                &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT],
-            )?;
-            let n = handle(plan, a[0])?;
-            let sampler = handle(plan, a[1])?;
-            if ir.resources[n].class != Class::Srv
-                || !matches!(
-                    ir.resources[n].kind,
-                    Kind::Texture2d {
-                        component: 9 | 13 | 14
-                    }
-                )
-                || ir.resources[sampler].kind != Kind::Sampler
-            {
-                return Err(unsupported(
-                    "sampleLevel requires a float 2D SRV and ordinary sampler",
-                ));
-            }
-            for j in [2, 3, 9] {
-                ir.defined(a[j])?;
-            }
-            if ![4, 5, 8].iter().all(|&j| ir.undef(a[j]))
-                || [6, 7]
-                    .iter()
-                    .any(|&j| !ir.undef(a[j]) && ir.uint(a[j]) != Ok(0))
-            {
-                return Err(unsupported("extra sample coordinates or offsets"));
-            }
-            plan.access[n].read = true;
-            plan.access[sampler].read = true;
-        }
+        62 | 66 | 67 | 72 => return super::texture::verify(ir, plan, i, op, signature),
         _ => return Err(unsupported("DXIL intrinsic")),
     }
     Ok(())
@@ -377,7 +357,7 @@ fn check_index(ir: &Shader, n: usize, index: Id, nonuniform: Id) -> Result<()> {
     Ok(())
 }
 
-fn overload(ty: Ty) -> Result<(Scalar, &'static str)> {
+pub(super) fn overload(ty: Ty) -> Result<(Scalar, &'static str)> {
     match ty {
         Ty::Scalar(s) | Ty::Resource(s) | Ty::CBuffer(s) => match s {
             Scalar::U32 => Ok((s, "i32")),

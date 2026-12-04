@@ -256,3 +256,42 @@ fn malformed_bitstreams_are_errors() {
     bad[8..12].fill(255);
     assert!(stream::module(&bad).is_err());
 }
+
+const TEXELS: &[u8] = include_bytes!("fixtures/texels.dxil");
+
+fn texel_root() -> std::sync::Arc<RootSignature> {
+    root(vec![Param::DescriptorTable(vec![
+        range(Class::Srv, 0, 1, 0),
+        range(Class::Uav, 0, 2, 1),
+    ])])
+}
+
+#[test]
+fn texture_access_and_descriptor_contract() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    let rs = texel_root();
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(TEXELS, Some(&rs), &opts)).unwrap();
+    let [src, dst, echo] = t.access.as_slice() else {
+        panic!("three bindings")
+    };
+    assert!(src.texel_load && !src.write && !src.sampled);
+    assert!(dst.texel_load && dst.read && dst.write && !dst.sampled);
+    assert!(echo.read && echo.write);
+    assert!(t.msl.contains("access::read_write") && t.msl.contains(".fence()"));
+    src.check_descriptor(&Slot::NULL).unwrap();
+    src.check_descriptor(&Slot::texture(12, 0., 0)).unwrap();
+    assert!(src
+        .check_descriptor(&Slot::texture(12, 0.25, 0))
+        .unwrap_err()
+        .is_unsupported());
+    assert!(src.check_descriptor(&Slot::buffer(12, 256)).is_err());
+    assert!(echo.check_descriptor(&Slot::buffer(12, 1 << 63)).is_err());
+    assert!(echo.check_descriptor(&Slot::buffer(13, 256)).is_err());
+    let rs = sampler_root(true);
+    let t = translate(&CompileRequest::new(SAMPLERS, Some(&rs), &opts)).unwrap();
+    let smp = &t.access[2];
+    assert!(smp.check_descriptor(&Slot::NULL).is_err());
+    smp.check_descriptor(&Slot::sampler(17, -0.5)).unwrap();
+    assert!(t.access[1].check_descriptor(&Slot::NULL).is_err());
+}

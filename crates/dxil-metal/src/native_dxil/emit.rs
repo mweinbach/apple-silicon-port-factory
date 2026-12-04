@@ -28,8 +28,14 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 }
 "#;
 
-pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+pub(super) fn preamble() -> String {
     let mut s = String::from(HEADER);
+    s.push_str(super::math::HELPERS);
+    s
+}
+
+pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+    let mut s = preamble();
     writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]{}) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::parameters(ir)).unwrap();
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
@@ -66,7 +72,7 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
     Ok(flow)
 }
 
-fn msl_type(ty: Ty) -> Result<&'static str> {
+pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
         UINT => "uint",
@@ -91,7 +97,7 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     })
 }
 
-fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
+pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
     let (offset, index) = match r.binding {
         Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
             (offset, index)
@@ -104,7 +110,7 @@ fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
     ))
 }
 
-fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
+pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
         Binding::Constants { offset, words } => {
             writeln!(
@@ -207,6 +213,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
+        Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
+            let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
+            super::math::expression(opcode, &args)?
+        }
         Op::Dx {
             opcode: 93..=95, ..
         } => {
@@ -271,13 +281,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             s.push_str("  }\n");
             return Ok(());
         }
-        Op::Dx { opcode: 62, .. } => {
-            let tex = table(resource(0), "PFTexture<texture2d<float>>")?;
-            let sampler = table(resource(1), "PFSampler")?;
-            writeln!(s,"  {{ // {} sampleLevel\n    constant auto& t = {tex};\n    constant auto& smp = {sampler};",i.loc).unwrap();
-            writeln!(s,"    v{} = is_null_texture(t.tex) ? float4(0.0f) : t.tex.sample(smp.state, float2({}, {}), level(max({}, as_type<float>(uint(t.meta)))));\n  }}",i.result.unwrap(),v(2)?,v(3)?,v(9)?).unwrap();
-            return Ok(());
-        }
+        Op::Dx {
+            opcode: op @ (62 | 66 | 67 | 72),
+            ..
+        } => return super::texture::emit(s, ir, plan, i, op),
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),
     };
     writeln!(
