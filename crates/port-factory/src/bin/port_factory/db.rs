@@ -388,6 +388,13 @@ pub fn cmd_game_profiles(args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_shader_formats(args: &[String]) -> Result<i32> {
+    if let Some(code) = super::shader::help(
+        args,
+        "shader-formats",
+        "usage: port-factory shader-formats [--sync | --tsv PATH] [--json]\nList input formats and supported operations. --sync updates the repository catalog. --tsv writes a copy at PATH.",
+    ) {
+        return Ok(code);
+    }
     let root = workspace_root();
     let mut sync = false;
     let mut json = false;
