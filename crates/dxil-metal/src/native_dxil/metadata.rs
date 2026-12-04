@@ -124,7 +124,7 @@ impl<'a> Metadata<'a> {
         Ok(props)
     }
 
-    fn resource(&self, ir: &Shader, class: Class, node: u64) -> Result<Resource> {
+    pub fn resource(&self, ir: &Shader, class: Class, node: u64) -> Result<Resource> {
         let [id, _, name, space, register, count, shape, rest @ ..] = self.node(node)? else {
             return Err(invalid("short dx.resources record"));
         };
@@ -236,7 +236,7 @@ impl<'a> Metadata<'a> {
         Ok(result)
     }
 
-    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<()> {
+    pub fn profile(&self, ir: &Shader, profile: dxbc::ProgramInfo) -> Result<()> {
         let &[model, major, minor] = self.node(self.named("dx.shaderModel")?)? else {
             return Err(invalid("bad !dx.shaderModel"));
         };
@@ -251,6 +251,11 @@ impl<'a> Metadata<'a> {
         {
             return Err(invalid("program header disagrees with DXIL metadata"));
         }
+        Ok(())
+    }
+
+    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<()> {
+        self.profile(ir, profile)?;
         let &[f, name, signatures, resources, props] = self.node(self.named("dx.entryPoints")?)?
         else {
             return Err(invalid("bad !dx.entryPoints"));

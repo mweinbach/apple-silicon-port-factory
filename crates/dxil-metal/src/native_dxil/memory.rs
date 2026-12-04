@@ -106,6 +106,20 @@ pub(super) struct Layout {
 }
 
 pub(super) fn layout(ir: &Shader) -> Result<Layout> {
+    layout_with_inputs(ir, &[])
+}
+
+/// Function arguments borrow caller storage. Track their aliases as usual,
+/// leaving the actual storage declaration to the entry wrapper.
+pub(super) fn layout_with_inputs(ir: &Shader, inputs: &[Id]) -> Result<Layout> {
+    for &id in inputs {
+        if pointer(ir.ty(id)?)?.0 != PRIVATE
+            || !matches!(ir.value(id)?.data, Data::Address {base, bytes:0} if base == id)
+            || ir.globals.contains_key(&id)
+        {
+            return Err(invalid(format!("invalid storage argument %{id}")));
+        }
+    }
     let mut l = Layout::default();
     let mut shared = 0u64;
     let mut private = 0u64;
@@ -133,7 +147,7 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
     }
     for (id, v) in ir.values.iter().enumerate() {
         if let Data::Address { base, bytes } = v.data {
-            if !ir.globals.contains_key(&base)
+            if (!ir.globals.contains_key(&base) && !inputs.contains(&base))
                 || pointer(v.ty)?.0 != pointer(ir.ty(base)?)?.0
                 || bytes % 4 != 0
             {

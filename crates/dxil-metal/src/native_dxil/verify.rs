@@ -10,15 +10,27 @@ use super::{
 use crate::{DescriptorRangeType as Class, RootSignature};
 
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
+    check_with(ir, Plan::new(&ir.resources, root)?, &[], |_, _| Ok(false))
+}
+
+/// Stage-specific operations and bindings still pass through the common
+/// dominance, edge, operand and resource-result checks.
+pub(super) fn check_with(
+    ir: &Shader,
+    mut plan: Plan,
+    inputs: &[Id],
+    mut stage: impl FnMut(&Inst, &mut Plan) -> Result<bool>,
+) -> Result<Plan> {
     let mut order = super::cfg::verify(ir)?;
     let mut reachable = vec![false; ir.blocks.len()];
     for &b in &order {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let mut plan = Plan::new(&ir.resources, root)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
-        instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
+        if !stage(inst, &mut plan).map_err(|e| e.at(inst.loc))? {
+            instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
+        }
     }
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
@@ -38,7 +50,11 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
             }
         }
     }
-    plan.memory = super::memory::layout(ir)?;
+    plan.memory = if inputs.is_empty() {
+        super::memory::layout(ir)?
+    } else {
+        super::memory::layout_with_inputs(ir, inputs)?
+    };
     Ok(plan)
 }
 

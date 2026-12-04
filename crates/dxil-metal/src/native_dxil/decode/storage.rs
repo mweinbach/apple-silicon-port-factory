@@ -32,12 +32,14 @@ fn pointer_to(types: &[Type], elem: usize, space: u32) -> Result<usize> {
 // Packing changes nothing for nonempty aggregates made solely of words.
 // Memoization bounds work on DAGs, depth bounds recursion even for cycles.
 pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> {
+    // Keep the same byte strides for packed and unpacked records. Reject
+    // shapes where vector alignment could introduce implicit padding.
     fn size(
         types: &[Type],
         t: usize,
         depth: usize,
-        memo: &mut BTreeMap<usize, u32>,
-    ) -> Result<u32> {
+        memo: &mut BTreeMap<usize, (u32, u32)>,
+    ) -> Result<(u32, u32)> {
         if depth > 48 {
             return Err(unsupported("nested or recursive storage type"));
         }
@@ -46,18 +48,37 @@ pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> 
         }
         let overflow = || unsupported("storage type exceeds 32-bit address space");
         let n = match get(types, t)? {
-            Type::Plain(UINT | FLOAT) => 4,
-            Type::Array(elem, count) => size(types, *elem, depth + 1, memo)?
-                .checked_mul((*count).try_into().map_err(|_| overflow())?)
-                .ok_or_else(overflow)?,
+            Type::Plain(UINT | FLOAT) => (4, 4),
+            Type::Vector(elem, count @ (2 | 4))
+                if matches!(get(types, *elem)?, Type::Plain(UINT | FLOAT)) =>
+            {
+                let bytes = *count as u32 * 4;
+                (bytes, bytes)
+            }
+            Type::Array(elem, count) => {
+                let (bytes, align) = size(types, *elem, depth + 1, memo)?;
+                (
+                    bytes
+                        .checked_mul((*count).try_into().map_err(|_| overflow())?)
+                        .ok_or_else(overflow)?,
+                    align,
+                )
+            }
             Type::Struct(_, fields) => {
                 let mut total = 0u32;
+                let mut align = 4;
                 for &field in fields {
-                    total = total
-                        .checked_add(size(types, field, depth + 1, memo)?)
-                        .ok_or_else(overflow)?;
+                    let (bytes, a) = size(types, field, depth + 1, memo)?;
+                    if total % a != 0 {
+                        return Err(unsupported("padded vector field"));
+                    }
+                    align = align.max(a);
+                    total = total.checked_add(bytes).ok_or_else(overflow)?;
                 }
-                total
+                if total % align != 0 {
+                    return Err(unsupported("padded vector record"));
+                }
+                (total, align)
             }
             other => {
                 return Err(unsupported(format!(
@@ -65,13 +86,13 @@ pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> 
                 )))
             }
         };
-        if n == 0 {
+        if n.0 == 0 {
             return Err(unsupported("empty storage type"));
         }
         memo.insert(t, n);
         Ok(n)
     }
-    size(types, ty, 0, &mut BTreeMap::new())
+    Ok(size(types, ty, 0, &mut BTreeMap::new())?.0)
 }
 
 fn alignment(encoded: u64) -> Result<()> {
@@ -108,6 +129,13 @@ impl Import {
             t as usize
         };
         let (elem, space) = pointer(&self.types, ty)?;
+        if self.library && space == PRIVATE && flags & 1 == 1 && init == 0 && link == 0 {
+            let id = self.push(ty, Data::External(String::new()))?;
+            // Keep exact LLVM pointee checks in the decoder. This symbol is
+            // bound through metadata, never an executable storage address.
+            self.ir.values[id].ty = Ty::Other;
+            return Ok(());
+        }
         match (space, flags & 1) {
             (SHARED, 0) => (),
             (PRIVATE, 1) if init != 0 && matches!(link, 3 | 9) => (),
@@ -135,7 +163,8 @@ impl Import {
     // Initializers are one-based references to the module constants that
     // follow the declarations. Do not resolve against function-local IDs.
     pub(super) fn initializers(&mut self, module: &stream::Block) -> Result<()> {
-        if self.ir.globals.is_empty()
+        if !self.library
+            && self.ir.globals.is_empty()
             && !module
                 .children(FUNCTION_BLOCK)
                 .any(|b| b.records.iter().any(|r| r.code == 19))
@@ -159,12 +188,16 @@ impl Import {
         ) {
             return Err(unsupported(format!("storage data layout {layout:?}")));
         }
-        let ids: Vec<_> = self.ir.globals.keys().copied().collect();
         let mut remaining = 1 << 20; // Bound materialized zero/aggregate expansion.
-        for (base, r) in ids
-            .into_iter()
-            .zip(module.records.iter().filter(|r| r.code == 7))
+        for (base, r) in module
+            .records
+            .iter()
+            .filter(|r| matches!(r.code, 7 | 8))
+            .enumerate()
         {
+            if !self.ir.globals.contains_key(&base) {
+                continue;
+            }
             let Some(id) = r.data[2].checked_sub(1).map(|x| x as usize) else {
                 continue;
             };
@@ -314,7 +347,7 @@ fn chain(
         };
         if n != 0 {
             match get(types, elem)? {
-                Type::Array(t, _) => elem = *t,
+                Type::Array(t, _) | Type::Vector(t, _) => elem = *t,
                 Type::Struct(_, fields) => {
                     if !matches!(get(types, t)?, Type::Plain(UINT)) {
                         return Err(invalid("structure index must be i32"));

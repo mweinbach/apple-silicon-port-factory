@@ -218,6 +218,21 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid("local signature as compute global root"));
     }
+    let found = candidates(r, rs)?;
+    match found[..] {
+        [b] => Ok(b),
+        _ => Err(invalid(format!(
+            "{} visible bindings for {:?} register {} space {}",
+            found.len(),
+            r.class,
+            r.register,
+            r.space
+        ))),
+    }
+}
+
+/// Ray exports resolve against both the global root and the record's local root.
+pub(super) fn candidates(r: &Resource, rs: &RootSignature) -> Result<Vec<Binding>> {
     let mut found = Vec::new();
     for p in &rs.layout().parameters {
         if p.visibility != 0 {
@@ -293,14 +308,5 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
             }
         }
     }
-    match found[..] {
-        [b] => Ok(b),
-        _ => Err(invalid(format!(
-            "{} visible bindings for {:?} register {} space {}",
-            found.len(),
-            r.class,
-            r.register,
-            r.space
-        ))),
-    }
+    Ok(found)
 }
