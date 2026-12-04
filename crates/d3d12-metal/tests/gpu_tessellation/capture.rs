@@ -11,6 +11,7 @@ use std::{fs, path::Path};
 mod depth;
 #[path = "capture/tables.rs"]
 mod tables;
+pub(super) use tables::{sampled_texel, sampler};
 #[path = "capture/targets.rs"]
 mod targets;
 

@@ -271,20 +271,29 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Res
     Ok(())
 }
 
+/// Standalone helpers have a fixed public signature. A linked caller owns
+/// its wrapper and can forward the heaps selected by the checked plan.
+pub(super) enum Mode {
+    Entry,
+    Helper(ShaderStage),
+    Linked,
+}
+
 pub(super) fn translate(
     req: &CompileRequest<'_>,
     ir: &Shader,
     stage: ShaderStage,
     name: &str,
-    helper: Option<ShaderStage>,
+    mode: Mode,
     plan: super::bindings::Plan,
     optimizations: Vec<super::Optimization>,
 ) -> Result<Translation> {
-    if helper.is_some_and(|s| s != stage) {
-        return Err(invalid(format!(
-            "requested {helper:?} helper for {stage:?}"
-        )));
+    if let Mode::Helper(expected) = mode {
+        if expected != stage {
+            return Err(invalid(format!("requested {expected:?} helper for {stage:?}")));
+        }
     }
+    let entry = matches!(mode, Mode::Entry);
     let opts = req.options;
     if opts.dual_source_blending == Tristate::ForceEnabled
         || opts.depth_feedback == Tristate::ForceEnabled
@@ -294,7 +303,7 @@ pub(super) fn translate(
             "fragment options on a geometry pipeline pre-raster stage",
         ));
     }
-    if helper.is_none() && stage == ShaderStage::Vertex && name != OBJECT_ENTRY {
+    if entry && stage == ShaderStage::Vertex && name != OBJECT_ENTRY {
         return Err(unsupported(
             "a linked geometry vertex request must select the native object entry",
         ));
@@ -327,7 +336,7 @@ pub(super) fn translate(
         }
     }
     let heaps = codegen::HeapArgs::new(&plan);
-    if helper.is_some() && !heaps.is_empty() {
+    if matches!(mode, Mode::Helper(_)) && !heaps.is_empty() {
         return Err(unsupported(
             "direct heaps in a standalone geometry pipeline helper",
         ));
@@ -352,7 +361,7 @@ pub(super) fn translate(
         ),
         _ => return Err(invalid("geometry adapter stage")),
     };
-    if helper.is_none() {
+    if entry {
         codegen::entry(&mut msl, stage, name, &heaps, &info);
     } else if stream::routed(&info) {
         return Err(unsupported(
@@ -363,7 +372,7 @@ pub(super) fn translate(
         msl,
         reflection: ShaderReflection {
             stage,
-            function_name: if helper.is_some() { inline_name } else { name }.into(),
+            function_name: if entry { name } else { inline_name }.into(),
             resources: plan.locations(),
             needs_function_constants: false,
             function_constants: Vec::new(),
