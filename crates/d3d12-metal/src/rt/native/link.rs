@@ -46,10 +46,11 @@ impl Link {
         k.finish()
     }
 
-    pub(crate) fn build(
+    pub(crate) fn load_pipeline(
         &self,
         cache: &PipelineCache,
-    ) -> Result<(RaytracingPipeline, HashMap<String, ShaderIdentifier>), String> {
+        key: u128,
+    ) -> Result<crate::rt::link::LinkedPipeline, String> {
         let d = crate::metal::device().ok_or("no Metal device")?;
         if !d.dev.supportsRaytracing() {
             return Err("native DispatchRays requires Metal ray tracing".into());
@@ -64,10 +65,18 @@ impl Link {
                 .newLibraryWithData_error(&data)
                 .map_err(|e| format!("native DXR library {:032x} failed. {e}", self.shader.key))?
         };
-        let key = self.key();
         let pso = cache
             .compute_pipeline_from_function(Some(key), &lib, ray::ENTRY)
             .map_err(|e| format!("native DXR link {key:032x} failed. {e}"))?;
+        Ok((pso, vec![lib]))
+    }
+
+    pub(crate) fn build(
+        &self,
+        cache: &PipelineCache,
+    ) -> Result<(RaytracingPipeline, HashMap<String, ShaderIdentifier>), String> {
+        let key = self.key();
+        let (pso, libraries) = self.load_pipeline(cache, key)?;
         let state = RaytracingPipeline {
             recipe_key: self.recipe_key,
             cache_key: key,
@@ -75,7 +84,7 @@ impl Link {
             compiler_fingerprint: self.fingerprint.clone(),
             shader_keys: vec![self.shader.key],
             pso,
-            libraries: vec![lib],
+            libraries,
             vft: None,
             ift: None,
             vft_gpu_id: 0,

@@ -1,6 +1,7 @@
 //! Import each selected definition in its own LLVM value namespace. Keep
 //! resource identity tied to the metadata's global value, never its spelling.
 use super::super::{
+    arrays,
     bindings::{self, Plan, ResourceAccess, ResourceKind},
     decode::{storage::storage_bytes, Import, Type},
     ir::*,
@@ -48,7 +49,7 @@ fn entry(
     reader: &Import,
     profile: ProgramInfo,
     f: &LibraryFunction,
-) -> Result<(Id, u64)> {
+) -> Result<(Id, u64, u64)> {
     let ir = &reader.ir;
     md.profile(ir, profile)?;
     // These versions can require payload access qualifiers. Copying every
@@ -62,6 +63,7 @@ fn entry(
             f.features & !0x10080c
         )));
     }
+    let mut shader_flags = 0;
     let mut function = None;
     let mut resources = 0;
     for id in md.named_nodes("dx.entryPoints")? {
@@ -77,6 +79,7 @@ fn entry(
         let mut props = md.properties(ir, props)?;
         if let Some(id) = props.remove(&0) {
             let flags = ir.bits(md.value(id)?)?;
+            shader_flags |= flags;
             // Optimization, resource and precision capabilities. Executable
             // types, access modes and every intrinsic are checked separately.
             let known = 3
@@ -139,6 +142,7 @@ fn entry(
     Ok((
         function.ok_or_else(|| invalid("missing DXIL definition"))?,
         resources,
+        shader_flags,
     ))
 }
 
@@ -167,6 +171,13 @@ fn resources(
     local: Option<&RootSignature>,
 ) -> Result<Bindings> {
     let mut plan = Plan::new(&[], None, 0)?;
+    for rs in [global, local].into_iter().flatten() {
+        for p in &rs.desc().parameters {
+            if let crate::RootParameterKind::DescriptorTable(ranges) = &p.kind {
+                arrays::check_table(ranges)?;
+            }
+        }
+    }
     let mut scopes = vec![];
     let mut symbols = BTreeMap::new();
     let used: BTreeSet<_> = ir
@@ -212,6 +223,9 @@ fn resources(
                 if r.register == u32::MAX || r.space == u32::MAX {
                     return Err(unsupported("unassigned library resource binding"));
                 }
+                if r.upper != r.register {
+                    return Err(unsupported("indexed library resource declaration"));
+                }
                 if !ids.insert((n, r.id))
                     || !slots.insert((n, r.space, r.register))
                     || symbols.insert(symbol, ir.resources.len()).is_some()
@@ -228,7 +242,7 @@ fn resources(
                         );
                     }
                 }
-                let [(scope, (binding, flags))] = found[..] else {
+                let [(scope, (binding, flags, Some(1)))] = found[..] else {
                     return Err(invalid(format!(
                         "{} global/local bindings for {class:?} register {} space {}",
                         found.len(),
@@ -247,7 +261,8 @@ fn resources(
                         "local textures or samplers require a view contract for GPU shader records",
                     ));
                 }
-                plan.access.push(ResourceAccess::single(&r, binding, flags));
+                plan.access
+                    .push(ResourceAccess::declared(&r, binding, flags, Some(1)));
                 ir.resources.push(r);
             }
         }
@@ -317,6 +332,7 @@ fn check_storage(
 
 pub(super) fn read(
     module: &stream::Block,
+    container: &crate::dxbc::Container<'_>,
     profile: ProgramInfo,
     f: &LibraryFunction,
     global: Option<&RootSignature>,
@@ -325,7 +341,7 @@ pub(super) fn read(
 ) -> Result<Checked> {
     let md = Metadata::parse(module)?;
     let mut reader = Import::library(module)?;
-    let (function, root) = entry(&md, &reader, profile, f)?;
+    let (function, root, flags) = entry(&md, &reader, profile, f)?;
     if reader.ir.globals.values().any(|g| g.initial.is_none()) {
         return Err(unsupported("threadgroup storage in ray stage"));
     }
@@ -359,7 +375,9 @@ pub(super) fn read(
         params.push(id);
     }
     reader.ir.entry = f.name.clone();
+    reader.ir.disable_optimizations = flags & 1 != 0;
     reader.body(body)?;
+    arrays::check_profile(&reader.ir, profile, container, flags)?;
     let Bindings {
         plan,
         local,

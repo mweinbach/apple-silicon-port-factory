@@ -15,7 +15,8 @@ struct ToPixel {
 ToPixel VS(float4 position : POSITION, uint vertex : SV_VertexID,
            float2 uv : DATA3, int tag : TAG, uint instance : SV_InstanceID) {
     ToPixel o;
-    o.position = position * params;
+    // Only x uses b0. The optional optimizer can narrow this four-word load.
+    o.position = float4(position.x * params.x, position.yzw);
     o.uv = o.perspectiveUV = uv;
     o.tag = tag;
     o.ids = uint2(vertex, instance);

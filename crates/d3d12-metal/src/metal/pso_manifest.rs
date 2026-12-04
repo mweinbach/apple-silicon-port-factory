@@ -278,10 +278,10 @@ pub struct PsoManifestWriter {
     /// Maps `RootSignature::hash()` (canonical O(1) hash) to its RTS0 blob `hash128`, avoiding
     /// repeated `to_rts0()` allocations on every PSO creation.
     rs_hash_cache: RwLock<HashMap<u128, u128>>,
-    /// Maps lazy `GraphicsPipeline` ICB PSO keys (`base_key`) to their ready-to-record
+    /// Maps lazy graphics and mesh ICB PSO keys (`base_key`) to their ready-to-record
     /// `with_icb: true` recipes (whose blobs were already persisted when the primary
-    /// graphics PSO was created), so first-demand `icb_pso()` calls can append the ICB
-    /// recipe in O(1) without retaining raw DXIL buffers on `GraphicsPipeline`.
+    /// PSO was created), so first-demand `icb_pso()` calls can append the ICB
+    /// recipe in O(1) without retaining raw DXIL buffers on the pipeline.
     pending_icb: Mutex<HashMap<u128, PsoRecipe>>,
 }
 
@@ -589,6 +589,10 @@ impl PsoManifestWriter {
     /// Record the `with_icb = true` variant of a previously registered lazy-ICB graphics
     /// pipeline when `GraphicsPipeline::icb_pso()` is demanded at runtime.
     pub fn record_graphics_icb_by_key(&self, icb_key: u128) -> Result<bool, String> {
+        self.record_pending_icb(icb_key)
+    }
+
+    fn record_pending_icb(&self, icb_key: u128) -> Result<bool, String> {
         let recipe = self.pending_icb.lock().unwrap().remove(&icb_key);
         let Some(recipe) = recipe else {
             return Ok(false);
@@ -614,6 +618,18 @@ impl PsoManifestWriter {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<bool, String> {
+        self.record_mesh_request(rs, d, with_icb, immut_opt, pso_opt_v2, None)
+    }
+
+    fn record_mesh_request(
+        &self,
+        rs: &RootSignature,
+        d: &MeshDesc,
+        with_icb: bool,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+        icb_key: Option<u128>,
+    ) -> Result<bool, String> {
         let rs_hash = self.resolve_rs_hash(rs);
         let as_hash = d.amplification.map(hash128);
         let ms_hash = hash128(d.mesh);
@@ -626,25 +642,28 @@ impl PsoManifestWriter {
         if let (Some(h), Some(b)) = (ps_hash, d.pixel) {
             blobs.push((h, b));
         }
-        self.record_recipe_with_blobs(
-            rs,
+        let mut recipe = PsoRecipe::Mesh {
             rs_hash,
-            PsoRecipe::Mesh {
-                rs_hash,
-                as_hash,
-                ms_hash,
-                ps_hash,
-                blend: blend_to_portable(d.blend),
-                sample_mask: d.sample_mask,
-                rtv_formats: d.rtv_formats.clone(),
-                dsv_format: d.dsv_format,
-                sample_count: d.sample_count,
-                with_icb,
-                immut_opt,
-                pso_opt_v2,
-            },
-            &blobs,
-        )
+            as_hash,
+            ms_hash,
+            ps_hash,
+            blend: blend_to_portable(d.blend),
+            sample_mask: d.sample_mask,
+            rtv_formats: d.rtv_formats.clone(),
+            dsv_format: d.dsv_format,
+            sample_count: d.sample_count,
+            with_icb,
+            immut_opt,
+            pso_opt_v2,
+        };
+        let recorded = self.record_recipe_with_blobs(rs, rs_hash, recipe.clone(), &blobs)?;
+        if let Some(key) = icb_key {
+            if let PsoRecipe::Mesh { with_icb, .. } = &mut recipe {
+                *with_icb = true;
+            }
+            self.pending_icb.lock().unwrap().insert(key, recipe);
+        }
+        Ok(recorded)
     }
 
     pub fn record_geometry(
@@ -849,22 +868,32 @@ pub(crate) fn note_graphics(
 }
 
 pub(crate) fn note_graphics_icb(icb_key: u128) {
+    note_lazy_icb(icb_key);
+}
+
+pub(crate) fn note_lazy_icb(icb_key: u128) {
     if is_prewarming() {
         return;
     }
     if let Some(w) = global_writer() {
-        if let Err(e) = w.record_graphics_icb_by_key(icb_key) {
-            log::warn!(target: "d3d", "pso manifest graphics ICB record failed: {e}");
+        if let Err(e) = w.record_pending_icb(icb_key) {
+            log::warn!(target: "d3d", "pso manifest ICB record failed: {e}");
         }
     }
 }
 
-pub(crate) fn note_mesh(rs: &RootSignature, d: &MeshDesc, immut_opt: bool, pso_opt_v2: bool) {
+pub(crate) fn note_mesh(
+    rs: &RootSignature,
+    d: &MeshDesc,
+    immut_opt: bool,
+    pso_opt_v2: bool,
+    icb_key: Option<u128>,
+) {
     if is_prewarming() {
         return;
     }
     if let Some(w) = global_writer() {
-        if let Err(e) = w.record_mesh(rs, d, immut_opt, pso_opt_v2) {
+        if let Err(e) = w.record_mesh_request(rs, d, false, immut_opt, pso_opt_v2, icb_key) {
             log::warn!(target: "d3d", "pso manifest mesh record failed: {e}");
         }
     }
@@ -1091,8 +1120,9 @@ fn unseen_pso_dirs_with_digests(
         // A logical digest alone cannot certify the current ray producer or
         // its specialized link. Only recheck ray entries on the warm fast path.
         let ray_links_covered = || m.entries.iter().all(|entry| match &entry.recipe {
-            PsoRecipe::Raytracing { state } => ray_link::expected_key(state, entry.key, |h| m.read_blob(h))
-                .is_ok_and(|key| cache.has_indexed_compute_key(key)),
+            PsoRecipe::Raytracing { state } => {
+                ray_link::warm_link_covered(cache, state, entry.key, |h| m.read_blob(h))
+            }
             _ => true,
         });
         if d != 0 && (!cache.is_manifest_prewarmed(d) || !ray_links_covered()) {
@@ -1409,8 +1439,8 @@ fn mark_manifests_prewarmed(cache: &PipelineCache, manifests: &[PsoManifest]) {
 /// - On a cold device (`cache.is_cold_device()`), returns `true` whenever `manifest_dirs` is
 ///   non-empty.
 /// - On an already populated device:
-///   - If every manifest's digest is already in `prewarmed_manifests.txt`, returns `false` in
-///     <1 ms with zero shader reads or Metal calls.
+///   - Known manifest digests can skip ordinary recipes. Ray links still check their exact
+///     shader dependencies and archive index, probing an unindexed archive without compilation.
 ///   - Otherwise inspects recipe coverage via pure-Rust key derivation against `cache`'s
 ///     verified archive indexes:
 ///     - If 0 recipes are missing, marks those manifest digests prewarmed and returns `false`.
@@ -1464,8 +1494,8 @@ pub fn warm_launch_prewarm_needed_in_cache(
 }
 
 /// Returns `Some(device_identity)` if manifests exist and prewarming or selective coverage repair
-/// should run for `(only_if_cold)`. Fast (<1 ms) for fully warm titles whose manifest digests are
-/// already recorded in `prewarmed_manifests.txt`, while inspecting unseen or changed writable and
+/// should run for `(only_if_cold)`. Uses recorded manifest digests and exact ray coverage for
+/// fully warm titles, while inspecting unseen or changed writable and
 /// bundled manifests on already populated devices so missing recipes are selectively repaired
 /// before gameplay without popping up a progress window when 0 recipes are missing.
 pub fn prewarm_needed(only_if_cold: bool) -> Option<String> {
@@ -1647,23 +1677,11 @@ fn replay_one_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
-            MeshPipeline::new_in_cache(
-                cache,
-                rs.clone(),
-                &md,
-                "prewarm_mesh",
-                *immut_opt,
-                *pso_opt_v2,
+            let pipeline = MeshPipeline::new_in_cache(
+                cache, rs, &md, "prewarm_mesh", *immut_opt, *pso_opt_v2,
             )?;
-            if *with_icb && *immut_opt {
-                MeshPipeline::new_in_cache(
-                    cache,
-                    rs,
-                    &md,
-                    "prewarm_mesh_icb",
-                    false,
-                    *pso_opt_v2,
-                )?;
+            if *with_icb {
+                pipeline.prewarm_icb_in_cache(cache)?;
             }
             Ok(())
         }),
@@ -2772,8 +2790,10 @@ mod tests {
                 dsv_format: 40,
                 sample_count: 1,
             };
-            assert!(w.record_mesh(&rs, &md, true, false).unwrap());
-            assert!(w.record_mesh_with_icb(&rs, &md, true, true, false).unwrap());
+            assert!(w.record_mesh_request(&rs, &md, false, true, false, Some(0x8888)).unwrap());
+            assert!(w.record_pending_icb(0x8888).unwrap());
+            assert!(!w.record_pending_icb(0x8888).unwrap());
+            assert!(!w.record_mesh_with_icb(&rs, &md, true, true, false).unwrap());
             assert!(w.record_geometry(&rs, &gd, b"DXBC-fake-geom", true, false).unwrap());
             assert!(
                 w.record_tessellation(&rs, &gd, b"DXBC-fake-hull", b"DXBC-fake-domain", Some(b"DXBC-fake-geom"), true, false)

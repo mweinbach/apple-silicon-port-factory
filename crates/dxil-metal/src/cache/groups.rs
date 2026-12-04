@@ -10,6 +10,8 @@ use crate::{translate_native, CompileRequest, CompiledShader, CompilerPolicy, Er
 use std::{cell::LazyCell, sync::Arc};
 
 mod ray;
+mod mesh;
+pub use mesh::MeshStages;
 
 type Pair = (Arc<CompiledShader>, Option<Arc<CompiledShader>>);
 

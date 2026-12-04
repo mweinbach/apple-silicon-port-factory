@@ -227,12 +227,12 @@ pub(super) fn check(
                 Ty::Handle,
                 &[if minor >= 6 { Ty::Handle } else { Ty::Other }],
             )?;
-            let handles = if minor >= 6 {
-                &mut plan.unannotated
+            let result = i.result.ok_or_else(|| invalid("void library handle"))?;
+            if minor >= 6 {
+                plan.selections.library(result, index);
             } else {
-                &mut plan.handles
-            };
-            handles.insert(i.result.unwrap(), index);
+                plan.handles.insert(result, index);
+            }
             RayOp::Handle
         }
         _ => call.system(op)?,

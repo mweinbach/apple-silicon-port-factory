@@ -26,7 +26,7 @@ pub struct LibraryInfo {
 
 impl LibraryInfo {
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        parse(bytes).map(|(info, _)| info)
+        parse(bytes).map(|(info, _, _)| info)
     }
 
     /// D3D accepts either spelling. Never resolve an overloaded short name
@@ -46,7 +46,7 @@ impl LibraryInfo {
     }
 }
 
-fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block)> {
+fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block, Container<'_>)> {
     let c = Container::parse(bytes).map_err(|e| invalid(e.to_string()))?;
     for tag in [
         dxbc::FOURCC_DXIL,
@@ -114,6 +114,7 @@ fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block)> {
             global_root,
         },
         module,
+        c,
     ))
 }
 

@@ -190,6 +190,7 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
     for (&id, base) in stage.params.iter().zip(["payload.data", "hit.attr"]) {
         writeln!(s, "  thread uint* pf_mem{id} = {base};").unwrap();
     }
+    super::super::memory::declarations(s, ir, &stage.plan.memory);
     common::body_with(s, ir, &stage.plan, done, |decl, text, i| {
         if i.result
             .is_some_and(|id| stage.plan.load_lanes.get(&id) == Some(&0))

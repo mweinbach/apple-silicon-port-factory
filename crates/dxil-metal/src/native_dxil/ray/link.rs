@@ -1,7 +1,7 @@
 //! Resolve all primary and hit-group exports as one compilation unit. The
 //! identifier layout is deterministic and can be rebuilt by a cache-only
 //! player without invoking Metal or translating any shader instructions.
-use super::{invalid, parse, stream, unsupported, LibraryInfo, Result};
+use super::{invalid, parse, unsupported, Result};
 use crate::{
     dxbc::ProgramKind::{self, *},
     hash::{hash128, KeyHasher},
@@ -226,7 +226,7 @@ fn embedded_root(desc: &RootSignatureDesc) -> Result<Arc<RootSignature>> {
 /// conversion or fallback is performed, including for generated dispatch code.
 pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
     let layout = p.layout()?;
-    let mut modules = BTreeMap::<&[u8], (LibraryInfo, stream::Block)>::new();
+    let mut modules = BTreeMap::new();
     let mut embedded = None;
     for r in &p.records {
         for (_, e) in r.program.stages() {
@@ -256,7 +256,7 @@ pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
         let slot = layout.identifiers[r.name][1];
         let mut attr_sizes = vec![];
         for (kind, e) in r.program.stages() {
-            let (info, module) = &modules[e.dxil];
+            let (info, module, container) = &modules[e.dxil];
             let function = info.resolve(e.entry)?;
             if function.kind != kind {
                 return Err(invalid(format!(
@@ -279,9 +279,16 @@ pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
             if matches!(kind, ClosestHit | AnyHit) {
                 attr_sizes.push(function.attribute_size);
             }
-            let stage =
-                super::import::read(module, info.profile, function, global, r.local_root, p)
-                    .map_err(|err| err.at(format!("record {:?} export {:?}", r.name, e.entry)))?;
+            let stage = super::import::read(
+                module,
+                container,
+                info.profile,
+                function,
+                global,
+                r.local_root,
+                p,
+            )
+            .map_err(|err| err.at(format!("record {:?} export {:?}", r.name, e.entry)))?;
             super::emit::stage(&mut bodies, slot, kind, &stage)
                 .map_err(|err| err.at(format!("record {:?} export {:?}", r.name, e.entry)))?;
             attr_sizes.extend(&stage.report_sizes);
