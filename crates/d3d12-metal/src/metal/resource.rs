@@ -1880,6 +1880,9 @@ fn validate_buffer_texture_view_args(
     if !is_texture_buffer_format_supported(dev, fmt, writable) {
         return Err(format!("unsupported texture-buffer format {fmt:?} (writable={writable})"));
     }
+    if swizzle.to_le_bytes().iter().any(|&channel| channel > 5) {
+        return Err(format!("invalid texture-buffer swizzle {swizzle:#x}"));
+    }
     if writable && swizzle != SWIZZLE_IDENTITY {
         return Err(format!("writable texture-buffer view cannot carry non-identity swizzle {swizzle:#x}"));
     }
