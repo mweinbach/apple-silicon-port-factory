@@ -71,6 +71,14 @@ pub(super) enum Op {
     },
     Cast(u32),
     Extract(u32),
+    Compare {
+        predicate: u32,
+        flags: u32,
+    },
+    /// Operands in condition, true, false order.
+    Select,
+    /// One predecessor per operand. All copies on an edge are parallel.
+    Phi(Vec<usize>),
     /// Opcode and declaration checked together against the intrinsic signature.
     Dx {
         opcode: u32,
@@ -86,9 +94,48 @@ pub(super) struct Inst {
     pub args: Vec<Id>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) enum Exit {
+    #[default]
+    Return,
+    Jump(usize),
+    Branch {
+        cond: Id,
+        yes: usize,
+        no: usize,
+    },
+    Switch {
+        selector: Id,
+        default: usize,
+        cases: Vec<(u32, usize)>,
+    },
+}
+
+impl Exit {
+    pub fn targets(&self) -> Vec<usize> {
+        match self {
+            Self::Return => vec![],
+            Self::Jump(to) => vec![*to],
+            Self::Branch { yes, no, .. } => vec![*yes, *no],
+            Self::Switch { default, cases, .. } => std::iter::once(*default)
+                .chain(cases.iter().map(|c| c.1))
+                .collect(),
+        }
+    }
+
+    pub fn operand(&self) -> Option<Id> {
+        match self {
+            Self::Branch { cond, .. } => Some(*cond),
+            Self::Switch { selector, .. } => Some(*selector),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Block {
     pub code: Vec<Inst>,
+    pub exit: Exit,
 }
 
 #[derive(Debug, Default)]
