@@ -69,6 +69,7 @@ def contributor(arm, key):
         for op, n in (("draws", int(not compute)), ("dispatches", int(compute)), ("icb", 0))
     }
     return dict(
+        contrib_id=1 if compute else 2,
         key=k,
         exclusive_dur_ms=1.5 if arm == "A" else 1.1,
         exclusive_excl_ms=1 if arm == "A" else 0.8,
@@ -338,6 +339,7 @@ class StudyTests(unittest.TestCase):
     def test_inspect_distinguishes_excluded_state_from_unmatched_work(self):
         doc = breakdown(0, "A")
         rows = doc["gpu_passes"]["by_contributor"]
+        rows[1]["exclusive_excl_ms"] = 0
         rows.extend({"key": {"portable_recipe_key": key}} for key in (RAY, None))
         self.save("mixed", encoded(doc))
         log = io.StringIO()
@@ -349,6 +351,10 @@ class StudyTests(unittest.TestCase):
             [(r["policy_key"], r["excluded_kind"]) for r in rows],
             [(CS, None), (GFX, None), (None, "raytracing"), (None, None)],
         )
+        self.assertIsNone(rows[0]["attribution_error"])
+        self.assertIn("non-overlap", rows[1]["attribution_error"])
+        self.assertEqual(rows[2]["attribution_error"], "excluded raytracing")
+        self.assertEqual(rows[3]["attribution_error"], "no matching recipe")
 
     def test_reject_incomplete_inventory_and_excluded_key_collisions(self):
         rows = self.mock_bridge("inventory")
@@ -534,7 +540,7 @@ class StudyTests(unittest.TestCase):
 
     def test_contradictory_sampled_work_or_queue(self):
         run = self.pairs[0][0]
-        sample = {"key": contributor("A", CS)["key"]}
+        sample = {"contrib_id": 1, "key": contributor("A", CS)["key"]}
         submit = {"queue": 1, "encoders": [{"contributors": [sample]}]}
 
         def include(doc):
@@ -543,9 +549,104 @@ class StudyTests(unittest.TestCase):
         self.edit(run, include)
         self.check("outside the metered Direct queue")
         submit["queue"] = 0
+        # A second creation can share the device key but fall outside the
+        # ranked rollup. Its missing time makes the group incomplete.
+        sample["contrib_id"] = 3
+        self.edit(run, include)
+        self.check("additional contributor")
+        sample["contrib_id"] = 1
         sample["key"]["device_key"] = GFX
         self.edit(run, include)
         self.check("inconsistent variant")
+
+    def test_local_id_cannot_hide_another_recipe_or_conflicting_build(self):
+        run = self.pairs[0][0]
+
+        def change(doc):
+            k = deepcopy(doc["gpu_passes"]["by_contributor"][0]["key"])
+            k["portable_recipe_key"] = RAY
+            doc["correlated_frames"] = [
+                dict(gpu_submits=[], pipeline_events=[dict(contrib_id=1, contributor=k)])
+            ]
+
+        self.edit(run, change)
+        self.check("inconsistent variant")
+        self.edit(run, lambda d: d.update(correlated_frames=[]))
+        self.edit(run, lambda d: d["gpu_passes"]["by_contributor"][0].update(contrib_id=2))
+        self.check("share a contributor ID")
+
+    def test_factory_join_cannot_override_scene_manifest_stages_or_window(self):
+        run = self.pairs[0][0]
+
+        def include(doc):
+            rows = []
+            for rollup in doc["gpu_passes"]["by_contributor"]:
+                k = rollup["key"]
+                compute = k["pso_kind"] == "compute"
+                original = dict(
+                    kind="compute" if compute else "graphics_icb",
+                    root_signature_hash=CS if compute else GFX,
+                    stage_hashes={"cs": CS} if compute else {"vs": CS, "ps": GFX},
+                )
+                rows.append(
+                    dict(
+                        rollup,
+                        **k,
+                        original=original,
+                        scene="target",
+                        frame=None,
+                        match_status="matched",
+                        device_key_known=True,
+                        timing_source="by_contributor",
+                        rollup_problem=None,
+                        compiled_stages=k["stages"],
+                        contributor_ids=[rollup["contrib_id"]],
+                        rollup_contributor_ids=[rollup["contrib_id"]],
+                        dispatches_per_frame=rollup["total_dispatches_per_frame"],
+                        conflicting_keys=[],
+                    )
+                )
+            doc["pso_join"] = dict(
+                schema_version=1,
+                scene="target",
+                scope="window",
+                frame=None,
+                target=doc["target"],
+                window=doc["window"],
+                limiter=doc["limiter"],
+                timing_resolution="encoder_boundary",
+                manifest=dict(content_digest=MANIFEST, unique_recipes=3, verified_blobs=4, ambiguous_keys=[]),
+                rows=rows,
+            )
+
+        self.edit(run, include)
+        self.check(write=False)
+        for change, reason in [
+            (lambda j: j.update(scene="held_out"), "joined scene differs"),
+            (lambda j: j["manifest"].update(content_digest="0" * 32), "joined manifest differs"),
+            (lambda j: j["manifest"].update(verified_blobs=0), "joined manifest counts"),
+            (lambda j: j["window"].update(frame_count=1), "joined window disagrees"),
+            (lambda j: j["rows"][0]["compiled_stages"].update(cs=GFX), "joined identity disagrees"),
+            (lambda j: j["rows"][0]["original"].update(root_signature_hash=GFX), "joined identity disagrees"),
+            (lambda j: j["rows"][0]["original"].update(kind="raytracing"), "joined identity disagrees"),
+            (lambda j: j["rows"][0].update(rollup_contributor_ids=[5]), "joined identity disagrees"),
+            (lambda j: j["rows"][0].update(dispatches_per_frame=9), "disagrees with rollup"),
+            (lambda j: j["rows"][0].update(exclusive_excl_ms=0), "disagrees with rollup"),
+            (lambda j: j["rows"][0].update(timing_source="partial_window"), "full-window contributor"),
+            (
+                lambda j: j["rows"][0].update(conflicting_keys=[dict(portable_recipe_key=CS.upper())]),
+                "conflicting contributor",
+            ),
+            (
+                lambda j: j["rows"][0].update(conflicting_keys=[dict(portable_recipe_key=RAY)]),
+                "conflicting contributor definitions on selected row",
+            ),
+            (lambda j: j["rows"].pop(), "missing from join"),
+        ]:
+            with self.subTest(reason):
+                self.edit(run, include)
+                self.edit(run, lambda doc: change(doc["pso_join"]))
+                self.check(reason)
 
     def test_same_device_for_different_arms_is_ambiguous(self):
         run = self.pairs[10][1]
