@@ -941,8 +941,9 @@ fn primitive_semantics() {
     ));
 }
 
-fn layered_strip() {
+fn layered_strip<const BYTES: usize>(format: u32) {
     let mut d = desc(1);
+    d.rtv_formats = vec![format];
     d.ps = Some(shader!("RoutedColor"));
     let rs = root();
     let p = Arc::new(
@@ -950,13 +951,21 @@ fn layered_strip() {
             .unwrap(),
     );
     assert!(p.gs_emu.as_ref().unwrap().gs.producer.is_native());
+    let dxil_metal::StageInfo::LinkedFragment { outputs, .. } =
+        p.ps.as_ref().unwrap().reflection.info
+    else {
+        panic!("routed fragment lost the pipeline export options");
+    };
+    let export = outputs.colors[0].unwrap();
+    assert_eq!(export.width as usize, BYTES);
+    assert_eq!(export.mask, (1 << BYTES) - 1);
     let vb = words(&[0, 0, 23, 0]);
     let args = words(&[1, 1, 0, 0]);
     let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
     for mode in 0..3 {
-        pixels(
+        pixels::<BYTES>(
             "leading layer, viewport and winding",
-            28,
+            format,
             2,
             |l| {
                 l.set_graphics_pipeline(p.clone());
@@ -997,7 +1006,7 @@ fn layered_strip() {
             |_, _| {},
             |x, y, layer| {
                 if !(2..10).contains(&(x % 16)) || !(2..8).contains(&y) {
-                    return CLEAR;
+                    return [0; BYTES];
                 }
                 let n = u32::from((2 * (x % 16) - 3) * 6 + (2 * y - 3) * 8 >= 96);
                 // Outside the array or the 16 viewport slots, rasterize at
@@ -1005,13 +1014,14 @@ fn layered_strip() {
                 // only its own primitive. The second triangle still completes.
                 let (slice, viewport, raw_layer, raw_view) = match mode {
                     1 => (0, 0, 5 + n, 21 - n),
-                    2 if n == 0 => return CLEAR,
+                    2 if n == 0 => return [0; BYTES],
                     _ => (n, 1 - n, n, 1 - n),
                 };
                 if layer != slice || x / 16 != viewport {
-                    return CLEAR;
+                    return [0; BYTES];
                 }
-                [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255]
+                let rgba = [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255];
+                std::array::from_fn(|i| rgba[i])
             },
         );
     }
@@ -1076,6 +1086,32 @@ fn legacy_instances(native: bool, combined: bool, format: u32) {
 }
 
 fn streams() {
+    // DXIL opcode 99 completes the first triangle, then cuts before the
+    // fourth vertex. An emit alone would fill the other half of this box.
+    // The SM5 fragment stage also exercises a link across the two importers.
+    let cyan = legacy::solid_cyan();
+    let mut d = desc(1);
+    d.ps = Some(&cyan);
+    render(
+        "DXIL emit then cut",
+        &d,
+        shader!("Combined"),
+        &[(4., 2., 0)],
+        |l| {
+            l.gfx.topology = topo::POINTLIST;
+            l.draw(1, 1, 0, 1).unwrap();
+        },
+        |x, y| {
+            if (4..20).contains(&x)
+                && (2..8).contains(&y)
+                && (2 * x - 7) * 6 + (2 * y - 3) * 16 < 192
+            {
+                [0, 255, 255, 255]
+            } else {
+                CLEAR
+            }
+        },
+    );
     render(
         "two restarted strips",
         &desc(1),
@@ -1175,6 +1211,8 @@ fn routing_preserves_the_group_pixel_options() {
     let mut native_options = ordinary(true);
     assert_eq!(reference_options.sample_mask, Some(5));
     assert_eq!(native_options.sample_mask, Some(5));
+    assert_eq!(reference_options.native_fragment, None);
+    assert_eq!(native_options.native_fragment.unwrap()[0].unwrap().mask, 15);
     native_options.geometry_tessellation_emulation = true;
     native_options.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
 
@@ -1271,8 +1309,8 @@ fn native_geometry() {
                 .inspect(true);
             let minimum = match policy.as_str() {
                 "msc" => 1,
-                "native" => 16,
-                "prefer-native" => 17,
+                "native" => 18,
+                "prefer-native" => 19,
                 _ => unreachable!(),
             };
             assert!(
@@ -1328,7 +1366,8 @@ fn native_geometry() {
         index_restarts();
         indirect();
         primitive_semantics();
-        layered_strip();
+        layered_strip::<4>(28); // RGBA8
+        layered_strip::<1>(61); // Same PS, R8 only
         adjacent_strips();
         stage_bindings(false);
         stage_bindings(true);

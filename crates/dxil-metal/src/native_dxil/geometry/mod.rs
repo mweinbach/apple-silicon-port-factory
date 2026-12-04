@@ -75,8 +75,13 @@ pub(super) fn route_fragment(
     let mut routed = false;
     for field in &mut interface.inputs {
         if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+            if field.interpolation != "flat" {
+                return Err(invalid(format!(
+                    "{} must use constant pixel interpolation",
+                    field.name
+                )));
+            }
             field.semantic = Semantic::Varying;
-            field.interpolation = "flat";
             routed = true;
         }
     }
