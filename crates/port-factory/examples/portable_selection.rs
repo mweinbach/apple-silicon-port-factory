@@ -28,10 +28,22 @@ fn main() -> Result<()> {
         .iter()
         .map(|e| (e.key, &e.recipe))
         .collect::<BTreeMap<_, _>>();
+    // Keep every recorded variant visible for review. Its primary group also
+    // exists when a capture contains only the later ICB variant.
+    let mut groups = BTreeMap::new();
+    for (&id, recipe) in &recipes {
+        if uses_dxbc_inputs(recipe) {
+            groups.insert(id, recipe.renderer_key());
+        }
+    }
     if mode == "--list" {
         ensure!(args.next().is_none(), "{usage}");
         for (id, recipe) in recipes {
-            println!("{id:032x}\t{}", recipe.kind_name());
+            let group = groups
+                .get(&id)
+                .map(|key| format!("{key:032x}"))
+                .unwrap_or_else(|| "-".to_owned());
+            println!("{id:032x}\t{}\t{group}", recipe.kind_name());
         }
         return Ok(());
     }
@@ -40,6 +52,7 @@ fn main() -> Result<()> {
         env::var_os("PORT_SHADER_SELECTION").is_none(),
         "unset PORT_SHADER_SELECTION to identify the unselected build"
     );
+    let selectable = groups.values().copied().collect::<BTreeSet<_>>();
     let mut approved = BTreeSet::new();
     for id in args {
         let raw = id.to_str().context("expected a UTF-8 recipe ID")?;
@@ -48,15 +61,24 @@ fn main() -> Result<()> {
             format!("{key:032x}") == raw,
             "expected 32 lowercase hex digits"
         );
-        let Some(recipe) = recipes.get(&key) else {
-            bail!("recipe {raw} is absent from this capture")
+        let group = if let Some(&group) = groups.get(&key) {
+            group
+        } else if let Some(recipe) = recipes.get(&key) {
+            bail!(
+                "{} stages have their own producer and need no approval",
+                recipe.kind_name()
+            )
+        } else {
+            ensure!(
+                selectable.contains(&key),
+                "recipe {raw} is absent from this capture"
+            );
+            key
         };
         ensure!(
-            uses_dxbc_inputs(recipe),
-            "{} stages have their own producer and need no approval",
-            recipe.kind_name()
+            approved.insert(group),
+            "duplicate approval for renderer group {group:032x} via {raw}"
         );
-        ensure!(approved.insert(key), "duplicate recipe {raw}");
     }
     let compiler = compiler_fingerprint(CompilerPolicy::PreferNative)?;
     println!("port-shader-selection-v1\ncompiler {compiler}");
