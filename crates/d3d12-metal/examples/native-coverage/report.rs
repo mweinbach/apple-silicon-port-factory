@@ -370,12 +370,19 @@ impl Report {
             .filter_map(|(&key, result)| result.as_ref().err().map(|e| (key, e.clone())))
             .collect();
         let verified_blobs = input.blobs.len() - blob_errors.len();
+        // A DXIL-only translation can run without consulting the toolchain.
+        // Still check the claimed target with the compiler's own parser.
+        let mut setup_errors = vec![];
+        if let Err(e) = dxil_metal::native::native_target() {
+            setup_errors.push(format!("invalid PORT_SHADER_TARGET ({e})"));
+        }
         Self {
             schema_version: 1,
             requested,
             build_recipes,
-            target: std::env::var("PORT_SHADER_TARGET")
-                .unwrap_or_else(|_| format!("macos-{}", dxil_metal::compiler::DEFAULT_MIN_MACOS)),
+            target: std::env::var_os("PORT_SHADER_TARGET")
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("macos-{}", dxil_metal::compiler::DEFAULT_MIN_MACOS)),
             gpu_family: format!("{:?}", dxil_metal::CompileOptions::default().min_gpu_family),
             native_compiler: None,
             mixed_compiler: None,
@@ -386,7 +393,7 @@ impl Report {
             coverage_complete: false,
             frame_error: input.frame_error.clone(),
             blob_errors,
-            setup_errors: vec![],
+            setup_errors,
             summary: Summary {
                 verified_blobs,
                 ..Default::default()

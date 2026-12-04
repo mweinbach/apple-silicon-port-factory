@@ -127,6 +127,74 @@ fn frame(r: &PsoRecipe) -> Vec<u8> {
     encode_framed_payload(&encode_recipe(r))
 }
 
+#[test]
+fn offline_cli_checks_the_reported_target_even_for_compute() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, process::Command};
+
+    // Isolate the compiler environment from other tests. No tool discovery,
+    // device, or inherited compiler selection is needed for these scans.
+    const CHILD: &str = "PORT_COVERAGE_CLI_TEST";
+    let Some(case) = std::env::var_os(CHILD) else {
+        for (case, target) in [
+            ("valid", OsString::from("ios-26.0")),
+            ("invalid", "unknown-platform".into()),
+            ("encoding", OsString::from_vec(vec![0xff])),
+        ] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::offline_cli_checks_the_reported_target_even_for_compute",
+                ])
+                .env(CHILD, case)
+                .env("PORT_SHADER_TARGET", target)
+                .env("PORT_SHADER_BACKEND", "cache-only")
+                .env("PATH", "/nonexistent")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        return;
+    };
+    let c = Capture::new();
+    let recipe = c.compute(false);
+    c.write(&[frame(&recipe)]);
+    let valid = case == "valid";
+    let mut json = vec![];
+    let code = crate::cli::run_with(
+        vec!["--json".into(), c.0.join(RECORDS_FILE).into_os_string()],
+        &mut json,
+    )
+    .unwrap();
+    assert_eq!(code, if valid { 0 } else { 4 });
+    let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["inventory_complete"], true);
+    assert_eq!(report["coverage_complete"], valid);
+    assert_eq!(report["setup_errors"].as_array().unwrap().is_empty(), valid);
+    assert_eq!(
+        report["target"],
+        std::env::var_os("PORT_SHADER_TARGET")
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    let row = &report["recipes"][0];
+    assert_eq!(row["policy_key"], policy_key(&recipe).unwrap().to_string());
+    assert_eq!(row["translation"], "passed");
+    for phase in ["metallib", "linked_pso", "dispatch"] {
+        assert_eq!(row[phase], "not_run");
+    }
+    for mode in ["--metallib", "--pso", "--mixed-fingerprint"] {
+        let err = crate::cli::run_with(
+            vec![mode.into(), c.0.clone().into_os_string()],
+            std::io::sink(),
+        )
+        .unwrap_err();
+        assert!(err.contains("cache-only"));
+    }
+}
+
 fn graphics(lazy_icb: bool, with_icb: bool) -> PsoRecipe {
     PsoRecipe::Graphics {
         rs_hash: 1,
