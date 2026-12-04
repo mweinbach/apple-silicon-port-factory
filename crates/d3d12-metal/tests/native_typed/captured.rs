@@ -57,13 +57,43 @@ pub(super) fn pipelines(dir: &Path) {
     assert!(built > 0, "no supported typed compute recipes in manifest");
 }
 
+fn records_view(r: &Resource, pad: usize, bytes: usize) -> Entry {
+    assert_eq!((pad % 4, bytes % 4), (0, 0));
+    let mut d = [0u8; 40];
+    d[4..8].copy_from_slice(&1u32.to_le_bytes()); // BUFFER, unknown format
+    d[8..16].copy_from_slice(&((pad / 4) as u64).to_le_bytes());
+    d[16..20].copy_from_slice(&u32::try_from(bytes / 4).unwrap().to_le_bytes());
+    d[20..24].copy_from_slice(&4u32.to_le_bytes());
+    slot(views::uav_entry(Some(r), Some(&d)).unwrap())
+}
+
+// Atomic reservations may arrive in any wave order. Only the explicitly
+// specified record interval may be permuted. Count, duplicates, untouched
+// elements on both sides and allocation guards are still checked exactly.
+fn sort_records(data: &mut [u8], interval: &str) {
+    let mut bounds = interval
+        .split_whitespace()
+        .map(|s| s.parse::<usize>().unwrap());
+    let first = bounds.next().unwrap();
+    let count = bounds.next().unwrap();
+    assert!(bounds.next().is_none());
+    let start = first.checked_mul(4).unwrap();
+    let end = first.checked_add(count).unwrap().checked_mul(4).unwrap();
+    let window = &mut data[start..end];
+    let mut records: Vec<[u8; 4]> = window
+        .chunks_exact(4)
+        .map(|w| w.try_into().unwrap())
+        .collect();
+    records.sort_unstable();
+    window.copy_from_slice(records.as_flattened());
+}
+
 // The caller has inspected this particular program and supplied inputs for
 // one group. Keep these dispatches separate from the bulk compile survey.
 pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
     let read = |file: &str| fs::read(dir.join(file)).unwrap();
     let dxil = read("shader.dxil");
     let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&read("root.bin")).unwrap());
-    let expected = read("expected.bin");
     let p = ComputePipeline::new(rs.clone(), &dxil, "typed buffer vector").unwrap();
     assert_eq!(p.shader.producer, producer);
     let access = bindings(&p, &dxil);
@@ -103,20 +133,32 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
     list.compute_root.set_root_signature(rs.clone()).unwrap();
 
     let mut keep = vec![];
-    let mut output = None;
-    let mut classes = std::collections::HashSet::new();
+    let mut outputs = vec![];
+    let mut inputs = std::collections::HashSet::new();
     for a in &access {
         assert_eq!(a.count, Some(1), "single descriptor required");
         assert!(a.index_value.is_none(), "dynamic vector binding");
-        assert!(classes.insert(a.class), "one binding per class");
         let (name, pad) = match (a.class, a.kind) {
             (DescriptorRangeType::Cbv, ResourceKind::ConstantBuffer { .. }) => ("cbv", 0),
             (DescriptorRangeType::Srv, ResourceKind::TypedBuffer { .. }) => ("srv", 16),
             (DescriptorRangeType::Uav, ResourceKind::TypedBuffer { .. }) => ("uav", 16),
+            (DescriptorRangeType::Uav, ResourceKind::Structured { stride: 4 }) => ("records", 16),
             _ => panic!("unsupported vector binding {a:?}"),
         };
-        let initial = read(&format!("{name}.bin"));
+        let file = if name == "cbv" && !dir.join("cbv.bin").exists() {
+            format!("cbv-{}-{}.bin", a.space, a.register)
+        } else {
+            format!("{name}.bin")
+        };
+        let initial = read(&file);
+        assert!(
+            inputs.insert(file),
+            "each vector binding needs its own input"
+        );
         assert!(!initial.is_empty());
+        if let ResourceKind::ConstantBuffer { bytes } = a.kind {
+            assert!(initial.len() >= bytes as usize && initial.len() % 256 == 0);
+        }
         let len = initial.len() + 2 * pad;
         let mut r = buffer(len);
         bytes(&mut r, 0, len).fill(GUARD);
@@ -136,11 +178,9 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
             }
             Binding::Table { offset, index } => {
                 let entry = if name == "cbv" {
-                    assert_eq!(len % 256, 0);
-                    Entry::buffer(
-                        r.gpu_va,
-                        dxil_metal::runtime::buffer_metadata(len as u64, 0, false),
-                    )
+                    slot(views::cbv_entry(r.gpu_va, len.try_into().unwrap()))
+                } else if name == "records" {
+                    records_view(&r, pad, initial.len())
                 } else {
                     let dxgi = fs::read_to_string(dir.join(format!("{name}.dxgi")))
                         .unwrap()
@@ -181,28 +221,45 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
             }
             _ => panic!("unsupported vector binding {a:?}"),
         }
-        if name == "uav" {
+        if a.class == DescriptorRangeType::Uav {
+            let expected = read(if name == "uav" {
+                "expected.bin"
+            } else {
+                "expected-records.bin"
+            });
             assert_eq!(initial.len(), expected.len());
-            output = Some(r);
+            outputs.push((name, r, expected));
         } else {
             keep.push(r);
         }
     }
-    let mut out = output.expect("one typed output");
+    assert!(inputs.contains("uav.bin"), "one typed output required");
+    let unordered = dir.join("unordered.txt");
+    assert!(!unordered.exists() || inputs.contains("records.bin"));
     descriptor::bump_desc_heap_gen();
     list.dispatch(1, 1, 1).unwrap();
     list.close().unwrap();
     q.submit(&[&list.cb]);
     q.wait_idle();
     alloc.reset();
-    let data = bytes(&mut out, 0, expected.len() + 32);
-    assert_eq!(&data[..16], &[GUARD; 16]);
-    assert_eq!(&data[16..16 + expected.len()], expected);
-    assert_eq!(&data[16 + expected.len()..], &[GUARD; 16]);
+    let mut result = vec![];
+    for (name, mut out, mut expected) in outputs {
+        let data = bytes(&mut out, 0, expected.len() + 32);
+        assert_eq!(&data[..16], &[GUARD; 16]);
+        assert_eq!(&data[16 + expected.len()..], &[GUARD; 16]);
+        let mut actual = data[16..16 + expected.len()].to_vec();
+        if name == "records" && unordered.exists() {
+            let interval = fs::read_to_string(&unordered).unwrap();
+            sort_records(&mut actual, &interval);
+            sort_records(&mut expected, &interval);
+        }
+        assert_eq!(actual, expected, "{name} in {}", dir.display());
+        result.extend(actual);
+    }
     eprintln!(
         "Checked {} bytes for {} with {producer:?}",
-        expected.len(),
+        result.len(),
         dir.display()
     );
-    data.to_vec()
+    result
 }

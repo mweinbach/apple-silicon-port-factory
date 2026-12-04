@@ -114,6 +114,15 @@ fn bytes(r: &mut Resource, offset: usize, len: usize) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(r.cpu_ptr().unwrap().add(offset), len) }
 }
 
+fn slot(e: views::Entry) -> Entry {
+    let word = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+    Entry {
+        gpu_va: word(0),
+        texture_view_id: word(8),
+        metadata: word(16),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct View {
     dxgi: u32,
@@ -161,12 +170,7 @@ impl View {
             d[8..12].copy_from_slice(&(0x1000 | self.map).to_le_bytes());
             views::srv_entry(Some(r), Some(&d)).unwrap()
         };
-        let word = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
-        Entry {
-            gpu_va: word(0),
-            texture_view_id: word(8),
-            metadata: word(16),
-        }
+        slot(e)
     }
 }
 
