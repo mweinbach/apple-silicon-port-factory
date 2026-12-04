@@ -48,6 +48,8 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
   - **Direct3D 12**: Metal 4 backend with DXR 1.1 ray tracing, mesh shaders, geometry shader
     emulation, GPU indirect command buffers, and native `MTL4FXSpatialScaler` /
     `MTL4FXTemporalScaler` MetalFX upscaling.
+  - **[Direct3D 10 and 10.1](docs/D3D10.md)** route supported programmable draws through the
+    same renderer while preserving guest interfaces and state.
   - **Direct3D 11.0 / 11.1** supports immediate and deferred contexts and feeds original
     SM 4/5 bytecode to the shared compiler.
   - **Vulkan**: Dynamic `libMoltenVK.dylib` bridge translating `VK_KHR_win32_surface` to

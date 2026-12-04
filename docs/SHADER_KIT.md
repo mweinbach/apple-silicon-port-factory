@@ -18,6 +18,7 @@ record failures. A successful compile alone says little about a frame.
 | Input | How to use it | Current boundary |
 | --- | --- | --- |
 | D3D8/9 shader model 1–3 tokens | [Capture and reopen a pair](SM13_ARTIFACTS.md) with native compilation enabled | Checked token programs, layouts and draw states. A sealed draw needs the pair record as well as both libraries. |
+| D3D10 and 10.1 | [Use ordinary D3D10 entry points](D3D10.md). The shim owns a private D3D11 device and forwards the original program. | Supported draws link on demand. The D3D10 feature level and guest interfaces remain separate. |
 | D3D11 FXC shader model 4/5 | [Use the original DXBC](design/D3D11_NATIVE_DXBC.md) with the generated root signature | The native importer reads tokens directly. The compatibility path uses DXILConv and Metal Shader Converter (MSC). |
 | D3D12 DXIL and FXC | [Compute](../crates/dxil-metal/src/native_dxil/README.md) and [graphics](../crates/d3d12-metal/NATIVE_GRAPHICS.md) through the ordinary device and command lists | Preserve roots, layouts, topology, render targets, masks and specialization. Advanced stages have separate checks below. |
 | Windows Vulkan | [Process guest SPIR-V](VULKAN_SHADERS.md) with `PORT_VULKAN_SHADER_MODE=spirv` or `mixed-msl`. Append `-required` to reject unsupported batches. | Default passthrough. The MSL route covers compute and selected fragments. Vertex uses SPIR-V. MoltenVK still implements the device, resource binding, synchronization and presentation. |
@@ -88,7 +89,8 @@ its producer decision with the base draw and still need a separate device key.
   can narrow to a slot when a checked expression uses initialized inline root
   constants. An indirect patch to those words disables that proof. Arbitrary
   GPU values cannot be justified by scanning a small heap.
-* [Typed buffers](design/NATIVE_DXIL_TYPED_BUFFERS.md),
+* [Gather offsets](../crates/dxil-metal/src/native_dxil/texture/GATHER.md) and
+  [typed buffers](design/NATIVE_DXIL_TYPED_BUFFERS.md),
   [memory ordering](../crates/dxil-metal/NATIVE_DXIL_MEMORY.md),
   [waves](design/NATIVE_DXIL_WAVES.md) and
   [control flow](design/NATIVE_DXIL_CONVERGENCE.md) have independent checks.
