@@ -141,7 +141,7 @@ fn rayquery_vertex_and_pixel() {
     )
     .unwrap();
     list.close().unwrap();
-    queue.submit(&[&list.cb]);
+    queue.try_submit(&[&list.cb]).unwrap();
     queue.wait_idle();
     for y in 0..4 {
         for x in 0..4 {

@@ -1,6 +1,6 @@
 //! Differential test for all DXR 1.1 inline query operations. Use the D3D
 //! command list for AS construction, descriptor binding and compute dispatch.
-use super::{bytes_of, mk_buf, pipeline, ready};
+use super::{bytes_of, mk_buf, pipeline, ready, ComputePipeline};
 use d3d12_metal::metal::{
     cmdlist::{CommandAllocator, CommandList},
     descriptor::{bump_desc_heap_range, heap_kind, DescriptorHeap, RESOURCE_DESCRIPTOR_SIZE},
@@ -605,7 +605,7 @@ fn rayquery_state_and_transforms() {
         outputs.push((table_va != 0, root_va != 0, result));
     }
     list.close().unwrap();
-    q.submit(&[&list.cb]);
+    q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     for (table, root, buf) in outputs {
         let out = unsafe { std::slice::from_raw_parts(buf.cpu_ptr().unwrap().cast::<Row>(), rows) };
@@ -629,14 +629,15 @@ fn rayquery_nonuniform_scenes() {
     let mut keep = vec![];
     let near = single_triangle(&mut list, &mut keep, 0., 91, 37);
     let far = single_triangle(&mut list, &mut keep, 2., 13, 12);
-    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 8, true, "indexed scenes").unwrap();
+    // Keep the static table disjoint from the volatile direct range.
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 14, true, "indexed scenes").unwrap();
     for i in 0..heap.count as usize {
         write_scene(
             &heap,
             i,
             match i {
-                5 => near.gpu_va,
-                7 => far.gpu_va,
+                5 | 11 => near.gpu_va,
+                7 | 13 => far.gpu_va,
                 _ => 0,
             },
         );
@@ -671,7 +672,7 @@ fn rayquery_nonuniform_scenes() {
         list.compute_root.set_descriptor(0, result.gpu_va).unwrap();
         if !direct {
             list.compute_root
-                .set_table(1, heap.gpu_base + 3 * u64::from(RESOURCE_DESCRIPTOR_SIZE))
+                .set_table(1, heap.gpu_base + 9 * u64::from(RESOURCE_DESCRIPTOR_SIZE))
                 .unwrap();
         }
         list.set_compute_pipeline(p);
@@ -679,7 +680,31 @@ fn rayquery_nonuniform_scenes() {
         outputs.push((name, result));
     }
     list.close().unwrap();
-    queue.submit(&[&list.cb]);
+    if dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native {
+        // The direct heap is volatile. Replacing its final possible scene
+        // after Close must reject the entire batch, including the earlier
+        // table dispatch. Repairing the descriptor permits the same list.
+        let ordinary = mk_buf(&[0; 256]);
+        write_scene(&heap, 7, ordinary.gpu_va);
+        let error = queue.try_submit(&[&list.cb]).unwrap_err();
+        assert!(
+            error.contains("slot 7") && error.contains("no live top-level"),
+            "{error}"
+        );
+        assert_eq!(
+            unsafe {
+                outputs[0]
+                    .1
+                    .cpu_ptr()
+                    .unwrap()
+                    .cast::<Row>()
+                    .read_unaligned()
+            },
+            UNWRITTEN
+        );
+        write_scene(&heap, 7, far.gpu_va);
+    }
+    queue.try_submit(&[&list.cb]).unwrap();
     queue.wait_idle();
     let expected = [[1, 91, 37, f(1.)], [0, 0, 0, f(8.)], [1, 13, 12, f(3.)]];
     for (name, buf) in outputs {
@@ -688,5 +713,41 @@ fn rayquery_nonuniform_scenes() {
             assert_eq!(out[i], expected[i % 3], "{name} lane {i}");
         }
         assert_eq!(out[16], UNWRITTEN);
+    }
+}
+
+/// A real, resident BLAS is still the wrong type for either TLAS binding.
+pub(super) fn reject_blas(
+    queue: &Queue,
+    p: &Arc<ComputePipeline>,
+    blas: u64,
+    scene: u64,
+    rays: u64,
+) {
+    for (table, root) in [(blas, scene), (scene, blas)] {
+        let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "invalid scene").unwrap();
+        write_scene(&heap, 0, table);
+        let out = mk_buf(bytes_of(&[UNWRITTEN; 16]));
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.set_descriptor_heaps(heap.gpu_base, 0);
+        list.set_compute_pipeline(p.clone());
+        list.compute_root.set_root_signature(p.rs.clone()).unwrap();
+        list.compute_root.set_table(0, heap.gpu_base).unwrap();
+        list.compute_root.set_descriptor(1, root).unwrap();
+        list.compute_root.set_descriptor(2, out.gpu_va).unwrap();
+        list.compute_root
+            .set_constants(3, 0, &[0, 0, 255, 0])
+            .unwrap();
+        list.compute_root.set_descriptor(4, rays).unwrap();
+        list.dispatch(1, 1, 1).unwrap();
+        list.close().unwrap();
+        let error = queue.try_submit(&[&list.cb]).unwrap_err();
+        assert!(error.contains("no live top-level"), "{error}");
+        assert_eq!(
+            unsafe { out.cpu_ptr().unwrap().cast::<Row>().read_unaligned() },
+            UNWRITTEN
+        );
     }
 }

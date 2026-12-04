@@ -637,7 +637,7 @@ fn rayquery_via_command_list() {
     list.barrier();
 
     list.set_descriptor_heaps(heap.gpu_base, 0);
-    list.set_compute_pipeline(p);
+    list.set_compute_pipeline(p.clone());
     list.compute_root.set_root_signature(rs).unwrap();
     list.compute_root.set_table(0, heap.gpu_base).unwrap();
     list.compute_root.set_descriptor(1, clone_res.gpu_va).unwrap();
@@ -647,7 +647,7 @@ fn rayquery_via_command_list() {
     list.dispatch(1, 1, 1).unwrap();
     list.close().unwrap();
 
-    q.submit(&[&list.cb]);
+    q.try_submit(&[&list.cb]).expect("submit inline query");
     q.wait_idle();
     alloc.reset();
 
@@ -655,6 +655,9 @@ fn rayquery_via_command_list() {
     assert_eq!(pb_val, result_size(2));
     let out = unsafe { std::slice::from_raw_parts(out_res.cpu_ptr().unwrap() as *const [u32; 4], 16) };
     check(out, 0xFF, false, "CommandList AS build + clone + SRV dispatch");
+    if p.shader.producer == ShaderProducer::NativeDxil {
+        state::reject_blas(&q, &p, blas_res.gpu_va, clone_res.gpu_va, rays_res.gpu_va);
+    }
 
     // Dropping the buffer resources evicts their registry entries automatically.
     let clone_va = clone_res.gpu_va;
