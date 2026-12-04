@@ -58,6 +58,10 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Resu
         slot.class == Class::Srv
             && matches!(ty, MTLTextureType::Type2D | MTLTextureType::Type2DArray)
             && ((fmt == storage && v.swizzle == resource::SWIZZLE_IDENTITY)
+                || (storage == MTLPixelFormat::Depth32Float
+                    && fmt == storage
+                    && ty == MTLTextureType::Type2D
+                    && v.swizzle == crate::metal::views::R32_DEPTH_SWIZZLE)
                 || (storage == MTLPixelFormat::Depth32Float_Stencil8 && fmt == MTLPixelFormat::X32_Stencil8))
     } else {
         !info.is_depth_stencil()

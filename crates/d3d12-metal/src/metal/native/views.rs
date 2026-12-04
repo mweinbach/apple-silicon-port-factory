@@ -5,7 +5,7 @@ use crate::{
     format::{self, Num},
     metal::{
         resource::{MtlTexture, Resource},
-        views::{Entry, SamplerDesc},
+        views::{Entry, SamplerDesc, R32_DEPTH_SWIZZLE},
     },
     types::resource_flags,
 };
@@ -51,6 +51,7 @@ pub(super) enum View {
         ty: Texture,
         dxgi: u32,
         depth: bool,
+        ordinary_depth: bool,
         whole_packed_uav: bool,
         mips: (u32, u32),
         slices: (u32, u32),
@@ -151,6 +152,7 @@ pub(in crate::metal) fn note_texture(
     fmt: MTLPixelFormat,
     mips: (u32, u32),
     slices: (u32, u32),
+    swizzle: u32,
 ) {
     let Some(reg) = &r.native else { return };
     let fact = (|| {
@@ -262,6 +264,13 @@ pub(in crate::metal) fn note_texture(
             ty,
             dxgi,
             depth,
+            // The exact retained source has this swizzle before the pool
+            // copy. A bare D32, including a comparison-only view, cannot
+            // supply the missing R32 channels to ordinary vector fetches.
+            ordinary_depth: depth
+                && ty == Texture::Type2D
+                && t.textureType() == Texture::Type2D
+                && swizzle == R32_DEPTH_SWIZZLE,
             // The extra read/write evidence covers only a whole, ordinary
             // 2D RG11B10 allocation. A reinterpreted or partial view needs
             // separate evidence even if its final pixel format matches.

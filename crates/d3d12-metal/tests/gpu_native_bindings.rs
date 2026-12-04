@@ -37,6 +37,8 @@ mod comparison;
 mod gather;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
+#[path = "gpu_native_bindings/ordinary_depth.rs"]
+mod ordinary_depth;
 #[path = "gpu_native_bindings/packed.rs"]
 mod packed;
 #[path = "gpu_native_bindings/root_words.rs"]
@@ -81,6 +83,7 @@ fn native_descriptor_submission() {
         atomics::run(&q);
         comparison::run(&q, false);
         comparison::run(&q, true);
+        ordinary_depth::run(&q);
         gather::draw(&q);
         texture1d::run(&q);
         if env::var_os("PORT_TEST_UAV_MANIFEST").is_some() {
