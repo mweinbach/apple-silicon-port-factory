@@ -5,7 +5,7 @@ use super::{invalid, parse, unsupported, Result};
 use crate::{
     dxbc::ProgramKind::{self, *},
     hash::{hash128, KeyHasher},
-    native_dxil::ResourceAccess,
+    native_dxil::{Optimization, Passes, ResourceAccess},
     root_signature::{flags, RootSignature, RootSignatureDesc},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -101,6 +101,8 @@ pub struct Stage {
     pub attribute_bytes: u32,
     pub global: Vec<ResourceAccess>,
     pub local: Vec<ResourceAccess>,
+    /// Checked changes in this entry, with original DXIL positions.
+    pub optimizations: Vec<Optimization>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +227,11 @@ fn embedded_root(desc: &RootSignatureDesc) -> Result<Arc<RootSignature>> {
 /// Translate all linked stages from their original DXIL. No reference
 /// conversion or fallback is performed, including for generated dispatch code.
 pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
+    translate_with_passes(p, Passes::default())
+}
+
+/// Passes::NONE provides a checked baseline with the same dispatch ABI.
+pub fn translate_with_passes(p: &Pipeline<'_>, passes: Passes) -> Result<Translation> {
     let layout = p.layout()?;
     let mut modules = BTreeMap::new();
     let mut embedded = None;
@@ -287,6 +294,7 @@ pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
                 global,
                 r.local_root,
                 p,
+                passes,
             )
             .map_err(|err| err.at(format!("record {:?} export {:?}", r.name, e.entry)))?;
             super::emit::stage(&mut bodies, slot, kind, &stage)
@@ -300,6 +308,7 @@ pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
                 attribute_bytes: function.attribute_size,
                 global: vec![],
                 local: vec![],
+                optimizations: stage.optimizations,
             };
             for (access, local) in stage.plan.access.into_iter().zip(stage.local) {
                 if local {
