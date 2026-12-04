@@ -523,5 +523,6 @@ pub(super) fn import(
     metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     reader.body(module.one(FUNCTION_BLOCK)?)?;
+    super::ray_query::check_profile(&reader.ir, profile, c)?;
     Ok(reader.ir)
 }
