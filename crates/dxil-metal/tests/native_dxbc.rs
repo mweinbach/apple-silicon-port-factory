@@ -157,7 +157,11 @@ fn rejects_truncation_bad_flow_registers_and_unsupported_operands() {
     let e = run(&shader(0x50050, &[], &[], &[0x010040be, 0x0100003e]), None).unwrap_err();
     assert!(e.is_unsupported());
     assert!(e.to_string().contains("word 2 (opcode 0xbe)"));
-    for profile in [0x50051, 0x20050, 0x30050, 0x40050] {
+    // A bare geometry return lacks the required primitive, topology and vertex
+    // limit declarations. The supported geometry importer must reject it as malformed.
+    let gs = run(&shader(0x20050, &[], &[], &[0x0100003e]), None).unwrap_err();
+    assert!(!gs.is_unsupported(), "{gs}");
+    for profile in [0x50051, 0x30050, 0x40050] {
         assert!(run(&shader(profile, &[], &[], &[0x0100003e]), None).unwrap_err().is_unsupported());
     }
 }
