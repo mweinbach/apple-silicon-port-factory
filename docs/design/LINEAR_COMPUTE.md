@@ -149,7 +149,8 @@ When running the full renderer library suite with an isolated home, point
 ```sh
 export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
 export PORT_SHADER_CACHE="$PWD/out/linear/shaders" PORT_PSO_CACHE="$PWD/out/linear/pso"
-export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
+export PORT_SHADER_CACHE_FALLBACK=0
+unset PORT_PSO_MANIFEST_FALLBACK PORT_SHADER_MANIFEST_FALLBACK
 export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0 MTL_DEBUG_LAYER=1
 export PORT_SHADER_LINEAR=1 PORT_SHADER_BACKEND=inprocess
 cargo test -p dxil-metal --no-default-features --lib --target aarch64-apple-darwin -- linear:: --test-threads=1

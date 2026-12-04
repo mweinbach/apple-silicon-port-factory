@@ -4954,6 +4954,7 @@ mod tests {
         ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay"]),
         // pso-prewarm passes a verified inventory root, an optional writable
         // cache base, or a destination for legacy reflection to its runner.
+        ("PORT_PRECOMPILED_IOS_STAGE_REPLAY", Internal, &["d3d12-metal", "port-factory"]),
         ("PORT_PRECOMPILED_REPLAY_ROOT", Internal, &["port-factory", "port-loader"]),
         ("PORT_PRECOMPILED_REPLAY_CACHE", Internal, &["port-factory", "port-loader"]),
         ("PORT_PRECOMPILED_EXPORT_REFLECTION", Internal, &["dxil-metal", "port-factory", "port-loader"]),
@@ -5002,6 +5003,8 @@ mod tests {
         ("PORT_TEST_SPIRV_VAL", TestInput, &["dxil-metal"]),
         ("PORT_TEST_STRICT_TYPED_MSC", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_STRICT_WARP", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_TESS_COLOR_EXPECT", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_TESS_COLOR_RECORD", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_TESS_DEPTH", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_TESS_DEPTH_DUMP", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_TESS_IOS", TestInput, &["dxil-metal"]),
@@ -5026,6 +5029,7 @@ mod tests {
         ("PF_MEASURE_TEST", TestChild, &["d3d12-replay"]),
         ("PORT_COVERAGE_SETUP_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_COVERAGE_TEST_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_COVERAGE_CLI_TEST", TestChild, &["d3d12-metal"]),
         ("PORT_DXR_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_SM13_TEST_BASE", TestChild, &["d3d12-metal"]),
         ("PORT_SM13_TEST_PHASE", TestChild, &["d3d12-metal"]),
@@ -5039,6 +5043,8 @@ mod tests {
         ("PORT_TEST_RAY_SELECTION_ROOT", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_RECORDED_GRAPHICS_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_SELECTION_MODE", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_ROOT_RESET_NS", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_OPENGL_WRONG_TARGET", TestChild, &["dxil-metal"]),
         ("PORT_TEST_SELECTION_ROOT", TestChild, &["dxil-metal"]),
         ("PORT_TEST_SM13_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_SPIRV_REPLAY_KEY", TestChild, &["dxil-metal"]),
