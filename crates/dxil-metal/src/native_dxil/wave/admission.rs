@@ -4,7 +4,7 @@
 use super::super::{dxbc, invalid, ir::*, metadata::Metadata, stream, unsupported, Result};
 use std::collections::BTreeMap;
 
-const WIDTH: u32 = 32;
+pub(super) const WIDTH: u32 = 32;
 const UNRESTRICTED: (u32, u32) = (0, u32::MAX);
 pub(in super::super) const SHADER_FLAG: u64 = 1 << 19;
 pub(in super::super) const FEATURE: u64 = 1 << 14;
@@ -116,7 +116,8 @@ pub(in super::super) fn check_module(
             )));
         }
     }
-    if let Some(i) = super::first(ir) {
+    // IsHelperLane is a pixel query and does not require SFI0 WaveOps.
+    if let Some((i, _)) = super::calls(ir).find(|(_, op)| *op != 221) {
         if c.part(dxbc::FOURCC_SFI0).is_some() && c.feature_flags() & FEATURE == 0 {
             return Err(invalid("SFI0 omits WaveOps").at(i.loc));
         }

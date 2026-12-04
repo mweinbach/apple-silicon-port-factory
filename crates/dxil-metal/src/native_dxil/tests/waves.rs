@@ -217,3 +217,71 @@ fn check_quad_and_partition_immediates() {
         assert!(!e.is_unsupported() && e.to_string().contains(why), "{e}");
     }
 }
+
+#[test]
+fn pixel_waves_and_helper_contracts() {
+    let opts = CompileOptions::default();
+    let pixel = include_bytes!("../fixtures/pixel_waves.dxil");
+    let t = translate(&CompileRequest::new(pixel, None, &opts)).unwrap();
+    assert!(t.msl.contains("if (!simd_is_helper_thread())"));
+    assert!(t.msl.contains("quad_shuffle"));
+    let helper = include_bytes!("../fixtures/helper.dxil");
+    let t = translate(&CompileRequest::new(helper, None, &opts)).unwrap();
+    assert!(t.msl.contains("simd_is_helper_thread()"));
+    let include = include_bytes!("../fixtures/include_helpers.dxil");
+    let e = translate(&CompileRequest::new(include, None, &opts)).unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("WaveOpsIncludeHelperLanes"),
+        "{e}"
+    );
+}
+
+#[test]
+fn decline_unproven_float_equality_and_vertex_waves() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for (bytes, why) in [
+        (
+            &include_bytes!("../fixtures/equal.dxil")[..],
+            "floating wave equality",
+        ),
+        (
+            include_bytes!("../fixtures/match.dxil"),
+            "floating WaveMatch",
+        ),
+        (
+            include_bytes!("../fixtures/vertex_wave.dxil"),
+            "wave semantics for Vertex",
+        ),
+    ] {
+        let e = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap_err();
+        assert!(e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
+fn compile_waves_for_both_platforms() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for dxil in [
+            WAVES,
+            SPATIAL,
+            LINEAR,
+            PARTIAL,
+            PARTITIONS,
+            include_bytes!("../fixtures/pixel_waves.dxil"),
+            include_bytes!("../fixtures/helper.dxil"),
+        ] {
+            let t = translate(&CompileRequest::new(dxil, Some(&rs), &opts)).unwrap();
+            let lib = tools
+                .compile(&t.msl)
+                .unwrap_or_else(|e| panic!("{target:?} {}: {e}", t.source_entry));
+            assert!(lib.starts_with(b"MTLB"));
+        }
+    }
+}

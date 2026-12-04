@@ -112,6 +112,9 @@ impl Interface {
                 args.push(declaration.into());
             }
         }
+        if let Some(params) = super::super::wave::parameters(ir).strip_prefix(", ") {
+            args.push(params.into());
+        }
         let result = if self.outputs.is_empty() {
             "void"
         } else {

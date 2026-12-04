@@ -2,6 +2,8 @@ use super::super::waves::{wave_root, LINEAR, PARTIAL, PARTITIONS, SPATIAL, WAVES
 use super::*;
 use std::collections::BTreeMap;
 
+mod pixel;
+
 const GUARD: u32 = 0xcdcd_cdcd;
 
 fn dispatch(

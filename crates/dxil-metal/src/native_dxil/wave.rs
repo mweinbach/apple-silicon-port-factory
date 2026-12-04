@@ -15,15 +15,18 @@ pub(super) fn is_opcode(op: u32) -> bool {
     matches!(op, 110..=123 | 135..=136 | 165..=167 | 221..=222)
 }
 
-fn first(ir: &Shader) -> Option<&Inst> {
+fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
     ir.blocks
         .iter()
         .flat_map(|b| &b.code)
-        .find(|i| matches!(i.op, Op::Dx { opcode, .. } if is_opcode(opcode)))
+        .filter_map(|i| match i.op {
+            Op::Dx { opcode, .. } if is_opcode(opcode) => Some((i, opcode)),
+            _ => None,
+        })
 }
 
 pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
-    if let Some(i) = first(ir) {
+    if let Some((i, _)) = calls(ir).next() {
         return Err(unsupported("wave or quad operation needs structured control flow").at(i.loc));
     }
     Ok(())
@@ -34,7 +37,7 @@ pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
 pub(super) fn parameters(ir: &Shader) -> &'static str {
     if quad::uses_native(ir) && quad::remap(ir) {
         ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]], uint pf_q_lane [[thread_index_in_quadgroup]]"
-    } else if first(ir).is_some() {
+    } else if calls(ir).any(|(_, op)| op != 221) {
         ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]]"
     } else {
         ""
@@ -75,7 +78,7 @@ pub(super) fn check(
         .wave
         .profile
         .ok_or_else(|| unsupported("missing wave stage context"))?;
-    if profile.kind != ProgramKind::Compute {
+    if !matches!(profile.kind, ProgramKind::Compute | ProgramKind::Pixel) {
         return Err(unsupported(format!(
             "wave semantics for {:?}",
             profile.kind
@@ -132,6 +135,14 @@ pub(super) fn check(
             }
             signature("waveActiveBit.i32", UINT, &[UINT, BYTE])?;
             immediate(ir, a[1], 2, "wave bit kind")?;
+        }
+        221 => {
+            if profile.kind != ProgramKind::Pixel || profile.minor < 6 {
+                return Err(invalid(
+                    "IsHelperLane needs a pixel shader of SM 6.6 or newer",
+                ));
+            }
+            signature("isHelperLane.i1", BOOL, &[])?;
         }
         122 | 123 | 222 => quad::check(ir, i, op, profile, signature)?,
         165..=167 => {
@@ -202,7 +213,22 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
     let t = ir.ty(id)?;
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
-    writeln!(s, "  {{ // {} wave", i.loc).unwrap();
+    // Default DXIL excludes helper lanes at each wave site, including
+    // those demoted by an earlier discard. The first-lane query is false
+    // on helpers. Other collective results there are undefined. Keep lane
+    // queries and quad operations available to all participating helpers.
+    let masked = ir
+        .wave
+        .profile
+        .is_some_and(|p| p.kind == ProgramKind::Pixel)
+        && !matches!(op, 111 | 112 | 122 | 123 | 221 | 222);
+    let guard = if masked {
+        writeln!(s, "  v{id} = {}(0);", super::emit::msl_type(t)?).unwrap();
+        "if (!simd_is_helper_thread()) "
+    } else {
+        ""
+    };
+    writeln!(s, "  {guard}{{ // {} wave", i.loc).unwrap();
     let expr = match op {
         110 => "simd_is_first()".into(),
         111 => "pf_lane".into(),
@@ -261,6 +287,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
         }
         135 => format!("simd_sum(uint({}))", v(0)?),
         136 => format!("simd_prefix_exclusive_sum(uint({}))", v(0)?),
+        221 => "simd_is_helper_thread()".into(),
         122 | 123 | 222 => quad::expression(s, ir, i, op)?,
         165..=167 => partition::expression(s, ir, i, op)?,
         _ => return Err(unsupported("wave emission")),
