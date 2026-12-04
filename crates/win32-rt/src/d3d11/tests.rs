@@ -3787,13 +3787,58 @@ fn sm5_geometry_shader_emulation_draw_on_metal() {
         ps_set(ctx, ps, std::ptr::null(), 0);
         draw_fn(ctx, 1, 0);
 
-        copy_res(ctx, stg, rt);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
-        assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut mapped), S_OK);
-        // Solid cyan (0, 255, 255, 255) = 0xFFFF_FF00 in RGBA8_UNORM.
-        let px0 = std::ptr::read_unaligned(mapped.pData as *const u32);
-        assert_eq!(px0, 0xFFFF_FF00, "GS-emitted fullscreen triangle must render cyan, got {px0:#010x}");
-        unmap_fn(ctx, stg, 0);
+        let check = |label: &str, expected: u32| {
+            copy_res(ctx, stg, rt);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
+            assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut mapped), S_OK);
+            for y in 0..8 {
+                for x in 0..8 {
+                    let off = y * mapped.RowPitch as usize + x * 4;
+                    let px = mapped.pData.cast::<u8>().add(off).cast::<u32>().read_unaligned();
+                    assert_eq!(px, expected, "{label} pixel ({x},{y})");
+                }
+            }
+            unmap_fn(ctx, stg, 0);
+        };
+        const CYAN: u32 = 0xFFFF_FF00;
+        check("direct geometry", CYAN);
+
+        if native {
+            let draw: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(vtbl_slot(ctx, 40));
+            let indexed: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(vtbl_slot(ctx, 39));
+            let bind_ib: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) =
+                std::mem::transmute(vtbl_slot(ctx, 19));
+            let make = |data: &[u32], bind, misc| {
+                let size = std::mem::size_of_val(data) as u32;
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: size, Usage: usage::DEFAULT, BindFlags: bind, MiscFlags: misc,
+                    ..Default::default()
+                };
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: data.as_ptr().cast(), SysMemPitch: size, SysMemSlicePitch: size,
+                };
+                let mut b = std::ptr::null_mut();
+                assert_eq!(create_buf(dev, &desc, &init, &mut b), S_OK);
+                b
+            };
+            // In a D3D11 point list the R16 cut suppresses the GS entirely.
+            // The next indexed command selects the real point after that cut.
+            let ib = make(&[0x0000_ffff], bind_flag::INDEX_BUFFER, 0);
+            let args = make(&[1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0], 0, misc_flag::DRAWINDIRECT_ARGS);
+            clear_rtv(ctx, rtv, &black);
+            draw(ctx, args, 0);
+            check("indirect geometry", CYAN);
+            bind_ib(ctx, ib, 57, 0);
+            clear_rtv(ctx, rtv, &black);
+            indexed(ctx, args, 16);
+            check("indirect restart", 0);
+            indexed(ctx, args, 36);
+            check("indirect indexed geometry", CYAN);
+            com_release(args);
+            com_release(ib);
+        }
 
         com_release(rs);
         com_release(il);
