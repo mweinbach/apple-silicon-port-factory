@@ -1,5 +1,5 @@
 //! DXIL groups four consecutive wave lanes into a quad. SM 6.6 adds a
-//! spatial mapping for compute. Assign the *logical* invocation coordinates
+//! spatial mapping for group stages. Assign the *logical* invocation coordinates
 //! at entry, so every ID, memory access and branch observes the same mapping.
 //! Merely shuffling row-major neighbors can cross a Metal SIMD boundary.
 use super::super::dxbc::ProgramInfo;
@@ -10,7 +10,7 @@ fn is_quad(op: u32) -> bool {
 }
 
 pub(super) fn uses_native(ir: &Shader) -> bool {
-    // Pixel quads are rasterizer-defined. For a partial compute wave only
+    // Pixel quads are rasterizer-defined. For a partial group wave only
     // quad-only shaders are admitted, so Metal can assign the quad indices.
     ir.wave
         .profile
@@ -35,7 +35,7 @@ pub(super) fn remap(ir: &Shader) -> bool {
         || (ir
             .wave
             .profile
-            .is_some_and(|p| p.kind == ProgramKind::Compute && p.minor >= 6)
+            .is_some_and(|p| group_stage(p.kind) && p.minor >= 6)
             && has_layout(ir)
             && calls(ir).next().is_some())
 }
@@ -47,14 +47,14 @@ pub(in super::super) fn check_layout(ir: &Shader) -> Result<()> {
     if profile.kind == ProgramKind::Pixel || !remap(ir) {
         return Ok(());
     }
-    if profile.kind != ProgramKind::Compute {
-        return Err(unsupported("quad layout outside compute or pixel"));
+    if !group_stage(profile.kind) {
+        return Err(unsupported("quad layout outside group or pixel stages"));
     }
     let [x, y, z] = ir.threads;
     if x * y * z % 4 != 0 || (profile.minor >= 6 && !has_layout(ir)) {
         return Err(unsupported(format!(
-            "unproven compute quad layout {:?}",
-            ir.threads
+            "unproven {:?} quad layout {:?}",
+            profile.kind, ir.threads
         )));
     }
     if uses_native(ir) && calls(ir).any(|(_, op)| op != 112 && !is_quad(op)) {

@@ -53,6 +53,19 @@ addition to `wave::parameters`. Verifiers call `wave::check_layout` after
 checking individual instructions. The layout check applies to lane-index
 implementations of neighbor reads too.
 
+## Mesh and amplification integration
+
+The wave module accepts SM 6.5+ mesh and amplification profiles. This alone
+does not implement either stage. Their entry readers must call `wave::entry`,
+supply the actual `ir.threads` and run `wave::check_module`. Their wrappers
+supply `group`, append both compute and wave parameter strings, emit the ID
+mapping before any use of group-local coordinates and reuse the checked
+body. They must check `ComputeWaveRequirement` separately on each native
+stage, using the final render pipeline's `meshThreadExecutionWidth` and
+`objectThreadExecutionWidth` respectively. This includes cache hits. The
+group hook unit test checks only the shared contract. Stage support and draw
+validation depend on the corresponding wrapper.
+
 ## Pixel helpers
 
 Pixel entries use native raster quads. Lane and width come from the Metal

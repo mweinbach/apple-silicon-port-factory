@@ -15,6 +15,13 @@ pub(super) fn is_opcode(op: u32) -> bool {
     matches!(op, 110..=123 | 135..=136 | 165..=167 | 221..=222)
 }
 
+fn group_stage(kind: ProgramKind) -> bool {
+    matches!(
+        kind,
+        ProgramKind::Compute | ProgramKind::Mesh | ProgramKind::Amplification
+    )
+}
+
 fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
     ir.blocks
         .iter()
@@ -78,7 +85,10 @@ pub(super) fn check(
         .wave
         .profile
         .ok_or_else(|| unsupported("missing wave stage context"))?;
-    if !matches!(profile.kind, ProgramKind::Compute | ProgramKind::Pixel) {
+    if matches!(profile.kind, ProgramKind::Mesh | ProgramKind::Amplification) && profile.minor < 5 {
+        return Err(invalid("mesh and amplification waves require SM 6.5"));
+    }
+    if !group_stage(profile.kind) && profile.kind != ProgramKind::Pixel {
         return Err(unsupported(format!(
             "wave semantics for {:?}",
             profile.kind
@@ -294,4 +304,56 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
     };
     writeln!(s, "    v{id} = {expr};\n  }}").unwrap();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The stage owners provide the entry metadata, group dimensions, wrapper
+    // and final PSO check. Exercise the shared contract in isolation, including
+    // a lane-index-only shader that can observe the SM 6.6 quad ordering.
+    #[test]
+    fn mesh_and_amplification_wave_hooks() {
+        for kind in [ProgramKind::Mesh, ProgramKind::Amplification] {
+            let mut ir = Shader::default();
+            ir.wave.profile = Some(super::super::dxbc::ProgramInfo {
+                kind,
+                major: 6,
+                minor: 6,
+                dxil_version: 0x106,
+            });
+            ir.threads = [8, 4, 1];
+            ir.blocks.push(Block::default());
+            ir.blocks[0].code.push(Inst {
+                loc: Location {
+                    block: 0,
+                    instruction: 0,
+                },
+                result: Some(0),
+                op: Op::Dx {
+                    opcode: 111,
+                    callee: 1,
+                },
+                args: vec![],
+            });
+            let i = &ir.blocks[0].code[0];
+            check(&ir, i, 111, |name, ret, args| {
+                assert_eq!(name, "waveGetLaneIndex");
+                assert_eq!(ret, UINT);
+                assert!(args.is_empty());
+                Ok(())
+            })
+            .unwrap();
+            assert!(check(&ir, i, 221, |_, _, _| Ok(())).is_err());
+            check_layout(&ir).unwrap();
+            assert!(parameters(&ir).contains("thread_index_in_simdgroup"));
+            assert!(compute_parameters(&ir).contains("simdgroup_index_in_threadgroup"));
+            let mut ids = String::new();
+            compute_ids(&mut ids, &ir).unwrap();
+            assert!(ids.contains("pf_q_lane") && ids.contains("uint local_index"));
+            ir.threads = [6, 2, 1];
+            assert!(check_layout(&ir).unwrap_err().is_unsupported());
+        }
+    }
 }
