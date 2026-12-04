@@ -143,3 +143,24 @@ pub(super) fn conditionally_defined_outputs() {
         }
     }
 }
+
+#[test]
+pub(super) fn authored_primitive_ids_reach_the_pixel_stage() {
+    if !native_ready() {
+        return;
+    }
+    let m = signed(include_bytes!("../fixtures/mesh_id.ms.dxil"));
+    let p = signed(include_bytes!("../fixtures/mesh_id.ps.dxil"));
+    let pipeline = MeshPipeline::new(root_signature(), &desc(None, &m, &p), "primitive IDs").unwrap();
+    check_producers(&pipeline);
+    // The shared diagonal is the upper triangle's left edge. Each output
+    // byte comes from the original 32-bit ID written by that primitive.
+    for (i, pixel) in render(&pipeline, 1, 0, 0).iter().enumerate() {
+        let id: u32 = if i % SIZE < i / SIZE {
+            0x7856_3412
+        } else {
+            0xf1a5_bc8d
+        };
+        assert_eq!(*pixel, id.to_le_bytes(), "primitive ID at pixel {i}");
+    }
+}

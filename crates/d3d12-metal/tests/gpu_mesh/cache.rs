@@ -16,6 +16,7 @@ fn native_mesh_cache_round_trip() {
         grid::dynamic_signature_rows_on_lines_and_uniform_early_exit();
         grid::waves_in_both_group_stages();
         grid::conditionally_defined_outputs();
+        grid::authored_primitive_ids_reach_the_pixel_stage();
         bindings::closed_list_checks_every_stage_before_each_submission();
         let stats = pipe.stats();
         if pipe.backend() == BackendKind::CacheOnly {
