@@ -191,6 +191,9 @@ impl ResourceAccess {
         let high = slot.metadata >> 32;
         let ok = match self.kind {
             ResourceKind::TypedBuffer { component } => {
+                if self.atomic {
+                    return super::typed_buffer::atomic::check(self, component, slot);
+                }
                 return super::typed_buffer::check_descriptor(self.class, component, slot);
             }
             // The D3D result VA is 256-byte aligned. Zero is a null TLAS

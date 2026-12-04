@@ -560,7 +560,7 @@ fn typed_buffer_offset_overhang_swizzle_and_empty_work_on_gpu() {
     assert_eq!(va, uav_buf.gpu_va + 12);
     if aligned(MTLPixelFormat::R32Uint, 12) {
         assert_ne!(id, 0);
-        assert_eq!(meta, buffer_metadata(52, 0, true));
+        assert_eq!(meta, dxil_metal::runtime::buffer_metadata_word_uav(52, false));
     } else {
         assert_eq!(id, 0);
         assert_eq!(meta, buffer_metadata_sw(52, SwTypedFormat::R32Uint, DEFAULT_SWIZZLE));
@@ -569,7 +569,7 @@ fn typed_buffer_offset_overhang_swizzle_and_empty_work_on_gpu() {
     // Only hand a native descriptor to this direct MSL kernel.
     let e_uav = views::uav_entry(Some(&uav_buf), Some(&make_buf_uav(42, 0, 100, 0, 0))).unwrap();
     assert_ne!(entry_words(&e_uav)[1], 0);
-    assert_eq!(entry_words(&e_uav)[2], buffer_metadata(64, 0, true));
+    assert_eq!(entry_words(&e_uav)[2], dxil_metal::runtime::buffer_metadata_word_uav(64, false));
     let uav_heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "sem_uav_heap").unwrap();
     unsafe {
         std::ptr::copy_nonoverlapping(e_uav.as_ptr(), uav_heap.cpu_base as *mut u8, 24);
@@ -694,6 +694,8 @@ fn advertised_typed_buffer_formats_create_exact_views() {
                     assert_eq!(va, buf.gpu_va + first * bytes);
                     let expected = if id == 0 {
                         buffer_metadata_sw(size, codec, DEFAULT_SWIZZLE)
+                    } else if kind == "UAV" && matches!(f.dxgi, 42 | 43) {
+                        dxil_metal::runtime::buffer_metadata_word_uav(size, f.dxgi == 43)
                     } else {
                         buffer_metadata(size, 0, true)
                     };

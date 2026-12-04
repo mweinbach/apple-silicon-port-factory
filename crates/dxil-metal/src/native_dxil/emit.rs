@@ -296,7 +296,9 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             opcode: op @ (68 | 69 | 72),
             ..
         } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
-            return super::typed_buffer::emit(s, ir, i, op, resource(0));
+            let r = resource(0);
+            let atomic = super::memory::atomic::may_alias(plan, r);
+            return super::typed_buffer::emit(s, ir, i, op, r, atomic);
         }
         Op::Dx {
             opcode: 59 | 68 | 69 | 139 | 140,
