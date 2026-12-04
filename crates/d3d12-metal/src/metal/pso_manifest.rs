@@ -85,7 +85,8 @@ fn blend_to_portable(b: BlendDesc) -> PortableBlendDesc {
     }
 }
 
-fn blend_from_portable(b: PortableBlendDesc) -> BlendDesc {
+/// Reconstruct the renderer blend description for offline inspection or replay.
+pub fn blend_from_portable(b: PortableBlendDesc) -> BlendDesc {
     let mut rts = [RenderTargetBlendDesc::default(); 8];
     for (dst, src) in rts.iter_mut().zip(b.render_target.iter()) {
         *dst = RenderTargetBlendDesc {
