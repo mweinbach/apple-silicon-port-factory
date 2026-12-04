@@ -51,6 +51,9 @@ impl Program {
     pub fn outputs(&self) -> &[SignatureElement] {
         &self.p.outputs
     }
+    pub fn optimizations(&self) -> super::Optimizations {
+        self.p.optimizations
+    }
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
     }

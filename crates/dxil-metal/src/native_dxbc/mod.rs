@@ -8,6 +8,7 @@ mod emit;
 mod ir;
 mod memory;
 mod operand;
+mod optimize;
 pub mod registers;
 mod resource_msl;
 mod signature;
@@ -15,6 +16,7 @@ mod stage;
 mod tokens;
 mod typed;
 
+pub use optimize::Optimizations;
 pub use signature::{validate_pair, SignatureElement};
 
 use crate::{
@@ -83,6 +85,7 @@ pub struct Binding {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Translation {
     pub msl: String,
+    pub optimizations: Optimizations,
     /// Use function_name to select the Metal entry. json is empty because
     /// native reflection cannot be passed to MSC's stage-in synthesizer.
     pub reflection: ShaderReflection,
@@ -141,6 +144,9 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     use crate::ShaderStage;
     let container = tokens::container(req.dxil)?;
     let (stage, words) = tokens::program(&container, req.expected_stage)?;
+    if !matches!(req.entry_point, None | Some("main")) {
+        return Err(Error::Invalid("legacy bytecode has one implicit entry (main)".into()));
+    }
     if (register_body && !matches!(stage, ShaderStage::Vertex | ShaderStage::Geometry))
         || (!register_body && !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment))
     {
@@ -150,9 +156,9 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
             if register_body { "register body" } else { "standalone MSL" }
         )));
     }
-    if !matches!(req.entry_point, None | Some("main")) {
-        return Err(Error::Invalid("legacy bytecode has one implicit entry (main)".into()));
-    }
+    // Diagnose broken bytecode before considering a compatibility path for
+    // options the native stage wrapper cannot represent.
+    let mut p = ir::Program::decode(stage, &container, &words)?;
     let opts = req.options;
     if req.local_root_signature.is_some() || opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
         return Err(Error::Unsupported("local roots and ray tracing".into()));
@@ -173,7 +179,6 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
             opts.compatibility_flags, opts.validation_flags
         )));
     }
-    let p = ir::Program::decode(stage, &container, &words)?;
     let embedded = if !opts.ignore_embedded_root_signature {
         container
             .part(crate::dxbc::FOURCC_RTS0)
@@ -202,5 +207,6 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
         None
     };
     let bindings = p.bindings(req.root_signature.or(embedded.as_deref()))?;
+    p.optimizations = optimize::run(&mut p)?;
     Ok((p, bindings))
 }
