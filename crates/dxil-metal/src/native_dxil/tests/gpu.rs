@@ -16,6 +16,7 @@ mod tessellation;
 mod atomics;
 mod memory_cases;
 mod storage;
+mod subgroup_captures;
 mod unsigned64;
 mod waves;
 
