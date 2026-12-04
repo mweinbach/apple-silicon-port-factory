@@ -5,6 +5,8 @@ cd "$(dirname "$0")"
 "${DXC_COMPILE:?}" patch.hlsl line.hs.dxil hs_6_6 HS -validator-version 1.6
 "$DXC_COMPILE" patch.hlsl point.hs.dxil hs_6_6 HS -validator-version 1.6 -DPOINTS
 "$DXC_COMPILE" patch.hlsl line.ds.dxil ds_6_6 DS -validator-version 1.6
+"$DXC_COMPILE" patch.hlsl line.ps.dxil ps_6_6 PSPatch -validator-version 1.6
+"$DXC_COMPILE" patch.hlsl patch.gs.dxil gs_6_6 GSPatch -validator-version 1.6
 for stage in vs hs ds ps; do
     entry=$(printf '%s' "$stage" | tr '[:lower:]' '[:upper:]')
     "$DXC_COMPILE" layer.hlsl "layer.$stage.dxil" "${stage}_6_6" "$entry" -validator-version 1.6

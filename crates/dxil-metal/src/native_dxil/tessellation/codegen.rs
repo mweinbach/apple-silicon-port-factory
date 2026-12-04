@@ -215,9 +215,11 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
     fn raster(&self, s: &mut String, width: u32, topology: &str) -> Result<()> {
         let vertex = format!("PFTessVertex{width}");
         writeln!(s, "struct {vertex} {{").unwrap();
+        // All generated primitives inherit the input patch ID. Use the same
+        // Metal primitive attribute as explicit geometry shader outputs.
         let mut unpack = String::new();
-        let mut primitive = String::new();
-        let mut leading = String::new();
+        let mut primitive = String::from("  uint patchID [[primitive_id]];\n");
+        let mut leading = String::from("route.patchID = payload.patchID;\n");
         for f in &self.output {
             let (component, ty) = match f.component {
                 4 => (Component::Int, "int"),
@@ -277,18 +279,13 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
         s.push_str("};\n");
         // D3D takes both routing indices from the leading vertex. The
         // tessellator preserves it when changing triangle winding.
-        let route = if primitive.is_empty() {
-            "void".to_string()
-        } else {
-            let ty = format!("PFTessRoute{width}");
-            writeln!(s, "struct {ty} {{\n{primitive}}};").unwrap();
-            writeln!(
-                unpack,
-                "if (i == 0) {{ {ty} route;\n{leading}output.set_primitive(lane, route); }}"
-            )
-            .unwrap();
-            ty
-        };
+        let route = format!("PFTessRoute{width}");
+        writeln!(s, "struct {route} {{\n{primitive}}};").unwrap();
+        writeln!(
+            unpack,
+            "if (i == 0) {{ {route} route;\n{leading}output.set_primitive(lane, route); }}"
+        )
+        .unwrap();
         s.push_str(
             &include_str!("mesh.metal")
                 .replace("PF_ENTRY", mesh_entry(width)?)

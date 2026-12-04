@@ -43,3 +43,29 @@ Raster DS(Patch p, float2 uv : SV_DomainLocation, OutputPatch<CP, 3> cp, uint pa
                      p.edges[patch & 1] * 0.125 + 0.125 * p.tag + uv.y, 1);
     return v;
 }
+
+[RootSignature(ROOT)]
+float4 PSPatch(Raster v, uint patch : SV_PrimitiveID) : SV_Target {
+    return float4(0.25 + 0.5 * patch, v.color.gba);
+}
+
+// Transform the patch ID before rasterization. Split each triangle into
+// two vertically scaled copies so both GS instances contribute to readback.
+struct Routed {
+    float4 pos : SV_Position;
+    float4 color : COLOR0;
+    uint primitive : SV_PrimitiveID;
+};
+[RootSignature(ROOT)]
+[instance(2)] [maxvertexcount(3)]
+void GSPatch(triangle Raster v[3], uint patch : SV_PrimitiveID,
+             uint copy : SV_GSInstanceID, inout TriangleStream<Routed> stream) {
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        Routed r;
+        r.pos = v[i].pos;
+        r.pos.y = r.pos.y * 0.5 + 0.5 - copy;
+        r.color = float4(0, copy, v[i].color.b, 1);
+        r.primitive = 1 - patch;
+        stream.Append(r);
+    }
+}

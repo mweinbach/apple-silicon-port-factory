@@ -14,6 +14,8 @@ const GS: &[u8] = include_bytes!("../../d3d12-metal/tests/fixtures/tess_swizzle.
 const LINE_HS: &[u8] = include_bytes!("fixtures/tessellation/line.hs.dxil");
 const POINT_HS: &[u8] = include_bytes!("fixtures/tessellation/point.hs.dxil");
 const LINE_DS: &[u8] = include_bytes!("fixtures/tessellation/line.ds.dxil");
+const PATCH_PS: &[u8] = include_bytes!("fixtures/tessellation/line.ps.dxil");
+const PATCH_GS: &[u8] = include_bytes!("fixtures/tessellation/patch.gs.dxil");
 const LAYER_VS: &[u8] = include_bytes!("fixtures/tessellation/layer.vs.dxil");
 const LAYER_HS: &[u8] = include_bytes!("fixtures/tessellation/layer.hs.dxil");
 const LAYER_DS: &[u8] = include_bytes!("fixtures/tessellation/layer.ds.dxil");
@@ -217,6 +219,33 @@ fn separate_heap_selections_and_profile_checks() {
 }
 
 #[test]
+fn original_patch_or_explicit_geometry_primitive_id() {
+    assert!(translate(PATCH_PS)
+        .unwrap()
+        .msl
+        .contains("[[primitive_id]]"));
+    assert!(translate(LINE_DS)
+        .unwrap()
+        .msl
+        .contains("patchID [[primitive_id]]"));
+    assert!(translate(PATCH_GS)
+        .unwrap()
+        .msl
+        .contains("[[primitive_id]]"));
+    tess::check_link(VS, LINE_HS, LINE_DS, None, Some(PATCH_PS)).unwrap();
+    tess::check_link(VS, HS, DS, Some(PATCH_GS), Some(PATCH_PS)).unwrap();
+    let e = tess::check_link(VS, HS, DS, Some(GS), Some(PATCH_PS)).unwrap_err();
+    assert!(e.to_string().contains("explicit GS output"), "{e}");
+    let wrong = replace_word(PATCH_PS, *b"ISG1", 8 + 2 * 32 + 16, 3);
+    assert!(matches!(
+        tess::check_link(VS, HS, DS, None, Some(&wrong)),
+        Err(native_dxil::Error::Invalid(_))
+    ));
+    let wrong = replace_word(PATCH_GS, *b"OSG1", 8 + 2 * 32 + 20, 3);
+    assert!(tess::check_link(VS, HS, DS, Some(&wrong), Some(PATCH_PS)).is_err());
+}
+
+#[test]
 #[ignore = "requires the Apple Metal compiler"]
 fn original_stage_libraries() {
     use spirv_metal::{MetalTarget, MetalToolchain};
@@ -228,7 +257,7 @@ fn original_stage_libraries() {
     let tools = MetalToolchain::discover(target).unwrap();
     for bytes in [
         VS, HS, DS, QUAD_HS, QUAD_DS, LINE_HS, POINT_HS, LINE_DS, GS, LAYER_VS, LAYER_HS, LAYER_DS,
-        LAYER_PS,
+        LAYER_PS, PATCH_PS, PATCH_GS,
     ] {
         let t = translate(bytes).unwrap();
         eprintln!("building {}", t.source_entry);
