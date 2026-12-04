@@ -263,15 +263,20 @@ pub(super) fn emit(
     i: &Inst,
     op: u32,
     r: &ResourceAccess,
-    may_alias_word: bool,
+    stage: &[ResourceAccess],
 ) -> Result<()> {
     let ResourceKind::TypedBuffer { component } = r.kind else {
         return Err(invalid("expected typed buffer"));
     };
-    if may_alias_word && r.class == Class::Uav && matches!(component, 4 | 5) {
-        return atomic::ordinary(s, ir, i, op, r, component);
+    let access = if r.needs_texture_read_write(stage) {
+        "read_write"
+    } else {
+        "read"
+    };
+    if r.class == Class::Uav && super::memory::atomic::may_alias(stage, r) {
+        return atomic::ordinary(s, ir, i, op, r, component, access);
     }
-    emit_view(s, ir, i, op, r, component)
+    emit_view(s, ir, i, op, r, component, access)
 }
 
 fn emit_view(
@@ -281,10 +286,10 @@ fn emit_view(
     op: u32,
     r: &ResourceAccess,
     component: u32,
+    access: &str,
 ) -> Result<()> {
     let t = Channels::from_dxil(component)?.msl();
     let vector = if t == "float" { "float4" } else { "uint4" };
-    let access = if r.write { "read_write" } else { "read" };
     let slot = emit::table(r, &format!("pf_tb::Slot<{t}, access::{access}>"))?;
     let v = |n: usize| emit::value(ir, i.args[n]);
     match op {

@@ -221,7 +221,9 @@ impl<'a> Metadata<'a> {
             for &node in self.node(list)? {
                 let r = self.resource(ir, class, node)?;
                 if !ids.insert((n, r.id))
-                    || slots.insert((n, r.space, r.register), r.upper).is_some()
+                    || slots
+                        .insert((n, r.space, r.register), r.upper.unwrap_or(u32::MAX))
+                        .is_some()
                 {
                     return Err(invalid("duplicate resource id or register"));
                 }
@@ -260,6 +262,7 @@ impl<'a> Metadata<'a> {
         ir.entry = self.string(name)?;
         if self.value(f)? != function
             || ir.entry.is_empty()
+            || ir.entry.contains('\0')
             || !matches!(&ir.value(function)?.data, Data::Function(n) if *n==ir.entry)
         {
             return Err(invalid("entry does not name the defined function"));
@@ -282,7 +285,8 @@ impl<'a> Metadata<'a> {
                 | (1 << 33)
                 | super::arrays::SHADER_FLAGS
                 | super::wave::SHADER_FLAG
-                | super::graphics::shader_flags(profile.kind);
+                | super::graphics::shader_flags(profile.kind)
+                | super::mesh::shader_flags(profile.kind);
             if profile.minor >= 5 && super::ray_query::has_scene(ir) {
                 known |= 1 << 25; // RaytracingTier1_1
             }
@@ -295,7 +299,12 @@ impl<'a> Metadata<'a> {
                 return Err(unsupported("compute entry with signatures"));
             }
             self.numthreads(ir, &mut props)?;
+        } else if matches!(profile.kind, dxbc::ProgramKind::Mesh | dxbc::ProgramKind::Amplification) {
+            ir.mesh = Some(super::mesh::Interface::parse(self, ir, profile, signatures, &mut props)?);
         } else {
+            if profile.kind == dxbc::ProgramKind::Geometry {
+                ir.geometry = Some(super::geometry::State::parse(self, ir, props.remove(&1))?);
+            }
             ir.graphics = Some(super::graphics::Interface::parse(
                 self,
                 ir,
@@ -335,9 +344,15 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if c.part(dxbc::FOURCC_SFI0).is_some_and(|d| d.len() != 8) {
         return Err(invalid("bad SFI0"));
     }
-    let (stage, features) = match &ir.graphics {
-        Some(g) => g.check_container(c)?,
-        None => (5, 0),
+    let (stage, features) = match (&ir.graphics, &ir.mesh) {
+        (Some(g), None) if ir.geometry.is_some() => {
+            g.check_container(c)?;
+            (2, 0)
+        }
+        (Some(g), None) => g.check_container(c)?,
+        (None, Some(m)) => m.check_container(c)?,
+        (None, None) => (5, 0),
+        _ => return Err(invalid("multiple stage interfaces")),
     };
     let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES;
     if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
@@ -364,6 +379,9 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     let size = word(0)?;
     if size < 24 || size as usize + 4 > p.len() {
         return Err(invalid("bad PSV0 runtime size"));
+    }
+    if let Some(gs) = &ir.geometry {
+        gs.check_psv(p, size)?;
     }
     if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));
@@ -394,7 +412,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
                 p.res_type == ty
                     && p.space == r.space
                     && p.lower_bound == r.register
-                    && p.upper_bound == r.upper
+                    && p.upper_bound == r.upper.unwrap_or(u32::MAX)
                     && (p.kind == 0 || p.kind == r.kind.dxil())
             })
             .ok_or_else(|| invalid(format!("PSV0 disagrees with {r:?}")))?;

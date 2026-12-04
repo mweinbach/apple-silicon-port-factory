@@ -16,7 +16,12 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let visibility = ir.graphics.as_ref().map_or(0, |g| g.visibility());
+    let visibility = if ir.geometry.is_some() {
+        4
+    } else {
+        ir.mesh.as_ref().map(|m| m.visibility())
+        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0)
+    };
     let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
@@ -43,7 +48,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         }
     }
     if let Some(g) = &ir.graphics {
-        g.check_writes(ir)?;
+        g.check_stage(ir)?;
     }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         if let Op::Dx {
@@ -55,8 +60,11 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
             plan.load_lanes.insert(id, lanes[id]);
         }
     }
-    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new());
+    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
     plan.memory = super::memory::layout(ir)?;
+    if let Some(m) = &ir.mesh {
+        m.check_flow(ir, &plan.memory)?;
+    }
     Ok(plan)
 }
 
@@ -67,6 +75,16 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         .transpose()?
         .unwrap_or(Ty::Void);
     let a = &i.args;
+    let arity = match &i.op {
+        Op::Binary { .. } | Op::Compare { .. } => 2,
+        Op::Cast(_) | Op::Extract(_) => 1,
+        Op::Select => 3,
+        Op::Phi(pred) => pred.len(),
+        _ => a.len(), // Extension operations check their own signatures.
+    };
+    if a.len() != arity {
+        return Err(invalid("instruction operand count"));
+    }
     if !matches!(i.op, Op::Dx { .. }) {
         for &id in a {
             // A phi is the only ordinary instruction allowed an undefined
@@ -157,11 +175,13 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             if index >= 4 {
                 return Err(unsupported("resource residency status"));
             }
-            if !matches!(
-                ir.ty(a[0])?,
-                Ty::Resource(_) | Ty::CBuffer(_) | Ty::Dimensions
-            ) {
-                return Err(unsupported("aggregate extraction type"));
+            let expected = match ir.ty(a[0])? {
+                Ty::Resource(s) | Ty::CBuffer(s) => Ty::Scalar(s),
+                Ty::Dimensions => UINT,
+                _ => return Err(unsupported("aggregate extraction type")),
+            };
+            if ty != expected {
+                return Err(invalid("aggregate extraction result type"));
             }
         }
         Op::Dx { opcode, callee } => {
@@ -179,6 +199,17 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
     use Ty::{Handle as H, Void};
     let a = &i.args;
     let signature = |family: &str, ret: Ty, params: &[Ty]| -> Result<()> {
+        if let (Some((want, _)), Some((got, suffix))) = (
+            family.rsplit_once('.'),
+            name.strip_prefix("dx.op.").and_then(|n| n.rsplit_once('.')),
+        ) {
+            if want == got
+                && matches!(suffix, "i8" | "i16" | "i64" | "f16" | "f64")
+                && family != format!("{got}.{suffix}")
+            {
+                return Err(unsupported(format!("intrinsic overload {suffix}")));
+            }
+        }
         if name != format!("dx.op.{family}") || ty != ret || a.len() != params.len() {
             return Err(invalid(format!(
                 "expected dx.op.{family} {params:?} -> {ret:?}"
@@ -208,8 +239,18 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        168..=173 => {
+            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            mesh.check(ir, i, op, name, signature)?;
+        }
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
+        97..=100 | 108 if ir.geometry.is_some() => {
+            super::geometry::check(ir, i, op, signature)?;
+        }
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
+            if ir.geometry.is_some() && !matches!(op, 4 | 5) {
+                return Err(unsupported("non-geometry graphics intrinsic"));
+            }
             super::graphics::check(ir, i, op, plan, signature)?;
         }
         80 | 244..=246 if ir.graphics.is_some() => {

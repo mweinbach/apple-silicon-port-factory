@@ -9,6 +9,9 @@ use crate::selection::Route;
 use crate::{translate_native, CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderStage};
 use std::{cell::LazyCell, sync::Arc};
 
+mod mesh;
+pub use mesh::MeshStages;
+
 type Pair = (Arc<CompiledShader>, Option<Arc<CompiledShader>>);
 
 fn stage<'a>(req: &CompileRequest<'a>, stage: ShaderStage) -> Result<CompileRequest<'a>, Error> {

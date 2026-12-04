@@ -1261,7 +1261,13 @@ impl CommandList {
         stats::add(&stats::c::ei_max_count, max_count as u64);
         // Validate the work state before encoding anything.
         if matches!(l.work, Work::Draw | Work::DrawIndexed) {
-            self.validate_native_draw(!l.vb_offsets.is_empty() || l.ib_offset.is_some())?;
+            if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())) {
+                return Err("native geometry ExecuteIndirect draws are unsupported".into());
+            }
+            self.validate_native_draw(
+                l.work == Work::DrawIndexed,
+                !l.vb_offsets.is_empty() || l.ib_offset.is_some(),
+            )?;
         }
         let index = if l.work == Work::DrawIndexed && l.ib_offset.is_none() {
             let (addr, size, fmt) =

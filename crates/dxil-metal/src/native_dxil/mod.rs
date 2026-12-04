@@ -12,15 +12,18 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+pub mod geometry;
 mod graphics;
 mod guards;
 mod ir;
 mod math;
+pub(crate) mod mesh;
 mod memory;
 mod metadata;
 mod optimize;
 pub mod ray;
 mod ray_query;
+mod request;
 mod stream;
 mod texture;
 mod typed_buffer;
@@ -104,7 +107,7 @@ pub fn translate_unoptimized(req: &CompileRequest<'_>) -> Result<Translation> {
 /// Select individual transformations for differential tests. A source
 /// DisableOptimizations flag suppresses all optional transformations.
 pub fn translate_with_passes(req: &CompileRequest<'_>, passes: Passes) -> Result<Translation> {
-    compile(req, passes, None)
+    compile(req, passes, None, None)
 }
 
 /// Debug output for offline inspection. The IR spelling is intentionally
@@ -119,7 +122,7 @@ pub struct Inspection {
 /// Return verified SSA dumps as well as bindings, MSL and pass explanations.
 pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
     let mut dumps = (String::new(), String::new());
-    let translation = compile(req, passes, Some(&mut dumps))?;
+    let translation = compile(req, passes, Some(&mut dumps), None)?;
     Ok(Inspection {
         input_ir: dumps.0,
         output_ir: dumps.1,
@@ -127,21 +130,22 @@ pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
     })
 }
 
+fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result<Translation> {
+    compile(req, Passes::default(), None, helper)
+}
+
 fn compile(
     req: &CompileRequest<'_>,
     passes: Passes,
     dumps: Option<&mut (String, String)>,
+    helper: Option<ShaderStage>,
 ) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
+    request::container(req.dxil, &c, req.expected_stage)?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
     }
-    for tag in [
-        dxbc::FOURCC_DXIL,
-        dxbc::FOURCC_PSV0,
-        dxbc::FOURCC_SFI0,
-        dxbc::FOURCC_RTS0,
-    ] {
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0, dxbc::FOURCC_RTS0] {
         if c.parts.iter().filter(|p| p.fourcc == tag).count() > 1 {
             return Err(invalid(format!(
                 "duplicate {} part",
@@ -157,7 +161,10 @@ fn compile(
     let (stage, default_name) = match profile.kind {
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
     if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
@@ -179,15 +186,10 @@ fn compile(
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
-    let mut ir = decode::import(&module, &c, profile)?;
     if let Some(e) = req.entry_point {
-        if e != ir.entry {
-            return Err(invalid(format!(
-                "requested entry {e:?}, module defines {:?}",
-                ir.entry
-            )));
-        }
+        request::entry(&module, e)?;
     }
+    let mut ir = decode::import(&module, &c, profile)?;
     let opts = req.options;
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -198,7 +200,9 @@ fn compile(
     if opts.function_constant_space.is_some()
         || opts.framebuffer_fetch_space.is_some()
         || opts.compatibility_flags
-            & !(crate::compat::BOUNDS_CHECK | crate::compat::DISABLE_NAN_INF_OPTIMIZATION)
+            & !(crate::compat::BOUNDS_CHECK
+                | crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+                | crate::compat::SAMPLER_LOD_BIAS)
             != 0
         || opts.validation_flags != 0
         || !opts.ignore_debug_info
@@ -217,18 +221,26 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
-    let info = match &ir.graphics {
-        Some(graphics) => graphics.reflection(&ir, opts)?,
-        None => StageInfo::Compute {
-            threadgroup_size: ir.threads,
-        },
-    };
     let mut plan = verify::check(&ir, req.root_signature)?;
     let before = dumps.as_ref().map(|_| ir.dump());
     let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
     if let Some(dumps) = dumps {
         *dumps = (before.unwrap(), ir.dump());
     }
+    if helper.is_some()
+        || stage == ShaderStage::Geometry
+        || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
+    {
+        return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
+    }
+    let info = match (&ir.graphics, &ir.mesh) {
+        (Some(graphics), None) => graphics.reflection(&ir, opts)?,
+        (None, Some(mesh)) => mesh.reflection(opts)?,
+        (None, None) => StageInfo::Compute {
+            threadgroup_size: ir.threads,
+        },
+        _ => return Err(invalid("multiple stage interfaces")),
+    };
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,

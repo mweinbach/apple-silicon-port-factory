@@ -431,6 +431,18 @@ impl Report {
             self.manifest_digest, s.frames, s.verified_blobs, s.distinct_requests
         );
         eprintln!(
+            "{} distinct policy keys   {} stage groups   target {}",
+            s.distinct_policy_keys, s.distinct_groups, self.target
+        );
+        if !s.distinct_shaders_by_profile.is_empty() {
+            let profiles: Vec<_> = s
+                .distinct_shaders_by_profile
+                .iter()
+                .map(|(profile, count)| format!("{profile}={count}"))
+                .collect();
+            eprintln!("Distinct shaders   {}", profiles.join("  "));
+        }
+        eprintln!(
             "Requested {:?}   inventory complete={}   requested coverage complete={}",
             self.requested, self.inventory_complete, self.coverage_complete
         );
@@ -486,8 +498,10 @@ impl Report {
         }
         for b in s.first_blockers.iter().take(15) {
             eprintln!(
-                "{:>6} recipes  {:?} {:?} {}  {}  (e.g. {})",
+                "{:>6} recipes  {:>5} requests  {:>5} shaders  {:?} {:?} {}  {}  (e.g. {})",
                 b.recipes,
+                b.distinct_requests,
+                b.distinct_shaders,
                 b.category,
                 b.phase,
                 b.stage.unwrap_or("-"),

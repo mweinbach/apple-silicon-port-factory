@@ -9,6 +9,8 @@
 //!
 //! Use PORT_SHADER_COMPILER=native for required native dispatch. This mode
 //! checks the producer and fails if the requested Metal hardware is missing.
+//! Fixture: tests/fixtures/rayquery.hlsl (our own shader). Native arm64 only; skips without a
+//! Metal 4 device with ray tracing. Cache-only runs require a primed fixture cache.
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -40,7 +42,9 @@ fn signed(b: &[u8]) -> Vec<u8> {
 
 fn ready() -> bool {
     let native = CompilerPolicy::from_env().unwrap() == CompilerPolicy::Native;
-    if !native && !dxil_metal::converter_available() {
+    if !native && dxil_metal::BackendKind::from_env() != Some(dxil_metal::BackendKind::CacheOnly)
+        && !dxil_metal::converter_available()
+    {
         eprintln!("skipping: metal shader converter not available");
         return false;
     }
@@ -645,5 +649,3 @@ fn rayquery_via_command_list() {
     drop(clone_res);
     assert!(entry_info(clone_va).is_none(), "Resource::drop evicted AS entry");
 }
-
-
