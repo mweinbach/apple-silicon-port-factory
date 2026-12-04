@@ -123,6 +123,124 @@ fn checked_submit_retry_and_gpu_written_records() {
 
 #[test]
 #[ignore = "requires Metal 4 ray tracing and native shader policy"]
+fn observed_fault_precedes_queue_signals_and_survives_rejection() {
+    use d3d12_metal::metal::fence::Fence;
+    use std::{
+        sync::{mpsc, Mutex},
+        time::Duration,
+    };
+
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    let q = Queue::new(ListType::Direct, "ordered ray diagnostics").unwrap();
+    let scene = scene(&alloc, &mut list);
+    let start = Fence::new(0).unwrap();
+    let guest = Arc::new(Fence::new(0).unwrap());
+    let drained = Fence::new(0).unwrap();
+    let faults = Arc::new(Mutex::new(Vec::new()));
+    for bad in [false, true] {
+        let state = Harness::new(desc(2, 0));
+        let mut t = Tables::new(&scene, |n| state.id(n), FIRST.tag);
+        if bad {
+            t.bytes[24] ^= 0x40;
+        }
+        let sbt = shared(&t.bytes);
+        let out = shared(&[0xcc; 16 * (LANES + 1)]);
+        state.bind(&alloc, &mut list, &t, &out, FIRST).unwrap();
+        list.dispatch_rays(&Tables::ranges(sbt.gpuAddress()))
+            .unwrap();
+        list.close().unwrap();
+        // Keep another ticket for the same pipeline live. Looking at the
+        // aggregate status here would incorrectly reject the good dispatch.
+        let spare = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut pending = CommandList::new(ListType::Direct).unwrap();
+        state.bind(&spare, &mut pending, &t, &out, FIRST).unwrap();
+        pending
+            .dispatch_rays(&Tables::ranges(sbt.gpuAddress()))
+            .unwrap();
+        pending.close().unwrap();
+        let submit = |list: &mut CommandList,
+                      pause: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>| {
+            let mut batch = q.begin_prepare(0);
+            q.prepare_list(&mut batch, list, 0);
+            let (errors, fence) = (faults.clone(), guest.clone());
+            q.try_submit_prepared_with_ray_fault(batch, move |e| {
+                errors.lock().unwrap().push(e);
+                if let Some((entered, resume)) = pause {
+                    let _ = entered.send(());
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }
+                fence.signal_device_removed();
+            })
+        };
+        put(&t.heap, 2, bytes_of(&[0x1000u64, 0, 0]).try_into().unwrap());
+        assert!(submit(&mut list, None)
+            .unwrap_err()
+            .contains("acceleration structure"));
+        put(
+            &t.heap,
+            2,
+            bytes_of(&[scene.tlas_va, 0, 0]).try_into().unwrap(),
+        );
+        let v = if bad { 2 } else { 1 };
+        q.wait(&start, v);
+        let (report, reported) = mpsc::channel();
+        let (ack, acknowledge) = mpsc::channel();
+        let result = submit(&mut list, bad.then_some((report, acknowledge))).unwrap();
+        q.signal(&guest, v);
+        q.signal(&drained, v);
+        q.flush_timeline();
+        assert_eq!(guest.completed(), v - 1);
+        // A normal listener can itself be waiting for later GPU work.
+        // Hold it across this submission to detect any ordering cycle.
+        let blocker = Fence::new(0).unwrap();
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        blocker.on_completion(
+            1,
+            Box::new(move || {
+                let _ = entered.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(15));
+            }),
+        );
+        blocker.signal_cpu(1);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        start.signal_cpu(v);
+        if bad {
+            reported.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(q.timeline.ev.signaledValue() < result.timeline_value);
+            assert_eq!(guest.ev.signaledValue(), v - 1);
+            ack.send(()).unwrap();
+        }
+        assert!(guest.wait_cpu(v, 10_000));
+        assert_eq!(guest.completed(), if bad { u64::MAX } else { v });
+        assert!(q.timeline.wait_cpu(result.timeline_value, 10_000));
+        assert!(drained.wait_cpu(v, 10_000));
+        release.send(()).unwrap();
+        q.wait_idle();
+        spare.reset();
+        if bad {
+            // A CPU signal that was already in progress at removal can also
+            // arrive late. It cannot lower the shared event or its cache.
+            guest.signal_cpu(3);
+            assert_eq!(guest.completed(), u64::MAX);
+        }
+        assert_eq!(guest.ev.signaledValue(), guest.completed());
+        let errors = faults.lock().unwrap();
+        if bad {
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("identifier"));
+            assert_eq!(state.0.check_dispatch_status().unwrap_err(), errors[0]);
+        } else {
+            assert!(errors.is_empty());
+            state.0.check_dispatch_status().unwrap();
+            assert_eq!(output(&out)[0], FIRST.expected(0, 0));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4 ray tracing and native shader policy"]
 fn null_records_and_checked_dynamic_faults() {
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();

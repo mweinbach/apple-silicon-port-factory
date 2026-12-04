@@ -41,8 +41,8 @@ struct Reports {
     next: u64,
     live: BTreeMap<u64, *mut Admission>,
 }
-// Access is serialized by Status. Only the owning allocator or a completed
-// queue timeline retires a pointer. Both outlive its mapped storage use.
+// Access is serialized by Status. Only the owning allocator or a queue
+// completion retires a pointer. Both outlive its mapped storage use.
 unsafe impl Send for Reports {}
 
 #[derive(Default)]
@@ -66,7 +66,8 @@ pub(crate) struct DispatchCheck {
     ticket: Ticket,
 }
 
-/// Drop only with the native queue's timeline hold after accepting the batch.
+/// Retire on the observed GPU barrier or with the timeline hold. Only
+/// accepted batches own these tickets.
 pub(crate) struct Completion(Ticket);
 
 impl Status {
@@ -143,19 +144,31 @@ impl DispatchCheck {
 }
 
 impl Ticket {
-    fn retire(&self) {
+    fn retire(&self) -> Option<u32> {
         let mut reports = self.status.0.lock().unwrap();
-        let Some(ptr) = reports.live.remove(&self.id) else {
-            return;
-        };
-        // SAFETY: either the queue timeline passed, or the allocator is
+        let ptr = reports.live.remove(&self.id)?;
+        // SAFETY: either the GPU finished this batch, or the allocator is
         // resetting/dropping, which requires GPU completion. A failed or
         // abandoned recording has no GPU writer.
         let bits = unsafe { ptr.cast::<u32>().read_volatile() };
         reports.completed |= bits;
+        drop(reports);
         if let Err(e) = describe(bits) {
             log::error!(target:"d3d","{e}");
         }
+        Some(bits)
+    }
+}
+
+impl Completion {
+    /// Check just this submitted dispatch, independent of other live or
+    /// completed work using the same state object. The GPU must be finished.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        describe(
+            self.0
+                .retire()
+                .ok_or("native ray diagnostic retired before completion")?,
+        )
     }
 }
 
