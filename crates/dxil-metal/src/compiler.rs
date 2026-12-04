@@ -282,7 +282,20 @@ impl<'a> CompileRequest<'a> {
         k.u128(dxil_hash);
         k.u128(self.root_signature.map_or(0, |r| r.hash()));
         k.u128(self.local_root_signature.map_or(0, |r| r.hash()));
-        k.bytes(self.entry_point.unwrap_or("").as_bytes());
+        // Capture and runtime can spell the same non-library entry explicitly
+        // or implicitly. New namespaces use one identity in both directions.
+        // Preserve historical MSC and portable manifest keys byte for byte.
+        let mut entry = self.entry_point.unwrap_or("");
+        if !entry.is_empty() && crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some() {
+            if let Ok(container) = Container::parse(self.dxil) {
+                if container.program().is_some_and(|p| p.kind != crate::dxbc::ProgramKind::Library)
+                    && container.entry_point().as_deref().unwrap_or("main") == entry
+                {
+                    entry = "";
+                }
+            }
+        }
+        k.bytes(entry.as_bytes());
         self.options.hash_into(&mut k);
         k.bytes(converter_fingerprint.as_bytes());
         if fp64_lower {
@@ -298,6 +311,9 @@ impl<'a> CompileRequest<'a> {
 pub struct CompiledShader {
     /// Actual producer, including on a cache hit or compatibility fallback.
     pub producer: crate::ShaderProducer,
+    /// Exact native resource requirements. Portable players consume this
+    /// without loading a converter or inferring accesses from MSC reflection.
+    pub native_bindings: Option<crate::native::NativeBindings>,
     /// `MTLB` metallib bytes (load with `newLibraryWithData:`).
     pub metallib: Vec<u8>,
     /// Metal function name inside the metallib.
@@ -609,6 +625,7 @@ unsafe fn finish(api: &Api, out: &Object, req: &CompileRequest) -> Result<Compil
     };
     Ok(CompiledShader {
         producer: crate::ShaderProducer::Msc,
+        native_bindings: None,
         metallib,
         function_name: reflection.function_name.clone(),
         stage,
@@ -774,6 +791,7 @@ pub fn stage_in_shader(vertex: &CompiledShader, layout: &[InputElement], options
     let metallib = synthesize_stage_in(vertex, layout, options)?;
     Ok(CompiledShader {
         producer: crate::ShaderProducer::Msc,
+        native_bindings: None,
         function_name: STAGE_IN_FUNCTION_NAME.to_string(),
         stage: ShaderStage::StageIn,
         reflection: ShaderReflection {

@@ -61,6 +61,30 @@ fn sanitize_metal_sample_position(x: f32, y: f32) -> MTLSamplePosition {
 }
 
 impl CommandList {
+    /// Native fetches require real IA bindings. The reference path can synthesize
+    /// a constant zero slot and the indirect expanders can substitute static views
+    /// for a null per-command view. Neither is a validated native input contract.
+    #[inline]
+    pub(super) fn validate_native_draw(&self, changes_views: bool) -> Result<(), String> {
+        let Some(p) = &self.gfx.pso else { return Ok(()) };
+        if !p.vs.producer.is_native() {
+            return Ok(());
+        }
+        if changes_views {
+            return Err("native ExecuteIndirect does not support per-command vertex/index views".into());
+        }
+        let mut slots = p.vertex_slots;
+        while slots != 0 {
+            let slot = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            let (addr, size, _) = self.gfx.vbs[slot];
+            if addr == 0 || size == 0 {
+                return Err(format!("native draw requires a bound vertex buffer at slot {slot}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Record per-draw stage read/HK/exact-bind metadata on the open render pass
     /// (called before `render_mid_barrier` and UAV dirty flagging).
     pub(super) fn record_gfx_draw_pre_barrier(
@@ -1795,6 +1819,7 @@ impl CommandList {
         if vertices == 0 || instances == 0 {
             return Ok(());
         }
+        self.validate_native_draw(false)?;
         let args = dxil_metal::runtime::RuntimeDrawParams {
             draw: dxil_metal::runtime::RuntimeDrawArgument {
                 vertex_count_per_instance: vertices,
@@ -1877,6 +1902,7 @@ impl CommandList {
         if indices == 0 || instances == 0 {
             return Ok(());
         }
+        self.validate_native_draw(false)?;
         let (addr, size, fmt) = self.gfx.ib.ok_or("indexed draw without an index buffer")?;
         let f = crate::topology::index_format(fmt)
             .ok_or_else(|| format!("index format {fmt}"))?;

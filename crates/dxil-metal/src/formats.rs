@@ -239,10 +239,10 @@ pub const SHADER_FORMAT_CATALOG: &[ShaderFormatSpec] = &[
         code: "TRANSLATOR_AW2S_CACHE",
         family: "Translator Pre-Compiled Metal Cache Entry",
         extensions: ".aw2s",
-        magic_signature: "AW2SHC02 or AW2SHC03 at offset 0",
-        header_layout: "8B magic + 16B key (u128 LE) + producer (v3 only) + stage, entry and reflection + .metallib bytes + 16B XXH128 checksum",
-        inner_chunks_or_sections: "ShaderStage, Metal function_name, ResourceLocations[], FunctionConstants[], StageInfo, Reflection JSON, MTLB .metallib",
-        native_metal_pipeline: "Zero-copy pure-Rust decode in ShaderCache -> MTLDevice::newLibraryWithData:",
+        magic_signature: "AW2SHC02, AW2SHC03 or AW2SHC04 at offset 0",
+        header_layout: "8B magic + 16B key (u128 LE) + producer (v3+) + stage, entry and reflection + metallib + native bindings (v4) + 16B checksum",
+        inner_chunks_or_sections: "ShaderStage, Metal function_name, ResourceLocations[], FunctionConstants[], StageInfo, reflection JSON, MTLB metallib, optional typed resource accesses",
+        native_metal_pipeline: "Rust decoding in ShaderCache followed by MTLDevice::newLibraryWithData:",
         status: "native_target",
     },
     ShaderFormatSpec {
@@ -267,7 +267,7 @@ pub fn detect_shader_format(path: Option<&Path>, bytes: &[u8]) -> ShaderFormatId
         .unwrap_or_default();
 
     // 1. Translator cache entry
-    if bytes.starts_with(crate::cache::FILE_MAGIC) || bytes.starts_with(crate::cache::LEGACY_MAGIC) {
+    if crate::cache::entry_version(bytes).is_some() {
         return ShaderFormatId::TranslatorAw2sCache;
     }
 
@@ -561,7 +561,7 @@ pub fn inspect_shader_bytes(
             shader_model_or_version = "Apple Compiled Metal Library (MTLB)".to_string();
         }
         ShaderFormatId::TranslatorAw2sCache => {
-            let version = if bytes.starts_with(crate::cache::FILE_MAGIC) { 3 } else { 2 };
+            let version = crate::cache::entry_version(bytes).unwrap_or_default();
             shader_model_or_version = format!("Translator Cached Metal Shader (v{version})");
         }
         ShaderFormatId::PeEmbeddedContainer => {
@@ -744,6 +744,7 @@ pub fn convert_raw_shader_to_metal(
                 source_format: format,
                 compiled: CompiledShader {
                     producer: crate::ShaderProducer::Msl,
+                    native_bindings: None,
                     metallib,
                     function_name: fn_name,
                     stage,
@@ -769,6 +770,7 @@ pub fn convert_raw_shader_to_metal(
                 source_format: format,
                 compiled: CompiledShader {
                     producer: crate::ShaderProducer::Metallib,
+                    native_bindings: None,
                     metallib: bytes.to_vec(),
                     function_name: fn_name,
                     stage: ShaderStage::Compute,

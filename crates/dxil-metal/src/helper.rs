@@ -21,14 +21,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::compiler::{compile_uncached, stage_in_shader, CompileOptions, CompileRequest, CompiledShader};
+use crate::compiler::{stage_in_shader, CompileOptions, CompileRequest, CompiledShader};
+use crate::native::DirectCompiler;
+use crate::selection::{Route, Selection};
 use crate::reflection::{ShaderReflection, ShaderStage, StageInfo};
 use crate::root_signature::{RootSignature, RootSignatureDesc};
 use crate::wire::{self, Reader, Writer};
-use crate::Error;
+use crate::{CompilerPolicy, Error};
 
 /// Bumped on any incompatible protocol change.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 5;
 const MAGIC: u32 = u32::from_le_bytes(*b"AW2D");
 const OP_HELLO: u8 = 1;
 const OP_COMPILE: u8 = 2;
@@ -97,8 +99,9 @@ pub fn serve(input: impl Read, output: impl Write) -> std::io::Result<()> {
     let mut input = BufReader::new(input);
     let mut output = BufWriter::new(output);
     let mut root_signatures: HashMap<u128, Arc<RootSignature>> = HashMap::new();
+    let mut compiler = None;
     while let Some(frame) = read_frame(&mut input)? {
-        let out = reply(handle(&frame, &mut root_signatures));
+        let out = reply(handle(&frame, &mut root_signatures, &mut compiler));
         match write_frame(&mut output, &out) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
@@ -124,12 +127,16 @@ fn get_rs(cache: &mut HashMap<u128, Arc<RootSignature>>, rts0: Option<&[u8]>) ->
     if let Some(rs) = cache.get(&h) {
         return Ok(Some(rs.clone()));
     }
-    let rs = RootSignature::new(desc)?;
+    let rs = RootSignature::new_deferred(desc);
     cache.insert(h, rs.clone());
     Ok(Some(rs))
 }
 
-fn handle(frame: &[u8], rs_cache: &mut HashMap<u128, Arc<RootSignature>>) -> Result<Writer, Error> {
+fn handle(
+    frame: &[u8],
+    rs_cache: &mut HashMap<u128, Arc<RootSignature>>,
+    compiler: &mut Option<DirectCompiler>,
+) -> Result<Writer, Error> {
     let mut r = Reader::new(frame);
     let mut w = Writer::default();
     match r.u8()? {
@@ -138,10 +145,23 @@ fn handle(frame: &[u8], rs_cache: &mut HashMap<u128, Arc<RootSignature>>) -> Res
             if magic != MAGIC || version != PROTOCOL_VERSION {
                 return Err(Error::Helper(format!("protocol mismatch: client v{version}, helper v{PROTOCOL_VERSION}")));
             }
-            let api = crate::ffi::api()?;
-            w.u32(PROTOCOL_VERSION).str(&api.fingerprint).u32(std::process::id());
+            let requested: CompilerPolicy = r.string()?.parse()?;
+            let build = r.string()?;
+            if compiler.is_some() || r.remaining() != 0 || requested != CompilerPolicy::from_env()? {
+                return Err(Error::Helper("invalid compiler negotiation".into()));
+            }
+            if requested != CompilerPolicy::Msc && build != env!("PORT_SHADER_BUILD") {
+                return Err(Error::Helper("native compiler build mismatch, rebuild dxil-metald".into()));
+            }
+            let selected = DirectCompiler::open(requested)?;
+            let decisions = selected.selection.as_ref().map(Selection::encode);
+            w.u32(PROTOCOL_VERSION).str(selected.policy().as_str()).str(selected.fingerprint())
+                .opt_str(decisions.as_deref()).u32(std::process::id());
+            *compiler = Some(selected);
         }
         OP_COMPILE => {
+            let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            let route = Route::decode(r.u8()?)?;
             let dxil = r.bytes()?;
             let entry = r.opt_string()?;
             let stage = r.opt_u32()?.map(ShaderStage::from_raw);
@@ -156,16 +176,21 @@ fn handle(frame: &[u8], rs_cache: &mut HashMap<u128, Arc<RootSignature>>) -> Res
                 local_root_signature: lrs.as_deref(),
                 options: &options,
             };
-            let s = compile_uncached(&req)?;
+            let s = compiler.compile(&req, route)?;
             wire::put_shader(&mut w, &s);
         }
         OP_STAGE_IN => {
+            let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            if compiler.policy() == CompilerPolicy::Native {
+                return Err(Error::Unsupported("native worker cannot synthesize MSC stage input".into()));
+            }
             let stage = ShaderStage::from_raw(r.u32()?);
             let json = r.string()?;
             let layout = wire::get_input_layout(&mut r)?;
             let options = wire::get_options(&mut r)?;
             let vertex = CompiledShader {
                 producer: crate::ShaderProducer::Msc,
+                native_bindings: None,
                 metallib: Vec::new(),
                 function_name: String::new(),
                 stage,
@@ -570,11 +595,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(exe: &Path, timeout: Option<Duration>) -> Result<(Self, String), Error> {
+    fn spawn(exe: &Path, timeout: Option<Duration>, policy: CompilerPolicy) -> Result<(Self, String, Option<Selection>), Error> {
+        if crate::cache::build_disabled() {
+            return Err(Error::Load("cannot launch a shader helper during cache-only execution".into()));
+        }
+        if policy != CompilerPolicy::Native {
+            crate::producer::require_reference_allowed("reference shader helper")?;
+        }
         let mut child = Command::new(exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .env("PORT_SHADER_COMPILER", policy.as_str())
             .env_remove("DYLD_INSERT_LIBRARIES")
             .spawn()
             .map_err(|e| Error::Helper(format!("spawn {}: {e}", exe.display())))?;
@@ -592,12 +624,22 @@ impl Worker {
             kill_immediately: false,
         };
         let mut req = Writer::default();
-        req.u8(OP_HELLO).u32(MAGIC).u32(PROTOCOL_VERSION);
+        req.u8(OP_HELLO).u32(MAGIC).u32(PROTOCOL_VERSION).str(policy.as_str()).str(env!("PORT_SHADER_BUILD"));
         let reply = w.call(&req.buf, timeout)?;
         let mut r = Reader::new(&reply[1..]);
-        let _version = r.u32()?;
+        if r.u32()? != PROTOCOL_VERSION || r.string()? != policy.as_str() {
+            return Err(Error::Helper("worker protocol or compiler policy mismatch".into()));
+        }
         let fingerprint = r.string()?;
-        Ok((w, fingerprint))
+        let selection = r.opt_string()?.as_deref().map(Selection::parse).transpose()?;
+        if selection.as_ref().is_some_and(|s| s.fingerprint() != fingerprint) {
+            return Err(Error::Helper("worker selection does not match its namespace".into()));
+        }
+        if r.u32()? != pid || r.remaining() != 0 || fingerprint.is_empty()
+            || CompilerPolicy::from_namespace(&fingerprint).unwrap_or_default() != policy {
+            return Err(Error::Helper("invalid worker identity".into()));
+        }
+        Ok((w, fingerprint, selection))
     }
 
     fn close_stdin(&self) {
@@ -707,7 +749,9 @@ struct PoolState {
 /// Pool of `dxil-metald` worker processes.
 pub struct HelperClient {
     exe: PathBuf,
+    policy: CompilerPolicy,
     fingerprint: String,
+    pub(crate) selection: Option<Selection>,
     max_workers: usize,
     /// Per-request timeout in ms (0 = none).
     timeout_ms: AtomicU64,
@@ -720,6 +764,10 @@ impl HelperClient {
     /// timeout comes from `PORT_SHADERD_TIMEOUT_SECS` / `AW2_SHADERD_TIMEOUT_SECS`
     /// (default [`DEFAULT_TIMEOUT`], 0 = none).
     pub fn connect(exe: &Path, max_workers: usize) -> Result<Self, Error> {
+        Self::connect_with_policy(exe, max_workers, CompilerPolicy::from_env()?)
+    }
+
+    pub fn connect_with_policy(exe: &Path, max_workers: usize, policy: CompilerPolicy) -> Result<Self, Error> {
         let timeout = match std::env::var("PORT_SHADERD_TIMEOUT_SECS")
             .or_else(|_| std::env::var("AW2_SHADERD_TIMEOUT_SECS"))
             .ok()
@@ -729,10 +777,12 @@ impl HelperClient {
             Some(_) => None,
             None => Some(DEFAULT_TIMEOUT),
         };
-        let (w, fingerprint) = Worker::spawn(exe, timeout)?;
+        let (w, fingerprint, selection) = Worker::spawn(exe, timeout, policy)?;
         Ok(Self {
             exe: exe.to_path_buf(),
+            policy,
             fingerprint,
+            selection,
             max_workers: max_workers.max(1),
             timeout_ms: AtomicU64::new(timeout.map_or(0, |t| t.as_millis().max(1) as u64)),
             state: Mutex::new(PoolState { idle: vec![w], live: 1 }),
@@ -785,8 +835,14 @@ impl HelperClient {
             if st.live < self.max_workers {
                 st.live += 1;
                 drop(st);
-                return match Worker::spawn(&self.exe, self.timeout()) {
-                    Ok((w, _)) => Ok(w),
+                let spawned = Worker::spawn(&self.exe, self.timeout(), self.policy).and_then(|(w, fingerprint, selection)| {
+                    if fingerprint != self.fingerprint || selection != self.selection {
+                        return Err(Error::Helper("replacement worker has a different compiler fingerprint".into()));
+                    }
+                    Ok(w)
+                });
+                return match spawned {
+                    Ok(w) => Ok(w),
                     Err(e) => {
                         self.state.lock().unwrap().live -= 1;
                         self.available.notify_one();
@@ -809,11 +865,19 @@ impl HelperClient {
     }
 
     fn request(&self, payload: &[u8], key: u128) -> Result<CompiledShader, Error> {
+        if crate::cache::build_disabled() {
+            return Err(Error::Load("cannot invoke a shader helper during cache-only execution".into()));
+        }
         let mut w = self.acquire()?;
         match w.call(payload, self.timeout()) {
             Ok(frame) => {
                 self.release(Some(w));
-                wire::get_shader(&mut Reader::new(&frame[1..]), key)
+                let mut r = Reader::new(&frame[1..]);
+                let shader = wire::get_shader(&mut r, key)?;
+                if r.remaining() != 0 || !self.policy.accepts(shader.producer) {
+                    return Err(Error::Helper("invalid shader or incompatible producer in worker reply".into()));
+                }
+                Ok(shader)
             }
             Err(e @ Error::Helper(_)) => {
                 // The worker is dead or desynchronized: drop it (a new one is spawned on demand).
@@ -829,10 +893,14 @@ impl HelperClient {
         }
     }
 
-    /// Remote [`compile_uncached`]; the result carries `key`.
+    /// Run the negotiated compiler remotely. The result carries `key`.
     pub fn compile(&self, req: &CompileRequest, key: u128) -> Result<CompiledShader, Error> {
+        self.compile_routed(req, key, Route::Default)
+    }
+
+    pub(crate) fn compile_routed(&self, req: &CompileRequest, key: u128, route: Route) -> Result<CompiledShader, Error> {
         let mut w = Writer::with_capacity(req.dxil.len() + 1024);
-        w.u8(OP_COMPILE).bytes(req.dxil).opt_str(req.entry_point).opt_u32(req.expected_stage.map(|s| s.to_raw()));
+        w.u8(OP_COMPILE).u8(route as u8).bytes(req.dxil).opt_str(req.entry_point).opt_u32(req.expected_stage.map(|s| s.to_raw()));
         let rs = req.root_signature.map(|r| r.desc().to_rts0());
         let lrs = req.local_root_signature.map(|r| r.desc().to_rts0());
         w.opt_bytes(rs.as_deref()).opt_bytes(lrs.as_deref());
@@ -925,6 +993,18 @@ pub fn find_helper() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_old_protocol_and_commands_before_negotiation() {
+        let mut roots = HashMap::new();
+        let mut compiler = None;
+        let mut old = Writer::default();
+        old.u8(OP_HELLO).u32(MAGIC).u32(PROTOCOL_VERSION - 1);
+        for bytes in [&old.buf[..], &[OP_COMPILE], &[OP_STAGE_IN]] {
+            assert!(matches!(handle(bytes, &mut roots, &mut compiler), Err(Error::Helper(_))));
+            assert!(compiler.is_none());
+        }
+    }
 
     #[test]
     fn serve_exits_cleanly_on_eof() {

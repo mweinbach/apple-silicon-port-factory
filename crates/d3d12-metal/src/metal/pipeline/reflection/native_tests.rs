@@ -35,6 +35,7 @@ fn legacy(version: u32, body: &[u32]) -> Vec<u8> {
 fn native(stage: ShaderStage) -> CompiledShader {
     CompiledShader {
         producer: ShaderProducer::NativeDxbc,
+        native_bindings: None,
         metallib: vec![],
         function_name: "main".into(),
         stage,

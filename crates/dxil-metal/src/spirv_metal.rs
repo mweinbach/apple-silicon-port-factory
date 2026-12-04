@@ -1,26 +1,49 @@
-//! Native Vulkan `SPIR-V` (`.spv`) and WebGPU `WGSL` (`.wgsl`) -> Metal Shading Language (`.msl`)
-//! -> Apple Metal Library (`.metallib`) conversion pipeline.
+//! Offline shader translation and Apple library compilation.
 //!
-//! Completes the dual-backend native shader pipeline alongside `libmetalirconverter.dylib` (DirectX 12
-//! `DXIL`) and `libdxilconv.dylib` (DirectX 11 `DXBC` SM 4.0/5.x):
-//! - **DirectX 12 (`DXIL` SM 6.x)**: `DXBC(DXIL)` -> `libmetalirconverter.dylib` -> `.metallib`
-//! - **DirectX 10/11 (`DXBC` SM 4.0/5.x)**: `DXBC(SHEX/SHDR)` -> `libdxilconv.dylib` -> `DXIL` -> `.metallib`
-//! - **Vulkan / OpenGL (`SPIR-V` 1.0–1.6)**: `SPIR-V` (`0x07230203`) -> `naga` (`spv-in` -> IR -> `msl-out`)
-//!   -> `xcrun -sdk macosx metal` (`.air`) -> `xcrun -sdk macosx metallib` (`.metallib`)
-//! - **WebGPU (`WGSL`)**: `.wgsl` -> `naga` (`wgsl-in` -> IR -> `msl-out`) -> `.metallib`
-//! - **Metal Source (`.metal` / `.msl`)**: `.metal` -> `xcrun -sdk macosx metal` -> `.metallib`
+//! Use [`MetalToolchain::discover`] for a batch or
+//! [`compile_msl_to_metallib_for_target`] for one MSL translation unit.
+//! These explicit SDK targets are shared with native Direct3D emitters.
+//! The legacy helpers retain their macOS defaults.
 
-use std::path::PathBuf;
+mod bindings;
+mod frontend;
+mod metadata;
+mod optimize;
+mod spv;
+mod toolchain;
+
+#[cfg(test)]
+mod checks;
+
+pub use bindings::{
+    BindingOptions, BindingPlan, MetalBinding, MetalLimits, MetalSlot, PushConstants,
+    ResourceAccess, RuntimeArray,
+};
+pub use frontend::{
+    compile, entry_points, load_cached, translate, BoundsCheckPolicy, ShaderCapabilities,
+    ShaderOptions, ShaderSource, ShaderTranslation,
+};
+pub use optimize::OptimizationReport;
+pub use toolchain::{
+    compile_msl_to_metallib_for_target, ApplePlatform, MetalTarget, MetalToolchain,
+};
+
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::ShaderCache;
 use crate::compiler::CompiledShader;
-use crate::hash::{hash128, KeyHasher};
-use crate::reflection::{ShaderReflection, ShaderStage, StageInfo, VertexAttribute};
+use crate::hash::hash128;
+use crate::reflection::{ShaderReflection, ShaderStage};
 use crate::root_signature::{ErrorCode, ResourceLocation, ResourceType};
 use crate::Error;
+
+fn unsupported(message: impl Into<String>) -> Error {
+    Error::Convert {
+        code: ErrorCode::UnsupportedInstruction,
+        message: message.into(),
+    }
+}
 
 /// Canonical Vulkan `SPIR-V` magic number (`0x07230203`, little-endian bytes `[0x03, 0x02, 0x23, 0x07]`).
 pub const SPIRV_MAGIC_LE: u32 = 0x0723_0203;
@@ -64,7 +87,7 @@ impl SpirvHeader {
         let ver = rd(4);
         let version_major = ((ver >> 16) & 0xFF) as u8;
         let version_minor = ((ver >> 8) & 0xFF) as u8;
-        if version_major != 1 || version_minor > 6 {
+        if version_major != 1 || version_minor > 6 || ver & 0xff00_00ff != 0 {
             return None;
         }
         let generator_magic = rd(8);
@@ -186,18 +209,13 @@ fn profile_for_stage(stage: ShaderStage, ver_major: u8, ver_minor: u8) -> String
     format!("{prefix}_{ver_major}_{ver_minor}")
 }
 
-/// Inspects a raw `SPIR-V` binary module and extracts its header, entry points, and descriptor bindings.
+/// Inventory of all declared bindings and default workgroup sizes. Parsing here
+/// is deliberately more permissive than compilation. Use [`translate`] to check
+/// capabilities and obtain an actual per-entry binding plan.
 pub fn summarize_spirv(bytes: &[u8]) -> Result<SpirvSummary, Error> {
     let header = SpirvHeader::parse(bytes)
         .ok_or_else(|| Error::InvalidInput("SPIR-V: invalid magic or header".into()))?;
-    let le_bytes = normalize_spirv_le(bytes)?;
-    let spv_opts = naga::front::spv::Options {
-        adjust_coordinate_space: false,
-        strict_capabilities: false,
-        block_ctx_dump_prefix: None,
-    };
-    let module = naga::front::spv::parse_u8_slice(&le_bytes, &spv_opts)
-        .map_err(|e| Error::InvalidInput(format!("SPIR-V parse error: {e}")))?;
+    let module = spv::inspect(bytes)?;
 
     let entry_points = module
         .entry_points
@@ -213,83 +231,47 @@ pub fn summarize_spirv(bytes: &[u8]) -> Result<SpirvSummary, Error> {
         })
         .collect();
 
-    let (resources, has_push_constants, push_constant_size) = extract_module_resources(&module);
+    let mut layouts = naga::proc::Layouter::default();
+    layouts
+        .update(module.to_ctx())
+        .map_err(|e| Error::InvalidInput(format!("SPIR-V layout: {e}")))?;
+    let mut resources = Vec::new();
+    let mut push = None;
+    for (_, var) in module.global_variables.iter() {
+        if var.space == naga::AddressSpace::Immediate {
+            push = Some(u64::from(layouts[var.ty].size));
+        }
+        let Some(rb) = var.binding else { continue };
+        let inner = match module.types[var.ty].inner {
+            naga::TypeInner::BindingArray { base, .. } => &module.types[base].inner,
+            ref ty => ty,
+        };
+        let resource_type =
+            bindings::classify(var.space, inner).map_or(ResourceType::Invalid, |(class, _)| class);
+        resources.push(ResourceLocation {
+            resource_type,
+            space: rb.group,
+            slot: rb.binding,
+            top_level_offset: u32::MAX,
+            size_bytes: if var.space == naga::AddressSpace::Handle {
+                0
+            } else {
+                layouts[var.ty].size.into()
+            },
+            name: var
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("set{}_binding{}", rb.group, rb.binding)),
+        });
+    }
 
     Ok(SpirvSummary {
         header,
         entry_points,
         resources,
-        has_push_constants,
-        push_constant_size,
+        has_push_constants: push.is_some(),
+        push_constant_size: push.unwrap_or(0),
     })
-}
-
-fn type_size_estimate(module: &naga::Module, ty: naga::Handle<naga::Type>) -> u64 {
-    match &module.types[ty].inner {
-        naga::TypeInner::Scalar(s) => s.width as u64,
-        naga::TypeInner::Vector { size, scalar } => (*size as u64) * (scalar.width as u64),
-        naga::TypeInner::Matrix { columns, rows, scalar } => {
-            (*columns as u64) * (*rows as u64) * (scalar.width as u64)
-        }
-        naga::TypeInner::Struct { span, .. } => *span as u64,
-        naga::TypeInner::Array { stride, size, .. } => match size {
-            naga::ArraySize::Constant(c) => (*stride as u64) * (c.get() as u64),
-            _ => *stride as u64,
-        },
-        _ => 0,
-    }
-}
-
-fn extract_module_resources(module: &naga::Module) -> (Vec<ResourceLocation>, bool, u64) {
-    let mut resources = Vec::new();
-    let mut has_push_constants = false;
-    let mut push_constant_size = 0u64;
-    let mut top_offset = 0u32;
-
-    for (_handle, gv) in module.global_variables.iter() {
-        if gv.space == naga::AddressSpace::Immediate {
-            has_push_constants = true;
-            push_constant_size = type_size_estimate(module, gv.ty);
-            continue;
-        }
-        let Some(ref binding) = gv.binding else {
-            continue;
-        };
-        let resource_type = match gv.space {
-            naga::AddressSpace::Uniform => ResourceType::Cbv,
-            naga::AddressSpace::Storage { access } => {
-                if access.contains(naga::StorageAccess::STORE) {
-                    ResourceType::Uav
-                } else {
-                    ResourceType::Srv
-                }
-            }
-            naga::AddressSpace::Handle => match &module.types[gv.ty].inner {
-                naga::TypeInner::Sampler { .. } => ResourceType::Sampler,
-                naga::TypeInner::Image {
-                    class: naga::ImageClass::Storage { .. },
-                    ..
-                } => ResourceType::Uav,
-                _ => ResourceType::Srv,
-            },
-            _ => continue,
-        };
-        let size_bytes = type_size_estimate(module, gv.ty);
-        resources.push(ResourceLocation {
-            resource_type,
-            space: binding.group,
-            slot: binding.binding,
-            top_level_offset: top_offset,
-            size_bytes,
-            name: gv
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("set{}_binding{}", binding.group, binding.binding)),
-        });
-        top_offset += 8;
-    }
-
-    (resources, has_push_constants, push_constant_size)
 }
 
 /// Output of translating a `SPIR-V` or `WGSL` module to Metal Shading Language (`.msl`).
@@ -329,7 +311,10 @@ fn parse_env_bool(name: &str) -> Option<bool> {
     if t.is_empty() {
         return None;
     }
-    Some(!matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+    Some(!matches!(
+        t.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    ))
 }
 
 impl MslCompileOptions {
@@ -363,299 +348,6 @@ impl MslCompileOptions {
             Self::legacy_msl31()
         }
     }
-
-    fn is_legacy_default(&self) -> bool {
-        *self == Self::legacy_msl31()
-    }
-}
-
-/// Builds a deterministic Naga MSL `Options` + `EntryPointResourceMap` for `module`.
-fn build_msl_options(module: &naga::Module, lang_version: (u8, u8)) -> naga::back::msl::Options {
-    let mut per_entry_point_map = naga::back::msl::EntryPointResourceMap::default();
-
-    let mut base_resources = naga::back::msl::BindingMap::default();
-    let mut next_buffer: u8 = 0;
-    let mut next_texture: u8 = 0;
-    let mut next_sampler: u8 = 0;
-
-    for (_h, gv) in module.global_variables.iter() {
-        let Some(rb) = gv.binding else { continue };
-        if base_resources.contains_key(&rb) {
-            continue;
-        }
-        let target = match gv.space {
-            naga::AddressSpace::Uniform => {
-                let b = next_buffer;
-                next_buffer = next_buffer.saturating_add(1);
-                naga::back::msl::BindTarget {
-                    buffer: Some(b),
-                    texture: None,
-                    sampler: None,
-                    external_texture: None,
-                    mutable: false,
-                }
-            }
-            naga::AddressSpace::Storage { access } => {
-                let b = next_buffer;
-                next_buffer = next_buffer.saturating_add(1);
-                naga::back::msl::BindTarget {
-                    buffer: Some(b),
-                    texture: None,
-                    sampler: None,
-                    external_texture: None,
-                    mutable: access.contains(naga::StorageAccess::STORE),
-                }
-            }
-            naga::AddressSpace::Handle => match &module.types[gv.ty].inner {
-                naga::TypeInner::Sampler { .. } => {
-                    let s = next_sampler;
-                    next_sampler = next_sampler.saturating_add(1);
-                    naga::back::msl::BindTarget {
-                        buffer: None,
-                        texture: None,
-                        sampler: Some(naga::back::msl::BindSamplerTarget::Resource(s)),
-                        external_texture: None,
-                        mutable: false,
-                    }
-                }
-                naga::TypeInner::Image {
-                    class: naga::ImageClass::Storage { access, .. },
-                    ..
-                } => {
-                    let t = next_texture;
-                    next_texture = next_texture.saturating_add(1);
-                    naga::back::msl::BindTarget {
-                        buffer: None,
-                        texture: Some(t),
-                        sampler: None,
-                        external_texture: None,
-                        mutable: access.contains(naga::StorageAccess::STORE),
-                    }
-                }
-                _ => {
-                    let t = next_texture;
-                    next_texture = next_texture.saturating_add(1);
-                    naga::back::msl::BindTarget {
-                        buffer: None,
-                        texture: Some(t),
-                        sampler: None,
-                        external_texture: None,
-                        mutable: false,
-                    }
-                }
-            },
-            _ => continue,
-        };
-        base_resources.insert(rb, target);
-    }
-
-    let ep_res = naga::back::msl::EntryPointResources {
-        resources: base_resources,
-        immediates_buffer: Some(30),
-        sizes_buffer: Some(29),
-    };
-
-    for ep in &module.entry_points {
-        per_entry_point_map.insert(ep.name.clone(), ep_res.clone());
-    }
-
-    naga::back::msl::Options {
-        lang_version,
-        per_entry_point_map,
-        inline_samplers: Vec::new(),
-        spirv_cross_compatibility: false,
-        fake_missing_bindings: false,
-        bounds_check_policies: naga::proc::BoundsCheckPolicies::default(),
-        zero_initialize_workgroup_memory: true,
-        force_loop_bounding: false,
-        task_dispatch_limits: None,
-        mesh_shader_primitive_indices_clamp: true,
-        emit_int_div_checks: true,
-        ray_query_initialization_tracking: false,
-    }
-}
-
-fn collect_vertex_attributes(module: &naga::Module, ep: &naga::EntryPoint) -> Vec<VertexAttribute> {
-    let mut inputs = Vec::new();
-    for arg in &ep.function.arguments {
-        match &arg.binding {
-            Some(naga::Binding::Location { location, .. }) => {
-                inputs.push(VertexAttribute {
-                    name: arg
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("ATTR{location}")),
-                    attribute_index: *location as u8,
-                });
-            }
-            None => {
-                if let naga::TypeInner::Struct { members, .. } = &module.types[arg.ty].inner {
-                    for m in members {
-                        if let Some(naga::Binding::Location { location, .. }) = m.binding {
-                            inputs.push(VertexAttribute {
-                                name: m
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| format!("ATTR{location}")),
-                                attribute_index: location as u8,
-                            });
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    inputs
-}
-
-fn translate_naga_module_to_msl(
-    module: &naga::Module,
-    source_kind: &str,
-    entry_point: Option<&str>,
-    msl_compile_opts: MslCompileOptions,
-) -> Result<MslTranslation, Error> {
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::empty(),
-        naga::valid::Capabilities::all(),
-    );
-    let info = validator
-        .validate(module)
-        .map_err(|e| Error::Convert {
-            code: ErrorCode::Unknown,
-            message: format!("{source_kind} validation failed: {e}"),
-        })?;
-
-    if module.entry_points.is_empty() {
-        return Err(Error::InvalidInput(format!(
-            "{source_kind} module contains no entry points"
-        )));
-    }
-
-    let ep_idx = match entry_point {
-        Some(want) => module
-            .entry_points
-            .iter()
-            .position(|ep| ep.name == want)
-            .ok_or_else(|| {
-                Error::InvalidInput(format!(
-                    "{source_kind} entry point '{want}' not found (available: {})",
-                    module
-                        .entry_points
-                        .iter()
-                        .map(|e| e.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })?,
-        None => 0,
-    };
-
-    let ep = &module.entry_points[ep_idx];
-    let stage = map_naga_stage(ep.stage);
-    let msl_opts = build_msl_options(module, msl_compile_opts.naga_lang_version);
-    let pipe_opts = naga::back::msl::PipelineOptions {
-        entry_point: Some((ep.stage, ep.name.clone())),
-        allow_and_force_point_size: false,
-        vertex_pulling_transform: false,
-        vertex_buffer_mappings: Vec::new(),
-        binding_array_length_map: Default::default(),
-    };
-
-    let (raw_msl, trans_info) =
-        naga::back::msl::write_string(module, &info, &msl_opts, &pipe_opts).map_err(|e| {
-            Error::Convert {
-                code: ErrorCode::Unknown,
-                message: format!("{source_kind} -> MSL translation failed: {e}"),
-            }
-        })?;
-    let msl_source = promote_write_only_textures_in_msl(&raw_msl);
-
-    let metal_function_name = trans_info
-        .entry_point_names
-        .into_iter()
-        .next()
-        .and_then(|r| r.ok())
-        .unwrap_or_else(|| ep.name.clone());
-
-    let (resources, has_push_constants, push_constant_size) = extract_module_resources(module);
-
-    let stage_info = match stage {
-        ShaderStage::Compute => StageInfo::Compute {
-            threadgroup_size: ep.workgroup_size,
-        },
-        ShaderStage::Vertex => StageInfo::Vertex {
-            instance_id_index: -1,
-            vertex_id_index: -1,
-            vertex_output_size_in_bytes: 0,
-            needs_draw_params: false,
-            inputs: collect_vertex_attributes(module, ep),
-        },
-        ShaderStage::Fragment => StageInfo::Fragment {
-            num_render_targets: 1,
-            rt_index_int: 0,
-            discards: false,
-        },
-        _ => StageInfo::None,
-    };
-
-    let json = format!(
-        "{{\"source_format\":\"{source_kind}\",\"entry_point\":\"{}\",\"metal_function\":\"{metal_function_name}\",\"stage\":\"{stage:?}\",\"resources\":{},\"has_push_constants\":{has_push_constants},\"push_constant_size\":{push_constant_size}}}",
-        ep.name,
-        resources.len()
-    );
-
-    let reflection = ShaderReflection {
-        stage,
-        function_name: metal_function_name.clone(),
-        resources,
-        needs_function_constants: false,
-        function_constants: Vec::new(),
-        info: stage_info,
-        json,
-    };
-
-    Ok(MslTranslation {
-        msl_source,
-        entry_point_name: ep.name.clone(),
-        metal_function_name,
-        stage,
-        reflection,
-    })
-}
-
-/// Promotes `metal::access::read_write` texture declarations to `metal::access::write` when the
-/// texture identifier never invokes `.read(...)` in the generated MSL source.
-///
-/// DXC's SPIR-V backend (`dxc -spirv`) often emits `RWTexture2D` outputs (`gOut_*`) without
-/// `NonReadable` decorations even when the shader only calls `OpImageWrite`. Metal limits
-/// `access::read_write` textures to 8 per stage on standard tiers, whereas `access::write`
-/// textures support up to 128 per stage.
-fn promote_write_only_textures_in_msl(msl: &str) -> String {
-    const NEEDLE: &str = "metal::access::read_write> ";
-    if !msl.contains(NEEDLE) {
-        return msl.to_string();
-    }
-    let mut out = String::with_capacity(msl.len());
-    let mut rest = msl;
-    while let Some(pos) = rest.find(NEEDLE) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + NEEDLE.len()..];
-        let ident_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
-        let ident = &after[..ident_len];
-        let read_call = format!("{ident}.read(");
-        if !ident.is_empty() && !msl.contains(&read_call) {
-            out.push_str("metal::access::write> ");
-        } else {
-            out.push_str(NEEDLE);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Translates a Vulkan `SPIR-V` binary module into Metal Shading Language (`.msl`) + `ShaderReflection`.
@@ -672,15 +364,7 @@ pub fn translate_spirv_to_msl_with_opts(
     entry_point: Option<&str>,
     opts: MslCompileOptions,
 ) -> Result<MslTranslation, Error> {
-    let le_bytes = normalize_spirv_le(spirv_bytes)?;
-    let spv_opts = naga::front::spv::Options {
-        adjust_coordinate_space: false,
-        strict_capabilities: false,
-        block_ctx_dump_prefix: None,
-    };
-    let module = naga::front::spv::parse_u8_slice(&le_bytes, &spv_opts)
-        .map_err(|e| Error::InvalidInput(format!("SPIR-V parse error: {e}")))?;
-    translate_naga_module_to_msl(&module, "SPIR-V", entry_point, opts)
+    Ok(frontend::legacy(ShaderSource::Spirv(spirv_bytes), entry_point, opts)?.output)
 }
 
 /// Translates a WebGPU `WGSL` source shader into Metal Shading Language (`.msl`) + `ShaderReflection`.
@@ -697,14 +381,13 @@ pub fn translate_wgsl_to_msl_with_opts(
     entry_point: Option<&str>,
     opts: MslCompileOptions,
 ) -> Result<MslTranslation, Error> {
-    let module = naga::front::wgsl::parse_str(wgsl_source)
-        .map_err(|e| Error::InvalidInput(format!("WGSL parse error: {}", e.emit_to_string(wgsl_source))))?;
-    translate_naga_module_to_msl(&module, "WGSL", entry_point, opts)
+    Ok(frontend::legacy(ShaderSource::Wgsl(wgsl_source), entry_point, opts)?.output)
 }
 
 /// Returns the version string of the host Apple Metal compiler (`xcrun -sdk macosx metal --version`),
 /// if available.
 pub fn metal_toolchain_version() -> Option<&'static str> {
+    toolchain::require_host().ok()?;
     static VER: OnceLock<Option<String>> = OnceLock::new();
     VER.get_or_init(|| {
         let out = Command::new("xcrun")
@@ -730,7 +413,16 @@ pub fn metal_toolchain_available() -> bool {
 fn probe_metal_std(std_ver: &str) -> bool {
     let std_flag = format!("-std={std_ver}");
     Command::new("xcrun")
-        .args(["-sdk", "macosx", "metal", "-x", "metal", &std_flag, "-E", "/dev/null"])
+        .args([
+            "-sdk",
+            "macosx",
+            "metal",
+            "-x",
+            "metal",
+            &std_flag,
+            "-E",
+            "/dev/null",
+        ])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -738,12 +430,18 @@ fn probe_metal_std(std_ver: &str) -> bool {
 
 /// True when the host Metal CLI toolchain supports `-std=metal4.1`.
 pub fn metal_toolchain_supports_4_1() -> bool {
+    if toolchain::require_host().is_err() {
+        return false;
+    }
     static SUPPORTS: OnceLock<bool> = OnceLock::new();
     *SUPPORTS.get_or_init(|| metal_toolchain_available() && probe_metal_std("metal4.1"))
 }
 
 /// True when the host Metal CLI toolchain supports `-std=metal4.0`.
 pub fn metal_toolchain_supports_4_0() -> bool {
+    if toolchain::require_host().is_err() {
+        return false;
+    }
     static SUPPORTS: OnceLock<bool> = OnceLock::new();
     *SUPPORTS.get_or_init(|| metal_toolchain_available() && probe_metal_std("metal4.0"))
 }
@@ -783,86 +481,7 @@ pub fn compile_msl_to_metallib_with_opts(
     msl_source: &str,
     opts: MslCompileOptions,
 ) -> Result<Vec<u8>, Error> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    if !metal_toolchain_available() {
-        return Err(Error::Load(
-            "Apple Metal compiler toolchain (`xcrun -sdk macosx metal`) is not available on this host"
-                .into(),
-        ));
-    }
-
-    let id = SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_dir = std::env::temp_dir().join(format!("aw2-spirv-metal-{pid}-{id}"));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| Error::Io(format!("create temp dir: {e}")))?;
-
-    let msl_path = tmp_dir.join("shader.metal");
-    let air_path = tmp_dir.join("shader.air");
-    let lib_path = tmp_dir.join("shader.metallib");
-
-    let cleanup = |dir: &PathBuf| {
-        let _ = std::fs::remove_dir_all(dir);
-    };
-
-    if let Err(e) = std::fs::write(&msl_path, msl_source) {
-        cleanup(&tmp_dir);
-        return Err(Error::Io(format!("write temp .metal: {e}")));
-    }
-
-    let std_ver = effective_metal_std(opts.std_version);
-    let std_flag = format!("-std={std_ver}");
-    let mut cmd = Command::new("xcrun");
-    cmd.args(["-sdk", "macosx", "metal", &std_flag, "-O2", "-Wno-unused-variable"]);
-    if opts.rtz_fp_conversion && std_ver == "metal4.1" {
-        cmd.arg("-fmetal-rtz-fp-conversion");
-    }
-    let metal_out = cmd
-        .arg("-c")
-        .arg(&msl_path)
-        .arg("-o")
-        .arg(&air_path)
-        .output()
-        .map_err(|e| {
-            cleanup(&tmp_dir);
-            Error::Io(format!("spawn xcrun metal: {e}"))
-        })?;
-
-    if !metal_out.status.success() {
-        let stderr = String::from_utf8_lossy(&metal_out.stderr).trim().to_string();
-        cleanup(&tmp_dir);
-        return Err(Error::Convert {
-            code: ErrorCode::Unknown,
-            message: format!("xcrun metal compilation failed: {stderr}"),
-        });
-    }
-
-    let lib_out = Command::new("xcrun")
-        .args(["-sdk", "macosx", "metallib"])
-        .arg(&air_path)
-        .arg("-o")
-        .arg(&lib_path)
-        .output()
-        .map_err(|e| {
-            cleanup(&tmp_dir);
-            Error::Io(format!("spawn xcrun metallib: {e}"))
-        })?;
-
-    if !lib_out.status.success() {
-        let stderr = String::from_utf8_lossy(&lib_out.stderr).trim().to_string();
-        cleanup(&tmp_dir);
-        return Err(Error::Convert {
-            code: ErrorCode::Unknown,
-            message: format!("xcrun metallib linking failed: {stderr}"),
-        });
-    }
-
-    let metallib = std::fs::read(&lib_path).map_err(|e| {
-        cleanup(&tmp_dir);
-        Error::Io(format!("read compiled .metallib: {e}"))
-    })?;
-
-    cleanup(&tmp_dir);
-    Ok(metallib)
+    toolchain::legacy_tools(opts)?.compile(msl_source)
 }
 
 /// Compiles a Vulkan `SPIR-V` binary module into a [`CompiledShader`] (`.metallib` + `ShaderReflection`).
@@ -879,29 +498,13 @@ pub fn compile_spirv_uncached_with_opts(
     entry_point: Option<&str>,
     opts: MslCompileOptions,
 ) -> Result<(CompiledShader, String), Error> {
-    let trans = translate_spirv_to_msl_with_opts(spirv_bytes, entry_point, opts)?;
-    let metallib = compile_msl_to_metallib_with_opts(&trans.msl_source, opts)?;
-    let mut kh = KeyHasher::new("dxil-metal/spirv-metal/v2");
-    kh.bytes(spirv_bytes);
-    kh.bytes(trans.entry_point_name.as_bytes());
-    if !opts.is_legacy_default() {
-        kh.u32(opts.naga_lang_version.0 as u32)
-            .u32(opts.naga_lang_version.1 as u32)
-            .bytes(effective_metal_std(opts.std_version).as_bytes())
-            .u32(opts.rtz_fp_conversion as u32);
-    }
-    let key = kh.finish();
-    Ok((
-        CompiledShader {
-            producer: crate::ShaderProducer::Naga,
-            metallib,
-            function_name: trans.metal_function_name,
-            stage: trans.stage,
-            reflection: trans.reflection,
-            key,
-        },
-        trans.msl_source,
-    ))
+    let tools = toolchain::legacy_tools(opts)?;
+    let shader = frontend::legacy(
+        ShaderSource::Spirv(spirv_bytes),
+        entry_point,
+        tools.msl_options(),
+    )?;
+    Ok((shader.compile(&tools)?, shader.output.msl_source))
 }
 
 /// Compiles a WebGPU `WGSL` source shader into a [`CompiledShader`] (`.metallib` + `ShaderReflection`).
@@ -918,29 +521,13 @@ pub fn compile_wgsl_uncached_with_opts(
     entry_point: Option<&str>,
     opts: MslCompileOptions,
 ) -> Result<(CompiledShader, String), Error> {
-    let trans = translate_wgsl_to_msl_with_opts(wgsl_source, entry_point, opts)?;
-    let metallib = compile_msl_to_metallib_with_opts(&trans.msl_source, opts)?;
-    let mut kh = KeyHasher::new("dxil-metal/wgsl-metal/v2");
-    kh.bytes(wgsl_source.as_bytes());
-    kh.bytes(trans.entry_point_name.as_bytes());
-    if !opts.is_legacy_default() {
-        kh.u32(opts.naga_lang_version.0 as u32)
-            .u32(opts.naga_lang_version.1 as u32)
-            .bytes(effective_metal_std(opts.std_version).as_bytes())
-            .u32(opts.rtz_fp_conversion as u32);
-    }
-    let key = kh.finish();
-    Ok((
-        CompiledShader {
-            producer: crate::ShaderProducer::Naga,
-            metallib,
-            function_name: trans.metal_function_name,
-            stage: trans.stage,
-            reflection: trans.reflection,
-            key,
-        },
-        trans.msl_source,
-    ))
+    let tools = toolchain::legacy_tools(opts)?;
+    let shader = frontend::legacy(
+        ShaderSource::Wgsl(wgsl_source),
+        entry_point,
+        tools.msl_options(),
+    )?;
+    Ok((shader.compile(&tools)?, shader.output.msl_source))
 }
 
 /// Compiles a Vulkan `SPIR-V` module through `cache` (`~/Translator/ShaderCache`), returning
@@ -950,21 +537,13 @@ pub fn compile_spirv_cached(
     spirv_bytes: &[u8],
     entry_point: Option<&str>,
 ) -> Result<Arc<CompiledShader>, Error> {
-    let opts = MslCompileOptions::from_env();
-    let mut kh = KeyHasher::new("dxil-metal/spirv-metal/v2");
-    kh.bytes(metal_toolchain_version().unwrap_or("naga-msl-fallback").as_bytes());
-    kh.bytes(spirv_bytes);
-    kh.bytes(entry_point.unwrap_or("").as_bytes());
-    if !opts.is_legacy_default() {
-        kh.u32(opts.naga_lang_version.0 as u32)
-            .u32(opts.naga_lang_version.1 as u32)
-            .bytes(effective_metal_std(opts.std_version).as_bytes())
-            .u32(opts.rtz_fp_conversion as u32);
-    }
-    let key = kh.finish();
-    cache.get_or_compile(key, || {
-        compile_spirv_uncached_with_opts(spirv_bytes, entry_point, opts).map(|(s, _msl)| s)
-    })
+    let tools = toolchain::legacy_tools(MslCompileOptions::from_env())?;
+    let shader = frontend::legacy(
+        ShaderSource::Spirv(spirv_bytes),
+        entry_point,
+        tools.msl_options(),
+    )?;
+    shader.compile_cached(cache, &tools)
 }
 
 /// Process-wide cached Vulkan `SPIR-V` -> Metal pipeline backed by `~/Translator/ShaderCache`.
@@ -974,10 +553,7 @@ pub fn compile_spirv_global(
 ) -> Result<Arc<CompiledShader>, Error> {
     static SPIRV_CACHE: OnceLock<ShaderCache> = OnceLock::new();
     let cache = SPIRV_CACHE.get_or_init(|| {
-        let fp = format!(
-            "naga30-{}",
-            metal_toolchain_version().unwrap_or("msl3_1")
-        );
+        let fp = format!("naga30-{}", metal_toolchain_version().unwrap_or("msl3_1"));
         ShaderCache::new(crate::CacheConfig::from_env(), &fp)
     });
     compile_spirv_cached(cache, spirv_bytes, entry_point)
@@ -1069,7 +645,7 @@ fn probe_embedded_spirv_len(bytes: &[u8]) -> Option<usize> {
 }
 
 /// Scans `bytes` (e.g., a `.exe` or `.dll` image) for embedded Vulkan `SPIR-V` shader modules
-/// (`0x07230203`), validates them with `naga::front::spv`, and returns all discovered modules.
+/// (`0x07230203`), parses them with `naga::front::spv`, and returns all discovered modules.
 pub fn extract_pe_spirv_shaders(
     binary_name: impl Into<String>,
     bytes: &[u8],
@@ -1108,7 +684,7 @@ pub fn extract_pe_spirv_shaders(
 }
 
 /// Synthesizes a minimal valid Vulkan `SPIR-V` 1.3 Compute shader (`[numthreads(64, 1, 1)]`)
-/// that reads/writes a storage buffer at `(set = 0, binding = 0)` for testing and verification.
+/// with an empty body and no resources for testing header and entry handling.
 pub fn sample_vulkan_compute_spirv() -> Vec<u8> {
     let words: &[u32] = &[
         0x07230203, // Magic
@@ -1186,7 +762,8 @@ mod tests {
         assert_eq!(trans.reflection.threadgroup_size(), Some([64, 1, 1]));
 
         if metal_toolchain_available() {
-            let (compiled, msl) = compile_spirv_uncached(&spv, Some("main")).expect("compile_spirv");
+            let (compiled, msl) =
+                compile_spirv_uncached(&spv, Some("main")).expect("compile_spirv");
             assert!(msl.contains("kernel void"));
             assert_eq!(compiled.stage, ShaderStage::Compute);
             assert!(
@@ -1195,7 +772,10 @@ mod tests {
                 &compiled.metallib[..4.min(compiled.metallib.len())]
             );
         } else {
-            assert!(matches!(compile_spirv_uncached(&spv, Some("main")), Err(Error::Load(_))));
+            assert!(matches!(
+                compile_spirv_uncached(&spv, Some("main")),
+                Err(Error::Load(_))
+            ));
         }
 
         // Verify PE embedded SPIR-V scanner finds the module inside a padded image buffer
@@ -1228,12 +808,16 @@ mod tests {
         assert_eq!(trans.reflection.resources.len(), 2);
 
         if metal_toolchain_available() {
-            let (compiled, msl) = compile_wgsl_uncached(wgsl, Some("cs_main")).expect("compile_wgsl");
+            let (compiled, msl) =
+                compile_wgsl_uncached(wgsl, Some("cs_main")).expect("compile_wgsl");
             assert!(msl.contains("kernel void cs_main"));
             assert_eq!(compiled.stage, ShaderStage::Compute);
             assert!(compiled.metallib.starts_with(b"MTLB"));
         } else {
-            assert!(matches!(compile_wgsl_uncached(wgsl, Some("cs_main")), Err(Error::Load(_))));
+            assert!(matches!(
+                compile_wgsl_uncached(wgsl, Some("cs_main")),
+                Err(Error::Load(_))
+            ));
         }
     }
 

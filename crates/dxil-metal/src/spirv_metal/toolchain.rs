@@ -1,0 +1,452 @@
+//! Apple offline compiler shared by the MSL emitters. Resolve tools once per batch.
+//! Neither discovery nor compilation loads Metal Shader Converter.
+
+use super::{effective_metal_std, MslCompileOptions};
+use crate::{cache, hash::KeyHasher, BackendKind, Error, ErrorCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplePlatform {
+    MacOS,
+    Ios,
+    IosSimulator,
+}
+
+impl ApplePlatform {
+    pub const fn sdk(self) -> &'static str {
+        match self {
+            Self::MacOS => "macosx",
+            Self::Ios => "iphoneos",
+            Self::IosSimulator => "iphonesimulator",
+        }
+    }
+}
+
+/// Explicit offline destination. Constructors select MSL 4.0, safe math and -O2.
+/// Set `msl` for another standard. Explicit targets never downgrade the language,
+/// drop RTZ or silently raise the minimum OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalTarget {
+    pub platform: ApplePlatform,
+    pub min_os: (u16, u16),
+    pub msl: MslCompileOptions,
+}
+
+impl MetalTarget {
+    pub const fn macos(major: u16, minor: u16) -> Self {
+        Self {
+            platform: ApplePlatform::MacOS,
+            min_os: (major, minor),
+            msl: MslCompileOptions {
+                naga_lang_version: (4, 0),
+                std_version: "metal4.0",
+                rtz_fp_conversion: false,
+            },
+        }
+    }
+
+    pub const fn ios(major: u16, minor: u16) -> Self {
+        Self {
+            platform: ApplePlatform::Ios,
+            ..Self::macos(major, minor)
+        }
+    }
+
+    pub const fn ios_simulator(major: u16, minor: u16) -> Self {
+        Self {
+            platform: ApplePlatform::IosSimulator,
+            ..Self::macos(major, minor)
+        }
+    }
+
+    fn os(self, patch: &str) -> String {
+        let (major, minor) = self.min_os;
+        match self.platform {
+            ApplePlatform::MacOS => format!("macosx{major}.{minor}{patch}"),
+            ApplePlatform::Ios => format!("ios{major}.{minor}{patch}"),
+            ApplePlatform::IosSimulator => format!("ios{major}.{minor}{patch}-simulator"),
+        }
+    }
+}
+
+pub(super) fn cache_only() -> bool {
+    cache::is_cache_only_mode() || BackendKind::from_env() == Some(BackendKind::CacheOnly)
+}
+
+pub(super) fn require_host() -> Result<(), Error> {
+    if !cfg!(target_os = "macos") || cache_only() {
+        return Err(Error::Load(
+            "offline Metal tools require a build Mac outside cache-only mode. Load the precompiled artifact by key".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn run(cmd: &mut Command, label: &str, code: ErrorCode) -> Result<String, Error> {
+    let out = cmd
+        .output()
+        .map_err(|e| Error::Load(format!("spawn {label}: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(Error::Convert {
+            code,
+            message: format!(
+                "{label} ({}) failed: {} {}",
+                out.status,
+                stderr.trim(),
+                stdout.trim()
+            ),
+        });
+    }
+    if !stderr.trim().is_empty() {
+        log::warn!("{label}: {}", stderr.trim());
+    }
+    Ok(stdout.trim().to_owned())
+}
+
+fn query(cmd: &mut Command, label: &str) -> Result<String, Error> {
+    let text =
+        run(cmd, label, ErrorCode::CompilationError).map_err(|e| Error::Load(e.to_string()))?;
+    text.lines()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| Error::Load(format!("empty response from {label}")))
+}
+
+fn tool_id(path: &Path, name: &str) -> Result<String, Error> {
+    let version = query(Command::new(path).arg("--version"), name)?;
+    // The driver reports transient mount paths after the version. Only fingerprint
+    // the version and the Mach-O build, so moving Xcode does not invalidate a key.
+    let uuid = crate::ffi::macho_uuid(path).ok_or_else(|| {
+        Error::Load(format!(
+            "cannot read {name} Mach-O build UUID at {}",
+            path.display()
+        ))
+    })?;
+    Ok(format!("{version} ({:032x})", u128::from_be_bytes(uuid)))
+}
+
+/// A resolved compiler, linker and SDK. Reuse this value for the whole offline batch.
+/// Paths are used for invocation only and are excluded from portable identities.
+#[derive(Clone, Debug)]
+pub struct MetalToolchain {
+    sdk: PathBuf,
+    metal: PathBuf,
+    metallib: PathBuf,
+    msl: MslCompileOptions,
+    flags: Vec<String>,
+    identity: String,
+}
+
+impl MetalToolchain {
+    /// Resolve the historical macOS language fallback, deployment target and
+    /// compiler math defaults. Pass [`MslCompileOptions::from_env`] for the CLI.
+    pub fn discover_legacy(options: MslCompileOptions) -> Result<Self, Error> {
+        require_host()?;
+        legacy_tools(options)
+    }
+
+    pub fn discover(target: MetalTarget) -> Result<Self, Error> {
+        if target.msl.rtz_fp_conversion && target.msl.std_version != "metal4.1" {
+            return Err(Error::InvalidInput("RTZ requires -std=metal4.1".into()));
+        }
+        Self::resolve(Some(target), target.msl)
+    }
+
+    fn resolve(target: Option<MetalTarget>, msl: MslCompileOptions) -> Result<Self, Error> {
+        require_host()?;
+        let sdk = target.map_or(ApplePlatform::MacOS, |t| t.platform).sdk();
+        let xcrun = |args: &[&str]| {
+            query(
+                Command::new("xcrun").args(["--sdk", sdk]).args(args),
+                &format!("xcrun --sdk {sdk} {}", args.join(" ")),
+            )
+        };
+        let mut flags = vec![
+            format!("-std={}", msl.std_version),
+            "-O2".into(),
+            "-Wno-unused-variable".into(),
+        ];
+        if let Some(t) = target {
+            flags.extend([
+                format!("-mtargetos={}", t.os("")),
+                "-fno-fast-math".into(),
+                "-ffp-contract=off".into(),
+            ]);
+        }
+        if msl.rtz_fp_conversion {
+            flags.push("-fmetal-rtz-fp-conversion".into());
+        }
+        let mut tools = Self {
+            sdk: xcrun(&["--show-sdk-path"])?.into(),
+            metal: xcrun(&["--find", "metal"])?.into(),
+            metallib: xcrun(&["--find", "metallib"])?.into(),
+            msl,
+            flags,
+            identity: String::new(),
+        };
+        // The driver accepts incompatible minimums and raises them silently.
+        // -print-effective-triple reports the host on some toolchains. Inspect AIR.
+        let mut probe = tools.command(&tools.metal);
+        probe
+            .args(&tools.flags)
+            .args(["-x", "metal", "-S", "-emit-llvm", "/dev/null", "-o", "-"]);
+        if target.is_none() {
+            // Preserve the legacy wrapper's implicit deployment target, then pin it.
+            if let Some(min) = std::env::var_os("MACOSX_DEPLOYMENT_TARGET") {
+                probe.env("MACOSX_DEPLOYMENT_TARGET", min);
+            }
+        }
+        let air = run(
+            &mut probe,
+            &format!("metal {sdk} target probe {:?}", tools.flags),
+            ErrorCode::CompilationError,
+        )?;
+        let triple = air
+            .lines()
+            .find_map(|line| line.strip_prefix("target triple = \"")?.strip_suffix('"'))
+            .ok_or_else(|| Error::Load("metal did not report an AIR target triple".into()))?;
+        let os = triple
+            .split_once("-apple-")
+            .ok_or_else(|| Error::Load(format!("unexpected AIR target {triple}")))?
+            .1;
+        if let Some(t) = target {
+            if os != t.os(".0") && os != t.os("") {
+                return Err(Error::InvalidInput(format!(
+                    "requested {} with {}, but metal targets {triple}. Choose a compatible minimum OS and MSL standard", t.os(""), msl.std_version
+                )));
+            }
+        } else {
+            tools.flags.push(format!("-mtargetos={os}"));
+        }
+        tools.identity = format!(
+            "metal-offline/v1 sdk={sdk} {} ({}) target={triple} compiler={} linker={} flags={}",
+            xcrun(&["--show-sdk-version"])?,
+            xcrun(&["--show-sdk-build-version"])?,
+            tool_id(&tools.metal, "metal")?,
+            tool_id(&tools.metallib, "metallib")?,
+            tools.flags.join(" ")
+        );
+        Ok(tools)
+    }
+
+    fn command(&self, tool: &Path) -> Command {
+        let mut cmd = Command::new(tool);
+        cmd.env("SDKROOT", &self.sdk);
+        for name in [
+            "MACOSX_DEPLOYMENT_TARGET",
+            "IPHONEOS_DEPLOYMENT_TARGET",
+            "CPATH",
+            "C_INCLUDE_PATH",
+            "CPLUS_INCLUDE_PATH",
+            "CCC_OVERRIDE_OPTIONS",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    /// Effective Apple options and the matching Naga language version.
+    pub fn msl_options(&self) -> MslCompileOptions {
+        self.msl
+    }
+
+    /// Path-independent SDK, target triple, compiler/linker versions and UUIDs, and flags.
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Include this in a native producer key alongside the frontend, source and binding ABI.
+    pub fn fingerprint(&self) -> u128 {
+        crate::hash::hash128(self.identity.as_bytes())
+    }
+
+    /// Key for self-contained MSL using only SDK headers. Callers supplying other
+    /// preprocessing inputs must include those inputs in their own artifact identity.
+    pub fn key(&self, source: &str) -> u128 {
+        KeyHasher::new("dxil-metal/msl/v1")
+            .u128(self.fingerprint())
+            .bytes(source.as_bytes())
+            .finish()
+    }
+
+    /// Compile a complete MSL translation unit to a portable library for the resolved SDK.
+    pub fn compile(&self, source: &str) -> Result<Vec<u8>, Error> {
+        require_host()?;
+        let dir = Scratch::new()?;
+        fs::write(dir.0.join("shader.metal"), source)
+            .map_err(|e| Error::Io(format!("write shader.metal: {e}")))?;
+        // Stable relative filenames keep temporary paths out of the input and diagnostics.
+        run(
+            self.command(&self.metal)
+                .current_dir(&dir.0)
+                .args(&self.flags)
+                .args(["-c", "shader.metal", "-o", "shader.air"]),
+            &format!("metal {:?}", self.flags),
+            ErrorCode::CompilationError,
+        )?;
+        run(
+            self.command(&self.metallib).current_dir(&dir.0).args([
+                "shader.air",
+                "-o",
+                "shader.metallib",
+            ]),
+            "metallib",
+            ErrorCode::UnableToLinkModule,
+        )?;
+        let bytes = fs::read(dir.0.join("shader.metallib"))
+            .map_err(|e| Error::Io(format!("read shader.metallib: {e}")))?;
+        if !bytes.starts_with(b"MTLB")
+            || bytes.len() < 24
+            || u64::from_le_bytes(bytes[16..24].try_into().unwrap()) != bytes.len() as u64
+        {
+            return Err(Error::Convert {
+                code: ErrorCode::UnableToVerifyModule,
+                message: "metallib emitted a missing or inconsistent library header".into(),
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+/// One-shot entry for native MSL, including Direct3D emitters. For batches and
+/// pre-compile cache keys, reuse [`MetalToolchain::discover`].
+pub fn compile_msl_to_metallib_for_target(
+    source: &str,
+    target: MetalTarget,
+) -> Result<Vec<u8>, Error> {
+    MetalToolchain::discover(target)?.compile(source)
+}
+
+pub(super) fn legacy_tools(requested: MslCompileOptions) -> Result<MetalToolchain, Error> {
+    // Reuse an already resolved producer for strict same-process cache reads.
+    // Never start a probe from cache-only mode or permanently remember a failed probe.
+    static TOOLS: Mutex<Vec<(MslCompileOptions, MetalToolchain)>> = Mutex::new(Vec::new());
+    let mut tools = TOOLS.lock().unwrap();
+    if let Some((_, found)) = tools.iter().find(|(opts, _)| *opts == requested) {
+        return Ok(found.clone());
+    }
+    require_host()?;
+    let std_version = effective_metal_std(requested.std_version);
+    let mut msl = requested;
+    if std_version != requested.std_version {
+        log::warn!(
+            "legacy Metal compiler requested {requested:?}, using {std_version} without RTZ"
+        );
+        msl.std_version = std_version;
+        if std_version == "metal3.1" {
+            msl.naga_lang_version = (3, 1);
+        }
+    }
+    if std_version != "metal4.1" {
+        msl.rtz_fp_conversion = false;
+    }
+    let found = MetalToolchain::resolve(None, msl)?;
+    tools.push((requested, found.clone()));
+    Ok(found)
+}
+
+pub(super) struct Scratch(pub(super) PathBuf);
+
+impl Scratch {
+    pub(super) fn new() -> Result<Self, Error> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let dir = std::env::temp_dir().join(format!(
+                "port-msl-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(format!("create temporary MSL directory: {e}"))),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_options_and_cache_only_fail_without_spawning() {
+        let mut target = MetalTarget::ios(26, 0);
+        target.msl.rtz_fp_conversion = true;
+        assert!(matches!(
+            MetalToolchain::discover(target),
+            Err(Error::InvalidInput(_))
+        ));
+        cache::run_cache_only(|| {
+            assert!(!super::super::metal_toolchain_available());
+            assert!(matches!(
+                MetalToolchain::discover(MetalTarget::macos(26, 0)),
+                Err(Error::Load(_))
+            ));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires Xcode Metal tools and all three 26.0 or newer SDKs"]
+    fn offline_apple_targets() {
+        let source = "#include <metal_stdlib>\nkernel void fill(device uint* p [[buffer(0)]]) { p[0] = 42u; }";
+        let mut keys = std::collections::BTreeSet::new();
+        for (target, platform) in [
+            (MetalTarget::macos(26, 0), 0x81),
+            (MetalTarget::ios(26, 0), 0x82),
+            (MetalTarget::ios_simulator(26, 0), 0x87),
+        ] {
+            let tools = MetalToolchain::discover(target).unwrap();
+            eprintln!("{}", tools.identity());
+            assert!(keys.insert(tools.key(source)));
+            assert_ne!(tools.key(source), tools.key("other"));
+            assert_eq!(
+                tools.key(source),
+                MetalToolchain::discover(target).unwrap().key(source)
+            );
+            let lib = tools.compile(source).unwrap();
+            // Inspect the linked library as well as the driver's AIR triple.
+            assert_eq!(&lib[11..16], &[platform, 26, 0, 0, 0]);
+            assert_eq!(
+                lib,
+                compile_msl_to_metallib_for_target(source, target).unwrap()
+            );
+            cache::run_cache_only(|| assert!(matches!(tools.compile(source), Err(Error::Load(_)))));
+        }
+        let err = MetalToolchain::discover(MetalTarget::macos(13, 0)).unwrap_err();
+        assert!(err.to_string().contains("targets"), "{err}");
+        let tools = MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap();
+        let err = tools.compile("kernel void broken(").unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Convert {
+                code: ErrorCode::CompilationError,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("shader.metal"));
+    }
+}

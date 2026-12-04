@@ -7,18 +7,32 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
-use crate::compiler::{compile_uncached, stage_in_shader, CompileOptions, CompileRequest, CompiledShader, InputElement};
-use crate::ffi;
+use crate::compiler::{stage_in_shader, CompileOptions, CompileRequest, CompiledShader, InputElement};
+use crate::native::DirectCompiler;
+use crate::selection::Route;
+use crate::CompilerPolicy;
 use crate::hash::{hash128, KeyHasher};
 use crate::reflection::ShaderStage;
 use crate::root_signature::RootSignature;
 use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
+mod groups;
+
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 
 pub(crate) const LEGACY_MAGIC: &[u8; 8] = b"AW2SHC02";
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"AW2SHC03";
+pub(crate) const BINDINGS_MAGIC: &[u8; 8] = b"AW2SHC04";
+
+pub(crate) fn entry_version(bytes: &[u8]) -> Option<u8> {
+    match bytes.get(..8)? {
+        b"AW2SHC02" => Some(2),
+        b"AW2SHC03" => Some(3),
+        b"AW2SHC04" => Some(4),
+        _ => None,
+    }
+}
 
 /// Cache configuration.
 #[derive(Debug, Clone)]
@@ -120,6 +134,15 @@ pub fn run_cache_only<R>(f: impl FnOnce() -> R) -> R {
 /// Returns `true` while executing inside [`run_cache_only`] on the current thread.
 pub fn is_cache_only_mode() -> bool {
     SHADER_CACHE_ONLY.with(|c| c.get())
+}
+
+/// Applies even to direct converter calls and helper startup outside a
+/// ShaderPipeline. A sealed player must never discover a build tool.
+pub(crate) fn build_disabled() -> bool {
+    cfg!(target_os = "ios")
+        || is_cache_only_mode()
+        || BackendKind::from_env() == Some(BackendKind::CacheOnly)
+        || crate::precompiled::active().is_some()
 }
 
 /// Memory + disk cache keyed by a 128-bit content key.
@@ -268,6 +291,43 @@ fn discover_precompiled_namespace(config: &CacheConfig) -> Option<String> {
         }
     }
     None
+}
+
+/// Select an exact prebuilt compiler profile without executing tools. A sealed
+/// profile (or an explicit fingerprint) can supply the policy on a player.
+fn precompiled_profile(
+    config: &CacheConfig,
+    requested: Option<CompilerPolicy>,
+) -> Result<(CompilerPolicy, String), Error> {
+    let explicit = crate::precompiled::active().is_some()
+        || ["PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT"].iter()
+            .any(|k| std::env::var(k).is_ok_and(|s| !s.trim().is_empty()));
+    let ns = if explicit || requested.unwrap_or_default() == CompilerPolicy::Msc {
+        discover_precompiled_namespace(config).unwrap_or_else(|| "cache-only".into())
+    } else {
+        let mut names = std::collections::BTreeSet::new();
+        for root in config.disk_dir.iter().cloned().chain(fallback_cache_roots()) {
+            let Ok(dirs) = std::fs::read_dir(root) else { continue };
+            for dir in dirs.flatten() {
+                let name = dir.file_name().to_string_lossy().into_owned();
+                if CompilerPolicy::from_namespace(&name) == requested && dir.path().is_dir() {
+                    names.insert(name);
+                }
+            }
+        }
+        if names.len() != 1 {
+            return Err(Error::Load(format!(
+                "found {} matching shader namespaces. Set PORT_SHADER_FINGERPRINT to the exact precompiled build", names.len()
+            )));
+        }
+        names.pop_first().unwrap()
+    };
+    let parsed = CompilerPolicy::from_namespace(&ns);
+    let policy = parsed.unwrap_or_default();
+    if (ns.starts_with("pf2-") && parsed.is_none()) || requested.is_some_and(|want| want != policy) {
+        return Err(Error::InvalidInput(format!("incompatible shader namespace {ns:?} for policy {requested:?}")));
+    }
+    Ok((policy, ns))
 }
 
 fn find_bundled_cache_dir(namespace: &str, primary_root: Option<&Path>) -> Option<PathBuf> {
@@ -430,6 +490,16 @@ impl ShaderCache {
         }
     }
 
+    fn lookup_only(&self, key: u128, fallback_key: Option<u128>) -> Option<Arc<CompiledShader>> {
+        if let Some(hit) = self.memory.read().unwrap().get(&key) {
+            self.counters.memory_hits.fetch_add(1, Relaxed);
+            return Some(hit.clone());
+        }
+        let shader = self.try_load_from_disk(key, fallback_key)?;
+        self.insert_memory(key, &shader);
+        Some(shader)
+    }
+
     /// Like [`Self::get_or_compile`], additionally probing [`Self::fallback_dir`] under
     /// `fallback_key` when the bundled fallback cache uses a sibling converter namespace (e.g.
     /// `ir4.0.1-uuid-*` seeding `ir4.0.1-<size>-<mtime>`).
@@ -439,22 +509,18 @@ impl ShaderCache {
         fallback_key: Option<u128>,
         compile: impl FnOnce() -> Result<CompiledShader, Error>,
     ) -> Result<Arc<CompiledShader>, Error> {
-        if let Some(hit) = self.memory.read().unwrap().get(&key) {
-            self.counters.memory_hits.fetch_add(1, Relaxed);
-            return Ok(hit.clone());
-        }
         // Cache-only callers (background warm hydration / strict archive verification) never share
         // `self.inflight` with normal callers, so a cache-only miss on a missing or corrupt disk
         // entry can never leak into a concurrent normal pipeline compile.
         if is_cache_only_mode() {
-            if let Some(s) = self.try_load_from_disk(key, fallback_key) {
-                self.insert_memory(key, &s);
-                return Ok(s);
-            }
-            return Err(Error::Load(format!(
+            return self.lookup_only(key, fallback_key).ok_or_else(|| Error::Load(format!(
                 "shader cache-only miss for key {key:032x} (namespace={})",
                 self.namespace
             )));
+        }
+        if let Some(hit) = self.memory.read().unwrap().get(&key) {
+            self.counters.memory_hits.fetch_add(1, Relaxed);
+            return Ok(hit.clone());
         }
         if let Some(e) = self.failed.lock().unwrap().get(&key) {
             self.counters.negative_hits.fetch_add(1, Relaxed);
@@ -641,12 +707,13 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Entry format (v3): magic, key, [`wire::put_shader`] body (producer, stage, function name, decoded
-/// reflection incl. converter JSON, metallib), trailing XXH128 of everything before it.
+/// Version 3 stores the producer, stage, function name, reflection and library.
+/// Version 4 extends it with typed native bindings. Both cover the complete
+/// header, key and body with the trailing 128-bit checksum.
 /// Decoding is pure Rust, so disk hits never need the converter.
-fn encode_entry(s: &CompiledShader) -> Vec<u8> {
+pub(crate) fn encode_entry(s: &CompiledShader) -> Vec<u8> {
     let mut w = Writer::with_capacity(s.metallib.len() + s.reflection.json.len() + 512);
-    w.buf.extend_from_slice(FILE_MAGIC);
+    w.buf.extend_from_slice(if s.native_bindings.is_some() { BINDINGS_MAGIC } else { FILE_MAGIC });
     w.u128(s.key);
     wire::put_shader(&mut w, s);
     let h = hash128(&w.buf);
@@ -656,8 +723,9 @@ fn encode_entry(s: &CompiledShader) -> Vec<u8> {
 
 pub(crate) fn decode_entry(b: &[u8], key: u128) -> Result<CompiledShader, Error> {
     let bad = |m: &str| Error::Io(format!("cache entry: {m}"));
-    if b.len() < 8 + 16 + 16 || !(b.starts_with(FILE_MAGIC) || b.starts_with(LEGACY_MAGIC)) {
-        return Err(bad("bad magic"));
+    let version = entry_version(b).ok_or_else(|| bad("bad magic"))?;
+    if b.len() < 8 + 16 + 16 {
+        return Err(bad("truncated header"));
     }
     let (body, tail) = b.split_at(b.len() - 16);
     if hash128(body).to_le_bytes() != tail {
@@ -672,6 +740,9 @@ pub(crate) fn decode_entry(b: &[u8], key: u128) -> Result<CompiledShader, Error>
     } else {
         wire::get_shader(&mut r, key)?
     };
+    if (version == 4) != s.native_bindings.is_some() {
+        return Err(bad("native binding version mismatch"));
+    }
     if r.remaining() != 0 {
         return Err(bad("trailing bytes"));
     }
@@ -719,7 +790,7 @@ fn decode_failure(b: &[u8], key: u128) -> Result<Error, Error> {
 /// Where conversions run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    /// Converter loaded into this process.
+    /// Run the selected compiler in this process.
     InProcess,
     /// `dxil-metald` worker processes (crash isolation; native arm64 from the x86_64 loader).
     Helper,
@@ -747,7 +818,7 @@ impl BackendKind {
 }
 
 enum Backend {
-    InProcess,
+    InProcess(Box<DirectCompiler>),
     Helper(crate::helper::HelperClient),
     CacheOnly,
 }
@@ -758,6 +829,7 @@ pub struct ShaderPipeline {
     root_signatures: Mutex<HashMap<u128, Arc<RootSignature>>>,
     fingerprint: String,
     backend: Backend,
+    policy: CompilerPolicy,
     manifest: RwLock<Option<Arc<crate::manifest::ManifestWriter>>>,
 }
 
@@ -781,28 +853,50 @@ impl ShaderPipeline {
         match Self::with_backend(config.clone(), BackendKind::InProcess) {
             Ok(p) => Ok(p),
             Err(e) => {
-                if discover_precompiled_namespace(&config).is_some() {
-                    log::warn!(
-                        target: "shaders",
-                        "{e}; precompiled shader cache found, falling back to cache-only mode"
-                    );
-                    Self::with_backend(config, BackendKind::CacheOnly)
-                } else {
-                    Err(e)
+                // Auto-discovery predates target-specific builds. A failed
+                // native build (including a stale approval list) must never
+                // silently open some other target's precompiled namespace.
+                if CompilerPolicy::from_env()? != CompilerPolicy::Msc
+                    || std::env::var_os("PORT_SHADER_SELECTION").is_some()
+                {
+                    return Err(e);
+                }
+                let cached = Self::with_backend(config, BackendKind::CacheOnly);
+                match cached {
+                    Ok(p) if p.fingerprint != "cache-only" => {
+                        log::warn!(target: "shaders", "{e}; using precompiled {} in cache-only mode", p.fingerprint);
+                        Ok(p)
+                    }
+                    _ => Err(e),
                 }
             }
         }
     }
 
-    /// Opens the cache with an explicit backend. `Helper` fails if `dxil-metald` can't be
-    /// found ([`crate::helper::find_helper`]) or started.
+    /// Choose execution independently of PORT_SHADER_COMPILER. Cache-only players
+    /// can inherit the policy from a sealed namespace when none was requested.
     pub fn with_backend(config: CacheConfig, kind: BackendKind) -> Result<Self, Error> {
+        let policy = std::env::var_os("PORT_SHADER_COMPILER")
+            .map(|_| CompilerPolicy::from_env()).transpose()?;
+        Self::open(config, kind, policy)
+    }
+
+    /// Explicit policy for offline comparisons and callers that need more than
+    /// one producer in a process. Each pipeline owns its own cache identity.
+    pub fn with_policy(config: CacheConfig, kind: BackendKind, policy: CompilerPolicy) -> Result<Self, Error> {
+        Self::open(config, kind, Some(policy))
+    }
+
+    fn open(config: CacheConfig, kind: BackendKind, requested: Option<CompilerPolicy>) -> Result<Self, Error> {
+        if build_disabled() && kind != BackendKind::CacheOnly {
+            return Err(Error::Load("this player requires cache-only shader execution".into()));
+        }
+        let policy = requested.unwrap_or_default();
         match kind {
             BackendKind::InProcess => {
-                let raw_fingerprint = ffi::api()?.fingerprint.clone();
-                let cache = ShaderCache::new(config, &raw_fingerprint);
-                let fingerprint = cache.namespace().to_string();
-                Ok(Self { cache, root_signatures: Mutex::default(), fingerprint, backend: Backend::InProcess, manifest: RwLock::default() })
+                let compiler = DirectCompiler::open(policy)?;
+                let cache = ShaderCache::new(config, compiler.fingerprint());
+                Ok(Self::from_parts(cache, policy, Backend::InProcess(Box::new(compiler))))
             }
             BackendKind::Helper => {
                 let exe = crate::helper::find_helper()
@@ -812,43 +906,44 @@ impl ShaderPipeline {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-                Self::with_helper(config, &exe, workers)
+                Self::helper_pipeline(config, &exe, workers, policy)
             }
             BackendKind::CacheOnly => {
-                let raw_fingerprint = discover_precompiled_namespace(&config)
-                    .unwrap_or_else(|| "cache-only".to_string());
-                let cache = ShaderCache::new(config, &raw_fingerprint);
-                let fingerprint = cache.namespace().to_string();
-                log::info!(
-                    target: "shaders",
-                    "shader pipeline running in cache-only mode (namespace={fingerprint}, fallback={:?})",
-                    cache.fallback_dir()
-                );
-                Ok(Self {
-                    cache,
-                    root_signatures: Mutex::default(),
-                    fingerprint,
-                    backend: Backend::CacheOnly,
-                    manifest: RwLock::default(),
-                })
+                let (policy, ns) = precompiled_profile(&config, requested)?;
+                Ok(Self::from_parts(ShaderCache::new(config, &ns), policy, Backend::CacheOnly))
             }
         }
     }
 
+    fn from_parts(cache: ShaderCache, policy: CompilerPolicy, backend: Backend) -> Self {
+        let fingerprint = cache.namespace().to_owned();
+        log::info!(target: "shaders", "shader compiler {} (namespace={fingerprint}, fallback={:?})",
+            policy.as_str(), cache.fallback_dir());
+        Self { cache, root_signatures: Mutex::default(), fingerprint, backend, policy, manifest: RwLock::default() }
+    }
+
     /// Helper backend with an explicit `dxil-metald` path and worker limit.
     pub fn with_helper(config: CacheConfig, exe: &Path, max_workers: usize) -> Result<Self, Error> {
-        let client = crate::helper::HelperClient::connect(exe, max_workers)?;
-        log::info!(target: "shaders", "converting via {} ({} workers max, {})", exe.display(), max_workers, client.fingerprint());
-        let raw_fingerprint = client.fingerprint().to_string();
-        let cache = ShaderCache::new(config, &raw_fingerprint);
-        let fingerprint = cache.namespace().to_string();
-        Ok(Self { cache, root_signatures: Mutex::default(), fingerprint, backend: Backend::Helper(client), manifest: RwLock::default() })
+        Self::helper_pipeline(config, exe, max_workers, CompilerPolicy::from_env()?)
+    }
+
+    fn helper_pipeline(config: CacheConfig, exe: &Path, max_workers: usize, policy: CompilerPolicy) -> Result<Self, Error> {
+        if build_disabled() {
+            return Err(Error::Load("this player cannot start a shader helper".into()));
+        }
+        let client = crate::helper::HelperClient::connect_with_policy(exe, max_workers, policy)?;
+        let cache = ShaderCache::new(config, client.fingerprint());
+        Ok(Self::from_parts(cache, policy, Backend::Helper(client)))
+    }
+
+    pub fn policy(&self) -> CompilerPolicy {
+        self.policy
     }
 
     /// The helper client (for diagnostics), if this pipeline uses one.
     pub fn helper(&self) -> Option<&crate::helper::HelperClient> {
         match &self.backend {
-            Backend::InProcess | Backend::CacheOnly => None,
+            Backend::InProcess(_) | Backend::CacheOnly => None,
             Backend::Helper(c) => Some(c),
         }
     }
@@ -877,6 +972,12 @@ impl ShaderPipeline {
         0
     }
 
+    /// Observe an already resolved backend (including an automatic fallback
+    /// to cache-only) without initializing MSC or its helper.
+    pub fn backend_if_initialized() -> Option<BackendKind> {
+        GLOBAL_PIPELINE.get().and_then(|r| r.as_ref().ok()).map(Self::backend)
+    }
+
     /// Snapshot Tier-1 shader cache stats if the global pipeline has been initialized
     /// (never spawns `dxil-metald` or loads the converter lazily).
     pub fn stats_if_initialized() -> Option<CacheStats> {
@@ -895,7 +996,7 @@ impl ShaderPipeline {
 
     pub fn backend(&self) -> BackendKind {
         match self.backend {
-            Backend::InProcess => BackendKind::InProcess,
+            Backend::InProcess(_) => BackendKind::InProcess,
             Backend::Helper(_) => BackendKind::Helper,
             Backend::CacheOnly => BackendKind::CacheOnly,
         }
@@ -906,15 +1007,16 @@ impl ShaderPipeline {
     pub fn stats(&self) -> CacheStats {
         self.cache.stats()
     }
-    /// Identity of the converter build (part of every key).
+    /// Exact compiler namespace used by this pipeline, including the policy
+    /// and build tool identities for native or mixed output.
     pub fn converter_fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
     /// `ID3D12Device::CreateRootSignature`: parses the blob (DXBC container with RTS0, or bare
     /// RTS0) and returns a shared root signature; identical signatures are deduplicated.
-    /// In-process, the converter validates it immediately; with the helper or cache-only backend,
-    /// the layout is computed directly in pure Rust with zero converter calls.
+    /// Only explicit in-process MSC eagerly validates through the converter.
+    /// All other modes compute the layout in Rust and defer any reference object.
     pub fn root_signature(&self, blob: &[u8]) -> Result<Arc<RootSignature>, Error> {
         let desc = crate::RootSignatureDesc::from_blob(blob)?;
         let h = desc.canonical_hash();
@@ -922,17 +1024,31 @@ impl ShaderPipeline {
             return Ok(rs.clone());
         }
         let rs = match self.backend {
-            Backend::InProcess => RootSignature::new(desc)?,
-            Backend::Helper(_) | Backend::CacheOnly => RootSignature::new_deferred(desc),
+            Backend::InProcess(_) if self.policy == CompilerPolicy::Msc => RootSignature::new(desc)?,
+            _ => RootSignature::new_deferred(desc),
         };
         Ok(self.root_signatures.lock().unwrap().entry(h).or_insert(rs).clone())
     }
 
     /// Cached compile.
     pub fn compile(&self, req: &CompileRequest) -> Result<Arc<CompiledShader>, Error> {
+        self.compile_routed(req, None, || Ok(Route::Default))
+    }
+
+    /// Resolve the group before lookup, but run capability analysis only on
+    /// an actual build miss. A sealed cache requires no importer or toolchain.
+    fn compile_routed(
+        &self,
+        req: &CompileRequest,
+        group: Option<u128>,
+        route: impl FnOnce() -> Result<Route, Error>,
+    ) -> Result<Arc<CompiledShader>, Error> {
+        if req.entry_point == Some("") {
+            return Err(Error::InvalidInput("empty entry point name".into()));
+        }
         let dxil_hash = hash128(req.dxil);
         let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
-        if !is_cache_only_mode() {
+        if !is_cache_only_mode() && self.backend() != BackendKind::CacheOnly {
             if let Some(m) = self.manifest.read().unwrap().as_ref() {
                 if let Err(e) = m.record_with_dxil_hash(req, dxil_hash, fp64_lower) {
                     log::warn!(target: "shaders", "shader manifest: {e}");
@@ -940,6 +1056,10 @@ impl ShaderPipeline {
             }
         }
         let mut key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, &self.fingerprint);
+        if let Some(group) = group {
+            debug_assert_eq!(self.policy, CompilerPolicy::PreferNative);
+            key = KeyHasher::new("port-factory/recipe-stage/v1").u128(group).u128(key).finish();
+        }
         let fb_ns = self
             .cache
             .fallback_namespace()
@@ -948,7 +1068,7 @@ impl ShaderPipeline {
         // Non-library shaders prewarmed via `rfx`/`pe` pass `Some(entry_point)`, whereas runtime
         // `compile_stage` passes `None`. Check the explicit entry-point key if `None` is not cached
         // (checking memory, primary disk cache, AND read-only bundled fallback cache).
-        if req.entry_point.is_none()
+        if self.policy == CompilerPolicy::Msc && req.entry_point.is_none()
             && !self.cache.has_cached_entry(key)
             && !fb_key.is_some_and(|fk| self.cache.has_fallback_entry(fk))
         {
@@ -974,14 +1094,18 @@ impl ShaderPipeline {
             self.cache.remember_fallback_key(key, fk);
         }
         let inner = CompileRequest { expected_stage: None, ..*req };
-        let s = self.cache.get_or_compile_with_fallback_key(key, fb_key, || match &self.backend {
-            Backend::InProcess => compile_uncached(&inner),
-            Backend::Helper(c) => c.compile(&inner, key),
-            Backend::CacheOnly => Err(Error::Load(format!(
+        let s = match &self.backend {
+            Backend::InProcess(compiler) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || compiler.compile(&inner, route()?)),
+            Backend::Helper(c) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || c.compile_routed(&inner, key, route()?)),
+            Backend::CacheOnly => self.cache.lookup_only(key, fb_key).ok_or_else(|| Error::Load(format!(
                 "precompiled shader cache miss for key {key:032x} (namespace={}, stage={:?}, entry={:?}, input={dxil_hash:032x}). Record this variant and rebuild the shader bundle",
                 self.fingerprint, req.expected_stage, req.entry_point
             ))),
-        })?;
+        }?;
+        if !self.policy.accepts(s.producer) {
+            return Err(Error::Io(format!("shader {key:032x} was built by {}, incompatible with {}",
+                s.producer.as_str(), self.policy.as_str())));
+        }
         match req.expected_stage {
             Some(want) if want != s.stage => Err(Error::StageMismatch { expected: want, actual: s.stage }),
             _ => Ok(s),
@@ -1019,6 +1143,9 @@ impl ShaderPipeline {
     /// Cached stage-in function synthesis for a vertex shader compiled with
     /// `StageInMode::SeparateFunction`.
     pub fn stage_in(&self, vertex: &CompiledShader, layout: &[InputElement], options: &CompileOptions) -> Result<Arc<CompiledShader>, Error> {
+        if self.policy == CompilerPolicy::Native || vertex.producer.is_native() {
+            return Err(Error::Unsupported("MSC stage-in synthesis for a native vertex shader".into()));
+        }
         let key = Self::stage_in_key(vertex.key, layout, options, &self.fingerprint);
         let fb_key = self
             .cache
@@ -1028,14 +1155,14 @@ impl ShaderPipeline {
                 let vs_fb_key = self.cache.lookup_fallback_key(vertex.key)?;
                 Some(Self::stage_in_key(vs_fb_key, layout, options, ns))
             });
-        self.cache.get_or_compile_with_fallback_key(key, fb_key, || match &self.backend {
-            Backend::InProcess => stage_in_shader(vertex, layout, options, key),
-            Backend::Helper(c) => c.stage_in(vertex, layout, options, key),
-            Backend::CacheOnly => Err(Error::Load(format!(
+        match &self.backend {
+            Backend::InProcess(_) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || stage_in_shader(vertex, layout, options, key)),
+            Backend::Helper(c) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || c.stage_in(vertex, layout, options, key)),
+            Backend::CacheOnly => self.cache.lookup_only(key, fb_key).ok_or_else(|| Error::Load(format!(
                 "precompiled stage-in cache miss for key {key:032x} (namespace={}; precompile on macOS with `dxil-metal prewarm`)",
                 self.fingerprint
             ))),
-        })
+        }
     }
 }
 
@@ -1047,6 +1174,7 @@ mod cache_only_tests {
     fn dummy_compiled(key: u128, stage: ShaderStage, metallib: &[u8]) -> CompiledShader {
         CompiledShader {
             producer: crate::ShaderProducer::Msc,
+            native_bindings: None,
             key,
             stage,
             function_name: "main".to_string(),
@@ -1083,6 +1211,36 @@ mod cache_only_tests {
         invalid[24] = 0xff;
         invalid.extend_from_slice(&hash128(&invalid).to_le_bytes());
         assert!(decode_entry(&invalid, 7).is_err());
+    }
+
+    #[test]
+    fn typed_requirements_survive_cache_and_reject_mismatched_headers() {
+        use crate::native::NativeBindings;
+        use crate::native_dxbc::{Binding, Location, Resource, Scalar};
+        let mut shader = dummy_compiled(11, ShaderStage::Compute, b"MTLB_fixture");
+        shader.producer = crate::ShaderProducer::NativeDxbc;
+        shader.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+            class: crate::DescriptorRangeType::Uav,
+            register: 3,
+            resource: Resource::TypedBuffer(Scalar::Uint),
+            location: Location::Table { offset: 8, index: 40 },
+            read: true,
+            write: true,
+        }]));
+        let bytes = encode_entry(&shader);
+        assert_eq!(entry_version(&bytes), Some(4));
+        assert_eq!(decode_entry(&bytes, 11).unwrap(), shader);
+        for change in 0..4 {
+            let mut invalid = bytes[..bytes.len() - 16].to_vec();
+            match change {
+                0 => invalid[..8].copy_from_slice(FILE_MAGIC),
+                1 => invalid[24] = crate::ShaderProducer::Msc as u8,
+                2 => *invalid.last_mut().unwrap() |= 0x80,
+                _ => { invalid.pop(); }
+            }
+            invalid.extend_from_slice(&hash128(&invalid).to_le_bytes());
+            assert!(decode_entry(&invalid, 11).is_err());
+        }
     }
 
     #[test]

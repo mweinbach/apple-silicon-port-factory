@@ -1,0 +1,152 @@
+use super::*;
+use crate::{native_dxil, CompileOptions, CompileRequest, RootSignature, RootSignatureDesc};
+
+const WIDTH: &[u8] = include_bytes!("../fixtures/typed_width.dxil");
+
+#[test]
+fn width_uses_table_and_checks_the_descriptor_abi() {
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(WIDTH).unwrap());
+    let opts = CompileOptions::default();
+    let t = native_dxil::translate(&CompileRequest::new(WIDTH, Some(&root), &opts)).unwrap();
+    let srv = &t.access[0];
+    let uav = &t.access[1];
+    assert_eq!(srv.kind, ResourceKind::TypedBuffer { component: 5 });
+    assert!(srv.read && uav.read && !uav.write && !uav.texel_load);
+    assert_eq!(t.msl.matches("= pf_tb::width(").count(), 2);
+    srv.check_descriptor(&DescriptorTableEntry::NULL).unwrap();
+    let mut d = DescriptorTableEntry {
+        gpu_va: 0x1000,
+        texture_view_id: 123,
+        metadata: buffer_metadata(64, 3, true),
+    };
+    srv.check_descriptor(&d).unwrap();
+    d.metadata = buffer_metadata(64, 0, false);
+    assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_sw(36, R32G32B32Uint, DEFAULT_SWIZZLE);
+    assert!(srv.check_descriptor(&d).is_err());
+    d.texture_view_id = 0;
+    uav.check_descriptor(&d).unwrap();
+    d.metadata = buffer_metadata_sw(36, R32G32B32Uint, 0);
+    srv.check_descriptor(&d).unwrap(); // All R is a real swizzle.
+    assert!(uav.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_sw(36, R32G32B32Sint, DEFAULT_SWIZZLE);
+    assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_sw(36, R32G32B32Uint, 6);
+    assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_sw(36, R32G32B32Uint, DEFAULT_SWIZZLE) | (63 << SW_FORMAT_OFFSET);
+    assert!(srv.check_descriptor(&d).is_err());
+}
+
+#[test]
+fn tags_match_every_software_view() {
+    let mut tags = vec![];
+    for dxgi in 0..=255 {
+        if let Some((f, bytes)) = SwTypedFormat::from_dxgi(dxgi) {
+            assert_eq!(bytes, f.bpe());
+            tags.push(f as u8);
+        }
+    }
+    tags.sort();
+    let mut emitted = formats().map(|(f, _)| f as u8).collect::<Vec<_>>();
+    emitted.sort();
+    assert_eq!(emitted, tags);
+}
+
+const TRANSFERS: &[(&[u8], u32)] = &[
+    (include_bytes!("../fixtures/typed_uint.dxil"), 5),
+    (include_bytes!("../fixtures/typed_sint.dxil"), 4),
+    (include_bytes!("../fixtures/typed_float.dxil"), 9),
+];
+
+fn import(bytes: &[u8]) -> Shader {
+    use crate::{
+        bitcode, dxbc,
+        native_dxil::{decode, stream},
+    };
+    let c = dxbc::Container::parse(bytes).unwrap();
+    let bits = bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+    decode::import(&stream::module(bits).unwrap(), &c, c.program().unwrap()).unwrap()
+}
+
+#[test]
+fn both_handle_encodings_record_distinct_read_and_write_effects() {
+    for &(bytes, component) in TRANSFERS {
+        let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+        let plan = native_dxil::verify::check(&import(bytes), Some(&root)).unwrap();
+        let (src, dst) = (&plan.access[0], &plan.access[1]);
+        assert_eq!(src.kind, ResourceKind::TypedBuffer { component });
+        assert_eq!(dst.kind, src.kind);
+        assert!(src.read && src.texel_load && !src.write);
+        assert!(dst.read && dst.texel_load && dst.write);
+    }
+}
+
+#[test]
+fn invalid_uses_fail_before_codegen() {
+    let bytes = TRANSFERS[0].0;
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let reject = |ir: &Shader, reason: &str| {
+        let Err(native_dxil::Error::Invalid(msg)) = native_dxil::verify::check(ir, Some(&root))
+        else {
+            panic!("expected invalid {reason}")
+        };
+        assert!(msg.contains(reason) && msg.contains("block "), "{msg}");
+    };
+    let mut ir = import(bytes);
+    let narrow = ir
+        .values
+        .iter()
+        .enumerate()
+        .find(|(id, v)| v.ty == BYTE && ir.uint(*id) == Ok(3))
+        .unwrap()
+        .0;
+    let store = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 69, .. }))
+        .unwrap();
+    store.args[7] = narrow;
+    reject(&ir, "all four lanes");
+    let mut ir = import(bytes);
+    let load = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 68, .. }))
+        .unwrap();
+    load.args[2] = load.args[1];
+    reject(&ir, "without a byte offset");
+    let mut ir = import(bytes);
+    ir.resources[0].kind = ResourceKind::TypedBuffer { component: 9 };
+    reject(&ir, "overload");
+    let mut ir = import(bytes);
+    let width = ir.blocks[0]
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode: 72, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let extract = ir.blocks[0]
+        .code
+        .iter_mut()
+        .find(|i| matches!(i.op, Op::Extract(0)) && i.args[0] == width)
+        .unwrap();
+    extract.op = Op::Extract(1);
+    reject(&ir, "unavailable resource lane");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode Metal tools, macOS and iOS SDKs"]
+fn compile_typed_libraries() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(WIDTH).unwrap());
+        let t = native_dxil::translate(&CompileRequest::new(WIDTH, Some(&root), &opts)).unwrap();
+        tools.compile(&t.msl).unwrap();
+    }
+}

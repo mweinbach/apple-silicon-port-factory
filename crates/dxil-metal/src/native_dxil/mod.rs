@@ -1,0 +1,196 @@
+//! Native translation of original DXIL into inspectable Metal source.
+//!
+//! The compiler is pure Rust. Use [`crate::RootSignature::new_deferred`] and
+//! the original bytecode (before any compatibility transforms). Compile the
+//! result with fast math and implicit contraction disabled. Bind the existing
+//! root image at buffer 2 and keep the runtime's conservative hazard tracking.
+//! No library compilation, caching, fallback or resource lifetime management
+//! happens here.
+
+mod bindings;
+mod cfg;
+mod decode;
+mod emit;
+mod ir;
+mod math;
+mod metadata;
+mod ray_query;
+pub mod ray;
+mod stream;
+mod texture;
+mod typed_buffer;
+mod verify;
+
+pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+
+use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
+use std::fmt;
+
+/// Only an explicit capability decline is eligible for a compatibility producer.
+/// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Invalid(String),
+    Unsupported(String),
+}
+
+impl Error {
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported(_))
+    }
+
+    fn at(self, where_: impl fmt::Display) -> Self {
+        match self {
+            Self::Invalid(s) => invalid(format!("{where_}: {s}")),
+            Self::Unsupported(s) => unsupported(format!("{where_}: {s}")),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(s) => write!(f, "invalid DXIL request: {s}"),
+            Self::Unsupported(s) => write!(f, "unsupported native DXIL: {s}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+type Result<T> = std::result::Result<T, Error>;
+fn invalid(s: impl Into<String>) -> Error {
+    Error::Invalid(s.into())
+}
+fn unsupported(s: impl Into<String>) -> Error {
+    Error::Unsupported(s.into())
+}
+
+/// Source and metadata for the existing root-signature ABI. The Metal entry is
+/// `reflection.function_name`. Native reflection has no converter JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Translation {
+    pub msl: String,
+    pub reflection: ShaderReflection,
+    /// Logical resources and possible accesses. These do not establish
+    /// non-aliasing, residency, descriptor stability or barrier elision.
+    pub access: Vec<ResourceAccess>,
+    pub source_entry: String,
+}
+
+/// Translate a single original shader. An omitted stage or entry is derived
+/// from the container and its entry metadata. No external compiler is loaded.
+pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
+    let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
+    if c.is_sm4_bytecode() {
+        return Err(unsupported("legacy SHDR/SHEX bytecode"));
+    }
+    for tag in [
+        dxbc::FOURCC_DXIL,
+        dxbc::FOURCC_PSV0,
+        dxbc::FOURCC_SFI0,
+        dxbc::FOURCC_RTS0,
+    ] {
+        if c.parts.iter().filter(|p| p.fourcc == tag).count() > 1 {
+            return Err(invalid(format!(
+                "duplicate {} part",
+                String::from_utf8_lossy(&tag)
+            )));
+        }
+    }
+    let part = c
+        .part(dxbc::FOURCC_DXIL)
+        .ok_or_else(|| invalid("missing DXIL part"))?;
+    let profile =
+        dxbc::ProgramInfo::parse(part).ok_or_else(|| invalid("bad DXIL program header"))?;
+    if profile.kind != dxbc::ProgramKind::Compute {
+        return Err(unsupported(format!("shader stage {:?}", profile.kind)));
+    }
+    if req
+        .expected_stage
+        .is_some_and(|s| s != ShaderStage::Compute)
+    {
+        return Err(invalid(format!(
+            "expected {:?}, got compute",
+            req.expected_stage.unwrap()
+        )));
+    }
+    if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
+        return Err(unsupported(format!(
+            "profile {} DXIL {:#x}",
+            profile.profile(),
+            profile.dxil_version
+        )));
+    }
+    if part.len() < 24
+        || u32::from_le_bytes(part[4..8].try_into().unwrap()) as usize * 4 != part.len()
+        || u32::from_le_bytes(part[16..20].try_into().unwrap()) < 16
+    {
+        return Err(invalid("invalid DXIL program size or bitcode offset"));
+    }
+    let bytes =
+        crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
+    let module = stream::module(bytes)?;
+    let ir = decode::import(&module, &c, profile)?;
+    if let Some(e) = req.entry_point {
+        if e != ir.entry {
+            return Err(invalid(format!(
+                "requested entry {e:?}, module defines {:?}",
+                ir.entry
+            )));
+        }
+    }
+    let opts = req.options;
+    if req.local_root_signature.is_some()
+        || opts.ray_tracing.is_some()
+        || opts.hit_group_type.is_some()
+    {
+        return Err(unsupported("local roots or ray tracing options"));
+    }
+    if opts.function_constant_space.is_some()
+        || opts.framebuffer_fetch_space.is_some()
+        || opts.compatibility_flags
+            & !(crate::compat::BOUNDS_CHECK | crate::compat::DISABLE_NAN_INF_OPTIMIZATION)
+            != 0
+        || opts.validation_flags != 0
+        || !opts.ignore_debug_info
+    {
+        return Err(unsupported(format!("compile options {opts:?}")));
+    }
+    if !opts.ignore_embedded_root_signature && c.part(dxbc::FOURCC_RTS0).is_some() {
+        return Err(unsupported("embedded root signature selection"));
+    }
+    let function_name = opts
+        .metal_function_name
+        .as_deref()
+        .unwrap_or("port_compute");
+    if function_name.is_empty()
+        || !function_name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+    {
+        return Err(unsupported(format!("Metal entry name {function_name:?}")));
+    }
+    let plan = verify::check(&ir, req.root_signature)?;
+    let msl = emit::source(&ir, &plan, function_name)?;
+    Ok(Translation {
+        msl,
+        reflection: ShaderReflection {
+            stage: ShaderStage::Compute,
+            function_name: function_name.to_owned(),
+            resources: plan.locations(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info: StageInfo::Compute {
+                threadgroup_size: ir.threads,
+            },
+            json: String::new(),
+        },
+        access: plan.access,
+        source_entry: ir.entry,
+    })
+}
+
+#[cfg(test)]
+mod tests;
