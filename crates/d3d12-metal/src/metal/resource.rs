@@ -914,6 +914,7 @@ pub struct Resource {
     pub gpu_va: u64,
     /// Texture pixel format (Invalid for buffers).
     pub mtl_format: MTLPixelFormat,
+    pub(super) native: Option<Box<super::native::Registration>>,
     views: Mutex<HashMap<ViewKey, Retained<MtlTexture>>>,
     buffer_views: Mutex<HashMap<BufferViewKey, Retained<MtlTexture>>>,
     pooled_views: Mutex<HashMap<ViewKey, super::view_pool::PooledView>>,
@@ -1240,12 +1241,13 @@ impl Resource {
             norm_desc.MipLevels = norm_desc.mip_levels() as u16;
         }
         let base_handle_kinds = desc_handle_kind_mask(&norm_desc);
-        let r = Resource {
+        let mut r = Resource {
             desc: norm_desc,
             heap: *heap,
             backing,
             gpu_va,
             mtl_format,
+            native: None,
             views: Mutex::new(HashMap::new()),
             buffer_views: Mutex::new(HashMap::new()),
             pooled_views: Mutex::new(HashMap::new()),
@@ -1267,6 +1269,7 @@ impl Resource {
         };
         r.set_label(label);
         d.add_resident(r.allocation());
+        r.native = super::native::Registration::new(&r, true, None);
         Ok(r)
     }
 
@@ -1379,12 +1382,13 @@ impl Resource {
         };
         let explicit_resident = matches!(backing, Backing::Texture(_))
             && placed_texture_needs_explicit_residency(&norm_desc, extra_usage);
-        let r = Resource {
+        let mut r = Resource {
             desc: norm_desc,
             heap: hp,
             backing,
             gpu_va,
             mtl_format,
+            native: None,
             views: Mutex::new(HashMap::new()),
             buffer_views: Mutex::new(HashMap::new()),
             pooled_views: Mutex::new(HashMap::new()),
@@ -1414,6 +1418,7 @@ impl Resource {
         if r.explicit_resident {
             d.add_resident(r.allocation());
         }
+        r.native = super::native::Registration::new(&r, r.explicit_resident, r.placed_alias.clone());
         Ok(r)
     }
 
@@ -2006,6 +2011,13 @@ impl Drop for Resource {
             for pv in pbviews.values() {
                 reg.remove_tex_id(pv.id);
             }
+        }
+        if let Some(native) = self.native.take() {
+            native.retire(
+                self.views.get_mut().unwrap().values().chain(self.buffer_views.get_mut().unwrap().values()),
+                &mut retired_slots,
+            );
+            self.explicit_resident = false; // The last native lease removes residency.
         }
         if !retired_slots.is_empty() {
             super::view_pool::retire_slots(retired_slots);

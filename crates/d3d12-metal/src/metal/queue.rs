@@ -117,6 +117,7 @@ pub struct Queue {
     pub q: Retained<MtlQueue>,
     pub kind: ListType,
     pub timeline: Fence,
+    admission_error: Mutex<Option<String>>,
     /// Packed `(next << 1) | (unsignaled as u64)` so `last_submitted()` observes
     /// `(next, unsignaled)` atomically with zero tearing and zero locks.
     timeline_state: AtomicU64,
@@ -1102,6 +1103,7 @@ impl Queue {
             q,
             kind,
             timeline: Fence::new(0)?,
+            admission_error: Mutex::new(None),
             timeline_state: AtomicU64::new(Self::pack_timeline_state(1, false)),
             has_deferred: AtomicBool::new(false),
             deferred: Mutex::new(Vec::new()),
@@ -1789,7 +1791,44 @@ impl Queue {
     /// Commit closed command buffers in order and eagerly signal `self.timeline`,
     /// folding in any previously deferred `unsignaled` command buffers or `PassLog`s.
     pub fn submit_with_logs(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.submit_with_logs_inner(cbs, None, logs, false)
+        self.try_submit_raw(cbs, logs, false).unwrap_or_else(|e| self.reject_submission(e))
+    }
+
+    /// Like [`Self::submit`], returning the native admission diagnostic before
+    /// any command buffer in a rejected batch is committed.
+    pub fn try_submit(&self, cbs: &[&MtlCommandBuffer]) -> Result<u64, String> {
+        self.try_submit_raw(cbs, Vec::new(), false)
+    }
+
+    /// Most recent unconsumed rejection from a compatibility submission API.
+    /// Fallible APIs report directly to their caller.
+    pub fn take_submission_error(&self) -> Option<String> {
+        self.admission_error.lock().unwrap().take()
+    }
+
+    fn reject_submission(&self, error: String) -> u64 {
+        log::error!(target: "d3d", "queue rejected entire submission: {error}");
+        *self.admission_error.lock().unwrap() = Some(error);
+        // Preserve eager timeline progress for callers that wait on the value.
+        self.submit_with_logs_inner(&[], None, Vec::new(), false)
+    }
+
+    fn try_submit_raw(
+        &self,
+        cbs: &[&MtlCommandBuffer],
+        logs: Vec<super::passtiming::PassLog>,
+        d3d: bool,
+    ) -> Result<u64, String> {
+        let hold = super::native::admit(cbs.iter().copied())?;
+        let value = if d3d {
+            self.submit_d3d_lists_inner(cbs, None, logs, false)
+        } else {
+            self.submit_with_logs_inner(cbs, None, logs, false)
+        };
+        if let Some(hold) = hold {
+            self.defer_release(Box::new(hold));
+        }
+        Ok(value)
     }
 
     fn submit_with_logs_inner(
@@ -1894,7 +1933,7 @@ impl Queue {
     /// or demand boundary (`signal`, non-elided `wait`, `flush_timeline`, `Present`,
     /// `wait_idle`, `submit`, CB reuse, `MAX_COALESCED_CBS`, or 8 pending `PassLog`s).
     pub fn submit_d3d_lists(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.submit_d3d_lists_inner(cbs, None, logs, false)
+        self.try_submit_raw(cbs, logs, true).unwrap_or_else(|e| self.reject_submission(e))
     }
 
     fn submit_d3d_lists_inner(
@@ -1908,7 +1947,7 @@ impl Queue {
             && !self.is_swapchain_internal
             && self.opt_submit_coalesce.load(Ordering::Relaxed);
         if !coalesce {
-            return self.submit_with_logs(cbs, logs);
+            return self.submit_with_logs_inner(cbs, None, logs, false);
         }
         self.ensure_registered_active();
         let cb_ptrs: Vec<usize> = if crate::mesh::has_active_mesh_icbs() {
@@ -2051,7 +2090,27 @@ impl Queue {
     }
 
     /// Submit a [`PreparedSubmit`] batch after all [`CommandList`] locks have been released.
-    pub fn submit_prepared(&self, mut batch: PreparedSubmit) -> ExecuteResult {
+    pub fn submit_prepared(&self, batch: PreparedSubmit) -> ExecuteResult {
+        self.try_submit_prepared(batch).unwrap_or_else(|e| ExecuteResult {
+            submitted_cbs: 0,
+            timeline_value: self.reject_submission(e),
+        })
+    }
+
+    /// Resolve all native descriptors at submission, including changes made
+    /// since [`Self::prepare_list`]. No part of a rejected batch executes.
+    pub fn try_submit_prepared(&self, batch: PreparedSubmit) -> Result<ExecuteResult, String> {
+        let cbs = batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow);
+        let hold = super::native::admit(cbs.map(|(cb, _)| &**cb))?;
+        let result = self.submit_prepared_inner(batch);
+        if let Some(hold) = hold {
+            // last_submitted includes pending coalesced and asynchronous work.
+            self.defer_release(Box::new(hold));
+        }
+        Ok(result)
+    }
+
+    fn submit_prepared_inner(&self, mut batch: PreparedSubmit) -> ExecuteResult {
         let submitted_cbs = batch.len();
         let coalesce = self.kind == ListType::Direct
             && !self.is_swapchain_internal
@@ -2215,6 +2274,18 @@ impl Queue {
     /// log collection, and `MTL4CommandBuffer` submission inside `d3d12-metal`.
     pub fn execute_command_lists(&self, lists: &mut [&mut super::cmdlist::CommandList]) -> ExecuteResult {
         self.execute_command_lists_at(lists, capture_submit_timestamp())
+    }
+
+    /// As [`Self::execute_command_lists`], returning admission errors directly.
+    pub fn try_execute_command_lists(
+        &self,
+        lists: &mut [&mut super::cmdlist::CommandList],
+    ) -> Result<ExecuteResult, String> {
+        let mut batch = self.begin_prepare(capture_submit_timestamp());
+        for (i, list) in lists.iter_mut().enumerate() {
+            self.prepare_list(&mut batch, list, i);
+        }
+        self.try_submit_prepared(batch)
     }
 
     /// Same as [`Self::execute_command_lists`], using a caller-captured `t_ecl`
