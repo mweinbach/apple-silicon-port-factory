@@ -1,12 +1,13 @@
 //! Reconstruct diamonds, switches and natural loops with a single exit. For
 //! crossing regions and multiple loop exits, use a guarded block selector.
 //! Both paths execute identical SSA edge copies. A wave call in the selector
-//! must be outside every repeated interval and its partial exits.
+//! must be outside every repeated interval. Deferred exits also need a mask proof.
 use super::super::cfg;
 use super::{invalid, value, Exit, Op, Result, Shader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod counted;
 mod scoped;
 
 fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
@@ -152,13 +153,24 @@ fn check_exit_masks<F: Fn(usize) -> bool>(
         while let Some(b) = stop.filter(|b| *b < ir.blocks.len() && contains(*b)) {
             stop = joins[b];
         }
+        let mut counted = None;
         let mut pending = vec![header];
         while let Some(b) = pending.pop() {
             if Some(b) == stop || seen[b] == Some(header) {
                 continue;
             }
             seen[b] = Some(header);
-            super::wave::reject_repeated_selector(&ir.blocks[b])?;
+            if let Err(e) = super::wave::reject_repeated_selector(&ir.blocks[b]) {
+                // A counted loop can lose lanes to a function return while
+                // every survivor leaves on the same visit. This says nothing
+                // about sites in the loop or about group rendezvous.
+                if contains(b)
+                    || !*counted
+                        .get_or_insert_with(|| counted::same_iteration(ir, header, &contains))
+                {
+                    return Err(e);
+                }
+            }
             pending.extend(ir.blocks[b].exit.targets());
         }
     }

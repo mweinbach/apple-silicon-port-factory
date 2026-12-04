@@ -4,8 +4,12 @@ use ir::{Data, Op};
 pub(super) const WAVES: &[u8] = include_bytes!("../fixtures/waves.dxil");
 
 pub(super) fn wave_root() -> std::sync::Arc<RootSignature> {
+    two_buffers(RootDescriptorKind::Srv)
+}
+
+pub(super) fn two_buffers(input: RootDescriptorKind) -> std::sync::Arc<RootSignature> {
     root(
-        [RootDescriptorKind::Srv, RootDescriptorKind::Uav]
+        [input, RootDescriptorKind::Uav]
             .into_iter()
             .map(|kind| {
                 Param::Descriptor(
@@ -395,6 +399,9 @@ fn compile_waves_for_apple_targets() {
         MetalTarget::ios_simulator(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
+        let rs_cb = two_buffers(RootDescriptorKind::Cbv);
+        let t = translate(&CompileRequest::new(COUNTED_EXIT, Some(&rs_cb), &opts)).unwrap();
+        assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
         for dxil in [
             WAVES,
             SPATIAL,
@@ -598,6 +605,62 @@ fn crossing_forward_edges_have_no_selector_iterations() {
         assert!(t.msl.contains("block_id"));
         assert!(!t.msl.contains("while (block_id"));
     }
+}
+
+pub(super) const COUNTED_EXIT: &[u8] = include_bytes!("../fixtures/counted_exit.dxil");
+
+#[test]
+fn counted_exit_requires_a_uniform_latch() {
+    let rs = two_buffers(RootDescriptorKind::Cbv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(COUNTED_EXIT, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert!(t.msl.find("simd_ballot(").unwrap() > t.msl.rfind("while (block_id").unwrap());
+    }
+
+    // The same graph would merge different iterations if the latch compared
+    // the counter with a lane-dependent limit instead of the shared CBV word.
+    let mut ir = imported(COUNTED_EXIT);
+    let lane = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 111, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let reject = |ir: &ir::Shader| {
+        let plan = verify::check(ir, Some(&rs)).unwrap();
+        let e = emit::source(ir, &plan, "varying").expect_err("different exit iterations");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("structured control flow"),
+            "{e}"
+        );
+    };
+    let cmp = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Compare { predicate: 36, .. }))
+        .unwrap();
+    cmp.args[1] = lane;
+    reject(&ir);
+
+    // A shared limit is also insufficient when lanes start at different steps.
+    let mut ir = imported(COUNTED_EXIT);
+    let start = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .filter(|i| matches!(i.op, Op::Phi(_)))
+        .flat_map(|i| &mut i.args)
+        .find(|id| matches!(ir.values[**id].data, Data::Zero | Data::Bits(0)))
+        .unwrap();
+    *start = lane;
+    reject(&ir);
 }
 
 #[test]

@@ -17,6 +17,12 @@ pub(super) fn is_opcode(op: u32) -> bool {
     matches!(op, 110..=123 | 135..=136 | 165..=167 | 221..=222)
 }
 
+pub(super) fn is_compute(ir: &Shader) -> bool {
+    ir.wave
+        .profile
+        .is_some_and(|p| p.kind == ProgramKind::Compute)
+}
+
 fn group_stage(kind: ProgramKind) -> bool {
     matches!(
         kind,

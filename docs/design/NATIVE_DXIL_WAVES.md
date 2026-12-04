@@ -25,9 +25,18 @@ visits each block once after all predecessors, which preserves the mask across
 switch fallthrough. A selector loop can split a group across iterations.
 A call on a side exit can observe the lanes leaving on one iteration. A
 guard deferred past the loop can combine those lanes with later exits.
-The compiler rejects such calls until the first common join outside the
-loop, including for loops with several entry points. It also rejects calls
-inside repeated intervals and the fallback that repeats a whole function.
+The compiler normally waits for the first common join outside the loop.
+For a single-entry compute loop it can also prove that every surviving lane
+takes the same exit on the same iteration. The loop must have a single chain
+to its back edge. Other exits must return without doing any work. The test
+for continuing must depend on a checked recurrence with uniform inputs,
+such as a counter and an immutable constant-buffer limit. A varying initial
+value or limit invalidates this proof. See the [fixture](../../crates/dxil-metal/src/native_dxil/fixtures/counted_exit.hlsl)
+and run the library tests matching `counted_exit` with `--include-ignored`
+on a Metal Mac with MSC installed. They check bypass lanes, early returns,
+empty survivor sets, masks, prefix counts and sums. This rule leaves group
+barriers, sites inside repeated intervals and the whole-function fallback
+unchanged.
 Optimizers must preserve these calls across mask changes. Entry wrappers append `wave::parameters(ir)` to an
 existing parameter list and use the shared checked body.
 

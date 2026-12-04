@@ -497,3 +497,63 @@ fn dispatch_converged_group_barriers() {
         assert_eq!(dispatch(&g, &k, &rs, &data, 64, [1, 1, 1]), want);
     }
 }
+
+fn counted_exit(reference: bool) {
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Cbv);
+    for k in g.kernels(super::super::waves::COUNTED_EXIT, &rs, reference) {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        for (rounds, bypass) in [(0usize, 0u32), (1, 0), (5, 0xa5a5_1010), (8, 0), (8, !0)] {
+            let mut data = vec![0u32; 64];
+            data[..3].copy_from_slice(&[rounds as u32, bypass, 37]);
+            for j in 0..8 {
+                data[4 + 4 * j] = 0x0101_0101u32 << j;
+                data[5 + 4 * j] = 11 + j as u32;
+            }
+            let got = dispatch(&g, &k, &rs, &data, 32 * 4, [1, 1, 1]);
+            // Derive lane ordering from the shader's saved group indices.
+            let (mut seen, mut mask, mut sum) = (0u32, 0u32, 0u32);
+            for (lane, row) in got.chunks_exact(4).enumerate() {
+                let i = row[0];
+                assert!(i < 32);
+                seen |= 1 << i;
+                let skip = bypass & (1 << i) != 0;
+                if skip || (i % 8) >= rounds as u32 {
+                    mask |= 1 << lane;
+                    sum += i
+                        + 37
+                        + if skip {
+                            0
+                        } else {
+                            (0..rounds as u32).map(|j| 11 + j).sum()
+                        };
+                }
+            }
+            assert_eq!(seen, !0);
+            for (lane, row) in got.chunks_exact(4).enumerate() {
+                let want = if mask & (1 << lane) != 0 {
+                    [mask, (mask & ((1 << lane) - 1)).count_ones(), sum]
+                } else {
+                    [GUARD; 3]
+                };
+                assert_eq!(
+                    row[1..],
+                    want,
+                    "rounds {rounds} bypass {bypass:#x} lane {lane}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_counted_exit() {
+    counted_exit(false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and MSC"]
+fn dispatch_counted_exit_reference() {
+    counted_exit(true);
+}
