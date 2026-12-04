@@ -3,7 +3,7 @@ use crate::{
     group::Group,
     input::Input,
     report::{Blocker, Category, Check, Key, Phase, Report},
-    requests::{inspect, policy_key},
+    requests::policy_key,
     validate::{check_linked, verify_device_keys, DeviceVariant},
 };
 use dxil_metal::{
@@ -25,6 +25,10 @@ use std::{
 mod advanced;
 mod ray;
 mod sm13;
+
+fn inspect(input: Input, requested: Phase, mixed: Result<Option<String>, String>) -> Report {
+    crate::requests::inspect(input, requested, mixed, Default::default())
+}
 
 struct Capture(PathBuf);
 
@@ -552,11 +556,43 @@ fn groups_locations_without_losing_diagnostic_or_changing_error_type() {
         Blocker::compiler(Phase::Metallib, Error::Metal(msg.into())).category,
         Category::Error
     );
+    for prefix in ["mesh render pipeline", "render pipeline"] {
+        let detail = format!("{prefix}: metal: render pipeline: wrong output width");
+        let b = crate::validate::link_error(&detail);
+        assert_eq!(b.reason, "render pipeline: wrong output width");
+        assert_eq!(b.detail, detail);
+    }
 }
 
 #[test]
-#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
-fn strict_native_device_link() {
+fn focused_validation_takes_only_full_record_keys_and_requires_success() {
+    let parse = crate::cli::recipe_key;
+    for bad in [
+        "",
+        "1234",
+        "A",
+        "xyz",
+        "+0000000000000000000000000000001",
+        "0000000000000000000000000000000A",
+    ] {
+        assert!(parse(bad).is_err());
+    }
+    let c = Capture::new();
+    c.write(&[frame(&c.compute(false))]);
+    let mut r = c.report();
+    let key = r.recipes[0].portable_recipe_key;
+    assert_eq!(parse(&key.to_string()).unwrap(), key);
+    r.recipes[0].blocker = Some(Blocker::new(
+        Category::Unsupported,
+        Phase::Translate,
+        "unsupported",
+    ));
+    assert_eq!(r.exit_code(false), 0);
+    r.build_recipes.insert(key);
+    assert_eq!(r.exit_code(false), 4);
+}
+
+fn isolated_device_test(name: &str) -> bool {
     if std::env::var_os("PORT_COVERAGE_TEST_CHILD").is_none() {
         let status = isolated_command(&std::env::current_exe().unwrap())
             .env("PORT_COVERAGE_TEST_CHILD", "1")
@@ -565,13 +601,67 @@ fn strict_native_device_link() {
             .args([
                 "--ignored",
                 "--exact",
-                "tests::strict_native_device_link",
+                name,
                 "--test-threads=1",
                 "--nocapture",
             ])
             .status()
             .unwrap();
         assert!(status.success());
+        return false;
+    }
+    true
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
+fn focused_link_never_credits_an_unselected_variant() {
+    if !isolated_device_test("tests::focused_link_never_credits_an_unselected_variant") {
+        return;
+    }
+    let c = Capture::new();
+    let icb = c.render(true, false);
+    let key = Key(hash128(&encode_recipe(&icb)));
+    c.write(&[
+        frame(&icb),
+        frame(&c.render(false, false)),
+        frame(&c.compute(false)),
+    ]);
+    let r = crate::requests::inspect(
+        Input::load(&c.0).unwrap(),
+        Phase::Link,
+        Ok(None),
+        [key].into_iter().collect(),
+    );
+    assert_eq!(r.exit_code(false), 0);
+    assert_eq!(r.exit_code(true), 4);
+    assert!(r.inventory_complete && !r.coverage_complete);
+    assert_eq!(r.summary.totals.translated, 3);
+    assert_eq!(r.summary.totals.metallibs, 1);
+    assert_eq!(r.summary.totals.linked_psos, 1);
+    assert_eq!(r.summary.compile_attempts, 2);
+    assert_eq!(
+        serde_json::to_value(&r).unwrap()["build_recipes"],
+        serde_json::json!([key])
+    );
+    for row in &r.recipes {
+        if row.portable_recipe_key == key {
+            assert_eq!(row.device_keys.len(), 2);
+        } else {
+            // Linking the requested ICB variant also required the base PSO.
+            // Only the requested record earned evidence as a complete group.
+            assert!(row.device_keys.is_empty());
+            assert!(row.stages.iter().all(|s| s.artifact_key.is_none()));
+            assert_eq!(row.metallib, Check::NotRun);
+            assert_eq!(row.linked_pso, Check::NotRun);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
+fn strict_native_device_link() {
+    if !isolated_device_test("tests::strict_native_device_link") {
         return;
     }
     let c = Capture::new();
