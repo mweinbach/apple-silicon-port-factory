@@ -138,6 +138,14 @@ pub fn compare_function(f: u32) -> MTLCompareFunction {
     MTLCompareFunction(f.clamp(1, 8) as usize - 1)
 }
 
+// The sampler cache retains these objects permanently. Record IDs only for the
+// linear experiment so dispatch never needs to scan every cached Metal sampler.
+static LINEAR_SAMPLERS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+pub(super) fn known_sampler(id: u64) -> bool {
+    LINEAR_SAMPLERS.get().is_some_and(|ids| ids.lock().unwrap().contains(&id))
+}
+
 /// The sampler state for `d` (cached; never freed: descriptor heaps may
 /// reference it at any time).
 pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>, String> {
@@ -173,6 +181,10 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
     let s = dev.dev.newSamplerStateWithDescriptor(&sd).ok_or_else(|| format!("newSamplerState({d:?})"))?;
     super::native::note_sampler(d, &s);
     m.insert(key, s.clone());
+    if super::linear::track_bindings() {
+        let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(s.gpuResourceID()) };
+        LINEAR_SAMPLERS.get_or_init(Default::default).lock().unwrap().insert(id);
+    }
     Ok(s)
 }
 
