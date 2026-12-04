@@ -407,6 +407,9 @@ fn draw_inner(
     raster: &Raster,
     target: Target<'_>,
 ) -> Result<()> {
+    // The caller may enter a strict replay scope after creating the stages.
+    // Building the pair would otherwise compile a new, unsealed PSO.
+    live_compilation()?;
     let d = gpu()?;
     let (viewport, scissor, cull) = raster.regions(&target)?;
     let pso = pipeline(vs.shader, ps.shader, geometry, raster)?;

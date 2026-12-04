@@ -5,13 +5,25 @@ use d3d12_metal::metal::sm13 as gpu;
 use dxil_metal::{native_sm13 as sm, ShaderStage};
 use sm13::{Draw, Indices, Vertices};
 
+fn programmable(st: &Device9State) -> bool {
+    !st.vs.is_null() || !st.ps.is_null()
+}
+
+pub(super) unsafe fn active(this: PDevice9) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let dev = ComObj::inner(this);
+    dev.native && programmable(&dev.state.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(super) unsafe fn submit(this: PDevice9, draw: Draw) -> HRESULT {
     if this.is_null() {
         return D3DERR_INVALIDCALL;
     }
     let dev = ComObj::inner(this);
     let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !dev.native || st.vs.is_null() && st.ps.is_null() {
+    if !dev.native || !programmable(&st) {
         st.draw_calls += 1;
         return D3D_OK;
     }
@@ -36,7 +48,10 @@ pub(super) unsafe fn submit(this: PDevice9, draw: Draw) -> HRESULT {
             com_call_release(p);
         }
     }
-    result.map_or_else(|e| sm13::fail("D3D9 DrawPrimitive", e), |_| D3D_OK)
+    result.map_or_else(
+        |e| sm13::fail(&format!("D3D9 {}", draw.name()), e),
+        |_| D3D_OK,
+    )
 }
 
 unsafe fn render(this: PDevice9, st: &Device9State, draw: &Draw) -> Result<(), String> {

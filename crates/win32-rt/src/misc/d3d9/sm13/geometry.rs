@@ -122,6 +122,15 @@ fn rebase(
 }
 
 impl Draw {
+    pub fn name(&self) -> &'static str {
+        match self.source {
+            Source::Bound { .. } => "DrawPrimitive",
+            Source::Indexed { .. } => "DrawIndexedPrimitive",
+            Source::Up { .. } => "DrawPrimitiveUP",
+            Source::IndexedUp { .. } => "DrawIndexedPrimitiveUP",
+        }
+    }
+
     pub fn up(&self) -> bool {
         matches!(self.source, Source::Up { .. } | Source::IndexedUp { .. })
     }
