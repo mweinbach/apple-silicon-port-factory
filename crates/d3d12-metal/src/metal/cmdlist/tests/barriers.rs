@@ -57,6 +57,7 @@ fn clear_overlap_exact_prevents_fragment_reinjection_in_post_clear_compute_and_o
     let cs_base = ComputePipeline::new(cs_rs.clone(), &cs_dxil, "g34_stage_a_cs").unwrap();
     // Model `skinning:transformCS`: bounded `t0` Texture SRV + exact `u0` UAV + unbounded Buffer SRVs (`READS_BUF`).
     let cs_skinning_like = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -609,6 +610,7 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     // Model SM 6.6 bindless buffer-only `skinning:transformCS` (`heap_indexed_or_unknown = true`,
     // `"ResourceUsages": 6` -> `touches_textures = false`!).
     let cs_buf_only = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -630,6 +632,7 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     });
     // True texture-reading compute shader (`touches_textures = true`).
     let cs_tex_reader = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -1224,6 +1227,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     assert!(acc_on.uav_slots.is_some());
     assert!(acc_on.read_slots.is_some());
     let pso_msc = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -1240,6 +1244,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     // `ib_class_skip`, `!touches_textures` `clear_tex_cs_keep` (with `opt_stagesync_barrier_v2 = false`),
     // and WAR class-hazard preservation!
     let pso_sm66_buf_rw = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -1264,6 +1269,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
         },
     });
     let pso_sm66_tex_rw = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -1288,6 +1294,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
         },
     });
     let pso_sm66_buf_ro = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
@@ -2782,6 +2789,7 @@ fn split_res_soft_sync_defers_generic_read_and_kept_uav_while_keeping_common_tex
     .unwrap();
     let cs_base = ComputePipeline::new(cs_rs.clone(), &cs_dxil, "g38_c_cs").unwrap();
     let cs_pso = Arc::new(ComputePipeline {
+        linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         contrib_id: std::sync::atomic::AtomicU32::new(0),
