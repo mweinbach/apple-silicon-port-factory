@@ -394,3 +394,40 @@ fn dispatch_leader_append() {
 fn dispatch_leader_append_against_reference() {
     append(true);
 }
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_converged_group_barriers() {
+    use super::super::waves::{SINGLE_SYNC, WIDTH_SYNC};
+    let g = Gpu::new();
+    let rs = wave_root();
+    for k in g.kernels(SINGLE_SYNC, &rs, false) {
+        ComputeWaveRequirement::from_dxil(SINGLE_SYNC)
+            .unwrap()
+            .check(k.pso.threadExecutionWidth())
+            .unwrap();
+        // Group zero takes the shared-memory path. The next two groups fail
+        // different uniform predicates. The oracle is independent of which
+        // invocation is assigned the first physical lane.
+        let data: Vec<u32> = (0..96)
+            .map(|i| match i / 32 {
+                0 => 8 * i + 2,
+                1 => i,
+                _ => 8 * i + 7,
+            })
+            .collect();
+        let mut want = data.clone();
+        want[..32].reverse();
+        assert_eq!(dispatch(&g, &k, &rs, &data, 96, [3, 1, 1]), want);
+    }
+    for k in g.kernels(WIDTH_SYNC, &rs, false) {
+        ComputeWaveRequirement::from_dxil(WIDTH_SYNC)
+            .unwrap()
+            .check(k.pso.threadExecutionWidth())
+            .unwrap();
+        let data: Vec<u32> = (0..64).map(|i| i * 13 + 1).collect();
+        let mut want = data.clone();
+        want.rotate_left(32);
+        assert_eq!(dispatch(&g, &k, &rs, &data, 64, [1, 1, 1]), want);
+    }
+}

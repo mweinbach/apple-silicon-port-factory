@@ -55,6 +55,16 @@ addition to `wave::parameters`. Verifiers call `wave::check_layout` after
 checking individual instructions. The layout check applies to lane-index
 implementations of neighbor reads too.
 
+### Group barriers
+
+The final pipeline width is uniform across a threadgroup, including its last
+partial wave. For a group that fits in one admitted wave, a converged vote,
+ballot, active reduction or first-lane broadcast is also group-uniform.
+The barrier verifier retains divergent control and phi-edge checks. It
+cannot infer a group-wide decision from two independent wave votes. The
+barrier fixtures exchange shared values within one wave and across two waves
+and check rejection of a nested divergent vote.
+
 ### Atomic append and undefined inputs
 
 DXC sometimes leaves a phi input undefined on lanes that skip a reservation.

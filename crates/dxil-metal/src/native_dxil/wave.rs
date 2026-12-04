@@ -24,6 +24,29 @@ fn group_stage(kind: ProgramKind) -> bool {
     )
 }
 
+/// Uniform across one *converged* group invocation, independently of the
+/// input value. The barrier fixed point still taints results in divergent
+/// blocks and phis reached through varying edges. The final PSO admission
+/// check fixes the hardware width. Neither the logical coordinate mapping
+/// nor partial occupancy changes ceil(group_threads / width).
+pub(super) fn group_uniform(ir: &Shader, i: &Inst) -> bool {
+    let Op::Dx { opcode, .. } = i.op else {
+        return false;
+    };
+    if !ir.wave.profile.is_some_and(|p| group_stage(p.kind)) {
+        return false;
+    }
+    match opcode {
+        112 => true, // Width is the same in every wave, even the tail.
+        113..=116 | 118..=120 | 135 => ir
+            .threads
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .is_some_and(|n| (1..=admission::WIDTH).contains(&n)),
+        _ => false,
+    }
+}
+
 fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
     ir.blocks
         .iter()

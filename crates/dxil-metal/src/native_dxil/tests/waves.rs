@@ -297,6 +297,8 @@ fn compile_waves_for_both_platforms() {
             PARTITIONS,
             LEADER,
             FALLTHROUGH,
+            SINGLE_SYNC,
+            WIDTH_SYNC,
             include_bytes!("../fixtures/pixel_waves.dxil"),
             include_bytes!("../fixtures/helper.dxil"),
         ] {
@@ -415,4 +417,57 @@ fn crossing_forward_edges_have_no_selector_iterations() {
         assert!(t.msl.contains("block_id"));
         assert!(!t.msl.contains("while (block_id"));
     }
+}
+
+pub(super) const SINGLE_SYNC: &[u8] = include_bytes!("../fixtures/single_sync.dxil");
+pub(super) const WIDTH_SYNC: &[u8] = include_bytes!("../fixtures/width_sync.dxil");
+
+#[test]
+fn group_convergence_needs_the_right_width_and_active_set() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for bytes in [SINGLE_SYNC, WIDTH_SYNC] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for t in [
+            translate(&req).unwrap(),
+            translate_unoptimized(&req).unwrap(),
+        ] {
+            assert!(t.msl.contains("threadgroup_barrier("));
+            assert!(t.msl.contains("threads_per_simdgroup"));
+        }
+        assert!(ComputeWaveRequirement::from_dxil(bytes)
+            .unwrap()
+            .check(16)
+            .is_err());
+    }
+    let decline = |ir: &ir::Shader| {
+        let e = verify::check(ir, Some(&rs))
+            .err()
+            .expect("unproved group synchronization accepted");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("nonuniform"),
+            "{e}"
+        );
+    };
+    let mut two = imported(SINGLE_SYNC);
+    two.threads = [8, 8, 1];
+    decline(&two);
+    decline(&imported(include_bytes!("../fixtures/split_sync.dxil")));
+
+    // A lane query has the same DXIL result and argument types as a width
+    // query, but it can split even a single group.
+    let mut lane = imported(WIDTH_SYNC);
+    lane.threads = [32, 1, 1];
+    let i = lane
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 112, .. }))
+        .unwrap();
+    let Op::Dx { opcode, callee } = &mut i.op else {
+        unreachable!()
+    };
+    *opcode = 111;
+    lane.values[*callee].data = Data::Function("dx.op.waveGetLaneIndex".into());
+    decline(&lane);
 }
