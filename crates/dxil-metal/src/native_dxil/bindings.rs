@@ -189,6 +189,18 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
+    /// Is the containing Metal argument a statically laid out resource tree?
+    /// The layout follows ordinary siblings too. The direct sampler heap is
+    /// a separate argument. On submission the entire typed extent must fit,
+    /// even when one inline word narrows the set of slots that need inspection.
+    pub fn uses_ordered_argument(&self, stage: &[Self]) -> bool {
+        let heap = matches!(self.binding, Binding::Heap { .. });
+        !(heap && self.class == Class::Sampler)
+            && stage
+                .iter()
+                .any(|r| r.raster_ordered && matches!(r.binding, Binding::Heap { .. }) == heap)
+    }
+
     /// Metal access mode for UAV textures and hardware typed buffers. Two handles (including
     /// different registers) can address the same texture. Keep per-selection
     /// effects exact while requiring a read/write-capable view and fencing
@@ -280,7 +292,9 @@ impl ResourceAccess {
     /// LOD clamp and byte bounds. Call on the final, stable descriptor at
     /// submission, also for static sampler slots. The caller must separately
     /// establish matching view type, format/stride, sampler support, lifetime
-    /// and residency. Root addresses and inline constants have no slot.
+    /// and residency. For ordered fragments also check the execution device,
+    /// typed argument extents and aliases across every reachable binding.
+    /// Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
         if self.counter {
             return Err(unsupported(

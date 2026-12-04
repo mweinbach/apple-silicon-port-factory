@@ -105,7 +105,13 @@ impl Case {
                     },
                 ));
             }
-            Self::Pairs | Self::Half => params.push(Param::DescriptorTable(vec![range(7, 4, 2)])),
+            Self::Pairs | Self::Half => params.push(Param::DescriptorTable(vec![
+                range(7, 4, 2),
+                DescriptorRange {
+                    range_type: DescriptorRangeType::Srv,
+                    ..range(0, 1, 6)
+                },
+            ])),
             Self::Classic => params.push(Param::DescriptorTable(vec![range(0, 1, 2)])),
             _ => params.push(Param::DescriptorTable(vec![range(3, 3, 2)])),
         }
@@ -119,11 +125,19 @@ impl Case {
                     visibility: 0,
                 })
                 .collect(),
-            static_samplers: vec![],
+            static_samplers: if matches!(self, Self::Pairs | Self::Half) {
+                vec![dxil_metal::StaticSampler {
+                    filter: 0,
+                    visibility: 5,
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            },
         })
     }
 
-    fn pipeline(self) -> Arc<GraphicsPipeline> {
+    fn build(self) -> Result<GraphicsPipeline, String> {
         let (vs, ps) = self.shaders();
         let mut blend = BlendDesc::default();
         blend.RenderTarget[0].RenderTargetWriteMask = u8::from(self == Self::Heap);
@@ -155,8 +169,11 @@ impl Case {
             dsv_format: if self.depth() { D32 } else { 0 },
             sample_count: 1,
         };
-        let p = GraphicsPipeline::new_with_pso_opts(self.root(), &d, "ordered", true, true, false)
-            .unwrap_or_else(|e| panic!("{self:?}: {e}"));
+        GraphicsPipeline::new_with_pso_opts(self.root(), &d, "ordered", true, true, false)
+    }
+
+    fn pipeline(self) -> Arc<GraphicsPipeline> {
+        let p = self.build().unwrap_or_else(|e| panic!("{self:?}: {e}"));
         assert_eq!(p.vs.producer, ShaderProducer::NativeDxil);
         let ps =
             p.ps.as_ref()
@@ -211,12 +228,16 @@ impl Case {
                     }
                 }
                 Self::Words => {
+                    let pixel_x = W - 1 - x;
                     let lane = 2 * ((y + n) & 1) as usize;
-                    v[4] = v[4].wrapping_mul(31).wrapping_add(n).wrapping_add(v[lane]);
+                    v[4] = v[4]
+                        .wrapping_mul(31)
+                        .wrapping_add(n + pixel_x)
+                        .wrapping_add(v[lane]);
                     v[lane] ^= v[4];
                     v[lane + 1] += 1;
                     if n == 1 {
-                        v[5] = x + 2 * y + 1;
+                        v[5] = pixel_x + 2 * y + 1;
                     }
                 }
                 _ => {
@@ -282,6 +303,10 @@ struct Plane {
 
 impl Plane {
     fn new(first: usize, slot: Option<usize>, format: u32, lanes: u32) -> Self {
+        Self::with_mips(first, slot, format, lanes, 1)
+    }
+
+    fn with_mips(first: usize, slot: Option<usize>, format: u32, lanes: u32, levels: u16) -> Self {
         let texture = format != 0;
         let bytes = u64::from(if texture { ROW } else { 4 * W * lanes }) * u64::from(H);
         let d = ResourceDesc {
@@ -289,7 +314,7 @@ impl Plane {
             Width: if texture { W.into() } else { bytes },
             Height: if texture { H } else { 1 },
             DepthOrArraySize: 1,
-            MipLevels: 1,
+            MipLevels: levels,
             Format: format,
             SampleCount: 1,
             Layout: u32::from(!texture),
@@ -350,20 +375,20 @@ impl Plane {
         )]);
     }
 
-    fn clear(&self, list: &mut CommandList, zero: &Resource) {
+    fn initialize(&self, list: &mut CommandList, data: &Resource, state: u32) {
         if self.gpu.desc.Format == 0 {
-            list.copy_buffer(&self.gpu, 0, zero, 0, self.gpu.desc.Width)
+            list.copy_buffer(&self.gpu, 0, data, 0, self.gpu.desc.Width)
                 .unwrap();
         } else {
             list.copy_texture_region(
                 CopyLoc::Subresource(&self.gpu, 0),
                 [0; 3],
-                CopyLoc::Footprint(zero, self.footprint()),
+                CopyLoc::Footprint(data, self.footprint()),
                 None,
             )
             .unwrap();
         }
-        self.transition(list, 0x400, 8);
+        self.transition(list, 0x400, state);
     }
 
     fn copy(&self, list: &mut CommandList) {
@@ -437,19 +462,31 @@ impl Plane {
 }
 
 fn draw(case: Case) {
+    if case == Case::Heap {
+        execute(case, true);
+    }
+    execute(case, false);
+}
+
+fn execute(case: Case, short_heap: bool) {
     let p = case.pipeline();
     let q = Queue::new(ListType::Direct, "ordered draw").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&alloc).unwrap();
-    let heap =
-        DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 11, true, "ordered descriptors").unwrap();
+    let heap = DescriptorHeap::new(
+        heap_kind::CBV_SRV_UAV,
+        if short_heap { 10 } else { 11 },
+        true,
+        "ordered descriptors",
+    )
+    .unwrap();
     let zero = upload(&vec![0; (H * ROW / 4) as usize]);
     let mut planes = match case {
         Case::Heap | Case::Projected => vec![
             Plane::new(0, Some(5), R32_SINT, 1),
             Plane::new(1, Some(6), R32_SINT, 1),
-            Plane::new(2, Some(10), 0, 1),
+            Plane::new(2, Some(if short_heap { 9 } else { 10 }), 0, 1),
         ],
         Case::Words => vec![
             Plane::new(0, Some(4), 0, 2),
@@ -471,11 +508,19 @@ fn draw(case: Case) {
         ],
     };
     for v in &planes {
-        v.clear(&mut list, &zero);
+        v.initialize(&mut list, &zero, 8);
         if let Some(slot) = v.slot {
             put(&heap, slot, v.descriptor());
         }
     }
+    // Hold both the upload and the ordinary sampled sibling through submission.
+    let _sampled = matches!(case, Case::Pairs | Case::Half).then(|| {
+        let input = Plane::new(0, None, 41, 1);
+        let ones = upload(&vec![1.0f32.to_bits(); (H * ROW / 4) as usize]);
+        input.initialize(&mut list, &ones, 0x80);
+        put(&heap, 8, views::srv_entry(Some(&input.gpu), None).unwrap());
+        (input, ones)
+    });
     let attachment = Plane::new(6, None, case.attachment(), 1);
     if case.depth() {
         let view = TargetView::dsv(&attachment.gpu, None).unwrap();
@@ -504,11 +549,15 @@ fn draw(case: Case) {
     }]);
     list.set_descriptor_heaps(heap.gpu_base, 0);
     list.gfx_root.set_root_signature(p.rs.clone()).unwrap();
-    list.gfx_root.set_constants(0, 0, &[1, W]).unwrap();
+    list.gfx_root
+        .set_constants(0, 0, &[u32::from(!short_heap), W])
+        .unwrap();
     if matches!(case, Case::Heap | Case::Projected) {
         // Wrong type at the unreachable slot. Only the inline word proof
         // allows admission to narrow the range to raw descriptor ten.
-        put(&heap, 9, planes[0].descriptor());
+        if !short_heap {
+            put(&heap, 9, planes[0].descriptor());
+        }
     } else {
         list.gfx_root.set_table(1, heap.gpu_base + 2 * 24).unwrap();
     }
@@ -528,6 +577,17 @@ fn draw(case: Case) {
         v.copy(&mut list);
     }
     list.close().unwrap();
+
+    if short_heap {
+        // The root selects valid slot nine, but the final element of the
+        // declared Metal array would extend beyond the backing allocation.
+        let e = q.try_submit(&[&list.cb]).unwrap_err();
+        assert!(
+            e.contains("typed raster-ordered argument requires 11 slots"),
+            "{e}"
+        );
+        return;
+    }
 
     // Edit the live heap after close. Admission must inspect even the second
     // lane-varying slot, and keep ordinary and ordered writes disjoint.
@@ -551,6 +611,18 @@ fn draw(case: Case) {
             "{e}"
         );
         put(&heap, slot, planes[good].descriptor());
+    }
+    if case == Case::Pairs {
+        // Same format, type and dimensions. The mip-zero view no longer
+        // covers the allocation used to qualify this extra read_write format.
+        let partial = Plane::with_mips(0, None, 17, 2, 2);
+        put(&heap, 4, partial.descriptor());
+        let e = q.try_submit(&[&list.cb]).unwrap_err();
+        assert!(
+            e.contains("unverified two-channel") && e.contains("whole 2D view false"),
+            "{e}"
+        );
+        put(&heap, 4, planes[0].descriptor());
     }
     if case == Case::Swapped {
         // A valid volatile edit changes the answer after the rejected alias.
@@ -579,52 +651,114 @@ fn draw(case: Case) {
     );
 }
 
-pub(super) fn run(replay: bool) {
-    for case in [
-        Case::Classic,
-        Case::Late,
-        Case::Swapped,
-        Case::Early,
-        Case::EarlyWrite,
-        Case::Depth,
-        Case::Heap,
-        Case::Projected,
-        Case::Words,
-    ] {
-        if replay {
-            dxil_metal::pso_cache::run_archive_only(|| draw(case));
-        } else {
+pub(super) fn reject(stale: bool) {
+    let reason = if stale {
+        "fragment raster order differs from the original DXIL"
+    } else {
+        "precompiled shader cache miss"
+    };
+    let e = dxil_metal::pso_cache::run_archive_only(|| Case::Heap.build())
+        .err()
+        .expect(reason);
+    assert!(e.contains(reason), "{e}");
+    eprintln!("rejected as expected: {e}");
+}
+
+pub(super) fn run(dir: &Path, replay: bool, instrumented: bool) {
+    let cache = pipeline::pso_cache().unwrap();
+    let paired = cache.device_identity_str() == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)";
+    let draws = || {
+        for case in [
+            Case::Classic,
+            Case::Late,
+            Case::Swapped,
+            Case::Early,
+            Case::EarlyWrite,
+            Case::Depth,
+            Case::Heap,
+            Case::Projected,
+            Case::Words,
+        ] {
             draw(case);
         }
-    }
-    let cache = pipeline::pso_cache().unwrap();
-    if cache.device_identity_str() == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)" {
-        for case in [Case::Pairs, Case::Half] {
-            if replay {
-                dxil_metal::pso_cache::run_archive_only(|| draw(case));
-            } else {
-                draw(case);
-            }
+        if paired {
+            draw(Case::Pairs);
+            draw(Case::Half);
+        } else {
+            eprintln!(
+                "skipping unqualified two-channel formats on {}",
+                cache.device_identity_str()
+            );
         }
-    } else {
-        eprintln!(
-            "skipping unqualified two-channel formats on {}",
-            cache.device_identity_str()
-        );
-    }
-    let stats = cache.stats();
+    };
     if replay {
+        dxil_metal::pso_cache::run_archive_only(draws);
+        let stats = cache.stats();
         assert_eq!(stats.compiles, 0);
-        assert!(stats.archive_hits >= 7, "{stats:?}");
+        assert!(stats.archive_hits >= 7 + u64::from(paired), "{stats:?}");
         eprintln!("sealed ordered replay {stats:?}");
     } else {
-        assert!(stats.compiles >= 7);
-        cache.flush().unwrap();
+        draws();
+        assert!(cache.stats().compiles >= 7);
+        if !instrumented {
+            cache.flush().unwrap().expect("persist a new Metal archive");
+            let key = Case::Heap.pipeline().ps.as_ref().unwrap().key;
+            std::fs::write(dir.join("pixel-key"), key.to_le_bytes()).unwrap();
+        }
     }
+}
+
+// The real archive and original library stay present. Change only the
+// requirement carried by the private cache, using its normal writer, so the
+// checksum, producer, key and root index proof still pass.
+fn negative_controls(dir: &Path, ns: &str) {
+    let key = u128::from_le_bytes(
+        std::fs::read(dir.join("pixel-key"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let cache = || {
+        ShaderCache::new(
+            CacheConfig {
+                disk_dir: Some(dir.join("shaders")),
+                memory_limit_bytes: 0,
+            },
+            ns,
+        )
+    };
+    let file = cache().entry_path(key).unwrap();
+    let mut ps = (*cache()
+        .get_or_compile(key, || panic!("missing ordered pixel entry"))
+        .unwrap())
+    .clone();
+    let Some(NativeBindings::Dxil(rows)) = &mut ps.native_bindings else {
+        panic!()
+    };
+    for r in rows {
+        r.raster_ordered = false;
+    }
+    std::fs::remove_file(&file).unwrap();
+    cache().get_or_compile(key, || Ok(ps)).unwrap();
+    child(dir, "ordered-stale", "native", Some(ns));
+    std::fs::remove_file(file).unwrap();
+    child(dir, "ordered-miss", "native", Some(ns));
 }
 
 #[test]
 fn raster_order_and_sealed_replay() {
+    exercise_order(false)
+}
+
+// Metal Shader Validation instruments pipeline binaries. Its output is not
+// a portable input to the normal archive reader. Test it independently.
+#[test]
+#[ignore = "requires Metal Shader Validation on a physical device"]
+fn raster_order_instrumented_draws() {
+    exercise_order(true)
+}
+
+fn exercise_order(instrumented: bool) {
     if BackendKind::from_env() == Some(BackendKind::CacheOnly)
         || d3d12_metal::metal::device().is_none()
         || !dxil_metal::spirv_metal::metal_toolchain_supports_4_0()
@@ -645,8 +779,13 @@ fn raster_order_and_sealed_replay() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    child(&dir, "ordered", "native", None);
-    let ns = std::fs::read_to_string(dir.join("namespace")).unwrap();
-    child(&dir, "ordered", "native", Some(&ns));
+    if instrumented {
+        child(&dir, "ordered-instrumented", "native", None);
+    } else {
+        child(&dir, "ordered", "native", None);
+        let ns = std::fs::read_to_string(dir.join("namespace")).unwrap();
+        child(&dir, "ordered", "native", Some(&ns));
+        negative_controls(&dir, &ns);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

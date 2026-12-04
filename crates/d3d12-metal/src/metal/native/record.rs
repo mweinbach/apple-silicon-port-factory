@@ -25,6 +25,7 @@ pub(in crate::metal) struct Check {
     pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
+    pub(super) required_slots: u32,
     pub(super) needs_read_write: bool,
     // Only stages with interlocked operations need the complete list again
     // to identify the emitted access path for each final buffer view.
@@ -230,7 +231,8 @@ impl Arguments<'_> {
         {
             return Err("native counter requires a compute UAV slot".into());
         }
-        if a.raster_ordered && (stage != ShaderStage::Fragment || a.class != Class::Uav || a.atomic) {
+        if a.raster_ordered && (stage != ShaderStage::Fragment || a.class != Class::Uav || a.atomic)
+        {
             return Err("invalid raster-ordered fragment binding".into());
         }
         let layout = self.rs.layout();
@@ -409,6 +411,9 @@ pub(in crate::metal) fn record<'a>(
         return Err("native indirect patches require the pipeline root signature".into());
     }
     for shader in shaders {
+        let mut limits = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
+            if shader.stage == ShaderStage::Fragment && rows.iter().any(|a| a.raster_ordered))
+        .then(super::ordered::Limits::default);
         let mut add = |original: &ResourceAccess,
                        list: &[ResourceAccess],
                        needs_read_write: bool,
@@ -434,11 +439,16 @@ pub(in crate::metal) fn record<'a>(
                 )
             })?;
             if let Some(source) = source {
+                let required_slots = match &mut limits {
+                    Some(limits) => limits.account(list, original, &access)?,
+                    None => 0,
+                };
                 out.push(Check {
                     key: shader.key,
                     producer: shader.producer,
                     stage: shader.stage,
                     access,
+                    required_slots,
                     needs_read_write,
                     atomic_stage,
                     source,
@@ -467,6 +477,10 @@ pub(in crate::metal) fn record<'a>(
                     shader.stage, shader.key, shader.producer
                 ));
             }
+        }
+        if let Some(limits) = limits {
+            let device = crate::metal::device().ok_or("no Metal device for ordered arguments")?;
+            limits.check(device.apple_gpu_family)?;
         }
     }
     Ok(())

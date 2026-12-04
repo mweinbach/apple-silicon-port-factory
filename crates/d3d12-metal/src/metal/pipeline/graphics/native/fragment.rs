@@ -79,12 +79,17 @@ impl NativeFragment {
         if raster_ordered && samples != 1 {
             limits.decline("raster order requires single-sample pixel coverage");
         }
-        if raster_ordered && stage.as_ref().is_some_and(|(_, o)| {
-            !matches!(o.depth, FragmentDepth::None | FragmentDepth::Any) || o.coverage
-        }) {
+        if raster_ordered
+            && stage.as_ref().is_some_and(|(_, o)| {
+                !matches!(o.depth, FragmentDepth::None | FragmentDepth::Any) || o.coverage
+            })
+        {
             limits.decline("raster order with conservative depth or explicit coverage export");
         }
-        Ok(Self { stage, raster_ordered })
+        Ok(Self {
+            stage,
+            raster_ordered,
+        })
     }
 
     pub(super) fn require_unordered(&self, limits: &mut Limits) {

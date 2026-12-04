@@ -92,7 +92,8 @@ impl Interface {
             writeln!(s, "struct PFInput {{\n{input}}};").unwrap();
             args.push("PFInput pf_in [[stage_in]]".to_string());
         }
-        plan.ordered.parameters(s, &mut args, plan, !ir.resources.is_empty());
+        plan.ordered
+            .parameters(s, &mut args, plan, !ir.resources.is_empty());
         for (needed, declaration) in [
             (has(VertexId), "uint pf_vertex [[vertex_id]]"),
             (

@@ -27,7 +27,10 @@ void accumulate(Varyings i) {
     RasterizerOrderedTexture2D<uint4> bin = bins[NonUniformResourceIndex((p.x + n) & 1)];
     uint2 old = bin[p].xy;
     float2 pair = sums[p].xy;
-    bin[p] = uint2(old.x * 101u + n + uint(pair.y), old.y + 1).xyxy;
+    // A constant store and a nonuniform read can name the same entry.
+    uint4 update = uint2(old.x * 101u + n + uint(pair.y), old.y + 1).xyxy;
+    if ((p.x + n) & 1) bins[1][p] = update;
+    else bins[0][p] = update;
     if (((p.x ^ n) & 3) == 0) discard;
     sums[p] = (pair + float2(n, (old.x & 15) + 1)).xyxy;
 }
@@ -67,20 +70,23 @@ RWByteAddressBuffer ordinary : register(u6);
 void Words(Varyings i) {
     uint2 p = uint2(i.position.xy);
     uint n = i.serial + 1;
-    uint id = p.y * width + p.x;
+    // Overlap is defined by the rasterized pixel even when the buffers
+    // use an unrelated addressing scheme.
+    uint id = p.y * width + (width - 1 - p.x);
     RasterizerOrderedStructuredBuffer<uint2> rec = records[NonUniformResourceIndex((p.y + n) & 1)];
     uint2 old = rec[id];
-    uint h = history.Load(4 * id) * 31u + n + old.x;
+    uint h = history.Load(4 * id) * 31u + n + old.x + p.x;
     rec[id] = uint2(h ^ old.x, old.y + 1);
     history.Store(4 * id, h);
     if (n == 1) ordinary.Store(4 * id, p.x + 2 * p.y + 1);
 }
 
-
 // These sums stay below 2048, so they are exact with both float and half storage.
 RasterizerOrderedTexture2D<uint2> pairs[2] : register(u7);
 RasterizerOrderedTexture2D<float2> weights : register(u9);
 RasterizerOrderedTexture2D<float> visits : register(u10);
+Texture2D<float> increment : register(t0);
+SamplerState pointClamp : register(s0);
 
 void Pairs(Varyings i) {
     uint2 p = uint2(i.position.xy);
@@ -91,6 +97,7 @@ void Pairs(Varyings i) {
     float2 pair = weights[p];
     bin[p] = uint2(old.x * 101u + n + uint(pair.y), old.y + 1);
     if (((p.x ^ n) & 3) == 0) discard;
-    weights[p] = pair + float2(1, (old.x & 3) + 1);
+    // Ordinary SRV and static sampler share the same typed root as the ROVs.
+    weights[p] = pair + float2(increment.SampleLevel(pointClamp, 0.5, 0), (old.x & 3) + 1);
     visits[p] = visits[p] + 1;
 }

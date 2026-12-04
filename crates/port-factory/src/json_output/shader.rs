@@ -578,6 +578,7 @@ mod tests {
             assert_eq!(proof.get(key).unwrap().as_u64(), Some(value.into()));
         }
         assert_eq!(access.get("atomic").unwrap().as_bool(), Some(true));
+        assert_eq!(access.get("raster_ordered").unwrap().as_bool(), Some(false));
         let loc = access.get("location").unwrap();
         assert_eq!(loc.get("metal_buffer").unwrap().as_u64(), Some(0));
         assert_eq!(loc.get("descriptor_index").unwrap().as_u64(), Some(7));

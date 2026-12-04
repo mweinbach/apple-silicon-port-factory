@@ -354,7 +354,10 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
         if rows.iter().any(|a| a.raster_ordered))
         && (shader.stage != ShaderStage::Fragment
             || shader.reflection.stage != ShaderStage::Fragment
-            || !matches!(shader.reflection.info, StageInfo::LinkedFragment { .. } | StageInfo::Fragment { .. }))
+            || !matches!(
+                shader.reflection.info,
+                StageInfo::LinkedFragment { .. } | StageInfo::Fragment { .. }
+            ))
     {
         return Err(bad("ordered bindings require native fragment reflection"));
     }

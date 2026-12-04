@@ -3,7 +3,7 @@
 //! type. Mixing untyped pointer walks into a reflected resource tree can
 //! lose ordering metadata or fail in the Metal pipeline compiler.
 use super::super::{
-    arrays, bindings::Plan, invalid, memory, texture, unsupported, Binding, ResourceAccess,
+    arrays, bindings::Plan, invalid, texture, unsupported, Binding, ResourceAccess,
     ResourceKind as Kind, Result,
 };
 use crate::{runtime, DescriptorRangeType as Class};
@@ -15,35 +15,33 @@ use std::{collections::BTreeMap, fmt::Write};
 const MAX_SLOTS: u32 = 1_000_000;
 
 fn check_ordered(r: &ResourceAccess) -> Result<()> {
-    if r.class != Class::Uav || r.comparison || r.sampled || r.zero_bias || r.texel_load && !r.read
-    {
+    if r.class != Class::Uav || r.comparison || r.sampled || r.zero_bias {
         return Err(invalid(
             "raster order requires a UAV load, store or dimensions query",
         ));
     }
-    if r.atomic || r.counter || r.globally_coherent {
-        return Err(unsupported(
-            "raster order with atomics, counters or device coherence",
-        ));
-    }
     match r.kind {
         Kind::Raw
-        | Kind::Structured { .. }
         | Kind::Texture2d {
             component: 4 | 5 | 9,
-        } => Ok(()),
-        kind => Err(unsupported(format!(
-            "rasterizer-ordered {kind:?} has no tested Metal layout"
-        ))),
+        } => {}
+        Kind::Structured { stride } => {
+            // The wire reader also enters here, without DXIL declaration checks.
+            arrays::view_kind(r.class, r.kind.dxil(), stride)?;
+        }
+        kind => {
+            return Err(unsupported(format!(
+                "rasterizer-ordered {kind:?} has no tested Metal layout"
+            )))
+        }
     }
+    if r.texel_load && (!r.read || r.kind.texture_component().is_none()) {
+        return Err(invalid("inconsistent ordered texture load"));
+    }
+    Ok(())
 }
 
 fn member(r: &ResourceAccess, stage: &[ResourceAccess]) -> Result<String> {
-    if r.atomic || r.counter || r.globally_coherent {
-        return Err(unsupported(
-            "atomic, counter or coherent sibling in an ordered argument",
-        ));
-    }
     match r.kind {
         Kind::Raw | Kind::Structured { .. } | Kind::ConstantBuffer { .. } => {
             Ok(if r.raster_ordered {
@@ -160,26 +158,27 @@ pub(in crate::native_dxil) struct Layout {
 impl Layout {
     pub(super) fn from_access(access: &[ResourceAccess]) -> Result<Self> {
         let mut layout = Self::default();
-        let (mut root, mut heap) = (false, false);
+        // The atomic word path can change accesses through *other* bindings
+        // in the same stage. Only plain loads and stores have been qualified
+        // in a fragment containing ordered accesses.
+        if access
+            .iter()
+            .any(|r| r.atomic || r.counter || r.globally_coherent)
+        {
+            return Err(unsupported(
+                "raster order with atomics, counters or device coherence",
+            ));
+        }
         for r in access.iter().filter(|r| r.raster_ordered) {
             check_ordered(r)?;
-            if memory::atomic::may_alias(access, r) {
-                return Err(unsupported(
-                    "ordered buffers mixed with word atomics in one shader",
-                ));
-            }
             match r.binding {
-                Binding::Heap { .. } => heap = true,
-                Binding::Root { .. } | Binding::Table { .. } => root = true,
+                Binding::Heap { .. } | Binding::Root { .. } | Binding::Table { .. } => (),
                 _ => return Err(invalid("invalid raster-ordered binding")),
             }
         }
         let mut entries: Vec<_> = access
             .iter()
-            .filter(|r| match r.binding {
-                Binding::Heap { .. } => heap && r.class != Class::Sampler,
-                _ => root,
-            })
+            .filter(|r| r.uses_ordered_argument(access))
             .collect();
         entries.sort_by_key(|r| match r.binding {
             Binding::Table { index, .. }
@@ -189,8 +188,24 @@ impl Layout {
         });
         let conflict =
             || invalid("overlapping or misaligned root members in a raster-ordered argument");
+        // Bound the sum across nested arguments as well as each field.
+        // Counting overlapping selections twice is conservative. Recording
+        // also accounts for untyped siblings and the actual device family.
+        let (mut textures, mut samplers) = (0u64, 0u64);
         for r in entries {
             let ty = member(r, access)?;
+            if let Some(n) = r.count {
+                if r.kind.texture_component().is_some() {
+                    textures += u64::from(n);
+                } else if r.kind == Kind::Sampler {
+                    samplers += u64::from(n);
+                }
+                if textures > u64::from(MAX_SLOTS) || samplers > 500_000 {
+                    return Err(unsupported(
+                        "raster-ordered arguments exceed Metal stage limits",
+                    ));
+                }
+            }
             match r.binding {
                 Binding::Heap { index } => layout.heap.add(index, r.count, ty)?,
                 Binding::Table { offset, index } | Binding::StaticSampler { offset, index }
@@ -234,10 +249,10 @@ impl Layout {
                 _ => return Err(conflict()),
             }
         }
-        // At most 64 D3D root DWORDs plus alignment padding for pointers.
+        // At most 64 D3D root DWORDs, padded pointers and a static sampler table.
         let mut cursor = 0;
         for (&offset, m) in &layout.root {
-            if offset < cursor || offset >= 64 * 8 {
+            if offset < cursor || offset > 64 * 8 {
                 return Err(conflict());
             }
             cursor = offset
@@ -288,7 +303,7 @@ static_assert(sizeof(PFOrderedBuffer) == 24 && sizeof(PFOrderedTexture<uint>) ==
                     "constant PFOrderedHeap* pf_ordered_heap [[buffer({slot})]]"
                 ));
             } else {
-                args.push(format!("constant ulong* {name} [[buffer({slot})]]"));
+                args.push(arrays::parameter((name, slot)));
             }
         }
         let slot = runtime::ARGUMENT_BUFFER_BIND_POINT;

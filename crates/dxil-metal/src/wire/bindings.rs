@@ -135,7 +135,8 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.flags)
                     .u8(e.comparison as u8 | (e.zero_bias as u8) << 1);
                 if tag >= DXIL_V4 {
-                    w.u8(e.counter as u8 | (e.globally_coherent as u8) << 1
+                    w.u8(e.counter as u8
+                        | (e.globally_coherent as u8) << 1
                         | (e.raster_ordered as u8) << 2);
                 }
                 if tag >= DXIL_V5 {
@@ -396,11 +397,14 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
             if !entries.iter().any(|e| e.raster_ordered) {
                 return Err(bad("empty DXIL raster order contract"));
             }
-            il::validate_ordered_bindings(&entries).map_err(|_| bad("DXIL raster order contract"))?;
+            il::validate_ordered_bindings(&entries)
+                .map_err(|_| bad("DXIL raster order contract"))?;
         }
         if tag >= DXIL_V5 {
             let mut proofs = entries.iter().filter_map(|e| e.root_index).peekable();
-            if tag == DXIL_V5 && proofs.peek().is_none() || !proofs.all(|p| p.has_source(&entries)) {
+            if (tag == DXIL_V5 && proofs.peek().is_none())
+                || !proofs.all(|p| p.has_source(&entries))
+            {
                 return Err(bad("missing DXIL inline root index source"));
             }
         }
@@ -416,6 +420,44 @@ mod tests {
 
     fn decode(data: &[u8]) -> Result<NativeBindings, Error> {
         get(&mut Reader::new(data), ShaderProducer::NativeDxil)
+    }
+
+    fn check_ordered_stage(bindings: NativeBindings) {
+        use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
+        let mut shader = CompiledShader {
+            key: 1,
+            stage: S::Fragment,
+            producer: ShaderProducer::NativeDxil,
+            function_name: "ps".into(),
+            metallib: vec![1],
+            native_bindings: Some(bindings),
+            reflection: ShaderReflection {
+                stage: S::Fragment,
+                function_name: "ps".into(),
+                resources: vec![],
+                needs_function_constants: false,
+                function_constants: vec![],
+                info: StageInfo::LinkedFragment {
+                    outputs: Default::default(),
+                    discards: true,
+                },
+                json: "{}".into(),
+            },
+        };
+        let round_trip = |s: &CompiledShader| {
+            let mut w = Writer::default();
+            wire::put_shader(&mut w, s);
+            wire::get_shader(&mut Reader::new(&w.buf), 1)
+        };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+        shader.stage = S::Vertex;
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Fragment;
+        shader.reflection.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.stage = S::Fragment;
+        shader.reflection.info = StageInfo::None;
+        assert!(round_trip(&shader).is_err());
     }
 
     #[test]
@@ -581,6 +623,7 @@ mod tests {
             put(&mut w, &bindings);
             assert_eq!((w.buf[0], w.buf[49]), (DXIL_V6, 4));
             assert_eq!(decode(&w.buf).unwrap(), bindings);
+            check_ordered_stage(bindings);
             for (at, byte) in [
                 (0, DXIL_V5), // downgrade
                 (49, 0),      // no remaining ordered member

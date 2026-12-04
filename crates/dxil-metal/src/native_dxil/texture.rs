@@ -353,11 +353,18 @@ pub(super) fn descriptor_type(r: &ResourceAccess, read_write: bool) -> Result<St
         "read"
     };
     let (_, component) = component(r.kind)?;
-    Ok(format!("PFTexture<{}<{component}, access::{access}>>", shape(r.kind)?.metal))
+    Ok(format!(
+        "PFTexture<{}<{component}, access::{access}>>",
+        shape(r.kind)?.metal
+    ))
 }
 
 fn sampler(plan: &Plan, r: &ResourceAccess) -> Result<String> {
-    if plan.ordered.typed(r) { plan.ordered.slot(r) } else { table(r, "PFSampler") }
+    if plan.ordered.typed(r) {
+        plan.ordered.slot(r)
+    } else {
+        table(r, "PFSampler")
+    }
 }
 
 pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) -> Result<()> {

@@ -44,7 +44,9 @@ impl Check {
             Source::Root(va) => self.root(va, live, keep, aliases),
             Source::Static(slot) => self.descriptor(slot, self.access.binding, live, keep, aliases),
             Source::Table { heap, table } => {
-                for (index, slot) in live.slots(heap, table, &self.access, keep)? {
+                for (index, slot) in
+                    live.slots(heap, table, &self.access, self.required_slots, keep)?
+                {
                     let result = if self.access.counter {
                         let address = table
                             .checked_add(u64::from(index) * size_of::<Slot>() as u64)
@@ -137,7 +139,11 @@ impl Check {
         } else {
             allocation_end
         };
-        aliases.buffer(va, end, self.buffer_mode(self.words(None), 0, self.access.binding)?);
+        aliases.buffer(
+            va,
+            end,
+            self.buffer_mode(self.words(None), 0, self.access.binding)?,
+        );
         Ok(())
     }
 

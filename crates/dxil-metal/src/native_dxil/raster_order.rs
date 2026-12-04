@@ -27,10 +27,14 @@ fn annotated(ir: &Shader) -> Result<bool> {
     Ok(false)
 }
 
+pub(super) fn requested(ir: &Shader) -> Result<bool> {
+    Ok(ir.resources.iter().any(|r| r.raster_ordered) || annotated(ir)?)
+}
+
 /// Check the original DXIL fragment's ordering requirement, including on
 /// cache hits. DXC can omit *both* ROV flags for direct heap handles. In that
 /// case inspect typed ResourceProperties constants. This needs neither a root
-/// signature nor translation, and reads no instruction bodies into SSA.
+/// signature nor translation. This query alone does not validate a shader.
 pub fn requires_raster_order(c: &Container<'_>) -> Result<bool> {
     if c.feature_flags() & FEATURE != 0 {
         return Ok(true);
@@ -43,7 +47,10 @@ pub fn requires_raster_order(c: &Container<'_>) -> Result<bool> {
         .part(FOURCC_DXIL)
         .and_then(dxil_part_bitcode)
         .ok_or_else(|| invalid("missing fragment DXIL bitcode"))?;
-    let module = stream::module(bits)?;
+    let module = stream::constant_prefix(bits)?;
+    if module.children(FUNCTION_BLOCK).count() != 1 {
+        return Err(unsupported("expected a single fragment function body"));
+    }
     let mut reader = decode::Import::module(&module)?;
     if stripped {
         let md = Metadata::parse(&module)?;
@@ -90,6 +97,11 @@ pub(super) fn check_profile(
             "raster order flag without an ordered declaration or annotation",
         ));
     }
+    if !feature && !requires_raster_order(c)? {
+        return Err(unsupported(
+            "ordered annotation outside the fragment constant prefix",
+        ));
+    }
     Ok(())
 }
 
@@ -104,7 +116,7 @@ impl Layout {
         let g = ir
             .graphics
             .as_ref()
-            .filter(|g| g.visibility() == 5 && ir.geometry.is_none())
+            .filter(|g| g.is_pixel(ir))
             .ok_or_else(|| invalid("rasterizer-ordered UAV outside a pixel shader"))?;
         if g.inputs.iter().chain(&g.outputs).any(|f| {
             matches!(

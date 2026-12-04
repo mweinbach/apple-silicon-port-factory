@@ -185,7 +185,8 @@ fn compile_pair(
     let vs = CompileRequest::new(d.vs, Some(rs), &vs_opts).stage(ShaderStage::Vertex);
     let ps = d.ps.map(|b| CompileRequest::new(b, Some(rs), ps_opts).stage(ShaderStage::Fragment));
     // Retain the checked signatures and resolved layout through the group decision.
-    // This closure also runs on a native cache hit, without loading either importer.
+    // This also runs on a native cache hit. Direct heaps can require inspecting
+    // original DXIL constants, but no compilation or converter is needed.
     let mut contract = None;
     let (vs, ps) = pipeline
         .compile_graphics(recipe_key, &vs, ps.as_ref(), || {

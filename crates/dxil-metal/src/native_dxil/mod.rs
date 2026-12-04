@@ -240,6 +240,12 @@ fn compile(
         return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
     let mut ir = decode::import(&module, &c, profile)?;
+    let ordered = stage == ShaderStage::Fragment && raster_order::requested(&ir)?;
+    if ordered && opts.geometry_tessellation_emulation {
+        return Err(unsupported(
+            "raster order through an emulated pre-raster stage",
+        ));
+    }
     if let Some(targets) = opts.native_fragment {
         crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
         ir.graphics
@@ -248,6 +254,11 @@ fn compile(
             .targets = Some(targets);
     }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if ordered && !plan.access.iter().any(|a| a.raster_ordered) {
+        return Err(unsupported(
+            "no live binding for the original raster order requirement",
+        ));
+    }
     if helper.is_none() && tessellation::is_adapter(req, stage) {
         return tessellation::adapter(req, &ir, stage, plan, optimizations);
     }

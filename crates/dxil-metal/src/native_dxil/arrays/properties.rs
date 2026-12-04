@@ -1,7 +1,7 @@
 //! DXIL 1.6 ResourceProperties. A declared handle must agree with metadata.
 //! A direct handle has no declaration, so its checked annotation is the type.
-use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
 use super::super::raster_order::ANNOTATION;
+use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
 
 // Bit 15 denotes comparison only on sampler annotations.
 pub(super) const COMPARISON: u32 = 1 << 15;

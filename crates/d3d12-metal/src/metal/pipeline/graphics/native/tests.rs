@@ -262,16 +262,24 @@ fn sparse_integer_targets_require_exact_reflection() {
 
 #[test]
 fn ordered_views_need_device_support_and_matching_fragment_bindings() {
-    for (groups, tier2) in [(false, false), (true, false), (false, true)] {
+    for (groups, tier2, family) in [
+        (false, false, 9),
+        (true, false, 9),
+        (false, true, 9),
+        (true, true, 0),
+    ] {
         assert!(matches!(
-            check_ordering_support(groups, tier2),
+            check_ordering_support(groups, tier2, family),
             Err(NativeGraphicsError::Unsupported(_))
         ));
     }
-    check_ordering_support(true, true).unwrap();
+    check_ordering_support(true, true, 6).unwrap();
 
     let mut d = desc();
-    d.vs = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ordered.vs.dxil"));
+    d.vs = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/ordered.vs.dxil"
+    ));
     d.ps = Some(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/ordered_Late.ps.dxil"
@@ -282,11 +290,18 @@ fn ordered_views_need_device_support_and_matching_fragment_bindings() {
     preflight_native_graphics(&d).unwrap();
     let missing = metadata(
         ShaderStage::Fragment,
-        StageInfo::LinkedFragment { outputs: FragmentOutputs::default(), discards: true },
+        StageInfo::LinkedFragment {
+            outputs: FragmentOutputs::default(),
+            discards: true,
+        },
     );
     let blend = fragment::portable_blend(&d.blend, &[], 1).unwrap();
     let contract = inspect(&d, &blend).unwrap();
-    assert!(contract.fragment.validate(Some(&missing)).unwrap_err().contains("raster order"));
+    assert!(contract
+        .fragment
+        .validate(Some(&missing))
+        .unwrap_err()
+        .contains("raster order"));
     let err = preflight_native_fragment(d.ps, &d.blend, &[], 40, 1, !0).unwrap_err();
     assert!(matches!(err, NativeGraphicsError::Unsupported(s) if s.contains("primitive order")));
     d.sample_count = 4;
@@ -305,5 +320,9 @@ fn ordered_views_need_device_support_and_matching_fragment_bindings() {
         "/tests/fixtures/ordered_Heap.ps.dxil"
     )));
     let contract = inspect(&d, &blend).unwrap();
-    assert!(contract.fragment.validate(Some(&missing)).unwrap_err().contains("raster order"));
+    assert!(contract
+        .fragment
+        .validate(Some(&missing))
+        .unwrap_err()
+        .contains("raster order"));
 }

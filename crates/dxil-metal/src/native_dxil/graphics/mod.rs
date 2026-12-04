@@ -24,8 +24,13 @@ const EXTENDED_DRAW: u64 = 1 << 38;
 pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
     match kind {
         ProgramKind::Vertex => VIEWPORT_OR_LAYER | UAV_ALL_STAGES | EXTENDED_DRAW,
-        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES | TILED_RESOURCES
-            | super::raster_order::SHADER_FLAG,
+        ProgramKind::Pixel => {
+            EARLY_DEPTH
+                | VIEWPORT_OR_LAYER
+                | UAV_ALL_STAGES
+                | TILED_RESOURCES
+                | super::raster_order::SHADER_FLAG
+        }
         _ => 0,
     }
 }
@@ -116,11 +121,14 @@ pub(super) fn uses_derivatives(ir: &Shader) -> bool {
 
 impl Interface {
     pub(super) fn flat_input(&self, ir: &Shader, i: &Inst) -> bool {
-        !self.vertex
-            && ir.geometry.is_none()
+        self.is_pixel(ir)
             && self
                 .field(ir, &i.args, true)
                 .is_ok_and(|(_, f, _)| f.semantic == Semantic::Varying && f.interpolation == "flat")
+    }
+
+    pub(in crate::native_dxil) fn is_pixel(&self, ir: &Shader) -> bool {
+        !self.vertex && ir.geometry.is_none()
     }
 
     pub(in crate::native_dxil) fn visibility(&self) -> u32 {

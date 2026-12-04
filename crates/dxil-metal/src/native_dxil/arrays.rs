@@ -382,7 +382,7 @@ fn heap_name(sampler: bool) -> (&'static str, u64) {
     }
 }
 
-fn parameter((name, slot): (&str, u64)) -> String {
+pub(super) fn parameter((name, slot): (&str, u64)) -> String {
     format!("constant ulong* {name} [[buffer({slot})]]")
 }
 

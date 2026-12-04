@@ -178,7 +178,12 @@ fn stage<'a>(bytes: &'a [u8], kind: ProgramKind, limits: &mut Limits) -> Result<
             }
         }
     }
-    Ok(Stage { producer, raster_ordered, inputs, outputs })
+    Ok(Stage {
+        producer,
+        raster_ordered,
+        inputs,
+        outputs,
+    })
 }
 
 fn validate_link(
@@ -375,16 +380,29 @@ impl Contract {
             check_ordering_support(
                 d.supports_raster_order_groups(),
                 d.dev.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2,
+                d.apple_gpu_family,
             )?;
         }
         Ok(())
     }
 }
 
-fn check_ordering_support(groups: bool, tier2: bool) -> Result<(), NativeGraphicsError> {
+fn check_ordering_support(
+    groups: bool,
+    tier2: bool,
+    family: u32,
+) -> Result<(), NativeGraphicsError> {
     if !groups || !tier2 {
         return Err(NativeGraphicsError::Unsupported(
-            "native ordered views require Metal raster order groups and Tier 2 argument buffers".into(),
+            "native ordered views require Metal raster order groups and Tier 2 argument buffers"
+                .into(),
+        ));
+    }
+    // These are the families with the indirect resource limits enforced
+    // by native::ordered at recording. Do not assume them for unknown GPUs.
+    if family < 6 {
+        return Err(NativeGraphicsError::Unsupported(
+            "native ordered views require Apple6 or later argument buffer limits".into(),
         ));
     }
     Ok(())
