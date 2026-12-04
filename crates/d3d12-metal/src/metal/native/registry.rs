@@ -6,6 +6,7 @@
 mod ray;
 mod counters;
 mod placement;
+pub mod sampler_heap;
 pub(in crate::metal) use counters::note_counter;
 pub(super) use ray::admit_rays;
 use super::views::View;
@@ -155,6 +156,7 @@ pub(super) struct Registry {
     views: HashMap<Key, (Arc<Resident>, Result<View, &'static str>)>,
     counters: HashMap<Slot, counters::Counter>,
     pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
+    sampler_heaps: sampler_heap::Heaps,
 }
 
 static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();
@@ -334,7 +336,7 @@ impl Registry {
         access: &dxil_metal::native_dxil::ResourceAccess,
         required_slots: u32,
         keep: &mut Pins,
-    ) -> Result<impl Iterator<Item = (u32, Slot)> + '_, String> {
+    ) -> Result<impl Iterator<Item = (u32, usize, Slot)> + '_, String> {
         let heap = self
             .heaps
             .get(&base)
@@ -371,7 +373,7 @@ impl Registry {
         Ok(indices.map(move |index| {
             let offset = (first + u64::from(index)) * stride;
             let ptr = (heap.cpu + offset as usize) as *const Slot;
-            (index, unsafe { ptr.read_unaligned() })
+            (index, ptr as usize, unsafe { ptr.read_unaligned() })
         }))
     }
 

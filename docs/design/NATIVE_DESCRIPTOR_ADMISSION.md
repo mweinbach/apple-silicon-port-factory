@@ -159,9 +159,11 @@ Reference-only processes keep the existing optional view pool behavior.
   patch sources, the full maximum command extent, count and predicate addresses.
   The queue pins those allocations and the internal upload and scratch rings.
   GPU-written counts never narrow the candidate range on the CPU.
-* Comparison sampling requires a real comparison sampler and an identity
-  R32_FLOAT SRV of D32_FLOAT storage. The generated depth access also serves
-  ordinary red-channel reads through that handle. Explicit gradients check
+* Comparison sampling needs a comparison sampler and compatible depth view.
+  See [R32 depth reads](../../crates/d3d12-metal/NATIVE_R32_DEPTH.md) for
+  ordinary color channel defaults. Native DXIL compute also checks D32S8
+  depth comparisons and unsigned stencil loads against the specific plane
+  view published to the GPU. Explicit gradients check
   the final zero-bias requirement. The runtime currently declines nonzero
   sampler bias even for other operations pending independent parity.
 * Typed buffer interlocked operations require a matching, exact R32_UINT or
@@ -189,6 +191,29 @@ Reference-only processes keep the existing optional view pool behavior.
   for the admitted device-coherent operations. Unproved view encodings,
   nonzero resource LOD clamps, unsupported sampler modes, partial 3D UAV
   depth ranges and unsupported typed access are declined.
+
+## When Metal shares a sampler ID
+
+Two D3D descriptions can produce identical Metal descriptor bytes. For
+example, Metal can map a custom border and transparent black to the same
+fixed color. Only the exact transparent black request is representable.
+
+The D3D12 bridge creates both CPU and visible sampler heaps through
+[`descriptor::sampler_heap`](../../crates/d3d12-metal/src/metal/native/registry/sampler_heap.rs).
+It owns all writes to those heaps. In a native-capable process, a write
+retains the comparison mode or the reason to decline, together with all
+24 bytes. Both descriptor copy calls propagate that information. Copying
+from an unknown slot erases the previous result. Destroying a heap removes
+its entries before the CPU address can be reused.
+
+Submission checks the current bytes and the selected slot's result. An
+ordinary raw heap has no write history and still rejects an ambiguous ID.
+Rust callers using the tracked constructor must use its write and copy
+functions for every update. Raw writers should use `DescriptorHeap::new`.
+The [border test](../../crates/d3d12-metal/tests/gpu_native_bindings/sampler_heap.rs)
+changes a sampler after close, verifies rejection before any writes, then
+repairs the slot, releases the source heap and checks every output channel.
+On the M3 Ultra the two borders had identical descriptor bytes.
 
 ## Reusing a placed texture
 

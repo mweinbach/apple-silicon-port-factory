@@ -1,0 +1,91 @@
+use super::*;
+use descriptor::sampler_heap as managed;
+
+/// Two D3D borders lower to the same fixed Metal color. The nonrepresentable
+/// one must still fail, even if the driver interns the sampler IDs.
+pub(super) fn run(q: &Queue) {
+    let shader = include_bytes!("../../../dxil-metal/tests/fixtures/static_samplers.cs.dxil");
+    let rs = signature(
+        vec![
+            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+            root(RootDescriptorKind::Uav, 0),
+            Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 2, 0)]),
+        ],
+        vec![],
+    );
+    let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "interned samplers").unwrap());
+    let (tex, slot) = colors(q);
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "sampled texture").unwrap();
+    put(&heap, 0, slot);
+    let src = managed::new(3, false, "CPU sampler descriptions").unwrap();
+    let dst = managed::new(2, true, "visible sampler table").unwrap();
+    let stride = src.descriptor_size() as usize;
+    let at = |i: usize| src.cpu_base + i * stride;
+    let good = views::SamplerDesc {
+        address: [4, 3, 3],
+        max_anisotropy: 1,
+        comparison: 1,
+        max_lod: f32::MAX,
+        ..Default::default()
+    };
+    let clamp = views::SamplerDesc {
+        address: [3; 3],
+        ..good
+    };
+    let bad = views::SamplerDesc {
+        border: [0.25, 0., 0., 0.],
+        ..good
+    };
+    let interned = views::sampler_entry(&good).unwrap() == views::sampler_entry(&bad).unwrap();
+    eprintln!("shared border sampler ID on this device: {interned}");
+    unsafe {
+        managed::write(at(0), &good).unwrap();
+        managed::write(at(1), &clamp).unwrap();
+        managed::write(at(2), &bad).unwrap();
+        managed::copy(dst.cpu_base, at(0), 2);
+    }
+    let out = buffer(&[GUARD; 129]);
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    list.set_compute_pipeline(p);
+    list.set_descriptor_heaps(heap.gpu_base, dst.gpu_base);
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.compute_root.set_table(0, heap.gpu_base).unwrap();
+    list.compute_root.set_descriptor(1, out.gpu_va).unwrap();
+    list.compute_root.set_table(2, dst.gpu_base).unwrap();
+    list.dispatch(1, 1, 1).unwrap();
+    list.close().unwrap();
+
+    unsafe { managed::copy(dst.cpu_base, at(2), 1) };
+    rejected(q, &list, "border color");
+    if interned {
+        // A copy from a raw heap cannot preserve the previous admission
+        // result. Its bytes alone would identify either D3D description.
+        let raw = DescriptorHeap::new(heap_kind::SAMPLER, 1, false, "raw source").unwrap();
+        put(&raw, 0, views::sampler_entry(&good).unwrap());
+        unsafe { managed::copy(dst.cpu_base, raw.cpu_base, 1) };
+        rejected(q, &list, "ambiguous Metal sampler encoding");
+    }
+    assert_eq!(read::<129>(&out), [GUARD; 129]);
+    unsafe { managed::copy(dst.cpu_base, at(0), 1) };
+    drop(src);
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    let got = read::<129>(&out);
+    for (i, pair) in got[..128].chunks_exact(8).enumerate() {
+        let u = -1.0 + (i as f32 + 0.5) * 3.0 / 16.0;
+        let color = [if u < 0.5 { 11. } else { 22. }, 0., 0., 1.].map(f32::to_bits);
+        assert_eq!(
+            pair[..4],
+            if (0.0..1.0).contains(&u) {
+                color
+            } else {
+                [0; 4]
+            }
+        );
+        assert_eq!(pair[4..], color);
+    }
+    assert_eq!(got[128], GUARD);
+    drop(tex);
+}

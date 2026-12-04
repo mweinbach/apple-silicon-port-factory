@@ -48,9 +48,11 @@ impl Check {
     fn admit(&self, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
         match self.source {
             Source::Root(va) => self.root(va, live, keep, aliases),
-            Source::Static(slot) => self.descriptor(slot, self.access.binding, live, keep, aliases),
+            Source::Static(slot) => {
+                self.descriptor(slot, self.access.binding, None, live, keep, aliases)
+            }
             Source::Table { heap, table } => {
-                for (index, slot) in
+                for (index, address, slot) in
                     live.slots(heap, table, &self.access, self.required_slots, keep)?
                 {
                     let result = if self.access.counter {
@@ -66,7 +68,7 @@ impl Check {
                             Binding::Heap { .. } => Binding::Heap { index },
                             _ => return Err("invalid table binding".into()),
                         };
-                        self.descriptor(slot, binding, live, keep, aliases)
+                        self.descriptor(slot, binding, Some(address), live, keep, aliases)
                     };
                     result.map_err(|e| {
                         format!("heap {heap:#x} table {table:#x} slot {index}: {e}")
@@ -163,6 +165,7 @@ impl Check {
         &self,
         slot: Slot,
         binding: Binding,
+        address: Option<usize>,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
@@ -178,11 +181,7 @@ impl Check {
         }
         match a.kind {
             Kind::Sampler => {
-                let comparison = live
-                    .samplers
-                    .get(&slot)
-                    .ok_or("unknown Metal sampler or altered bias")?
-                    .map_err(String::from)?;
+                let comparison = live.sampler(slot, address)?;
                 if comparison != a.comparison {
                     return Err("sampler comparison mode disagrees with the shader".into());
                 }

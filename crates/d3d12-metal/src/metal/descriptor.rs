@@ -8,6 +8,7 @@
 //! * RTV/DSV heaps are host memory holding 32-byte
 //!   [`TargetView`](super::cmdlist::TargetView) records.
 
+pub use super::native::sampler_heap;
 use super::resource::MtlBuffer;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -321,6 +322,9 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
+        if self.kind == heap_kind::SAMPLER {
+            sampler_heap::forget(self.cpu_base);
+        }
         #[cfg(target_os = "macos")]
         if matches!(self.kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
             super::dispatch_snapshot::slots::forget_heap(self.cpu_base, self.count.max(1) as usize);

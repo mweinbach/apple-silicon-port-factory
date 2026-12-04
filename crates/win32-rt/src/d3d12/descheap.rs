@@ -9,7 +9,7 @@ use super::vtables::*;
 use crate::types::*;
 use d3d12_metal::metal::cmdlist::TargetView;
 use d3d12_metal::metal::descriptor::{
-    bump_desc_heap_range, heap_kind, DescriptorHeap as MtlHeap, RESOURCE_DESCRIPTOR_SIZE,
+    bump_desc_heap_range, heap_kind, sampler_heap, DescriptorHeap as MtlHeap, RESOURCE_DESCRIPTOR_SIZE,
     TARGET_DESCRIPTOR_SIZE,
 };
 use d3d12_metal::types::DescriptorHeapDesc;
@@ -64,7 +64,13 @@ pub unsafe fn create(desc: *const DescriptorHeapDesc, riid: *const Guid, out: *m
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
     let label = format!("descriptor heap type {} x{}", d.Type, d.NumDescriptors);
-    let h = match MtlHeap::new(d.Type, d.NumDescriptors, d.Flags & SHADER_VISIBLE != 0, &label) {
+    let visible = d.Flags & SHADER_VISIBLE != 0;
+    let heap = if d.Type == heap_kind::SAMPLER {
+        sampler_heap::new(d.NumDescriptors, visible, &label)
+    } else {
+        MtlHeap::new(d.Type, d.NumDescriptors, visible, &label)
+    };
+    let h = match heap {
         Ok(h) => h,
         Err(e) => return failed!(E_INVALIDARG, "CreateDescriptorHeap({d:?}): {e}"),
     };
@@ -258,10 +264,9 @@ pub unsafe extern "win64" fn create_sampler(_dev: *mut c_void, desc: *const view
         return;
     }
     let desc = std::ptr::read_unaligned(desc);
-    let entry = views::sampler_entry(&desc);
-    #[cfg(target_os = "macos")]
-    slots::sampler(handle, &desc, entry.as_ref().ok());
-    write_or_null("CreateSampler", handle, entry);
+    if let Err(e) = sampler_heap::write(handle, &desc) {
+        log::warn!(target: "d3d", "CreateSampler: {e} (null descriptor written)");
+    }
 }
 
 #[inline(always)]
@@ -279,17 +284,19 @@ pub unsafe extern "win64" fn copy_descriptors_simple(_dev: *mut c_void, n: u32, 
     if n == 0 || dst == 0 || src == 0 {
         return;
     }
+    if ty == heap_kind::SAMPLER {
+        sampler_heap::copy(dst, src, n as usize);
+        return;
+    }
     let sz = descriptor_size(ty);
     if n == 1 && sz == RESOURCE_DESCRIPTOR_SIZE as usize {
         copy_one_entry(dst, src);
     } else {
         std::ptr::copy(src as *const u8, dst as *mut u8, n as usize * sz);
     }
-    #[cfg(target_os = "macos")]
-    if matches!(ty, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
-        slots::copy(dst, src, n as usize);
-    }
     if ty == heap_kind::CBV_SRV_UAV {
+        #[cfg(target_os = "macos")]
+        slots::copy(dst, src, n as usize);
         bump_desc_heap_range(dst, n as usize * sz);
     }
 }
@@ -375,16 +382,16 @@ pub unsafe extern "win64" fn copy_descriptors(
             let chunk = src_rem.min(dlen - doff);
             let s_addr = src_base + soff * sz;
             let d_addr = dst_base + doff * sz;
-            if chunk == 1 && sz == RESOURCE_DESCRIPTOR_SIZE as usize {
+            if ty == heap_kind::SAMPLER {
+                sampler_heap::copy(d_addr, s_addr, chunk);
+            } else if chunk == 1 && sz == RESOURCE_DESCRIPTOR_SIZE as usize {
                 copy_one_entry(d_addr, s_addr);
             } else {
                 std::ptr::copy(s_addr as *const u8, d_addr as *mut u8, chunk * sz);
             }
-            #[cfg(target_os = "macos")]
-            if matches!(ty, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
-                slots::copy(d_addr, s_addr, chunk);
-            }
             if ty == heap_kind::CBV_SRV_UAV {
+                #[cfg(target_os = "macos")]
+                slots::copy(d_addr, s_addr, chunk);
                 bump_desc_heap_range(d_addr, chunk * sz);
             }
             soff += chunk;
