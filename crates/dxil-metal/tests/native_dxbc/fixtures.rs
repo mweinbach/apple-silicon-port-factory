@@ -261,3 +261,29 @@ pub fn geometry_root() -> Arc<RootSignature> {
         kind: RootParameterKind::Constants { shader_register: 1, register_space: 0, num_32bit_values: 1 },
     }]))
 }
+
+// Offset selected per lane from two possible values. Insertions exercise
+// invalidation after partial writes, flow joins and memory results.
+#[rustfmt::skip]
+pub fn gather(left:u32,right:u32,insert:&[u32])->Vec<u8>{
+    let mut b=vec![];
+    inst(&mut b,0x406a,&[]);
+    inst(&mut b,90,&[0x106000,0]);
+    inst(&mut b,88|(3<<11),&[0x107000,0,0x5555]);
+    inst(&mut b,157,&[0x11e000,0]);
+    inst(&mut b,95,&[0x20012]);
+    inst(&mut b,104,&[2]);
+    inst(&mut b,155,&[2,1,1]);
+    inst(&mut b,54,&[0x100032,0,0x4001,0xbad]); // overwritten
+    inst(&mut b,54,&[0x100032,0,0x4002,left.wrapping_sub(1),0,0,0]);
+    inst(&mut b,30,&[0x100012,0,0x10000a,0,0x4001,1]);
+    inst(&mut b,55,&[0x100032,0,0x2000a,0x4002,right,0,0,0,0x100e46,0]);
+    b.extend_from_slice(insert);
+    // gather4_po r1, (0.5,0.5), r0.xy, t0.xyzw, s0.y
+    inst(&mut b,0x8000007f,&[0x800000c2,0x155543,0x1000f2,1,
+        0x4002,0x3f000000,0x3f000000,0,0,0x100046,0,0x107e46,0,0x10601a,0]);
+    inst(&mut b,41,&[0x100012,0,0x2000a,0x4001,4]);
+    inst(&mut b,166,&[0x11e0f2,0,0x10000a,0,0x100e46,1]);
+    inst(&mut b,62,&[]);
+    shader(0x50050,&[],&[],&b)
+}

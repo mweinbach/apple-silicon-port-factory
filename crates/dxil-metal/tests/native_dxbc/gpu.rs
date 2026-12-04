@@ -381,6 +381,7 @@ impl Gpu {
 #[test]
 fn native_guest_and_textured_readback() {
     let Some(g) = Gpu::new() else { return };
+    g.gather_readback(false, [63, 65]);
     for direct in [false, true] {
         g.group_readback(false, direct);
     }
@@ -398,6 +399,7 @@ fn native_guest_and_textured_readback() {
 #[ignore = "requires physical Metal 4, DXILConv and Metal Shader Converter"]
 fn differential_guest_and_textured_readback() {
     let g = Gpu::new().expect("Metal device");
+    assert_eq!(g.gather_readback(false, [u32::MAX, 1]), g.gather_readback(true, [u32::MAX, 1]));
     for direct in [false, true] {
         assert_eq!(g.group_readback(false, direct), g.group_readback(true, direct));
     }
@@ -539,4 +541,51 @@ kernel void events(device uint4 *sink [[buffer(2)]]) {{ gs::run(sink); }}
             0xcdcdcdcd
         ]
     );
+}
+
+impl Gpu {
+    fn gather_readback(&self, reference: bool, offsets: [u32; 2]) -> Vec<u32> {
+        let rs = compute_root();
+        let bytes = gather(offsets[0], offsets[1], &[]);
+        let t = run(&bytes, Some(&rs)).unwrap();
+        let f = if reference { self.reference(&bytes, &rs) } else { self.native(&t) };
+        let tex = self.texture(4, 4, MTLTextureUsage::ShaderRead);
+        let data = rgba(&(0..16).map(|i| [999., i as f32, 999., 999.]).collect::<Vec<_>>());
+        unsafe {
+            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(4, 4),
+                0,
+                NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                64,
+            );
+        }
+        let sd = MTLSamplerDescriptor::new();
+        sd.setSupportArgumentBuffers(true);
+        let sampler = self.dev.newSamplerStateWithDescriptor(&sd).unwrap();
+        let samplers = self.table(&[Entry::sampler(id(sampler.gpuResourceID()), 0.0)]);
+        let out = self.buffer(&[0xcd; 48]);
+        let mut entries = [Entry::NULL; 150];
+        entries[14] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
+        entries[142] = Entry::buffer(out.gpuAddress(), 32);
+        let table = self.table(&entries);
+        let mut root = rs.layout().new_argument_buffer();
+        root.set_descriptor_table(rs.layout(), 0, table.gpuAddress());
+        root.set_descriptor_table(rs.layout(), 1, samplers.gpuAddress());
+        let root = self.buffer(&root.bytes);
+        self.dispatch(
+            &f,
+            size(2, 1),
+            &root,
+            &[Obj::from_ref(&*table), Obj::from_ref(&*samplers), Obj::from_ref(&*tex), Obj::from_ref(&*out)],
+        );
+        let got = read_words(&out);
+        // Lower left, lower right, upper right, upper left.
+        assert_eq!(
+            got[..8].iter().copied().map(f32::from_bits).collect::<Vec<_>>(),
+            [8., 9., 5., 4., 10., 11., 7., 6.],
+            "reference={reference}, offsets={offsets:?}"
+        );
+        assert_eq!(got[8..], [0xcdcdcdcd; 4]);
+        got
+    }
 }

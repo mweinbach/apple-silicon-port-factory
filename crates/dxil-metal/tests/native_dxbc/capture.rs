@@ -95,6 +95,7 @@ fn captured_shader_pipelines() {
     let mut translated = HashMap::new();
     let (mut declined, mut compute, mut linked, mut skipped) = (0, 0, 0, 0);
     let mut unique = HashSet::new();
+    let mut totals = native_dxbc::Optimizations::default();
     for dir in std::env::split_paths(&dirs) {
         let manifest = PortablePsoManifest::load(dir).unwrap();
         assert!(manifest.clean_tail, "incomplete capture");
@@ -120,6 +121,9 @@ fn captured_shader_pipelines() {
                     }
                     Err(e) => panic!("{h:032x} {e}"),
                 };
+                totals.folded_instructions += t.optimizations.folded_instructions;
+                totals.removed_instructions += t.optimizations.removed_instructions;
+                totals.proven_gather_offsets += t.optimizations.proven_gather_offsets;
                 let f = g.native(&t);
                 if t.reflection.stage == ShaderStage::Compute {
                     g.compute_pso(&f);
@@ -140,5 +144,6 @@ fn captured_shader_pipelines() {
         }
     }
     assert!(!translated.is_empty(), "no supported legacy shaders");
+    eprintln!("{totals:?}");
     eprintln!("{} unique legacy bytecodes, {} translated shader/root pairs, {declined} unsupported pairs, {compute} compute PSOs, {linked} graphics recipe links, {skipped} translated vertex recipes missing a native pixel stage",unique.len(),translated.len());
 }

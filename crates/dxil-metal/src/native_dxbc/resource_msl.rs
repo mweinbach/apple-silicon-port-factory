@@ -267,7 +267,16 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
             let bias = format!("as_type<float>(uint({sam}->meta))");
             let clamp = format!("as_type<float>(uint({n}->meta))");
             let method = match mode {
-                Sample::Gather(ch) => format!("gather(state, uv.xy{slice}, {offset}, component::{})", lane(*ch)),
+                Sample::Gather(ch, programmable) => {
+                    // D3D sign extends the low six bits. Analysis proved both
+                    // components fit the narrower Metal range on every path.
+                    let offset = if let Some(v) = programmable {
+                        format!("(int2(({}.xy & 63u) ^ 32u) - 32)", bits(*v, false))
+                    } else {
+                        offset
+                    };
+                    format!("gather(state, uv.xy{slice}, {offset}, component::{})", lane(*ch))
+                }
                 Sample::Level(lod) => {
                     format!("sample(state, uv.xy{slice}, level(max({}.x, {clamp})), {offset})", float(*lod))
                 }

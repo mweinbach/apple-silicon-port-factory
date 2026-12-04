@@ -88,6 +88,7 @@ pub(super) fn generate(
     msl.push_str("}\n");
     Ok(Translation {
         msl,
+        optimizations: p.optimizations,
         reflection: ShaderReflection {
             stage: p.stage,
             function_name: entry.into(),

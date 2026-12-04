@@ -18,7 +18,7 @@ pub(super) enum Sample {
     Level(Operand),
     Grad(Operand, Operand),
     Bias(Operand),
-    Gather(u8),
+    Gather(u8, Option<Operand>),
 }
 
 #[derive(Debug)]
@@ -82,6 +82,7 @@ impl Memory {
             Some(first)
         };
         let member = if matches!(op, 167 | 168) { Some(p.source(r, 1)?) } else { None };
+        let programmable = if op == 127 { Some(p.source(r, 3)?) } else { None };
         let handle = if write || op == 121 { first } else { r.operand()? };
         handle.plain()?;
         let (target, resource, returns, uav) = match handle.reg {
@@ -152,7 +153,7 @@ impl Memory {
                     value: p.source(r, mask)?,
                 }
             }
-            69 | 72..=74 | 109 => {
+            69 | 72..=74 | 109 | 127 => {
                 if uav || !resource.texture() {
                     return Err(bad());
                 }
@@ -170,11 +171,11 @@ impl Memory {
                     72 => Sample::Level(p.source(r, 1)?),
                     73 => Sample::Grad(p.source(r, 3)?, p.source(r, 3)?),
                     74 => Sample::Bias(p.source(r, 1)?),
-                    109 => {
+                    109 | 127 => {
                         let Select::One(channel) = s.select else {
                             return Err(Invalid("gather4 requires a sampler channel".into()));
                         };
-                        Sample::Gather(channel)
+                        Sample::Gather(channel, programmable)
                     }
                     _ => unreachable!(),
                 };

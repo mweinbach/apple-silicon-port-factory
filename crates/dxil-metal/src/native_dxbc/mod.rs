@@ -8,6 +8,7 @@ mod emit;
 mod ir;
 mod memory;
 mod operand;
+mod optimize;
 pub mod registers;
 mod resource_msl;
 mod signature;
@@ -15,6 +16,7 @@ mod stage;
 mod tokens;
 mod typed;
 
+pub use optimize::Optimizations;
 pub use signature::{validate_pair, SignatureElement};
 
 use crate::{
@@ -83,6 +85,7 @@ pub struct Binding {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Translation {
     pub msl: String,
+    pub optimizations: Optimizations,
     /// Use function_name to select the Metal entry. json is empty because
     /// native reflection cannot be passed to MSC's stage-in synthesizer.
     pub reflection: ShaderReflection,
@@ -173,7 +176,7 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
             opts.compatibility_flags, opts.validation_flags
         )));
     }
-    let p = ir::Program::decode(stage, &container, &words)?;
+    let mut p = ir::Program::decode(stage, &container, &words)?;
     let embedded = if !opts.ignore_embedded_root_signature {
         container
             .part(crate::dxbc::FOURCC_RTS0)
@@ -202,5 +205,6 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
         None
     };
     let bindings = p.bindings(req.root_signature.or(embedded.as_deref()))?;
+    p.optimizations = optimize::run(&mut p)?;
     Ok((p, bindings))
 }

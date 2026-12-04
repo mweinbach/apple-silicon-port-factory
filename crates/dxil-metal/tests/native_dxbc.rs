@@ -281,3 +281,23 @@ fn geometry_is_a_body_only_and_requires_all_events() {
     assert!(vs.geometry().is_none());
     assert!(vs.emit("v0=position;", "return o0;", "", "").unwrap().body.contains("return o0;"));
 }
+
+#[test]
+fn offsets_require_a_proof_for_both_lanes_at_the_use() {
+    for (a, b) in [(u32::MAX, 1), (63, 65), (56, 7), (0, 0)] {
+        let t = run(&gather(a, b, &[]), Some(&compute_root())).unwrap();
+        assert!(t.optimizations.folded_instructions >= 1);
+        assert!(t.optimizations.removed_instructions >= 1);
+        assert_eq!(t.optimizations.proven_gather_offsets, 1);
+    }
+    let write = [0x04000036, 0x100022, 0, 0x2000a]; // r0.y no longer known
+    let branch = [0x0204001f, 0x2000a, 0x05000036, 0x100012, 0, 0x4001, 0, 0x01000015];
+    let load = [0x0a00002d, 0x100012, 0, 0x4002, 0, 0, 0, 0, 0x107e46, 0];
+    for bytes in
+        [gather(55, 1, &[]), gather(0, 8, &[]), gather(0, 1, &write), gather(0, 1, &branch), gather(0, 1, &load)]
+    {
+        let e = run(&bytes, Some(&compute_root())).unwrap_err();
+        assert!(e.is_unsupported(), "{e}");
+        assert!(e.to_string().contains("gather4_po"), "{e}");
+    }
+}

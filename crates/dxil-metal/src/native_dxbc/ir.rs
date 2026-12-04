@@ -80,6 +80,7 @@ enum Block {
 #[derive(Debug)]
 pub(super) struct Program {
     pub stage: ShaderStage,
+    pub optimizations: super::Optimizations,
     pub geometry: super::registers::Declarations,
     pub group: Option<[u32; 3]>,
     pub inputs: Vec<SignatureElement>,
@@ -113,6 +114,7 @@ impl Program {
         let mut p = Self {
             stage,
             geometry: Default::default(),
+            optimizations: Default::default(),
             group: None,
             inputs: signature::parse(c, stage, true)?,
             outputs: signature::parse(c, stage, false)?,
@@ -214,13 +216,11 @@ impl Program {
         if matches!(blocks.last(),Some(Block::Switch(labels)) if labels.is_empty()) && !matches!(opcode, 6 | 10 | 23) {
             return Err(Invalid("instruction before first switch label".into()));
         }
-        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 163..=171 | 173) {
+        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 127 | 163..=171 | 173) {
             let ext = Extensions::read(token, &mut r)?;
             Op::Memory(Memory::decode(self, opcode, flags, ext, &mut r)?)
-        } else if matches!(opcode, 127 | 128) {
-            return Err(Unsupported(
-                "gather4 with programmable texel offsets (D3D range exceeds Metal gather offsets)".into(),
-            ));
+        } else if matches!(opcode, 70 | 71 | 126 | 128) {
+            return Err(Unsupported("comparison sample or comparison gather".into()));
         } else if token >> 31 != 0 {
             return Err(Unsupported("extended non-resource instruction".into()));
         } else if let Some(alu) = Alu::decode(opcode) {
@@ -347,7 +347,6 @@ impl Program {
                 190 if self.stage == ShaderStage::Compute && flags == 0x1800 => Op::GroupBarrier,
                 190 => return Err(Unsupported(format!("sync scope {flags:#x}"))),
                 123 | 125 => return Err(Unsupported("fine derivatives".into())),
-                70 | 71 | 126..=128 => return Err(Unsupported("comparison sample or extended gather".into())),
                 105 => return Err(Unsupported("indexable temporary arrays".into())),
                 178 | 179 => return Err(Unsupported("UAV append/consume counter".into())),
                 191..=202 => return Err(Unsupported("double precision".into())),
