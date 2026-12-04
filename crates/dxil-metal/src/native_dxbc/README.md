@@ -233,17 +233,23 @@ Across two local portable captures there were 33 distinct legacy bytecodes
 and 34 shader/root pairs.
 Standalone translation compiled 8 compute, 6 vertex and 19 pixel pairs and
 declined one geometry pair. Metal created 8 compute pipelines and linked 70
-graphics recipes. The frontend reused 118 constant-vector reads and proved
+graphics recipes. The offline Metal 4 compiler also accepted all 33 translated
+sources for macOS and iOS. Only macOS ran on hardware. The frontend reused
+118 constant-vector reads and proved
 five programmable gather offsets. The captures exercised no integer folds or
 eliminated arithmetic instructions. The synthetic tests exercise both. The
 counts are evidence for those inputs only.
 
-Separate local readbacks supplied synthetic resources to one captured compute
-shader and a kernel wrapper around the captured geometry body. Four compute
-inputs produced 256 words matching both the reference and an independent CPU
-calculation. The geometry body emitted three expected records. Guards stayed
-intact. Those capture-specific probes are local experiments. The checked-in
-manifest test needs no capture-specific code and stops at pipeline creation.
+Separate local readbacks used the original bytecode and roots with synthetic
+resources. One SM4 vertex shader paired with five captured pixel shaders used
+the captured input layout, static sampler and RGBA8 target format. With blending
+disabled, native and reference outputs each matched the CPU on all 20,480
+pixels (five 64 by 64 targets). Four inputs to a captured compute shader
+produced 256 words matching both the reference and an independent CPU
+calculation. A kernel wrapper around the captured geometry body emitted three
+expected records. Compute and geometry guards stayed intact. These
+capture-specific probes are local experiments. The checked-in manifest test
+needs no capture-specific code and stops at pipeline creation.
 
 **Known differential mismatch.** Repeat the reference command with
 `PORT_DXBC_COMPARE_SHIFTED=1` to include a nonzero texture-buffer alignment
