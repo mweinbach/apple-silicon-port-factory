@@ -5,10 +5,14 @@ use crate::{
     RootSignatureDesc, RootSignatureVersion, StaticSampler,
 };
 
+mod atomics;
+mod corpus;
+
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod gpu;
+mod storage;
 mod waves;
 
 fn range(class: Class, reg: u32, count: u32, offset: u32) -> DescriptorRange {
@@ -294,4 +298,193 @@ fn texture_access_and_descriptor_contract() {
     assert!(smp.check_descriptor(&Slot::NULL).is_err());
     smp.check_descriptor(&Slot::sampler(17, -0.5)).unwrap();
     assert!(t.access[1].check_descriptor(&Slot::NULL).is_err());
+}
+
+#[test]
+fn inspect_and_compare_baseline() {
+    let rs = control_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(CONTROL, Some(&rs), &opts);
+    let base = translate_unoptimized(&req).unwrap();
+    assert!(base.optimizations.is_empty());
+    let report = inspect(&req, Passes::default()).unwrap();
+    assert!(report.input_ir.contains("Phi(") && report.output_ir.contains("Phi("));
+    let t = report.translation;
+    assert_eq!(t, translate(&req).unwrap());
+    assert_eq!(t.reflection, base.reflection);
+    assert_eq!(t.access, base.access);
+    assert!(t.optimizations.iter().any(|c| c.pass == "narrow_reads"));
+    assert!(t.msl.matches("pf_load(").count() < base.msl.matches("pf_load(").count());
+    let only = translate_with_passes(
+        &req,
+        Passes {
+            narrow_reads: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(only.optimizations.iter().all(|c| c.pass == "narrow_reads"));
+    assert_eq!(
+        only.msl.matches("pf_load(").count(),
+        t.msl.matches("pf_load(").count()
+    );
+}
+
+const LAYERS: &[u8] = include_bytes!("fixtures/layers.dxil");
+const CUBES: &[u8] = include_bytes!("fixtures/cubes.dxil");
+
+fn image_root(outputs: u32) -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![
+            range(Class::Srv, 0, 2, 0),
+            range(Class::Uav, 0, outputs, 2),
+        ]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+    ])
+}
+
+#[test]
+fn layer_axes_and_gather_channels() {
+    let opts = CompileOptions::default();
+    let layers = image_root(3);
+    let t = translate(&CompileRequest::new(LAYERS, Some(&layers), &opts)).unwrap();
+    assert_eq!(
+        t.access[0].kind,
+        ResourceKind::Texture2dArray { component: 9 }
+    );
+    assert_eq!(t.access[1].kind, ResourceKind::Texture3d { component: 9 });
+    assert!(t.access[0].sampled && t.access[0].texel_load);
+    assert!(t.msl.contains("component::y") && t.msl.contains("get_depth(mip)"));
+    let cubes = image_root(1);
+    let t = translate(&CompileRequest::new(CUBES, Some(&cubes), &opts)).unwrap();
+    assert_eq!(t.access[0].kind, ResourceKind::TextureCube { component: 9 });
+    assert_eq!(
+        t.access[1].kind,
+        ResourceKind::TextureCubeArray { component: 9 }
+    );
+    assert!(t.msl.contains("component::z") && t.msl.contains("component::w"));
+}
+
+const NUMERIC: &[u8] = include_bytes!("fixtures/numeric.dxil");
+
+fn numeric_root(addresses: bool) -> std::sync::Arc<RootSignature> {
+    if addresses {
+        root(
+            [
+                RootDescriptorKind::Cbv,
+                RootDescriptorKind::Srv,
+                RootDescriptorKind::Uav,
+            ]
+            .into_iter()
+            .map(|kind| {
+                Param::Descriptor(
+                    kind,
+                    RootDescriptor {
+                        shader_register: 0,
+                        register_space: 0,
+                        flags: 0,
+                    },
+                )
+            })
+            .collect(),
+        )
+    } else {
+        root(vec![Param::DescriptorTable(vec![
+            range(Class::Cbv, 0, 1, 0),
+            range(Class::Srv, 0, 1, 1),
+            range(Class::Uav, 0, 1, 2),
+        ])])
+    }
+}
+
+#[test]
+fn numeric_control_and_address_only_load_width() {
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
+        let t = translate(&req).unwrap();
+        assert!(t.msl.contains("switch (") && t.msl.contains("pf_unpack_half(v"));
+        if addresses {
+            let base = translate_unoptimized(&req).unwrap();
+            // Neither path may synthesize reads of the two unused CBV words.
+            assert_eq!(
+                base.msl.matches("pf_load(").count(),
+                t.msl.matches("pf_load(").count()
+            );
+        }
+    }
+}
+
+const GUARD: &[u8] = include_bytes!("fixtures/guard.dxil");
+fn guard_root() -> std::sync::Arc<RootSignature> {
+    root(vec![Param::DescriptorTable(vec![
+        range(Class::Srv, 0, 1, 0),
+        range(Class::Uav, 0, 1, 1),
+    ])])
+}
+
+#[test]
+fn only_omit_a_proven_unobserved_phi_input() {
+    use ir::{Exit, Op};
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(GUARD, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert!(t.msl.contains("unobserved on this edge"));
+    }
+    let mut ir = imported(GUARD);
+    // Flipping the later test makes the incoming undef observable.
+    let b = ir
+        .blocks
+        .iter_mut()
+        .find(|b| b.code.iter().any(|i| matches!(i.op, Op::Phi(_))))
+        .unwrap();
+    let Exit::Branch { yes, no, .. } = &mut b.exit else {
+        panic!("guard branch")
+    };
+    std::mem::swap(yes, no);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
+    );
+    let mut ir = imported(GUARD);
+    // A comparison against a different SSA operand cannot discharge a guard.
+    let cmp = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Compare { predicate: 33, .. }))
+        .unwrap();
+    cmp.args[0] = cmp.args[1];
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
+    );
+}
+
+const PATHS: &[u8] = include_bytes!("fixtures/paths.dxil");
+
+#[test]
+fn nested_transfers_keep_the_convergence_gate() {
+    let rs = guard_root();
+    let ir = imported(PATHS);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let mut text = String::new();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return output;").unwrap(),
+        emit::ControlFlow::BlockSelector
+    );
+    assert!(text.matches("while (block_id ==").count() >= 2);
+    assert!(text.contains("return output;"));
+    let rs = numeric_root(false);
+    let ir = imported(NUMERIC);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let mut text = String::new();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return;").unwrap(),
+        emit::ControlFlow::Structured
+    );
+    assert!(text.contains("switch (") && !text.contains("block_id"));
 }

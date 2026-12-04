@@ -12,15 +12,23 @@ mod cfg;
 mod decode;
 mod emit;
 mod graphics;
+mod guards;
 mod ir;
 mod math;
+mod memory;
 mod metadata;
+mod optimize;
+pub mod ray;
+mod ray_query;
 mod stream;
 mod texture;
+mod typed_buffer;
 mod verify;
 mod wave;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use optimize::{Optimization, Passes};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
@@ -75,6 +83,8 @@ pub struct Translation {
     /// non-aliasing, residency, descriptor stability or barrier elision.
     pub access: Vec<ResourceAccess>,
     pub source_entry: String,
+    /// Ordered explanations of the optional changes applied to checked SSA.
+    pub optimizations: Vec<Optimization>,
 }
 
 /// Translate a single original shader. An omitted stage or entry is derived
@@ -82,6 +92,45 @@ pub struct Translation {
 /// Before compute dispatch, check the final pipeline width against
 /// [`ComputeWaveRequirement::from_dxil`] for this same input.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::default())
+}
+
+/// Same importer, verification, ABI and emitter, without optional passes.
+pub fn translate_unoptimized(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::NONE)
+}
+
+/// Select individual transformations for differential tests. A source
+/// DisableOptimizations flag suppresses all optional transformations.
+pub fn translate_with_passes(req: &CompileRequest<'_>, passes: Passes) -> Result<Translation> {
+    compile(req, passes, None)
+}
+
+/// Debug output for offline inspection. The IR spelling is intentionally
+/// unstable and must not be used as a cache key or a serialization format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inspection {
+    pub input_ir: String,
+    pub output_ir: String,
+    pub translation: Translation,
+}
+
+/// Return verified SSA dumps as well as bindings, MSL and pass explanations.
+pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
+    let mut dumps = (String::new(), String::new());
+    let translation = compile(req, passes, Some(&mut dumps))?;
+    Ok(Inspection {
+        input_ir: dumps.0,
+        output_ir: dumps.1,
+        translation,
+    })
+}
+
+fn compile(
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    dumps: Option<&mut (String, String)>,
+) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
@@ -129,7 +178,7 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
-    let ir = decode::import(&module, &c, profile)?;
+    let mut ir = decode::import(&module, &c, profile)?;
     if let Some(e) = req.entry_point {
         if e != ir.entry {
             return Err(invalid(format!(
@@ -173,7 +222,12 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
             threadgroup_size: ir.threads,
         },
     };
-    let plan = verify::check(&ir, req.root_signature)?;
+    let mut plan = verify::check(&ir, req.root_signature)?;
+    let before = dumps.as_ref().map(|_| ir.dump());
+    let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
+    if let Some(dumps) = dumps {
+        *dumps = (before.unwrap(), ir.dump());
+    }
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,
@@ -188,6 +242,7 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
         },
         access: plan.access,
         source_entry: ir.entry,
+        optimizations,
     })
 }
 

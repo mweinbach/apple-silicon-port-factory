@@ -1,13 +1,7 @@
 //! DXIL graphics operations. The common verifier checks call/LLVM types and
 //! annotates handles. Preserve every store, discard and sample at its SSA site.
-use super::super::{
-    bindings::{Plan, ResourceKind},
-    emit, invalid,
-    ir::*,
-    unsupported, Result,
-};
+use super::super::{bindings::Plan, emit, invalid, ir::*, texture, unsupported, Result};
 use super::{Component, Field, Interface, Semantic};
-use crate::DescriptorRangeType as Class;
 use std::{collections::VecDeque, fmt::Write};
 
 pub(in crate::native_dxil) fn handles(op: u32) -> bool {
@@ -134,68 +128,7 @@ pub(in crate::native_dxil) fn check(
                 ir.defined(a[3])?;
             }
         }
-        60 | 61 => {
-            let mut params = vec![
-                Ty::Handle,
-                Ty::Handle,
-                FLOAT,
-                FLOAT,
-                FLOAT,
-                FLOAT,
-                UINT,
-                UINT,
-                UINT,
-                FLOAT,
-            ];
-            if op == 61 {
-                params.push(FLOAT);
-            }
-            signature(
-                if op == 60 {
-                    "sample.f32"
-                } else {
-                    "sampleBias.f32"
-                },
-                Ty::Resource(Scalar::F32),
-                &params,
-            )?;
-            let handle = |id: Id| {
-                plan.handles
-                    .get(&id)
-                    .copied()
-                    .ok_or_else(|| invalid(format!("unresolved sample handle %{id}")))
-            };
-            let (texture, sampler) = (handle(a[0])?, handle(a[1])?);
-            let r = &ir.resources[texture];
-            if r.class != Class::Srv
-                || !matches!(
-                    r.kind,
-                    ResourceKind::Texture2d {
-                        component: 9 | 13 | 14
-                    }
-                )
-                || ir.resources[sampler].kind != ResourceKind::Sampler
-            {
-                return Err(unsupported(
-                    "sample requires a float 2D SRV and ordinary sampler",
-                ));
-            }
-            ir.defined(a[2])?;
-            ir.defined(a[3])?;
-            if ![4, 5, 8].iter().all(|&j| ir.undef(a[j])) {
-                return Err(unsupported("extra 2D sample coordinate or offset"));
-            }
-            offsets(ir, a)?;
-            if op == 61 {
-                ir.defined(a[9])?;
-            }
-            let clamp = *a.last().unwrap();
-            if !ir.undef(clamp) {
-                ir.defined(clamp)?;
-            }
-            plan.access[texture].read = true;
-            plan.access[sampler].read = true;
-        }
+        60 | 61 => return texture::verify(ir, plan, i, op, signature),
         82 => {
             signature("discard", Ty::Void, &[BOOL])?;
             ir.defined(a[0])?;
@@ -211,22 +144,6 @@ pub(in crate::native_dxil) fn check(
         _ => return Err(unsupported("graphics intrinsic")),
     }
     Ok(())
-}
-
-fn offsets(ir: &Shader, args: &[Id]) -> Result<[i32; 2]> {
-    let mut out = [0, 0];
-    for (dst, &id) in out.iter_mut().zip(&args[6..8]) {
-        if !ir.undef(id) {
-            if matches!(ir.value(id)?.data, Data::Result) {
-                return Err(unsupported("dynamic sample offset"));
-            }
-            *dst = ir.uint(id)? as i32;
-            if !(-8..=7).contains(dst) {
-                return Err(unsupported("sample offset outside [-8,7]"));
-            }
-        }
-    }
-    Ok(out)
 }
 
 pub(in crate::native_dxil) fn instruction(
@@ -256,28 +173,7 @@ pub(in crate::native_dxil) fn instruction(
             writeln!(s, "pf_out.{} = {rhs};", f.lane(col)).unwrap();
             return Ok(());
         }
-        60 | 61 => {
-            let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
-            let tex = emit::table(resource(0), "PFTexture<texture2d<float>>")?;
-            let sampler = emit::table(resource(1), "PFSampler")?;
-            let mut bias = "as_type<float>(uint(smp.meta))".to_string();
-            if op == 61 {
-                write!(bias, " + {}", v(9)?).unwrap();
-            }
-            let mut clamp = "as_type<float>(uint(t.meta))".to_string();
-            if !ir.undef(*a.last().unwrap()) {
-                clamp = format!("max({clamp}, {})", v(a.len() - 1)?);
-            }
-            let [x, y] = offsets(ir, a)?;
-            writeln!(
-                s,
-                "{{\n  constant auto& t = {tex};\n  constant auto& smp = {sampler};"
-            )
-            .unwrap();
-            writeln!(s, "  v{} = is_null_texture(t.tex) ? float4(0.0f) : t.tex.sample(smp.state, float2({}, {}), bias({bias}), min_lod_clamp({clamp}), int2({x}, {y}));\n}}",
-                i.result.unwrap(), v(2)?, v(3)?).unwrap();
-            return Ok(());
-        }
+        60 | 61 => return texture::emit(s, ir, plan, i, op),
         82 => {
             writeln!(s, "if ({}) discard_fragment();", v(0)?).unwrap();
             return Ok(());
