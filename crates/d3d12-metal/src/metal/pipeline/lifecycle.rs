@@ -410,6 +410,7 @@ mod tests {
             base_device_key: Some(0xaaaa),
             device_key: Some(0xbbbb),
             stages: PipelineStageKeys { cs: Some(0xfeed_0001), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs {
                 pin_tg: true,
                 threadgroup: [8, 8, 1],
@@ -453,6 +454,7 @@ mod tests {
             base_device_key: Some(0xcccc),
             device_key: Some(0xdddd),
             stages: PipelineStageKeys { cs: Some(0xfeed_0002), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: true,
                 tbuf_read_mask: 0x15,

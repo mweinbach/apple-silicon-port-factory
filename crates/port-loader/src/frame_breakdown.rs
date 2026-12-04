@@ -2109,25 +2109,32 @@ fn opt_hex128(v: Option<u128>) -> String {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+fn stage_json<T>(slots: [(&str, Option<T>); 8], value: impl Fn(T) -> String) -> String {
+    let mut out = String::from("{");
+    for (i, (name, slot)) in slots.into_iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{}\":{}", name, slot.map_or_else(|| "null".into(), &value));
+    }
+    out.push('}');
+    out
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn write_contributor_key_json(out: &mut String, k: &ContributorKey) {
     let tag_json = k.tag.map_or_else(|| "null".to_string(), json_quote);
     let _ = write!(
         out,
-        "{{\"shader_key\":{},\"tag\":{tag_json},\"pso_kind\":{},\"pso_uid\":{},\"portable_recipe_key\":{},\"base_device_key\":{},\"device_key\":{},\"stages\":{{\"vs\":{},\"ps\":{},\"cs\":{},\"gs\":{},\"hs\":{},\"ds\":{},\"as\":{},\"ms\":{}}},\"variant\":{{\"tbuf_has_read\":{},\"tbuf_has_write\":{},\"tbuf_read_volatile\":{},\"tbuf_write_volatile\":{},\"tbuf_read_mask\":{},\"tbuf_write_mask\":{},\"tbuf_spec_gen\":{},\"icb_enabled\":{},\"lazy_icb\":{},\"pin_tg\":{},\"threadgroup\":[{},{},{}],\"immut_opt\":{},\"pso_opt_v2\":{},\"null_ps_elided\":{},\"sched_salt\":{}}}}}",
+        "{{\"shader_key\":{},\"tag\":{tag_json},\"pso_kind\":{},\"pso_uid\":{},\"portable_recipe_key\":{},\"base_device_key\":{},\"device_key\":{},\"stages\":{},\"stage_producers\":{},\"variant\":{{\"tbuf_has_read\":{},\"tbuf_has_write\":{},\"tbuf_read_volatile\":{},\"tbuf_write_volatile\":{},\"tbuf_read_mask\":{},\"tbuf_write_mask\":{},\"tbuf_spec_gen\":{},\"icb_enabled\":{},\"lazy_icb\":{},\"pin_tg\":{},\"threadgroup\":[{},{},{}],\"immut_opt\":{},\"pso_opt_v2\":{},\"null_ps_elided\":{},\"sched_salt\":{}}}}}",
         json_quote(&format!("{:016x}", k.shader_key)),
         json_quote(k.pso_kind),
         k.pso_uid,
         opt_hex128(k.portable_recipe_key),
         opt_hex128(k.base_device_key),
         opt_hex128(k.device_key),
-        opt_hex128(k.stages.vs),
-        opt_hex128(k.stages.ps),
-        opt_hex128(k.stages.cs),
-        opt_hex128(k.stages.gs),
-        opt_hex128(k.stages.hs),
-        opt_hex128(k.stages.ds),
-        opt_hex128(k.stages.as_),
-        opt_hex128(k.stages.ms),
+        stage_json(k.stages.named(), |key| opt_hex128(Some(key))),
+        stage_json(k.stage_producers.named(), |producer| json_quote(producer.as_str())),
         k.variant.tbuf_has_read,
         k.variant.tbuf_has_write,
         k.variant.tbuf_read_volatile,
@@ -3255,6 +3262,10 @@ mod tests {
             base_device_key: Some(0xb001),
             device_key: Some(0xc001),
             stages: PipelineStageKeys { cs: Some(0xdead_1111_2222_3333_4444), ..Default::default() },
+            stage_producers: d3d12_metal::metal::passtiming::PipelineStages {
+                cs: Some(dxil_metal::ShaderProducer::NativeDxil),
+                ..Default::default()
+            },
             variant: PipelineVariantInputs {
                 pin_tg: true,
                 threadgroup: [8, 8, 1],
@@ -3271,6 +3282,7 @@ mod tests {
             base_device_key: Some(0xb002),
             device_key: Some(0xc002),
             stages: PipelineStageKeys { cs: Some(0xbeef_5555_6666_7777_8888), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: true,
                 tbuf_read_mask: 0x7,
@@ -3557,6 +3569,8 @@ mod tests {
         assert!(json.contains("\"lock cmpxchg [rcx], edx\""));
         assert!(json.contains("\"path_class\":\"critical_inline_variant\""));
         assert!(json.contains("\"path_class\":\"background_worker\""));
+        assert!(json.contains(r#""stage_producers":{"vs":null,"ps":null,"cs":"native-dxil""#));
+        assert!(json.contains(r#""stage_producers":{"vs":null,"ps":null,"cs":null"#));
         assert!(json.contains("\"submit_seq\":901"));
         assert!(json.contains("\"first_use\":{\"frame\":50,\"submit_frame\":50"));
         assert!(json.contains("\"lse2_traps\":3,\"lse2_patched\":2,\"lse2_repeat\":1"));

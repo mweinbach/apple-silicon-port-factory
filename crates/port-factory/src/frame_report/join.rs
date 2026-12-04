@@ -122,6 +122,7 @@ impl Row {
             .val("base_device_key", field(&self.key, "base_device_key").clone())
             .val("variant", field(&self.key, "variant").clone())
             .val("compiled_stages", field(&self.key, "stages").clone())
+            .val("stage_producers", field(&self.key, "stage_producers").clone())
             .val("shader_key", field(&self.key, "shader_key").clone())
             .val("tag", field(&self.key, "tag").clone())
             .val("pso_kind", field(&self.key, "pso_kind").clone())

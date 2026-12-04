@@ -242,6 +242,9 @@ target, window, selected rows, stage inputs, device identities, dispatch counts
 and times.
 An ambiguous or partial joined row for the group blocks approval. The join
 is another view of the same capture and contributes no additional samples.
+Newer reports include `stage_producers`. The join must agree with the
+recorded contributors and each named producer must match the decoded
+artifact. Older reports can omit that field. The artifact check still runs.
 Plain envelopes and raw breakdowns remain supported. A scene label alone
 cannot establish that the recorded route was followed.
 

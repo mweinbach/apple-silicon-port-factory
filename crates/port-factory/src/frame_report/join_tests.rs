@@ -48,6 +48,7 @@ fn full_keys_recover_original_blobs_and_screen_declarations_without_claiming_sup
     assert_eq!(at(r, "portable_recipe_key").as_str().unwrap(), f.a);
     assert_eq!(at(r, "original.stage_hashes.cs").as_str().unwrap(), format!("{:032x}", hash128(SAMPLERS)));
     assert_eq!(at(r, "original.root_signature_hash").as_str().unwrap(), format!("{:032x}", f.root));
+    check(r, "stage_producers.cs", r#""native-dxil""#);
     check(r, "compiled_stages.cs", r#""11111111111111111111111111111111""#);
     check(r, "original.compute.entry_point", r#""main""#);
     check(r, "original.root_signature.permits_resource_heap_indexing", "true");

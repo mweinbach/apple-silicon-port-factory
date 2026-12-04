@@ -63,7 +63,7 @@ pub fn key(recipe: &str, device: u128, uid: u64) -> String {
     // Converted stage identity deliberately differs from both original hashes.
     format!(
         r#"{{"pso_kind":"compute","pso_uid":{uid},"portable_recipe_key":"{recipe}",
-        "shader_key":"0123456789abcdef","stages":{{"cs":"11111111111111111111111111111111"}},
+        "stage_producers":{{"cs":"native-dxil"}},"shader_key":"0123456789abcdef","stages":{{"cs":"11111111111111111111111111111111"}},
         "device_key":"{device:032x}","base_device_key":"00000000000000000000000000000003",
         "variant":{{"tbuf_spec_gen":2,"threadgroup":[16,1,1]}}}}"#
     )

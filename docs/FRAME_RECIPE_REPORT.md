@@ -71,6 +71,16 @@ device keys stay separated by contributor ID when available. The device key name
 a pipeline cache variant. The join preserves the report's target metadata and never
 infers the recording GPU, OS or compiler from the analysis machine.
 
+For a mixed run inspect `stage_producers` beside `compiled_stages` on the
+joined row. Each name comes from the bound artifact, including a cache hit.
+For example, one graphics pipeline can have a `native-dxbc` vertex stage
+and a `native-dxil` pixel stage. `unrecorded` means the artifact predates
+producer metadata. Missing values cover older reports, absent stages and
+synthetic work without a source artifact. A stage key describes the linked
+input even if a variant elides a null pixel stage. Check the variant flags.
+The promotion tool also decodes the saved libraries and checks the reported
+producers when available.
+
 - `matched` requires the full 32-hex-digit portable recipe key. `original.stage_hashes`
   and `original.root_signature_hash` identify the input blobs. For a hash `h`, read
   `blobs/<first two hex digits>/<h>.bin` under the manifest. The compact shader tag

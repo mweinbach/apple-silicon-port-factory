@@ -62,6 +62,7 @@ def contributor(arm, key):
         pso_kind="compute" if compute else "graphics",
         variant=variant,
         stages={stage: STAGES[arm][stage] for stage in stages},
+        stage_producers={stage: "msc" if arm == "A" else "native-dxil" for stage in stages},
     )
     work = {
         f"{s}_{op}_per_frame": n
@@ -514,6 +515,24 @@ class StudyTests(unittest.TestCase):
         self.evidence["entries"][key] = "1" * 64
         self.check("saved shader changed")
 
+    def test_historical_profiles_still_use_the_decoded_library(self):
+        def omit(doc):
+            for row in doc["gpu_passes"]["by_contributor"]:
+                row["key"].pop("stage_producers", None)
+
+        for scene in self.evidence["scenes"].values():
+            for pair in scene["pairs"]:
+                for run in pair:
+                    self.edit(run, omit)
+        self.check()
+        self.producers[STAGES["B"]["ps"]] = ("ps", "msc", "-")
+        self.check("has producer msc")
+
+    def test_reported_producer_must_match_the_decoded_library(self):
+        # Both native producers qualify in principle. The artifact still has to agree.
+        self.producers[STAGES["B"]["cs"]] = ("cs", "native-dxbc", "1,1,1")
+        self.check("frame producer disagrees")
+
     def test_compute_receipt_requires_matching_reflection(self):
         self.producers[STAGES["A"]["cs"]] = ("cs", "msc", "2,1,1")
         self.check("reflected threadgroup differs")
@@ -627,6 +646,7 @@ class StudyTests(unittest.TestCase):
             (lambda j: j["manifest"].update(verified_blobs=0), "joined manifest counts"),
             (lambda j: j["window"].update(frame_count=1), "joined window disagrees"),
             (lambda j: j["rows"][0]["compiled_stages"].update(cs=GFX), "joined identity disagrees"),
+            (lambda j: j["rows"][0].update(stage_producers={"cs": "unknown"}), "joined identity disagrees"),
             (lambda j: j["rows"][0]["original"].update(root_signature_hash=GFX), "joined identity disagrees"),
             (lambda j: j["rows"][0]["original"].update(kind="raytracing"), "joined identity disagrees"),
             (lambda j: j["rows"][0].update(rollup_contributor_ids=[5]), "joined identity disagrees"),

@@ -23,7 +23,7 @@ use super::{
 use crate::metal::linear::LinearTrial;
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
 use crate::metal::passtiming::{
-    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+    self, intern_pipeline_contributor, ContributorKey, PipelineVariantInputs,
 };
 
 /// Applies Metal 4.1 (`macOS 27` / `iOS 27`) compute pipeline scheduling hints
@@ -527,6 +527,10 @@ impl ComputePipeline {
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
                 crate::metal::pso_manifest::compute_recipe_key(&rs, dxil, pin_tg, immut_opt)
             });
+        let stages = passtiming::StageArtifacts {
+            cs: Some(&shader),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key: shader.key as u64,
             tag: None,
@@ -535,7 +539,8 @@ impl ComputePipeline {
             portable_recipe_key,
             base_device_key: Some(base_cache_key),
             device_key: Some(cache_key),
-            stages: PipelineStageKeys { cs: Some(shader.key), ..Default::default() },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: has_tbuf_r,
                 tbuf_has_write: has_tbuf_w,
@@ -654,7 +659,8 @@ impl ComputePipeline {
             portable_recipe_key: None,
             base_device_key: Some(synth_key),
             device_key: Some(synth_key),
-            stages: PipelineStageKeys { cs: Some(synth_key), ..Default::default() },
+            stages: passtiming::PipelineStageKeys { cs: Some(synth_key), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs { threadgroup, ..Default::default() },
         };
         let contrib_id = passtiming::intern_contributor(contrib_key);
@@ -724,6 +730,10 @@ impl ComputePipeline {
             .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline ({label}): {e}"))?;
         let uid = super::next_pso_uid();
+        let stages = passtiming::StageArtifacts {
+            cs: Some(&shader),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key: shader.key as u64,
             tag: None,
@@ -732,7 +742,8 @@ impl ComputePipeline {
             portable_recipe_key: None,
             base_device_key: Some(base_cache_key),
             device_key: Some(cache_key),
-            stages: PipelineStageKeys { cs: Some(shader.key), ..Default::default() },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: has_tbuf_r,
                 tbuf_has_write: has_tbuf_w,

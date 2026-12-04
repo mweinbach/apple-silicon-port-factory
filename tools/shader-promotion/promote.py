@@ -223,7 +223,7 @@ class Study:
             )
             for stage, cache_key in row["stages"].items():
                 group = ",".join(map(str, row["threadgroup"])) if stage == "cs" else "-"
-                entry = (arm, run["namespace"], stage, group)
+                entry = (arm, run["namespace"], stage, group, row["producers"].get(stage))
                 require(
                     self.entries.setdefault(cache_key, entry) == entry,
                     f"ambiguous stage cache identity {cache_key}",

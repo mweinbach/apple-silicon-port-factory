@@ -109,6 +109,7 @@ def check_join(doc, header, manifest, observed, scene):
                 )
                 and row["device_key"] == receipt["device_key"]
                 and stages == receipt["stages"]
+                and row.get("stage_producers") == receipt["key"].get("stage_producers")
                 and canonical(row["variant"]) == receipt["variant"],
                 "joined identity disagrees",
             )
@@ -347,6 +348,11 @@ def attribute(report, manifest, keys):
             require(k["pso_kind"] == spec["kind"], "recipe kind mismatch")
             stages = {s: hex_id(h) for s, h in obj(k["stages"]).items() if h is not None}
             require(set(stages) == set(spec["inputs"]), "missing or unexpected linked stage")
+            # Old reports have no producer field. Always check the saved artifact.
+            producers = k.get("stage_producers")
+            if producers is not None:
+                producers = {s: p for s, p in obj(producers).items() if p is not None}
+                require(set(producers) == set(stages), "missing or unexpected stage producer")
             variant = variant_id(k["variant"])
             exclusive = number(row["exclusive_excl_ms"], "solo non-overlap time", positive=True)
             duration = number(row["exclusive_dur_ms"], "solo duration", positive=True)
@@ -371,6 +377,7 @@ def attribute(report, manifest, keys):
                 "contrib_id": integer(row["contrib_id"], "contrib_id", 1),
                 "device_key": hex_id(k["device_key"]),
                 "stages": stages,
+                "producers": producers or {},
                 "variant": variant,
                 "threadgroup": k["variant"]["threadgroup"],
                 "work": work,

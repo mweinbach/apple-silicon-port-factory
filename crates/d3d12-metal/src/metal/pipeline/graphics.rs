@@ -45,7 +45,7 @@ use super::{
     specialized_function_descriptor, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
 use crate::metal::passtiming::{
-    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+    self, intern_pipeline_contributor, ContributorKey, PipelineVariantInputs,
 };
 
 pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
@@ -820,6 +820,12 @@ impl GraphicsPipeline {
         let shader_key = vs.key as u64
             ^ (gs.key as u64).rotate_left(2)
             ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        let stages = passtiming::StageArtifacts {
+            vs: Some(&vs),
+            gs: Some(&gs),
+            ps: ps.as_deref(),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key,
             tag: None,
@@ -828,12 +834,8 @@ impl GraphicsPipeline {
             portable_recipe_key,
             base_device_key: Some(pso_key),
             device_key: Some(pso_key),
-            stages: PipelineStageKeys {
-                vs: Some(vs.key),
-                gs: Some(gs.key),
-                ps: ps.as_ref().map(|p| p.key),
-                ..Default::default()
-            },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 immut_opt,
                 pso_opt_v2,
@@ -1128,6 +1130,14 @@ impl GraphicsPipeline {
             ^ (ds.key as u64).rotate_left(3)
             ^ gs.as_ref().map_or(0, |g| (g.key as u64).rotate_left(4))
             ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        let stages = passtiming::StageArtifacts {
+            vs: Some(&vs),
+            hs: Some(&hs),
+            ds: Some(&ds),
+            gs: gs.as_deref(),
+            ps: ps.as_deref(),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key,
             tag: None,
@@ -1136,14 +1146,8 @@ impl GraphicsPipeline {
             portable_recipe_key,
             base_device_key: Some(pso_key),
             device_key: Some(pso_key),
-            stages: PipelineStageKeys {
-                vs: Some(vs.key),
-                hs: Some(hs.key),
-                ds: Some(ds.key),
-                gs: gs.as_ref().map(|g| g.key),
-                ps: ps.as_ref().map(|p| p.key),
-                ..Default::default()
-            },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 immut_opt,
                 pso_opt_v2,
@@ -1428,6 +1432,11 @@ impl GraphicsPipeline {
         let portable_recipe_key =
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe_key);
         let shader_key = vs.key as u64 ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        let stages = passtiming::StageArtifacts {
+            vs: Some(&vs),
+            ps: ps.as_deref(),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key,
             tag: None,
@@ -1436,11 +1445,8 @@ impl GraphicsPipeline {
             portable_recipe_key,
             base_device_key: Some(primary_base_key),
             device_key: Some(primary_key),
-            stages: PipelineStageKeys {
-                vs: Some(vs.key),
-                ps: ps.as_ref().map(|p| p.key),
-                ..Default::default()
-            },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: has_tbuf_r,
                 tbuf_has_write: has_tbuf_w,
@@ -2005,7 +2011,8 @@ impl GraphicsPipeline {
             portable_recipe_key: None,
             base_device_key: None,
             device_key: None,
-            stages: PipelineStageKeys { vs: Some(vs_key), ps: Some(ps_key), ..Default::default() },
+            stages: passtiming::PipelineStageKeys { vs: Some(vs_key), ps: Some(ps_key), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs::default(),
         };
         let contrib_id = passtiming::intern_contributor(contrib_key);
@@ -2118,6 +2125,11 @@ impl GraphicsPipeline {
             .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline ({label}): {e}"))?;
         let uid = super::next_pso_uid();
+        let stages = passtiming::StageArtifacts {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key: (vs.key as u64) ^ (ps.key as u64).rotate_left(1),
             tag: None,
@@ -2126,7 +2138,8 @@ impl GraphicsPipeline {
             portable_recipe_key: None,
             base_device_key: Some(primary_base_key),
             device_key: Some(primary_key),
-            stages: PipelineStageKeys { vs: Some(vs.key), ps: Some(ps.key), ..Default::default() },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: has_tbuf_r,
                 tbuf_has_write: has_tbuf_w,

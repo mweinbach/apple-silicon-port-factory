@@ -33,7 +33,7 @@ use objc2_metal::*;
 use crate::metal::indirect::{KernelPatch, MAX_PATCHES};
 use crate::metal::indirect_icb::{MtlComputePso, MtlIcb};
 use crate::metal::passtiming::{
-    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+    self, intern_pipeline_contributor, ContributorKey, PipelineVariantInputs,
 };
 use crate::metal::pipeline::lifecycle::{self, PipelineBuildReason};
 use crate::metal::pipeline::{
@@ -483,6 +483,12 @@ impl MeshPipeline {
         let shader_key = mesh.key as u64
             ^ pixel.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1))
             ^ amplification.as_ref().map_or(0, |s| (s.key as u64).rotate_left(2));
+        let stages = passtiming::StageArtifacts {
+            as_: amplification.as_deref(),
+            ms: Some(&mesh),
+            ps: pixel.as_deref(),
+            ..Default::default()
+        };
         let contrib_key = ContributorKey {
             shader_key,
             tag: None,
@@ -491,12 +497,8 @@ impl MeshPipeline {
             portable_recipe_key,
             base_device_key: Some(pso_key),
             device_key: Some(primary_key),
-            stages: PipelineStageKeys {
-                as_: amplification.as_ref().map(|a| a.key),
-                ms: Some(mesh.key),
-                ps: pixel.as_ref().map(|p| p.key),
-                ..Default::default()
-            },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 tbuf_has_read: has_tbuf_r,
                 tbuf_has_write: has_tbuf_w,

@@ -81,17 +81,74 @@ pub mod synth {
     }
 }
 
-/// Full 128-bit converted stage shader keys (`CompiledShader::key`) bound by a PSO.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PipelineStageKeys {
-    pub vs: Option<u128>,
-    pub ps: Option<u128>,
-    pub cs: Option<u128>,
-    pub gs: Option<u128>,
-    pub hs: Option<u128>,
-    pub ds: Option<u128>,
-    pub as_: Option<u128>,
-    pub ms: Option<u128>,
+/// Stage slots in the portable recipe, including emulated stages. Preserve
+/// each stage's own producer, since a linked pair can mix DXBC and DXIL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineStages<T> {
+    pub vs: Option<T>,
+    pub ps: Option<T>,
+    pub cs: Option<T>,
+    pub gs: Option<T>,
+    pub hs: Option<T>,
+    pub ds: Option<T>,
+    pub as_: Option<T>,
+    pub ms: Option<T>,
+}
+
+pub type PipelineStageKeys = PipelineStages<u128>;
+pub(crate) type StageArtifacts<'a> = PipelineStages<&'a dxil_metal::CompiledShader>;
+
+impl StageArtifacts<'_> {
+    pub(crate) fn keys(self) -> PipelineStageKeys {
+        self.map(|s| s.key)
+    }
+
+    pub(crate) fn producers(self) -> PipelineStages<dxil_metal::ShaderProducer> {
+        self.map(|s| s.producer)
+    }
+}
+
+impl<T> Default for PipelineStages<T> {
+    fn default() -> Self {
+        Self {
+            vs: None,
+            ps: None,
+            cs: None,
+            gs: None,
+            hs: None,
+            ds: None,
+            as_: None,
+            ms: None,
+        }
+    }
+}
+
+impl<T> PipelineStages<T> {
+    pub fn named(self) -> [(&'static str, Option<T>); 8] {
+        [
+            ("vs", self.vs),
+            ("ps", self.ps),
+            ("cs", self.cs),
+            ("gs", self.gs),
+            ("hs", self.hs),
+            ("ds", self.ds),
+            ("as", self.as_),
+            ("ms", self.ms),
+        ]
+    }
+
+    fn map<U>(self, f: impl Fn(T) -> U) -> PipelineStages<U> {
+        PipelineStages {
+            vs: self.vs.map(&f),
+            ps: self.ps.map(&f),
+            cs: self.cs.map(&f),
+            gs: self.gs.map(&f),
+            hs: self.hs.map(&f),
+            ds: self.ds.map(&f),
+            as_: self.as_.map(&f),
+            ms: self.ms.map(&f),
+        }
+    }
 }
 
 /// Variant inputs distinguishing device-specific PSO specializations built from the same
@@ -136,6 +193,9 @@ pub struct ContributorKey {
     pub device_key: Option<u128>,
     /// Full 128-bit stage shader keys (`CompiledShader::key`).
     pub stages: PipelineStageKeys,
+    /// From the actual artifact, even on cache hits. Leave absent for synthetic
+    /// work without a source artifact. A historical artifact can say Unrecorded.
+    pub stage_producers: PipelineStages<dxil_metal::ShaderProducer>,
     /// Variant inputs explaining why this exact device PSO key was produced.
     pub variant: PipelineVariantInputs,
 }
@@ -151,6 +211,7 @@ impl ContributorKey {
             base_device_key: None,
             device_key: None,
             stages: PipelineStageKeys::default(),
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs::default(),
         }
     }
@@ -166,6 +227,7 @@ impl ContributorKey {
                 base_device_key: None,
                 device_key: None,
                 stages: PipelineStageKeys::default(),
+                stage_producers: Default::default(),
                 variant: PipelineVariantInputs::default(),
             };
         }
@@ -183,6 +245,7 @@ impl ContributorKey {
             base_device_key: None,
             device_key: None,
             stages: PipelineStageKeys::default(),
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs::default(),
         }
     }
@@ -2805,6 +2868,7 @@ mod tests {
             base_device_key: Some(0xaaaa_0001),
             device_key: Some(0xaaaa_0002),
             stages: PipelineStageKeys { cs: Some(0xdead_0000_aaaa_1111_2222_3333), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs {
                 pin_tg: true,
                 threadgroup: [8, 8, 1],
@@ -2824,6 +2888,7 @@ mod tests {
             base_device_key: Some(0xbbbb_0001),
             device_key: Some(0xbbbb_0001),
             stages: PipelineStageKeys { cs: Some(0xbeef_0000_bbbb_4444_5555_6666), ..Default::default() },
+            stage_producers: Default::default(),
             variant: PipelineVariantInputs {
                 pin_tg: true,
                 threadgroup: [16, 4, 1],

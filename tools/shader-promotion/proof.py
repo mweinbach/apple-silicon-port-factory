@@ -216,13 +216,13 @@ def selection(compiler, keys):
 def verify_entries(expected, hashes, caches):
     """Bind report stage keys to immutable input bytes and the recorded producer.
 
-    expected maps key to (arm, namespace, stage, threadgroup). Only decode a copy
+    expected maps key to (arm, namespace, stage, threadgroup, reported producer). Decode a copy
     because the player's cache reader may remove an entry that fails its checksum.
     """
     fields(hashes, expected)
     require(expected, "no observed cache entries")
     with tempfile.TemporaryDirectory() as scratch:
-        for key, (arm, namespace, _, _) in expected.items():
+        for key, (arm, namespace, _, _, _) in expected.items():
             file = caches[arm] / namespace / key[:2] / (key + ".aw2s")
             data = file.read_bytes()
             require(sha(data) == hex_id(hashes[key], 64), f"saved shader changed: {file}")
@@ -230,11 +230,12 @@ def verify_entries(expected, hashes, caches):
         seen = set()
         for line in bridge("entries", scratch, stdin="".join(k + "\n" for k in sorted(expected))):
             key, stage, producer, group = line.split()
-            arm, _, wanted, dimensions = expected[key]
+            arm, _, wanted, dimensions, reported = expected[key]
             require(key not in seen and stage == wanted, f"duplicate or incorrect stage for {key}")
             require(group == dimensions, f"reflected threadgroup differs from timed variant for {key}")
             allowed = {"msc"} if arm == "A" else {"native-dxil", "native-dxbc"}
             require(producer in allowed, f"{arm} {stage} {key} has producer {producer}")
+            require(reported is None or reported == producer, f"frame producer disagrees for {key}")
             print(f"  {arm} {stage} {key} {producer} threadgroup={group} sha256={hashes[key]}")
             seen.add(key)
         require(seen == set(expected), "missing decoded stage receipts")

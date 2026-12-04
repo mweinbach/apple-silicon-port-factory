@@ -23,7 +23,7 @@ use objc2_metal::{MTL4ComputePipelineDescriptor, MTLDevice};
 
 use super::binding::{RootState, UploadRing};
 use super::m41::ComputeSchedulingOpts;
-use super::passtiming::{self, ContributorKey, PipelineStageKeys, PipelineVariantInputs};
+use super::passtiming::{self, ContributorKey, PipelineVariantInputs};
 use super::pipeline::{self, lifecycle, ComputePipeline, MtlComputePipeline};
 
 /// Read once, before resource and descriptor heap creation. Never enabled implicitly.
@@ -182,6 +182,10 @@ impl LinearCompute {
         ))));
         ComputePipeline::configure_descriptor(&desc, threadgroup, pin_tg, immut_opt, &sched);
         let uid = pipeline::next_pso_uid();
+        let stages = passtiming::StageArtifacts {
+            cs: Some(&shader),
+            ..Default::default()
+        };
         let contributor_key = ContributorKey {
             shader_key: shader_key as u64,
             tag: Some("msc-linear"),
@@ -192,10 +196,8 @@ impl LinearCompute {
             )),
             base_device_key: Some(device_key),
             device_key: Some(device_key),
-            stages: PipelineStageKeys {
-                cs: Some(shader_key),
-                ..Default::default()
-            },
+            stages: stages.keys(),
+            stage_producers: stages.producers(),
             variant: PipelineVariantInputs {
                 pin_tg,
                 threadgroup,
