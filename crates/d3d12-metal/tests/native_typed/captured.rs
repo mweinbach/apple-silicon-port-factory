@@ -111,7 +111,7 @@ fn explicit_dispatch_dimensions() {
     }
 }
 
-pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
+pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer, defer_views: bool) -> Vec<u8> {
     let [x, y, z] = match fs::read_to_string(dir.join("groups.txt")) {
         Ok(s) => parse_groups(&s).expect("groups.txt requires three counts in 1..=65535"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => [1; 3],
@@ -158,7 +158,8 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
     list.set_compute_pipeline(Arc::new(p));
     list.compute_root.set_root_signature(rs.clone()).unwrap();
 
-    let mut keep = vec![];
+    let mut buffers = vec![];
+    let mut deferred = vec![];
     let mut outputs = vec![];
     let mut inputs = std::collections::HashSet::new();
     for a in &access {
@@ -203,6 +204,8 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
                     .unwrap();
             }
             Binding::Table { offset, index } => {
+                let base = bases[param(offset)];
+                let slot_index = base.checked_add(index).unwrap();
                 let entry = if name == "cbv" {
                     slot(views::cbv_entry(r.gpu_va, len.try_into().unwrap()))
                 } else if name == "records" {
@@ -228,19 +231,17 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
                             .unwrap();
                         assert!(view.map < 0x1000);
                     }
-                    view.entry(&r, name == "uav")
+                    // Defer creation itself. Publishing an ID allocated before
+                    // recording would miss failures in Metal's late view lookup.
+                    if defer_views && a.flags & flags::DESCRIPTORS_VOLATILE != 0 {
+                        deferred.push((a, slot_index, view, buffers.len()));
+                        Entry::NULL
+                    } else {
+                        view.entry(&r, name == "uav")
+                    }
                 };
                 a.check_descriptor(&entry).unwrap();
-                let base = bases[param(offset)];
-                let slot = base.checked_add(index).unwrap();
-                assert!(slot < count);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        entry.to_bytes().as_ptr(),
-                        (heap.cpu_base as *mut u8).add(slot as usize * 24),
-                        24,
-                    )
-                };
+                write_slot(&heap, slot_index, entry);
                 list.compute_root
                     .set_table(param(offset) as u32, heap.gpu_base + u64::from(base) * 24)
                     .unwrap();
@@ -254,23 +255,33 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
                 "expected-records.bin"
             });
             assert_eq!(initial.len(), expected.len());
-            outputs.push((name, r, expected));
-        } else {
-            keep.push(r);
+            outputs.push((name, buffers.len(), expected));
         }
+        buffers.push(r);
     }
     assert!(inputs.contains("uav.bin"), "one typed output required");
     let unordered = dir.join("unordered.txt");
     assert!(!unordered.exists() || inputs.contains("records.bin"));
-    descriptor::bump_desc_heap_gen();
     list.dispatch(x, y, z).unwrap();
     list.close().unwrap();
+    let mut native = 0;
+    let total = deferred.len();
+    for (a, index, view, buffer) in deferred {
+        let entry = view.entry(&buffers[buffer], a.class == DescriptorRangeType::Uav);
+        assert_ne!(entry, Entry::NULL);
+        a.check_descriptor(&entry).unwrap();
+        native += usize::from(entry.texture_view_id != 0);
+        write_slot(&heap, index, entry);
+    }
+    if defer_views {
+        eprintln!("Created volatile typed views after close ({native}/{total} native)");
+    }
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     alloc.reset();
     let mut result = vec![];
-    for (name, mut out, mut expected) in outputs {
-        let data = bytes(&mut out, 0, expected.len() + 32);
+    for (name, index, mut expected) in outputs {
+        let data = bytes(&mut buffers[index], 0, expected.len() + 32);
         assert_eq!(&data[..16], &[GUARD; 16]);
         assert_eq!(&data[16 + expected.len()..], &[GUARD; 16]);
         let mut actual = data[16..16 + expected.len()].to_vec();

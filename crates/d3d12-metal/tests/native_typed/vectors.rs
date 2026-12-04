@@ -239,12 +239,52 @@ impl Cases {
     }
 }
 
+// With no private cases this is the process's first view allocation. Both
+// texture IDs must be visible to a list that was closed with null descriptors.
+fn late_views(gpu: &Gpu) {
+    let mut src = buffer(32);
+    let mut dst = buffer(32);
+    for lane in 0..5 {
+        bytes(&mut src, lane * 4, 4).copy_from_slice(&[11 + lane as u8, 22, 33, 44]);
+    }
+    bytes(&mut dst, 0, 32).fill(GUARD);
+    gpu.write(2, Entry::NULL);
+    gpu.write(5, Entry::NULL);
+    let report = gpu
+        .submit(0, REPORT_BYTES, || {
+            let mapped = View {
+                map: 2 | 5 << 3 | 4 << 9, // B, one, R, zero
+                ..View::new(30, 0, 5)
+            };
+            let read = mapped.entry(&src, false);
+            let write = View::new(30, 0, 4).entry(&dst, true);
+            assert_ne!(read.texture_view_id, 0);
+            assert_ne!(write.texture_view_id, 0);
+            gpu.write(2, read);
+            gpu.write(5, write);
+        })
+        .unwrap();
+    for (lane, row) in report.chunks_exact(10).enumerate() {
+        let v = [33, 1, 11 + lane as u32, 0];
+        assert_eq!(row[..4], if lane < 5 { v } else { [0; 4] });
+        assert_eq!(row[4..8], if lane < 4 { v } else { [0; 4] });
+        assert_eq!(row[8..], [5, 4]);
+        if lane < 4 {
+            assert_eq!(bytes(&mut dst, lane * 4, 4), v.map(|x| x as u8));
+        }
+    }
+    assert_eq!(bytes(&mut dst, 16, 16), &[GUARD; 16]);
+}
+
 pub(super) fn exercise(producer: ShaderProducer) -> Vec<u8> {
     eprintln!(
         "{producer:?} on {}",
         d3d12_metal::metal::device().unwrap().dev.name()
     );
     let mut u = Cases::new(UINT, producer);
+    if producer == ShaderProducer::NativeDxil {
+        late_views(&u.gpu);
+    }
     let mut i = Cases::new(SINT, producer);
     let mut f = Cases::new(FLOAT, producer);
     let mut out = vec![];
