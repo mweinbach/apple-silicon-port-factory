@@ -129,7 +129,16 @@ fn cli(dir: &Path, file: &Path) -> Command {
 }
 
 fn record(case: &str, file: &Path) {
-    support::record(if case == "disabled-offset" { "views-offset" } else { case }).unwrap();
+    if case == "views" {
+        // Only the next dispatch has the expected constants. The recorder
+        // must retain all views registered before the trigger appeared.
+        support::record_with_trigger(case, || {
+            fs::File::create_new(file.with_file_name("start-views")).unwrap();
+        })
+        .unwrap();
+    } else {
+        support::record(if case == "disabled-offset" { "views-offset" } else { case }).unwrap();
+    }
     let result = wait_for_capture(Duration::from_secs(30));
     let rejection = match case {
         "disabled" | "disabled-offset" => Some("disabled"),
