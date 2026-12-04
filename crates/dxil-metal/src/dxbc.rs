@@ -187,6 +187,59 @@ impl<'a> Container<'a> {
         self.part(FOURCC_RDAT).and_then(parse_rdat_functions).unwrap_or_default()
     }
 
+    /// Resolve the single embedded global root supported by the DXR linker.
+    /// DXC stores library subobjects in RDAT part 6. A GlobalRootSignature
+    /// record stores a byte offset and size into RawBytes (part 5) after kind
+    /// and name. Reject other associations instead of losing them on replay.
+    pub fn library_global_root_signature(&self) -> Result<Option<&'a [u8]>, Error> {
+        let mut root = self.part(FOURCC_RTS0);
+        let Some(r) = self.part(FOURCC_RDAT) else { return Ok(root) };
+        let bad = || Error::InvalidInput("invalid DXR RDAT subobject table or root signature range".into());
+        // Unlike optional reflection, a malformed subobject table must not
+        // be mistaken for an absent one, even after valid function records.
+        let parts = rd32(r, 4).ok_or_else(bad)? as usize;
+        if parts > 64 {
+            return Err(bad());
+        }
+        let (mut raw, mut table) = (None, None);
+        for i in 0..parts {
+            let off = rd32(r, 8 + i * 4).ok_or_else(bad)? as usize;
+            let kind = rd32(r, off).ok_or_else(bad)?;
+            let size = rd32(r, off + 4).ok_or_else(bad)? as usize;
+            let data = r.get(off + 8..off + 8 + size).ok_or_else(bad)?;
+            let slot = match kind {
+                5 => &mut raw,
+                6 => &mut table,
+                _ => continue,
+            };
+            if slot.replace(data).is_some() {
+                return Err(bad());
+            }
+        }
+        let Some(table) = table else { return Ok(root) };
+        let count = rd32(table, 0).ok_or_else(bad)? as usize;
+        let stride = rd32(table, 4).ok_or_else(bad)? as usize;
+        if stride < 16 || count > (table.len() - 8) / stride {
+            return Err(bad());
+        }
+        for i in 0..count {
+            let row = &table[8 + i * stride..];
+            let kind = rd32(row, 0).ok_or_else(bad)?;
+            if kind != 1 {
+                return Err(Error::InvalidInput(format!("unsupported DXR RDAT subobject kind {kind}")));
+            }
+            let raw = raw.ok_or_else(bad)?;
+            let offset = rd32(row, 8).ok_or_else(bad)? as usize;
+            let size = rd32(row, 12).ok_or_else(bad)? as usize;
+            let bytes = raw.get(offset..offset.checked_add(size).ok_or_else(bad)?).ok_or_else(bad)?;
+            if root.is_some_and(|prev| prev != bytes) {
+                return Err(Error::InvalidInput("conflicting embedded DXR global roots".into()));
+            }
+            root = Some(bytes);
+        }
+        Ok(root)
+    }
+
     /// Every resource binding the shader declares: PSV0 for regular shaders, the RDAT resource
     /// table for libraries.
     pub fn resource_bindings(&self) -> Option<Vec<ResourceBinding>> {

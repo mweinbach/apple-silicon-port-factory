@@ -32,6 +32,7 @@ pub mod precompiled;
 #[cfg(feature = "metal")]
 pub mod pso_cache;
 pub mod pso_manifest;
+pub mod ray;
 pub mod reflection;
 pub mod rfx;
 pub mod root_signature;

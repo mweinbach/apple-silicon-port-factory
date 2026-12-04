@@ -506,8 +506,11 @@ fn make_compiler(api: &Api, req: &CompileRequest) -> Result<ConfiguredCompiler, 
 
 /// Compiles one shader without touching any cache.
 pub fn compile_uncached(req: &CompileRequest) -> Result<CompiledShader, Error> {
-    let api = ffi::api()?;
     let container = Container::parse(req.dxil)?;
+    if crate::ray::is_ray_request(req, &container) {
+        crate::ray::require_conversion()?;
+    }
+    let api = ffi::api()?;
     if container.is_sm4_bytecode() {
         // FXC output: convert to DXIL with dxilconv (optional library). A missing library is
         // `Error::Load`, which the cache doesn't persist, so installing it later takes effect.
@@ -623,8 +626,18 @@ pub fn compile_combined_hit_group(
     local_root_signature: Option<&RootSignature>,
     options: &CompileOptions,
 ) -> Result<CompiledShader, Error> {
-    let api = ffi::api()?;
+    crate::ray::require_conversion()?;
     let base = intersection.or(any_hit).ok_or_else(|| Error::InvalidInput("hit group needs intersection or any-hit".into()))?;
+    if let Some((bytes, name)) = intersection {
+        crate::ray::validate_input(bytes, name, dxbc::ProgramKind::Intersection)?;
+    }
+    if let Some((bytes, name)) = any_hit {
+        crate::ray::validate_input(bytes, name, dxbc::ProgramKind::AnyHit)?;
+    }
+    if let (Some((i, _)), Some((a, _))) = (intersection, any_hit) {
+        crate::ray::check_fusion_libraries(i, a)?;
+    }
+    let api = ffi::api()?;
     let req = CompileRequest {
         dxil: base.0,
         entry_point: Some(base.1),
@@ -635,41 +648,44 @@ pub fn compile_combined_hit_group(
     };
     let (compiler, _rt, _os, _name, _lrs) = make_compiler(api, &req)?;
     unsafe {
-        let mk = |p: Option<(&[u8], &str)>| -> Result<(Object, Option<CString>, Option<Vec<u8>>), Error> {
-            match p {
-                Some((b, n)) => {
-                    let lowered = crate::bitcode::lower_dxil_container(b);
-                    let bytes = lowered.as_deref().unwrap_or(b);
-                    Ok((
-                        Object((api.IRObjectCreateFromDXIL)(bytes.as_ptr(), bytes.len(), IRBytecodeOwnershipNone)),
-                        Some(CString::new(n).map_err(|e| Error::InvalidInput(e.to_string()))?),
-                        lowered,
-                    ))
-                }
-                None => Ok((Object(std::ptr::null_mut()), None, None)),
-            }
+        // MSC requires both entries to share the *same IRObject*, even
+        // when two copies of the input container are byte-for-byte equal.
+        let lowered = crate::bitcode::lower_dxil_container(base.0);
+        let bytes = lowered.as_deref().unwrap_or(base.0);
+        let object = Object((api.IRObjectCreateFromDXIL)(bytes.as_ptr(), bytes.len(), IRBytecodeOwnershipNone));
+        if object.0.is_null() {
+            return Err(Error::InvalidInput(format!("invalid DXR bytecode for '{}'", base.1)));
+        }
+        let name = |p: Option<(&[u8], &str)>| {
+            p.map(|(_, n)| CString::new(n).map_err(|e| Error::InvalidInput(e.to_string()))).transpose()
         };
-        let (io, iname, _ilowered) = mk(intersection)?;
-        let (ao, aname, _alowered) = mk(any_hit)?;
+        let iname = name(intersection)?;
+        let aname = name(any_hit)?;
         let mut err = std::ptr::null_mut();
         let out = Object((api.IRCompilerAllocCombineCompileAndLink)(
             compiler.0,
             iname.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-            io.0,
+            if iname.is_some() { object.0 } else { std::ptr::null_mut() },
             aname.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-            ao.0,
+            if aname.is_some() { object.0 } else { std::ptr::null_mut() },
             &mut err,
         ));
         if out.0.is_null() {
             return Err(take_error(api, err, "IRCompilerAllocCombineCompileAndLink"));
         }
-        finish(api, &out, &req)
+        if !err.is_null() {
+            (api.IRErrorDestroy)(err);
+        }
+        let mut shader = finish(api, &out, &req)?;
+        shader.key = crate::ray::combined_key(intersection, any_hit, root_signature, local_root_signature, options, &api.fingerprint);
+        Ok(shader)
     }
 }
 
 /// Bitmask of ray tracing intrinsics an export uses (`IRObjectGatherRaytracingIntrinsics`),
 /// for [`RayTracingConfig`] intrinsic masks.
 pub fn gather_raytracing_intrinsics(dxil: &[u8], entry_point: &str) -> Result<u64, Error> {
+    crate::ray::require_conversion()?;
     let api = ffi::api()?;
     let e = CString::new(entry_point).map_err(|e| Error::InvalidInput(e.to_string()))?;
     let lowered = crate::bitcode::lower_dxil_container(dxil);
@@ -788,9 +804,10 @@ pub fn stage_in_shader(vertex: &CompiledShader, layout: &[InputElement], options
 
 /// Synthesizes the indirect ray dispatch kernel (`IRMetalLibSynthesizeIndirectRayDispatchFunction`).
 pub fn synthesize_indirect_ray_dispatch(options: &CompileOptions) -> Result<Vec<u8>, Error> {
+    crate::ray::require_conversion()?;
     let api = ffi::api()?;
     let dummy = CompileRequest::new(&[], None, options);
-    let (compiler, ..) = make_compiler(api, &dummy)?;
+    let (compiler, _rt, _os, _name, _lrs) = make_compiler(api, &dummy)?;
     let lib = MetalLib::new(api);
     if !unsafe { (api.IRMetalLibSynthesizeIndirectRayDispatchFunction)(compiler.0, lib.0) } {
         return Err(Error::Convert { code: crate::ErrorCode::Unknown, message: "indirect ray dispatch synthesis failed".into() });
@@ -800,9 +817,10 @@ pub fn synthesize_indirect_ray_dispatch(options: &CompileOptions) -> Result<Vec<
 
 /// Synthesizes the indirect intersection function for the current hit group configuration.
 pub fn synthesize_indirect_intersection(options: &CompileOptions) -> Result<Vec<u8>, Error> {
+    crate::ray::require_conversion()?;
     let api = ffi::api()?;
     let dummy = CompileRequest::new(&[], None, options);
-    let (compiler, ..) = make_compiler(api, &dummy)?;
+    let (compiler, _rt, _os, _name, _lrs) = make_compiler(api, &dummy)?;
     let lib = MetalLib::new(api);
     if !unsafe { (api.IRMetalLibSynthesizeIndirectIntersectionFunction)(compiler.0, lib.0) } {
         return Err(Error::Convert {

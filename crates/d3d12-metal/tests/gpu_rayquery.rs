@@ -8,7 +8,7 @@
 //! (mask 0x02, contribution 7). Rays go along +z from z = -1.
 //!
 //! Fixture: tests/fixtures/rayquery.hlsl (our own shader). Native arm64 only; skips without a
-//! Metal 4 device with ray tracing, or without the converter.
+//! Metal 4 device with ray tracing. Cache-only runs require a primed fixture cache.
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -39,8 +39,17 @@ fn signed(b: &[u8]) -> Vec<u8> {
     v
 }
 
+fn fixture_root() -> Arc<RootSignature> {
+    dxil_metal::ShaderPipeline::global()
+        .expect("shader pipeline")
+        .root_signature(&signed(CS))
+        .expect("embedded root signature")
+}
+
 fn ready() -> bool {
-    if !dxil_metal::converter_available() {
+    if dxil_metal::BackendKind::from_env() != Some(dxil_metal::BackendKind::CacheOnly)
+        && !dxil_metal::converter_available()
+    {
         eprintln!("skipping: metal shader converter not available");
         return false;
     }
@@ -315,7 +324,7 @@ fn rayquery_direct_tlas() {
     if !ready() {
         return;
     }
-    let rs = RootSignature::from_blob(&signed(CS)).expect("embedded root signature");
+    let rs = fixture_root();
     let p = ComputePipeline::new(Arc::clone(&rs), &signed(CS), "gpu_rayquery").expect("compute pipeline");
     assert_eq!(p.threadgroup, [8, 1, 1]);
     let gpu = Gpu::new();
@@ -338,7 +347,7 @@ fn rayquery_via_rt_accel() {
     use d3d12_metal::rt::accel::{encode_build, encode_copy, encode_postbuild, entry_info, evict_range, prebuild_info, result_size, stats, BuildArgs, Ctx};
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc};
 
-    let rs = RootSignature::from_blob(&signed(CS)).expect("embedded root signature");
+    let rs = fixture_root();
     let p = ComputePipeline::new(Arc::clone(&rs), &signed(CS), "gpu_rayquery_accel").expect("compute pipeline");
     let gpu = Gpu::new();
     let dev_res = &d3d12_metal::metal::device().unwrap().residency;
@@ -537,7 +546,7 @@ fn rayquery_via_command_list() {
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, BuildInputs, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc, TYPE_BOTTOM_LEVEL};
     use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 
-    let rs = RootSignature::from_blob(&signed(CS)).expect("embedded root signature");
+    let rs = fixture_root();
     let p = Arc::new(ComputePipeline::new(Arc::clone(&rs), &signed(CS), "gpu_rayquery_cmdlist").expect("compute pipeline"));
 
     let q = Queue::new(ListType::Direct, "rt test queue").expect("queue");
