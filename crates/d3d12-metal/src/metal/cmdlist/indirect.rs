@@ -1268,7 +1268,6 @@ impl CommandList {
                 l.work == Work::DrawIndexed,
                 !l.vb_offsets.is_empty() || l.ib_offset.is_some(),
             )?;
-            self.record_native_graphics(&l.patches)?;
         }
         let index = if l.work == Work::DrawIndexed && l.ib_offset.is_none() {
             let (addr, size, fmt) =
@@ -1282,15 +1281,10 @@ impl CommandList {
         } else {
             None
         };
-        let mut native_compute = false;
-        if compute {
-            let p = self.compute_pso.as_ref().ok_or("ExecuteIndirect dispatch without a compute PSO")?;
-            native_compute = p.shader.producer.is_native();
-            if native_compute {
-                let p = p.clone();
-                self.record_native_bindings(true, &p.rs, [p.shader.as_ref()], &l.patches)?;
-            }
+        if compute && self.compute_pso.is_none() {
+            return Err("ExecuteIndirect dispatch without a compute PSO".into());
         }
+        let native_compute = self.record_native_indirect(l, max_count, args, count)?;
         let mesh = l.work == Work::DispatchMesh;
         if mesh && self.gfx.mesh.is_none() {
             return Err("ExecuteIndirect DispatchMesh without a mesh PSO".into());
