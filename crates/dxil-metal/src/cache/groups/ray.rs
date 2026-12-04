@@ -20,7 +20,8 @@ pub fn ray_dispatch_key(recipe: u128, fingerprint: &str, base: &CompileOptions) 
     let mut k = KeyHasher::new("port-factory/ray-dispatch/v4");
     k.u128(recipe)
         .bytes(fingerprint.as_bytes())
-        .bytes(ray::ENTRY.as_bytes());
+        .bytes(ray::ENTRY.as_bytes())
+        .bytes(ray::abi::DISPATCH.as_bytes());
     base.hash_into(&mut k);
     k.finish()
 }

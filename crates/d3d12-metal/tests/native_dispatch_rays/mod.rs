@@ -182,6 +182,20 @@ fn desc(depth: u32, pipeline_flags: u32) -> StateObjectDesc {
     );
     d.export_local_rs
         .insert("Mix".into(), root(true, vec![tag(), table(2, 4, 1)]));
+    d.export_local_rs.insert(
+        "Store".into(),
+        root(
+            true,
+            vec![Descriptor(
+                RootDescriptorKind::Uav,
+                RootDescriptor {
+                    shader_register: 5,
+                    register_space: 2,
+                    flags: 0,
+                },
+            )],
+        ),
+    );
     d.hit_groups.insert(
         "T".into(),
         HitGroupDesc {
