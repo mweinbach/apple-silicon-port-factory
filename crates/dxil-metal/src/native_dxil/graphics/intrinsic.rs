@@ -4,7 +4,7 @@ use super::super::{
     bindings::{Plan, ResourceKind},
     emit, invalid,
     ir::*,
-    unsupported, Result,
+    texture, unsupported, Result,
 };
 use super::{Component, Field, Interface, Semantic};
 use crate::DescriptorRangeType as Class;
@@ -185,7 +185,7 @@ pub(in crate::native_dxil) fn check(
             if ![4, 5, 8].iter().all(|&j| ir.undef(a[j])) {
                 return Err(unsupported("extra 2D sample coordinate or offset"));
             }
-            offsets(ir, a)?;
+            texture::offset(ir, &a[6..9])?;
             if op == 61 {
                 ir.defined(a[9])?;
             }
@@ -194,6 +194,7 @@ pub(in crate::native_dxil) fn check(
                 ir.defined(clamp)?;
             }
             plan.access[texture].read = true;
+            plan.access[texture].sampled = true;
             plan.access[sampler].read = true;
         }
         82 => {
@@ -211,22 +212,6 @@ pub(in crate::native_dxil) fn check(
         _ => return Err(unsupported("graphics intrinsic")),
     }
     Ok(())
-}
-
-fn offsets(ir: &Shader, args: &[Id]) -> Result<[i32; 2]> {
-    let mut out = [0, 0];
-    for (dst, &id) in out.iter_mut().zip(&args[6..8]) {
-        if !ir.undef(id) {
-            if matches!(ir.value(id)?.data, Data::Result) {
-                return Err(unsupported("dynamic sample offset"));
-            }
-            *dst = ir.uint(id)? as i32;
-            if !(-8..=7).contains(dst) {
-                return Err(unsupported("sample offset outside [-8,7]"));
-            }
-        }
-    }
-    Ok(out)
 }
 
 pub(in crate::native_dxil) fn instruction(
@@ -258,23 +243,26 @@ pub(in crate::native_dxil) fn instruction(
         }
         60 | 61 => {
             let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
-            let tex = emit::table(resource(0), "PFTexture<texture2d<float>>")?;
+            let tex = texture::descriptor(resource(0))?;
             let sampler = emit::table(resource(1), "PFSampler")?;
             let mut bias = "as_type<float>(uint(smp.meta))".to_string();
             if op == 61 {
                 write!(bias, " + {}", v(9)?).unwrap();
             }
-            let mut clamp = "as_type<float>(uint(t.meta))".to_string();
-            if !ir.undef(*a.last().unwrap()) {
-                clamp = format!("max({clamp}, {})", v(a.len() - 1)?);
-            }
-            let [x, y] = offsets(ir, a)?;
+            // ResourceAccess::check_descriptor rejects resource-relative
+            // clamps. The optional shader clamp is already view-relative.
+            let clamp = if ir.undef(*a.last().unwrap()) {
+                String::new()
+            } else {
+                format!(", min_lod_clamp({})", v(a.len() - 1)?)
+            };
+            let [x, y] = texture::offset(ir, &a[6..9])?;
             writeln!(
                 s,
                 "{{\n  constant auto& t = {tex};\n  constant auto& smp = {sampler};"
             )
             .unwrap();
-            writeln!(s, "  v{} = is_null_texture(t.tex) ? float4(0.0f) : t.tex.sample(smp.state, float2({}, {}), bias({bias}), min_lod_clamp({clamp}), int2({x}, {y}));\n}}",
+            writeln!(s, "  v{} = is_null_texture(t.tex) ? float4(0.0f) : t.tex.sample(smp.state, float2({}, {}), bias({bias}){clamp}, int2({x}, {y}));\n}}",
                 i.result.unwrap(), v(2)?, v(3)?).unwrap();
             return Ok(());
         }

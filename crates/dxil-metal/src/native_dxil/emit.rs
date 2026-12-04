@@ -28,8 +28,14 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 }
 "#;
 
-pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+pub(super) fn preamble() -> String {
     let mut s = String::from(HEADER);
+    s.push_str(super::math::HELPERS);
+    s
+}
+
+pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+    let mut s = preamble();
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
@@ -66,7 +72,7 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
     flow::write(s, ir, &blocks, exit)
 }
 
-fn msl_type(ty: Ty) -> Result<&'static str> {
+pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
         UINT => "uint",
@@ -104,7 +110,7 @@ pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
     ))
 }
 
-fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
+pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
         Binding::Constants { offset, words } => {
             writeln!(
@@ -209,6 +215,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
         }
+        Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
+            let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
+            super::math::expression(opcode, &args)?
+        }
         Op::Dx {
             opcode: 93..=95, ..
         } => {
@@ -273,13 +283,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             s.push_str("  }\n");
             return Ok(());
         }
-        Op::Dx { opcode: 62, .. } => {
-            let tex = table(resource(0), "PFTexture<texture2d<float>>")?;
-            let sampler = table(resource(1), "PFSampler")?;
-            writeln!(s,"  {{ // {} sampleLevel\n    constant auto& t = {tex};\n    constant auto& smp = {sampler};",i.loc).unwrap();
-            writeln!(s,"    v{} = is_null_texture(t.tex) ? float4(0.0f) : t.tex.sample(smp.state, float2({}, {}), level(max({}, as_type<float>(uint(t.meta)))));\n  }}",i.result.unwrap(),v(2)?,v(3)?,v(9)?).unwrap();
-            return Ok(());
-        }
+        Op::Dx {
+            opcode: op @ (62 | 66 | 67 | 72),
+            ..
+        } => return super::texture::emit(s, ir, plan, i, op),
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),
     };
     writeln!(

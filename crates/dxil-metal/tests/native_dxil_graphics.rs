@@ -128,6 +128,7 @@ fn linked_signatures_and_visible_bindings() {
             index: 2
         }
     );
+    assert!(ps.access[0].sampled && !ps.access[0].texel_load);
     assert_eq!(
         ps.access[1].binding,
         Binding::Constants {

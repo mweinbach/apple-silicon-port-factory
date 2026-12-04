@@ -1,0 +1,485 @@
+//! Explicit hardware tests. A requested run fails on a missing device or tool.
+//! Only the separately named reference test opens the compatibility producer.
+use super::*;
+use crate::{
+    pso_cache::{PipelineCache, PipelineCacheConfig},
+    runtime::{DescriptorTableEntry as Slot, ARGUMENT_BUFFER_BIND_POINT},
+};
+use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
+use objc2_foundation::{NSString, NSURL};
+use objc2_metal::*;
+use std::ptr::NonNull;
+
+type Buffer = Retained<Obj<dyn MTLBuffer>>;
+type Texture = Retained<Obj<dyn MTLTexture>>;
+
+struct Gpu {
+    device: Retained<Obj<dyn MTLDevice>>,
+    compiler: PipelineCache,
+}
+
+struct Kernel {
+    pso: Retained<Obj<dyn MTLComputePipelineState>>,
+    threads: [u32; 3],
+    reference: bool,
+}
+
+fn size([x, y, z]: [u32; 3]) -> MTLSize {
+    MTLSize {
+        width: x as usize,
+        height: y as usize,
+        depth: z as usize,
+    }
+}
+
+fn rid(id: MTLResourceID) -> u64 {
+    // MTLResourceID is the SDK's opaque single-u64 ABI value.
+    unsafe { std::mem::transmute(id) }
+}
+
+fn bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn read(buffer: &Obj<dyn MTLBuffer>) -> Vec<u32> {
+    assert_eq!(buffer.length() % 4, 0);
+    // Shared storage, CPU-owned again after the queue's completion event.
+    unsafe {
+        std::slice::from_raw_parts(
+            buffer.contents().cast::<u32>().as_ptr(),
+            buffer.length() / 4,
+        )
+        .to_vec()
+    }
+}
+
+impl Gpu {
+    fn new() -> Self {
+        let device = MTLCreateSystemDefaultDevice().expect("Metal 4 device required");
+        assert!(device.supportsFamily(MTLGPUFamily::Metal4));
+        eprintln!("native DXIL GPU tests on {}", device.name());
+        let compiler = PipelineCache::open(
+            &device,
+            &PipelineCacheConfig {
+                dir: None,
+                max_archives: 0,
+                flush_on_drop: false,
+            },
+        )
+        .unwrap();
+        Self { device, compiler }
+    }
+
+    fn pipeline(&self, lib: &Obj<dyn MTLLibrary>, reflection: &ShaderReflection) -> Kernel {
+        let StageInfo::Compute { threadgroup_size } = reflection.info else {
+            panic!("expected compute")
+        };
+        let pso = self
+            .compiler
+            .compute_pipeline_from_function(None, lib, &reflection.function_name)
+            .unwrap();
+        Kernel {
+            pso,
+            threads: threadgroup_size,
+            reference: false,
+        }
+    }
+
+    fn native(&self, t: &Translation) -> Kernel {
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
+        opts.setMathMode(MTLMathMode::Safe);
+        opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        let desc = MTL4LibraryDescriptor::new();
+        desc.setSource(Some(&NSString::from_str(&t.msl)));
+        desc.setOptions(Some(&opts));
+        let lib = self
+            .compiler
+            .compiler()
+            .newLibraryWithDescriptor_error(&desc)
+            .unwrap_or_else(|e| panic!("Metal compile of {} failed: {e}", t.source_entry));
+        self.pipeline(&lib, &t.reflection)
+    }
+
+    fn reference(&self, req: &CompileRequest<'_>) -> Kernel {
+        let mut signed = req.dxil.to_vec();
+        dxbc::sign_container(&mut signed).unwrap();
+        let shader = crate::compile_uncached(&CompileRequest {
+            dxil: &signed,
+            ..*req
+        })
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "native-dxil-reference-{}-{:032x}",
+            std::process::id(),
+            shader.key
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("reference.metallib");
+        std::fs::write(&file, &shader.metallib).unwrap();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
+        let lib = self.device.newLibraryWithURL_error(&url);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        Kernel {
+            reference: true,
+            ..self.pipeline(&lib.unwrap(), &shader.reflection)
+        }
+    }
+
+    fn kernels(&self, dxil: &[u8], rs: &RootSignature, reference: bool) -> Vec<Kernel> {
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(dxil, Some(rs), &opts);
+        let mut kernels = vec![self.native(&translate(&req).unwrap())];
+        if reference {
+            kernels.push(self.reference(&req));
+        }
+        kernels
+    }
+
+    fn buffer(&self, data: &[u8]) -> Buffer {
+        let b = self
+            .device
+            .newBufferWithLength_options(data.len(), MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        // The shared allocation has exactly data.len() writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), b.contents().cast().as_ptr(), data.len());
+        }
+        b
+    }
+
+    fn table(&self, slots: &[Slot]) -> Buffer {
+        self.buffer(&slots.iter().flat_map(|s| s.to_bytes()).collect::<Vec<_>>())
+    }
+
+    fn texture(
+        &self,
+        format: MTLPixelFormat,
+        w: usize,
+        h: usize,
+        usage: MTLTextureUsage,
+    ) -> Texture {
+        let desc = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format, w, h, false,
+            )
+        };
+        desc.setUsage(usage);
+        desc.setStorageMode(MTLStorageMode::Shared);
+        self.device.newTextureWithDescriptor(&desc).unwrap()
+    }
+
+    fn dispatch(
+        &self,
+        k: &Kernel,
+        root: &[u8],
+        buffers: &[&Buffer],
+        textures: &[&Texture],
+        groups: [u32; 3],
+    ) {
+        let d = &self.device;
+        let root = self.buffer(root);
+        let set = d
+            .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
+            .unwrap();
+        for b in std::iter::once(&root).chain(buffers.iter().copied()) {
+            set.addAllocation(Obj::from_ref(&**b));
+        }
+        for t in textures {
+            set.addAllocation(Obj::from_ref(&***t));
+        }
+        set.commit();
+        let q = d.newMTL4CommandQueue().unwrap();
+        q.addResidencySet(&set);
+        let allocator = d.newCommandAllocator().unwrap();
+        let cb = d.newCommandBuffer().unwrap();
+        cb.beginCommandBufferWithAllocator(&allocator);
+        let desc = MTL4ArgumentTableDescriptor::new();
+        desc.setMaxBufferBindCount(3);
+        let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
+        // Slot 2 is in range. The root and all indirect allocations stay
+        // resident and alive until the shared event signals completion.
+        unsafe {
+            args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
+        }
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&k.pso);
+        enc.setArgumentTable(Some(&args));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
+        enc.endEncoding();
+        cb.endCommandBuffer();
+        let done = d.newSharedEvent().unwrap();
+        let mut pointer = NonNull::from(&*cb);
+        unsafe {
+            q.commit_count(NonNull::from(&mut pointer), 1);
+        }
+        q.signalEvent_value(Obj::from_ref(&*done), 1);
+        assert!(
+            done.waitUntilSignaledValue_timeoutMS(1, 30_000),
+            "GPU timed out"
+        );
+    }
+}
+
+fn region(w: usize, h: usize) -> MTLRegion {
+    MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width: w,
+            height: h,
+            depth: 1,
+        },
+    }
+}
+
+fn upload(texture: &Texture, data: &[u32]) {
+    assert_eq!(texture.width() * texture.height() * 4, data.len());
+    // All fixture textures are tightly packed RGBA32 in shared storage.
+    unsafe {
+        texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            region(texture.width(), texture.height()),
+            0,
+            NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
+            texture.width() * 16,
+        );
+    }
+}
+
+fn samplers(g: &Gpu, reference: bool) {
+    let pixels = [
+        [1., 0., 0., 1.],
+        [0., 2., 0., 1.],
+        [0., 0., 3., 1.],
+        [4., 4., 4., 1.],
+    ]
+    .map(|v| v.map(f32::to_bits));
+    let tex = g.texture(
+        MTLPixelFormat::RGBA32Float,
+        4,
+        1,
+        MTLTextureUsage::ShaderRead,
+    );
+    upload(&tex, pixels.as_flattened());
+    let srv = g.table(&[Slot::texture(rid(tex.gpuResourceID()), 0., 0)]);
+    let make = |mode| {
+        let desc = MTLSamplerDescriptor::new();
+        desc.setSAddressMode(mode);
+        desc.setSupportArgumentBuffers(true);
+        g.device.newSamplerStateWithDescriptor(&desc).unwrap()
+    };
+    let mirror = make(MTLSamplerAddressMode::MirrorRepeat);
+    let clamp = make(MTLSamplerAddressMode::ClampToEdge);
+    let mut expected = vec![];
+    for lane in 0..16 {
+        let u = -1.0 + (lane as f32 + 0.5) * 3.0 / 16.0;
+        let t = u.rem_euclid(2.);
+        for x in [t.min(2. - t), u.clamp(0., 1.)] {
+            expected.extend(pixels[((x * 4.) as usize).min(3)]);
+        }
+    }
+    for statics in [false, true] {
+        let rs = sampler_root(statics);
+        let l = rs.layout();
+        for k in g.kernels(SAMPLERS, &rs, reference) {
+            for reversed in [false, true] {
+                let mut slots = [
+                    Slot::sampler(rid(mirror.gpuResourceID()), 0.),
+                    Slot::sampler(rid(clamp.gpuResourceID()), 0.),
+                ];
+                if statics != reversed {
+                    slots.reverse();
+                }
+                let smp = g.table(&slots);
+                let out = g.buffer(&[0xcd; 16 * 2 * 16 + 16]);
+                let mut root = l.new_argument_buffer();
+                root.set_descriptor_table(l, 0, srv.gpuAddress());
+                root.set_root_descriptor(l, 1, out.gpuAddress());
+                if statics {
+                    root.set_static_sampler_table(l, smp.gpuAddress());
+                } else {
+                    root.set_descriptor_table(l, 2, smp.gpuAddress());
+                }
+                g.dispatch(&k, &root.bytes, &[&srv, &smp, &out], &[&tex], [1, 1, 1]);
+                let words = read(&out);
+                assert_eq!(&words[128..], &[0xcdcdcdcd; 4]);
+                let mismatches = words[..128]
+                    .chunks_exact(4)
+                    .zip(expected.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert_eq!(
+                    mismatches,
+                    if reversed { 16 } else { 0 },
+                    "statics={statics}, reversed={reversed}"
+                );
+            }
+        }
+    }
+}
+
+fn control(g: &Gpu, reference: bool) {
+    let rs = control_root();
+    let l = rs.layout();
+    let data: Vec<_> = (0..16u32)
+        .flat_map(|i| [0x80000000 + i, 0xfedcba98 - i * 123])
+        .collect();
+    let src = g.buffer(&bytes(&data));
+    for k in g.kernels(CONTROL, &rs, reference) {
+        for rounds in [0, 5] {
+            let out = g.buffer(&[0xcd; 16 * 16 + 16]);
+            let mut slots = [Slot::NULL; 5];
+            slots[3] = Slot::buffer(src.gpuAddress(), src.length() as u64);
+            slots[4] = Slot::buffer(out.gpuAddress(), out.length() as u64);
+            let table = g.table(&slots);
+            let mut root = l.new_argument_buffer();
+            let salt = 0xbaadf00du32;
+            root.set_constants(l, 0, 0, &[13, rounds, salt]);
+            root.set_descriptor_table(l, 1, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&src, &out, &table], &[], [2, 1, 1]);
+            let mut expected = vec![0xcdcdcdcd; 16 * 4 + 4];
+            for lane in 0..13 {
+                let (mut a, mut b, mut acc) = (data[2 * lane], data[2 * lane + 1], salt);
+                for n in 0..rounds + (lane as u32 & 1) {
+                    acc = acc.wrapping_mul(33) ^ a.wrapping_add(n);
+                    std::mem::swap(&mut a, &mut b);
+                }
+                expected[4 * lane..4 * lane + 3].copy_from_slice(&[a, b, acc]);
+            }
+            assert_eq!(
+                read(&out),
+                expected,
+                "loop with {rounds} rounds, including untouched words and tail"
+            );
+        }
+    }
+}
+
+fn run(reference: bool) {
+    let g = Gpu::new();
+    samplers(&g, reference);
+    control(&g, reference);
+    texels(&g, reference);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_native() {
+    run(false)
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn dispatch_against_reference() {
+    run(true)
+}
+
+fn read_texture(t: &Texture) -> Vec<u32> {
+    let mut data = vec![0; t.width() * t.height() * 4];
+    // Shared RGBA32 storage, after the completion event.
+    unsafe {
+        t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::new(data.as_mut_ptr().cast()).unwrap(),
+            t.width() * 16,
+            region(t.width(), t.height()),
+            0,
+        );
+    }
+    data
+}
+
+fn texels(g: &Gpu, reference: bool) {
+    let rs = texel_root();
+    let l = rs.layout();
+    let src = g.texture(
+        MTLPixelFormat::RGBA32Sint,
+        5,
+        3,
+        MTLTextureUsage::ShaderRead,
+    );
+    let dst = g.texture(
+        MTLPixelFormat::RGBA32Sint,
+        7,
+        3,
+        MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+    );
+    let data: Vec<_> = (0..15u32)
+        .map(|i| {
+            [
+                i.wrapping_mul(0x93c74051),
+                i.wrapping_sub(11),
+                8u32.wrapping_sub(i),
+                i * 123,
+            ]
+        })
+        .collect();
+    upload(&src, data.as_flattened());
+    let n = 8 * 4 * 8;
+    for k in g.kernels(TEXELS, &rs, reference) {
+        for null in [false, true] {
+            upload(&dst, &[0xcdcdcdcd; 7 * 3 * 4]);
+            let out = g.buffer(&bytes(&vec![0xcdcdcdcd; n + 4]));
+            let slots = [
+                if null {
+                    Slot::NULL
+                } else {
+                    Slot::texture(rid(src.gpuResourceID()), 0., 0)
+                },
+                Slot::texture(rid(dst.gpuResourceID()), 0., 0),
+                Slot::buffer(out.gpuAddress(), (n * 4) as u64),
+            ];
+            let table = g.table(&slots);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&table, &out], &[&src, &dst], [2, 2, 1]);
+            let mut image = vec![];
+            let mut echo = vec![];
+            for y in 0..4 {
+                for x in 0..8 {
+                    let [a, b, c, d] = if !null && (1..=5).contains(&x) && y < 2 {
+                        data[(y + 1) * 5 + x - 1]
+                    } else {
+                        [0; 4]
+                    };
+                    let hi = if a == 0 {
+                        u32::MAX
+                    } else {
+                        31 - a.leading_zeros()
+                    };
+                    let lo = if a == 0 { u32::MAX } else { a.trailing_zeros() };
+                    let mask = a.reverse_bits() ^ hi.wrapping_mul(257) ^ lo;
+                    let rgba = [(b as i32).min(c as i32) as u32, mask, a.count_ones(), d];
+                    if x < 7 && y < 3 {
+                        image.extend(rgba);
+                        echo.extend(rgba);
+                    } else {
+                        echo.extend([0; 4]);
+                    }
+                    echo.extend([
+                        if null { 0 } else { 5 | 3 << 16 },
+                        u32::from(!null),
+                        7 | 3 << 16,
+                        (n * 4) as u32,
+                    ]);
+                }
+            }
+            echo.extend([0xcdcdcdcd; 4]);
+            assert_eq!(read_texture(&dst), image, "signed texels, null={null}");
+            let actual = read(&out);
+            if k.reference && null && actual.get(4..6) == Some(&[65537, 1]) {
+                // D3D11.3 §22.4.14 requires all zero dimensions on an
+                // unbound texture. The reference can expose a 1x1 dummy
+                // instead. Diagnose just that exact discrepancy. Still
+                // compare every lane and guard. Native must always give zero.
+                eprintln!("reference divergence: null SRV reports 1x1, one mip");
+                for lane in echo[..n].chunks_exact_mut(8) {
+                    lane[4..6].copy_from_slice(&[65537, 1]);
+                }
+            }
+            assert_eq!(
+                actual, echo,
+                "UAV read after write, dimensions, null={null}"
+            );
+        }
+    }
+}
