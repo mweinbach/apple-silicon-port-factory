@@ -252,7 +252,8 @@ fn compile(
         || stage == ShaderStage::Geometry
         || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
     {
-        return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
+        let mode = helper.map_or(geometry::Mode::Entry, geometry::Mode::Helper);
+        return geometry::translate(req, &ir, stage, function_name, mode, plan, optimizations);
     }
     let routed = (stage == ShaderStage::Fragment
         && opts.geometry_tessellation_emulation

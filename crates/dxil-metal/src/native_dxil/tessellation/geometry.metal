@@ -10,5 +10,5 @@ void PF_GEOMETRY(object_data const PFTessPayload& payload [[payload]],
     PFRegisters input[3];
     for (uint i = 0; i < min(payload.pattern.topology, 3u); ++i)
         input[i] = PF_DOMAIN(root, pf_resources, pf_samplers, payload, p.v[i]);
-    pf_run_geometry(root, &input[0], payload.patchID, invocation % payload.instances, output);
+    pf_run_geometry(PF_ARGS, &input[0], payload.patchID, invocation % payload.instances, output);
 }
