@@ -4,7 +4,7 @@
 //! See texture/README.md for the logical 1D and physical Metal view contract.
 use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
-    emit::{buffer, table, value},
+    emit::{bound_buffer, table, value},
     invalid,
     ir::*,
     unsupported,
@@ -336,30 +336,28 @@ pub(super) fn verify(
 }
 
 pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
+    table(r, &descriptor_type(r, false)?)
+}
+
+pub(super) fn descriptor_type(r: &ResourceAccess, read_write: bool) -> Result<String> {
     if r.comparison {
-        return explicit::depth_descriptor(r);
+        return explicit::depth_type(r);
     }
-    let access = if r.sampled {
-        "sample"
-    } else if r.write && (r.texel_load || r.atomic) {
+    let access = if read_write || r.write && (r.texel_load || r.atomic) {
         "read_write"
+    } else if r.sampled {
+        "sample"
     } else if r.write {
         "write"
     } else {
         "read"
     };
-    descriptor_mode(r, access)
+    let (_, component) = component(r.kind)?;
+    Ok(format!("PFTexture<{}<{component}, access::{access}>>", shape(r.kind)?.metal))
 }
 
-fn descriptor_mode(r: &ResourceAccess, access: &str) -> Result<String> {
-    let (_, component) = component(r.kind)?;
-    table(
-        r,
-        &format!(
-            "PFTexture<{}<{component}, access::{access}>>",
-            shape(r.kind)?.metal
-        ),
-    )
+fn sampler(plan: &Plan, r: &ResourceAccess) -> Result<String> {
+    if plan.ordered.typed(r) { plan.ordered.slot(r) } else { table(r, "PFSampler") }
 }
 
 pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) -> Result<()> {
@@ -373,7 +371,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let srv = r.class == Class::Srv;
     writeln!(s, "  {{ // {} dx.op {op}", i.loc).unwrap();
     if op == 72 && matches!(r.kind, Kind::Raw | Kind::Structured { .. }) {
-        buffer(s, r)?;
+        bound_buffer(s, plan, r)?;
         let stride = match r.kind {
             Kind::Structured { stride } => stride,
             _ => 1,
@@ -394,10 +392,10 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         "float4"
     };
     let read_write = r.needs_texture_read_write(&plan.access);
-    let slot = if read_write {
-        descriptor_mode(r, "read_write")?
+    let slot = if plan.ordered.typed(r) {
+        plan.ordered.slot(r)?
     } else {
-        descriptor(r)?
+        table(r, &descriptor_type(r, read_write)?)?
     };
     writeln!(s, "    constant auto& t = {slot};").unwrap();
     if let Some(id) = i.result {
@@ -415,7 +413,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             writeln!(
                 s,
                 "      constant auto& smp = {};",
-                table(resource(1), "PFSampler")?
+                sampler(plan, resource(1))?
             )
             .unwrap();
             let mut args = dim.sample_coords(ir, &a[2..6])?;

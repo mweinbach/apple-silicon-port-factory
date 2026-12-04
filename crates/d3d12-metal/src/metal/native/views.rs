@@ -51,6 +51,8 @@ pub(super) enum View {
         ty: Texture,
         dxgi: u32,
         depth: bool,
+        readable: bool,
+        whole_2d: bool,
         mips: (u32, u32),
         slices: (u32, u32),
         atomic: Option<Box<AtomicView>>,
@@ -259,6 +261,13 @@ pub(in crate::metal) fn note_texture(
             ty,
             dxgi,
             depth,
+            readable: t.usage().contains(Usage::ShaderRead),
+            whole_2d: r.desc.Format == dxgi
+                && t.pixelFormat() == fmt
+                && t.textureType() == Texture::Type2D
+                && t.mipmapLevelCount() == 1
+                && mips == (0, 1)
+                && slices == (0, 1),
             mips,
             slices,
             atomic,

@@ -183,7 +183,9 @@ fn compile_pair(
     let mut contract = None;
     let (vs, ps) = pipeline
         .compile_graphics(recipe_key, &vs, ps.as_ref(), || {
-            contract = Some(native::inspect(d, blend)?);
+            let checked = native::inspect(d, blend)?;
+            checked.check_device()?;
+            contract = Some(checked);
             Ok(())
         })
         .map_err(|e| format!("graphics recipe {recipe_key:032x}: {e}"))?;

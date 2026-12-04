@@ -24,7 +24,8 @@ const EXTENDED_DRAW: u64 = 1 << 38;
 pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
     match kind {
         ProgramKind::Vertex => VIEWPORT_OR_LAYER | UAV_ALL_STAGES | EXTENDED_DRAW,
-        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES | TILED_RESOURCES,
+        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES | TILED_RESOURCES
+            | super::raster_order::SHADER_FLAG,
         _ => 0,
     }
 }

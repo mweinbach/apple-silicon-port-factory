@@ -379,6 +379,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("zero_bias", a.zero_bias)
                 .bool("counter", a.counter)
                 .bool("globally_coherent", a.globally_coherent)
+                .bool("raster_ordered", a.raster_ordered)
                 .val("location", loc)
                 .build()
         })),
@@ -559,6 +560,7 @@ mod tests {
             zero_bias: false,
             counter: false,
             globally_coherent: false,
+            raster_ordered: false,
         }]);
         let report = bindings(&plan);
         let access = &report.as_array().unwrap()[0];

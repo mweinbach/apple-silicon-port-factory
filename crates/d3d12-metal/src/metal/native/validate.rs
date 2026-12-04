@@ -11,7 +11,7 @@ use crate::{
     rt::accel,
 };
 use dxil_metal::{
-    native_dxil::{ResourceAccess, ResourceKind as Kind},
+    native_dxil::{Binding, ResourceAccess, ResourceKind as Kind},
     runtime::DescriptorTableEntry as Slot,
     DescriptorRangeType as Class,
 };
@@ -42,10 +42,17 @@ impl Check {
     fn admit(&self, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
         match self.source {
             Source::Root(va) => self.root(va, live, keep, aliases),
-            Source::Static(slot) => self.descriptor(slot, live, keep, aliases),
+            Source::Static(slot) => self.descriptor(slot, self.access.binding, live, keep, aliases),
             Source::Table { heap, table } => {
                 for (index, slot) in live.slots(heap, table, &self.access, keep)? {
-                    self.descriptor(slot, live, keep, aliases).map_err(|e| {
+                    // Two overlapping DXIL selections can reach one field.
+                    // Compare the actual argument, including its element.
+                    let binding = match self.access.binding {
+                        Binding::Table { offset, .. } => Binding::Table { offset, index },
+                        Binding::Heap { .. } => Binding::Heap { index },
+                        _ => return Err("invalid table binding".into()),
+                    };
+                    self.descriptor(slot, binding, live, keep, aliases).map_err(|e| {
                         format!("heap {heap:#x} table {table:#x} slot {index}: {e}")
                     })?;
                 }
@@ -60,7 +67,13 @@ impl Check {
             .is_some_and(|stage| self.access.uses_atomic_buffer_words(stage, slot))
     }
 
-    fn buffer_mode(&self, words: bool, texture: u64) -> Result<Mode, String> {
+    fn buffer_mode(&self, words: bool, texture: u64, binding: Binding) -> Result<Mode, String> {
+        if self.access.raster_ordered {
+            if words || texture != 0 {
+                return Err("ordered buffers require plain device word accesses".into());
+            }
+            return Ok(Mode::Ordered(binding));
+        }
         if self.access.atomic && !words {
             return Err("unproved device word access for buffer atomic".into());
         }
@@ -100,13 +113,14 @@ impl Check {
         } else {
             allocation_end
         };
-        aliases.buffer(va, end, self.buffer_mode(self.words(None), 0)?);
+        aliases.buffer(va, end, self.buffer_mode(self.words(None), 0, self.access.binding)?);
         Ok(())
     }
 
     fn descriptor(
         &self,
         slot: Slot,
+        binding: Binding,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
@@ -174,6 +188,8 @@ impl Check {
                     ty,
                     dxgi,
                     depth,
+                    readable,
+                    whole_2d,
                     mips,
                     slices,
                     atomic,
@@ -200,7 +216,9 @@ impl Check {
                         .map_err(|e| e.to_string())?;
                 }
 
-                let mode = if a.atomic {
+                let mode = if a.raster_ordered {
+                    Mode::Ordered(binding)
+                } else if a.atomic {
                     Mode::AtomicTexture(slot.texture_view_id)
                 } else if a.class == Class::Uav {
                     Mode::TextureUav(slot.texture_view_id, self.stage)
@@ -209,6 +227,9 @@ impl Check {
                 };
                 aliases.texture(owner, *mips, *slices, mode);
 
+                if a.raster_ordered {
+                    return super::ordered::texture(a, *dxgi, *readable, *whole_2d);
+                }
                 return format(
                     a,
                     kind.texture_component().unwrap(),
@@ -219,7 +240,7 @@ impl Check {
             _ => return Err(format!("incompatible live view {view:?}")),
         };
         live.buffer_end(slot.gpu_va, bytes, Some(a.class), keep)?;
-        let mode = self.buffer_mode(words, slot.texture_view_id)?;
+        let mode = self.buffer_mode(words, slot.texture_view_id, binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         Ok(())
     }
@@ -247,7 +268,7 @@ fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Res
     Ok(())
 }
 
-fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(), String> {
+pub(super) fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(), String> {
     let info = format::info(dxgi);
     let compatible = match component {
         4 => info.num == Num::Sint,

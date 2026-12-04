@@ -99,6 +99,7 @@ pub(super) fn check_with(
     if let Some(m) = &ir.mesh {
         m.check_flow(ir, &plan.memory)?;
     }
+    plan.ordered = super::raster_order::Layout::check(ir, &plan.access)?;
     Ok(plan)
 }
 

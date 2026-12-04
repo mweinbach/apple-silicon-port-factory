@@ -15,6 +15,7 @@ pub(crate) mod mesh;
 mod memory;
 mod metadata;
 mod optimize;
+mod raster_order;
 pub mod ray;
 mod ray_query;
 mod request;
@@ -29,6 +30,8 @@ mod wave;
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use optimize::{Optimization, Passes};
+pub use raster_order::requires_raster_order;
+pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 pub use wave::ComputeWaveRequirement;
 

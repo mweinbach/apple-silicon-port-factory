@@ -326,6 +326,7 @@ pub(super) fn verify(
                         read: false,
                         write: false,
                         atomic: false,
+                        raster_ordered: basic & super::raster_order::ANNOTATION != 0,
                         globally_coherent: basic & (1 << 14) != 0,
                         counter: class == Class::Uav && basic & (1 << 15) != 0,
                         sampled: false,
@@ -343,7 +344,7 @@ pub(super) fn verify(
     Ok(())
 }
 
-fn fields<const N: usize>(ir: &Shader, id: Id, types: [Ty; N]) -> Result<[u32; N]> {
+pub(super) fn fields<const N: usize>(ir: &Shader, id: Id, types: [Ty; N]) -> Result<[u32; N]> {
     let mut out = [0; N];
     match &ir.value(id)?.data {
         Data::Zero => {}

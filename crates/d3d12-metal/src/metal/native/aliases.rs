@@ -2,12 +2,18 @@
 //! cannot tell when different registers end up naming the same storage.
 
 use super::record::Check;
-use dxil_metal::{native_dxil::ResourceKind, DescriptorRangeType as Class, ShaderStage};
+use dxil_metal::{
+    native_dxil::{Binding, ResourceKind},
+    DescriptorRangeType as Class, ShaderStage,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
     Read,
     Uav,
+    // Even if two writable arguments name the same Metal view, only
+    // repeated accesses through the very same argument may overlap.
+    Ordered(Binding),
     AtomicRead,
     AtomicUav,
     TextureUav(u64, ShaderStage),
@@ -41,13 +47,14 @@ impl Aliases {
         for c in group {
             let a = &c.access;
             if a.kind.texture_component().is_some() {
-                textures |= a.write;
+                textures |= a.write || a.raster_ordered;
             } else if a.class != Class::Sampler {
                 // Even ordinary raw and structured pointers must not alias
                 // an SRV or CBV with a write. Pure non-atomic raw/structured
                 // UAV groups use just one access mode and need no sort.
                 check_buffers |= a.class != Class::Uav
                     || a.atomic
+                    || a.raster_ordered
                     || matches!(a.kind, ResourceKind::TypedBuffer { .. });
                 buffer_write |= a.write;
             }

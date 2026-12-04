@@ -109,6 +109,7 @@ impl Limits {
 
 struct Stage<'a> {
     producer: ShaderProducer,
+    raster_ordered: bool,
     inputs: Vec<Param<'a>>,
     outputs: Vec<Param<'a>>,
 }
@@ -128,9 +129,22 @@ fn stage<'a>(bytes: &'a [u8], kind: ProgramKind, limits: &mut Limits) -> Result<
     if features.next().is_some_and(|p| p.data.len() != 8) || features.next().is_some() {
         return Err(format!("invalid {kind:?} feature flags"));
     }
-    if c.feature_flags() & (1 << 12) != 0 {
-        limits.decline("rasterizer ordered views require a separate binding contract");
-    }
+    let raster_ordered = if kind == ProgramKind::Pixel && producer == ShaderProducer::NativeDxil {
+        use dxil_metal::native_dxil::{requires_raster_order, Error};
+        match requires_raster_order(&c) {
+            Ok(ordered) => ordered,
+            Err(Error::Unsupported(reason)) => {
+                limits.decline(reason);
+                false
+            }
+            Err(Error::Invalid(reason)) => return Err(reason),
+        }
+    } else {
+        if c.feature_flags() & (1 << 12) != 0 {
+            limits.decline("raster order requires a DXIL pixel shader");
+        }
+        false
+    };
     let inputs =
         read_signature(&c, SignatureKind::Input).map_err(|e| format!("{kind:?} input: {e}"))?;
     let outputs =
@@ -164,7 +178,7 @@ fn stage<'a>(bytes: &'a [u8], kind: ProgramKind, limits: &mut Limits) -> Result<
             }
         }
     }
-    Ok(Stage { producer, inputs, outputs })
+    Ok(Stage { producer, raster_ordered, inputs, outputs })
 }
 
 fn validate_link(
@@ -351,6 +365,31 @@ pub(super) struct Contract {
     fragment: NativeFragment,
 }
 
+impl Contract {
+    pub(super) fn check_device(&self) -> Result<(), NativeGraphicsError> {
+        use objc2_metal::{MTLArgumentBuffersTier, MTLDevice};
+        if self.fragment.raster_ordered {
+            let d = crate::metal::device().ok_or_else(|| {
+                NativeGraphicsError::Invalid("no Metal device for raster order".into())
+            })?;
+            check_ordering_support(
+                d.supports_raster_order_groups(),
+                d.dev.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn check_ordering_support(groups: bool, tier2: bool) -> Result<(), NativeGraphicsError> {
+    if !groups || !tier2 {
+        return Err(NativeGraphicsError::Unsupported(
+            "native ordered views require Metal raster order groups and Tier 2 argument buffers".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn inspect(
     d: &GraphicsDesc<'_>,
     blend: &BlendState,
@@ -387,6 +426,11 @@ fn inspect_stages(
         limits.decline("mixed DXIL and DXBC stages");
     }
     validate_link(&vs.outputs, ps.as_ref().map_or(&[], |ps| ps.inputs.as_slice()), limits)?;
+    if ps.as_ref().is_some_and(|p| p.raster_ordered)
+        && (d.topology_type != 3 || vs.outputs.iter().any(array_index))
+    {
+        limits.decline("raster order requires triangles without layer or viewport routing");
+    }
     let fragment = NativeFragment::new(
         ps.as_ref(),
         &d.blend,
@@ -397,6 +441,11 @@ fn inspect_stages(
         limits,
     )?;
     Ok(Contract { producer: vs.producer, inputs, fragment })
+}
+
+fn ordered_bindings(shader: &CompiledShader) -> bool {
+    matches!(&shader.native_bindings, Some(dxil_metal::native::NativeBindings::Dxil(rows))
+        if rows.iter().any(|r| r.raster_ordered))
 }
 
 fn check_stage(
@@ -435,6 +484,9 @@ fn check_stage(
             "unexpected MSC reflection or function constants for native {stage:?}"
         ));
     }
+    if stage != ShaderStage::Fragment && ordered_bindings(shader) {
+        return Err(format!("raster-ordered bindings on {stage:?}"));
+    }
     Ok(())
 }
 
@@ -454,6 +506,9 @@ pub(super) fn validate(
     }
     if d.depth_stencil.depth_bounds {
         return Err("unsupported depth bounds".into());
+    }
+    if contract.fragment.raster_ordered && d.raster.fill != objc2_metal::MTLTriangleFillMode::Fill {
+        return Err("raster order requires filled triangles".into());
     }
     check_stage(vs, ShaderStage::Vertex, contract.producer)?;
     let StageInfo::Vertex { needs_draw_params: false, inputs, .. } = &vs.reflection.info else {

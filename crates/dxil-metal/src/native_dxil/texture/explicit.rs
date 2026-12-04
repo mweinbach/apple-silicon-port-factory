@@ -148,13 +148,13 @@ pub(in crate::native_dxil) fn check_sampling(
     Ok(())
 }
 
-pub(super) fn depth_descriptor(r: &ResourceAccess) -> Result<String> {
+pub(super) fn depth_type(r: &ResourceAccess) -> Result<String> {
     let ty = match r.kind {
         Kind::Texture2d { component: 9 } => "depth2d",
         Kind::Texture2dArray { component: 9 } => "depth2d_array",
         _ => return Err(unsupported("comparison view dimension or type")),
     };
-    table(r, &format!("PFTexture<{ty}<float, access::sample>>"))
+    Ok(format!("PFTexture<{ty}<float, access::sample>>"))
 }
 
 pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) -> Result<()> {
@@ -165,7 +165,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     writeln!(
         s,
         "      constant auto& smp = {};",
-        table(smp, "PFSampler")?
+        sampler(plan, smp)?
     )
     .unwrap();
     let dim = shape(r.kind)?;

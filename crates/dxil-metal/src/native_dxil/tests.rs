@@ -8,6 +8,7 @@ use crate::{
 mod atomics;
 mod convergence;
 mod corpus;
+mod raster_order;
 mod selections;
 mod texture1d;
 mod uav;

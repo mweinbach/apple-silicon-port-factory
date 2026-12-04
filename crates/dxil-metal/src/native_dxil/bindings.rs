@@ -100,6 +100,7 @@ pub(super) struct Resource {
     pub upper: Option<u32>,
     pub kind: ResourceKind,
     pub comparison_sampler: bool,
+    pub raster_ordered: bool,
     pub globally_coherent: bool,
     pub counter: bool,
     pub name: String,
@@ -164,6 +165,9 @@ pub struct ResourceAccess {
     /// Includes a read-modify-write. Check the actual format and capabilities
     /// of the backing memory path (buffer words or a Metal texture).
     pub atomic: bool,
+    /// All such UAVs share Metal raster order group zero. Requires a supported
+    /// fragment pipeline and the typed argument-buffer path, even on cache hits.
+    pub raster_ordered: bool,
     /// Device-coherent UAV memory. This changes visibility independently
     /// of the synchronization scope of each source barrier.
     pub globally_coherent: bool,
@@ -192,6 +196,11 @@ impl ResourceAccess {
     pub fn needs_texture_read_write(&self, stage: &[Self]) -> bool {
         if self.class != Class::Uav {
             return false;
+        }
+        // Every selection of an ordered texture uses the same read_write
+        // field, even when one handle only reads and another only writes.
+        if self.raster_ordered {
+            return self.kind.texture_component().is_some();
         }
         if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
             // An interlocked handle always uses device words. Every other
@@ -230,6 +239,7 @@ impl ResourceAccess {
             read: false,
             write: false,
             atomic: false,
+            raster_ordered: r.raster_ordered,
             globally_coherent: r.globally_coherent,
             counter: r.counter,
             sampled: false,
@@ -378,6 +388,7 @@ impl ResourceAccess {
 
 pub(super) struct Plan {
     pub memory: super::memory::Layout,
+    pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
     /// SSA handle to access record. Different selections of a declaration
     /// may have distinct records. Direct heaps have no declaration.
@@ -401,6 +412,7 @@ impl Plan {
     ) -> Result<Self> {
         let mut plan = Self {
             memory: Default::default(),
+            ordered: Default::default(),
             access: vec![],
             handles: BTreeMap::new(),
             selections: arrays::Selections::new(rs),

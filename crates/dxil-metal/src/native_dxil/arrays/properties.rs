@@ -1,6 +1,7 @@
 //! DXIL 1.6 ResourceProperties. A declared handle must agree with metadata.
 //! A direct handle has no declaration, so its checked annotation is the type.
 use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
+use super::super::raster_order::ANNOTATION;
 
 // Bit 15 denotes comparison only on sampler annotations.
 pub(super) const COMPARISON: u32 = 1 << 15;
@@ -38,7 +39,7 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
     // widen accesses. All other bits (including coherency and counters) matter.
     let expected = r.kind.dxil()
         | if r.class == Class::Uav {
-            1 << 12
+            (1 << 12) | if r.raster_ordered { ANNOTATION } else { 0 }
         } else if r.kind == Kind::Sampler && r.comparison {
             COMPARISON
         } else {
@@ -82,8 +83,8 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         }
         return Ok((Class::Sampler, Kind::Sampler));
     }
-    if basic & (1 << 13) != 0 {
-        return Err(unsupported("rasterizer-ordered UAV requires raster ordering"));
+    if basic & ANNOTATION != 0 && basic & (1 << 12) == 0 {
+        return Err(invalid("raster order on a non-UAV heap handle"));
     }
     if basic & (1 << 16) != 0 {
         return Err(unsupported("reorder-coherent direct heap annotation"));

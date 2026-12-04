@@ -245,6 +245,7 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             zero_bias: false,
             counter: false,
             globally_coherent: false,
+            raster_ordered: false,
             sampled: true,
             texel_load: false,
         }]));

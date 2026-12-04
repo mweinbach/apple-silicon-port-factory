@@ -11,6 +11,8 @@ mod exports;
 mod layered;
 #[path = "native_graphics/legacy.rs"]
 mod legacy;
+#[path = "native_graphics/ordered.rs"]
+mod ordered;
 
 use draw::*;
 use std::{path::Path, process::Command, sync::Arc};
@@ -390,6 +392,7 @@ fn mixed(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
 
 fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
     match mode {
+        "ordered" => ordered::run(replay),
         "authored" => {
             exercise(&desc(vs, ps), ShaderProducer::NativeDxil, Vertices::Linked);
             archive_round_trip(dir, &desc(vs, ps));
@@ -445,9 +448,9 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
         assert_eq!(stats.compiles, 0);
         assert!(stats.disk_hits >= 2);
         assert_no_converters();
-    } else if matches!(mode, "native" | "mixed" | "selected") {
+    } else if matches!(mode, "native" | "ordered" | "mixed" | "selected") {
         std::fs::write(dir.join("namespace"), pipeline.converter_fingerprint()).unwrap();
-        if mode == "native" {
+        if matches!(mode, "native" | "ordered") {
             assert_no_converters();
         }
     }

@@ -97,6 +97,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         write: b.write,
         atomic: false,
         globally_coherent: false,
+        raster_ordered: false,
         counter: false,
         sampled: false,
         texel_load: b.read,
@@ -219,6 +220,9 @@ impl Arguments<'_> {
     ) -> Result<Option<Source>, String> {
         if a.counter || a.globally_coherent {
             return Err("native counter or device-coherent UAV checks unavailable".into());
+        }
+        if a.raster_ordered && (stage != ShaderStage::Fragment || a.class != Class::Uav || a.atomic) {
+            return Err("invalid raster-ordered fragment binding".into());
         }
         let layout = self.rs.layout();
         // Match the original base against one logical range. For an

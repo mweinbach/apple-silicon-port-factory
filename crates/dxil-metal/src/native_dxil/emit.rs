@@ -202,7 +202,33 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
     })
 }
 
+pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
+    if !plan.ordered.typed(r) {
+        return buffer(s, r);
+    }
+    match r.binding {
+        Binding::Constants { offset, words } => {
+            writeln!(s, "    constant uint* p = pf_ordered_root->b{offset};\n    ulong size = {}ul;", u64::from(words) * 4).unwrap();
+        }
+        Binding::Root { offset } => {
+            let size = match r.kind {
+                Kind::ConstantBuffer { bytes } => format!("{bytes}ul"),
+                _ => "~0ul".into(),
+            };
+            writeln!(s, "    device uint* p = pf_ordered_root->b{offset};\n    ulong size = {size};").unwrap();
+        }
+        _ => {
+            let slot = plan.ordered.slot(r)?;
+            writeln!(s, "    constant auto& slot = {slot};\n    device uint* p = slot.data;\n    ulong size = uint(slot.meta);").unwrap();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
+    if r.raster_ordered {
+        return Err(invalid("ordered buffer requires the typed fragment argument"));
+    }
     match r.binding {
         Binding::Constants { offset, words } => {
             writeln!(
@@ -373,7 +399,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         } => {
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
-            buffer(s, r)?;
+            bound_buffer(s, plan, r)?;
             let prefix = if super::memory::atomic::may_alias(&plan.access, r) {
                 "pf_atomic"
             } else {
