@@ -5029,7 +5029,6 @@ mod tests {
         ("PF_MEASURE_TEST", TestChild, &["d3d12-replay"]),
         ("PORT_COVERAGE_SETUP_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_COVERAGE_TEST_CHILD", TestChild, &["d3d12-metal"]),
-        ("PORT_COVERAGE_CLI_TEST", TestChild, &["d3d12-metal"]),
         ("PORT_DXR_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_SM13_TEST_BASE", TestChild, &["d3d12-metal"]),
         ("PORT_SM13_TEST_PHASE", TestChild, &["d3d12-metal"]),
