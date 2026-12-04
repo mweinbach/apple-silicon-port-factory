@@ -658,7 +658,7 @@ pub(super) fn check_profile(
     super::unsigned64::check_profile(ir, c, flags)?;
     super::arrays::check_profile(ir, profile, c, flags)?;
     super::wave::check_module(ir, c, module)?;
-    super::ray_query::check_profile(ir, profile, c)?;
+    super::ray_query::check_profile(ir, profile, c, flags)?;
     if profile.minor < 8 {
         if let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
             matches!(

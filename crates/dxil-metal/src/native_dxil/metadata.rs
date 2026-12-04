@@ -295,7 +295,10 @@ impl<'a> Metadata<'a> {
                 | super::graphics::shader_flags(profile.kind)
                 | super::tessellation::shader_flags(profile.kind)
                 | super::mesh::shader_flags(profile.kind);
-            if profile.minor >= 5 && super::ray_query::has_scene(ir) {
+            // A direct heap scene has no metadata declaration. Its actual
+            // TraceRayInline and checked annotation are required after decode.
+            let resource_heap = profile.minor >= 6 && flags & (1 << 30) != 0;
+            if profile.minor >= 5 && (super::ray_query::has_scene(ir) || resource_heap) {
                 known |= 1 << 25; // RaytracingTier1_1
             }
             if flags & !known != 0 {
@@ -376,7 +379,10 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     };
     let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES
         | super::unsigned64::FEATURE;
-    if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
+    if c.program().is_some_and(|p| {
+        let resource_heap = p.minor >= 6 && c.feature_flags() & (1 << 25) != 0;
+        p.minor >= 5 && (super::ray_query::has_scene(ir) || resource_heap)
+    }) {
         known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
     }
     let extra = c.feature_flags() & !known;
