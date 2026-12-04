@@ -11,6 +11,8 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 mod images;
 
+mod storage;
+
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;
 
