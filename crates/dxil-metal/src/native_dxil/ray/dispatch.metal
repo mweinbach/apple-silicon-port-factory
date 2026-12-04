@@ -49,7 +49,7 @@ inline void pf_fault(thread PFContext& ctx, uint reason) {
 // Local roots can change on the GPU after queue submission. Validate each
 // address before following it. The queue pins the directory and its owners.
 struct PFSlot { ulong address, view, meta; };
-inline bool pf_range(const device PFAdmission* a, ulong va, ulong bytes) {
+inline bool pf_range(const device PFAdmission* a, ulong va, ulong bytes, ulong permission) {
     if (!va || (va & 3ul) || !bytes) return false;
     uint lo = 0, hi = a->buffers;
     while (lo < hi) {
@@ -59,7 +59,8 @@ inline bool pf_range(const device PFAdmission* a, ulong va, ulong bytes) {
     }
     if (!lo) return false;
     PFPermit p = a->permits[lo - 1u];
-    return bytes <= p.bytes && va - p.address <= p.bytes - bytes;
+    return (p.tag & permission) == permission &&
+           bytes <= p.bytes && va - p.address <= p.bytes - bytes;
 }
 
 inline bool pf_slot_in_heap(thread PFContext& ctx, ulong table, ulong index) {
@@ -70,12 +71,13 @@ inline bool pf_slot_in_heap(thread PFContext& ctx, ulong table, ulong index) {
     return first < a->heapSlots && index < a->heapSlots - first;
 }
 
-inline bool pf_local_slot(thread PFContext& ctx, ulong table, ulong index, bool cbv, ulong tag) {
+inline bool pf_local_slot(thread PFContext& ctx, ulong table, ulong index, bool cbv,
+                          ulong tag, ulong permission) {
     const device PFAdmission* a = ctx.args->admission;
     if (!pf_slot_in_heap(ctx, table, index)) return false;
     PFSlot d = reinterpret_cast<constant PFSlot*>(table)[index];
     if (!(d.address | d.view | d.meta)) return true;
-    if (d.view || d.meta > 0xfffffffful || !pf_range(a, d.address, d.meta)) return false;
+    if (d.view || d.meta > 0xfffffffful || !pf_range(a, d.address, d.meta, permission)) return false;
     if (cbv) return !(d.address & 255ul) && d.meta <= 65536ul && !(d.meta & 255ul);
 
     // The 24-byte descriptor only gives a byte count. Match the exact view

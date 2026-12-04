@@ -9,6 +9,7 @@ cbuffer Globals : register(b0) {
 cbuffer Local : register(b1, space2) { uint tag; };
 cbuffer Extra : register(b3, space2) { uint bias; };
 StructuredBuffer<uint> weights : register(t4, space2);
+RWStructuredBuffer<uint> logWords : register(u5, space2);
 struct Payload { uint result; uint count; float t; uint aux; };
 struct Args { uint x; uint y; };
 struct Attr { uint key; float value; };
@@ -47,6 +48,9 @@ void Mix(inout Args a) {
     a.x = a.x * weights[0] + tag;
     a.y ^= DispatchRaysDimensions().y << 20;
 }
+
+[shader("callable")]
+void Store(inout Args a) { logWords[a.y] = a.x; }
 
 [shader("miss")]
 void Sky(inout Payload p) {
