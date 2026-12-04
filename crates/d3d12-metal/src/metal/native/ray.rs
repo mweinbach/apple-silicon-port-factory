@@ -110,11 +110,12 @@ pub(in crate::metal::native) fn admit_rays(
             a.permits = permits;
             a.buffers = buffers;
             a.views = views;
-            if let Some(h) = live.heaps.get(&check.heap) {
-                if h.kind == heap_kind::CBV_SRV_UAV {
-                    h.owner.pin(keep)?;
-                    a.heap_slots = h.count.into();
-                }
+        }
+        // Unbounded global ranges also need the physical end on the GPU.
+        if let Some(h) = live.heaps.get(&check.heap) {
+            if h.kind == heap_kind::CBV_SRV_UAV {
+                h.owner.pin(keep)?;
+                a.heap_slots = h.count.into();
             }
         }
         check.publish(a)?;

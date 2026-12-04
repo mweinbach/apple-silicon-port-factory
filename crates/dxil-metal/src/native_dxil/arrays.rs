@@ -117,6 +117,23 @@ impl Selections {
     }
 
     fn selection(&self, ir: &Shader, index: Id, nonuniform: Id) -> Result<Selection> {
+        self.index(ir, index, bit(ir, nonuniform, "nonUniformIndex")?)
+    }
+
+    /// The library importer converts element GEPs to absolute registers.
+    /// Without proving lane uniformity, conservatively allow divergence.
+    pub(super) fn library_index(
+        &mut self,
+        ir: &Shader,
+        access: &mut Vec<ResourceAccess>,
+        declaration: usize,
+        index: Id,
+    ) -> Result<usize> {
+        let selection = self.index(ir, index, matches!(ir.value(index)?.data, Data::Result))?;
+        self.declared(access, declaration, selection)
+    }
+
+    fn index(&self, ir: &Shader, index: Id, nonuniform: bool) -> Result<Selection> {
         ir.defined(index)?;
         let (value, bounds) = match ir.value(index)?.data {
             Data::Result => {
@@ -133,7 +150,7 @@ impl Selections {
             first: bounds.lo,
             last: bounds.hi,
             value,
-            nonuniform: bit(ir, nonuniform, "nonUniformIndex")?,
+            nonuniform,
         })
     }
 

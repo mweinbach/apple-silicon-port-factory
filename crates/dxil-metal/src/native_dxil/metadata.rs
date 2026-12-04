@@ -51,6 +51,10 @@ impl<'a> Metadata<'a> {
             .ok_or_else(|| invalid(format!("bad metadata reference {id}")))
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
     /// Libraries and multi-entry stages can have several operands on a named node.
     pub fn named_nodes(&self, name: &str) -> Result<Vec<u64>> {
         self.names

@@ -17,7 +17,7 @@ use std::cell::LazyCell;
 /// Exact linked dispatch lookup for a native or mixed namespace. The legacy
 /// reference namespace keeps its independent export and helper keys.
 pub fn ray_dispatch_key(recipe: u128, fingerprint: &str, base: &CompileOptions) -> u128 {
-    let mut k = KeyHasher::new("port-factory/ray-dispatch/v2");
+    let mut k = KeyHasher::new("port-factory/ray-dispatch/v3");
     k.u128(recipe)
         .bytes(fingerprint.as_bytes())
         .bytes(ray::ENTRY.as_bytes());

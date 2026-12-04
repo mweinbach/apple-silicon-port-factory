@@ -31,6 +31,11 @@ pub(super) struct Global {
 
 #[derive(Debug)]
 pub(super) enum Access {
+    /// Import only. An external library array uses logical descriptor
+    /// indices. Resolve its binding before checking ordinary byte addresses.
+    DescriptorIndex,
+    /// A checked library declaration and optional absolute register in SSA.
+    DescriptorLoad,
     Alloca {
         words: u32,
     },
@@ -294,6 +299,9 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
 pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
     let v = |n: usize| value(ir, i.args[n]);
     let expr = match op {
+        Access::DescriptorIndex | Access::DescriptorLoad => {
+            return Err(invalid("unresolved library descriptor access"));
+        }
         Access::Lifetime => return Ok(()),
         Access::Alloca { .. } => "0u".into(),
         Access::Bitcast => v(0)?,
