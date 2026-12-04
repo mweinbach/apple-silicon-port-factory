@@ -129,6 +129,14 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Extract(index) => {
+            if ir.ty(a[0])? == Ty::CompareExchange {
+                return match (index, ty) {
+                    (0, UINT) | (1, BOOL) => Ok(()),
+                    _ => Err(invalid(
+                        "cmpxchg extraction must be i32 field 0 or i1 field 1",
+                    )),
+                };
+            }
             if index >= 4 {
                 return Err(unsupported("resource residency status"));
             }
@@ -183,6 +191,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        78 | 79 => super::memory::atomic::verify(ir, plan, i, op, ty, signature)?,
         80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
         57 => {
             signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;

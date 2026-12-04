@@ -86,13 +86,16 @@ fn shape(types: &[Type], id: usize) -> Result<Ty> {
             _ => Ty::Other,
         });
     };
-    if !name.starts_with("dx.types.") {
-        return Ok(Ty::Other);
-    }
     let scalar = |i: usize| match types.get(i) {
         Some(Type::Plain(t)) => *t,
         _ => Ty::Other,
     };
+    if name.is_empty() && matches!(&fields[..], [a,b] if scalar(*a) == UINT && scalar(*b) == BOOL) {
+        return Ok(Ty::CompareExchange);
+    }
+    if !name.starts_with("dx.types.") {
+        return Ok(Ty::Other);
+    }
     let s: Vec<_> = fields.iter().copied().map(scalar).collect();
     let t = match (name.as_str(), s.as_slice()) {
         ("dx.types.Handle", [_]) if matches!(get(fields[0])?,Type::Pointer(p, 0) if scalar(*p)==BYTE) => {
@@ -306,7 +309,7 @@ impl Import {
                     (dest, Op::Cast(code))
                 }
             }
-            4 | 19 | 20 | 24 | 30 | 43 | 44 => {
+            4 | 19 | 20 | 24 | 30 | 38 | 43 | 44 | 46 => {
                 storage::instruction(&self.types, &self.ir, r.code, &mut p, &mut args)?
             }
             5 | 29 => {
@@ -595,7 +598,13 @@ pub(super) fn import(
     let ir = reader.read_void(module, function)?;
     if profile.minor < 8 {
         if let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
-            matches!(i.op, Op::Dx { opcode: 244..=246, .. })
+            matches!(
+                i.op,
+                Op::Dx {
+                    opcode: 244..=246,
+                    ..
+                }
+            )
         }) {
             return Err(invalid("extended barrier requires shader model 6.8").at(i.loc));
         }
