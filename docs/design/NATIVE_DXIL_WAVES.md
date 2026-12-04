@@ -1,6 +1,6 @@
 # Native DXIL waves
 
-The native compute importer accepts scalar, checked DXIL wave calls. Use
+The native importer accepts checked scalar wave calls in compute and pixel shaders. Use
 `native_dxil::translate` or the normal native compiler policy on the original
 container. The default producer and the cache format are unchanged.
 
@@ -18,8 +18,10 @@ D3D12 path checks new pipelines, archive hits and re-specializations. Missing
 container evidence conservatively requires 32. This check needs no converter.
 
 Metal supplies the lane and width. Collectives stay at their SSA instruction,
-including inside structured branches and loops. The generic block selector can
-split a group across iterations and is rejected. Optimizers must preserve these
+including inside structured branches and loops. A forward-only block selector
+visits each block once after all predecessors, which preserves the mask across
+switch fallthrough. A selector with a backward edge can split a group across
+iterations and is rejected. Optimizers must preserve these
 calls across mask changes. Entry wrappers append `wave::parameters(ir)` to an
 existing parameter list and use the shared checked body.
 
@@ -53,6 +55,50 @@ addition to `wave::parameters`. Verifiers call `wave::check_layout` after
 checking individual instructions. The layout check applies to lane-index
 implementations of neighbor reads too.
 
+### Atomic append and undefined inputs
+
+DXC sometimes leaves a phi input undefined on lanes that skip a reservation.
+A group shader may broadcast this phi immediately after reconvergence when
+the verifier proves the first active lane took the defining arm. It recognizes
+`WaveIsFirstLane` and an exclusive bit count compared with zero. It checks a
+single-entry arm, an unconditional join and every use of the phi. The emitter
+initializes the nonleader storage because Metal passes it by value. The
+contributing lane always overwrites that initializer. A later broadcast with
+a different mask or an ordinary use of the undefined input still fails.
+
+The append test compares the exact output multiset and guard words. Atomic
+reservation order between waves is intentionally unspecified.
+
+## Mesh and amplification integration
+
+The wave module accepts SM 6.5+ mesh and amplification profiles. This alone
+does not implement either stage. Their entry readers must call `wave::entry`,
+supply the actual `ir.threads` and run `wave::check_module`. Their wrappers
+supply `group`, append both compute and wave parameter strings, emit the ID
+mapping before any use of group-local coordinates and reuse the checked
+body. They must check `ComputeWaveRequirement` separately on each native
+stage, using the final render pipeline's `meshThreadExecutionWidth` and
+`objectThreadExecutionWidth` respectively. This includes cache hits. The
+group hook unit test checks only the shared contract. Stage support and draw
+validation depend on the corresponding wrapper.
+
+## Pixel helpers
+
+Pixel entries use native raster quads. Lane and width come from the Metal
+fragment invocation. The emitter queries helper state at the instruction,
+including after discard. It excludes helpers from default wave collectives,
+returns false for `WaveIsFirstLane` on helpers and keeps quad reads, votes,
+lane queries and `IsHelperLane` available to helpers. Other collective results
+on helpers are undefined in DXIL. The SM 6.7
+[include-helper attribute](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_7_Wave_Ops_Include_Helper_Lanes.html)
+declines because it requires helper lifetime through the last wave operation.
+Vertex waves and unsupported scalar widths also decline.
+
+The physical draw uses a triangle edge and interior discards. It checks
+neighbor IDs, helper votes, first-lane identity, ballot membership, count,
+prefix and sum, including untouched pixels. This exercises a single-sample
+render pass. No vertex wave or multisample coverage is claimed.
+
 ## Reproduction
 
 The authored HLSL next to each DXIL fixture records the DXC command. Run the
@@ -64,6 +110,7 @@ export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1
 export PORT_SHADER_CACHE="$PWD/target/wave-cache" PORT_SHADER_CACHE_FALLBACK=0
 export PORT_PSO_CACHE="$PWD/target/wave-pso"
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- native_dxil --test-threads=1
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- compile_waves_for_both_platforms --ignored --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- native_dxil::tests::gpu::waves --ignored --test-threads=1 --nocapture
 ```
 

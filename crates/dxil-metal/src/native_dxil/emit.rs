@@ -77,7 +77,7 @@ pub(super) enum ControlFlow {
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
-    super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
+    let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
     super::memory::declarations(s, ir, &plan.memory);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
@@ -91,6 +91,10 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
                 if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if leader_only.contains(&id) {
+                    // Only the elected lane contributes to the broadcast. Its
+                    // edge always overwrites this initializer before the call.
+                    writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
@@ -104,9 +108,6 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
         return Err(unsupported(
             "group synchronization requires structured control flow",
         ));
-    }
-    if flow == ControlFlow::BlockSelector {
-        wave::reject_selector(ir)?;
     }
     Ok(flow)
 }
