@@ -889,6 +889,50 @@ pub struct PipelineCache {
     xpc_retry_gate: RwLock<()>,
 }
 
+// Metal's descriptor serializer records file URLs. Load the *same* AIR bytes
+// from a file during an offline capture so metal-tt can resolve every library.
+pub fn export_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::var_os("PORT_METAL_PIPELINE_EXPORT")
+            .filter(|s| !s.is_empty() && crate::precompiled::active().is_none())
+            .map(PathBuf::from)
+    })
+    .as_deref()
+}
+
+/// During capture and in native releases the runtime uses the same file-backed
+/// Metal library. This keeps the utility function identities stable for archive lookup.
+pub fn utility_library_path() -> Option<PathBuf> {
+    let root = export_dir().or_else(|| {
+        let bundle = crate::precompiled::active()?;
+        bundle
+            .root
+            .join(crate::precompiled::NATIVE_ARCHIVE)
+            .is_file()
+            .then_some(bundle.root.as_path())
+    })?;
+    Some(root.join(crate::precompiled::utility_library(rtz_fp_conversion_enabled())))
+}
+
+pub fn library_from_file(device: &ProtocolObject<dyn MTLDevice>, file: &Path) -> Result<Library, Error> {
+    device
+        .newLibraryWithURL_error(&url(file))
+        .map_err(|e| ns_err(&format!("loading {}", file.display()), &e))
+}
+
+pub fn export_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    shader: &crate::CompiledShader,
+) -> Result<Option<Library>, Error> {
+    let Some(dir) = export_dir() else { return Ok(None) };
+    let file = dir.join(format!("{:032x}.metallib", shader.key));
+    crate::cache::write_atomic(&file, &shader.metallib)
+        .map_err(|e| Error::Io(format!("{}: {e}", file.display())))?;
+    let file = file.canonicalize().map_err(|e| Error::Io(e.to_string()))?;
+    library_from_file(device, &file).map(Some)
+}
+
 fn create_compiler_and_serializer(
     device: &ProtocolObject<dyn MTLDevice>,
     capture: bool,
@@ -899,7 +943,11 @@ fn create_compiler_and_serializer(
         let serializer = capture.then(|| {
             match guarded("newPipelineDataSetSerializerWithDescriptor", || {
                 let sd = MTL4PipelineDataSetSerializerDescriptor::new();
-                sd.setConfiguration(MTL4PipelineDataSetSerializerConfiguration::CaptureBinaries);
+                sd.setConfiguration(if export_dir().is_some() {
+                    MTL4PipelineDataSetSerializerConfiguration::CaptureDescriptors
+                } else {
+                    MTL4PipelineDataSetSerializerConfiguration::CaptureBinaries
+                });
                 device.newPipelineDataSetSerializerWithDescriptor(&sd)
             }) {
                 Ok(s) => Some(s),
@@ -982,29 +1030,8 @@ fn guarded<R>(what: &str, f: impl FnOnce() -> R) -> Result<R, Error> {
     })
 }
 
-/// Structural check of a serialized `MTL4Archive`: a fat container with magic `cbfebabe`, then a
-/// big-endian `u32` arch count, then `{cputype, cpusubtype, offset, size, align}` entries. Every
-/// slice must lie inside the file. This was observed on macOS 27 / AGX G15X. It catches junk
-/// and truncated files, which Metal itself does not survive.
 fn check_archive_file(p: &Path) -> Result<(), Error> {
-    let bad = |why: &str| Error::Io(format!("{}: not an MTL4 archive ({why})", p.display()));
-    let b = std::fs::read(p).map_err(|e| Error::Io(format!("{}: {e}", p.display())))?;
-    let be = |o: usize| b.get(o..o + 4).map(|s| u32::from_be_bytes(s.try_into().unwrap()));
-    if be(0) != Some(0xcbfe_babe) {
-        return Err(bad("magic"));
-    }
-    let n = be(4).ok_or_else(|| bad("header"))? as usize;
-    if n == 0 || n > 64 {
-        return Err(bad("arch count"));
-    }
-    for i in 0..n {
-        let e = 8 + i * 20;
-        let (off, size) = (be(e + 8).ok_or_else(|| bad("arch table"))?, be(e + 12).ok_or_else(|| bad("arch table"))?);
-        if off as u64 + size as u64 > b.len() as u64 {
-            return Err(bad("truncated"));
-        }
-    }
-    Ok(())
+    crate::precompiled::check_archive_file(p).map_err(|e| Error::Io(e.to_string()))
 }
 
 fn url(p: &Path) -> Retained<NSURL> {
@@ -1252,6 +1279,26 @@ impl PipelineCache {
                 non_deferred_eligible,
                 config.max_archives
             );
+        }
+        // A metal-tt archive can contain several GPU slices. Probe it read-only.
+        // Keep it outside loaded_shards so compaction can never retire the signed file.
+        if let Some(bundle) = crate::precompiled::active() {
+            for file in bundle.native_archives() {
+                let loaded = check_archive_file(&file).and_then(|()| {
+                    guarded("open bundled Metal archive", || {
+                        device.newArchiveWithURL_error(&url(&file))
+                    })?
+                    .map_err(|e| ns_err("open bundled Metal archive", &e))
+                });
+                match loaded {
+                    Ok(archive) => {
+                        unindexed_archives.push(archives.len());
+                        archives.push(archive);
+                        log::info!("pso cache: loaded read-only bundled Metal archive");
+                    }
+                    Err(e) => log::warn!("bundled Metal archive unavailable on {device_id_str}, rebuilding from bundled shaders: {e}"),
+                }
+            }
         }
         let flush_core = Arc::new(FlushCore {
             device: objc2::Message::retain(device),
@@ -2157,6 +2204,27 @@ impl FlushCore {
         }
         let _compile_guard = self.compile_lock.write().unwrap();
         let mut ser_slot = self.serializer.lock().unwrap();
+        // Metal retains and deduplicates descriptors across script writes. Keep
+        // this serializer for the entire export and publish its latest snapshot.
+        if let Some(export) = export_dir() {
+            if self.dirty.load(Ordering::Acquire) {
+                let ser = ser_slot
+                    .as_ref()
+                    .ok_or_else(|| Error::Metal("no descriptor serializer".into()))?;
+                let script = guarded("serializeAsPipelinesScript", || {
+                    ser.0.serializeAsPipelinesScriptWithError()
+                })?
+                .map_err(|e| ns_err("serializeAsPipelinesScript", &e))?;
+                let file = export.join("pipelines.mtl4-json");
+                crate::cache::write_atomic(&file, &script.to_vec())
+                    .map_err(|e| Error::Io(format!("{}: {e}", file.display())))?;
+                self.serializer_keys.lock().unwrap().clear();
+                self.serializer_has_unkeyed.store(false, Ordering::Release);
+                self.dirty.store(false, Ordering::Release);
+                self.compiles_since_flush.store(0, Ordering::Release);
+            }
+            return Ok(None);
+        }
         let is_compacting = self.is_compacting();
         if is_compacting && !allow_compaction {
             return Ok(None);

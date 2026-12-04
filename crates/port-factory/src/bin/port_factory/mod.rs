@@ -109,7 +109,7 @@ pub fn usage() -> ! {
                                                 Download or repair a Windows x64 Steam depot & run post-install setup\n\
            steam-postinstall <GAME_DIR> [--appid ID] [--out DIR]\n\
                                                 Extract installscript.vdf registry & satisfy _CommonRedist\n\
-           steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--sign-identity ID]\n\
+           steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--precompiled-shaders [--shader-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]\n\
                                                 One-click convert a Steam/Epic/store game or directory to macOS .app / AOT\n\
            steam-port <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\

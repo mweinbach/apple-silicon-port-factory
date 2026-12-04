@@ -522,6 +522,7 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
     };
 
     let convert_opts = SteamConvertOptions {
+        precompiled: None,
         target: convert_target,
         format: ConversionFormat::MacOsApp,
         output_path: Some(app_bundle.clone()),

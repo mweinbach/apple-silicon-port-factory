@@ -16,6 +16,7 @@ mod discovery;
 mod download;
 mod html;
 mod macos_bundle;
+mod precompiled;
 mod vdf;
 mod verify;
 
@@ -23,6 +24,7 @@ mod verify;
 mod tests;
 
 pub use crate::bundle_common::{copy_ios_shader_cache, copy_portable_shader_cache};
+pub use precompiled::compile_utility_library;
 pub use acquire_manifest::{
     format_game_toml_args, is_numeric_steam_app_id, is_valid_app_id, is_valid_store_name,
     load_acquire_manifest, load_acquire_manifest_in_dir, parse_acquire_manifest,
@@ -49,7 +51,7 @@ pub use macos_bundle::{
     metal_irconverter_candidates, moltenvk_candidates, parse_vtool_macos_versions,
     stage_bundle_frameworks, stage_bundle_frameworks_with_env, BundleLauncherConfig,
     BundleManifestInput, BundleStageTimings, ConversionFormat, FrameworkDiscoveryEnv,
-    StagedFrameworks, SteamConvertOptions, SteamConvertResult,
+    NativePipelines, PrecompiledOptions, StagedFrameworks, SteamConvertOptions, SteamConvertResult,
 };
 pub use vdf::{
     apply_post_install, parse_installscript_vdf, parse_vdf, scan_post_install, PostInstallSummary,

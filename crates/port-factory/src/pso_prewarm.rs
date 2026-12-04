@@ -88,6 +88,7 @@ pub struct RunnerPrewarmStats {
     pub tier1_failed: usize,
     pub tier1_cache_hits: usize,
     pub tier1_new_compiles: usize,
+    pub utility_pipelines: usize,
     pub pso_total: usize,
     pub pso_compiled: usize,
     pub pso_failed: usize,
@@ -721,6 +722,7 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
         tier1_failed: extract_json_u64(data, "tier1_failed").unwrap_or(0) as usize,
         tier1_cache_hits: extract_json_u64(data, "tier1_cache_hits").unwrap_or(0) as usize,
         tier1_new_compiles: extract_json_u64(data, "tier1_new_compiles").unwrap_or(0) as usize,
+        utility_pipelines: extract_json_u64(data, "utility_pipelines").unwrap_or(0) as usize,
         pso_total: extract_json_u64(data, "pso_total").unwrap_or(0) as usize,
         pso_compiled: extract_json_u64(data, "pso_compiled").unwrap_or(0) as usize,
         pso_failed: extract_json_u64(data, "pso_failed").unwrap_or(0) as usize,
@@ -754,6 +756,21 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
 /// Runs the generic offline PSO manifest inspection, export, `MTL4Archive` prewarming, and
 /// optional strict archive-only cache-hit verification workflow.
 pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
+    run_pso_prewarm_with_build(opts, None)
+}
+
+/// Only the explicitly selected tools and captures may contribute to a release export.
+pub(crate) struct IsolatedBuild {
+    pub home: PathBuf,
+    pub helper: PathBuf,
+    pub converter: PathBuf,
+    pub dxilconv: Option<PathBuf>,
+}
+
+pub(crate) fn run_pso_prewarm_with_build(
+    opts: &PsoPrewarmOptions,
+    build: Option<&IsolatedBuild>,
+) -> Result<PsoPrewarmReport> {
     let ResolvedManifestInputs {
         app_id,
         manifest_toml: resolved_manifest_toml,
@@ -848,6 +865,19 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
 
     let build_runner_cmd = |do_prewarm: bool, do_verify: bool, clear_fallback: bool| -> Command {
         let mut cmd = Command::new(&runner);
+        if let Some(build) = build {
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &build.home)
+                .env("TMPDIR", &build.home)
+                .env("PORT_LOG_DIR", build.home.join("logs"))
+                .env("PORT_SHADER_BACKEND", "helper")
+                .env("PORT_SHADERD", &build.helper)
+                .env("METAL_IRCONVERTER_DYLIB", &build.converter);
+            if let Some(lib) = &build.dxilconv {
+                cmd.env("AW2_DXILCONV", lib);
+            }
+        }
         if let Some(ref mp) = resolved_manifest_toml {
             cmd.arg("--manifest").arg(mp);
         }
@@ -877,7 +907,7 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             // while keeping device-specific `MTL4Archive` PSOs strictly outside it on the host.
             cmd.env("PORT_SHADER_CACHE", exported_sc);
             cmd.env("PORT_PSO_CACHE", &host_pso_cache);
-            if clear_fallback {
+            if clear_fallback || build.is_some() {
                 // Explicitly disable ALL fallback shader-cache discovery (`game.toml [knobs]`,
                 // exe-relative bundle paths, and `~/Library/Caches/port-factory/shaders`) so
                 // strict export verification reads strictly from the exported bundle on disk.
@@ -930,7 +960,9 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             // prewarmed or verified alongside this target.
             cmd.env("PORT_SHADER_MANIFEST", "0");
         }
-        if std::env::var_os("PORT_SHADERD").is_none() && std::env::var_os("AW2_SHADERD").is_none()
+        if build.is_none()
+            && std::env::var_os("PORT_SHADERD").is_none()
+            && std::env::var_os("AW2_SHADERD").is_none()
         {
             if let Some(sibling) = runner.parent().map(|d| d.join("dxil-metald")) {
                 if sibling.is_file() {

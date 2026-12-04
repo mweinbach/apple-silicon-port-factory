@@ -3657,6 +3657,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "port-loader"],
     },
     KnobSpec {
+        name: "PORT_METAL_PIPELINE_EXPORT",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Build-only directory for Metal 4 pipeline descriptors and their input libraries.",
+        affects_aot_key: false,
+        crates: &["dxil-metal", "port-factory"],
+    },
+    KnobSpec {
         name: "PORT_MID_QB_STAGESYNC",
         aliases: &["AW2_MID_QB_STAGESYNC"],
         kind: KnobType::Bool,
@@ -3960,7 +3969,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable directory for GPU/OS-independent PSO recipe manifests.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_MANIFEST_FALLBACK",
@@ -3969,7 +3978,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback directory for bundled PSO recipe manifests.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_PSO_MAX_ARCHIVES",
@@ -4096,6 +4105,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Path to write a structured JSON boot report on port-runner exit.",
         affects_aot_key: false,
         crates: &["port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_REQUIRED_SHADER_NAMESPACE",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Shader namespace required by a precompiled app launcher.",
+        affects_aot_key: false,
+        crates: &["dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_RETINA",
@@ -4239,7 +4257,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "auto",
         description: "Shader conversion backend: auto, inprocess, helper, or cache-only.",
         affects_aot_key: false,
-        crates: &["dxil-metal"],
+        crates: &["dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE",
@@ -4275,7 +4293,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override Tier-1 shader cache namespace fingerprint.",
         affects_aot_key: false,
-        crates: &["dxil-metal"],
+        crates: &["dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_IMMUTABLE_OPT",
@@ -4763,6 +4781,7 @@ mod tests {
         "CHILD_TAG",
         "CLAUDECODE",
         "CONTROLLER_THREAD_ID",
+        "DEVELOPER_DIR",
         "DOTNET_ROOT",
         "DXIL_METALD_TEST_ROLE",
         "HOME",

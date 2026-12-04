@@ -28,6 +28,7 @@ pub mod hash;
 pub mod helper;
 pub mod manifest;
 pub mod pe;
+pub mod precompiled;
 #[cfg(feature = "metal")]
 pub mod pso_cache;
 pub mod pso_manifest;

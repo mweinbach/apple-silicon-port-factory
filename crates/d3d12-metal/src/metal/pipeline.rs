@@ -279,6 +279,9 @@ pub fn library(s: &CompiledShader) -> Result<Retained<MtlLibrary>, String> {
     }
     let d = super::device().ok_or("no device")?;
     let lib = objc2::rc::autoreleasepool(|_| {
+        if let Some(lib) = dxil_metal::pso_cache::export_library(&d.dev, s).map_err(|e| e.to_string())? {
+            return Ok(lib);
+        }
         let data = dispatch2::DispatchData::from_bytes(&s.metallib);
         d.dev.newLibraryWithData_error(&data).map_err(|e| format!("newLibraryWithData: {e}"))
     })?;

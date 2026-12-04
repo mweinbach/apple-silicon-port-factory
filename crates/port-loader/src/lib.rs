@@ -1698,6 +1698,14 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         manifest_dir.as_deref(),
         child_process_mode,
     )?;
+    #[cfg(target_os = "macos")]
+    if !embedded_host {
+        dxil_metal::precompiled::activate_for_executable(&std::env::current_exe()?)
+            .map_err(|e| anyhow::anyhow!("precompiled shader bundle: {e}"))?;
+        if dxil_metal::precompiled::active().is_some() && !args.pso_manifest_dirs.is_empty() {
+            bail!("a precompiled app uses its bundled pipeline manifest");
+        }
+    }
     let is_bringup_run = !embedded_host && target::bundled_game_dir().is_none();
     let fail_on_unimpl = resolve_fail_on_unimpl_op(
         args.fail_on_unimpl_op,
@@ -1707,6 +1715,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     x86_runtime::emu::set_fail_on_unimpl_op(fail_on_unimpl);
 
     if args.prewarm_shaders || args.verify_pso_cache {
+        #[cfg(feature = "cli")]
+        let utility_pipelines = shader_prewarm::prepare_bundled_utilities(!args.prewarm_shaders)?;
         let explicit_dirs = (!args.pso_manifest_dirs.is_empty())
             .then_some(args.pso_manifest_dirs.as_slice());
         let mut rep = if args.prewarm_shaders {
@@ -1752,6 +1762,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                     .usize("tier1_failed", rep.tier1_failed)
                     .usize("tier1_cache_hits", rep.tier1_cache_hits)
                     .usize("tier1_new_compiles", rep.tier1_new_compiles)
+                    .usize("utility_pipelines", utility_pipelines)
                     .usize("pso_compiled", rep.pso_compiled)
                     .usize("pso_total", rep.pso_total)
                     .usize("pso_failed", rep.pso_failed)
@@ -2497,7 +2508,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     // the Windows entry point — showing a native macOS progress window in GUI launches so
     // double-clicked `.app` bundles never look frozen during first-time shader compilation.
     if args.call_export.is_none() {
-        shader_prewarm::run_cold_device_prewarm();
+        shader_prewarm::run_cold_device_prewarm()?;
     }
     if let Some(export_spec) = args.call_export.clone() {
         let call_args = args.game_args.clone();

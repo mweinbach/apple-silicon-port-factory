@@ -15,6 +15,8 @@ fn main() {
     let bundled_msc = frameworks_dir.join("libmetalirconverter.dylib");
     let bundled_dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let bundled_moltenvk = frameworks_dir.join("libMoltenVK.dylib");
+    let shader_namespace: &str = __SHADER_NAMESPACE_DEBUG__;
+    let precompiled = !shader_namespace.is_empty();
 
     fn dir_is_writable(dir: &std::path::Path) -> bool {
         #[cfg(unix)]
@@ -61,6 +63,10 @@ fn main() {
         println!("  Bundled Metal IR Conv  : {}", bundled_msc.is_file());
         println!("  Bundled DXILConv (DX11): {}", bundled_dxilconv.is_file());
         println!("  Bundled MoltenVK (VK)  : {}", bundled_moltenvk.is_file());
+        println!("  Shader Mode            : {}", if precompiled { "precompiled" } else { "runtime" });
+        if precompiled {
+            println!("  Shader Namespace       : {shader_namespace}");
+        }
         return;
     }
 
@@ -137,7 +143,7 @@ fn main() {
     if has_bundled_game && env_unset("PORT_GAME_DIR") {
         cmd.env("PORT_GAME_DIR", &game_dir);
     }
-    if bundled_manifest.is_file() && env_unset("PORT_MANIFEST") {
+    if bundled_manifest.is_file() && (precompiled || env_unset("PORT_MANIFEST")) {
         cmd.env("PORT_MANIFEST", &bundled_manifest);
     }
     if env_unset("PORT_AOT_FALLBACK_DIR") {
@@ -159,7 +165,7 @@ fn main() {
     // Metal 4 PSO archives to the user's writable cache directories. During explicit
     // `--prewarm-aot` packaging or headless `env_clear()` (no `HOME`), write into the bundle if
     // writable or fall back to a per-app temp cache dir if read-only.
-    let prewarm_bundle = args.iter().any(|a| a == "--prewarm-aot");
+    let prewarm_bundle = !precompiled && args.iter().any(|a| a == "--prewarm-aot");
     let user_home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
@@ -167,7 +173,7 @@ fn main() {
     let writable_aot_dir = if !prewarm_bundle {
         if let Some(ref home) = user_home {
             home.join("Library/Caches/port-factory/aot")
-        } else if dir_is_writable(&bundled_aot_dir) {
+        } else if !precompiled && dir_is_writable(&bundled_aot_dir) {
             bundled_aot_dir.clone()
         } else {
             fallback_tmp_root.join("aot")
@@ -180,7 +186,7 @@ fn main() {
     let writable_shader_cache = if !prewarm_bundle {
         if let Some(ref home) = user_home {
             home.join("Translator/ShaderCache")
-        } else if dir_is_writable(&bundled_shader_cache) {
+        } else if !precompiled && dir_is_writable(&bundled_shader_cache) {
             bundled_shader_cache.clone()
         } else {
             fallback_tmp_root.join("ShaderCache")
@@ -228,6 +234,11 @@ fn main() {
     }
     if bundled_moltenvk.is_file() && env_unset("PORT_VULKAN_DYLIB") {
         cmd.env("PORT_VULKAN_DYLIB", &bundled_moltenvk);
+    }
+    if precompiled {
+        // The runner validates the signed inventory and pins all cache paths after
+        // applying manifest knobs. Requiring the namespace also catches a lost index.
+        cmd.env("PORT_REQUIRED_SHADER_NAMESPACE", shader_namespace);
     }
 
     use std::os::unix::process::CommandExt;

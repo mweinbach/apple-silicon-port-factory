@@ -9,7 +9,7 @@ use port_factory::steam_library::{
     download_steam_game, find_depot_downloader, format_steam_scan_report, install_depot_downloader,
     port_steam_game, resolve_steam_target_app_id, sanitize_game_title, scan_all_steam_libraries,
     write_steam_browser_html, ConversionFormat, SteamConvertOptions, SteamDownloadOptions,
-    SteamPortOptions,
+    SteamPortOptions, NativePipelines, PrecompiledOptions,
 };
 use std::path::PathBuf;
 
@@ -360,7 +360,7 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
 pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
-            "steam-convert requires <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N] [--sign-identity ID]",
+            "steam-convert requires <APPID_OR_NAME_OR_DIR_OR_APP> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N] [--precompiled-shaders [--shader-manifest DIR] [--pso-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]",
         ));
     }
     let mut target: Option<String> = None;
@@ -372,6 +372,8 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut bundle_shader_cache_from: Option<PathBuf> = None;
     let mut pso_manifest_from: Option<PathBuf> = None;
     let mut prewarm_host_pso_cache = true;
+    let mut precompiled = false;
+    let mut release = PrecompiledOptions::default();
     let mut codesign_identity: Option<String> = None;
 
     let mut cur = ArgCursor::new(args);
@@ -394,6 +396,24 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 // Self-contained copy into `Contents/Resources/Game` is always enabled.
             }
             "--no-shaders" => precompile_shaders = false,
+            "--precompiled-shaders" => precompiled = true,
+            "--with-moltenvk" => release.include_moltenvk = true,
+            "--native-pipelines" => {
+                release.native = Some(
+                    match cur.next_or_err("--native-pipelines requires host or family")? {
+                        "host" => NativePipelines::Host,
+                        "family" => NativePipelines::Family,
+                        other => {
+                            return Err(usage_err(format!(
+                                "unknown native pipeline target {other:?}, expected host or family"
+                            )))
+                        }
+                    },
+                );
+            }
+            "--shader-manifest" => {
+                release.shader_manifest = Some(cur.next_path_or_err("--shader-manifest requires DIR")?);
+            }
             "--pso-manifest" => {
                 pso_manifest_from = Some(cur.next_path_or_err("--pso-manifest requires DIR")?);
             }
@@ -441,7 +461,15 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let Some(target) = target else {
         return Err(usage_err("missing <APPID_OR_NAME_OR_DIR>"));
     };
+    if !precompiled
+        && (release.shader_manifest.is_some() || release.include_moltenvk || release.native.is_some())
+    {
+        return Err(usage_err(
+            "--shader-manifest, --native-pipelines and --with-moltenvk require --precompiled-shaders",
+        ));
+    }
     let opts = SteamConvertOptions {
+        precompiled: precompiled.then_some(release),
         target,
         format,
         output_path,
@@ -481,10 +509,17 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     }
     if res.format == ConversionFormat::MacOsApp {
         let fw = res.staged_frameworks.staged_names();
+        if precompiled {
+            println!("  Shader Mode        : precompiled (verified, cache-only)");
+        }
         println!(
             "  Bundled Frameworks : {}",
             if fw.is_empty() {
-                "none (host fallback)".to_string()
+                if precompiled {
+                    "none".to_string()
+                } else {
+                    "none (host fallback)".to_string()
+                }
             } else {
                 fw.join(", ")
             }

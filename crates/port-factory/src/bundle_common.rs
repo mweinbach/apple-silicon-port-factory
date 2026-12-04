@@ -1188,6 +1188,25 @@ pub fn find_or_build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> 
 /// Build a release `aarch64-apple-darwin` workspace binary (`port-runner`, `dxil-metald`, etc.),
 /// falling back to any pre-existing release/debug artifact if the release build cannot run.
 pub fn find_or_build_release_binary(workspace_root: &Path, bin_name: &str) -> Result<PathBuf> {
+    if let Ok(binary) = build_release_binary(workspace_root, bin_name) {
+        return Ok(binary);
+    }
+    for rel in [
+        format!("target/aarch64-apple-darwin/release/{bin_name}"),
+        format!("target/release/{bin_name}"),
+        format!("target/aarch64-apple-darwin/debug/{bin_name}"),
+        format!("target/debug/{bin_name}"),
+    ] {
+        let p = workspace_root.join(rel);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    bail!("failed to build {bin_name}")
+}
+
+/// A precompiled release must run exactly the current cache reader and helper.
+pub(crate) fn build_release_binary(workspace_root: &Path, bin_name: &str) -> Result<PathBuf> {
     let pkg = match bin_name {
         "dxil-metald" => "dxil-metal",
         "port-factory" => "port-factory",
@@ -1205,30 +1224,17 @@ pub fn find_or_build_release_binary(workspace_root: &Path, bin_name: &str) -> Re
             "--bin",
             bin_name,
         ])
-        .status();
-    if status.is_ok_and(|s| s.success()) {
-        for rel in [
-            format!("target/aarch64-apple-darwin/release/{bin_name}"),
-            format!("target/release/{bin_name}"),
-        ] {
-            let p = workspace_root.join(rel);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-    }
-    for rel in [
-        format!("target/aarch64-apple-darwin/release/{bin_name}"),
-        format!("target/release/{bin_name}"),
-        format!("target/aarch64-apple-darwin/debug/{bin_name}"),
-        format!("target/debug/{bin_name}"),
-    ] {
-        let p = workspace_root.join(rel);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    bail!("failed to build {bin_name}")
+        .status()?;
+    anyhow::ensure!(status.success(), "release build of {bin_name} failed ({status})");
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"));
+    let binary = workspace_root
+        .join(target)
+        .join("aarch64-apple-darwin/release")
+        .join(bin_name);
+    anyhow::ensure!(binary.is_file(), "missing release binary {}", binary.display());
+    Ok(binary)
 }
 
 /// Minimal macOS entitlements plist for bundled `port-runner` and outer `.app`

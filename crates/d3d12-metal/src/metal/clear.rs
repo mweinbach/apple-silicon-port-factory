@@ -833,7 +833,7 @@ kernel void port_diag_tex_scan_2d_b2(
 
 /// The typed texture clear kernels (1-pixel/thread + 2x2-pixel/thread `*_t4` variants),
 /// written out (no MSL macros: template commas break preprocessor argument lists).
-fn source() -> String {
+pub fn source() -> String {
     let mut s = SRC_HEAD.to_string();
     for (cls, t, val) in [("f", "float", "p.f"), ("u", "uint", "p.u"), ("i", "int", "as_type<int4>(p.u)")] {
         for (name, tex, coord) in [
@@ -904,7 +904,13 @@ fn kernels() -> &'static Kernels {
     static K: OnceLock<Kernels> = OnceLock::new();
     K.get_or_init(|| {
         let init = (|| -> Result<(Retained<ProtocolObject<dyn MTLLibrary>>, HashMap<String, Retained<MtlComputePso>>), String> {
-            let lib = super::pipeline::library_from_source("clear kernels", &source())?;
+            let lib = if let Some(file) = dxil_metal::pso_cache::utility_library_path() {
+                let d = super::device().ok_or("no device")?;
+                dxil_metal::pso_cache::library_from_file(&d.dev, &file)
+                    .map_err(|e| e.to_string())?
+            } else {
+                super::pipeline::library_from_source("clear kernels", &source())?
+            };
             let mut m = HashMap::new();
             let mut names = vec![
                 "port_fill".to_string(),
@@ -950,6 +956,18 @@ fn kernels() -> &'static Kernels {
             dsv_dss: std::sync::Mutex::new(HashMap::new()),
         }
     })
+}
+
+/// Capture or verify both descriptors used by each runtime utility kernel. The
+/// ordinary descriptors are created in kernels(), the pinned variants on dispatch.
+pub fn prewarm_compute_variants() -> Result<usize, String> {
+    let ordinary = kernels().compute.as_ref().map_err(Clone::clone)?;
+    let mut names: Vec<_> = ordinary.keys().collect();
+    names.sort_unstable();
+    for name in names {
+        kernel_for_dispatch(name, true)?;
+    }
+    Ok(ordinary.len() * 2)
 }
 
 /// A clear kernel by name (`port_fill`, `port_clear_<2d|2da|1d|1da|3d>_<f|u|i>`).

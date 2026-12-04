@@ -38,10 +38,25 @@ use std::time::Instant;
 
 const BUNDLE_LAUNCHER_TEMPLATE: &str = include_str!("../../assets/bundle_launcher.rs.tmpl");
 
+/// Package only the verified shader outputs and their portable pipeline recipes.
+#[derive(Debug, Clone, Default)]
+pub struct PrecompiledOptions {
+    pub shader_manifest: Option<PathBuf>,
+    pub include_moltenvk: bool,
+    pub native: Option<NativePipelines>,
+}
+
+/// Which Metal architectures to include alongside the portable shader libraries.
+#[derive(Debug, Clone, Copy)]
+pub enum NativePipelines {
+    Host,
+    Family,
+}
+
 /// Target conversion format for `steam-convert`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversionFormat {
-    /// Self-contained macOS `.app` bundle with `port-runner`, `dxil-metald`,
+    /// Self-contained macOS `.app` bundle with `port-runner`, optional `dxil-metald`,
     /// `steam_appid.txt`, `steam_registry.tsv`, prewarmed `.aot` block caches,
     /// and pre-converted Metal shaders.
     MacOsApp,
@@ -67,6 +82,7 @@ impl ConversionFormat {
 /// Options for one-click converting an installed Steam game or Windows `.exe` directory.
 #[derive(Debug, Clone)]
 pub struct SteamConvertOptions {
+    pub precompiled: Option<PrecompiledOptions>,
     pub target: String,
     pub format: ConversionFormat,
     pub output_path: Option<PathBuf>,
@@ -473,6 +489,10 @@ pub struct BundleLauncherConfig<'a> {
 
 /// Generate a valid macOS `Contents/Info.plist` for a self-contained `.app` bundle.
 pub fn generate_info_plist(clean_title: &str, exec_ident: &str, build_id: &str) -> String {
+    info_plist_for_target(clean_title, exec_ident, build_id, "14.0")
+}
+
+fn info_plist_for_target(clean_title: &str, exec_ident: &str, build_id: &str, min_os: &str) -> String {
     let title_xml = html_escape(clean_title);
     let exec_xml = html_escape(exec_ident);
     let bundle_id = format!(
@@ -513,7 +533,7 @@ pub fn generate_info_plist(clean_title: &str, exec_ident: &str, build_id: &str) 
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.games</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>{min_os}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSRemovableVolumesUsageDescription</key>
@@ -787,6 +807,10 @@ fn sanitize_launcher_cache_key(app_id: &str) -> String {
 /// via single-pass placeholder expansion so untrusted manifest fields can never inject code
 /// or trigger secondary placeholder substitution.
 pub fn generate_bundle_launcher_source(cfg: &BundleLauncherConfig<'_>) -> String {
+    launcher_source(cfg, "")
+}
+
+fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str) -> String {
     let is_non_steam_store = cfg
         .store
         .map(str::trim)
@@ -808,6 +832,7 @@ pub fn generate_bundle_launcher_source(cfg: &BundleLauncherConfig<'_>) -> String
     let cache_key = sanitize_launcher_cache_key(cfg.app_id);
 
     let replacements: &[(&str, String)] = &[
+        ("__SHADER_NAMESPACE_DEBUG__", format!("{namespace:?}")),
         ("__CLEAN_TITLE_DEBUG__", format!("{:?}", cfg.clean_title)),
         ("__STORE_DEBUG__", format!("{:?}", store_display)),
         ("__APP_ID_DEBUG__", format!("{:?}", cfg.app_id)),
@@ -927,10 +952,49 @@ pub fn convert_steam_game(
     workspace_root: &Path,
     opts: &SteamConvertOptions,
 ) -> Result<SteamConvertResult> {
+    if opts.precompiled.is_some()
+        && (opts.format != ConversionFormat::MacOsApp
+            || !opts.precompile_shaders
+            || opts.shader_limit.is_some()
+            || opts.bundle_shader_cache_from.is_some()
+            || !opts.prewarm_host_pso_cache)
+    {
+        bail!("--precompiled-shaders requires app output and full replay. Omit --no-shaders, --shader-limit, --bundle-shader-cache and --no-host-pso-prewarm");
+    }
     let report = scan_all_steam_libraries(workspace_root)?;
     let db = Win32Database::from_workspace_src(workspace_root)?;
 
-    let q = opts.target.trim();
+    // An existing development app supplies both its game payload and exact captures.
+    // Rebuild in a new destination, applying the same manifest and signing rules as a fresh port.
+    let mut precompiled = opts.precompiled.clone();
+    let mut pso_manifest_from = opts.pso_manifest_from.clone();
+    let mut source_game = None;
+    let mut source_name = None;
+    let mut target = opts.target.trim().to_owned();
+    if let Some(profile) = precompiled.as_mut() {
+        let app = Path::new(&target);
+        if app.extension().is_some_and(|s| s == "app") && app.is_dir() {
+            let resources = app.canonicalize()?.join("Contents/Resources");
+            let game = resources.join("Game").canonicalize()?;
+            let manifest = GameManifest::parse(&fs::read_to_string(resources.join("game.toml"))?);
+            let exe = game
+                .join(manifest.exe.context("bundle manifest has no exe")?)
+                .canonicalize()?;
+            anyhow::ensure!(
+                exe.starts_with(&game) && exe.is_file(),
+                "expected a bundled game executable"
+            );
+            target = exe.to_string_lossy().into_owned();
+            source_game = Some(game);
+            source_name = manifest.name;
+            let capture = resources.join("ShaderCache");
+            profile
+                .shader_manifest
+                .get_or_insert_with(|| capture.join("manifest"));
+            pso_manifest_from.get_or_insert_with(|| capture.join(dxil_metal::precompiled::RECIPES));
+        }
+    }
+    let q = target.as_str();
     let q_lower = q.to_ascii_lowercase();
     let mut warnings: Vec<String> = Vec::new();
     let mut acquire_manifest: Option<AcquireManifest> = None;
@@ -948,7 +1012,9 @@ pub fn convert_steam_game(
                 "target {q:?} not found in installed Steam/CrossOver/Heroic libraries and path does not exist.\nRun `port-factory steam-scan` to list installed & owned games, or `port-factory steam-download <appid>` first."
             );
         }
-        let dir = if p.is_file() {
+        let dir = if let Some(game) = source_game {
+            game
+        } else if p.is_file() {
             p.parent().unwrap_or(Path::new(".")).to_path_buf()
         } else {
             p.clone()
@@ -967,11 +1033,11 @@ pub fn convert_steam_game(
                 warnings.push(msg);
             }
         }
-        let default_name = dir
+        let default_name = source_name.unwrap_or_else(|| dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("ConvertedGame")
-            .to_string();
+            .to_string());
         let (init_app_id, init_name, init_build_id, init_source) =
             if let Some(ref acq) = acquire_manifest {
                 let id = if acq.app_id.is_empty() {
@@ -1206,25 +1272,89 @@ pub fn convert_steam_game(
                     .join("target/converted")
                     .join(format!("{clean_title}.app"))
             });
-            package_macos_game_bundle(
+            let stage = if precompiled.is_some() {
+                anyhow::ensure!(
+                    !out_app.try_exists()?,
+                    "choose a new output for a precompiled app: {}",
+                    out_app.display()
+                );
+                let absolute = std::path::absolute(&out_app)?;
+                let parent = absolute.parent().context("missing output parent")?;
+                fs::create_dir_all(parent)?;
+                let dir = parent.join(format!(
+                    ".port-stage-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_nanos()
+                ));
+                fs::create_dir(&dir)?;
+                Some(TempDirGuard::new(dir))
+            } else {
+                anyhow::ensure!(
+                    !out_app
+                        .join("Contents/Resources/ShaderCache")
+                        .join(dxil_metal::precompiled::INDEX)
+                        .exists(),
+                    "choose a separate destination for a development build"
+                );
+                None
+            };
+            let destination = match &stage {
+                Some(s) => s.path().join(out_app.file_name().context("missing app name")?),
+                None => out_app.clone(),
+            };
+            let mut result = package_macos_game_bundle(
                 workspace_root,
                 &resolved_entry,
                 &primary_exe,
                 &clean_title,
                 &exec_ident,
-                &out_app,
+                &destination,
+                precompiled.as_ref(),
                 opts.precompile_shaders,
                 shader_limit,
                 opts.max_aot_functions,
                 opts.bundle_shader_cache_from.as_deref(),
-                opts.pso_manifest_from.as_deref(),
+                pso_manifest_from.as_deref(),
                 opts.prewarm_host_pso_cache,
                 opts.codesign_identity.as_deref(),
                 acquire_manifest.as_ref(),
                 store_label,
                 warnings,
                 &db,
-            )
+            )?;
+            if stage.is_some() {
+                let report = super::verify::verify_app_bundle(&destination)?;
+                anyhow::ensure!(
+                    report.passed(),
+                    "precompiled bundle verification failed: {}",
+                    super::verify::format_bundle_verify_report(&report)
+                );
+                super::precompiled::verify_launch(
+                    result
+                        .standalone_executable
+                        .as_deref()
+                        .context("missing staged launcher")?,
+                    result.pso_recipes_bundled,
+                    precompiled.as_ref().is_some_and(|p| p.native.is_some()),
+                )?;
+                fs::rename(&destination, &out_app)?;
+                for file in [
+                    &mut result.standalone_executable,
+                    &mut result.aot_dylib_path,
+                    &mut result.staged_frameworks.moltenvk,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(rel) = file.strip_prefix(&destination) {
+                        *file = out_app.join(rel);
+                    }
+                }
+                result.output_path = out_app;
+            }
+            Ok(result)
         }
     }
 }
@@ -1237,6 +1367,7 @@ fn package_macos_game_bundle(
     clean_title: &str,
     exec_ident: &str,
     out_app: &Path,
+    precompiled: Option<&PrecompiledOptions>,
     precompile_shaders: bool,
     shader_limit: usize,
     max_aot_functions: usize,
@@ -1295,16 +1426,26 @@ fn package_macos_game_bundle(
     }
 
     // 2. Write Info.plist
-    let info_plist = generate_info_plist(clean_title, exec_ident, &entry.build_id);
+    let min_os = if precompiled.is_some() {
+        dxil_metal::compiler::DEFAULT_MIN_MACOS
+    } else {
+        "14.0"
+    };
+    let info_plist = info_plist_for_target(clean_title, exec_ident, &entry.build_id, min_os);
     fs::write(contents_dir.join("Info.plist"), info_plist)?;
 
     // 3. Copy or build lightweight universal `port-runner` (zero game-specific shards) and `dxil-metald`
-    let loader_bin = find_or_build_release_binary(workspace_root, "port-runner")?;
-    let shaderd_bin = find_or_build_release_binary(workspace_root, "dxil-metald")?;
+    let loader_bin = if precompiled.is_some() {
+        crate::bundle_common::build_release_binary(workspace_root, "port-runner")?
+    } else {
+        find_or_build_release_binary(workspace_root, "port-runner")?
+    };
     let dst_runner = macos_dir.join("port-runner");
-    let dst_shaderd = macos_dir.join("dxil-metald");
     fs::copy(&loader_bin, &dst_runner)?;
-    fs::copy(&shaderd_bin, &dst_shaderd)?;
+    if precompiled.is_none() {
+        let helper = find_or_build_release_binary(workspace_root, "dxil-metald")?;
+        fs::copy(helper, macos_dir.join("dxil-metald"))?;
+    }
 
     // Detect V8 / Cohtml / CEF using the exact same rules as `audit-game`.
     let v8_jitless = detect_v8_or_cohtml_in_game_dir(&entry.install_dir);
@@ -1368,7 +1509,35 @@ fn package_macos_game_bundle(
     // Copy runtime frameworks (`libmetalirconverter.dylib`, optional `libdxilconv.dylib`,
     // optional `libMoltenVK.dylib`) into `Contents/Frameworks/` so cold launch from Finder
     // works with zero developer environment variables set.
-    let staged_frameworks = stage_bundle_frameworks(&frameworks_dir, workspace_root)?;
+    let staged_frameworks = if let Some(profile) = precompiled {
+        let mut staged = StagedFrameworks::default();
+        if profile.include_moltenvk {
+            let candidates = moltenvk_candidates(&FrameworkDiscoveryEnv::from_process_env());
+            staged.moltenvk = Some(
+                stage_first_existing(&candidates, &frameworks_dir.join("libMoltenVK.dylib"))?
+                    .context("--with-moltenvk requires libMoltenVK.dylib on the build machine")?,
+            );
+        }
+        staged
+    } else {
+        stage_bundle_frameworks(&frameworks_dir, workspace_root)?
+    };
+
+    // Validate captures before copying the (potentially very large) game payload.
+    let t_bake = Instant::now();
+    let baked = precompiled
+        .map(|profile| {
+            super::precompiled::bake(
+                workspace_root,
+                &loader_bin,
+                &resources_dir,
+                manifest_app_id.as_deref(),
+                pso_manifest_from,
+                profile,
+            )
+        })
+        .transpose()?;
+    let bake_secs = t_bake.elapsed().as_secs_f64();
 
     // 4. Apply Post-Install (`steam_appid.txt` only for Steam + `steam_registry.tsv`)
     let post_steam_id = resolved_steam_app_id.unwrap_or("0");
@@ -1413,10 +1582,10 @@ fn package_macos_game_bundle(
     // 6. Shader Pre-Compilation (parallel across cores, defaulting to all shaders unless capped
     //    via `--shader-limit`) & optional portable Tier-1 cache copy into `Contents/Resources/ShaderCache`.
     let t_shaders = Instant::now();
-    let mut shaders_converted = 0usize;
-    let mut shaders_total = 0usize;
+    let mut shaders_converted = baked.as_ref().map_or(0, |b| b.shaders);
+    let mut shaders_total = shaders_converted;
     let mut shaders_failed = 0usize;
-    if precompile_shaders {
+    if precompile_shaders && baked.is_none() {
         match precompile_shaders_for_paths(
             std::slice::from_ref(&entry.install_dir),
             Some(shader_cache_dir.clone()),
@@ -1452,8 +1621,8 @@ fn package_macos_game_bundle(
     // 6a. Portable per-game PsoManifest bundling (`Contents/Resources/ShaderCache/pso/pso_manifest`)
     //     plus optional warm Tier-1 `.aw2s` (inside bundle) + host `MTL4Archive` prewarming
     //     (strictly outside the `.app` bundle).
-    let mut pso_recipes_bundled = 0usize;
-    let mut host_pso_prewarmed = 0usize;
+    let mut pso_recipes_bundled = baked.as_ref().map_or(0, |b| b.bundle.recipes);
+    let mut host_pso_prewarmed = baked.as_ref().map_or(0, |b| b.pipelines);
     let host_shader_root = WinFs::default_shader_cache_dir();
     let host_pso_root = default_pso_cache_root(None);
     let resolved_pso_manifest = pso_manifest_from.map(Path::to_path_buf).or_else(|| {
@@ -1464,7 +1633,7 @@ fn package_macos_game_bundle(
     let resolved_shader_manifest = manifest_app_id
         .as_deref()
         .and_then(|id| discover_per_game_shader_manifest(&host_shader_root, id));
-    if let Some(ref src_pso) = resolved_pso_manifest {
+    if let Some(ref src_pso) = resolved_pso_manifest.filter(|_| baked.is_none()) {
         if src_pso
             .join(dxil_metal::pso_manifest::RECORDS_FILE)
             .is_file()
@@ -1499,7 +1668,7 @@ fn package_macos_game_bundle(
             warnings.push(msg);
         }
     }
-    if pso_recipes_bundled > 0 && precompile_shaders && prewarm_host_pso_cache {
+    if baked.is_none() && pso_recipes_bundled > 0 && precompile_shaders && prewarm_host_pso_cache {
         let mut pso_opts = PsoPrewarmOptions::new(workspace_root.to_path_buf());
         pso_opts.manifest_path = Some(manifest_path.clone());
         pso_opts.pso_manifest_dirs = vec![shader_cache_dir.join("pso/pso_manifest")];
@@ -1539,7 +1708,7 @@ fn package_macos_game_bundle(
         // Defensive guarantee: zero device-specific `*.mtl4a` inside the portable `.app`.
         ensure_zero_mtl4a_in_dir(&shader_cache_dir);
     }
-    stage_timings.shader_precompile_secs = t_shaders.elapsed().as_secs_f64();
+    stage_timings.shader_precompile_secs = bake_secs + t_shaders.elapsed().as_secs_f64();
 
     // 6b. Offline ARM64 `.aot` block-cache prewarming into `Contents/Resources/AotCache`
     //     (passes `--manifest` so curated `builtin_overrides` and `v8_jitless` are honored).
@@ -1757,7 +1926,10 @@ fn package_macos_game_bundle(
         aot_dylib_name: &aot_dylib_name,
         extra_aot_dylibs: &extra_aot_dylibs,
     };
-    let standalone_src = generate_bundle_launcher_source(&launcher_cfg);
+    let standalone_src = launcher_source(
+        &launcher_cfg,
+        baked.as_ref().map_or("", |b| b.bundle.namespace.as_str()),
+    );
     fs::write(&standalone_rs_path, &standalone_src)?;
 
     let bin_status = Command::new("rustc")

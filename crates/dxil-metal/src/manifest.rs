@@ -475,12 +475,26 @@ impl Manifest {
     }
 
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, Error> {
-        let dir = dir.into();
+        Self::read(dir.into(), false)
+    }
+
+    /// A release export must never silently discard an incomplete final request.
+    pub fn load_strict(dir: impl Into<PathBuf>) -> Result<Self, Error> {
+        Self::read(dir.into(), true)
+    }
+
+    fn read(dir: PathBuf, strict: bool) -> Result<Self, Error> {
         let path = dir.join(RECORDS);
         let b = crate::pso_manifest::read_regular_file_nofollow(&dir, Path::new(RECORDS))
             .map_err(|e| io(&path, e))?;
         let (entries, clean) = parse_records(&b);
         if !clean {
+            if strict {
+                return Err(Error::Io(format!(
+                    "{}: torn or corrupt shader manifest",
+                    path.display()
+                )));
+            }
             log::warn!(target: "shaders", "{}: ignoring torn/corrupt tail after {} records", path.display(), entries.len());
         }
         Ok(Self { dir, entries })
@@ -527,6 +541,16 @@ mod tests {
     use super::*;
     use crate::compiler::{CompileOptions, CompileRequest};
     use crate::root_signature::{RootSignatureDesc, RootSignatureVersion};
+
+    #[test]
+    fn strict_export_rejects_a_torn_capture_that_development_can_resume() {
+        let dir = std::env::temp_dir().join(format!("dxil_manifest_strict_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(RECORDS), [0x42]).unwrap();
+        assert!(Manifest::load(&dir).unwrap().entries.is_empty());
+        assert!(Manifest::load_strict(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn fallback_manifest_dedupes_writes_while_new_entries_stay_self_contained() {

@@ -529,6 +529,11 @@ static API: OnceLock<Result<Api, Error>> = OnceLock::new();
 
 /// The process-wide converter API (loaded on first use).
 pub fn api() -> Result<&'static Api, Error> {
+    if crate::precompiled::active().is_some() {
+        return Err(Error::Load(
+            "runtime conversion is disabled in this precompiled app".into(),
+        ));
+    }
     API.get_or_init(load).as_ref().map_err(Clone::clone)
 }
 

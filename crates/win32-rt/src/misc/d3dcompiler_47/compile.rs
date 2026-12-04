@@ -518,6 +518,11 @@ mod dxc_backend {
         target: &str,
         flags1: u32,
     ) -> Result<CompileOutcome, String> {
+        if dxil_metal::precompiled::active().is_some() {
+            return Err(format!(
+                "runtime HLSL compilation is unavailable in this precompiled app ({entrypoint}, {target}). Use a development build for this shader path"
+            ));
+        }
         let profile = upgrade_target_profile(target);
         if let Some(lib) = load_dxc_lib() {
             compile_via_dylib(lib, source, source_name, entrypoint, &profile, flags1)

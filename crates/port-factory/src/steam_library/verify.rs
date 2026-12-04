@@ -247,7 +247,44 @@ pub fn verify_app_bundle_with_options(
     }
 
     let shaderd_path = macos_dir.join("dxil-metald");
-    if shaderd_path.is_file() {
+    let cache_root = resources_dir.join("ShaderCache");
+    let precompiled = cache_root.join(dxil_metal::precompiled::INDEX).exists();
+    let mut profile = None;
+    if precompiled {
+        match dxil_metal::precompiled::Bundle::verify(&cache_root) {
+            Ok(bundle) => {
+                let min_os = extract_plist_string(
+                    &fs::read_to_string(&plist_path).unwrap_or_default(),
+                    "LSMinimumSystemVersion",
+                );
+                let target = dxil_metal::compiler::DEFAULT_MIN_MACOS;
+                let status = if min_os.as_deref() == Some(target) && has_port_runner {
+                    BundleCheckStatus::Pass
+                } else {
+                    BundleCheckStatus::Fail
+                };
+                push(&mut checks, "precompiled_shaders", status, format!(
+                    "{} verified, {} recorded shader requests, {} recipes, GPU family {}, requires port-runner and macOS {target} (plist {min_os:?})",
+                    bundle.namespace, bundle.requests, bundle.recipes, bundle.gpu_family));
+                profile = Some(bundle);
+            }
+            Err(e) => push(
+                &mut checks,
+                "precompiled_shaders",
+                BundleCheckStatus::Fail,
+                e.to_string(),
+            ),
+        }
+        let (status, detail) = if shaderd_path.exists() {
+            (
+                BundleCheckStatus::Fail,
+                "unexpected dxil-metald in precompiled app",
+            )
+        } else {
+            (BundleCheckStatus::Pass, "precompiled app excludes dxil-metald")
+        };
+        push(&mut checks, "shader_helper", status, detail.to_owned());
+    } else if shaderd_path.is_file() {
         push(
             &mut checks,
             "shader_helper",
@@ -451,7 +488,14 @@ pub fn verify_app_bundle_with_options(
     let msc = frameworks_dir.join("libmetalirconverter.dylib");
     let dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let moltenvk = frameworks_dir.join("libMoltenVK.dylib");
-    if msc.is_file() {
+    if precompiled {
+        let valid = !msc.exists()
+            && !dxilconv.exists()
+            && profile.as_ref().is_some_and(|b| b.moltenvk == moltenvk.is_file());
+        push(&mut checks, "frameworks", if valid { BundleCheckStatus::Pass } else { BundleCheckStatus::Fail },
+            format!("precompiled app requires absent converters and declared Vulkan runtime (MSC={}, DXILConv={}, MoltenVK={})",
+                msc.exists(), dxilconv.exists(), moltenvk.is_file()));
+    } else if msc.is_file() {
         let mut extras = Vec::new();
         if dxilconv.is_file() {
             extras.push("libdxilconv.dylib");
@@ -778,7 +822,7 @@ pub fn verify_app_bundle_with_options(
     }
 
     // 8. Live `env_clear()` cold-launch checks
-    if shaderd_path.is_file() && is_macho_file(&shaderd_path) {
+    if !precompiled && shaderd_path.is_file() && is_macho_file(&shaderd_path) {
         match Command::new(&shaderd_path)
             .arg("--version")
             .env_clear()
@@ -832,7 +876,30 @@ pub fn verify_app_bundle_with_options(
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let msc_ok = stdout.contains("Bundled Metal IR Conv  : true");
                     let helper_ok = stdout.contains("Bundled Shader Helper  : true");
-                    if msc_ok && helper_ok {
+                    if precompiled {
+                        let valid = !msc_ok
+                            && !helper_ok
+                            && stdout.contains("Shader Mode            : precompiled")
+                            && profile.as_ref().is_some_and(|b| {
+                                stdout
+                                    .lines()
+                                    .any(|l| l.trim() == format!("Shader Namespace       : {}", b.namespace))
+                            });
+                        push(
+                            &mut checks,
+                            "cold_launcher_info",
+                            if valid {
+                                BundleCheckStatus::Pass
+                            } else {
+                                BundleCheckStatus::Fail
+                            },
+                            if valid {
+                                "launcher pins the verified shader namespace".to_owned()
+                            } else {
+                                format!("launcher disagrees with precompiled profile: {}", stdout.trim())
+                            },
+                        );
+                    } else if msc_ok && helper_ok {
                         push(
                             &mut checks,
                             "cold_launcher_info",

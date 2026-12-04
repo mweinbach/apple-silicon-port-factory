@@ -133,6 +133,95 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
 
 ---
 
+## Shipping a macOS app with precompiled shaders
+
+Use the normal development build to record the graphics settings, levels and game
+revision you plan to support. Keep that build and its captures for future updates.
+For a Direct3D release, the factory can convert the recorded shaders on the build
+Mac and sign a separate app that runs without Metal Shader Converter, DXILConv
+or the converter worker. The normal packaging command retains runtime conversion.
+
+```sh
+# Run from the workspace. The output must be a new path.
+cargo opsdb -- steam-convert "/path/to/Development.app" \
+  --out "out/precompiled/Game.app" --max-fns 0 \
+  --precompiled-shaders --native-pipelines host
+cargo opsdb -- bundle-verify "out/precompiled/Game.app" --full
+```
+
+The input app supplies its game directory and the captures under
+`Contents/Resources/ShaderCache`. The factory regenerates the launcher, runner
+and game manifest using the current workspace. Check any local manifest edits.
+You can also pass an installed game or game directory. To use newer captures,
+pass `--shader-manifest DIR` (contains `records.aw2m`) and `--pso-manifest DIR`
+(contains `records.p2m`). Otherwise a game directory uses the per-game captures.
+Install [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)
+on the build Mac and provide DXILConv for legacy shader inputs.
+
+To extend the same revision's coverage, copy both capture directories from the
+development app once. Reuse the writable copies across play sessions, then pass
+them to `steam-convert` with `--shader-manifest` and `--pso-manifest`. Keep the
+blob subdirectories with the records. Start fresh when the target profile changes.
+
+```sh
+dev="/path/to/Development.app"
+cache="$dev/Contents/Resources/ShaderCache"
+capture=$(mktemp -d "$HOME/GameCapture.XXXXXXXX")
+ditto "$cache/manifest" "$capture/shaders"
+ditto "$cache/pso/pso_manifest" "$capture/pipelines"
+exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$dev/Contents/Info.plist")
+PORT_SHADER_MANIFEST="$capture/shaders" PORT_PSO_MANIFEST="$capture/pipelines" \
+  "$dev/Contents/MacOS/$exe"
+```
+
+| Option | What ships |
+| --- | --- |
+| `--precompiled-shaders` | One verified set of Metal libraries, binding data, any required legacy reflection inputs, and portable pipeline recipes. Metal builds device pipelines locally. |
+| Add `--native-pipelines host` | Also ship native Metal pipelines for the build Mac's GPU architecture. |
+| Add `--native-pipelines family` | Include every architecture the Metal toolchain selects for the target GPU family. This can add gigabytes. Test each target Mac before distribution. |
+| Add `--with-moltenvk` | Include the Vulkan runtime for a game that needs it. Direct3D-only builds omit it. |
+
+Both native options require Xcode's Metal tools. The factory records actual
+compute, render and mesh descriptors. It also builds the runtime's own clear,
+fill and presentation kernels from their Metal source, including both dispatch
+variants. Metal can map multiple Direct3D recipes to one descriptor. The factory
+splits large captures after that step and includes each part's referenced
+libraries and function specializations. The factory runs
+`metal-tt` and `metal-lipo`, then requires the signed launcher
+to load every recorded recipe and utility variant with compilation disabled
+on the build Mac. Metal can still build new or incompatible pipelines from the
+bundled libraries. Writable device caches live under
+`~/Library/Caches/port-factory/precompiled`.
+
+The current shaders target **macOS 27.0**. The build and runtime must select the
+same shader family (Apple7, Apple8, or Apple9 on Apple9 and newer GPUs). Capture
+and build separately for older families. The Mach-O deployment minimum alone
+does not establish shader compatibility.
+
+Before publishing the output directory the factory checks the captures, replays
+them from empty application caches, indexes the exact resources, signs the app,
+then exercises its launcher with a fresh home directory. Signing is ad hoc by
+default. Use `--sign-identity` when appropriate. A verified capture covers only
+the recorded variants. Missing Direct3D shaders produce an error. Reproduce them
+in a development build, update the captures and rebuild. Games that need live HLSL
+compilation or ray-tracing linking still need the development path. Test actual
+gameplay and graphics settings on the destination Mac.
+
+Copy [the verification script](scripts/check_precompiled_app.sh) alongside a
+native package to test another Mac. It runs the launcher with a temporary empty
+home. A successful strict replay reports all recipes served, zero new compiles
+and the count of utility pipelines checked. To test a Mac without a usable slice,
+run the second command. It allows Metal to populate a temporary device cache from
+the bundled libraries, repeats the strict check in a new process and removes
+the temporary cache.
+
+```sh
+sh scripts/check_precompiled_app.sh "out/precompiled/Game.app"
+sh scripts/check_precompiled_app.sh "out/precompiled/Game.app" --test-rebuild
+```
+
+---
+
 ## Adding a New Game & Contributing
 
 We want this framework to be easy to expand — adding support for a new game usually requires

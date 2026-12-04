@@ -721,13 +721,23 @@ impl VulkanBackend {
         let exe_dir = exe_path.as_deref().and_then(Path::parent);
         let vulkan_sdk = std::env::var("VULKAN_SDK").ok();
 
-        let candidates = build_loader_candidates(
-            env_port_vk.as_deref(),
-            env_mvk.as_deref(),
-            env_port_mvk.as_deref(),
-            exe_dir,
-            vulkan_sdk.as_deref(),
-        );
+        let candidates = if let Some(bundle) = dxil_metal::precompiled::active() {
+            if !bundle.moltenvk {
+                return None;
+            }
+            vec![exe_dir?
+                .join("../Frameworks/libMoltenVK.dylib")
+                .to_string_lossy()
+                .into_owned()]
+        } else {
+            build_loader_candidates(
+                env_port_vk.as_deref(),
+                env_mvk.as_deref(),
+                env_port_mvk.as_deref(),
+                exe_dir,
+                vulkan_sdk.as_deref(),
+            )
+        };
 
         for cand in candidates {
             let Ok(c_path) = CString::new(cand.as_str()) else {

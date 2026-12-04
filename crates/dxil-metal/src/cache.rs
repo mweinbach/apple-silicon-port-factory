@@ -191,6 +191,9 @@ fn is_fallback_disabled(v: &std::ffi::OsStr) -> bool {
 }
 
 fn fallback_cache_roots() -> Vec<PathBuf> {
+    if let Some(bundle) = crate::precompiled::active() {
+        return vec![bundle.root.clone()];
+    }
     let mut roots = Vec::new();
     if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
         if is_fallback_disabled(&v) {
@@ -237,6 +240,9 @@ fn find_precompiled_namespace_in(root: &Path) -> Option<String> {
 /// 2. Any `ir*` converter directory in `config.disk_dir`
 /// 3. Any `ir*` converter directory in [`fallback_cache_roots`]
 fn discover_precompiled_namespace(config: &CacheConfig) -> Option<String> {
+    if let Some(bundle) = crate::precompiled::active() {
+        return Some(bundle.namespace.clone());
+    }
     if let Some(fp) = std::env::var("PORT_SHADER_FINGERPRINT")
         .or_else(|_| std::env::var("AW2_SHADER_FINGERPRINT"))
         .ok()
@@ -259,6 +265,9 @@ fn discover_precompiled_namespace(config: &CacheConfig) -> Option<String> {
 }
 
 fn find_bundled_cache_dir(namespace: &str, primary_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(bundle) = crate::precompiled::active() {
+        return (namespace == bundle.namespace).then(|| bundle.root.join(namespace));
+    }
     let primary_canon = primary_root.and_then(|p| std::fs::canonicalize(p).ok());
     for base in fallback_cache_roots() {
         if let Some(dir) = resolve_namespace_dir(&base, namespace) {
@@ -639,7 +648,7 @@ fn encode_entry(s: &CompiledShader) -> Vec<u8> {
     w.buf
 }
 
-fn decode_entry(b: &[u8], key: u128) -> Result<CompiledShader, Error> {
+pub(crate) fn decode_entry(b: &[u8], key: u128) -> Result<CompiledShader, Error> {
     let bad = |m: &str| Error::Io(format!("cache entry: {m}"));
     if b.len() < 8 + 16 + 16 || &b[..8] != FILE_MAGIC {
         return Err(bad("bad magic"));
@@ -959,8 +968,8 @@ impl ShaderPipeline {
             Backend::InProcess => compile_uncached(&inner),
             Backend::Helper(c) => c.compile(&inner, key),
             Backend::CacheOnly => Err(Error::Load(format!(
-                "precompiled shader cache miss for key {key:032x} (namespace={}; precompile on macOS with `dxil-metal prewarm`)",
-                self.fingerprint
+                "precompiled shader cache miss for key {key:032x} (namespace={}, stage={:?}, entry={:?}, input={dxil_hash:032x}). Record this variant and rebuild the shader bundle",
+                self.fingerprint, req.expected_stage, req.entry_point
             ))),
         })?;
         match req.expected_stage {
@@ -1041,6 +1050,106 @@ mod cache_only_tests {
                 json: "{}".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn precompiled_index_requires_exact_shaders_recipes_and_game() {
+        use crate::precompiled::{Bundle, RECIPES};
+        use crate::pso_manifest::{blob_path, encode_framed_payload, encode_recipe, PsoRecipe};
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!("dxil_index_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("ShaderCache");
+        let pso = root.join(RECIPES);
+        let bundle = Bundle {
+            root: root.clone(),
+            namespace: "ir4-test".into(),
+            gpu_family: 1009,
+            moltenvk: false,
+            requests: 1,
+            recipes: 1,
+        };
+        let key = 42u128;
+        let file = root.join(format!("ir4-test/00/{key:032x}.aw2s"));
+        let shader = encode_entry(&dummy_compiled(key, ShaderStage::Compute, b"MTLB_fixture"));
+        write_atomic(&file, &shader).unwrap();
+        fs::write(tmp.join("game.toml"), "game").unwrap();
+        let rs_hash = hash128(b"root");
+        let cs_hash = hash128(b"compute");
+        write_atomic(&blob_path(&pso, rs_hash), b"root").unwrap();
+        write_atomic(&blob_path(&pso, cs_hash), b"compute").unwrap();
+        let recipe = PsoRecipe::Compute {
+            rs_hash,
+            cs_hash,
+            pin_tg: false,
+            immut_opt: true,
+        };
+        let records = encode_framed_payload(&encode_recipe(&recipe));
+        fs::write(pso.join("records.p2m"), &records).unwrap();
+        bundle.seal().unwrap();
+        assert_eq!(Bundle::verify(&root).unwrap().namespace, bundle.namespace);
+        // Exercise the native inventory across a chunk boundary. This fixture only
+        // models the slice table, and is never supplied to a Metal device.
+        let native = root.join(crate::precompiled::NATIVE_ARCHIVE);
+        let mut container = vec![0u8; (1 << 20) + 3];
+        let size = (container.len() - 28) as u32;
+        container[..4].copy_from_slice(&0xcbfe_babeu32.to_be_bytes());
+        container[4..8].copy_from_slice(&1u32.to_be_bytes());
+        container[16..20].copy_from_slice(&28u32.to_be_bytes());
+        container[20..24].copy_from_slice(&size.to_be_bytes());
+        fs::write(&native, &container).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        assert!(bundle.seal().is_err());
+        let utility = root.join(crate::precompiled::utility_library(false));
+        fs::write(&utility, b"MTLB_fixture").unwrap();
+        bundle.seal().unwrap();
+        Bundle::verify(&root).unwrap();
+        let second = root.join(crate::precompiled::archive_name(1));
+        let third = root.join(crate::precompiled::archive_name(2));
+        fs::write(&third, &container).unwrap();
+        assert!(bundle.seal().is_err(), "archive parts must be consecutive");
+        fs::write(&second, &container).unwrap();
+        bundle.seal().unwrap();
+        assert_eq!(Bundle::verify(&root).unwrap().native_archives().count(), 3);
+        fs::remove_file(&third).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::remove_file(&second).unwrap();
+        bundle.seal().unwrap();
+        *container.last_mut().unwrap() = 1;
+        fs::write(&native, &container).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::write(&native, &container[..container.len() - 1]).unwrap();
+        assert!(bundle.seal().is_err());
+        fs::remove_file(&native).unwrap();
+        assert!(bundle.seal().is_err());
+        fs::remove_file(&utility).unwrap();
+        bundle.seal().unwrap();
+        fs::write(tmp.join("game.toml"), "other").unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::write(tmp.join("game.toml"), "game").unwrap();
+        for extra in [
+            "other.aw2e",
+            "device.mtl4a",
+            "manifest/records.aw2m",
+            "ir4-old/00/stale.aw2s",
+        ] {
+            write_atomic(&root.join(extra), b"stale").unwrap();
+            assert!(Bundle::verify(&root).is_err(), "{extra}");
+            fs::remove_file(root.join(extra)).unwrap();
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::write(&file, &shader[..shader.len() - 1]).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::write(&file, &shader).unwrap();
+        fs::write(pso.join("records.p2m"), [&records[..], &[1]].concat()).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::write(pso.join("records.p2m"), records).unwrap();
+        fs::remove_file(blob_path(&pso, cs_hash)).unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        write_atomic(&blob_path(&pso, cs_hash), b"corrupt").unwrap();
+        assert!(Bundle::verify(&root).is_err());
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

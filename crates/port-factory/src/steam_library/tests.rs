@@ -19,6 +19,53 @@ fn make_temp_dir(tag: &str) -> TempDirGuard {
 }
 
 #[test]
+fn precompiled_rejects_partial_or_mixed_exports_before_staging() {
+    let tmp = make_temp_dir("precompiled_options");
+    let base = SteamConvertOptions {
+        target: "unused".into(),
+        format: ConversionFormat::MacOsApp,
+        output_path: Some(tmp.path().join("Release.app")),
+        precompile_shaders: true,
+        shader_limit: None,
+        max_aot_functions: 0,
+        bundle_shader_cache_from: None,
+        pso_manifest_from: None,
+        prewarm_host_pso_cache: true,
+        codesign_identity: None,
+        precompiled: Some(PrecompiledOptions::default()),
+    };
+    for invalid in [
+        SteamConvertOptions {
+            format: ConversionFormat::MetalShaders,
+            ..base.clone()
+        },
+        SteamConvertOptions {
+            precompile_shaders: false,
+            ..base.clone()
+        },
+        SteamConvertOptions {
+            shader_limit: Some(1),
+            ..base.clone()
+        },
+        SteamConvertOptions {
+            bundle_shader_cache_from: Some(tmp.path().to_owned()),
+            ..base.clone()
+        },
+        SteamConvertOptions {
+            prewarm_host_pso_cache: false,
+            ..base.clone()
+        },
+    ] {
+        let err = convert_steam_game(tmp.path(), &invalid).unwrap_err();
+        assert!(
+            err.to_string().contains("requires app output and full replay"),
+            "{err}"
+        );
+    }
+    assert!(!base.output_path.unwrap().exists());
+}
+
+#[test]
 fn parses_acf_and_installscript_vdf() {
     let acf = r#"
 "AppState"
@@ -1453,6 +1500,7 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
     let res = convert_steam_game(
         &fake_ws,
         &SteamConvertOptions {
+            precompiled: None,
             target: game_dir.to_string_lossy().into_owned(),
             format: ConversionFormat::MacOsApp,
             output_path: Some(out_app.clone()),
@@ -1597,6 +1645,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
     let res = convert_steam_game(
         &fake_ws,
         &SteamConvertOptions {
+            precompiled: None,
             target: game_dir.to_string_lossy().into_owned(),
             format: ConversionFormat::MacOsApp,
             output_path: Some(out_app.clone()),

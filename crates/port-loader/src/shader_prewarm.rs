@@ -2,21 +2,47 @@
 
 use win32_rt as w;
 
+/// Include the runtime's own clear, fill, upscale and presentation kernels when
+/// baking a native archive. Strict verification uses the real dispatch descriptors
+/// with compiler fallback disabled, even for the variants first used during play.
+#[cfg(feature = "cli")]
+pub(crate) fn prepare_bundled_utilities(archive_only: bool) -> anyhow::Result<usize> {
+    use d3d12_metal::metal::clear;
+    use dxil_metal::pso_cache;
+
+    if pso_cache::utility_library_path().is_none() {
+        return Ok(0);
+    }
+    if let Some(export) = pso_cache::export_dir() {
+        port_factory::steam_library::compile_utility_library(
+            export,
+            &clear::source(),
+            pso_cache::rtz_fp_conversion_enabled(),
+        )?;
+    }
+    let result = if archive_only {
+        pso_cache::run_archive_only(clear::prewarm_compute_variants)
+    } else {
+        clear::prewarm_compute_variants()
+    };
+    result.map_err(|e| anyhow::anyhow!("preparing bundled Metal utility pipelines: {e}"))
+}
+
 /// On first launch on a new Mac or after a macOS update (0 cached MTL4Archives for this
 /// GPU+OS build), compile any recorded shader/PSO manifests in parallel before starting
 /// the Windows entry point — showing a native macOS progress window in GUI launches so
 /// double-clicked `.app` bundles never look frozen during first-time shader compilation.
-pub(crate) fn run_cold_device_prewarm() {
+pub(crate) fn run_cold_device_prewarm() -> anyhow::Result<()> {
     let mode = std::env::var("PORT_PREWARM_SHADERS").unwrap_or_default();
     let lower = mode.trim().to_ascii_lowercase();
     if lower == "0" || lower == "off" {
         d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
-        return;
+        return Ok(());
     }
     let only_if_cold = !(lower == "1" || lower == "force");
     let Some(device_id) = d3d12_metal::metal::pso_manifest::prewarm_needed(only_if_cold) else {
         d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
-        return;
+        return Ok(());
     };
     w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, "shader_prewarm");
     let res = if w::macos::active() {
@@ -71,6 +97,18 @@ pub(crate) fn run_cold_device_prewarm() {
         )
     };
     w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, "shader_prewarm_done");
+    if dxil_metal::precompiled::active().is_some() {
+        let rep = res
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("precompiled pipeline prewarm failed: {e}"))?;
+        if rep.tier1_failed != 0 || rep.pso_failed != 0 {
+            anyhow::bail!(
+                "precompiled pipeline prewarm failed for {} shaders and {} pipelines",
+                rep.tier1_failed,
+                rep.pso_failed
+            );
+        }
+    }
     match res {
         Ok(rep) if !rep.skipped_warm && (rep.tier1_total > 0 || rep.pso_total > 0) => {
             log::info!(
@@ -98,4 +136,5 @@ pub(crate) fn run_cold_device_prewarm() {
             d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
         }
     }
+    Ok(())
 }

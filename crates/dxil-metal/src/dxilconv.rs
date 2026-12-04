@@ -93,6 +93,11 @@ static LIB: OnceLock<Result<Lib, Error>> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn lib() -> Result<&'static Lib, Error> {
+    if crate::precompiled::active().is_some() {
+        return Err(Error::Load(
+            "DXBC conversion is disabled in this precompiled app".into(),
+        ));
+    }
     LIB.get_or_init(load).as_ref().map_err(Clone::clone)
 }
 
@@ -175,6 +180,18 @@ pub fn convert(dxbc: &[u8]) -> Result<Vec<u8>, Error> {
 /// [`convert`], then signs the container (the Metal Shader Converter doesn't need the
 /// checksum, but D3D tooling and our cache dumps expect a valid one).
 pub fn convert_signed(dxbc: &[u8]) -> Result<Vec<u8>, Error> {
+    // Legacy reflection and resource analysis can need DXIL even on a Metal library hit.
+    if let Some(bundle) = crate::precompiled::active() {
+        let file = crate::precompiled::legacy_path(&bundle.root, dxbc);
+        return std::fs::read(&file).map_err(|e| {
+            let msg = format!(
+                "missing precompiled DXBC reflection input {}: {e}",
+                file.display()
+            );
+            log::error!(target: "shaders", "{msg}");
+            Error::Load(msg)
+        });
+    }
     let mut dxil = convert(dxbc)?;
     crate::dxbc::sign_container(&mut dxil)?;
     Ok(dxil)

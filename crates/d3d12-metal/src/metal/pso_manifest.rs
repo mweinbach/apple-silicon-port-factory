@@ -933,6 +933,9 @@ impl PsoManifest {
     /// (`PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST`, or `<pso cache>/pso_manifest` + per-game
     /// `<pso cache>/pso_manifests/<id>`) plus any read-only bundled fallback directories.
     pub fn discover_dirs() -> Vec<PathBuf> {
+        if let Some(bundle) = dxil_metal::precompiled::active() {
+            return vec![bundle.root.join(dxil_metal::precompiled::RECIPES)];
+        }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS_FILE).is_file() && !out.contains(&d) {
@@ -1023,6 +1026,9 @@ pub struct PrewarmProgress {
 /// directories. When `PORT_PSO_MANIFEST` is unset, unrelated per-game `<pso cache>/pso_manifests/*`
 /// directories are intentionally excluded so raw `--pe` runs do not prewarm other titles.
 fn discover_warm_launch_pso_dirs() -> Vec<PathBuf> {
+    if dxil_metal::precompiled::active().is_some() {
+        return PsoManifest::discover_dirs();
+    }
     let mut out = Vec::new();
     let mut push_if_valid = |d: PathBuf| {
         if d.join(RECORDS_FILE).is_file() && !out.contains(&d) {
