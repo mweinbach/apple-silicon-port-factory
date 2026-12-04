@@ -8,8 +8,7 @@ use crate::{
 };
 use dxil_metal::{
     dxbc::{self, Container, ProgramKind},
-    hash::hash128,
-    pso_manifest::{encode_recipe, PsoRecipe},
+    pso_manifest::PsoRecipe,
     CompileRequest, RootSignature, RootSignatureDesc, ShaderStage,
 };
 use std::{
@@ -30,28 +29,6 @@ pub fn blob(blobs: &Blobs, hash: u128) -> Result<&[u8], Blocker> {
                 "missing or corrupt referenced blob",
             )
         })
-}
-
-// Renderer lifecycle records identify the base group, even when the wire
-// recipe asks for a later ICB variant. Measured selection covers fewer kinds.
-fn renderer_key(recipe: &PsoRecipe) -> Key {
-    let mut base = recipe.clone();
-    match &mut base {
-        PsoRecipe::Graphics {
-            lazy_icb, with_icb, ..
-        } => *with_icb = !*lazy_icb,
-        PsoRecipe::Mesh { with_icb, .. } => *with_icb = false,
-        _ => (),
-    }
-    Key(hash128(&encode_recipe(&base)))
-}
-
-pub fn policy_key(recipe: &PsoRecipe) -> Option<Key> {
-    matches!(
-        recipe,
-        PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. }
-    )
-    .then(|| renderer_key(recipe))
 }
 
 type Slot = (ProgramKind, ShaderStage, u128);
@@ -190,7 +167,15 @@ impl Cache {
         validator: &mut Validator,
     ) -> Result<(), Blocker> {
         row.kind = recipe.kind_name();
-        row.policy_key = policy_key(recipe);
+        // Keep the hash of the recorded bytes for auditing and focused builds.
+        // The shared projection identifies the renderer's primary ICB group.
+        let renderer = Key(recipe.renderer_key());
+        row.renderer_recipe_key = Some(renderer);
+        row.policy_key = matches!(
+            recipe,
+            PsoRecipe::Compute { .. } | PsoRecipe::Graphics { .. }
+        )
+        .then_some(renderer);
         row.required_icb_states = match recipe {
             PsoRecipe::Compute { immut_opt, .. } => vec![!*immut_opt],
             PsoRecipe::Graphics {
@@ -208,17 +193,14 @@ impl Cache {
             .iter()
             .try_for_each(|h| blob(blobs, h.0).map(|_| ()));
         if let PsoRecipe::OpenGl { state } = recipe {
-            row.renderer_recipe_key = Some(row.portable_recipe_key);
             return crate::opengl::inspect(row, state, blobs, validator);
         }
         if let PsoRecipe::Sm13 { state } = recipe {
-            row.renderer_recipe_key = Some(row.portable_recipe_key);
             return crate::sm13::inspect(row, state, blobs, validator);
         }
         if let PsoRecipe::Raytracing { state } = recipe {
             // The adapter checks every root and library, retaining the graph
             // and any available profiles even when an individual blob is bad.
-            row.renderer_recipe_key = Some(row.portable_recipe_key);
             return crate::ray::inspect(row, state, blobs, validator);
         }
         let Some((rs_hash, slots)) = slots(recipe) else {
@@ -230,7 +212,6 @@ impl Cache {
                 format!("no native request adapter for {}", row.kind),
             ));
         };
-        row.renderer_recipe_key = Some(row.policy_key.unwrap_or_else(|| renderer_key(recipe)));
         let descriptor = Group::new(recipe, blobs);
         row.root_hash = Some(Key(rs_hash));
         let rs = root(blobs, rs_hash);

@@ -3,7 +3,6 @@ use crate::{
     group::Group,
     input::Input,
     report::{Blocker, Category, Check, Key, Phase, Report},
-    requests::policy_key,
     validate::{check_linked, verify_device_keys, DeviceVariant},
 };
 use dxil_metal::{
@@ -179,7 +178,10 @@ fn offline_cli_checks_the_reported_target_even_for_compute() {
             .as_ref()
     );
     let row = &report["recipes"][0];
-    assert_eq!(row["policy_key"], policy_key(&recipe).unwrap().to_string());
+    assert_eq!(
+        row["policy_key"],
+        Key(hash128(&encode_recipe(&recipe))).to_string()
+    );
     assert_eq!(row["translation"], "passed");
     for phase in ["metallib", "linked_pso", "dispatch"] {
         assert_eq!(row[phase], "not_run");
@@ -293,23 +295,33 @@ fn repeatable_request_groups_and_separate_policy_decisions() {
 }
 
 #[test]
-fn graphics_policy_normalizes_only_icb_and_includes_real_pixel_options() {
-    let lazy = graphics(true, false);
-    let later = graphics(true, true);
-    let eager = graphics(false, true);
-    assert_ne!(
-        hash128(&encode_recipe(&lazy)),
-        hash128(&encode_recipe(&later))
-    );
-    assert_eq!(
-        policy_key(&later),
-        Some(Key(hash128(&encode_recipe(&lazy))))
-    );
-    assert_eq!(
-        policy_key(&graphics(false, false)),
-        Some(Key(hash128(&encode_recipe(&eager))))
-    );
-    assert_ne!(policy_key(&eager), policy_key(&later));
+fn exact_record_survives_projection_even_when_the_primary_variant_is_absent() {
+    let c = Capture::new();
+    for lazy in [true, false] {
+        let variant = |icb| {
+            let mut recipe = c.render(icb, false);
+            let PsoRecipe::Graphics { lazy_icb, .. } = &mut recipe else {
+                unreachable!()
+            };
+            *lazy_icb = lazy;
+            recipe
+        };
+        let recorded = variant(lazy);
+        let primary = Key(hash128(&encode_recipe(&variant(!lazy))));
+        let exact = Key(hash128(&encode_recipe(&recorded)));
+        assert_ne!(primary, exact);
+        c.write(&[frame(&recorded)]);
+        let report = c.report();
+        assert_eq!(report.exit_code(true), 0);
+        let row = &report.recipes[0];
+        assert_eq!(row.portable_recipe_key, exact);
+        assert_eq!(row.renderer_recipe_key, Some(primary));
+        assert_eq!(row.policy_key, Some(primary));
+    }
+}
+
+#[test]
+fn graphics_uses_real_pixel_options() {
     let c = Capture::new();
     let mut r = c.render(false, false);
     let PsoRecipe::Graphics {
@@ -857,7 +869,7 @@ fn strict_native_device_link() {
     let stages = &r
         .recipes
         .iter()
-        .find(|v| v.portable_recipe_key == policy_key(&dxil_recipe).unwrap())
+        .find(|v| v.portable_recipe_key == Key(hash128(&encode_recipe(&dxil_recipe))))
         .unwrap()
         .stages;
     check_linked(stages, [shader.as_ref()]).unwrap();

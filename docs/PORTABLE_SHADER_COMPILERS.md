@@ -48,8 +48,15 @@ file. Its second line is `compiler <unselected mixed namespace>`, followed
 by one `native <32 lowercase hex recipe key>` line per approval. Get that
 namespace from the matching build with selection unset
 (`dxil_metal::native::compiler_fingerprint(CompilerPolicy::PreferNative)`).
-Use recipe keys from the portable PSO manifest, including the full pipeline
-options. A list without approvals keeps selectable Direct3D recipes on MSC.
+The example's `--list` columns are the exact capture key, recipe kind and
+renderer group key. Keep the first for auditing every recorded pipeline.
+For approvals, pass either key to `--emit`. It writes the primary key from
+`PsoRecipe::renderer_key()`. Graphics and mesh variants that share linked
+stages also share one decision. Review every row with that group key,
+including any indirect command buffer variants, and approve the group
+once. A dash means that the recipe has no Direct3D selection.
+
+A list without approvals keeps selectable Direct3D recipes on MSC.
 Omitting the file enables exploratory routing. SM1–3 and OpenGL have their
 own typed producers. Build the selection and the app with the same sources,
 SDK, target and converter binaries.
@@ -162,6 +169,12 @@ requests may share one library. Release preparation proves request coverage
 by replay, independently of that histogram. New builds reject unrecorded
 producers even when writing v1.
 
+Keep the signed player with its payload. For grouped raster pipelines the
+renderer constructs requests from the exact pipeline options. A newer player
+can derive different keys even when all the old files still match their
+inventory. Rebuilding the index alone cannot migrate those files. Rebuild
+from the capture and run strict replay with the intended player.
+
 For each v2 standalone request the reader checks the original bytes, any
 canonical roots and the exact artifact key using the compiler's request APIs.
 It applies the runtime Direct3D provenance check to ordinary hits. SM1–3 and
@@ -170,6 +183,12 @@ digest. Only the checked OpenGL variant can report `naga` here. Arbitrary
 SPIR-V, WGSL and MSL libraries cannot satisfy those requests. The reader
 also checks both stages and the fetch layout for SM1–3 pairs, and links the
 recorded interfaces for OpenGL graphics and compute programs.
+
+For each v2 ray state the reader resolves the exact dispatch entry. Its
+producer determines which dependencies to check. The native kernel carries
+the complete link. An MSC link also needs its recorded wrappers, visible
+functions and any fused groups. A recipe count alone cannot establish
+coverage of those generated libraries.
 
 Recipe implementations own their input format, stage keys and lowering.
 Expose all referenced blobs through the portable recipe visitor. A recipe
@@ -209,7 +228,11 @@ Mac. Install the corresponding Rust targets and Xcode SDKs. Pass
 `--deployment-target 26.0` or newer for Metal 4. The legacy CLI default of
 17.0 cannot load these libraries. The packager
 derives `PORT_SHADER_TARGET` from `--target` and `--deployment-target` and
-rejects an incompatible explicit target.
+rejects an incompatible explicit target. Both isolated offline passes set
+the target and `PORT_PRECOMPILED_IOS_STAGE_REPLAY=1` so the build Mac can
+check mobile artifacts without loading them on its GPU. The packager sets
+this internal flag. On device, sealed activation checks the inventory for
+the running platform and clears the target override.
 
 ```sh
 unset PORT_SHADER_SELECTION PORT_SHADER_TARGET
