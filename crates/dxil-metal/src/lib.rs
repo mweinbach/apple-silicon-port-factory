@@ -46,7 +46,7 @@ pub mod signature;
 pub mod spirv_metal;
 mod wire;
 
-pub use cache::{BackendKind, CacheConfig, CacheStats, ShaderCache, ShaderPipeline};
+pub use cache::{BackendKind, CacheConfig, CacheStats, MeshStages, ShaderCache, ShaderPipeline};
 pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{

@@ -18,6 +18,7 @@ use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
 mod groups;
+pub use groups::MeshStages;
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 

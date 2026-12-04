@@ -12,6 +12,7 @@ mod cfg;
 mod decode;
 mod emit;
 mod ir;
+pub(crate) mod mesh;
 mod metadata;
 mod stream;
 mod verify;
