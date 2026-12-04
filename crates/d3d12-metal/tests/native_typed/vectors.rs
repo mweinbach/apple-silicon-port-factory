@@ -452,6 +452,42 @@ fn formats(producer: ShaderProducer) {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(tested, advertised);
+    // Packed destinations allow stores here. Check their exact bytes without
+    // requiring a typed load from the same format. For unsigned floats the
+    // red/green mantissa is six bits, blue is five and there is no sign bit.
+    for first in [16, 1] {
+        let src = |dxgi| View::new(dxgi, first, 5);
+        let dst = |dxgi| View::new(dxgi, first, 4);
+        let packed = |bits| (words([bits]), [0; 4]);
+        uint.check(
+            src(3),
+            dst(25),
+            &[(full([u32::MAX, 1024, 5, 4]), packed(0xc05fffff))],
+        );
+        float.check(
+            src(2),
+            dst(24),
+            &[(full(floats([f32::NAN, -1., 1.5, 0.67])), packed(0xbff00000))],
+        );
+        float.check(
+            src(2),
+            dst(26),
+            &[
+                (
+                    full(floats([1.015, -0.5, 1.03, 42.])),
+                    packed(960 | (480 << 22)),
+                ),
+                (
+                    full(floats([70000., f32::INFINITY, -1., 0.])),
+                    packed(1983 | (1984 << 11)),
+                ),
+                (
+                    full(floats([2f32.powi(-20), 2f32.powi(-21), 2f32.powi(-19), 0.])),
+                    packed(1 | (1 << 22)),
+                ),
+            ],
+        );
+    }
     let sw = uint
         .software
         .into_iter()
