@@ -1767,12 +1767,12 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
             exec.keep_mtl(&s);
         }
         RecordedCmd::Draw { state, vertex_count, instance_count, start_vertex, start_instance } => {
-            if let Err(e) = exec_draw(device, &mut exec, state, false, None, *vertex_count, *instance_count, *start_vertex, 0, *start_instance) {
+            if let Err(e) = exec_draw(device, &mut exec, state, false, None, *vertex_count, *instance_count, *start_vertex, 0, *start_instance, true) {
                 log::warn!(target: "d3d", "d3d11 Draw({vertex_count}, {instance_count}): {e}");
             }
         }
         RecordedCmd::DrawIndexed { state, index_count, instance_count, start_index, base_vertex, start_instance } => {
-            if let Err(e) = exec_draw(device, &mut exec, state, false, Some(*start_index), *index_count, *instance_count, 0, *base_vertex, *start_instance) {
+            if let Err(e) = exec_draw(device, &mut exec, state, false, Some(*start_index), *index_count, *instance_count, 0, *base_vertex, *start_instance, true) {
                 log::warn!(target: "d3d", "d3d11 DrawIndexed({index_count}, {instance_count}): {e}");
             }
         }
@@ -3650,13 +3650,14 @@ unsafe fn exec_draw(
     start_vertex: u32,
     base_vertex: i32,
     start_instance: u32,
+    allow_rasterization: bool,
 ) -> Result<bool, String> {
     if count == 0 || instances == 0 || st.vs.is_none() {
         return Ok(false);
     }
 
     let so_layout = st.gs.as_ref().and_then(|g| g.stream_output.as_ref());
-    let rasterization_disabled = so_layout.is_some_and(|so| so.rasterization_disabled);
+    let rasterization_disabled = !allow_rasterization || so_layout.is_some_and(|so| so.rasterization_disabled);
 
     let so_summary = if let Some(so) = so_layout {
         let summary = exec_stream_output_capture(
@@ -3818,23 +3819,17 @@ unsafe fn exec_draw_auto(
     st: &ContextState,
     live_state: bool,
 ) -> Result<bool, String> {
-    let Some(vb0) = st.vbs.first() else {
-        return Ok(false);
-    };
-    let Some(ref buf) = vb0.res else {
-        return Ok(false);
-    };
-    let stride = vb0.stride;
-    if stride == 0 {
-        return Ok(false);
-    }
-    let written = buf.so_written_bytes.load(Ordering::Acquire);
-    let avail = written.saturating_sub(vb0.offset);
-    let vertex_count = avail / stride;
-    if vertex_count == 0 {
-        return Ok(false);
-    }
-    exec_draw(device, exec, st, live_state, None, vertex_count, 1, 0, 0, 0)
+    exec_draw(device, exec, st, live_state, None, auto_vertex_count(st), 1, 0, 0, 0, true)
+}
+
+fn auto_vertex_count(st: &ContextState) -> u32 {
+    let Some(vb) = st.vbs.first() else { return 0 };
+    let Some(buf) = &vb.res else { return 0 };
+    buf.so_written_bytes
+        .load(Ordering::Acquire)
+        .saturating_sub(vb.offset)
+        .checked_div(vb.stride)
+        .unwrap_or(0)
 }
 
 unsafe fn exec_draw_indirect(
@@ -3873,11 +3868,11 @@ unsafe fn exec_draw_indirect(
             let start_index = rd_u32_le(&bytes, 8);
             let base_vertex = rd_u32_le(&bytes, 12) as i32;
             let start_instance = rd_u32_le(&bytes, 16);
-            exec_draw(device, exec, st, live_state, Some(start_index), count, instances, 0, base_vertex, start_instance)
+            exec_draw(device, exec, st, live_state, Some(start_index), count, instances, 0, base_vertex, start_instance, true)
         } else {
             let start_vertex = rd_u32_le(&bytes, 8);
             let start_instance = rd_u32_le(&bytes, 12);
-            exec_draw(device, exec, st, live_state, None, count, instances, start_vertex, 0, start_instance)
+            exec_draw(device, exec, st, live_state, None, count, instances, start_vertex, 0, start_instance, true)
         };
     }
 
@@ -4546,13 +4541,13 @@ unsafe fn get_uavs(slots: &[UavSlot], start: u32, n: u32, out: *mut *mut c_void)
 // Shader & resource setter / getter slots
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn vs_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn vs_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
     set_cbs(&mut Obj::get(this).state.lock().unwrap().vs_bind, start, n, bufs, std::ptr::null(), std::ptr::null());
 }
-unsafe extern "win64" fn ps_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn ps_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
     set_cbs(&mut Obj::get(this).state.lock().unwrap().ps_bind, start, n, bufs, std::ptr::null(), std::ptr::null());
 }
-unsafe extern "win64" fn gs_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn gs_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
     set_cbs(&mut Obj::get(this).state.lock().unwrap().gs_bind, start, n, bufs, std::ptr::null(), std::ptr::null());
 }
 unsafe extern "win64" fn hs_set_constant_buffers(this: PCtx, start: u32, n: u32, bufs: *const *mut c_void) {
@@ -4622,13 +4617,13 @@ unsafe extern "win64" fn cs_get_constant_buffers1(this: PCtx, start: u32, n: u32
     get_cbs(&Obj::get(this).state.lock().unwrap().cs_bind.cbs, start, n, bufs, f, c);
 }
 
-unsafe extern "win64" fn vs_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn vs_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
     set_srvs(&mut Obj::get(this).state.lock().unwrap().vs_bind, start, n, v);
 }
-unsafe extern "win64" fn ps_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn ps_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
     set_srvs(&mut Obj::get(this).state.lock().unwrap().ps_bind, start, n, v);
 }
-unsafe extern "win64" fn gs_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn gs_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
     set_srvs(&mut Obj::get(this).state.lock().unwrap().gs_bind, start, n, v);
 }
 unsafe extern "win64" fn hs_set_shader_resources(this: PCtx, start: u32, n: u32, v: *const *mut c_void) {
@@ -4660,13 +4655,13 @@ unsafe extern "win64" fn cs_get_shader_resources(this: PCtx, start: u32, n: u32,
     get_srvs(&Obj::get(this).state.lock().unwrap().cs_bind.srvs, start, n, v);
 }
 
-unsafe extern "win64" fn vs_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn vs_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
     set_samplers(&mut Obj::get(this).state.lock().unwrap().vs_bind, start, n, s);
 }
-unsafe extern "win64" fn ps_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn ps_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
     set_samplers(&mut Obj::get(this).state.lock().unwrap().ps_bind, start, n, s);
 }
-unsafe extern "win64" fn gs_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
+pub(crate) unsafe extern "win64" fn gs_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
     set_samplers(&mut Obj::get(this).state.lock().unwrap().gs_bind, start, n, s);
 }
 unsafe extern "win64" fn hs_set_samplers(this: PCtx, start: u32, n: u32, s: *const *mut c_void) {
@@ -4765,7 +4760,7 @@ unsafe fn get_class_instances(
     std::ptr::write_unaligned(out_nci, copy as u32);
 }
 
-unsafe extern "win64" fn vs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
+pub(crate) unsafe extern "win64" fn vs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.vs_com.as_ptr() != shader {
         st.vs_com = ComRef::from_borrowed(shader);
@@ -4776,7 +4771,7 @@ unsafe extern "win64" fn vs_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.pso_dirty = true;
     }
 }
-unsafe extern "win64" fn ps_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
+pub(crate) unsafe extern "win64" fn ps_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.ps_com.as_ptr() != shader {
         st.ps_com = ComRef::from_borrowed(shader);
@@ -4795,7 +4790,7 @@ unsafe extern "win64" fn cs_set_shader(this: PCtx, shader: *mut c_void, ci: *con
     }
     let _ = set_class_instances(&mut st.cs_class_instances, shader.is_null(), ci, nci);
 }
-unsafe extern "win64" fn gs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
+pub(crate) unsafe extern "win64" fn gs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.gs_com.as_ptr() != shader {
         st.gs_com = ComRef::from_borrowed(shader);
@@ -4864,7 +4859,7 @@ unsafe extern "win64" fn ds_get_shader(this: PCtx, out: *mut *mut c_void, ci: *m
 // Input Assembler, Output Merger, Rasterizer state
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn ia_set_input_layout(this: PCtx, il: *mut c_void) {
+pub(crate) unsafe extern "win64" fn ia_set_input_layout(this: PCtx, il: *mut c_void) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.input_layout_com.as_ptr() == il {
         return;
@@ -4877,7 +4872,7 @@ unsafe extern "win64" fn ia_get_input_layout(this: PCtx, out: *mut *mut c_void) 
     Obj::get(this).state.lock().unwrap().input_layout_com.copy_out(out);
 }
 
-unsafe extern "win64" fn ia_set_vertex_buffers(
+pub(crate) unsafe extern "win64" fn ia_set_vertex_buffers(
     this: PCtx,
     start: u32,
     n: u32,
@@ -4921,7 +4916,7 @@ unsafe extern "win64" fn ia_get_vertex_buffers(
     }
 }
 
-unsafe extern "win64" fn ia_set_index_buffer(this: PCtx, buf: *mut c_void, fmt: u32, offset: u32) {
+pub(crate) unsafe extern "win64" fn ia_set_index_buffer(this: PCtx, buf: *mut c_void, fmt: u32, offset: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.ib_format != fmt {
         st.ib_format = fmt;
@@ -4940,7 +4935,7 @@ unsafe extern "win64" fn ia_get_index_buffer(this: PCtx, out: *mut *mut c_void, 
     if !offset.is_null() { std::ptr::write_unaligned(offset, st.ib_offset); }
 }
 
-unsafe extern "win64" fn ia_set_primitive_topology(this: PCtx, topo: u32) {
+pub(crate) unsafe extern "win64" fn ia_set_primitive_topology(this: PCtx, topo: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     let old = st.topology;
     if old != topo {
@@ -4954,7 +4949,7 @@ unsafe extern "win64" fn ia_get_primitive_topology(this: PCtx, out: *mut u32) {
     if !out.is_null() { std::ptr::write_unaligned(out, Obj::get(this).state.lock().unwrap().topology); }
 }
 
-unsafe extern "win64" fn om_set_render_targets(this: PCtx, n: u32, rtvs: *const *mut c_void, dsv: *mut c_void) {
+pub(crate) unsafe extern "win64" fn om_set_render_targets(this: PCtx, n: u32, rtvs: *const *mut c_void, dsv: *mut c_void) {
     let mut st = Obj::get(this).state.lock().unwrap();
     let count = (n as usize).min(st.rtvs.len());
     let mut changed = false;
@@ -5070,7 +5065,7 @@ unsafe extern "win64" fn om_get_render_targets_and_uavs(
     get_uavs(&Obj::get(this).state.lock().unwrap().om_uavs, uav_start, n_uavs, uavs);
 }
 
-unsafe extern "win64" fn om_set_blend_state(this: PCtx, state: *mut c_void, factor: *const [f32; 4], sample_mask: u32) {
+pub(crate) unsafe extern "win64" fn om_set_blend_state(this: PCtx, state: *mut c_void, factor: *const [f32; 4], sample_mask: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.blend_com.as_ptr() != state {
         let old_id = st.blend.as_ref().map_or(0, |b| b.id);
@@ -5099,7 +5094,7 @@ unsafe extern "win64" fn om_get_blend_state(this: PCtx, out: *mut *mut c_void, f
     if !mask.is_null() { std::ptr::write_unaligned(mask, st.sample_mask); }
 }
 
-unsafe extern "win64" fn om_set_depth_stencil_state(this: PCtx, state: *mut c_void, stencil_ref: u32) {
+pub(crate) unsafe extern "win64" fn om_set_depth_stencil_state(this: PCtx, state: *mut c_void, stencil_ref: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.ds_state_com.as_ptr() != state {
         let old_id = st.ds_state.as_ref().map_or(0, |d| d.id);
@@ -5122,7 +5117,7 @@ unsafe extern "win64" fn om_get_depth_stencil_state(this: PCtx, out: *mut *mut c
     if !stencil_ref.is_null() { std::ptr::write_unaligned(stencil_ref, st.stencil_ref); }
 }
 
-unsafe extern "win64" fn rs_set_state(this: PCtx, state: *mut c_void) {
+pub(crate) unsafe extern "win64" fn rs_set_state(this: PCtx, state: *mut c_void) {
     let mut st = Obj::get(this).state.lock().unwrap();
     if st.rast_com.as_ptr() == state {
         return;
@@ -5145,7 +5140,7 @@ unsafe extern "win64" fn rs_get_state(this: PCtx, out: *mut *mut c_void) {
     Obj::get(this).state.lock().unwrap().rast_com.copy_out(out);
 }
 
-unsafe extern "win64" fn rs_set_viewports(this: PCtx, n: u32, vps: *const D3D11_VIEWPORT) {
+pub(crate) unsafe extern "win64" fn rs_set_viewports(this: PCtx, n: u32, vps: *const D3D11_VIEWPORT) {
     let mut st = Obj::get(this).state.lock().unwrap();
     st.viewports.clear();
     if n > 0 && !vps.is_null() {
@@ -5174,7 +5169,7 @@ unsafe extern "win64" fn rs_get_viewports(this: PCtx, n: *mut u32, out: *mut D3D
     std::ptr::write_unaligned(n, copy as u32);
 }
 
-unsafe extern "win64" fn rs_set_scissor_rects(this: PCtx, n: u32, rects: *const Rect) {
+pub(crate) unsafe extern "win64" fn rs_set_scissor_rects(this: PCtx, n: u32, rects: *const Rect) {
     let mut st = Obj::get(this).state.lock().unwrap();
     st.scissors.clear();
     if n > 0 && !rects.is_null() {
@@ -5203,7 +5198,7 @@ unsafe extern "win64" fn rs_get_scissor_rects(this: PCtx, n: *mut u32, out: *mut
     std::ptr::write_unaligned(n, copy as u32);
 }
 
-unsafe extern "win64" fn so_set_targets(this: PCtx, n: u32, bufs: *const *mut c_void, offsets: *const u32) {
+pub(crate) unsafe extern "win64" fn so_set_targets(this: PCtx, n: u32, bufs: *const *mut c_void, offsets: *const u32) {
     let ctx = Obj::get(this);
     let mut offset_resets: Vec<(Arc<ResourceCore>, u32)> = Vec::new();
     {
@@ -5281,7 +5276,7 @@ fn validate_map_type(res: &ResourceCore, mtype: u32) -> bool {
     }
 }
 
-unsafe extern "win64" fn map(
+pub(crate) unsafe extern "win64" fn map(
     this: PCtx,
     res_ptr: *mut c_void,
     sub: u32,
@@ -5477,7 +5472,7 @@ unsafe extern "win64" fn map(
     S_OK
 }
 
-unsafe extern "win64" fn unmap(this: PCtx, res_ptr: *mut c_void, sub: u32) {
+pub(crate) unsafe extern "win64" fn unmap(this: PCtx, res_ptr: *mut c_void, sub: u32) {
     let Some(res) = resource_from_ptr(res_ptr) else {
         return;
     };
@@ -5523,7 +5518,7 @@ unsafe extern "win64" fn unmap(this: PCtx, res_ptr: *mut c_void, sub: u32) {
     }
 }
 
-unsafe extern "win64" fn copy_resource(this: PCtx, dst: *mut c_void, src: *mut c_void) {
+pub(crate) unsafe extern "win64" fn copy_resource(this: PCtx, dst: *mut c_void, src: *mut c_void) {
     let (Some(d), Some(s)) = (resource_from_ptr(dst), resource_from_ptr(src)) else {
         log::warn!(target: "d3d", "d3d11 CopyResource: null/foreign resource ({dst:?}, {src:?})");
         return;
@@ -5531,7 +5526,7 @@ unsafe extern "win64" fn copy_resource(this: PCtx, dst: *mut c_void, src: *mut c
     Obj::get(this).emit(RecordedCmd::CopyResource { dst: d, src: s });
 }
 
-unsafe extern "win64" fn copy_subresource_region(
+pub(crate) unsafe extern "win64" fn copy_subresource_region(
     this: PCtx,
     dst: *mut c_void,
     dst_sub: u32,
@@ -5572,7 +5567,7 @@ unsafe extern "win64" fn copy_subresource_region1(
     copy_subresource_region(this, dst, dst_sub, dst_x, dst_y, dst_z, src, src_sub, src_box);
 }
 
-unsafe extern "win64" fn update_subresource(
+pub(crate) unsafe extern "win64" fn update_subresource(
     this: PCtx,
     dst_ptr: *mut c_void,
     dst_sub: u32,
@@ -5668,7 +5663,7 @@ unsafe extern "win64" fn update_subresource1(
 // Clears, Draws, Dispatches, Queries, Command Lists
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn clear_render_target_view(this: PCtx, rtv_ptr: *mut c_void, color: *const [f32; 4]) {
+pub(crate) unsafe extern "win64" fn clear_render_target_view(this: PCtx, rtv_ptr: *mut c_void, color: *const [f32; 4]) {
     let Some(o) = Obj::<D3d11Rtv>::from_iface(rtv_ptr) else {
         log::warn!(target: "d3d", "d3d11 ClearRenderTargetView: null/foreign RTV {rtv_ptr:?}");
         return;
@@ -5750,6 +5745,44 @@ unsafe extern "win64" fn clear_view(
     }
 }
 
+/// Shared immediate submission. Keep the error intact for the calling API's
+/// diagnostics (in particular shader conversion and cache-only failures).
+/// A missing count uses DrawAuto's stream-output cursor. Capture can run
+/// without rasterization, e.g. when the guest has no active viewport.
+pub(crate) unsafe fn draw_immediate(
+    ctx: &D3d11Context,
+    indexed_start: Option<u32>,
+    count: Option<u32>,
+    instances: u32,
+    start_vertex: u32,
+    base_vertex: i32,
+    start_instance: u32,
+    rasterize: bool,
+) -> Result<(), String> {
+    debug_assert!(!ctx.deferred);
+    let mut st = ctx.state.lock().unwrap();
+    sync_state_shared(&ctx.device, &st);
+    let mut exec = ctx.device.imm_exec.lock().unwrap();
+    exec.ensure_open()?;
+    if exec_draw(
+        &ctx.device,
+        &mut exec,
+        &st,
+        true,
+        indexed_start,
+        count.unwrap_or_else(|| auto_vertex_count(&st)),
+        instances,
+        start_vertex,
+        base_vertex,
+        start_instance,
+        rasterize,
+    )? && rasterize
+    {
+        st.clear_gfx_dirty();
+    }
+    Ok(())
+}
+
 unsafe extern "win64" fn draw(this: PCtx, vertex_count: u32, start_vertex: u32) {
     let ctx = Obj::get(this);
     if ctx.deferred {
@@ -5757,17 +5790,8 @@ unsafe extern "win64" fn draw(this: PCtx, vertex_count: u32, start_vertex: u32) 
         ctx.emit(RecordedCmd::Draw { state: st, vertex_count, instance_count: 1, start_vertex, start_instance: 0 });
         return;
     }
-    let mut st = ctx.state.lock().unwrap();
-    sync_state_shared(&ctx.device, &st);
-    let mut exec = ctx.device.imm_exec.lock().unwrap();
-    if let Err(e) = exec.ensure_open() {
-        log::warn!(target: "d3d", "d3d11 Draw ensure_open: {e}");
-        return;
-    }
-    match exec_draw(&ctx.device, &mut exec, &st, true, None, vertex_count, 1, start_vertex, 0, 0) {
-        Ok(true) => st.clear_gfx_dirty(),
-        Ok(false) => {}
-        Err(e) => log::warn!(target: "d3d", "d3d11 Draw({vertex_count}, 1): {e}"),
+    if let Err(e) = draw_immediate(ctx, None, Some(vertex_count), 1, start_vertex, 0, 0, true) {
+        log::warn!(target: "d3d", "d3d11 Draw({vertex_count}, 1): {e}");
     }
 }
 
@@ -5784,17 +5808,17 @@ unsafe extern "win64" fn draw_instanced(
         ctx.emit(RecordedCmd::Draw { state: st, vertex_count, instance_count, start_vertex, start_instance });
         return;
     }
-    let mut st = ctx.state.lock().unwrap();
-    sync_state_shared(&ctx.device, &st);
-    let mut exec = ctx.device.imm_exec.lock().unwrap();
-    if let Err(e) = exec.ensure_open() {
-        log::warn!(target: "d3d", "d3d11 DrawInstanced ensure_open: {e}");
-        return;
-    }
-    match exec_draw(&ctx.device, &mut exec, &st, true, None, vertex_count, instance_count, start_vertex, 0, start_instance) {
-        Ok(true) => st.clear_gfx_dirty(),
-        Ok(false) => {}
-        Err(e) => log::warn!(target: "d3d", "d3d11 Draw({vertex_count}, {instance_count}): {e}"),
+    if let Err(e) = draw_immediate(
+        ctx,
+        None,
+        Some(vertex_count),
+        instance_count,
+        start_vertex,
+        0,
+        start_instance,
+        true,
+    ) {
+        log::warn!(target: "d3d", "d3d11 Draw({vertex_count}, {instance_count}): {e}");
     }
 }
 
@@ -5812,17 +5836,8 @@ unsafe extern "win64" fn draw_indexed(this: PCtx, index_count: u32, start_index:
         });
         return;
     }
-    let mut st = ctx.state.lock().unwrap();
-    sync_state_shared(&ctx.device, &st);
-    let mut exec = ctx.device.imm_exec.lock().unwrap();
-    if let Err(e) = exec.ensure_open() {
-        log::warn!(target: "d3d", "d3d11 DrawIndexed ensure_open: {e}");
-        return;
-    }
-    match exec_draw(&ctx.device, &mut exec, &st, true, Some(start_index), index_count, 1, 0, base_vertex, 0) {
-        Ok(true) => st.clear_gfx_dirty(),
-        Ok(false) => {}
-        Err(e) => log::warn!(target: "d3d", "d3d11 DrawIndexed({index_count}, 1): {e}"),
+    if let Err(e) = draw_immediate(ctx, Some(start_index), Some(index_count), 1, 0, base_vertex, 0, true) {
+        log::warn!(target: "d3d", "d3d11 DrawIndexed({index_count}, 1): {e}");
     }
 }
 
@@ -5847,17 +5862,17 @@ unsafe extern "win64" fn draw_indexed_instanced(
         });
         return;
     }
-    let mut st = ctx.state.lock().unwrap();
-    sync_state_shared(&ctx.device, &st);
-    let mut exec = ctx.device.imm_exec.lock().unwrap();
-    if let Err(e) = exec.ensure_open() {
-        log::warn!(target: "d3d", "d3d11 DrawIndexedInstanced ensure_open: {e}");
-        return;
-    }
-    match exec_draw(&ctx.device, &mut exec, &st, true, Some(start_index), index_count, instance_count, 0, base_vertex, start_instance) {
-        Ok(true) => st.clear_gfx_dirty(),
-        Ok(false) => {}
-        Err(e) => log::warn!(target: "d3d", "d3d11 DrawIndexed({index_count}, {instance_count}): {e}"),
+    if let Err(e) = draw_immediate(
+        ctx,
+        Some(start_index),
+        Some(index_count),
+        instance_count,
+        0,
+        base_vertex,
+        start_instance,
+        true,
+    ) {
+        log::warn!(target: "d3d", "d3d11 DrawIndexed({index_count}, {instance_count}): {e}");
     }
 }
 
@@ -5988,7 +6003,7 @@ unsafe extern "win64" fn copy_structure_count(this: PCtx, dst: *mut c_void, off:
         uav: Obj::get(uav_obj).inner.clone(),
     });
 }
-unsafe extern "win64" fn generate_mips(this: PCtx, srv: *mut c_void) {
+pub(crate) unsafe extern "win64" fn generate_mips(this: PCtx, srv: *mut c_void) {
     let Some(srv_obj) = Obj::<D3d11Srv>::from_iface(srv) else {
         log::warn!(target: "d3d", "d3d11 GenerateMips: null/foreign SRV {srv:?}");
         return;
@@ -6013,7 +6028,7 @@ unsafe extern "win64" fn get_resource_min_lod(_this: PCtx, res: *mut c_void) -> 
         .unwrap_or(0.0)
 }
 
-unsafe extern "win64" fn resolve_subresource(
+pub(crate) unsafe extern "win64" fn resolve_subresource(
     this: PCtx,
     dst: *mut c_void,
     dst_sub: u32,
@@ -6169,7 +6184,7 @@ unsafe extern "win64" fn get_data(
     S_OK
 }
 
-unsafe extern "win64" fn clear_state(this: PCtx) {
+pub(crate) unsafe extern "win64" fn clear_state(this: PCtx) {
     let ctx = Obj::get(this);
     *ctx.state.lock().unwrap() = ContextState::default();
     if !ctx.deferred {
@@ -6177,7 +6192,7 @@ unsafe extern "win64" fn clear_state(this: PCtx) {
     }
 }
 
-unsafe extern "win64" fn flush(this: PCtx) {
+pub(crate) unsafe extern "win64" fn flush(this: PCtx) {
     let ctx = Obj::get(this);
     if !ctx.deferred {
         ctx.device.flush_immediate();

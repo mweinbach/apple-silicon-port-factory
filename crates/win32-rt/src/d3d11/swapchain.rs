@@ -456,7 +456,7 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     }
 }
 
-unsafe extern "win64" fn present(this: PS, sync: u32, flags: u32) -> HRESULT {
+pub(crate) unsafe extern "win64" fn present(this: PS, sync: u32, flags: u32) -> HRESULT {
     crate::shadow::guard_host("d3d11 Present");
     do_present(this, sync, flags)
 }
@@ -466,7 +466,7 @@ unsafe extern "win64" fn present1(this: PS, sync: u32, flags: u32, _params: *con
     do_present(this, sync, flags)
 }
 
-unsafe extern "win64" fn get_buffer(this: PS, i: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_buffer(this: PS, i: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
@@ -492,7 +492,7 @@ unsafe fn alt_enter_release(sc_ptr: usize) {
     Obj::release(sc_ptr as PS);
 }
 
-unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target: *mut c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target: *mut c_void) -> HRESULT {
     let want_fs = fullscreen != 0;
     // Microsoft Learn: `pTarget` MUST be NULL when `Fullscreen` is FALSE.
     if !want_fs && !target.is_null() {
@@ -617,7 +617,7 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
     S_OK
 }
 
-unsafe extern "win64" fn get_fullscreen_state(this: PS, fullscreen: *mut BOOL, target: *mut *mut c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_fullscreen_state(this: PS, fullscreen: *mut BOOL, target: *mut *mut c_void) -> HRESULT {
     let s = Obj::get(this);
     let (is_fs, saved_target) = {
         let st = s.st.lock().unwrap();
@@ -640,7 +640,7 @@ unsafe extern "win64" fn get_fullscreen_state(this: PS, fullscreen: *mut BOOL, t
     S_OK
 }
 
-unsafe extern "win64" fn get_desc(this: PS, out: *mut SwapChainDesc) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_desc(this: PS, out: *mut SwapChainDesc) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -714,7 +714,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     S_OK
 }
 
-unsafe extern "win64" fn resize_buffers(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) -> HRESULT {
+pub(crate) unsafe extern "win64" fn resize_buffers(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) -> HRESULT {
     do_resize(this, count, w, h, fmt, flags)
 }
 
@@ -722,7 +722,7 @@ unsafe extern "win64" fn resize_buffers1(this: PS, count: u32, w: u32, h: u32, f
     do_resize(this, count, w, h, fmt, flags)
 }
 
-unsafe extern "win64" fn resize_target(this: PS, target: *const c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn resize_target(this: PS, target: *const c_void) -> HRESULT {
     if target.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
@@ -783,7 +783,7 @@ unsafe extern "win64" fn resize_target(this: PS, target: *const c_void) -> HRESU
     S_OK
 }
 
-unsafe extern "win64" fn get_containing_output(this: PS, out: *mut *mut c_void) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_containing_output(this: PS, out: *mut *mut c_void) -> HRESULT {
     let hwnd = Obj::get(this).hwnd;
     let mut f: *mut c_void = std::ptr::null_mut();
     let hr = crate::dxgi::CreateDXGIFactory1(&crate::dxgi::IID_IDXGIFactory1, &mut f);
@@ -795,7 +795,7 @@ unsafe extern "win64" fn get_containing_output(this: PS, out: *mut *mut c_void) 
     res
 }
 
-unsafe extern "win64" fn get_frame_statistics(this: PS, out: *mut crate::dxgi::adapter::FrameStatistics) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_frame_statistics(this: PS, out: *mut crate::dxgi::adapter::FrameStatistics) -> HRESULT {
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
@@ -806,7 +806,7 @@ unsafe extern "win64" fn get_frame_statistics(this: PS, out: *mut crate::dxgi::a
     S_OK
 }
 
-unsafe extern "win64" fn get_last_present_count(this: PS, out: *mut u32) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_last_present_count(this: PS, out: *mut u32) -> HRESULT {
     if out.is_null() { return E_INVALIDARG; }
     std::ptr::write_unaligned(out, Obj::get(this).presents.load(Ordering::Acquire));
     S_OK

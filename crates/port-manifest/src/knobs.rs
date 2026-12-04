@@ -2034,7 +2034,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Enable universal D3D11-on-Metal 4 runtime (0 disables).",
         affects_aot_key: false,
-        crates: &["win32-rt"],
+        crates: &["port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_D3D12_TRACE",
@@ -3987,7 +3987,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback directory for bundled PSO recipe manifests.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_MAX_ARCHIVES",
@@ -4266,7 +4266,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "auto",
         description: "Shader conversion backend: auto, inprocess, helper, or cache-only.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE",
@@ -4284,7 +4284,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback Tier-1 shader cache directory (e.g. bundled .app; 0/off/none disables all fallback discovery).",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_MEM_MB",
@@ -4329,7 +4329,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback Tier-1 shader manifest directory/file.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_PSO_OPT_V2",

@@ -7,6 +7,8 @@ mod dxbc;
 mod preproc;
 mod reflect;
 
+pub(crate) use reflect::reflect_for_d3d10;
+
 use crate::com::write_null_out;
 use crate::d3d12::blob;
 use crate::d3d12::com::{self, Guid, Obj};

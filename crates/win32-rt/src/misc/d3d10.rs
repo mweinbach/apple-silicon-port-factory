@@ -41,8 +41,6 @@ pub const IID_ID3D10Effect: Guid = guid("51b0ca8b-ec0b-4519-870d-8ee1cb5017c7");
 pub const IID_ID3D10EffectPool: Guid = guid("9537ab04-3250-412e-8213-fcd2f8677933");
 pub const IID_ID3D10ShaderReflection: Guid = guid("d40e20b6-f8f7-42ad-ab20-4baf8f15dfaa");
 
-const IID_ID3D11_SHADER_REFLECTION_47: Guid = guid("8d536ca1-0cca-4956-a837-786963755584");
-
 // D3D_BLOB_PART constants for d3dcompiler_47::D3DGetBlobPart
 const D3D_BLOB_INPUT_SIGNATURE_BLOB: u32 = 0;
 const D3D_BLOB_OUTPUT_SIGNATURE_BLOB: u32 = 1;
@@ -1370,19 +1368,17 @@ pub unsafe extern "win64" fn D3D10ReflectShader(
 ) -> HRESULT {
     register_names();
     write_null_out(out_reflector);
-    if shader_bytecode.is_null() || bytecode_len == 0 || out_reflector.is_null() {
+    if shader_bytecode.is_null()
+        || bytecode_len == 0
+        || bytecode_len > u32::MAX as usize
+        || out_reflector.is_null()
+    {
         return E_INVALIDARG;
     }
-    let mut inner11: *mut c_void = std::ptr::null_mut();
-    let hr = d3dcompiler_47::D3DReflect(
-        shader_bytecode,
-        bytecode_len,
-        &IID_ID3D11_SHADER_REFLECTION_47 as *const Guid as *const u8,
-        &mut inner11,
-    );
-    if hr != S_OK || inner11.is_null() {
-        return hr;
-    }
+    let bytes = std::slice::from_raw_parts(shader_bytecode.cast::<u8>(), bytecode_len);
+    let Some(inner11) = d3dcompiler_47::reflect_for_d3d10(bytes) else {
+        return E_FAIL;
+    };
     let obj = ComObj::new(refl10_vtbl(), D3d10ShaderReflection { inner11 });
     std::ptr::write_unaligned(out_reflector, obj as *mut c_void);
     S_OK
@@ -1827,6 +1823,9 @@ mod tests {
             assert_eq!(D3D10StateBlockMaskGetSetting(&m1, D3D10_DST_VS_CONSTANT_BUFFERS, 5), TRUE);
 
             // Create device + stateblock and test capture/apply of topology
+            if d3d12_metal::metal::device().is_none() {
+                return;
+            }
             let mut dev: *mut c_void = std::ptr::null_mut();
             assert_eq!(
                 D3D10CreateDevice(
@@ -1880,6 +1879,9 @@ mod tests {
             );
 
             // Create device + swapchain, get backbuffer as ID3D10Texture2D
+            if d3d12_metal::metal::device().is_none() {
+                return;
+            }
             let sc_desc = SwapChainDesc {
                 width: 640,
                 height: 480,
