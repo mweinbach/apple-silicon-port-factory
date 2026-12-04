@@ -90,3 +90,30 @@ pub(super) fn dynamic_signature_rows_on_lines_and_uniform_early_exit() {
         }
     }
 }
+
+#[test]
+pub(super) fn waves_in_both_group_stages() {
+    if !native_ready() {
+        return;
+    }
+    let a = signed(include_bytes!("../fixtures/mesh_wave.as.dxil"));
+    let m = signed(include_bytes!("../fixtures/mesh_wave.ms.dxil"));
+    let p = signed(PS);
+    let pso = MeshPipeline::new(root_signature(), &desc(Some(&a), &m, &p), "mesh waves").unwrap();
+    check_producers(&pso);
+    assert_eq!(pso.object_threads, Some([32, 1, 1]));
+    assert_eq!(pso.mesh_threads, [8, 4, 1]);
+    for pipeline in [&*pso.pso, pso.icb_pso().unwrap()] {
+        assert_eq!(pipeline.objectThreadExecutionWidth(), 32);
+        assert_eq!(pipeline.meshThreadExecutionWidth(), 32);
+    }
+    // Object sum(0..32) + width - 500. Mesh quad neighbors toggle
+    // bit zero in x and y. Eight lanes occupy dispatch row one.
+    for indirect in [false, true] {
+        let pixels = render_with(&pso, 1, indirect, 0, 0);
+        assert_eq!(pixels.len(), SIZE * SIZE);
+        for pixel in pixels {
+            assert_eq!(pixel, [28, 96, 40, 255]);
+        }
+    }
+}

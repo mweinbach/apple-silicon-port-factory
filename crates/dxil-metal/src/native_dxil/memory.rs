@@ -115,13 +115,42 @@ pub(super) struct Layout {
     /// aliases like any other storage, but comes from an entry argument.
     pub payload: Option<(Id, u32)>,
     locals: BTreeMap<Id, u32>,
+    borrowed: BTreeMap<Id, u32>,
     /// An allocation with even one atomic alias must use the same atomic
     /// word type for every access, including initialization and final reads.
     pub atomics: BTreeSet<Id>,
 }
 
+impl Layout {
+    pub(super) fn words(&self, ir: &Shader, base: Id) -> Result<u32> {
+        ir.globals
+            .get(&base)
+            .map(|g| g.words)
+            .or_else(|| self.payload.filter(|&(id, _)| id == base).map(|(_, words)| words))
+            .or_else(|| self.locals.get(&base).copied())
+            .or_else(|| self.borrowed.get(&base).copied())
+            .ok_or_else(|| invalid(format!("missing allocation %{base}")))
+    }
+}
+
 pub(super) fn layout(ir: &Shader) -> Result<Layout> {
+    layout_with_inputs(ir, &[])
+}
+
+/// Function arguments borrow caller storage. Track their aliases as usual,
+/// leaving the actual storage declaration to the entry wrapper.
+pub(super) fn layout_with_inputs(ir: &Shader, inputs: &[(Id, u32)]) -> Result<Layout> {
     let mut l = Layout::default();
+    for &(id, words) in inputs {
+        if words == 0
+            || l.borrowed.insert(id, words).is_some()
+            || pointer(ir.ty(id)?)?.0 != PRIVATE
+            || !matches!(ir.value(id)?.data, Data::Address {base, bytes:0} if base == id)
+            || ir.globals.contains_key(&id)
+        {
+            return Err(invalid(format!("invalid storage argument %{id}")));
+        }
+    }
     let mut shared = 0u64;
     let mut private = 0u64;
     for (&base, g) in &ir.globals {
@@ -154,7 +183,7 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
     l.group_sync = barrier::check_convergence(ir)?;
     for (id, v) in ir.values.iter().enumerate() {
         if let Data::Address { base, bytes } = v.data {
-            if !ir.globals.contains_key(&base)
+            if (!ir.globals.contains_key(&base) && !l.borrowed.contains_key(&base))
                 || pointer(v.ty)?.0 != pointer(ir.ty(base)?)?.0
                 || bytes % 4 != 0
             {
@@ -276,12 +305,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
         }
         Access::Load | Access::Store | Access::Atomic(_) => {
             let base = l.origins[&i.args[0]];
-            let words = ir
-                .globals
-                .get(&base)
-                .map(|g| g.words)
-                .or_else(|| l.payload.filter(|&(id, _)| id == base).map(|(_, words)| words))
-                .unwrap_or_else(|| l.locals[&base]);
+            let words = l.words(ir, base)?;
             let index = format!("(({}) >> 2)", v(0)?);
             let valid = format!("{index} < {words}u");
             let cell = format!("pf_mem{base}[{index}]");

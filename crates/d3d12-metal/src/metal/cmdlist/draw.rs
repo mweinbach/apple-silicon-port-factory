@@ -76,7 +76,7 @@ impl CommandList {
         let Some(p) = &self.gfx.pso else { return Ok(()) };
         // Geometry validates topology and restart separately, but still requires
         // real views, compatible targets and every declared vertex buffer.
-        if !p.vs.producer.is_native() || p.tess_emu.is_some() {
+        if !p.vs.producer.is_native() {
             return Ok(());
         }
         if changes_views {
@@ -85,7 +85,9 @@ impl CommandList {
             );
         }
         let topology = self.gfx.topology;
-        if p.gs_emu.is_none()
+        if let Some(tess) = &p.tess_emu {
+            tess.check_patch_size(topology)?;
+        } else if p.gs_emu.is_none()
             && (!crate::topology::compatible(topology, p.topology_type)
                 || !crate::topology::topology(topology).is_some_and(|t| t.is_native()))
         {
@@ -97,7 +99,7 @@ impl CommandList {
             if address == 0 || size == 0 {
                 return Err("native indexed draw needs a bound index buffer".into());
             }
-            if p.gs_emu.is_none() && !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
+            if p.gs_emu.is_none() && p.tess_emu.is_none() && !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
                 return Err("native indexed strip cut differs from Metal restart".into());
             }
         }
@@ -1692,7 +1694,7 @@ impl CommandList {
         Ok(())
     }
 
-    /// Encodes a draw through an MSC tessellation-emulation pipeline (Metal 4 object + mesh +
+    /// Encodes a draw through a tessellation-emulation pipeline (Metal 4 object + mesh +
     /// fragment), mirroring Apple's `IRRuntime4Draw[Indexed]PatchesTessellationEmulation`.
     fn draw_tessellation_emulated(
         &mut self,
@@ -1723,6 +1725,7 @@ impl CommandList {
         if obj_tg_count_x == 0 {
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         let obj_tg_size = patches_per_obj_tg.saturating_mul(threads_per_patch).max(1);
         let mesh_tg_size = max_input_prims;
 
@@ -1757,19 +1760,17 @@ impl CommandList {
                 0
             };
             let pa = r.upload(draw_params, 16)?;
-            let ia = r.upload(&draw_info.to_bytes(), 16)?;
-            let mut vb_bytes = [0u8; 31 * 16];
-            for s in 0..31usize {
-                let (addr, size, stride) =
-                    if s < self.gfx.vbs.len() { self.gfx.vbs[s] } else { (0, 0, 0) };
-                let rv = dxil_metal::runtime::RuntimeVertexBuffer { addr, length: size, stride };
-                vb_bytes[s * 16..(s + 1) * 16].copy_from_slice(&rv.to_bytes());
-            }
-            let va = r.upload(&vb_bytes, 16)?;
+            let ib_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
+            let ia = r.upload(emu.draw_info(draw_info, ib_bytes, &mut [0; 32]), 16)?;
+            let va = r.upload(emu.vertices(&self.gfx.vbs, &mut [0; 1008]), 16)?;
             (root, pa, ia, va)
         };
 
-        let pred_grid_va = self.prepare_predicated_mesh_grid(obj_tg_count_x, instances, 1)?;
+        let [x, y, z] = match emu.geometry_batches() {
+            Some(batches) => [batches, obj_tg_count_x, instances],
+            None => [obj_tg_count_x, instances, 1],
+        };
+        let pred_grid_va = self.prepare_predicated_mesh_grid(x, y, z)?;
         let writes_uav = self.gfx_pso_writes_uav(&p);
         if self.gfx.pass_uav_hazard && writes_uav {
             self.end_encoder();
@@ -1806,13 +1807,13 @@ impl CommandList {
             self.rp_sync.enc_render_cache.mesh_stages_bound = true;
         }
         self.bind_table(root);
-        // HS (object-linked) and DS (mesh-linked) read the top-level root signature from bind point 3,
-        // and the MSC tessellator reads its lookup tables from bind point 7.
-        if root != 0 {
-            self.set_table_addr(root, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+        if emu.native_fetch.is_none() {
+            if root != 0 {
+                self.set_table_addr(root, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+            }
+            let tables = binding::tessellator_tables_va()?;
+            self.set_table_addr(tables, dxil_metal::runtime::TESSELLATOR_TABLES_BIND_POINT as usize);
         }
-        let tess_tables_va = binding::tessellator_tables_va()?;
-        self.set_table_addr(tess_tables_va, dxil_metal::runtime::TESSELLATOR_TABLES_BIND_POINT as usize);
         self.set_table_addr(params_va, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
         self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
@@ -1826,8 +1827,8 @@ impl CommandList {
             ran |= MTLStages::Fragment;
         }
         self.note_stage_ran(ran);
-        unsafe {
-            e.setObjectThreadgroupMemoryLength_atIndex(15360, 0);
+        if emu.native_fetch.is_none() {
+            unsafe { e.setObjectThreadgroupMemoryLength_atIndex(15360, 0) };
         }
         if let Some(grid_va) = pred_grid_va {
             e.drawMeshThreadgroupsWithIndirectBuffer_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
@@ -1837,7 +1838,7 @@ impl CommandList {
             );
         } else {
             e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
-                MTLSize { width: obj_tg_count_x as usize, height: instances as usize, depth: 1 },
+                MTLSize { width: x as usize, height: y as usize, depth: z as usize },
                 MTLSize { width: obj_tg_size as usize, height: 1, depth: 1 },
                 MTLSize { width: mesh_tg_size as usize, height: 1, depth: 1 },
             );

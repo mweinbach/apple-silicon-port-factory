@@ -8,7 +8,12 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod emit;
+mod import;
+mod link;
 mod rdat;
+
+pub use link::{translate, Export, Layout, Pipeline, Program, Record, Stage, Translation, ENTRY};
 
 /// Checked library index. Indexing checks container and export identities.
 /// Stage signatures, resources and instructions require a linked translation.

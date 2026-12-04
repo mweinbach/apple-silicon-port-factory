@@ -25,6 +25,7 @@ pub mod ray;
 mod ray_query;
 mod request;
 mod stream;
+pub mod tessellation;
 mod texture;
 mod typed_buffer;
 mod verify;
@@ -162,6 +163,8 @@ fn compile(
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
+        dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
+        dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
         dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
         dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
@@ -189,7 +192,6 @@ fn compile(
     if let Some(e) = req.entry_point {
         request::entry(&module, e)?;
     }
-    let mut ir = decode::import(&module, &c, profile)?;
     let opts = req.options;
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -221,11 +223,18 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
-    let mut plan = verify::check(&ir, req.root_signature)?;
-    let before = dumps.as_ref().map(|_| ir.dump());
-    let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
-    if let Some(dumps) = dumps {
-        *dumps = (before.unwrap(), ir.dump());
+    if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
+        if helper.is_some() {
+            return Err(invalid(
+                "geometry helper requested for a tessellation entry",
+            ));
+        }
+        return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
+    }
+    let mut ir = decode::import(&module, &c, profile)?;
+    let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if helper.is_none() && tessellation::is_adapter(req, stage) {
+        return tessellation::adapter(req, &ir, stage, plan, optimizations);
     }
     if helper.is_some()
         || stage == ShaderStage::Geometry
@@ -257,6 +266,25 @@ fn compile(
         source_entry: ir.entry,
         optimizations,
     })
+}
+
+/// Hull and patch share a module but have independent SSA and binding plans.
+/// Append both functions when the caller requests the verified dumps.
+fn lower(
+    ir: &mut ir::Shader,
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    mut dumps: Option<&mut (String, String)>,
+) -> Result<(bindings::Plan, Vec<Optimization>)> {
+    let mut plan = verify::check(ir, req.root_signature)?;
+    if let Some(d) = dumps.as_deref_mut() {
+        d.0.push_str(&ir.dump());
+    }
+    let changes = optimize::run(ir, req.root_signature, &mut plan, passes)?;
+    if let Some(d) = dumps {
+        d.1.push_str(&ir.dump());
+    }
+    Ok((plan, changes))
 }
 
 #[cfg(test)]

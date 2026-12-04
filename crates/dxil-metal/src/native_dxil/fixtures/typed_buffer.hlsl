@@ -5,6 +5,9 @@
 // -T cs_6_6 -E Transfer -D ELEMENT=float4 -Fo typed_float.dxil
 // -T cs_6_6 -E Transfer -D "ELEMENT=unorm float4" -Fo typed_unorm.dxil
 // -T cs_6_6 -E Transfer -D "ELEMENT=snorm float4" -Fo typed_snorm.dxil
+// -T cs_6_6 -E Transfer -D STORE_ONLY -D ELEMENT=uint4 -Fo typed_store_uint.dxil
+// -T cs_6_6 -E Transfer -D STORE_ONLY -D ELEMENT=int4 -Fo typed_store_sint.dxil
+// -T cs_6_6 -E Transfer -D STORE_ONLY -D ELEMENT=float4 -Fo typed_store_float.dxil
 // -T cs_6_6 -E Residency -Fo typed_residency.dxil
 #ifndef ELEMENT
 #define ELEMENT uint4
@@ -33,7 +36,12 @@ void Transfer(uint lane : SV_DispatchThreadID) {
     ELEMENT value = src[i];
     dst[i] = value;
     report.Store4(lane * 40, asuint(value));
+#ifdef STORE_ONLY
+    // Some views support stores without a typed UAV load.
+    report.Store4(lane * 40 + 16, 0);
+#else
     report.Store4(lane * 40 + 16, asuint(dst[i]));
+#endif
     report.Store2(lane * 40 + 32, uint2(n, m));
 }
 

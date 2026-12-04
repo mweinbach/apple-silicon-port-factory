@@ -418,7 +418,7 @@ pub fn translate(
     translate_inner(source, options, msl, false)
 }
 
-pub(super) fn legacy(
+pub(crate) fn legacy(
     source: ShaderSource<'_>,
     entry: Option<&str>,
     msl: MslCompileOptions,

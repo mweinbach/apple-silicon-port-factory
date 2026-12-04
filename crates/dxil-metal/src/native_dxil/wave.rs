@@ -5,10 +5,12 @@ use super::{dxbc::ProgramKind, emit::value, invalid, ir::*, unsupported, Result}
 use std::fmt::Write;
 
 mod admission;
+mod leader;
 mod partition;
 mod quad;
 pub use admission::ComputeWaveRequirement;
 pub(super) use admission::{check_module, entry, Context, FEATURE, SHADER_FLAG};
+pub(super) use leader::leader_input;
 pub(super) use quad::{check_layout, compute_ids, compute_parameters};
 
 pub(super) fn is_opcode(op: u32) -> bool {

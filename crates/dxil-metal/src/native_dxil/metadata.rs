@@ -124,7 +124,7 @@ impl<'a> Metadata<'a> {
         Ok(props)
     }
 
-    fn resource(&self, ir: &Shader, class: Class, node: u64) -> Result<Resource> {
+    pub fn resource(&self, ir: &Shader, class: Class, node: u64) -> Result<Resource> {
         let [id, _, name, space, register, count, shape, rest @ ..] = self.node(node)? else {
             return Err(invalid("short dx.resources record"));
         };
@@ -238,7 +238,7 @@ impl<'a> Metadata<'a> {
         Ok(result)
     }
 
-    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<u64> {
+    pub fn profile(&self, ir: &Shader, profile: dxbc::ProgramInfo) -> Result<()> {
         let &[model, major, minor] = self.node(self.named("dx.shaderModel")?)? else {
             return Err(invalid("bad !dx.shaderModel"));
         };
@@ -253,6 +253,11 @@ impl<'a> Metadata<'a> {
         {
             return Err(invalid("program header disagrees with DXIL metadata"));
         }
+        Ok(())
+    }
+
+    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<u64> {
+        self.profile(ir, profile)?;
         let &[f, name, signatures, resources, props] = self.node(self.named("dx.entryPoints")?)?
         else {
             return Err(invalid("bad !dx.entryPoints"));
@@ -284,6 +289,7 @@ impl<'a> Metadata<'a> {
                 | super::arrays::SHADER_FLAGS
                 | super::wave::SHADER_FLAG
                 | super::graphics::shader_flags(profile.kind)
+                | super::tessellation::shader_flags(profile.kind)
                 | super::mesh::shader_flags(profile.kind);
             if profile.minor >= 5 && super::ray_query::has_scene(ir) {
                 known |= 1 << 25; // RaytracingTier1_1
@@ -297,6 +303,17 @@ impl<'a> Metadata<'a> {
                 return Err(unsupported("compute entry with signatures"));
             }
             self.numthreads(ir, &mut props)?;
+        } else if matches!(
+            profile.kind,
+            dxbc::ProgramKind::Hull | dxbc::ProgramKind::Domain
+        ) {
+            ir.tessellation = Some(super::tessellation::Interface::parse(
+                self,
+                ir,
+                profile.kind,
+                signatures,
+                &mut props,
+            )?);
         } else if matches!(profile.kind, dxbc::ProgramKind::Mesh | dxbc::ProgramKind::Amplification) {
             ir.mesh = Some(super::mesh::Interface::parse(self, ir, profile, signatures, &mut props)?);
         } else {
@@ -342,14 +359,15 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if c.part(dxbc::FOURCC_SFI0).is_some_and(|d| d.len() != 8) {
         return Err(invalid("bad SFI0"));
     }
-    let (stage, features) = match (&ir.graphics, &ir.mesh) {
-        (Some(g), None) if ir.geometry.is_some() => {
+    let (stage, features) = match (&ir.graphics, &ir.mesh, &ir.tessellation) {
+        (Some(g), None, None) if ir.geometry.is_some() => {
             g.check_signatures(c)?;
             (2, 0)
         }
-        (Some(g), None) => g.check_container(c)?,
-        (None, Some(m)) => m.check_container(c)?,
-        (None, None) => (5, 0),
+        (Some(g), None, None) => g.check_container(c)?,
+        (None, Some(m), None) => m.check_container(c)?,
+        (None, None, Some(t)) => t.check_container(c)?,
+        (None, None, None) => (5, 0),
         _ => return Err(invalid("multiple stage interfaces")),
     };
     let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES;
@@ -384,7 +402,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));
     }
-    if ir.graphics.is_none() && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
+    if stage == 5 && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
         return Err(invalid("PSV0 group size disagreement"));
     }
     let mut psv = c

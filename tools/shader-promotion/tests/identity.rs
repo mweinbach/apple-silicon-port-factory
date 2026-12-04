@@ -1,7 +1,7 @@
 //! Exercise the executable on temporary inputs. No measurements or selections.
 use dxil_metal::{
     hash::hash128,
-    pso_manifest::{blob_path, encode_framed_payload, encode_recipe, PsoRecipe},
+    pso_manifest::{blob_path, decode_recipe, encode_framed_payload, encode_recipe, PsoRecipe},
 };
 use std::{fs, path::PathBuf, process::Command};
 
@@ -60,6 +60,67 @@ fn inventory_requires_clean_tail_and_verified_inputs() {
     assert!(!run().status.success());
 }
 
+#[test]
+fn mixed_ray_record_is_verified_and_excluded_or_refused_by_older_codecs() {
+    let tmp = Scratch::new("mixed");
+    let dir = &tmp.0;
+    let save = |bytes: &[u8]| {
+        let key = hash128(bytes);
+        let file = blob_path(dir, key);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+        key
+    };
+    let cs = save(b"compute codec input");
+    let compute = encode_recipe(&PsoRecipe::Compute {
+        rs_hash: cs,
+        cs_hash: cs,
+        pin_tg: false,
+        immut_opt: false,
+    });
+    // Fixed kind-8 v1 wire fixture so the test also builds before the DXR codec.
+    // A type-3 state with one ray-generation export "r" and no hit groups.
+    let library = b"ray codec input";
+    let mut ray = vec![1, 8, 1, 1, 3, 0, 0, 0];
+    ray.extend([0; 16]); // flags, node, absent configs and roots, empty local associations
+    ray.extend([1, 0, 0, 0, 1, 0, 0, 0, b'r', 1, 0, 0, 0, b'r', 0]);
+    ray.extend(hash128(library).to_le_bytes());
+    ray.extend([0; 4]);
+    let mut log = encode_framed_payload(&compute);
+    log.extend(encode_framed_payload(&ray));
+    fs::write(dir.join("records.p2m"), log).unwrap();
+    let run = || reader().arg("inventory").arg(dir).output().unwrap();
+    assert!(
+        !run().status.success(),
+        "missing ray input must fail even when excluded"
+    );
+    save(library);
+    let out = run();
+    match decode_recipe(&ray) {
+        Err(e) if e == "pso manifest: unknown kind 8" => {
+            assert!(!out.status.success());
+            assert!(
+                out.stdout.is_empty(),
+                "never return just the compute prefix"
+            );
+            assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete manifest"));
+        }
+        Ok(row) => {
+            assert_eq!(encode_recipe(&row.recipe), ray);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains(&format!("recipe {:032x} ", hash128(&compute))));
+            assert!(text.contains(&format!("excluded {:032x} raytracing", row.key)));
+            assert!(!text.contains(&format!("recipe {:032x} ", row.key)));
+        }
+        Err(e) => panic!("invalid ray fixture: {e}"),
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires MSC and the Metal build tools on a macOS 27 build host"]
@@ -116,7 +177,7 @@ fn read_real_reference_and_native_cache_entries() {
         );
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            format!("{key} cs {producer}\n")
+            format!("{key} cs {producer} 16,1,1\n")
         );
         fs::remove_dir_all(dir.join("decode")).unwrap();
         fs::write(&file, b"corrupt").unwrap();

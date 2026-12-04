@@ -70,7 +70,7 @@ impl Interface {
                 .get(4..6)
                 .ok_or_else(|| invalid("truncated graphics PSV0"))?;
             if self.vertex {
-                // A vertex stage feeding geometry may leave position to the GS.
+                // A VS feeding HS or GS may leave position to the final stage.
                 let position = self.outputs.iter().any(|f| f.semantic == Semantic::Position);
                 if flags[0] != u8::from(position) {
                     return Err(invalid("PSV0 disagrees with vertex position output"));

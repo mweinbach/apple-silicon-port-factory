@@ -19,6 +19,7 @@ import promote
 import proof
 
 CS, GFX, ICB = "b" * 32, "a" * 32, "c" * 32
+RAY = "d" * 31 + "1"
 COMPILER = "pf2-mixed-" + "1" * 32
 CANDIDATE = "pf2-mixed-" + "2" * 32
 REFERENCE = "ir-test-only"
@@ -202,7 +203,11 @@ class StudyTests(unittest.TestCase):
                 **common[arm], package_bytes=1, cold_ms=1, first_use_stall_ms=0
             )
             for stage, key in STAGES[arm].items():
-                self.producers[key] = (stage, "msc" if arm == "A" else "native-dxil")
+                self.producers[key] = (
+                    stage,
+                    "msc" if arm == "A" else "native-dxil",
+                    "1,1,1" if stage == "cs" else "-",
+                )
                 ref = self.save(f"{arm}/{ns}/{key[:2]}/{key}.aw2s", b"mock bridge input " + key.encode())
                 self.evidence["entries"][key] = ref["sha256"]
         for scene in ("target", "held_out"):
@@ -262,8 +267,9 @@ class StudyTests(unittest.TestCase):
             return [f"macos-27.0 {self.selected if trial else COMPILER} {REFERENCE}"]
         if command == "inventory":
             return [
-                f"manifest {MANIFEST} 2 4",
+                f"manifest {MANIFEST} 3 4",
                 f"recipe {CS} {CS} compute {CS} cs={CS}",
+                f"excluded {RAY} raytracing",
                 f"recipe {ICB} {GFX} graphics {GFX} vs={CS} ps={GFX}",
             ]
         self.assertEqual(command, "entries")
@@ -317,8 +323,42 @@ class StudyTests(unittest.TestCase):
         run["report"] = self.save(file, encoded(doc))
 
     def test_group_round_trip_normalizes_icb_sorts_and_keeps_both(self):
-        self.check()
+        self.assertIn('Outside selection scope {"raytracing":1}', self.check())
         self.check(write=False, pin=False)
+
+    def test_ray_state_is_accounted_for_but_never_selected(self):
+        with patch.object(proof, "bridge", self.mock_bridge):
+            manifest = proof.inventory(self.root)
+        self.assertEqual(manifest["excluded"], {RAY: "raytracing"})
+        self.assertNotIn(RAY, manifest["aliases"])
+        self.plan["recipes"].append(RAY)
+        self.save("trial", proof.selection(COMPILER, self.plan["recipes"]))
+        self.check(f"raytracing recipe {RAY} is outside measured selection")
+
+    def test_inspect_distinguishes_excluded_state_from_unmatched_work(self):
+        doc = breakdown(0, "A")
+        rows = doc["gpu_passes"]["by_contributor"]
+        rows.extend({"key": {"portable_recipe_key": key}} for key in (RAY, None))
+        self.save("mixed", encoded(doc))
+        log = io.StringIO()
+        args = ["inspect", str(self.root / "mixed"), "--pso-manifest", str(self.root)]
+        with patch.object(proof, "bridge", self.mock_bridge), redirect_stdout(log):
+            self.assertEqual(promote.main(args), 0)
+        rows = json.loads(log.getvalue())["contributors"]
+        self.assertEqual(
+            [(r["policy_key"], r["excluded_kind"]) for r in rows],
+            [(CS, None), (GFX, None), (None, "raytracing"), (None, None)],
+        )
+
+    def test_reject_incomplete_inventory_and_excluded_key_collisions(self):
+        rows = self.mock_bridge("inventory")
+        with patch.object(proof, "bridge", return_value=rows[:-1]):
+            with self.assertRaisesRegex(proof.Refusal, "incomplete recipe inventory"):
+                proof.inventory(self.root)
+        rows[2] = f"excluded {GFX} raytracing"
+        with patch.object(proof, "bridge", return_value=rows):
+            with self.assertRaisesRegex(proof.Refusal, "excluded recipe aliases"):
+                proof.inventory(self.root)
 
     def test_preflight_pins_plan_without_reading_results_or_publishing(self):
         pin = self.save("plan", encoded(self.plan))["sha256"]
@@ -461,12 +501,16 @@ class StudyTests(unittest.TestCase):
 
     def test_unproven_producer_and_unequal_artifact(self):
         key = STAGES["B"]["ps"]
-        self.producers[key] = ("ps", "msc")
+        self.producers[key] = ("ps", "msc", "-")
         self.check("has producer msc")
-        self.producers[key] = ("vs", "native-dxil")
+        self.producers[key] = ("vs", "native-dxil", "-")
         self.check("incorrect stage")
         self.evidence["entries"][key] = "1" * 64
         self.check("saved shader changed")
+
+    def test_compute_receipt_requires_matching_reflection(self):
+        self.producers[STAGES["A"]["cs"]] = ("cs", "msc", "2,1,1")
+        self.check("reflected threadgroup differs")
 
     def test_changed_work_and_device_variant(self):
         run = self.pairs[0][1]
