@@ -146,6 +146,8 @@ fn indexed() {
     let mut dst = buffer(128);
     let first = View::new(42, 16, 5).entry(&dst, true);
     let second = View::new(42, 17, 4).entry(&dst, true);
+    let native = [first, second].map(|e| e.texture_view_id != 0);
+    eprintln!("Indexed R32 aliases have native texture views {native:?}");
     let narrow = View::new(62, 100, 4).entry(&dst, true);
     let overlap = View::new(62, 68, 4).entry(&dst, true);
     assert!(ordinary.uses_atomic_buffer_words(&gpu.access, Some(&second)));
