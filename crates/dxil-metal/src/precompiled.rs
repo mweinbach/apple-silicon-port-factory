@@ -1,15 +1,18 @@
-//! Contract shared by the macOS packager, bundle verifier and runner.
-//! Code signing seals the index. Content hashes additionally identify missing, stale
-//! or mixed files on transport and bind the cache to the bundled game manifest.
+//! Signed shader inventories shared by the packagers, verifiers and runner.
+//! v1 retains the original MSC format. v2 binds one exact compiler namespace
+//! and target to the producer decoded from each persisted shader, including
+//! synthesized entries which have no standalone request in the capture.
 
 use crate::{
-    cache::decode_entry,
+    cache::{decode_entry, write_atomic},
     compiler::DEFAULT_MIN_MACOS,
+    dxbc::{self, Container},
     hash::hash128,
-    pso_manifest::{blob_path, PortablePsoManifest},
+    pso_manifest::{blob_path, read_regular_file_nofollow, PortablePsoManifest},
+    CompilerPolicy, ShaderProducer,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -34,7 +37,98 @@ pub fn utility_library(rtz: bool) -> &'static str {
         "utilities.metallib"
     }
 }
-const VERSION: &str = "port-precompiled-v1";
+const V1: &str = "port-precompiled-v1";
+const V2: &str = "port-precompiled-v2";
+
+pub use crate::spirv_metal::ApplePlatform as Platform;
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MacOS => "macos",
+            Self::Ios => "ios",
+            Self::IosSimulator => "ios-simulator",
+        }
+    }
+
+    // Xcode's 64-bit executable MTLB header, as reported by
+    // metal-objdump --metallib --private-headers. Reject unknown encodings.
+    fn check_library(self, bytes: &[u8], minimum: [u16; 3], rel: &str) -> io::Result<()> {
+        let tag = match self {
+            Self::MacOS => 0x81,
+            Self::Ios => 0x82,
+            Self::IosSimulator => 0x87,
+        };
+        if bytes.len() < 88
+            || !bytes.starts_with(b"MTLB")
+            || bytes[10] != 0
+            || bytes[11] != tag
+            || u64::from_le_bytes(bytes[16..24].try_into().unwrap()) != bytes.len() as u64
+        {
+            return Err(invalid(format!(
+                "{rel}: expected a complete {} Metal library. Recompile for this target",
+                self.as_str()
+            )));
+        }
+        // Bounds-check the function table, metadata and AIR sections before
+        // forwarding the library to Metal. Full loadability needs the target.
+        for (i, section) in bytes[24..88].chunks_exact(16).enumerate() {
+            let off = u64::from_le_bytes(section[..8].try_into().unwrap());
+            let size = u64::from_le_bytes(section[8..].try_into().unwrap());
+            if (matches!(i, 0 | 3) && size == 0)
+                || (size > 0 && off < 88)
+                || off
+                    .checked_add(size)
+                    .is_none_or(|end| end > bytes.len() as u64)
+            {
+                return Err(invalid(format!(
+                    "{rel}: missing or invalid Metal library section {i}"
+                )));
+            }
+        }
+        let required = [
+            u16::from_le_bytes([bytes[12], bytes[13]]),
+            u16::from_le_bytes([bytes[14], bytes[15]]),
+            0,
+        ];
+        if required[0] == 0 || required > minimum {
+            return Err(invalid(format!(
+                "{rel}: Metal library OS requirement {required:?} is incompatible with {minimum:?}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Accept either the CLI's major.minor or the launcher's major.minor.patch.
+pub fn os_version(value: &str) -> io::Result<[u16; 3]> {
+    let mut version = [0; 3];
+    for (i, s) in value.split('.').enumerate() {
+        if i >= 3 || s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid("invalid precompiled deployment target"));
+        }
+        version[i] = s
+            .parse()
+            .map_err(|_| invalid("invalid deployment version"))?;
+    }
+    if version[0] == 0 {
+        return Err(invalid("invalid deployment version"));
+    }
+    Ok(version)
+}
+
+/// Only the original, filename-safe MSC names and complete pf2 names can ship.
+pub fn namespace_policy(namespace: &str) -> Option<CompilerPolicy> {
+    if namespace.starts_with("ir")
+        && namespace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    {
+        Some(CompilerPolicy::Msc)
+    } else {
+        CompilerPolicy::from_namespace(namespace)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Bundle {
@@ -44,6 +138,16 @@ pub struct Bundle {
     pub moltenvk: bool,
     pub requests: usize,
     pub recipes: usize,
+}
+
+/// Counts describe persisted libraries (including stage-in), not requests or
+/// dispatches. Historical untagged MSC entries remain explicitly unrecorded.
+#[derive(Debug)]
+pub struct VerifiedBundle {
+    pub bundle: Bundle,
+    pub minimum_os: String,
+    pub producers: BTreeMap<&'static str, usize>,
+    pub inventory_hash: u128,
 }
 
 static ACTIVE: OnceLock<Bundle> = OnceLock::new();
@@ -78,7 +182,16 @@ fn files(root: &Path, dir: &Path, out: &mut BTreeMap<String, PathBuf>) -> io::Re
                 "expected regular shader resource {}",
                 file.display()
             )));
-        } else if name != ".DS_Store" && !name.as_encoded_bytes().starts_with(b"._") {
+        } else if name != ".DS_Store" {
+            // Finder writes AppleDouble sidecars on some removable volumes.
+            // A prefix alone must not hide a real, unrecorded library or archive.
+            if name.as_encoded_bytes().starts_with(b"._") {
+                let mut magic = [0; 4];
+                if fs::File::open(&file)?.read_exact(&mut magic).is_ok() && magic == [0, 5, 0x16, 7]
+                {
+                    continue;
+                }
+            }
             let rel = file
                 .strip_prefix(root)
                 .unwrap()
@@ -93,9 +206,11 @@ fn files(root: &Path, dir: &Path, out: &mut BTreeMap<String, PathBuf>) -> io::Re
 }
 
 fn hex_key(s: &str) -> Option<u128> {
-    (s.len() == 32)
-        .then(|| u128::from_str_radix(s, 16).ok())
-        .flatten()
+    (s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| u128::from_str_radix(s, 16).ok())
+    .flatten()
 }
 
 /// Validate the big-endian universal Metal container before asking the driver
@@ -162,58 +277,105 @@ impl Bundle {
             .take_while(|p| p.is_file())
     }
 
-    // The first line records the build inputs. The sorted remaining lines cover every
-    // payload file, including the generated stage-in shaders absent from the request log.
-    fn inventory(&self) -> io::Result<String> {
+    /// Valid for a verified bundle. Sealing and reading reject unknown names.
+    pub fn policy(&self) -> CompilerPolicy {
+        CompilerPolicy::from_namespace(&self.namespace).unwrap_or(CompilerPolicy::Msc)
+    }
+
+    fn inventory(
+        &self,
+        platform: Platform,
+        minimum_os: &str,
+    ) -> io::Result<(String, BTreeMap<&'static str, usize>)> {
         use std::fmt::Write;
-        if !self.namespace.starts_with("ir")
-            || !self
-                .namespace
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-            || self.requests == 0
-            || self.recipes == 0
-            || !(1007..=1009).contains(&self.gpu_family)
+        let policy = namespace_policy(&self.namespace).ok_or_else(|| {
+            invalid(format!(
+                "invalid precompiled namespace {:?}",
+                self.namespace
+            ))
+        })?;
+        let mac = platform == Platform::MacOS;
+        let v2 = policy != CompilerPolicy::Msc;
+        let minimum = os_version(minimum_os)?;
+        if !(1007..=1009).contains(&self.gpu_family)
+            // A v2 recipe can describe the entire pipeline (including stages
+            // that never appear as standalone requests).
+            || (mac && (minimum_os != DEFAULT_MIN_MACOS || (!v2 && self.requests == 0) || self.recipes == 0))
+            || (!mac
+                && (policy != CompilerPolicy::Native
+                    || self.moltenvk
+                    || self.requests == 0
+                    || self.recipes != 0))
         {
-            return Err(invalid("invalid precompiled shader profile"));
+            return Err(invalid(
+                "invalid precompiled shader profile for this platform",
+            ));
         }
         let resources = self
             .root
             .parent()
-            .ok_or_else(|| invalid("missing Resources directory"))?;
-        let game = hash128(&read(&resources.join("game.toml"))?);
+            .ok_or_else(|| invalid("missing bundle resources"))?;
+        let game = hash128(&read_regular_file_nofollow(
+            resources,
+            Path::new("game.toml"),
+        )?);
         let mut index = format!(
-            "{VERSION}\t{}\t{DEFAULT_MIN_MACOS}\t{}\t{}\t{}\t{}\t{game:032x}\n",
-            self.namespace, self.gpu_family, self.moltenvk, self.requests, self.recipes
+            "{}\t{}\t{minimum_os}\t{}\t{}\t{}\t{}\t{game:032x}",
+            if v2 { V2 } else { V1 },
+            self.namespace,
+            self.gpu_family,
+            self.moltenvk,
+            self.requests,
+            self.recipes
         );
-        if fs::symlink_metadata(&self.root)?.file_type().is_symlink() {
+        if v2 {
+            write!(index, "\t{}\t{}", policy.as_str(), platform.as_str()).unwrap();
+        }
+        index.push('\n');
+        if !fs::symlink_metadata(&self.root)?.file_type().is_dir() {
             return Err(invalid(
                 "shader cache must be a directory inside the bundle",
             ));
         }
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if (name.starts_with("ir") || name.starts_with("pf2-")) && name != self.namespace {
+                return Err(invalid(format!("unexpected shader namespace {name:?}")));
+            }
+        }
         let mut payload = BTreeMap::new();
         files(&self.root, &self.root, &mut payload)?;
-        let archives: std::collections::HashSet<_> = self.native_archives().collect();
-        let utility_count = [false, true]
-            .iter()
-            .filter(|&&rtz| payload.contains_key(utility_library(rtz)))
+        let archives: HashSet<_> = self.native_archives().collect();
+        let utilities = [false, true]
+            .into_iter()
+            .filter(|&rtz| payload.contains_key(utility_library(rtz)))
             .count();
-        if utility_count > 1 || (!archives.is_empty() && utility_count == 0) {
+        if (!mac && !archives.is_empty())
+            || utilities > 1
+            || ((v2 || !archives.is_empty()) && utilities == 0)
+        {
             return Err(invalid(
-                "expected at most one utility library, required for native archives",
+                "unexpected or missing target utility library or pipeline archive",
             ));
         }
-        let manifest = PortablePsoManifest::load(self.root.join(RECIPES)).map_err(invalid)?;
-        if !manifest.clean_tail || manifest.entries.len() != self.recipes {
-            return Err(invalid("incomplete precompiled pipeline manifest"));
+
+        let recipes = self.root.join(RECIPES);
+        let mut blobs = HashSet::new();
+        if mac {
+            let manifest = PortablePsoManifest::load(&recipes).map_err(invalid)?;
+            if !manifest.clean_tail || manifest.entries.len() != self.recipes {
+                return Err(invalid("incomplete precompiled pipeline manifest"));
+            }
+            for entry in &manifest.entries {
+                entry.recipe.visit_blob_hashes(|h| {
+                    blobs.insert(h);
+                });
+            }
         }
-        let mut blobs = std::collections::HashSet::new();
-        for entry in &manifest.entries {
-            entry.recipe.visit_blob_hashes(|h| {
-                blobs.insert(h);
-            });
-        }
-        let mut shaders = 0;
+        let mut producers = BTreeMap::new();
+        let mut legacy = HashSet::new();
+        let mut reflection = HashSet::new();
         for (rel, file) in payload {
             if archives.contains(&file) {
                 let (hash, size) = archive_digest(&file)?;
@@ -224,60 +386,128 @@ impl Bundle {
             let hash = hash128(&bytes);
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             let key = hex_key(stem);
+            write!(index, "{hash:032x}\t{}\t{rel}", bytes.len()).unwrap();
             if let Some(key) =
                 key.filter(|k| rel == format!("{}/{}/{k:032x}.aw2s", self.namespace, &stem[..2]))
             {
                 let shader =
                     decode_entry(&bytes, key).map_err(|e| invalid(format!("{rel}: {e}")))?;
-                if !shader.metallib.starts_with(b"MTLB") {
+                let producer = shader.producer.as_str();
+                if !policy.accepts(shader.producer) {
+                    return Err(invalid(format!(
+                        "{rel}: producer {producer} is incompatible with {}. Rebuild this shader bundle",
+                        policy.as_str()
+                    )));
+                }
+                if v2 {
+                    platform.check_library(&shader.metallib, minimum, &rel)?;
+                    write!(index, "\t{producer}").unwrap();
+                } else if !shader.metallib.starts_with(b"MTLB") {
                     return Err(invalid(format!("{rel}: missing Metal library")));
                 }
-                shaders += 1;
+                *producers.entry(producer).or_default() += 1;
             } else if (rel == utility_library(false) || rel == utility_library(true))
                 && bytes.starts_with(b"MTLB")
             {
-                // The signed launcher also checks both dispatch variants of every kernel.
-            } else if rel == format!("{RECIPES}/records.p2m") {
+                if v2 {
+                    platform.check_library(&bytes, minimum, &rel)?;
+                }
+            } else if mac && rel == format!("{RECIPES}/records.p2m") {
                 // Parsed above.
-            } else if key == Some(hash)
-                && file == blob_path(manifest.dir(), hash)
+            } else if mac
+                && key == Some(hash)
+                && file == blob_path(&recipes, hash)
                 && blobs.remove(&hash)
             {
-                // The name binds the blob to a live recipe.
-            } else if key.is_some() && rel == format!("fxc/{stem}.dxil") {
-                crate::dxbc::Container::parse(&bytes)
-                    .map_err(|e| invalid(format!("{rel}: {e}")))?;
+                if Container::parse(&bytes).is_ok_and(|c| c.is_sm4_bytecode()) {
+                    legacy.insert(hash);
+                }
+            } else if let Some(input) = key.filter(|_| rel == format!("fxc/{stem}.dxil")) {
+                let c = Container::parse(&bytes).map_err(|e| invalid(format!("{rel}: {e}")))?;
+                if policy == CompilerPolicy::Native
+                    || c.part(dxbc::FOURCC_DXIL).is_none()
+                    || c.program().is_none()
+                    || !dxbc::verify_checksum(&bytes)
+                {
+                    return Err(invalid(format!(
+                        "{rel}: incompatible or invalid DXBC reflection input"
+                    )));
+                }
+                reflection.insert(input);
             } else {
                 return Err(invalid(format!(
                     "unexpected or corrupt precompiled shader resource {rel}"
                 )));
             }
-            writeln!(index, "{hash:032x}\t{}\t{rel}", bytes.len()).unwrap();
+            index.push('\n');
         }
-        if shaders == 0 || !blobs.is_empty() {
+        if producers.is_empty() || !blobs.is_empty() {
             return Err(invalid(format!(
-                "incomplete precompiled cache ({shaders} shaders, {} missing pipeline blobs)",
-                blobs.len()
+                "incomplete precompiled cache ({} shaders, {} missing pipeline blobs). Recapture and rebuild",
+                producers.values().sum::<usize>(), blobs.len()
             )));
         }
-        Ok(index)
+        if policy == CompilerPolicy::Native {
+            // Strict players only have the original containers and native reflection.
+            // Full coverage is proved by replay before signing. A recipe can generate
+            // several keys, and several recipes can share one library.
+            if !legacy.is_empty() && !producers.contains_key(ShaderProducer::NativeDxbc.as_str()) {
+                return Err(invalid(
+                    "legacy DXBC recipes require native DXBC libraries in strict mode",
+                ));
+            }
+        } else if let Some(input) = legacy.difference(&reflection).min() {
+            return Err(invalid(format!(
+                "missing DXBC reflection input fxc/{input:032x}.dxil. Rebuild the shader bundle"
+            )));
+        }
+        Ok((index, producers))
     }
 
     pub fn seal(&self) -> io::Result<()> {
-        fs::write(self.root.join(INDEX), self.inventory()?)
+        self.seal_for(Platform::MacOS, DEFAULT_MIN_MACOS)
+            .map(|_| ())
+    }
+
+    /// Flat iOS bundles carry target-specific libraries from the recorded
+    /// shader requests. They do not contain host PSO recipes or archives.
+    pub fn seal_for(&self, platform: Platform, minimum_os: &str) -> io::Result<VerifiedBundle> {
+        let (index, producers) = self.inventory(platform, minimum_os)?;
+        write_atomic(&self.root.join(INDEX), index.as_bytes())?;
+        Ok(VerifiedBundle {
+            bundle: self.clone(),
+            minimum_os: minimum_os.to_owned(),
+            producers,
+            inventory_hash: hash128(index.as_bytes()),
+        })
     }
 
     pub fn verify(root: &Path) -> io::Result<Self> {
-        let raw = crate::pso_manifest::read_regular_file_nofollow(root, Path::new(INDEX)).map_err(
-            |e| io::Error::new(e.kind(), format!("{}: {e}", root.join(INDEX).display())),
-        )?;
+        Ok(Self::verify_for(root, Platform::MacOS)?.bundle)
+    }
+
+    pub fn verify_for(root: &Path, platform: Platform) -> io::Result<VerifiedBundle> {
+        let raw = read_regular_file_nofollow(root, Path::new(INDEX)).map_err(|e| {
+            io::Error::new(e.kind(), format!("{}: {e}", root.join(INDEX).display()))
+        })?;
         let text =
             std::str::from_utf8(&raw).map_err(|_| invalid("invalid shader index encoding"))?;
         let fields: Vec<_> = text.lines().next().unwrap_or("").split('\t').collect();
-        if fields.len() != 8 || fields[0] != VERSION || fields[2] != DEFAULT_MIN_MACOS {
-            return Err(invalid(
-                "missing or incompatible precompiled shader index header",
-            ));
+        let compatible = match fields.as_slice() {
+            [V1, ns, ..] if fields.len() == 8 => {
+                platform == Platform::MacOS && namespace_policy(ns) == Some(CompilerPolicy::Msc)
+            }
+            [V2, ns, _, _, _, _, _, _, policy, target] => {
+                *target == platform.as_str()
+                    && CompilerPolicy::from_namespace(ns).is_some_and(|p| p.as_str() == *policy)
+            }
+            _ => false,
+        };
+        if !compatible {
+            return Err(invalid(format!(
+                "missing or incompatible precompiled shader index header for {}",
+                platform.as_str()
+            )));
         }
         let bad = |_| invalid("invalid precompiled shader index number");
         let bundle = Self {
@@ -290,7 +520,7 @@ impl Bundle {
             requests: fields[5].parse().map_err(bad)?,
             recipes: fields[6].parse().map_err(bad)?,
         };
-        let actual = bundle.inventory()?;
+        let (actual, producers) = bundle.inventory(platform, fields[2])?;
         if actual != text {
             let line = text
                 .lines()
@@ -298,13 +528,16 @@ impl Bundle {
                 .take_while(|(a, b)| a == b)
                 .count();
             return Err(invalid(format!(
-                "precompiled shader index mismatch at line {} (expected {:?}, found {:?})",
-                line + 1,
-                text.lines().nth(line),
-                actual.lines().nth(line)
+                "precompiled shader index mismatch at line {} (expected {:?}, found {:?}). Restore or rebuild this bundle",
+                line + 1, text.lines().nth(line), actual.lines().nth(line)
             )));
         }
-        Ok(bundle)
+        Ok(VerifiedBundle {
+            bundle,
+            minimum_os: fields[2].to_owned(),
+            producers,
+            inventory_hash: hash128(&raw),
+        })
     }
 }
 
@@ -312,25 +545,183 @@ impl Bundle {
 /// The launcher also supplies its compiled-in namespace so deleting the index cannot
 /// turn a release into a development build. Direct runner invocation honors the same index.
 pub fn activate_for_executable(exe: &Path) -> io::Result<()> {
-    let expected = std::env::var("PORT_REQUIRED_SHADER_NAMESPACE").ok();
-    let Some(contents) = exe.parent().and_then(Path::parent) else {
-        return Ok(());
+    let required = std::env::var_os("PORT_REQUIRED_SHADER_NAMESPACE").is_some();
+    let Some(launcher_dir) = exe.parent() else {
+        return Err(invalid("missing executable directory"));
     };
-    let root = contents.join("Resources/ShaderCache");
-    if expected.is_none()
-        && !(exe
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|n| n == "MacOS")
-            && root.join(INDEX).try_exists()?)
-    {
+    if !required && launcher_dir.file_name().is_none_or(|n| n != "MacOS") {
         return Ok(());
     }
-    let bundle = Bundle::verify(&root)?;
-    if expected.is_some_and(|s| s != bundle.namespace) {
+    let contents = launcher_dir
+        .parent()
+        .ok_or_else(|| invalid("missing Contents directory"))?;
+    let root = contents.join("Resources/ShaderCache");
+    if !required && !macos_inventory_required(&root)? {
+        return Ok(());
+    }
+    activate_for_replay(&root, None)
+}
+
+/// A workspace runner has no launcher pin. Recognize a damaged release by
+/// its payload even when the index was removed. Development apps with a
+/// bundled helper can still carry loose caches.
+pub fn macos_inventory_required(root: &Path) -> io::Result<bool> {
+    if root.join(INDEX).try_exists()? || root.join(INDEX).is_symlink() {
+        return Ok(true);
+    }
+    if !root.try_exists()? || root.join("../../MacOS/dxil-metald").is_file() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(root)? {
+        let name = entry?.file_name();
+        if name.as_encoded_bytes().starts_with(b"pf2-")
+            || name == utility_library(false)
+            || name == utility_library(true)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Let an external prewarm runner exercise a signed macOS inventory. Optional
+/// cache overrides still get their own subdirectory per complete inventory.
+pub fn activate_for_replay(root: &Path, cache_base: Option<&Path>) -> io::Result<()> {
+    activate(Bundle::verify_for(root, Platform::MacOS)?, cache_base)
+}
+
+// Resolve existing symlinks, including those before a not-yet-created leaf.
+fn resolve_destination(destination: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(destination)?.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => resolved = resolved.canonicalize()?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Keep writable device caches and exports out of signed inputs.
+pub fn ensure_outside_bundle(root: &Path, destination: &Path) -> io::Result<()> {
+    let root = root.canonicalize()?;
+    let protected = root
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(&root);
+    let resolved = resolve_destination(destination)?;
+    if resolved.starts_with(protected) || protected.starts_with(&resolved) {
+        return Err(invalid(format!(
+            "writable destination {} overlaps precompiled input {}",
+            destination.display(),
+            protected.display()
+        )));
+    }
+    Ok(())
+}
+
+/// A loose export may have an unrelated input, so also inspect the destination.
+pub fn ensure_unsealed_destination(destination: &Path) -> io::Result<()> {
+    for dir in resolve_destination(destination)?.ancestors() {
+        if dir.join(INDEX).try_exists()?
+            || (dir.extension().is_some_and(|ext| ext == "app")
+                && (dir
+                    .join("Contents/Resources/ShaderCache")
+                    .join(INDEX)
+                    .try_exists()?
+                    || dir.join("ShaderCache").join(INDEX).try_exists()?))
+        {
+            return Err(invalid(format!(
+                "refusing to write inside a sealed shader bundle at {}. Export to a new directory",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A flat iOS app has no generated macOS launcher. Keep the original unindexed
+/// MSC cache reader, but never silently downgrade a pf2 payload with a lost index.
+pub fn verify_ios_if_present(
+    root: &Path,
+    platform: Platform,
+) -> io::Result<Option<VerifiedBundle>> {
+    if platform == Platform::MacOS {
+        return Err(invalid("expected an iOS shader target"));
+    }
+    if root.join(INDEX).try_exists()? || root.join(INDEX).is_symlink() {
+        return Bundle::verify_for(root, platform).map(Some);
+    }
+    if root.try_exists()? {
+        for entry in fs::read_dir(root)? {
+            let name = entry?.file_name();
+            if name.as_encoded_bytes().starts_with(b"pf2-")
+                || name == utility_library(false)
+                || name == utility_library(true)
+            {
+                return Err(invalid(
+                    "missing precompiled shader index for iOS pf2 cache",
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "ios")]
+pub fn activate_for_ios_executable(exe: &Path) -> io::Result<()> {
+    let platform = if cfg!(target_abi = "sim") {
+        Platform::IosSimulator
+    } else {
+        Platform::Ios
+    };
+    let root = exe
+        .parent()
+        .ok_or_else(|| invalid("missing iOS bundle directory"))?
+        .join("ShaderCache");
+    std::env::set_var("PORT_SHADER_BACKEND", "cache-only");
+    if let Some(verified) = verify_ios_if_present(&root, platform)? {
+        activate(verified, None)?;
+    } else if std::env::var_os("PORT_REQUIRED_SHADER_NAMESPACE").is_some()
+        || CompilerPolicy::from_env().map_err(|e| invalid(e.to_string()))? != CompilerPolicy::Msc
+    {
+        return Err(invalid("missing required precompiled iOS shader inventory"));
+    }
+    Ok(())
+}
+
+fn activate(verified: VerifiedBundle, cache_base: Option<&Path>) -> io::Result<()> {
+    let mut bundle = verified.bundle;
+    bundle.root = bundle.root.canonicalize()?;
+    let policy = bundle.policy();
+    if active().is_some() {
+        return Err(invalid("precompiled shader policy already installed"));
+    }
+    if std::env::var_os("PORT_REQUIRED_SHADER_NAMESPACE")
+        .is_some_and(|s| s != bundle.namespace.as_str())
+    {
         return Err(invalid(
             "launcher and precompiled shader namespace disagree",
         ));
+    }
+    if std::env::var_os("PORT_SHADER_COMPILER").is_some()
+        && CompilerPolicy::from_env().map_err(|e| invalid(e.to_string()))? != policy
+    {
+        return Err(invalid(format!(
+            "PORT_SHADER_COMPILER disagrees with sealed {} policy",
+            policy.as_str()
+        )));
     }
     let family = crate::CompileOptions::default().min_gpu_family as u32;
     if family != bundle.gpu_family {
@@ -341,7 +732,8 @@ pub fn activate_for_executable(exe: &Path) -> io::Result<()> {
     }
     #[cfg(feature = "metal")]
     if bundle.utility_path().is_some()
-        && !root
+        && !bundle
+            .root
             .join(utility_library(
                 crate::pso_cache::rtz_fp_conversion_enabled(),
             ))
@@ -355,24 +747,31 @@ pub fn activate_for_executable(exe: &Path) -> io::Result<()> {
     // Two builds of the same game can have identical recipes but different AIR
     // or bundled archives. A warm marker for one cannot establish coverage for
     // the other. The sealed inventory covers the manifest and all three inputs.
-    let writable = home
-        .map(|h| h.join("Library/Caches"))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("port-factory/precompiled")
-        .join(format!("{:032x}", hash128(&read(&root.join(INDEX))?)));
-    std::env::set_var("PORT_SHADER_BACKEND", "cache-only");
-    std::env::set_var("PORT_SHADER_FINGERPRINT", &bundle.namespace);
-    std::env::set_var("PORT_SHADER_CACHE_FALLBACK", &root);
-    std::env::set_var("PORT_PSO_CACHE", writable.join("pso"));
-    for name in [
-        "PORT_SHADER_CACHE",
-        "AW2_SHADER_CACHE",
-        "PORT_SHADER_MANIFEST",
-        "PORT_PSO_MANIFEST",
-    ] {
-        std::env::set_var(name, "0");
+    let writable = cache_base
+        .map(Path::to_owned)
+        .unwrap_or_else(|| {
+            home.map(|h| h.join("Library/Caches"))
+                .unwrap_or_else(std::env::temp_dir)
+                .join("port-factory/precompiled")
+        })
+        .join(format!("{:032x}", verified.inventory_hash));
+    ensure_outside_bundle(&bundle.root, &writable.join("pso"))?;
+    std::env::set_var("PORT_SHADER_COMPILER", policy.as_str());
+    for prefix in ["PORT", "AW2"] {
+        std::env::set_var(format!("{prefix}_SHADER_BACKEND"), "cache-only");
+        std::env::set_var(format!("{prefix}_SHADER_FINGERPRINT"), &bundle.namespace);
+        std::env::set_var(format!("{prefix}_PSO_CACHE"), writable.join("pso"));
+        for key in ["SHADER_CACHE", "SHADER_MANIFEST", "PSO_MANIFEST"] {
+            std::env::set_var(format!("{prefix}_{key}"), "0");
+        }
     }
+    std::env::set_var("PORT_SHADER_CACHE_FALLBACK", &bundle.root);
     for name in [
+        "PORT_SHADER_TARGET",
+        "PORT_SHADER_SELECTION",
+        "PORT_PRECOMPILED_EXPORT_REFLECTION",
+        "PORT_METAL_UTILITY_EXPORT",
+        "PORT_METAL_PIPELINE_EXPORT",
         "PORT_SHADERD",
         "AW2_SHADERD",
         "METAL_IRCONVERTER_DYLIB",
@@ -386,3 +785,6 @@ pub fn activate_for_executable(exe: &Path) -> io::Result<()> {
         .set(bundle)
         .map_err(|_| invalid("precompiled shader policy already installed"))
 }
+
+#[cfg(test)]
+mod tests;
