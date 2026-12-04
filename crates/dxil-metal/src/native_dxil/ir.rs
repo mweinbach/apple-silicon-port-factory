@@ -48,6 +48,10 @@ pub(super) const FLOAT: Ty = Ty::Scalar(Scalar::F32);
 #[derive(Debug)]
 pub(super) enum Data {
     Function(String),
+    /// External resource symbol. Only a checked library binding may consume it.
+    External(String),
+    /// Typed metadata view of an external SM 6.6 handle global.
+    ExternalCast(Id),
     Bits(u64),
     Zero,
     Undef,

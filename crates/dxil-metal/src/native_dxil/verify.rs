@@ -10,21 +10,39 @@ use super::{
 use crate::{DescriptorRangeType as Class, RootSignature};
 
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
+    let visibility = if ir.geometry.is_some() {
+        4
+    } else if let Some(m) = &ir.mesh {
+        m.visibility()
+    } else {
+        ir.graphics.as_ref().map_or(0, |g| g.visibility())
+    };
+    check_with(
+        ir,
+        Plan::new(&ir.resources, root, visibility)?,
+        &[],
+        |_, _| Ok(false),
+    )
+}
+
+/// Stage-specific operations and bindings still pass through the common
+/// dominance, edge, operand and resource-result checks.
+pub(super) fn check_with(
+    ir: &Shader,
+    mut plan: Plan,
+    inputs: &[(Id, u32)],
+    mut stage: impl FnMut(&Inst, &mut Plan) -> Result<bool>,
+) -> Result<Plan> {
     let mut order = super::cfg::verify(ir)?;
     let mut reachable = vec![false; ir.blocks.len()];
     for &b in &order {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let visibility = if ir.geometry.is_some() {
-        4
-    } else {
-        ir.mesh.as_ref().map(|m| m.visibility())
-        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0)
-    };
-    let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
-        instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
+        if !stage(inst, &mut plan).map_err(|e| e.at(inst.loc))? {
+            instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
+        }
     }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir, &order)?;
@@ -61,7 +79,11 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         }
     }
     super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
-    plan.memory = super::memory::layout(ir)?;
+    plan.memory = if inputs.is_empty() {
+        super::memory::layout(ir)?
+    } else {
+        super::memory::layout_with_inputs(ir, inputs)?
+    };
     if let Some(m) = &ir.mesh {
         m.check_flow(ir, &plan.memory)?;
     }

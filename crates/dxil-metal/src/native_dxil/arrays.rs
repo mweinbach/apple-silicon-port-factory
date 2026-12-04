@@ -103,6 +103,12 @@ pub(super) struct Selections {
 }
 
 impl Selections {
+    /// A library resolves the export's global or local root before annotation.
+    /// Its SM 6.6 handles still need the ordinary property checks.
+    pub(super) fn pending_library_handle(&mut self, id: Id, access: usize) {
+        self.pending.insert(id, Pending::Declared(access));
+    }
+
     pub fn new(root: Option<&RootSignature>) -> Self {
         Self {
             root_flags: root.map(|r| r.desc().flags),
