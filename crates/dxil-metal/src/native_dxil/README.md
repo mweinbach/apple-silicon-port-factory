@@ -24,8 +24,11 @@ Compile `msl` as Metal 4 with safe math and precise floating-point functions.
 Look up exactly `reflection.function_name` (default `port_compute`). The MSL
 uses `host_name` and disables implicit contraction. Dispatch with the original
 `StageInfo::Compute.threadgroup_size` after checking the device and pipeline
-limits. Reflection lists root locations, has empty `json`, and needs no
-converter function constants. `access` describes possible resource use.
+limits. The library producer must enforce the requested GPU family and OS
+target and include them, the effective flags, pass selection and compiler
+identity in any artifact key. Reflection lists root locations, has empty
+`json`, and needs no converter function constants. `access` describes
+possible resource use.
 
 Only `Error::Unsupported` returns true from `is_unsupported()`. Callers may
 choose a compatible reference for that case. Propagate `Invalid`, failed
@@ -33,6 +36,14 @@ postconditions, Metal errors and runtime contract violations. A caller must
 resolve an incompatible binding before encoding. Translation checks the
 invariants needed by this subset. It does not authenticate the input, verify
 container signatures, or implement the full DXC validator.
+
+This standalone entry handles a subset of single-definition `cs_6_0` through
+`cs_6_8` programs. Use default compile options and an explicit global root
+for resources. Legacy bytecode, library exports, embedded root selection,
+unsupported options and other stages require their own paths. The supported
+compatibility flags here are bounds checking, disabling NaN/Inf optimization
+and sampler LOD bias. Even with default flags the native path bounds table
+loads, uses safe math and honors separate sampler bias.
 
 ## Import and optimization
 
@@ -163,10 +174,21 @@ gpu() {
     cargo test -p dxil-metal --lib --target "$host" "native_dxil::tests::gpu::$1" \
         -- --exact --ignored --test-threads=1 --nocapture
 }
-missing="$CARGO_TARGET_DIR/no-such-converter.dylib"
-METAL_IRCONVERTER_DYLIB="$missing" gpu dispatch_native
+empty_home=$(mktemp -d)
+native_gpu() (
+    export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    export HOME="$empty_home" METAL_IRCONVERTER_DYLIB="$empty_home/absent.dylib"
+    export PORT_SHADER_BACKEND=cache-only PORT_NATIVE_DXIL_ASSERT_NO_CONVERTER=1
+    gpu "$1"
+)
+native_gpu dispatch_native
 gpu dispatch_against_reference
 ```
+
+The loader searches several fallback paths after the override. The
+test-only assertion checks every candidate in the test process. If the
+converter is installed system-wide the independence run will fail. Plain
+`gpu dispatch_native` still runs the native control on such machines.
 
 The ignored tests fail if the explicitly requested hardware or inputs are
 absent. Run the following for each read-only portable recipe directory.
@@ -178,9 +200,9 @@ shader and checks its thread limit. It never dispatches arbitrary recipes.
 
 ```sh
 export PORT_NATIVE_DXIL_MANIFEST="$capture_root/pso/pso_manifest"
-METAL_IRCONVERTER_DYLIB="$missing" cargo test -p dxil-metal --lib --target "$host" \
+cargo test -p dxil-metal --lib --target "$host" \
     native_dxil::tests::corpus::translate_manifest -- --ignored --test-threads=1 --nocapture
-METAL_IRCONVERTER_DYLIB="$missing" gpu compile_manifest
+native_gpu compile_manifest
 ```
 
 Only set `PORT_NATIVE_DXIL_COPY` after independently verifying the selected
@@ -191,6 +213,101 @@ manifest. The test binds synthetic inputs to that recipe's actual root.
 
 ```sh
 export PORT_NATIVE_DXIL_COPY="$trusted_copy_shader_key"
-METAL_IRCONVERTER_DYLIB="$missing" gpu copy_from_manifest
+native_gpu copy_from_manifest
 gpu compare_copy_from_manifest
 ```
+
+### An original image kernel with a numerical oracle
+
+The case test requires a trusted kernel with optional edits, one CBV, one
+read-only SRV and one write-only float image UAV. It supports table slots
+and buffer root addresses. Supply the inputs and CPU expectations **before**
+running the test. Check the kernel's behavior and address bounds first,
+especially for root descriptors. Keep all inputs outside source control.
+
+| File under `PORT_NATIVE_DXIL_CASE` | Contents |
+|---|---|
+| `shader` | Hexadecimal shader blob key with a unique root in this manifest |
+| `shape` | Six positive decimal integers, group counts X Y Z followed by width, height and layer count |
+| `cbv` | Little-endian constant bytes padded to a multiple of 256 |
+| `srv` | Raw or structured buffer bytes, or a single tightly packed 2D RGBA32 plane of the indicated numeric type |
+| `expected` | Complete tightly packed RGBA32Float image in layer, row, pixel order, including untouched words initialized to `0xcdcdcdcd` |
+| `upper` (optional) | Same shape. Where the two files agree the check is bitwise. Else they give inclusive finite float bounds. |
+
+Both native modes must agree on every bit even where the CPU oracle admits
+an interval. Every run checks the inputs and requires both writes and guards.
+The reference is checked independently and differences from baseline are
+reported.
+
+```sh
+export PORT_NATIVE_DXIL_CASE="$case_directory"
+native_gpu case::dispatch_from_manifest
+gpu case::compare_from_manifest
+```
+
+## Standalone evidence, 2026-12-04
+
+These counts cover the compute compiler here before separately developed
+stage, storage, wave, typed-buffer and descriptor-indexing extensions. Two
+private portable captures were read on an Apple M3 Ultra, macOS 27.3,
+Xcode 27.3, with Metal API validation and serial tests. The isolated native
+GPU runs checked that all converter search paths were absent. Counts use unique
+compute recipe keys, including eight legacy inputs in A. Both manifests had
+valid tails and intact blobs. Every accepted optimized translation built a
+Metal 4 pipeline. There were zero invalid requests or pipeline failures.
+
+| Capture | Recipes | Translated and built | Explicit declines | Recipes changed by optional passes | Read masks narrowed |
+|---|---:|---:|---:|---:|---:|
+| A | 581 | 232 | 349 | 42 | 240 |
+| B | 514 | 254 | 260 | 184 | 851 |
+
+All observed optional changes in these accepted inputs were read narrowing.
+Other passes have synthetic tests. The earlier static shortlist contained
+289 recipes from A and 153 from B. Of these, 189 and 142 translated. The
+remaining 111 first stopped at module storage or LLVM allocation. Outside
+the shortlist, other first declines included waves, descriptor arrays,
+atomics, typed views and legacy bytecode. A first decline does not establish
+what else a shader needs. Comparison and gradient opcodes occurred behind
+other declines. Their independent evidence here comes from authored tests.
+
+Four original compute kernels ran on synthetic bindings using their original
+roots. Tests compared baseline and optimized native dispatches, CPU answers,
+and a separately requested reference. All input and guard checks passed.
+
+- One color copy per capture matched bitwise for 384 RGBA32Float texels per
+  kernel plus an untouched row and column.
+- One optimized kernel from A evaluated second-order spherical harmonics
+  using packed coefficients. Six 16 by 16 dispatch regions exercised the
+  six orientations. Each wrote one layer of a 17 by 17 by 7 image. Bounds
+  came from a double-precision normalized basis with an absolute allowance
+  of 2^-18 before clamping and rounding endpoints to float. Native modes
+  agreed bitwise. The reference differed from native in 2,025 of 6,144
+  written words. All were inside the predeclared intervals. The largest
+  native/reference absolute difference was 1.1920929e-7.
+- One optimized kernel from B selected a float constant using an integer
+  texture mask. Two different constants, each over 384 texels and an
+  untouched row and column, matched bitwise across all paths.
+
+Three deliberate negative runs failed as expected. The path assertion
+detected an installed converter in the ordinary home. The reference failed
+to load in the isolated home. Flipping one expected mask bit failed the
+readback at that exact word.
+
+Authored controls also exercised nonzero spaces and table offsets, padded
+inline constants, direct addresses, loop-carried swaps, nested transfers
+over 4,096 lanes, guarded undefined inputs, null and short views, same-view
+read after write, arrays, volumes, cubes, gathers, explicit gradients and
+depth comparisons. Reversing the correct sampler slots intentionally changed
+16 of 32 results for each table and static layout. Native numeric checks
+covered all 65,536 half encodings, with NaN class checks and exact defined
+bits. The reference numeric subset used 1,024 exact finite inputs. The
+single-channel large-index test and short-view edge cases used CPU answers.
+
+Two default reference discrepancies are explicit in the tests. An unbound
+texture reported 1 by 1 and one mip. A +1 sampler bias was ignored by
+`SampleLevel` until the reference bias option was enabled. The native tests
+require zero dimensions and the biased mip respectively, following
+[Direct3D 11.3 §22.4.14 and §22.4.18](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
+These observations cover the tested device and inputs only. There was no
+captured scene replay, Windows comparison, game performance measurement,
+device archive delivery test or automatic promotion.
