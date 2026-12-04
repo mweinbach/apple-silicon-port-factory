@@ -10,6 +10,8 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 
+mod tessellation;
+
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;
 
