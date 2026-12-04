@@ -263,6 +263,46 @@ fn local_control_folds_before_reflection_and_runtime_control_keeps_both_arms() {
 }
 
 #[test]
+fn copy_propagation_respects_partial_writes_swizzles_and_control_flow() {
+    let w = [
+        0xffff0200, 0x02000001, 0x80090001, 0xa0e40002, // mov r1.xw, c2
+        0x03000005, 0x800f0000, 0x81ff0001, 0xa0e40003, // mul r0, -r1.w, c3
+        0x03000002, 0x800f0000, 0x80000001, 0x80e40000, // add r0, r1.x, r0
+        0x02000001, 0x800f0800, 0x80e40000, END,
+    ];
+    let t = translate_words(&w).unwrap();
+    assert_eq!(t.eliminated, [1, 12]);
+    assert!(t.msl.contains("(-k.c[2].wwww) * k.c[3]"));
+    assert!(t.msl.contains("oC0 = (k.c[2].xxxx + r0)"));
+    assert!(!t.msl.contains("float4 r1"));
+
+    // Reading through an overlapping write or branch must observe the
+    // current r1. Saturation also prevents forwarding the original c2.
+    let mut changed = w.to_vec();
+    changed.splice(4..4, [0x02000001, 0x80010001, 0xa0e40004]);
+    let t = translate_words(&changed).unwrap();
+    assert!(t.msl.contains("r1.wwww"));
+    assert_eq!(t.bindings.floats, [2, 3, 4]);
+    let mut branch = w.to_vec();
+    branch[0] = 0xffff0300;
+    branch.splice(
+        4..4,
+        [
+            0x01000028, 0xe0e40800, 0x02000001, 0x80090001, 0xa0e40004, 43,
+        ],
+    );
+    let t = translate_words(&branch).unwrap();
+    assert!(t.msl.contains("r1.wwww"));
+    assert_eq!(t.bindings.floats, [2, 3, 4]);
+    let mut saturated = w;
+    saturated[2] |= 1 << 20;
+    assert!(translate_words(&saturated)
+        .unwrap()
+        .msl
+        .contains("saturate(k.c[2])"));
+}
+
+#[test]
 fn final_store_preserves_producer_saturation_and_declines_modified_copies() {
     let mut w = [
         0xffff0200, 0x03000005, 0x801f0000, 0xa0e40001, 0xa0e40002, 0x02000001, 0x800f0800,

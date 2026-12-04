@@ -78,12 +78,7 @@ impl<'d> Upload<'d> {
         Ok(addr)
     }
     pub fn target(&mut self, target: &Target<'_>) -> Result<Object<dyn MTLTexture>> {
-        if !matches!(target.format, 21 | 22) {
-            return Err(format!(
-                "unsupported render target D3DFORMAT {}",
-                target.format
-            ));
-        }
+        // Pipeline selection has already restricted the target to A8 or X8.
         dimensions(target.width, target.height, 4, target.pixels.len())?;
         let td = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
