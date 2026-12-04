@@ -10,6 +10,7 @@ use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
 use std::ptr::NonNull;
 mod images;
+mod numeric;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;
@@ -366,6 +367,7 @@ fn run(reference: bool) {
     texels(&g, reference);
     images::layers(&g, reference);
     images::cubes(&g, reference);
+    numeric::run(&g, reference);
 }
 
 #[test]

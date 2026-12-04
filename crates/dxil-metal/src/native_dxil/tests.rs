@@ -361,3 +361,54 @@ fn layer_axes_and_gather_channels() {
     );
     assert!(t.msl.contains("component::z") && t.msl.contains("component::w"));
 }
+
+const NUMERIC: &[u8] = include_bytes!("fixtures/numeric.dxil");
+
+fn numeric_root(addresses: bool) -> std::sync::Arc<RootSignature> {
+    if addresses {
+        root(
+            [
+                RootDescriptorKind::Cbv,
+                RootDescriptorKind::Srv,
+                RootDescriptorKind::Uav,
+            ]
+            .into_iter()
+            .map(|kind| {
+                Param::Descriptor(
+                    kind,
+                    RootDescriptor {
+                        shader_register: 0,
+                        register_space: 0,
+                        flags: 0,
+                    },
+                )
+            })
+            .collect(),
+        )
+    } else {
+        root(vec![Param::DescriptorTable(vec![
+            range(Class::Cbv, 0, 1, 0),
+            range(Class::Srv, 0, 1, 1),
+            range(Class::Uav, 0, 1, 2),
+        ])])
+    }
+}
+
+#[test]
+fn numeric_control_and_address_only_load_width() {
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(NUMERIC, Some(&rs), &opts);
+        let t = translate(&req).unwrap();
+        assert!(t.msl.contains("switch (") && t.msl.contains("pf_unpack_half(v"));
+        if addresses {
+            let base = translate_unoptimized(&req).unwrap();
+            // Neither path may synthesize reads of the two unused CBV words.
+            assert_eq!(
+                base.msl.matches("pf_load(").count(),
+                t.msl.matches("pf_load(").count()
+            );
+        }
+    }
+}

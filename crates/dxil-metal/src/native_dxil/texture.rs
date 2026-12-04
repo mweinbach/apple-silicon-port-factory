@@ -168,7 +168,7 @@ pub(super) fn verify(
             .ok_or_else(|| invalid(format!("unresolved handle %{id}")))
     };
     let n = handle(*a.first().ok_or_else(|| invalid("missing handle"))?)?;
-    let r = &ir.resources[n];
+    let r = &plan.access[n];
     let srv = r.class == Class::Srv;
     match op {
         62 | 73 => {
@@ -200,7 +200,7 @@ pub(super) fn verify(
                 s.offsets(ir, &a[6..8])?;
             }
             let sampler = handle(a[1])?;
-            if !srv || ir.resources[sampler].kind != Kind::Sampler {
+            if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
             }
             s.coordinates(ir, &a[2..6])?;
