@@ -1,0 +1,231 @@
+//! Resolve logical ranges against the runtime layout. In particular table offsets
+//! are in descriptors, root offsets are in bytes, and static order is significant.
+use super::{invalid, unsupported, Result};
+use crate::{
+    DescriptorRangeType as Class, ResourceLocation, ResourceType, RootDescriptorKind,
+    RootParameterLayoutKind as Param, RootSignature,
+};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceKind {
+    Raw,
+    Structured {
+        stride: u32,
+    },
+    ConstantBuffer {
+        bytes: u32,
+    },
+    Sampler,
+    /// Component type from DXIL metadata (signed, unsigned, float, normalized).
+    Texture2d {
+        component: u32,
+    },
+}
+
+impl ResourceKind {
+    pub(super) fn dxil(self) -> u32 {
+        match self {
+            Self::Raw => 11,
+            Self::Structured { .. } => 12,
+            Self::ConstantBuffer { .. } => 13,
+            Self::Sampler => 14,
+            Self::Texture2d { .. } => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Resource {
+    pub class: Class,
+    pub id: u32,
+    pub space: u32,
+    pub register: u32,
+    pub kind: ResourceKind,
+    pub name: String,
+}
+
+/// Where a register is supplied. All root offsets are bytes at buffer 2.
+/// Table indices count 24-byte entries, including for static samplers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    Root { offset: u32 },
+    Constants { offset: u32, words: u32 },
+    Table { offset: u32, index: u32 },
+    StaticSampler { offset: u32, index: u32 },
+}
+
+/// Possible access across all executable paths, in declaration order.
+/// A texture requires a compatible, resident view at dispatch. A root address
+/// carries no bounds; D3D requires the application to keep accesses in range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceAccess {
+    pub class: Class,
+    pub space: u32,
+    pub register: u32,
+    pub kind: ResourceKind,
+    pub binding: Binding,
+    pub read: bool,
+    pub write: bool,
+}
+
+pub(super) struct Plan {
+    pub access: Vec<ResourceAccess>,
+    /// SSA handle to logical resource index.
+    pub handles: BTreeMap<usize, usize>,
+    pub unannotated: BTreeMap<usize, usize>,
+    locations: BTreeMap<u32, ResourceLocation>,
+}
+
+impl Plan {
+    pub fn locations(&self) -> Vec<ResourceLocation> {
+        self.locations.values().cloned().collect()
+    }
+
+    pub fn new(resources: &[Resource], rs: Option<&RootSignature>) -> Result<Self> {
+        let mut plan = Self {
+            access: vec![],
+            handles: BTreeMap::new(),
+            unannotated: BTreeMap::new(),
+            locations: BTreeMap::new(),
+        };
+        for r in resources {
+            let rs = rs.ok_or_else(|| {
+                unsupported(
+                    "resources require an explicit root signature (linear layout unavailable)",
+                )
+            })?;
+            let binding = resolve(r, rs)?;
+            let (offset, size_bytes, resource_type) = match binding {
+                Binding::Constants { offset, words } => {
+                    (offset, u64::from(words) * 4, ResourceType::Constant)
+                }
+                Binding::Root { offset } => (
+                    offset,
+                    8,
+                    match r.class {
+                        Class::Cbv => ResourceType::Cbv,
+                        Class::Srv => ResourceType::Srv,
+                        Class::Uav => ResourceType::Uav,
+                        Class::Sampler => return Err(invalid("root sampler")),
+                    },
+                ),
+                Binding::Table { offset, .. } | Binding::StaticSampler { offset, .. } => {
+                    (offset, 8, ResourceType::Table)
+                }
+            };
+            let table = resource_type == ResourceType::Table;
+            plan.locations
+                .entry(offset)
+                .or_insert_with(|| ResourceLocation {
+                    resource_type,
+                    space: if table { u32::MAX } else { r.space },
+                    slot: if table { u32::MAX } else { r.register },
+                    top_level_offset: offset,
+                    size_bytes,
+                    name: if table { String::new() } else { r.name.clone() },
+                });
+            plan.access.push(ResourceAccess {
+                class: r.class,
+                space: r.space,
+                register: r.register,
+                kind: r.kind,
+                binding,
+                read: false,
+                write: false,
+            });
+        }
+        Ok(plan)
+    }
+}
+
+fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
+    if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
+        return Err(invalid("local signature as compute global root"));
+    }
+    let mut found = Vec::new();
+    for p in &rs.layout().parameters {
+        if p.visibility != 0 {
+            continue;
+        } // Compute sees only D3D12_SHADER_VISIBILITY_ALL.
+        let offset = p.offset;
+        match &p.kind {
+            Param::Constants {
+                shader_register,
+                register_space,
+                num_32bit_values,
+            } if r.class == Class::Cbv
+                && *shader_register == r.register
+                && *register_space == r.space =>
+            {
+                found.push(Binding::Constants {
+                    offset,
+                    words: *num_32bit_values,
+                });
+            }
+            Param::Descriptor {
+                kind,
+                shader_register,
+                register_space,
+            } if *shader_register == r.register && *register_space == r.space => {
+                let class = match kind {
+                    RootDescriptorKind::Cbv => Class::Cbv,
+                    RootDescriptorKind::Srv => Class::Srv,
+                    RootDescriptorKind::Uav => Class::Uav,
+                };
+                if class == r.class {
+                    if matches!(r.kind, ResourceKind::Texture2d { .. }) {
+                        return Err(invalid("texture requires a table"));
+                    }
+                    found.push(Binding::Root { offset });
+                }
+            }
+            Param::DescriptorTable { ranges, .. } => {
+                for range in ranges {
+                    if range.range_type != r.class || range.register_space != r.space {
+                        continue;
+                    }
+                    let Some(delta) = r.register.checked_sub(range.base_shader_register) else {
+                        continue;
+                    };
+                    if range.num_descriptors.is_some_and(|n| delta >= n) {
+                        continue;
+                    }
+                    let index = range
+                        .descriptor_offset
+                        .checked_add(delta)
+                        .ok_or_else(|| invalid("descriptor index overflow"))?;
+                    found.push(Binding::Table { offset, index });
+                }
+            }
+            _ => {}
+        }
+    }
+    if r.class == Class::Sampler {
+        for (i, s) in rs.desc().static_samplers.iter().enumerate() {
+            if s.visibility == 0 && s.register_space == r.space && s.shader_register == r.register {
+                if s.flags != 0 {
+                    return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));
+                }
+                let table = rs
+                    .layout()
+                    .static_samplers
+                    .ok_or_else(|| invalid("missing static sampler table"))?;
+                found.push(Binding::StaticSampler {
+                    offset: table.offset,
+                    index: i as u32,
+                });
+            }
+        }
+    }
+    match found[..] {
+        [b] => Ok(b),
+        _ => Err(invalid(format!(
+            "{} visible bindings for {:?} register {} space {}",
+            found.len(),
+            r.class,
+            r.register,
+            r.space
+        ))),
+    }
+}

@@ -1,0 +1,139 @@
+//! Stage-independent SSA. IDs are DXIL value numbers (including constants).
+//! A void instruction has a source position but consumes no value number.
+//! Integer values are bit patterns. Signed interpretation belongs to the op.
+use super::{bindings::Resource, invalid, unsupported, Result};
+use std::fmt;
+
+pub(super) type Id = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scalar {
+    Bool,
+    U8,
+    U32,
+    U64,
+    F32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ty {
+    Void,
+    Scalar(Scalar),
+    Handle,
+    Binding,
+    Properties,
+    /// The fifth resource-return field is a residency status, never a color.
+    Resource(Scalar),
+    CBuffer(Scalar),
+    Dimensions,
+    /// An opaque declaration or metadata-only type. Cannot be executed.
+    Other,
+}
+
+pub(super) const BOOL: Ty = Ty::Scalar(Scalar::Bool);
+pub(super) const BYTE: Ty = Ty::Scalar(Scalar::U8);
+pub(super) const UINT: Ty = Ty::Scalar(Scalar::U32);
+pub(super) const FLOAT: Ty = Ty::Scalar(Scalar::F32);
+
+#[derive(Debug)]
+pub(super) enum Data {
+    Function(String),
+    Bits(u64),
+    Zero,
+    Undef,
+    Aggregate(Vec<Id>),
+    Result,
+}
+
+#[derive(Debug)]
+pub(super) struct Value {
+    pub ty: Ty,
+    pub data: Data,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Location {
+    pub block: usize,
+    pub instruction: usize,
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "block {} instruction {}", self.block, self.instruction)
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Op {
+    Binary {
+        code: u32,
+        flags: u32,
+    },
+    Cast(u32),
+    Extract(u32),
+    /// Opcode and declaration checked together against the intrinsic signature.
+    Dx {
+        opcode: u32,
+        callee: Id,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Inst {
+    pub loc: Location,
+    pub result: Option<Id>,
+    pub op: Op,
+    pub args: Vec<Id>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Block {
+    pub code: Vec<Inst>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Shader {
+    pub entry: String,
+    pub threads: [u32; 3],
+    pub resources: Vec<Resource>,
+    pub values: Vec<Value>,
+    pub blocks: Vec<Block>,
+}
+
+impl Shader {
+    pub fn value(&self, id: Id) -> Result<&Value> {
+        self.values
+            .get(id)
+            .ok_or_else(|| invalid(format!("undefined value %{id}")))
+    }
+
+    pub fn ty(&self, id: Id) -> Result<Ty> {
+        Ok(self.value(id)?.ty)
+    }
+
+    pub fn bits(&self, id: Id) -> Result<u64> {
+        match self.value(id)?.data {
+            Data::Zero => Ok(0),
+            Data::Bits(x) => Ok(x),
+            _ => Err(invalid(format!("expected constant %{id}"))),
+        }
+    }
+
+    pub fn uint(&self, id: Id) -> Result<u32> {
+        self.bits(id)?
+            .try_into()
+            .map_err(|_| invalid(format!("constant %{id} exceeds u32")))
+    }
+
+    pub fn defined(&self, id: Id) -> Result<()> {
+        match self.value(id)?.data {
+            Data::Undef => Err(unsupported(format!("live undef %{id}"))),
+            Data::Result | Data::Bits(_) | Data::Zero => Ok(()),
+            _ => Err(invalid(format!("expected executable operand %{id}"))),
+        }
+    }
+
+    pub fn undef(&self, id: Id) -> bool {
+        matches!(self.values.get(id).map(|v| &v.data), Some(Data::Undef))
+    }
+}

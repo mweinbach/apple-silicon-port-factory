@@ -1,0 +1,236 @@
+//! Write MSL from checked IR. Keep every memory operation at its original
+//! program point. Descriptor contents belong to the dispatch, never the PSO.
+use super::{
+    bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
+    invalid,
+    ir::*,
+    unsupported, Result,
+};
+use std::fmt::Write;
+
+const HEADER: &str = r#"#include <metal_stdlib>
+using namespace metal;
+#pragma clang fp contract(off)
+struct PFAddress { device uint* data; };
+struct PFBuffer { device uint* data; ulong view; ulong meta; };
+struct PFSampler { sampler state; ulong unused; ulong meta; };
+template<typename T> struct PFTexture { ulong unused; T tex; ulong meta; };
+template<typename T> struct PFTable { constant T* slots; };
+static_assert(sizeof(PFBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
+
+template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
+    return p != nullptr && offset + 4ul <= size ? p[offset >> 2] : 0u;
+}
+inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && offset + 4ul <= size) p[offset >> 2] = bits;
+}
+"#;
+
+pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+    let mut s = String::from(HEADER);
+    writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT).unwrap();
+    for b in &ir.blocks {
+        for i in &b.code {
+            instruction(&mut s, ir, plan, i).map_err(|e| e.at(i.loc))?;
+        }
+    }
+    s.push_str("}\n");
+    Ok(s)
+}
+
+fn msl_type(ty: Ty) -> Result<&'static str> {
+    Ok(match ty {
+        BOOL => "bool",
+        UINT => "uint",
+        FLOAT => "float",
+        Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
+        Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions => "uint4",
+        _ => return Err(unsupported(format!("MSL value type {ty:?}"))),
+    })
+}
+
+fn value(ir: &Shader, id: Id) -> Result<String> {
+    let v = ir.value(id)?;
+    if matches!(v.data, Data::Result) {
+        return Ok(format!("v{id}"));
+    }
+    let bits = ir.uint(id)?;
+    Ok(match v.ty {
+        BOOL => (bits != 0).to_string(),
+        UINT => format!("{bits}u"),
+        FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
+        _ => return Err(unsupported(format!("literal {:?}", v.ty))),
+    })
+}
+
+fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
+    let (offset, index) = match r.binding {
+        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
+            (offset, index)
+        }
+        _ => return Err(invalid("expected descriptor table")),
+    };
+    Ok(format!(
+        "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{index}u]",
+        offset / 4
+    ))
+}
+
+fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
+    match r.binding {
+        Binding::Constants { offset, words } => {
+            writeln!(
+                s,
+                "    constant uint* p = root + {};\n    ulong size = {}ul;",
+                offset / 4,
+                u64::from(words) * 4
+            )
+            .unwrap();
+        }
+        Binding::Root { offset } => {
+            let size = match r.kind {
+                Kind::ConstantBuffer { bytes } => format!("{bytes}ul"),
+                _ => "~0ul".into(), // D3D root SRV/UAV carries only a GPU address.
+            };
+            writeln!(s,"    device uint* p = reinterpret_cast<constant PFAddress*>(root + {})->data;\n    ulong size = {size};",offset/4).unwrap();
+        }
+        _ => {
+            writeln!(s,"    constant PFBuffer& slot = {};\n    device uint* p = slot.data;\n    ulong size = uint(slot.meta);",table(r,"PFBuffer")?).unwrap();
+        }
+    }
+    Ok(())
+}
+
+fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
+    if ty == FLOAT && code == 6 {
+        return Ok(format!("fmod({x}, {y})"));
+    }
+    let sym = match code {
+        0 => "+",
+        1 => "-",
+        2 => "*",
+        3 | 4 => "/",
+        5 | 6 => "%",
+        7 => "<<",
+        8 | 9 => ">>",
+        10 => "&",
+        11 => "|",
+        12 => "^",
+        _ => return Err(invalid("unverified binary operation")),
+    };
+    Ok(if ty == UINT && matches!(code, 4 | 6 | 9) {
+        format!("as_type<uint>(as_type<int>({x}) {sym} as_type<int>({y}))")
+    } else {
+        format!("({x} {sym} {y})")
+    })
+}
+
+fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
+    Ok(match code {
+        0 => format!("(({x} & 1u) != 0u)"),
+        1 | 3 => format!("uint({x})"),
+        2 => format!("(0u - uint({x}))"),
+        4 => format!("as_type<uint>(int({x}))"),
+        5 => format!("float({x})"),
+        6 => format!("float(as_type<int>({x}))"),
+        11 => format!("as_type<{}>({x})", msl_type(ty)?),
+        _ => return Err(invalid("unverified cast")),
+    })
+}
+
+fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
+    let a = &i.args;
+    let v = |j: usize| value(ir, a[j]);
+    let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
+    let ty = i.result.map(|id| ir.values[id].ty).unwrap_or(Ty::Void);
+    if ty == Ty::Handle {
+        return Ok(());
+    } // Resolved symbolically in Plan.
+    if let Some(id) = i.result {
+        writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
+    }
+    let expr = match i.op {
+        Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
+        Op::Cast(code) => cast(ty, code, &v(0)?)?,
+        Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx {
+            opcode: 93..=95, ..
+        } => {
+            let Op::Dx { opcode, .. } = i.op else {
+                unreachable!()
+            };
+            format!(
+                "{}[{}]",
+                ["tid", "group", "local_id"][(opcode - 93) as usize],
+                ir.uint(a[0])?
+            )
+        }
+        Op::Dx { opcode: 96, .. } => "local_index".into(),
+        Op::Dx {
+            opcode: op @ (59 | 68 | 69 | 139 | 140),
+            ..
+        } => {
+            let r = resource(0);
+            writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
+            buffer(s, r)?;
+            let base = match r.kind {
+                Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
+                Kind::Raw => format!("ulong({})", v(1)?),
+                Kind::Structured { stride } => {
+                    format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
+                }
+                _ => return Err(invalid("non-buffer binding")),
+            };
+            writeln!(s, "    ulong base = {base};").unwrap();
+            if let Some(id) = i.result {
+                let mask = if op == 139 { ir.uint(a[3])? } else { 15 };
+                for j in 0..4 {
+                    if mask & (1 << j) != 0 {
+                        let component =
+                            if matches!(ty, Ty::CBuffer(Scalar::F32) | Ty::Resource(Scalar::F32)) {
+                                "float"
+                            } else {
+                                "uint"
+                            };
+                        writeln!(
+                            s,
+                            "    v{id}[{j}] = as_type<{component}>(pf_load(p, size, base + {}ul));",
+                            j * 4
+                        )
+                        .unwrap();
+                    }
+                }
+            } else {
+                let mask = ir.uint(a[7])?;
+                for j in 0..4 {
+                    if mask & (1 << j) != 0 {
+                        writeln!(
+                            s,
+                            "    pf_store(p, size, base + {}ul, as_type<uint>({}));",
+                            j * 4,
+                            v(3 + j)?
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            s.push_str("  }\n");
+            return Ok(());
+        }
+        Op::Dx { opcode: 62, .. } => {
+            let tex = table(resource(0), "PFTexture<texture2d<float>>")?;
+            let sampler = table(resource(1), "PFSampler")?;
+            writeln!(s,"  {{ // {} sampleLevel\n    constant auto& t = {tex};\n    constant auto& smp = {sampler};",i.loc).unwrap();
+            writeln!(s,"    v{} = is_null_texture(t.tex) ? float4(0.0f) : t.tex.sample(smp.state, float2({}, {}), level(max({}, as_type<float>(uint(t.meta)))));\n  }}",i.result.unwrap(),v(2)?,v(3)?,v(9)?).unwrap();
+            return Ok(());
+        }
+        _ => return Err(unsupported(format!("emission of {:?}", i.op))),
+    };
+    writeln!(
+        s,
+        "  v{} = {expr};",
+        i.result.ok_or_else(|| invalid("missing result"))?
+    )
+    .unwrap();
+    Ok(())
+}
