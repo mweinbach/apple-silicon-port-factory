@@ -12,6 +12,7 @@ use dxil_metal::{
     CompiledShader, DescriptorRangeType as Class, RootDescriptorKind,
     RootParameterLayoutKind as Param, RootSignature, ShaderProducer, ShaderStage,
 };
+use std::sync::Arc;
 
 pub(super) enum Source {
     Root(u64),
@@ -24,6 +25,9 @@ pub(in crate::metal) struct Check {
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
     pub(super) needs_read_write: bool,
+    // Only stages with interlocked operations need the complete list again
+    // to identify the emitted access path for each final buffer view.
+    pub(super) atomic_stage: Option<Arc<[ResourceAccess]>>,
     pub(super) source: Source,
 }
 
@@ -157,6 +161,10 @@ impl Arguments<'_> {
         }
         if (a.class == Class::Cbv) != matches!(a.kind, Kind::ConstantBuffer { .. })
             || sampler != (a.kind == Kind::Sampler)
+            || a.zero_bias && !sampler
+            || a.comparison
+                && !sampler
+                && (a.class != Class::Srv || a.kind.texture_component() != Some(9))
             || a.write && a.class != Class::Uav
             || a.atomic && !a.write
         {
@@ -187,6 +195,7 @@ impl Arguments<'_> {
                     || !matches(s.shader_register, s.register_space)
                     || !visible(s.visibility)
                     || s.flags != 0
+                    || [s.address_u, s.address_v, s.address_w].contains(&4) && s.border_color > 2
                 {
                     return Err("static sampler disagrees with the root signature".into());
                 }
@@ -300,7 +309,10 @@ pub(in crate::metal) fn record<'a>(
         return Err("native indirect patches require the pipeline root signature".into());
     }
     for shader in shaders {
-        let mut add = |access: ResourceAccess, needs_read_write: bool| -> Result<(), String> {
+        let mut add = |access: ResourceAccess,
+                       needs_read_write: bool,
+                       atomic_stage: Option<Arc<[ResourceAccess]>>|
+         -> Result<(), String> {
             if !bound {
                 return Err(
                     "native shader requires its pipeline root signature to be bound".into(),
@@ -318,6 +330,7 @@ pub(in crate::metal) fn record<'a>(
                     stage: shader.stage,
                     access,
                     needs_read_write,
+                    atomic_stage,
                     source,
                 });
             }
@@ -325,16 +338,13 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
+                let atomic = list.iter().any(|a| a.atomic).then(|| Arc::from(list.as_slice()));
                 for a in list {
-                    // A stage may read and write the same texture through
-                    // different handles. DXIL typed stores use read_write too.
-                    let rw = a.needs_texture_read_write(list)
-                        || a.write && matches!(a.kind, Kind::TypedBuffer { .. });
-                    add(a.clone(), rw)?;
+                    add(a.clone(), a.needs_texture_read_write(list), atomic.clone())?;
                 }
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
-                for b in list { add(dxbc(b)?, b.read && b.write)?; }
+                for b in list { add(dxbc(b)?, b.read && b.write, None)?; }
             }
             _ => return Err(format!("native stage group has missing or inconsistent binding metadata for {:?} {:032x} ({:?})",
                 shader.stage, shader.key, shader.producer)),

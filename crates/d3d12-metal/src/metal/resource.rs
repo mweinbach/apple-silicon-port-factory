@@ -1006,6 +1006,16 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     {
         usage |= MTLTextureUsage::ShaderWrite;
     }
+    // Only these native UAVs can use the checked Metal texture atomic path.
+    // Use the same descriptor for the placement query and the allocation.
+    if flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0
+        && matches!(ty, MTLTextureType::Type2D | MTLTextureType::Type2DArray | MTLTextureType::Type3D)
+        && matches!(fmt, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint)
+        && super::native::enabled()
+        && super::device().is_some_and(|d| d.dev.supportsFamily(MTLGPUFamily::Apple6))
+    {
+        usage |= MTLTextureUsage::ShaderAtomic;
+    }
     let fi = format::info(desc.Format);
     // PixelFormatView disables lossless compression, and Metal needs it only
     // for views that change the pixel layout: sRGB/linear casts don't, and
@@ -1191,6 +1201,7 @@ impl Resource {
 
     fn new_committed_inner(desc: &ResourceDesc, heap: &HeapProperties, extra_usage: MTLTextureUsage, label: &str) -> Result<Resource, CreateError> {
         let d = super::device().ok_or_else(|| CreateError::Unsupported("no device".into()))?;
+        let mut creation_usage = MTLTextureUsage::empty();
         let (backing, gpu_va, mtl_format, committed_bytes) = if desc.is_buffer() {
             if desc.Height != 1 || desc.DepthOrArraySize != 1 || desc.Format != 0 {
                 return Err(CreateError::InvalidArg(format!("bad buffer desc {desc:?}")));
@@ -1234,6 +1245,9 @@ impl Resource {
                 );
             }
             note_rt_uav(desc, &t, label, false);
+            if super::native::enabled() {
+                creation_usage = td.usage();
+            }
             (Backing::Texture(t), 0, fmt, alloc)
         };
         let mut norm_desc = *desc;
@@ -1269,7 +1283,7 @@ impl Resource {
         };
         r.set_label(label);
         d.add_resident(r.allocation());
-        r.native = super::native::Registration::new(&r, true, None);
+        r.native = super::native::Registration::new(&r, true, None, creation_usage);
         Ok(r)
     }
 
@@ -1287,6 +1301,7 @@ impl Resource {
         let d = super::device().ok_or_else(|| CreateError::Unsupported("no device".into()))?;
         let hp = heap.desc.Properties;
         let heap_cap = heap.heap.size() as u64;
+        let mut creation_usage = MTLTextureUsage::empty();
         let (backing, gpu_va, mtl_format, alloc_len) = if desc.is_buffer() {
             if desc.Height != 1 || desc.DepthOrArraySize != 1 || desc.Format != 0 {
                 return Err(CreateError::InvalidArg(format!("bad buffer desc {desc:?}")));
@@ -1344,6 +1359,9 @@ impl Resource {
                 .ok_or_else(|| CreateError::OutOfMemory(format!("heap newTexture({desc:?}) at {offset:#x}")))?;
             let alen = (MTLResource::allocatedSize(&*t) as u64).max(1);
             note_rt_uav(desc, &t, label, true);
+            if super::native::enabled() {
+                creation_usage = td.usage();
+            }
             (Backing::Texture(t), 0, fmt, alen)
         };
         let mut norm_desc = *desc;
@@ -1418,7 +1436,7 @@ impl Resource {
         if r.explicit_resident {
             d.add_resident(r.allocation());
         }
-        r.native = super::native::Registration::new(&r, r.explicit_resident, r.placed_alias.clone());
+        r.native = super::native::Registration::new(&r, r.explicit_resident, r.placed_alias.clone(), creation_usage);
         Ok(r)
     }
 
@@ -1785,6 +1803,11 @@ impl Resource {
             && min_lod_bits == 0
         {
             return Some(mtl_tex_id(t));
+        }
+        // The atomic contract inspects the actual bound view. A pool slot
+        // provides only its ID, so keep a classic view for these allocations.
+        if self.native.as_ref().is_some_and(|r| r.atomic_texture()) {
+            return self.texture_view_swizzled_min_lod(fmt, ty, mips, slices, swizzle, min_lod).map(|v| mtl_tex_id(&v));
         }
         let key = ViewKey { format: fmt.0, ty: ty.0, mips, slices, swizzle, min_lod_bits };
         if let Some(existing) = self.views.lock().unwrap().get(&key) {
