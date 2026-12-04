@@ -199,9 +199,15 @@ pub fn check_link(
     }
     if let Some(bytes) = ps {
         let ps = stage(bytes, Stage::Pixel)?;
+        let inputs = signature(&ps, Kind::Input)?;
+        if ps.is_sm4_bytecode() && inputs.iter().any(|p| matches!(p.system_value_type, 4 | 5)) {
+            return Err(unsupported(
+                "tessellation array indices as legacy pixel inputs",
+            ));
+        }
         connect(
             &raster,
-            &signature(&ps, Kind::Input)?,
+            &inputs,
             Target::Fragment {
                 geometry: gs.is_some(),
             },

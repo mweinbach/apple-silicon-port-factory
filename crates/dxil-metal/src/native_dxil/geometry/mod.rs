@@ -20,6 +20,7 @@ mod codegen;
 mod legacy;
 pub(crate) use legacy::legacy;
 mod stream;
+pub(super) use stream::routed;
 
 use super::{
     emit, graphics::Semantic, invalid, ir::*, metadata::Metadata, unsupported, Result, Translation,
@@ -363,7 +364,7 @@ pub(super) fn translate(
     };
     if entry {
         codegen::entry(&mut msl, stage, name, &heaps, &info);
-    } else if stream::routed(&info) {
+    } else if matches!(mode, Mode::Helper(_)) && routed(&info) {
         return Err(unsupported(
             "geometry array routing needs draw-time layer and viewport limits",
         ));
