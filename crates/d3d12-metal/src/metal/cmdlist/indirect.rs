@@ -1277,26 +1277,10 @@ impl CommandList {
         if !matches!(l.work, Work::Draw | Work::DrawIndexed | Work::DispatchMesh) {
             self.disc_unmark(0);
         }
-        let compute = l.work == Work::Dispatch;
-        // GPU patches apply to separate root images. The old template cannot
-        // establish these words for subsequent draws or dispatches. A path
-        // that explicitly resets them can mark the new values again.
-        let forget_patches = |list: &mut Self| {
-            let root = if compute {
-                &mut list.compute_root
-            } else {
-                &mut list.gfx_root
-            };
-            if let Some(written) = &mut root.written {
-                for patch in &l.patches {
-                    written.forget(patch.param as usize, patch.dest_dword, patch.dwords);
-                }
-            }
-        };
         if max_count == 0 {
-            forget_patches(self);
             return Ok(());
         }
+        let compute = l.work == Work::Dispatch;
         #[cfg(target_os = "macos")]
         if compute && crate::metal::dispatch_snapshot::armed() {
             crate::metal::dispatch_snapshot::note_indirect();
@@ -1326,7 +1310,23 @@ impl CommandList {
             return Err("ExecuteIndirect dispatch without a compute PSO".into());
         }
         let native_compute = self.record_native_indirect(l, max_count, args, count)?;
-        forget_patches(self);
+        if !l.patches.is_empty() {
+            let root = if compute { &mut self.compute_root } else { &mut self.gfx_root };
+            if let Some(written) = &mut root.written {
+                if crate::metal::native::enabled() {
+                    // Stay conservative if encoding fails before reset.
+                    for p in &l.patches {
+                        written.forget(p.param as usize, p.dest_dword, p.dwords);
+                    }
+                } else if compute {
+                    // The standalone linear path keeps the old template and
+                    // requires a fresh bind of the whole affected parameter.
+                    for p in &l.patches {
+                        written.invalidate(p.param as usize);
+                    }
+                }
+            }
+        }
         if matches!(l.work, Work::Draw | Work::DrawIndexed) && self.gfx.pso.as_ref().is_some_and(|p| {
             p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
         }) {
