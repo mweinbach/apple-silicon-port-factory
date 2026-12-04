@@ -83,14 +83,21 @@ impl VertexFetch {
         if layout.len() > 32 {
             return Err(invalid("more than 32 input elements"));
         }
-        let mut next = [0u32; 24];
-        let mut rates = [None; 24];
+        // Check the original link before any capability decline. In mixed
+        // mode an unsupported format may select the reference compiler,
+        // which can synthesize a missing input.
+        let mut rates = [None; 32];
         let mut seen = BTreeSet::new();
-        let mut fields = Vec::with_capacity(layout.len());
         for e in layout {
             let slot = e.input_slot as usize;
-            if slot >= next.len() {
-                return Err(unsupported(format!("vertex input slot {slot}")));
+            if slot >= rates.len() {
+                return Err(invalid(format!("vertex input slot {slot}")));
+            }
+            if e.semantic_name.is_empty()
+                || !e.semantic_name.is_ascii()
+                || e.semantic_name.contains('\0')
+            {
+                return Err(invalid("invalid input layout semantic"));
             }
             if e.input_slot_class > 1 || (e.input_slot_class == 0 && e.instance_data_step_rate != 0)
             {
@@ -106,6 +113,56 @@ impl VertexFetch {
             }
             if !seen.insert((e.semantic_name.to_ascii_lowercase(), e.semantic_index)) {
                 return Err(invalid("duplicate input layout semantic"));
+            }
+        }
+        let mut linked = Vec::with_capacity(inputs.len());
+        let mut unsupported_system = None;
+        for p in inputs {
+            if p.system_value_type != 0
+                || p.semantic_name
+                    .get(..3)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("SV_"))
+            {
+                let system = if p.matches("SV_VertexID", 0) {
+                    6
+                } else if p.matches("SV_InstanceID", 0) {
+                    8
+                } else {
+                    unsupported_system = Some(p);
+                    continue;
+                };
+                if p.system_value_type != system {
+                    return Err(invalid(format!("invalid vertex system input {p:?}")));
+                }
+                if p.component_type != 1
+                    || p.mask.count_ones() != 1
+                    || p.stream != 0
+                    || p.min_precision != 0
+                {
+                    unsupported_system = Some(p);
+                }
+                continue;
+            }
+            let index = layout
+                .iter()
+                .position(|e| p.matches(&e.semantic_name, e.semantic_index))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "missing vertex input {}{}",
+                        p.semantic_name, p.semantic_index
+                    ))
+                })?;
+            linked.push((p, index));
+        }
+        if let Some(p) = unsupported_system {
+            return Err(unsupported(format!("vertex system input {p:?}")));
+        }
+        let mut next = [0u32; 24];
+        let mut fields = Vec::with_capacity(layout.len());
+        for e in layout {
+            let slot = e.input_slot as usize;
+            if slot >= next.len() {
+                return Err(unsupported(format!("vertex input slot {slot}")));
             }
             let (kind, lanes, bytes) = format(e.format)?;
             let size = lanes * bytes;
@@ -130,12 +187,8 @@ impl VertexFetch {
             bytes: [0; 32 * 16],
         };
         let mut registers = 0u32;
-        for p in inputs {
-            if p.matches("SV_VertexID", 0) || p.matches("SV_InstanceID", 0) {
-                continue;
-            }
-            if p.system_value_type != 0
-                || p.min_precision != 0
+        for (p, index) in linked {
+            if p.min_precision != 0
                 || p.stream != 0
                 || p.register >= 32
                 || !matches!(p.mask, 1 | 3 | 7 | 15)
@@ -144,15 +197,7 @@ impl VertexFetch {
                 return Err(unsupported(format!("vertex register layout {p:?}")));
             }
             registers |= 1 << p.register;
-            let &(e, offset, kind, lanes, bytes) = fields
-                .iter()
-                .find(|(e, ..)| p.matches(&e.semantic_name, e.semantic_index))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "missing vertex input {}{}",
-                        p.semantic_name, p.semantic_index
-                    ))
-                })?;
+            let (e, offset, kind, lanes, bytes) = fields[index];
             let component = match kind {
                 Format::Uint => 1,
                 Format::Sint => 2,
@@ -257,6 +302,19 @@ mod tests {
             ..element()
         }])
         .is_unsupported());
+        assert!(!bad(&[InputElement {
+            input_slot: 32,
+            ..element()
+        }])
+        .is_unsupported());
+        let fake_id = SignatureParameter {
+            semantic_name: "SV_VertexID",
+            semantic_index: 0,
+            ..pos()
+        };
+        assert!(!VertexFetch::resolve(&[fake_id], &[])
+            .unwrap_err()
+            .is_unsupported());
         assert!(!bad(&[
             element(),
             InputElement {

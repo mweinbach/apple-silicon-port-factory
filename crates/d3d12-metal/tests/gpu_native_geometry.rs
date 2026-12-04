@@ -1155,11 +1155,45 @@ fn rejects() {
 }
 
 #[test]
+fn routing_preserves_the_group_pixel_options() {
+    use d3d12_metal::metal::pipeline::GeometryRequests;
+    use dxil_metal::native_dxil::geometry::ROUTED_FRAGMENT_ENTRY;
+
+    let rs = root();
+    let mut d = desc(1);
+    d.sample_count = 4;
+    d.sample_mask = 5;
+    let blend = d3d12_metal::state::blend_state(&d.blend);
+    let ordinary = |native| {
+        GeometryRequests::new(&d, shader!("Quads"), &rs, &blend, native)
+            .fragment()
+            .unwrap()
+            .options
+            .clone()
+    };
+    let reference_options = ordinary(false);
+    let mut native_options = ordinary(true);
+    assert_eq!(reference_options.sample_mask, Some(5));
+    assert_eq!(native_options.sample_mask, Some(5));
+    native_options.geometry_tessellation_emulation = true;
+    native_options.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
+
+    d.ps = Some(shader!("RoutedColor"));
+    let reference = GeometryRequests::new(&d, shader!("Route"), &rs, &blend, false);
+    let native = GeometryRequests::new(&d, shader!("Route"), &rs, &blend, true);
+    let pixel = reference.variants(&native).pixel.unwrap();
+    assert_eq!(pixel.reference.options, &reference_options);
+    assert_eq!(pixel.native_options, &native_options);
+}
+
+#[test]
 fn original_links_are_checked_without_a_device_or_compiler() {
     let mut d = desc(3);
     let c = preflight_native_geometry(&d, shader!("Triangles")).unwrap();
     assert_eq!(c.vertex_fetch().slots, (1 << 2) | (1 << 5));
-    d.sample_mask = 0;
+    // Unsupported packed conversion may select a reference group. A missing
+    // semantic must still fail the original link in that same layout.
+    d.input_layout[0].format = 24;
     assert!(matches!(
         preflight_native_geometry(&d, shader!("Triangles")),
         Err(NativeGraphicsError::Unsupported(_))
@@ -1170,7 +1204,6 @@ fn original_links_are_checked_without_a_device_or_compiler() {
         Err(NativeGraphicsError::Invalid(_))
     ));
     d.ps = None;
-    d.sample_mask = u32::MAX;
     d.input_layout = desc(3).input_layout;
     preflight_native_geometry(&d, shader!("Triangles")).unwrap();
     let mut broken = shader!("Triangles").to_vec();
@@ -1201,17 +1234,17 @@ fn captured(dir: &std::path::Path) {
     let m = PortablePsoManifest::load(PathBuf::from(source)).unwrap();
     assert!(m.clean_tail);
     let mut records = vec![];
-    let mut count = 0;
+    let mut keys = std::collections::HashSet::new();
     for e in &m.entries {
-        if !matches!(e.recipe, PsoRecipe::Geometry { .. }) {
+        if !matches!(e.recipe, PsoRecipe::Geometry { .. }) || !keys.insert(e.key) {
             continue;
         }
         for hash in e.recipe.blob_hashes() {
             write_atomic_once(&blob_path(dir, hash), &m.read_blob(hash).unwrap()).unwrap();
         }
         records.extend(encode_framed_payload(&encode_recipe(&e.recipe)));
-        count += 1;
     }
+    let count = keys.len();
     assert!(count > 0, "no geometry recipes in PORT_GEOMETRY_MANIFEST");
     write_atomic_once(&dir.join(RECORDS_FILE), &records).unwrap();
     let p = pso_manifest::prewarm_for_current_device_dirs(Some(&[dir.to_owned()]), Some(1), false)
@@ -1226,17 +1259,44 @@ fn captured(dir: &std::path::Path) {
 fn native_geometry() {
     if let Ok(dir) = std::env::var("PF_GEOMETRY_TEST_CHILD") {
         let policy = std::env::var("PORT_SHADER_COMPILER").unwrap();
-        if std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
+        let cached = std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only";
+        if cached || policy == "native" {
+            assert!(!dxil_metal::converter_available());
+            assert!(!dxil_metal::dxilconv::available());
+        }
+        if cached {
             let dirs = [PathBuf::from(dir)];
+            let recipes = dxil_metal::pso_manifest::PortablePsoManifest::load(&dirs[0])
+                .unwrap()
+                .inspect(true);
+            let minimum = match policy.as_str() {
+                "msc" => 1,
+                "native" => 16,
+                "prefer-native" => 17,
+                _ => unreachable!(),
+            };
+            assert!(
+                recipes.clean_tail && recipes.geometry >= minimum,
+                "{recipes:?}"
+            );
+            assert_eq!(recipes.geometry, recipes.unique_recipes, "{recipes:?}");
+            assert_eq!(
+                recipes.missing_blobs + recipes.corrupt_blobs,
+                0,
+                "{recipes:?}"
+            );
             let p =
                 pso_manifest::prewarm_for_current_device_dirs(Some(&dirs), Some(1), false).unwrap();
-            let minimum = if policy == "msc" { 1 } else { 13 };
-            assert!(p.pso_total >= minimum && p.pso_failed == 0, "{p:?}");
+            assert_eq!(p.pso_total, recipes.geometry, "{p:?}");
+            assert_eq!(p.pso_failed, 0, "{p:?}");
             let v =
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
             assert_eq!(v.archive_hits + v.memory_hits, v.pso_total as u64, "{v:?}");
-            assert!(v.archive_hits > 0, "{v:?}");
+            // Several portable descriptions can share one native PSO.
+            // A fresh cache must open every distinct key from the archive.
+            assert!(v.indexed_keys > 0, "{v:?}");
+            assert_eq!(v.archive_hits as usize, v.indexed_keys, "{v:?}");
             if policy == "prefer-native" {
                 // A linked selection is replayed only under the recipe's
                 // group key. A standalone stage row would use a different key.
