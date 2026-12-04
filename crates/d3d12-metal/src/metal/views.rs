@@ -15,7 +15,7 @@ use dxil_metal::runtime::{buffer_metadata_sw, BufferView, DescriptorTableEntry, 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 

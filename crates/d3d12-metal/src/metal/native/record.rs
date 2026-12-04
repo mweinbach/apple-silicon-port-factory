@@ -72,6 +72,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         R::Texture2DArray(s) => Kind::Texture2dArray {
             component: component(s),
         },
+        R::TextureCube(s) => Kind::TextureCube { component: component(s) },
         R::Sampler => Kind::Sampler,
     };
     let binding = match b.location {
