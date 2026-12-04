@@ -11,7 +11,8 @@
 //! - Multi-argument (>4, 6, 10 args) and float-argument (`vkCmdSetLineWidth`, `vkCmdSetDepthBias`)
 //!   Win64 -> ARM64 AAPCS64 dispatch
 //! - Guest `VkAllocationCallbacks` sanitization across dynamic `vkGetDeviceProcAddr` create/destroy calls
-//! - SPIR-V vertex + fragment shader compilation, graphics pipeline, 3 pre-resize frames presented
+//! - Compute batches with two layouts, specialization, push constants and full storage readback
+//! - SPIR-V vertex + fragment shader compilation, graphics pipelines, 3 pre-resize frames presented
 //!   via `vkQueuePresentKHR`, and GPU pixel readback verifying BOTH clear color and drawn triangle
 //! - Win32 window resize (`SetWindowPos`) -> `vkDeviceWaitIdle` -> updated surface capabilities
 //!   (`vkGetPhysicalDeviceSurfaceCapabilitiesKHR` / `2KHR`) -> swapchain recreation passing
@@ -27,6 +28,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[path = "../../dxil-metal/tests/fixtures/vulkan_compute.rs"]
+mod fixture;
+#[path = "../../dxil-metal/tests/fixtures/vulkan_fragment.rs"]
+mod fragment;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +111,15 @@ EXPORTS
   vkGetDeviceProcAddr
   vkCmdSetLineWidth
   vkCmdSetDepthBias
+  vkCreateShaderModule
+  vkDestroyShaderModule
+  vkCreateDescriptorSetLayout
+  vkDestroyDescriptorSetLayout
+  vkCreatePipelineLayout
+  vkDestroyPipelineLayout
+  vkCreateComputePipelines
+  vkCreateGraphicsPipelines
+  vkDestroyPipeline
 "#;
 
 const VULKAN_E2E_C: &str = r##"#define WIN32_LEAN_AND_MEAN
@@ -114,9 +129,9 @@ const VULKAN_E2E_C: &str = r##"#define WIN32_LEAN_AND_MEAN
 #include <stdlib.h>
 #include <string.h>
 
-/* SPIR-V 1.0 Vertex Shader: centered triangle (-0.6,-0.6), (0.6,-0.6), (0.0,0.6) via gl_VertexIndex */
-static const uint32_t VERT_SPV[172] = {
-    0x07230203u, 0x00010000u, 0x00000000u, 0x00000021u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000Eu,
+/* SPIR-V 1.0 Vertex Shader: centered triangle (-0.6,-0.6), (0.6,-0.6), (0.0,0.6) via (uint(gl_VertexIndex) * 4u) / 4u */
+static const uint32_t VERT_SPV[] = {
+    0x07230203u, 0x00010000u, 0x00000000u, 0x00000025u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000Eu,
     0x00000000u, 0x00000001u, 0x0007000Fu, 0x00000000u, 0x00000003u, 0x6E69616Du, 0x00000000u, 0x00000009u,
     0x0000000Du, 0x00050048u, 0x00000007u, 0x00000000u, 0x0000000Bu, 0x00000000u, 0x00030047u, 0x00000007u,
     0x00000002u, 0x00040047u, 0x0000000Du, 0x0000000Bu, 0x0000002Au, 0x00020013u, 0x00000001u, 0x00030021u,
@@ -132,27 +147,20 @@ static const uint32_t VERT_SPV[172] = {
     0x00000006u, 0x00000016u, 0x00000012u, 0x00000011u, 0x00000013u, 0x00000014u, 0x0007002Cu, 0x00000006u,
     0x00000017u, 0x00000013u, 0x00000012u, 0x00000013u, 0x00000014u, 0x0006002Cu, 0x00000010u, 0x00000018u,
     0x00000015u, 0x00000016u, 0x00000017u, 0x00040020u, 0x00000019u, 0x00000007u, 0x00000010u, 0x00040020u,
-    0x0000001Au, 0x00000007u, 0x00000006u, 0x00040020u, 0x0000001Bu, 0x00000003u, 0x00000006u, 0x00050036u,
+    0x0000001Au, 0x00000007u, 0x00000006u, 0x00040020u, 0x0000001Bu, 0x00000003u, 0x00000006u,
+    0x0004002bu, 0x0000000eu, 0x00000021u, 0x00000004u, 0x00050036u,
     0x00000001u, 0x00000003u, 0x00000000u, 0x00000002u, 0x000200F8u, 0x00000004u, 0x0004003Bu, 0x00000019u,
     0x0000001Cu, 0x00000007u, 0x0003003Eu, 0x0000001Cu, 0x00000018u, 0x0004003Du, 0x0000000Au, 0x0000001Du,
-    0x0000000Du, 0x00050041u, 0x0000001Au, 0x0000001Eu, 0x0000001Cu, 0x0000001Du, 0x0004003Du, 0x00000006u,
+    0x0000000Du,
+    0x0004007cu, 0x0000000eu, 0x00000022u, 0x0000001du,
+    0x00050084u, 0x0000000eu, 0x00000023u, 0x00000022u, 0x00000021u,
+    0x00050086u, 0x0000000eu, 0x00000024u, 0x00000023u, 0x00000021u,
+    0x00050041u, 0x0000001Au, 0x0000001Eu, 0x0000001Cu, 0x00000024u, 0x0004003Du, 0x00000006u,
     0x0000001Fu, 0x0000001Eu, 0x00050041u, 0x0000001Bu, 0x00000020u, 0x00000009u, 0x0000000Bu, 0x0003003Eu,
     0x00000020u, 0x0000001Fu, 0x000100FDu, 0x00010038u,
 };
 
-/* SPIR-V 1.0 Fragment Shader: outputs vivid orange vec4(1.0, 0.5, 0.0, 1.0) at location 0 */
-static const uint32_t FRAG_SPV[74] = {
-    0x07230203u, 0x00010000u, 0x00000000u, 0x0000000Du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000Eu,
-    0x00000000u, 0x00000001u, 0x0006000Fu, 0x00000004u, 0x00000003u, 0x6E69616Du, 0x00000000u, 0x00000008u,
-    0x00030010u, 0x00000003u, 0x00000007u, 0x00040047u, 0x00000008u, 0x0000001Eu, 0x00000000u, 0x00020013u,
-    0x00000001u, 0x00030021u, 0x00000002u, 0x00000001u, 0x00030016u, 0x00000005u, 0x00000020u, 0x00040017u,
-    0x00000006u, 0x00000005u, 0x00000004u, 0x00040020u, 0x00000007u, 0x00000003u, 0x00000006u, 0x0004003Bu,
-    0x00000007u, 0x00000008u, 0x00000003u, 0x0004002Bu, 0x00000005u, 0x00000009u, 0x3F800000u, 0x0004002Bu,
-    0x00000005u, 0x0000000Au, 0x3F000000u, 0x0004002Bu, 0x00000005u, 0x0000000Bu, 0x00000000u, 0x0007002Cu,
-    0x00000006u, 0x0000000Cu, 0x00000009u, 0x0000000Au, 0x0000000Bu, 0x00000009u, 0x00050036u, 0x00000001u,
-    0x00000003u, 0x00000000u, 0x00000002u, 0x000200F8u, 0x00000004u, 0x0003003Eu, 0x00000008u, 0x0000000Cu,
-    0x000100FDu, 0x00010038u,
-};
+#include "shader_words.h"
 
 /* ---- Self-contained Vulkan 1.0-1.3 + Win32 + Swapchain ABI ---- */
 typedef uint32_t VkBool32;
@@ -565,6 +573,14 @@ static void check_rgba(const char* label, const uint8_t* px, int is_bgra,
     }
 }
 
+#include "compute.h"
+
+static void frame_hash(const char* label, const uint8_t* data, size_t len) {
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < len; ++i) hash = (hash ^ data[i]) * 1099511628211ull;
+    printf("FRAME_HASH %s %016llx\n", label, (unsigned long long)hash);
+}
+
 int main(void) {
     printf("VK_E2E_START\n");
     fflush(stdout);
@@ -716,13 +732,13 @@ int main(void) {
         VkBool32 win32_ok = p_vkGetPhysicalDeviceWin32PresentationSupportKHR(phys, i);
         VkBool32 surf_ok = VK_FALSE;
         CHECK_VK(p_vkGetPhysicalDeviceSurfaceSupportKHR(phys, i, surface, &surf_ok));
-        if ((qfs[i].queueFlags & 1u) && win32_ok && surf_ok) {
+        if ((qfs[i].queueFlags & 3u) == 3u && win32_ok && surf_ok) {
             gfx_qf = i;
             break;
         }
     }
     free(qfs);
-    CHECK_COND(gfx_qf != ~0u, "found graphics+present queue family");
+    CHECK_COND(gfx_qf != ~0u, "found graphics+compute+present queue family");
 
     uint32_t fmt_count = 0;
     CHECK_VK(p_vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surface, &fmt_count, NULL));
@@ -911,7 +927,9 @@ int main(void) {
     VkShaderModuleCreateInfo vsci = { 16u, NULL, 0u, sizeof(VERT_SPV), VERT_SPV };
     VkShaderModuleCreateInfo fsci = { 16u, NULL, 0u, sizeof(FRAG_SPV), FRAG_SPV };
     VkShaderModule vert_mod = VK_NULL_HANDLE, frag_mod = VK_NULL_HANDLE;
-    CHECK_VK(p_vkCreateShaderModule(device, &vsci, NULL, &vert_mod));
+    PFN_vkCreateShaderModule via_instance = (PFN_vkCreateShaderModule)vkGetInstanceProcAddr(instance, "vkCreateShaderModule");
+    CHECK_COND(via_instance, "instance shader module lookup");
+    CHECK_VK(via_instance(device, &vsci, NULL, &vert_mod));
     CHECK_VK(p_vkCreateShaderModule(device, &fsci, NULL, &frag_mod));
 
     VkPipelineShaderStageCreateInfo stages[2];
@@ -964,9 +982,87 @@ int main(void) {
     gpci.renderPass = render_pass;
     gpci.basePipelineIndex = -1;
 
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    CHECK_VK(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &gpci, NULL, &pipeline));
+#ifdef VERIFY_MOLTENVK_VERTEX
+    // A driver-specific negative control, compiled only after the test has
+    // established direct MSL support. Even an inputless vertex needs reflection.
+    const char vertex[] =
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Out { float4 position [[position]]; };\n"
+        "vertex Out probe() { return Out{float4(0, 0, 0, 1)}; }\n";
+    uint32_t source[1 + (sizeof(vertex) + 3) / 4] = {0x19960412};
+    memcpy(source + 1, vertex, sizeof(vertex));
+    VkShaderModuleCreateInfo direct = {16, NULL, 0, sizeof(source), source};
+    VkShaderModule direct_module;
+    CHECK_VK(vkCreateShaderModule(device, &direct, NULL, &direct_module));
+    VkPipelineShaderStageCreateInfo probe_stages[2] = {stages[0], stages[1]};
+    probe_stages[0].module = direct_module;
+    probe_stages[0].pName = "probe";
+    VkGraphicsPipelineCreateInfo probe_info = gpci;
+    probe_info.pStages = probe_stages;
+    VkPipeline direct_pipeline = 0;
+    VkResult direct_status = vkCreateGraphicsPipelines(device, 0, 1, &probe_info, NULL, &direct_pipeline);
+    CHECK_COND(direct_status == -3 && !direct_pipeline, "expected direct vertex reflection failure");
+    vkDestroyShaderModule(device, direct_module, NULL);
+    printf("DIRECT_VERTEX_MODULE_ACCEPTED_PIPELINE_REJECTED\n");
+#endif
+
+#ifdef VERIFY_SAMPLES
+    // The external fragment writes the same fixed color to both frames.
+#define PRE_CENTER_RGBA 170, 30, 30, 255
+#define POST_CENTER_RGBA PRE_CENTER_RGBA
+#else
+#define PRE_CENTER_RGBA 255, 128, 0, 255
+#define POST_CENTER_RGBA 0, 128, 255, 255
+    uint32_t red = 4;
+    SpecEntry red_map = {3, 0, 4};
+    Specialization red_spec = {1, &red_map, sizeof(red), &red};
+    stages[1].pSpecializationInfo = &red_spec;
+#endif
+    // Exercise instance resolution and an unsupported second pipeline after
+    // a fully prepared first one. A strict rejection must clear both handles.
+    PFN_vkCreateGraphicsPipelines graphics_via_instance = (PFN_vkCreateGraphicsPipelines)
+        vkGetInstanceProcAddr(instance, "vkCreateGraphicsPipelines");
+    CHECK_COND(graphics_via_instance, "instance graphics lookup");
+    VkGraphicsPipelineCreateInfo control[2] = {gpci, gpci};
+    control[1].flags = 1; // VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT
+    VkPipeline probes[2] = {~0ull, ~0ull};
+    VkResult control_result = graphics_via_instance(device, VK_NULL_HANDLE, 2, control, &guest_alloc, probes);
+    if (control_result == -13) {
+        CHECK_COND(!probes[0] && !probes[1], "required graphics rejection clears entire batch");
+        printf("GRAPHICS_REJECTED_BOTH_NULL\n");
+    } else {
+        CHECK_VK(control_result);
+        CHECK_COND(probes[0] && probes[1], "both graphics control handles");
+        vkDestroyPipeline(device, probes[0], &guest_alloc);
+        vkDestroyPipeline(device, probes[1], &guest_alloc);
+        printf("GRAPHICS_CONTROL_FORWARDED\n");
+    }
+
+    VkPipeline pipeline = ~0ull;
+    VkResult graphics_result = p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &gpci, NULL, &pipeline);
+    if (graphics_result == -13) {
+        CHECK_COND(!pipeline, "required graphics rejection clears output");
+        p_vkDestroyPipelineLayout(device, pipe_layout, NULL);
+        p_vkDestroyShaderModule(device, frag_mod, NULL);
+        p_vkDestroyShaderModule(device, vert_mod, NULL);
+        p_vkDestroyRenderPass(device, render_pass, NULL);
+        p_vkDestroyDevice(device, NULL);
+        p_vkDestroySurfaceKHR(instance, surface, NULL);
+        vkDestroyInstance(instance, NULL);
+        DestroyWindow(hwnd);
+        printf("GRAPHICS_REQUIRED_REJECTED\n");
+        fflush(stdout);
+        ExitProcess(23);
+    }
+    CHECK_VK(graphics_result);
     CHECK_COND(pipeline != VK_NULL_HANDLE, "vkCreateGraphicsPipelines");
+#ifndef VERIFY_SAMPLES
+    red = 1;
+#endif
+    VkPipeline resized_pipeline = VK_NULL_HANDLE;
+    CHECK_VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &gpci, &guest_alloc, &resized_pipeline));
+    CHECK_COND(resized_pipeline && stages[0].module == vert_mod && stages[1].module == frag_mod,
+               "static graphics pipeline and original guest handles");
     printf("PIPELINE_CREATED\n");
 
     /* 8. Command pool, command buffer, sync objects, staging readback buffer */
@@ -1002,6 +1098,7 @@ int main(void) {
     VkPhysicalDeviceMemoryProperties mprops;
     memset(&mprops, 0, sizeof(mprops));
     p_vkGetPhysicalDeviceMemoryProperties(phys, &mprops);
+    compute_readback(instance, device, queue, cmd, fence, &mprops, &guest_alloc);
 
     VkMemoryAllocateInfo mai = {
         5u, NULL, mreq.size,
@@ -1152,7 +1249,8 @@ int main(void) {
             size_t corner_off = (2u * sb1.extent.width + 2u) * 4u;
             size_t center_off = ((sb1.extent.height / 2u) * sb1.extent.width + (sb1.extent.width / 2u)) * 4u;
             check_rgba("pre_resize_corner", px + corner_off, is_bgra, 32, 64, 223, 255);
-            check_rgba("pre_resize_center", px + center_off, is_bgra, 255, 128, 0, 255);
+            check_rgba("pre_resize_center", px + center_off, is_bgra, PRE_CENTER_RGBA);
+            frame_hash("pre", px, total_bytes);
             p_vkUnmapMemory(device, staging_mem);
             printf("PRE_RESIZE_READBACK_OK\n");
         }
@@ -1254,7 +1352,7 @@ int main(void) {
         rpbi.pClearValues = &cv;
 
         p_vkCmdBeginRenderPass(cmd, &rpbi, 0u);
-        p_vkCmdBindPipeline(cmd, 0u, pipeline);
+        p_vkCmdBindPipeline(cmd, 0u, resized_pipeline);
         VkViewport vport = { 0.0f, 0.0f, (float)sb2.extent.width, (float)sb2.extent.height, 0.0f, 1.0f };
         VkRect2D sciss = { {0, 0}, sb2.extent };
         p_vkCmdSetViewport(cmd, 0, 1, &vport);
@@ -1342,7 +1440,8 @@ int main(void) {
             size_t corner_off = (2u * sb2.extent.width + 2u) * 4u;
             size_t center_off = ((sb2.extent.height / 2u) * sb2.extent.width + (sb2.extent.width / 2u)) * 4u;
             check_rgba("post_resize_corner", px + corner_off, is_bgra, 0, 96, 192, 255);
-            check_rgba("post_resize_center", px + center_off, is_bgra, 255, 128, 0, 255);
+            check_rgba("post_resize_center", px + center_off, is_bgra, POST_CENTER_RGBA);
+            frame_hash("post", px, total_bytes);
             p_vkUnmapMemory(device, staging_mem);
             printf("POST_RESIZE_READBACK_OK\n");
         }
@@ -1370,6 +1469,7 @@ int main(void) {
     p_vkDestroySemaphore(device, sem_img_avail, NULL);
     p_vkFreeCommandBuffers(device, cmd_pool, 1, &cmd);
     p_vkDestroyCommandPool(device, cmd_pool, NULL);
+    vkDestroyPipeline(device, resized_pipeline, &guest_alloc);
     p_vkDestroyPipeline(device, pipeline, NULL);
     p_vkDestroyPipelineLayout(device, pipe_layout, NULL);
     p_vkDestroyShaderModule(device, frag_mod, NULL);
@@ -1389,12 +1489,45 @@ int main(void) {
 "##;
 
 fn compile_windows_vulkan_exe(zig: &Path, work_dir: &Path) -> PathBuf {
+    compile_guest(zig, work_dir, Guest::Standard)
+}
+
+enum Guest<'a> {
+    Standard,
+    DirectVertex,
+    Samples {
+        particle: &'a [u32],
+        color: &'a [u32],
+    },
+}
+
+fn compile_guest(zig: &Path, work_dir: &Path, guest: Guest<'_>) -> PathBuf {
     let def_file = work_dir.join("vulkan-1.def");
     let lib_file = work_dir.join("libvulkan-1.a");
     let c_file = work_dir.join("vulkan_e2e.c");
     let exe_file = work_dir.join("vulkan_e2e.exe");
 
     std::fs::write(&def_file, VULKAN_DEF).expect("write vulkan-1.def");
+    let mut header = String::new();
+    let mut inputs = vec![("COMPUTE", fixture::COMPUTE)];
+    if let Guest::Samples { particle, color } = guest {
+        header.push_str("#define VERIFY_SAMPLES 1\n");
+        inputs.extend([("PARTICLE", particle), ("FRAG", color)]);
+    } else {
+        inputs.push(("FRAG", fragment::FRAGMENT));
+    }
+    for (name, words) in inputs {
+        let data = words
+            .iter()
+            .map(|w| format!("{w}u"))
+            .collect::<Vec<_>>()
+            .join(",");
+        header.push_str(&format!(
+            "static const uint32_t {name}_SPV[] = {{{data}}};\n"
+        ));
+    }
+    std::fs::write(work_dir.join("shader_words.h"), header).unwrap();
+    std::fs::write(work_dir.join("compute.h"), include_str!("vulkan/compute.h")).unwrap();
     std::fs::write(&c_file, VULKAN_E2E_C).expect("write vulkan_e2e.c");
 
     let dlltool = Command::new(zig)
@@ -1412,8 +1545,12 @@ fn compile_windows_vulkan_exe(zig: &Path, work_dir: &Path) -> PathBuf {
         String::from_utf8_lossy(&dlltool.stderr)
     );
 
-    let cc = Command::new(zig)
-        .args(["cc", "-target", "x86_64-windows-gnu", "-O2"])
+    let mut cc = Command::new(zig);
+    cc.args(["cc", "-target", "x86_64-windows-gnu", "-O2"]);
+    if matches!(guest, Guest::DirectVertex) {
+        cc.arg("-DVERIFY_MOLTENVK_VERTEX");
+    }
+    let cc = cc
         .arg(&c_file)
         .arg(&lib_file)
         .args(["-luser32", "-lkernel32", "-o"])
@@ -1430,12 +1567,19 @@ fn compile_windows_vulkan_exe(zig: &Path, work_dir: &Path) -> PathBuf {
     exe_file
 }
 
+struct ShaderRun<'a> {
+    mode: &'a str,
+    argument_buffers: bool,
+    cache_only: bool,
+}
+
 fn run_port_runner(
     exe: &Path,
     moltenvk: &Path,
     work_dir: &Path,
     headless: bool,
     limit: Duration,
+    shaders: Option<ShaderRun<'_>>,
 ) -> (Option<i32>, String, PathBuf) {
     let drive_c = work_dir.join("drive_c");
     let log_dir = work_dir.join("logs");
@@ -1456,6 +1600,11 @@ fn run_port_runner(
         .env("PORT_LOG_DIR", &log_dir)
         .env("PORT_AOT_DIR", &aot_dir)
         .env("PORT_CONTROL_DIR", &ctl_dir)
+        .env("PORT_SHADER_CACHE", work_dir.join("shaders"))
+        .env("PORT_PSO_CACHE", work_dir.join("pso"))
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env_remove("PORT_VULKAN_SHADER_MODE")
+        .env_remove("MVK_CONFIG_SHADER_DUMP_DIR")
         .env("AW2_NO_ACTIVATE", "1")
         .env("RUST_LOG", "info")
         .env_remove("PORT_LOG_APPEND")
@@ -1463,6 +1612,36 @@ fn run_port_runner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    if let Some(ShaderRun {
+        mode,
+        argument_buffers,
+        cache_only,
+    }) = shaders
+    {
+        cmd.env_remove("AW2_SHADER_BACKEND")
+            .env_remove("PORT_SHADER_BACKEND");
+        if cache_only {
+            cmd.env("PORT_SHADER_BACKEND", "cache-only");
+        }
+        // Exercise manifest propagation on a path where the driver's dumps
+        // prove the requested processing reached the pipeline call.
+        if mode == "spirv-required" && !cache_only {
+            let manifest = work_dir.join("game.toml");
+            std::fs::write(
+                &manifest,
+                format!("[knobs]\nPORT_VULKAN_SHADER_MODE = \"{mode}\"\n"),
+            )
+            .unwrap();
+            cmd.arg("--manifest").arg(manifest);
+        } else {
+            cmd.env("PORT_VULKAN_SHADER_MODE", mode);
+        }
+        cmd.env(
+            "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS",
+            if argument_buffers { "1" } else { "0" },
+        )
+        .env("MVK_CONFIG_SHADER_DUMP_DIR", work_dir.join("driver"));
+    }
     if headless {
         cmd.env("PORT_HEADLESS", "1");
     } else {
@@ -1562,6 +1741,9 @@ fn require_e2e_prerequisites(test_name: &str) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn assert_vulkan_e2e_markers(mode: &str, code: Option<i32>, log: &str) {
+    if log.contains("Metal API Validation Enabled") {
+        eprintln!("[vulkan-e2e/{mode}] Metal API Validation Enabled");
+    }
     assert_eq!(code, Some(0), "{mode} port-runner exited with {code:?}:\n{log}");
     for marker in [
         "VK_E2E_START",
@@ -1615,13 +1797,21 @@ fn windows_x86_64_vulkan_windowed_present_resize_and_readback() {
 
     let tmp = TempDirGuard::new("port-vulkan-e2e-win");
     let exe = compile_windows_vulkan_exe(&zig, tmp.path());
-    let (code, log, ctl_dir) = run_port_runner(&exe, &moltenvk, tmp.path(), false, Duration::from_secs(60));
+    let (code, log, ctl_dir) = run_port_runner(
+        &exe,
+        &moltenvk,
+        tmp.path(),
+        false,
+        Duration::from_secs(60),
+        None,
+    );
 
     assert!(
         log.contains("NSWindow for hwnd"),
         "windowed E2E must create a real AppKit NSWindow + CAMetalLayer:\n{log}"
     );
     assert_vulkan_e2e_markers("windowed", code, &log);
+    assert_compute(&log);
     assert_vulkan_control_channel_answered(&ctl_dir, "windowed", &log);
     for line in log.lines() {
         if line.starts_with("VK_E2E")
@@ -1655,13 +1845,21 @@ fn windows_x86_64_vulkan_headless_present_resize_and_readback() {
 
     let tmp = TempDirGuard::new("port-vulkan-e2e-headless");
     let exe = compile_windows_vulkan_exe(&zig, tmp.path());
-    let (code, log, ctl_dir) = run_port_runner(&exe, &moltenvk, tmp.path(), true, Duration::from_secs(60));
+    let (code, log, ctl_dir) = run_port_runner(
+        &exe,
+        &moltenvk,
+        tmp.path(),
+        true,
+        Duration::from_secs(60),
+        None,
+    );
 
     assert!(
         log.contains("created headless offscreen CAMetalLayer"),
         "headless E2E must exercise headless offscreen CAMetalLayer creation:\n{log}"
     );
     assert_vulkan_e2e_markers("headless", code, &log);
+    assert_compute(&log);
     assert_vulkan_control_channel_answered(&ctl_dir, "headless", &log);
     for line in log.lines() {
         if line.starts_with("VK_E2E")
@@ -1670,6 +1868,466 @@ fn windows_x86_64_vulkan_headless_present_resize_and_readback() {
             || line.starts_with("SURFACE_CAPS")
         {
             eprintln!("[vulkan-e2e/headless] {line}");
+        }
+    }
+}
+
+fn assert_compute(log: &str) {
+    for layout in 0..2 {
+        for spec in 0..2 {
+            let marker = format!("COMPUTE_READBACK layout={layout} spec={spec} words=192");
+            assert!(log.contains(&marker), "missing {marker}\n{log}");
+        }
+    }
+}
+
+// MoltenVK writes these only on its SPIRV-Cross path. Reading the driver's
+// actual inputs catches a bridge that translates for logging but forwards the
+// original module, and distinguishes direct MSL from compatibility fallback.
+fn driver_inputs(dir: &Path, stage: &str) -> Vec<Vec<u32>> {
+    let mut modules = Vec::new();
+    for file in std::fs::read_dir(dir.join("driver"))
+        .expect("MoltenVK shader dump")
+        .flatten()
+    {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&format!("shader-{stage}-")) || !name.ends_with(".spv") {
+            continue;
+        }
+        if let Some(val) = std::env::var_os("PORT_TEST_SPIRV_VAL") {
+            assert!(Command::new(val)
+                .args(["--target-env", "vulkan1.1"])
+                .arg(file.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert!(bytes.len().is_multiple_of(4));
+        modules.push(
+            bytes
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect(),
+        );
+    }
+    modules
+}
+
+// Only unknown releases may take the version-policy branch. A stale runner
+// rejecting a reviewed version must fail even the standalone sample test.
+fn unreviewed_version(log: &str) -> Option<&str> {
+    let reason = log
+        .lines()
+        .find(|l| l.contains("unverified MoltenVK version"))?;
+    assert!(
+        ["\"1.4.0\"", "\"1.4.1\"", "\"1.4.2\""]
+            .iter()
+            .all(|v| !reason.contains(v)),
+        "{reason}"
+    );
+    assert!(!log.contains("PORT_VK_SHADER submitted"), "{log}");
+    Some(reason)
+}
+
+#[test]
+fn windows_x86_64_vulkan_shader_processing() {
+    use dxil_metal::{vulkan_shader::optimize_spirv, ShaderStage};
+    let Some((zig, moltenvk)) =
+        require_e2e_prerequisites("windows_x86_64_vulkan_shader_processing")
+    else {
+        return;
+    };
+    let tmp = TempDirGuard::new("port-vulkan-shaders");
+    let exe = compile_windows_vulkan_exe(&zig, tmp.path());
+    let mut reference = Vec::new();
+    let mut original = Vec::new();
+    let mut optimized = Vec::new();
+    let mut unverified_driver = false;
+    for (mode, argument_buffers) in [
+        ("off", false),
+        ("spirv-required", false),
+        ("mixed-msl-required", false),
+        ("mixed-msl", true),
+        ("mixed-msl-required", true),
+    ] {
+        let dir = tmp.path().join(format!("{mode}-{argument_buffers}"));
+        let (code, log, _) = run_port_runner(
+            &exe,
+            &moltenvk,
+            &dir,
+            true,
+            Duration::from_secs(60),
+            Some(ShaderRun {
+                mode,
+                argument_buffers,
+                cache_only: false,
+            }),
+        );
+        let version = unreviewed_version(&log);
+        if mode.starts_with("mixed-msl") && (unverified_driver || version.is_some()) {
+            // Other driver releases must still exercise SPIR-V and both
+            // rejection policies. Never send them the private vertex probe.
+            let reason = version.expect("stable driver identity");
+            if mode.ends_with("-required") {
+                assert_eq!(code, Some(23), "{log}");
+                assert!(
+                    log.contains("GRAPHICS_REJECTED_BOTH_NULL")
+                        && log.contains("GRAPHICS_REQUIRED_REJECTED"),
+                    "{log}"
+                );
+            } else {
+                assert_vulkan_e2e_markers(mode, code, &log);
+                assert_compute(&log);
+                assert!(log.contains("PORT_VK_SHADER passthrough"), "{log}");
+                for (i, stage) in ["vs", "fs", "cs"].iter().enumerate() {
+                    assert_eq!(driver_inputs(&dir, stage), original[i..=i]);
+                }
+            }
+            eprintln!(
+                "No direct MSL execution on this driver. Verified policy for {mode}. {reason}"
+            );
+            unverified_driver = true;
+            continue;
+        }
+        assert_vulkan_e2e_markers(mode, code, &log);
+        assert!(
+            !log.contains("[mvk-error]") && !log.contains("failed assertion"),
+            "{log}"
+        );
+        let frames: Vec<_> = log
+            .lines()
+            .filter(|l| l.starts_with("FRAME_HASH "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(frames.len(), 2, "{log}");
+        let inputs = ["vs", "fs", "cs"].map(|stage| driver_inputs(&dir, stage));
+        eprintln!(
+            "{mode} argument_buffers={argument_buffers} {frames:?} driver SPIR-V counts {:?}",
+            inputs.each_ref().map(Vec::len)
+        );
+        for line in log
+            .lines()
+            .filter(|l| l.contains("PORT_VK_SHADER") || l.starts_with("COMPUTE_"))
+        {
+            eprintln!("{line}");
+        }
+        if mode.ends_with("-required") {
+            assert!(
+                log.contains("GRAPHICS_REJECTED_BOTH_NULL") && log.contains("rejected index=1"),
+                "{log}"
+            );
+        } else {
+            assert!(log.contains("GRAPHICS_CONTROL_FORWARDED"), "{log}");
+        }
+        if mode == "off" {
+            assert_compute(&log);
+            assert!(
+                log.contains("DISABLE_OPTIMIZATION_FORWARDED") && !log.contains("PORT_VK_SHADER"),
+                "{log}"
+            );
+            reference = frames;
+            for (modules, stage) in inputs.iter().zip([
+                ShaderStage::Vertex,
+                ShaderStage::Fragment,
+                ShaderStage::Compute,
+            ]) {
+                assert_eq!(modules.len(), 1);
+                let result = optimize_spirv(&modules[0], stage, "main").unwrap();
+                assert!(result.rewrites > 0);
+                original.push(modules[0].clone());
+                optimized.push(result.words);
+            }
+            assert_eq!(inputs[2][0], fixture::COMPUTE);
+            continue;
+        }
+        assert_eq!(frames, reference, "full pre/post-resize images differ");
+        if mode == "mixed-msl" {
+            // Only the DISABLE_OPTIMIZATION control contributes the original
+            // vertex and fragment in this compatibility run.
+            assert_eq!(inputs[0].len(), 2);
+            assert!(inputs[0].contains(&optimized[0]) && inputs[0].contains(&original[0]));
+            assert_eq!(inputs[1].as_slice(), &original[1..2]);
+        } else {
+            assert_eq!(inputs[0].as_slice(), &optimized[..1]);
+        }
+        assert!(
+            log.contains("stage=Vertex backend=spirv rewrites=2"),
+            "{log}"
+        );
+        if mode == "spirv-required" {
+            assert_compute(&log);
+            assert_eq!(inputs[1].as_slice(), &optimized[1..2]);
+            assert_eq!(inputs[2].as_slice(), &optimized[2..3]);
+            assert!(
+                log.contains("stage=Compute backend=spirv rewrites=4"),
+                "{log}"
+            );
+            assert!(
+                log.contains("stage=Fragment backend=spirv rewrites=2"),
+                "{log}"
+            );
+            assert!(log.contains("DISABLE_OPTIMIZATION_REJECTED"), "{log}");
+            continue;
+        }
+        if mode != "mixed-msl" {
+            assert!(
+                inputs[1].is_empty(),
+                "fragment unexpectedly used SPIRV-Cross"
+            );
+        }
+        assert!(
+            log.contains("stage=Fragment backend=msl rewrites=2")
+                && log.contains("removed_nops=1 removed_dead=1"),
+            "{log}"
+        );
+        if !argument_buffers {
+            assert_compute(&log);
+            assert!(
+                inputs[2].is_empty(),
+                "compute unexpectedly used SPIRV-Cross"
+            );
+            assert!(
+                log.contains("stage=Compute backend=msl rewrites=4"),
+                "{log}"
+            );
+            assert!(log.contains("DISABLE_OPTIMIZATION_REJECTED"), "{log}");
+        } else {
+            assert!(log.contains("Metal argument buffers"), "{log}");
+            assert!(!log.contains("stage=Compute backend=msl"), "{log}");
+            if mode.ends_with("-required") {
+                assert!(inputs[2].is_empty());
+                assert!(
+                    log.contains("COMPUTE_REJECTED_BOTH_NULL")
+                        && log.contains("PORT_VK_SHADER rejected"),
+                    "{log}"
+                );
+            } else {
+                assert_compute(&log);
+                assert_eq!(inputs[2], [fixture::COMPUTE]);
+                assert!(
+                    log.contains("PORT_VK_SHADER passthrough")
+                        && log.contains("DISABLE_OPTIMIZATION_FORWARDED"),
+                    "{log}"
+                );
+            }
+        }
+    }
+
+    // Cache-only is process policy. Neither mode may silently compile live.
+    for mode in ["spirv", "spirv-required"] {
+        let dir = tmp.path().join(format!("cache-only-{mode}"));
+        let (code, log, _) = run_port_runner(
+            &exe,
+            &moltenvk,
+            &dir,
+            true,
+            Duration::from_secs(60),
+            Some(ShaderRun {
+                mode,
+                argument_buffers: false,
+                cache_only: true,
+            }),
+        );
+        assert!(
+            log.contains("live Vulkan processing disabled in cache-only"),
+            "{log}"
+        );
+        assert!(!log.contains("PORT_VK_SHADER submitted"), "{log}");
+        if mode.ends_with("-required") {
+            assert_eq!(code, Some(23), "{log}");
+            assert!(
+                log.contains("GRAPHICS_REJECTED_BOTH_NULL")
+                    && log.contains("GRAPHICS_REQUIRED_REJECTED"),
+                "{log}"
+            );
+        } else {
+            assert_vulkan_e2e_markers(mode, code, &log);
+            assert_compute(&log);
+            assert!(log.contains("PORT_VK_SHADER passthrough batch"), "{log}");
+            for (i, stage) in ["vs", "fs", "cs"].iter().enumerate() {
+                assert_eq!(driver_inputs(&dir, stage), original[i..=i]);
+            }
+        }
+        eprintln!("cache-only {mode} exit={code:?}");
+    }
+
+    if unverified_driver {
+        return;
+    }
+    // The positive mixed run above checked the loaded driver and its version.
+    // Use a separate passthrough process to reproduce its vertex limitation.
+    let dir = tmp.path().join("direct-vertex-probe");
+    std::fs::create_dir(&dir).unwrap();
+    let probe = compile_guest(&zig, &dir, Guest::DirectVertex);
+    let (code, log, _) =
+        run_port_runner(&probe, &moltenvk, &dir, true, Duration::from_secs(60), None);
+    assert_vulkan_e2e_markers("direct vertex probe", code, &log);
+    assert!(
+        log.contains("DIRECT_VERTEX_MODULE_ACCEPTED_PIPELINE_REJECTED"),
+        "{log}"
+    );
+    assert!(
+        log.contains("Failed to get vertex outputs") && log.contains("SPIRV file too small"),
+        "{log}"
+    );
+    eprintln!(
+        "Direct vertex module accepted. Pipeline rejected during SPIR-V vertex output reflection."
+    );
+}
+
+#[test]
+fn windows_x86_64_vulkan_external_samples() {
+    use dxil_metal::{hash::hash128, vulkan_shader::optimize_spirv, ShaderStage};
+    let Some(samples) = std::env::var_os("PORT_TEST_VULKAN_SAMPLES") else {
+        eprintln!("Skipping external GPU inputs. Set PORT_TEST_VULKAN_SAMPLES to the pinned Vulkan-Samples shaders directory (docs/VULKAN_SHADERS.md).");
+        return;
+    };
+    let Some((zig, moltenvk)) = require_e2e_prerequisites("external_samples") else {
+        return;
+    };
+    // The CPU oracle, descriptor ranges and dispatch dimensions are specific
+    // to these inputs. Never dispatch a different revision against them.
+    let sample = |file: &str, expected: &str| -> Vec<u32> {
+        let bytes =
+            std::fs::read(Path::new(&samples).join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(
+            format!("{:032x}", hash128(&bytes)),
+            expected,
+            "use the pinned Vulkan-Samples revision for {file}"
+        );
+        bytes
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+            .collect()
+    };
+    let input = "d0105d3f9c19c6842a387cbbcf4587d5";
+    let color_input = "668d863e9170163a9b6e4a0b80aff841";
+    let words = sample("compute_nbody/glsl/particle_integrate.comp.spv", input);
+    let color = sample("extended_dynamic_state2/glsl/tess.frag.spv", color_input);
+    let optimized = optimize_spirv(&words, ShaderStage::Compute, "main").unwrap();
+    assert!(optimized.rewrites > 0 && optimized.words != words);
+    let tmp = TempDirGuard::new("port-vulkan-particles");
+    let exe = compile_guest(
+        &zig,
+        tmp.path(),
+        Guest::Samples {
+            particle: &words,
+            color: &color,
+        },
+    );
+    let mut reference = Vec::new();
+    for mode in ["off", "spirv-required", "mixed-msl", "mixed-msl-required"] {
+        let dir = tmp.path().join(mode);
+        let (code, log, _) = run_port_runner(
+            &exe,
+            &moltenvk,
+            &dir,
+            true,
+            Duration::from_secs(60),
+            Some(ShaderRun {
+                mode,
+                argument_buffers: false,
+                cache_only: false,
+            }),
+        );
+        let version = unreviewed_version(&log);
+        if let Some(reason) = version {
+            eprintln!("No direct MSL execution in {mode}. {reason}");
+            if mode == "mixed-msl-required" {
+                assert_eq!(code, Some(23), "{log}");
+                assert!(log.contains("GRAPHICS_REQUIRED_REJECTED"), "{log}");
+                continue;
+            }
+            assert!(log.contains("PORT_VK_SHADER passthrough"), "{log}");
+        }
+        assert_vulkan_e2e_markers(mode, code, &log);
+        assert!(
+            !log.contains("[mvk-error]") && !log.contains("failed assertion"),
+            "{log}"
+        );
+        let frames: Vec<_> = log
+            .lines()
+            .filter(|l| l.starts_with("FRAME_HASH "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(frames.len(), 2, "{log}");
+        if mode == "off" {
+            reference = frames.clone();
+        }
+        assert_eq!(frames, reference);
+        eprintln!("External fragment {mode} {frames:?}");
+        let modules = driver_inputs(&dir, "cs");
+        let rejected = mode == "mixed-msl-required";
+        let fragments = driver_inputs(&dir, "fs");
+        if rejected {
+            assert!(fragments.is_empty());
+        } else {
+            // Even mixed compatibility uses SPIR-V for the disabled control.
+            assert_eq!(fragments, std::slice::from_ref(&color));
+        }
+        if mode.starts_with("mixed-msl") && version.is_none() {
+            let record = log
+                .lines()
+                .find(|l| {
+                    l.contains("PORT_VK_SHADER submitted")
+                        && l.contains("stage=Fragment backend=msl")
+                        && l.contains("batch_result=0")
+                        && l.contains(color_input)
+                })
+                .unwrap_or_else(|| panic!("missing native fragment submission\n{log}"));
+            eprintln!("{record}");
+            let action = if rejected { "rejected" } else { "passthrough" };
+            let reason = log
+                .lines()
+                .find(|line| {
+                    line.contains(&format!("PORT_VK_SHADER {action}")) && line.contains(input)
+                })
+                .unwrap_or_else(|| panic!("missing particle diagnostic\n{log}"));
+            eprintln!("{reason}");
+        }
+        if rejected {
+            assert!(
+                log.contains("PARTICLE_REJECTED_NULL") && !log.contains("PARTICLE_READBACK"),
+                "{log}"
+            );
+            assert!(modules.is_empty());
+        } else {
+            assert!(
+                log.contains("PARTICLE_READBACK records=16 bytes=768"),
+                "{log}"
+            );
+            let changed = mode == "spirv-required";
+            if changed {
+                let pass = format!(
+                    "stage=Compute backend=spirv rewrites={}",
+                    optimized.rewrites
+                );
+                let record = log
+                    .lines()
+                    .find(|l| {
+                        l.contains("PORT_VK_SHADER submitted")
+                            && l.contains(&pass)
+                            && l.contains(input)
+                            && l.contains("batch_result=0")
+                    })
+                    .unwrap_or_else(|| panic!("missing optimized particle submission\n{log}"));
+                eprintln!("{record}");
+            }
+            assert_eq!(
+                modules.contains(&words),
+                !changed,
+                "{mode} original input\n{log}"
+            );
+            assert_eq!(
+                modules.contains(&optimized.words),
+                changed,
+                "{mode} optimized input\n{log}"
+            );
+            eprintln!(
+                "Particle CPU comparison passed in {mode}, 768 bytes, optimized input = {changed}"
+            );
         }
     }
 }
