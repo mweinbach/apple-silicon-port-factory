@@ -209,10 +209,11 @@ Repeat with fresh directories and `PORT_SHADER_COMPILER=prefer-native` on a
 machine with the reference compiler. The packed input test deliberately needs
 MSC and verifies the entire selected group, rendered pixels and exact archive
 reopen alongside native groups. A third layout with the same shaders has no
-recorded decision and must miss during mixed replay. With multiple compiler namespaces, pin the
-exact `PORT_SHADER_FINGERPRINT` for replay. The default MSC controls run without
-`--include-ignored`. Set `PORT_TEST_TESS_IOS=1` for offline iOS stage libraries
-in `original_stage_libraries`. This does not exercise an iOS GPU.
+recorded decision and must miss during mixed replay. With multiple compiler
+namespaces, pin the exact `PORT_SHADER_FINGERPRINT` for replay. The default
+MSC controls run without `--include-ignored`. Set `PORT_TEST_TESS_IOS=1`
+for offline iOS stage libraries in `original_stage_libraries`. This does
+not exercise an iOS GPU.
 
 ### Optional private inputs
 
@@ -228,9 +229,20 @@ cargo test -p d3d12-metal --test gpu_tessellation_capture --target aarch64-apple
 ```
 
 The first counts signature matches and compiled stage/root pairs. The second
-prewarms unchanged accepted recipes, reopens the device archive and checks
-exact hits. It also runs a separate diagnostic with only original pre-raster
-stages and D32 output. Neither link count establishes draw correctness.
+prewarms unchanged recipes, reopens the device archive and checks exact hits.
+It also runs a separate diagnostic with only original pre-raster stages and
+D32 output. Neither link count establishes draw correctness.
+
+In strict native mode the archive test first runs translation to classify
+the corpus, even when the subsequent prewarm runs cache-only. It lists
+unsupported inputs and requires every selected group to link. To exercise
+whole-group selection across the entire corpus, run the same archive test
+with fresh directories and `PORT_SHADER_COMPILER=prefer-native` or `msc`.
+Then repeat with the same directories and `PORT_SHADER_BACKEND=cache-only`.
+These modes pass every recipe to prewarm. All modes read back the selected
+stages through cache-only lookup, check the native contract or MSC provenance
+for the whole group and report the split. A fresh local device archive can
+compile PSOs from cached stage libraries. Its exact reopen must compile none.
 
 For physical readback supply a **trusted external fixture** with legal synthetic
 inputs for the selected shaders. Choose a mode by setting one directory variable.
@@ -257,6 +269,7 @@ The directory contains the following files.
 | `tables/P.N.buffer` | 40-byte D3D12 buffer SRV description followed by buffer bytes |
 | `tables/P.N.rgba`, `.line`, `.image` | Four little-endian float32 values for a 1×1 texture, a one-texel 1D texture or a constant 32×32 image |
 | `tables/P.N.array`, `.cube`, `.volume` | One RGBA32F texel repeated across a 32×32 two-layer array, six single-texel cube faces or a 1×1×2 volume |
+| `tables/P.N.cubes` | One RGBA32F texel repeated across both cubes of a two-cube array with single-texel faces |
 | `tables/P.N.uint`, `.uarray` | Four little-endian uint32 values repeated across a 32×32 image or two-layer array |
 | `tables/P.N.depth` | One float32 clear value in [0,1] for a 32×32 D32 attachment read through an R32_FLOAT SRV |
 | `tables/P.N.sampler` | Empty file for a nearest clamp sampler |
@@ -297,3 +310,50 @@ cargo test -p d3d12-metal --test gpu_tessellation --target aarch64-apple-darwin 
 
 With neither directory set the test only exercises the repository's own
 depth control. Private inputs, capture data and readbacks stay outside Git.
+
+### Observed coverage
+
+On an M3 Ultra with Metal validation, one of two private portable manifests
+had no tessellation recipes. The other contained 97, including four vertex,
+four hull and 34 domain programs. None used a GS. The repository controls
+exercise the GS path separately.
+
+Strict native linked 89 complete recipes. Six other recipes had a potentially
+live undefined incoming pixel value. Two enabled blending that consumed
+missing source alpha. Removing the original fragment and attachments for
+the separate depth diagnostic gave 69 distinct pre-raster links across all
+97 records. Both sets reopened from the device archive with zero compiles.
+Mixed prewarm selected 89 complete native and eight complete MSC groups.
+Mixed and MSC each reopened all 97 from their respective device archives.
+The same splits and exact archive hits held in separate cache-only processes.
+
+Synthetic draws exercised all 89 complete native recipes (161 draws across
+two sets of quad inputs and one set of triangle inputs). Of these recipes, 81
+wrote visible color, five masked all color and three had only depth. Another
+59 diagnostic depth draws exercised all 34 domain programs. These tests
+kept the original stage bytes and supplied synthetic resources, draw state
+and analytic depth planes. The depth tolerances included a subpixel bound
+from the slope and, for D16, quantization. The complete triangle cases used
+independent packed color predictions. For the 72 complete quad recipes the
+expected colors were per-recipe MSC images. The two inputs produced one
+and 25 distinct sets of attachment images respectively.
+
+Both producers matched the expected packed bytes and exact coverage. Of 220
+depth images, 210 agreed bit for bit between producers. The largest absolute
+difference was 0.00001529. Both stayed within 0.00001902 of the analytic
+planes. Cache-only replay reproduced each producer's own images exactly.
+These results apply to those inputs and device. No gameplay capture supplies
+the draw state for this test.
+
+For the six recipes with a potentially undefined value in one of three
+pixel programs, synthetic constant buffers selected a defined branch.
+The original programs still require MSC. Mixed mode and MSC both matched
+the analytic depth and packed blended color checks. The two recipes with
+missing source alpha have archive coverage only. There is no defined source
+alpha to use for a blended color comparison.
+
+With the helper, converter and SDK paths disabled, one mixed stage cache
+served the 161 complete native draws and the six reference draws. This
+covered 95 distinct original recipes. Each selected group reproduced the
+corresponding producer's color checks and depth bytes. The 59 separate
+pre-raster probes do not enter that count.
