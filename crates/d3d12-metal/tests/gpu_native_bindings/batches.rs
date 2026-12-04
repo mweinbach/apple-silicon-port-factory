@@ -97,4 +97,43 @@ pub(super) fn run(q: &Queue) {
     ];
     assert_eq!(read::<32>(&out).as_slice(), expected.repeat(2));
     rejected(q, &first, "null");
+
+    // The count does not bound the argument reads of the GPU expander.
+    let args = buffer(&[1, 1, 1]);
+    let count = buffer(&[1]);
+    let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+    bind(&mut first);
+    first
+        .execute_indirect(&layout, 2, args.gpu_va, None, Some(count.gpu_va))
+        .unwrap();
+    first.close().unwrap();
+    let error = q.try_submit(&[&first.cb]).unwrap_err();
+    assert!(
+        error.contains("indirect arguments") && error.contains("outside"),
+        "{error}"
+    );
+
+    // Both the caller's indirect buffers and the internally uploaded direct
+    // arguments must stay live through a wait, including their predicate.
+    write(&out, &[GUARD; 32]);
+    let pred = buffer(&[1, 0]);
+    bind(&mut first);
+    first
+        .execute_indirect(&layout, 1, args.gpu_va, None, Some(count.gpu_va))
+        .unwrap();
+    first
+        .compute_root
+        .set_descriptor(1, out.gpu_va + 64)
+        .unwrap();
+    first.set_predication(Some((pred.gpu_va, 0)));
+    first.dispatch(1, 1, 1).unwrap();
+    first.close().unwrap();
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let result = q.try_submit(&[&first.cb]);
+    drop((args, count, pred));
+    gate.signal_cpu(1);
+    result.unwrap();
+    q.wait_idle();
+    assert_eq!(read::<32>(&out).as_slice(), expected.repeat(2));
 }
