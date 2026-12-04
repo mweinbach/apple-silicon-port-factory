@@ -1804,6 +1804,9 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                     .usize("tier1_failed", rep.tier1_failed)
                     .usize("tier1_cache_hits", rep.tier1_cache_hits)
                     .usize("tier1_new_compiles", rep.tier1_new_compiles)
+                    .usize("tier1_stage_reuses", rep.tier1_stage_reuses)
+                    .usize("tier1_native_probes", rep.tier1_native_probes)
+                    .usize("tier1_native_probe_hits", rep.tier1_native_probe_hits)
                     .usize("utility_pipelines", utility_pipelines)
                     .usize("pso_compiled", rep.pso_compiled)
                     .usize("pso_total", rep.pso_total)
@@ -1862,13 +1865,19 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         if args.prewarm_shaders {
             println!("  Cold Device      : {}", rep.was_cold_device);
             println!(
-                "  Tier-1 Shaders   : {}/{} ready (cache_hits={}, new_compiles={}, failed={})",
-                rep.tier1_compiled,
-                rep.tier1_total,
-                rep.tier1_cache_hits,
-                rep.tier1_new_compiles,
-                rep.tier1_failed
+                "  Tier-1 Shaders   : {}/{} standalone requests ready (failed={})",
+                rep.tier1_compiled, rep.tier1_total, rep.tier1_failed
             );
+            println!(
+                "  Stage work       : cache_hits={}, new_compiles={}, stage_reuses={}",
+                rep.tier1_cache_hits, rep.tier1_new_compiles, rep.tier1_stage_reuses
+            );
+            if rep.tier1_native_probes != 0 || rep.tier1_native_probe_hits != 0 {
+                println!(
+                    "  Native checks    : probes={}, probe_hits={}",
+                    rep.tier1_native_probes, rep.tier1_native_probe_hits
+                );
+            }
             println!(
                 "  Metal 4 PSOs     : {}/{} ready (archive_hits={}, memory_hits={}, new_compiles={}, failed={})",
                 rep.pso_compiled,

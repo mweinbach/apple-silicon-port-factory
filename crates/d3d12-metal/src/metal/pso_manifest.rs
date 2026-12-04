@@ -1704,6 +1704,9 @@ pub struct PrewarmReport {
     pub tier1_failed: usize,
     pub tier1_cache_hits: usize,
     pub tier1_new_compiles: usize,
+    pub tier1_stage_reuses: usize,
+    pub tier1_native_probes: usize,
+    pub tier1_native_probe_hits: usize,
     pub pso_total: usize,
     pub pso_compiled: usize,
     pub pso_failed: usize,
@@ -1714,6 +1717,17 @@ pub struct PrewarmReport {
     pub archive_written: Option<PathBuf>,
     pub elapsed_ms: u64,
     pub verified: Option<PsoVerifyReport>,
+}
+
+impl PrewarmReport {
+    fn record_shader_work(&mut self, before: dxil_metal::CacheStats, after: dxil_metal::CacheStats) {
+        self.tier1_cache_hits = (after.memory_hits.saturating_sub(before.memory_hits)
+            + after.disk_hits.saturating_sub(before.disk_hits)) as usize;
+        self.tier1_new_compiles = after.compiles.saturating_sub(before.compiles) as usize;
+        self.tier1_stage_reuses = after.stage_reuses.saturating_sub(before.stage_reuses) as usize;
+        self.tier1_native_probes = after.native_probes.saturating_sub(before.native_probes) as usize;
+        self.tier1_native_probe_hits = after.native_probe_hits.saturating_sub(before.native_probe_hits) as usize;
+    }
 }
 
 fn default_prewarm_jobs() -> usize {
@@ -2128,9 +2142,7 @@ fn execute_prewarm_plan(
     report.pso_archive_hits = pso_after.archive_hits.saturating_sub(pso_before.archive_hits) as usize;
     report.pso_memory_hits = pso_after.memory_hits.saturating_sub(pso_before.memory_hits) as usize;
     report.pso_new_compiles = pso_after.compiles.saturating_sub(pso_before.compiles) as usize;
-    report.tier1_cache_hits = (t1_after.memory_hits.saturating_sub(t1_before.memory_hits)
-        + t1_after.disk_hits.saturating_sub(t1_before.disk_hits)) as usize;
-    report.tier1_new_compiles = t1_after.compiles.saturating_sub(t1_before.compiles) as usize;
+    report.record_shader_work(t1_before, t1_after);
 
     let mut flush_ok = true;
     if replayed_ok > 0 {
@@ -2726,20 +2738,19 @@ fn prewarm_for_current_device_dirs_with_progress(
     report.tier1_total = tier1_total;
     report.tier1_compiled = tier1_ok.load(Ordering::Relaxed);
     report.tier1_failed = tier1_fail.load(Ordering::Relaxed);
-    report.tier1_cache_hits = (t1_end.memory_hits.saturating_sub(t1_start.memory_hits)
-        + t1_end.disk_hits.saturating_sub(t1_start.disk_hits)) as usize;
-    report.tier1_new_compiles = t1_end.compiles.saturating_sub(t1_start.compiles) as usize;
+    report.record_shader_work(t1_start, t1_end);
     report.elapsed_ms = t0.elapsed().as_millis() as u64;
 
     log::info!(
         target: "d3d",
-        "shader/PSO prewarm done for {} in {} ms: tier1 {}/{} (hits={}, new={}, failed={}), pso {}/{} (indexed_skips={}, arch_hits={}, mem_hits={}, new={}, failed={}), archive={:?}",
+        "shader/PSO prewarm done for {} in {} ms: tier1 {}/{} (hits={}, new={}, reused={}, failed={}), pso {}/{} (indexed_skips={}, arch_hits={}, mem_hits={}, new={}, failed={}), archive={:?}",
         report.device_identity,
         report.elapsed_ms,
         report.tier1_compiled,
         report.tier1_total,
         report.tier1_cache_hits,
         report.tier1_new_compiles,
+        report.tier1_stage_reuses,
         report.tier1_failed,
         report.pso_compiled,
         report.pso_total,

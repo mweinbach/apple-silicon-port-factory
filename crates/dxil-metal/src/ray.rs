@@ -221,17 +221,13 @@ impl RayHelper {
 /// not re-key a sibling converter's output as the local producer on fallback.
 pub struct ReferenceCompiler<'a> {
     pipe: &'a ShaderPipeline,
-    local_verified: std::sync::OnceLock<()>,
 }
 
 impl<'a> ReferenceCompiler<'a> {
     pub fn new(pipe: &'a ShaderPipeline) -> Result<Self, Error> {
         require_reference()?;
         check_policy(pipe.policy())?;
-        let compiler = Self {
-            pipe,
-            local_verified: std::sync::OnceLock::new(),
-        };
+        let compiler = Self { pipe };
         let ns = pipe.converter_fingerprint();
         let requested = std::env::var("PORT_SHADER_FINGERPRINT")
             .or_else(|_| std::env::var("AW2_SHADER_FINGERPRINT"))
@@ -297,21 +293,7 @@ impl<'a> ReferenceCompiler<'a> {
 
     fn check_local_converter(&self) -> Result<(), Error> {
         require_conversion()?;
-        if self.local_verified.get().is_some() {
-            return Ok(());
-        }
-        let local = crate::native::compiler_fingerprint(self.pipe.policy())?;
-        if local != self.pipe.converter_fingerprint() {
-            return Err(Error::Load(format!(
-                "DXR local generator {local} does not match selected producer {}",
-                self.pipe.converter_fingerprint()
-            )));
-        }
-        let _ = self.local_verified.set(());
-        if self.pipe.backend() == BackendKind::Helper {
-            log::info!(target: "shaders", "DXR synthesis and fusion use matching in-process {PRODUCER} on cache misses");
-        }
-        Ok(())
+        self.pipe.matching_local_compiler().map(drop)
     }
 
     // Mixed dispatch uses its canonical recipe key. Generate the actual

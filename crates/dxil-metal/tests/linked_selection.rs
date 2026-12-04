@@ -107,6 +107,63 @@ fn geometry_selects_both_stages_and_recovers_the_route_without_conversion() {
     assert!(layout.is_none());
     assert!(b.iter().all(|s| s.producer == ShaderProducer::Msc));
     assert_ne!(a.vertex.key, b.vertex.key);
+
+    // Changing only the unused ABI changes every lookup key, but none of
+    // the build inputs. Changing the chosen ABI must still check its target.
+    let other_reference = CompileOptions {
+        metal_function_name: Some("another_reference".into()),
+        ..v.clone()
+    };
+    let other_native = CompileOptions {
+        min_macos: Some("26.0".into()),
+        ..nv.clone()
+    };
+    let variants = |reference, native_options| LinkedStages {
+        vertex: StageVariants {
+            reference: CompileRequest::new(&vs, Some(&root), reference),
+            native_options,
+        },
+        geometry: stages.geometry,
+        tessellation: None,
+        pixel: None,
+    };
+    let (aa, _) = pipe
+        .compile_emulated_graphics(1, &variants(&other_reference, &nv), || Ok(()))
+        .unwrap();
+    let changed = variants(&v, &other_native);
+    let (bb, _) = pipe
+        .compile_emulated_graphics::<()>(2, &changed, || Err(Error::Unsupported("state".into())))
+        .unwrap();
+    for (old, new) in a.iter().zip(aa.iter()).chain(b.iter().zip(bb.iter())) {
+        assert_ne!(old.key, new.key);
+        assert_eq!(old.producer, new.producer);
+        assert_eq!(old.metallib, new.metallib);
+    }
+    assert_eq!((pipe.stats().compiles, pipe.stats().stage_reuses), (4, 4));
+    assert!(matches!(
+        pipe.compile_emulated_graphics(1, &changed, || Ok(())),
+        Err(Error::InvalidInput(reason)) if reason.contains("targets macOS")
+    ));
+
+    let mut layout = [("POSITION", 16, 0), ("TAG", 42, 8), ("SHIFT", 16, 12)]
+        .map(|(name, format, offset)| InputElement {
+            semantic_name: name.into(),
+            semantic_index: 0,
+            format,
+            input_slot: 0,
+            aligned_byte_offset: offset,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        });
+    let before = pipe.stats();
+    let input = pipe.stage_in(&b.vertex, &layout, &v).unwrap();
+    let other = pipe.stage_in(&bb.vertex, &layout, &v).unwrap();
+    assert_ne!(input.key, other.key);
+    assert_eq!(input.metallib, other.metallib);
+    layout[2].aligned_byte_offset = 16;
+    assert_ne!(pipe.stage_in(&bb.vertex, &layout, &v).unwrap().key, other.key);
+    assert_eq!(pipe.stats().compiles - before.compiles, 2);
+    assert_eq!(pipe.stats().stage_reuses - before.stage_reuses, 1);
     assert!(matches!(
         pipe.compile_emulated_graphics::<()>(3, &stages, || Err(Error::InvalidInput(
             "bad link".into()

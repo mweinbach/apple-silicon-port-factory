@@ -39,6 +39,7 @@ const OP_SM13: u8 = 4;
 // Only negotiated native builds (which require the exact same build hash)
 // can use this additional operation. Historical MSC messages are unchanged.
 const OP_OPENGL: u8 = 5;
+const OP_MIXED_TARGET: u8 = 6;
 /// Makes the worker abort (exercises crash recovery in tests).
 const OP_ABORT: u8 = 0xFF;
 /// Makes the worker sleep `u32` ms (exercises the request timeout in tests).
@@ -162,6 +163,14 @@ fn handle(
             w.u32(PROTOCOL_VERSION).str(selected.policy().as_str()).str(selected.fingerprint())
                 .opt_str(decisions.as_deref()).u32(std::process::id());
             *compiler = Some(selected);
+        }
+        OP_MIXED_TARGET => {
+            let target = compiler.as_ref()
+                .filter(|c| c.policy() == CompilerPolicy::PreferNative)
+                .and_then(DirectCompiler::target)
+                .ok_or_else(|| Error::Helper("expected a negotiated mixed worker".into()))?;
+            let (major, minor) = target.min_os;
+            w.u32(u32::from(major)).u32(u32::from(minor));
         }
         OP_COMPILE => {
             let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
@@ -623,6 +632,7 @@ impl Read for TimedReader {
 }
 
 struct Worker {
+    mixed_target: Option<crate::spirv_metal::MetalTarget>,
     registry_id: u64,
     pid: u32,
     child: Child,
@@ -640,6 +650,10 @@ impl Worker {
         if policy != CompilerPolicy::Native {
             crate::producer::require_reference_allowed("reference shader helper")?;
         }
+        // The host checks standalone mixed requests before sharing reference
+        // work. Confirm the actual worker target, even if launched via a wrapper.
+        let mixed_target = (policy == CompilerPolicy::PreferNative)
+            .then(crate::native::mixed_target).transpose()?;
         let mut child = Command::new(exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -653,6 +667,7 @@ impl Worker {
         let stdout = Some(BufReader::new(TimedReader { inner: child.stdout.take().unwrap(), deadline: None }));
         let registry_id = register_active_worker(pid, stdin.clone());
         let mut w = Worker {
+            mixed_target,
             registry_id,
             pid,
             child,
@@ -673,9 +688,23 @@ impl Worker {
         if selection.as_ref().is_some_and(|s| s.fingerprint() != fingerprint) {
             return Err(Error::Helper("worker selection does not match its namespace".into()));
         }
+        if selection != Selection::requested(policy)? {
+            return Err(Error::Helper("worker changed the requested recipe selection".into()));
+        }
         if r.u32()? != pid || r.remaining() != 0 || fingerprint.is_empty()
             || CompilerPolicy::from_namespace(&fingerprint).unwrap_or_default() != policy {
             return Err(Error::Helper("invalid worker identity".into()));
+        }
+        if let Some(target) = mixed_target {
+            let reply = w.call(&[OP_MIXED_TARGET], timeout)?;
+            let mut r = Reader::new(&reply[1..]);
+            let (major, minor) = target.min_os;
+            let actual = (r.u32()?, r.u32()?);
+            if actual != (u32::from(major), u32::from(minor)) || r.remaining() != 0 {
+                return Err(Error::Helper(format!(
+                    "worker reported macos-{}.{}, expected macos-{major}.{minor}", actual.0, actual.1
+                )));
+            }
         }
         Ok((w, fingerprint, selection))
     }
@@ -790,6 +819,7 @@ pub struct HelperClient {
     policy: CompilerPolicy,
     fingerprint: String,
     pub(crate) selection: Option<Selection>,
+    pub(crate) mixed_target: Option<crate::spirv_metal::MetalTarget>,
     max_workers: usize,
     /// Per-request timeout in ms (0 = none).
     timeout_ms: AtomicU64,
@@ -821,6 +851,7 @@ impl HelperClient {
             policy,
             fingerprint,
             selection,
+            mixed_target: w.mixed_target,
             max_workers: max_workers.max(1),
             timeout_ms: AtomicU64::new(timeout.map_or(0, |t| t.as_millis().max(1) as u64)),
             state: Mutex::new(PoolState { idle: vec![w], live: 1 }),
@@ -874,7 +905,7 @@ impl HelperClient {
                 st.live += 1;
                 drop(st);
                 let spawned = Worker::spawn(&self.exe, self.timeout(), self.policy).and_then(|(w, fingerprint, selection)| {
-                    if fingerprint != self.fingerprint || selection != self.selection {
+                    if fingerprint != self.fingerprint || selection != self.selection || w.mixed_target != self.mixed_target {
                         return Err(Error::Helper("replacement worker has a different compiler fingerprint".into()));
                     }
                     Ok(w)
@@ -884,7 +915,9 @@ impl HelperClient {
                     Err(e) => {
                         self.state.lock().unwrap().live -= 1;
                         self.available.notify_one();
-                        Err(e)
+                        // A changed target or invalid approval file during a
+                        // restart is a setup failure, never a shader diagnostic.
+                        Err(Error::Helper(format!("starting replacement worker: {e}")))
                     }
                 };
             }
@@ -1015,6 +1048,9 @@ impl Drop for HelperClient {
 /// Finds the helper: `PORT_SHADERD`, `AW2_SHADERD`, next to the current executable (or its parent
 /// for `target/<triple>/<profile>` layouts), then this workspace's arm64 `target/` dirs.
 pub fn find_helper() -> Option<PathBuf> {
+    if crate::cache::build_disabled() {
+        return None;
+    }
     if let Some(p) = std::env::var_os("PORT_SHADERD")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("AW2_SHADERD").filter(|v| !v.is_empty()))

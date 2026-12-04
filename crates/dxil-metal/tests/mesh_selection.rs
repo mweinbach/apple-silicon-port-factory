@@ -80,6 +80,10 @@ fn mesh_group_obeys_policy_before_loading_any_partner() {
         .compile_mesh(2, Some(&a), &m, Some(&p), decline)
         .unwrap();
     assert_ne!(other.mesh.key, fallback.mesh.key);
+    let stats = mixed.stats();
+    // Three reference builds, one standalone mesh and three new recipe keys.
+    assert_eq!((stats.compiles, stats.stage_reuses), (3, 4));
+    assert_eq!((stats.native_probes, stats.native_probe_hits), (3, 3));
     assert!(matches!(
         mixed.compile_mesh(3, None, &m, Some(&p), decline),
         Err(Error::InvalidInput(_))
