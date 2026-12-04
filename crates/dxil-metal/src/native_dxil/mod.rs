@@ -12,6 +12,7 @@ mod cfg;
 mod decode;
 mod emit;
 mod graphics;
+mod guards;
 mod ir;
 mod math;
 mod memory;

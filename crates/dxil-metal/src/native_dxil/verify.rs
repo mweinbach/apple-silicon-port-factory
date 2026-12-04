@@ -22,6 +22,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
     }
     super::ray_query::verify_queries(ir, &reachable)?;
+    super::guards::verify(ir, &order)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
@@ -67,6 +68,11 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
     let a = &i.args;
     if !matches!(i.op, Op::Dx { .. }) {
         for &id in a {
+            // A phi is the only ordinary instruction allowed an undefined
+            // input, subject to the whole-function edge proof in guards.
+            if matches!(i.op, Op::Phi(_)) && ir.undef(id) {
+                continue;
+            }
             ir.defined(id)?;
         }
     }

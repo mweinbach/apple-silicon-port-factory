@@ -370,6 +370,7 @@ fn run(reference: bool) {
     images::layers(&g, reference);
     images::cubes(&g, reference);
     numeric::run(&g, reference);
+    guarded(&g, reference);
 }
 
 #[test]
@@ -630,4 +631,48 @@ fn copy_from_manifest() {
 #[ignore = "requires a trusted PORT_NATIVE_DXIL_COPY, its manifest, Metal 4 and the reference converter"]
 fn compare_copy_from_manifest() {
     captured_copy(true);
+}
+
+fn guarded(g: &Gpu, reference: bool) {
+    let rs = guard_root();
+    let l = rs.layout();
+    let words = [0, 3, 6, 1, 0, 7, 2, 0];
+    let src = g.buffer(&bytes(&words));
+    for k in g.kernels(GUARD, &rs, reference) {
+        for (read_count, write_count) in [(8, 16), (5, 13), (0, 16), (8, 0)] {
+            // The compatibility producer was built with default unchecked
+            // buffer options. Only submit in-view accesses on that path.
+            if k.reference && (read_count, write_count) != (8, 16) {
+                continue;
+            }
+            let out = g.buffer(&[0xcd; 18 * 4]);
+            let slot = |b: &Buffer, n: usize| {
+                if n == 0 {
+                    Slot::NULL
+                } else {
+                    Slot::buffer(b.gpuAddress(), (n * 4) as u64)
+                }
+            };
+            let table = g.table(&[slot(&src, read_count), slot(&out, write_count)]);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&src, &out, &table], &[], [1, 1, 1]);
+            let load = |i: usize| words[..read_count].get(i).copied().unwrap_or(0);
+            let mut expected = [0xcdcdcdcd; 18];
+            for lane in 0..8 {
+                let key = load(lane);
+                if 2 * lane < write_count {
+                    expected[2 * lane] = u32::from(key != 0);
+                }
+                if key != 0 && lane % 2 != 0 && 2 * lane + 1 < write_count {
+                    expected[2 * lane + 1] = load(key as usize).pow(2);
+                }
+            }
+            assert_eq!(
+                read(&out),
+                expected,
+                "view words {read_count}/{write_count}"
+            );
+        }
+    }
 }

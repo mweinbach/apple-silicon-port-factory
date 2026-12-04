@@ -18,6 +18,10 @@ fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
             .position(|&b| b == from)
             .ok_or_else(|| invalid("missing phi edge"))?;
         let id = i.result.unwrap();
+        if ir.undef(i.args[index]) {
+            writeln!(out, "// v{id} is unobserved on this edge (verified undef).").unwrap();
+            continue;
+        }
         writeln!(out, "const auto next{id} = {};", value(ir, i.args[index])?).unwrap();
         ids.push(id);
     }

@@ -414,3 +414,51 @@ fn numeric_control_and_address_only_load_width() {
         }
     }
 }
+
+const GUARD: &[u8] = include_bytes!("fixtures/guard.dxil");
+fn guard_root() -> std::sync::Arc<RootSignature> {
+    root(vec![Param::DescriptorTable(vec![
+        range(Class::Srv, 0, 1, 0),
+        range(Class::Uav, 0, 1, 1),
+    ])])
+}
+
+#[test]
+fn only_omit_a_proven_unobserved_phi_input() {
+    use ir::{Exit, Op};
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(GUARD, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert!(t.msl.contains("unobserved on this edge"));
+    }
+    let mut ir = imported(GUARD);
+    // Flipping the later test makes the incoming undef observable.
+    let b = ir
+        .blocks
+        .iter_mut()
+        .find(|b| b.code.iter().any(|i| matches!(i.op, Op::Phi(_))))
+        .unwrap();
+    let Exit::Branch { yes, no, .. } = &mut b.exit else {
+        panic!("guard branch")
+    };
+    std::mem::swap(yes, no);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
+    );
+    let mut ir = imported(GUARD);
+    // A comparison against a different SSA operand cannot discharge a guard.
+    let cmp = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Compare { predicate: 33, .. }))
+        .unwrap();
+    cmp.args[0] = cmp.args[1];
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
+    );
+}

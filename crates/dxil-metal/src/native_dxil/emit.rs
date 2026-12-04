@@ -58,6 +58,9 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    // Linked stages can have their own semantic verifier. Never omit an
+    // undefined edge copy without the same proof on the final graph.
+    super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
     super::memory::declarations(s, ir, &plan.memory);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
