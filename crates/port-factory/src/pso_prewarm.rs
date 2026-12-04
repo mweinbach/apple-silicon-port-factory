@@ -244,6 +244,7 @@ impl PsoPrewarmReport {
                     .usize("tessellation", s.tessellation)
                     .usize("raytracing", s.raytracing)
                     .usize("sm13", s.sm13)
+                    .usize("opengl", s.opengl)
                     .usize("unique_blobs", s.unique_blobs)
                     .usize("present_blobs", s.present_blobs)
                     .usize("missing_blobs", s.missing_blobs)
@@ -1423,7 +1424,7 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
         for m in &report.manifest_summaries {
             let _ = writeln!(
                 s,
-                "  PSO Manifest     : {} ({} unique recipes: cs={} gfx={} gfx_icb={} mesh={} mesh_icb={} gs={} tess={} dxr={} sm13={}; blobs={}/{}, missing={}, corrupt={}, {:.2} MiB, digest={:032x})",
+                "  PSO Manifest     : {} ({} unique recipes: cs={} gfx={} gfx_icb={} mesh={} mesh_icb={} gs={} tess={} dxr={} sm13={} gl={}; blobs={}/{}, missing={}, corrupt={}, {:.2} MiB, digest={:032x})",
                 m.dir.display(),
                 m.unique_recipes,
                 m.compute,
@@ -1435,6 +1436,7 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
                 m.tessellation,
                 m.raytracing,
                 m.sm13,
+                m.opengl,
                 m.present_blobs,
                 m.unique_blobs,
                 m.missing_blobs,

@@ -55,6 +55,48 @@ fn interface(src: &str, stage: ShaderStage) -> CompiledShader {
 }
 
 #[test]
+fn recipe_preflight_uses_original_translations_without_libraries() {
+    use crate::pso_manifest::{OpenGlRecipe, OpenGlStage};
+    let v = trans(VS, Vertex).unwrap().metadata;
+    let f = trans(FS, Fragment).unwrap().metadata;
+    let c = trans(CS, Compute).unwrap().metadata;
+    let stage = |m: &StageMetadata| {
+        assert!(m.build.is_none());
+        OpenGlStage {
+            source_hash: m.original_hash,
+            optimize: m.optimize,
+        }
+    };
+    let graphics = OpenGlRecipe::Graphics {
+        vertex: stage(&v),
+        fragment: stage(&f),
+    };
+    let compute = OpenGlRecipe::Compute { compute: stage(&c) };
+    graphics.preflight(&[(Vertex, &v), (Fragment, &f)]).unwrap();
+    compute.preflight(&[(Compute, &c)]).unwrap();
+    assert!(graphics.preflight(&[(Fragment, &f), (Vertex, &v)]).is_err());
+    assert!(graphics.preflight(&[(Vertex, &v)]).is_err());
+    let mut other = f.clone();
+    other.optimize = !other.optimize;
+    assert!(graphics
+        .preflight(&[(Vertex, &v), (Fragment, &other)])
+        .is_err());
+    let changed = trans(&format!("{FS} "), Fragment).unwrap().metadata;
+    assert!(graphics
+        .preflight(&[(Vertex, &v), (Fragment, &changed)])
+        .is_err());
+    let bad = trans("#version 450 core\nlayout(location=14) in vec3 x; out vec4 rgba; void main(){rgba=vec4(x,1);}", Fragment).unwrap().metadata;
+    let mismatch = OpenGlRecipe::Graphics {
+        vertex: stage(&v),
+        fragment: stage(&bad),
+    };
+    assert!(mismatch
+        .preflight(&[(Vertex, &v), (Fragment, &bad)])
+        .unwrap_err()
+        .contains("unmatched"));
+}
+
+#[test]
 fn original_interfaces_link_and_round_trip() {
     let vs = interface(VS, Vertex);
     let fs = interface(FS, Fragment);

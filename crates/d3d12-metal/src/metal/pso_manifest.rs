@@ -534,6 +534,24 @@ impl PsoManifestWriter {
         self.append_encoded_record(key, payload)
     }
 
+    /// Record a successfully linked GL program with its original source bytes.
+    pub fn record_opengl(
+        &self,
+        stages: &[(&dxil_metal::CompiledShader, &str)],
+    ) -> Result<bool, String> {
+        let state = dxil_metal::pso_manifest::OpenGlRecipe::from_compiled(stages)?;
+        let payload = encode_recipe(&PsoRecipe::OpenGl { state: Box::new(state) });
+        let key = hash128(&payload);
+        if self.seen.read().unwrap().contains(&key) {
+            return Ok(false);
+        }
+        for (_, source) in stages {
+            let bytes = source.as_bytes();
+            self.ensure_blob_with_hash(hash128(bytes), bytes)?;
+        }
+        self.append_encoded_record(key, &payload)
+    }
+
     /// Record a resolved executable state, including all local roots and linked libraries.
     pub fn record_raytracing(&self, desc: &StateObjectDesc) -> Result<bool, String> {
         self.record_ray_capture(&RayCapture::new(desc)?)
@@ -1218,6 +1236,11 @@ fn unseen_pso_dirs_with_digests(
             }
             PsoRecipe::Sm13 { state } => super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))
                 .is_ok_and(|key| cache.has_indexed_render_key(key)),
+            PsoRecipe::OpenGl { state } => expected_opengl_key(state, |h| m.read_blob(h))
+                .is_ok_and(|key| match key {
+                    ExpectedCacheKey::Compute(k) => cache.has_indexed_compute_key(k),
+                    ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
+                }),
             _ => true,
         });
         if d != 0 && (!is_prewarmed(cache, d) || !links_covered()) {
@@ -1250,6 +1273,22 @@ struct CachedRepairPlan {
 
 static CACHED_REPAIR_PLAN: Mutex<Option<CachedRepairPlan>> = Mutex::new(None);
 
+fn expected_opengl_key(
+    state: &dxil_metal::pso_manifest::OpenGlRecipe,
+    read: impl FnMut(u128) -> Result<Vec<u8>, String>,
+) -> Result<ExpectedCacheKey, String> {
+    let shaders = dxil_metal::cache::run_cache_only(|| {
+        let pipe = ShaderPipeline::opengl_global().map_err(|e| e.to_string())?;
+        state.compile(pipe, read)
+    })?;
+    let key = super::opengl::pipeline_key(&shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    Ok(if state.is_compute() {
+        ExpectedCacheKey::Compute(key)
+    } else {
+        ExpectedCacheKey::Render(key)
+    })
+}
+
 fn expected_keys_for_recipe(
     m: &PsoManifest,
     entry: &PsoManifestEntry,
@@ -1260,6 +1299,7 @@ fn expected_keys_for_recipe(
             let key = super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
+        PsoRecipe::OpenGl { state } => Ok(vec![expected_opengl_key(state, |h| m.read_blob(h))?]),
         PsoRecipe::Raytracing { state } => {
             let key = ray_link::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Compute(key)])
@@ -1702,6 +1742,12 @@ fn replay_one_recipe(
 ) -> Result<(), String> {
     match &entry.recipe {
         PsoRecipe::Sm13 { state } => super::sm13::replay(cache, state, entry.key, |h| m.read_blob(h)),
+        PsoRecipe::OpenGl { state } => {
+            let pipe = ShaderPipeline::opengl_global().map_err(|e| e.to_string())?;
+            let shaders = state.compile(pipe, |h| m.read_blob(h))?;
+            let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+            super::opengl::Program::link_prepared(cache, state, &stages).map(|_| ())
+        }
         PsoRecipe::Raytracing { state } => ray_link::replay(cache, state, entry.key, |h| m.read_blob(h)),
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             load_rs(m, *rs_hash)
