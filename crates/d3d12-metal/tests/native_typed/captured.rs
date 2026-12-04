@@ -88,9 +88,35 @@ fn sort_records(data: &mut [u8], interval: &str) {
     window.copy_from_slice(records.as_flattened());
 }
 
-// The caller has inspected this particular program and supplied inputs for
-// one group. Keep these dispatches separate from the bulk compile survey.
+// Only explicitly inspected cases have a known grid and suitable buffers.
+// Keep the original one-group convention when there is no grid file.
+fn parse_groups(text: &str) -> Option<[u32; 3]> {
+    let mut fields = text.split_whitespace();
+    let mut groups = [0; 3];
+    for n in &mut groups {
+        *n = fields
+            .next()?
+            .parse()
+            .ok()
+            .filter(|v| (1..=65535).contains(v))?;
+    }
+    fields.next().is_none().then_some(groups)
+}
+
+#[test]
+fn explicit_dispatch_dimensions() {
+    assert_eq!(parse_groups("2 3\t65535\n"), Some([2, 3, 65535]));
+    for bad in ["", "2 2", "1 1 1 1", "0 1 1", "1 65536 1", "1 1 x"] {
+        assert_eq!(parse_groups(bad), None);
+    }
+}
+
 pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
+    let [x, y, z] = match fs::read_to_string(dir.join("groups.txt")) {
+        Ok(s) => parse_groups(&s).expect("groups.txt requires three counts in 1..=65535"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => [1; 3],
+        Err(e) => panic!("reading groups.txt in {}: {e}", dir.display()),
+    };
     let read = |file: &str| fs::read(dir.join(file)).unwrap();
     let dxil = read("shader.dxil");
     let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&read("root.bin")).unwrap());
@@ -237,7 +263,7 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
     let unordered = dir.join("unordered.txt");
     assert!(!unordered.exists() || inputs.contains("records.bin"));
     descriptor::bump_desc_heap_gen();
-    list.dispatch(1, 1, 1).unwrap();
+    list.dispatch(x, y, z).unwrap();
     list.close().unwrap();
     q.submit(&[&list.cb]);
     q.wait_idle();

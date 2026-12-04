@@ -12,11 +12,8 @@ pub(super) fn portable_blend(
     rtvs: &[u32],
     samples: u32,
 ) -> Result<BlendState, NativeGraphicsError> {
-    super::super::resolve_render_targets_and_blend_with(desc, rtvs, samples, true, |n| {
-        n.is_power_of_two() && n <= 32
-    })
-    .map(|(blend, _, _)| blend)
-    .map_err(NativeGraphicsError::Invalid)
+    crate::metal::pipeline::portable_blend_state(desc, rtvs, samples)
+        .map_err(NativeGraphicsError::Invalid)
 }
 
 /// Validate the optional original fragment stage and portable output state without

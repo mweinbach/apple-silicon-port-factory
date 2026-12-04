@@ -1750,7 +1750,7 @@ mod tests {
         )
         .unwrap();
         l.close().unwrap();
-        let _ = q.execute_command_lists(&mut [&mut l]);
+        q.try_execute_command_lists(&mut [&mut l]).expect("mesh ICB submission");
         q.wait_idle();
 
         let px0 = unsafe {

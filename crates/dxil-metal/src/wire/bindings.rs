@@ -16,6 +16,7 @@ const DXBC_V1: u8 = 2;
 const DXIL_V2: u8 = 3;
 // Readers that cannot enforce depth/sampler constraints must reject these entries.
 const DXIL_V3: u8 = 4;
+const SM13_V1: u8 = 13;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -67,6 +68,10 @@ fn decode_location(tag: u8, offset: u32, index: u32) -> Result<L, Error> {
 
 pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
     match bindings {
+        NativeBindings::Sm13(meta) => {
+            w.u8(SM13_V1);
+            crate::native_sm13::encode_metadata(w, meta);
+        }
         NativeBindings::Dxil(entries) => {
             w.u8(DXIL_V3).u64(entries.len() as u64);
             for e in entries {
@@ -122,6 +127,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     R::TypedBuffer(t) => (3, scalar(t)),
                     R::Texture2D(t) => (4, scalar(t)),
                     R::Texture2DArray(t) => (5, scalar(t)),
+                    R::TextureCube(t) => (7, scalar(t)),
                     R::Sampler => (6, 0),
                 };
                 w.u32(e.class as u32).u32(e.register).u8(kind).u32(param);
@@ -251,6 +257,7 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
         (3, n) => R::TypedBuffer(read_scalar(n)?),
         (4, n) => R::Texture2D(read_scalar(n)?),
         (5, n) => R::Texture2DArray(read_scalar(n)?),
+        (7, n) => R::TextureCube(read_scalar(n)?),
         (6, 0) => R::Sampler,
         _ => return Err(bad("DXBC binding kind")),
     };
@@ -271,6 +278,11 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
 
 pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<NativeBindings, Error> {
     let tag = r.u8()?;
+    if tag == SM13_V1 && producer == ShaderProducer::NativeSm13 {
+        return Ok(NativeBindings::Sm13(Box::new(
+            crate::native_sm13::decode_metadata(r)?,
+        )));
+    }
     let n = usize::try_from(r.u64()?).map_err(|_| bad("binding count"))?;
     let size = match (tag, producer) {
         (DXIL_V1, ShaderProducer::NativeDxil) => 27,

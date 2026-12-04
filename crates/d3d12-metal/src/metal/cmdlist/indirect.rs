@@ -1257,6 +1257,10 @@ impl CommandList {
             return Ok(());
         }
         let compute = l.work == Work::Dispatch;
+        #[cfg(target_os = "macos")]
+        if compute && crate::metal::dispatch_snapshot::armed() {
+            crate::metal::dispatch_snapshot::note_indirect();
+        }
         stats::inc(&stats::c::ei_calls);
         stats::add(&stats::c::ei_max_count, max_count as u64);
         // Validate the work state before encoding anything.
@@ -1286,6 +1290,15 @@ impl CommandList {
             p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
         }) {
             return self.execute_indirect_geometry(l, max_count, args, count);
+        }
+        if compute {
+            if let Some(written) = &mut self.compute_root.linear_written {
+                // The GPU patches a separate compatible image. Do not infer the
+                // next direct dispatch's bindings from the old CPU template.
+                for patch in &l.patches {
+                    written.invalidate(patch.param as usize);
+                }
+            }
         }
         let mesh = l.work == Work::DispatchMesh;
         if mesh && self.gfx.mesh.is_none() {

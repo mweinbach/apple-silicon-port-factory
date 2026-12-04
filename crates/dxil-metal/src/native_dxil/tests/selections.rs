@@ -8,6 +8,7 @@ pub(super) const TABLES: [&[u8]; 2] = [
     include_bytes!("../fixtures/tables66.dxil"),
 ];
 pub(super) const DIRECT: &[u8] = include_bytes!("../fixtures/direct66.dxil");
+pub(super) const TICKETS: &[u8] = include_bytes!("../fixtures/tickets66.dxil");
 pub(super) const ALIAS: &[u8] = include_bytes!("../fixtures/alias66.dxil");
 pub(super) const EDGE: &[u8] = include_bytes!("../fixtures/edge66.dxil");
 const PIXEL: &[u8] = include_bytes!("../fixtures/direct_pixel66.dxil");
@@ -126,6 +127,25 @@ fn both_handle_encodings_rebase_registers_and_keep_effects_separate() {
             assert_eq!(access, translate(&req).unwrap().access);
         }
     }
+}
+
+#[test]
+fn interlocked_heap_slots_require_read_write_without_a_separate_load() {
+    let t = translated(TICKETS, &direct_root()).unwrap();
+    let r = t.access.iter().find(|r| r.atomic).unwrap();
+    assert!(r.read && r.write && !r.texel_load && r.nonuniform);
+    assert_eq!(r.descriptor_range(6).unwrap(), 2..6);
+    assert!(r.descriptor_range(5).is_err());
+    assert!(r.needs_texture_read_write(&t.access));
+    assert!(t.msl.contains("texture2d<uint, access::read_write>"));
+    assert!(t.msl.contains("atomic_fetch_add"));
+
+    // An ordinary writer in the same stage cannot assume disjoint slots.
+    let mut writer = r.clone();
+    writer.read = false;
+    writer.atomic = false;
+    assert!(!writer.needs_texture_read_write(std::slice::from_ref(&writer)));
+    assert!(writer.needs_texture_read_write(&[writer.clone(), r.clone()]));
 }
 
 #[test]
@@ -390,6 +410,7 @@ fn compile_descriptor_libraries() {
             (TABLES[0], tables_root(9)),
             (TABLES[1], tables_root(u32::MAX)),
             (DIRECT, direct_root()),
+            (TICKETS, direct_root()),
             (PIXEL, direct_root()),
             (ALIAS, alias_root(u32::MAX)),
             (EDGE, edge_root(2)),
@@ -403,25 +424,39 @@ fn compile_descriptor_libraries() {
 #[test]
 #[ignore = "requires the Xcode Metal tools and an isolated cache namespace"]
 fn descriptor_requirements_survive_cache_only() {
+    replay_cache(
+        &[
+            (TABLES[0], tables_root(9)),
+            (ALIAS, alias_root(u32::MAX)),
+            (DIRECT, direct_root()),
+            (EDGE, edge_root(2)),
+        ],
+        |_| {},
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn replay_cache(
+    cases: &[(&[u8], Arc<RootSignature>)],
+    mut check: impl FnMut(&crate::CompiledShader),
+) {
     use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline};
-    let dir = std::env::temp_dir().join(format!("native-indexed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "native-indexed-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     std::fs::create_dir(&dir).unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.clone()),
         memory_limit_bytes: 1 << 20,
     };
     let opts = CompileOptions::default();
-    let cases = [
-        (TABLES[0], tables_root(9)),
-        (ALIAS, alias_root(u32::MAX)),
-        (DIRECT, direct_root()),
-        (EDGE, edge_root(2)),
-    ];
     let host =
         ShaderPipeline::with_policy(cfg.clone(), BackendKind::InProcess, CompilerPolicy::Native)
             .unwrap();
     let mut built = vec![];
-    for (dxil, rs) in &cases {
+    for (dxil, rs) in cases {
         let req = CompileRequest::new(dxil, Some(rs), &opts);
         let shader = host.compile(&req).unwrap();
         assert_eq!(
@@ -439,8 +474,9 @@ fn descriptor_requirements_survive_cache_only() {
             .compile(&CompileRequest::new(dxil, Some(rs), &opts))
             .unwrap();
         assert_eq!(loaded, expected);
+        check(&loaded);
     }
-    assert_eq!(player.stats().disk_hits, 4);
+    assert_eq!(player.stats().disk_hits, cases.len() as u64);
     assert_eq!(player.stats().compiles, 0);
     drop(player);
     std::fs::remove_dir_all(dir).unwrap();

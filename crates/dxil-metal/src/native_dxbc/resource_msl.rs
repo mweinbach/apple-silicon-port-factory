@@ -74,11 +74,16 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
                 writeln!(init, "  const bool {n}_valid = {n} && *reinterpret_cast<{space} ulong *>({n}) != 0ul;")
                     .unwrap();
             }
-            Resource::TypedBuffer(t) | Resource::Texture2D(t) | Resource::Texture2DArray(t) => {
+            Resource::TypedBuffer(t)
+            | Resource::Texture2D(t)
+            | Resource::Texture2DArray(t)
+            | Resource::TextureCube(t) => {
                 let (ty, base) = match b.resource {
                     Resource::TypedBuffer(_) => ("texture_buffer", "read"),
                     Resource::Texture2D(_) => ("texture2d", "sample"),
-                    _ => ("texture2d_array", "sample"),
+                    Resource::Texture2DArray(_) => ("texture2d_array", "sample"),
+                    Resource::TextureCube(_) => ("texturecube", "sample"),
+                    _ => unreachable!(),
                 };
                 let access = match (b.read, b.write) {
                     (true, true) => "read_write",
@@ -113,7 +118,9 @@ pub(super) fn emit(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String
     match m.resource {
         Resource::RawBuffer | Resource::StructuredBuffer { .. } => buffer(p, bindings, m, s)?,
         Resource::TypedBuffer(t) => typed(m, s, t.msl(), fence),
-        Resource::Texture2D(t) | Resource::Texture2DArray(t) => texture(m, s, t.msl(), fence),
+        Resource::Texture2D(t) | Resource::Texture2DArray(t) | Resource::TextureCube(t) => {
+            texture(m, s, t.msl(), fence)
+        }
         _ => unreachable!(),
     }
     if let Some((dst, sw)) = m.result {
@@ -232,10 +239,11 @@ fn typed(m: &Memory, s: &mut String, ty: &str, fence: bool) {
 fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
     let n = binding(m);
     let array = matches!(m.resource, Resource::Texture2DArray(_));
+    let cube = matches!(m.resource, Resource::TextureCube(_));
     let [x, y] = m.offset;
     let offset = format!("int2({x}, {y})");
     writeln!(s, "if ({n} && {n}->id != 0ul) {{\n  auto tex = {n}_view->tex;").unwrap();
-    let zero_slice = if array { ", 0u" } else { "" };
+    let zero_slice = if array || cube { ", 0u" } else { "" };
     let out_of_bounds = format!("tex.read(uint2(tex.get_width(),0u){zero_slice}, 0u)");
     // The legacy descriptor has no base-mip field. The native binding
     // contract requires the clamp in the view's mip number space.
@@ -276,7 +284,14 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
                 float(*coord)
             )
             .unwrap();
-            let slice = if array { ", min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)" } else { "" };
+            let uv = if array {
+                "uv.xy, min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)"
+            } else if cube {
+                "uv.xyz"
+            } else {
+                "uv.xy"
+            };
+            let texel_offset = if cube { String::new() } else { format!(", {offset}") };
             let bias = format!("as_type<float>(uint({sam}->meta))");
             let (extra, missing) = if let Sample::Gather(ch, _) = mode {
                 (" && min_lod < 1.0f", format!("{ty}4({out_of_bounds}.{})", lane(*ch)))
@@ -289,25 +304,28 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
                     // D3D sign extends the low six bits. Analysis proved both
                     // components fit the narrower Metal range on every path.
                     let offset = if let Some(v) = programmable {
-                        format!("(int2(({}.xy & 63u) ^ 32u) - 32)", bits(*v, false))
+                        format!(", (int2(({}.xy & 63u) ^ 32u) - 32)", bits(*v, false))
                     } else {
-                        offset
+                        texel_offset
                     };
-                    format!("gather(state, uv.xy{slice}, {offset}, component::{})", lane(*ch))
+                    format!("gather(state, {uv}{offset}, component::{})", lane(*ch))
                 }
                 Sample::Level(lod) => {
-                    format!("sample(state, uv.xy{slice}, level(max({}.x, min_lod)), {offset})", float(*lod))
+                    // D3D11 sections 7.18 and 22.4.18 apply sampler bias
+                    // even when the instruction supplies an explicit LOD.
+                    format!("sample(state, {uv}, level(max({}.x + {bias}, min_lod)){texel_offset})", float(*lod))
                 }
                 Sample::Implicit | Sample::Bias(_) | Sample::Grad(..) => {
                     let lod = match mode {
                         Sample::Implicit => format!("bias({bias})"),
                         Sample::Bias(v) => format!("bias({bias} + {}.x)", float(*v)),
                         Sample::Grad(dx, dy) => {
-                            format!("gradient2d({}.xy * exp2({bias}), {}.xy * exp2({bias}))", float(*dx), float(*dy))
+                            let (grad, sw) = if cube { ("gradientcube", "xyz") } else { ("gradient2d", "xy") };
+                            format!("{grad}({}.{sw} * exp2({bias}), {}.{sw} * exp2({bias}))", float(*dx), float(*dy))
                         }
                         _ => unreachable!(),
                     };
-                    format!("sample(state, uv.xy{slice}, {lod}, min_lod_clamp(min_lod), {offset})")
+                    format!("sample(state, {uv}, {lod}, min_lod_clamp(min_lod){texel_offset})")
                 }
             };
             writeln!(

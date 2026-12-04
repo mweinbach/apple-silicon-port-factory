@@ -120,22 +120,11 @@ impl ShaderPipeline {
                         let checks = stages
                             .iter()
                             .map(|s| translate_for_dispatch(&s.native()).map(drop));
-                        let mut decline = None;
-                        for check in std::iter::once((*layout).clone()).chain(checks) {
-                            match check {
-                                Ok(()) => (),
-                                Err(Error::Unsupported(reason)) if approved.is_none() => {
-                                    decline.get_or_insert(reason);
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                        if let Some(reason) = decline {
-                            log::info!(target: "shaders", "linked recipe {recipe:032x} uses MSC: {reason}");
-                            Ok(Route::Reference)
-                        } else {
-                            Ok(Route::Native)
-                        }
+                        choose_group(
+                            recipe,
+                            approved,
+                            std::iter::once((*layout).clone()).chain(checks),
+                        )
                     });
                     stages.try_map(|_, s| {
                         self.compile_variant(&s.reference, s.native_options, Some(group), || {

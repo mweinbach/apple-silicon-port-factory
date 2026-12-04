@@ -416,11 +416,7 @@ pub(super) fn analyze(p: &mut Program, optimize: bool) -> Result<Translation> {
     }
     Ok(Translation {
         version: p.version,
-        entry_point: if p.version.vertex() {
-            "sm13_vertex"
-        } else {
-            "sm13_pixel"
-        },
+        entry_point: p.version.entry_point(),
         msl: String::new(),
         inputs,
         outputs: outputs.into_iter().map(|(r, m)| p.io(r, m)).collect(),

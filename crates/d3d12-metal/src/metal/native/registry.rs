@@ -29,6 +29,12 @@ use std::{
 // Cache-only players may inherit the compiler from their sealed namespace.
 // Do not initialize ShaderPipeline (and potentially a converter) to track resources.
 pub(in crate::metal) fn enabled() -> bool {
+    // A private offline candidate can run alongside an MSC reference in
+    // the same process. Its resources live entirely on the replay scope.
+    #[cfg(target_os = "macos")]
+    if crate::metal::dispatch_snapshot::registering_native_replay() {
+        return true;
+    }
     static REQUESTED: OnceLock<bool> = OnceLock::new();
     *REQUESTED.get_or_init(|| {
         CompilerPolicy::from_env().is_ok_and(|p| p != CompilerPolicy::Msc)

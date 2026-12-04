@@ -1,143 +1,151 @@
-//! SM1–3 has a stage-local register file and independent texture/sampler slots.
-//! Preserve that ABI in native metadata, without inventing a D3D12 root.
+//! Original SM1–3 functions use stage-local registers and no D3D12 root.
+//! Share the request key and recorded metadata with prewarm and the renderer.
 
 use super::*;
-use crate::{native_sm13 as sm, ResourceLocation, ResourceType};
-
-fn io(items: &[sm::Io]) -> String {
-    items
-        .iter()
-        .map(|i| {
-            let semantic = i.semantic.map_or_else(
-                || "null".to_owned(),
-                |s| format!(r#"{{"usage":{},"index":{}}}"#, s.usage, s.index),
-            );
-            format!(
-                r#"{{"register":"{:?}","mask":{},"semantic":{semantic}}}"#,
-                i.register, i.mask
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn reflect(t: &sm::Translation, stage_key: u128, optimize: bool) -> ShaderReflection {
-    let b = &t.bindings;
-    let mut resources = Vec::new();
-    let mut slot = |resource_type, slot, size_bytes, name| {
-        resources.push(ResourceLocation {
-            resource_type,
-            space: 0,
-            slot,
-            top_level_offset: u32::MAX,
-            size_bytes,
-            name,
-        })
-    };
-    if b.constant_bytes() != 0 {
-        slot(
-            ResourceType::Cbv,
-            sm::CONSTANT_BUFFER as u32,
-            b.constant_bytes() as u64,
-            "constants".into(),
-        );
-    }
-    let mut samplers = Vec::new();
-    for s in &b.samplers {
-        let n = u32::from(s.register);
-        slot(ResourceType::Srv, n, 0, format!("texture{n}"));
-        slot(ResourceType::Sampler, n, 0, format!("sampler{n}"));
-        samplers.push(format!(
-            r#"{{"register":{n},"texture":{n},"sampler":{n},"dimension":"{:?}"}}"#,
-            s.dimension
-        ));
-    }
-    // Only closed enums, booleans and numeric fields are interpolated here.
-    let json = format!(
-        concat!(
-            r#"{{"binding_abi":"sm13-v{}","stage_key":"{:032x}","profile":"{}","constant_buffer":{},"constant_bytes":{},"first_vertex_buffer":{},"#,
-            r#""floats":{:?},"ints":{:?},"bools":{:?},"relative_floats":{},"samplers":[{}],"inputs":[{}],"outputs":[{}],"#,
-            r#""discards":{},"uses_derivatives":{},"optimize":{},"instructions":{},"eliminated_words":{:?}}}"#
-        ),
-        sm::ABI_VERSION,
-        stage_key,
-        t.version,
-        sm::CONSTANT_BUFFER,
-        b.constant_bytes(),
-        sm::FIRST_VERTEX_BUFFER,
-        b.floats,
-        b.ints,
-        b.bools,
-        b.relative_floats,
-        samplers.join(","),
-        io(&t.inputs),
-        io(&t.outputs),
-        t.discards,
-        t.uses_derivatives,
-        optimize,
-        t.instructions,
-        t.eliminated,
-    );
-    ShaderReflection {
-        stage: t.version.stage,
-        function_name: t.entry_point.into(),
-        resources,
-        needs_function_constants: false,
-        function_constants: vec![],
-        info: StageInfo::None,
-        json,
-    }
-}
+use crate::{native::NativeBindings, native_sm13 as sm, CacheConfig, CompilerPolicy};
 
 pub(super) fn process(
     bytes: &[u8],
     opts: &OfflineOptions<'_>,
+    supplied: Option<&ShaderPipeline>,
     target: Option<MetalTarget>,
+    read_only: bool,
 ) -> Result<OfflineShader, Error> {
-    let t = sm::translate_with_options(bytes, opts.shader.optimize).map_err(|e| match e.kind {
-        sm::ErrorKind::Invalid => invalid(e.to_string()),
-        sm::ErrorKind::Unsupported => Error::Unsupported(e.to_string()),
-    })?;
-    check_selection(&opts.shader, t.entry_point, t.version.stage)?;
-    let stage_key = t.stage_key(bytes);
-    let reflection = reflect(&t, stage_key, opts.shader.optimize);
-    let target = match target {
-        Some(t) => t,
-        None => native::native_target()?,
+    let stage = sm::detect(bytes)
+        .ok_or_else(|| invalid("missing SM1–3 version"))?
+        .stage;
+    if let Some(expected) = opts.shader.stage {
+        if expected != stage {
+            return Err(Error::StageMismatch {
+                expected,
+                actual: stage,
+            });
+        }
+    }
+    let policy = match supplied {
+        Some(p) => p.policy(),
+        None if std::env::var_os("PORT_SHADER_COMPILER").is_some() => CompilerPolicy::from_env()?,
+        None => CompilerPolicy::Native,
     };
-    let producer = ShaderProducer::NativeSm13;
+    if policy == CompilerPolicy::Msc {
+        return Err(Error::Unsupported(
+            "SM1–3 uses the native compiler. Select --compiler native".into(),
+        ));
+    }
+    let optimize = opts.shader.optimize;
+    let target = match target {
+        None if !read_only => Some(native::native_target()?),
+        other => other,
+    };
+    // Give the original token diagnostic even when Metal tools are missing.
+    // A cache-only lookup reads the version and hashes the original bytes.
+    let translation = if read_only {
+        None
+    } else {
+        let t = sm::translate_with_options(bytes, optimize).map_err(|e| match e.kind {
+            sm::ErrorKind::Invalid => invalid(e.to_string()),
+            sm::ErrorKind::Unsupported => Error::Unsupported(e.to_string()),
+        })?;
+        check_selection(&opts.shader, t.entry_point, stage)?;
+        Some(t)
+    };
+    let mut details = DirectDetails {
+        policy,
+        backend: None,
+        namespace: None,
+        min_gpu_family: None,
+        root_origin: "not-applicable",
+        root: None,
+        overrides_embedded: false,
+        bindings: None,
+        fallback: None,
+    };
     let (action, product, toolchain) = if opts.msl_only {
+        let t = translation
+            .as_ref()
+            .ok_or_else(|| invalid("cache-only mode cannot translate SM1–3"))?;
+        let meta = t.metadata(bytes, optimize);
+        let reflection = meta.reflection();
+        details.bindings = Some(NativeBindings::Sm13(Box::new(meta)));
         (
             OfflineAction::Translate,
             ShaderProduct::Source {
-                producer,
+                producer: ShaderProducer::NativeSm13,
                 reflection,
             },
             None,
         )
     } else {
-        let tools = MetalToolchain::discover(target)?;
-        let key = KeyHasher::new("port-factory/sm13-library/v1")
-            .bytes(env!("PORT_SHADER_BUILD").as_bytes())
-            .u128(stage_key)
-            .bytes(reflection.json.as_bytes())
-            .u128(tools.key(&t.msl))
-            .finish();
-        let lib = library(producer, reflection, tools.compile(&t.msl)?, key);
-        (
-            OfflineAction::Compile,
-            ShaderProduct::Library(lib),
-            Some(tools.identity().to_owned()),
-        )
+        let (action, lib) = if !read_only && target != Some(native::native_target()?) {
+            // A Rust caller can select a one-off SDK without mutating process
+            // settings. Never use it to populate a different pipeline's cache.
+            if supplied.is_some()
+                || policy != CompilerPolicy::Native
+                || BackendKind::from_env() == Some(BackendKind::Helper)
+            {
+                return Err(invalid(
+                    "SM1–3 pipeline target differs from PORT_SHADER_TARGET",
+                ));
+            }
+            let tools = MetalToolchain::discover(target.expect("build target"))?;
+            (
+                OfflineAction::Compile,
+                sm::compile_offline(bytes, optimize, &tools)?,
+            )
+        } else {
+            let opened;
+            let pipe = if let Some(p) = supplied {
+                p
+            } else {
+                let config = CacheConfig::from_env();
+                opened = if read_only {
+                    // Allow the sealed namespace to identify a mixed build.
+                    ShaderPipeline::with_backend(config, BackendKind::CacheOnly)?
+                } else {
+                    let kind = BackendKind::from_env().unwrap_or(BackendKind::InProcess);
+                    ShaderPipeline::with_policy(config, kind, policy)?
+                };
+                &opened
+            };
+            details.policy = pipe.policy();
+            details.backend = Some(pipe.backend());
+            let compile = || pipe.compile_sm13(bytes, stage, optimize);
+            let lib = if read_only {
+                cache::run_cache_only(compile)?
+            } else {
+                compile()?
+            };
+            (
+                pipeline_action(pipe, supplied.is_some(), read_only),
+                (*lib).clone(),
+            )
+        };
+        check_selection(&opts.shader, &lib.function_name, lib.stage)?;
+        let meta = lib.sm13_metadata()?;
+        if translation
+            .as_ref()
+            .is_some_and(|t| t.stage_key(bytes) != meta.stage_key)
+        {
+            return Err(invalid(
+                "SM1–3 translation disagrees with the pipeline artifact",
+            ));
+        }
+        let build = meta
+            .build
+            .as_ref()
+            .ok_or_else(|| invalid("missing SM1–3 build identity"))?;
+        details.namespace = Some(build.namespace.clone());
+        let toolchain = Some(build.toolchain.clone());
+        (action, ShaderProduct::Library(lib), toolchain)
     };
     Ok(OfflineShader {
         source_format: Format::D3dTokensSm1_3,
         source_entry: None,
         action,
         product,
-        msl_source: Some(t.msl),
-        direct: None,
+        msl_source: translation.map(|t| t.msl),
+        direct: Some(details),
         toolchain,
-        requested_target: Some(target),
+        requested_target: target,
     })
 }

@@ -58,6 +58,50 @@ fn bytes(w: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn portable_metadata_keeps_each_register_file_without_source() {
+    use crate::wire::{Reader, Writer};
+    for fixture in [VS1, PS1, PAIRED, VS2, SINCOS, PS2, VS3, PS3] {
+        let bytes = bytes(fixture);
+        for optimize in [false, true] {
+            let mut t = translate_with_options(&bytes, optimize).unwrap();
+            let meta = t.metadata(&bytes, optimize);
+            assert_eq!(meta.stage_key, t.stage_key(&bytes));
+            t.msl.clear();
+            assert_eq!(meta.translation, t);
+            let mut w = Writer::default();
+            encode_metadata(&mut w, &meta);
+            let decode = |b: &[u8]| decode_metadata(&mut Reader::new(b));
+            assert_eq!(decode(&w.buf).unwrap(), meta);
+            for n in 0..w.buf.len() {
+                assert!(decode(&w.buf[..n]).is_err());
+            }
+            w.buf.push(0);
+            assert!(decode(&w.buf).is_err());
+            w.buf.pop();
+            w.buf[1] ^= 1;
+            assert!(decode(&w.buf).is_err(), "stale ABI");
+        }
+    }
+}
+
+#[test]
+fn portable_key_separates_requests_even_when_the_msl_matches() {
+    let input = bytes(VS1);
+    let key = artifact_key("a", &input, ShaderStage::Vertex, true);
+    assert_ne!(key, artifact_key("b", &input, ShaderStage::Vertex, true));
+    assert_ne!(key, artifact_key("a", &input, ShaderStage::Fragment, true));
+    assert_ne!(key, artifact_key("a", &input, ShaderStage::Vertex, false));
+    let mut commented = VS1.to_vec();
+    commented.insert(commented.len() - 1, 0xfffe);
+    let commented = bytes(&commented);
+    assert_eq!(
+        translate(&input).unwrap().msl,
+        translate(&commented).unwrap().msl
+    );
+    assert_ne!(key, artifact_key("a", &commented, ShaderStage::Vertex, true));
+}
+
+#[test]
 fn frame_only_at_instruction_boundaries() {
     for fixture in [VS1, PS1, PAIRED, VS2, SINCOS, PS2, VS3, PS3] {
         let mut w = vec![fixture[0], 0x0003fffe, 0x42415443, END, 0xffffffff];

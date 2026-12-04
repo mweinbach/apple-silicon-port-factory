@@ -9,6 +9,10 @@ const ORIGINAL: &[u8] = include_bytes!("../../../../d3d12-metal/tests/fixtures/r
 const STATE: &[u8] =
     include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil");
 
+const TABLE: &[u8] =
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_table.cs.dxil");
+const HEAP: &[u8] = include_bytes!("../../../../d3d12-metal/tests/fixtures/rayquery_heap.cs.dxil");
+
 fn import(bytes: &[u8]) -> Shader {
     let c = dxbc::Container::parse(bytes).unwrap();
     let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
@@ -260,28 +264,76 @@ fn reject_malformed_scene_annotation_and_transform_indices() {
     }
 
     for (basic, detail) in [(11, 0), (16 | 0x100, 0), (16, 1)] {
-        let err = reject(STATE, |ir| {
-            let scene = call(ir, 179).args[1];
-            let properties = ir
-                .blocks
-                .iter()
-                .flat_map(|b| &b.code)
-                .find(|i| i.result == Some(scene))
-                .unwrap()
-                .args[1];
-            let n = ir.values.len();
-            for word in [basic, detail] {
-                ir.values.push(Value {
-                    ty: UINT,
-                    data: Data::Bits(word),
-                });
-            }
-            ir.values[properties].data = Data::Aggregate(vec![n, n + 1]);
-        });
+        let err = reject(STATE, |ir| change_scene_annotation(ir, basic, detail));
         assert!(
             matches!(err, Error::Invalid(s) if s.contains("annotation") && s.contains("disagrees"))
         );
     }
+}
+
+fn change_scene_annotation(ir: &mut Shader, basic: u32, detail: u32) {
+    let scene = call(ir, 179).args[1];
+    let properties = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| i.result == Some(scene))
+        .unwrap()
+        .args[1];
+    let n = ir.values.len();
+    for word in [basic, detail] {
+        ir.values.push(Value {
+            ty: UINT,
+            data: Data::Bits(word.into()),
+        });
+    }
+    ir.values[properties].data = Data::Aggregate(vec![n, n + 1]);
+}
+
+#[test]
+fn indexed_scene_contracts_use_checked_absolute_selectors() {
+    for (bytes, space, register, binding) in [
+        (
+            TABLE,
+            2,
+            3,
+            Binding::Table {
+                offset: 8,
+                index: 2,
+            },
+        ),
+        (HEAP, u32::MAX, u32::MAX, Binding::Heap { index: 5 }),
+    ] {
+        let t = translated(bytes).unwrap();
+        let r = t
+            .access
+            .iter()
+            .find(|r| r.kind == ResourceKind::AccelerationStructure)
+            .unwrap();
+        assert_eq!((r.space, r.register, r.binding), (space, register, binding));
+        assert_eq!(r.count, Some(3));
+        assert!(r.nonuniform && r.index_value.is_some() && r.read && !r.write);
+        r.check_descriptor(&Slot::NULL).unwrap();
+        r.check_descriptor(&Slot::buffer(0x1000, 0)).unwrap();
+        assert!(r.check_descriptor(&Slot::buffer(0x1000, 32)).is_err());
+    }
+}
+
+#[test]
+fn direct_scene_requires_exact_srv_annotation_and_tier_evidence() {
+    for (basic, detail) in [(16 | 0x1000, 0), (16 | 0x100, 0), (16, 1), (11, 0)] {
+        let err = reject(HEAP, |ir| change_scene_annotation(ir, basic, detail));
+        assert!(matches!(err, Error::Invalid(s) if s.contains("acceleration structure")));
+    }
+    let c = dxbc::Container::parse(HEAP).unwrap();
+    let p = c.program().unwrap();
+    let mut ir = import(HEAP);
+    assert!(!super::has_scene(&ir));
+    let err = super::check_profile(&ir, p, &c, 1 << 30).unwrap_err();
+    assert!(matches!(err, Error::Invalid(s) if s.contains("shader flag")));
+    ir.blocks.clear();
+    let err = super::check_profile(&ir, p, &c, (1 << 30) | (1 << 25)).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(s) if s.contains("without")));
 }
 
 #[test]
