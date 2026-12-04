@@ -1,6 +1,7 @@
 // Project-owned fixtures. For each entry below run
 // dxc -T <stage>_6_6 -E <entry> -Qstrip_debug -Qstrip_reflect -Fo <entry>.dxil geometry.hlsl
-// VS, Values, HeapValues and HeapWrite use vs. Color, PrimitiveColor and Readback use ps.
+// VS, Values, HeapValues, HeapWrite and Pull use vs.
+// Color, PrimitiveColor, Readback, Bits and RoutedColor use ps.
 // All other entries use gs.
 struct Link {
     float4 p : SV_Position;
@@ -175,4 +176,82 @@ void Ordered(triangleadj Link v[6], uint primitive : SV_PrimitiveID,
         o.data = uint4(1 + v[i].tag, 1 + i, 1 + primitive, 255);
         s.Append(o);
     }
+}
+
+// Copy every register through integer pixels so format conversion, default
+// components and draw-local IDs can be checked without color quantization.
+struct Registers {
+    nointerpolation uint4 normalized : DATA0;
+    nointerpolation uint4 integers : DATA1;
+    nointerpolation uint4 stepped : DATA2;
+    nointerpolation uint4 fixedSlot : DATA3;
+    nointerpolation uint2 ids : IDS;
+};
+
+Registers Pull(float4 normalized : NORMAL, int4 integers : VALUE,
+               float4 stepped : STEP, uint4 fixedSlot : PIN,
+               uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
+    Registers v;
+    v.normalized = asuint(normalized);
+    v.integers = asuint(integers);
+    v.stepped = asuint(stepped);
+    v.fixedSlot = fixedSlot;
+    v.ids = uint2(vertex, instance);
+    return v;
+}
+
+[maxvertexcount(5)]
+void Dump(point Registers v[1], uint primitive : SV_PrimitiveID, inout PointStream<Raster> s) {
+    Raster o;
+    float y = (4 * v[0].ids.y + primitive + 0.5) / 16.0 - 1.0;
+    o.p = float4(0.5 / 16.0 - 1.0, y, 0.5, 1);
+    o.data = v[0].normalized;
+    s.Append(o);
+    o.p.x += 1.0 / 16.0;
+    o.data = v[0].integers;
+    s.Append(o);
+    o.p.x += 1.0 / 16.0;
+    o.data = v[0].stepped;
+    s.Append(o);
+    o.p.x += 1.0 / 16.0;
+    o.data = v[0].fixedSlot;
+    s.Append(o);
+    o.p.x += 1.0 / 16.0;
+    o.data = uint4(v[0].ids, primitive, 0x13579bdf);
+    s.Append(o);
+}
+
+uint4 Bits(Raster i) : SV_Target {
+    return i.data;
+}
+
+struct Routed {
+    float4 p : SV_Position;
+    nointerpolation uint tag : TAG;
+    nointerpolation uint layer : SV_RenderTargetArrayIndex;
+    nointerpolation uint viewport : SV_ViewportArrayIndex;
+};
+
+// The two triangles have opposite layer and viewport destinations. The last
+// vertex of each triangle carries the wrong destination on purpose.
+[maxvertexcount(4)]
+void Route(point Link v[1], inout TriangleStream<Routed> s) {
+    [unroll] for (uint i = 0; i < 4; ++i) {
+        Routed o;
+        o.p = float4(i < 2 ? -0.75 : 0.25, (i & 1) ? -0.5 : -0.875, 0.5, 1);
+        o.tag = v[0].tag + i;
+        o.layer = (i == 1 || i == 2) ? 1 : 0;
+        o.viewport = 1 - o.layer;
+        if (salt == 1) {
+            o.layer += 5;
+            o.viewport += 20;
+        } else if (salt == 2 && o.layer == 0) {
+            o.viewport = 2;
+        }
+        s.Append(o);
+    }
+}
+
+float4 RoutedColor(Routed i, bool front : SV_IsFrontFace) : SV_Target {
+    return float4(i.tag, 1 + i.layer, 1 + i.viewport, front ? 255 : 127) / 255.0;
 }

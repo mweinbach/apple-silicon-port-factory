@@ -67,7 +67,9 @@ General D3D closed-list replay would require re-encoding the whole command strea
   texture SRVs respect `DENY_SHADER_RESOURCE`. Hardware texture buffers can
   have an exact physical width even when the
   auxiliary 32-bit byte count saturates. A shorter encoded raw or software
-  range cannot stand in for a longer requested view.
+  range cannot stand in for a longer requested view. Raw and structured
+  pointer loads cannot apply a component remap. These views require the
+  identity mapping, including the legacy zero spelling.
 * The 24 bytes omit some creation facts. Use the renderer's view constructors.
   Byte copies retain their meaning. Conflicting interpretations of identical
   bytes within a class are rejected conservatively for that live allocation.
@@ -96,6 +98,8 @@ General D3D closed-list replay would require re-encoding the whole command strea
   with other proved atomic word accesses. The runtime uses the compiler's
   per-stage predicate on the final slot to distinguish those from ordinary
   device pointers and texture-buffer IDs. Conflicting overlapping paths fail.
+  This includes ordinary SRV or CBV ranges overlapping a raw or structured
+  UAV write in the same operation.
   A root raw or structured address can reach its entire remaining allocation
   for this overlap check.
 * In a native-capable process, eligible single-sample R32 integer UAV textures

@@ -190,6 +190,10 @@ fn copy_texture(l: &mut CommandList, t: &Resource, fill: impl FnOnce(&mut [u8], 
 /// The input texture and guard bytes arrive via earlier GPU copies. A later
 /// copy overwrites the selected output, ruling out end-of-list snapshots.
 pub fn record(case: &str) -> Result<(), String> {
+    record_with_trigger(case, || {})
+}
+
+pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(), String> {
     if case == "words" {
         return atomic_words::record();
     }
@@ -323,11 +327,7 @@ pub fn record(case: &str) -> Result<(), String> {
     l.barrier();
     l.dispatch(0, 1, 1).unwrap();
     l.dispatch(groups, 1, 1).unwrap();
-    if case == "views" {
-        // Only the next dispatch has the expected constants. All the view
-        // descriptions were registered before the trigger appeared.
-        std::fs::write(std::env::var_os("PORT_D3D12_DISPATCH_TRIGGER").unwrap(), b"").unwrap();
-    }
+    after_first();
     l.barrier();
     l.copy_buffer(&out, 0, &init, 0, n as u64).unwrap();
     if view_test {

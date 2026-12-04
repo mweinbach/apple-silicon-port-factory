@@ -7,8 +7,8 @@ pub use resources::{Resources, Texture};
 
 use super::{device, pipeline, Device};
 use dxil_metal::{
-    hash::KeyHasher,
-    pso_cache::{ComputePipeline, PipelineCache, RenderPipeline},
+    hash::{hash128, KeyHasher},
+    pso_cache::{self, ComputePipeline, Library, PipelineCache, RenderPipeline},
     pso_manifest::OpenGlRecipe,
     spirv_metal::opengl as gl,
     CompiledShader,
@@ -44,36 +44,68 @@ fn size([x, y, z]: [u32; 3]) -> MTLSize {
     }
 }
 
-/// All static state is fixed by this ABI and the compiled stages. Attribute
-/// formats come from the vertex stage. Every draw packs them into one stream.
+/// All static state is fixed by this ABI and the compiled stages. Also bind
+/// the archive to the supplied library bytes, including for offline callers
+/// which can supply a new library for an existing source request.
 pub fn pipeline_key(stages: &[&CompiledShader]) -> u128 {
-    let mut key = KeyHasher::new("opengl-rgba8-triangles-packed-float4/v1");
+    let mut key = KeyHasher::new("opengl-rgba8-triangles-packed-float4/v2");
     for s in stages {
-        key.u32(s.stage.to_raw()).u128(s.key);
+        key.u32(s.stage.to_raw())
+            .u128(s.key)
+            .u128(hash128(&s.metallib))
+            .bytes(s.function_name.as_bytes());
     }
     key.finish()
+}
+
+// The global library map is keyed by source request alone. Load the exact
+// bytes supplied to this link, retaining the kit's file-backed export route.
+fn exact_library(shader: &CompiledShader) -> Result<Library> {
+    let d = gpu()?;
+    objc2::rc::autoreleasepool(|_| {
+        if let Some(lib) = pso_cache::export_library(&d.dev, shader).map_err(|e| e.to_string())? {
+            return Ok(lib);
+        }
+        let data = dispatch2::DispatchData::from_bytes(&shader.metallib);
+        d.dev
+            .newLibraryWithData_error(&data)
+            .map_err(|e| format!("OpenGL library: {e}"))
+    })
 }
 
 impl Program {
     /// Sealed guest links require a prewarmed device archive. Explicit
     /// prewarming uses link_prepared to prepare it from portable libraries.
     pub fn link(stages: &[&CompiledShader]) -> Result<Self> {
+        // Report source and interface errors before opening a device, even
+        // during sealed playback where only a cold archive calls for prewarm.
+        let interfaces = stages
+            .iter()
+            .map(|s| gl::validate_artifact(s).map(|m| (s.stage, m)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let layout = gl::link_metadata(&interfaces).map_err(|e| e.to_string())?;
         let cache = pipeline::pso_cache()?;
+        let link = || Self::link_validated(cache, stages, layout);
         if dxil_metal::cache::source_compilation_disabled() {
-            dxil_metal::pso_cache::run_archive_only(|| Self::link_in_cache(cache, stages)).map_err(
-                |e| {
-                    format!(
-                        "OpenGL archive-only link failed. \
+            pso_cache::run_archive_only(link).map_err(|e| {
+                format!(
+                    "OpenGL archive-only link failed. \
                          Prewarm this program on the destination device. {e}"
-                    )
-                },
-            )
+                )
+            })
         } else {
-            Self::link_in_cache(cache, stages)
+            link()
         }
     }
 
     pub fn link_guest(sources: &[(&CompiledShader, &str)]) -> Result<Self> {
+        for &(s, source) in sources {
+            let metadata = gl::metadata(s).map_err(|e| e.to_string())?;
+            if metadata.original_hash != hash128(source.as_bytes()) {
+                return Err("OpenGL guest source differs from the compiled stage".into());
+            }
+        }
         let stages = sources.iter().map(|(s, _)| *s).collect::<Vec<_>>();
         let program = Self::link(&stages)?;
         if !dxil_metal::cache::source_compilation_disabled() {
@@ -95,16 +127,6 @@ impl Program {
         stages: &[&CompiledShader],
     ) -> Result<Self> {
         let layout = state.validate_prepared(stages)?;
-        Self::link_validated(cache, stages, layout)
-    }
-
-    fn link_in_cache(cache: &PipelineCache, stages: &[&CompiledShader]) -> Result<Self> {
-        let interfaces = stages
-            .iter()
-            .map(|s| gl::validate_artifact(s).map(|m| (s.stage, m)))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let layout = gl::link_metadata(&interfaces).map_err(|e| e.to_string())?;
         Self::link_validated(cache, stages, layout)
     }
 
@@ -137,11 +159,7 @@ impl Program {
                     return Err("OpenGL local size exceeds the device dimensions".into());
                 }
                 let pso = cache
-                    .compute_pipeline_from_function(
-                        key,
-                        &*pipeline::library(cs)?,
-                        &cs.function_name,
-                    )
+                    .compute_pipeline_from_function(key, &*exact_library(cs)?, &cs.function_name)
                     .map_err(|e| e.to_string())?;
                 let dynamic: usize = m.threadgroup.iter().map(|&(_, n)| n as usize).sum();
                 if total as usize > pso.maxTotalThreadsPerThreadgroup()
@@ -158,13 +176,15 @@ impl Program {
             [vs, fs] => {
                 let vertex = meta(vs)?;
                 let fragment = meta(fs)?;
+                let vertex_lib = exact_library(vs)?;
+                let fragment_lib = exact_library(fs)?;
                 let desc = MTL4RenderPipelineDescriptor::new();
                 desc.setVertexFunctionDescriptor(Some(&pipeline::function_descriptor(
-                    &*pipeline::library(vs)?,
+                    &vertex_lib,
                     &vs.function_name,
                 )));
                 desc.setFragmentFunctionDescriptor(Some(&pipeline::function_descriptor(
-                    &*pipeline::library(fs)?,
+                    &fragment_lib,
                     &fs.function_name,
                 )));
                 desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);

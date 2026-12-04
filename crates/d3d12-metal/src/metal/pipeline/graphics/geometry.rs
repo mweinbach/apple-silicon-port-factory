@@ -1,7 +1,9 @@
 //! A geometry group uses one ABI throughout. Both recipe coverage and live
 //! creation take this path, including original signature checks on cache hits.
 use super::*;
-use dxil_metal::native_dxil::geometry::{VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES};
+use dxil_metal::native_dxil::geometry::{
+    VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES, ROUTED_FRAGMENT_ENTRY,
+};
 use dxil_metal::{CompileRequest, LinkedStages, StageVariants};
 
 /// Own the exact stage options used by live rendering, coverage and prewarm.
@@ -25,6 +27,11 @@ impl<'a> GeometryRequests<'a> {
         blend: &BlendState,
         native: bool,
     ) -> Self {
+        let mut ps_opts = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
+        if native && d.ps.is_some_and(native::geometry::reads_array_index) {
+            ps_opts.geometry_tessellation_emulation = true;
+            ps_opts.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
+        }
         Self {
             rs,
             vs: d.vs,
@@ -42,11 +49,11 @@ impl<'a> GeometryRequests<'a> {
                 metal_function_name: native.then(|| MESH_ENTRY.into()),
                 ..Default::default()
             },
-            ps_opts: pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask),
+            ps_opts,
         }
     }
 
-    /// Pair both ABIs for a single cache decision. The pixel options are identical.
+    /// Pair both ABIs for a single cache decision, including any pixel specialization.
     pub fn variants<'b>(&'b self, native: &'b Self) -> LinkedStages<StageVariants<'b>> {
         LinkedStages {
             vertex: StageVariants {

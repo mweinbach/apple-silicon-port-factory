@@ -20,6 +20,7 @@ fn main() -> Result<(), String> {
     std::env::set_var("PORT_D3D12_DISPATCH_CAPTURE", file);
     std::env::set_var("PORT_D3D12_DISPATCH_INDEX", "1");
     std::env::remove_var("PORT_D3D12_DISPATCH_RECIPE");
+    std::env::remove_var("PORT_D3D12_DISPATCH_TRIGGER");
     let cpu = fixture::record(case);
     d3d12_replay::dispatch::wait_for_capture(std::time::Duration::from_secs(30))?;
     cpu

@@ -335,6 +335,20 @@ fn control(q: &Queue, indirect: bool) {
     q.wait_idle();
     assert_eq!(read::<12>(&out), expected(11, 22));
 
+    // A valid structured input can still overlap the final raw output.
+    // Reject the operation even though both accesses use ordinary pointers.
+    put(&heap, 4, srv(&out, 8, 1));
+    rejected(q, &list, "incompatible overlapping buffer");
+    let remapped = buffer(&[0; 4]);
+    let slot = views::srv_entry(
+        Some(&remapped),
+        Some(&desc(&[0, 1, 0x1000, 0, 1, 0, 1, 8])),
+    )
+    .unwrap();
+    put(&heap, 4, slot);
+    rejected(q, &list, "unrepresented raw or structured component mapping");
+    assert_eq!(read::<12>(&out), expected(11, 22));
+
     put(&heap, 4, slot_b);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();

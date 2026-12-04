@@ -14,9 +14,12 @@ use std::{cell::OnceCell, collections::BTreeMap};
 mod index;
 mod layout;
 mod properties;
+mod root;
 
 pub(super) use layout::{check_table, descriptor_flags, table_span, upper};
 pub(super) use properties::view_kind;
+pub(super) use root::derive;
+pub use root::RootIndex;
 
 pub(super) const SHADER_FLAGS: u64 = 3 << 30;
 pub(super) const FEATURES: u64 = 3 << 25;
@@ -317,6 +320,7 @@ pub(super) fn verify(
                         },
                         count: selection.count(),
                         index_value: selection.value,
+                        root_index: None,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
                         read: false,

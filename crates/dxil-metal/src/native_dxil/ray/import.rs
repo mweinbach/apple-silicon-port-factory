@@ -60,9 +60,6 @@ fn entry(
     if md.contains("dx.dxrPayloadAnnotations") {
         return Err(unsupported("ray payload access qualifiers"));
     }
-    if profile.minor >= 7 {
-        return Err(unsupported("ray library SM 6.7+"));
-    }
     if f.features & !0x10080c != 0 {
         return Err(unsupported(format!(
             "ray feature bits {:#x}",
