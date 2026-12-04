@@ -862,6 +862,10 @@ fn commit_cbs(
 #[inline]
 fn commit_native(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, feedback: Option<GpuFeedbackHook>) {
     let run = || {
+        #[cfg(target_os = "macos")]
+        if super::dispatch_snapshot::commit(q, cbs, kind, feedback) {
+            return;
+        }
         const STACK_CAP: usize = 32;
         if cbs.len() <= STACK_CAP {
             let mut stack: [std::mem::MaybeUninit<NonNull<MtlCommandBuffer>>; STACK_CAP] =

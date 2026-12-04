@@ -1257,18 +1257,18 @@ impl CommandList {
             return Ok(());
         }
         let compute = l.work == Work::Dispatch;
+        #[cfg(target_os = "macos")]
+        if compute && crate::metal::dispatch_snapshot::armed() {
+            crate::metal::dispatch_snapshot::note_indirect();
+        }
         stats::inc(&stats::c::ei_calls);
         stats::add(&stats::c::ei_max_count, max_count as u64);
         // Validate the work state before encoding anything.
         if matches!(l.work, Work::Draw | Work::DrawIndexed) {
-            if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())) {
-                return Err("native geometry ExecuteIndirect draws are unsupported".into());
-            }
             self.validate_native_draw(
                 l.work == Work::DrawIndexed,
                 !l.vb_offsets.is_empty() || l.ib_offset.is_some(),
             )?;
-            self.record_native_graphics(&l.patches)?;
         }
         let index = if l.work == Work::DrawIndexed && l.ib_offset.is_none() {
             let (addr, size, fmt) =
@@ -1282,13 +1282,22 @@ impl CommandList {
         } else {
             None
         };
-        let mut native_compute = false;
+        if compute && self.compute_pso.is_none() {
+            return Err("ExecuteIndirect dispatch without a compute PSO".into());
+        }
+        let native_compute = self.record_native_indirect(l, max_count, args, count)?;
+        if matches!(l.work, Work::Draw | Work::DrawIndexed) && self.gfx.pso.as_ref().is_some_and(|p| {
+            p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
+        }) {
+            return self.execute_indirect_geometry(l, max_count, args, count);
+        }
         if compute {
-            let p = self.compute_pso.as_ref().ok_or("ExecuteIndirect dispatch without a compute PSO")?;
-            native_compute = p.shader.producer.is_native();
-            if native_compute {
-                let p = p.clone();
-                self.record_native_bindings(true, &p.rs, [p.shader.as_ref()], &l.patches)?;
+            if let Some(written) = &mut self.compute_root.linear_written {
+                // The GPU patches a separate compatible image. Do not infer the
+                // next direct dispatch's bindings from the old CPU template.
+                for patch in &l.patches {
+                    written.invalidate(patch.param as usize);
+                }
             }
         }
         let mesh = l.work == Work::DispatchMesh;
@@ -2129,7 +2138,23 @@ impl CommandList {
                 0
             };
             let (args_out, _) = r.alloc(ARGS_OUT_STRIDE as usize * max_count as usize, 16)?;
-            let (grid_out, _) = r.alloc(GRID_OUT_STRIDE as usize * max_count as usize, 16)?;
+            let (grid_out, grids) = r.alloc(GRID_OUT_STRIDE as usize * max_count as usize, 16)?;
+            // The expansion kernel writes exactly three words per 16-byte
+            // record. For linked GS, prefix its (patches, instances, 1)
+            // with the batch count. Metal reads the first three words.
+            // Skipped draws keep a zero dimension. The same utility library
+            // and its precompiled cache key work for every path.
+            let grid_offset = if let Some(batches) = emu.geometry_batches() {
+                for i in 0..max_count as usize {
+                    // The allocation above covers all records and is still CPU-owned.
+                    unsafe {
+                        grids.add(i * GRID_OUT_STRIDE as usize).cast::<u32>().write_unaligned(batches);
+                    }
+                }
+                4
+            } else {
+                0
+            };
             let tout = if patches.is_empty() {
                 0
             } else {
@@ -2139,7 +2164,7 @@ impl CommandList {
                 args,
                 count: count.unwrap_or(0),
                 args_out,
-                grid_out,
+                grid_out: grid_out + grid_offset,
                 tlab_out: tout,
                 tlab_in: root,
                 pred: pred.map_or(0, |pr| pr.gpu_va),
@@ -2159,15 +2184,10 @@ impl CommandList {
             };
             tp.patches[..patches.len()].copy_from_slice(&patches);
             let kernel_params_va = r.upload(tp.bytes(), 256)?;
-            let default_info_va = r.upload(&make_draw_info(default_index).to_bytes(), 16)?;
-            let mut vb_bytes = [0u8; 31 * 16];
-            for s in 0..31usize {
-                let (addr, size, stride) =
-                    if s < self.gfx.vbs.len() { self.gfx.vbs[s] } else { (0, 0, 0) };
-                let rv = dxil_metal::runtime::RuntimeVertexBuffer { addr, length: size, stride };
-                vb_bytes[s * 16..(s + 1) * 16].copy_from_slice(&rv.to_bytes());
-            }
-            let default_vbs_va = r.upload(&vb_bytes, 16)?;
+            let ib_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
+            let info = make_draw_info(default_index);
+            let default_info_va = r.upload(emu.draw_info(info, ib_bytes, &mut [0; 32]), 16)?;
+            let default_vbs_va = r.upload(emu.vertices(&self.gfx.vbs, &mut [0; 1008]), 16)?;
             (
                 root,
                 args_out,
@@ -2300,11 +2320,13 @@ impl CommandList {
             self.rp_sync.enc_render_cache.mesh_stages_bound = true;
         }
         self.bind_table(root);
-        if root != 0 {
-            self.set_table_addr(root, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+        if emu.native_fetch.is_none() {
+            if root != 0 {
+                self.set_table_addr(root, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+            }
+            let tables = binding::tessellator_tables_va()?;
+            self.set_table_addr(tables, TESSELLATOR_TABLES_BIND_POINT as usize);
         }
-        let tess_tables_va = binding::tessellator_tables_va()?;
-        self.set_table_addr(tess_tables_va, TESSELLATOR_TABLES_BIND_POINT as usize);
         self.set_table_addr(default_info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(default_vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
         self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
@@ -2318,15 +2340,17 @@ impl CommandList {
         }
         self.note_stage_ran(ran);
         stats::add(&stats::c::ei_draws, max_count as u64);
-        unsafe {
-            e.setObjectThreadgroupMemoryLength_atIndex(15360, 0);
+        if emu.native_fetch.is_none() {
+            unsafe { e.setObjectThreadgroupMemoryLength_atIndex(15360, 0) };
         }
         for i in 0..max_count as u64 {
             if let Some((t, tstride)) = tlabs {
                 let tva = t + i * tstride;
                 unsafe {
                     self.table.setAddress_atIndex(tva, ARGUMENT_BUFFER_BIND_POINT as usize);
-                    self.table.setAddress_atIndex(tva, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+                    if emu.native_fetch.is_none() {
+                        self.table.setAddress_atIndex(tva, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+                    }
                     if p.ps_uses_rov {
                         if let Some(ft) = &self.frag_rov_table {
                             ft.setAddress_atIndex(tva, ARGUMENT_BUFFER_BIND_POINT as usize);

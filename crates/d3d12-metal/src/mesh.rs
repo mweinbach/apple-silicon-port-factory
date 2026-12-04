@@ -126,6 +126,7 @@ pub struct MeshPipeline {
     icb_desc: Option<(SendMeshIcbDesc, u128, ContributorKey)>,
     icb_pso: OnceLock<Result<Retained<MtlRenderPipeline>, String>>,
     tbuf_spec: Option<Arc<MeshTbufSpec>>,
+    waves: stages::Waves,
     pub rs: Arc<RootSignature>,
     pub raster: RasterState,
     pub blend: BlendState,
@@ -463,6 +464,8 @@ impl MeshPipeline {
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("mesh render pipeline: {e}"))?;
+        let waves = stages::Waves::new(d, mesh.producer.is_native())?;
+        waves.check(&pso)?;
         let uid = next_pso_uid();
         let portable_recipe_key =
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
@@ -661,6 +664,7 @@ impl MeshPipeline {
         let ds = if d.dsv_format == 0 { DepthStencilState::without_depth_stencil() } else { d.depth_stencil };
         Ok(MeshPipeline {
             uid,
+            waves,
             contrib_id: AtomicU32::new(contrib_id),
             icb_contrib_id: AtomicU32::new(0),
             pre_raster_reads,
@@ -852,6 +856,7 @@ impl MeshPipeline {
         let (new_pso, build_meta) = pso_cache()?
             .render_pipeline_with_meta(Some(key), &desc)
             .map_err(|e| format!("mesh render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
+        self.waves.check(&new_pso)?;
         if for_icb {
             let first_icb = !spec.has_icb_override.load(Ordering::Acquire);
             if first_icb {
@@ -941,6 +946,7 @@ impl MeshPipeline {
                     let (pso, build_meta) = pso_cache()?
                         .render_pipeline_with_meta(Some(key), &desc)
                         .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+                    self.waves.check(&pso)?;
                     crate::metal::pso_manifest::note_lazy_icb(spec.base_icb_key);
                     let mut variant_key = spec.base_contrib.clone();
                     variant_key.base_device_key = Some(spec.base_icb_key);
@@ -978,6 +984,7 @@ impl MeshPipeline {
             let (pso, build_meta) = pso_cache()?
                 .render_pipeline_with_meta(Some(*key), &desc.0)
                 .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+            self.waves.check(&pso)?;
             crate::metal::pso_manifest::note_lazy_icb(*key);
             let new_cid = intern_pipeline_contributor(&icb_contrib);
             self.icb_contrib_id.store(new_cid, Ordering::Release);
@@ -1743,7 +1750,7 @@ mod tests {
         )
         .unwrap();
         l.close().unwrap();
-        let _ = q.execute_command_lists(&mut [&mut l]);
+        q.try_execute_command_lists(&mut [&mut l]).expect("mesh ICB submission");
         q.wait_idle();
 
         let px0 = unsafe {

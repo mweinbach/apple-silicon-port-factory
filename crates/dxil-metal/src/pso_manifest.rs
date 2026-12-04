@@ -9,7 +9,7 @@
 //! Directory layout:
 //! - `records.p2m`: append-only framed records (`u32 len | payload | u64 xxh64(payload)`).
 //!   A torn or corrupt tail is ignored cleanly on load.
-//! - `blobs/<xx>/<hash128>.bin`: content-addressed DXIL/DXBC shader bytecode and canonical
+//! - `blobs/<xx>/<hash128>.bin`: content-addressed shader bytecode and canonical
 //!   RTS0 root-signature blobs, keyed by `dxil_metal::hash::hash128`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -21,6 +21,8 @@ use crate::hash::{hash128, xxh64, KeyHasher};
 
 pub mod ray;
 pub use ray::RayStateRecipe;
+pub mod sm13;
+pub use sm13::Sm13Recipe;
 
 /// Filename of the framed append-only PSO recipe log inside a manifest directory.
 pub const RECORDS_FILE: &str = "records.p2m";
@@ -33,6 +35,7 @@ pub const KIND_MESH_ICB: u8 = 5;
 pub const KIND_GEOMETRY: u8 = 6;
 pub const KIND_TESSELLATION: u8 = 7;
 pub const KIND_RAYTRACING: u8 = 8;
+pub const KIND_SM13: u8 = 9;
 
 /// Portable mirror of `D3D12_RENDER_TARGET_BLEND_DESC`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -60,6 +63,9 @@ pub struct PortableBlendDesc {
 /// One portable, GPU- and OS-independent D3D12/D3D11 pipeline state recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PsoRecipe {
+    Sm13 {
+        state: Box<Sm13Recipe>,
+    },
     Raytracing {
         state: Box<RayStateRecipe>,
     },
@@ -148,14 +154,16 @@ impl PsoRecipe {
             Self::Geometry { .. } => "geometry",
             Self::Tessellation { .. } => "tessellation",
             Self::Raytracing { .. } => "raytracing",
+            Self::Sm13 { .. } => "sm13",
         }
     }
 
-    /// Global RTS0 blob hash, or zero for a ray state without a global signature.
+    /// Global RTS0 blob hash, or zero for recipes without a global signature.
     /// Use `visit_blob_hashes` to enumerate actual dependencies, including local signatures.
     pub fn root_sig_hash(&self) -> u128 {
         match self {
             Self::Raytracing { state } => state.global_rs.unwrap_or(0),
+            Self::Sm13 { .. } => 0,
             Self::Compute { rs_hash, .. }
             | Self::Graphics { rs_hash, .. }
             | Self::Mesh { rs_hash, .. }
@@ -169,6 +177,10 @@ impl PsoRecipe {
     pub fn visit_blob_hashes(&self, mut f: impl FnMut(u128)) {
         match self {
             Self::Raytracing { state } => state.visit_blob_hashes(f),
+            Self::Sm13 { state } => {
+                f(state.vs.hash);
+                f(state.ps.hash);
+            }
             Self::Compute { rs_hash, cs_hash, .. } => {
                 f(*rs_hash);
                 f(*cs_hash);
@@ -412,6 +424,7 @@ pub fn encode_recipe(recipe: &PsoRecipe) -> Vec<u8> {
     let mut w = BinWriter::default();
     w.u8(RECORD_VERSION);
     match recipe {
+        PsoRecipe::Sm13 { state } => return state.payload(),
         PsoRecipe::Raytracing { state } => {
             w.u8(KIND_RAYTRACING);
             state.encode(&mut w);
@@ -574,6 +587,7 @@ pub fn decode_recipe(payload: &[u8]) -> Result<PsoManifestEntry, String> {
     let kind = r.u8()?;
     let recipe = match kind {
         KIND_RAYTRACING => PsoRecipe::Raytracing { state: Box::new(RayStateRecipe::decode(&mut r)?) },
+        KIND_SM13 => PsoRecipe::Sm13 { state: Box::new(Sm13Recipe::decode(&mut r)?) },
         KIND_COMPUTE => PsoRecipe::Compute {
             rs_hash: r.u128()?,
             cs_hash: r.u128()?,
@@ -846,6 +860,7 @@ pub struct PsoManifestSummary {
     pub geometry: usize,
     pub tessellation: usize,
     pub raytracing: usize,
+    pub sm13: usize,
     pub unique_blobs: usize,
     pub present_blobs: usize,
     pub missing_blobs: usize,
@@ -935,6 +950,7 @@ impl PortablePsoManifest {
                 PsoRecipe::Geometry { .. } => s.geometry += 1,
                 PsoRecipe::Tessellation { .. } => s.tessellation += 1,
                 PsoRecipe::Raytracing { .. } => s.raytracing += 1,
+                PsoRecipe::Sm13 { .. } => s.sm13 += 1,
             }
             e.recipe.visit_blob_hashes(|h| {
                 unique_blobs.insert(h);

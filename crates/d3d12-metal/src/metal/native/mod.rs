@@ -4,13 +4,26 @@
 //! resolves volatile slots again, validates each possible view and retains the
 //! actual backing objects through the queue timeline. See
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
+mod aliases;
 mod record;
 mod registry;
 mod submission;
 mod validate;
 mod views;
 
-pub(super) use record::{record, Check};
-pub(super) use registry::{register_heap, unregister_heap, Registration};
+#[cfg(target_os = "macos")]
+pub(super) use views::sampler_fact;
+
+pub(super) use record::record;
+pub(super) use registry::{enabled, register_heap, unregister_heap, Registration};
 pub(super) use submission::{admit, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
+
+/// Allocated only once a list records native work.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
+    pub(super) checks: Vec<record::Check>,
+    pub(super) group_ends: Vec<usize>,
+    pub(super) indirect: Vec<(&'static str, u64, u64)>,
+}

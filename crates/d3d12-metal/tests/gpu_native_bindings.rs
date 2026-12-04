@@ -25,8 +25,14 @@ use std::{env, fs, process::Command, sync::Arc};
 
 #[path = "gpu_native_bindings/arrays.rs"]
 mod arrays;
+#[path = "gpu_native_bindings/atomics.rs"]
+mod atomics;
 #[path = "gpu_native_bindings/batches.rs"]
 mod batches;
+#[path = "gpu_native_bindings/capture.rs"]
+mod capture;
+#[path = "gpu_native_bindings/comparison.rs"]
+mod comparison;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
 // The shared fixture also has helpers gated by the sibling crate metal feature.
@@ -51,6 +57,12 @@ fn native_descriptor_submission() {
         batches::run(&q);
         arrays::tables(&q);
         arrays::direct(&q);
+        atomics::run(&q);
+        comparison::run(&q, false);
+        comparison::run(&q, true);
+        if env::var_os("PORT_TEST_UAV_MANIFEST").is_some() {
+            capture::run(&q, true);
+        }
         q.wait_idle();
         let pipeline = ShaderPipeline::global().unwrap();
         let stats = pipeline.stats();

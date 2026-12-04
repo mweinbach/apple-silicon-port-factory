@@ -1,4 +1,4 @@
-//! SM 6.5 partitioned waves. Keep every invocation's broadcasts converged.
+//! SM 6.5 partitioned waves. Keep every invocation's shuffles converged.
 //! In particular, looping only over *this* lane's prefix would retire source
 //! lanes early, making their values unavailable to later lanes.
 use super::*;
@@ -71,30 +71,34 @@ pub(super) fn expression(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Resu
     }
     let (symbol, identity) = [("+", "0"), ("&", "~0u"), ("|", "0"), ("^", "0"), ("*", "1")]
         [ir.uint(i.args[5])? as usize];
-    let float = ir.ty(i.args[0])? == FLOAT;
-    let ty = if float { "float" } else { "uint" };
-    writeln!(s, "    {ty} acc = {identity};").unwrap();
-    if float {
-        // A one-member prefix is the value itself, including negative zero.
-        s.push_str("    bool empty = true;\n");
-    }
+    let ty = if ir.ty(i.args[0])? == FLOAT {
+        "float"
+    } else {
+        "uint"
+    };
+    // DXIL requires disjoint partitions after masking inactive lanes. Each
+    // lane's nearest predecessor therefore links to the same partition.
+    // Double the inclusive prefix length at every step, including across
+    // holes. A finished lane reads itself so it can still serve later lanes.
+    // Reading the predecessor's final prefix avoids folding an extra identity
+    // into a nonempty floating prefix (in particular a single negative zero).
     writeln!(
         s,
-        "    for (ulong left = {active}; left != 0ul; left &= left - 1ul) {{"
+        "    prior &= {active};
+    uint prev = prior == 0ul ? pf_width : 63u - uint(clz(prior));
+    uint parent = prev;
+    {ty} acc = {x};
+    for (uint step = 1u; step < pf_width; step <<= 1u) {{
+      ushort src = ushort(parent < pf_width ? parent : pf_lane);
+      {ty} earlier = simd_shuffle(acc, src);
+      uint before = simd_shuffle(parent, src);
+      if (parent < pf_width) {{
+        acc = earlier {symbol} acc;
+        parent = before;
+      }}
+    }}
+    {ty} prefix = simd_shuffle(acc, ushort(prev < pf_width ? prev : pf_lane));"
     )
     .unwrap();
-    s.push_str("      ushort lane = ushort(ctz(left));\n");
-    writeln!(s, "      {ty} item = simd_broadcast({x}, lane);").unwrap();
-    s.push_str("      if ((prior & (1ul << lane)) != 0ul) {\n");
-    if float {
-        writeln!(
-            s,
-            "        acc = empty ? item : acc {symbol} item;\n        empty = false;"
-        )
-        .unwrap();
-    } else {
-        writeln!(s, "        acc {symbol}= item;").unwrap();
-    }
-    s.push_str("      }\n    }\n");
-    Ok("acc".into())
+    Ok(format!("prev < pf_width ? prefix : {ty}({identity})"))
 }

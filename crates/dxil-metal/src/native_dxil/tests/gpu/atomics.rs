@@ -1,5 +1,7 @@
-use super::super::atomics::{uav_root, SHARED, UAV};
+use super::super::atomics::{uav_root, PUBLISH, SHARED, UAV};
 use super::*;
+
+mod views;
 
 const GUARD: u32 = 0xcdcd_cdcd;
 const NONE: u32 = u32::MAX;
@@ -26,10 +28,52 @@ fn tickets(mut old: Vec<u32>, start: u32) {
     assert!(old.iter().copied().eq(0..old.len() as u32));
 }
 
-fn shared(g: &Gpu, reference: bool) {
+// A single permutation spans all SIMD groups. Check both payloads on
+// every edge, including transitions between SIMD groups in either order.
+fn publication(g: &Gpu, reference: bool) {
     let rs = root(vec![super::super::storage::uav(0)]);
     let l = rs.layout();
-    for k in g.kernels(SHARED, &rs, reference) {
+    for k in g.kernels(PUBLISH, &rs, reference) {
+        let dst = g.buffer(&bytes(&[GUARD; 8 * 516]));
+        let mut root = l.new_argument_buffer();
+        root.set_root_descriptor(l, 0, dst.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&dst], &[], [8, 1, 1]);
+        for (group, row) in read(&dst).chunks_exact(516).enumerate() {
+            let bits = |i: u32| (group as u32 * 128 + i) ^ 0xf125_67bd;
+            let mut links = [NONE; 128];
+            for (lane, seen) in row[128..512].chunks_exact(3).enumerate() {
+                assert_eq!(row[lane], !bits(lane as u32));
+                links[lane] = seen[0];
+                if seen[0] == NONE {
+                    assert_eq!(&seen[1..], &[0, 0]);
+                } else {
+                    assert!(seen[0] < 128);
+                    let word = bits(seen[0]);
+                    assert_eq!(&seen[1..], &[word, !word]);
+                }
+            }
+            exchange_chain(row[512], &links);
+            assert_eq!(&row[513..], &[GUARD; 3]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4"]
+fn dispatch_publication_native() {
+    publication(&Gpu::new(), false);
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn dispatch_publication_reference() {
+    publication(&Gpu::new(), true);
+}
+
+fn shared(g: &Gpu, kernels: impl FnOnce(&RootSignature) -> Vec<Kernel>) {
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let l = rs.layout();
+    for k in kernels(&rs) {
         let out = g.buffer(&bytes(&[GUARD; 4 * 268 + 7]));
         let mut root = l.new_argument_buffer();
         root.set_root_descriptor(l, 0, out.gpuAddress());
@@ -76,10 +120,10 @@ fn shared(g: &Gpu, reference: bool) {
     }
 }
 
-fn uav(g: &Gpu, reference: bool) {
+fn uav(g: &Gpu, kernels: impl FnOnce(&RootSignature) -> Vec<Kernel>) {
     let rs = uav_root();
     let l = rs.layout();
-    for k in g.kernels(UAV, &rs, reference) {
+    for k in kernels(&rs) {
         // The null and shortened table tests exercise the native backend's
         // bounds policy without exposing out-of-view memory to the reference.
         for visible in [12usize, 11, 0] {
@@ -161,14 +205,218 @@ fn uav(g: &Gpu, reference: bool) {
 #[ignore = "requires a physical Metal 4 device"]
 fn dispatch_atomics_native() {
     let g = Gpu::new();
-    shared(&g, false);
-    uav(&g, false);
+    shared(&g, |rs| g.kernels(SHARED, rs, false));
+    uav(&g, |rs| g.kernels(UAV, rs, false));
 }
 
 #[test]
 #[ignore = "requires a physical Metal 4 device and the reference converter"]
 fn dispatch_atomics_reference() {
     let g = Gpu::new();
-    shared(&g, true);
-    uav(&g, true);
+    shared(&g, |rs| g.kernels(SHARED, rs, true));
+    uav(&g, |rs| g.kernels(UAV, rs, true));
+}
+
+fn texture(g: &Gpu, reference: bool) {
+    use super::super::atomics::{texture_root, TEXTURE};
+    let rs = texture_root();
+    let l = rs.layout();
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(TEXTURE, Some(&rs), &opts)).unwrap();
+    let access = |reg| t.access.iter().find(|r| r.register == reg).unwrap();
+    let ordinary = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+    let usage = ordinary | MTLTextureUsage::ShaderAtomic;
+    let counters = g.texture(MTLPixelFormat::R32Uint, 9, 4, usage);
+    let extrema = g.texture(MTLPixelFormat::R32Sint, 3, 4, usage);
+    let missing = g.texture(MTLPixelFormat::R32Uint, 9, 4, ordinary);
+    let slot = |tex: &Texture| Slot::texture(rid(tex.gpuResourceID()), 0., 0);
+    // Matching ID with wrong usage, matching ID with wrong format, and
+    // matching format/usage with the wrong ID must all fail admission.
+    assert!(access(0)
+        .check_atomic_texture(&slot(&missing), &missing, ordinary)
+        .is_err());
+    assert!(access(0)
+        .check_atomic_texture(&slot(&extrema), &extrema, usage)
+        .is_err());
+    assert!(access(0)
+        .check_atomic_texture(&slot(&missing), &counters, usage)
+        .is_err());
+    access(0)
+        .check_atomic_texture(&slot(&counters), &counters, usage)
+        .unwrap();
+    access(1)
+        .check_atomic_texture(&slot(&extrema), &extrema, usage)
+        .unwrap();
+    for k in g.kernels(TEXTURE, &rs, reference) {
+        for null in [false, true] {
+            if null && k.reference {
+                continue;
+            }
+            upload(&counters, &[GUARD; 36]);
+            upload(&extrema, &[GUARD; 12]);
+            let table = g.table(&[
+                if null { Slot::NULL } else { slot(&counters) },
+                slot(&extrema),
+            ]);
+            let dst = g.buffer(&bytes(&[GUARD; 3 * 256 + 5]));
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            root.set_root_descriptor(l, 1, dst.gpuAddress());
+            g.dispatch(
+                &k,
+                &root.bytes,
+                &[&table, &dst],
+                &[&counters, &extrema],
+                [3, 1, 1],
+            );
+            let output = read(&dst);
+            assert_eq!(&output[768..], &[GUARD; 5]);
+            let words = read_texture(&counters);
+            let mut expected = [GUARD; 36];
+            let mut signed = [GUARD; 12];
+            for group in 0..3 {
+                signed[3 * group..3 * group + 2].copy_from_slice(&[i32::MIN as u32, 20]);
+                let data = &output[group * 256..(group + 1) * 256];
+                if null {
+                    assert!(data.iter().all(|&x| x == 0));
+                    continue;
+                }
+                let row = group * 9;
+                let winner = words[row + 1];
+                assert!(winner < 64);
+                let previous: Vec<_> = data.chunks_exact(4).map(|v| v[2]).collect();
+                exchange_chain(words[row + 2], &previous);
+                tickets(data.chunks_exact(4).map(|v| v[0]).collect(), 0xffff_ffe0);
+                for (lane, v) in data.chunks_exact(4).enumerate() {
+                    assert_eq!(v[1], if lane as u32 == winner { NONE } else { winner });
+                    assert_eq!(v[3], 32);
+                }
+                let xor = (0..64).fold(0, |acc, i| acc ^ (i + group as u32));
+                expected[row..row + 8].copy_from_slice(&[
+                    32,
+                    winner,
+                    words[row + 2],
+                    0xffff,
+                    xor,
+                    0xffff_0000,
+                    0,
+                    NONE,
+                ]);
+            }
+            assert_eq!(read_texture(&extrema), signed);
+            assert_eq!(words, expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device with texture atomics"]
+fn dispatch_texture_atomics_native() {
+    texture(&Gpu::new(), false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device with texture atomics and the reference converter"]
+fn dispatch_texture_atomics_reference() {
+    texture(&Gpu::new(), true);
+}
+
+#[test]
+#[ignore = "requires Metal 4 tools, the reference converter and no recipe selection"]
+fn automatic_atomic_admission_reference() {
+    use super::super::atomics::{texture_root, TEXTURE};
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
+    // The exploratory producer decision must be visible. A lack of live
+    // texture proof must not redirect unrelated buffer operations.
+    let pipeline = ShaderPipeline::with_policy(
+        CacheConfig {
+            disk_dir: None,
+            memory_limit_bytes: 1 << 20,
+        },
+        BackendKind::InProcess,
+        CompilerPolicy::PreferNative,
+    )
+    .unwrap();
+    let opts = CompileOptions {
+        min_macos: None,
+        ..Default::default()
+    };
+    let build = |input: &[u8], rs: &RootSignature| {
+        let mut signed = input.to_vec();
+        dxbc::sign_container(&mut signed).unwrap();
+        pipeline
+            .compile(&CompileRequest::new(&signed, Some(rs), &opts))
+            .unwrap()
+    };
+    let buffer = build(UAV, &uav_root());
+    assert_eq!(buffer.producer, ShaderProducer::NativeDxil);
+    assert!(buffer.native_bindings.is_some());
+    let texture = build(TEXTURE, &texture_root());
+    assert_eq!(texture.producer, ShaderProducer::Msc);
+    assert!(texture.native_bindings.is_none());
+}
+
+#[test]
+#[ignore = "requires macOS Metal 4 tools and hardware, with an isolated native cache"]
+fn dispatch_cached_memory() {
+    use super::super::atomics::{texture_root, TEXTURE};
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
+    let g = Gpu::new();
+    let dir = std::env::temp_dir().join(format!("native-memory-cache-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let open = |kind| {
+        ShaderPipeline::with_policy(
+            CacheConfig {
+                disk_dir: Some(dir.clone()),
+                memory_limit_bytes: 1 << 20,
+            },
+            kind,
+            CompilerPolicy::Native,
+        )
+        .unwrap()
+    };
+    let opts = CompileOptions {
+        min_macos: None, // Use the native toolchain's explicit deployment target.
+        ..Default::default()
+    };
+    let build = open(BackendKind::InProcess);
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let a = build
+        .compile(&CompileRequest::new(SHARED, Some(&rs), &opts))
+        .unwrap();
+    let rs = uav_root();
+    let req = CompileRequest::new(UAV, Some(&rs), &opts);
+    let b = build.compile(&req).unwrap();
+    assert_eq!(
+        b.native_bindings,
+        Some(crate::native::NativeBindings::Dxil(
+            translate(&req).unwrap().access
+        ))
+    );
+    assert_eq!(
+        (a.producer, b.producer),
+        (ShaderProducer::NativeDxil, ShaderProducer::NativeDxil)
+    );
+    let rs = texture_root();
+    let req = CompileRequest::new(TEXTURE, Some(&rs), &opts);
+    assert!(
+        matches!(build.compile(&req), Err(crate::Error::Unsupported(e)) if e.contains("ShaderAtomic"))
+    );
+    drop(build);
+
+    // Exercise the actual serialized contract, reflection and metallib on a
+    // new reader. In particular the UAV access flags must survive the disk.
+    let player = open(BackendKind::CacheOnly);
+    let load = |dxil, rs: &RootSignature, original: &crate::CompiledShader| {
+        let cached = player
+            .compile(&CompileRequest::new(dxil, Some(rs), &opts))
+            .unwrap();
+        assert_eq!(&*cached, original);
+        vec![g.metallib(&cached)]
+    };
+    shared(&g, |rs| load(SHARED, rs, &a));
+    uav(&g, |rs| load(UAV, rs, &b));
+    assert_eq!((player.stats().disk_hits, player.stats().compiles), (2, 0));
+    drop(player);
+    std::fs::remove_dir_all(dir).unwrap();
 }

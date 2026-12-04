@@ -12,7 +12,8 @@ shader or change the compiler policy.
 crate-internal hook for a complete stage group. Call it before encoding work,
 with the root signature used to build the pipeline and the actual compiled
 stages. The ordinary draw and indexed draw paths include VS and PS. Emulated
-geometry includes GS. Direct and indirect dispatch share the compute checks.
+geometry includes GS. Tessellation includes HS, DS and any following GS.
+Direct and indirect dispatch share the compute checks.
 An indirect command may patch in-range root constants. A GPU-written root
 address cannot be proved from a CPU copy of the argument buffer and is declined.
 
@@ -79,8 +80,33 @@ General D3D closed-list replay would require re-encoding the whole command strea
   A null acceleration structure is a miss. A non-null one requires a registered
   TLAS and its result buffer. Existing AS build ordering, BLAS lifetimes and
   retirement rules still apply.
+* Native indirect compute and ordinary draws also check argument stride,
+  patch sources, the full maximum command extent, count and predicate addresses.
+  The queue pins those allocations and the internal upload and scratch rings.
+  GPU-written counts never narrow the candidate range on the CPU.
+* Comparison sampling requires a real comparison sampler and an identity
+  R32_FLOAT SRV of D32_FLOAT storage. The generated depth access also serves
+  ordinary red-channel reads through that handle. Explicit gradients check
+  the final zero-bias requirement. The runtime currently declines nonzero
+  sampler bias even for other operations pending independent parity.
+* Typed buffer interlocked operations require a matching, exact R32_UINT or
+  R32_SINT UAV range. The emitted device-word path can safely share storage
+  with other proved atomic word accesses. The runtime uses the compiler's
+  per-stage predicate on the final slot to distinguish those from ordinary
+  device pointers and texture-buffer IDs. Conflicting overlapping paths fail.
+  A root raw or structured address can reach its entire remaining allocation
+  for this overlap check.
+* In a native-capable process, eligible single-sample R32 integer UAV textures
+  request Metal shader atomic usage at allocation. Committed and placed
+  resources retain the actual creation flags. A view can omit the atomic bit
+  when queried. These allocations use ordinary retained Metal view objects
+  for subviews so the compiler can check the exact ID, type, format, swizzle,
+  device and usage at submission. The compiler still gates automatic texture
+  atomic translation on this revision. Array and volume views must describe
+  the represented slices and the full selected mip depth. Overlap checks compare
+  the actual mip and slice ranges within one operation, across all its stages.
 * Unproved view encodings, overlaps of placed resources, counter descriptors,
-  nonzero resource LOD clamps, unsupported sampler modes, nonzero sampler bias,
+  nonzero resource LOD clamps, unsupported sampler modes,
   partial 3D UAV depth ranges and unsupported typed access are declined. The
   checks do not establish parity for arbitrary shader math or texture operations.
 
@@ -104,5 +130,28 @@ Coverage includes table edits after preparation, different valid submissions,
 a failed batch followed by repair, root snapshots, indirect constants and count,
 SM5 typed UAV guard words, a sampled mip, static and mutable samplers, VS/PS
 visibility, null reads and writes, indexed ranges, and release of a texture and
-both heaps behind a real queue wait. For independent Windows typed-buffer
+both heaps behind a real queue wait. Additional cases exercise comparison and
+gradient reads, word atomics through overlapping roots and views, and typed
+atomics with protected suffixes.
+For independent Windows typed-buffer
 comparisons see [the buffer view tests](TYPED_BUFFER_VIEWS.md).
+
+### External compute recipes
+
+Optionally supply a trusted, deterministic single-group compute recipe from
+a local portable PSO manifest. It must use one table UAV, raw or structured
+with a four-byte stride. Give its hexadecimal recipe key and the expected
+comma-separated decimal words. The test binds an offset view between guard
+words, replaces it with an incompatible view after recording, checks the
+rejection, restores the valid slot and checks every word. Neither process
+modifies the manifest. The optional reference run requires MSC and uses the
+same original shader, root signature, offset and input.
+
+```sh
+export PORT_TEST_UAV_MANIFEST="$manifest" PORT_TEST_UAV_KEY="$key" PORT_TEST_UAV_WORDS="$words"
+cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
+PORT_SHADER_BACKEND=inprocess PORT_SHADER_COMPILER=msc \
+  PORT_SHADER_CACHE="$CARGO_TARGET_DIR/reference-shaders" PORT_SHADER_CACHE_FALLBACK=0 \
+  PORT_PSO_CACHE="$CARGO_TARGET_DIR/reference-psos" \
+  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --ignored capture::captured_reference --test-threads=1 --nocapture
+```

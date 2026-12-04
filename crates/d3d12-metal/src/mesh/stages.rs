@@ -1,13 +1,15 @@
 //! One group decision for live creation, portable prewarm and archive lookup.
-use super::MeshDesc;
+use super::{MeshDesc, MtlRenderPipeline};
 use crate::{
     metal::{pipeline, pso_manifest},
     state::BlendState,
 };
+use dxil_metal::native_dxil::ComputeWaveRequirement;
 use dxil_metal::{
     root_signature::RootSignature, CompileOptions, CompileRequest, CompilerPolicy, MeshStages,
     ShaderPipeline, ShaderStage,
 };
+use objc2_metal::MTLRenderPipelineState;
 
 pub(super) fn compile(
     rs: &RootSignature,
@@ -69,6 +71,40 @@ pub(super) fn compile(
     Ok(stages)
 }
 
+/// Recover requirements from the original containers, including on cache
+/// hits. Every newly acquired pipeline has its own execution widths.
+#[derive(Default)]
+pub(super) struct Waves {
+    object: Option<ComputeWaveRequirement>,
+    mesh: Option<ComputeWaveRequirement>,
+}
+
+impl Waves {
+    pub(super) fn new(d: &MeshDesc<'_>, native: bool) -> Result<Self, String> {
+        if !native {
+            return Ok(Self::default());
+        }
+        let requirement =
+            |bytes: &[u8]| ComputeWaveRequirement::from_dxil(bytes).map_err(|e| e.to_string());
+        Ok(Self {
+            object: d.amplification.map(requirement).transpose()?,
+            mesh: Some(requirement(d.mesh)?),
+        })
+    }
+
+    pub(super) fn check(&self, pso: &MtlRenderPipeline) -> Result<(), String> {
+        if let Some(r) = self.object {
+            r.check(pso.objectThreadExecutionWidth())
+                .map_err(|e| format!("object stage: {e}"))?;
+        }
+        if let Some(r) = self.mesh {
+            r.check(pso.meshThreadExecutionWidth())
+                .map_err(|e| format!("mesh stage: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
 impl super::MeshPipeline {
     pub(super) fn pending_icb_key(&self) -> Option<u128> {
         self.icb_desc
@@ -104,9 +140,8 @@ impl super::MeshPipeline {
                 .ok_or("mesh pipeline missing ICB descriptor")?;
             cache.render_pipeline(Some(*key), &desc.0)
         };
-        result
-            .map(|_| ())
-            .map_err(|e| format!("prewarm mesh ICB pipeline: {e}"))
+        let pso = result.map_err(|e| format!("prewarm mesh ICB pipeline: {e}"))?;
+        self.waves.check(&pso)
     }
 }
 
@@ -195,3 +230,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod captures;

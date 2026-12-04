@@ -400,6 +400,7 @@ pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &Compil
                         && matches!(
                             (r.kind, b.resource),
                             (2, Dxbc::Texture2D(_))
+                                | (5, Dxbc::TextureCube(_))
                                 | (7, Dxbc::Texture2DArray(_))
                                 | (10, Dxbc::TypedBuffer(_))
                                 | (11, Dxbc::RawBuffer)

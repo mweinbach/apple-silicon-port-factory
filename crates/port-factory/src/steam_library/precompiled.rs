@@ -284,7 +284,7 @@ fn save_legacy_inputs(
         Ok(())
     };
     for entry in &shaders.entries {
-        if seen.insert(entry.dxil_hash) {
+        if entry.kind == dxil_metal::manifest::ManifestKind::Direct3D && seen.insert(entry.dxil_hash) {
             save(shaders.dxil(entry)?)?;
         }
     }

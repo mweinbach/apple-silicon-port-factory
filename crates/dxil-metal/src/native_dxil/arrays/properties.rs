@@ -31,7 +31,14 @@ pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Resu
 pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
     // Bits 8..11 may specify stronger base alignment. We never use it to
     // widen accesses. All other bits (including coherency and counters) matter.
-    let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
+    let expected = r.kind.dxil()
+        | if r.class == Class::Uav {
+            1 << 12
+        } else if r.kind == Kind::Sampler && r.comparison {
+            1 << 15
+        } else {
+            0
+        };
     let mask = if matches!(
         r.kind,
         Kind::AccelerationStructure | Kind::Sampler | Kind::ConstantBuffer { .. }
@@ -64,6 +71,10 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
     if basic & !0x1ffff != 0 {
         return Err(invalid("reserved direct heap annotation bits"));
     }
+    // Bit 15 on a sampler denotes comparison. On a UAV the same bit has a different meaning.
+    if basic == (14 | 1 << 15) && detail == 0 {
+        return Ok((Class::Sampler, Kind::Sampler));
+    }
     if basic & 0x1e000 != 0 {
         return Err(unsupported(format!(
             "direct heap annotation {basic:#x} requires raster ordering, coherence, a counter or comparison sampling"
@@ -82,7 +93,8 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         14 if basic == 14 && detail == 0 => Ok((Class::Sampler, Kind::Sampler)),
         13 | 14 => Err(invalid("malformed direct CBV or sampler annotation")),
         11 if detail != 0 => Err(invalid("unexpected raw buffer annotation payload")),
-        16 => Err(unsupported("direct heap acceleration structure")),
+        16 if basic == 16 && detail == 0 => Ok((Class::Srv, Kind::AccelerationStructure)),
+        16 => Err(invalid("malformed direct acceleration structure SRV annotation")),
         _ => {
             let detail = if matches!(shape, 2 | 4 | 5 | 7 | 9 | 10) {
                 if !(1..=4).contains(&(detail >> 8)) {

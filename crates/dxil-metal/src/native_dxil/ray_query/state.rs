@@ -4,6 +4,33 @@ use super::super::ir::*;
 use super::{invalid, is_opcode, unsupported, uses_queries, Result, ALLOCATE};
 use std::collections::BTreeMap;
 
+/// DXR permits +infinity as an extent. Metal needs finite coordinates.
+/// As with run-time flags, the caller supplies valid values for dynamic inputs.
+pub(super) fn check_ray(ir: &Shader, ray: &[Id]) -> Result<()> {
+    let mut bounds = [None; 2];
+    for (n, &id) in ray.iter().enumerate() {
+        if matches!(ir.value(id)?.data, Data::Result) {
+            continue;
+        }
+        let x = f32::from_bits(ir.uint(id)?);
+        if x.is_nan() {
+            return Err(invalid("NaN in TraceRayInline ray"));
+        }
+        if n == 3 || n == 7 {
+            if x < 0.0 {
+                return Err(invalid("negative TraceRayInline extent"));
+            }
+            bounds[n / 4] = Some(x);
+        } else if !x.is_finite() {
+            return Err(unsupported("non-finite TraceRayInline origin or direction"));
+        }
+    }
+    if matches!(bounds, [Some(min), Some(max)] if min > max) {
+        return Err(invalid("TraceRayInline TMin exceeds TMax"));
+    }
+    Ok(())
+}
+
 pub(super) fn check_flags(flags: u32) -> Result<()> {
     // DXR 1.1. SKIP_CLOSEST_HIT_SHADER (8) remains observable via RayFlags
     // even though an inline query never invokes a closest-hit shader.
