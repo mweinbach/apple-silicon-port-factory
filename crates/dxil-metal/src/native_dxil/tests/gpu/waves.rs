@@ -303,3 +303,94 @@ fn dispatch_partitions_and_changing_masks() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_crossing_forward_edges() {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let data: Vec<u32> = (0..32).map(|i| (i * 7) % 5).collect();
+    for k in g.kernels(super::super::waves::FALLTHROUGH, &rs, false) {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        let got = dispatch(&g, &k, &rs, &data, 32 * 8, [1, 1, 1]);
+        let mut observed: Vec<_> = got.chunks_exact(8).map(|r| r[0]).collect();
+        let mask = |lo, hi| {
+            observed.iter().enumerate().fold(0u32, |m, (l, &x)| {
+                m | (u32::from((lo..=hi).contains(&x)) << l)
+            })
+        };
+        for (lane, row) in got.chunks_exact(8).enumerate() {
+            let mut want = [GUARD; 8];
+            want[0] = row[0];
+            if row[0] == 0 {
+                want[1] = mask(0, 0);
+            }
+            match row[0] {
+                0 | 1 => want[2] = mask(0, 1),
+                2 => want[3] = mask(2, 2).trailing_zeros(),
+                _ => want[4] = (mask(3, 4) & ((1 << lane) - 1)).count_ones(),
+            }
+            want[5] = !0;
+            assert_eq!(row, want, "lane {lane}");
+        }
+        let mut expected = data.clone();
+        expected.sort_unstable();
+        observed.sort_unstable();
+        assert_eq!(observed, expected);
+    }
+}
+
+fn append(reference: bool) {
+    let g = Gpu::new();
+    let rs = wave_root();
+    let l = rs.layout();
+    for k in g.kernels(super::super::waves::LEADER, &rs, reference) {
+        assert_eq!(k.pso.threadExecutionWidth(), 32);
+        for pattern in 0..3 {
+            let data: Vec<u32> = (0..94)
+                .map(|i| match pattern {
+                    0 => i % 7, // holes, including the first physical lane
+                    1 => 1,     // every wave reserves zero selected entries
+                    _ => 3,     // both lists contain every invocation
+                })
+                .collect();
+            let src = g.buffer(&bytes(&data));
+            let mut want = vec![GUARD; 384];
+            want[0] = 3;
+            want[1] = 5;
+            let dst = g.buffer(&bytes(&want));
+            let mut root = l.new_argument_buffer();
+            root.set_root_descriptor(l, 0, src.gpuAddress());
+            root.set_root_descriptor(l, 1, dst.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&src, &dst], &[], [2, 1, 1]);
+            assert_eq!(read(&src), data);
+            let mut got = read(&dst);
+            // Reservation order between waves is unspecified. Check each
+            // counter, the exact multiset and every guard independently.
+            for (counter, base, bits) in [(0, 4, 3), (1, 256, 1)] {
+                let start = base + want[counter] as usize;
+                for (i, &x) in data.iter().enumerate() {
+                    if x & bits == bits {
+                        let slot = base + want[counter] as usize;
+                        want[slot] = i as u32;
+                        want[counter] += 1;
+                    }
+                }
+                got[start..base + want[counter] as usize].sort_unstable();
+            }
+            assert_eq!(got, want, "pattern {pattern}, reference {}", k.reference);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_leader_append() {
+    append(false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn dispatch_leader_append_against_reference() {
+    append(true);
+}

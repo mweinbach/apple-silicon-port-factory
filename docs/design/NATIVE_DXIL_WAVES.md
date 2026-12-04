@@ -18,8 +18,10 @@ D3D12 path checks new pipelines, archive hits and re-specializations. Missing
 container evidence conservatively requires 32. This check needs no converter.
 
 Metal supplies the lane and width. Collectives stay at their SSA instruction,
-including inside structured branches and loops. The generic block selector can
-split a group across iterations and is rejected. Optimizers must preserve these
+including inside structured branches and loops. A forward-only block selector
+visits each block once after all predecessors, which preserves the mask across
+switch fallthrough. A selector with a backward edge can split a group across
+iterations and is rejected. Optimizers must preserve these
 calls across mask changes. Entry wrappers append `wave::parameters(ir)` to an
 existing parameter list and use the shared checked body.
 
@@ -52,6 +54,20 @@ Compute wrappers call `wave::compute_parameters` and `wave::compute_ids` in
 addition to `wave::parameters`. Verifiers call `wave::check_layout` after
 checking individual instructions. The layout check applies to lane-index
 implementations of neighbor reads too.
+
+### Atomic append and undefined inputs
+
+DXC sometimes leaves a phi input undefined on lanes that skip a reservation.
+A group shader may broadcast this phi immediately after reconvergence when
+the verifier proves the first active lane took the defining arm. It recognizes
+`WaveIsFirstLane` and an exclusive bit count compared with zero. It checks a
+single-entry arm, an unconditional join and every use of the phi. The emitter
+initializes the nonleader storage because Metal passes it by value. The
+contributing lane always overwrites that initializer. A later broadcast with
+a different mask or an ordinary use of the undefined input still fails.
+
+The append test compares the exact output multiset and guard words. Atomic
+reservation order between waves is intentionally unspecified.
 
 ## Mesh and amplification integration
 
