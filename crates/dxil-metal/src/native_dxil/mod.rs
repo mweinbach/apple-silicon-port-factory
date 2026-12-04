@@ -18,6 +18,7 @@ mod math;
 mod memory;
 mod metadata;
 mod stream;
+pub mod tessellation;
 mod texture;
 mod verify;
 
@@ -110,6 +111,8 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
+        dxbc::ProgramKind::Hull => (ShaderStage::Hull, "pf_tess_object"),
+        dxbc::ProgramKind::Domain => (ShaderStage::Domain, "pf_tess_domain"),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
@@ -132,15 +135,6 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
-    let ir = decode::import(&module, &c, profile)?;
-    if let Some(e) = req.entry_point {
-        if e != ir.entry {
-            return Err(invalid(format!(
-                "requested entry {e:?}, module defines {:?}",
-                ir.entry
-            )));
-        }
-    }
     let opts = req.options;
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -170,11 +164,46 @@ fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
+    if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
+        if helper.is_some() {
+            return Err(invalid(
+                "geometry helper requested for a tessellation entry",
+            ));
+        }
+        return tessellation::translate(req, &module, &c, profile, function_name);
+    }
+    let ir = decode::import(&module, &c, profile)?;
+    if let Some(e) = req.entry_point {
+        if e != ir.entry {
+            return Err(invalid(format!(
+                "requested entry {e:?}, module defines {:?}",
+                ir.entry
+            )));
+        }
+    }
+    if helper.is_none()
+        && stage == ShaderStage::Vertex
+        && opts.geometry_tessellation_emulation
+        && opts.input_topology == Some(crate::InputTopology::Patch)
+    {
+        return tessellation::vertex(req, &ir);
+    }
     if helper.is_some()
         || stage == ShaderStage::Geometry
         || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
     {
-        return geometry::translate(req, &ir, stage, function_name, helper);
+        let mut t = geometry::translate(req, &ir, stage, function_name, helper)?;
+        if helper.is_none()
+            && stage == ShaderStage::Geometry
+            && opts.geometry_tessellation_emulation
+            && opts.metal_function_name.is_none()
+        {
+            if ir.globals.values().any(|g| g.initial.is_none()) {
+                return Err(unsupported("group storage in tessellation geometry"));
+            }
+            tessellation::append_geometry(&mut t);
+        }
+        return Ok(t);
     }
     let info = match &ir.graphics {
         Some(graphics) => graphics.reflection(&ir, opts)?,

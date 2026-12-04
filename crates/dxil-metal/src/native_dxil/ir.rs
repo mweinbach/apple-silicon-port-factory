@@ -157,6 +157,7 @@ pub(super) struct Shader {
     pub entry: String,
     pub graphics: Option<super::graphics::Interface>,
     pub geometry: Option<super::geometry::State>,
+    pub tessellation: Option<super::tessellation::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub globals: std::collections::BTreeMap<Id, super::memory::Global>,

@@ -77,7 +77,7 @@ pub(super) fn vertex(s: &mut String, ir: &Shader, plan: &Plan) -> Result<StageIn
     s.push_str(r#"};
 inline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& ia,
                                  uint vertexID, uint instanceID, uint pf_base_vertex, uint pf_base_instance) {
-  uint pf_vertex = vertexID + pf_base_vertex, pf_instance = instanceID + pf_base_instance;
+  [[maybe_unused]] uint pf_vertex = vertexID + pf_base_vertex, pf_instance = instanceID + pf_base_instance;
   PFVertexIn pf_in;
   PFVertexOut pf_out;
 "#);
@@ -118,6 +118,7 @@ static_assert(sizeof(PFGeometryPayload) == {PAYLOAD_BYTES}, "object payload ABI"
     )
     .unwrap();
     if stage == ShaderStage::Vertex {
+        s.push_str(include_str!("draw.metal"));
         s.push_str(
             include_str!("object.metal")
                 .replace("PF_OBJECT_ENTRY", name)

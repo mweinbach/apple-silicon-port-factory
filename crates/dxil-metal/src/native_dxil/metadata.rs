@@ -251,7 +251,8 @@ impl<'a> Metadata<'a> {
                 | (1 << 15)
                 | (1 << 23)
                 | (1 << 33)
-                | super::graphics::shader_flags(profile.kind);
+                | super::graphics::shader_flags(profile.kind)
+                | super::tessellation::shader_flags(profile.kind);
             if flags & !known != 0 {
                 return Err(unsupported(format!("shader flags {:#x}", flags & !known)));
             }
@@ -261,6 +262,17 @@ impl<'a> Metadata<'a> {
                 return Err(unsupported("compute entry with signatures"));
             }
             self.numthreads(ir, &mut props)?;
+        } else if matches!(
+            profile.kind,
+            dxbc::ProgramKind::Hull | dxbc::ProgramKind::Domain
+        ) {
+            ir.tessellation = Some(super::tessellation::Interface::parse(
+                self,
+                ir,
+                profile.kind,
+                signatures,
+                &mut props,
+            )?);
         } else {
             if profile.kind == dxbc::ProgramKind::Geometry {
                 ir.geometry = Some(super::geometry::State::parse(self, ir, props.remove(&1))?);
@@ -309,6 +321,9 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
             g.check_container(c)?;
             (2, 0)
         }
+        None if ir.tessellation.is_some() => {
+            ir.tessellation.as_ref().unwrap().check_container(c)?
+        }
         Some(g) => g.check_container(c)?,
         None => (5, 0),
     };
@@ -343,7 +358,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));
     }
-    if ir.graphics.is_none() && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
+    if stage == 5 && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
         return Err(invalid("PSV0 group size disagreement"));
     }
     let mut psv = c

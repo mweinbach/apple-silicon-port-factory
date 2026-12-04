@@ -228,6 +228,15 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         } if ir.geometry.is_some() => {
             return super::geometry::instruction(s, ir, i, op);
         }
+        Op::Dx { opcode, .. }
+            if super::tessellation::handles(opcode) && ir.tessellation.is_some() =>
+        {
+            return ir
+                .tessellation
+                .as_ref()
+                .unwrap()
+                .instruction(s, ir, i, opcode);
+        }
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
         }

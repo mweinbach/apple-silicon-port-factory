@@ -18,6 +18,8 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
     let visibility = if ir.geometry.is_some() {
         4
+    } else if let Some(t) = &ir.tessellation {
+        t.visibility()
     } else {
         ir.graphics.as_ref().map_or(0, |g| g.visibility())
     };
@@ -45,6 +47,9 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     }
     if let Some(g) = &ir.graphics {
         g.check_writes(ir)?;
+    }
+    if let Some(t) = &ir.tessellation {
+        t.check_body(ir, &plan)?;
     }
     plan.memory = super::memory::layout(ir)?;
     Ok(plan)
@@ -182,6 +187,12 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
     match op {
         97..=100 | 108 if ir.geometry.is_some() => {
             super::geometry::check(ir, i, op, signature)?;
+        }
+        op if super::tessellation::handles(op) && ir.tessellation.is_some() => {
+            ir.tessellation
+                .as_ref()
+                .unwrap()
+                .check(ir, i, op, signature)?;
         }
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
             if ir.geometry.is_some() && !matches!(op, 4 | 5) {
