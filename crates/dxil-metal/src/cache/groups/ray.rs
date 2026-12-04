@@ -14,6 +14,18 @@ use crate::{
 };
 use std::cell::LazyCell;
 
+/// Exact linked dispatch lookup for a native or mixed namespace. The legacy
+/// reference namespace keeps its independent export and helper keys.
+pub fn ray_dispatch_key(recipe: u128, fingerprint: &str, base: &CompileOptions) -> u128 {
+    let mut k = KeyHasher::new("port-factory/ray-dispatch/v4");
+    k.u128(recipe)
+        .bytes(fingerprint.as_bytes())
+        .bytes(ray::ENTRY.as_bytes())
+        .bytes(ray::abi::DISPATCH.as_bytes());
+    base.hash_into(&mut k);
+    k.finish()
+}
+
 fn import(e: native_dxil::Error) -> Error {
     if e.is_unsupported() {
         Error::Unsupported(e.to_string())
@@ -106,12 +118,7 @@ impl ShaderPipeline {
                 .helper(RayHelper::Dispatch, base)
                 .map(Dispatch::Reference);
         }
-        let mut k = KeyHasher::new("port-factory/ray-dispatch/v1");
-        k.u128(recipe_key)
-            .bytes(self.converter_fingerprint().as_bytes())
-            .bytes(ray::ENTRY.as_bytes());
-        base.hash_into(&mut k);
-        let key = k.finish();
+        let key = ray_dispatch_key(recipe_key, self.converter_fingerprint(), base);
         let approved = self.approved(recipe_key);
         let input = LazyCell::new(native);
         let pipeline = || input.as_ref().map_err(Clone::clone);

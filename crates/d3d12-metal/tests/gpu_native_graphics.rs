@@ -5,6 +5,8 @@
 
 #[path = "native_graphics/draw.rs"]
 mod draw;
+#[path = "native_graphics/exports.rs"]
+mod exports;
 #[path = "native_graphics/layered.rs"]
 mod layered;
 #[path = "native_graphics/legacy.rs"]
@@ -100,13 +102,13 @@ fn desc<'a>(vs: &'a [u8], ps: &'a [u8]) -> GraphicsDesc<'a> {
     }
 }
 
-fn seed_control(dir: &Path, vs: &[u8], ps: &[u8], break_link: bool) {
+fn seed_control(dir: &Path, vs: &[u8], ps: &[u8], mode: &str) {
     let cache = ShaderCache::new(
         CacheConfig { disk_dir: Some(dir.join("shaders")), memory_limit_bytes: 0 },
         CONTROL_NS,
     );
     let mut source = include_str!("fixtures/linked.metal").to_owned();
-    if break_link {
+    if mode == "bad-link" {
         // Both functions still compile, but the first export no longer feeds the PS.
         source = source.replacen("pf_color_1", "pf_unlinked", 1);
     }
@@ -124,13 +126,32 @@ fn seed_control(dir: &Path, vs: &[u8], ps: &[u8], break_link: bool) {
         needs_draw_params: false,
         inputs,
     };
-    let fragment = StageInfo::Fragment { num_render_targets: 1, rt_index_int: 0, discards: false };
+    let d = desc(vs, ps);
+    let pixel = d3d12_metal::metal::pipeline::portable_pixel_options(
+        &d.blend,
+        &d.rtv_formats,
+        d.sample_count,
+        d.sample_mask,
+    )
+    .unwrap();
+    let mut outputs = dxil_metal::FragmentOutputs::default();
+    outputs.colors[0] = Some(dxil_metal::FragmentTarget {
+        component: dxil_metal::FragmentComponent::Float,
+        mask: 15,
+        width: 4,
+    });
+    if mode == "bad-target" {
+        // Same key, library, color count and integer mask. Only the slot is stale.
+        outputs.colors.swap(0, 1);
+    }
+    let fragment = StageInfo::LinkedFragment { outputs, discards: false };
     for (bytes, stage, entry, info) in [
         (vs, ShaderStage::Vertex, "linked_vs", vertex),
         (ps, ShaderStage::Fragment, "linked_ps", fragment),
     ] {
-        let opts = CompileOptions::default();
-        let req = CompileRequest::new(bytes, Some(&rs), &opts).stage(stage);
+        let vertex = CompileOptions::default();
+        let opts = if stage == ShaderStage::Fragment { &pixel } else { &vertex };
+        let req = CompileRequest::new(bytes, Some(&rs), opts).stage(stage);
         let key = req.cache_key(CONTROL_NS);
         cache
             .get_or_compile(key, || {
@@ -323,7 +344,9 @@ fn selected(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
 
 fn mixed(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
     exercise(&desc(vs, ps), ShaderProducer::NativeDxil, Vertices::Linked);
+    exports::run(dir, replay, vs);
     reference_integer_export(vs, ps);
+    exports::reference_bits(vs);
     if !replay {
         write_selection(dir, vs, ps);
     }
@@ -374,13 +397,26 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
         // Require the missing varying in Metal's link diagnostic. An unrelated
         // failure to build or load the pipeline must fail this test.
         "bad-link" => rejection(&desc(vs, ps), "pf_color_1"),
+        "bad-target" => {
+            rejection(&desc(vs, ps), "fragment reflection does not match linked outputs")
+        }
         "reference" => {
+            exports::capture(dir, vs, ps, false);
             reference_integer_export(vs, ps);
+            exports::reference_bits(vs);
             exercise(&desc(vs, ps), ShaderProducer::Msc, Vertices::Linked);
             archive_round_trip(dir, &desc(vs, ps));
         }
         "native" => {
+            if replay {
+                let mut absent = desc(vs, ps);
+                absent.blend.RenderTarget[0].RenderTargetWriteMask = 10;
+                rejection(&absent, "precompiled shader cache miss");
+            } else {
+                exports::capture(dir, vs, ps, true);
+            }
             exercise(&desc(vs, ps), ShaderProducer::NativeDxil, Vertices::Linked);
+            exports::run(dir, replay, vs);
             layered::run(ShaderProducer::NativeDxil);
             multisample(vs);
             depth_only(dir, replay, vs, ps);
@@ -475,10 +511,10 @@ fn linked_graphics_control() {
         std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    for mode in ["authored", "bad-link"] {
+    for mode in ["authored", "bad-link", "bad-target"] {
         let dir = tmp.join(mode);
         std::fs::create_dir_all(&dir).unwrap();
-        seed_control(&dir, &vs, &ps, mode == "bad-link");
+        seed_control(&dir, &vs, &ps, mode);
         child(&dir, mode, "native", Some(CONTROL_NS));
     }
     let mut cases = vec![("native", "native")];

@@ -13,7 +13,9 @@ use d3d12_metal::metal::queue::{ListType, Queue};
 use d3d12_metal::metal::resource::Resource as MtlResource;
 use d3d12_metal::metal::views;
 use d3d12_metal::types::{dim, heap_type, HeapProperties, ResourceDesc};
+use dxil_metal::dxbc::{Container, ProgramKind};
 use dxil_metal::root_signature::RootSignature;
+use dxil_metal::signature::{read_signature, SignatureKind};
 use dxil_metal::InputElement;
 
 use crate::dxgi::swapchain::{FullscreenDesc, SwapChainDesc, SwapChainDesc1};
@@ -173,9 +175,9 @@ impl DeviceCore {
         creation_flags: u32,
     ) -> Result<Arc<Self>, HRESULT> {
         let dynamic_pool = Arc::new(Mutex::new(DynamicBufPool::default()));
-        let imm_exec = ImmediateExec::new(queue.clone(), dynamic_pool.clone())
+        let mut imm_exec = ImmediateExec::new(queue.clone(), dynamic_pool.clone())
             .map_err(|e| d11_failed!(E_OUTOFMEMORY, "D3D11 immediate exec init: {e}"))?;
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|device| Self {
             mtl,
             queue,
             feature_level,
@@ -186,7 +188,10 @@ impl DeviceCore {
             compute_rs: build_compute_root_signature(),
             gfx_psos: Mutex::new(HashMap::new()),
             timestamp_pool: Mutex::new(TimestampPool::default()),
-            imm_exec: Mutex::new(imm_exec),
+            imm_exec: {
+                imm_exec.device = device.clone();
+                Mutex::new(imm_exec)
+            },
             dynamic_pool,
             next_state_id: AtomicU32::new(1),
             blend_ids: Mutex::new(HashMap::new()),
@@ -243,6 +248,10 @@ impl DeviceCore {
     #[inline]
     pub fn desc_resource_version(&self) -> u64 {
         self.desc_resource_version.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_removed(&self) -> bool {
+        *self.removed_reason.lock().unwrap() != S_OK
     }
 
     /// Submit all recorded immediate commands to the Metal 4 queue.
@@ -752,7 +761,7 @@ unsafe extern "win64" fn create_input_layout(
     if !out.is_null() {
         std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    if (num_elements > 0 && descs.is_null()) || bytecode.is_null() || bytecode_len == 0 {
+    if num_elements > 32 || (num_elements > 0 && descs.is_null()) || bytecode.is_null() || bytecode_len == 0 {
         return d11_failed!(E_INVALIDARG, "CreateInputLayout: invalid args (n={num_elements}, bc={bytecode_len})");
     }
     let mut elements = Vec::with_capacity(num_elements as usize);
@@ -764,6 +773,9 @@ unsafe extern "win64" fn create_input_layout(
         } else {
             String::from_utf8_lossy(crate::strings::cstr_slice(e.SemanticName)).into_owned()
         };
+        if sem.is_empty() || e.InputSlot as usize >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT {
+            return d11_failed!(E_INVALIDARG, "CreateInputLayout: invalid semantic or slot for element {i}");
+        }
         kh.bytes(sem.as_bytes())
             .u32(e.SemanticIndex)
             .u32(e.Format)
@@ -781,6 +793,13 @@ unsafe extern "win64" fn create_input_layout(
             instance_data_step_rate: e.InstanceDataStepRate,
         });
     }
+    // D3DGetInputSignatureBlob can supply just the signature, without a
+    // shader program. Validate consumed semantics and leave format conversion
+    // and the mapping to Metal attributes to the pipeline's vertex descriptor.
+    let bytes = std::slice::from_raw_parts(bytecode.cast::<u8>(), bytecode_len);
+    if let Err(e) = validate_input_signature(bytes, &elements) {
+        return d11_failed!(E_INVALIDARG, "CreateInputLayout: {e}");
+    }
     if out.is_null() {
         return S_FALSE;
     }
@@ -796,15 +815,88 @@ unsafe extern "win64" fn create_input_layout(
     S_OK
 }
 
-unsafe fn validate_dxbc(bytecode: *const c_void, len: usize, stage: &str) -> Result<Vec<u8>, HRESULT> {
+fn validate_input_signature(bytes: &[u8], elements: &[InputElement]) -> Result<(), String> {
+    let c = Container::parse(bytes).map_err(|e| e.to_string())?;
+    let signature = read_signature(&c, SignatureKind::Input).map_err(|e| e.to_string())?;
+    // D3D11 vertex inputs have 32 four-component registers. Preserve raw
+    // signature bytes for D3DReflect, but validate their IA interpretation.
+    let mut occupied = [0u8; 32];
+    for input in signature {
+        let mask = input.mask & 0xf;
+        if input.read_write_mask & mask == 0 {
+            continue;
+        }
+        let Some(used) = occupied.get_mut(input.register as usize) else {
+            return Err(format!("invalid vertex input register {}", input.register));
+        };
+        if input.stream != 0 || !matches!(input.component_type, 1..=3) || *used & mask != 0 {
+            return Err(format!("invalid or overlapping vertex input {}{}", input.semantic_name, input.semantic_index));
+        }
+        *used |= mask;
+        // VertexID and InstanceID are scalar integers supplied by the system.
+        if matches!(input.system_value_type, 6 | 8) {
+            if input.component_type == 3 || mask.count_ones() != 1 {
+                return Err(format!("invalid vertex system input {}", input.semantic_name));
+            }
+            continue;
+        }
+        let mut matches = elements.iter().filter(|e| input.matches(&e.semantic_name, e.semantic_index));
+        if matches.next().is_none() || matches.next().is_some() {
+            return Err(format!("missing or duplicate input {}{}", input.semantic_name, input.semantic_index));
+        }
+    }
+    Ok(())
+}
+
+unsafe fn read_shader(
+    bytecode: *const c_void, len: usize, method: &str,
+) -> Result<(Vec<u8>, ProgramKind), HRESULT> {
     if bytecode.is_null() || len < 32 {
-        return Err(d11_failed!(E_INVALIDARG, "Create{stage}Shader: invalid bytecode ({len} bytes)"));
+        return Err(d11_failed!(E_INVALIDARG, "{method}: invalid bytecode ({len} bytes)"));
     }
-    let bytes = std::slice::from_raw_parts(bytecode as *const u8, len);
-    if !dxil_metal::dxbc::Container::is_container(bytes) {
-        return Err(d11_failed!(E_INVALIDARG, "Create{stage}Shader: not a DXBC container ({len} bytes)"));
+    let bytes = std::slice::from_raw_parts(bytecode.cast::<u8>(), len);
+    let c = Container::parse(bytes).map_err(|e| d11_failed!(E_INVALIDARG, "{method}: {e}"))?;
+    let mut programs = c.parts.iter().filter(|p| matches!(&p.fourcc, b"SHEX" | b"SHDR" | b"DXIL"));
+    let Some((part, program)) = programs.next().zip(c.program()) else {
+        return Err(d11_failed!(E_INVALIDARG, "{method}: missing or invalid SHEX/SHDR/DXIL program"));
+    };
+    if programs.next().is_some() {
+        return Err(d11_failed!(E_INVALIDARG, "{method}: ambiguous shader programs"));
     }
-    Ok(bytes.to_vec())
+    if part.fourcc != *b"DXIL" {
+        if !matches!((program.major, program.minor), (4 | 5, 0 | 1)) {
+            return Err(d11_failed!(E_INVALIDARG, "{method}: invalid legacy shader version {}.{}", program.major, program.minor));
+        }
+        let tokens = part.data;
+        if tokens.len() < 12 || tokens.len() % 4 != 0
+            || u32::from_le_bytes(tokens[4..8].try_into().unwrap()) as usize != tokens.len() / 4
+        {
+            return Err(d11_failed!(E_INVALIDARG, "{method}: invalid token stream length"));
+        }
+    }
+    // A known range outside the canonical tables cannot become valid at
+    // graphics link time. Class-linked code is checked after specialization.
+    // Only consult the pipeline on an actual range error, preserving legacy
+    // validation-only calls that do not need a compiler.
+    if c.part(*b"IFCE").is_none() {
+        if let Some(resources) = c.declared_resources() {
+            let uavs = matches!(program.kind, ProgramKind::Pixel | ProgramKind::Compute);
+            if let Err(e) = StageUsage::declared_slots(&resources, uavs) {
+                if require_pipeline().unwrap_or(true) {
+                    return Err(d11_failed!(E_INVALIDARG, "{method}: {e}"));
+                }
+            }
+        }
+    }
+    Ok((bytes.to_vec(), program.kind))
+}
+
+unsafe fn validate_dxbc(bytecode: *const c_void, len: usize, stage: ProgramKind) -> Result<Vec<u8>, HRESULT> {
+    let (bytes, actual) = read_shader(bytecode, len, &format!("Create{stage:?}Shader"))?;
+    if actual != stage {
+        return Err(d11_failed!(E_INVALIDARG, "Create{stage:?}Shader: got {actual:?} bytecode"));
+    }
+    Ok(bytes)
 }
 
 unsafe fn resolve_optional_linkage(linkage: *mut c_void) -> Result<Option<Arc<ClassLinkageInner>>, HRESULT> {
@@ -853,7 +945,7 @@ unsafe extern "win64" fn create_vertex_shader(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    let bytes = match validate_dxbc(bytecode, len, "Vertex") {
+    let bytes = match validate_dxbc(bytecode, len, ProgramKind::Vertex) {
         Ok(b) => b,
         Err(hr) => return hr,
     };
@@ -891,7 +983,7 @@ unsafe extern "win64" fn create_pixel_shader(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    let bytes = match validate_dxbc(bytecode, len, "Pixel") {
+    let bytes = match validate_dxbc(bytecode, len, ProgramKind::Pixel) {
         Ok(b) => b,
         Err(hr) => return hr,
     };
@@ -929,7 +1021,7 @@ unsafe extern "win64" fn create_compute_shader(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    let bytes = match validate_dxbc(bytecode, len, "Compute") {
+    let bytes = match validate_dxbc(bytecode, len, ProgramKind::Compute) {
         Ok(b) => b,
         Err(hr) => return hr,
     };
@@ -941,13 +1033,28 @@ unsafe extern "win64" fn create_compute_shader(
         Ok(i) => i,
         Err(hr) => return hr,
     };
-    if out.is_null() { return S_FALSE; }
+    // Validate through the installed pipeline. Linked code needs instances.
+    let linked = ifce.as_ref().is_some_and(|i| i.interface_slot_count > 0);
+    let require_pipeline = !linked && match require_pipeline() {
+        Ok(required) => required,
+        Err(e) => return d11_failed!(E_FAIL, "CreateComputeShader: {e}"),
+    };
+    if out.is_null() && !require_pipeline { return S_FALSE; }
     let inner = Arc::new(ComputeShaderInner::new(
         Obj::get(this).core.clone(),
         bytes,
         class_linkage,
         ifce,
     ));
+    if !linked {
+        if let Err(e) = inner.pipeline() {
+            if require_pipeline {
+                return d11_failed!(E_FAIL, "CreateComputeShader: {e}");
+            }
+            log::debug!("CreateComputeShader: deferred pipeline error: {e}");
+        }
+    }
+    if out.is_null() { return S_FALSE; }
     std::ptr::write_unaligned(out, Obj::new(D3d11ComputeShader { inner }) as *mut c_void);
     S_OK
 }
@@ -960,7 +1067,7 @@ unsafe extern "win64" fn create_geometry_shader(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    let bytes = match validate_dxbc(bytecode, len, "Geometry") {
+    let bytes = match validate_dxbc(bytecode, len, ProgramKind::Geometry) {
         Ok(b) => b,
         Err(hr) => return hr,
     };
@@ -1006,36 +1113,17 @@ unsafe extern "win64" fn create_geometry_shader_so(
     if !out.is_null() {
         std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    let bytes = match validate_dxbc(bytecode, len, "GeometryWithStreamOutput") {
+    let (bytes, stage) = match read_shader(bytecode, len, "CreateGeometryShaderWithStreamOutput") {
         Ok(b) => b,
         Err(hr) => return hr,
     };
-    let container = match dxil_metal::dxbc::Container::parse(&bytes) {
-        Ok(c) => c,
-        Err(e) => {
-            return d11_failed!(
-                E_INVALIDARG,
-                "CreateGeometryShaderWithStreamOutput: malformed DXBC container: {e}"
-            );
-        }
-    };
-    let is_passthrough = match container.program() {
-        Some(prog) => match prog.kind {
-            dxil_metal::dxbc::ProgramKind::Geometry => false,
-            dxil_metal::dxbc::ProgramKind::Vertex | dxil_metal::dxbc::ProgramKind::Domain => true,
-            other => {
-                return d11_failed!(
-                    E_INVALIDARG,
-                    "CreateGeometryShaderWithStreamOutput: unsupported shader stage {other:?}"
-                );
-            }
-        },
-        None => {
-            return d11_failed!(
-                E_INVALIDARG,
-                "CreateGeometryShaderWithStreamOutput: DXBC container missing SHEX/SHDR/DXIL shader program"
-            );
-        }
+    let is_passthrough = match stage {
+        ProgramKind::Geometry => false,
+        ProgramKind::Vertex | ProgramKind::Domain => true,
+        other => return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: unsupported shader stage {other:?}"
+        ),
     };
     let class_linkage = match resolve_optional_linkage(linkage) {
         Ok(l) => l,
@@ -1344,7 +1432,7 @@ unsafe extern "win64" fn create_hull_shader(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    let bytes = match validate_dxbc(bytecode, len, "Hull") {
+    let bytes = match validate_dxbc(bytecode, len, ProgramKind::Hull) {
         Ok(b) => b,
         Err(hr) => return hr,
     };
@@ -1382,7 +1470,7 @@ unsafe extern "win64" fn create_domain_shader(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    let bytes = match validate_dxbc(bytecode, len, "Domain") {
+    let bytes = match validate_dxbc(bytecode, len, ProgramKind::Domain) {
         Ok(b) => b,
         Err(hr) => return hr,
     };
@@ -2283,6 +2371,9 @@ unsafe extern "win64" fn dxgi_dev_enqueue_set_event(this: PGD, event: HANDLE) ->
     };
     let core = &Obj::get(this).core;
     let val = core.flush_immediate();
+    if core.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     core.queue.timeline.on_completion(val, Box::new(move || ev.set()));
     S_OK
 }
@@ -2611,3 +2702,6 @@ unsafe extern "win64" fn fac_enum_gpu_pref(_this: *mut Obj<D3d11DxgiFactory>, i:
     com_release(a);
     hr
 }
+
+#[cfg(test)]
+mod admission_tests;

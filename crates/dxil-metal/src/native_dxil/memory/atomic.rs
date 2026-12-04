@@ -28,6 +28,14 @@ pub(in super::super) enum Operation {
 }
 
 impl Operation {
+    fn matches_signedness(self, signed: bool) -> bool {
+        match self {
+            Self::Min | Self::Max => signed,
+            Self::UMin | Self::UMax => !signed,
+            _ => true,
+        }
+    }
+
     // LLVM bitcode and dx.op use different numbers, even for signed min/max.
     pub(in super::super) fn llvm(code: u32) -> Result<Self> {
         Ok(match code {
@@ -299,7 +307,14 @@ pub(in super::super) fn verify(
     let a = Interlocked::decode(ir, i, opcode)?;
     let count = match r.kind {
         Kind::Raw => 1,
-        Kind::TypedBuffer { component: 4 | 5 } => 1,
+        Kind::TypedBuffer { component } if matches!(component, 4 | 5) => {
+            if !a.op.matches_signedness(component == 4) {
+                return Err(unsupported(
+                    "atomic min/max signedness differs from typed buffer view",
+                ));
+            }
+            1
+        }
         Kind::Structured { stride } if stride >= 4 && stride % 4 == 0 => 2,
         k if k.texture_component().is_some() => texture::check(r, a.op)?,
         kind => return Err(unsupported(format!("atomic UAV view {kind:?}"))),

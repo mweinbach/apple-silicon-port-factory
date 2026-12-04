@@ -11,7 +11,7 @@
 mod port_factory;
 
 use ::port_factory::json_output::{exit_codes, JsonEnvelope};
-use port_factory::{bench, bundle, db, diag, scan, steam, usage, usage_err, UsageError};
+use port_factory::{bench, bundle, db, diag, scan, shader, steam, usage, usage_err, UsageError};
 
 fn canonical_command_name(cmd: &str) -> &str {
     match cmd {
@@ -99,8 +99,8 @@ fn main() {
         "app-audit" | "gpu-audit" => scan::cmd_app_audit(rest),
         "dotnet-audit" | "clr-audit" => scan::cmd_dotnet_audit(rest),
         "shader-formats" => db::cmd_shader_formats(rest),
-        "shader-inspect" => scan::cmd_shader_inspect(rest),
-        "shader-convert" => scan::cmd_shader_convert(rest),
+        "shader-inspect" => shader::inspect(rest),
+        "shader-convert" => shader::convert(rest),
         "precompile-shaders" | "shader-precompile" => scan::cmd_precompile_shaders(rest),
         "scaffold-op" => db::cmd_scaffold_op(rest),
         "scaffold-dll" => db::cmd_scaffold_dll(rest),

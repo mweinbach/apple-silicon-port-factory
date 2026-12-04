@@ -261,15 +261,23 @@ pub(crate) fn elided_null_ps_needs_blend_disable(
 pub(crate) fn apply_color_attachments(
     ca: &MTL4RenderPipelineColorAttachmentDescriptorArray,
     mtl_formats: &[MTLPixelFormat; MAX_RENDER_TARGETS],
-    rtv_count: usize,
+    formats: &[u32],
     blend: &BlendState,
     pso_opt_v2: bool,
+    linked: Option<dxil_metal::FragmentTargets>,
 ) {
-    for (i, &pf) in mtl_formats.iter().enumerate().take(rtv_count) {
+    for (i, (&pf, &format)) in mtl_formats.iter().zip(formats).enumerate() {
         let a = unsafe { ca.objectAtIndexedSubscript(i) };
         a.setPixelFormat(pf);
         if pf != MTLPixelFormat::Invalid {
-            blend.attachments[i].apply_to_with_opt(&a, pso_opt_v2);
+            if let Some(colors) = &linked {
+                // The stage key commits to this projection and the state key
+                // includes the original formats, blend equations and masks.
+                // Keep enabled native blends even for ONE * src + ZERO * dst.
+                NativeFragment::attachment(format, blend.attachments[i], colors[i]).apply_to(&a);
+            } else {
+                blend.attachments[i].apply_to_with_opt(&a, pso_opt_v2);
+            }
         }
     }
 }
@@ -739,7 +747,8 @@ impl GraphicsPipeline {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_geometry_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_geometry_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -748,7 +757,7 @@ impl GraphicsPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
-        let (blend, mtl_rtvs, rtv_count) =
+        let (blend, mtl_rtvs, _) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(
@@ -786,7 +795,14 @@ impl GraphicsPipeline {
         }
 
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2);
+        apply_color_attachments(
+            &ca,
+            &mtl_rtvs,
+            &d.rtv_formats,
+            &blend,
+            pso_opt_v2,
+            NativeFragment::linked_colors(&vs, ps.as_deref())?,
+        );
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled
@@ -1034,7 +1050,8 @@ impl GraphicsPipeline {
         Ok(prepared.key(blend, d, immut_opt, pso_opt_v2))
     }
 
-    pub(crate) fn new_tessellation_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_tessellation_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -1045,7 +1062,7 @@ impl GraphicsPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
-        let (blend, mtl_rtvs, rtv_count) =
+        let (blend, mtl_rtvs, _) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(
@@ -1084,7 +1101,14 @@ impl GraphicsPipeline {
         }
 
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2);
+        apply_color_attachments(
+            &ca,
+            &mtl_rtvs,
+            &d.rtv_formats,
+            &blend,
+            pso_opt_v2,
+            NativeFragment::linked_colors(&vs, ps.as_deref())?,
+        );
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled
@@ -1325,7 +1349,7 @@ impl GraphicsPipeline {
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
         let PreparedGraphics {
-            vs, ps, needs_draw_params, fetches, blend, mtl_rtvs, rtv_count,
+            vs, ps, needs_draw_params, fetches, blend, mtl_rtvs,
             elided_null_ps, disable_elided_blend, vs_has_fc, ps_has_fc,
             has_tbuf_r, has_tbuf_w, read_vol, write_vol, init_r, init_w,
             base_key, primary_base_key, primary_key, icb_key, recipe_key,
@@ -1381,7 +1405,14 @@ impl GraphicsPipeline {
         });
         let vertex_slots = prepare::install_fetches(&desc, &fetches);
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2 || disable_elided_blend);
+        apply_color_attachments(
+            &ca,
+            &mtl_rtvs,
+            &d.rtv_formats,
+            &blend,
+            pso_opt_v2 || disable_elided_blend,
+            NativeFragment::linked_colors(&vs, ps.as_deref())?,
+        );
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled

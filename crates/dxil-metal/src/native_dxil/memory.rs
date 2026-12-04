@@ -16,6 +16,7 @@ use std::{
 
 pub(super) mod atomic;
 pub(super) mod barrier;
+pub(super) mod uav;
 
 pub(super) const PRIVATE: u32 = 0;
 pub(super) const SHARED: u32 = 3;
@@ -30,6 +31,11 @@ pub(super) struct Global {
 
 #[derive(Debug)]
 pub(super) enum Access {
+    /// Import only. An external library array uses logical descriptor
+    /// indices. Resolve its binding before checking ordinary byte addresses.
+    DescriptorIndex,
+    /// A checked library declaration and optional absolute register in SSA.
+    DescriptorLoad,
     Alloca {
         words: u32,
     },
@@ -180,7 +186,6 @@ pub(super) fn layout_with_inputs(ir: &Shader, inputs: &[(Id, u32)]) -> Result<La
             "threadgroup storage requires a stage with group dimensions",
         ));
     }
-    l.group_sync = barrier::check_convergence(ir)?;
     for (id, v) in ir.values.iter().enumerate() {
         if let Data::Address { base, bytes } = v.data {
             if (!ir.globals.contains_key(&base) && !l.borrowed.contains_key(&base))
@@ -293,6 +298,9 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
 pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
     let v = |n: usize| value(ir, i.args[n]);
     let expr = match op {
+        Access::DescriptorIndex | Access::DescriptorLoad => {
+            return Err(invalid("unresolved library descriptor access"));
+        }
         Access::Lifetime => return Ok(()),
         Access::Alloca { .. } => "0u".into(),
         Access::Bitcast => v(0)?,

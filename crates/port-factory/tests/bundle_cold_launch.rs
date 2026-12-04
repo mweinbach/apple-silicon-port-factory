@@ -761,3 +761,7 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "bundle_cold_launch/precompiled.rs"]
+mod precompiled;

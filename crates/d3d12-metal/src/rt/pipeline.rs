@@ -885,13 +885,13 @@ impl StateObject {
     /// Report sticky GPU validation faults for this native link. Reference
     /// pipelines and collections have no equivalent diagnostic word.
     ///
-    /// # Safety
-    /// Wait for all queues using this state before calling. Do not submit a
-    /// list using the state again until this returns.
-    pub unsafe fn check_dispatch_status(&self) -> Result<(), String> {
+    /// Wait for queue collection (e.g. Queue::wait_idle) before checking.
+    /// A still-recorded or in-flight dispatch reports pending. No GPU memory
+    /// is read by the caller.
+    pub fn check_dispatch_status(&self) -> Result<(), String> {
         let native = self.pipeline.as_ref().and_then(|p| p.native.as_ref())
             .ok_or("state has no native DispatchRays diagnostics")?;
-        unsafe { native.status.after_completion() }
+        native.status.check()
     }
 
     /// Look up the opaque 32-byte shader identifier for `export_name`.

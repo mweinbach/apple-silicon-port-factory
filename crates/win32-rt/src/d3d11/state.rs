@@ -13,7 +13,7 @@ use dxil_metal::root_signature::{
     flags as rs_flags, DescriptorRange, DescriptorRangeType, RootParameter, RootParameterKind,
     RootSignature, RootSignatureDesc, RootSignatureVersion,
 };
-use dxil_metal::InputElement;
+use dxil_metal::{CompiledShader, InputElement};
 
 use crate::types::*;
 
@@ -160,7 +160,7 @@ pub fn build_compute_root_signature() -> Arc<RootSignature> {
 }
 
 // ---------------------------------------------------------------------------
-// Per-stage reflected descriptor usage (sizes tables from MSC reflection)
+// Per-stage descriptor usage in the canonical tables above
 // ---------------------------------------------------------------------------
 
 /// Reflected descriptor slots accessed by one compiled shader stage within our
@@ -198,12 +198,17 @@ impl StageUsage {
     }
 
     pub fn from_compiled_shader(
-        sh: &dxil_metal::CompiledShader,
+        sh: &CompiledShader,
         res_param: u32,
         samp_param: u32,
         max_res_len: u32,
         has_uavs: bool,
     ) -> Self {
+        // A native stage has no MSC table-index contract. Without the original
+        // declarations even a well-formed empty UsedResources is inconclusive.
+        if sh.producer.is_native() {
+            return Self::full(max_res_len, has_uavs);
+        }
         let Some(used) = msc_used_resources(sh.reflection.json.as_str()) else {
             return Self::full(max_res_len, has_uavs);
         };
@@ -224,16 +229,7 @@ impl StageUsage {
                     continue;
                 }
                 let end = u.table_start_index.saturating_add(u.table_length).min(max_res_len);
-                out.res_table_len = out.res_table_len.max(end);
-                for idx in u.table_start_index..end {
-                    if idx < RS_CBV_COUNT {
-                        out.cbv_mask |= 1u16 << idx;
-                    } else if idx < RS_CBV_COUNT + RS_SRV_COUNT {
-                        out.srv_mask |= 1u128 << (idx - RS_CBV_COUNT);
-                    } else if has_uavs && idx < RS_CBV_COUNT + RS_SRV_COUNT + RS_UAV_COUNT {
-                        out.uav_mask |= 1u8 << (idx - RS_CBV_COUNT - RS_SRV_COUNT);
-                    }
-                }
+                out.include_range(false, u.table_start_index, end, has_uavs);
             } else if u.binding_index == samp_param {
                 if u.table_length == 0 {
                     continue;
@@ -244,13 +240,88 @@ impl StageUsage {
                     continue;
                 }
                 let end = u.table_start_index.saturating_add(u.table_length).min(RS_SAMPLER_COUNT);
-                out.samp_table_len = out.samp_table_len.max(end);
-                for idx in u.table_start_index..end {
-                    out.samp_mask |= 1u16 << idx;
-                }
+                out.include_range(true, u.table_start_index, end, has_uavs);
             }
         }
         out
+    }
+
+    fn include_range(&mut self, sampler: bool, start: u32, end: u32, has_uavs: bool) {
+        if sampler {
+            self.samp_table_len = self.samp_table_len.max(end);
+            for idx in start..end {
+                self.samp_mask |= 1u16 << idx;
+            }
+        } else {
+            self.res_table_len = self.res_table_len.max(end);
+            for idx in start..end {
+                if idx < RS_CBV_COUNT {
+                    self.cbv_mask |= 1u16 << idx;
+                } else if idx < VS_RES_TABLE_LEN {
+                    self.srv_mask |= 1u128 << (idx - RS_CBV_COUNT);
+                } else if has_uavs && idx < PS_RES_TABLE_LEN {
+                    self.uav_mask |= 1u8 << (idx - VS_RES_TABLE_LEN);
+                }
+            }
+        }
+    }
+
+    /// These limits are known before linking, unless class specialization
+    /// still has to remap the original registers.
+    pub(super) fn declared_slots(resources: &[dxil_metal::dxbc::PsvResource], has_uavs: bool) -> Result<Self, String> {
+        let mut out = Self::EMPTY;
+        for r in resources {
+            let (file, base, count) = match r.res_type {
+                1 => ('s', 0, RS_SAMPLER_COUNT),
+                2 => ('b', 0, RS_CBV_COUNT),
+                3..=5 => ('t', RS_CBV_COUNT, RS_SRV_COUNT),
+                6..=9 => ('u', VS_RES_TABLE_LEN, if has_uavs { RS_UAV_COUNT } else { 0 }),
+                _ => return Err(format!("unknown D3D11 resource type {}", r.res_type)),
+            };
+            if r.space != 0 || r.upper_bound >= count {
+                return Err(format!(
+                    "D3D11 cannot bind {file}{}..{} in space {} (stage has {count} {file} slots in space 0)",
+                    r.lower_bound, r.upper_bound, r.space,
+                ));
+            }
+            out.include_range(file == 's', base + r.lower_bound, base + r.upper_bound + 1, has_uavs);
+        }
+        Ok(out)
+    }
+
+    /// Use every declared slot, including array elements and registers the
+    /// optimizer may have removed. Unknown metadata requires the entire table.
+    fn from_declarations(sh: &CompiledShader, bytes: &[u8], max_res_len: u32, has_uavs: bool) -> Result<Self, String> {
+        let c = dxil_metal::dxbc::Container::parse(bytes).map_err(|e| e.to_string())?;
+        let Some(resources) = c.declared_resources() else {
+            return Ok(Self::full(max_res_len, has_uavs));
+        };
+        let out = Self::declared_slots(&resources, has_uavs)?;
+        if !d3d12_metal::metal::pipeline::declarations_cover_native_bindings(&resources, sh) {
+            return Ok(Self::full(max_res_len, has_uavs));
+        }
+        Ok(out)
+    }
+
+    fn for_stage(
+        sh: &CompiledShader, bytes: &[u8], stage: &str, param: u32, has_uavs: bool,
+    ) -> Result<Self, String> {
+        let max = if has_uavs { PS_RES_TABLE_LEN } else { VS_RES_TABLE_LEN };
+        let usage = if sh.producer.is_native() {
+            Self::from_declarations(sh, bytes, max, has_uavs).map_err(|e| format!("{stage}: {e}"))?
+        } else {
+            Self::from_compiled_shader(sh, param, param + 1, max, has_uavs)
+        };
+        // Report the actual stage installed in a real PSO, including cache hits.
+        if log::log_enabled!(target: "d3d11_shader", log::Level::Debug) {
+            // The PSO was compiled through this process-wide pipeline.
+            if let Ok(pipeline) = dxil_metal::ShaderPipeline::global() {
+                log::debug!(target: "d3d11_shader",
+                    "D3D11_PSO stage={stage} producer={} key={:032x} backend={:?} namespace={} usage={usage:?}",
+                    sh.producer.as_str(), sh.key, pipeline.backend(), pipeline.cache().namespace());
+            }
+        }
+        Ok(usage)
     }
 }
 
@@ -264,29 +335,53 @@ pub struct GfxPsoUsage {
 }
 
 impl GfxPsoUsage {
+    /// Conservative compatibility entry point when the original bytes are unavailable.
     pub fn from_pipeline(pso: &GraphicsPipeline) -> Self {
-        let vs = StageUsage::from_compiled_shader(&pso.vs, 0, 1, VS_RES_TABLE_LEN, false);
-        let ps = match &pso.ps {
-            Some(s) => StageUsage::from_compiled_shader(s, 2, 3, PS_RES_TABLE_LEN, true),
-            None => StageUsage::EMPTY,
-        };
-        let gs_sh = pso
-            .gs_emu
-            .as_ref()
-            .map(|g| &g.gs)
-            .or_else(|| pso.tess_emu.as_ref().and_then(|t| t.gs.as_ref()));
-        let gs = match gs_sh {
-            Some(s) => StageUsage::from_compiled_shader(s, 4, 5, GS_RES_TABLE_LEN, false),
-            None => StageUsage::EMPTY,
-        };
-        let (hs, ds) = match &pso.tess_emu {
-            Some(t) => (
-                StageUsage::from_compiled_shader(&t.hs, 6, 7, HS_RES_TABLE_LEN, false),
-                StageUsage::from_compiled_shader(&t.ds, 8, 9, DS_RES_TABLE_LEN, false),
-            ),
-            None => (StageUsage::EMPTY, StageUsage::EMPTY),
-        };
-        Self { vs, ps, gs, hs, ds }
+        let mut usage = Self::default();
+        for (slot, shader, _, param, uavs) in usage.stages(pso) {
+            if let Some(sh) = shader {
+                let max = if uavs { PS_RES_TABLE_LEN } else { VS_RES_TABLE_LEN };
+                *slot = StageUsage::from_compiled_shader(sh, param, param + 1, max, uavs);
+            }
+        }
+        usage
+    }
+
+    pub(super) fn for_draw(pso: &GraphicsPipeline, sources: [Option<&[u8]>; 5]) -> Result<Self, String> {
+        let mut usage = Self::default();
+        for ((slot, shader, stage, param, uavs), src) in usage.stages(pso).into_iter().zip(sources) {
+            if let Some(sh) = shader {
+                let bytes = src.ok_or_else(|| format!("D3D11 missing {stage} source for PSO"))?;
+                *slot = StageUsage::for_stage(sh, bytes, stage, param, uavs)?;
+            }
+        }
+        Ok(usage)
+    }
+
+    fn stages<'a, 'b>(&'a mut self, pso: &'b GraphicsPipeline)
+        -> [(&'a mut StageUsage, Option<&'b CompiledShader>, &'static str, u32, bool); 5]
+    {
+        let [vs, ps, gs, hs, ds] = Self::shaders(pso);
+        [
+            (&mut self.vs, vs, "vs", 0, false),
+            (&mut self.ps, ps, "ps", 2, true),
+            (&mut self.gs, gs, "gs", 4, false),
+            (&mut self.hs, hs, "hs", 6, false),
+            (&mut self.ds, ds, "ds", 8, false),
+        ]
+    }
+
+    pub(super) fn shaders(pso: &GraphicsPipeline) -> [Option<&CompiledShader>; 5] {
+        let tess = pso.tess_emu.as_ref();
+        let gs = pso.gs_emu.as_ref().map(|g| g.gs.as_ref())
+            .or_else(|| tess.and_then(|t| t.gs.as_deref()));
+        [
+            Some(&pso.vs),
+            pso.ps.as_deref(),
+            gs,
+            tess.map(|t| t.hs.as_ref()),
+            tess.map(|t| t.ds.as_ref()),
+        ]
     }
 }
 
@@ -298,6 +393,22 @@ pub struct CachedGfxPso {
 pub struct CachedComputePso {
     pub pso: Arc<ComputePipeline>,
     pub usage: StageUsage,
+}
+
+/// Cache-only players may inherit the compiler policy from the namespace.
+/// Preserve the legacy MSC path's deferred errors when its tools are absent.
+pub(super) fn require_pipeline() -> Result<bool, dxil_metal::Error> {
+    use dxil_metal::{BackendKind, CompilerPolicy, ShaderPipeline};
+    match ShaderPipeline::global() {
+        Ok(p) => Ok(p.policy() != CompilerPolicy::Msc),
+        Err(_)
+            if matches!(CompilerPolicy::from_env(), Ok(CompilerPolicy::Msc))
+                && BackendKind::from_env() != Some(BackendKind::CacheOnly) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -724,8 +835,7 @@ impl ComputeShaderInner {
         ifce: Option<sm5::IfceMetadata>,
     ) -> Self {
         let hash = dxil_metal::hash::hash128(&bytecode);
-        let needs_linkage = ifce.as_ref().is_some_and(|i| i.interface_slot_count > 0);
-        let s = Self {
+        Self {
             device,
             bytecode,
             hash,
@@ -733,17 +843,7 @@ impl ComputeShaderInner {
             ifce,
             pso: OnceLock::new(),
             linked_psos: Mutex::new(HashMap::new()),
-        };
-        // Eagerly compile non-linked shaders when both Metal Shader Converter and dxilconv are ready.
-        if !needs_linkage {
-            let is_sm4 = dxil_metal::dxbc::Container::parse(&s.bytecode)
-                .map(|c| c.is_sm4_bytecode())
-                .unwrap_or(false);
-            if dxil_metal::converter_available() && (!is_sm4 || dxil_metal::dxilconv::available()) {
-                let _ = s.pipeline();
-            }
         }
-        s
     }
 
     pub fn pipeline(&self) -> Result<Arc<CachedComputePso>, String> {
@@ -754,7 +854,7 @@ impl ComputeShaderInner {
                     &self.bytecode,
                     &format!("d3d11_cs_{:016x}", self.hash as u64),
                 )?);
-                let usage = StageUsage::from_compiled_shader(&pso.shader, 0, 1, CS_RES_TABLE_LEN, true);
+                let usage = StageUsage::for_stage(&pso.shader, &self.bytecode, "cs", 0, true)?;
                 Ok(Arc::new(CachedComputePso { pso, usage }))
             })
             .clone()
@@ -784,7 +884,7 @@ impl ComputeShaderInner {
             &specialized,
             &format!("d3d11_cs_{:016x}_cl_{:016x}", self.hash as u64, key),
         )?);
-        let usage = StageUsage::from_compiled_shader(&pso.shader, 0, 1, CS_RES_TABLE_LEN, true);
+        let usage = StageUsage::for_stage(&pso.shader, &specialized, "cs", 0, true)?;
         let cached = Arc::new(CachedComputePso { pso, usage });
         self.linked_psos.lock().unwrap().insert(key, cached.clone());
         Ok(cached)
@@ -1509,3 +1609,6 @@ impl D3d11DeviceContextState {
         Obj::new(Self { device, feature_level, state: Mutex::new(initial) })
     }
 }
+
+#[cfg(test)]
+mod native_tests;

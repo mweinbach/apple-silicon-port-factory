@@ -37,6 +37,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+pub mod shader;
+
 /// Current stable JSON envelope schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -1440,6 +1442,10 @@ pub fn bundle_verify_data_json(reports: &[BundleVerifyReport]) -> JsonValue {
 
 /// Structured JSON payload for `port-factory ios-verify --json`.
 pub fn ios_verify_data_json(rep: &IosBundleVerifyReport) -> JsonValue {
+    let mut producers = JsonObj::new();
+    for (&name, &count) in &rep.shader_producers {
+        producers = producers.usize(name, count);
+    }
     JsonObj::new()
         .str("bundle_path", rep.bundle_path.display().to_string())
         .bool("passed", rep.ok())
@@ -1454,6 +1460,8 @@ pub fn ios_verify_data_json(rep: &IosBundleVerifyReport) -> JsonValue {
         .bool("has_game_dir", rep.has_game_dir)
         .bool("bundled_exe_present", rep.bundled_exe_present)
         .usize("portable_shader_files", rep.portable_shader_files)
+        .opt_str("shader_namespace", rep.shader_namespace.clone())
+        .val("shader_producers", producers.build())
         .usize("host_mtl4a_files", rep.host_mtl4a_files)
         .str_array(
             "macos_framework_leaks",
@@ -1490,6 +1498,13 @@ pub fn shader_inspect_item_json(insp: &ShaderInspection) -> JsonValue {
             ),
         )
         .usize("resource_count", insp.resource_count)
+        .bool("resource_count_known", insp.resource_count_known)
+        .val("declared_ranges", shader::declared_ranges(insp.declared_ranges.as_deref()))
+        .val("library_exports", shader::library_exports(&insp.library_exports))
+        .val(
+            "root_signature",
+            insp.root_signature.as_ref().map_or(JsonValue::Null, shader::root_signature),
+        )
         .bool(
             "has_root_signature_or_push_constants",
             insp.has_root_signature_or_push_constants,
@@ -1497,6 +1512,8 @@ pub fn shader_inspect_item_json(insp: &ShaderInspection) -> JsonValue {
         .str("wave_or_workgroup_info", insp.wave_or_workgroup_info.clone())
         .usize("embedded_dxbc_count", insp.embedded_dxbc_count)
         .usize("embedded_spirv_count", insp.embedded_spirv_count)
+        .val("library_target", shader::target(insp.library_target))
+        .val("cache", insp.cached.as_ref().map_or(JsonValue::Null, shader::cache))
         .build()
 }
 

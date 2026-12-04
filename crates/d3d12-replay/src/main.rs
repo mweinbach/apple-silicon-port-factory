@@ -7,6 +7,11 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+mod dispatch_cli;
+#[cfg(target_os = "macos")]
+mod measure_cli;
+
+#[cfg(target_os = "macos")]
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if let Err(e) = run() {
@@ -19,6 +24,19 @@ fn main() {
 const USAGE: &str = "\
 usage: d3d12-replay <trace> [modes] [options]
        d3d12-replay --generate <name> --out <file>
+       d3d12-replay --dispatch <snapshot> [--inspect | --linear-msc | --native | --metallib <file> --entry <name>]
+       d3d12-replay --measure-dispatch <snapshot> [--linear-msc] [--warmup N] [--trials N] [--seed N] [--label TEXT]
+
+dispatch snapshots:
+  --dispatch <file>     run the saved Metal 4 kernel and compare all resource bytes
+  --inspect             validate and print the snapshot without GPU execution
+  --linear-msc          also compile the original DXIL with automatic linear bindings
+  --native              also run a strict native DXIL candidate with checked bindings
+  --metallib <file>     also run a compatible candidate with --entry (no function constants)
+  --measure-dispatch    paired Metal GPU replay of recorded, strict native and no-pass native
+                        with A/A and a small-copy control. JSON on stdout, nonzero on incomplete
+                        results. Defaults to 3 warm-up blocks, 30 trials and seed 1.
+                        See crates/d3d12-replay/MEASUREMENT.md for scope and interpretation.
 
 modes (default: --stats):
   --stats               per-op counts, frames, draws, object churn
@@ -63,7 +81,13 @@ fn run() -> anyhow::Result<()> {
     let mut generate_name: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|a| a == "--dispatch") {
+        return dispatch_cli::run(args.skip(1));
+    }
+    if args.peek().is_some_and(|a| a == "--measure-dispatch") {
+        return measure_cli::run(args.skip(1));
+    }
     let num = |a: Option<String>, flag: &str| -> anyhow::Result<u64> {
         a.with_context(|| format!("{flag} needs a value"))?
             .parse()

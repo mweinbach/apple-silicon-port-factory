@@ -123,11 +123,17 @@ pub fn graphics_root() -> Arc<RootSignature> {
     RootSignature::new_deferred(desc(params))
 }
 
+pub fn guest_sample_ps() -> Vec<u8> {
+    sample_ps(3)
+}
+
+// The D3D11 runtime tests use this same token sequence with a cube or array
+// declaration and the third coordinate supplied by cb0[0].z.
 #[rustfmt::skip]
-pub fn guest_sample_ps()->Vec<u8>{
+pub fn sample_ps(dimension:u32)->Vec<u8>{
     shader(0x50,&[],&[COLOR],&[
         0x0100086a,0x04000059,0x208e46,0,1,
-        0x0300005a,0x106000,0,0x04001858,0x107000,0,0x5555,
+        0x0300005a,0x106000,0,0x04000058|(dimension<<11),0x107000,0,0x5555,
         0x03000065,0x1020f2,0,
         0x0a000045,0x1020f2,0,0x208e46,0,0,0x107e46,0,0x106000,0,
         0x0100003e,

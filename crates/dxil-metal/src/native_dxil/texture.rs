@@ -1,6 +1,7 @@
 //! Textures and size queries. Keep sampler identity dynamic even for
 //! static samplers. The runtime stores bias separately from the sampler state.
 //! See ResourceAccess::check_descriptor for required dispatch checks.
+//! See texture/README.md for the logical 1D and physical Metal view contract.
 use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     emit::{buffer, table, value},
@@ -28,6 +29,10 @@ pub(super) struct Shape {
 
 pub(super) fn shape(kind: Kind) -> Result<Shape> {
     let (metal, axes, array, cube) = match kind {
+        // Metal's 1D types have no mip chain. The renderer supplies a single
+        // row per mip. Keep DXIL arity until the final Metal argument list.
+        Kind::Texture1d { .. } => ("texture2d", 1, false, false),
+        Kind::Texture1dArray { .. } => ("texture2d_array", 1, true, false),
         Kind::Texture2d { .. } => ("texture2d", 2, false, false),
         Kind::Texture2dArray { .. } => ("texture2d_array", 2, true, false),
         Kind::Texture3d { .. } => ("texture3d", 3, false, false),
@@ -54,8 +59,10 @@ fn component(kind: Kind) -> Result<(Scalar, &'static str)> {
 
 pub(super) fn dimension_mask(r: &ResourceAccess) -> u32 {
     let Ok(s) = shape(r.kind) else { return 1 };
-    let z = s.array || (s.axes == 3 && !s.cube);
-    0b11 | ((z as u32) << 2) | (u32::from(r.class == Class::Srv) << 3)
+    // Cube dimensions describe a face. Array size follows the spatial
+    // extents, including in y for a 1D array. SRV level count is always w.
+    let extents = if s.cube { 2 } else { s.axes } + usize::from(s.array);
+    ((1 << extents) - 1) | (u32::from(r.class == Class::Srv) << 3)
 }
 
 fn absent(ir: &Shader, id: Id) -> Result<()> {
@@ -69,6 +76,26 @@ fn absent(ir: &Shader, id: Id) -> Result<()> {
 }
 
 impl Shape {
+    /// Supply the synthetic row only after checking all logical operands.
+    /// Sample at its center even with linear filtering and V border mode.
+    /// Integer coordinates, offsets and both derivatives use zero for Y.
+    fn spatial(self, ty: &str, values: &str, row: &str) -> String {
+        if self.axes == 1 {
+            format!("{ty}2({values}, {row})")
+        } else {
+            format!("{ty}{}({values})", self.axes)
+        }
+    }
+
+    fn sample_offset(self, offsets: &[i32]) -> String {
+        let values = offsets
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.spatial("int", &values, "0")
+    }
+
     pub(super) fn coordinates(self, ir: &Shader, ids: &[Id]) -> Result<()> {
         let count = self.axes + usize::from(self.array);
         if count > ids.len() {
@@ -119,7 +146,7 @@ impl Shape {
             .map(|&id| value(ir, id))
             .collect::<Result<Vec<_>>>()?
             .join(", ");
-        let mut args = format!("float{}({coords})", self.axes);
+        let mut args = self.spatial("float", &coords, "0.5f");
         if self.array {
             // D3D rounds a floating array index to nearest-even and clamps
             // to the view. Texel loads use integer indices without this clamp.
@@ -139,14 +166,14 @@ impl Shape {
             .map(|&id| value(ir, id))
             .collect::<Result<Vec<_>>>()?
             .join(", ");
-        let mut args = format!("uint{}({coords})", self.axes);
+        let mut args = self.spatial("uint", &coords, "0u");
         if offsets.iter().any(|&x| x != 0) {
             let delta = offsets
                 .iter()
                 .map(|&x| format!("{}u", x as u32))
                 .collect::<Vec<_>>()
                 .join(", ");
-            write!(args, " + uint{}({delta})", self.axes).unwrap();
+            write!(args, " + {}", self.spatial("uint", &delta, "0u")).unwrap();
         }
         if self.array {
             write!(args, ", {}", value(ir, ids[self.axes])?).unwrap();
@@ -197,9 +224,15 @@ pub(super) fn verify(
                 }
                 if op != 62 && !ir.undef(a[len - 1]) {
                     ir.defined(a[len - 1])?; // optional instruction LOD clamp
+                    if s.axes == 1 {
+                        return Err(unsupported("1D sample with per-sample LOD clamp"));
+                    }
                 }
                 s.offsets(ir, &a[6..9])?;
             } else {
+                if s.axes == 1 {
+                    return Err(invalid("gather on a 1D texture"));
+                }
                 if s.axes == 3 && !s.cube {
                     return Err(invalid("gather on a volume"));
                 }
@@ -217,10 +250,10 @@ pub(super) fn verify(
             if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
             }
-            // A lane-varying null check can split a derivative quad. Only
-            // explicit LOD is independent of neighboring fragment lanes.
+            // Implicit Sample and SampleBias check quad convergence once
+            // the whole binding plan is known. Keep the gather restriction.
             if ir.graphics.is_some()
-                && op != 62
+                && op == 73
                 && (r.nonuniform || plan.access[sampler].nonuniform)
             {
                 return Err(unsupported("nonuniform sampling with implicit derivatives"));
@@ -410,12 +443,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 }
             }
             if !dim.cube {
-                let delta = offset
-                    .iter()
-                    .map(i32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(args, ", int{}({delta})", dim.axes).unwrap();
+                write!(args, ", {}", dim.sample_offset(&offset)).unwrap();
             }
             let method = if op == 73 {
                 let channel = ["x", "y", "z", "w"][ir.uint(a[8])? as usize];
@@ -476,13 +504,18 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             } else {
                 ""
             };
-            writeln!(
-                s,
-                "      v{id}.xy = uint2(t.tex.get_width({level}), t.tex.get_height({level}));"
-            )
-            .unwrap();
+            if dim.axes == 1 {
+                writeln!(s, "      v{id}.x = t.tex.get_width({level});").unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "      v{id}.xy = uint2(t.tex.get_width({level}), t.tex.get_height({level}));"
+                )
+                .unwrap();
+            }
             if dim.array {
-                writeln!(s, "      v{id}.z = t.tex.get_array_size();").unwrap();
+                let lane = if dim.axes == 1 { 'y' } else { 'z' };
+                writeln!(s, "      v{id}.{lane} = t.tex.get_array_size();").unwrap();
             } else if dim.axes == 3 && !dim.cube {
                 writeln!(s, "      v{id}.z = t.tex.get_depth({level});").unwrap();
             }

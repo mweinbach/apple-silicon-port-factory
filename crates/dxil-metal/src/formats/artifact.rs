@@ -47,9 +47,9 @@ pub struct CachedShaderInfo {
 }
 
 impl CachedShaderInfo {
-    pub(super) fn inspect(bytes: &[u8]) -> Result<Self, Error> {
-        let shader = decode_aw2s(bytes)?;
-        Ok(Self {
+    pub(super) fn inspect(bytes: &[u8]) -> Result<(Self, Vec<MetalEntry>), Error> {
+        let (shader, entries) = read_record(bytes)?;
+        let info = Self {
             // The runtime decoder already checked the exact supported magic.
             version: cache::entry_version(bytes).expect("verified cache magic"),
             key: shader.key,
@@ -59,7 +59,8 @@ impl CachedShaderInfo {
             metallib_len: shader.metallib.len(),
             metallib_hash: hash128(&shader.metallib),
             target: library_target(&shader.metallib),
-        })
+        };
+        Ok((info, entries))
     }
 }
 
@@ -67,15 +68,19 @@ impl CachedShaderInfo {
 /// V4 adds typed native bindings. Missing historical fields stay unknown.
 /// A portable inventory must additionally check the key against its own index.
 pub fn decode_aw2s(bytes: &[u8]) -> Result<CompiledShader, Error> {
+    read_record(bytes).map(|(shader, _)| shader)
+}
+
+fn read_record(bytes: &[u8]) -> Result<(CompiledShader, Vec<MetalEntry>), Error> {
     let key = bytes
         .get(8..24)
         .ok_or_else(|| Error::InvalidInput("truncated .aw2s header".into()))?;
     let shader = cache::decode_entry(bytes, u128::from_le_bytes(key.try_into().unwrap()))?;
-    verify_library(&shader)?;
-    Ok(shader)
+    let entries = verify_library(&shader)?;
+    Ok((shader, entries))
 }
 
-pub(super) fn verify_library(shader: &CompiledShader) -> Result<(), Error> {
+pub(super) fn verify_library(shader: &CompiledShader) -> Result<Vec<MetalEntry>, Error> {
     if shader.stage != shader.reflection.stage
         || shader.function_name != shader.reflection.function_name
     {
@@ -83,18 +88,31 @@ pub(super) fn verify_library(shader: &CompiledShader) -> Result<(), Error> {
             "shader stage or entry disagrees with its reflection".into(),
         ));
     }
-    // Linked and synthesized entries can have several exports or a different
-    // Metal function class. Their recorded stage is the logical source stage.
-    if !metal_entries(&shader.metallib)?
+    let entries = metal_entries(&shader.metallib)?;
+    let entry = entries
         .iter()
-        .any(|e| e.name == shader.function_name)
+        .find(|e| e.name == shader.function_name)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "library has no public function named {:?}",
+                shader.function_name
+            ))
+        })?;
+    // Linked and synthesized Direct3D entries can have a different Metal
+    // function class. Only check producers with a one-to-one stage mapping.
+    if matches!(
+        shader.producer,
+        ShaderProducer::Naga | ShaderProducer::Msl | ShaderProducer::NativeSm13
+    ) && entry.stage() != Some(shader.stage)
     {
         return Err(Error::InvalidInput(format!(
-            "library has no public function named {:?}",
-            shader.function_name
+            "library export {:?} has type {}, recorded stage is {:?}",
+            entry.name,
+            entry.description(),
+            shader.stage
         )));
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// Write the current wire version using the runtime codec. For byte-identical
@@ -156,12 +174,18 @@ pub(super) struct MetalEntry {
 }
 
 impl MetalEntry {
+    pub fn into_summary(self) -> (String, String) {
+        let stage = self.description();
+        (self.name, stage)
+    }
+
     pub fn stage(&self) -> Option<ShaderStage> {
         match self.kind {
             0 => Some(ShaderStage::Vertex),
             1 => Some(ShaderStage::Fragment),
             2 => Some(ShaderStage::Compute),
             7 => Some(ShaderStage::Mesh),
+            8 => Some(ShaderStage::Amplification),
             _ => None,
         }
     }
@@ -217,4 +241,48 @@ pub(super) fn metal_entries(bytes: &[u8]) -> Result<Vec<MetalEntry>, Error> {
         return Err(malformed());
     }
     Ok(entries)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires Xcode Metal tools with object and mesh support"]
+fn public_object_and_mesh_types_and_recorded_stage_agree() {
+    use super::{process_shader, OfflineOptions};
+    use crate::spirv_metal::MetalTarget;
+    let source = br#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct V { float4 p [[position]]; };
+        struct P { float4 c; };
+        struct Payload { uint n; };
+        [[object]] void init_grid(object_data Payload& p [[payload]], mesh_grid_properties grid) {
+            p.n = 0;
+            grid.set_threadgroups_per_grid(uint3(1));
+        }
+        [[mesh]] void emit_mesh(const object_data Payload& p [[payload]], mesh<V,P,1,1,topology::point> out) {
+            out.set_primitive_count(p.n);
+        }
+        [[visible]] int helper(int x) { return x + 1; }
+    "#;
+    let mut opts = OfflineOptions {
+        target: Some(MetalTarget::macos(26, 0)),
+        ..Default::default()
+    };
+    opts.shader.stage = Some(ShaderStage::Amplification);
+    let s = process_shader(None, source, &opts, None).unwrap();
+    let mut record = s.compiled().unwrap().clone();
+    assert_eq!(record.function_name, "init_grid");
+    opts.target = None;
+    opts.shader.stage = Some(ShaderStage::Mesh);
+    let mesh = process_shader(None, &record.metallib, &opts, None).unwrap();
+    assert_eq!(mesh.reflection().function_name, "emit_mesh");
+    opts.shader.stage = None;
+    opts.shader.entry_point = Some("helper".into());
+    assert!(matches!(
+        process_shader(None, &record.metallib, &opts, None),
+        Err(Error::Unsupported(_))
+    ));
+    record.stage = ShaderStage::Vertex;
+    record.reflection.stage = ShaderStage::Vertex;
+    assert!(decode_aw2s(&encode_aw2s(&record)).is_err());
 }

@@ -75,6 +75,22 @@ fn linked_sm4_and_sampler_visibility() {
 }
 
 #[test]
+fn cube_and_array_views_keep_distinct_bindings() {
+    let rs = graphics_root();
+    for (dimension, resource) in
+        [(6, Resource::TextureCube(Scalar::Float)), (8, Resource::Texture2DArray(Scalar::Float))]
+    {
+        let t = run(&sample_ps(dimension), Some(&rs)).unwrap();
+        let srv = t.bindings.iter().find(|b| b.class == Class::Srv).unwrap();
+        assert_eq!(srv.resource, resource);
+        assert!(srv.read && !srv.write);
+    }
+    let cube_array = run(&sample_ps(10), Some(&rs)).unwrap_err();
+    assert!(cube_array.is_unsupported());
+    assert!(cube_array.to_string().contains("dimension 10"));
+}
+
+#[test]
 fn root_padding_static_order_embedded_root_and_original_reflection() {
     let (_, f) = textured();
     let mut srv = range(Class::Srv, 3);

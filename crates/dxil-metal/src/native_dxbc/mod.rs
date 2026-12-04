@@ -1,6 +1,7 @@
 //! Translation of the original SHDR/SHEX token stream. This module has no host
 //! tool or GPU dependency. Compile the returned MSL with fast math disabled.
 //! Keep the input container for guest reflection (including RDEF and signatures).
+//! See `src/native_dxbc/README.md` for the binding contract and verification commands.
 
 mod alu;
 mod binding;
@@ -42,6 +43,7 @@ pub enum Resource {
     TypedBuffer(Scalar),
     Texture2D(Scalar),
     Texture2DArray(Scalar),
+    TextureCube(Scalar),
     Sampler,
 }
 
@@ -169,6 +171,14 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     // options the native stage wrapper cannot represent.
     let mut p = ir::Program::decode(stage, &container, &words)?;
     let opts = req.options;
+    if let Some(targets) = &opts.native_fragment {
+        if stage != ShaderStage::Fragment {
+            return Err(Error::Invalid(
+                "fragment targets on a non-pixel stage".into(),
+            ));
+        }
+        crate::fragment::validate(targets, opts.int_rt_mask).map_err(Error::Invalid)?;
+    }
     if req.local_root_signature.is_some() || opts.ray_tracing.is_some() || opts.hit_group_type.is_some() {
         return Err(Error::Unsupported("local roots and ray tracing".into()));
     }

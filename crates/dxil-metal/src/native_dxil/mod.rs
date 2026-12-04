@@ -3,6 +3,7 @@
 mod arrays;
 mod bindings;
 mod cfg;
+mod convergence;
 mod decode;
 mod emit;
 pub mod geometry;
@@ -25,6 +26,7 @@ mod unsigned64;
 mod verify;
 mod wave;
 
+pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
@@ -32,6 +34,11 @@ pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
+
+// Portable mesh groups validate the exact requested exports on cache hits.
+pub(crate) const OBJECT_ENTRY: &str = "port_object";
+pub(crate) const MESH_ENTRY: &str = "port_mesh";
+pub(crate) const FRAGMENT_ENTRY: &str = "port_fragment";
 
 /// Only an explicit capability decline is eligible for a compatibility producer.
 /// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
@@ -159,9 +166,9 @@ fn compile(
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
         dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
         dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
-        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
-        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
-        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, FRAGMENT_ENTRY),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, MESH_ENTRY),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, OBJECT_ENTRY),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
     if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
@@ -217,6 +224,9 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
+    if opts.native_fragment.is_some() && stage != ShaderStage::Fragment {
+        return Err(invalid("fragment targets on a non-pixel stage"));
+    }
     if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
         if helper.is_some() {
             return Err(invalid(
@@ -226,6 +236,13 @@ fn compile(
         return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
     let mut ir = decode::import(&module, &c, profile)?;
+    if let Some(targets) = opts.native_fragment {
+        crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
+        ir.graphics
+            .as_mut()
+            .ok_or_else(|| invalid("missing pixel interface"))?
+            .targets = Some(targets);
+    }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
     if helper.is_none() && tessellation::is_adapter(req, stage) {
         return tessellation::adapter(req, &ir, stage, plan, optimizations);

@@ -1,0 +1,105 @@
+use anyhow::{anyhow, bail, Context, Result};
+use d3d12_replay::dispatch::{Comparison, Kernel, Layout, Runner, Snapshot};
+use dxil_metal::hash::hash128;
+
+fn report(name: &str, result: Result<Comparison, String>) -> Result<()> {
+    let comparison = result.map_err(|e| anyhow!("{name}: {e}"))?;
+    print!("{name}\n{comparison}");
+    if !comparison.passed() {
+        bail!("{name} readback mismatch");
+    }
+    Ok(())
+}
+
+pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let file = args.next().context("--dispatch needs a snapshot path")?;
+    let mut inspect = false;
+    let mut linear = false;
+    let mut native = false;
+    let mut library = None;
+    let mut entry = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--inspect" if !inspect => inspect = true,
+            "--linear-msc" if !linear => linear = true,
+            "--native" if !native => native = true,
+            "--metallib" if library.is_none() => {
+                library = Some(args.next().context("--metallib needs a file")?)
+            }
+            "--entry" if entry.is_none() => entry = Some(args.next().context("--entry needs a name")?),
+            _ => bail!("unknown or repeated dispatch option {arg}"),
+        }
+    }
+    if library.is_some() != entry.is_some()
+        || [inspect, linear, native, library.is_some()].into_iter().filter(|v| *v).count() > 1
+    {
+        bail!("use one dispatch mode (--inspect, --linear-msc, --native, or --metallib FILE --entry NAME)");
+    }
+    let s = Snapshot::load(&file).map_err(|e| anyhow!("{file}: {e}"))?;
+    let id = &s.identity;
+    println!(
+        "recipe={:032x} shader={:032x} device_key={:032x} capture_device={:?} index={}",
+        id.recipe, id.shader, id.device_key, id.device, id.dispatch_index
+    );
+    println!(
+        "dxil={:032x} root_signature={:032x} metallib={:032x} entry={} groups={:?} threads={:?}",
+        hash128(&s.dxil),
+        hash128(&s.root_signature),
+        hash128(&s.kernel.metallib),
+        s.kernel.entry,
+        s.groups,
+        s.kernel.threads
+    );
+    if inspect {
+        println!(
+            "pin_tg={} immutable={} scheduling={:?} generation={} masks={:?} constants={:?}",
+            id.pin_tg,
+            id.immutable,
+            id.scheduling,
+            id.specialization_generation,
+            s.kernel.tbuf_masks,
+            s.kernel.constants
+        );
+        for (slot, binding) in s.slots().map_err(|e| anyhow!(e))?.iter().zip(&s.bindings) {
+            println!("{slot:?} -> {binding:?}");
+        }
+        for (i, r) in s.resources.iter().enumerate() {
+            println!(
+                "resource {i} {:?} placement={:?} bytes={} before={:032x} after={:032x}",
+                r.desc,
+                r.placement,
+                r.before.len(),
+                hash128(&r.before),
+                hash128(&r.after)
+            );
+        }
+        return Ok(());
+    }
+    let device = d3d12_metal::metal::device().context("no Metal 4 device")?;
+    println!("replay_device={:?}", dxil_metal::pso_cache::device_identity(&device.dev));
+    let runner = Runner::new(&s).map_err(|e| anyhow!(e))?;
+    report("recorded library", runner.reference())?;
+    if linear || native {
+        let shader = if native { runner.compile_native() } else { runner.compile_linear_msc() }
+            .map_err(|e| anyhow!(e))?;
+        println!(
+            "producer={} key={:032x} candidate={:032x} entry={}",
+            shader.producer.as_str(),
+            shader.key,
+            hash128(&shader.metallib),
+            shader.function_name
+        );
+        if native {
+            report("native DXIL", runner.run_native(&shader))?;
+        } else {
+            report("linear MSC", runner.run_linear(&shader))?;
+        }
+    }
+    if let (Some(path), Some(entry)) = (library, entry) {
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
+        println!("candidate={:032x} entry={entry}", hash128(&bytes));
+        let candidate = Kernel::new(bytes, entry, s.kernel.threads);
+        report("candidate", runner.run(&candidate, Layout::Compatible))?;
+    }
+    Ok(())
+}

@@ -4,24 +4,57 @@ use super::registry;
 use crate::{
     format::{self, Num},
     metal::{
-        resource::Resource,
+        resource::{MtlTexture, Resource},
         views::{Entry, SamplerDesc},
     },
     types::resource_flags,
 };
 use dxil_metal::{runtime::DescriptorTableEntry as Slot, DescriptorRangeType as Class};
-use objc2::runtime::ProtocolObject;
+use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
     MTLPixelFormat, MTLResourceID, MTLSamplerState, MTLTexture, MTLTextureType as Texture,
     MTLTextureUsage as Usage,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Retained immutable Metal view. Its reported usage can omit ShaderAtomic,
+// so preserve the allocation descriptor as well. This is needed only for the
+// small subset of writable views whose allocation requested atomics.
+pub(super) struct AtomicView {
+    pub view: Retained<MtlTexture>,
+    pub usage: Usage,
+}
+
+unsafe impl Send for AtomicView {}
+unsafe impl Sync for AtomicView {}
+
+impl PartialEq for AtomicView {
+    fn eq(&self, other: &Self) -> bool {
+        self.usage == other.usage && std::ptr::eq(&*self.view, &*other.view)
+    }
+}
+
+impl std::fmt::Debug for AtomicView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AtomicView").field(&self.usage).finish()
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub(super) enum View {
     Raw,
     Structured(u32),
-    Typed { dxgi: u32, bytes: u64 },
-    Texture(Texture, u32),
+    Typed {
+        dxgi: u32,
+        bytes: u64,
+    },
+    Texture {
+        ty: Texture,
+        dxgi: u32,
+        depth: bool,
+        mips: (u32, u32),
+        slices: (u32, u32),
+        atomic: Option<Box<AtomicView>>,
+    },
 }
 
 fn slot(bytes: Entry) -> Slot {
@@ -36,6 +69,8 @@ fn class(writable: bool) -> Class {
         Class::Srv
     }
 }
+
+const IDENTITY_MAPPING: u32 = 0x1688;
 
 fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|i| (mapping >> (3 * i)) & 7 <= 5)
@@ -57,6 +92,12 @@ pub(in crate::metal) fn note_buffer(
     let fact = (|| {
         if !writable && mapping != 0 && !valid_mapping(mapping) {
             return Err("unsupported buffer component mapping");
+        }
+        // Raw and structured views carry just an address and byte extent.
+        // Neither the slot nor its pointer loads apply a component remap.
+        // As in the buffer producer, zero is the legacy identity spelling.
+        if !writable && (raw || stride != 0) && !matches!(mapping, 0 | IDENTITY_MAPPING) {
+            return Err("unrepresented raw or structured component mapping");
         }
         let (kind, unit) = if raw {
             (View::Raw, 4)
@@ -113,6 +154,22 @@ pub(in crate::metal) fn note_texture(
     let Some(reg) = &r.native else { return };
     let fact = (|| {
         let t = r.texture().ok_or("missing texture backing")?;
+        // A D3D 1D view and a one-row D3D 2D view have identical Metal
+        // signatures. Retain the distinction for late heap validation and
+        // decode the original descriptor with its own layout (no plane).
+        let metal_type = ty;
+        let ty = if r.desc.Dimension == crate::types::dim::TEXTURE1D {
+            if t.height() != 1 || !matches!(t.textureType(), Texture::Type2D | Texture::Type2DArray) {
+                return Err("native 1D texture requires height-one Metal 2D storage");
+            }
+            match ty {
+                Texture::Type2D => Texture::Type1D,
+                Texture::Type2DArray => Texture::Type1DArray,
+                _ => return Err("incompatible Metal view for a 1D texture"),
+            }
+        } else {
+            ty
+        };
         let mut dxgi = r.desc.Format;
         if let Some(d) = desc {
             let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
@@ -146,7 +203,16 @@ pub(in crate::metal) fn note_texture(
             }
         }
         let info = format::info(dxgi);
-        if fmt == MTLPixelFormat::Invalid
+        let depth = fmt == MTLPixelFormat::Depth32Float;
+        if depth {
+            if writable
+                || dxgi != 41
+                || t.pixelFormat() != MTLPixelFormat::Depth32Float
+                || desc.is_none_or(|d| d[8..12] != IDENTITY_MAPPING.to_le_bytes())
+            {
+                return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
+            }
+        } else if fmt == MTLPixelFormat::Invalid
             || info.mtl != fmt
             || info.is_depth_stencil()
             || matches!(info.num, Num::Typeless | Num::Video)
@@ -179,19 +245,35 @@ pub(in crate::metal) fn note_texture(
         {
             return Err("texture cannot be read as an SRV");
         }
-        Ok(View::Texture(ty, dxgi))
+        let atomic = if writable && reg.atomic_texture() {
+            Some(Box::new(AtomicView {
+                view: r
+                    .texture_view(fmt, metal_type, mips, slices)
+                    .ok_or("missing Metal atomic view")?,
+                usage: reg.creation_usage,
+            }))
+        } else {
+            None
+        };
+        Ok(View::Texture {
+            ty,
+            dxgi,
+            depth,
+            mips,
+            slices,
+            atomic,
+        })
     })();
     reg.view(class(writable), slot(bytes), fact);
 }
 
-pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn MTLSamplerState>) {
-    if !registry::enabled() {
-        return;
-    }
-    let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
-    let slot = Slot::sampler(id, d.mip_lod_bias);
-    let fact = if d.filter & !0x15 != 0 {
-        Err("only ordinary point/linear sampler filters are admitted")
+/// A successfully represented sampler returns its D3D comparison mode.
+pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<bool, &'static str> {
+    let comparison = d.filter & 0x80 != 0;
+    if d.filter & !0x95 != 0 {
+        Err("only point/linear and comparison point/linear filters are admitted")
+    } else if comparison && !(1..=8).contains(&d.comparison) {
+        Err("invalid sampler comparison function")
     } else if d.address.iter().any(|a| !(1..=5).contains(a)) {
         Err("unsupported sampler address mode")
     } else if d.address.contains(&4) && ![[0.; 4], [0., 0., 0., 1.], [1.; 4]].contains(&d.border) {
@@ -201,13 +283,22 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
     } else if !d.min_lod.is_finite() || !d.max_lod.is_finite() || d.min_lod > d.max_lod {
         Err("invalid sampler LOD interval")
     } else {
-        Ok(())
-    };
+        Ok(comparison)
+    }
+}
+
+pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn MTLSamplerState>) {
+    if !registry::enabled() {
+        return;
+    }
+    let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
+    let slot = Slot::sampler(id, d.mip_lod_bias);
+    let fact = sampler_fact(d);
     // Metal may intern distinct D3D descriptions to the same sampler ID.
     // An approximated description must never be admitted via that collision.
     let mut live = registry::registry().write().unwrap();
     let old = live.samplers.entry(slot).or_insert(fact);
-    if fact.is_err() {
-        *old = fact;
+    if *old != fact {
+        *old = Err("ambiguous Metal sampler encoding");
     }
 }

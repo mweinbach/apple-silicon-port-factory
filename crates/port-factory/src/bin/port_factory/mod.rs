@@ -6,6 +6,7 @@ pub mod bundle;
 pub mod db;
 pub mod diag;
 pub mod scan;
+pub mod shader;
 pub mod steam;
 
 use anyhow::Result;
@@ -88,11 +89,13 @@ pub fn usage() -> ! {
            frame-report <BREAKDOWN.json> [--pso-manifest DIR [--scene NAME] [--cs-shortlist FILE]] [--frame N] [--top N] [--json]\n\
                                                 Inspect correlated CPU/GPU/pipeline timings and optionally join verified portable recipes to rank replay captures\n\
            pso-prewarm [GAME_DIR_OR_APP] [--manifest FILE] [--pso-manifest DIR] [--shader-manifest DIR] [--shader-cache DIR] [--pso-cache DIR] [--jobs N] [--verify | --verify-only] [--inspect [--verify-blobs]] [--export-bundle DIR_OR_APP] [--json]\n\
+           pso-prewarm --sm13-libraries-only [--pso-manifest DIR] [--shader-manifest DIR] --export-bundle DIR [--json] (uses PORT_SHADER_TARGET)\n\
                                                 Inspect, export, offline-prewarm portable PsoManifest recipes into MTL4Archive, and verify 100% archive hits\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\
                                                 Compile PE or v5 .aot into Apple-signed ARM64 Mach-O .aot.o object(s) (zero MAP_JIT)\n\
-           ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--release] [--deployment-target 17.0] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
+           ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--release] [--deployment-target 17.0] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--shader-manifest DIR | --bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
                                                 One-command iOS / iOS Simulator .app or .ipa packager with signed static .aot.o, Tier-1 shaders & optional storage optimization\n\
+                                                For native cache-only shaders set PORT_SHADER_COMPILER=native and pass --shader-manifest DIR --deployment-target 26.0\n\
            ios-verify <PATH.app|PATH.ipa> [--json]\n\
                                                 Verify an iOS .app bundle or .ipa archive (exit 4 on failure)\n\
            optimize-assets <SRC_DIR> --out <DST_DIR> [--profile lossless|high|compact] [--manifest FILE] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--jobs N] [--dry-run]\n\
@@ -111,6 +114,7 @@ pub fn usage() -> ! {
                                                 Extract installscript.vdf registry & satisfy _CommonRedist\n\
            steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]] [--precompiled-shaders [--shader-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--sign-identity ID]\n\
                                                 One-click convert a Steam/Epic/store game or directory to macOS .app / AOT\n\
+                                                --precompiled-shaders uses PORT_SHADER_COMPILER=msc (default), native or prefer-native. With native or prefer-native, --pso-manifest alone packages only recipes. Add --shader-manifest for standalone stages\n\
            steam-port <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\
            bundles [--json]                     List packaged .app bundles and mounted external SSDs\n\
@@ -126,11 +130,13 @@ pub fn usage() -> ! {
                                                 Audit desktop/CLI/IPC, GPU backends & embedded shaders\n\
            dotnet-audit <PE_FILE_OR_DIR...> [--strip-r2r OUT_FILE] [--json]\n\
                                                 Audit .NET CLR / CoreCLR / ReadyToRun / Unity Mono / IL2CPP\n\
-           shader-formats [--sync] [--json]     List standardized DX12/DX11/Vulkan/Metal shader file formats\n\
+           shader-formats [--sync] [--json]     List shader inputs and supported operations\n\
            shader-inspect <FILE_OR_DIR...> [--json]\n\
-                                                Auto-detect & inspect raw shader files (.dxil/.dxbc/.spv/.wgsl)\n\
-           shader-convert <INPUT> [--out OUT.metallib] [--msl-out OUT.metal] [--entry NAME]\n\
-                                                Convert raw DX12/DX11/Vulkan/WGSL shader file to Metal .metallib\n\
+           shader-inspect <PE> --offset N [--source-out FILE] [--json]\n\
+                                                Inspect shader entries, Metal exports and verified .aw2s records\n\
+           shader-convert <INPUT> [--compiler NAME] [--target OS-VERSION] [--stage STAGE] [--entry NAME] [--root-signature FILE]\n\
+                                  [--msl-only] [--msl-out FILE] [--out FILE] [--aw2s-out FILE] [--reflection-out FILE] [--json]\n\
+                                                Offline Direct3D, SPIR-V, WGSL, GLSL and Metal tools. See shader-convert --help\n\
            precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N]\n\
                                                 AOT extract & convert DX12/DX11/Vulkan shaders to Metal .metallib\n\
          \n\

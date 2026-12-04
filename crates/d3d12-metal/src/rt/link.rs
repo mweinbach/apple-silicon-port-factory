@@ -109,7 +109,7 @@ impl Link {
         cache: &PipelineCache,
     ) -> Result<(RaytracingPipeline, Identifiers), String> {
         match self {
-            Self::Native(link) => link.build(cache),
+            Self::Native(link) => link.build(desc, cache),
             Self::Reference(link) => link.build(desc, cache),
         }
     }

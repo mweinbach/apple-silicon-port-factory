@@ -128,6 +128,9 @@ pub struct CompileOptions {
     pub depth_feedback: Tristate,
     /// Bitmask of render targets with integer formats (fragment shaders).
     pub int_rt_mask: u8,
+    /// Native pixel output contract for a linked pipeline. Standalone translation
+    /// leaves this unset and exports every declaration. MSC ignores this field.
+    pub native_fragment: Option<crate::FragmentTargets>,
     /// Fragment output sample mask (`None` = all samples).
     pub sample_mask: Option<u32>,
     /// Rename the emitted Metal entry point.
@@ -175,8 +178,15 @@ fn default_min_gpu_family() -> GpuFamily {
 
 impl Default for CompileOptions {
     fn default() -> Self {
+        Self::for_family(default_min_gpu_family())
+    }
+}
+
+impl CompileOptions {
+    /// Construct defaults without opening a Metal device (portable manifests).
+    pub(crate) fn for_family(min_gpu_family: GpuFamily) -> Self {
         Self {
-            min_gpu_family: default_min_gpu_family(),
+            min_gpu_family,
             min_macos: Some(DEFAULT_MIN_MACOS.to_string()),
             compatibility_flags: 0,
             validation_flags: validation::NONE,
@@ -186,6 +196,7 @@ impl Default for CompileOptions {
             dual_source_blending: Tristate::DecideAtRuntime,
             depth_feedback: Tristate::DecideAtRuntime,
             int_rt_mask: 0,
+            native_fragment: None,
             sample_mask: None,
             metal_function_name: None,
             ray_tracing: None,
@@ -297,6 +308,16 @@ impl<'a> CompileRequest<'a> {
         }
         k.bytes(entry.as_bytes());
         self.options.hash_into(&mut k);
+        // Keep historical MSC keys. Portable requests and both native policies
+        // must distinguish even two all-float layouts with the same output count.
+        if let Some(targets) = &self.options.native_fragment {
+            if converter_fingerprint.is_empty()
+                || crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some()
+            {
+                k.bytes(b"native-fragment/v1")
+                    .bytes(&crate::fragment::encode(targets));
+            }
+        }
         k.bytes(converter_fingerprint.as_bytes());
         if fp64_lower {
             k.bytes(b"fp64-lower/v1");

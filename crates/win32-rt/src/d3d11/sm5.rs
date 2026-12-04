@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use dxil_metal::dxbc::{self, Container, FOURCC_SHDR, FOURCC_SHEX};
+use dxil_metal::signature::{self, SignatureKind, SignatureParameter};
 
 // ---------------------------------------------------------------------------
 // FourCC constants
@@ -309,72 +310,51 @@ pub struct SigElement {
     pub rw_mask: u8,
 }
 
+impl From<SignatureParameter<'_>> for SigElement {
+    fn from(p: SignatureParameter<'_>) -> Self {
+        Self {
+            stream: p.stream,
+            semantic_name: p.semantic_name.into(),
+            semantic_index: p.semantic_index,
+            sysval: p.system_value_type,
+            component_type: p.component_type,
+            register: p.register,
+            mask: p.mask,
+            rw_mask: p.read_write_mask,
+        }
+    }
+}
+
 pub fn parse_signature_chunk(chunk: &[u8], has_stream: bool, has_min_prec: bool) -> Result<Vec<SigElement>, String> {
-    if chunk.len() < 8 {
-        return Err("DXBC signature chunk truncated (< 8 bytes)".into());
-    }
-    let count = rd_u32(chunk, 0).ok_or("sig count")? as usize;
-    let elem_size = 24 + if has_stream { 4 } else { 0 } + if has_min_prec { 4 } else { 0 };
-    let header_end = 8usize.checked_add(count.checked_mul(elem_size).ok_or("sig size overflow")?)
-        .ok_or("sig header overflow")?;
-    if header_end > chunk.len() {
-        return Err(format!("DXBC signature chunk truncated: need {header_end}B, have {}B", chunk.len()));
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let mut base = 8 + i * elem_size;
-        let stream = if has_stream {
-            let s = rd_u32(chunk, base).ok_or("sig stream")?;
-            base += 4;
-            s
-        } else {
-            0
-        };
-        let name_off = rd_u32(chunk, base).ok_or("sig name_off")? as usize;
-        let semantic_index = rd_u32(chunk, base + 4).ok_or("sig sem_idx")?;
-        let sysval = rd_u32(chunk, base + 8).ok_or("sig sysval")?;
-        let component_type = rd_u32(chunk, base + 12).ok_or("sig comp_ty")?;
-        let register = rd_u32(chunk, base + 16).ok_or("sig reg")?;
-        let mask = chunk[base + 20];
-        let rw_mask = chunk[base + 21];
-        let semantic_name = rd_cstr(chunk, name_off)
-            .ok_or_else(|| format!("DXBC signature element[{i}] invalid name offset {name_off}"))?;
-        out.push(SigElement {
-            stream,
-            semantic_name,
-            semantic_index,
-            sysval,
-            component_type,
-            register,
-            mask,
-            rw_mask,
-        });
-    }
-    Ok(out)
+    let tag = match (has_stream, has_min_prec) {
+        (false, false) => FOURCC_OSGN,
+        (true, false) => FOURCC_OSG5,
+        (true, true) => FOURCC_OSG1,
+        (false, true) => return Err("no DXBC signature layout with precision but no stream".into()),
+    };
+    signature::parse_signature_chunk(tag, chunk)
+        .map(|params| params.into_iter().map(Into::into).collect())
+        .map_err(|e| e.to_string())
 }
 
 pub fn parse_output_signature(dxbc: &[u8]) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxbc).map_err(|e| format!("DXBC parse failed: {e}"))?;
-    if let Some(ch) = c.part(FOURCC_OSG1) {
-        parse_signature_chunk(ch, true, true)
-    } else if let Some(ch) = c.part(FOURCC_OSG5) {
-        parse_signature_chunk(ch, true, false)
-    } else if let Some(ch) = c.part(FOURCC_OSGN) {
-        parse_signature_chunk(ch, false, false)
-    } else {
-        Ok(Vec::new())
+    if ![FOURCC_OSG1, FOURCC_OSG5, FOURCC_OSGN].iter().any(|&tag| c.part(tag).is_some()) {
+        return Ok(Vec::new());
     }
+    signature::read_signature(&c, SignatureKind::Output)
+        .map(|params| params.into_iter().map(Into::into).collect())
+        .map_err(|e| e.to_string())
 }
 
 pub fn parse_input_signature(dxbc: &[u8]) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxbc).map_err(|e| format!("DXBC parse failed: {e}"))?;
-    if let Some(ch) = c.part(FOURCC_ISG1) {
-        parse_signature_chunk(ch, true, true)
-    } else if let Some(ch) = c.part(FOURCC_ISGN) {
-        parse_signature_chunk(ch, false, false)
-    } else {
-        Ok(Vec::new())
+    if c.part(FOURCC_ISG1).is_none() && c.part(FOURCC_ISGN).is_none() {
+        return Ok(Vec::new());
     }
+    signature::read_signature(&c, SignatureKind::Input)
+        .map(|params| params.into_iter().map(Into::into).collect())
+        .map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------

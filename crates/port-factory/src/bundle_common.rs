@@ -21,6 +21,22 @@ impl TempDirGuard {
         Self(path)
     }
 
+    /// Stage a signed product on the destination volume for a final rename.
+    pub(crate) fn beside(output: &Path) -> Result<Self> {
+        let absolute = std::path::absolute(output)?;
+        let parent = absolute.parent().context("missing output parent")?;
+        fs::create_dir_all(parent)?;
+        let dir = parent.join(format!(
+            ".port-stage-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&dir)?;
+        Ok(Self::new(dir))
+    }
+
     /// Create a fresh unique directory under `std::env::temp_dir()` with `prefix`.
     pub fn create_unique(prefix: &str) -> Result<Self> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -973,7 +989,7 @@ fn copy_dir_skip_mtl4a(src: &Path, dst: &Path, src_has_native_xattrs: bool) -> R
     Ok(count)
 }
 
-/// Copy portable Tier-1 shader caches (`ir*`, `manifest/`, `pso/pso_manifest/`) from `src_root`
+/// Copy portable Tier-1 shader caches (`ir*`, `pf2-*`, `manifest/`, `pso/pso_manifest/`) from `src_root`
 /// into `dst_root`, deliberately skipping GPU/macOS-build-specific `*.mtl4a` archives so `.app`
 /// bundles stay compact and 100% cross-Mac portable. Returns total files copied.
 pub fn copy_portable_shader_cache(src_root: &Path, dst_root: &Path) -> Result<usize> {
@@ -994,7 +1010,8 @@ pub fn copy_portable_shader_cache(src_root: &Path, dst_root: &Path) -> Result<us
         }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with("ir") || name_str == "manifest" {
+        if dxil_metal::precompiled::namespace_policy(&name_str).is_some() || name_str == "manifest"
+        {
             let dst_sub = dst_root.join(&name);
             let _ = fs::remove_dir_all(&dst_sub);
             total += copy_dir_skip_mtl4a(&entry.path(), &dst_sub, src_has_native_xattrs)?;
@@ -1121,6 +1138,43 @@ pub(crate) fn scan_shader_cache_with_xattr_mode(
     scan
 }
 
+/// The index owns the whole shader cache. A copied game directory or an
+/// extra framework must not introduce a second cache or build tool.
+pub(crate) fn check_sealed_extras(app: &Path, shader_cache: &Path) -> Result<()> {
+    let mut dirs = vec![app.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file = entry.path();
+            if file == shader_cache {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                dirs.push(file);
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".mtl4a")
+                || name.ends_with(".aw2s")
+                || matches!(
+                    name.as_str(),
+                    "dxil-metald" | "libmetalirconverter.dylib" | "libdxilconv.dylib"
+                )
+            {
+                bail!(
+                    "unexpected shader or build artifact outside the sealed inventory: {}",
+                    file.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cargo_target_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()))
+}
+
 /// Locate an existing host `port-runner` binary (`$PORT_RUNNER`, newest built artifact in
 /// `target/`, or sibling of `current_exe()`), building a debug `aarch64-apple-darwin` binary
 /// via `cargo` if none is present.
@@ -1131,11 +1185,12 @@ pub fn find_or_build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> 
             return Ok(pb);
         }
     }
+    let target = cargo_target_dir(workspace_root);
     let mut candidates = vec![
-        workspace_root.join("target/aarch64-apple-darwin/release/port-runner"),
-        workspace_root.join("target/release/port-runner"),
-        workspace_root.join("target/aarch64-apple-darwin/debug/port-runner"),
-        workspace_root.join("target/debug/port-runner"),
+        target.join("aarch64-apple-darwin/release/port-runner"),
+        target.join("release/port-runner"),
+        target.join("aarch64-apple-darwin/debug/port-runner"),
+        target.join("debug/port-runner"),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1156,7 +1211,12 @@ pub fn find_or_build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> 
         existing.sort_by_key(|(_, mt)| std::cmp::Reverse(*mt));
         return Ok(existing.remove(0).0);
     }
+    build_host_port_runner(workspace_root)
+}
 
+/// For cross-compilation, use the same source revision as the destination
+/// reader even if a different host runner happens to have a newer mtime.
+pub(crate) fn build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> {
     let status = Command::new("cargo")
         .current_dir(workspace_root)
         .args([
@@ -1173,16 +1233,9 @@ pub fn find_or_build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> 
     if !status.success() {
         bail!("failed to build port-runner (cargo exited with {status})");
     }
-    for rel in [
-        "target/aarch64-apple-darwin/debug/port-runner",
-        "target/debug/port-runner",
-    ] {
-        let p = workspace_root.join(rel);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    bail!("port-runner binary not found after cargo build")
+    let binary = cargo_target_dir(workspace_root).join("aarch64-apple-darwin/debug/port-runner");
+    anyhow::ensure!(binary.is_file(), "missing host runner {}", binary.display());
+    Ok(binary)
 }
 
 /// Build a release `aarch64-apple-darwin` workspace binary (`port-runner`, `dxil-metald`, etc.),
@@ -1226,11 +1279,7 @@ pub(crate) fn build_release_binary(workspace_root: &Path, bin_name: &str) -> Res
         ])
         .status()?;
     anyhow::ensure!(status.success(), "release build of {bin_name} failed ({status})");
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    let binary = workspace_root
-        .join(target)
+    let binary = cargo_target_dir(workspace_root)
         .join("aarch64-apple-darwin/release")
         .join(bin_name);
     anyhow::ensure!(binary.is_file(), "missing release binary {}", binary.display());
@@ -1487,6 +1536,23 @@ pub fn otool_install_names(macho_path: &Path, arch: Option<&str>) -> BTreeSet<St
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn precompiled_app_rejects_host_archives_outside_the_index() {
+        let tmp = TempDirGuard::create_unique("precompiled-app").unwrap();
+        let cache = tmp.path().join("ShaderCache");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("included.aw2s"), []).unwrap();
+        let game = tmp.path().join("Game/nested");
+        fs::create_dir_all(&game).unwrap();
+        check_sealed_extras(tmp.path(), &cache).unwrap();
+        for name in ["host.mtl4a", "unlisted.aw2s", "libdxilconv.dylib", "dxil-metald"] {
+            let file = game.join(name);
+            fs::write(&file, []).unwrap();
+            assert!(check_sealed_extras(tmp.path(), &cache).is_err());
+            fs::remove_file(file).unwrap();
+        }
+    }
 
     #[test]
     fn extract_plist_string_finds_key_value_and_handles_missing() {

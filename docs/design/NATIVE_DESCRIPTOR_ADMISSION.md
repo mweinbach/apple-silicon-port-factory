@@ -12,7 +12,8 @@ shader or change the compiler policy.
 crate-internal hook for a complete stage group. Call it before encoding work,
 with the root signature used to build the pipeline and the actual compiled
 stages. The ordinary draw and indexed draw paths include VS and PS. Emulated
-geometry includes GS. Direct and indirect dispatch share the compute checks.
+geometry includes GS. Tessellation includes HS, DS and any following GS.
+Direct and indirect dispatch share the compute checks.
 An indirect command may patch in-range root constants. A GPU-written root
 address cannot be proved from a CPU copy of the argument buffer and is declined.
 
@@ -61,10 +62,14 @@ General D3D closed-list replay would require re-encoding the whole command strea
 * The compiler checks the final bytes, including the null encoding and typed
   software format. A null resource needs no residency. A sampler must be real.
   The renderer checks table alignment, heap kind, extent, buffer backing, exact
-  stride and format, and the texture type, usage and subresource range. Native
-  hardware texture buffers can have an exact physical width even when the
+  stride and format, and the texture type, usage and subresource range.
+  Root and table UAVs require `ALLOW_UNORDERED_ACCESS`. Ordinary buffer and
+  texture SRVs respect `DENY_SHADER_RESOURCE`. Hardware texture buffers can
+  have an exact physical width even when the
   auxiliary 32-bit byte count saturates. A shorter encoded raw or software
-  range cannot stand in for a longer requested view.
+  range cannot stand in for a longer requested view. Raw and structured
+  pointer loads cannot apply a component remap. These views require the
+  identity mapping, including the legacy zero spelling.
 * The 24 bytes omit some creation facts. Use the renderer's view constructors.
   Byte copies retain their meaning. Conflicting interpretations of identical
   bytes within a class are rejected conservatively for that live allocation.
@@ -83,8 +88,32 @@ General D3D closed-list replay would require re-encoding the whole command strea
   patch sources, the full maximum command extent, count and predicate addresses.
   The queue pins those allocations and the internal upload and scratch rings.
   GPU-written counts never narrow the candidate range on the CPU.
+* Comparison sampling requires a real comparison sampler and an identity
+  R32_FLOAT SRV of D32_FLOAT storage. The generated depth access also serves
+  ordinary red-channel reads through that handle. Explicit gradients check
+  the final zero-bias requirement. The runtime currently declines nonzero
+  sampler bias even for other operations pending independent parity.
+* Typed buffer interlocked operations require a matching, exact R32_UINT or
+  R32_SINT UAV range. The emitted device-word path can safely share storage
+  with other proved atomic word accesses. The runtime uses the compiler's
+  per-stage predicate on the final slot to distinguish those from ordinary
+  device pointers and texture-buffer IDs. Conflicting overlapping paths fail.
+  This includes ordinary SRV or CBV ranges overlapping a raw or structured
+  UAV write in the same operation.
+  A root raw or structured address can reach its entire remaining allocation
+  for this overlap check.
+* In a native-capable process, eligible single-sample R32 integer UAV textures
+  request Metal shader atomic usage at allocation. Committed and placed
+  resources retain the actual creation flags. A view can omit the atomic bit
+  when queried. These allocations use ordinary retained Metal view objects
+  for subviews so the compiler can check the exact ID, type, format, swizzle,
+  device and usage at submission. Translation and coverage can therefore
+  include texture atomics before the live views exist. Array and volume views
+  must describe the represented slices and the full selected mip depth.
+  Overlap checks compare actual mip and slice ranges across all stages of
+  one operation.
 * Unproved view encodings, overlaps of placed resources, counter descriptors,
-  nonzero resource LOD clamps, unsupported sampler modes, nonzero sampler bias,
+  nonzero resource LOD clamps, unsupported sampler modes,
   partial 3D UAV depth ranges and unsupported typed access are declined. The
   checks do not establish parity for arbitrary shader math or texture operations.
 
@@ -95,7 +124,7 @@ Run on a physical Metal 4 Mac with the offline Metal tools installed.
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1
 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
-PORT_TEXTURE_VIEW_POOL=0 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
+PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
 ```
 
 The test uses project shaders, private temporary caches and two fresh processes.
@@ -108,8 +137,24 @@ Coverage includes table edits after preparation, different valid submissions,
 a failed batch followed by repair, root snapshots, indirect constants and count,
 SM5 typed UAV guard words, a sampled mip, static and mutable samplers, VS/PS
 visibility, null reads and writes, indexed ranges, and release of a texture and
-both heaps behind a real queue wait. For independent Windows typed-buffer
-comparisons see [the buffer view tests](TYPED_BUFFER_VIEWS.md).
+both heaps behind a real queue wait. Additional cases exercise comparison and
+gradient reads, word atomics through overlapping roots and views, typed
+atomics with protected suffixes, placed texture mips and array and volume atomics.
+For independent Windows typed-buffer comparisons see
+[the buffer view tests](TYPED_BUFFER_VIEWS.md).
+
+The compiler also tests the texture contract directly, including a fresh
+cache reader and independent reference kernels. The reference test requires
+Metal Shader Converter.
+
+```sh
+export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/contract-shaders" PORT_SHADER_CACHE_FALLBACK=0
+export PORT_PSO_CACHE="$CARGO_TARGET_DIR/contract-psos"
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- texture_atomics_require_live_view_proof_even_for_write_only_source --test-threads=1
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- --ignored dispatch_cached_memory dispatch_texture_atomics_native dispatch_texture_atomics_reference --test-threads=1
+PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess PORT_TEST_STRICT_WARP=1 \
+  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_buffer_views -- dxil_typed_views_read_and_write_the_declared_range --test-threads=1
+```
 
 ### External compute recipes
 

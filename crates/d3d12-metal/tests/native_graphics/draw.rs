@@ -253,13 +253,16 @@ pub(super) fn exercise(d: &GraphicsDesc<'_>, expected: ShaderProducer, vertices:
     assert_eq!(pso.ps.as_ref().unwrap().producer, expected);
     assert_eq!(pso.vertex_slots, (1 << 2) | (1 << 5));
     if expected.is_native() {
-        let typed = ShaderPipeline::global().unwrap().converter_fingerprint() != CONTROL_NS;
         for shader in [&pso.vs, pso.ps.as_ref().unwrap()] {
-            assert_eq!(shader.native_bindings.is_some(), typed);
+            assert!(shader.native_bindings.is_some());
         }
-        assert!(pso.vs_access.heap_indexed_or_unknown);
-        assert!(pso.ps_access.as_ref().unwrap().heap_indexed_or_unknown);
-        assert!(pso.writes_uav && !pso.sm66_narrowed);
+        // The SM4/5 control has only IA reads and b0. Its complete register
+        // declarations allow precise tracking. DXIL uses conservative access.
+        let opaque = expected == ShaderProducer::NativeDxil;
+        assert_eq!(pso.vs_access.heap_indexed_or_unknown, opaque);
+        assert_eq!(pso.ps_access.as_ref().unwrap().heap_indexed_or_unknown, opaque);
+        assert_eq!(pso.writes_uav, opaque);
+        assert!(!pso.sm66_narrowed);
     }
     for draw in [Draw::Direct, Draw::Indexed, Draw::Indirect, Draw::CountedIndexed] {
         render(pso.clone(), draw, vertices);

@@ -29,20 +29,15 @@ impl Interface {
     /// common call decoder has already checked exact declaration/operand IDs.
     pub(in crate::native_dxil) fn check_payload_types(&self, reader: &Import) -> Result<()> {
         for i in reader.ir.blocks.iter().flat_map(|b| &b.code) {
-            let (ptr, callee, family, space) = match i.op {
+            let (ptr, callee, family) = match i.op {
                 Op::Dx {
                     opcode: 170,
                     callee,
-                } => (i.result, callee, "getMeshPayload", memory::PRIVATE),
+                } => (i.result, callee, "getMeshPayload"),
                 Op::Dx {
                     opcode: 173,
                     callee,
-                } => (
-                    i.args.get(3).copied(),
-                    callee,
-                    "dispatchMesh",
-                    memory::SHARED,
-                ),
+                } => (i.args.get(3).copied(), callee, "dispatchMesh"),
                 _ => continue,
             };
             let ty = ptr
@@ -54,7 +49,8 @@ impl Interface {
             let Some(Type::Struct(name, _)) = reader.types.get(elem) else {
                 return Err(unsupported("non-struct mesh payload").at(i.loc));
             };
-            if actual != space {
+            if actual != memory::PRIVATE && !(family == "dispatchMesh" && actual == memory::SHARED)
+            {
                 return Err(unsupported(format!("mesh payload address space {actual}")).at(i.loc));
             }
             let Data::Function(function) = &reader.ir.value(callee)?.data else {
@@ -97,7 +93,11 @@ impl Interface {
         let b = &ir.blocks[block];
         if !matches!(b.exit, Exit::Return)
             || !matches!(
-                b.code.last().map(|i| &i.op),
+                b.code
+                    .iter()
+                    .rev()
+                    .map(|i| &i.op)
+                    .find(|op| !matches!(op, Op::Memory(memory::Access::Lifetime))),
                 Some(Op::Dx { opcode: 173, .. })
             )
         {
@@ -115,13 +115,17 @@ impl Interface {
             return Err(unsupported("cannot prove a single converged DispatchMesh").at(i.loc));
         }
         let ptr = i.args[3];
-        if !ir
+        let shared = ir
             .globals
             .get(&ptr)
-            .is_some_and(|g| g.initial.is_none() && g.words == self.payload_words())
-        {
+            .is_some_and(|g| g.initial.is_none() && g.words == self.payload_words());
+        let private = ir.blocks[0].code.iter().any(|i| {
+            i.result == Some(ptr)
+                && matches!(i.op, Op::Memory(memory::Access::Alloca { words }) if words == self.payload_words())
+        });
+        if !shared && !private {
             return Err(unsupported(
-                "DispatchMesh needs one complete groupshared payload allocation",
+                "DispatchMesh needs one complete groupshared or private payload allocation",
             )
             .at(i.loc));
         }

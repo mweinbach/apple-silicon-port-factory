@@ -24,8 +24,10 @@ pub mod dxbc;
 pub mod dxilconv;
 pub mod ffi;
 pub mod formats;
+mod fragment;
 pub mod hash;
 pub mod helper;
+pub mod linear;
 pub mod manifest;
 pub mod native;
 pub mod native_dxbc;
@@ -49,6 +51,7 @@ pub mod vulkan_shader;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, LinkedStages, MeshStages, ShaderCache, ShaderPipeline, StageVariants};
+pub use fragment::{FragmentComponent, FragmentDepth, FragmentOutputs, FragmentTarget, FragmentTargets};
 pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{

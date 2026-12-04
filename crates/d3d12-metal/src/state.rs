@@ -21,6 +21,8 @@ use objc2_metal::{
     MTLStencilOperation, MTLTriangleFillMode, MTLWinding,
 };
 
+pub(crate) mod fragment;
+
 pub type BOOL = i32;
 
 // ---- D3D12 layouts ------------------------------------------------------------------------------
@@ -429,10 +431,13 @@ pub fn blend_state(d: &BlendDesc) -> BlendState {
 /// * dual-source blending is `ForceEnabled` iff some attachment reads `SRC1_*`, otherwise
 ///   `DecideAtRuntime`;
 /// * `int_rt_mask` bit i is set iff `rtv_formats[i]` is a UINT/SINT format.
+/// * `native_fragment` records the exact Metal output requirements by slot.
+///   Native and mixed requests key this projection. MSC keeps its historical key.
 ///
 /// Everything else is `CompileOptions::default()`.
 pub fn pixel_compile_options(blend: &BlendState, rtv_formats: &[u32]) -> dxil_metal::CompileOptions {
     let mut o = dxil_metal::CompileOptions::default();
+    o.native_fragment = Some(fragment::targets(blend, rtv_formats));
     if blend.dual_source {
         o.dual_source_blending = dxil_metal::Tristate::ForceEnabled;
     }

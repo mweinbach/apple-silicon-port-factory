@@ -115,7 +115,7 @@ fn run_with_producers(archive_only: bool, native: [bool; 2]) -> String {
         .unwrap();
         submit_and_wait(&mut list);
         if native {
-            unsafe { so.check_dispatch_status().unwrap() };
+            so.check_dispatch_status().unwrap();
         }
         let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 64) };
         assert_eq!(words[0], expected, "{entry} procedural ray");

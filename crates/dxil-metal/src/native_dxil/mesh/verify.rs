@@ -27,7 +27,13 @@ impl Interface {
                     signature(family, ptr(memory::PRIVATE), &[])?
                 }
                 (173, StageInfo::Amplification { .. }) if family.starts_with("dispatchMesh.") => {
-                    signature(family, Ty::Void, &[UINT, UINT, UINT, ptr(memory::SHARED)])?;
+                    let payload = ir.ty(*a
+                        .get(3)
+                        .ok_or_else(|| invalid("missing DispatchMesh payload"))?)?;
+                    if payload != ptr(memory::SHARED) && payload != ptr(memory::PRIVATE) {
+                        return Err(invalid("bad DispatchMesh payload type"));
+                    }
+                    signature(family, Ty::Void, &[UINT, UINT, UINT, payload])?;
                     for &id in a {
                         ir.defined(id)?;
                     }

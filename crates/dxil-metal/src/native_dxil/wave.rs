@@ -24,6 +24,14 @@ fn group_stage(kind: ProgramKind) -> bool {
     )
 }
 
+/// The same width that ComputeWaveRequirement checks on the final pipeline.
+pub(super) fn group_width(ir: &Shader) -> Option<u32> {
+    ir.wave
+        .profile
+        .filter(|p| group_stage(p.kind))
+        .map(|_| admission::WIDTH)
+}
+
 /// Uniform across one *converged* group invocation, independently of the
 /// input value. The barrier fixed point still taints results in divergent
 /// blocks and phis reached through varying edges. The final PSO admission
@@ -57,8 +65,12 @@ fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
         })
 }
 
-pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
-    if let Some((i, _)) = calls(ir).next() {
+pub(super) fn reject_repeated_selector(block: &Block) -> Result<()> {
+    if let Some(i) = block
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode, .. } if is_opcode(opcode)))
+    {
         return Err(unsupported("wave or quad operation needs structured control flow").at(i.loc));
     }
     Ok(())

@@ -2,6 +2,7 @@
 //! control-flow emitter with compute. Signature IDs address DXIL elements.
 //! The Metal linker sees semantic names, independent of DXIL register packing.
 mod intrinsic;
+mod outputs;
 mod signature;
 mod stage;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
 pub(super) struct Interface {
     vertex: bool,
     early_depth: bool,
+    pub(in crate::native_dxil) targets: Option<crate::FragmentTargets>,
     pub inputs: Vec<Field>,
     pub outputs: Vec<Field>,
 }
@@ -81,8 +83,8 @@ impl Field {
         format!("s{}_{}", self.id, self.row)
     }
 
-    fn lane(&self, column: u32) -> String {
-        if self.width == 1 {
+    fn lane(&self, column: u32, width: u32) -> String {
+        if width == 1 {
             self.member()
         } else {
             format!("{}[{column}]", self.member())
@@ -97,7 +99,29 @@ fn uses(ir: &Shader, opcode: u32) -> bool {
         .any(|i| matches!(i.op, Op::Dx { opcode: op, .. } if op == opcode))
 }
 
+pub(super) fn derivative(i: &Inst) -> bool {
+    matches!(
+        i.op,
+        Op::Dx {
+            opcode: 60 | 61 | 83..=86,
+            ..
+        }
+    )
+}
+
+pub(super) fn uses_derivatives(ir: &Shader) -> bool {
+    ir.graphics.is_some() && ir.blocks.iter().flat_map(|b| &b.code).any(derivative)
+}
+
 impl Interface {
+    pub(super) fn flat_input(&self, ir: &Shader, i: &Inst) -> bool {
+        !self.vertex
+            && ir.geometry.is_none()
+            && self
+                .field(ir, &i.args, true)
+                .is_ok_and(|(_, f, _)| f.semantic == Semantic::Varying && f.interpolation == "flat")
+    }
+
     pub(in crate::native_dxil) fn visibility(&self) -> u32 {
         if self.vertex {
             1
@@ -156,6 +180,12 @@ impl Interface {
                 vertex_output_size_in_bytes: size.next_multiple_of(align),
                 needs_draw_params: false,
                 inputs,
+            });
+        }
+        if let Some(outputs) = self.linked_outputs()? {
+            return Ok(StageInfo::LinkedFragment {
+                outputs,
+                discards: uses(ir, 82),
             });
         }
         let mut num_render_targets = 0;

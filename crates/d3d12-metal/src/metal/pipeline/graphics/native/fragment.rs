@@ -1,22 +1,26 @@
 //! Fragment export checks shared by ordinary, mesh and emulated graphics groups.
 
 use super::{
-    check_stage, component, stage, Limits, NativeGraphicsError, Stage, FLOAT, MAX_RENDER_TARGETS,
-    UINT,
+    check_stage, stage, Limits, NativeGraphicsError, Stage, FLOAT, MAX_RENDER_TARGETS, UINT,
 };
-use crate::state::{BlendDesc, BlendState};
-use dxil_metal::{dxbc::ProgramKind, CompiledShader, ShaderProducer, ShaderStage, StageInfo};
+use crate::state::{
+    blend,
+    fragment::{storage_mask, targets},
+    BlendDesc, BlendState, ColorBlend,
+};
+use dxil_metal::{
+    dxbc::ProgramKind, CompiledShader, FragmentComponent, FragmentDepth, FragmentOutputs,
+    FragmentTarget, FragmentTargets, ShaderProducer, ShaderStage, StageInfo,
+};
+use objc2_metal::{MTLBlendFactor as Factor, MTLBlendOperation as Op, MTLColorWriteMask};
 
 pub(super) fn portable_blend(
     desc: &BlendDesc,
     rtvs: &[u32],
     samples: u32,
 ) -> Result<BlendState, NativeGraphicsError> {
-    super::super::resolve_render_targets_and_blend_with(desc, rtvs, samples, true, |n| {
-        n.is_power_of_two() && n <= 32
-    })
-    .map(|(blend, _, _)| blend)
-    .map_err(NativeGraphicsError::Invalid)
+    crate::metal::pipeline::portable_blend_state(desc, rtvs, samples)
+        .map_err(NativeGraphicsError::Invalid)
 }
 
 /// Validate the optional original fragment stage and portable output state without
@@ -38,27 +42,31 @@ pub fn preflight_native_fragment(
         .map(|b| stage(b, ProgramKind::Pixel, &mut limits))
         .transpose()
         .map_err(NativeGraphicsError::Invalid)?;
-    let fragment = NativeFragment::new(stage.as_ref(), rtvs, dsv, samples, &mut limits)
-        .map_err(NativeGraphicsError::Invalid)?;
+    let fragment =
+        NativeFragment::new(stage.as_ref(), blend_desc, &blend, rtvs, dsv, samples, &mut limits)
+            .map_err(NativeGraphicsError::Invalid)?;
     limits.finish(fragment)
 }
 
 /// Checked expectations derived from the original PS signature, including stage absence.
 #[derive(Debug)]
-pub struct NativeFragment(Option<(ShaderProducer, Targets)>);
+pub struct NativeFragment(Option<(ShaderProducer, FragmentOutputs)>);
 
 impl NativeFragment {
     pub(super) fn new(
         stage: Option<&Stage<'_>>,
+        blend_desc: &BlendDesc,
+        blend: &BlendState,
         rtvs: &[u32],
         dsv: u32,
         samples: u32,
         limits: &mut Limits,
     ) -> Result<Self, String> {
         Ok(Self(match stage {
-            Some(stage) => {
-                Some((stage.producer, fragment_outputs(rtvs, dsv, samples, stage, limits)?))
-            }
+            Some(stage) => Some((
+                stage.producer,
+                fragment_outputs(blend_desc, blend, rtvs, dsv, samples, stage, limits)?,
+            )),
             None => None,
         }))
     }
@@ -68,17 +76,12 @@ impl NativeFragment {
         match (&self.0, ps) {
             (Some((producer, targets)), Some(shader)) => {
                 check_stage(shader, ShaderStage::Fragment, *producer)?;
-                let StageInfo::Fragment { num_render_targets, rt_index_int, .. } =
-                    shader.reflection.info
-                else {
-                    return Err("fragment shader without fragment reflection".into());
+                let StageInfo::LinkedFragment { outputs, .. } = shader.reflection.info else {
+                    return Err("native pixel shader lacks exact linked fragment reflection".into());
                 };
-                if num_render_targets != targets.colors.count_ones() as i32
-                    || rt_index_int != targets.integers
-                {
+                if outputs != *targets {
                     return Err(format!(
-                        "fragment reflection does not match color outputs (targets={:#x}, integer={:#x})",
-                        targets.colors, targets.integers
+                        "fragment reflection does not match linked outputs: got {outputs:?}, expected {targets:?}"
                     ));
                 }
             }
@@ -87,41 +90,76 @@ impl NativeFragment {
         }
         Ok(())
     }
-}
 
-#[derive(Debug, Default)]
-struct Targets {
-    colors: u8,
-    integers: u8,
+    /// Called only after validation. Keep the physical attachment for the
+    /// render pass even when this invocation of the PS cannot write it.
+    pub(crate) fn linked_colors(
+        raster: &CompiledShader,
+        ps: Option<&CompiledShader>,
+    ) -> Result<Option<FragmentTargets>, String> {
+        if !raster.producer.is_native() {
+            return Ok(None);
+        }
+        Ok(Some(match ps.map(|s| &s.reflection.info) {
+            Some(StageInfo::LinkedFragment { outputs, .. }) => outputs.colors,
+            None => [None; MAX_RENDER_TARGETS],
+            _ => return Err("native PS lacks linked fragment reflection".into()),
+        }))
+    }
+
+    pub(in crate::metal::pipeline::graphics) fn attachment(
+        format: u32,
+        mut blend: ColorBlend,
+        export: Option<FragmentTarget>,
+    ) -> ColorBlend {
+        if export.is_none() {
+            return ColorBlend { write_mask: MTLColorWriteMask::None, ..Default::default() };
+        }
+        blend.write_mask &= crate::state::write_mask(storage_mask(format));
+        blend
+    }
 }
 
 fn fragment_outputs(
+    blend_desc: &BlendDesc,
+    blend: &BlendState,
     rtvs: &[u32],
     dsv: u32,
     samples: u32,
     stage: &Stage<'_>,
     limits: &mut Limits,
-) -> Result<Targets, String> {
-    let mut targets = Targets::default();
-    let mut has_depth = false;
+) -> Result<FragmentOutputs, String> {
+    let slots = targets(blend, rtvs);
+    let mut outputs = FragmentOutputs::default();
     for p in &stage.outputs {
         let scalar = p.mask == 1 && p.register == u32::MAX;
         let depth = (p.matches("SV_Depth", 0) && matches!(p.system_value_type, 0 | 65))
             || (p.matches("SV_DepthGreaterEqual", 0) && p.system_value_type == 67)
             || (p.matches("SV_DepthLessEqual", 0) && p.system_value_type == 68);
         if depth {
-            if has_depth || !scalar || p.component_type != FLOAT {
+            if outputs.depth != FragmentDepth::None || !scalar || p.component_type != FLOAT {
                 return Err(format!("invalid or duplicate fragment depth output {p:?}"));
             }
-            has_depth = true;
+            outputs.depth = match p.system_value_type {
+                67 => FragmentDepth::GreaterEqual,
+                68 => FragmentDepth::LessEqual,
+                _ => FragmentDepth::Any,
+            };
+            if p.read_write_mask & 1 != 0 {
+                limits.decline("unwritten fragment depth output");
+            }
             if dsv == 0 {
                 limits.decline("fragment depth output without depth attachment");
             }
             continue;
         }
         if p.matches("SV_Coverage", 0) && p.system_value_type == 66 {
-            if !scalar || p.component_type != UINT {
+            if outputs.coverage || !scalar || p.component_type != UINT {
                 return Err(format!("invalid fragment coverage output {p:?}"));
+            }
+            outputs.coverage = true;
+            if p.read_write_mask & 1 != 0 {
+                limits.decline("unwritten fragment coverage output");
             }
             // Static sample masks and alpha-to-coverage require separate composition
             // with the shader mask. portable_state already declines those cases.
@@ -137,28 +175,60 @@ fn fragment_outputs(
         if !matches!(p.system_value_type, 0 | 64)
             || p.semantic_index >= MAX_RENDER_TARGETS as u32
             || p.register != p.semantic_index
+            || !matches!(p.mask, 1 | 3 | 7 | 15)
         {
             return Err(format!("invalid fragment output {p:?}"));
         }
-        let format = rtvs.get(p.semantic_index as usize).copied().unwrap_or(0);
+        let i = p.semantic_index as usize;
+        let format = rtvs.get(i).copied().unwrap_or(0);
         if format == 0 {
-            limits.decline(format!("unbound SV_Target{}", p.semantic_index));
-        } else if stage.producer == ShaderProducer::NativeDxil
-            && p.component_type == FLOAT
-            && format == 42
+            continue;
+        }
+        let slot = slots[i].ok_or_else(|| format!("unsupported render target format {format}"))?;
+        if stage.producer == ShaderProducer::NativeDxil && p.component_type == FLOAT && format == 42
         {
             // The reference integer export path preserves the float bits for
             // R32_UINT. A native float export is not interchangeable with it.
             limits.decline("float SV_Target to R32_UINT requires the reference integer export");
-        } else if component(format) != Some(p.component_type) {
+            continue;
+        }
+        let component = match p.component_type {
+            FLOAT => FragmentComponent::Float,
+            UINT => FragmentComponent::Uint,
+            super::SINT => FragmentComponent::Sint,
+            _ => return Err(format!("invalid fragment component for {p:?}")),
+        };
+        if component != slot.component {
             return Err(format!("incompatible render target {format} for {p:?}"));
         }
-        targets.colors |= 1 << p.semantic_index;
-        if p.component_type != FLOAT {
-            targets.integers |= 1 << p.semantic_index;
+        let rt =
+            &blend_desc.RenderTarget[if blend_desc.IndependentBlendEnable == 0 { 0 } else { i }];
+        let a = blend.attachments[i];
+        if rt.BlendEnable != 0 && !a.enabled {
+            limits.decline(format!("unsupported blend on render target {i}"));
+        }
+        // The BGRA backing of BGRX has a physical alpha that need not be one.
+        if matches!(format, 88 | 93)
+            && a.enabled
+            && slot.mask != 0
+            && !matches!(a.op_rgb, Op::Min | Op::Max)
+            && [a.src_rgb, a.dst_rgb].iter().any(|f| {
+                matches!(
+                    *f,
+                    Factor::DestinationAlpha
+                        | Factor::OneMinusDestinationAlpha
+                        | Factor::SourceAlphaSaturated
+                )
+            })
+        {
+            limits.decline(format!("destination alpha blending on BGRX render target {i}"));
+        }
+        match slot.export(p.semantic_index, component, p.mask & !p.read_write_mask) {
+            Ok(export) => outputs.colors[i] = export,
+            Err(reason) => limits.decline(reason),
         }
     }
-    Ok(targets)
+    Ok(outputs)
 }
 
 pub(super) fn portable_state(
@@ -192,8 +262,29 @@ pub(super) fn portable_state(
         if rt.BlendEnable != 0 && rt.LogicOpEnable != 0 {
             return Err(format!("simultaneous blend and logic operation on render target {i}"));
         }
-        if format != 0 && rt.BlendEnable != 0 && !blend.attachments[i].enabled {
+        // A broadcast blend can cover an integer slot with no PS declaration.
+        // Such a slot is never modified. Check actual exports separately.
+        if format != 0
+            && rt.BlendEnable != 0
+            && !blend.attachments[i].enabled
+            && (i == 0 || blend_desc.IndependentBlendEnable != 0)
+        {
             limits.decline(format!("unsupported blend on render target {i}"));
+        }
+        if rt.BlendEnable != 0
+            && [rt.SrcBlendAlpha, rt.DestBlendAlpha].iter().any(|f| {
+                matches!(
+                    *f,
+                    blend::SRC_COLOR
+                        | blend::INV_SRC_COLOR
+                        | blend::DEST_COLOR
+                        | blend::INV_DEST_COLOR
+                        | blend::SRC1_COLOR
+                        | blend::INV_SRC1_COLOR
+                )
+            })
+        {
+            return Err(format!("color factor in alpha blend on render target {i}"));
         }
     }
     Ok(())
@@ -202,6 +293,89 @@ pub(super) fn portable_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EXPORTS: &[u8] =
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/exports.ps.dxil"));
+
+    fn additive() -> BlendDesc {
+        let mut d = BlendDesc::default();
+        let a = &mut d.RenderTarget[0];
+        a.BlendEnable = 1;
+        a.SrcBlend = blend::ONE;
+        a.DestBlend = blend::ONE;
+        a.BlendOp = 1;
+        a.SrcBlendAlpha = blend::ONE;
+        a.DestBlendAlpha = blend::ZERO;
+        a.BlendOpAlpha = 1;
+        a.RenderTargetWriteMask = 7;
+        d
+    }
+
+    #[test]
+    fn require_only_lanes_observed_by_storage_or_blending() {
+        let check = |d: &BlendDesc| preflight_native_fragment(Some(EXPORTS), d, &[10], 40, 1, !0);
+        let mut d = additive();
+        let (_, outputs) = check(&d).unwrap().0.unwrap();
+        assert_eq!(
+            outputs.colors[0],
+            Some(FragmentTarget { component: FragmentComponent::Float, mask: 7, width: 4 })
+        );
+        assert!(outputs.colors[1..].iter().all(Option::is_none));
+        d.RenderTarget[0].RenderTargetWriteMask = 15;
+        assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
+        for factor in [blend::SRC_ALPHA, blend::INV_SRC_ALPHA, blend::SRC_ALPHA_SAT] {
+            for source in [true, false] {
+                d = additive();
+                if source {
+                    d.RenderTarget[0].SrcBlend = factor;
+                } else {
+                    d.RenderTarget[0].DestBlend = factor;
+                }
+                assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
+                d.RenderTarget[0].RenderTargetWriteMask = 0;
+                assert_eq!(check(&d).unwrap().0.unwrap().1.colors, [None; 8]);
+                d.RenderTarget[0].RenderTargetWriteMask = 7;
+                for op in [4, 5] {
+                    // MIN/MAX ignore both factors.
+                    d.RenderTarget[0].BlendOp = op;
+                    check(&d).unwrap();
+                }
+            }
+        }
+        d = additive();
+        d.AlphaToCoverageEnable = 1;
+        assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
+        d = additive();
+        d.RenderTarget[0].SrcBlend = blend::SRC1_COLOR;
+        assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
+        d = additive();
+        d.RenderTarget[0].SrcBlendAlpha = blend::SRC_COLOR;
+        assert!(matches!(check(&d), Err(NativeGraphicsError::Invalid(_))));
+    }
+
+    #[test]
+    fn holes_and_unused_broadcast_slots_do_not_disable_validation() {
+        let check = |d: &BlendDesc, formats: &[u32]| {
+            preflight_native_fragment(Some(EXPORTS), d, formats, 40, 1, !0)
+        };
+        let mut d = additive();
+        let (_, outputs) = check(&d, &[0, 41, 0, 42]).unwrap().0.unwrap();
+        assert_eq!(outputs.colors[0], None);
+        assert_eq!(
+            outputs.colors[1],
+            Some(FragmentTarget { component: FragmentComponent::Float, mask: 1, width: 1 })
+        );
+        assert_eq!(outputs.colors[3], None);
+        assert!(matches!(check(&d, &[0, 41, 42]), Err(NativeGraphicsError::Unsupported(_))));
+        d.IndependentBlendEnable = 1;
+        d.RenderTarget[2].RenderTargetWriteMask = 1;
+        check(&d, &[0, 0, 42]).unwrap();
+        // Signedness is checked even when the write mask is zero.
+        d.RenderTarget[2].RenderTargetWriteMask = 0;
+        assert!(matches!(check(&d, &[0, 0, 43]), Err(NativeGraphicsError::Invalid(_))));
+        assert!(matches!(check(&d, &[42, 0, 43]), Err(NativeGraphicsError::Invalid(_))));
+        assert!(matches!(check(&d, &[0, 0, 0, u32::MAX]), Err(NativeGraphicsError::Invalid(_))));
+    }
 
     #[test]
     fn depth_only_is_a_checked_absent_stage() {

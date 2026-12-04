@@ -14,6 +14,7 @@ mod linked;
 pub use linked::{LinkedStages, StageVariants};
 mod mesh;
 mod ray;
+pub use ray::ray_dispatch_key;
 pub use mesh::MeshStages;
 
 type Pair = (Arc<CompiledShader>, Option<Arc<CompiledShader>>);

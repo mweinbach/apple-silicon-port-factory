@@ -202,6 +202,29 @@ impl Cases {
         }
     }
 
+    // A legal store-only view can replace a null slot after recording.
+    // Reject the read/write program even when the software decoder could
+    // read the bytes. The D3D format does not advertise typed UAV loads.
+    fn reject_load(&self, view: View) {
+        let len = (view.first + view.count) as usize * view.stride() + 32;
+        let mut dst = buffer(len);
+        bytes(&mut dst, 0, len).fill(GUARD);
+        let entry = view.entry(&dst, true);
+        assert_ne!(entry, Entry::NULL);
+        self.gpu.write(2, Entry::NULL);
+        self.gpu.write(5, Entry::NULL);
+        let err = self
+            .gpu
+            .submit(0, REPORT_BYTES, || self.gpu.write(5, entry))
+            .unwrap_err();
+        assert!(
+            err.contains("native descriptor admission")
+                && (err.contains("typed UAV access") || err.contains("read_write")),
+            "{view:?} {err}"
+        );
+        assert!(bytes(&mut dst, 0, len).iter().all(|&b| b == GUARD));
+    }
+
     fn nulls(&self) {
         let mut dst = buffer(128);
         let de = View::new(3, 1, 4).entry(&dst, true);
@@ -281,7 +304,7 @@ pub(super) fn exercise(producer: ShaderProducer) -> Vec<u8> {
     }
     if producer == ShaderProducer::NativeDxil {
         u.nulls();
-        formats(producer);
+        formats(&mut u, &mut i, &mut f);
         conversions(&mut u, &mut i, &mut f);
     }
     if producer == ShaderProducer::Msc {
@@ -296,17 +319,23 @@ pub(super) fn exercise(producer: ShaderProducer) -> Vec<u8> {
 // Both offsets use the actual view selector so every slot has renderer
 // provenance. An element offset of one also exercises software fallback
 // where the device's native alignment is greater than the element size.
-fn formats(producer: ShaderProducer) {
+fn formats(u: &mut Cases, i: &mut Cases, f: &mut Cases) {
     use d3d12_metal::format::{self, support1, support2};
     use std::collections::BTreeSet;
+    let producer = ShaderProducer::NativeDxil;
     let mut uint = Cases::new(STORE_UINT, producer);
     let mut sint = Cases::new(STORE_SINT, producer);
     let mut float = Cases::new(STORE_FLOAT, producer);
     let mut tested = BTreeSet::new();
     let mut stores = 0;
+    let mut loads = 0;
     let mut case = |gpu: &mut Cases, dxgi: u32, sample: Sample| {
         assert!(tested.insert(dxgi));
-        let writable = format::support(dxgi).1 & support2::UAV_TYPED_STORE != 0;
+        let support = format::support(dxgi).1;
+        let writable = support & support2::UAV_TYPED_STORE != 0;
+        let readable = support & support2::UAV_TYPED_LOAD != 0;
+        assert!(!readable || writable);
+        loads += usize::from(readable);
         let (target, converted) = if writable {
             stores += 1;
             (dxgi, sample.clone())
@@ -325,8 +354,21 @@ fn formats(producer: ShaderProducer) {
         let pair = [(sample, converted)];
         for first in [16, 1] {
             let src = View::new(dxgi, first, 5);
-            gpu.check(src, View::new(target, first, 4), &pair);
+            let dst = View::new(target, first, 4);
+            gpu.check(src, dst, &pair);
             gpu.mappings(src, &pair[0].0);
+            if writable {
+                let rw = match format::info(dxgi).num {
+                    format::Num::Uint => &mut *u,
+                    format::Num::Sint => &mut *i,
+                    _ => &mut *f,
+                };
+                if readable {
+                    rw.check(src, dst, &pair);
+                } else {
+                    rw.reject_load(dst);
+                }
+            }
         }
     };
     // A known encoded vector and its independently specified 32-bit result.
@@ -452,6 +494,42 @@ fn formats(producer: ShaderProducer) {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(tested, advertised);
+    // Packed destinations allow stores here. Check their exact bytes without
+    // requiring a typed load from the same format. For unsigned floats the
+    // red/green mantissa is six bits, blue is five and there is no sign bit.
+    for first in [16, 1] {
+        let src = |dxgi| View::new(dxgi, first, 5);
+        let dst = |dxgi| View::new(dxgi, first, 4);
+        let packed = |bits| (words([bits]), [0; 4]);
+        uint.check(
+            src(3),
+            dst(25),
+            &[(full([u32::MAX, 1024, 5, 4]), packed(0xc05fffff))],
+        );
+        float.check(
+            src(2),
+            dst(24),
+            &[(full(floats([f32::NAN, -1., 1.5, 0.67])), packed(0xbff00000))],
+        );
+        float.check(
+            src(2),
+            dst(26),
+            &[
+                (
+                    full(floats([1.015, -0.5, 1.03, 42.])),
+                    packed(960 | (480 << 22)),
+                ),
+                (
+                    full(floats([70000., f32::INFINITY, -1., 0.])),
+                    packed(1983 | (1984 << 11)),
+                ),
+                (
+                    full(floats([2f32.powi(-20), 2f32.powi(-21), 2f32.powi(-19), 0.])),
+                    packed(1 | (1 << 22)),
+                ),
+            ],
+        );
+    }
     let sw = uint
         .software
         .into_iter()
@@ -460,7 +538,7 @@ fn formats(producer: ShaderProducer) {
         .collect::<BTreeSet<_>>();
     let reads = sw.iter().filter(|(write, _)| !write).count();
     eprintln!(
-        "Verified {} SRV formats with seven mappings and {stores} UAV stores. Renderer selected software for {reads} SRV and {} UAV formats.",
+        "Verified {} SRV formats with seven mappings, {stores} UAV stores and {loads} UAV loads. Renderer selected software for {reads} SRV and {} UAV formats.",
         tested.len(), sw.len() - reads
     );
 }
