@@ -114,7 +114,7 @@ impl CommandList {
             (
                 params,
                 r.upload(params.bytes(), 256)?,
-                grid.upload(&mut r, index_bytes, u32::MAX)?,
+                grid.upload(self, &mut r, index_bytes, u32::MAX)?,
                 self.geometry_vertices(emu, &mut r)?,
             )
         };

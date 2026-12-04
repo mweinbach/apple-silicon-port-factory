@@ -242,6 +242,12 @@ fn compile(
     {
         return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
     }
+    let routed = (stage == ShaderStage::Fragment
+        && opts.geometry_tessellation_emulation
+        && function_name == geometry::ROUTED_FRAGMENT_ENTRY)
+        .then(|| geometry::route_fragment(&mut ir, opts))
+        .transpose()?;
+    let opts = routed.as_ref().unwrap_or(opts);
     let info = match (&ir.graphics, &ir.mesh) {
         (Some(graphics), None) => graphics.reflection(&ir, opts)?,
         (None, Some(mesh)) => mesh.reflection(opts)?,
