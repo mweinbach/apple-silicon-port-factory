@@ -26,6 +26,7 @@ pub mod ffi;
 pub mod formats;
 pub mod hash;
 pub mod helper;
+pub mod linear;
 pub mod manifest;
 pub mod pe;
 pub mod precompiled;
