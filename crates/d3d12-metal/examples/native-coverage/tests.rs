@@ -133,8 +133,7 @@ fn offline_cli_checks_the_reported_target_even_for_compute() {
 
     // Isolate the compiler environment from other tests. No tool discovery,
     // device, or inherited compiler selection is needed for these scans.
-    const CHILD: &str = "PORT_COVERAGE_CLI_TEST";
-    let Some(case) = std::env::var_os(CHILD) else {
+    let Some(case) = std::env::var_os("PORT_COVERAGE_SETUP_CHILD") else {
         for (case, target) in [
             ("valid", OsString::from("ios-26.0")),
             ("invalid", "unknown-platform".into()),
@@ -145,7 +144,7 @@ fn offline_cli_checks_the_reported_target_even_for_compute() {
                     "--exact",
                     "tests::offline_cli_checks_the_reported_target_even_for_compute",
                 ])
-                .env(CHILD, case)
+                .env("PORT_COVERAGE_SETUP_CHILD", case)
                 .env("PORT_SHADER_TARGET", target)
                 .env("PORT_SHADER_BACKEND", "cache-only")
                 .env("PATH", "/nonexistent")
