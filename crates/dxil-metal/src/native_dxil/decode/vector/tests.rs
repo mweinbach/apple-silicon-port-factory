@@ -1,6 +1,10 @@
 use super::*;
 use crate::native_dxil::{emit, verify};
 
+fn lower(r: &mut Import) -> Result<()> {
+    super::lower(r, &stream::Block::default())
+}
+
 fn reader() -> Import {
     let mut r = Import::with_types(
         vec![
@@ -205,4 +209,41 @@ fn check_original_dominance_mask_and_bitcast_width_before_erasing_vectors() {
     let a = r.push(3, Data::Zero).unwrap();
     raw(&mut r, 3, &[a], &[2, 11]); // legal <2 x i32> to i64 needs a real repack
     assert!(lower(&mut r).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn vector_intrinsics_require_the_original_profile_name_and_result_shape() {
+    let mut r = reader();
+    let a = r.push(9, Data::Packed(vec![0, 0])).unwrap();
+    let result = r.push(9, Data::Result).unwrap();
+    let wrong = r.push(3, Data::Result).unwrap();
+    let ty = r.intern(Type::Function(9, vec![0, 9])).unwrap();
+    let callee = r
+        .push(ty, Data::Function("dx.op.unary.v3f32".into()))
+        .unwrap();
+    let mut i = Inst {
+        loc: Location {
+            block: 0,
+            instruction: 0,
+        },
+        result: Some(result),
+        op: Op::Dx { opcode: 26, callee },
+        args: vec![a],
+    };
+    let mut lanes = Lanes::default();
+    assert!(lanes
+        .intrinsic(&mut r, &i, 26, callee, &mut vec![])
+        .unwrap_err()
+        .to_string()
+        .contains("expected dx.op.unary.v2f32"));
+    r.ir.values[callee].data = Data::Function("dx.op.unary.v2f32".into());
+    i.result = Some(wrong);
+    assert!(!lanes
+        .intrinsic(&mut r, &i, 26, callee, &mut vec![])
+        .unwrap_err()
+        .is_unsupported());
+    i.result = Some(result);
+    r.ir.blocks[0].code.push(i);
+    // An apparent vector overload cannot opt an unversioned module into 1.9.
+    assert!(lower(&mut r).is_err());
 }

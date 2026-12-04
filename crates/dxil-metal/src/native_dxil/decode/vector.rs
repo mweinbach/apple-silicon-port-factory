@@ -7,6 +7,22 @@ use super::super::{cfg, memory::Access};
 use super::*;
 use std::collections::BTreeMap;
 
+mod dx;
+
+const MAX_LANES: u64 = 16;
+
+impl Import {
+    fn intern(&mut self, t: Type) -> Result<usize> {
+        if let Some(id) = self.types.iter().position(|x| *x == t) {
+            return Ok(id);
+        }
+        let id = self.types.len();
+        self.types.push(t);
+        self.shapes.push(shape(&self.types, id)?);
+        Ok(id)
+    }
+}
+
 pub(super) fn type_id(types: &[Type], elem: usize, width: u64) -> Result<usize> {
     types
         .iter()
@@ -77,7 +93,7 @@ fn index(ir: &Shader, id: Id, width: usize) -> Result<usize> {
 struct Lanes {
     ids: BTreeMap<Id, Vec<Id>>,
     aliases: BTreeMap<Id, Id>,
-    pointers: BTreeMap<(usize, u32), usize>,
+    dx: dx::Calls,
 }
 
 impl Lanes {
@@ -86,7 +102,7 @@ impl Lanes {
             return Ok(());
         }
         let ty = r.shape(elem)?;
-        if !(1..=4).contains(&width) || !matches!(ty, BOOL | UINT | FLOAT) {
+        if !(1..=MAX_LANES).contains(&width) || !matches!(ty, BOOL | UINT | FLOAT) {
             return Err(unsupported(format!("LLVM vector of {width} {ty:?} lanes")));
         }
         let width = width as usize;
@@ -197,18 +213,7 @@ impl Lanes {
             return Err(invalid("vector memory base"));
         };
         // The source need never have taken a pointer to a single lane.
-        let ptr = *self.pointers.entry((elem, space)).or_insert_with(|| {
-            let t = r.types.len();
-            r.types.push(Type::Pointer(elem, space));
-            r.shapes.push(Ty::Pointer {
-                space,
-                scalar: match r.shapes[elem] {
-                    Ty::Scalar(s) => Some(s),
-                    _ => unreachable!(),
-                },
-            });
-            t
-        });
+        let ptr = r.intern(Type::Pointer(elem, space))?;
         for (k, &v) in self.ids[&value].iter().enumerate() {
             let p = r.push(ptr, Data::Result)?;
             out.push(Inst {
@@ -243,21 +248,25 @@ impl Lanes {
                 has_vector = true;
             }
         }
-        if !has_vector {
+        if i.args.iter().any(|id| self.dx.loads.contains_key(id)) {
+            return self.extract_load(&i, out);
+        }
+        if !has_vector
+            && !matches!(
+                i.op,
+                Op::Dx {
+                    opcode: 303 | 304,
+                    ..
+                }
+            )
+        {
             out.push(i);
             return Ok(());
         }
         match &i.op {
             Op::Vector(op) => return self.rearrange(r, &i, op),
             Op::Memory(Access::Load | Access::Store) => return self.memory(r, &i, out),
-            Op::Dx { opcode, callee } => {
-                let Data::Function(name) = &r.ir.value(*callee)?.data else {
-                    return Err(invalid("non-function vector intrinsic"));
-                };
-                return Err(unsupported(format!(
-                    "vector DXIL intrinsic {name} (opcode {opcode})"
-                )));
-            }
+            Op::Dx { opcode, callee } => return self.intrinsic(r, &i, *opcode, *callee, out),
             _ => (),
         }
         let result = i
@@ -305,9 +314,16 @@ impl Lanes {
     }
 }
 
-pub(super) fn lower(r: &mut Import) -> Result<()> {
+pub(super) fn lower(r: &mut Import, module: &stream::Block) -> Result<()> {
     let uses_vectors = r.ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
-        i.result
+        matches!(
+            i.op,
+            Op::Dx {
+                opcode: 303 | 304,
+                ..
+            }
+        ) || i
+            .result
             .iter()
             .chain(&i.args)
             .any(|&v| vector(r, v).is_some())
@@ -318,6 +334,7 @@ pub(super) fn lower(r: &mut Import) -> Result<()> {
     cfg::verify(&r.ir)?;
     let mut blocks = std::mem::take(&mut r.ir.blocks);
     let mut lanes = Lanes::default();
+    lanes.dx.prepare(r, module, &blocks)?;
     for b in &mut blocks {
         for i in std::mem::take(&mut b.code) {
             let loc = i.loc;

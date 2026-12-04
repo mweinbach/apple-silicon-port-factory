@@ -59,6 +59,9 @@ fn entry(
     if md.contains("dx.dxrPayloadAnnotations") {
         return Err(unsupported("ray payload access qualifiers"));
     }
+    if f.features & 0x100 != 0 {
+        return Err(unsupported("tiled resources or residency in ray export"));
+    }
     if f.features & !0x10080c != 0 {
         return Err(unsupported(format!(
             "ray feature bits {:#x}",
@@ -82,11 +85,15 @@ fn entry(
         if let Some(id) = props.remove(&0) {
             let flags = ir.bits(md.value(id)?)?;
             shader_flags |= flags;
+            // Another export can query residency. The selected export's RDAT
+            // bits and executable resource return uses are checked separately.
+            let library_tiled = if fun == 0 { 1 << 12 } else { 0 };
             // Optimization, resource and precision capabilities. Executable
             // types, access modes and every intrinsic are checked separately.
             let known = 3
                 | 16
                 | 256
+                | library_tiled
                 | (1 << 13)
                 | (1 << 15)
                 | (1 << 16)
@@ -383,7 +390,7 @@ pub(super) fn read(
     }
     reader.ir.entry = f.name.clone();
     reader.ir.disable_optimizations = flags & 1 != 0;
-    reader.body(body)?;
+    reader.body(module, body)?;
     super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
     // The library-wide tier flag can come from a different export (or from
     // ordinary DXR 1.1). Check its query requirements only on query users.
