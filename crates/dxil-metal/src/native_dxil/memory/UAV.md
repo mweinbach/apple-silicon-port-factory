@@ -159,3 +159,37 @@ words for a 2×2 group dispatch. The 16×16 RGBA32Float input has red
 `((3*x + 5*y) % 4) / 4.0`, green and blue zero, and alpha one. Supply the
 independently calculated multiset. The test checks every appended word,
 the counter and all unused output space in both native modes and MSC.
+
+## Single-dispatch replay
+
+Native replay accepts captured counters in bounded descriptor tables.
+The existing snapshot records the original D3D view, the data byte range
+and the counter texture's independent resource, geometry and element bias.
+The PSV counter declaration and compiled requirement must agree. Replay
+relocates an atomic view, checks the recorded counter offset, rebuilds the
+original UAV and compares all 24 descriptor bytes. The checked queue then
+verifies the structure stride, both allocations, usage and overlaps.
+An absent or ambiguous D3D description cannot establish that proof.
+The snapshot format and reference relocation are unchanged.
+
+```sh
+cargo test -p d3d12-replay --test gpu_dispatch counter_round_trip -- --ignored --test-threads=1 --nocapture
+cargo test -p d3d12-replay --test gpu_dispatch dispatch_round_trip -- --ignored --test-threads=1 --nocapture
+```
+
+The counter test records the second of two updates in a private directory.
+It checks the complete data and counter images against CPU expectations,
+replays the reference, runs strict native and reopens the native result
+in a fresh cache-only CLI process. It also changes the counter bias in
+a synthetic copy with CPU-calculated images and checks rejection of
+inconsistent descriptions, lost permissions and missing counter metadata.
+
+For an optional external input set `PORT_NATIVE_DXIL_MANIFEST` and
+`PORT_TEST_COUNTER_CS` as above, and `PORT_TEST_COUNTER_PIXEL_WORD` to the
+independently expected decimal output word. Use only an inspected kernel
+that takes one RGBA32Float 2D SRV and one structured uint counter UAV at
+the start of separate finite tables. One 8×8 group must append exactly
+one word on an 8×8 zero texture with red set to one at (3, 5). This makes
+bytewise replay deterministic without assuming any order between lanes.
+Only the shader and root signature come from the portable set. Both the
+authored and external cases passed on the M3 Ultra with constructed inputs.

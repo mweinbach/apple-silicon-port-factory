@@ -1,6 +1,9 @@
 //! Project-owned GPU inputs shared by the executable example and integration test.
 pub mod arrays;
 pub mod atomic_words;
+#[cfg(test)]
+#[allow(dead_code)] // The timing test also imports this shared fixture module.
+pub mod counter;
 pub mod depth;
 pub mod volume;
 use d3d12_metal::{

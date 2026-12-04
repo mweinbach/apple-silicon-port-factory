@@ -16,6 +16,58 @@ use dxil_metal::{
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, time::Duration};
 use support::{dxil, signature, GUARD, TYPED_FIRST};
 
+#[test]
+#[ignore = "requires Metal 4 and the reference converter"]
+fn counter_round_trip() {
+    if let Ok(action) = std::env::var("D3D12_REPLAY_TEST_CASE") {
+        let file = std::env::current_dir().unwrap().join("counter.pfd");
+        match action.as_str() {
+            "record/counter" => {
+                support::counter::record().unwrap();
+                assert_eq!(wait_for_capture(Duration::from_secs(30)).unwrap(), file);
+            }
+            "verify/counter" => {
+                let s = Snapshot::load(&file).unwrap();
+                check_file(&file, &s);
+                support::counter::verify(&s);
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "counter-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    for action in ["record", "verify"] {
+        let mut cmd = isolated(std::env::current_exe().unwrap(), &dir);
+        cmd.args(["--ignored", "--exact", "counter_round_trip", "--test-threads=1", "--nocapture"])
+            .current_dir(&dir)
+            .env("D3D12_REPLAY_TEST_CASE", format!("{action}/counter"));
+        if action == "record" {
+            cmd.env("PORT_D3D12_DISPATCH_CAPTURE", dir.join("counter.pfd"))
+                .env("PORT_D3D12_DISPATCH_INDEX", "1");
+            if let Some(manifest) = std::env::var_os("PORT_NATIVE_DXIL_MANIFEST") {
+                cmd.env("PORT_NATIVE_DXIL_MANIFEST", std::env::current_dir().unwrap().join(manifest));
+            }
+        }
+        eprintln!("{}", checked(&mut cmd));
+    }
+    // A separate process gets just the disk entries, with neither a
+    // converter library nor a Metal compiler available.
+    let cached = checked(
+        cli(&dir, &dir.join("counter.pfd"))
+            .arg("--native")
+            .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+            .env("PATH", dir.join("empty-home")),
+    );
+    assert!(cached.contains("producer=native-dxil"), "{cached}");
+    assert_eq!(cached.matches("MATCH\n").count(), 2, "{cached}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn recipe(stat: bool, views: bool) -> u128 {
     hash128(&encode_recipe(&PsoRecipe::Compute {
         rs_hash: hash128(&signature(stat, views).to_rts0()),
@@ -525,7 +577,9 @@ fn verify(case: &str, file: &Path) {
         let err = r.run_native(&native).unwrap_err();
         assert!(err.contains("native descriptor admission") && err.contains("format"), "{err}");
     }
-    if matches!(case, "volume" | "arrays" | "words" | "compare") {
+    // The aligned views case has distinct raw and typed ranges plus a
+    // separately placed counter. The offset control overlaps the two SRVs.
+    if matches!(case, "views" | "volume" | "arrays" | "words" | "compare") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");

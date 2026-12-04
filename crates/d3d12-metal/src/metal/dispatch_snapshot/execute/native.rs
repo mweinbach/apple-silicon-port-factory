@@ -46,7 +46,7 @@ fn kind_matches(kind: Kind, psv: u32) -> bool {
 pub(super) fn coverage(slots: &[Slot], access: &[ResourceAccess]) -> Result<(), String> {
     let by_register: HashMap<_, _> = slots
         .iter()
-        .map(|s| ((s.class, s.space, s.register), s.psv_kind))
+        .map(|s| ((s.class, s.space, s.register), (s.psv_kind, s.psv_type == 9)))
         .collect();
     let mut checked = HashSet::new();
     for a in access {
@@ -67,11 +67,14 @@ pub(super) fn coverage(slots: &[Slot], access: &[ResourceAccess]) -> Result<(), 
                 .checked_add(n)
                 .ok_or("native register overflow")?;
             let key = (a.class, a.space, register);
-            let &psv = by_register
+            let &(psv, counter) = by_register
                 .get(&key)
                 .ok_or_else(|| format!("native access needs uncaptured {key:?}"))?;
             if !kind_matches(a.kind, psv) {
                 return Err(format!("wrong native resource kind for {key:?}"));
+            }
+            if a.counter != counter {
+                return Err(format!("wrong native counter requirement for {key:?}"));
             }
             checked.insert(key);
         }
@@ -155,9 +158,6 @@ pub(super) fn recreate(
             resource, origin, ..
         } => (*resource, *origin),
     };
-    if slot.psv_type == 9 {
-        return Err("native replay does not admit counter UAVs".into());
-    }
     let r = Some(&images[resource as usize].resource);
     let uav = slot.class == Class::Uav;
     let origin =
@@ -171,7 +171,24 @@ pub(super) fn recreate(
     if ViewDesc::from_d3d(uav, bytes.as_ref()) != Some(origin) {
         return Err("invalid original D3D view description".into());
     }
-    let entry = if uav {
+    let entry = if slot.psv_type == 9 {
+        let (Descriptor::Buffer { texture: Some(t), .. }, ViewDesc::Explicit(words)) = (desc, origin) else {
+            return Err("counter replay requires the original structured UAV and its backing view".into());
+        };
+        // The captured element offset belongs to the counter texture. Do
+        // not infer the D3D offset from the data pointer or silently override
+        // a conflicting description. Rebuilding through the live encoder
+        // also records the stride and both owners for final queue admission.
+        // Validation requires exactly bias + 1 R32Uint elements.
+        let bias = t.view.elements.checked_sub(1).ok_or("empty counter texture")?;
+        let offset = u64::from(words[6]) | (u64::from(words[7]) << 32);
+        if bias.checked_mul(4).and_then(|n| t.view.offset.checked_add(n)) != Some(offset) {
+            return Err("original UAV counter offset differs from captured view".into());
+        }
+        let counter = &images[t.resource as usize].resource;
+        // A zero override makes the encoder use CounterOffsetInBytes.
+        views::uav_entry_with_counter(r, Some((counter, 0)), bytes.as_ref())?
+    } else if uav {
         views::uav_entry(r, bytes.as_ref())?
     } else {
         views::srv_entry(r, bytes.as_ref())?

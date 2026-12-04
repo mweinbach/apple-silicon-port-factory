@@ -121,7 +121,7 @@ impl Image {
     }
 }
 
-fn entry(d: &Descriptor, images: &[Image]) -> Result<[u8; ENTRY], String> {
+fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; ENTRY], String> {
     let get = |id: u32| &images[id as usize].resource;
     let e = match d {
         Descriptor::Sampler(words) => {
@@ -156,15 +156,18 @@ fn entry(d: &Descriptor, images: &[Image]) -> Result<[u8; ENTRY], String> {
                         "buffer view needs {alignment}-byte alignment on replay device: {v:?}"
                     ));
                 }
-                get(t.resource)
-                    .buffer_texture_view_id_swizzled(
-                        MTLPixelFormat(v.format),
-                        v.offset,
-                        v.elements,
-                        v.writable,
-                        v.swizzle,
-                    )
-                    .ok_or_else(|| format!("cannot recreate buffer view {v:?}"))?
+                if native_counter {
+                    // Snapshot validation proved writable identity R32Uint
+                    // and the exact extent including the element bias.
+                    get(t.resource)
+                        .counter_texture(v.offset, v.elements)
+                        .ok_or("cannot recreate atomic counter view")?
+                        .0
+                } else {
+                    get(t.resource)
+                        .buffer_texture_view_id_swizzled(fmt, v.offset, v.elements, v.writable, v.swizzle)
+                        .ok_or_else(|| format!("cannot recreate buffer view {v:?}"))?
+                }
             } else {
                 0
             };
@@ -259,7 +262,7 @@ fn compatible(
             }
             (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
-                let bytes = entry(descriptor, images)?;
+                let bytes = entry(descriptor, images, shader.is_some() && slot.psv_type == 9)?;
                 if shader.is_some() {
                     native::recreate(slot, descriptor, images, bytes)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
@@ -348,7 +351,7 @@ fn linear(
     let mut constants = Vec::new();
     for ((slot, b), off) in slots.iter().zip(&s.bindings).zip(offsets) {
         let bytes = match (slot.source, b) {
-            (Source::Table { .. }, Binding::Table { descriptor, .. }) => entry(descriptor, images)?,
+            (Source::Table { .. }, Binding::Table { descriptor, .. }) => entry(descriptor, images, false)?,
             (Source::Root(_), Binding::Root { resource, offset }) => {
                 let r = &images[*resource as usize].resource;
                 DescriptorTableEntry::buffer(r.gpu_va + offset, r.desc.Width - offset).to_bytes()
