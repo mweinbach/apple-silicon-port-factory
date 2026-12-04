@@ -146,6 +146,12 @@ impl<'a> Metadata<'a> {
             Class::Sampler if shape == 0 => Kind::Sampler,
             Class::Sampler => return Err(unsupported(format!("sampler kind {shape}"))),
             _ => match shape {
+                10 => {
+                    let component = u(&props
+                        .remove(&0)
+                        .ok_or_else(|| invalid("missing typed buffer component type"))?)?;
+                    super::typed_buffer::kind(component)?
+                }
                 11 => Kind::Raw,
                 12 => {
                     let stride = u(&props

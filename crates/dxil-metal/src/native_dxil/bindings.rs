@@ -17,6 +17,10 @@ pub enum ResourceKind {
         bytes: u32,
     },
     Sampler,
+    /// DXIL component type. The descriptor selects storage width and conversion.
+    TypedBuffer {
+        component: u32,
+    },
     /// Component type from DXIL metadata (signed, unsigned, float, normalized).
     Texture2d {
         component: u32,
@@ -31,6 +35,7 @@ impl ResourceKind {
             Self::ConstantBuffer { .. } => 13,
             Self::Sampler => 14,
             Self::Texture2d { .. } => 2,
+            Self::TypedBuffer { .. } => 10,
         }
     }
 }
@@ -69,8 +74,8 @@ pub struct ResourceAccess {
     pub write: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
-    /// True if texels are read with TextureLoad. Querying size alone does
-    /// not require a read/write Metal texture.
+    /// True for texture loads and typed buffer loads. A size query alone
+    /// does not require a read/write Metal texture.
     pub texel_load: bool,
 }
 
@@ -91,6 +96,9 @@ impl ResourceAccess {
         let low = slot.metadata as u32;
         let high = slot.metadata >> 32;
         let ok = match self.kind {
+            ResourceKind::TypedBuffer { component } => {
+                return super::typed_buffer::check_descriptor(self.class, component, slot);
+            }
             // ResourceMinLODClamp is relative to the resource, but this slot
             // carries no MostDetailedMip. Never silently clamp view-relative LOD.
             ResourceKind::Texture2d { .. } => {
@@ -245,6 +253,9 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
                 if class == r.class {
                     if matches!(r.kind, ResourceKind::Texture2d { .. }) {
                         return Err(invalid("texture requires a table"));
+                    }
+                    if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
+                        return Err(invalid("typed buffer requires a descriptor table"));
                     }
                     found.push(Binding::Root { offset });
                 }
