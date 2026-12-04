@@ -184,7 +184,7 @@ impl<'a> Metadata<'a> {
         })
     }
 
-    fn resources(&self, ir: &Shader, id: u64) -> Result<Vec<Resource>> {
+    pub fn resources(&self, ir: &Shader, id: u64) -> Result<Vec<Resource>> {
         if self.names.contains_key("dx.resources") && self.named("dx.resources")? != id {
             return Err(invalid("entry disagrees with !dx.resources"));
         }

@@ -8,10 +8,9 @@ use crate::{
 };
 
 #[derive(Debug)]
-enum Type {
+pub(super) enum Type {
     Plain(Ty),
     Pointer(usize),
-    Array(u64, usize),
     Struct(String, Vec<usize>),
     Function(usize, Vec<usize>),
     Other,
@@ -34,7 +33,6 @@ fn types(block: &stream::Block) -> Result<Vec<Type>> {
             (7, [32]) => Type::Plain(UINT),
             (7, [64]) => Type::Plain(Ty::Scalar(Scalar::U64)),
             (8, [elem, 0]) => Type::Pointer(*elem as usize),
-            (11, [n, elem]) => Type::Array(*n, *elem as usize),
             (19, s) => {
                 name = Some(stream::string(s)?);
                 continue;
@@ -107,22 +105,26 @@ fn signed(x: u64) -> u64 {
     }
 }
 
-struct Import {
-    types: Vec<Type>,
+/// One function's value namespace. Build a fresh reader from the same parsed
+/// module for each definition. Local constants, forward references and SSA IDs
+/// belong only to that definition, even when the declarations are shared.
+pub(super) struct Import {
+    pub definitions: Vec<Id>,
+    pub types: Vec<Type>,
     shapes: Vec<Ty>,
-    value_types: Vec<usize>,
+    pub value_types: Vec<usize>,
     expected: Vec<(Id, usize, Location)>,
-    ir: Shader,
+    pub ir: Shader,
 }
 
 impl Import {
-    fn shape(&self, ty: usize) -> Result<Ty> {
+    pub fn shape(&self, ty: usize) -> Result<Ty> {
         self.shapes
             .get(ty)
             .copied()
             .ok_or_else(|| invalid(format!("unknown type {ty}")))
     }
-    fn push(&mut self, ty: usize, data: Data) -> Result<Id> {
+    pub fn push(&mut self, ty: usize, data: Data) -> Result<Id> {
         let id = self.value_types.len();
         self.ir.values.push(Value {
             ty: self.shape(ty)?,
@@ -153,21 +155,7 @@ impl Import {
                 }),
                 (6, [v]) if t == FLOAT && *v <= u32::MAX as u64 => Data::Bits(*v),
                 (7, ids) => Data::Aggregate(ids.iter().map(|&x| x as usize).collect()),
-                // CST_CODE_DATA stores literal elements, not LLVM value IDs.
-                // DXC uses this for !dx.viewIdState dependency bitsets even
-                // without SV_ViewID. Keep the value number but forbid arithmetic.
-                (22, words) => {
-                    let Type::Array(count, elem) = self.types[ty] else {
-                        return Err(unsupported("non-array constant data"));
-                    };
-                    if self.shape(elem)? != UINT {
-                        return Err(unsupported("non-i32 constant data"));
-                    }
-                    if count != words.len() as u64 || words.iter().any(|&x| x > u32::MAX as u64) {
-                        return Err(invalid("malformed constant i32 array"));
-                    }
-                    Data::MetadataArray
-                }
+                (22, elements) if t == Ty::Other => Data::Packed(elements.to_vec()),
                 _ => return Err(unsupported(format!("constant record {} ({t:?})", r.code))),
             };
             self.push(ty, data)?;
@@ -175,8 +163,7 @@ impl Import {
         Ok(())
     }
 
-    fn functions(&mut self, module: &stream::Block) -> Result<Id> {
-        let mut defined = None;
+    fn functions(&mut self, module: &stream::Block) -> Result<()> {
         let mut version = None;
         for r in &module.records {
             match (r.code, &r.data[..]) {
@@ -187,8 +174,8 @@ impl Import {
                         return Err(invalid("bad function type"));
                     }
                     let id = self.push(ty, Data::Function(String::new()))?;
-                    if *decl == 0 && defined.replace(id).is_some() {
-                        return Err(unsupported("multiple function bodies"));
+                    if *decl == 0 {
+                        self.definitions.push(id);
                     }
                 }
                 (7, _) => return Err(unsupported("module global storage")),
@@ -218,14 +205,34 @@ impl Import {
             }
             *name = stream::string(bytes)?;
         }
-        let id = defined.ok_or_else(|| invalid("no defined function"))?;
+        if self.definitions.is_empty() {
+            return Err(invalid("no defined function"));
+        }
+        if module.children(FUNCTION_BLOCK).count() != self.definitions.len() {
+            return Err(invalid("function declaration/body count mismatch"));
+        }
+        Ok(())
+    }
+
+    /// LLVM serializes bodies in declaration order, skipping prototypes.
+    pub fn definition<'a>(&self, module: &'a stream::Block, id: Id) -> Result<&'a stream::Block> {
+        self.definitions
+            .iter()
+            .position(|&f| f == id)
+            .and_then(|n| module.children(FUNCTION_BLOCK).nth(n))
+            .ok_or_else(|| invalid(format!("no definition for function %{id}")))
+    }
+
+    pub fn read_void(mut self, module: &stream::Block, id: Id) -> Result<Shader> {
+        let body = self.definition(module, id)?;
         let Type::Function(ret, args) = &self.types[self.value_types[id]] else {
-            unreachable!()
+            return Err(invalid("bad definition type"));
         };
         if self.shape(*ret)? != Ty::Void || !args.is_empty() {
             return Err(unsupported("non-void() entry signature"));
         }
-        Ok(id)
+        self.body(body)?;
+        Ok(self.ir)
     }
 
     fn boolean(&self) -> Result<usize> {
@@ -409,7 +416,7 @@ impl Import {
         }
     }
 
-    fn body(&mut self, body: &stream::Block) -> Result<()> {
+    pub fn body(&mut self, body: &stream::Block) -> Result<()> {
         for b in body.children(CONSTANTS_BLOCK) {
             self.constants(b)?;
         }
@@ -501,44 +508,100 @@ impl Operands<'_> {
     }
 }
 
+impl Import {
+    pub fn module(module: &stream::Block) -> Result<Self> {
+        // PARAMATTR_GROUP strings are nul-terminated byte operands. The default
+        // mode allows either treatment. No producer contract for forced FTZ or
+        // preservation exists yet, even when only one function specifies it.
+        const DENORM: &[u8] = b"fp32-denorm-mode\0";
+        for record in module.children(10).flat_map(|b| &b.records) {
+            for (i, key) in record.data.windows(DENORM.len()).enumerate() {
+                if key
+                    .iter()
+                    .copied()
+                    .eq(DENORM.iter().copied().map(u64::from))
+                    && !record.data[i + DENORM.len()..].starts_with(&[97, 110, 121, 0])
+                {
+                    return Err(unsupported("explicit fp32-denorm-mode"));
+                }
+            }
+        }
+        let types = types(module.one(TYPE_BLOCK_NEW)?)?;
+        let shapes = (0..types.len())
+            .map(|i| shape(&types, i))
+            .collect::<Result<_>>()?;
+        let mut reader = Import {
+            definitions: vec![],
+            types,
+            shapes,
+            value_types: vec![],
+            expected: vec![],
+            ir: Shader::default(),
+        };
+        reader.functions(module)?;
+        for b in module.children(CONSTANTS_BLOCK) {
+            reader.constants(b)?;
+        }
+        Ok(reader)
+    }
+}
+
 pub(super) fn import(
     module: &stream::Block,
     c: &dxbc::Container<'_>,
     profile: dxbc::ProgramInfo,
 ) -> Result<Shader> {
-    // PARAMATTR_GROUP strings are nul-terminated byte operands. The default
-    // mode allows either treatment. No producer contract for forced FTZ or
-    // preservation exists yet, even when only one function specifies it.
-    const DENORM: &[u8] = b"fp32-denorm-mode\0";
-    for record in module.children(10).flat_map(|b| &b.records) {
-        for (i, key) in record.data.windows(DENORM.len()).enumerate() {
-            if key
-                .iter()
-                .copied()
-                .eq(DENORM.iter().copied().map(u64::from))
-                && !record.data[i + DENORM.len()..].starts_with(&[97, 110, 121, 0])
-            {
-                return Err(unsupported("explicit fp32-denorm-mode"));
-            }
-        }
-    }
-    let types = types(module.one(TYPE_BLOCK_NEW)?)?;
-    let shapes = (0..types.len())
-        .map(|i| shape(&types, i))
-        .collect::<Result<_>>()?;
-    let mut reader = Import {
-        types,
-        shapes,
-        value_types: vec![],
-        expected: vec![],
-        ir: Shader::default(),
+    let mut reader = Import::module(module)?;
+    let &[function] = reader.definitions.as_slice() else {
+        return Err(unsupported("multiple function bodies"));
     };
-    let function = reader.functions(module)?;
-    for b in module.children(CONSTANTS_BLOCK) {
-        reader.constants(b)?;
-    }
     metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
-    reader.body(module.one(FUNCTION_BLOCK)?)?;
-    Ok(reader.ir)
+    reader.read_void(module, function)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_hull_namespaces_and_definition_order() {
+        let bytes = include_bytes!("../../tests/fixtures/entry_hull_v2.hs.dxil");
+        let c = dxbc::Container::parse(bytes).unwrap();
+        let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+        let m = stream::module(bits).unwrap();
+        let md = metadata::Metadata::parse(&m).unwrap();
+        let r = Import::module(&m).unwrap();
+        let entry = md.node(md.named("dx.entryPoints").unwrap()).unwrap();
+        let hull = md.value(entry[0]).unwrap();
+        let props = md.properties(&r.ir, entry[4]).unwrap();
+        let patch = md.value(md.node(props[&3]).unwrap()[0]).unwrap();
+        assert_eq!(r.definitions, [patch, hull]);
+        assert!(r.definition(&m, usize::MAX).is_err());
+        assert!(import(&m, &c, c.program().unwrap())
+            .unwrap_err()
+            .is_unsupported());
+        for (id, write_op, count) in [(hull, 5, 6), (patch, 106, 4)] {
+            let ir = Import::module(&m).unwrap().read_void(&m, id).unwrap();
+            super::super::cfg::verify(&ir).unwrap();
+            let stores = ir
+                .blocks
+                .iter()
+                .flat_map(|b| &b.code)
+                .filter(|i| matches!(i.op, Op::Dx {opcode, ..} if opcode == write_op));
+            assert_eq!(stores.count(), count);
+        }
+
+        let mut broken = m;
+        let r = broken
+            .records
+            .iter_mut()
+            .find(|r| r.code == 8 && r.data[2] == 0)
+            .unwrap();
+        r.data[2] = 1;
+        assert!(matches!(
+            Import::module(&broken),
+            Err(super::super::Error::Invalid(_))
+        ));
+    }
 }
