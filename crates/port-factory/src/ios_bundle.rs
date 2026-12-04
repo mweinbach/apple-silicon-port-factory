@@ -455,6 +455,8 @@ targets:
         CODE_SIGN_ENTITLEMENTS: "{host_dir}/PortHost.entitlements"
         INFOPLIST_FILE: "{plist}"
         DEAD_CODE_STRIPPING: YES
+        # The static runtime references __mh_execute_header in the main executable.
+        ENABLE_DEBUG_DYLIB: NO
         "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]":
           - "{lib_dev}"
         "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]":
@@ -1515,6 +1517,7 @@ mod tests {
         );
         assert!(yaml.contains("PRODUCT_BUNDLE_IDENTIFIER: \"com.portfactory.test-game\""));
         assert!(yaml.contains("DEAD_CODE_STRIPPING: YES"));
+        assert!(yaml.contains("ENABLE_DEBUG_DYLIB: NO"));
         assert!(yaml.contains("foo.dll.aot.o"));
         assert!(yaml.contains("aarch64-apple-ios/release"));
     }
