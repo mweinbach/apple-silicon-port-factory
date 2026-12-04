@@ -176,6 +176,44 @@ PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess \
     --exact --test-threads=1
 ```
 
+### Coverage limits and mixed replay
+
+At revision `191d5029`, the full `d3d11` filter under
+`PORT_SHADER_COMPILER=native` passed 58 tests and failed three positive
+readback tests. Both counter tests use the same SM5 shader. The native
+translator rejects its order-preserving UAV counter flag at declaration.
+The hull/domain test needs legacy stages, which the native tessellation linker
+declines. Compute creation fails in the first two cases. In the third, the
+draw fails to link and the staging map reports device removal. The tests
+retain their original success and readback assertions.
+
+With the reference tools installed, use the following commands to reproduce
+the mixed execution cases. The first pass can put native compute and reference
+counter and tessellation entries in one namespace. The second pass inherits
+that exact policy. Passing these three tests proves readback. Use the guest
+harness above for per-stage producer verification.
+
+```sh
+(
+  private=$(mktemp -d "$CARGO_TARGET_DIR/mixed.XXXXXXXX") || exit 1
+  export PORT_SHADER_CACHE="$private/shaders" PORT_PSO_CACHE="$private/pso"
+  unset PORT_SHADER_FINGERPRINT PORT_SHADER_COMPILER
+  check_mixed() {
+    cargo test -p win32-rt --lib --target aarch64-apple-darwin -- \
+      d3d11::tests::sm5_compute_shader_dispatch_end_to_end_on_metal \
+      d3d11::tests::copy_structure_count_and_gpu_uav_counter_on_metal \
+      d3d11::tests::sm5_hull_domain_tessellation_draw_and_pipeline_stats_on_metal \
+      --test-threads=1
+  }
+  PORT_SHADER_COMPILER=prefer-native PORT_SHADER_BACKEND=inprocess check_mixed || exit 1
+  set -- "$PORT_SHADER_CACHE"/pf2-mixed-*
+  [ "$#" -eq 1 ] && [ -d "$1" ] || exit 1
+  PORT_SHADER_FINGERPRINT="${1##*/}" PORT_SHADER_BACKEND=cache-only check_mixed
+)
+```
+
+### Captured inputs
+
 For an optional read-only comparison against a local portable PSO manifest,
 set `PORT_TEST_DXBC_MANIFEST` to its directory and run
 
@@ -212,3 +250,13 @@ bindings. Captured resource contents are unavailable for dispatch readback.
   PORT_SHADER_FINGERPRINT="${1##*/}" PORT_SHADER_BACKEND=cache-only check_capture
 )
 ```
+
+For the corresponding graphics check, use the
+[captured graphics archive test](../../crates/d3d12-metal/NATIVE_GRAPHICS.md).
+Select every `PsoRecipe::Graphics` whose vertex shader and any present pixel
+shader satisfy `Container::is_sm4_bytecode()`. Supply their hexadecimal
+recipe keys in `PORT_TEST_GRAPHICS_KEYS` and the manifest directory in
+`PORT_TEST_GRAPHICS_MANIFEST`. Run first with native compilation, then with
+the resulting exact namespace and cache-only backend as above. The test
+links the selected PSOs and checks the predicted keys against a reopened
+device archive. It does not replay scene draws.
