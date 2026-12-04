@@ -53,7 +53,11 @@ impl Field {
             // arithmetic, including when an indexed draw has a negative base.
             VertexId => "(pf_vertex - pf_base_vertex)".into(),
             InstanceId => "(pf_instance - pf_base_instance)".into(),
-            Position => format!("pf_position[{column}]"), // already (x, y, z, 1/w)
+            // D3D11.3 functional spec, Pixel Shader Input Registers. D3D
+            // takes the reciprocal *after* interpolation. Metal supplies
+            // the linearly interpolated 1/w directly (MSL fragment inputs).
+            Position if column == 3 => "(1.0f / pf_position.w)".into(),
+            Position => format!("pf_position[{column}]"),
             FrontFace => "(pf_front ? ~0u : 0u)".into(),
             PrimitiveId => "pf_primitive".into(),
             Layer => "pf_layer".into(),

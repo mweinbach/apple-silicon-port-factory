@@ -349,7 +349,9 @@ fn check([colors, ids, slopes]: [[[u32; 4]; N * N]; 3], indexed: bool, null: boo
             let ty = (y >> biased).saturating_sub(1);
             red(mip, x >> mip, y >> mip) + 0.125 * red(biased, tx, ty)
         };
-        let expected = [sampled * 0.5, u, v / 4. / one_over_w, one_over_w];
+        // The fourth channel is D3D SV_Position.w, the reciprocal of
+        // interpolated 1/w. The third remains a perspective varying.
+        let expected = [sampled * 0.5, u, v / 4. / one_over_w, 1. / one_over_w];
         let actual = colors[i].map(f32::from_bits);
         assert!(
             actual

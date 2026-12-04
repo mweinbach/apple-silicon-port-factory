@@ -84,6 +84,7 @@ fn linked_signatures_and_visible_bindings() {
     assert_eq!(vs.access, original.access);
     assert_eq!(vs.source_entry, "VS");
     assert_eq!(ps.source_entry, "PS");
+    assert!(ps.msl.contains("1.0f / pf_position.w"));
     assert_eq!(vs.reflection.stage, ShaderStage::Vertex);
     assert_eq!(ps.reflection.stage, ShaderStage::Fragment);
     assert_eq!(vs.reflection.function_name, "port_vertex");
