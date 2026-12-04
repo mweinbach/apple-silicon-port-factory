@@ -11,10 +11,12 @@
 //! * [`bench`]: repeatable hardware `gpu_busy` and frame-time benchmark runner.
 //! * [`golden`]: GPU texture readback, PNG encode/decode, and pixel-hash verification.
 //! * [`synthetic`]: self-contained synthetic D3D12 trace generators.
+//! * [`dispatch`]: isolated direct compute replay and bitwise variant comparison.
 
 #![cfg(target_os = "macos")]
 
 pub mod bench;
+pub mod dispatch;
 pub mod golden;
 pub mod metal_backend;
 pub mod pod;

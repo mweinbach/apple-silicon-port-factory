@@ -6,6 +6,8 @@ pub mod clear;
 pub mod cmdlist;
 pub mod descriptor;
 pub mod device;
+#[cfg(target_os = "macos")]
+pub mod dispatch_snapshot;
 pub mod dml_gpu;
 pub mod encstats;
 pub mod fence;
@@ -14,6 +16,7 @@ pub mod gpunan;
 pub mod heap;
 pub mod indirect;
 pub mod indirect_icb;
+pub mod linear;
 pub mod m41;
 pub mod metalfx;
 mod native;

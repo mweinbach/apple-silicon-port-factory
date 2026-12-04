@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 # input  output  profile  entry  [extra dxc args...]
 FIXTURES=(
     "tests/fixtures/static_samplers.hlsl tests/fixtures/static_samplers.cs.dxil cs_6_0 main"
+    "tests/fixtures/linear_bindings.hlsl tests/fixtures/linear_bindings.cs.dxil cs_6_6 main"
+    "tests/fixtures/linear_texture.hlsl tests/fixtures/linear_texture.cs.dxil cs_6_6 main"
     # Validator 1.0 output: PSV0 without the entry name, so the entry comes from the bitcode.
     "tests/fixtures/entry_v2.hlsl tests/fixtures/entry_v2.vs.dxil vs_6_0 mainVS -validator-version 1.0"
     # SM 6.6 Hull shaders with PSV0 v2 (validator 1.6): entry point lives in !dx.entryPoints
@@ -35,6 +37,8 @@ FIXTURES=(
     "../d3d12-metal/tests/fixtures/rayquery_state.hlsl ../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil cs_6_6 main -Qstrip_debug -Qstrip_reflect"
     "../d3d12-metal/tests/fixtures/rayquery_render.hlsl ../d3d12-metal/tests/fixtures/rayquery_render.vs.dxil vs_6_5 vs -Qstrip_debug -Qstrip_reflect"
     "../d3d12-metal/tests/fixtures/rayquery_render.hlsl ../d3d12-metal/tests/fixtures/rayquery_render.ps.dxil ps_6_5 ps -Qstrip_debug -Qstrip_reflect"
+    "../d3d12-metal/tests/fixtures/rayquery_indexed.hlsl ../d3d12-metal/tests/fixtures/rayquery_table.cs.dxil cs_6_6 table_main -Qstrip_debug -Qstrip_reflect"
+    "../d3d12-metal/tests/fixtures/rayquery_indexed.hlsl ../d3d12-metal/tests/fixtures/rayquery_heap.cs.dxil cs_6_6 heap_main -Qstrip_debug -Qstrip_reflect"
     # d3d12-metal tessellation GPU test (tests/gpu_tessellation.rs), SM 6.6 with PSV0 v2.
     "../d3d12-metal/tests/fixtures/tessellation.hlsl ../d3d12-metal/tests/fixtures/tess_tri.vs.dxil vs_6_6 VS_Tri -validator-version 1.6"
     "../d3d12-metal/tests/fixtures/tessellation.hlsl ../d3d12-metal/tests/fixtures/tess_tri.hs.dxil hs_6_6 HS_Tri -validator-version 1.6"

@@ -267,8 +267,8 @@ pub const SHADER_FORMAT_CATALOG: &[ShaderFormatSpec] = &[
         code: "TRANSLATOR_AW2S_CACHE",
         family: "Translator Pre-Compiled Metal Cache Entry",
         extensions: ".aw2s",
-        magic_signature: "AW2SHC02, AW2SHC03 or AW2SHC04 at offset 0",
-        header_layout: "8B magic + 16B key (u128 LE) + producer (v3+) + stage, entry and reflection + metallib + native bindings (v4) + 16B checksum",
+        magic_signature: "AW2SHC followed by a two-digit version accepted by the runtime cache reader",
+        header_layout: "8B magic + 16B key (u128 LE) + producer (v3+) + stage, entry and reflection + metallib + optional native bindings (v4+) + 16B checksum",
         inner_chunks_or_sections: "ShaderStage, Metal function_name, ResourceLocations[], FunctionConstants[], StageInfo, reflection JSON, MTLB metallib, optional typed resource accesses",
         native_metal_pipeline: "Verify and inspect stored reflection, extract the library or preserve the original record",
         status: "compiled_input",
@@ -412,6 +412,10 @@ pub struct ShaderInspection {
     pub shader_model_or_version: String,
     pub container_parts: Vec<String>,
     pub entry_points: Vec<(String, String)>, // (entry_point, stage_or_profile)
+    /// Original Direct3D register ranges. Declarations do not establish actual accesses.
+    pub declared_ranges: Option<Vec<crate::dxbc::ResourceBinding>>,
+    /// Complete RDAT names and signatures, including decorated export names.
+    pub library_exports: Vec<crate::dxbc::LibraryFunction>,
     /// The v1 scalar remains zero if a layout could not be inspected.
     pub resource_count_known: bool,
     pub resource_count: usize,
@@ -463,6 +467,11 @@ impl ShaderInspection {
         if let Some(c) = &self.cached {
             let _ = writeln!(out, "  Verified Cache Key     : {:032x}", c.key);
             let _ = writeln!(out, "  Recorded Producer      : {}", c.producer.as_str());
+            let _ = writeln!(
+                out,
+                "  Recorded Entry         : {} ({:?})",
+                c.reflection.function_name, c.reflection.stage
+            );
             let _ = writeln!(
                 out,
                 "  Library                : {} bytes (hash {:032x})",
@@ -518,6 +527,9 @@ fn embedded_root<'a>(c: &Container<'a>) -> Result<Option<&'a [u8]>, Error> {
         return Err(Error::InvalidInput("multiple embedded RTS0 parts".into()));
     }
     if c.program().is_some_and(|p| p.kind == ProgramKind::Library) {
+        if c.parts.iter().filter(|p| p.fourcc == crate::dxbc::FOURCC_RDAT).count() > 1 {
+            return Err(Error::InvalidInput("multiple library RDAT parts".into()));
+        }
         return c.library_global_root_signature();
     }
     Ok(c.part(FOURCC_RTS0))
@@ -534,6 +546,8 @@ pub fn inspect_shader_bytes(
     let mut shader_model_or_version = "n/a".to_string();
     let mut container_parts = Vec::new();
     let mut entry_points = Vec::new();
+    let mut declared_ranges = None;
+    let mut library_exports = Vec::new();
     let mut resource_count_known = false;
     let mut resource_count = 0usize;
     let mut has_root_signature_or_push_constants = false;
@@ -575,17 +589,24 @@ pub fn inspect_shader_bytes(
                     )
                 };
                 if prog.kind == ProgramKind::Library {
-                    for lf in c.library_functions() {
-                        entry_points.push((lf.unmangled_name, lf.kind.short_name().to_string()));
+                    library_exports = c.library_functions();
+                    for lf in &library_exports {
+                        entry_points.push((
+                            lf.unmangled_name.clone(),
+                            lf.kind.short_name().to_string(),
+                        ));
                     }
-                } else {
-                    let ep = c.entry_point().unwrap_or_else(|| "main".to_string());
+                } else if let Some(ep) = c
+                    .entry_point()
+                    .or_else(|| c.is_sm4_bytecode().then(|| "main".into()))
+                {
                     entry_points.push((ep, prog.profile()));
                 }
             } else if c.part(FOURCC_RTS0).is_some() {
                 shader_model_or_version = "RootSignature (RTS0)".to_string();
             }
-            if let Some(res) = c.resource_bindings() {
+            declared_ranges = c.resource_bindings();
+            if let Some(res) = &declared_ranges {
                 resource_count = res.len();
                 resource_count_known = true;
             }
@@ -605,17 +626,13 @@ pub fn inspect_shader_bytes(
             if let Some(prog) = ProgramInfo::parse(bytes) {
                 shader_model_or_version = format!("Bare DXIL {}", prog.profile());
                 let bc = bitcode::dxil_part_bitcode(bytes).unwrap_or(bytes);
-                let funcs = bitcode::entry_points(bc)
-                    .or_else(|| bitcode::defined_functions(bc))
-                    .unwrap_or_default();
+                let funcs = bitcode::entry_points(bc).unwrap_or_default();
                 for f in funcs {
                     entry_points.push((f, prog.profile()));
                 }
             } else {
-                shader_model_or_version = "LLVM 3.7 Bitcode (BC\\xc0\\xde)".to_string();
-                let funcs = bitcode::entry_points(bytes)
-                    .or_else(|| bitcode::defined_functions(bytes))
-                    .unwrap_or_default();
+                shader_model_or_version = "LLVM bitcode without a DXIL program header".to_string();
+                let funcs = bitcode::entry_points(bytes).unwrap_or_default();
                 for f in funcs {
                     entry_points.push((f, "dxil_bc".to_string()));
                 }
@@ -678,16 +695,16 @@ pub fn inspect_shader_bytes(
         }
         ShaderFormatId::MetalMetallib => {
             shader_model_or_version = "Apple Compiled Metal Library (MTLB)".to_string();
-            for e in artifact::metal_entries(bytes)? {
-                let stage = e.description();
-                entry_points.push((e.name, stage));
-            }
+            let exports = artifact::metal_entries(bytes)?;
+            entry_points.extend(exports.into_iter().map(artifact::MetalEntry::into_summary));
         }
         ShaderFormatId::TranslatorAw2sCache => {
-            let info = CachedShaderInfo::inspect(bytes)?;
+            let (info, exports) = CachedShaderInfo::inspect(bytes)?;
             shader_model_or_version = format!("Translator Cached Metal Shader (v{})", info.version);
             let r = &info.reflection;
-            entry_points.push((r.function_name.clone(), format!("{:?}", r.stage)));
+            // A linked library can expose more functions and different Metal
+            // function types than the one recorded Direct3D stage.
+            entry_points.extend(exports.into_iter().map(artifact::MetalEntry::into_summary));
             resource_count = r.resources.len();
             resource_count_known = !matches!(
                 info.producer,
@@ -734,6 +751,8 @@ pub fn inspect_shader_bytes(
         shader_model_or_version,
         container_parts,
         entry_points,
+        declared_ranges,
+        library_exports,
         resource_count_known,
         resource_count,
         has_root_signature_or_push_constants,

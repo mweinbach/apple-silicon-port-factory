@@ -128,7 +128,7 @@ pub struct ResourceAccess {
     pub register: u32,
     pub kind: ResourceKind,
     pub binding: Binding,
-    /// Number of possible slots. None extends to the end of the bound heap.
+    /// Size of the candidate interval. None has no proved finite extent.
     /// A constant selection is rebased to its one exact slot.
     pub count: Option<u32>,
     /// Dynamic index's DXIL SSA value number for diagnostics. This is local to
@@ -178,12 +178,16 @@ impl ResourceAccess {
                     && (self.write && other.texel_load || self.texel_load && other.write)
             });
         }
+        // An interlocked texture operation reads a texel even when there
+        // is no separate TextureLoad. It also requires a live atomic view.
         self.kind.texture_component().is_some()
-            && stage.iter().any(|other| {
-                other.class == Class::Uav
-                    && other.kind.texture_component().is_some()
-                    && (self.write && other.texel_load || self.texel_load && other.write)
-            })
+            && (self.atomic
+                || stage.iter().any(|other| {
+                    other.class == Class::Uav
+                        && other.kind.texture_component().is_some()
+                        && (self.write && (other.texel_load || other.atomic)
+                            || self.texel_load && other.write)
+                }))
     }
 
     pub(super) fn declared(r: &Resource, binding: Binding, flags: u32, count: Option<u32>) -> Self {
@@ -209,8 +213,8 @@ impl ResourceAccess {
 
     /// Resolve candidate slots relative to the final table pointer (or heap
     /// base for direct access). The caller supplies the remaining physical
-    /// extent, validates every possible view and keeps it resident. This does
-    /// not prove that a shader's runtime indices are in bounds.
+    /// extent, validates every possible view and keeps it resident. Reject
+    /// unrestricted indices. A shorter heap cannot constrain shader arithmetic.
     pub fn descriptor_range(&self, slots: u32) -> Result<std::ops::Range<u32>> {
         let first = match self.binding {
             Binding::Table { index, .. }
@@ -218,24 +222,20 @@ impl ResourceAccess {
             | Binding::Heap { index } => index,
             _ => return Err(invalid("root argument has no descriptor slot")),
         };
-        let end = match self.count {
-            Some(n) => first
-                .checked_add(n)
-                .ok_or_else(|| invalid("descriptor span overflow"))?,
-            None if matches!(self.binding, Binding::Table { .. }) => {
-                // A table near the top of register space may run out of
-                // logical registers before it runs out of physical slots.
-                let last = first.saturating_add(u32::MAX - self.register);
-                slots.min(last.saturating_add(1))
-            }
-            None => slots,
-        };
-        if first >= end || end > slots {
+        let count = self
+            .count
+            .ok_or_else(|| unsupported("unbounded descriptor selection has no proved extent"))?;
+        if count == 0 {
+            return Err(invalid("empty descriptor selection"));
+        }
+        // The exclusive end can be one past the final u32 register.
+        let end = u64::from(first) + u64::from(count);
+        if end > u64::from(slots) {
             return Err(unsupported(format!(
                 "descriptor span {first}..{end} exceeds {slots} slots"
             )));
         }
-        Ok(first..end)
+        Ok(first..end as u32)
     }
 
     /// Check what the runtime slot actually encodes, including the resource
@@ -267,6 +267,15 @@ impl ResourceAccess {
         let high = slot.metadata >> 32;
         let ok = match self.kind {
             ResourceKind::TypedBuffer { component } => {
+                if !matches!(self.binding, Binding::Table { .. } | Binding::Heap { .. })
+                    || self.sampled
+                    || self.comparison
+                    || self.zero_bias
+                    || (self.write && self.class != Class::Uav)
+                    || (self.texel_load && !self.read)
+                {
+                    return Err(invalid("inconsistent typed buffer access"));
+                }
                 if self.atomic {
                     return super::typed_buffer::atomic::check(self, component, slot);
                 }
@@ -280,6 +289,8 @@ impl ResourceAccess {
                     && !self.atomic
                     && !self.sampled
                     && !self.texel_load
+                    && !self.comparison
+                    && !self.zero_bias
                     && slot.gpu_va % 256 == 0
                     && slot.texture_view_id == 0
                     && slot.metadata == 0

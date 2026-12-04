@@ -110,6 +110,7 @@ fn stage_hashes(recipe: &PsoRecipe) -> J {
             }).collect());
         }
         Compute { cs_hash, .. } => vec![("cs", Some(cs_hash))],
+        Sm13 { ref state } => vec![("vs", Some(state.vs.hash)), ("ps", Some(state.ps.hash))],
         Graphics { vs_hash, ps_hash, .. } => vec![("vs", Some(vs_hash)), ("ps", ps_hash)],
         Mesh { as_hash, ms_hash, ps_hash, .. } => {
             vec![("as", as_hash), ("ms", Some(ms_hash)), ("ps", ps_hash)]
@@ -134,6 +135,7 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
     let mut unknown = Vec::new();
     let global = match recipe {
         PsoRecipe::Raytracing { state } => state.global_rs,
+        PsoRecipe::Sm13 { .. } => None,
         _ => Some(recipe.root_sig_hash()),
     };
     let root = if let Some(hash) = global {

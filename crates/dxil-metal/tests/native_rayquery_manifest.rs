@@ -1,16 +1,71 @@
-//! Optional, read-only audit of real Tier-1 compile requests. Always report
-//! capability declines separately from translations that link successfully.
+//! Optional Metal link tests for authored queries and recorded Tier-1 requests.
+//! Report capability declines separately from translations that link.
 #![cfg(target_os = "macos")]
 
 use dxil_metal::{
     dxbc::{Container, ProgramKind},
     manifest::Manifest,
     native::native_target,
-    native_dxil::{translate, Error},
-    spirv_metal::MetalToolchain,
-    CompileRequest, RootSignature, RootSignatureDesc,
+    native_dxil::{translate, translate_unoptimized, Error, ResourceKind},
+    spirv_metal::{MetalTarget, MetalToolchain},
+    CompileOptions, CompileRequest, RootSignature, RootSignatureDesc,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+const FIXTURES: [(&str, &[u8]); 6] = [
+    (
+        "compute",
+        include_bytes!("../../d3d12-metal/tests/fixtures/rayquery.cs.dxil"),
+    ),
+    (
+        "state",
+        include_bytes!("../../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil"),
+    ),
+    (
+        "table",
+        include_bytes!("../../d3d12-metal/tests/fixtures/rayquery_table.cs.dxil"),
+    ),
+    (
+        "heap",
+        include_bytes!("../../d3d12-metal/tests/fixtures/rayquery_heap.cs.dxil"),
+    ),
+    (
+        "vertex",
+        include_bytes!("../../d3d12-metal/tests/fixtures/rayquery_render.vs.dxil"),
+    ),
+    (
+        "pixel",
+        include_bytes!("../../d3d12-metal/tests/fixtures/rayquery_render.ps.dxil"),
+    ),
+];
+
+#[test]
+#[ignore = "requires the macOS and iPhoneOS Metal toolchains"]
+fn link_authored_query_targets() {
+    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for (name, dxil) in FIXTURES {
+            let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(dxil).unwrap());
+            let options = CompileOptions::default();
+            let req = CompileRequest::new(dxil, Some(&root), &options);
+            for (mode, result) in [
+                ("optimized", translate(&req)),
+                ("unoptimized", translate_unoptimized(&req)),
+            ] {
+                let t = result.unwrap_or_else(|e| panic!("{name} {mode}: {e}"));
+                assert!(t
+                    .access
+                    .iter()
+                    .any(|r| r.read && r.kind == ResourceKind::AccelerationStructure));
+                let lib = tools
+                    .compile(&t.msl)
+                    .unwrap_or_else(|e| panic!("{name} {mode} {target:?}: {e}"));
+                assert!(lib.starts_with(b"MTLB"));
+                eprintln!("linked {name} {mode} for {target:?}");
+            }
+        }
+    }
+}
 
 #[test]
 #[ignore = "requires PORT_RAY_QUERY_MANIFEST and the Metal toolchain"]
@@ -20,11 +75,13 @@ fn replay_recorded_inline_compute_requests() {
     )
     .unwrap();
     let tools = MetalToolchain::discover(native_target().unwrap()).unwrap();
-    let mut unique = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    let mut linked_external = BTreeSet::new();
     let mut declines = BTreeMap::new();
     let mut selected = 0;
     let mut linked = 0;
     let mut fixtures = 0;
+    let mut traced = 0;
     let mut invalid = 0;
 
     for e in &manifest.entries {
@@ -39,7 +96,14 @@ fn replay_recorded_inline_compute_requests() {
             continue;
         }
         selected += 1;
-        unique.insert(e.dxil_hash);
+        // Local recordings can contain the repository tests. Ignore the
+        // 16-byte container checksum when identifying those inputs.
+        let fixture = FIXTURES.iter().any(|(_, b)| d[20..] == b[20..]);
+        if fixture {
+            fixtures += 1;
+        } else {
+            external.insert(e.dxil_hash);
+        }
         let root = |hash| {
             let bytes = manifest.root_signature_blob(hash).unwrap();
             RootSignature::new_deferred(RootSignatureDesc::from_blob(&bytes).unwrap())
@@ -61,13 +125,14 @@ fn replay_recorded_inline_compute_requests() {
                     .unwrap_or_else(|e2| panic!("Metal link for request {:032x}: {e2}", e.key));
                 assert!(library.starts_with(b"MTLB"));
                 linked += 1;
-                // Local captures may also contain the repository tests. Ignore
-                // the 16-byte container checksum when identifying those inputs.
-                let known: [&[u8]; 2] = [
-                    include_bytes!("../../d3d12-metal/tests/fixtures/rayquery.cs.dxil"),
-                    include_bytes!("../../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil"),
-                ];
-                fixtures += usize::from(known.iter().any(|b| d[20..] == b[20..]));
+                if !fixture
+                    && t.access
+                        .iter()
+                        .any(|r| r.read && r.kind == ResourceKind::AccelerationStructure)
+                {
+                    traced += 1;
+                    linked_external.insert(e.dxil_hash);
+                }
             }
             Err(Error::Unsupported(s)) => *declines.entry(s).or_insert(0usize) += 1,
             Err(Error::Invalid(s)) => {
@@ -76,7 +141,11 @@ fn replay_recorded_inline_compute_requests() {
             }
         }
     }
-    eprintln!("{selected} Tier 1.1 compute requests, {} distinct DXIL blobs, {linked} linked (including {fixtures} project fixtures), {invalid} invalid", unique.len());
+    eprintln!("{selected} Tier 1.1 compute requests including {fixtures} from project fixtures, {linked} linked, {invalid} invalid");
+    eprintln!(
+        "{traced}/{} external requests linked with a scene read, {}/{} distinct external DXIL blobs",
+        selected - fixtures, linked_external.len(), external.len()
+    );
     for (why, n) in declines {
         eprintln!("{n} declined: {why}");
     }

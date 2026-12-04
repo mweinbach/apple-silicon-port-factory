@@ -291,6 +291,17 @@ impl Import {
                 }
                 pairs.push((id, t));
             }
+            if let Some((ty, symbol, index)) =
+                descriptor_element(&self.types, &self.ir, explicit, &pairs)?
+            {
+                if ty != dest {
+                    return Err(invalid("constant descriptor GEP result type"));
+                }
+                return Ok(Data::ExternalElement {
+                    symbol,
+                    index: self.ir.uint(index)?,
+                });
+            }
             let chain = chain(&self.types, &self.ir, explicit, &pairs)?;
             if chain.ty != dest || !chain.strides.is_empty() {
                 return Err(invalid("constant GEP result type or nonconstant index"));
@@ -312,6 +323,45 @@ struct Chain {
     args: Vec<Id>,
     bytes: u32,
     strides: Vec<u32>,
+}
+
+// Opaque resource arrays have no shader-visible byte layout. Preserve the
+// declaration and the element number until library binding resolution.
+fn descriptor_element(
+    types: &[Type],
+    ir: &Shader,
+    explicit: Option<usize>,
+    pairs: &[(Id, usize)],
+) -> Result<Option<(usize, Id, Id)>> {
+    let Some(&(symbol, ty)) = pairs.first() else {
+        return Ok(None);
+    };
+    if !ir
+        .values
+        .get(symbol)
+        .is_some_and(|v| matches!(v.data, Data::External(_)))
+    {
+        return Ok(None);
+    }
+    let (array, space) = pointer(types, ty)?;
+    if space != PRIVATE || explicit.is_some_and(|t| t != array) {
+        return Err(invalid("library descriptor GEP source"));
+    }
+    let Type::Array(elem, _) = get(types, array)? else {
+        return Err(unsupported("GEP into a non-array library descriptor"));
+    };
+    let &[_, (zero, z), (index, i)] = pairs else {
+        return Err(unsupported("multidimensional library descriptor GEP"));
+    };
+    if !matches!(get(types, z)?, Type::Plain(UINT | Ty::Scalar(Scalar::U64)))
+        || ir.bits(zero)? != 0
+        || !matches!(get(types, i)?, Type::Plain(UINT))
+    {
+        return Err(unsupported(
+            "expected library descriptor GEP [0, i32 index]",
+        ));
+    }
+    Ok(Some((pointer_to(types, *elem, space)?, symbol, index)))
 }
 
 // The first index steps between whole pointees. Only subsequent indices
@@ -429,6 +479,10 @@ pub(super) fn instruction(
             let mut pairs = Vec::new();
             while !p.words.is_empty() {
                 pairs.push(p.pair()?);
+            }
+            if let Some((ty, symbol, index)) = descriptor_element(types, ir, explicit, &pairs)? {
+                args.extend([symbol, index]);
+                return Ok((ty, Op::Memory(Access::DescriptorIndex)));
             }
             let c = chain(types, ir, explicit, &pairs)?;
             *args = c.args;

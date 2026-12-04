@@ -22,8 +22,8 @@ inline uint pf_index(constant PFDrawInfo& info, ulong index) {
     return result;
 }
 
-inline uint pf_count(uint length, uint width, bool strip) {
-    return strip ? (length < width ? 0u : length - width + 1u) : length / width;
+inline uint pf_count(uint length, uint width, uint step) {
+    return length < width ? 0u : (length - width) / step + 1u;
 }
 
 inline uint pf_in_bounds(constant PFDrawInfo& info, uint count, uint first) {
@@ -34,10 +34,10 @@ inline uint pf_in_bounds(constant PFDrawInfo& info, uint count, uint first) {
 // The prefix records the first index after the last cut and the number of
 // primitives in all *finished* runs. Walking a cut adds that run exactly once,
 // including the case where the run started in an earlier tile.
-inline void pf_cuts(thread uint2& prefix, uint base, uint mask, uint width, bool strip) {
+inline void pf_cuts(thread uint2& prefix, uint base, uint mask, uint width, uint step) {
     while (mask) {
         uint cut = base + ctz(mask);
-        prefix.y += pf_count(cut - prefix.x, width, strip);
+        prefix.y += pf_count(cut - prefix.x, width, step);
         prefix.x = cut + 1u;
         mask &= mask - 1u;
     }
@@ -46,7 +46,7 @@ inline void pf_cuts(thread uint2& prefix, uint base, uint mask, uint width, bool
 // One object group scans the index view once for all instances. Each 64-index
 // tile needs only the incoming prefix and two cut masks. This bounds indirect
 // scratch by the view size even though the CPU cannot see the draw arguments.
-inline void pf_assemble(constant PFDrawInfo& info, uint count, uint first, bool strip,
+inline void pf_assemble(constant PFDrawInfo& info, uint count, uint first, uint step,
                         uint lane, threadgroup uint* bits) {
     uint n = pf_in_bounds(info, count, first);
     uint2 prefix = 0u;
@@ -60,8 +60,8 @@ inline void pf_assemble(constant PFDrawInfo& info, uint count, uint first, bool 
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u) {
             info.tiles[base / 64u] = uint4(prefix, bits[0], bits[32]);
-            pf_cuts(prefix, base, bits[0], info.vertices, strip);
-            pf_cuts(prefix, base + 32u, bits[32], info.vertices, strip);
+            pf_cuts(prefix, base, bits[0], info.vertices, step);
+            pf_cuts(prefix, base + 32u, bits[32], info.vertices, step);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -71,8 +71,8 @@ inline void pf_assemble(constant PFDrawInfo& info, uint count, uint first, bool 
 
 // With restart, each group names a potential last index. Suppress incomplete
 // primitives and derive the dense ID and local strip parity from the prefix.
-inline bool pf_restart(constant PFDrawInfo& info, uint count, uint first, bool strip,
-                       uint index, thread uint& start, thread uint& parity, thread uint& id) {
+inline bool pf_restart(constant PFDrawInfo& info, uint count, uint first, uint step,
+                       uint index, thread uint& start, thread uint& localID, thread uint& id) {
     if (index >= count) return false;
     uint n = pf_in_bounds(info, count, first);
     uint tile = min(index / 64u, (n + 63u) / 64u);
@@ -81,27 +81,45 @@ inline bool pf_restart(constant PFDrawInfo& info, uint count, uint first, bool s
     uint lane = index & 63u;
     uint through = 0xffffffffu >> (31u - (lane & 31u));
     uint width = info.vertices;
-    pf_cuts(prefix, tile * 64u, lane < 32u ? t.z & through : t.z, width, strip);
+    pf_cuts(prefix, tile * 64u, lane < 32u ? t.z & through : t.z, width, step);
     if (lane >= 32u)
-        pf_cuts(prefix, tile * 64u + 32u, t.w & through, width, strip);
+        pf_cuts(prefix, tile * 64u + 32u, t.w & through, width, step);
     uint length = index + 1u - prefix.x;
-    if (length < width || (!strip && length % width)) return false;
+    if (length < width || (length - width) % step != 0u) return false;
     start = index + 1u - width;
-    parity = (length - width) & 1u;
-    id = prefix.y + pf_count(length, width, strip) - 1u;
+    localID = (length - width) / step;
+    id = prefix.y + localID;
     return true;
+}
+
+// D3D11 functional specification 13.10. The leading vertex always comes
+// first. A following triangle supplies the opposite vertex across the shared
+// edge. A single dangling index before a cut or the draw end supplies nothing.
+inline uint pf_adjacent(uint start, uint localID, bool next, uint lane) {
+    bool odd = (localID & 1u) != 0u;
+    uint previous = localID == 0u ? start + 1u : start - 2u;
+    switch (lane) {
+        case 0: return start;
+        case 1: return odd ? start + 3u : previous;
+        case 2: return start + (odd ? 4u : 2u);
+        case 3: return start + (next ? 6u : 5u);
+        case 4: return start + (odd ? 2u : 4u);
+        default: return odd ? previous : start + 3u;
+    }
 }
 
 [[object, max_total_threads_per_threadgroup(64), host_name("PF_OBJECT_ENTRY")]]
 void pf_object_main(object_data PFGeometryPayload& payload [[payload]],
                     mesh_grid_properties grid, uint3 group [[threadgroup_position_in_grid]],
                     uint laneID [[thread_index_in_threadgroup]],
-                    constant uint* root [[buffer(2)]], constant uint* draw [[buffer(4)]],
+                    constant uint* root [[buffer(2)]]PF_ENTRY_HEAPS, constant uint* draw [[buffer(4)]],
                     constant PFDrawInfo& info [[buffer(5)]], constant PFVertexInputs& ia [[buffer(6)]]) {
     threadgroup uint bits[64];
+    bool adjacentStrip = info.topology == 8;
     bool strip = info.topology == 2 || info.topology == 4 || info.topology == 7;
+    uint step = adjacentStrip ? 2u : strip ? 1u : uint(info.vertices);
     if (info.prepare) {
-        if (draw[1]) pf_assemble(info, draw[0], draw[2], strip, laneID, bits);
+        if (draw[1]) pf_assemble(info, draw[0], draw[2], step, laneID, bits);
         if (laneID == 0u) grid.set_threadgroups_per_grid(uint3(0));
         return;
     }
@@ -111,21 +129,26 @@ void pf_object_main(object_data PFGeometryPayload& payload [[payload]],
     uint baseVertex = indexed ? draw[3] : draw[2];
     uint firstInstance = indexed ? draw[4] : draw[3];
     uint primitiveID = group.x;
-    uint start = strip ? group.x : group.x * uint(info.vertices);
-    uint parity = group.x & 1u;
+    uint start = group.x * step;
+    uint localID = group.x;
     bool complete = info.tiles != nullptr
-        ? pf_restart(info, draw[0], draw[2], strip, group.x, start, parity, primitiveID)
-        : group.x < pf_count(draw[0], info.vertices, strip);
+        ? pf_restart(info, draw[0], draw[2], step, group.x, start, localID, primitiveID)
+        : group.x < pf_count(draw[0], info.vertices, step);
     if (!complete) {
         grid.set_threadgroups_per_grid(uint3(0));
         return;
     }
+    bool next = adjacentStrip && draw[0] - start >= 8u;
+    if (next && info.cut != 0u) {
+        ulong ahead = ulong(draw[2]) + start + 6u;
+        next = pf_index(info, ahead) != info.cut && pf_index(info, ahead + 1u) != info.cut;
+    }
     for (uint i = 0; i < info.vertices; ++i) {
         // Preserve the leading vertex when reversing odd triangle winding.
-        uint lane = info.topology == 4 && parity && i != 0u ? 3u - i : i;
-        uint id = start + lane;
+        uint lane = info.topology == 4 && (localID & 1u) && i != 0u ? 3u - i : i;
+        uint id = adjacentStrip ? pf_adjacent(start, localID, next, lane) : start + lane;
         if (indexed) id = pf_index(info, ulong(draw[2]) + id);
-        PFRegisters v = pf_run_vertex(root, ia, id, group.y, baseVertex, firstInstance);
+        PFRegisters v = pf_run_vertex(root PF_PASS_HEAPS, ia, id, group.y, baseVertex, firstInstance);
         for (uint r = 0; r < 32; ++r) payload.vertices[i].row[r] = v.row[r];
     }
     payload.primitiveID = primitiveID;

@@ -1,0 +1,232 @@
+//! One opt-in, self-contained direct compute dispatch. The recording code only
+//! runs with PORT_D3D12_DISPATCH_CAPTURE set before device creation. See the
+//! d3d12-replay README for the file contract, CLI and supported subset.
+
+mod capture;
+mod codec;
+mod execute;
+mod plan;
+mod transfer;
+mod validate;
+
+use super::m41::ComputeSchedulingOpts;
+pub use super::resource::{BufferViewKey, ViewKey};
+use crate::types::ResourceDesc;
+pub(super) use capture::resolve_sampler;
+pub use capture::wait_for_capture;
+pub(crate) use capture::{
+    armed, begin, clear_recording, commit, forget_heap, forget_resource, note_indirect, record_descriptor,
+    record_heap, record_pipeline, record_resource, record_variant, record_view,
+};
+use dxil_metal::{CompiledShader, FunctionConstant, ShaderStage, StageInfo};
+pub(super) use execute::registering_native_replay;
+pub use execute::{execute, execute_native, Layout};
+pub use plan::{binding_plan, Slot, Source};
+
+/// Combined staging budget, including pitched texture rows and the two images.
+const MAX_STAGING: usize = 512 << 20;
+const MAX_SLOTS: usize = 65536;
+const MAX_HEAP_ENTRIES: u32 = 1 << 20;
+const ENTRY: usize = dxil_metal::runtime::DESCRIPTOR_TABLE_ENTRY_SIZE;
+
+/// An exact library and the compute specialization inputs used by the runtime.
+/// Ordinary reflected function constants get the runtime's zero defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kernel {
+    pub metallib: Vec<u8>,
+    pub entry: String,
+    pub threads: [u32; 3],
+    pub needs_constants: bool,
+    pub constants: Vec<FunctionConstant>,
+    pub tbuf_masks: (u64, u64),
+}
+
+impl Kernel {
+    /// A compatible kernel without function constants.
+    pub fn new(metallib: Vec<u8>, entry: impl Into<String>, threads: [u32; 3]) -> Self {
+        Self {
+            metallib,
+            entry: entry.into(),
+            threads,
+            needs_constants: false,
+            constants: Vec::new(),
+            tbuf_masks: (0, 0),
+        }
+    }
+
+    pub fn from_compiled(shader: &CompiledShader, masks: (u64, u64)) -> Result<Self, String> {
+        if shader.producer.is_native() || shader.native_bindings.is_some() {
+            return Err("native shaders require execute_native with their binding requirements".into());
+        }
+        Self::from_shader(shader, masks)
+    }
+
+    fn from_shader(shader: &CompiledShader, masks: (u64, u64)) -> Result<Self, String> {
+        let StageInfo::Compute { threadgroup_size } = shader.reflection.info else {
+            return Err("expected compute reflection".into());
+        };
+        if shader.stage != ShaderStage::Compute {
+            return Err("expected compute shader".into());
+        }
+        Ok(Self {
+            metallib: shader.metallib.clone(),
+            entry: shader.function_name.clone(),
+            threads: threadgroup_size,
+            needs_constants: shader.reflection.needs_function_constants,
+            constants: shader.reflection.function_constants.clone(),
+            tbuf_masks: masks,
+        })
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !self.metallib.starts_with(b"MTLB") || self.entry.is_empty() || self.entry.contains('\0') {
+            return Err("missing or invalid Metal library/entry".into());
+        }
+        let [x, y, z] = self.threads;
+        if self.threads.contains(&0) || x.saturating_mul(y).saturating_mul(z) > 1024 || z > 64 {
+            return Err(format!("invalid threadgroup {:?}", self.threads));
+        }
+        if self.constants.len() > MAX_SLOTS {
+            return Err("too many function constants".into());
+        }
+        let mut names = std::collections::HashSet::new();
+        for c in &self.constants {
+            // Only fixed-size numeric Metal constants supported by the runtime's
+            // zero-default and typed-buffer mask specialization.
+            let mask = matches!(
+                c.name.as_str(),
+                dxil_metal::air_tbuf::TBUF_READ_MASK_FC_NAME | dxil_metal::air_tbuf::TBUF_WRITE_MASK_FC_NAME
+            );
+            if !matches!(c.ty, 3..=56 | 81..=88 | 121..=124)
+                || (mask && c.ty != 85)
+                || c.name.is_empty()
+                || c.name.contains('\0')
+                || !names.insert(&c.name)
+            {
+                return Err(format!("unsupported or duplicate function constant {c:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Provenance of the actual bound PSO. Recipe keys match the portable manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub recipe: u128,
+    pub shader: u128,
+    pub device_key: u128,
+    pub device: String,
+    pub pin_tg: bool,
+    pub immutable: bool,
+    pub scheduling: ComputeSchedulingOpts,
+    pub specialization_generation: u64,
+    pub dispatch_index: u64,
+}
+
+/// A placement interval in a capture-local heap. Distinct overlapping
+/// allocations cannot be restored independently and are rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub heap: u32,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// The vector index is the resource ID. Images are whole logical allocations.
+/// Texture rows are tightly packed, mip-fastest within each array slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceImage {
+    pub desc: ResourceDesc,
+    pub placement: Option<Placement>,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+}
+
+/// A texture-buffer view may be on a separate UAV counter allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferTexture {
+    pub resource: u32,
+    pub view: BufferViewKey,
+}
+
+/// Original D3D SRV/UAV creation inputs. Explicit descriptions use the ten
+/// little-endian words of the D3D union, with padding and unused words zeroed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewDesc {
+    Default,
+    Explicit([u32; 10]),
+}
+
+/// The two pointer fields of the runtime's 24-byte entry are symbolic.
+/// Sampler words preserve every bit of the runtime SamplerDesc, including bias.
+/// A missing origin means the D3D view could not be recovered uniquely (or
+/// this is a CBV). Native SRVs and UAVs require it for submission checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Descriptor {
+    Buffer {
+        resource: u32,
+        offset: u64,
+        metadata: u64,
+        texture: Option<BufferTexture>,
+        origin: Option<ViewDesc>,
+    },
+    Texture {
+        resource: u32,
+        view: ViewKey,
+        metadata: u64,
+        origin: Option<ViewDesc>,
+    },
+    Sampler([u32; 13]),
+}
+
+/// One relocation per declared register, in [binding_plan] order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Binding {
+    /// Inline constants or an immutable sampler in the original root signature.
+    Embedded,
+    Root {
+        resource: u32,
+        offset: u64,
+    },
+    /// Absolute descriptor index within the bound resource or sampler heap.
+    Table {
+        index: u32,
+        descriptor: Descriptor,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub identity: Identity,
+    pub dxil: Vec<u8>,
+    pub root_signature: Vec<u8>,
+    pub kernel: Kernel,
+    pub groups: [u32; 3],
+    /// Complete top-level argument bytes with all GPU pointer words cleared.
+    pub root: Vec<u8>,
+    pub bindings: Vec<Binding>,
+    pub resources: Vec<ResourceImage>,
+}
+
+impl Snapshot {
+    pub fn slots(&self) -> Result<Vec<Slot>, String> {
+        binding_plan(&self.dxil, &self.root_signature)
+    }
+
+    /// Recheck even programmatically constructed snapshots before GPU work.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_metadata()?;
+        for (i, r) in self.resources.iter().enumerate() {
+            let len = transfer::Footprint::new(&r.desc)?.packed_size;
+            if r.before.len() != len || r.after.len() != len {
+                return Err(format!(
+                    "resource {i} needs {len} bytes in each image, got {} and {}",
+                    r.before.len(),
+                    r.after.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+}

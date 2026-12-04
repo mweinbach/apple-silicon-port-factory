@@ -132,13 +132,17 @@ pub(crate) fn legacy(p: &Program, entry: &str) -> Result<(String, StageInfo), Er
             g.max_output_vertices,
             1,
             g.output_topology,
-            1,
+            p.geometry_instance_count().expect("geometry stage"),
         )
         .map_err(convert)?;
         if !outputs.iter().any(|f| f.semantic == Semantic::Position) {
             return Err(Unsupported("raster geometry needs SV_Position".into()));
         }
         for (i, f) in p.inputs().iter().enumerate() {
+            // The checked vPrim declaration reads the invocation argument.
+            if f.register == u32::MAX {
+                continue;
+            }
             field(f, i, false)?;
             let r = f.register;
             if f.declared_mask != 0 {
@@ -154,7 +158,7 @@ pub(crate) fn legacy(p: &Program, entry: &str) -> Result<(String, StageInfo), Er
         let code = p.emit(&init, stream::FINISH, &pack, "pf_stream.strip = 0u;")?;
         s.push_str(&code.prelude);
         let info = stream::declare(&mut s, state, &outputs).map_err(convert)?;
-        s.push_str(stream::BEGIN);
+        stream::begin(&mut s, "");
         s.push_str(&code.body);
         info
     } else {
@@ -179,6 +183,6 @@ inline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& i
         }
     };
     s.push_str("}\n");
-    codegen::entry(&mut s, p.stage(), entry);
+    codegen::entry(&mut s, p.stage(), entry, &Default::default());
     Ok((s, info))
 }

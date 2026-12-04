@@ -12,11 +12,7 @@ fn scalar(r: &ResourceAccess) -> Result<&'static str> {
 }
 
 pub(super) fn check(r: &ResourceAccess, op: Operation) -> Result<usize> {
-    let incompatible = match scalar(r)? {
-        "int" => matches!(op, Operation::UMin | Operation::UMax),
-        _ => matches!(op, Operation::Min | Operation::Max),
-    };
-    if incompatible {
+    if !op.matches_signedness(scalar(r)? == "int") {
         return Err(unsupported(
             "atomic min/max signedness differs from texture view",
         ));

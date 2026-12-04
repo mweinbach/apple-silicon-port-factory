@@ -88,3 +88,43 @@ for item in as:scatter as:unbounded ms:gather ps:shade ms:lines ps:lineColor; do
     dxc -T "${stage}_6_5" -E "$entry" -Fo "$d/mesh_$name.$stage.dxil" "$d/mesh_grid.hlsl"
 done
 ```
+
+## Original portable recipes
+
+`dxil_metal::preflight_native_mesh(amplification, mesh, pixel)` takes optional
+amplification and pixel byte slices and a required mesh byte slice. It checks
+original stage linkage without a device. A link can pass while translation of
+a stage, fragment state, device compilation or live resource admission fails.
+
+The ignored test below reads the portable recipes and verifies the blob store.
+It counts distinct original stage and root signature pairs, checks each full
+recipe, and builds admitted native Metal pipelines. It reports capability
+declines and fails on malformed inputs or unexpected build failures. Supply
+one or more ShaderCache directories in the platform search-path format. Keep
+the writable test caches separate from those directories.
+
+```sh
+export PORT_TEST_MESH_CACHE="$capture"
+PORT_SHADER_COMPILER=native cargo test -p d3d12-metal --lib --target "$target" -- \
+  --ignored original_mesh_recipes --test-threads=1 --nocapture
+```
+
+The recipes contain no live scene buffers. For a controlled dispatch, set
+`PORT_TEST_MESH_PROBES` to a search path of private directories and repeat the
+command. Each directory selects one recipe and supplies the following files.
+
+| File | Contents |
+| --- | --- |
+| `recipe.txt` | Hexadecimal portable recipe key |
+| `b0_0.raw`, `t1_0.raw`, `u2_3.raw`, etc. | Original-layout bytes for each accessed register and space |
+| `depth.f32` | Independent expected 64 by 64 D32 plane, tightly packed little-endian floats in readback order |
+
+Each probe dispatches one group with depth writes enabled, compare always,
+no raster culling and a clear depth of 0.375. It requires a single-sample
+depth-only recipe with distinct root CBVs and at most one table of distinct
+singleton raw or structured buffer views. Supply in-range data for every
+access. The test uses the production command list, descriptor checks, queue
+and texture readback. It compares every depth bit. With
+`PORT_SHADER_COMPILER=msc`, the same test builds just the selected reference
+recipes using the same inputs. It still inspects native translation to locate
+the probe buffers. No game assets or probe data are distributed here.

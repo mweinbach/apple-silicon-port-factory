@@ -130,8 +130,8 @@ pub(super) fn body_with(
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
                 } else if leader_only.contains(&id) {
-                    // Only the elected lane contributes to the broadcast. Its
-                    // edge always overwrites this initializer before the call.
+                    // An observable broadcast always has a defining leader.
+                    // Metal still passes the other lanes' storage by value.
                     writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();

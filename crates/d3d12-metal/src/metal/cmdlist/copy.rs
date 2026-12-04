@@ -54,7 +54,7 @@ fn plane_option(tex: &MtlTexture, plane: u32) -> MTLBlitOption {
 /// and between distinct compressed families. Those copies are routed through a
 /// staging-buffer blit instead so D3D12 block-compatible copies work faithfully
 /// without triggering Metal texture-view assertions.
-fn metal_pixel_format_view_compatible(a: MTLPixelFormat, b: MTLPixelFormat) -> bool {
+pub(crate) fn metal_pixel_format_view_compatible(a: MTLPixelFormat, b: MTLPixelFormat) -> bool {
     if a == b {
         return true;
     }
