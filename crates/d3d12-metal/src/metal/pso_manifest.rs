@@ -86,6 +86,22 @@ fn blend_to_portable(b: BlendDesc) -> PortableBlendDesc {
     }
 }
 
+/// Check a resolved ray graph against its original, content-addressed blobs using
+/// the replay reader. This neither starts a converter nor links a pipeline.
+pub fn validate_ray_state_inputs(
+    state: &dxil_metal::pso_manifest::RayStateRecipe,
+    read_blob: impl Fn(u128) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    crate::rt::recipe::restore(state, |hash| {
+        let bytes = read_blob(hash)?;
+        if hash128(&bytes) != hash {
+            return Err(format!("DXR blob {hash:032x} hash mismatch"));
+        }
+        Ok(bytes)
+    })
+    .map(drop)
+}
+
 /// Reconstruct the renderer blend description for offline inspection or replay.
 pub fn blend_from_portable(b: PortableBlendDesc) -> BlendDesc {
     let mut rts = [RenderTargetBlendDesc::default(); 8];
