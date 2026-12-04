@@ -216,6 +216,103 @@ fn arrays_draw_offsets_and_sparse_outputs() {
     assert!(empty.msl.contains("fragment void"));
 }
 
+fn linked_sparse_options() -> CompileOptions {
+    let mut colors = [None; 8];
+    colors[3] = Some(FragmentTarget {
+        component: FragmentComponent::Sint,
+        mask: 2,
+        width: 4,
+    });
+    CompileOptions {
+        int_rt_mask: 8,
+        native_fragment: Some(colors),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn linked_sparse_exports_keep_depth_coverage_and_exact_signed_lanes() {
+    let mut opts = linked_sparse_options();
+    let mut colors = opts.native_fragment.unwrap();
+    let compile =
+        |opts: &CompileOptions| native_dxil::translate(&CompileRequest::new(SPARSE_PS, None, opts));
+    let ps = compile(&opts).unwrap();
+    assert_eq!(
+        ps.reflection.info,
+        StageInfo::LinkedFragment {
+            outputs: FragmentOutputs {
+                colors,
+                depth: FragmentDepth::LessEqual,
+                coverage: true
+            },
+            discards: false,
+        }
+    );
+    let field = ps.msl.lines().find(|l| l.contains("[[color(3)]]")).unwrap();
+    assert!(field.contains("int4 "), "{field}");
+    assert!(ps.msl.contains("[[depth(less)]]"));
+    assert!(ps.msl.contains("[[sample_mask]]"));
+
+    // The same sparse output can be entirely unused. The system outputs stay.
+    opts.int_rt_mask = 0;
+    opts.native_fragment = Some([None; 8]);
+    let ps = compile(&opts).unwrap();
+    assert!(!ps.msl.contains("[[color("));
+    assert_eq!(
+        ps.reflection.info,
+        StageInfo::LinkedFragment {
+            outputs: FragmentOutputs {
+                colors: [None; 8],
+                depth: FragmentDepth::LessEqual,
+                coverage: true
+            },
+            discards: false,
+        }
+    );
+
+    opts.int_rt_mask = 8;
+    for (component, mask) in [(FragmentComponent::Uint, 1), (FragmentComponent::Sint, 4)] {
+        colors[3] = Some(FragmentTarget {
+            component,
+            mask,
+            width: 4,
+        });
+        opts.native_fragment = Some(colors);
+        assert!(matches!(
+            compile(&opts),
+            Err(native_dxil::Error::Unsupported(_))
+        ));
+    }
+    opts.int_rt_mask = 0;
+    assert!(matches!(
+        compile(&opts),
+        Err(native_dxil::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        native_dxil::translate(&CompileRequest::new(EXTENDED_VS, None, &opts)),
+        Err(native_dxil::Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn dropping_all_colors_keeps_the_fragment_and_its_discard() {
+    let root = RootSignature::new_deferred(root_desc());
+    let opts = CompileOptions {
+        native_fragment: Some([None; 8]),
+        ..Default::default()
+    };
+    let ps = native_dxil::translate(&CompileRequest::new(PS, Some(&root), &opts)).unwrap();
+    assert_eq!(
+        ps.reflection.info,
+        StageInfo::LinkedFragment {
+            outputs: FragmentOutputs::default(),
+            discards: true,
+        }
+    );
+    assert!(ps.msl.contains("fragment void") && ps.msl.contains("discard_fragment()"));
+    assert!(!ps.msl.contains("[[color(") && !ps.msl.contains("pf_out."));
+}
+
 #[test]
 fn reject_contradictory_sample_frequency() {
     let c = dxbc::Container::parse(NO_COLOR_PS).unwrap();
@@ -274,15 +371,19 @@ fn implicit_sampling_uses_the_shared_view_contract() {
 fn offline_graphics_targets() {
     use spirv_metal::{MetalTarget, MetalToolchain};
     let opts = CompileOptions::default();
+    let linked = linked_sparse_options();
+    let no_colors = CompileOptions { native_fragment: Some([None; 8]), ..Default::default() };
     let root = RootSignature::new_deferred(root_desc());
     let images = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(IMAGES).unwrap());
     let stages = [
-        (VS, &root),
-        (PS, &root),
-        (EXTENDED_VS, &root),
-        (SPARSE_PS, &root),
-        (NO_COLOR_PS, &root),
-        (IMAGES, &images),
+        (VS, &root, &opts),
+        (PS, &root, &opts),
+        (EXTENDED_VS, &root, &opts),
+        (SPARSE_PS, &root, &opts),
+        (NO_COLOR_PS, &root, &opts),
+        (IMAGES, &images, &opts),
+        (SPARSE_PS, &root, &linked),
+        (PS, &root, &no_colors),
     ];
     for target in [
         MetalTarget::macos(26, 0),
@@ -290,8 +391,8 @@ fn offline_graphics_targets() {
         MetalTarget::ios_simulator(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for (bytes, root) in stages {
-            let t = native_dxil::translate(&CompileRequest::new(bytes, Some(root), &opts)).unwrap();
+        for (bytes, root, options) in stages {
+            let t = native_dxil::translate(&CompileRequest::new(bytes, Some(root), options)).unwrap();
             let lib = tools
                 .compile(&t.msl)
                 .unwrap_or_else(|err| panic!("{target:?} {} {err}", t.source_entry));

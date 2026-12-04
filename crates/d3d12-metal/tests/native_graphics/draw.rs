@@ -45,6 +45,7 @@ pub(super) enum Draw {
 pub(super) enum Vertices {
     Linked,
     Legacy(u32),
+    LegacyRgb,
     Samples { clear_depth: f32 },
 }
 
@@ -80,6 +81,7 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
     // still begin at zero. The blue gradient and alpha expose missing base subtraction.
     let (vb, stride, second, second_stride) = match vertices {
         Vertices::Legacy(n) => legacy::buffers(n),
+        Vertices::LegacyRgb => legacy::buffers(2),
         Vertices::Linked | Vertices::Samples { .. } => {
             let mut vertices = vec![0; 3];
             for [x, y] in [[-1f32, -1.], [3., -1.], [-1., 3.]] {
@@ -102,7 +104,8 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&alloc).unwrap();
     let rtv = TargetView::rtv(&rt, None).unwrap();
-    unsafe { list.clear_rtv(&rtv, [0.; 4], &[]).unwrap() };
+    let clear = if matches!(vertices, Vertices::LegacyRgb) { 0.875 } else { 0. };
+    unsafe { list.clear_rtv(&rtv, [clear; 4], &[]).unwrap() };
     let dsv = depth.as_ref().map(|r| TargetView::dsv(r, None).unwrap());
     if let Some(dsv) = dsv {
         let Vertices::Samples { clear_depth: clear } = vertices else { unreachable!() };
@@ -213,6 +216,8 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
                 // Samples 0 and 2 survive SV_Coverage. The green channel sums
                 // their SV_SampleIndex values, divided by four in the resolve.
                 [0.5, 0.5, 0.25, 0.5]
+            } else if matches!(vertices, Vertices::LegacyRgb) {
+                [0.5, 0.25, blue, 0.875]
             } else {
                 [0.5, 0.25, blue, 0.5]
             };
