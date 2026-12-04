@@ -216,9 +216,15 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid("local signature as global root"));
     }
-    // D3D12 root deny bits for vertex (1) and pixel (5) match the
-    // corresponding visibility values. Compute sees only ALL (0).
-    if visibility != 0 && rs.desc().flags & (1 << visibility) != 0 {
+    // D3D12 reserves bits 6 and 7 for stream output and local signatures.
+    // Compute sees only ALL (0), which has no deny bit.
+    let deny = match visibility {
+        0 => 0,
+        1..=5 => 1 << visibility,
+        6 | 7 => 1 << (visibility + 2),
+        _ => return Err(invalid(format!("unknown stage visibility {visibility}"))),
+    };
+    if rs.desc().flags & deny != 0 {
         return Err(invalid(format!(
             "root denies stage visibility {visibility}"
         )));
