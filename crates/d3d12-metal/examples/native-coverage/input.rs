@@ -49,11 +49,16 @@ fn decode(data: &[u8]) -> Result<PsoRecipe, Blocker> {
         // Malformed known payloads must not masquerade as capability gaps.
         let category = if data.first().is_some_and(|v| *v != RECORD_VERSION)
             || message.starts_with("pso manifest: unknown kind ")
+            || message.starts_with("unsupported render target D3DFORMAT ")
+            || message.starts_with("unsupported SM1–3 blend factors or operation ")
+            || message.starts_with("unsupported vertex declaration type ")
             || matches!(
                 message.as_str(),
                 "unsupported DXR recipe version"
                     | "unsupported DXR specialization"
                     | "unknown DXR stage"
+                    | "unsupported DXR pipeline flags"
+                    | "unsupported SM1–3 recipe version"
             ) {
             Category::Unsupported
         } else {

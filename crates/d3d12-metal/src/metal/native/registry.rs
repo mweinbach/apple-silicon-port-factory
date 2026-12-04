@@ -1,6 +1,10 @@
 //! Only native-capable processes need the additional creation facts. The ordinary
 //! barrier registry stores movable resource identity keys, which cannot be
 //! dereferenced to acquire ownership at submit time.
+// Keep access to the private registry and pins scoped to this module.
+#[path = "ray.rs"]
+mod ray;
+pub(super) use ray::admit_rays;
 use super::views::View;
 use crate::metal::{
     descriptor::heap_kind,
@@ -26,6 +30,12 @@ use std::{
 // Cache-only players may inherit the compiler from their sealed namespace.
 // Do not initialize ShaderPipeline (and potentially a converter) to track resources.
 pub(in crate::metal) fn enabled() -> bool {
+    // A private offline candidate can run alongside an MSC reference in
+    // the same process. Its resources live entirely on the replay scope.
+    #[cfg(target_os = "macos")]
+    if crate::metal::dispatch_snapshot::registering_native_replay() {
+        return true;
+    }
     static REQUESTED: OnceLock<bool> = OnceLock::new();
     *REQUESTED.get_or_init(|| {
         CompilerPolicy::from_env().is_ok_and(|p| p != CompilerPolicy::Msc)

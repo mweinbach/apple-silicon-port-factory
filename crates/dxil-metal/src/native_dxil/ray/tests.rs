@@ -184,6 +184,51 @@ fn linked_triangle_library_uses_embedded_global_and_one_local_root() {
     assert!(t.msl.contains("get_committed_triangle_barycentric_coord"));
 }
 #[test]
+fn rejects_opt_in_qualifiers_and_conflicting_root_flags() {
+    let dxil = include_bytes!("../../../tests/fixtures/ray_paq.dxil");
+    let p = Pipeline {
+        global_root: None,
+        max_payload_bytes: 4,
+        max_attribute_bytes: 8,
+        max_trace_depth: 1,
+        flags: 0,
+        records: vec![
+            Record {
+                name: "launch",
+                program: Program::RayGeneration(Export {
+                    dxil,
+                    entry: "Launch",
+                }),
+                local_root: None,
+            },
+            Record {
+                name: "miss",
+                program: Program::Miss(Export {
+                    dxil,
+                    entry: "Copy",
+                }),
+                local_root: None,
+            },
+        ],
+    };
+    let err = translate(&p).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(e) if e.contains("payload access qualifiers")),
+        "{err}"
+    );
+    let rs = local(0, 1, 2);
+    let mut p = base(&rs);
+    let mut desc = LibraryInfo::read(LIB).unwrap().global_root.unwrap();
+    desc.flags ^= 1;
+    let other = RootSignature::new_deferred(desc);
+    p.global_root = Some(&other);
+    assert!(translate(&p)
+        .unwrap_err()
+        .to_string()
+        .contains("embedded global root"));
+}
+
+#[test]
 fn linked_all_ray_stages_and_identifiers() {
     let (g, l) = (global(), local(1, 2, 1));
     let mut p = advanced(&g, &l);
@@ -385,4 +430,82 @@ fn annotated_library_handles_and_unselected_callable() {
         local_root: None,
     });
     assert!(matches!(translate(&p),Err(Error::Unsupported(e)) if e.contains("nested CallShader")));
+}
+
+const TEXTURES: [&[u8]; 2] = [
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture_65.dxil"),
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture.dxil"),
+];
+
+fn textures<'a>(dxil: &'a [u8], root: &'a RootSignature) -> Pipeline<'a> {
+    let e = |entry| Export { dxil, entry };
+    Pipeline {
+        global_root: Some(root),
+        max_payload_bytes: 4,
+        max_attribute_bytes: 8,
+        max_trace_depth: 1,
+        flags: 0,
+        records: vec![
+            Record {
+                name: "launch",
+                program: Program::RayGeneration(e("Launch")),
+                local_root: None,
+            },
+            Record {
+                name: "miss",
+                program: Program::Miss(e("Miss")),
+                local_root: None,
+            },
+            Record {
+                name: "group",
+                program: Program::HitGroup {
+                    closest: Some(e("Hit")),
+                    any: None,
+                    intersection: None,
+                },
+                local_root: None,
+            },
+        ],
+    }
+}
+
+#[test]
+fn relative_library_indices_and_linked_texture_effects() {
+    for dxil in TEXTURES {
+        let desc = RootSignatureDesc::covering_dxil(dxil).unwrap();
+        let root = RootSignature::new_deferred(desc);
+        for passes in [
+            crate::native_dxil::Passes::NONE,
+            crate::native_dxil::Passes::default(),
+        ] {
+            let t = translate_with_passes(&textures(dxil, &root), passes).unwrap();
+            let launch = &t.stages[0].global;
+            let indexed = launch.iter().find(|a| a.index_value.is_some()).unwrap();
+            assert_eq!(
+                (indexed.register, indexed.count, indexed.nonuniform),
+                (1, Some(3), true)
+            );
+            for (stage, reg) in t.stages[1..].iter().zip([3, 2]) {
+                let layer = stage
+                    .global
+                    .iter()
+                    .find(|a| a.class == crate::DescriptorRangeType::Srv)
+                    .unwrap();
+                assert_eq!(
+                    (layer.register, layer.count, layer.index_value),
+                    (reg, Some(1), None)
+                );
+                assert_eq!(stage.global.len(), if reg == 2 { 3 } else { 2 });
+            }
+            let sampler = t.stages[2]
+                .global
+                .iter()
+                .find(|a| a.class == crate::DescriptorRangeType::Sampler)
+                .unwrap();
+            assert!(sampler.zero_bias);
+            assert!(t.msl.contains("gradient2d("));
+            assert!(t.msl.contains("access::read_write"));
+            assert!(t.msl.contains(".fence()"));
+        }
+    }
 }

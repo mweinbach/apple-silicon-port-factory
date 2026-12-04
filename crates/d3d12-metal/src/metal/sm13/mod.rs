@@ -6,33 +6,30 @@
 //! draws observe the same storage even when the render target is a texture.
 
 use super::{device, pipeline, Device};
-use crate::state;
-use dxil_metal::{hash::KeyHasher, native_sm13 as sm, BackendKind, ShaderPipeline, ShaderStage};
+pub use dxil_metal::pso_manifest::sm13::Blend;
+use dxil_metal::{
+    hash::{hash128, KeyHasher},
+    native_sm13 as sm,
+    pso_manifest::{
+        sm13::{attribute_size, StageRequest, VertexFetch},
+        Sm13Recipe,
+    },
+    ShaderPipeline, ShaderStage,
+};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::ptr::NonNull;
 
+mod portable;
+pub use portable::link_prepared;
+pub(crate) use portable::{expected_key, replay};
 #[cfg(test)]
 mod tests;
 mod upload;
 
 type Result<T> = std::result::Result<T, String>;
 type Object<T> = Retained<ProtocolObject<T>>;
-
-/// The live path has no sealed SM1–3 library format yet. Never initialize
-/// ShaderPipeline::global just to check policy, as that can start a converter.
-fn live_compilation() -> Result<()> {
-    if cfg!(target_os = "ios")
-        || dxil_metal::cache::is_cache_only_mode()
-        || dxil_metal::pso_cache::is_archive_only_mode()
-        || BackendKind::from_env() == Some(BackendKind::CacheOnly)
-        || ShaderPipeline::backend_if_initialized() == Some(BackendKind::CacheOnly)
-    {
-        return Err("native SM1–3 requires live macOS compilation, unavailable on iOS or in cache-only or archive-only mode".into());
-    }
-    Ok(())
-}
 
 fn gpu() -> Result<&'static Device> {
     device()
@@ -46,11 +43,17 @@ pub struct Shader {
     translation: sm::Translation,
     library: Object<dyn MTLLibrary>,
     key: u128,
+    request: StageRequest,
+    origin: portable::Origin,
 }
 
 impl Shader {
     pub fn compile(bytes: &[u8], expected: ShaderStage, optimize: bool) -> Result<Self> {
-        live_compilation()?;
+        if ShaderPipeline::sm13_requires_cache() {
+            let artifact = ShaderPipeline::load_sm13(bytes, expected, optimize)
+                .map_err(|e| format!("SM1–3 cache-only or archive-only load: {e}"))?;
+            return Self::from_artifact(&artifact);
+        }
         let t = sm::translate_with_options(bytes, optimize).map_err(|e| e.to_string())?;
         if t.version.stage != expected {
             return Err(format!("expected {expected:?}, got {}", t.version));
@@ -63,13 +66,26 @@ impl Shader {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(&t.msl), Some(&opts))
             .map_err(|e| format!("{} MSL compilation: {e}", t.version))?;
-        let key = t.stage_key(bytes);
+        if let Some(writer) = dxil_metal::manifest::ManifestWriter::global() {
+            if let Err(e) = writer.record_sm13(bytes, expected, optimize) {
+                log::warn!(target: "d3d", "SM1–3 stage capture failed: {e}");
+            }
+        }
+        let key = KeyHasher::new("port-factory/sm13-live/v1")
+            .u128(t.stage_key(bytes))
+            .finish();
         Ok(Self {
             translation: t,
             library,
             key,
+            request: StageRequest {
+                hash: hash128(bytes),
+                optimize,
+            },
+            origin: portable::Origin::Live(bytes.into()),
         })
     }
+    /// The same bindings and linkage on both paths. Precompiled stages carry no MSL.
     pub fn translation(&self) -> &sm::Translation {
         &self.translation
     }
@@ -122,29 +138,8 @@ pub struct Attribute {
     pub format: u8,
 }
 impl Attribute {
-    fn layout(self) -> Result<(MTLVertexFormat, u32)> {
-        use MTLVertexFormat as V;
-        Ok(match self.format {
-            0 => (V::Float, 4),
-            1 => (V::Float2, 8),
-            2 => (V::Float3, 12),
-            3 => (V::Float4, 16),
-            4 => (V::UChar4Normalized_BGRA, 4),
-            5 => (V::UChar4, 4),
-            6 => (V::Short2, 4),
-            7 => (V::Short4, 8),
-            8 => (V::UChar4Normalized, 4),
-            9 => (V::Short2Normalized, 4),
-            10 => (V::Short4Normalized, 8),
-            11 => (V::UShort2Normalized, 4),
-            12 => (V::UShort4Normalized, 8),
-            15 => (V::Half2, 4),
-            16 => (V::Half4, 8),
-            f => return Err(format!("unsupported vertex declaration type {f}")),
-        })
-    }
     pub fn size(self) -> Result<u32> {
-        Ok(self.layout()?.1)
+        attribute_size(self.format)
     }
 }
 
@@ -162,13 +157,6 @@ pub struct Geometry {
     pub indices: Option<Vec<u32>>,
     pub attributes: Vec<Attribute>,
     pub streams: Vec<Stream>,
-}
-
-/// Each triple is (D3DBLEND source, destination, D3DBLENDOP).
-#[derive(Clone, Copy, Debug)]
-pub struct Blend {
-    pub rgb: [u32; 3],
-    pub alpha: [u32; 3],
 }
 
 pub struct Raster {
@@ -191,11 +179,7 @@ pub struct Target<'a> {
 }
 
 impl Geometry {
-    fn descriptor(
-        &self,
-        vs: &sm::Translation,
-        key: &mut KeyHasher,
-    ) -> Result<Retained<MTLVertexDescriptor>> {
+    fn fetch(&self, vs: &sm::Translation) -> Result<Vec<VertexFetch>> {
         if self.vertex_count == 0 {
             return Err("empty vertex window".into());
         }
@@ -214,7 +198,7 @@ impl Geometry {
         if self.attributes.len() != vs.inputs.len() {
             return Err("vertex layout does not match the shader input count".into());
         }
-        let vd = MTLVertexDescriptor::new();
+        let mut fetch = Vec::with_capacity(vs.inputs.len());
         let mut slots = [None; 16];
         for s in &self.streams {
             let slot = slots
@@ -241,7 +225,7 @@ impl Geometry {
                 .copied()
                 .flatten()
                 .ok_or_else(|| format!("unbound stream {} for v{n}", a.stream))?;
-            let (format, width) = a.layout()?;
+            let width = a.size()?;
             let end = u64::from(a.offset) + u64::from(width);
             if a.offset % 4 != 0
                 || end > u64::from(stream.stride)
@@ -253,68 +237,19 @@ impl Geometry {
                     a.stream
                 ));
             }
-            let binding = sm::FIRST_VERTEX_BUFFER + a.stream as usize;
-            // Attribute and stream indices are checked against the D3D limit of 16.
-            unsafe {
-                let attr = vd.attributes().objectAtIndexedSubscript(n as usize);
-                attr.setFormat(format);
-                attr.setBufferIndex(binding);
-                attr.setOffset(a.offset as usize);
-                vd.layouts()
-                    .objectAtIndexedSubscript(binding)
-                    .setStride(stream.stride as usize);
-            }
-            key.u32(n.into())
-                .u32(a.stream.into())
-                .u32(a.offset)
-                .u32(a.format.into())
-                .u32(stream.stride);
+            fetch.push(VertexFetch {
+                register: n,
+                stream: a.stream,
+                offset: a.offset,
+                format: a.format,
+                stride: stream.stride,
+            });
         }
-        Ok(vd)
+        Ok(fetch)
     }
 }
 
 impl Raster {
-    fn blend_state(&self, key: &mut KeyHasher, format: u32) -> Result<state::ColorBlend> {
-        if self.write_mask > 15 {
-            return Err("invalid D3DCOLORWRITEENABLE mask".into());
-        }
-        // X8 shares BGRA storage with A8. Keep the uploaded opaque alpha
-        // intact for destination blending between primitives in this draw.
-        let mask = match format {
-            21 => self.write_mask,
-            22 => self.write_mask & 7,
-            _ => return Err(format!("unsupported render target D3DFORMAT {format}")),
-        };
-        let mut color = state::ColorBlend {
-            write_mask: state::write_mask(mask),
-            ..Default::default()
-        };
-        key.u32(mask.into()).u32(self.blend.is_some() as u32);
-        if let Some(b) = self.blend {
-            let mut channel = |[src, dst, op]: [u32; 3]| {
-                key.u32(src).u32(dst).u32(op);
-                // D3DBLEND 1..11 and D3DBLENDOP 1..5 share D3D12 numbering.
-                let factor = |f| {
-                    if (1..=11).contains(&f) {
-                        state::blend_factor(f)
-                    } else {
-                        None
-                    }
-                };
-                Ok::<_, String>((
-                    factor(src).ok_or_else(|| format!("unsupported source blend {src}"))?,
-                    factor(dst).ok_or_else(|| format!("unsupported destination blend {dst}"))?,
-                    state::blend_op(op)
-                        .ok_or_else(|| format!("unsupported blend operation {op}"))?,
-                ))
-            };
-            color.enabled = true;
-            (color.src_rgb, color.dst_rgb, color.op_rgb) = channel(b.rgb)?;
-            (color.src_alpha, color.dst_alpha, color.op_alpha) = channel(b.alpha)?;
-        }
-        Ok(color)
-    }
     fn regions(&self, target: &Target<'_>) -> Result<(MTLViewport, MTLScissorRect, MTLCullMode)> {
         let [x, y, w, h] = self.viewport;
         let [near, far] = self.depth_range;
@@ -357,44 +292,6 @@ impl Raster {
     }
 }
 
-fn pipeline(
-    vs: &Shader,
-    ps: &Shader,
-    geometry: &Geometry,
-    raster: &Raster,
-    format: u32,
-) -> Result<Object<dyn MTLRenderPipelineState>> {
-    sm::validate_link(vs.translation(), ps.translation())?;
-    if ps.translation.outputs.len() != 1
-        || ps.translation.outputs[0].semantic != Some(sm::Semantic::color(0))
-    {
-        return Err("native draw requires one color output and no shader depth".into());
-    }
-    // This namespace is disjoint from MSC recipes. Include both original
-    // programs, emitted sources, ABI, fetch layout and every static PSO state.
-    let mut key = KeyHasher::new("sm13-bgra8-single-sample");
-    key.u128(vs.key).u128(ps.key);
-    let layout = geometry.descriptor(vs.translation(), &mut key)?;
-    let color = raster.blend_state(&mut key, format)?;
-    let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&pipeline::function_descriptor(
-        &vs.library,
-        vs.translation.entry_point,
-    )));
-    desc.setFragmentFunctionDescriptor(Some(&pipeline::function_descriptor(
-        &ps.library,
-        ps.translation.entry_point,
-    )));
-    desc.setVertexDescriptor(Some(&layout));
-    let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-    ca.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-    color.apply_to(&ca);
-    unsafe { desc.setRasterSampleCount(1) };
-    pipeline::pso_cache()?
-        .render_pipeline(Some(key.finish()), &desc)
-        .map_err(|e| format!("SM1–3 pipeline: {e}"))
-}
-
 /// Encode a single draw, waiting for command feedback before reading the shared
 /// target. On failure the caller's surface remains byte-for-byte unchanged.
 pub fn draw(
@@ -414,12 +311,17 @@ fn draw_inner(
     raster: &Raster,
     target: Target<'_>,
 ) -> Result<()> {
-    // The caller may enter a strict replay scope after creating the stages.
-    // Building the pair would otherwise compile a new, unsealed PSO.
-    live_compilation()?;
     let d = gpu()?;
     let (viewport, scissor, cull) = raster.regions(&target)?;
-    let pso = pipeline(vs.shader, ps.shader, geometry, raster, target.format)?;
+    let recipe = Sm13Recipe {
+        vs: vs.shader.request,
+        ps: ps.shader.request,
+        attributes: geometry.fetch(vs.shader.translation())?,
+        target_format: target.format,
+        write_mask: raster.write_mask,
+        blend: raster.blend,
+    };
+    let pso = portable::draw_pipeline(vs.shader, ps.shader, recipe)?;
     let mut upload = upload::Upload::new(d)?;
     let rt = upload.target(&target)?;
     let vertex = upload.table(vs, &geometry.streams)?;

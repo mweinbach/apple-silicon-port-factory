@@ -1,6 +1,6 @@
 //! Statically link verified stage functions. Template depth specializes only
 //! reachable TraceRay levels. Record selection and local arguments stay dynamic.
-use super::super::{emit as common, ir::*, Binding, ACCELERATION_STRUCTURE_MSL};
+use super::super::{emit as common, ir::*, ray_query, Binding};
 use super::{
     import::{Checked, RayOp},
     invalid,
@@ -40,14 +40,14 @@ fn exit(kind: ProgramKind) -> &'static str {
 
 pub(super) fn source(p: &Pipeline<'_>, layout: &Layout, bodies: &str) -> String {
     let mut s = common::preamble();
-    s.push_str(ACCELERATION_STRUCTURE_MSL);
+    ray_query::traversal_preamble(&mut s);
     writeln!(
         s,
         "constant uint PFMaxDepth = {}u, PFPipelineFlags = {}u;",
         p.max_trace_depth, p.flags
     )
     .unwrap();
-    s.push_str(include_str!("dispatch.metal"));
+    s.push_str(super::abi::DISPATCH);
     s.push_str("\ninline bool pf_identifier(thread PFContext& ctx, constant ulong* id, PFTableKind kind, ulong bytes) {\n  switch (id[1]) {\n");
     for record in &p.records {
         let [any, slot, _, stamp] = layout.identifiers[record.name];
@@ -100,6 +100,7 @@ pub(super) fn source(p: &Pipeline<'_>, layout: &Layout, bodies: &str) -> String 
     writeln!(s,"kernel void {ENTRY}(constant PFDispatch& args [[buffer(3)]], uint3 tid [[thread_position_in_grid]]) {{").unwrap();
     s.push_str(
         r#"  PFContext ctx = {&args, tid, false};
+  if (args.admission->ready != 1u) { pf_fault(ctx, PFUnsubmitted); return; }
   PFRecord record = pf_record(ctx, {args.launch, args.launchBytes, 0}, 0, PFLaunch);
   PFHit hit = {};
   if (!ctx.failed) pf_launch<0>(ctx, record, {}, {}, hit);
@@ -118,46 +119,108 @@ fn declare(s: &mut String, ir: &Shader, i: &Inst) -> Result<()> {
 
 /// Validate at the operation, so untaken paths never read an unbound slot.
 /// Local records can contain GPU-authored descriptor table addresses.
-fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Result<()> {
+fn check_binding(s: &mut String, stage: &Checked, n: usize, i: &Inst, done: &str) -> Result<()> {
     use super::super::ResourceKind as Kind;
     let r = &stage.plan.access[n];
-    let root = if stage.local[n] {
-        "record.local"
-    } else {
-        "ctx.args->root"
+    let local = stage.local[n];
+    let address = |offset: u32| {
+        let base = if local {
+            "record.local"
+        } else {
+            "ctx.args->root"
+        };
+        format!(
+            "(*reinterpret_cast<constant ulong*>({base} + {}))",
+            offset / 4
+        )
     };
+    let slot = |index: u32| match r.index_value {
+        Some(v) => format!("{index}ul + ulong(v{v} - {}u)", r.register),
+        None => format!("{index}ul"),
+    };
+    if let Some(v) = r.index_value {
+        let Binding::Table { offset, index } = r.binding else {
+            return Err(invalid("indexed ray binding requires a descriptor table"));
+        };
+        let end = match r.count {
+            Some(count) => format!("v{v} - {}u >= {count}u", r.register),
+            None if r.class == crate::DescriptorRangeType::Sampler => {
+                return Err(super::unsupported("unbounded sampler array in ray stage"));
+            }
+            None => format!(
+                "!pf_slot_in_heap(ctx, {}, {})",
+                address(offset),
+                slot(index)
+            ),
+        };
+        writeln!(
+            s,
+            "  if (v{v} < {}u || {end}) {{ pf_fault(ctx, PFDescriptor); {done} }}",
+            r.register
+        )
+        .unwrap();
+    }
+    // The queue already checked and pinned every possible global descriptor.
+    if !local {
+        return Ok(());
+    }
+    let (bytes, stride, cbv) = match r.kind {
+        Kind::ConstantBuffer { bytes } => (bytes, 0, true),
+        Kind::Structured { stride } if stride % 4 == 0 && (4..=2048).contains(&stride) => {
+            (stride, stride, false)
+        }
+        Kind::Raw => (4, 0, false),
+        other => {
+            return Err(super::unsupported(format!(
+                "local ray descriptor {other:?}"
+            )))
+        }
+    };
+    let permission = super::abi::buffer_permission(r.class);
     let check = match r.binding {
-        Binding::Heap { .. } => return Err(super::unsupported("direct heap in ray stage")),
-        Binding::Constants { .. } => format!("!{root}"),
+        Binding::Constants { .. } => return Ok(()),
         Binding::Root { offset } => {
-            let align = if r.kind == Kind::AccelerationStructure {
-                256
+            let va = address(offset);
+            let mask = if cbv { 255 } else { 3 };
+            let span = if !cbv
+                && matches!(
+                    i.op,
+                    Op::Dx {
+                        opcode: 68 | 69 | 139 | 140,
+                        ..
+                    }
+                ) {
+                // A root SRV/UAV has no size field. Cover the highest live
+                // dword in this access, including dynamic structure indices.
+                let lanes = match i.result {
+                    Some(id) => *stage
+                        .plan
+                        .load_lanes
+                        .get(&id)
+                        .ok_or_else(|| invalid("missing local root load lanes"))?,
+                    None => stage.ir.uint(i.args[7])?,
+                };
+                let end = (32 - lanes.leading_zeros()) * 4;
+                format!("{} + {end}ul", common::buffer_offset(&stage.ir, i, r.kind)?)
             } else {
-                4
+                format!("{bytes}ul")
             };
             format!(
-                "!{root} || (*reinterpret_cast<constant ulong*>({root} + {}) & {}ul)",
-                offset / 4,
-                align - 1
+                "({va} & {mask}ul) || !pf_range(ctx.args->admission, {va}, {span}, {permission}ul)"
             )
         }
-        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
-            let unit = match r.kind {
-                Kind::Structured { stride } => stride,
-                Kind::Raw | Kind::ConstantBuffer { .. } => 4,
-                Kind::AccelerationStructure | Kind::Sampler => 1,
-                kind if kind.texture_component().is_some() => 1,
-                kind => return Err(super::unsupported(format!("ray descriptor kind {kind:?}"))),
-            };
-            let address = format!(
-                "*reinterpret_cast<constant ulong*>({root} + {})",
-                offset / 4
-            );
-            let slots = format!(
-                "reinterpret_cast<constant PFTable<PFSlot>*>({root} + {})->slots",
-                offset / 4
-            );
-            format!("!{root} || !({address}) || (({address}) & 7ul) || !pf_slot({slots}[{index}u], {}u, {unit}u)",r.kind.dxil())
+        Binding::Table { offset, index } => {
+            let va = address(offset);
+            let tag = super::abi::view_tag(r.class, stride);
+            format!(
+                "!pf_local_slot(ctx, {va}, {}, {cbv}, {tag}ul, {permission}ul)",
+                slot(index)
+            )
+        }
+        _ => {
+            return Err(super::unsupported(
+                "direct heap or static sampler in local ray root",
+            ))
         }
     };
     writeln!(
@@ -207,7 +270,7 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
         }
         if matches!(i.op, Op::Dx { .. }) {
             for &n in i.args.iter().filter_map(|id| stage.plan.handles.get(id)) {
-                check_binding(text, stage, n, done)?;
+                check_binding(text, stage, n, i, done)?;
             }
         }
         let Some(op) = stage.ops.get(&(i.loc.block, i.loc.instruction)) else {

@@ -64,6 +64,12 @@ final class PortViewController: UIViewController {
         guard !launched else { return }
         launched = true
 
+        // Pin the signed cache even if its entire directory goes missing.
+        // The runner checks its contents and device/Simulator target at boot.
+        if let namespace = Bundle.main.object(forInfoDictionaryKey: "PortShaderNamespace") as? String {
+            setenv("PORT_REQUIRED_SHADER_NAMESPACE", namespace, 1)
+        }
+
         // Pass NULL to auto-discover `<App>.app/game.toml`, `<App>.app/Game`,
         // `<App>.app/ShaderCache`, and `~/Library/Application Support/Translator`.
         let rc = port_ios_start_background(nil)

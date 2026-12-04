@@ -20,6 +20,12 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
         metadata: buffer_metadata(64, 3, true),
     };
     srv.check_descriptor(&d).unwrap();
+    let mut wrong = srv.clone();
+    wrong.write = true;
+    assert!(wrong.check_descriptor(&d).is_err());
+    wrong.write = false;
+    wrong.comparison = true;
+    assert!(wrong.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_mapped(64, R8Uint);
     assert_eq!(
         d.metadata,
@@ -32,6 +38,17 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
     assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_mapped(64, R8Sint);
     assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_mapped(63, R32Uint);
+    assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_mapped(64, R32Uint);
+    d.gpu_va += 1;
+    assert!(srv.check_descriptor(&d).is_err());
+    d.gpu_va -= 1;
+    // A 2^28-element RGBA32 native texture has a saturated auxiliary
+    // byte count. Its actual width comes from the texture.
+    d.metadata = buffer_metadata_mapped(1 << 32, R32G32B32A32Uint);
+    assert_eq!(d.metadata as u32, u32::MAX);
+    srv.check_descriptor(&d).unwrap();
     d.metadata = buffer_metadata(64, 0, false);
     assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_sw(36, R32G32B32Uint, DEFAULT_SWIZZLE);
@@ -154,6 +171,36 @@ fn interlocked_requires_proven_word_views() {
             assert!(a.check_descriptor(&d).is_err());
             assert!(!a.uses_atomic_buffer_words(&t.access, Some(&d)));
         }
+    }
+}
+
+#[test]
+fn typed_extrema_require_matching_signedness() {
+    for (bytes, wrong_op) in [(ATOMICS[0].0, 4), (ATOMICS[1].0, 6)] {
+        let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+        let mut ir = import(bytes);
+        let id = ir
+            .values
+            .iter()
+            .enumerate()
+            .find(|(id, v)| v.ty == UINT && ir.uint(*id) == Ok(wrong_op))
+            .unwrap()
+            .0;
+        let op = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| matches!(i.op, Op::Dx { opcode: 78, .. }))
+            .unwrap();
+        op.args[1] = id;
+        let Err(native_dxil::Error::Unsupported(msg)) = native_dxil::verify::check(&ir, Some(&rs))
+        else {
+            panic!("expected unsupported signedness");
+        };
+        assert!(
+            msg.contains("min/max signedness") && msg.contains("block "),
+            "{msg}"
+        );
     }
 }
 
@@ -358,14 +405,15 @@ fn compile_typed_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        let stores: &[&[u8]] = &[
+        let other: &[&[u8]] = &[
             include_bytes!("../fixtures/typed_store_uint.dxil"),
             include_bytes!("../fixtures/typed_store_sint.dxil"),
             include_bytes!("../fixtures/typed_store_float.dxil"),
+            include_bytes!("../fixtures/typed_indexed.dxil"),
         ];
         for bytes in std::iter::once(WIDTH)
             .chain(TRANSFERS.iter().chain(ATOMICS).map(|&(bytes, _)| bytes))
-            .chain(stores.iter().copied())
+            .chain(other.iter().copied())
         {
             let root =
                 RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());

@@ -15,7 +15,7 @@ use dxil_metal::runtime::{buffer_metadata_sw, BufferView, DescriptorTableEntry, 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -138,12 +138,19 @@ pub fn compare_function(f: u32) -> MTLCompareFunction {
     MTLCompareFunction(f.clamp(1, 8) as usize - 1)
 }
 
+// The sampler cache retains these objects permanently. Record IDs only for the
+// linear experiment so dispatch never needs to scan every cached Metal sampler.
+static LINEAR_SAMPLERS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+pub(super) fn known_sampler(id: u64) -> bool {
+    LINEAR_SAMPLERS.get().is_some_and(|ids| ids.lock().unwrap().contains(&id))
+}
+
 /// The sampler state for `d` (cached; never freed: descriptor heaps may
 /// reference it at any time).
 pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLSamplerState>>, String> {
-    static C: OnceLock<SamplerCache> = OnceLock::new();
     let key: [u32; 13] = unsafe { std::mem::transmute(*d) };
-    let cache = C.get_or_init(|| SamplerCache(Mutex::new(HashMap::new())));
+    let cache = SAMPLERS.get_or_init(|| SamplerCache(Mutex::new(HashMap::new())));
     let mut m = cache.0.lock().unwrap();
     if let Some(s) = m.get(&key) {
         return Ok(s.clone());
@@ -174,7 +181,24 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
     let s = dev.dev.newSamplerStateWithDescriptor(&sd).ok_or_else(|| format!("newSamplerState({d:?})"))?;
     super::native::note_sampler(d, &s);
     m.insert(key, s.clone());
+    if super::linear::track_bindings() {
+        let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(s.gpuResourceID()) };
+        LINEAR_SAMPLERS.get_or_init(Default::default).lock().unwrap().insert(id);
+    }
     Ok(s)
+}
+
+static SAMPLERS: OnceLock<SamplerCache> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub(crate) fn sampler_words(id: u64, bias: u64) -> Option<[u32; 13]> {
+    // Metal may share a state across descriptions (LOD bias lives in the descriptor).
+    let cache = SAMPLERS.get()?.0.lock().unwrap();
+    let matching = cache.iter().filter_map(|(words, state)| {
+        let actual = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
+        (actual == id && u64::from(words[4]) == bias).then_some(*words)
+    });
+    super::dispatch_snapshot::resolve_sampler(matching)
 }
 
 pub fn sampler_entry(d: &SamplerDesc) -> Result<Entry, String> {
@@ -240,6 +264,38 @@ fn mip_range(r: &Resource, most_detailed: u32, levels: u32) -> (u32, u32) {
 fn texture_entry(id: Option<u64>, min_lod: f32) -> Result<Entry, String> {
     let id = id.ok_or("texture view creation failed")?;
     Ok(DescriptorTableEntry::texture(id, min_lod, 0).to_bytes())
+}
+
+/// Resolve an explicit D3D view against the allocation. A one-row D3D 2D
+/// resource is still a different dimension. Never ask Metal to reinterpret
+/// a native 1D allocation as 2D or to create an out-of-range array view.
+pub(super) fn texture_view_shape(
+    r: &Resource,
+    ty: MTLTextureType,
+    mips: (u32, u32),
+    mut slices: (u32, u32),
+) -> Result<(MTLTextureType, (u32, u32)), String> {
+    use MTLTextureType as T;
+    let line = matches!(ty, T::Type1D | T::Type1DArray);
+    if line != (r.desc.Dimension == crate::types::dim::TEXTURE1D) {
+        return Err("1D view and resource dimensions disagree".into());
+    }
+    if !line {
+        return Ok((ty, slices));
+    }
+    let count = r.desc.array_size();
+    if slices.1 == u32::MAX {
+        slices.1 = count.saturating_sub(slices.0);
+    }
+    let fits = |(first, n): (u32, u32), limit| n > 0 && first.checked_add(n).is_some_and(|end| end <= limit);
+    if !fits(mips, r.desc.mip_levels()) || !fits(slices, count) || (ty == T::Type1D && count != 1) {
+        return Err("invalid 1D mip or slice range".into());
+    }
+    match r.texture().ok_or("missing 1D backing")?.textureType() {
+        T::Type1D | T::Type1DArray => Ok((ty, slices)),
+        T::Type2D | T::Type2DArray => Ok((if ty == T::Type1D { T::Type2D } else { T::Type2DArray }, slices)),
+        _ => Err("incompatible 1D backing".into()),
+    }
 }
 
 /// Compute a validated raw or structured buffer view `(byte_offset, metadata_size)` inside
@@ -490,6 +546,18 @@ fn u64at(d: &[u8], off: usize) -> u64 {
 /// `CreateShaderResourceView(resource, desc)`; `desc` = the 40-byte
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` or `None` (whole resource).
 pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry, String> {
+    #[cfg(target_os = "macos")]
+    if super::dispatch_snapshot::armed() {
+        return make_srv_entry(r, desc).inspect(|e| {
+            if let Some(r) = r {
+                super::dispatch_snapshot::record_descriptor(r, false, *e, desc);
+            }
+        });
+    }
+    make_srv_entry(r, desc)
+}
+
+fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry, String> {
     let Some(r) = r else {
         // NULL resource: null descriptor (acceleration structures excepted).
         if let Some(d) = desc {
@@ -537,10 +605,16 @@ pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
         10 => (T::TypeCubeArray, mip_range(r, u32s(u, 0), u32s(u, 1)), (u32s(u, 2), u32s(u, 3) * 6), f32s(u, 4)),
         _ => return Err(format!("SRV view dimension {dimension}")),
     };
+    if matches!(ty, T::Type1D | T::Type1DArray)
+        && (u32s(u, 0) != mips.0 || ![u32::MAX, mips.1].contains(&u32s(u, 1)))
+    {
+        return Err("invalid 1D SRV mip range".into());
+    }
+    let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     // Single-slice 2D views of an array texture keep their slice.
-    let view = r.texture_view_id_swizzled_min_lod(fmt, ty, mips, slices, swz, min_lod);
-    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, ty, fmt, mips, slices))
+    let view = r.texture_view_id_swizzled_min_lod(fmt, physical, mips, slices, swz, min_lod);
+    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, physical, fmt, mips, slices))
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc)`; `desc` = the
@@ -552,6 +626,22 @@ pub fn uav_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
 /// [`uav_entry`] with an optional `(counter_buffer, counter_byte_offset)` for
 /// append/consume and structured-counter UAVs.
 pub fn uav_entry_with_counter(
+    r: Option<&Resource>,
+    counter: Option<(&Resource, u64)>,
+    desc: Option<&[u8; 40]>,
+) -> Result<Entry, String> {
+    #[cfg(target_os = "macos")]
+    if super::dispatch_snapshot::armed() {
+        return make_uav_entry(r, counter, desc).inspect(|e| {
+            if let Some(r) = r {
+                super::dispatch_snapshot::record_descriptor(r, true, *e, desc);
+            }
+        });
+    }
+    make_uav_entry(r, counter, desc)
+}
+
+fn make_uav_entry(
     r: Option<&Resource>,
     counter: Option<(&Resource, u64)>,
     desc: Option<&[u8; 40]>,
@@ -618,9 +708,10 @@ pub fn uav_entry_with_counter(
         8 => (T::Type3D, u32s(u, 0), (0, 1)),
         _ => return Err(format!("UAV view dimension {dimension}")),
     };
+    let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
-    let view = r.texture_view_id(fmt, ty, (mip, 1), slices);
-    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, ty, fmt, (mip, 1), slices))
+    let view = r.texture_view_id(fmt, physical, (mip, 1), slices);
+    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, physical, fmt, (mip, 1), slices))
 }
 
 #[cfg(test)]

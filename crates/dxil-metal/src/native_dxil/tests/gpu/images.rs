@@ -326,7 +326,7 @@ pub(super) fn gradients(g: &Gpu, reference: bool) {
     }
 }
 
-fn depth(layer: usize, mip: usize, x: usize, y: usize) -> f32 {
+pub(super) fn depth(layer: usize, mip: usize, x: usize, y: usize) -> f32 {
     // Constant level one isolates bias from the footprint of linear filtering.
     if mip == 1 {
         return if layer.is_multiple_of(2) { 0. } else { 1. };
@@ -334,7 +334,7 @@ fn depth(layer: usize, mip: usize, x: usize, y: usize) -> f32 {
     ((x + 2 * y + layer) % 4) as f32 * 0.25
 }
 
-fn depth_image(g: &Gpu, array: bool) -> Texture {
+pub(super) fn depth_image(g: &Gpu, array: bool) -> Texture {
     let count = if array { 3 } else { 1 };
     let d = MTLTextureDescriptor::new();
     d.setTextureType(if array {

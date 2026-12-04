@@ -2,11 +2,12 @@
 //! `EXISTING_COLLECTION`, `AddToStateObject`), shader identifiers, Shader Binding Tables (SBT),
 //! local root signatures, and `CommandList::dispatch_rays` on Metal 4.
 
-use std::ptr::NonNull;
 use std::sync::Arc;
 
 use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList};
-use d3d12_metal::metal::queue::ListType;
+use d3d12_metal::metal::queue::{ListType, Queue};
+use d3d12_metal::metal::resource::Resource;
+use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 use d3d12_metal::rt::accel::BuildArgs;
 use d3d12_metal::rt::d3d::{build_flags, Geometry, Inputs, InstanceDesc, TrianglesDesc};
 use d3d12_metal::rt::pipeline::{
@@ -21,7 +22,6 @@ use dxil_metal::root_signature::{
     RootDescriptor, RootDescriptorKind, RootParameter, RootParameterKind, RootSignature,
     RootSignatureDesc, RootSignatureVersion,
 };
-use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
@@ -33,7 +33,14 @@ mod portable;
 
 const LIB_DXIL: &[u8] = include_bytes!("fixtures/dispatch_rays.lib.dxil");
 
-type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+// Exercise the same live allocation and descriptor registry as D3D queues.
+struct Buffer(Resource);
+impl std::ops::Deref for Buffer {
+    type Target = ProtocolObject<dyn MTLBuffer>;
+    fn deref(&self) -> &Self::Target {
+        self.0.buffer().unwrap()
+    }
+}
 
 /// Ray origins (x, y); rays travel along +z from z = -1.
 const RAYS: [[f32; 2]; 8] = [
@@ -112,15 +119,24 @@ fn ready() -> bool {
 }
 
 fn shared(bytes: &[u8]) -> Buffer {
-    let d = d3d12_metal::metal::device().unwrap();
-    let b = d
-        .dev
-        .newBufferWithLength_options(bytes.len().max(256), MTLResourceOptions::StorageModeShared)
-        .expect("buffer");
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.contents().as_ptr() as *mut u8, bytes.len());
-    }
-    d.add_resident(ProtocolObject::from_ref(&*b));
+    shared_with_flags(bytes, resource_flags::ALLOW_UNORDERED_ACCESS)
+}
+
+fn shared_with_flags(bytes: &[u8], flags: u32) -> Buffer {
+    let desc = ResourceDesc {
+        Dimension: dim::BUFFER,
+        Width: bytes.len().max(256) as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleCount: 1,
+        Layout: 1,
+        Flags: flags,
+        ..Default::default()
+    };
+    let hp = HeapProperties { Type: heap_type::UPLOAD, ..Default::default() };
+    let b = Buffer(Resource::new_committed_default(&desc, &hp, "ray test buffer").unwrap());
+    unsafe { b.0.cpu_ptr().unwrap().copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
     b
 }
 
@@ -134,15 +150,9 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn submit_and_wait(list: &mut CommandList) {
     list.close().expect("close command list");
-    let d = d3d12_metal::metal::device().unwrap();
-    d.commit_residency();
-    let queue = d.dev.newMTL4CommandQueue().expect("queue");
-    queue.addResidencySet(&d.residency);
-    let ev = d.dev.newSharedEvent().expect("event");
-    let mut cbs = [NonNull::from(&*list.cb)];
-    unsafe { queue.commit_count(NonNull::new(cbs.as_mut_ptr()).unwrap(), 1) };
-    queue.signalEvent_value(ProtocolObject::from_ref(&*ev), 1);
-    assert!(ev.waitUntilSignaledValue_timeoutMS(1, 10_000), "GPU timeout");
+    let queue = Queue::new(ListType::Direct, "DispatchRays control").expect("queue");
+    queue.try_submit(&[&list.cb]).expect("submit command list");
+    queue.wait_idle();
 }
 
 struct TestScene {
@@ -388,6 +398,9 @@ fn dispatch_rays_basic_and_anyhit() {
         };
         list.dispatch_rays(&dr).expect("dispatch_rays");
         submit_and_wait(list);
+        if so.pipeline.as_ref().unwrap().native_shader().is_some() {
+            so.check_dispatch_status().unwrap();
+        }
 
         unsafe { std::slice::from_raw_parts(out_buf.contents().as_ptr() as *const [u32; 4], 16) }
             .to_vec()
@@ -665,7 +678,7 @@ fn dispatch_rays_collection_add_to_state_object_and_local_rs() {
     let out_buf = shared(&[0xCCu8; 16 * 16]);
 
     list.begin(&alloc).expect("begin");
-    list.set_raytracing_pipeline(grown_so);
+    list.set_raytracing_pipeline(grown_so.clone());
     list.compute_root.set_root_signature(grs).unwrap();
     list.compute_root.set_descriptor(0, scene.tlas_va).unwrap();
     list.compute_root.set_descriptor(1, out_buf.gpuAddress()).unwrap();
@@ -695,6 +708,9 @@ fn dispatch_rays_collection_add_to_state_object_and_local_rs() {
     };
     list.dispatch_rays(&dr).expect("dispatch_rays with local root signature");
     submit_and_wait(&mut list);
+    if grown_so.pipeline.as_ref().unwrap().native_shader().is_some() {
+        grown_so.check_dispatch_status().unwrap();
+    }
 
     let out = unsafe { std::slice::from_raw_parts(out_buf.contents().as_ptr() as *const [u32; 4], 16) };
     // Ray 0 hits Instance 0 (InstanceID 10 + localBias 100 = 110, localTag = 0xCAFE_0001).

@@ -1,4 +1,4 @@
-use super::super::atomics::{texture_root, uav_root, SHARED, TEXTURE, UAV};
+use super::super::atomics::{texture_root, uav_root, PUBLISH, SHARED, TEXTURE, UAV};
 use super::*;
 
 mod views;
@@ -26,6 +26,48 @@ fn tickets(mut old: Vec<u32>, start: u32) {
     }
     old.sort_unstable();
     assert!(old.iter().copied().eq(0..old.len() as u32));
+}
+
+// A single permutation spans all SIMD groups. Check both payloads on
+// every edge, including transitions between SIMD groups in either order.
+fn publication(g: &Gpu, reference: bool) {
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let l = rs.layout();
+    for k in g.kernels(PUBLISH, &rs, reference) {
+        let dst = g.buffer(&bytes(&[GUARD; 8 * 516]));
+        let mut root = l.new_argument_buffer();
+        root.set_root_descriptor(l, 0, dst.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&dst], &[], [8, 1, 1]);
+        for (group, row) in read(&dst).chunks_exact(516).enumerate() {
+            let bits = |i: u32| (group as u32 * 128 + i) ^ 0xf125_67bd;
+            let mut links = [NONE; 128];
+            for (lane, seen) in row[128..512].chunks_exact(3).enumerate() {
+                assert_eq!(row[lane], !bits(lane as u32));
+                links[lane] = seen[0];
+                if seen[0] == NONE {
+                    assert_eq!(&seen[1..], &[0, 0]);
+                } else {
+                    assert!(seen[0] < 128);
+                    let word = bits(seen[0]);
+                    assert_eq!(&seen[1..], &[word, !word]);
+                }
+            }
+            exchange_chain(row[512], &links);
+            assert_eq!(&row[513..], &[GUARD; 3]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4"]
+fn dispatch_publication_native() {
+    publication(&Gpu::new(), false);
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the reference converter"]
+fn dispatch_publication_reference() {
+    publication(&Gpu::new(), true);
 }
 
 fn shared(g: &Gpu, kernels: impl FnOnce(&RootSignature) -> Vec<Kernel>) {
@@ -278,6 +320,41 @@ fn dispatch_texture_atomics_native() {
 fn dispatch_texture_atomics_reference() {
     let g = Gpu::new();
     texture(&g, |rs| g.kernels(TEXTURE, rs, true));
+}
+
+#[test]
+#[ignore = "requires Metal 4 tools, the reference converter and no recipe selection"]
+fn automatic_atomic_admission_reference() {
+    use super::super::atomics::{texture_root, TEXTURE};
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
+    // The exploratory producer decision must be visible. A lack of live
+    // texture proof must not redirect unrelated buffer operations.
+    let pipeline = ShaderPipeline::with_policy(
+        CacheConfig {
+            disk_dir: None,
+            memory_limit_bytes: 1 << 20,
+        },
+        BackendKind::InProcess,
+        CompilerPolicy::PreferNative,
+    )
+    .unwrap();
+    let opts = CompileOptions {
+        min_macos: None,
+        ..Default::default()
+    };
+    let build = |input: &[u8], rs: &RootSignature| {
+        let mut signed = input.to_vec();
+        dxbc::sign_container(&mut signed).unwrap();
+        pipeline
+            .compile(&CompileRequest::new(&signed, Some(rs), &opts))
+            .unwrap()
+    };
+    let buffer = build(UAV, &uav_root());
+    assert_eq!(buffer.producer, ShaderProducer::NativeDxil);
+    assert!(buffer.native_bindings.is_some());
+    let texture = build(TEXTURE, &texture_root());
+    assert_eq!(texture.producer, ShaderProducer::Msc);
+    assert!(texture.native_bindings.is_none());
 }
 
 #[test]

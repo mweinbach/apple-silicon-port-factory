@@ -104,12 +104,18 @@ impl Recipes {
 fn stage_hashes(recipe: &PsoRecipe) -> J {
     use PsoRecipe::*;
     let stages = match *recipe {
+        OpenGl { ref state } => {
+            return J::Object(state.entries().into_iter().map(|e| {
+                (format!("{:?}", e.expected_stage.unwrap()).to_lowercase(), J::Str(hex(e.dxil_hash)))
+            }).collect());
+        }
         Raytracing { ref state } => {
             return J::Object(state.exports.iter().map(|(alias, export)| {
                 (alias.clone(), J::Str(hex(export.dxil_hash)))
             }).collect());
         }
         Compute { cs_hash, .. } => vec![("cs", Some(cs_hash))],
+        Sm13 { ref state } => vec![("vs", Some(state.vs.hash)), ("ps", Some(state.ps.hash))],
         Graphics { vs_hash, ps_hash, .. } => vec![("vs", Some(vs_hash)), ("ps", ps_hash)],
         Mesh { as_hash, ms_hash, ps_hash, .. } => {
             vec![("as", as_hash), ("ms", Some(ms_hash)), ("ps", ps_hash)]
@@ -133,7 +139,9 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
     let mut excluded = BTreeSet::new();
     let mut unknown = Vec::new();
     let global = match recipe {
+        PsoRecipe::OpenGl { .. } => None,
         PsoRecipe::Raytracing { state } => state.global_rs,
+        PsoRecipe::Sm13 { .. } => None,
         _ => Some(recipe.root_sig_hash()),
     };
     let root = if let Some(hash) = global {

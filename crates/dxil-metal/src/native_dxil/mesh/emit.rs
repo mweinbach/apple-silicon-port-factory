@@ -151,6 +151,9 @@ impl Interface {
         )
         .unwrap();
         wave::compute_ids(s, ir)?;
+        // Quad remapping can synthesize this local even for stages that
+        // read only group-relative IDs.
+        s.push_str("  (void)tid;\n");
         memory::declarations(s, ir, &plan.memory);
         Ok(())
     }
@@ -181,9 +184,17 @@ impl Interface {
         } else {
             (format!("pf_mem{base}[j] = 0u"), format!("pf_mem{base}[j]"))
         };
-        writeln!(s, "  uint3 pf_children;\n  for (uint j = local_index; j < {words}u; j += {stride}u) {clear};").unwrap();
+        // Shared words can be transferred cooperatively. For a thread-local
+        // payload DXIL takes every argument from the first invocation. Copy
+        // its entire record, even if other lanes hold different values.
+        let transfer = if ir.globals.contains_key(&base) {
+            format!("for (uint j = local_index; j < {words}u; j += {stride}u)")
+        } else {
+            format!("if (local_index == 0u) for (uint j = 0u; j < {words}u; ++j)")
+        };
+        writeln!(s, "  uint3 pf_children;\n  {transfer} {clear};").unwrap();
         self.cooperative_body(s, ir, plan)?;
-        writeln!(s, "  for (uint j = local_index; j < {words}u; j += {stride}u) pf_payload.words[j] = {load};").unwrap();
+        writeln!(s, "  {transfer} pf_payload.words[j] = {load};").unwrap();
         s.push_str("  if (local_index == 0u) pf_grid.set_threadgroups_per_grid(pf_children);\n}\n");
         Ok(())
     }

@@ -57,8 +57,12 @@ fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
         })
 }
 
-pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
-    if let Some((i, _)) = calls(ir).next() {
+pub(super) fn reject_repeated_selector(block: &Block) -> Result<()> {
+    if let Some(i) = block
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode, .. } if is_opcode(opcode)))
+    {
         return Err(unsupported("wave or quad operation needs structured control flow").at(i.loc));
     }
     Ok(())

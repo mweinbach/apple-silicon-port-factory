@@ -2,6 +2,7 @@
 //! evaluates one complete input primitive. Every GS instance gets a separate
 //! mesh group, so an early return or strip cut cannot affect another invocation.
 use super::super::{
+    arrays,
     bindings::Plan,
     emit,
     graphics::{Component, Field, Semantic},
@@ -12,6 +13,33 @@ use super::super::{
 use super::{stream, PAYLOAD_BYTES, VERTEX_FETCH_MSL};
 use crate::{ShaderStage, StageInfo, VertexAttribute};
 use std::fmt::Write;
+
+/// Only the outer entry has Metal buffer attributes. Its inline body uses
+/// the same pointer names as the shared resource emitter.
+#[derive(Default)]
+pub(super) struct HeapArgs {
+    entry: String,
+    helper: String,
+    pass: String,
+}
+
+impl HeapArgs {
+    pub(super) fn new(plan: &Plan) -> Self {
+        let mut args = Self::default();
+        for parameter in arrays::parameters(plan) {
+            write!(args.entry, ", {parameter}").unwrap();
+        }
+        for (name, _) in arrays::heaps(plan) {
+            write!(args.helper, ", constant ulong* {name}").unwrap();
+            write!(args.pass, ", {name}").unwrap();
+        }
+        args
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entry.is_empty()
+    }
+}
 
 fn ty(f: &Field) -> String {
     let scalar = match f.component {
@@ -31,7 +59,12 @@ pub(super) fn lanes(mask: u32) -> &'static str {
     &"xyzw"[begin..begin + mask.count_ones() as usize]
 }
 
-pub(super) fn vertex(s: &mut String, ir: &Shader, plan: &Plan) -> Result<StageInfo> {
+pub(super) fn vertex(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    heaps: &HeapArgs,
+) -> Result<StageInfo> {
     let g = ir
         .graphics
         .as_ref()
@@ -74,13 +107,12 @@ pub(super) fn vertex(s: &mut String, ir: &Shader, plan: &Plan) -> Result<StageIn
         .unwrap();
     }
     pack.push_str("return result;");
-    s.push_str(r#"};
-inline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& ia,
-                                 uint vertexID, uint instanceID, uint pf_base_vertex, uint pf_base_instance) {
+    writeln!(s, r#"}};
+inline PFRegisters pf_run_vertex(constant uint* root{}, constant PFVertexInputs& ia,
+                                 uint vertexID, uint instanceID, uint pf_base_vertex, uint pf_base_instance) {{
   uint pf_vertex = vertexID + pf_base_vertex, pf_instance = instanceID + pf_base_instance;
   PFVertexIn pf_in;
-  PFVertexOut pf_out;
-"#);
+  PFVertexOut pf_out;"#, heaps.helper).unwrap();
     s.push_str(&init);
     emit::body(s, ir, plan, &pack)?;
     s.push_str("}\n");
@@ -93,7 +125,12 @@ inline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& i
     })
 }
 
-pub(super) fn geometry(s: &mut String, ir: &Shader, plan: &Plan) -> Result<StageInfo> {
+pub(super) fn geometry(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    heaps: &HeapArgs,
+) -> Result<StageInfo> {
     let gs = ir
         .geometry
         .ok_or_else(|| invalid("missing geometry state"))?;
@@ -102,13 +139,14 @@ pub(super) fn geometry(s: &mut String, ir: &Shader, plan: &Plan) -> Result<Stage
         .as_ref()
         .ok_or_else(|| invalid("missing geometry signature"))?;
     let info = stream::declare(s, gs, &g.outputs)?;
-    s.push_str(stream::BEGIN);
+    stream::begin(s, &heaps.helper);
     emit::body(s, ir, plan, stream::FINISH)?;
     s.push_str("}\n");
     Ok(info)
 }
 
-pub(crate) fn entry(s: &mut String, stage: ShaderStage, name: &str) {
+pub(super) fn entry(s: &mut String, stage: ShaderStage, name: &str, heaps: &HeapArgs) {
+    let HeapArgs { entry, pass, .. } = heaps;
     writeln!(
         s,
         r#"
@@ -120,6 +158,8 @@ static_assert(sizeof(PFGeometryPayload) == {PAYLOAD_BYTES}, "object payload ABI"
     if stage == ShaderStage::Vertex {
         s.push_str(
             include_str!("object.metal")
+                .replace("PF_ENTRY_HEAPS", entry)
+                .replace("PF_PASS_HEAPS", pass)
                 .replace("PF_OBJECT_ENTRY", name)
                 .as_str(),
         );
@@ -130,8 +170,8 @@ static_assert(sizeof(PFGeometryPayload) == {PAYLOAD_BYTES}, "object payload ABI"
 [[mesh, max_total_threads_per_threadgroup(1), host_name("{name}")]]
 void pf_mesh_main(object_data const PFGeometryPayload& payload [[payload]],
                   uint3 group [[threadgroup_position_in_grid]],
-                  constant uint* root [[buffer(2)]], PFGeometryMesh output) {{
-    pf_run_geometry(root, &payload.vertices[0], payload.primitiveID, group.x, output);
+                  constant uint* root [[buffer(2)]]{entry}, PFGeometryMesh output) {{
+    pf_run_geometry(root{pass}, &payload.vertices[0], payload.primitiveID, group.x, output);
 }}"#
         )
         .unwrap();

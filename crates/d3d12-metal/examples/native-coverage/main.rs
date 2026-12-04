@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 mod cli;
 #[cfg(target_os = "macos")]
+mod group;
+#[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
 mod ray;
@@ -11,6 +13,8 @@ mod ray;
 mod report;
 #[cfg(target_os = "macos")]
 mod requests;
+#[cfg(target_os = "macos")]
+mod sm13;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 #[cfg(target_os = "macos")]

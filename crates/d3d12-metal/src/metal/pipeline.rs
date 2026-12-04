@@ -75,21 +75,27 @@ pub type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
 pub type MtlComputePipeline = ProtocolObject<dyn MTLComputePipelineState>;
 pub type MtlRenderPipeline = ProtocolObject<dyn MTLRenderPipelineState>;
 
-/// Reconstruct a portable pixel request without opening a device. Use the same
-/// capabilities as native graphics preflight. Live creation checks the device.
+/// Resolve portable render targets with the same assumptions as native
+/// preflight. Live creation checks capabilities on the actual device.
+pub fn portable_blend_state(
+    blend: &crate::state::BlendDesc,
+    formats: &[u32],
+    samples: u32,
+) -> Result<crate::state::BlendState, String> {
+    graphics::resolve_render_targets_and_blend_with(blend, formats, samples, true, |n| {
+        n.is_power_of_two() && n <= 32
+    })
+    .map(|(state, _, _)| state)
+}
+
+/// Reconstruct a portable pixel request without opening a device.
 pub fn portable_pixel_options(
     blend: &crate::state::BlendDesc,
     formats: &[u32],
     samples: u32,
     mask: u32,
 ) -> Result<CompileOptions, String> {
-    let (state, _, _) = graphics::resolve_render_targets_and_blend_with(
-        blend,
-        formats,
-        samples,
-        true,
-        |n| n.is_power_of_two() && n <= 32,
-    )?;
+    let state = portable_blend_state(blend, formats, samples)?;
     Ok(pixel_options(&state, formats, samples, mask))
 }
 
@@ -499,18 +505,33 @@ fn specialized_function_descriptor_with_tbuf(
     overrides: &[(&str, MTLDataType, &[u8])],
     tbuf_masks: (u64, u64),
 ) -> Retained<MTL4FunctionDescriptor> {
+    specialize_constants(
+        lib,
+        name,
+        shader.reflection.needs_function_constants,
+        &shader.reflection.function_constants,
+        overrides,
+        tbuf_masks,
+    )
+}
+
+pub(crate) fn specialize_constants(
+    lib: &MtlLibrary,
+    name: &str,
+    needs_constants: bool,
+    constants: &[dxil_metal::FunctionConstant],
+    overrides: &[(&str, MTLDataType, &[u8])],
+    tbuf_masks: (u64, u64),
+) -> Retained<MTL4FunctionDescriptor> {
     let base = function_descriptor(lib, name);
-    if overrides.is_empty()
-        && !shader.reflection.needs_function_constants
-        && shader.reflection.function_constants.is_empty()
-    {
+    if overrides.is_empty() && !needs_constants && constants.is_empty() {
         return Retained::into_super(base);
     }
     let vals = MTLFunctionConstantValues::new();
     let zero = [0u8; 64];
     let zero_ptr = std::ptr::NonNull::new(zero.as_ptr() as *mut std::ffi::c_void).unwrap();
     let (read_mask, write_mask) = tbuf_masks;
-    for fc in &shader.reflection.function_constants {
+    for fc in constants {
         if overrides.iter().any(|(n, _, _)| *n == fc.name) {
             continue;
         }

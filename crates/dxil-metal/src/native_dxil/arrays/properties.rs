@@ -2,6 +2,9 @@
 //! A direct handle has no declaration, so its checked annotation is the type.
 use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
 
+// Bit 15 denotes comparison only on sampler annotations.
+pub(super) const COMPARISON: u32 = 1 << 15;
+
 pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Result<Kind> {
     match shape {
         10 => super::super::typed_buffer::kind(detail),
@@ -10,14 +13,16 @@ pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Resu
             Ok(Kind::Structured { stride: detail })
         }
         12 => Err(unsupported(format!("structure stride {detail}"))),
-        2 | 4 | 5 | 7 | 9 => {
+        1 | 2 | 4 | 5 | 6 | 7 | 9 => {
             let component = detail;
             if !matches!(component, 4 | 5 | 9 | 13 | 14) {
                 return Err(unsupported(format!("texture component {component}")));
             }
             Ok(match shape {
+                1 => Kind::Texture1d { component },
                 2 => Kind::Texture2d { component },
                 4 => Kind::Texture3d { component },
+                6 => Kind::Texture1dArray { component },
                 7 => Kind::Texture2dArray { component },
                 5 if class == Class::Srv => Kind::TextureCube { component },
                 9 if class == Class::Srv => Kind::TextureCubeArray { component },
@@ -35,7 +40,7 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
         | if r.class == Class::Uav {
             1 << 12
         } else if r.kind == Kind::Sampler && r.comparison {
-            1 << 15
+            COMPARISON
         } else {
             0
         };
@@ -71,14 +76,17 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
     if basic & !0x1ffff != 0 {
         return Err(invalid("reserved direct heap annotation bits"));
     }
-    // Bit 15 on a sampler denotes comparison. On a UAV the same bit has a different meaning.
-    if basic == (14 | 1 << 15) && detail == 0 {
+    if basic & 255 == 14 && basic & COMPARISON != 0 {
+        if basic != (14 | COMPARISON) || detail != 0 {
+            return Err(invalid("malformed direct comparison sampler annotation"));
+        }
         return Ok((Class::Sampler, Kind::Sampler));
     }
-    if basic & 0x1e000 != 0 {
-        return Err(unsupported(format!(
-            "direct heap annotation {basic:#x} requires raster ordering, coherence, a counter or comparison sampling"
-        )));
+    if basic & (1 << 13) != 0 {
+        return Err(unsupported("rasterizer-ordered UAV requires raster ordering"));
+    }
+    if basic & (1 << 16) != 0 {
+        return Err(unsupported("reorder-coherent direct heap annotation"));
     }
     let shape = basic & 255;
     let class = if basic & (1 << 12) != 0 {
@@ -93,9 +101,10 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         14 if basic == 14 && detail == 0 => Ok((Class::Sampler, Kind::Sampler)),
         13 | 14 => Err(invalid("malformed direct CBV or sampler annotation")),
         11 if detail != 0 => Err(invalid("unexpected raw buffer annotation payload")),
-        16 => Err(unsupported("direct heap acceleration structure")),
+        16 if basic == 16 && detail == 0 => Ok((Class::Srv, Kind::AccelerationStructure)),
+        16 => Err(invalid("malformed direct acceleration structure SRV annotation")),
         _ => {
-            let detail = if matches!(shape, 2 | 4 | 5 | 7 | 9 | 10) {
+            let detail = if matches!(shape, 1 | 2 | 4 | 5 | 6 | 7 | 9 | 10) {
                 if !(1..=4).contains(&(detail >> 8)) {
                     return Err(invalid(
                         "invalid direct typed component count or sample fields",
@@ -105,7 +114,34 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
             } else {
                 detail
             };
-            Ok((class, view_kind(class, shape, detail)?))
+            let kind = view_kind(class, shape, detail)?;
+            super::super::memory::uav::check(
+                class,
+                kind,
+                basic & (1 << 14) != 0,
+                basic & (1 << 15) != 0,
+            )?;
+            Ok((class, kind))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_mode_is_specific_to_sampler_annotations() {
+        let sampler = 14 | COMPARISON;
+        for (basic, detail) in [(sampler, 1), (sampler | 0x1000, 0)] {
+            let error = direct(basic, detail).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("malformed direct comparison sampler"));
+        }
+        // Bit 15 on a UAV would require a different contract.
+        assert!(direct(2 | 0x1000 | COMPARISON, 0x105)
+            .unwrap_err()
+            .to_string().contains("counter requires a structured buffer"));
     }
 }

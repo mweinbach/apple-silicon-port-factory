@@ -130,8 +130,8 @@ pub(super) fn body_with(
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
                 } else if leader_only.contains(&id) {
-                    // Only the elected lane contributes to the broadcast. Its
-                    // edge always overwrites this initializer before the call.
+                    // An observable broadcast always has a defining leader.
+                    // Metal still passes the other lanes' storage by value.
                     writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
@@ -185,6 +185,20 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
 }
 
 pub(super) use super::arrays::table;
+
+/// The linked ray emitter checks GPU-supplied local root addresses against
+/// resident ranges using the very same offset as the memory operation.
+pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String> {
+    let v = |n: usize| value(ir, i.args[n]);
+    Ok(match kind {
+        Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
+        Kind::Raw => format!("ulong({})", v(1)?),
+        Kind::Structured { stride } => {
+            format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
+        }
+        _ => return Err(invalid("non-buffer binding")),
+    })
+}
 
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
@@ -363,14 +377,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else {
                 "pf"
             };
-            let base = match r.kind {
-                Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
-                Kind::Raw => format!("ulong({})", v(1)?),
-                Kind::Structured { stride } => {
-                    format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
-                }
-                _ => return Err(invalid("non-buffer binding")),
-            };
+            let base = buffer_offset(ir, i, r.kind)?;
             writeln!(s, "    ulong base = {base};").unwrap();
             if let Some(id) = i.result {
                 let mask = *plan

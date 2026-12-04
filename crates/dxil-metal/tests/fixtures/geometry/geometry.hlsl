@@ -1,6 +1,7 @@
 // Project-owned fixtures. For each entry below run
 // dxc -T <stage>_6_6 -E <entry> -Qstrip_debug -Qstrip_reflect -Fo <entry>.dxil geometry.hlsl
-// VS uses vs. Color and PrimitiveColor use ps. All other entries use gs.
+// VS, Values, HeapValues and HeapWrite use vs. Color, PrimitiveColor and Readback use ps.
+// All other entries use gs.
 struct Link {
     float4 p : SV_Position;
     nointerpolation uint tag : TAG;
@@ -106,4 +107,72 @@ void Neighbors(lineadj Link v[4], uint primitive : SV_PrimitiveID,
 
 float4 PrimitiveColor(PrimitiveRaster i) : SV_Target {
     return float4(i.id, 3, 4, 255) / 255.0;
+}
+
+// Visibility distinguishes three t0 tables. Only the geometry stage writes a
+// position. The primary and adjacent triples contribute to different channels.
+StructuredBuffer<uint> values : register(t0);
+struct Value { nointerpolation uint n : VALUE; };
+
+Value Values(uint vertex : SV_VertexID) {
+    Value v;
+    v.n = values[vertex];
+    return v;
+}
+
+[maxvertexcount(1)]
+void Adjacent(triangleadj Value v[6], uint primitive : SV_PrimitiveID,
+              inout PointStream<Raster> s) {
+    Raster o;
+    o.p = float4(1.0 / 32, -1.0 / 32, 0.5, 1);
+    o.data = uint4(v[0].n + v[2].n + v[4].n, v[1].n + v[3].n + v[5].n,
+                   values[0] + primitive, 0);
+    s.Append(o);
+}
+
+float4 Readback(Raster i) : SV_Target {
+    return float4(i.data.xyz, values[0]) / 255.0;
+}
+
+// Same image as the three-table case. The object stage reads resource slot
+// zero and the mesh stage samples a texture through both direct heaps.
+Value HeapValues(uint vertex : SV_VertexID) {
+    StructuredBuffer<uint> input = ResourceDescriptorHeap[0];
+    Value v;
+    v.n = input[vertex];
+    return v;
+}
+
+// Negative control. The object wrapper may evaluate a shared vertex twice.
+Value HeapWrite(uint vertex : SV_VertexID) {
+    RWStructuredBuffer<uint> output = ResourceDescriptorHeap[0];
+    output[vertex] = vertex;
+    Value v;
+    v.n = vertex;
+    return v;
+}
+
+[maxvertexcount(1)]
+void HeapAdjacent(triangleadj Value v[6], uint primitive : SV_PrimitiveID,
+                  inout PointStream<Raster> s) {
+    Texture2D<float4> tex = ResourceDescriptorHeap[1];
+    SamplerState samp = SamplerDescriptorHeap[0];
+    uint n = uint(tex.SampleLevel(samp, float2(0.5, 0.5), 0).x);
+    Raster o;
+    o.p = float4(1.0 / 32, -1.0 / 32, 0.5, 1);
+    o.data = uint4(v[0].n + v[2].n + v[4].n, v[1].n + v[3].n + v[5].n,
+                   n + primitive, 0);
+    s.Append(o);
+}
+
+// Expose every input lane independently at one pixel per lane and primitive.
+[maxvertexcount(6)]
+void Ordered(triangleadj Link v[6], uint primitive : SV_PrimitiveID,
+             inout PointStream<Raster> s) {
+    [loop] for (uint i = 0; i < 6; ++i) {
+        Raster o;
+        o.p = float4((float2(i, primitive) + 0.5) / 16.0 - 1.0, 0.5, 1);
+        o.data = uint4(1 + v[i].tag, 1 + i, 1 + primitive, 255);
+        s.Append(o);
+    }
 }

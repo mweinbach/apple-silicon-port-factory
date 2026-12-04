@@ -1,5 +1,5 @@
 //! Shared Direct3D 8/9 guest contract. Only programmable pairs on devices
-//! explicitly created with the native compiler use the Metal draw path.
+//! using native compilation or an exact native player use the Metal draw path.
 use super::{D3DERR_INVALIDCALL, D3DERR_MOREDATA, D3DVIEWPORT9, D3D_OK};
 use crate::types::HRESULT;
 use crate::user32::RECT;
@@ -11,7 +11,19 @@ mod geometry;
 pub use geometry::{Draw, Indices, Source, Vertices};
 
 pub fn enabled() -> bool {
-    std::env::var("PORT_SHADER_COMPILER").is_ok_and(|s| s.trim().eq_ignore_ascii_case("native"))
+    if std::env::var("PORT_SHADER_COMPILER").is_ok_and(|s| s.trim().eq_ignore_ascii_case("native")) {
+        return true;
+    }
+    // A sealed player inherits its compiler policy from the package. Decide
+    // this at device creation without opening a compiler. Missing stages are
+    // reported by Create*Shader even when the environment has no policy knob.
+    if let Some(bundle) = dxil_metal::precompiled::active() {
+        return dxil_metal::CompilerPolicy::from_namespace(&bundle.namespace).is_some();
+    }
+    dxil_metal::ShaderPipeline::sm13_requires_cache()
+        && std::env::var("PORT_SHADER_FINGERPRINT")
+            .or_else(|_| std::env::var("AW2_SHADER_FINGERPRINT"))
+            .is_ok_and(|s| dxil_metal::CompilerPolicy::from_namespace(s.trim()).is_some())
 }
 
 pub fn fail(call: &str, error: impl std::fmt::Display) -> HRESULT {

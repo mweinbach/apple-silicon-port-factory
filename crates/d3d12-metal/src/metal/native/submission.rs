@@ -2,7 +2,7 @@
 //! Raw submissions and deferred batches can both outlive the CommandList.
 //! Metal 4 permits a single commit per recording. Rejected batches may retry.
 use super::{
-    registry::{registry, Pins},
+    registry::{admit_rays, registry, Pins},
     Plan,
 };
 use crate::metal::{binding::UploadRing, queue::MtlCommandBuffer};
@@ -92,6 +92,8 @@ pub(in crate::metal) fn attach(
 
 #[derive(Default)]
 pub(in crate::metal) struct Hold {
+    // Collect GPU diagnostics before releasing the corresponding ring.
+    rays: Vec<crate::rt::native::Completion>,
     pins: Pins,
     rings: Vec<Arc<Mutex<UploadRing>>>,
 }
@@ -144,6 +146,13 @@ pub(in crate::metal) fn admit<'a>(
             .plan
             .admit_groups(&live, &mut hold.pins)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
+        admit_rays(&recorded.plan.rays, &live, &mut hold.pins, &recorded.ring)
+            .map_err(|e| format!("command buffer {i}, {e}"))?;
+    }
+    // A rejected batch may retry. Only accepted work can retire its tickets
+    // with the queue's timeline hold.
+    for recording in &claims.recordings {
+        hold.rays.extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
     }
     claims.accepted = true;
     Ok((!hold.rings.is_empty()).then_some(hold))

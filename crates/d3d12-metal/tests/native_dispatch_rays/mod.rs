@@ -1,7 +1,13 @@
 //! Original DXIL, two BLASes and a translated, masked TLAS. The expected
 //! words below come from the analytic triangle/plane geometry and HLSL.
+mod controls;
 mod distance;
+mod textures;
 use super::*;
+use d3d12_metal::metal::{
+    descriptor::{self, heap_kind, DescriptorHeap},
+    views,
+};
 use d3d12_metal::rt::{
     d3d::{AabbsDesc, GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION},
     pipeline::{DxilLibraryDesc, HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE},
@@ -176,6 +182,20 @@ fn desc(depth: u32, pipeline_flags: u32) -> StateObjectDesc {
     );
     d.export_local_rs
         .insert("Mix".into(), root(true, vec![tag(), table(2, 4, 1)]));
+    d.export_local_rs.insert(
+        "Store".into(),
+        root(
+            true,
+            vec![Descriptor(
+                RootDescriptorKind::Uav,
+                RootDescriptor {
+                    shader_register: 5,
+                    register_space: 2,
+                    flags: 0,
+                },
+            )],
+        ),
+    );
     d.hit_groups.insert(
         "T".into(),
         HitGroupDesc {
@@ -238,7 +258,16 @@ impl Case {
         let mut aux = 0u32;
         let opaque = f & 1 != 0;
         let visible = if opaque { f & 64 == 0 } else { f & 128 == 0 };
-        let triangle = lane % 3 == 0 && visible && self.mask & 1 != 0 && f & (16 | 256) == 0;
+        // Triangles use an open interval. ReportHit accepts either endpoint,
+        // including a stationary ray inside the translated second box.
+        let point = matches!(self.mode, 4 | 5);
+        let t_max = match self.mode {
+            4 => 2.,
+            5 => 0.,
+            _ => 10.,
+        };
+        let triangle =
+            !point && lane % 3 == 0 && visible && self.mask & 1 != 0 && f & (16 | 256) == 0;
         let box_hit = lane % 3 == 1 && visible && self.mask & 2 != 0 && f & 512 == 0;
         if triangle {
             if f & 8 == 0 {
@@ -256,11 +285,11 @@ impl Case {
         } else if box_hit {
             let first = !opaque && self.mode == 2 || (f & 4 != 0 && (opaque || self.mode != 1));
             if !opaque {
-                count = if first { 10 } else { 20 };
+                count = if first || point { 10 } else { 20 };
             }
             if f & 8 == 0 {
                 let far = first || (!opaque && self.mode == 3);
-                let ignored_far = !opaque && self.mode == 1;
+                let ignored_far = point || (!opaque && self.mode == 1);
                 result += 31
                     + if far {
                         1
@@ -270,14 +299,20 @@ impl Case {
                         2
                     };
                 count += 2;
-                t = if far { 2.25 } else { 2. };
+                t = if point {
+                    t_max
+                } else if far {
+                    2.25
+                } else {
+                    2.
+                };
                 aux = 0x21107000 ^ (if far { 0x503 } else { 0x607 }) ^ self.flags;
             }
         } else {
             result += 17;
             count = 100;
-            t = 10.;
-            aux = (-1f32).to_bits();
+            t = t_max;
+            aux = if self.mode == 5 { 1f32 } else { -1f32 }.to_bits();
         }
         if self.call == 0 {
             result += 41 + 13;
@@ -290,17 +325,41 @@ impl Case {
     }
 }
 
+fn put(heap: &DescriptorHeap, index: usize, slot: [u8; 24]) {
+    assert!(index < heap.count as usize);
+    unsafe {
+        (heap.cpu_base as *mut [u8; 24])
+            .add(index)
+            .write_unaligned(slot)
+    };
+    descriptor::bump_desc_heap_gen();
+}
+
 struct Tables {
     bytes: [u8; 768],
-    scene_table: Buffer,
+    heap: DescriptorHeap,
     _keep: Vec<Buffer>,
 }
 impl Tables {
     fn new(scene: &TestScene, id: impl Fn(&str) -> [u8; 32], tag: u32) -> Self {
         let bias = shared(bytes_of(&[13u32]));
         let weights = shared(bytes_of(&[3u32]));
-        let local = shared(bytes_of(&[[0u64; 3], [weights.gpuAddress(), 0, 4]]));
-        let scene_table = shared(bytes_of(&[[0u64; 3], [0; 3], [scene.tlas_va, 0, 0]]));
+        let heap = DescriptorHeap::new(
+            heap_kind::CBV_SRV_UAV,
+            5,
+            true,
+            "ray globals and local weights",
+        )
+        .unwrap();
+        let mut view = [0u8; 40];
+        view[..32].copy_from_slice(bytes_of(&[0u32, 1, 0x1688, 0, 0, 0, 1, 4]));
+        let slot = views::srv_entry(Some(&weights.0), Some(&view)).unwrap();
+        put(
+            &heap,
+            2,
+            bytes_of(&[scene.tlas_va, 0, 0]).try_into().unwrap(),
+        );
+        put(&heap, 4, slot);
         let mut bytes = [0x9d; 768];
         // The dword following a tag is alignment padding, deliberately dirty.
         for (offset, name, value) in [
@@ -315,11 +374,11 @@ impl Tables {
             bytes[offset + 32..offset + 36].copy_from_slice(&value.to_le_bytes());
         }
         bytes[552..560].copy_from_slice(&bias.gpuAddress().to_le_bytes());
-        bytes[616..624].copy_from_slice(&local.gpuAddress().to_le_bytes());
+        bytes[616..624].copy_from_slice(&(heap.gpu_base + 3 * 24).to_le_bytes());
         Self {
             bytes,
-            scene_table,
-            _keep: vec![bias, weights, local],
+            heap,
+            _keep: vec![bias, weights],
         }
     }
     fn ranges(base: u64) -> DispatchRaysDesc {
@@ -357,14 +416,31 @@ fn cases() -> Vec<Case> {
         },
         Case { mode: 2, ..FIRST },
         Case { mode: 3, ..FIRST },
+        Case { mode: 4, ..FIRST },
+        Case { mode: 5, ..FIRST },
         Case { mask: 0, ..FIRST },
         Case { mask: 1, ..FIRST },
         Case { mask: 2, ..FIRST },
     ];
     cases.extend(
-        [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1 | 4, 1 | 8, 2 | 4]
-            .into_iter()
-            .map(|flags| Case { flags, ..FIRST }),
+        [
+            1,
+            2,
+            4,
+            8,
+            16,
+            32,
+            64,
+            128,
+            256,
+            512,
+            1 | 4,
+            1 | 8,
+            2 | 4,
+            1 | 512,
+        ]
+        .into_iter()
+        .map(|flags| Case { flags, ..FIRST }),
     );
     cases
 }
@@ -410,6 +486,25 @@ impl Harness {
         *self.0.shader_identifier(name).unwrap().as_bytes()
     }
 
+    fn bind(
+        &self,
+        alloc: &CommandAllocator,
+        list: &mut CommandList,
+        tables: &Tables,
+        out: &Buffer,
+        case: Case,
+    ) -> Result<(), String> {
+        list.begin(alloc)?;
+        list.set_raytracing_pipeline(self.0.clone());
+        list.set_descriptor_heaps(tables.heap.gpu_base, 0);
+        list.compute_root
+            .set_root_signature(self.0.desc.global_rs.clone().unwrap())?;
+        list.compute_root.set_table(0, tables.heap.gpu_base)?;
+        list.compute_root.set_descriptor(1, out.gpuAddress())?;
+        list.compute_root.set_constants(2, 0, &case.globals())?;
+        Ok(())
+    }
+
     fn dispatch(
         &self,
         alloc: &CommandAllocator,
@@ -422,18 +517,11 @@ impl Harness {
         let out = shared(&[0xcc; 16 * (LANES + 1)]);
         let mut dr = Tables::ranges(sbt.gpuAddress());
         edit(&mut dr);
-        list.begin(alloc)?;
-        list.set_raytracing_pipeline(self.0.clone());
-        list.compute_root
-            .set_root_signature(self.0.desc.global_rs.clone().unwrap())?;
-        list.compute_root
-            .set_table(0, tables.scene_table.gpuAddress())?;
-        list.compute_root.set_descriptor(1, out.gpuAddress())?;
-        list.compute_root.set_constants(2, 0, &case.globals())?;
+        self.bind(alloc, list, tables, &out, case)?;
         list.dispatch_rays(&dr)?;
         submit_and_wait(list);
+        self.0.check_dispatch_status()?;
         unsafe {
-            self.0.check_dispatch_status()?;
             Ok(std::slice::from_raw_parts(out.contents().as_ptr().cast(), LANES + 1).to_vec())
         }
     }
