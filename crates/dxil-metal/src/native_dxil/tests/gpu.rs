@@ -14,6 +14,7 @@ mod numeric;
 
 mod atomics;
 mod storage;
+mod subgroup_captures;
 mod waves;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
