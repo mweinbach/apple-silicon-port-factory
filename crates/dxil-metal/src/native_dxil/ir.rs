@@ -42,6 +42,9 @@ pub(super) enum Data {
     Zero,
     Undef,
     Aggregate(Vec<Id>),
+    /// LLVM CST_CODE_DATA (for example !dx.viewIdState). These are inline
+    /// elements, never value IDs. Stage metadata can reference this constant.
+    Packed(Vec<u64>),
     Result,
 }
 
@@ -175,6 +178,10 @@ impl Shader {
     pub fn defined(&self, id: Id) -> Result<()> {
         match self.value(id)?.data {
             Data::Undef => Err(unsupported(format!("live undef %{id}"))),
+            Data::Packed(ref items) => Err(unsupported(format!(
+                "live packed constant %{id} ({} elements)",
+                items.len()
+            ))),
             Data::Result | Data::Bits(_) | Data::Zero => Ok(()),
             _ => Err(invalid(format!("expected executable operand %{id}"))),
         }
