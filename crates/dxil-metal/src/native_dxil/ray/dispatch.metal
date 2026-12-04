@@ -62,12 +62,17 @@ inline bool pf_range(const device PFAdmission* a, ulong va, ulong bytes) {
     return bytes <= p.bytes && va - p.address <= p.bytes - bytes;
 }
 
-inline bool pf_local_slot(thread PFContext& ctx, ulong table, uint index, bool cbv, ulong tag) {
+inline bool pf_slot_in_heap(thread PFContext& ctx, ulong table, ulong index) {
     const device PFAdmission* a = ctx.args->admission;
     ulong base = ctx.args->resources;
     if (!base || table < base || (table - base) % sizeof(PFSlot)) return false;
     ulong first = (table - base) / sizeof(PFSlot);
-    if (first >= a->heapSlots || index >= a->heapSlots - first) return false;
+    return first < a->heapSlots && index < a->heapSlots - first;
+}
+
+inline bool pf_local_slot(thread PFContext& ctx, ulong table, ulong index, bool cbv, ulong tag) {
+    const device PFAdmission* a = ctx.args->admission;
+    if (!pf_slot_in_heap(ctx, table, index)) return false;
     PFSlot d = reinterpret_cast<constant PFSlot*>(table)[index];
     if (!(d.address | d.view | d.meta)) return true;
     if (d.view || d.meta > 0xfffffffful || !pf_range(a, d.address, d.meta)) return false;

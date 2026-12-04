@@ -394,6 +394,9 @@ fn dispatch_rays_basic_and_anyhit() {
         };
         list.dispatch_rays(&dr).expect("dispatch_rays");
         submit_and_wait(list);
+        if so.pipeline.as_ref().unwrap().native_shader().is_some() {
+            so.check_dispatch_status().unwrap();
+        }
 
         unsafe { std::slice::from_raw_parts(out_buf.contents().as_ptr() as *const [u32; 4], 16) }
             .to_vec()
@@ -671,7 +674,7 @@ fn dispatch_rays_collection_add_to_state_object_and_local_rs() {
     let out_buf = shared(&[0xCCu8; 16 * 16]);
 
     list.begin(&alloc).expect("begin");
-    list.set_raytracing_pipeline(grown_so);
+    list.set_raytracing_pipeline(grown_so.clone());
     list.compute_root.set_root_signature(grs).unwrap();
     list.compute_root.set_descriptor(0, scene.tlas_va).unwrap();
     list.compute_root.set_descriptor(1, out_buf.gpuAddress()).unwrap();
@@ -701,6 +704,9 @@ fn dispatch_rays_collection_add_to_state_object_and_local_rs() {
     };
     list.dispatch_rays(&dr).expect("dispatch_rays with local root signature");
     submit_and_wait(&mut list);
+    if grown_so.pipeline.as_ref().unwrap().native_shader().is_some() {
+        grown_so.check_dispatch_status().unwrap();
+    }
 
     let out = unsafe { std::slice::from_raw_parts(out_buf.contents().as_ptr() as *const [u32; 4], 16) };
     // Ray 0 hits Instance 0 (InstanceID 10 + localBias 100 = 110, localTag = 0xCAFE_0001).

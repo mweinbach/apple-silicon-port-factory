@@ -106,7 +106,7 @@ impl ShaderPipeline {
                 .helper(RayHelper::Dispatch, base)
                 .map(Dispatch::Reference);
         }
-        let mut k = KeyHasher::new("port-factory/ray-dispatch/v2");
+        let mut k = KeyHasher::new("port-factory/ray-dispatch/v3");
         k.u128(recipe_key)
             .bytes(self.converter_fingerprint().as_bytes())
             .bytes(ray::ENTRY.as_bytes());
