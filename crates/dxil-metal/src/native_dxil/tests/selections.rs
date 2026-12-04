@@ -9,6 +9,7 @@ pub(super) const TABLES: [&[u8]; 2] = [
 ];
 pub(super) const DIRECT: &[u8] = include_bytes!("../fixtures/direct66.dxil");
 pub(super) const ALIAS: &[u8] = include_bytes!("../fixtures/alias66.dxil");
+pub(super) const EDGE: &[u8] = include_bytes!("../fixtures/edge66.dxil");
 const PIXEL: &[u8] = include_bytes!("../fixtures/direct_pixel66.dxil");
 
 fn slots(class: Class, space: u32, reg: u32, count: u32, offset: u32) -> DescriptorRange {
@@ -55,6 +56,13 @@ pub(super) fn direct_root() -> Arc<RootSignature> {
     let mut desc = root(vec![]).desc().clone();
     desc.flags |= flags::SAMPLER_HEAP_DIRECTLY_INDEXED;
     RootSignature::new_deferred(desc)
+}
+
+pub(super) fn edge_root(n: u32) -> Arc<RootSignature> {
+    root(vec![Param::DescriptorTable(vec![
+        slots(Class::Srv, 7, u32::MAX - 1, n, 1),
+        slots(Class::Uav, 0, 0, 1, 3),
+    ])])
 }
 
 fn translated(bytes: &[u8], rs: &RootSignature) -> Result<Translation> {
@@ -190,7 +198,81 @@ fn overlapping_unknown_ranges_preserve_per_selection_effects_and_fence() {
 }
 
 #[test]
+fn finite_range_can_end_at_the_unbounded_sentinel() {
+    for n in [2, u32::MAX] {
+        let t = translated(EDGE, &edge_root(n)).unwrap();
+        let range = t
+            .access
+            .iter()
+            .find(|r| r.space == 7 && r.nonuniform)
+            .unwrap();
+        assert_eq!((range.register, range.count), (u32::MAX - 1, Some(2)));
+        assert_eq!(range.descriptor_range(9).unwrap(), 1..3);
+        let last = t
+            .access
+            .iter()
+            .find(|r| r.space == 7 && !r.nonuniform)
+            .unwrap();
+        assert_eq!((last.register, last.count), (u32::MAX, Some(1)));
+        assert_eq!(last.descriptor_range(9).unwrap(), 2..3);
+        let views = t
+            .access
+            .iter()
+            .filter(|r| matches!(r.binding, Binding::Heap { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(views.len(), 2);
+        for r in views {
+            assert_eq!(r.descriptor_range(7).unwrap(), 5..7);
+            assert!(r.needs_texture_read_write(&t.access));
+        }
+    }
+    let e = translated(EDGE, &edge_root(1)).unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("covering table"),
+        "{e}"
+    );
+    assert!(translated(EDGE, &edge_root(3))
+        .unwrap_err()
+        .to_string()
+        .contains("overflow"));
+}
+
+#[test]
+fn descriptor_promises_are_checked_without_strengthening_defaults() {
+    for bits in [0, 1, 2, 3, 4, 5, 8, 0x10000, 0x10008, 6, 9, 0x10001, 0x20] {
+        let mut desc = tables_root(9).desc().clone();
+        let Param::DescriptorTable(ranges) = &mut desc.parameters[1].kind else {
+            unreachable!()
+        };
+        ranges[0].flags = bits;
+        let t = translated(TABLES[1], &RootSignature::new_deferred(desc));
+        if matches!(bits, 6 | 9 | 0x10001 | 0x20) {
+            assert!(matches!(t, Err(Error::Invalid(e)) if e.contains("descriptor flags")));
+        } else {
+            let t = t.unwrap();
+            let r = t
+                .access
+                .iter()
+                .find(|r| r.class == Class::Srv && r.space == 1)
+                .unwrap();
+            assert_eq!(r.flags, bits);
+        }
+    }
+    assert!(arrays::descriptor_flags(2, Some(Class::Sampler)).is_err());
+    assert!(arrays::descriptor_flags(1, None).is_err());
+}
+
+#[test]
 fn root_requirements_volatility_and_diagnostics() {
+    let e = translated(
+        include_bytes!("../fixtures/implicit66.dxil"),
+        &direct_root(),
+    )
+    .unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("implicit derivatives"),
+        "{e}"
+    );
     for missing in [
         flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
         flags::SAMPLER_HEAP_DIRECTLY_INDEXED,
@@ -310,8 +392,56 @@ fn compile_descriptor_libraries() {
             (DIRECT, direct_root()),
             (PIXEL, direct_root()),
             (ALIAS, alias_root(u32::MAX)),
+            (EDGE, edge_root(2)),
         ] {
             tools.compile(&translated(bytes, &rs).unwrap().msl).unwrap();
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode Metal tools and an isolated cache namespace"]
+fn descriptor_requirements_survive_cache_only() {
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline};
+    let dir = std::env::temp_dir().join(format!("native-indexed-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let cfg = CacheConfig {
+        disk_dir: Some(dir.clone()),
+        memory_limit_bytes: 1 << 20,
+    };
+    let opts = CompileOptions::default();
+    let cases = [
+        (TABLES[0], tables_root(9)),
+        (ALIAS, alias_root(u32::MAX)),
+        (DIRECT, direct_root()),
+        (EDGE, edge_root(2)),
+    ];
+    let host =
+        ShaderPipeline::with_policy(cfg.clone(), BackendKind::InProcess, CompilerPolicy::Native)
+            .unwrap();
+    let mut built = vec![];
+    for (dxil, rs) in &cases {
+        let req = CompileRequest::new(dxil, Some(rs), &opts);
+        let shader = host.compile(&req).unwrap();
+        assert_eq!(
+            shader.native_bindings,
+            Some(crate::translate_native(&req).unwrap().bindings)
+        );
+        assert!(shader.metallib.starts_with(b"MTLB"));
+        built.push(shader);
+    }
+    drop(host);
+    let player =
+        ShaderPipeline::with_policy(cfg, BackendKind::CacheOnly, CompilerPolicy::Native).unwrap();
+    for ((dxil, rs), expected) in cases.iter().zip(built) {
+        let loaded = player
+            .compile(&CompileRequest::new(dxil, Some(rs), &opts))
+            .unwrap();
+        assert_eq!(loaded, expected);
+    }
+    assert_eq!(player.stats().disk_hits, 4);
+    assert_eq!(player.stats().compiles, 0);
+    drop(player);
+    std::fs::remove_dir_all(dir).unwrap();
 }

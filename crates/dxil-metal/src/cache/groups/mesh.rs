@@ -2,7 +2,7 @@
 //! lazy so a cache-only player never has to import LLVM or probe build tools.
 use super::{mesh_group_key, stage};
 use crate::{
-    native_dxil::mesh::check_link, selection::Route, translate_native, CompileRequest,
+    native_dxil::mesh::check_link, selection::Route, native::translate_for_dispatch, CompileRequest,
     CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer, ShaderStage,
 };
 use std::{cell::LazyCell, sync::Arc};
@@ -62,7 +62,7 @@ impl ShaderPipeline {
             let stages = requests
                 .into_iter()
                 .flatten()
-                .map(|r| translate_native(r).map(|_| ()));
+                .map(|r| translate_for_dispatch(r).map(|_| ()));
             let abi = link.as_ref().map(|_| ()).map_err(Clone::clone);
             for check in [abi, (*state).clone()].into_iter().chain(stages) {
                 match check {

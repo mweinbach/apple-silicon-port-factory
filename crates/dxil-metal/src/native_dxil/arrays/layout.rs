@@ -3,15 +3,37 @@
 use super::{flags, invalid, unsupported, Class, Resource, Result};
 use crate::{DescriptorRange, TableRangeLayout};
 
-pub(in super::super) fn upper(first: u32, count: u32) -> Result<u32> {
+pub(in super::super) fn upper(first: u32, count: u32) -> Result<Option<u32>> {
     match count {
         0 => Err(invalid("empty descriptor range")),
-        flags::UNBOUNDED => Ok(u32::MAX),
+        flags::UNBOUNDED => Ok(None),
         n => first
             .checked_add(n - 1)
-            .filter(|&end| end != u32::MAX)
-            .ok_or_else(|| invalid("descriptor register overflow or reserved upper bound")),
+            .map(Some)
+            .ok_or_else(|| invalid("descriptor register overflow")),
     }
+}
+
+/// Validate a version 1.1+ promise without strengthening it. Root descriptors
+/// only have data flags. Sampler ranges have no data flags.
+pub(in super::super) fn descriptor_flags(bits: u32, range: Option<Class>) -> Result<u32> {
+    const DATA: u32 = 2 | 4 | 8;
+    const STATIC_DATA: u32 = 8;
+    const KEEP_BOUNDS: u32 = 0x10000;
+    let allowed = match range {
+        None => DATA,
+        Some(Class::Sampler) => flags::DESCRIPTORS_VOLATILE | KEEP_BOUNDS,
+        Some(_) => DATA | flags::DESCRIPTORS_VOLATILE | KEEP_BOUNDS,
+    };
+    if bits & !allowed != 0
+        || (bits & DATA).count_ones() > 1
+        || bits & flags::DESCRIPTORS_VOLATILE != 0 && bits & (STATIC_DATA | KEEP_BOUNDS) != 0
+    {
+        return Err(invalid(format!(
+            "invalid descriptor flags {bits:#x} for range {range:?}"
+        )));
+    }
+    Ok(bits)
 }
 
 /// The shared layout resolves APPEND with saturating arithmetic. Prove those
@@ -56,22 +78,23 @@ pub(in super::super) fn table_span(
         return Ok(None);
     }
     let base = range.base_shader_register;
-    let end = upper(base, range.num_descriptors.unwrap_or(flags::UNBOUNDED))?;
-    if r.upper < base || end < r.register {
+    let end = upper(base, range.num_descriptors.unwrap_or(flags::UNBOUNDED))?.unwrap_or(u32::MAX);
+    let last = r.upper.unwrap_or(u32::MAX);
+    if last < base || end < r.register {
         return Ok(None);
     }
-    if r.register < base || r.upper != u32::MAX && r.upper > end {
+    if r.register < base || r.upper.is_some() && last > end {
         return Err(unsupported(format!(
             "{:?} registers {}..={} space {} require one covering table range, found {base}..={end}",
-            r.class, r.register, r.upper, r.space
+            r.class, r.register, last, r.space
         )));
     }
     let index = range
         .descriptor_offset
         .checked_add(r.register - base)
         .ok_or_else(|| invalid("descriptor index overflow"))?;
-    let last = r.upper.min(end);
-    let count = (last != u32::MAX).then(|| last - r.register + 1);
+    let count = (r.upper.is_some() || range.num_descriptors.is_some())
+        .then(|| last.min(end) - r.register + 1);
     if let Some(n) = count {
         index
             .checked_add(n - 1)

@@ -77,6 +77,17 @@ pub(super) fn run(
     plan: &mut Plan,
     passes: Passes,
 ) -> Result<Vec<Optimization>> {
+    run_with(ir, plan, passes, |ir| verify::check(ir, root))
+}
+
+/// Rebuild stage-specific bindings and verify the transformed graph after
+/// every changed pass. The caller has already checked the original input.
+pub(super) fn run_with(
+    ir: &mut Shader,
+    plan: &mut Plan,
+    passes: Passes,
+    mut check: impl FnMut(&Shader) -> Result<Plan>,
+) -> Result<Vec<Optimization>> {
     let mut changes = vec![];
     if ir.disable_optimizations || passes == Passes::NONE {
         return Ok(changes);
@@ -91,7 +102,7 @@ pub(super) fn run(
             if checked != changes.len() {
                 // A failed postcondition is a compiler error. Never make it
                 // eligible for a compatibility fallback.
-                *plan = verify::check(ir, root)
+                *plan = check(ir)
                     .map_err(|e| invalid(format!("verification after {name}: {e}")))?;
                 checked = changes.len();
             }
@@ -592,8 +603,7 @@ mod tests {
         // A switch has two edges to block 1 and a default through block 2.
         // A wrapping add selects 0. Pruning must drop one repeated edge and
         // the incoming edge from the removed block before simplifying phis.
-        let mut ir = Shader::default();
-        ir.values = (0..10)
+        let values = (0..10)
             .map(|id| Value {
                 ty: UINT,
                 data: match id {
@@ -603,7 +613,7 @@ mod tests {
                 },
             })
             .collect();
-        ir.blocks = vec![
+        let blocks = vec![
             Block {
                 code: vec![inst(2, Op::Binary { code: 0, flags: 0 }, &[0, 1])],
                 exit: Exit::Switch {
@@ -630,7 +640,11 @@ mod tests {
                 exit: Exit::Return,
             },
         ];
-        ir
+        Shader {
+            values,
+            blocks,
+            ..Default::default()
+        }
     }
 
     #[test]

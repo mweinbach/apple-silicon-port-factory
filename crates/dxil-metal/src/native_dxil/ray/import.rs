@@ -1,10 +1,12 @@
 //! Import each selected definition in its own LLVM value namespace. Keep
 //! resource identity tied to the metadata's global value, never its spelling.
 use super::super::{
+    arrays,
     bindings::{self, Plan, ResourceAccess, ResourceKind},
     decode::{storage::storage_bytes, Import, Type},
     ir::*,
     memory::Access,
+    optimize::{self, Optimization, Passes},
     verify,
 };
 use super::{invalid, stream, unsupported, Metadata, Pipeline, Result};
@@ -33,6 +35,7 @@ pub(super) enum RayOp {
 
 pub(super) struct Checked {
     pub ir: Shader,
+    pub optimizations: Vec<Optimization>,
     pub plan: Plan,
     pub local: Vec<bool>,
     pub params: Vec<Id>,
@@ -48,7 +51,7 @@ fn entry(
     reader: &Import,
     profile: ProgramInfo,
     f: &LibraryFunction,
-) -> Result<(Id, u64)> {
+) -> Result<(Id, u64, u64)> {
     let ir = &reader.ir;
     md.profile(ir, profile)?;
     // These versions can require payload access qualifiers. Copying every
@@ -62,6 +65,7 @@ fn entry(
             f.features & !0x10080c
         )));
     }
+    let mut shader_flags = 0;
     let mut function = None;
     let mut resources = 0;
     for id in md.named_nodes("dx.entryPoints")? {
@@ -77,6 +81,7 @@ fn entry(
         let mut props = md.properties(ir, props)?;
         if let Some(id) = props.remove(&0) {
             let flags = ir.bits(md.value(id)?)?;
+            shader_flags |= flags;
             // Optimization, resource and precision capabilities. Executable
             // types, access modes and every intrinsic are checked separately.
             let known = 3
@@ -139,6 +144,7 @@ fn entry(
     Ok((
         function.ok_or_else(|| invalid("missing DXIL definition"))?,
         resources,
+        shader_flags,
     ))
 }
 
@@ -167,6 +173,13 @@ fn resources(
     local: Option<&RootSignature>,
 ) -> Result<Bindings> {
     let mut plan = Plan::new(&[], None, 0)?;
+    for rs in [global, local].into_iter().flatten() {
+        for p in &rs.desc().parameters {
+            if let crate::RootParameterKind::DescriptorTable(ranges) = &p.kind {
+                arrays::check_table(ranges)?;
+            }
+        }
+    }
     let mut scopes = vec![];
     let mut symbols = BTreeMap::new();
     let used: BTreeSet<_> = ir
@@ -209,11 +222,11 @@ fn resources(
                     return Err(invalid("library binding must identify an external global"));
                 }
                 let r = md.resource(ir, class, node)?;
-                if r.upper != r.register {
-                    return Err(unsupported("indexed resource in linked ray stage"));
-                }
                 if r.register == u32::MAX || r.space == u32::MAX {
                     return Err(unsupported("unassigned library resource binding"));
+                }
+                if r.upper != Some(r.register) {
+                    return Err(unsupported("indexed library resource declaration"));
                 }
                 if !ids.insert((n, r.id))
                     || !slots.insert((n, r.space, r.register))
@@ -250,7 +263,8 @@ fn resources(
                         "local textures or samplers require a view contract for GPU shader records",
                     ));
                 }
-                plan.access.push(ResourceAccess::single(&r, binding, flags));
+                plan.access
+                    .push(ResourceAccess::declared(&r, binding, flags, Some(1)));
                 ir.resources.push(r);
             }
         }
@@ -318,17 +332,20 @@ fn check_storage(
     Ok(bounds)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn read(
     module: &stream::Block,
+    container: &crate::dxbc::Container<'_>,
     profile: ProgramInfo,
     f: &LibraryFunction,
     global: Option<&RootSignature>,
     local: Option<&RootSignature>,
     pipeline: &Pipeline<'_>,
+    passes: Passes,
 ) -> Result<Checked> {
     let md = Metadata::parse(module)?;
     let mut reader = Import::library(module)?;
-    let (function, root) = entry(&md, &reader, profile, f)?;
+    let (function, root, flags) = entry(&md, &reader, profile, f)?;
     if reader.ir.globals.values().any(|g| g.initial.is_none()) {
         return Err(unsupported("threadgroup storage in ray stage"));
     }
@@ -362,14 +379,18 @@ pub(super) fn read(
         params.push(id);
     }
     reader.ir.entry = f.name.clone();
+    reader.ir.disable_optimizations = flags & 1 != 0;
     reader.body(body)?;
+    super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
+    arrays::check_profile(&reader.ir, profile, container, flags)?;
     let Bindings {
         plan,
         local,
         symbols,
     } = resources(&md, &mut reader.ir, root, global, local)?;
-    let ir = &reader.ir;
-    let mut loaded = BTreeMap::new();
+    let mut ir = std::mem::take(&mut reader.ir);
+    let declared = plan.access;
+    let mut bounds = BTreeMap::new();
     let mut ops = BTreeMap::new();
     let mut report_sizes = vec![];
     let inputs: Vec<_> = params
@@ -377,87 +398,119 @@ pub(super) fn read(
         .copied()
         .zip(sizes.iter().map(|b| b / 4))
         .collect();
-    let plan = verify::check_with(ir, plan, &inputs, |i, plan| {
-        let op = match i.op {
-            Op::Memory(Access::Load) if matches!(ir.value(i.args[0])?.data, Data::External(_)) => {
-                let index = symbols
-                    .get(&i.args[0])
-                    .ok_or_else(|| invalid("resource load without metadata"))?;
-                let id = i.result.ok_or_else(|| invalid("void resource load"))?;
-                if ir.ty(id)?
-                    != (if profile.minor >= 6 {
-                        Ty::Handle
-                    } else {
-                        Ty::Other
-                    })
+    let mut check = |ir: &Shader| -> Result<Plan> {
+        // Source locations survive CFG pruning. Test termination against
+        // the current block, not the original instruction's ordinal.
+        for b in &ir.blocks {
+            for (n, i) in b.code.iter().enumerate() {
+                if matches!(
+                    i.op,
+                    Op::Dx {
+                        opcode: 155 | 156,
+                        ..
+                    }
+                ) && (n + 1 != b.code.len() || !matches!(b.exit, Exit::Return))
                 {
-                    return Err(invalid("expected opaque resource object"));
+                    return Err(invalid("nonterminal any-hit termination").at(i.loc));
                 }
-                loaded.insert(id, *index);
-                RayOp::Handle
             }
-            Op::Memory(Access::Load) => {
-                let id = i.result.ok_or_else(|| invalid("void load"))?;
-                let Some((ty, count)) = vector(&reader, id)? else {
-                    return Ok(false);
-                };
-                ir.defined(i.args[0])?;
-                RayOp::VectorLoad { ty, count }
-            }
-            Op::Extract(lane) if vector(&reader, i.args[0])?.is_some() => {
-                ir.defined(i.args[0])?;
-                if !matches!(ir.value(i.args[0])?.data, Data::Result) {
-                    return Err(unsupported("constant vector extraction"));
-                }
-                // The importer checked the element type and immediate index.
-                RayOp::System(format!("v{}[{lane}]", i.args[0]))
-            }
-            Op::Dx { opcode, callee } => {
-                let Data::Function(name) = &ir.value(callee)?.data else {
-                    return Err(invalid("bad DXIL callee"));
-                };
-                if reader.definitions.contains(&callee) {
-                    return Err(invalid("defined intrinsic"));
-                }
-                if super::super::math::signature(opcode).is_some()
-                    || matches!(opcode, 59 | 62 | 66..=69 | 72 | 78 | 79 | 139 | 140 | 216)
+        }
+        let mut plan = Plan::new(&[], None, 0)?;
+        plan.access.clone_from(&declared);
+        let mut loaded = BTreeMap::new();
+        ops.clear();
+        report_sizes.clear();
+        let plan = verify::check_with(ir, plan, global, &inputs, |i, plan| {
+            let op = match i.op {
+                Op::Memory(Access::Load)
+                    if matches!(ir.value(i.args[0])?.data, Data::External(_)) =>
                 {
-                    if opcode == 62 && i.args.len() >= 2 {
-                        if let (Some(&tex), Some(&sampler)) =
-                            (plan.handles.get(&i.args[0]), plan.handles.get(&i.args[1]))
-                        {
-                            if local[tex] != local[sampler] {
-                                return Err(unsupported("mixed local/global texture and sampler"));
+                    let index = symbols
+                        .get(&i.args[0])
+                        .ok_or_else(|| invalid("resource load without metadata"))?;
+                    let id = i.result.ok_or_else(|| invalid("void resource load"))?;
+                    if ir.ty(id)?
+                        != (if profile.minor >= 6 {
+                            Ty::Handle
+                        } else {
+                            Ty::Other
+                        })
+                    {
+                        return Err(invalid("expected opaque resource object"));
+                    }
+                    loaded.insert(id, *index);
+                    RayOp::Handle
+                }
+                Op::Memory(Access::Load) => {
+                    let id = i.result.ok_or_else(|| invalid("void load"))?;
+                    let Some((ty, count)) = vector(&reader, id)? else {
+                        return Ok(false);
+                    };
+                    ir.defined(i.args[0])?;
+                    RayOp::VectorLoad { ty, count }
+                }
+                Op::Extract(lane) if vector(&reader, i.args[0])?.is_some() => {
+                    ir.defined(i.args[0])?;
+                    if !matches!(ir.value(i.args[0])?.data, Data::Result) {
+                        return Err(unsupported("constant vector extraction"));
+                    }
+                    // The importer checked the element type and immediate index.
+                    RayOp::System(format!("v{}[{lane}]", i.args[0]))
+                }
+                Op::Dx { opcode, callee } => {
+                    let Data::Function(name) = &ir.value(callee)?.data else {
+                        return Err(invalid("bad DXIL callee"));
+                    };
+                    if reader.definitions.contains(&callee) {
+                        return Err(invalid("defined intrinsic"));
+                    }
+                    if super::super::math::signature(opcode).is_some()
+                        || matches!(opcode, 59 | 62 | 66..=69 | 72 | 78 | 79 | 139 | 140 | 216)
+                    {
+                        if opcode == 62 && i.args.len() >= 2 {
+                            if let (Some(&tex), Some(&sampler)) =
+                                (plan.handles.get(&i.args[0]), plan.handles.get(&i.args[1]))
+                            {
+                                if local[tex] != local[sampler] {
+                                    return Err(unsupported(
+                                        "mixed local/global texture and sampler",
+                                    ));
+                                }
                             }
                         }
+                        return Ok(false);
                     }
-                    return Ok(false);
+                    let op = intrinsic::check(
+                        &reader,
+                        ir,
+                        plan,
+                        &loaded,
+                        i,
+                        opcode,
+                        name,
+                        f.kind,
+                        profile.minor,
+                        pipeline,
+                    )
+                    .map_err(|e| e.at(format!("{name} opcode {opcode}")))?;
+                    if let RayOp::Report(words) = op {
+                        report_sizes.push(words * 4);
+                    }
+                    op
                 }
-                let op = intrinsic::check(
-                    &reader,
-                    plan,
-                    &loaded,
-                    i,
-                    opcode,
-                    name,
-                    f.kind,
-                    profile.minor,
-                    pipeline,
-                )
-                .map_err(|e| e.at(format!("{name} opcode {opcode}")))?;
-                if let RayOp::Report(words) = op {
-                    report_sizes.push(words * 4);
-                }
-                op
-            }
-            _ => return Ok(false),
-        };
-        ops.insert((i.loc.block, i.loc.instruction), op);
-        Ok(true)
-    })?;
-    let bounds = check_storage(ir, &plan, &params, &ops)?;
+                _ => return Ok(false),
+            };
+            ops.insert((i.loc.block, i.loc.instruction), op);
+            Ok(true)
+        })?;
+        bounds = check_storage(ir, &plan, &params, &ops)?;
+        Ok(plan)
+    };
+    let mut plan = check(&ir)?;
+    let optimizations = optimize::run_with(&mut ir, &mut plan, passes, check)?;
     Ok(Checked {
-        ir: reader.ir,
+        ir,
+        optimizations,
         plan,
         local,
         params,

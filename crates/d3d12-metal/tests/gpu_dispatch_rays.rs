@@ -25,6 +25,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
+#[path = "native_dispatch_rays/mod.rs"]
+mod native;
+
 #[path = "gpu_dispatch_rays/portable.rs"]
 mod portable;
 
@@ -91,6 +94,7 @@ fn global_rs() -> Arc<RootSignature> {
 
 fn ready() -> bool {
     if dxil_metal::BackendKind::from_env() != Some(dxil_metal::BackendKind::CacheOnly)
+        && dxil_metal::CompilerPolicy::from_env().unwrap() != dxil_metal::CompilerPolicy::Native
         && !dxil_metal::converter_available()
     {
         eprintln!("skipping: metal shader converter not available");

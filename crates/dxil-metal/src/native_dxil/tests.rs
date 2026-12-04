@@ -336,12 +336,16 @@ const LAYERS: &[u8] = include_bytes!("fixtures/layers.dxil");
 const CUBES: &[u8] = include_bytes!("fixtures/cubes.dxil");
 
 fn image_root(outputs: u32) -> std::sync::Arc<RootSignature> {
+    image_root_with_samplers(outputs, 1)
+}
+
+fn image_root_with_samplers(outputs: u32, samplers: u32) -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::DescriptorTable(vec![
             range(Class::Srv, 0, 2, 0),
             range(Class::Uav, 0, outputs, 2),
         ]),
-        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, samplers, 0)]),
     ])
 }
 
@@ -558,5 +562,99 @@ fn invalid_arity_and_result_type_are_diagnostics() {
     ir.values[i.result.unwrap()].ty = ir::FLOAT;
     assert!(
         matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("extraction result type"))
+    );
+}
+
+const COMPARE: &[u8] = include_bytes!("fixtures/compare.dxil");
+const GRADIENTS: &[u8] = include_bytes!("fixtures/gradients.dxil");
+
+#[test]
+fn explicit_sampling_contracts() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    let opts = CompileOptions::default();
+    let rs = image_root_with_samplers(1, 2);
+    let t = translate(&CompileRequest::new(COMPARE, Some(&rs), &opts)).unwrap();
+    for r in &t.access {
+        assert_eq!(
+            r.comparison,
+            r.class == Class::Srv || (r.class == Class::Sampler && r.register == 0)
+        );
+        assert_eq!(r.zero_bias, r.class == Class::Sampler && r.register == 1);
+    }
+    assert!(t.msl.contains("depth2d_array<float") && t.msl.contains(".sample_compare("));
+    let t = translate(&CompileRequest::new(GRADIENTS, Some(&rs), &opts)).unwrap();
+    assert!(t.msl.contains("gradient2d("));
+    for r in &t.access {
+        assert!(!r.comparison);
+        assert_eq!(r.zero_bias, r.class == Class::Sampler);
+        if r.zero_bias {
+            r.check_descriptor(&Slot::sampler(1, -0.0)).unwrap();
+            assert!(r
+                .check_descriptor(&Slot::sampler(1, -0.25))
+                .unwrap_err()
+                .is_unsupported());
+        }
+    }
+    let mut desc = rs.desc().clone();
+    desc.parameters.pop();
+    desc.static_samplers.push(StaticSampler {
+        filter: 0,
+        mip_lod_bias: 1.,
+        ..Default::default()
+    });
+    desc.static_samplers.push(StaticSampler {
+        shader_register: 1,
+        filter: 0,
+        mip_lod_bias: 0.,
+        ..Default::default()
+    });
+    let static_rs = RootSignature::new_deferred(desc.clone());
+    assert!(
+        translate(&CompileRequest::new(GRADIENTS, Some(&static_rs), &opts))
+            .unwrap_err()
+            .is_unsupported()
+    );
+    assert!(
+        matches!(translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)), Err(Error::Invalid(s)) if s.contains("comparison filter"))
+    );
+    desc.static_samplers[0].filter = 0x94;
+    desc.static_samplers[0].comparison_func = 4;
+    let static_rs = RootSignature::new_deferred(desc);
+    translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)).unwrap();
+
+    let mut ir = imported(GRADIENTS);
+    let grad = ir.blocks[0]
+        .code
+        .iter_mut()
+        .find(|i| matches!(i.op, ir::Op::Dx { opcode: 63, .. }))
+        .unwrap();
+    grad.args[15] = grad.args[9];
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("per-sample LOD clamp"))
+    );
+    let mut ir = imported(COMPARE);
+    ir.resources
+        .iter_mut()
+        .find(|r| r.comparison_sampler)
+        .unwrap()
+        .comparison_sampler = false;
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("annotation"))
+    );
+    let mut ir = imported(COMPARE);
+    let code = &mut ir.blocks[0].code;
+    let sample = code
+        .iter()
+        .find(|i| matches!(i.op, ir::Op::Dx { opcode: 62, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let extract = code
+        .iter_mut()
+        .find(|i| matches!(i.op, ir::Op::Extract(0)) && i.args == [sample])
+        .unwrap();
+    extract.op = ir::Op::Extract(1);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("red component"))
     );
 }
