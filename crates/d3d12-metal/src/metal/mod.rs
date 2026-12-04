@@ -24,6 +24,7 @@ pub mod pso_manifest;
 pub mod query;
 pub mod queue;
 pub mod resource;
+pub mod sm13;
 pub mod swapchain;
 pub mod view_pool;
 pub mod views;

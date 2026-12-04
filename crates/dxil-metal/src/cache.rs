@@ -957,6 +957,12 @@ impl ShaderPipeline {
         0
     }
 
+    /// Observe an already resolved backend (including an automatic fallback
+    /// to cache-only) without initializing MSC or its helper.
+    pub fn backend_if_initialized() -> Option<BackendKind> {
+        GLOBAL_PIPELINE.get().and_then(|r| r.as_ref().ok()).map(Self::backend)
+    }
+
     /// Snapshot Tier-1 shader cache stats if the global pipeline has been initialized
     /// (never spawns `dxil-metald` or loads the converter lazily).
     pub fn stats_if_initialized() -> Option<CacheStats> {
