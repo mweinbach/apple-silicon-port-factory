@@ -2,8 +2,8 @@
 
 The renderer uses the binding records stored with each native DXIL or SM 4/5
 DXBC stage, including records loaded from the shader cache. The existing
-descriptor ABI stays at 24 bytes. MSC shaders keep their existing recording
-and execution behavior. A native rejection does not select a replacement
+descriptor ABI stays at 24 bytes. MSC-only stages need no native admission.
+A native rejection does not select a replacement
 shader or change the compiler policy.
 
 ## Recording and submission
@@ -44,6 +44,35 @@ new recording preserves an older prepared batch's command buffer and checks.
 Apple describes the recording lifecycle in
 [Understanding the Metal 4 core API](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api).
 General D3D closed-list replay would require re-encoding the whole command stream.
+
+## Indirect draws under Metal Shader Validation
+
+[Apple requires pipeline and buffer inheritance](https://developer.apple.com/documentation/xcode/validating-your-apps-metal-shader-usage)
+when using indirect command buffers (ICBs) with Shader Validation. Draw and
+mesh expansion bind per-command buffers, including patched root data. On an
+M3 Ultra an instrumented ICB draw could silently leave the clear value in
+the attachment. Both native and MSC pipelines reproduced this.
+
+When the Metal device has Shader Validation active, the renderer reports the
+restriction once and uses its other GPU expansion path for both producers.
+The GPU applies patches and counts and supplies arguments to ordinary indirect
+commands. This can encode more commands than an ICB. It keeps the original
+shader and validation active, including in cache-only runs. API validation
+alone leaves the normal ICB choice intact. An ICB draw with per-command
+vertex or index views cannot take this alternate route safely. It fails
+explicitly because a CPU mirror could miss a later GPU update.
+
+Run both variants to check the actual encoding counters and rendered values.
+Live shader instrumentation also conflicts with Metal binary archives.
+Both runs build the primary and ICB pipelines. The API-only run checks
+strict archive reload and predicted keys.
+
+```sh
+for sv in 0 1; do
+  MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=$sv PORT_EI_ICB=1 CARGO_BUILD_JOBS=2 \
+    cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_graphics -- --test-threads=1 --nocapture
+done
+```
 
 ## Views created after recording
 

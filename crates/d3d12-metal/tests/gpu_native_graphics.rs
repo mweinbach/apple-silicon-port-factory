@@ -214,6 +214,13 @@ fn archive_round_trip(dir: &Path, d: &GraphicsDesc<'_>) {
     let rep = prewarm_into_cache(&cold, &manifests, 1).unwrap();
     assert_eq!((rep.pso_compiled, rep.pso_failed, cold.stats().compiles), (1, 0, 2), "{rep:?}");
     drop(cold);
+    // Apple's live shader instrumentation is incompatible with binary archives.
+    // Keep both builds and all rendering checks. Exercise archive reload in the
+    // companion API-validation run.
+    if device.shader_validation {
+        eprintln!("Shader Validation active. Repeat with API validation alone for binary archive reload.");
+        return;
+    }
     let verified = verify_cache_hits_in_dir(&archive, &manifests, 1).unwrap();
     assert!(verified.passed(), "{verified:?}");
     assert_eq!((verified.archive_hits, verified.compiles), (2, 0));

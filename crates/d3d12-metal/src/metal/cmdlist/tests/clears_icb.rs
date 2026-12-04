@@ -1311,7 +1311,9 @@ fn g45_stage_d_icb_enc_barrier_exact_strips_mesh_object_and_frag_on_depth_only_i
     assert_eq!(cnt_off, 0);
     assert!(kept_on, "g45_D must keep render pass open across unattached non-SIMUL texture -> COMMON transition");
     assert!(soft_on, "g45_D must defer PRE_RASTER to soft[0] on non-SIMUL texture -> COMMON transition");
-    assert!(cnt_on >= 3, "icb_enc_barrier_exact must count ICB barrier narrowing + kept/soft texture COMMON transitions");
+    // Both paths count the two texture transitions. Only ICB narrows an
+    // extra in-pass expansion barrier.
+    assert!(cnt_on >= 2 + u64::from(expect_icb()));
     assert!(d_off.abs() < 1e-6, "depth-only ICB draw at z=0 must overwrite 0.75 depth clear: got {d_off}");
     assert!(d_on.abs() < 1e-6, "depth-only ICB draw under g45_D must overwrite 0.75 depth clear: got {d_on}");
 }
@@ -1473,8 +1475,8 @@ fn g46_stage_a_icb_prepass_compute_clamps_indirect_threadgroups_eliminates_inpas
         // draw 2 takes location=512 with live count=1 (draws green triangle).
         l.execute_indirect(&layout, max_count, args_buf.gpu_va, None, Some(count_zero_buf.gpu_va)).unwrap();
         l.execute_indirect(&layout, max_count, args_buf.gpu_va, None, Some(count_buf.gpu_va)).unwrap();
-        if prepass_on {
-            assert!(l.icb.icb_prepass_pending, "large dynamic-count ICB before pass open must stage pre-pass compute");
+        assert_eq!(l.icb.icb_prepass_pending, prepass_on && expect_icb());
+        if prepass_on && expect_icb() {
             assert!(!l.gfx.draw_pass, "render pass must stay unopened while staging ICB pre-pass compute");
         }
 
@@ -1497,7 +1499,11 @@ fn g46_stage_a_icb_prepass_compute_clamps_indirect_threadgroups_eliminates_inpas
     let (pre_off, px_off) = run_case(false);
     let (pre_on, px_on) = run_case(true);
     assert_eq!(pre_off, 0);
-    assert!(pre_on >= 2, "icb_prepass_cs must increment for both batched ICB draws");
+    if expect_icb() {
+        assert!(pre_on >= 2, "icb_prepass_cs must increment for both batched ICB draws");
+    } else {
+        assert_eq!(pre_on, 0);
+    }
     assert_eq!(px_off, 0xff00_ff00);
     assert_eq!(px_on, 0xff00_ff00);
 }

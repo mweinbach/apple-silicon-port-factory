@@ -41,6 +41,12 @@ const STATE_GENERIC_READ: u32 =
 // static_samplers.hlsl writes two float4 values per thread in a 16-thread group.
 const STATIC_SAMPLERS_OUTPUT_BYTES: u64 = 16 * 2 * std::mem::size_of::<[f32; 4]>() as u64;
 
+// Keep the same pixel checks for both encodings. The ICB-specific counters
+// and lazy pipeline variants should stay untouched under Shader Validation.
+fn expect_icb() -> bool {
+    crate::metal::indirect_icb::enabled() && !crate::metal::device::shader_validation_enabled()
+}
+
 fn test_heap(ty: u32) -> HeapProperties {
     HeapProperties { Type: ty, ..Default::default() }
 }
@@ -1831,10 +1837,10 @@ fn icb_batch_and_lazy_icb_hoist_multi_pso_expansions_with_exact_gpu_readback_par
     let opt_depths = run_pass(true);
     let hoist_delta = stats::c::icb_hoist_saved.load(Relaxed) - hoist0;
 
-    assert_eq!(hoist_delta, 2, "3 hoisted ExecuteIndirect calls in 1 pass must save K - 1 = 2 mid-pass barriers");
+    assert_eq!(hoist_delta, if expect_icb() { 2 } else { 0 });
     assert!(pso_direct.icb_pso.get().is_none(), "direct-only PSO must never compile an ICB PSO variant");
-    assert!(pso_less.icb_pso.get().is_some(), "ICB-used PSO must lazily compile and cache its ICB PSO variant");
-    assert!(pso_always.icb_pso.get().is_some(), "second ICB PSO must lazily compile and cache its ICB PSO variant");
+    assert_eq!(pso_less.icb_pso.get().is_some(), expect_icb());
+    assert_eq!(pso_always.icb_pso.get().is_some(), expect_icb());
 
     for y in 0..8 {
         for x in 0..8 {
