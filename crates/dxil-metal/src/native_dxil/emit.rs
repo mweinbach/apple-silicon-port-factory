@@ -121,7 +121,7 @@ pub(super) fn body_with(
 ) -> Result<ControlFlow> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
-    let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
+    let guards = super::guards::verify(ir)?;
     super::texture::gather_declarations(s, ir, plan);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
@@ -138,15 +138,32 @@ pub(super) fn body_with(
                 if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
                     writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
                     writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
-                } else if leader_only.contains(&id) {
+                } else if guards.leader_only.contains(&id) {
                     // An observable broadcast always has a defining leader.
                     // Metal still passes the other lanes' storage by value.
                     writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
+                } else if guards.carried.contains(&id) {
+                    // Parallel copies and total scalar operations still read
+                    // this temporary. No observable use can see those bits.
+                    writeln!(
+                        s,
+                        "  {} v{id} = {{}}; // unobserved phi copies",
+                        msl_type(ty)?
+                    )
+                    .unwrap();
                 } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
             }
+            let guard = guards.store_condition(i);
+            if let Some((flag, nonzero)) = guard {
+                let test = if nonzero { "!=" } else { "==" };
+                writeln!(text, "if (v{flag} {test} 0u) {{ // guarded shared store").unwrap();
+            }
             instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+            if guard.is_some() {
+                text.push_str("}\n");
+            }
         }
         blocks.push(text);
     }

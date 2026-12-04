@@ -1,15 +1,97 @@
-//! DXC can leave a phi input undefined when every later use is guarded by
-//! the opposite condition. Prove that the edge cannot reach a use before
-//! omitting its parallel copy. Never invent a value for a live undef.
-use super::{ir::*, unsupported, Result};
-use std::collections::BTreeSet;
+//! A missing phi input is legal only if it cannot affect an observation.
+//! Follow copies on their actual incoming edges, including back edges. Each
+//! new phi starts an independent proof. Facts about one dynamic instance of
+//! an SSA definition must never leak into a later iteration.
+//! See docs/design/NATIVE_DXIL_DEFINEDNESS.md for the limits and test cases.
+use super::{arrays::Bounds, cfg, ir::*, memory::Access, unsupported, Result};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod edge;
+mod shared;
 
-/// Return the leader-only phis that need initialized Metal storage for
-/// nonparticipating source values passed by value to a broadcast.
-pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<BTreeSet<Id>> {
-    let mut leader_only = BTreeSet::new();
+#[derive(Default)]
+pub(super) struct Proof {
+    pub leader_only: BTreeSet<Id>,
+    /// Metal may evaluate a copy or a total scalar expression before the
+    /// guard. Give only these proven unobservable sources backing storage.
+    pub carried: BTreeSet<Id>,
+    stores: BTreeMap<Id, shared::Guard>,
+}
+
+impl Proof {
+    /// The corresponding read is gated by this exact flag in every lane.
+    pub fn store_condition(&self, i: &Inst) -> Option<(Id, bool)> {
+        if !matches!(i.op, Op::Memory(Access::Store)) {
+            return None;
+        }
+        self.stores.get(&i.args[0]).map(|g| (g.flag, g.nonzero))
+    }
+}
+
+struct Graph<'a> {
+    ir: &'a Shader,
+    defs: Vec<Option<(usize, &'a Inst)>>,
+    order: Vec<usize>,
+    position: Vec<usize>,
+    children: Vec<Vec<usize>>,
+    pred: Vec<Vec<usize>>,
+    bounds: Vec<Bounds>,
+    stores: BTreeMap<Id, shared::Guard>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(ir: &'a Shader) -> Result<Self> {
+        let mut defs = vec![None; ir.values.len()];
+        for (b, block) in ir.blocks.iter().enumerate() {
+            for i in &block.code {
+                if let Some(id) = i.result {
+                    defs[id] = Some((b, i));
+                }
+            }
+        }
+        let order = cfg::order(&ir.blocks)?;
+        let pred = cfg::predecessors(&ir.blocks)?;
+        let parents = cfg::dominators(&order, &pred);
+        let stores = shared::guards(ir, &defs, &pred).unwrap_or_default();
+        let mut position = vec![usize::MAX; ir.blocks.len()];
+        let mut children = vec![vec![]; ir.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            position[b] = n;
+            if b != 0 {
+                children[parents[b].unwrap()].push(b);
+            }
+        }
+        Ok(Self {
+            ir,
+            defs,
+            order,
+            position,
+            children,
+            pred,
+            bounds: Bounds::analyze(ir),
+            stores,
+        })
+    }
+}
+
+/// Only operations total for *every* input in the emitted Metal code may
+/// transport an unobserved value. In particular, exclude division, variable
+/// shifts, pointer calculations, memory, derivatives and cross-lane calls.
+fn transports(i: &Inst) -> bool {
+    matches!(
+        i.op,
+        Op::Binary { code: 0..=2 | 10..=12, .. }
+            | Op::Compare { .. }
+            | Op::Cast(0..=2 | 5 | 6 | 11)
+            | Op::Select
+            // fabs, saturate, min/max, multiply-add and dot emit ordinary
+            // scalar arithmetic with no implicit reads from other lanes.
+            | Op::Dx { opcode: 6 | 7 | 35..=40 | 46 | 48 | 49 | 54..=56, .. }
+    )
+}
+
+pub(super) fn verify(ir: &Shader) -> Result<Proof> {
+    let mut proof = Proof::default();
     let mut edges = vec![];
     for (b, block) in ir.blocks.iter().enumerate() {
         for i in &block.code {
@@ -22,127 +104,62 @@ pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<BTreeSet<Id>> {
         }
     }
     if edges.is_empty() {
-        return Ok(leader_only);
+        return Ok(proof);
     }
-    // Each edge proof scans the function a bounded number of times.
-    let work = ir
-        .blocks
-        .iter()
-        .flat_map(|b| &b.code)
-        .fold(ir.values.len() + ir.blocks.len(), |n, i| {
-            n.saturating_add(i.args.len() + 1)
-        });
-    if work.saturating_mul(edges.len()) > 16_000_000 {
+    // Charge every new transfer, not just explicit undef operands. A cycle
+    // needs one visit per (incoming edge, result). A finite observation
+    // would be reachable from at least one of those visits.
+    let mut work = ir.values.len().saturating_add(ir.blocks.len());
+    for block in &ir.blocks {
+        work = work.saturating_add(block.exit.targets().len());
+        for i in &block.code {
+            work = work.saturating_add(i.args.len() + 1);
+        }
+    }
+    let mut remaining = 16_000_000 / work;
+    if edges.len() > remaining {
         return Err(unsupported("guarded phi analysis budget"));
     }
-    let mut defs = vec![None; ir.values.len()];
-    for (b, block) in ir.blocks.iter().enumerate() {
-        for i in &block.code {
-            if let Some(id) = i.result {
-                defs[id] = Some((b, i));
-            }
-        }
-    }
+    let graph = Graph::new(ir)?;
+    let mut checked = BTreeSet::new();
     for (p, b, i) in edges {
         let id = i.result.unwrap();
-        if super::wave::leader_input(ir, &defs, p, b, i) {
-            leader_only.insert(id);
-        } else if !unobserved(ir, order, &defs, p, b, id)
-            && !edge::unobserved(ir, order, &defs, p, b, id)
-        {
-            return Err(
-                unsupported(format!("possibly live undef for phi %{id} from block {p}")).at(i.loc),
-            );
-        }
-    }
-    Ok(leader_only)
-}
-
-fn reachable(ir: &Shader, start: usize, known: &[Option<bool>]) -> Vec<bool> {
-    let mut seen = vec![false; ir.blocks.len()];
-    let mut stack = vec![start];
-    while let Some(b) = stack.pop() {
-        if std::mem::replace(&mut seen[b], true) {
+        if graph.position[p] == usize::MAX {
             continue;
         }
-        let exit = &ir.blocks[b].exit;
-        if let Exit::Branch { cond, yes, no } = exit {
-            if let Some(Some(taken)) = known.get(*cond) {
-                stack.push(if *taken { *yes } else { *no });
-                continue;
-            }
+        if super::wave::leader_input(ir, &graph.defs, p, b, i) {
+            proof.leader_only.insert(id);
+            continue;
         }
-        stack.extend(exit.targets());
-    }
-    seen
-}
-
-fn equality(i: &Inst) -> Option<(Id, Id, bool)> {
-    let Op::Compare {
-        predicate: p @ (32 | 33),
-        ..
-    } = i.op
-    else {
-        return None;
-    };
-    let (x, y) = (i.args[0], i.args[1]);
-    Some((x.min(y), x.max(y), p == 32))
-}
-
-fn unobserved(
-    ir: &Shader,
-    order: &[usize],
-    defs: &[Option<(usize, &Inst)>],
-    from: usize,
-    to: usize,
-    id: Id,
-) -> bool {
-    let Exit::Branch { cond, yes, no } = ir.blocks[from].exit else {
-        return false;
-    };
-    if yes == no {
-        return false;
-    }
-    let taken = yes == to;
-    let suffix = reachable(ir, to, &[]);
-    // A re-executed definition can denote a different dynamic value in
-    // another iteration. Only carry facts on values invariant in the suffix.
-    let stable = |id: Id| defs[id].is_none_or(|(b, _)| !suffix[b]);
-    if suffix[from] || !stable(cond) {
-        return false;
-    }
-    let fact = defs[cond]
-        .and_then(|(_, i)| equality(i))
-        .filter(|&(x, y, _)| stable(x) && stable(y));
-    let mut known = vec![None; ir.values.len()];
-    known[cond] = Some(taken);
-    // Forward implications only. No assumptions about resources, floating
-    // comparisons, sibling lanes, phi inputs or unsolved back edges.
-    for &b in order {
-        for i in &ir.blocks[b].code {
-            let Some(v) = i.result else { continue };
-            if v == cond || ir.values[v].ty != BOOL {
+        let mut pending = vec![(p, b, id)];
+        while let Some((from, to, value)) = pending.pop() {
+            if !checked.insert((from, value)) {
                 continue;
             }
-            if let (Some((x, y, eq)), Some((u, v2, eq2))) = (fact, equality(i)) {
-                if (x, y) == (u, v2) {
-                    known[v] = Some(taken == (eq == eq2));
-                }
-            } else if let Op::Binary { code, .. } = i.op {
-                let (x, y) = (known[i.args[0]], known[i.args[1]]);
-                known[v] = match (code, x, y) {
-                    (10, Some(false), _) | (10, _, Some(false)) => Some(false),
-                    (11, Some(true), _) | (11, _, Some(true)) => Some(true),
-                    (10, Some(x), Some(y)) => Some(x && y),
-                    (11, Some(x), Some(y)) => Some(x || y),
-                    (12, Some(x), Some(y)) => Some(x ^ y),
-                    _ => None,
-                };
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| unsupported("guarded phi analysis budget").at(i.loc))?;
+            let flow = edge::Flow::new(&graph, from, to);
+            let copied = flow
+                .follow(&graph, value, &mut pending, &mut proof)
+                .map_err(|why| {
+                    let via = if value == id && from == p {
+                        String::new()
+                    } else {
+                        format!(" via phi %{value} from block {from}")
+                    };
+                    unsupported(format!(
+                        "possibly live undef for phi %{id} from block {p} (may reach {why}{via})"
+                    ))
+                    .at(i.loc)
+                })?;
+            // Only the explicit undef edge omits a copy. Every subsequent
+            // transfer in this chain reads a real SSA operand and assigns
+            // its destination, including on a back edge.
+            if copied && (from, value) == (p, id) {
+                proof.carried.insert(value);
             }
         }
     }
-    let possible = reachable(ir, to, &known);
-    ir.blocks.iter().zip(possible).all(|(b, live)| {
-        !live || (b.exit.operand() != Some(id) && b.code.iter().all(|i| !i.args.contains(&id)))
-    })
+    Ok(proof)
 }

@@ -190,14 +190,21 @@ per shader, named for its hexadecimal blob hash. In each subdirectory supply
   Use deterministic kernels and data. For scheduling-dependent results see
   the separate contention tests in `src/native_dxil/tests/gpu/atomics.rs`.
 
-The case reader accepts singleton bindings only. It creates separate
-allocations and checks each slot before dispatch. It explicitly opts into
-the live R32 view checks when a case needs texture atomics.
+Singleton bindings use separate allocations. See the
+[optional case inputs](../../docs/design/NATIVE_DXIL_DEFINEDNESS.md#optional-inputs-for-the-local-case-reader)
+for read-only texture arrays, 3D textures, explicitly repeated 2D views
+in finite descriptor tables, integer R32 buffer views and paired cases
+that leave every word unchanged. The reader checks slots before dispatch
+and opts into live R32 view checks for texture atomics.
 
 Run the following command on a physical Mac. Use `compare_memory_cases`
 in place of `dispatch_memory_cases` to also require Apple's reference
 converter. Both tests dispatch optimized and unoptimized native code with
 fresh images for each path. Neither test warms a gameplay cache.
+To check an offline native library, use the separate
+[`dispatch_compiled_memory_cases` command](../../docs/design/NATIVE_DXIL_DEFINEDNESS.md#reproduction).
+It requires memory-only storage and prints the artifact key and library
+hash for comparison with a linked coverage report.
 
 ```sh
 MTL_DEBUG_LAYER=1 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" \
