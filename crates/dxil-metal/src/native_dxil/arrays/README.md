@@ -1,0 +1,123 @@
+# DXIL descriptor selection
+
+The shared importer checks the register class, space, inclusive bounds, PSV
+declarations when present, handle signatures and annotations. SM 6.6 direct
+access also needs the corresponding shader feature and global root flag.
+Custom stage importers must perform the same profile checks. Stage wrappers
+using the shared body must include `arrays::parameters(plan)` or decline direct
+access. The regular compute and vertex/pixel wrappers include these arguments.
+
+## Addressing
+
+Both declared handle encodings take an absolute logical register. A declaration
+must fit one visible, contiguous table range of its class and space. An unbounded
+declaration can have a finite root range. Explicit table offsets can alias.
+APPEND requires a representable end to the preceding range.
+See [Microsoft's HLSL resource binding rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/resource-binding-in-hlsl)
+and [root signature syntax](https://learn.microsoft.com/en-us/windows/win32/direct3d12/specifying-root-signatures-in-hlsl).
+
+The root image stays at Metal buffer 2. A table pointer there addresses
+24-byte entries. Direct resource and sampler heaps use the same entries at
+buffers 0 and 1 respectively. Direct handles get their view type from the
+[DXIL resource annotation](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilResourceProperties.h).
+A direct selection has no reflected root parameter. Its access record uses
+`Binding::Heap` and both register fields are `u32::MAX`.
+
+A handle retains its SSA index until the resource operation. Each lane uses
+its own value. There is no broadcast, guessed slot, CPU snapshot or shader
+clamp. Only the address calculation widens to 64 bits after DXIL arithmetic.
+An out-of-range descriptor index remains outside the D3D contract. A valid
+slot can contain a null resource. The supported null buffer and color texture
+reads return zero and stores do nothing. A sampler needs a real state.
+
+## Submission contract
+
+Use `Translation.access`, also persisted as `NativeBindings::Dxil`. The
+internal handle map indexes these records. Several selections can share a
+declaration, and root reflection alone cannot enumerate accesses.
+
+* A constant selection names exactly one slot. For a dynamic selection,
+  `register` and the binding index identify the first possible register and
+  slot. `count` covers a conservative interval. Unknown upper bounds extend
+  to the end of the live heap. Unsigned arithmetic narrows that interval only
+  when proved, including through masks and remainders. Possible wrap or a
+  cyclic dependency can widen it. Holes remain candidates.
+* `index_value` is a local SSA number for diagnostics. `nonuniform` retains
+  the DXIL permission for lanes to differ. Even a wave-uniform selection can
+  change across waves, iterations and dispatches.
+* `flags` preserves the original range or root descriptor flags, expanding
+  [version 1.0 defaults](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
+  Apply class-specific defaults to omitted data flags in later versions.
+  [Direct heaps](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html)
+  require both descriptor and data volatility. Resolve volatile slots after
+  permitted updates, with lifetime and ordering through GPU completion.
+* At the final table pointer, pass the **remaining** slot count to
+  `ResourceAccess::descriptor_range`. For a direct heap pass the heap length.
+  Check every candidate using `check_descriptor` plus actual heap identity,
+  view dimensions, numeric format, stride, size, sampling and device
+  capabilities. Root addresses have no slot and require separate checks.
+  A stale or mixed heap whose possible views cannot all be established must
+  block use of the native result. Never infer an index from a prior frame.
+* Union read, write, atomic, sampling and texel access across overlapping
+  selections and actual resource aliases. Retain residency and barriers.
+  For ordinary UAV textures, `needs_texture_read_write(&stage_access)`
+  indicates where Metal requires read/write support. The emitter fences
+  stores that another UAV handle may read. Cross-class or incompatible
+  view aliases need an independent proof before admission.
+
+Array selection inherits the supported operations for the selected kind.
+The importer declines split declarations, arrays of inline arguments or
+static samplers, opaque handle phi/select, unsupported annotation flags and
+direct acceleration structures. Select the integer index before creating a
+handle when authoring a shader. Nonuniform fragment sampling that needs
+implicit derivatives is declined because the null test can split a quad.
+Translation and library creation alone give no dispatch admission.
+
+## Reproduction
+
+From the repository root on macOS with Xcode Metal tools, use a private cache
+and serial tests. The fixture HLSL headers give the DXC commands. The GPU
+comparison also needs the compatibility converter. It compares full buffers
+and textures against CPU values, including untouched guards. The native runs
+add null and short views and both runs change volatile slots after encoding.
+
+```sh
+export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
+export PORT_SHADER_CACHE="$PWD/out/descriptor-tests/shaders" PORT_SHADER_CACHE_FALLBACK=0
+export PORT_PSO_CACHE="$PWD/out/descriptor-tests/pso" PORT_PSO_MANIFEST=0 PORT_SHADER_MANIFEST=0
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  native_dxil::arrays native_dxil::tests::selections wire::bindings --test-threads=1
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  compile_descriptor_libraries descriptor_requirements_survive_cache_only \
+  dispatch_descriptor_selections compare_descriptor_selections --ignored --test-threads=1
+```
+
+For a read-only portable recipe collection, set `PORT_NATIVE_DXIL_MANIFEST`
+to the directory containing `records.p2m` and `blobs/`. The first test below
+selects original compute recipes with a PSV array or direct heap feature,
+counts explicit declines and creates Metal 4 pipelines. The second executes
+one trusted original and requires a separate `PORT_NATIVE_DXIL_CASE` directory.
+
+```sh
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  compile_indexed_manifest --ignored --nocapture --test-threads=1
+cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  compare_indexed_capture --ignored --nocapture --test-threads=1
+```
+
+Prepare a case only after checking that its original shader, one threadgroup
+and supplied data form a defined dispatch. Keep the case outside version
+control. Put the hexadecimal shader blob hash in `shader`. The manifest
+must have one matching root signature. Supply little-endian files named
+`Srv-SPACE-REGISTER`, `Uav-SPACE-REGISTER` or `Cbv-SPACE-REGISTER` for the
+selected logical registers. Provide complete independent expected bytes
+in `Uav-SPACE-REGISTER.expected` for each written view, including guards.
+
+The replay helper covers distinct root buffers and finite physical tables
+of raw, structured, constant or RGBA32Float 2D views. Pad CBVs to 256 bytes.
+Texture rows are tight and dimensions are the group width and height plus
+one guard column and row. For a long read-only range an empty file named
+after its first remaining register with suffix `.repeat-tail` explicitly
+repeats the preceding descriptor to the range end. The helper checks ordinary
+and optimized translation and the converter against the same expected data.
+It has no game-specific lookup or default test inputs.

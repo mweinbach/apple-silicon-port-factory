@@ -315,3 +315,49 @@ fn compile_descriptor_libraries() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode Metal tools and an isolated cache namespace"]
+fn descriptor_requirements_survive_cache_only() {
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline};
+    let dir = std::env::temp_dir().join(format!("native-indexed-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let cfg = CacheConfig {
+        disk_dir: Some(dir.clone()),
+        memory_limit_bytes: 1 << 20,
+    };
+    let opts = CompileOptions::default();
+    let cases = [
+        (TABLES[0], tables_root(9)),
+        (ALIAS, alias_root(u32::MAX)),
+        (DIRECT, direct_root()),
+    ];
+    let host =
+        ShaderPipeline::with_policy(cfg.clone(), BackendKind::InProcess, CompilerPolicy::Native)
+            .unwrap();
+    let mut built = vec![];
+    for (dxil, rs) in &cases {
+        let req = CompileRequest::new(dxil, Some(rs), &opts);
+        let shader = host.compile(&req).unwrap();
+        assert_eq!(
+            shader.native_bindings,
+            Some(crate::translate_native(&req).unwrap().bindings)
+        );
+        assert!(shader.metallib.starts_with(b"MTLB"));
+        built.push(shader);
+    }
+    drop(host);
+    let player =
+        ShaderPipeline::with_policy(cfg, BackendKind::CacheOnly, CompilerPolicy::Native).unwrap();
+    for ((dxil, rs), expected) in cases.iter().zip(built) {
+        let loaded = player
+            .compile(&CompileRequest::new(dxil, Some(rs), &opts))
+            .unwrap();
+        assert_eq!(loaded, expected);
+    }
+    assert_eq!(player.stats().disk_hits, 3);
+    assert_eq!(player.stats().compiles, 0);
+    drop(player);
+    std::fs::remove_dir_all(dir).unwrap();
+}
