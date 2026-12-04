@@ -130,16 +130,15 @@ impl CommandList {
         } else {
             &self.gfx_root
         };
-        let checks = &mut self
-            .native_checks
-            .get_or_insert_with(Default::default)
-            .checks;
+        let plan = self.native_checks.get_or_insert_with(Default::default);
+        let checks = &mut plan.checks;
         let start = checks.len();
         if let Err(e) = native::record(checks, root, self.heaps, rs, shaders, patches) {
             checks.truncate(start);
             return Err(e);
         }
         if checks.len() != start {
+            plan.group_ends.push(checks.len());
             // A deferred clear or a dependency must not be elided by inspecting
             // an early descriptor that can still be replaced before submission.
             self.barrier();

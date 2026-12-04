@@ -196,7 +196,7 @@ fn compatible(
     images: &[Image],
     slots: &[Slot],
     rs: &Arc<RootSignature>,
-    native: bool,
+    shader: Option<&CompiledShader>,
 ) -> Result<Arguments, String> {
     let mut count = [0; 2];
     for (slot, b) in slots.iter().zip(&s.bindings) {
@@ -207,8 +207,11 @@ fn compatible(
     }
     let heaps = heaps(count)?;
     let mut state = binding::RootState::default();
-    if native {
-        native::samplers(s, rs, slots)?;
+    if let Some(shader) = shader {
+        let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
+            return Err("missing native replay bindings".into());
+        };
+        native::samplers(s, rs, slots, access)?;
     }
     state.set_root_signature(rs.clone())?;
     for (i, p) in rs.layout().parameters.iter().enumerate() {
@@ -228,7 +231,7 @@ fn compatible(
             (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 let bytes = entry(descriptor, images)?;
-                if native {
+                if shader.is_some() {
                     native::recreate(slot, descriptor, images, bytes)
                         .map_err(|e| format!("{slot:?}: {e}"))?;
                 }
@@ -385,7 +388,7 @@ fn run(
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);
     let slots = s.slots()?;
     let args = match layout {
-        Layout::Compatible => compatible(s, &images, &slots, &rs, shader.is_some())?,
+        Layout::Compatible => compatible(s, &images, &slots, &rs, shader)?,
         Layout::Linear(locations) => linear(s, &images, &slots, &rs, locations)?,
     };
     let table = binding::new_argument_table("dispatch replay").ok_or("creating argument table")?;

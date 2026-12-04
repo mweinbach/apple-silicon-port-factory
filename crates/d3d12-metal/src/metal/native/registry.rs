@@ -13,7 +13,7 @@ use dxil_metal::{
     runtime::DescriptorTableEntry as Slot, CompilerPolicy, DescriptorRangeType as Class,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject, Message};
-use objc2_metal::{MTLAllocation, MTLBuffer};
+use objc2_metal::{MTLAllocation, MTLBuffer, MTLTextureUsage};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -24,7 +24,7 @@ use std::{
 
 // Cache-only players may inherit the compiler from their sealed namespace.
 // Do not initialize ShaderPipeline (and potentially a converter) to track resources.
-pub(super) fn enabled() -> bool {
+pub(in crate::metal) fn enabled() -> bool {
     // A private offline candidate can run alongside an MSC reference in
     // the same process. Its resources live entirely on the replay scope.
     #[cfg(target_os = "macos")]
@@ -102,7 +102,7 @@ pub(super) struct Registry {
     heaps: HashMap<u64, HeapRecord>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
     views: HashMap<Key, (Arc<Resident>, Result<View, &'static str>)>,
-    pub(super) samplers: HashMap<Slot, Result<(), &'static str>>,
+    pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
 }
 
 pub(super) fn registry() -> &'static RwLock<Registry> {
@@ -145,6 +145,7 @@ pub(in crate::metal) struct Registration {
     owner: Arc<Resident>,
     base: u64,
     keys: Mutex<Vec<Key>>,
+    pub(super) creation_usage: MTLTextureUsage,
 }
 
 impl Registration {
@@ -152,6 +153,7 @@ impl Registration {
         r: &Resource,
         explicit: bool,
         alias: Option<Arc<AtomicBool>>,
+        creation_usage: MTLTextureUsage,
     ) -> Option<Box<Self>> {
         if !enabled() {
             return None;
@@ -177,7 +179,12 @@ impl Registration {
             owner,
             base: r.gpu_va,
             keys: Mutex::new(Vec::new()),
+            creation_usage,
         }))
+    }
+
+    pub(in crate::metal) fn atomic_texture(&self) -> bool {
+        self.creation_usage.contains(MTLTextureUsage::ShaderAtomic)
     }
 
     pub(super) fn view(&self, class: Class, slot: Slot, fact: Result<View, &'static str>) {
@@ -275,6 +282,10 @@ impl Registry {
     }
 
     pub(super) fn buffer(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<(), String> {
+        self.buffer_end(va, bytes, keep).map(|_| ())
+    }
+
+    pub(super) fn buffer_end(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<u64, String> {
         let (&start, bufs) = self
             .buffers
             .range(..=va)
@@ -288,15 +299,26 @@ impl Registry {
                 "buffer range {va:#x} + {bytes} is outside a live allocation"
             ));
         }
-        owner.pin(keep)
+        owner.pin(keep)?;
+        start
+            .checked_add(*len)
+            .ok_or_else(|| "buffer end overflow".into())
     }
 
-    pub(super) fn view(&self, class: Class, slot: Slot, keep: &mut Pins) -> Result<View, String> {
+    pub(super) fn view(
+        &self,
+        class: Class,
+        slot: Slot,
+        keep: &mut Pins,
+    ) -> Result<(usize, &View), String> {
         let (owner, fact) = self
             .views
             .get(&(class, slot))
             .ok_or("no matching live view for the final descriptor bytes")?;
         owner.pin(keep)?;
-        Ok((*fact)?)
+        Ok((
+            Arc::as_ptr(owner) as usize,
+            fact.as_ref().map_err(|e| e.to_string())?,
+        ))
     }
 }

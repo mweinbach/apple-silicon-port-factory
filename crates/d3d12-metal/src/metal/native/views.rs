@@ -4,24 +4,58 @@ use super::registry;
 use crate::{
     format::{self, Num},
     metal::{
-        resource::Resource,
+        resource::{MtlTexture, Resource},
         views::{Entry, SamplerDesc},
     },
     types::resource_flags,
 };
 use dxil_metal::{runtime::DescriptorTableEntry as Slot, DescriptorRangeType as Class};
-use objc2::runtime::ProtocolObject;
+use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
     MTLPixelFormat, MTLResourceID, MTLSamplerState, MTLTexture, MTLTextureType as Texture,
     MTLTextureUsage as Usage,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Retained immutable Metal view. Its reported usage can omit ShaderAtomic,
+// so preserve the allocation descriptor as well. This is needed only for the
+// small subset of writable views whose allocation requested atomics.
+pub(super) struct AtomicView {
+    pub view: Retained<MtlTexture>,
+    pub usage: Usage,
+}
+
+unsafe impl Send for AtomicView {}
+unsafe impl Sync for AtomicView {}
+
+impl PartialEq for AtomicView {
+    fn eq(&self, other: &Self) -> bool {
+        self.usage == other.usage && std::ptr::eq(&*self.view, &*other.view)
+    }
+}
+
+impl std::fmt::Debug for AtomicView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AtomicView").field(&self.usage).finish()
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub(super) enum View {
     Raw,
     Structured(u32),
-    Typed { dxgi: u32, bytes: u64 },
-    Texture(Texture, u32),
+    Typed {
+        dxgi: u32,
+        bytes: u64,
+        allow_uav: bool,
+    },
+    Texture {
+        ty: Texture,
+        dxgi: u32,
+        depth: bool,
+        mips: (u32, u32),
+        slices: (u32, u32),
+        atomic: Option<Box<AtomicView>>,
+    },
 }
 
 fn slot(bytes: Entry) -> Slot {
@@ -71,6 +105,7 @@ pub(in crate::metal) fn note_buffer(
                 View::Typed {
                     dxgi,
                     bytes: u64::from(count) * unit,
+                    allow_uav: r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0,
                 },
                 unit,
             )
@@ -146,7 +181,16 @@ pub(in crate::metal) fn note_texture(
             }
         }
         let info = format::info(dxgi);
-        if fmt == MTLPixelFormat::Invalid
+        let depth = fmt == MTLPixelFormat::Depth32Float;
+        if depth {
+            if writable
+                || dxgi != 41
+                || t.pixelFormat() != MTLPixelFormat::Depth32Float
+                || desc.is_none_or(|d| d[8..12] != 0x1688u32.to_le_bytes())
+            {
+                return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
+            }
+        } else if fmt == MTLPixelFormat::Invalid
             || info.mtl != fmt
             || info.is_depth_stencil()
             || matches!(info.num, Num::Typeless | Num::Video)
@@ -179,14 +223,35 @@ pub(in crate::metal) fn note_texture(
         {
             return Err("texture cannot be read as an SRV");
         }
-        Ok(View::Texture(ty, dxgi))
+        let atomic = if writable && reg.atomic_texture() {
+            Some(Box::new(AtomicView {
+                view: r
+                    .texture_view(fmt, ty, mips, slices)
+                    .ok_or("missing Metal atomic view")?,
+                usage: reg.creation_usage,
+            }))
+        } else {
+            None
+        };
+        Ok(View::Texture {
+            ty,
+            dxgi,
+            depth,
+            mips,
+            slices,
+            atomic,
+        })
     })();
     reg.view(class(writable), slot(bytes), fact);
 }
 
-pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<(), &'static str> {
-    if d.filter & !0x15 != 0 {
-        Err("only ordinary point/linear sampler filters are admitted")
+/// A successfully represented sampler returns its D3D comparison mode.
+pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<bool, &'static str> {
+    let comparison = d.filter & 0x80 != 0;
+    if d.filter & !0x95 != 0 {
+        Err("only point/linear and comparison point/linear filters are admitted")
+    } else if comparison && !(1..=8).contains(&d.comparison) {
+        Err("invalid sampler comparison function")
     } else if d.address.iter().any(|a| !(1..=5).contains(a)) {
         Err("unsupported sampler address mode")
     } else if d.address.contains(&4) && ![[0.; 4], [0., 0., 0., 1.], [1.; 4]].contains(&d.border) {
@@ -196,7 +261,7 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<(), &'static str
     } else if !d.min_lod.is_finite() || !d.max_lod.is_finite() || d.min_lod > d.max_lod {
         Err("invalid sampler LOD interval")
     } else {
-        Ok(())
+        Ok(comparison)
     }
 }
 
@@ -211,7 +276,7 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
     // An approximated description must never be admitted via that collision.
     let mut live = registry::registry().write().unwrap();
     let old = live.samplers.entry(slot).or_insert(fact);
-    if fact.is_err() {
-        *old = fact;
+    if *old != fact {
+        *old = Err("ambiguous Metal sampler encoding");
     }
 }
