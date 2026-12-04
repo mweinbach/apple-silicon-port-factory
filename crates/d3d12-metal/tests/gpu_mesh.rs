@@ -227,3 +227,6 @@ mod grid;
 #[cfg(target_os = "macos")]
 #[path = "gpu_mesh/cache.rs"]
 mod cache;
+
+#[path = "gpu_mesh/bindings.rs"]
+mod bindings;

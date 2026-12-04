@@ -1579,6 +1579,7 @@ impl CommandList {
         if obj_tg_count_x == 0 {
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
 
         self.pt_split();
         let ring = self.ring.clone().ok_or("command list is not open")?;
@@ -1900,6 +1901,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2003,6 +2005,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(true)
@@ -2087,10 +2090,28 @@ impl CommandList {
             self.note_pipeline_stats_mesh(x, y, z);
             return Ok(());
         }
+        self.record_native_mesh(&[])?;
         let (e, p) = self.begin_mesh(false)?;
         crate::mesh::encode_dispatch(&e, &p, x, y, z)?;
         self.note_pipeline_stats_mesh(x, y, z);
         Ok(())
+    }
+
+    /// Snapshot the entire linked group once. Indirect expansion, predication
+    /// and ICB execution share the same check before their first encoder.
+    pub(super) fn record_native_mesh(
+        &mut self,
+        patches: &[crate::metal::indirect::RootPatch],
+    ) -> Result<(), String> {
+        let p = self.gfx.mesh.as_ref().ok_or("DispatchMesh without a mesh PSO")?;
+        if !p.mesh.producer.is_native() {
+            return Ok(());
+        }
+        let p = p.clone();
+        let stages = p.amplification.as_deref().into_iter()
+            .chain([p.mesh.as_ref()])
+            .chain(p.pixel.as_deref());
+        self.record_native_bindings(false, &p.rs, stages, patches)
     }
 
     /// Mesh draw setup: render pass, table at the mesh stages, pipeline and
