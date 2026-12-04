@@ -15,6 +15,7 @@ fn tmpdir(name: &str) -> std::path::PathBuf {
 
 fn fake(key: u128, n: u8) -> CompiledShader {
     CompiledShader {
+        producer: dxil_metal::ShaderProducer::Msc,
         metallib: vec![b'M', b'T', b'L', b'B', n, n, n],
         function_name: format!("fn{n}"),
         stage: ShaderStage::Compute,

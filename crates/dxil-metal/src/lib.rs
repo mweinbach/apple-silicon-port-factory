@@ -29,6 +29,7 @@ pub mod helper;
 pub mod manifest;
 pub mod pe;
 pub mod precompiled;
+pub mod producer;
 #[cfg(feature = "metal")]
 pub mod pso_cache;
 pub mod pso_manifest;
@@ -40,6 +41,7 @@ pub mod spirv_metal;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, ShaderCache, ShaderPipeline};
+pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{
     compat, compile_combined_hit_group, compile_uncached, gather_raytracing_intrinsics, resolve_append_aligned, stage_in_shader,
     synthesize_indirect_intersection, synthesize_indirect_ray_dispatch, synthesize_stage_in, validation, CompileOptions,
@@ -59,6 +61,8 @@ pub enum Error {
     Load(String),
     /// Malformed DXIL / root signature / arguments.
     InvalidInput(String),
+    /// Valid source semantics that the requested implementation cannot preserve.
+    Unsupported(String),
     /// The converter rejected the input.
     Convert { code: ErrorCode, message: String },
     /// The DXIL is not the stage the caller asked for.
@@ -77,6 +81,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Load(m) => write!(f, "metal shader converter unavailable: {m}"),
             Error::InvalidInput(m) => write!(f, "invalid input: {m}"),
+            Error::Unsupported(m) => write!(f, "unsupported shader: {m}"),
             Error::Convert { message, .. } => write!(f, "conversion failed: {message}"),
             Error::StageMismatch { expected, actual } => write!(f, "expected {expected:?} shader, got {actual:?}"),
             Error::Io(m) => write!(f, "{m}"),

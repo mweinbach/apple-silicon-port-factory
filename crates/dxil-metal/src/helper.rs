@@ -28,7 +28,7 @@ use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
 /// Bumped on any incompatible protocol change.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 const MAGIC: u32 = u32::from_le_bytes(*b"AW2D");
 const OP_HELLO: u8 = 1;
 const OP_COMPILE: u8 = 2;
@@ -165,6 +165,7 @@ fn handle(frame: &[u8], rs_cache: &mut HashMap<u128, Arc<RootSignature>>) -> Res
             let layout = wire::get_input_layout(&mut r)?;
             let options = wire::get_options(&mut r)?;
             let vertex = CompiledShader {
+                producer: crate::ShaderProducer::Msc,
                 metallib: Vec::new(),
                 function_name: String::new(),
                 stage,

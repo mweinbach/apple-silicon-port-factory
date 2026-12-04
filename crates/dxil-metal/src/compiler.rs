@@ -296,6 +296,8 @@ impl<'a> CompileRequest<'a> {
 /// A converted shader.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledShader {
+    /// Actual producer, including on a cache hit or compatibility fallback.
+    pub producer: crate::ShaderProducer,
     /// `MTLB` metallib bytes (load with `newLibraryWithData:`).
     pub metallib: Vec<u8>,
     /// Metal function name inside the metallib.
@@ -606,6 +608,7 @@ unsafe fn finish(api: &Api, out: &Object, req: &CompileRequest) -> Result<Compil
         None => raw_metallib,
     };
     Ok(CompiledShader {
+        producer: crate::ShaderProducer::Msc,
         metallib,
         function_name: reflection.function_name.clone(),
         stage,
@@ -770,6 +773,7 @@ pub fn synthesize_stage_in(vertex: &CompiledShader, layout: &[InputElement], opt
 pub fn stage_in_shader(vertex: &CompiledShader, layout: &[InputElement], options: &CompileOptions, key: u128) -> Result<CompiledShader, Error> {
     let metallib = synthesize_stage_in(vertex, layout, options)?;
     Ok(CompiledShader {
+        producer: crate::ShaderProducer::Msc,
         function_name: STAGE_IN_FUNCTION_NAME.to_string(),
         stage: ShaderStage::StageIn,
         reflection: ShaderReflection {

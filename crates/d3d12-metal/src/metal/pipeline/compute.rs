@@ -564,6 +564,7 @@ impl ComputePipeline {
             format!("test-msl-cs:{label}:{fn_name}:{msl}").as_bytes(),
         );
         let shader = Arc::new(CompiledShader {
+            producer: dxil_metal::ShaderProducer::Msc,
             metallib: Vec::new(),
             function_name: fn_name.to_string(),
             stage: ShaderStage::Compute,

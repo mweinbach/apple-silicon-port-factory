@@ -17,7 +17,8 @@ use crate::Error;
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 
-const FILE_MAGIC: &[u8; 8] = b"AW2SHC02";
+pub(crate) const LEGACY_MAGIC: &[u8; 8] = b"AW2SHC02";
+pub(crate) const FILE_MAGIC: &[u8; 8] = b"AW2SHC03";
 
 /// Cache configuration.
 #[derive(Debug, Clone)]
@@ -148,6 +149,11 @@ fn resolve_namespace_dir(root: &Path, namespace: &str) -> Option<PathBuf> {
     let exact = root.join(namespace);
     if exact.is_dir() {
         return Some(exact);
+    }
+    // A Port Factory digest includes the producer set, ABI and toolchain.
+    // A name that shares its prefix can contain different code for the same request.
+    if namespace.starts_with("pf2-") {
+        return None;
     }
     let mut prefixes = Vec::new();
     if let Some((prefix, _suffix)) = namespace.rsplit_once('-') {
@@ -621,7 +627,7 @@ const TRANSIENT_RETRIES: u32 = 1;
 
 /// Failures that are a pure function of the request (safe to cache on disk and in memory).
 fn is_deterministic(e: &Error) -> bool {
-    matches!(e, Error::Convert { .. } | Error::InvalidInput(_) | Error::StageMismatch { .. })
+    matches!(e, Error::Convert { .. } | Error::InvalidInput(_) | Error::Unsupported(_) | Error::StageMismatch { .. })
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -635,7 +641,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Entry format (v2): magic, key, [`wire::put_shader`] body (stage, function name, decoded
+/// Entry format (v3): magic, key, [`wire::put_shader`] body (producer, stage, function name, decoded
 /// reflection incl. converter JSON, metallib), trailing XXH128 of everything before it.
 /// Decoding is pure Rust, so disk hits never need the converter.
 fn encode_entry(s: &CompiledShader) -> Vec<u8> {
@@ -650,7 +656,7 @@ fn encode_entry(s: &CompiledShader) -> Vec<u8> {
 
 pub(crate) fn decode_entry(b: &[u8], key: u128) -> Result<CompiledShader, Error> {
     let bad = |m: &str| Error::Io(format!("cache entry: {m}"));
-    if b.len() < 8 + 16 + 16 || &b[..8] != FILE_MAGIC {
+    if b.len() < 8 + 16 + 16 || !(b.starts_with(FILE_MAGIC) || b.starts_with(LEGACY_MAGIC)) {
         return Err(bad("bad magic"));
     }
     let (body, tail) = b.split_at(b.len() - 16);
@@ -661,7 +667,11 @@ pub(crate) fn decode_entry(b: &[u8], key: u128) -> Result<CompiledShader, Error>
     if r.u128()? != key {
         return Err(bad("key mismatch"));
     }
-    let s = wire::get_shader(&mut r, key)?;
+    let s = if b.starts_with(LEGACY_MAGIC) {
+        wire::get_shader_body(&mut r, key, crate::ShaderProducer::Unrecorded)?
+    } else {
+        wire::get_shader(&mut r, key)?
+    };
     if r.remaining() != 0 {
         return Err(bad("trailing bytes"));
     }
@@ -1036,6 +1046,7 @@ mod cache_only_tests {
 
     fn dummy_compiled(key: u128, stage: ShaderStage, metallib: &[u8]) -> CompiledShader {
         CompiledShader {
+            producer: crate::ShaderProducer::Msc,
             key,
             stage,
             function_name: "main".to_string(),
@@ -1050,6 +1061,41 @@ mod cache_only_tests {
                 json: "{}".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn persisted_producer_and_legacy_entry_are_distinct() {
+        use crate::ShaderProducer;
+        let mut shader = dummy_compiled(7, ShaderStage::Compute, b"MTLB_fixture");
+        shader.producer = ShaderProducer::NativeDxil;
+        let bytes = encode_entry(&shader);
+        assert_eq!(decode_entry(&bytes, 7).unwrap(), shader);
+
+        // Reconstruct the old untagged body with its original magic and checksum.
+        let mut old = bytes[..bytes.len() - 16].to_vec();
+        old[..8].copy_from_slice(LEGACY_MAGIC);
+        old.remove(24);
+        old.extend_from_slice(&hash128(&old).to_le_bytes());
+        shader.producer = ShaderProducer::Unrecorded;
+        assert_eq!(decode_entry(&old, 7).unwrap(), shader);
+
+        let mut invalid = bytes[..bytes.len() - 16].to_vec();
+        invalid[24] = 0xff;
+        invalid.extend_from_slice(&hash128(&invalid).to_le_bytes());
+        assert!(decode_entry(&invalid, 7).is_err());
+    }
+
+    #[test]
+    fn native_namespaces_do_not_alias_sibling_builds() {
+        let root = std::env::temp_dir().join(format!("dxil_native_ns_{}", std::process::id()));
+        for policy in ["native", "mixed"] {
+            let a = format!("pf2-{policy}-{:032x}", 1);
+            let b = format!("pf2-{policy}-{:032x}", 2);
+            std::fs::create_dir_all(root.join(&a)).unwrap();
+            assert_eq!(resolve_namespace_dir(&root, &a), Some(root.join(&a)));
+            assert_eq!(resolve_namespace_dir(&root, &b), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
