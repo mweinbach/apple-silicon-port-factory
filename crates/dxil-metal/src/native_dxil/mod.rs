@@ -7,6 +7,7 @@
 //! No library compilation, caching, fallback or resource lifetime management
 //! happens here.
 
+mod arrays;
 mod bindings;
 mod cfg;
 mod decode;

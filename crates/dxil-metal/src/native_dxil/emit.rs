@@ -58,8 +58,19 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s, "kernel void {entry}(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
-        crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::compute_parameters(ir), wave::parameters(ir)).unwrap();
+    let mut args = super::arrays::parameters(plan);
+    args.push(format!(
+        "constant uint* root [[buffer({})]]",
+        crate::runtime::ARGUMENT_BUFFER_BIND_POINT
+    ));
+    writeln!(
+        s,
+        "kernel void {entry}({}, uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+        args.join(", "),
+        wave::compute_parameters(ir),
+        wave::parameters(ir)
+    )
+    .unwrap();
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
@@ -141,18 +152,7 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     })
 }
 
-pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
-    let (offset, index) = match r.binding {
-        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
-            (offset, index)
-        }
-        _ => return Err(invalid("expected descriptor table")),
-    };
-    Ok(format!(
-        "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{index}u]",
-        offset / 4
-    ))
-}
+pub(super) use super::arrays::table;
 
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
