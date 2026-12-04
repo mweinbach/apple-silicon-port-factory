@@ -578,6 +578,21 @@ fn sampled(q: &Queue, statics: bool) {
     q.wait_idle();
     let pair = |a, b| [a, 0., 0., 1., b, 0., 0., 1.].map(f32::to_bits);
     assert_eq!(read::<8>(&out), pair(22., 11.), "mirror then clamp");
+    // Shader Validation checks the actual source of a copied pool slot.
+    // Retain this handle to observe set membership after the D3D owner dies.
+    use objc2::runtime::ProtocolObject;
+    use objc2_metal::{MTLAllocation, MTLPixelFormat, MTLResidencySet, MTLTextureType};
+    let device = d3d12_metal::metal::device().unwrap();
+    let view = tex
+        .texture_view(
+            MTLPixelFormat::RGBA32Float,
+            MTLTextureType::Type2D,
+            (1, 1),
+            (0, 1),
+        )
+        .unwrap();
+    let source: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*view);
+    assert!(device.residency.containsAllocation(source));
     record(&mut list);
     if !statics {
         put(&sh, 0, sampler(3, 0.0));
@@ -592,9 +607,13 @@ fn sampled(q: &Queue, statics: bool) {
     q.wait(&gate, 1);
     let result = q.try_execute_command_lists(&mut [&mut list]);
     drop((heap, sh, tex));
+    device.commit_residency();
+    let resident_while_blocked = device.residency.containsAllocation(source);
     gate.signal_cpu(1);
     result.unwrap();
     q.wait_idle();
+    assert!(resident_while_blocked);
+    assert!(!device.residency.containsAllocation(source));
     assert_eq!(
         read::<8>(&out),
         if statics {
