@@ -174,6 +174,9 @@ pub(super) fn check_descriptor(
     if slot.gpu_va == 0 || size == 0 {
         return Err(unsupported("empty non-null typed buffer descriptor"));
     }
+    if slot.gpu_va.checked_add(size).is_none() {
+        return Err(unsupported("typed buffer address overflow"));
+    }
     let mapping = ((meta >> SWIZZLE_OFFSET) & SWIZZLE_MASK) as u32;
     if tag == 0 && mapping == 0 {
         // The pixel format and actual texture width are opaque here. The
@@ -199,6 +202,8 @@ pub(super) fn check_descriptor(
         if class != Class::Srv
             || slot.texture_view_id == 0
             || meta != buffer_metadata_mapped(size, fmt)
+            || slot.gpu_va % fmt.bpe().min(4) != 0
+            || (size != BUF_SIZE_MASK && size % fmt.bpe() != 0)
         {
             return Err(unsupported(
                 "mapped native typed buffer descriptor encoding",
@@ -225,7 +230,6 @@ pub(super) fn check_descriptor(
         || (0..4).any(|i| (mapping >> (3 * i)) & 7 > 5)
         || size % fmt.bpe() != 0
         || slot.gpu_va % fmt.bpe().min(4) != 0
-        || slot.gpu_va.checked_add(size).is_none()
     {
         return Err(unsupported("software typed buffer descriptor encoding"));
     }
