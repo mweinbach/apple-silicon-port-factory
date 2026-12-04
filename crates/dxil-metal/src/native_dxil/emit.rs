@@ -32,6 +32,7 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 fn common_preamble() -> String {
     let mut s = String::from(HEADER);
     s.push_str(super::math::HELPERS);
+    s.push_str(super::memory::atomic::HELPERS);
     s
 }
 
@@ -100,7 +101,9 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
     }
     let flow = flow::write(s, ir, &blocks, exit)?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
-        return Err(unsupported("group synchronization requires structured control flow"));
+        return Err(unsupported(
+            "group synchronization requires structured control flow",
+        ));
     }
     if flow == ControlFlow::BlockSelector {
         wave::reject_selector(ir)?;
@@ -112,6 +115,7 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
         Ty::Pointer { .. } => "uint",
+        Ty::CompareExchange => "uint2",
         UINT => "uint",
         FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
@@ -253,12 +257,22 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
+        Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
         }
-        Op::Dx { opcode: op @ (80 | 244 | 245), .. } => {
+        Op::Dx {
+            opcode: op @ (78 | 79),
+            ..
+        } => {
+            return super::memory::atomic::emit(s, ir, i, op, resource(0));
+        }
+        Op::Dx {
+            opcode: op @ (80 | 244 | 245),
+            ..
+        } => {
             return super::memory::barrier::emit(s, ir, i, op);
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
@@ -291,6 +305,11 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
             buffer(s, r)?;
+            let prefix = if super::memory::atomic::may_alias(plan, r) {
+                "pf_atomic"
+            } else {
+                "pf"
+            };
             let base = match r.kind {
                 Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
                 Kind::Raw => format!("ulong({})", v(1)?),
@@ -315,7 +334,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
                             };
                         writeln!(
                             s,
-                            "    v{id}[{j}] = as_type<{component}>(pf_load(p, size, base + {}ul));",
+                            "    v{id}[{j}] = as_type<{component}>({prefix}_load(p, size, base + {}ul));",
                             j * 4
                         )
                         .unwrap();
@@ -327,7 +346,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
                     if mask & (1 << j) != 0 {
                         writeln!(
                             s,
-                            "    pf_store(p, size, base + {}ul, as_type<uint>({}));",
+                            "    {prefix}_store(p, size, base + {}ul, as_type<uint>({}));",
                             j * 4,
                             v(3 + j)?
                         )

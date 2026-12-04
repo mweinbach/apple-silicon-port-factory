@@ -102,7 +102,8 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     | (e.sampled as u8) << 2
                     | (e.texel_load as u8) << 3
                     | (e.index_value.is_some() as u8) << 4
-                    | (e.nonuniform as u8) << 5)
+                    | (e.nonuniform as u8) << 5
+                    | (e.atomic as u8) << 6)
                     .u32(e.count.unwrap_or(0))
                     .u32(e.index_value.unwrap_or(0))
                     .u32(e.flags);
@@ -161,7 +162,10 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         }
     };
     let access = r.u8()?;
-    if access & !(if version == DXIL_V1 { 15 } else { 63 }) != 0 {
+    let atomic = access & 64 != 0;
+    if access & !(if version == DXIL_V1 { 15 } else { 127 }) != 0
+        || atomic && (class != DescriptorRangeType::Uav || access & 3 != 3)
+    {
         return Err(bad("DXIL access flags"));
     }
     let (count, index_value, flags) = if version == DXIL_V1 {
@@ -214,6 +218,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         write: access & 2 != 0,
         sampled: access & 4 != 0,
         texel_load: access & 8 != 0,
+        atomic,
     })
 }
 
@@ -290,8 +295,12 @@ mod tests {
             write: false,
             sampled: false,
             texel_load: false,
+            atomic: false,
         };
         let heap = il::ResourceAccess {
+            class: DescriptorRangeType::Uav,
+            write: true,
+            atomic: true,
             binding: B::Heap { index: 0 },
             space: u32::MAX,
             register: u32::MAX,
@@ -316,6 +325,8 @@ mod tests {
         for (i, bytes) in [
             (0, &[DXIL_V1][..]),
             (35, &[128]),
+            (35, &[115]), // SRV cannot be atomic
+            (74, &[113]), // atomic requires write access
             (35, &[1]),
             (36, &[255; 4]),
             (66, &[1]),
@@ -347,6 +358,6 @@ mod tests {
         let r = &entries[0];
         assert_eq!((r.space, r.register, r.flags), (4, 9, 3));
         assert_eq!(r.descriptor_range(6).unwrap(), 2..3);
-        assert!(r.read && !r.write && !r.nonuniform && r.index_value.is_none());
+        assert!(r.read && !r.write && !r.nonuniform && !r.atomic && r.index_value.is_none());
     }
 }

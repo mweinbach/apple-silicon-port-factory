@@ -34,6 +34,8 @@ pub(super) enum Ty {
     Dimensions,
     /// DXIL's four-word wave mask. Never a resource result or a residency mask.
     Mask,
+    /// LLVM cmpxchg returns the old bits and a success predicate.
+    CompareExchange,
     /// An opaque declaration or metadata-only type. Cannot be executed.
     Other,
 }
@@ -219,6 +221,9 @@ impl Shader {
         );
         for r in &self.resources {
             writeln!(s, "resource {r:?}").unwrap();
+        }
+        for (id, g) in &self.globals {
+            writeln!(s, "global %{id} {g:?}").unwrap();
         }
         for (id, v) in self.values.iter().enumerate() {
             if !matches!(v.data, Data::Result) {

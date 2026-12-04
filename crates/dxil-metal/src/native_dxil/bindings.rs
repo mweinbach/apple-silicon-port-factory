@@ -138,6 +138,9 @@ pub struct ResourceAccess {
     pub flags: u32,
     pub read: bool,
     pub write: bool,
+    /// Includes a read-modify-write. A typed view also needs explicit
+    /// validation of the format and Metal atomic capabilities before use.
+    pub atomic: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
     /// True for texture loads and typed buffer loads. A size query alone
@@ -323,6 +326,7 @@ impl Plan {
                 flags,
                 read: false,
                 write: false,
+                atomic: false,
                 sampled: false,
                 texel_load: false,
             });

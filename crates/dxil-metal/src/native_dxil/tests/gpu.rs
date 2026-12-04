@@ -11,6 +11,8 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 mod images;
 mod numeric;
+
+mod atomics;
 mod storage;
 mod waves;
 

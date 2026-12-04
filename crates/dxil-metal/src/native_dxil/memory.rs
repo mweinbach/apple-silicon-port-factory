@@ -9,8 +9,12 @@ use super::{
     ir::*,
     unsupported, Result,
 };
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
+pub(super) mod atomic;
 pub(super) mod barrier;
 
 pub(super) const PRIVATE: u32 = 0;
@@ -37,6 +41,7 @@ pub(super) enum Access {
     Bitcast,
     Load,
     Store,
+    Atomic(atomic::Shared),
     /// A checked llvm.lifetime.start/end marker conveys an optimization
     /// opportunity. Keeping storage live for the entire invocation is legal.
     Lifetime,
@@ -87,6 +92,7 @@ pub(super) fn check(ir: &Shader, i: &Inst, ty: Ty, op: &Access) -> Result<()> {
                 return Err(mismatch());
             }
         }
+        (Access::Atomic(a), _) => a.check(ir, i, ty)?,
         (Access::Lifetime, [size, ptr])
             if ty == Ty::Void
                 && ir.ty(*size)? == Ty::Scalar(Scalar::U64)
@@ -106,6 +112,9 @@ pub(super) struct Layout {
     pub origins: BTreeMap<Id, Id>,
     pub group_sync: bool,
     locals: BTreeMap<Id, u32>,
+    /// An allocation with even one atomic alias must use the same atomic
+    /// word type for every access, including initialization and final reads.
+    atomics: BTreeSet<Id>,
 }
 
 pub(super) fn layout(ir: &Shader) -> Result<Layout> {
@@ -200,6 +209,9 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
                 );
             }
         }
+        if matches!(i.op, Op::Memory(Access::Atomic(_))) {
+            l.atomics.insert(l.origins[&i.args[0]]);
+        }
         if matches!(i.op, Op::Memory(Access::Store)) {
             let base = l.origins[&i.args[0]];
             if ir.globals.get(&base).is_some_and(|g| g.initial.is_some()) {
@@ -219,7 +231,12 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
             }
             s.push_str("};\n");
         } else {
-            writeln!(s, "  threadgroup uint pf_mem{id}[{}];", g.words).unwrap();
+            let word = if l.atomics.contains(&id) {
+                "atomic_uint"
+            } else {
+                "uint"
+            };
+            writeln!(s, "  threadgroup {word} pf_mem{id}[{}];", g.words).unwrap();
         }
     }
     for (&id, words) in &l.locals {
@@ -229,8 +246,6 @@ pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
 
 pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
     let v = |n: usize| value(ir, i.args[n]);
-    let cell =
-        || -> Result<String> { Ok(format!("pf_mem{}[({}) >> 2]", l.origins[&i.args[0]], v(0)?)) };
     let expr = match op {
         Access::Lifetime => return Ok(()),
         Access::Alloca { .. } => "0u".into(),
@@ -242,14 +257,39 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
             }
             offset
         }
-        Access::Load => format!(
-            "as_type<{}>({})",
-            msl_type(ir.ty(i.result.unwrap())?)?,
-            cell()?
-        ),
-        Access::Store => {
-            writeln!(s, "  {} = as_type<uint>({});", cell()?, v(1)?).unwrap();
-            return Ok(());
+        Access::Load | Access::Store | Access::Atomic(_) => {
+            let base = l.origins[&i.args[0]];
+            let words = ir
+                .globals
+                .get(&base)
+                .map(|g| g.words)
+                .unwrap_or_else(|| l.locals[&base]);
+            let index = format!("(({}) >> 2)", v(0)?);
+            let valid = format!("{index} < {words}u");
+            let cell = format!("pf_mem{base}[{index}]");
+            let atomic = l.atomics.contains(&base);
+            match op {
+                Access::Load => {
+                    let ty = msl_type(ir.ty(i.result.unwrap())?)?;
+                    let load = if atomic {
+                        format!("atomic_load_explicit(&{cell}, memory_order_relaxed)")
+                    } else {
+                        cell
+                    };
+                    format!("as_type<{ty}>({valid} ? {load} : 0u)")
+                }
+                Access::Store => {
+                    let bits = format!("as_type<uint>({})", v(1)?);
+                    if atomic {
+                        writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
+                    } else {
+                        writeln!(s, "  if ({valid}) {cell} = {bits};").unwrap();
+                    }
+                    return Ok(());
+                }
+                Access::Atomic(a) => return a.emit(s, ir, i, &cell, &valid),
+                _ => unreachable!(),
+            }
         }
     };
     writeln!(s, "  v{} = {expr};", i.result.unwrap()).unwrap();

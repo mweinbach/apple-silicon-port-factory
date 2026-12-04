@@ -5,6 +5,7 @@ use crate::{
     RootSignatureDesc, RootSignatureVersion, StaticSampler,
 };
 
+mod atomics;
 mod corpus;
 
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");

@@ -78,7 +78,7 @@ pub(in super::super) fn verify(
                 .handles
                 .get(&i.args[0])
                 .ok_or_else(|| invalid("unresolved barrier handle"))?;
-            if ir.resources[*n].class != Class::Uav {
+            if plan.access[*n].class != Class::Uav {
                 return Err(invalid("memory handle barrier requires a UAV"));
             }
         }
