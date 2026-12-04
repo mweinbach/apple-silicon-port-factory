@@ -18,6 +18,7 @@ use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
 mod groups;
+mod provenance;
 pub use groups::{graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
@@ -1049,7 +1050,7 @@ impl ShaderPipeline {
 
     // Geometry and tessellation need different Metal entry names on their two
     // routes. The group key commits to BOTH requests. Use the historical
-    // request for manifest capture and exact lookup so a player need never
+    // request for exact lookup so a player need never
     // predict a compiler decision. Only a build miss needs the chosen options.
     fn compile_variant(
         &self,
@@ -1063,7 +1064,11 @@ impl ShaderPipeline {
         }
         let dxil_hash = hash128(req.dxil);
         let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
-        if !is_cache_only_mode() && self.backend() != BackendKind::CacheOnly {
+        // Only a pipeline recipe can reconstruct a mixed group key. Recording a
+        // standalone request here invents an ungrouped key that nobody built.
+        // Independent calls to compile() still record their own request, even
+        // when exactly the same input also occurs in a linked group.
+        if group.is_none() && !is_cache_only_mode() && self.backend() != BackendKind::CacheOnly {
             if let Some(m) = self.manifest.read().unwrap().as_ref() {
                 if let Err(e) = m.record_with_dxil_hash(req, dxil_hash, fp64_lower) {
                     log::warn!(target: "shaders", "shader manifest: {e}");
@@ -1130,6 +1135,7 @@ impl ShaderPipeline {
             return Err(Error::Io(format!("shader {key:032x} was built by {}, incompatible with {}",
                 s.producer.as_str(), self.policy.as_str())));
         }
+        provenance::check(req.dxil, &s)?;
         match req.expected_stage {
             Some(want) if want != s.stage => Err(Error::StageMismatch { expected: want, actual: s.stage }),
             _ => Ok(s),
@@ -1213,6 +1219,26 @@ mod cache_only_tests {
                 json: "{}".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn native_stage_hits_need_the_original_family_and_contract() {
+        use crate::{native::NativeBindings as B, ShaderProducer as P};
+        let source = include_bytes!("../tests/fixtures/entry_v2.vs.dxil");
+        let mut s = dummy_compiled(7, ShaderStage::Vertex, b"MTLB_fixture");
+        s.producer = P::NativeDxil;
+        s.reflection.json.clear();
+        assert!(provenance::check(source, &s).is_err());
+        s.native_bindings = Some(B::Dxil(vec![]));
+        provenance::check(source, &s).unwrap();
+        s.reflection.function_name = "another_entry".into();
+        assert!(provenance::check(source, &s).is_err());
+        s.reflection.function_name = s.function_name.clone();
+        s.producer = P::NativeDxbc;
+        s.native_bindings = Some(B::Dxbc(vec![]));
+        assert!(provenance::check(source, &s).is_err());
+        s.producer = P::Msc;
+        assert!(provenance::check(source, &s).is_err());
     }
 
     #[test]
