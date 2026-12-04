@@ -15,6 +15,7 @@ mod ir;
 mod math;
 mod metadata;
 mod ray_query;
+pub mod ray;
 mod stream;
 mod texture;
 mod verify;

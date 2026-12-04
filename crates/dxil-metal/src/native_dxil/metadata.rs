@@ -51,6 +51,19 @@ impl<'a> Metadata<'a> {
             .ok_or_else(|| invalid(format!("bad metadata reference {id}")))
     }
 
+    /// Libraries and multi-entry stages can have several operands on a named node.
+    pub fn named_nodes(&self, name: &str) -> Result<Vec<u64>> {
+        self.names
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing !{name}")))?
+            .iter()
+            .map(|id| {
+                id.checked_add(1)
+                    .ok_or_else(|| invalid("metadata id overflow"))
+            })
+            .collect()
+    }
+
     pub fn named(&self, name: &str) -> Result<u64> {
         let &[id] = *self
             .names
