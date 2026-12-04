@@ -1,6 +1,6 @@
 //! Wave calls observe the lanes active at this instruction, including loop
 //! iteration and branch participation. Keep them in place in SSA. Hoisting,
-//! commoning across masks or dispatching blocks through a selector is unsound.
+//! commoning across masks or mixing iterations in a selector is unsound.
 use super::{dxbc::ProgramKind, emit::value, invalid, ir::*, unsupported, Result};
 use std::fmt::Write;
 

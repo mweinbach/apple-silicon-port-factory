@@ -41,6 +41,22 @@ fn original_waves_and_pipeline_width() {
         .unwrap()
         .check(16)
         .unwrap();
+    // A cache hit must require the target width if either independent
+    // source of evidence is missing, even for this otherwise unrestricted
+    // shader. There is no need to decode bitcode to reconstruct admission.
+    let c = dxbc::Container::parse(CONTROL).unwrap();
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0] {
+        let parts: Vec<_> = c
+            .parts
+            .iter()
+            .filter(|p| p.fourcc != tag)
+            .map(|p| (p.fourcc, p.data))
+            .collect();
+        let bytes = dxbc::build_container(&parts);
+        let requirement = ComputeWaveRequirement::from_dxil(&bytes).unwrap();
+        requirement.check(32).unwrap();
+        assert!(requirement.check(16).unwrap_err().is_unsupported());
+    }
 }
 
 #[test]
