@@ -27,6 +27,7 @@ pub mod formats;
 pub mod hash;
 pub mod helper;
 pub mod manifest;
+pub mod native_dxbc;
 pub mod pe;
 pub mod precompiled;
 pub mod producer;
