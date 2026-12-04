@@ -32,7 +32,7 @@ pub(super) fn dimension_mask(r: &ResourceAccess) -> u32 {
     }
 }
 
-fn offset(ir: &Shader, ids: &[Id]) -> Result<[i32; 2]> {
+pub(super) fn offset(ir: &Shader, ids: &[Id]) -> Result<[i32; 2]> {
     if !ir.undef(ids[2]) || ir.undef(ids[0]) != ir.undef(ids[1]) {
         return Err(invalid("expected zero or two offset components"));
     }

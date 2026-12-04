@@ -16,7 +16,8 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let mut plan = Plan::new(&ir.resources, root)?;
+    let visibility = ir.graphics.as_ref().map_or(0, |g| g.visibility());
+    let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
     }
@@ -37,6 +38,9 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
                 return Err(invalid("extract of an unavailable resource lane").at(i.loc));
             }
         }
+    }
+    if let Some(g) = &ir.graphics {
+        g.check_writes(ir)?;
     }
     Ok(plan)
 }
@@ -170,6 +174,9 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        op if super::graphics::handles(op) && ir.graphics.is_some() => {
+            super::graphics::check(ir, i, op, plan, signature)?;
+        }
         57 => {
             signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
             let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;
@@ -225,6 +232,9 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             plan.handles.insert(i.result.unwrap(), n);
         }
         93..=96 => {
+            if ir.graphics.is_some() {
+                return Err(invalid("compute invocation ID in a graphics shader"));
+            }
             let family = [
                 "threadId.i32",
                 "groupId.i32",

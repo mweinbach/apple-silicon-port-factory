@@ -13,7 +13,7 @@ fn import(bytes: &[u8]) -> ir::Shader {
 fn original_scene_declarations_use_header_addresses() {
     let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(ORIGINAL).unwrap());
     let ir = import(ORIGINAL);
-    let plan = bindings::Plan::new(&ir.resources, Some(&root)).unwrap();
+    let plan = bindings::Plan::new(&ir.resources, Some(&root), 0).unwrap();
     let scenes: Vec<_> = plan
         .access
         .iter()
