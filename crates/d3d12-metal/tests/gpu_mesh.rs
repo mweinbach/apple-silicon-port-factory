@@ -78,6 +78,10 @@ struct Target {
 /// Renders one `DispatchMesh(groups, 1, 1)` (from a GPU argument buffer when `indirect`)
 /// with root constants `[cull_mask, grey, 0, 0]` and returns the RGBA8 pixels.
 fn render_with(p: &MeshPipeline, groups: u32, indirect: bool, cull_mask: u32, grey: u32) -> Vec<[u8; 4]> {
+    render_constants(p, groups, indirect, [cull_mask, grey, 0, 0])
+}
+
+fn render_constants(p: &MeshPipeline, groups: u32, indirect: bool, words: [u32; 4]) -> Vec<[u8; 4]> {
     let d = d3d12_metal::metal::device().unwrap();
     let dev = &d.dev;
 
@@ -86,10 +90,10 @@ fn render_with(p: &MeshPipeline, groups: u32, indirect: bool, cull_mask: u32, gr
     td.setStorageMode(MTLStorageMode::Shared);
     let target = Target { tex: dev.newTextureWithDescriptor(&td).expect("texture") };
 
-    // Top-level argument buffer: root constants (param 0).
+    // Top-level argument buffer with four root constants in parameter zero.
     let layout = p.rs.layout();
     let mut tlab = layout.new_argument_buffer();
-    tlab.set_constants(layout, 0, 0, &[cull_mask, grey, 0, 0]);
+    tlab.set_constants(layout, 0, 0, &words);
     let ab = dev.newBufferWithLength_options(tlab.bytes.len().max(16), MTLResourceOptions::StorageModeShared).expect("buffer");
     unsafe { std::ptr::copy_nonoverlapping(tlab.bytes.as_ptr(), ab.contents().as_ptr() as *mut u8, tlab.bytes.len()) };
 
@@ -227,3 +231,6 @@ mod grid;
 #[cfg(target_os = "macos")]
 #[path = "gpu_mesh/cache.rs"]
 mod cache;
+
+#[path = "gpu_mesh/bindings.rs"]
+mod bindings;
