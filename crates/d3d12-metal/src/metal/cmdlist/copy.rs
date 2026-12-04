@@ -2084,7 +2084,7 @@ mod tests {
     }
 
     /// Regression test for tight `GetCopyableFootprints` BC uploads/readbacks (unpadded last row),
-    /// `fp.format == 0` block-size fallback, `Type1D` copies, and typeless BC format views
+    /// `fp.format == 0` block-size fallback, D3D 1D copies, and typeless BC format views
     /// (`BC4_TYPELESS -> BC4_SNORM`, `BC5_TYPELESS -> BC5_SNORM`, `BC6H_TYPELESS -> BC6H_SF16`,
     /// `BC7_TYPELESS -> BC7_UNORM_SRGB`) under `MTL_DEBUG_LAYER=1`.
     #[test]
@@ -2218,7 +2218,7 @@ mod tests {
             );
         }
 
-        // 3) `Type1D` tight `GetCopyableFootprints` copy round-trip under `MTL_DEBUG_LAYER=1`.
+        // 3) D3D 1D tight copy round-trip through one-row Metal storage.
         let mut hp_def = HeapProperties::default();
         hp_def.Type = heap_type::DEFAULT;
         let tex1d = Resource::new_committed(
@@ -2265,7 +2265,7 @@ mod tests {
         alloc.reset();
         unsafe {
             let got1d = std::slice::from_raw_parts(rb1d.cpu_ptr().unwrap() as *const u8, total1d as usize);
-            assert_eq!(got1d, exp1d.as_slice(), "Type1D tight CopyTextureRegion mismatch");
+            assert_eq!(got1d, exp1d.as_slice(), "D3D 1D tight CopyTextureRegion mismatch");
         }
     }
 }

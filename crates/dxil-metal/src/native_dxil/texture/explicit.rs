@@ -12,19 +12,17 @@ pub(super) fn verify(
 ) -> Result<()> {
     use Ty::Handle as H;
     let a = &i.args;
-    let compare = op == 65;
+    let (family, len) = match op {
+        63 => ("sampleGrad.f32", 16),
+        64 => ("sampleCmp.f32", 11),
+        65 => ("sampleCmpLevelZero.f32", 10),
+        _ => return Err(invalid("unexpected gradient or comparison opcode")),
+    };
+    let compare = op != 63;
     let prefix = [H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT];
     let mut params = [FLOAT; 16];
     params[..prefix.len()].copy_from_slice(&prefix);
-    signature(
-        if compare {
-            "sampleCmpLevelZero.f32"
-        } else {
-            "sampleGrad.f32"
-        },
-        Ty::Resource(Scalar::F32),
-        &params[..if compare { 10 } else { 16 }],
-    )?;
+    signature(family, Ty::Resource(Scalar::F32), &params[..len])?;
     let handle = |id: Id| {
         plan.handles
             .get(&id)
@@ -37,23 +35,14 @@ pub(super) fn verify(
     if r.class != Class::Srv || smp.kind != Kind::Sampler || smp.comparison != compare {
         return Err(invalid("sample requires an SRV and matching sampler type"));
     }
-    let line_gradient = !compare
+    let normalized_line = !compare
         && matches!(
             r.kind,
-            Kind::Texture1d {
-                component: 9 | 13 | 14
-            } | Kind::Texture1dArray {
-                component: 9 | 13 | 14
-            }
+            Kind::Texture1d { component: 13 | 14 } | Kind::Texture1dArray { component: 13 | 14 }
         );
-    if !line_gradient
-        && !matches!(
-            r.kind,
-            Kind::Texture2d { component: 9 } | Kind::Texture2dArray { component: 9 }
-        )
-    {
+    if !r.kind.supports_depth() && !normalized_line {
         return Err(unsupported(
-            "explicit gradients require supported 1D or 2D float views, depth comparisons require 2D float views",
+            "explicit gradients and depth comparisons require supported 1D or 2D float views",
         ));
     }
     let dim = shape(r.kind)?;
@@ -61,6 +50,11 @@ pub(super) fn verify(
     dim.offsets(ir, &a[6..9])?;
     if compare {
         ir.defined(a[9])?;
+        // The shared derivative verifier checks both selections after
+        // all handles are known, as for ordinary implicit samples.
+        if op == 64 && !ir.undef(a[10]) {
+            return Err(unsupported("SampleCmp with per-sample LOD clamp"));
+        }
         plan.access[n].comparison = true;
     } else {
         // The array coordinate has no derivative. A per-sample clamp can
@@ -126,15 +120,17 @@ pub(in crate::native_dxil) fn check_sampling(
             i.args
                 .get(j)
                 .and_then(|id| plan.handles.get(id))
-                .is_some_and(|&n| plan.access[n].comparison)
+                .map(|&n| &plan.access[n])
+                .filter(|r| r.comparison)
         };
-        if lookup(0) {
-            if !matches!(op, 62 | 63 | 65 | 66) {
+        if let Some(r) = lookup(0) {
+            let implicit = matches!(op, 60 | 61 | 64) && shape(r.kind)?.axes == 1;
+            if !implicit && !matches!(op, 62 | 63 | 65 | 66) {
                 return Err(unsupported("operation on a comparison depth view").at(i.loc));
             }
             scalar[i.result.ok_or_else(|| invalid("missing depth result"))?] = true;
         }
-        if !matches!(op, 65..=67) && lookup(1) {
+        if !matches!(op, 64..=67) && lookup(1).is_some() {
             return Err(invalid("comparison sampler used by ordinary sample").at(i.loc));
         }
     }
@@ -149,10 +145,13 @@ pub(in crate::native_dxil) fn check_sampling(
 }
 
 pub(super) fn depth_descriptor(r: &ResourceAccess) -> Result<String> {
-    let ty = match r.kind {
-        Kind::Texture2d { component: 9 } => "depth2d",
-        Kind::Texture2dArray { component: 9 } => "depth2d_array",
-        _ => return Err(unsupported("comparison view dimension or type")),
+    if !r.kind.supports_depth() {
+        return Err(unsupported("comparison view dimension or type"));
+    }
+    let ty = if shape(r.kind)?.array {
+        "depth2d_array"
+    } else {
+        "depth2d"
     };
     table(r, &format!("PFTexture<{ty}<float, access::sample>>"))
 }
@@ -173,13 +172,14 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let offsets = dim.offsets(ir, &a[6..9])?;
     let offset = dim.sample_offset(&offsets);
     let id = i.result.unwrap();
-    if op == 65 {
-        // D3D sample_c_lz starts at level zero, then applies sampler bias
-        // and clamps. The runtime stores bias separately from Metal state.
+    if matches!(op, 64 | 65) {
+        // Apply the separate sampler bias to the implicit LOD, or to
+        // level zero for sample_c_lz. Metal applies the sampler clamps.
+        let lod = if op == 64 { "bias(lod)" } else { "level(lod)" };
         writeln!(s, "      float lod = as_type<float>(uint(smp.meta));").unwrap();
         writeln!(
             s,
-            "      v{id}.x = t.tex.sample_compare(smp.state, {coords}, {}, level(lod), {offset});",
+            "      v{id}.x = t.tex.sample_compare(smp.state, {coords}, {}, {lod}, {offset});",
             v(9)?
         )
         .unwrap();

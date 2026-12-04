@@ -18,7 +18,8 @@ pub(super) fn check(r: &ResourceAccess, op: Operation) -> Result<usize> {
         ));
     }
     match r.kind {
-        Kind::Texture2d { .. } => Ok(2),
+        Kind::Texture1d { .. } => Ok(1),
+        Kind::Texture1dArray { .. } | Kind::Texture2d { .. } => Ok(2),
         Kind::Texture2dArray { .. } | Kind::Texture3d { .. } => Ok(3),
         kind => Err(unsupported(format!("atomic texture dimension {kind:?}"))),
     }
@@ -33,7 +34,9 @@ impl ResourceAccess {
     /// The caller must do this for every possible slot at submission, keep
     /// the view resident and stable through completion and exclude overlapping
     /// accesses through other texture views. The bound mip, slices and full
-    /// depth must match the D3D view. Null uses check_descriptor.
+    /// depth must match the D3D view. Check the logical dimension separately
+    /// since a one-row Metal view can represent either D3D 1D or D3D 2D.
+    /// Null uses check_descriptor.
     pub fn check_atomic_texture(
         &self,
         slot: &crate::runtime::DescriptorTableEntry,
@@ -50,6 +53,8 @@ impl ResourceAccess {
             _ => MTLPixelFormat::R32Uint,
         };
         let shape = match self.kind {
+            Kind::Texture1d { .. } if view.height() == 1 => MTLTextureType::Type2D,
+            Kind::Texture1dArray { .. } if view.height() == 1 => MTLTextureType::Type2DArray,
             Kind::Texture2d { .. } => MTLTextureType::Type2D,
             Kind::Texture2dArray { .. } => MTLTextureType::Type2DArray,
             Kind::Texture3d { .. } => MTLTextureType::Type3D,
@@ -86,18 +91,17 @@ impl ResourceAccess {
 fn begin(s: &mut String, ir: &Shader, r: &ResourceAccess, coords: &[Id]) -> Result<&'static str> {
     let slot = descriptor(r)?;
     let x = value(ir, coords[0])?;
-    let y = value(ir, coords[1])?;
-    let (z, bound, args) = match r.kind {
-        Kind::Texture2d { .. } => ("0u".into(), "", "pos.xy"),
-        Kind::Texture2dArray { .. } => (
-            value(ir, coords[2])?,
-            " && pos.z < t.tex.get_array_size()",
-            "pos.xy, pos.z",
-        ),
+    let array = (" && pos.z < t.tex.get_array_size()", "pos.xy, pos.z");
+    let single = ("", "pos.xy");
+    let (y, z, (bound, args)) = match r.kind {
+        Kind::Texture1d { .. } => ("0u".into(), "0u".into(), single),
+        Kind::Texture1dArray { .. } => ("0u".into(), value(ir, coords[1])?, array),
+        Kind::Texture2d { .. } => (value(ir, coords[1])?, "0u".into(), single),
+        Kind::Texture2dArray { .. } => (value(ir, coords[1])?, value(ir, coords[2])?, array),
         Kind::Texture3d { .. } => (
+            value(ir, coords[1])?,
             value(ir, coords[2])?,
-            " && pos.z < t.tex.get_depth()",
-            "pos",
+            (" && pos.z < t.tex.get_depth()", "pos"),
         ),
         _ => return Err(unsupported("atomic texture dimension")),
     };

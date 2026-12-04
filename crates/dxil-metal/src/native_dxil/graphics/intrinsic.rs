@@ -5,7 +5,7 @@ use super::{Component, Field, Interface, Semantic};
 use std::{collections::VecDeque, fmt::Write};
 
 pub(in crate::native_dxil) fn handles(op: u32) -> bool {
-    matches!(op, 4 | 5 | 60 | 61 | 82..=86 | 90 | 91 | 256 | 257)
+    matches!(op, 4 | 5 | 60 | 61 | 64 | 82..=86 | 90 | 91 | 256 | 257)
 }
 
 impl Interface {
@@ -170,7 +170,7 @@ pub(in crate::native_dxil) fn check(
                 ir.defined(a[3])?;
             }
         }
-        60 | 61 => return texture::verify(ir, plan, i, op, signature),
+        60 | 61 | 64 => return texture::verify(ir, plan, i, op, signature),
         82 => {
             signature("discard", Ty::Void, &[BOOL])?;
             ir.defined(a[0])?;
@@ -223,7 +223,7 @@ pub(in crate::native_dxil) fn instruction(
             writeln!(s, "pf_out.{} = {rhs};", f.lane(col, g.output_width(f))).unwrap();
             return Ok(());
         }
-        60 | 61 => return texture::emit(s, ir, plan, i, op),
+        60 | 61 | 64 => return texture::emit(s, ir, plan, i, op),
         82 => {
             writeln!(s, "if ({}) discard_fragment();", v(0)?).unwrap();
             return Ok(());

@@ -267,8 +267,8 @@ fn texture_entry(id: Option<u64>, min_lod: f32) -> Result<Entry, String> {
 }
 
 /// Resolve an explicit D3D view against the allocation. A one-row D3D 2D
-/// resource is still a different dimension. Never ask Metal to reinterpret
-/// a native 1D allocation as 2D or to create an out-of-range array view.
+/// resource is still a different dimension. Both shader producers require
+/// a 2D Metal view for a D3D 1D resource.
 pub(super) fn texture_view_shape(
     r: &Resource,
     ty: MTLTextureType,
@@ -291,11 +291,11 @@ pub(super) fn texture_view_shape(
     if !fits(mips, r.desc.mip_levels()) || !fits(slices, count) || (ty == T::Type1D && count != 1) {
         return Err("invalid 1D mip or slice range".into());
     }
-    match r.texture().ok_or("missing 1D backing")?.textureType() {
-        T::Type1D | T::Type1DArray => Ok((ty, slices)),
-        T::Type2D | T::Type2DArray => Ok((if ty == T::Type1D { T::Type2D } else { T::Type2DArray }, slices)),
-        _ => Err("incompatible 1D backing".into()),
+    let t = r.texture().ok_or("missing 1D backing")?;
+    if t.height() != 1 || !matches!(t.textureType(), T::Type2D | T::Type2DArray) {
+        return Err("1D view requires height-one Metal 2D storage".into());
     }
+    Ok((if ty == T::Type1D { T::Type2D } else { T::Type2DArray }, slices))
 }
 
 /// Compute a validated raw or structured buffer view `(byte_offset, metadata_size)` inside

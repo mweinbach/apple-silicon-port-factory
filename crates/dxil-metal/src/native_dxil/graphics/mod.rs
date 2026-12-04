@@ -103,7 +103,7 @@ pub(super) fn derivative(i: &Inst) -> bool {
     matches!(
         i.op,
         Op::Dx {
-            opcode: 60 | 61 | 83..=86,
+            opcode: 60 | 61 | 64 | 83..=86,
             ..
         }
     )

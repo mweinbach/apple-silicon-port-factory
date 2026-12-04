@@ -201,8 +201,11 @@ pub(super) fn verify(
     let r = &plan.access[n];
     let srv = r.class == Class::Srv;
     match op {
-        63 | 65 => return explicit::verify(ir, plan, i, op, signature),
-        // Graphics validates the stage before forwarding implicit-LOD 60/61.
+        // Graphics validates the stage before forwarding implicit LOD (60, 61, 64).
+        64 if !matches!(r.kind, Kind::Texture1d { .. } | Kind::Texture1dArray { .. }) => {
+            return Err(unsupported("implicit SampleCmp outside 1D textures"));
+        }
+        63..=65 => return explicit::verify(ir, plan, i, op, signature),
         60..=62 | 73 => {
             let s = shape(r.kind)?;
             let scalar = component(r.kind)?.0;
@@ -410,7 +413,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     }
     writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
-        63 | 65 => explicit::emit(s, ir, plan, i, op)?,
+        63..=65 => explicit::emit(s, ir, plan, i, op)?,
         60..=62 | 73 => {
             writeln!(
                 s,
