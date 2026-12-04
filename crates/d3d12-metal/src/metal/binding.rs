@@ -252,6 +252,16 @@ impl UploadRing {
         self.recycle_excess_chunks();
     }
 
+    /// Predicated direct commands synthesize their indirect arguments in
+    /// this list's upload ring. These addresses have no D3D Resource owner.
+    pub(super) fn contains_upload(&self, va: u64, bytes: u64) -> bool {
+        self.chunks.iter().take(self.cur + 1).enumerate().any(|(i, chunk)| {
+            let used = if i == self.cur { self.off } else { chunk.cap };
+            va.checked_sub(chunk.gpu_va).and_then(|off| off.checked_add(bytes))
+                .is_some_and(|end| end <= used as u64)
+        })
+    }
+
     /// Copy `bytes` in; returns their GPU address.
     #[inline]
     pub fn upload(&mut self, bytes: &[u8], align: usize) -> Result<u64, String> {

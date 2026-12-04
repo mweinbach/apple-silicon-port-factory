@@ -1261,14 +1261,10 @@ impl CommandList {
         stats::add(&stats::c::ei_max_count, max_count as u64);
         // Validate the work state before encoding anything.
         if matches!(l.work, Work::Draw | Work::DrawIndexed) {
-            if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())) {
-                return Err("native geometry ExecuteIndirect draws are unsupported".into());
-            }
             self.validate_native_draw(
                 l.work == Work::DrawIndexed,
                 !l.vb_offsets.is_empty() || l.ib_offset.is_some(),
             )?;
-            self.record_native_graphics(&l.patches)?;
         }
         let index = if l.work == Work::DrawIndexed && l.ib_offset.is_none() {
             let (addr, size, fmt) =
@@ -1282,14 +1278,14 @@ impl CommandList {
         } else {
             None
         };
-        let mut native_compute = false;
-        if compute {
-            let p = self.compute_pso.as_ref().ok_or("ExecuteIndirect dispatch without a compute PSO")?;
-            native_compute = p.shader.producer.is_native();
-            if native_compute {
-                let p = p.clone();
-                self.record_native_bindings(true, &p.rs, [p.shader.as_ref()], &l.patches)?;
-            }
+        if compute && self.compute_pso.is_none() {
+            return Err("ExecuteIndirect dispatch without a compute PSO".into());
+        }
+        let native_compute = self.record_native_indirect(l, max_count, args, count)?;
+        if matches!(l.work, Work::Draw | Work::DrawIndexed) && self.gfx.pso.as_ref().is_some_and(|p| {
+            p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
+        }) {
+            return self.execute_indirect_geometry(l, max_count, args, count);
         }
         let mesh = l.work == Work::DispatchMesh;
         if mesh && self.gfx.mesh.is_none() {

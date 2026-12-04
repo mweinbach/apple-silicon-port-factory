@@ -21,6 +21,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod ray;
+
 struct Capture(PathBuf);
 
 impl Capture {

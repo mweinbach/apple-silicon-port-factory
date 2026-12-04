@@ -165,6 +165,25 @@ impl ResourceAccess {
             })
     }
 
+    pub(super) fn single(r: &Resource, binding: Binding, flags: u32) -> Self {
+        Self {
+            class: r.class,
+            space: r.space,
+            register: r.register,
+            kind: r.kind,
+            binding,
+            count: Some(1),
+            index_value: None,
+            nonuniform: false,
+            flags,
+            read: false,
+            write: false,
+            atomic: false,
+            sampled: false,
+            texel_load: false,
+        }
+    }
+
     /// Resolve candidate slots relative to the final table pointer (or heap
     /// base for direct access). The caller supplies the remaining physical
     /// extent, validates every possible view and keeps it resident. This does
@@ -339,20 +358,8 @@ impl Plan {
                     name: if table { String::new() } else { r.name.clone() },
                 });
             plan.access.push(ResourceAccess {
-                class: r.class,
-                space: r.space,
-                register: r.register,
-                kind: r.kind,
-                binding,
                 count,
-                index_value: None,
-                nonuniform: false,
-                flags,
-                read: false,
-                write: false,
-                atomic: false,
-                sampled: false,
-                texel_load: false,
+                ..ResourceAccess::single(r, binding, flags)
             });
         }
         Ok(plan)
@@ -367,6 +374,25 @@ fn resolve(
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid("local signature as global root"));
     }
+    let found = candidates(r, rs, visibility)?;
+    match found[..] {
+        [b] => Ok(b),
+        _ => Err(invalid(format!(
+            "{} visible bindings for {:?} register {} space {}",
+            found.len(),
+            r.class,
+            r.register,
+            r.space
+        ))),
+    }
+}
+
+/// Ray exports resolve against both the global root and the record's local root.
+pub(super) fn candidates(
+    r: &Resource,
+    rs: &RootSignature,
+    visibility: u32,
+) -> Result<Vec<(Binding, u32, Option<u32>)>> {
     // D3D12 reserves bits 6 and 7 for stream output and local signatures.
     // Compute sees only ALL (0), which has no deny bit.
     let deny = match visibility {
@@ -492,14 +518,5 @@ fn resolve(
             }
         }
     }
-    match found[..] {
-        [b] => Ok(b),
-        _ => Err(invalid(format!(
-            "{} visible bindings for {:?} register {} space {}",
-            found.len(),
-            r.class,
-            r.register,
-            r.space
-        ))),
-    }
+    Ok(found)
 }

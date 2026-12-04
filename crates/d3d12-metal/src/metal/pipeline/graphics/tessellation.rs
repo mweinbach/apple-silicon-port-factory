@@ -4,7 +4,7 @@
 use super::*;
 use dxil_metal::{
     native_dxil::{self, geometry::VertexFetch, tessellation as tess},
-    CompileRequest, CompilerPolicy,
+    CompileRequest, LinkedStages, StageVariants,
 };
 
 /// Portable expectations for the whole linked group, including absent stages.
@@ -126,6 +126,34 @@ impl<'a> TessellationRequests<'a> {
             ps_opts: pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask),
         }
     }
+    /// Use the same ordered stages for capture, build, and cache-only lookup.
+    pub fn variants<'b>(&'b self, native: &'b Self) -> LinkedStages<StageVariants<'b>> {
+        LinkedStages {
+            vertex: StageVariants {
+                reference: self.vertex(),
+                native_options: &native.vs_opts,
+            },
+            tessellation: Some((
+                StageVariants {
+                    reference: self.hull(),
+                    native_options: &native.hs_opts,
+                },
+                StageVariants {
+                    reference: self.domain(),
+                    native_options: &native.ds_opts,
+                },
+            )),
+            geometry: self.geometry().map(|reference| StageVariants {
+                reference,
+                native_options: &native.gs_opts,
+            }),
+            pixel: self.fragment().map(|reference| StageVariants {
+                reference,
+                native_options: &native.ps_opts,
+            }),
+        }
+    }
+
     pub fn vertex(&self) -> CompileRequest<'_> {
         CompileRequest::new(self.vs, Some(self.rs), &self.vs_opts).stage(ShaderStage::Vertex)
     }
@@ -163,32 +191,23 @@ impl Prepared {
         ds_dxil: &[u8],
         gs_dxil: Option<&[u8]>,
         blend: &BlendState,
+        recipe: u128,
         coverage: bool,
     ) -> Result<Self, String> {
         let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        let contract = (sp.policy() == CompilerPolicy::Native)
-            .then(|| preflight_native_tessellation(d, hs_dxil, ds_dxil, gs_dxil))
-            .transpose()
+        let requests = TessellationRequests::new(d, hs_dxil, ds_dxil, gs_dxil, rs, blend, false);
+        let native = TessellationRequests::new(d, hs_dxil, ds_dxil, gs_dxil, rs, blend, true);
+        let (stages, contract) = sp
+            .compile_emulated_graphics(recipe, &requests.variants(&native), || {
+                preflight_native_tessellation(d, hs_dxil, ds_dxil, gs_dxil).map_err(Into::into)
+            })
             .map_err(|e| e.to_string())?;
-        let requests =
-            TessellationRequests::new(d, hs_dxil, ds_dxil, gs_dxil, rs, blend, contract.is_some());
-        let compile = |req: CompileRequest<'_>| {
-            let stage = req
-                .expected_stage
-                .expect("tessellation requests always specify their stage");
-            let shader = sp
-                .compile(&req)
-                .map_err(|e| format!("tessellation {stage:?}: {e}"))?;
-            if contract.is_none() {
-                require_msc_link_stage(&shader, stage)?;
-            }
-            Ok::<_, String>(shader)
-        };
-        let vs = compile(requests.vertex())?;
-        let hs = compile(requests.hull())?;
-        let ds = compile(requests.domain())?;
-        let gs = requests.geometry().map(compile).transpose()?;
-        let ps = requests.fragment().map(compile).transpose()?;
+        let vs = stages.vertex;
+        let (hs, ds) = stages
+            .tessellation
+            .expect("hull and domain requests supplied");
+        let gs = stages.geometry;
+        let ps = stages.pixel;
 
         let StageInfo::Vertex {
             needs_draw_params,

@@ -27,6 +27,108 @@ def unwrap(doc):
     return doc
 
 
+def joined_window(doc):
+    """A factory recipe join, when supplied, must describe this same window."""
+    if "pso_join" not in doc:
+        return None
+    join = obj(doc["pso_join"])
+    require(
+        integer(join["schema_version"], "join version") == 1
+        and join["scope"] == "window"
+        and join["frame"] is None,
+        "need a complete v1 recipe join",
+    )
+    for field in ("target", "window", "limiter"):
+        require(canonical(join[field]) == canonical(doc[field]), f"joined {field} disagrees with report")
+    require(
+        join["timing_resolution"] == (doc.get("gpu_passes") or {}).get("timing_resolution"),
+        "joined timing resolution disagrees with report",
+    )
+    return {
+        "scene": name(join["scene"], "joined scene"),
+        "manifest": hex_id(join["manifest"]["content_digest"]),
+    }
+
+
+def policy_key(manifest, raw):
+    # The factory recognizes either case. Detect even a conflicting secondary
+    # spelling, while requiring the actual timed key to be the writer's lowercase.
+    return manifest["aliases"].get(raw.lower()) if isinstance(raw, str) else None
+
+
+def check_join(doc, header, manifest, observed, scene):
+    """Use the optional join to veto contradictions. Timings still come from the raw rollup."""
+    if header is None:
+        return
+    require(header["scene"] == scene, "joined scene differs from plan")
+    require(header["manifest"] == manifest["manifest"], "joined manifest differs from plan")
+    summary = doc["pso_join"]["manifest"]
+    require(
+        integer(summary["unique_recipes"], "joined unique recipes") == manifest["records"]
+        and integer(summary["verified_blobs"], "joined verified blobs") == manifest["verified_blobs"]
+        and summary["ambiguous_keys"] == [],
+        "joined manifest counts or identities disagree with inventory",
+    )
+    seen = set()
+    for row in items(doc["pso_join"]["rows"], "joined rows"):
+        require(isinstance(row["conflicting_keys"], list), "invalid joined contributor conflicts")
+        for conflict in row["conflicting_keys"]:
+            require(
+                policy_key(manifest, obj(conflict).get("portable_recipe_key")) not in observed,
+                "conflicting contributor identity for selected recipe in join",
+            )
+        key = policy_key(manifest, row["portable_recipe_key"])
+        if key not in observed:
+            continue
+        with where(f"joined recipe {key}"):
+            require(key not in seen, "multiple joined variants")
+            seen.add(key)
+            require(not row["conflicting_keys"], "conflicting contributor definitions on selected row")
+            require(
+                row["scene"] == scene
+                and row["frame"] is None
+                and row["match_status"] == "matched"
+                and row["device_key_known"] is True
+                and row["timing_source"] == "by_contributor"
+                and row["rollup_problem"] is None,
+                "need a matched full-window contributor",
+            )
+            spec, receipt = manifest["recipes"][key], observed[key]
+            stages = {s: h for s, h in obj(row["compiled_stages"]).items() if h is not None}
+            original = obj(row["original"])
+            kinds = ("graphics", "graphics_icb") if spec["kind"] == "graphics" else ("compute",)
+            require(
+                row["portable_recipe_key"] == receipt["key"]["portable_recipe_key"]
+                and row["pso_kind"] == spec["kind"]
+                and original["kind"] in kinds
+                and original["root_signature_hash"] == spec["root"]
+                and original["stage_hashes"] == spec["inputs"]
+                and all(
+                    canonical(row[field]) == canonical([receipt["contrib_id"]])
+                    for field in ("contributor_ids", "rollup_contributor_ids")
+                )
+                and row["device_key"] == receipt["device_key"]
+                and stages == receipt["stages"]
+                and canonical(row["variant"]) == receipt["variant"],
+                "joined identity disagrees",
+            )
+            for field, metric in (
+                ("exclusive_excl_ms", "solo_ms"),
+                ("exclusive_dur_ms", "duration_ms"),
+                ("mixed_encoder_dur_ms", "mixed_bound_ms"),
+            ):
+                require(number(row[field], field) == receipt[metric], f"joined {field} disagrees with rollup")
+            for field, scope in (
+                ("dispatches_per_frame", "total"),
+                ("exclusive_dispatches_per_frame", "exclusive"),
+            ):
+                require(
+                    number(row[field], field) == receipt["work"][f"{scope}_dispatches_per_frame"],
+                    f"joined {field} disagrees with rollup",
+                )
+    require(seen == set(observed), "selected recipe missing from join")
+
+
 def check_distribution(source, values):
     # Match frame_breakdown::compute_dist, including Rust's positive half-up
     # index. Both frame samples and summary fields are rounded to four decimals.
@@ -148,6 +250,7 @@ def summarize(doc):
         issues.append("missing mixed encoder bound")
     return {
         "target": target,
+        "join": joined_window(doc),
         "first": first,
         "frames": count,
         "sync": sorted(sync),
@@ -163,11 +266,16 @@ def summarize(doc):
 
 def check_samples(doc, manifest, observed):
     """Partial tables can contradict a rollup, but cannot establish coverage."""
+    # IDs are local to this report. A conflicting definition can have a
+    # completely different portable key, including an unselected one.
+    ids = {row["contrib_id"]: key for key, row in observed.items()}
+    require(len(ids) == len(observed), "selected recipes share a contributor ID")
 
-    def check(contributors, queue=None):
+    def check(contributors, queue=None, field="key"):
         for c in contributors:
-            k = c["key"]
-            key = manifest["aliases"].get(k["portable_recipe_key"])
+            k = c[field]
+            cid = c.get("contrib_id")
+            key = ids.get(cid) or policy_key(manifest, obj(k or {}).get("portable_recipe_key"))
             if key not in observed:
                 continue
             row = observed[key]
@@ -175,19 +283,18 @@ def check_samples(doc, manifest, observed):
                 queue is None or integer(queue, "queue") == 0,
                 f"selected work outside the metered Direct queue for {key}",
             )
-            stages = {s: h for s, h in obj(k["stages"]).items() if h is not None}
             require(
-                k["pso_kind"] == manifest["recipes"][key]["kind"]
-                and k["device_key"] == row["device_key"]
-                and stages == row["stages"]
-                and canonical(k["variant"]) == row["variant"],
-                f"sample reveals an additional or inconsistent variant for {key}",
+                integer(cid, "contrib_id", 1) == row["contrib_id"] and canonical(k) == canonical(row["key"]),
+                f"additional contributor or inconsistent variant for {key}",
             )
 
+    check(doc["gpu_passes"]["by_contributor"])
+    check((doc.get("pipeline_lifecycle") or {}).get("events", []), field="contributor")
     for table in ("top_shaders", "top_passes"):
         for item in doc["gpu_passes"].get(table, []):
             check(item["contributors"])
     for frame in doc.get("correlated_frames", []):
+        check(frame.get("pipeline_events", []), field="contributor")
         for submit in frame["gpu_submits"]:
             for encoder in submit["encoders"]:
                 check(encoder["contributors"], integer(submit["queue"], "queue"))
@@ -230,10 +337,11 @@ def attribute(report, manifest, keys):
     for row in items(report["contributors"], "contributors"):
         k = obj(row["key"])
         raw = k["portable_recipe_key"]
-        key = manifest["aliases"].get(raw)
+        key = policy_key(manifest, raw)
         if key not in keys:
             continue
         with where(f"recipe {key}"):
+            hex_id(raw)
             require(key not in observed, "multiple contributors or device variants")
             spec = manifest["recipes"][key]
             require(k["pso_kind"] == spec["kind"], "recipe kind mismatch")
@@ -259,9 +367,12 @@ def attribute(report, manifest, keys):
                     "inconsistent work counts",
                 )
             observed[key] = {
+                "key": k,
+                "contrib_id": integer(row["contrib_id"], "contrib_id", 1),
                 "device_key": hex_id(k["device_key"]),
                 "stages": stages,
                 "variant": variant,
+                "threadgroup": k["variant"]["threadgroup"],
                 "work": work,
                 "solo_ms": exclusive,
                 "duration_ms": duration,
@@ -282,3 +393,33 @@ def attribute(report, manifest, keys):
         "selected non-overlap time exceeds the whole window's encoder busy time",
     )
     return observed
+
+
+def checked_attribution(doc, report, manifest, keys, scene):
+    rows = attribute(report, manifest, keys)
+    check_samples(doc, manifest, rows)
+    check_join(doc, report["join"], manifest, rows, scene)
+    return rows
+
+
+def inspect_contributors(doc, report, manifest):
+    """Explain missing attribution before a study. No independent speed decisions."""
+    join = report["join"]
+    if join is not None:
+        require(join["manifest"] == manifest["manifest"], "joined manifest differs from inventory")
+    report["manifest"] = manifest["manifest"]
+    issues = {}
+    for row in report["contributors"]:
+        raw = row["key"]["portable_recipe_key"]
+        key = row["policy_key"] = policy_key(manifest, raw)
+        excluded = row["excluded_kind"] = manifest["excluded"].get(raw)
+        if key is None:
+            row["attribution_error"] = f"excluded {excluded}" if excluded else "no matching recipe"
+            continue
+        if key not in issues:
+            try:
+                checked_attribution(doc, report, manifest, [key], join["scene"] if join else None)
+                issues[key] = None
+            except (ValueError, KeyError, TypeError, OverflowError) as error:
+                issues[key] = str(error)
+        row["attribution_error"] = issues[key]

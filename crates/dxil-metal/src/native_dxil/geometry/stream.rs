@@ -43,6 +43,7 @@ pub(in crate::native_dxil) fn declare(
     for (i, f) in fields.iter().enumerate() {
         let dst = match f.semantic {
             Semantic::Position | Semantic::Varying => &mut vertex,
+            Semantic::PrimitiveId => &mut primitive,
             Semantic::Layer => {
                 rt = i as i32;
                 &mut primitive
@@ -53,7 +54,11 @@ pub(in crate::native_dxil) fn declare(
             }
             _ => return Err(unsupported(format!("geometry raster output {}", f.name))),
         };
-        dst.push_str(&f.declaration(false)?);
+        if f.semantic == Semantic::PrimitiveId {
+            writeln!(dst, "  uint {} [[primitive_id]];", f.member()).unwrap();
+        } else {
+            dst.push_str(&f.declaration(false)?);
+        }
         outputs.push(VertexAttribute {
             name: format!("{}{}", f.name, f.index),
             attribute_index: f.register as u8,
@@ -79,7 +84,10 @@ inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread con
         s.push_str("    v.size = 1.0f;\n");
     }
     for f in fields {
-        let dst = if matches!(f.semantic, Semantic::Layer | Semantic::Viewport) {
+        let dst = if matches!(
+            f.semantic,
+            Semantic::Layer | Semantic::Viewport | Semantic::PrimitiveId
+        ) {
             "stream.history[index % 3u]"
         } else {
             "v"

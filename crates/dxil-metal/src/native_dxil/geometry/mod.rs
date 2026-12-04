@@ -22,8 +22,7 @@ pub(crate) use legacy::legacy;
 mod stream;
 
 use super::{
-    emit, graphics::Semantic, invalid, ir::*, metadata::Metadata, unsupported, Result,
-    Translation,
+    emit, graphics::Semantic, invalid, ir::*, metadata::Metadata, unsupported, Result, Translation,
 };
 use crate::{CompileRequest, ShaderReflection, ShaderStage, Tristate};
 use std::fmt::Write;
@@ -34,7 +33,7 @@ pub const PAYLOAD_BYTES: u32 = 6 * 512 + 16;
 
 /// Native object and mesh stage names used by the renderer. Explicit names
 /// keep these requests distinct from historical MSC stage requests.
-pub const OBJECT_ENTRY: &str = "pf_geometry_object_v2";
+pub const OBJECT_ENTRY: &str = "pf_geometry_object_v3";
 pub const MESH_ENTRY: &str = "pf_geometry_mesh";
 
 /// The optional assembly pass scans this many indices at a time in object.metal.
@@ -263,6 +262,20 @@ pub(super) fn translate(
     }
     // Vertex pulling can run a shared strip vertex again. Neither stage may
     // depend on a particular SIMD grouping or change memory observed by it.
+    if plan.memory.group_sync || plan.access.iter().any(|a| a.atomic) {
+        return Err(unsupported(
+            "group synchronization or atomic in a geometry pre-raster stage",
+        ));
+    }
+    if plan
+        .access
+        .iter()
+        .any(|a| matches!(a.binding, super::Binding::Heap { .. }))
+    {
+        return Err(unsupported(
+            "direct descriptor heap in a geometry pre-raster stage",
+        ));
+    }
     if ir
         .resources
         .iter()
@@ -279,8 +292,13 @@ pub(super) fn translate(
             .at(i.loc));
         }
     }
+    if !super::arrays::parameters(&plan).is_empty() {
+        return Err(unsupported("direct heaps in a geometry pre-raster stage"));
+    }
     if super::ray_query::has_scene(ir) {
-        return Err(unsupported("inline ray query in a geometry pre-raster stage"));
+        return Err(unsupported(
+            "inline ray query in a geometry pre-raster stage",
+        ));
     }
     let mut msl = format!(
         "#ifndef PF_DXIL_STAGE_COMMON\n#define PF_DXIL_STAGE_COMMON\n{}\n#endif\n{REGISTER_MSL}",
