@@ -19,15 +19,26 @@ fn valid_swizzle(swizzle: u32) -> bool {
 // A mapped hardware SRV carries its underlying format for out-of-range
 // channel defaults. BGRX and BGRA share a Metal format and have different
 // defaults. Never pick one by reverse lookup alone.
-fn mapped_metadata(pixel: MTLPixelFormat, origin: Option<ViewDesc>, size: u64, meta: u64) -> bool {
+fn tagged_metadata(
+    class: Class,
+    pixel: MTLPixelFormat,
+    origin: Option<ViewDesc>,
+    size: u64,
+    meta: u64,
+) -> bool {
     format::TABLE
         .iter()
         .filter(|f| {
             f.mtl == pixel && !matches!(origin, Some(ViewDesc::Explicit(words)) if words[0] != f.dxgi)
         })
-        .filter_map(|f| runtime::SwTypedFormat::from_dxgi(f.dxgi))
-        .any(|(fmt, _)| {
-            fmt != runtime::SwTypedFormat::Native && meta == runtime::buffer_metadata_mapped(size, fmt)
+        .any(|f| match class {
+            Class::Srv => runtime::SwTypedFormat::from_dxgi(f.dxgi).is_some_and(|(fmt, _)| {
+                fmt != runtime::SwTypedFormat::Native && meta == runtime::buffer_metadata_mapped(size, fmt)
+            }),
+            Class::Uav => {
+                matches!(f.dxgi, 42 | 43) && meta == runtime::buffer_metadata_word_uav(size, f.dxgi == 43)
+            }
+            _ => false,
         })
 }
 
@@ -132,12 +143,13 @@ impl Resources<'_> {
             return Ok(());
         }
         let ordinary = meta == runtime::buffer_metadata(size, element as u32, typed);
-        let mapped = || {
+        let tagged = || {
             typed
-                && slot.class == Class::Srv
-                && texture.is_some_and(|t| mapped_metadata(MTLPixelFormat(t.view.format), origin, size, meta))
+                && texture.is_some_and(|t| {
+                    tagged_metadata(slot.class, MTLPixelFormat(t.view.format), origin, size, meta)
+                })
         };
-        if (!ordinary && !mapped()) || texture.is_some() != (typed || counter) {
+        if (!ordinary && !tagged()) || texture.is_some() != (typed || counter) {
             return Err("inconsistent typed buffer or UAV counter metadata".into());
         }
         let Some(t) = texture else {
@@ -278,9 +290,25 @@ mod tests {
         let pixel = MTLPixelFormat::BGRA8Unorm;
         let origin = |dxgi| Some(ViewDesc::Explicit([dxgi, 1, 0x1681, 0, 0, 0, 2, 0, 0, 0]));
         let meta = runtime::buffer_metadata_mapped(8, runtime::SwTypedFormat::B8G8R8X8Unorm);
-        assert!(mapped_metadata(pixel, origin(88), 8, meta));
-        assert!(mapped_metadata(pixel, None, 8, meta));
-        assert!(!mapped_metadata(pixel, origin(87), 8, meta));
-        assert!(!mapped_metadata(MTLPixelFormat::R8Uint, origin(88), 8, meta));
+        assert!(tagged_metadata(Class::Srv, pixel, origin(88), 8, meta));
+        assert!(tagged_metadata(Class::Srv, pixel, None, 8, meta));
+        assert!(!tagged_metadata(Class::Srv, pixel, origin(87), 8, meta));
+        assert!(!tagged_metadata(Class::Srv, MTLPixelFormat::R8Uint, origin(88), 8, meta));
+        assert!(!tagged_metadata(Class::Uav, pixel, origin(88), 8, meta));
+    }
+
+    #[test]
+    fn word_uav_tag_requires_the_right_class_sign_format_and_extent() {
+        for (signed, pixel, dxgi) in
+            [(false, MTLPixelFormat::R32Uint, 42), (true, MTLPixelFormat::R32Sint, 43)]
+        {
+            let view = |fmt| Some(ViewDesc::Explicit([fmt, 1, 0, 0, 2, 0, 0, 0, 0, 0]));
+            let meta = runtime::buffer_metadata_word_uav(8, signed);
+            assert!(tagged_metadata(Class::Uav, pixel, view(dxgi), 8, meta));
+            assert!(!tagged_metadata(Class::Srv, pixel, view(dxgi), 8, meta));
+            assert!(!tagged_metadata(Class::Uav, pixel, view(dxgi ^ 1), 8, meta));
+            assert!(!tagged_metadata(Class::Uav, pixel, None, 16, meta));
+            assert!(!tagged_metadata(Class::Uav, MTLPixelFormat::R32Float, None, 8, meta));
+        }
     }
 }

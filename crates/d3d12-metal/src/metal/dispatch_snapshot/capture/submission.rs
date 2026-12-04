@@ -32,10 +32,10 @@ impl Pending {
     fn submit(&self) {
         let mut state = self.state.lock().unwrap();
         match std::mem::replace(&mut *state, State::Done) {
-            State::Recorded(s) if self.copies.still_live(self.recorder) => *state = State::Submitted(s),
-            State::Recorded(_) => {
-                self.recorder.complete(Err("captured resource released before submission".into()))
-            }
+            State::Recorded(s) => match self.copies.still_live(self.recorder) {
+                Ok(()) => *state = State::Submitted(s),
+                Err(e) => self.recorder.complete(Err(e)),
+            },
             State::Submitted(_) => self
                 .recorder
                 .complete(Err("recording resubmitted before the first readback completed".into())),

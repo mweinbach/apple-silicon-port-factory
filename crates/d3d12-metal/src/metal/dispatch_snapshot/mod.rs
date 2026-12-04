@@ -13,11 +13,11 @@ use super::m41::ComputeSchedulingOpts;
 pub use super::resource::{BufferViewKey, ViewKey};
 use crate::types::ResourceDesc;
 pub(super) use capture::resolve_sampler;
-pub use capture::wait_for_capture;
 pub(crate) use capture::{
     armed, begin, clear_recording, commit, forget_heap, forget_resource, note_indirect, record_descriptor,
     record_heap, record_pipeline, record_resource, record_variant, record_view,
 };
+pub use capture::{slots, wait_for_capture};
 use dxil_metal::{CompiledShader, FunctionConstant, ShaderStage, StageInfo};
 pub(super) use execute::registering_native_replay;
 pub use execute::{execute, execute_native, GpuInterval, Layout, TimedReplay};

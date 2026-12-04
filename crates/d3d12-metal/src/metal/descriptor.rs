@@ -268,6 +268,8 @@ impl DescriptorHeap {
             return Err("RTV/DSV heaps cannot be shader-visible".into());
         }
         let bytes = (count.max(1) as usize) * size as usize;
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::slots::init();
         let (storage, cpu_base, gpu_base, gpu_bytes) = if shader_visible {
             let d = super::device().ok_or("no device")?;
             let cache = if heap_cpu_cached() { MTLResourceOptions::CPUCacheModeDefaultCache } else { MTLResourceOptions::CPUCacheModeWriteCombined };
@@ -319,6 +321,10 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if matches!(self.kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
+            super::dispatch_snapshot::slots::forget_heap(self.cpu_base, self.count.max(1) as usize);
+        }
         #[cfg(target_os = "macos")]
         if self.shader_visible {
             super::dispatch_snapshot::forget_heap(self.gpu_base);

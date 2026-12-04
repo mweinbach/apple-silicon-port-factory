@@ -24,6 +24,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+pub mod slots;
 mod submission;
 pub(super) use submission::replay_feedback;
 pub(crate) use submission::{clear_recording, commit};
@@ -95,6 +96,7 @@ impl Recorder {
             log::Level::Info,
             format_args!("waiting for matching direct dispatch {index} -> {}", dest.display()),
         );
+        slots::set_tracking(true);
         Ok(Some(Self {
             dest,
             recipe,
@@ -106,10 +108,11 @@ impl Recorder {
         }))
     }
 
-    fn stop_tracking(&self) -> HashSet<usize> {
+    fn stop_tracking(&self) -> (HashSet<usize>, slots::Table) {
         let mut c = self.catalog.lock().unwrap();
         self.phase.store(STOP, Ordering::Relaxed);
-        std::mem::take(&mut c.released)
+        slots::set_tracking(false);
+        (std::mem::take(&mut c.released), std::mem::take(&mut c.slots))
     }
 
     fn complete(&self, result: Result<(), String>) {
@@ -165,6 +168,7 @@ struct Recipe {
 #[derive(Default)]
 struct Catalog {
     count: u64,
+    slots: slots::Table,
     pipelines: HashMap<u64, Recipe>,
     heaps: HashMap<u64, (u32, Retained<MtlBuffer>)>,
     resources: HashMap<usize, Allocation>,
@@ -249,6 +253,7 @@ impl From<BufferViewKey> for LiveView {
 }
 
 struct Allocation {
+    generation: u64,
     desc: ResourceDesc,
     backing: Backing,
     va: u64,
@@ -281,9 +286,12 @@ pub(crate) fn record_resource(r: &Resource, placed: Option<(usize, u64, u64)>) {
                 }),
             );
         }
+        let k = key(&r.backing);
+        let generation = c.slots.add(k);
         c.resources.insert(
-            key(&r.backing),
+            k,
             Allocation {
+                generation,
                 desc: r.desc,
                 backing: r.backing.clone(),
                 va: r.gpu_va,
@@ -301,6 +309,7 @@ pub(crate) fn forget_resource(r: &Resource) {
         return;
     }
     let mut c = recorder.catalog.lock().unwrap();
+    c.slots.remove(key(&r.backing));
     match recorder.phase.load(Ordering::Relaxed) {
         COLLECT => {
             c.resources.remove(&key(&r.backing));
@@ -397,9 +406,11 @@ struct Check {
     offset: usize,
     expected: Vec<u8>,
     label: String,
+    slot: Option<(usize, Option<slots::Tagged>)>,
 }
 
 struct Graph<'a> {
+    recorder: &'a Recorder,
     catalog: &'a Catalog,
     heaps: [u64; 2],
     ids: HashMap<usize, u32>,
@@ -470,11 +481,14 @@ impl Graph<'_> {
         // The retained shared heap owns this in-bounds, potentially unaligned entry.
         let entry =
             unsafe { b.contents().as_ptr().cast::<u8>().add(off).cast::<[u8; ENTRY]>().read_unaligned() };
+        let handle = b.contents().as_ptr() as usize + off;
+        let tag = self.recorder.catalog.lock().unwrap().slots.get(handle, entry, slot.class)?;
         self.checks.push(Check {
             buffer: b.clone(),
             offset: off,
             expected: entry.to_vec(),
             label: format!("{slot:?}"),
+            slot: Some((handle, tag)),
         });
         let va = word(&entry, 0);
         let tex = word(&entry, 8);
@@ -483,15 +497,18 @@ impl Graph<'_> {
             if tex != 0 {
                 return Err("unexpected sampler texture ID".into());
             }
-            Descriptor::Sampler(
-                views::sampler_words(va, metadata)
+            let words = match tag.map(|t| t.origin) {
+                Some(slots::Origin::Sampler(words)) => words,
+                None => views::sampler_words(va, metadata)
                     .ok_or("unidentified or ambiguous sampler state or bias")?,
-            )
+                _ => return Err("expected sampler description".into()),
+            };
+            Descriptor::Sampler(words)
         } else if va == 0 {
             let (resource, LiveView::Texture(view)) = self.view(tex)? else {
                 return Err("texture references buffer view".into());
             };
-            let origin = self.origin(resource, slot.class, entry);
+            let origin = self.origin(resource, slot.class, entry, tag)?;
             Descriptor::Texture { resource, view, metadata, origin }
         } else {
             let (resource, offset) = self.address(va)?;
@@ -503,21 +520,32 @@ impl Graph<'_> {
                 };
                 Some(BufferTexture { resource, view })
             };
-            let origin = self.origin(resource, slot.class, entry);
+            let origin = self.origin(resource, slot.class, entry, tag)?;
             Descriptor::Buffer { resource, offset, metadata, texture, origin }
         };
         Ok(Binding::Table { index, descriptor })
     }
 
-    fn origin(&self, resource: u32, class: DescriptorRangeType, entry: views::Entry) -> Option<ViewDesc> {
+    fn origin(
+        &self,
+        resource: u32,
+        class: DescriptorRangeType,
+        entry: views::Entry,
+        tag: Option<slots::Tagged>,
+    ) -> Result<Option<ViewDesc>, String> {
         if !matches!(class, DescriptorRangeType::Srv | DescriptorRangeType::Uav) {
-            return None;
+            return Ok(None);
         }
-        self.catalog.resources[&key(&self.backing[resource as usize])]
-            .origins
-            .get(&(class == DescriptorRangeType::Uav, entry))
-            .copied()
-            .flatten()
+        let allocation = &self.catalog.resources[&key(&self.backing[resource as usize])];
+        if let Some(slots::Origin::View { generation, desc, .. }) = tag.map(|t| t.origin) {
+            if generation != Some(allocation.generation) {
+                return Err("D3D view refers to a missing or replaced allocation".into());
+            }
+            return Ok(desc);
+        }
+        // Standalone Metal callers can write heaps directly. Only accept a
+        // unique creation description for that exact allocation and entry.
+        Ok(allocation.origins.get(&(class == DescriptorRangeType::Uav, entry)).copied().flatten())
     }
 }
 
@@ -544,9 +572,22 @@ unsafe impl Send for Copies {}
 unsafe impl Sync for Copies {}
 
 impl Copies {
-    fn still_live(&self, recorder: &Recorder) -> bool {
-        let released = recorder.stop_tracking();
-        self.images.iter().all(|i| !released.contains(&key(&i.backing)))
+    fn still_live(&self, recorder: &Recorder) -> Result<(), String> {
+        let (released, slots) = recorder.stop_tracking();
+        if self.images.iter().any(|i| released.contains(&key(&i.backing))) {
+            return Err("captured resource released before submission".into());
+        }
+        for check in &self.checks {
+            if let Some((handle, tag)) = check.slot {
+                if !slots.unchanged(handle, tag) {
+                    return Err(format!(
+                        "{} D3D description changed between recording and submission",
+                        check.label
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn new(backing: Vec<Backing>, snapshot: &Snapshot, checks: Vec<Check>) -> Result<Self, String> {
@@ -681,7 +722,11 @@ pub(crate) fn begin(
             return None;
         }
         recorder.phase.store(WATCH_RELEASES, Ordering::Relaxed);
-        std::mem::take(&mut *c)
+        // Keep tracking descriptor writes until submission. Two different
+        // origins can be byte-identical on both GPU copies of the heap.
+        let mut selected = std::mem::take(&mut *c);
+        c.slots = std::mem::take(&mut selected.slots);
+        selected
     };
     let mut prepare = || -> Result<(Snapshot, Copies), String> {
         let p = catalog.pipelines.remove(&pso.uid).ok_or("no original DXIL for the bound pipeline")?;
@@ -725,13 +770,20 @@ pub(crate) fn begin(
             .capture_source(root.bound, bytes.len())
             .ok_or("cannot identify the uploaded root image")?;
         let mut graph = Graph {
+            recorder,
             catalog: &catalog,
             heaps,
             ids: HashMap::new(),
             heap_ids: HashMap::new(),
             images: vec![],
             backing: vec![],
-            checks: vec![Check { buffer, offset, expected: bytes.to_vec(), label: "root image".into() }],
+            checks: vec![Check {
+                buffer,
+                offset,
+                expected: bytes.to_vec(),
+                label: "root image".into(),
+                slot: None,
+            }],
         };
         let rts0 = pso.rs.desc().to_rts0();
         let layout = pso.rs.layout();
