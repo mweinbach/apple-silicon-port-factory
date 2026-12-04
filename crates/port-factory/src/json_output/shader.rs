@@ -348,12 +348,12 @@ fn bindings(plan: &NativeBindings) -> Value {
                 }
                 other => Obj::new().val("component_type", optional(other.texture_component())),
             };
+            // A finite table can include the last u32 register. Only a
+            // direct heap selection lacks a logical register and space.
+            let declared = !matches!(a.binding, Heap { .. });
             obj.str("class", format!("{:?}", a.class))
-                .val("space", optional((a.space != u32::MAX).then_some(a.space)))
-                .val(
-                    "register",
-                    optional((a.register != u32::MAX).then_some(a.register)),
-                )
+                .val("space", optional(declared.then_some(a.space)))
+                .val("register", optional(declared.then_some(a.register)))
                 .str("resource", format!("{:?}", a.kind))
                 .val("count", optional(a.count))
                 .val("index_value", optional(a.index_value))
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn direct_heap_preserves_unknown_extent_dynamic_index_and_atomic_access() {
-        let plan = NativeBindings::Dxil(vec![native_dxil::ResourceAccess {
+        let heap = native_dxil::ResourceAccess {
             class: dxil_metal::DescriptorRangeType::Uav,
             register: u32::MAX,
             space: u32::MAX,
@@ -559,9 +559,22 @@ mod tests {
             zero_bias: false,
             counter: false,
             globally_coherent: false,
-        }]);
-        let report = bindings(&plan);
-        let access = &report.as_array().unwrap()[0];
+        };
+        let last = native_dxil::ResourceAccess {
+            binding: native_dxil::Binding::Table {
+                offset: 8,
+                index: 2,
+            },
+            space: 7,
+            count: Some(1),
+            index_value: None,
+            root_index: None,
+            nonuniform: false,
+            ..heap.clone()
+        };
+        let report = bindings(&NativeBindings::Dxil(vec![heap, last]));
+        let rows = report.as_array().unwrap();
+        let access = &rows[0];
         for key in ["count", "register", "space"] {
             assert_eq!(access.get(key), Some(&Value::Null));
         }
@@ -579,5 +592,11 @@ mod tests {
         let loc = access.get("location").unwrap();
         assert_eq!(loc.get("metal_buffer").unwrap().as_u64(), Some(0));
         assert_eq!(loc.get("descriptor_index").unwrap().as_u64(), Some(7));
+        assert_eq!(rows[1].get("space").unwrap().as_u64(), Some(7));
+        assert_eq!(
+            rows[1].get("register").unwrap().as_u64(),
+            Some(u32::MAX.into())
+        );
+        assert_eq!(rows[1].get("root_index"), Some(&Value::Null));
     }
 }
