@@ -90,7 +90,7 @@ pub fn graphics_spirv() -> Vec<u32> {
 /// width and the local size. Two dead arithmetic results and a Nop exercise
 /// the standalone binary pass without referencing another resource.
 pub fn compute_spirv() -> Vec<u32> {
-    let mut words = vec![spirv::MAGIC_NUMBER, 0x00010600, 0, 30, 0];
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x00010600, 0, 32, 0];
     let mut emit = |op: Op, operands: &[u32]| {
         words.push(((operands.len() as u32 + 1) << 16) | op as u32);
         words.extend_from_slice(operands);
@@ -153,8 +153,9 @@ pub fn compute_spirv() -> Vec<u32> {
     emit(Op::IMul, &[3, 26, 25, 18]);
     emit(Op::AccessChain, &[11, 27, 10, 16, 22]);
     emit(Op::Store, &[27, 26]);
-    emit(Op::IAdd, &[3, 28, 22, 18]);
-    emit(Op::IMul, &[3, 29, 28, 18]);
+    // ID 28 would also occur as the literal BuiltIn GlobalInvocationId.
+    emit(Op::IAdd, &[3, 31, 22, 18]);
+    emit(Op::IMul, &[3, 29, 31, 18]);
     emit(Op::Nop, &[]);
     emit(Op::Return, &[]);
     emit(Op::FunctionEnd, &[]);

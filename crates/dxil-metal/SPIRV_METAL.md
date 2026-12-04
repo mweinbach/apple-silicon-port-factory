@@ -35,12 +35,24 @@ fn build(msl: &str) -> Result<(u128, Vec<u8>), dxil_metal::Error> {
   checks the destination encoded in the library. Device execution requires a
   separate test.
 
-On a build Mac with the three SDKs, run
+On a build Mac with a physical Metal 4 GPU, the three 26.0 or newer SDKs,
+the Metal tools and Khronos `spirv-val` on `PATH`, run
 
 ```sh
-CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 cargo test -p dxil-metal --lib \
+CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 \
+  cargo test --locked -p dxil-metal --lib \
   --target aarch64-apple-darwin -- spirv_metal --include-ignored --test-threads=1
 ```
+
+Omit `--include-ignored` for the ordinary unit tests. If only `spirv-val` is
+missing, add `--skip independent_spirv_validation`. The opt-in readbacks
+load the emitted macOS libraries, create pipelines with `MTL4Compiler` and
+submit Metal 4 command buffers. Compute checks specialization, direct slots,
+push constants and guarded runtime arrays. A draw samples four distinct
+texels through interpolated coordinates and compares all 16 RGBA pixels.
+Both run the three authored input formats with the optional passes enabled
+and disabled. Separate tests compile all three stages for iOS and Simulator
+and inspect the library headers without running on either destination.
 
 ## Translating SPIR-V, WGSL and GLSL
 
@@ -145,3 +157,20 @@ Naga validates IR. Use `spirv-val` separately for Vulkan environment rules.
 
 The existing Naga dependency enables `glsl-in` with pp-rs 0.2.1 (BSD-3-Clause)
 and unicode-xid 0.2.6 (MIT or Apache-2.0). The SPIR-V writer is test-only.
+
+### Optional SPIR-V binary cleanup
+
+`optimize_spirv(&[u8]) -> Result<SpirvOptimization, Error>` returns `bytes`,
+`removed_nops`, `removed_dead_instructions` and a `changed()` predicate. It
+requires a valid input in the checked importer subset. It validates imported
+IR on both sides of a change and copies the surviving original instructions,
+including all entries, IDs, layout decorations and specialization operations,
+in their original byte order. It removes `OpNop` and unused integer add,
+subtract, multiply, negate and bitwise results. A possible reference anywhere
+in the module, even a literal matching an ID, conservatively keeps the result.
+No memory or control flow operation is eligible.
+
+The standalone function has no live Vulkan hook. Validate against the intended
+Vulkan environment separately. The independent test uses
+`spirv-val --target-env vulkan1.3` before and after cleanup of both fixtures.
+The compute readback also dispatches the cleaned input after translation.
