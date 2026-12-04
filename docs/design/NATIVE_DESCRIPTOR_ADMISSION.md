@@ -93,6 +93,14 @@ descriptor contains the published ID. Byte copies, late replacements and
 GPU alias checks all use that ID. The queue retains both objects and slots
 through completion. A slot can be populated after closing a list.
 
+The renderer adds each distinct source texture used for a pool copy to
+the device residency set before publishing the ID. A copy of the backing
+texture itself reuses its existing membership. On the tested device, making
+only the allocation resident allowed a copied mip to read as zero under
+Shader Validation. The validator reported a nonresident texture when stderr
+reporting was enabled. The final queue lease retires membership, including
+when the D3D owner is released while the GPU waits on a fence.
+
 If the final slot belongs to a pool added after the recording began, the
 queue declines the batch. Supply a view from an earlier pool or record the
 list again. This check uses the actual pool allocation, without inferring

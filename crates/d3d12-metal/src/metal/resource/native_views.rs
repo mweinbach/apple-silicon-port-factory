@@ -40,7 +40,7 @@ impl Resource {
         }
         let p = view_pool::copy_native(view)?;
         let source = mtl_tex_id(view);
-        native.publish(p, source);
+        native.publish(p, source, view);
         let rk = self.registered_key.load(Ordering::Relaxed);
         if rk != 0 {
             let mut reg = res_registry().write().unwrap();
