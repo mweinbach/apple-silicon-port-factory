@@ -19,6 +19,12 @@ pub(super) enum Scalar {
 pub(super) enum Ty {
     Void,
     Scalar(Scalar),
+    /// Offsets in the original 32-bit address space. Aggregate layout and
+    /// index types are checked before erasing the LLVM type table.
+    Pointer {
+        space: u32,
+        scalar: Option<Scalar>,
+    },
     Handle,
     Binding,
     Properties,
@@ -45,6 +51,10 @@ pub(super) enum Data {
     /// LLVM CST_CODE_DATA (for example !dx.viewIdState). These are inline
     /// elements, never value IDs. Stage metadata can reference this constant.
     Packed(Vec<u64>),
+    Address {
+        base: Id,
+        bytes: u32,
+    },
     Result,
 }
 
@@ -68,6 +78,7 @@ impl fmt::Display for Location {
 
 #[derive(Debug)]
 pub(super) enum Op {
+    Memory(super::memory::Access),
     Binary {
         code: u32,
         flags: u32,
@@ -147,6 +158,7 @@ pub(super) struct Shader {
     pub graphics: Option<super::graphics::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
+    pub globals: std::collections::BTreeMap<Id, super::memory::Global>,
     pub values: Vec<Value>,
     pub blocks: Vec<Block>,
 }
@@ -183,7 +195,7 @@ impl Shader {
                 "live packed constant %{id} ({} elements)",
                 items.len()
             ))),
-            Data::Result | Data::Bits(_) | Data::Zero => Ok(()),
+            Data::Result | Data::Bits(_) | Data::Zero | Data::Address { .. } => Ok(()),
             _ => Err(invalid(format!("expected executable operand %{id}"))),
         }
     }

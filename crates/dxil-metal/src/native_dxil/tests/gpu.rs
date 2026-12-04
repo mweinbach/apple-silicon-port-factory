@@ -11,6 +11,7 @@ use objc2_metal::*;
 use std::ptr::NonNull;
 
 mod tessellation;
+mod storage;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;

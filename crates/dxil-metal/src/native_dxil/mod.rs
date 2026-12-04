@@ -15,6 +15,7 @@ pub mod geometry;
 mod graphics;
 mod ir;
 mod math;
+mod memory;
 mod metadata;
 mod stream;
 mod texture;
