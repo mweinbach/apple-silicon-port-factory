@@ -1216,13 +1216,17 @@ fn sm5_vs_passthrough() -> Vec<u8> {
 
 /// `ps_5_0`: outputs `cb0[0].xyzw` to `SV_Target0`.
 fn sm5_ps_cb0_color() -> Vec<u8> {
+    sm5_ps_cb_color(0)
+}
+
+fn sm5_ps_cb_color(register: u32) -> Vec<u8> {
     #[rustfmt::skip]
     let shex = le_words(&[
         0x0000_0050, 17,
         0x0100_086a,
-        0x0400_0059, 0x0020_8e46, 0, 1,
+        0x0400_0059, 0x0020_8e46, register, 1,
         0x0300_0065, 0x0010_20f2, 0,
-        0x0600_0036, 0x0010_20f2, 0, 0x0020_8e46, 0, 0,
+        0x0600_0036, 0x0010_20f2, 0, 0x0020_8e46, register, 0,
         0x0100_003e,
     ]);
     let osgn = osgn_one_rt();
@@ -5245,6 +5249,44 @@ fn hot_path_pso_reuse_dynamic_pool_and_frame_stats_on_metal() {
             assert_eq!(got[0], 0x1234_0000 | iter);
             assert_eq!(got[got.len() - 1], 0xABCD_0000 | iter);
             unmap_fn(ctx, big_stg, 0);
+        }
+
+        if dxil_metal::ShaderPipeline::global().unwrap().policy() == dxil_metal::CompilerPolicy::Native {
+            // A known out-of-range register fails at creation. The device
+            // remains usable for another program.
+            let reason: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(vtbl_slot(dev, 39));
+            let outside = sm5_ps_cb_color(14);
+            let mut bad_ps: *mut c_void = std::ptr::dangling_mut();
+            for out in [std::ptr::null_mut(), &mut bad_ps as *mut _] {
+                assert_eq!(
+                    create_ps(dev, outside.as_ptr().cast(), outside.len(), std::ptr::null_mut(), out),
+                    E_INVALIDARG
+                );
+            }
+            assert!(bad_ps.is_null());
+            // The second PS is valid on its own. It consumes TEXCOORD0,
+            // which the installed VS does not write. This can only fail
+            // when the draw links the pair. Do not reuse the old pipeline.
+            let sig = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 15, 15)]);
+            #[rustfmt::skip]
+            let body = build_shex(0x50, &[
+                0x03001062, 0x001010f2, 0, // dcl_input_ps linear v0
+                0x03000065, 0x001020f2, 0,
+                0x05000036, 0x001020f2, 0, 0x00101e46, 0,
+                0x0100003e,
+            ]);
+            let unlinked = dxil_metal::dxbc::build_container(&[
+                (*b"ISGN", &sig), (*b"OSGN", &osgn_one_rt()), (*b"SHEX", &body),
+            ]);
+            assert_eq!(create_ps(dev, unlinked.as_ptr().cast(), unlinked.len(), std::ptr::null_mut(), &mut bad_ps), S_OK);
+            ps_set_shader(ctx, bad_ps, std::ptr::null(), 0);
+            assert_eq!(reason(dev), S_OK);
+            draw(ctx, 3, 0);
+            flush_fn(ctx);
+            assert_eq!(reason(dev), DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+            assert_eq!(dev_core.gfx_psos.lock().unwrap().len(), 1);
+            com_release(bad_ps);
         }
 
         com_release(big_stg);
