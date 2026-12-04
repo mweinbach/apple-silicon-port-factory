@@ -2280,6 +2280,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
+        name: "PORT_DXR_CHILD",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Internal child-test selector for DXR cache and compiler subprocess tests.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_EH_CHILD",
         aliases: &["AW2_EH_CHILD"],
         kind: KnobType::String,
@@ -3690,7 +3699,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Build-only directory for Metal 4 pipeline descriptors and their input libraries.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_METAL_UTILITY_EXPORT",
@@ -4149,7 +4158,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Shader namespace required by a precompiled app launcher.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_RETINA",
@@ -4302,7 +4311,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 .metallib shader disk cache directory (0 disables).",
         affects_aot_key: false,
-        crates: &["d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_FALLBACK",
@@ -4374,7 +4383,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback Tier-1 shader manifest directory/file.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_PSO_OPT_V2",
