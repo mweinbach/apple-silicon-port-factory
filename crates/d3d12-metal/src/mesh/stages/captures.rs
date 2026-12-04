@@ -1,5 +1,5 @@
 //! Explicit, read-only audit of original portable recipes. Building a pipeline
-//! needs no scene data. Only submit separately identified depth passes for
+//! needs no scene data. Only submit separately identified passes for
 //! which the caller supplies inputs and an independent expected result.
 use super::*;
 use crate::{mesh::MeshPipeline, state::DepthStencilState};
@@ -16,18 +16,60 @@ use std::{
     sync::Arc,
 };
 
-mod depth;
+mod probe;
 
 #[derive(Default)]
 struct Counts {
     stages: [BTreeSet<(u128, u128)>; 3],
     translated: [BTreeSet<(u128, u128)>; 3],
+    loaded: [BTreeSet<(u128, u128)>; 3],
+    changed: usize,
+    passes: BTreeMap<&'static str, usize>,
     declined: BTreeMap<String, usize>,
     failures: Vec<String>,
+    links: usize,
     pipelines: usize,
 }
 
+// Check even the standalone stages whose partners cannot yet link.
+fn load_export(req: &CompileRequest<'_>, kind: ShaderStage) -> Result<(), Error> {
+    let shader = ShaderPipeline::global()?.compile(req)?;
+    if shader.producer != dxil_metal::ShaderProducer::NativeDxil {
+        return Err(Error::Metal("unexpected producer for native export".into()));
+    }
+    let library = pipeline::library(&shader).map_err(Error::Metal)?;
+    let name = objc2_foundation::NSString::from_str(&shader.reflection.function_name);
+    let function = library.newFunctionWithName(&name).ok_or_else(|| {
+        Error::Metal(format!(
+            "missing native export {}",
+            shader.reflection.function_name
+        ))
+    })?;
+    let expected = match kind {
+        ShaderStage::Amplification => MTLFunctionType::Object,
+        ShaderStage::Mesh => MTLFunctionType::Mesh,
+        ShaderStage::Fragment => MTLFunctionType::Fragment,
+        _ => unreachable!(),
+    };
+    if function.functionType() != expected {
+        return Err(Error::Metal(format!("wrong export type for {kind:?}")));
+    }
+    Ok(())
+}
+
 impl Counts {
+    fn compare_passes(&mut self, req: &CompileRequest<'_>) {
+        use dxil_metal::native_dxil::{translate, translate_unoptimized};
+        let before = translate_unoptimized(req).unwrap();
+        let after = translate(req).unwrap();
+        assert_eq!(before.source_entry, after.source_entry);
+        assert_eq!(before.reflection, after.reflection);
+        self.changed += usize::from(before.msl != after.msl);
+        for edit in after.optimizations {
+            *self.passes.entry(edit.pass).or_default() += 1;
+        }
+    }
+
     fn check(&mut self, key: u128, result: Result<(), Error>) -> bool {
         match result {
             Ok(()) => true,
@@ -46,6 +88,18 @@ impl Counts {
 #[test]
 #[ignore = "requires original portable recipes and a physical Metal 4 device"]
 fn original_mesh_recipes() {
+    inspect(true);
+}
+
+/// Exercise just the supplied inputs independently of coverage elsewhere
+/// in a large capture. Both producers must run every requested probe.
+#[test]
+#[ignore = "requires original portable recipes, independent probes and a physical Metal 4 device"]
+fn original_mesh_dispatches() {
+    inspect(false);
+}
+
+fn inspect(all_recipes: bool) {
     let policy = ShaderPipeline::global().unwrap().policy();
     let native = match policy {
         CompilerPolicy::Native => true,
@@ -61,10 +115,8 @@ fn original_mesh_recipes() {
         }
     }
     let requested = probes.values().map(Vec::len).sum::<usize>();
-    assert!(
-        native || requested > 0,
-        "MSC is only used for explicit reference probes"
-    );
+    let full = native && all_recipes;
+    assert!(full || requested > 0, "supply explicit dispatch probes");
     let mut submitted = 0;
     let mut total = 0;
     let mut failures = vec![];
@@ -95,7 +147,7 @@ fn original_mesh_recipes() {
             };
             let cases = probes.remove(&entry.key).unwrap_or_default();
             let submit = !cases.is_empty();
-            if !native && !submit {
+            if !full && !submit {
                 continue;
             }
             total += 1;
@@ -152,15 +204,33 @@ fn original_mesh_recipes() {
                     access.extend(a);
                 });
                 if counts.check(key, translated) {
-                    counts.translated[n].insert((*rs_hash, key));
+                    let first = counts.translated[n].insert((*rs_hash, key));
+                    if native && first && kind != ShaderStage::Fragment {
+                        counts.compare_passes(&req);
+                    }
+                    if native {
+                        // Once translation succeeds even a late capability
+                        // decline needs investigation.
+                        match load_export(&req, kind) {
+                            Ok(()) => {
+                                counts.loaded[n].insert((*rs_hash, key));
+                            }
+                            Err(e) => {
+                                counts.failures.push(format!("{key:032x} export {e}"));
+                                ok = false;
+                            }
+                        }
+                    }
                 } else {
                     ok = false;
                 }
             }
-            ok &= counts.check(
+            let linked = counts.check(
                 *ms_hash,
                 preflight_native_mesh(d.amplification, d.mesh, d.pixel),
             );
+            counts.links += usize::from(linked);
+            ok &= linked;
             ok &= counts.check(
                 *ms_hash,
                 pipeline::preflight_native_fragment(
@@ -191,9 +261,9 @@ fn original_mesh_recipes() {
                     let p = Arc::new(p);
                     counts.pipelines += 1;
                     for case in cases {
-                        depth::run(&p, &access, &case);
+                        probe::run(&p, &access, &case);
                         eprintln!(
-                            "{} depth readback matched for recipe {:032x}",
+                            "{} attachment readback matched for recipe {:032x}",
                             policy.as_str(),
                             entry.key
                         );
@@ -206,11 +276,21 @@ fn original_mesh_recipes() {
                 )),
             }
         }
-        eprintln!("portable {:032x} AS/MS/PS translated {:?} of {:?}, {} linked {} pipelines (manifest has {} mesh recipes, {} ICB requests)",
+        eprintln!("portable {:032x} AS/MS/PS translated {:?} of {:?}, {} signature links, {} built {} pipelines (manifest has {} mesh recipes, {} ICB requests)",
             s.content_digest, counts.translated.each_ref().map(BTreeSet::len),
-            counts.stages.each_ref().map(BTreeSet::len), policy.as_str(),counts.pipelines,s.mesh,s.mesh_icb);
+            counts.stages.each_ref().map(BTreeSet::len), counts.links, policy.as_str(), counts.pipelines, s.mesh, s.mesh_icb);
         for (reason, n) in counts.declined {
             eprintln!("{n} declined checks: {reason}");
+        }
+        if native {
+            eprintln!(
+                "loaded native object/mesh/fragment exports {:?}",
+                counts.loaded.each_ref().map(BTreeSet::len)
+            );
+            eprintln!(
+                "optional passes changed MSL for {} object/mesh programs, edits {:?}",
+                counts.changed, counts.passes
+            );
         }
         failures.extend(counts.failures);
     }
@@ -219,6 +299,6 @@ fn original_mesh_recipes() {
         failures.is_empty(),
         "unexpected import or build failures: {failures:#?}"
     );
-    assert_eq!(submitted, requested, "requested depth pass did not run");
-    eprintln!("{submitted} depth dispatches checked");
+    assert_eq!(submitted, requested, "requested pass did not run");
+    eprintln!("{submitted} dispatches checked");
 }
