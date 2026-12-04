@@ -381,6 +381,9 @@ pub struct GraphicsPipeline {
     pub ps_srv_uav_classes: u8,
     /// Whether either stage may read or write any UAV (`AW2_RP_KEEP_WRITE_EXACT=1`).
     pub uses_uav: bool,
+    /// True when the fragment shader declares MSC's ROV uniform buffer
+    /// (`struct.UniformFramentStruct` / `bufROG` at fragment `buffer(5)`).
+    pub ps_uses_rov: bool,
     /// Zero-salt per-stage binding profiles (`AW2_GFX_DESC_TABLE_EXACT=1`).
     pub vs_access: ComputeAccess,
     pub ps_access: Option<ComputeAccess>,
@@ -930,6 +933,12 @@ impl GraphicsPipeline {
             }
             None => (None, None),
         };
+        let ps_uses_rov = ps
+            .as_ref()
+            .is_some_and(|p| super::reflection::cached_metallib_uses_rov_uniform(p));
+        let ps_writes_uav = ps_writes_uav || ps_uses_rov;
+        let writes_uav = writes_uav || ps_uses_rov;
+        let uses_uav = uses_uav || ps_uses_rov;
         let vs_plans = super::StageSlotPlans::from_access(&vs_access);
         let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
@@ -961,6 +970,7 @@ impl GraphicsPipeline {
             ps_read_classes,
             ps_srv_uav_classes,
             uses_uav,
+            ps_uses_rov,
             vs_access,
             ps_access,
             vs_plans,
@@ -1569,6 +1579,12 @@ impl GraphicsPipeline {
             }
             None => (None, None),
         };
+        let ps_uses_rov = ps
+            .as_ref()
+            .is_some_and(|p| super::reflection::cached_metallib_uses_rov_uniform(p));
+        let ps_writes_uav = ps_writes_uav || ps_uses_rov;
+        let writes_uav = writes_uav || ps_uses_rov;
+        let uses_uav = uses_uav || ps_uses_rov;
         let vs_plans = super::StageSlotPlans::from_access(&vs_access);
         let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
@@ -1600,6 +1616,7 @@ impl GraphicsPipeline {
             ps_read_classes,
             ps_srv_uav_classes,
             uses_uav,
+            ps_uses_rov,
             vs_access,
             ps_access,
             vs_plans,
@@ -2213,6 +2230,13 @@ impl GraphicsPipeline {
             }
             None => (None, None),
         };
+        let ps_uses_rov = ps
+            .as_ref()
+            .is_some_and(|p| super::reflection::cached_metallib_uses_rov_uniform(p));
+        let ps_writes_uav = ps_writes_uav || ps_uses_rov;
+        let writes_uav = writes_uav || ps_uses_rov;
+        let sm66_writes_uav = sm66_writes_uav || ps_uses_rov;
+        let uses_uav = uses_uav || ps_uses_rov;
         let vs_plans = super::StageSlotPlans::from_access(&vs_access);
         let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
@@ -2244,6 +2268,7 @@ impl GraphicsPipeline {
             ps_read_classes,
             ps_srv_uav_classes,
             uses_uav,
+            ps_uses_rov,
             vs_access,
             ps_access,
             vs_plans,
@@ -2724,6 +2749,7 @@ impl GraphicsPipeline {
             ps_read_classes: 0,
             ps_srv_uav_classes: 0,
             uses_uav: false,
+            ps_uses_rov: false,
             vs_access: ComputeAccess::opaque(),
             ps_access: Some(ComputeAccess::opaque()),
             vs_plans: super::StageSlotPlans::from_access(&ComputeAccess::opaque()),
@@ -2911,6 +2937,7 @@ impl GraphicsPipeline {
             ps_read_classes: 0,
             ps_srv_uav_classes: 0,
             uses_uav: false,
+            ps_uses_rov: super::reflection::cached_metallib_uses_rov_uniform(&ps),
             vs_access: ComputeAccess::opaque(),
             ps_access: Some(ComputeAccess::opaque()),
             vs_plans: super::StageSlotPlans::from_access(&ComputeAccess::opaque()),

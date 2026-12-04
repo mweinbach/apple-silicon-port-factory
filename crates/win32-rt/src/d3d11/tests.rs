@@ -9046,3 +9046,33 @@ fn sm5_specialize_rejects_dcl_temps_over_4096_and_ret_flag_overflow() {
         .expect("dcl_temps 4096 without nested ret should succeed");
     assert_eq!(sm5::ParsedShader::parse(&spec_4096).unwrap().temp_count, 4096);
 }
+
+#[test]
+fn d3d11_options2_reports_hardware_rovs_support() {
+    let Some(mtl_dev) = d3d12_metal::metal::device() else {
+        return;
+    };
+    let expected_rovs = u32::from(mtl_dev.supports_raster_order_groups());
+    unsafe {
+        let (dev, ctx) = make_test_device();
+        let mut opts2 = [0u32; 8];
+        let check: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, u32) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 33));
+        let hr = check(
+            dev,
+            types::feature::D3D11_OPTIONS2,
+            opts2.as_mut_ptr() as *mut c_void,
+            32,
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(opts2[1], 1, "TypedUAVLoadAdditionalFormats must be TRUE");
+        assert_eq!(opts2[2], expected_rovs, "ROVsSupported must match hardware ROG capability");
+        assert_eq!(opts2[7], 1, "UnifiedMemoryArchitecture must be TRUE on Apple Silicon");
+        let rel_ctx: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_slot(ctx, 2));
+        let rel_dev: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_slot(dev, 2));
+        rel_ctx(ctx);
+        rel_dev(dev);
+    }
+}

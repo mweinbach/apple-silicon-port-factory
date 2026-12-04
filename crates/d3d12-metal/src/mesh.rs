@@ -165,6 +165,9 @@ pub struct MeshPipeline {
     pub ps_srv_uav_classes: u8,
     /// Whether object, mesh, or pixel stage may read or write any UAV (`AW2_RP_KEEP_WRITE_EXACT=1`).
     pub uses_uav: bool,
+    /// True when the fragment shader declares MSC's ROV uniform buffer
+    /// (`struct.UniformFramentStruct` / `bufROG` at fragment `buffer(5)`).
+    pub ps_uses_rov: bool,
     /// Zero-salt per-stage binding profiles (`AW2_GFX_DESC_TABLE_EXACT=1`).
     pub as_access: Option<crate::metal::pipeline::ComputeAccess>,
     pub ms_access: crate::metal::pipeline::ComputeAccess,
@@ -675,6 +678,13 @@ impl MeshPipeline {
             }
             None => (None, None),
         };
+        let ps_uses_rov = pixel
+            .as_ref()
+            .is_some_and(|p| crate::metal::pipeline::cached_metallib_uses_rov_uniform(p));
+        let ps_writes_uav = ps_writes_uav || ps_uses_rov;
+        let writes_uav = writes_uav || ps_uses_rov;
+        let sm66_writes_uav = sm66_writes_uav || ps_uses_rov;
+        let uses_uav = uses_uav || ps_uses_rov;
         let as_plans = as_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
         let ms_plans = crate::metal::pipeline::StageSlotPlans::from_access(&ms_access);
         let ps_plans = ps_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
@@ -694,6 +704,7 @@ impl MeshPipeline {
             ps_read_classes,
             ps_srv_uav_classes,
             uses_uav,
+            ps_uses_rov,
             as_access,
             ms_access,
             ps_access,

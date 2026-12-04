@@ -142,10 +142,41 @@ pub struct CompileOptions {
     pub framebuffer_fetch_space: Option<u32>,
 }
 
+/// Default minimum GPU family for shader compilation.
+///
+/// Uses `Apple9` on Apple9+ devices (M3, M4, M5/Apple10, M6/Apple11+, and headless builds)
+/// so prebuilt `.aw2s` caches stay compatible across M3/M4/M5/M6+, while automatically
+/// stepping down to `Apple8` (M2) or `Apple7` (M1) when running on older Apple Silicon Macs.
+fn default_min_gpu_family() -> GpuFamily {
+    #[cfg(feature = "metal")]
+    {
+        static FAMILY: std::sync::OnceLock<GpuFamily> = std::sync::OnceLock::new();
+        return *FAMILY.get_or_init(|| {
+            use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily};
+            let Some(dev) = MTLCreateSystemDefaultDevice() else {
+                return GpuFamily::Apple9;
+            };
+            if dev.supportsFamily(MTLGPUFamily::Apple9) {
+                GpuFamily::Apple9
+            } else if dev.supportsFamily(MTLGPUFamily::Apple8) {
+                GpuFamily::Apple8
+            } else if dev.supportsFamily(MTLGPUFamily::Apple7) {
+                GpuFamily::Apple7
+            } else {
+                GpuFamily::Apple9
+            }
+        });
+    }
+    #[cfg(not(feature = "metal"))]
+    {
+        GpuFamily::Apple9
+    }
+}
+
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
-            min_gpu_family: GpuFamily::Apple9,
+            min_gpu_family: default_min_gpu_family(),
             min_macos: Some(DEFAULT_MIN_MACOS.to_string()),
             compatibility_flags: 0,
             validation_flags: validation::NONE,

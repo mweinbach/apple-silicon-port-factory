@@ -553,6 +553,7 @@ pub(super) struct EncRenderCache {
     pub(super) viewports: Vec<MTLViewport>,
     pub(super) scissors: Vec<MTLScissorRect>,
     pub(super) mesh_stages_bound: bool,
+    pub(super) frag_rov_bound: bool,
 }
 
 impl EncRenderCache {
@@ -567,6 +568,7 @@ impl EncRenderCache {
         self.viewports.clear();
         self.scissors.clear();
         self.mesh_stages_bound = false;
+        self.frag_rov_bound = false;
     }
 
     #[inline]

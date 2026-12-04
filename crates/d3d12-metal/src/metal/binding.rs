@@ -391,6 +391,39 @@ pub fn static_index_type_va(ir: u16) -> Result<u64, String> {
     Err(format!("unexpected index type uniform {ir}"))
 }
 
+/// Pre-allocated resident GPU address for Apple Metal Shader Converter's fragment ROV
+/// uniform struct (`struct.UniformFramentStruct { device float* bufROG; }`), bound at
+/// fragment `ARGUMENT_BUFFER_UNIFORMS_BIND_POINT` (slot 5) when a fragment shader uses
+/// Rasterizer Order Views (`RasterizerOrdered*`).
+///
+/// Layout of the 64-byte resident buffer:
+/// - `[0..8]`: GPU virtual address of `[16..64]` (`bufROG`, valid writable `device float*`)
+/// - `[16..64]`: writable scratch target for MSC's `raster_order_group` synchronization store
+#[inline]
+pub fn static_rov_uniform_va() -> Result<u64, String> {
+    static BUF: OnceLock<Option<StaticIndexBuf>> = OnceLock::new();
+    let b = BUF
+        .get_or_init(|| {
+            let d = super::device()?;
+            let opts =
+                MTLResourceOptions::StorageModeShared | MTLResourceOptions::HazardTrackingModeUntracked;
+            let buf = d.dev.newBufferWithLength_options(64, opts)?;
+            buf.setLabel(Some(&objc2_foundation::NSString::from_str("port static ROV fragment uniform")));
+            let base_va = buf.gpuAddress();
+            let scratch_va = base_va + 16;
+            let ptr = buf.contents().as_ptr() as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, 64);
+                std::ptr::copy_nonoverlapping(scratch_va.to_le_bytes().as_ptr(), ptr, 8);
+            }
+            d.add_resident(ProtocolObject::from_ref(&*buf));
+            Some(StaticIndexBuf { _buf: buf, base_va })
+        })
+        .as_ref()
+        .ok_or("no device for static ROV uniform buffer")?;
+    Ok(b.base_va)
+}
+
 /// Pre-allocated zeroed resident GPU buffer bound at `DESCRIPTOR_HEAP_BIND_POINT` (0) /
 /// `SAMPLER_HEAP_BIND_POINT` (1) when a D3D12 command list draws without calling
 /// `SetDescriptorHeaps` (e.g. root constants / root descriptors only). MSC's tessellation

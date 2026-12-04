@@ -366,6 +366,50 @@ fn g40_air_no_res_heap_and_stage_usage_refinement() {
         "truncated metallib must fail closed without panicking"
     );
 
+    // `metallib_uses_rov_uniform`: distinguishes active ROV `uniform_frag` (no `unused=1`)
+    // from non-ROV fragment shaders (`unused=1` in RBUF FlatBuffer) and malformed blobs.
+    let build_mock_rov = |magic: &[u8; 4], with_rbuf: bool, unused: bool, loc: u32| -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(magic);
+        m.extend_from_slice(&[0u8; 24]);
+        if with_rbuf {
+            m.extend_from_slice(b"RBUF");
+            m.extend_from_slice(&[0u8; 16]);
+            if unused {
+                m.extend_from_slice(&[0x01, 0x02, 0x01]);
+            } else {
+                m.extend_from_slice(&[0x00, 0x01, 0x02]);
+            }
+            m.extend_from_slice(&loc.to_le_bytes()); // location_index
+            m.extend_from_slice(&1u32.to_le_bytes()); // location_count
+            m.extend_from_slice(&[0u8; 20]); // struct size/align/offsets
+            m.extend_from_slice(&12u32.to_le_bytes()); // strlen("uniform_frag")
+            m.extend_from_slice(b"uniform_frag\0");
+        }
+        m
+    };
+    assert!(
+        metallib_uses_rov_uniform(&build_mock_rov(b"MTLB", true, false, 5)),
+        "active uniform_frag at buffer(5) must be detected as ROV"
+    );
+    assert!(
+        !metallib_uses_rov_uniform(&build_mock_rov(b"MTLB", true, true, 5)),
+        "unused=1 uniform_frag must not be flagged as ROV"
+    );
+    assert!(
+        !metallib_uses_rov_uniform(&build_mock_rov(b"MTLB", true, false, 2)),
+        "wrong location_index must fail closed"
+    );
+    assert!(
+        !metallib_uses_rov_uniform(&build_mock_rov(b"XXXX", true, false, 5)),
+        "non-MTLB magic must fail closed"
+    );
+    assert!(
+        !metallib_uses_rov_uniform(&build_mock_rov(b"MTLB", false, false, 5)),
+        "missing RBUF must fail closed"
+    );
+    assert!(!metallib_uses_rov_uniform(b"MTLB"));
+
     let rs = northlight_like_root_sig_with(false);
     let dxil_heap = fake_dxbc_with_sfi0(1u64 << 25);
     let json_tex_cs = r#"{

@@ -1965,9 +1965,12 @@ unsafe extern "win64" fn check_feature_support(_this: PDev, feat: u32, data: *mu
         }
         feature::D3D11_OPTIONS2 => {
             if size != 32 { return E_INVALIDARG; }
-            // PSSpecifiedStencilRef=0, TypedUAVLoadAdditionalFormats=1, ROVs=0,
+            let rovs = u32::from(
+                d3d12_metal::metal::device().is_some_and(|d| d.supports_raster_order_groups()),
+            );
+            // PSSpecifiedStencilRef=0, TypedUAVLoadAdditionalFormats=1, ROVs=hardware ROG,
             // ConservativeRasterTier=0, TiledTier=0, MapOnDefaultTex=0, StdSwizzle=0, UMA=1
-            put(buf, &[0, 1, 0, 0, 0, 0, 0, 1]);
+            put(buf, &[0, 1, rovs, 0, 0, 0, 0, 1]);
             S_OK
         }
         feature::D3D11_OPTIONS3 => {

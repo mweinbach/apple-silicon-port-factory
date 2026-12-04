@@ -51,13 +51,14 @@ pub use opts::{
     shader_pso_opt_v2, sm66_cs_stage_exact, sm66_gfx_stage_exact, IMMUTABLE_OPT_KEY_SALT,
     SHADER_PSO_OPT_V2_SALT,
 };
-pub(crate) use reflection::ShaderStageSummary;
+pub(crate) use reflection::{cached_metallib_uses_rov_uniform, ShaderStageSummary};
 pub(crate) use slot_plan::{
     dedup_keys_into, next_pso_uid, slot_bloom_bit, CompactIncrementalOutcome, PlansRef, SlotPlan,
     StageSlotPlans, TableRunSnap, MAX_STAGE_TRACKED_PARAMS,
 };
 pub use reflection::{
-    metallib_res_desc_heap_unused, msc_resource_usages, msc_stage_may_read_cbv_from_reflection,
+    metallib_res_desc_heap_unused, metallib_uses_rov_uniform, msc_resource_usages,
+    msc_stage_may_read_cbv_from_reflection,
     msc_used_resources, shader_uses_uav, shader_writes_buf_uav, shader_writes_uav,
     stage_may_read_cbv_buffer_with, stage_reads_resources, stage_reads_resources_with,
     stage_srv_uav_classes, stage_writes_uav, vs_may_read_cbv_buffer, ComputeAccess, ComputeBind,

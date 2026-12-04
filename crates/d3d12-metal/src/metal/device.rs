@@ -108,6 +108,31 @@ struct StagedResidency {
     removal_bytes: usize,
 }
 
+/// `MTLGPUFamilyApple11` (`1011`, macOS 27 / iOS 27 SDK; M6 / A20+).
+/// Metal's `supportsFamily:` is cumulative, so future Apple GPU families (`Apple12+`)
+/// also return `true` for `Apple11`, `Apple10`, `Apple9`, etc.
+pub const MTL_GPU_FAMILY_APPLE11: MTLGPUFamily = MTLGPUFamily(1011);
+
+/// Highest recognized Apple Silicon GPU family supported by `dev` (7 = M1, 8 = M2,
+/// 9 = M3/M4, 10 = M5, 11 = M6+).
+pub fn detect_apple_gpu_family(dev: &MtlDevice) -> u32 {
+    if dev.supportsFamily(MTL_GPU_FAMILY_APPLE11) {
+        11
+    } else if dev.supportsFamily(MTLGPUFamily::Apple10) {
+        10
+    } else if dev.supportsFamily(MTLGPUFamily::Apple9) {
+        9
+    } else if dev.supportsFamily(MTLGPUFamily::Apple8) {
+        8
+    } else if dev.supportsFamily(MTLGPUFamily::Apple7) {
+        7
+    } else if dev.supportsFamily(MTLGPUFamily::Apple6) {
+        6
+    } else {
+        0
+    }
+}
+
 /// Thread-safe wrapper (MTLDevice is documented as thread-safe).
 pub struct Device {
     pub dev: Retained<MtlDevice>,
@@ -116,9 +141,14 @@ pub struct Device {
     pub unified_memory: bool,
     pub recommended_working_set: u64,
     pub metal4: bool,
-    /// True on Apple GPU Family 10+ (e.g. M5 / A19 Pro), required for macOS 27
-    /// read-only `MTLPixelFormatRGB32{Float,Uint,Sint}` texture buffers.
+    /// Highest recognized Apple GPU family (`7` = M1, `8` = M2, `9` = M3/M4, `10` = M5, `11` = M6+).
+    pub apple_gpu_family: u32,
+    /// True on Apple GPU Family 10+ (e.g. M5 / M6 / A19 Pro+), required for macOS 27
+    /// read-only `MTLPixelFormatRGB32{Float,Uint,Sint}` texture buffers and hardware view `minLOD`.
     pub apple10: bool,
+    /// True when the GPU supports hardware fragment Raster Order Groups
+    /// (`-[MTLDevice areRasterOrderGroupsSupported]`), backing D3D12/D3D11 ROVs.
+    pub raster_order_groups: bool,
     /// True when the GPU supports fixed-function color blending on 32-bit float
     /// attachments (`R32Float`, `RG32Float`, `RGBA32Float`), i.e. macOS Apple Silicon
     /// (`MTLGPUFamily::Mac2`); false on iOS Apple7-9 devices.
@@ -207,7 +237,9 @@ pub fn device() -> Option<&'static Device> {
             super::gpucapture::pre_device_init();
             let dev = MTLCreateSystemDefaultDevice()?;
             let metal4 = dev.supportsFamily(MTLGPUFamily::Metal4);
-            let apple10 = dev.supportsFamily(MTLGPUFamily::Apple10);
+            let apple_gpu_family = detect_apple_gpu_family(&dev);
+            let apple10 = apple_gpu_family >= 10;
+            let raster_order_groups = dev.areRasterOrderGroupsSupported();
             #[allow(deprecated)]
             let float32_blend = dev.supportsFamily(MTLGPUFamily::Mac2);
             if !metal4 {
@@ -239,7 +271,9 @@ pub fn device() -> Option<&'static Device> {
                 unified_memory: dev.hasUnifiedMemory(),
                 recommended_working_set: dev.recommendedMaxWorkingSetSize(),
                 metal4,
+                apple_gpu_family,
                 apple10,
+                raster_order_groups,
                 float32_blend,
                 shader_validation,
                 residency,
@@ -254,11 +288,13 @@ pub fn device() -> Option<&'static Device> {
             };
             log::info!(
                 target: "d3d",
-                "Metal device: {} (registry {:#x}, unified {}, apple10 {}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
+                "Metal device: {} (registry {:#x}, unified {}, family Apple{}, apple10 {}, rog {}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
                 m.name,
                 m.registry_id,
                 m.unified_memory,
+                m.apple_gpu_family,
                 m.apple10,
+                m.raster_order_groups,
                 m.recommended_working_set >> 20,
                 m.reported_vram() >> 20,
                 super::is_translated()
@@ -290,6 +326,13 @@ impl Device {
     #[inline]
     pub fn supports_programmable_sample_positions(&self) -> bool {
         self.dev.areProgrammableSamplePositionsSupported()
+    }
+
+    /// True when the active Metal device supports hardware fragment Raster Order Groups
+    /// (`-[MTLDevice areRasterOrderGroupsSupported]`), backing D3D12/D3D11 ROVs.
+    #[inline]
+    pub fn supports_raster_order_groups(&self) -> bool {
+        self.raster_order_groups
     }
 
     /// True when the active GPU supports macOS 27 hardware `MTLTextureViewDescriptor.minLOD`
@@ -337,14 +380,15 @@ impl Device {
         }
     }
 
-    /// Stable 16-bit PCI-style device id: FNV-1a of the device name.
+    /// Stable non-zero 16-bit PCI-style device id: FNV-1a of the device name.
     pub fn pci_device_id(&self) -> u32 {
         let mut h: u32 = 0x811c_9dc5;
         for b in self.name.bytes() {
             h ^= b as u32;
             h = h.wrapping_mul(0x0100_0193);
         }
-        (h ^ (h >> 16)) & 0xFFFF
+        let id = (h ^ (h >> 16)) & 0xFFFF;
+        if id == 0 { 1 } else { id }
     }
 
     /// Bytes currently allocated on the device (including private DXR acceleration structures).
@@ -1039,5 +1083,22 @@ mod tests {
         assert_eq!(st.removal_bytes, 0);
         assert!(!dev.residency_removal_cap_hit.load(Ordering::Acquire));
         assert_eq!(st.op_seq, dev.residency_committed_op_seq.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn apple_gpu_family_and_rog_capabilities() {
+        let Some(dev) = device() else {
+            return;
+        };
+        assert!(dev.metal4);
+        assert!(
+            dev.apple_gpu_family >= 7,
+            "expected Apple Silicon GPU family >= 7 (M1+), got Apple{}",
+            dev.apple_gpu_family
+        );
+        assert_eq!(dev.apple10, dev.apple_gpu_family >= 10);
+        assert_eq!(dev.supports_raster_order_groups(), dev.dev.areRasterOrderGroupsSupported());
+        assert!(dev.supports_raster_order_groups(), "Apple Silicon Metal 4 GPUs support ROGs");
+        assert_ne!(dev.pci_device_id(), 0, "PCI device ID must be non-zero");
     }
 }

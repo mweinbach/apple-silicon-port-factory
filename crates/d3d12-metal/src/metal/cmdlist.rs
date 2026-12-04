@@ -311,6 +311,10 @@ pub struct CommandList {
     predication: Option<Predication>,
     /// Argument table of utility kernels (ClearUAV, RT), created on first use.
     util_table: Option<Retained<MtlArgumentTable>>,
+    /// Lazily allocated fragment-stage argument table used when a draw binds a pixel shader
+    /// that uses Rasterizer Order Views (`struct.UniformFramentStruct { bufROG }` at slot 5),
+    /// keeping vertex/mesh slot 5 (`IRRuntimeDrawInfo`) isolated from fragment slot 5.
+    frag_rov_table: Option<Retained<MtlArgumentTable>>,
     /// Lazily allocated fence updated before opaque MetalFX passes (`MTL4FX*Scaler::setFence:`).
     mfx_fence: Option<Retained<ProtocolObject<dyn MTLFence>>>,
     /// Bound `CommandAllocator`'s MetalFX fence pool for per-recording fence isolation.
@@ -398,6 +402,7 @@ impl CommandList {
             enc_ts_count: 0,
             predication: None,
             util_table: None,
+            frag_rov_table: None,
             mfx_fence: None,
             mfx_fences: None,
             pending_mfx_wait_fence: None,

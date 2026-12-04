@@ -10,8 +10,10 @@ use super::state::{
 };
 use super::CommandList;
 use dxil_metal::runtime::{
-    ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT,
-    ARGUMENT_BUFFER_UNIFORMS_BIND_POINT, NON_INDEXED_DRAW, VERTEX_BUFFER_BIND_POINT,
+    ARGUMENT_BUFFER_BIND_POINT, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT,
+    ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT,
+    DESCRIPTOR_HEAP_BIND_POINT, NON_INDEXED_DRAW, SAMPLER_HEAP_BIND_POINT,
+    VERTEX_BUFFER_BIND_POINT,
 };
 use crate::metal::binding;
 use crate::metal::encstats as stats;
@@ -24,9 +26,10 @@ use crate::types::Rect;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder, MTL4RenderPassDescriptor, MTLClearColor,
-    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderStages, MTLSamplePosition,
-    MTLScissorRect, MTLSize, MTLStages, MTLStoreAction, MTLTexture, MTLTextureType, MTLViewport,
+    MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder,
+    MTL4RenderPassDescriptor, MTLClearColor, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderStages, MTLSamplePosition, MTLScissorRect, MTLSize, MTLStages, MTLStoreAction,
+    MTLTexture, MTLTextureType, MTLViewport,
 };
 use std::sync::Arc;
 
@@ -1314,6 +1317,7 @@ impl CommandList {
             self.set_table_addr(pa, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
         }
         self.set_table_addr(ia, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
+        self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
         let mut slots = p.vertex_slots;
         while slots != 0 {
             let s = slots.trailing_zeros();
@@ -1334,6 +1338,63 @@ impl CommandList {
         }
         self.note_stage_ran(ran);
         Ok((e, p, prim))
+    }
+
+    /// Synchronizes the fragment-stage argument table for Rasterizer Order View (`bufROG`)
+    /// shaders.
+    ///
+    /// Regular draws share `self.table` across pre-raster and fragment stages with zero
+    /// overhead. When a fragment shader uses ROVs (`struct.UniformFramentStruct` at
+    /// `buffer(5)`), fragment slot 5 must point to [`binding::static_rov_uniform_va`] while
+    /// vertex/object/mesh slot 5 keeps `IRRuntimeDrawInfo`, so we bind a lazily-created
+    /// fragment-only `MTL4ArgumentTable` at `MTLRenderStages::Fragment`.
+    pub(super) fn sync_fragment_rov_table(
+        &mut self,
+        e: &ProtocolObject<dyn MTL4RenderCommandEncoder>,
+        root: u64,
+        ps_uses_rov: bool,
+    ) -> Result<(), String> {
+        if !ps_uses_rov {
+            if self.rp_sync.enc_render_cache.frag_rov_bound {
+                e.setArgumentTable_atStages(&self.table, MTLRenderStages::Fragment);
+                self.rp_sync.enc_render_cache.frag_rov_bound = false;
+            }
+            return Ok(());
+        }
+        let rov_va = binding::static_rov_uniform_va()?;
+        let table = match &self.frag_rov_table {
+            Some(t) => t,
+            None => {
+                let t = binding::new_argument_table("port fragment ROV")
+                    .ok_or("failed to create fragment ROV argument table")?;
+                self.frag_rov_table.insert(t)
+            }
+        };
+        let res_va = if self.heaps[0] != 0 {
+            self.heaps[0]
+        } else {
+            binding::empty_heap_va().unwrap_or(0)
+        };
+        let samp_va = if self.heaps[1] != 0 {
+            self.heaps[1]
+        } else {
+            binding::empty_heap_va().unwrap_or(0)
+        };
+        unsafe {
+            if res_va != 0 {
+                table.setAddress_atIndex(res_va, DESCRIPTOR_HEAP_BIND_POINT as usize);
+            }
+            if samp_va != 0 {
+                table.setAddress_atIndex(samp_va, SAMPLER_HEAP_BIND_POINT as usize);
+            }
+            if root != 0 {
+                table.setAddress_atIndex(root, ARGUMENT_BUFFER_BIND_POINT as usize);
+            }
+            table.setAddress_atIndex(rov_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
+        }
+        e.setArgumentTable_atStages(table, MTLRenderStages::Fragment);
+        self.rp_sync.enc_render_cache.frag_rov_bound = true;
+        Ok(())
     }
 
     /// Evaluates active GPU predication (`self.predication`) for an emulated object+mesh draw
@@ -1544,6 +1605,7 @@ impl CommandList {
         self.set_table_addr(params_va, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
         self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
+        self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
 
         let mut ran = MTLStages::Object | MTLStages::Mesh;
         if !self.bar.pass_targets.is_empty()
@@ -1693,6 +1755,7 @@ impl CommandList {
         self.set_table_addr(params_va, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
         self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
+        self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
 
         let mut ran = MTLStages::Object | MTLStages::Mesh;
         if !self.bar.pass_targets.is_empty()
@@ -1768,6 +1831,7 @@ impl CommandList {
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(false)
+            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov)
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
                 self.begin_draw_batched(None, &args.to_bytes())?;
@@ -1869,6 +1933,7 @@ impl CommandList {
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(true)
+            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov)
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
                 self.begin_draw_batched(Some(f.ir), &args.to_bytes())?;
@@ -2130,6 +2195,7 @@ impl CommandList {
             ^ p.amplification.as_ref().map_or(0, |s| (s.key as u64).rotate_left(2));
         self.pt_record_work(p.active_contrib_id(), mesh_shader_key, 1, 0, 0);
         self.bind_table(root);
+        self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
         let mut ran = MTLStages::Mesh;
         if p.object_threads.is_some() {
             ran |= MTLStages::Object;

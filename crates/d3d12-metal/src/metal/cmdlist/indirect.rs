@@ -1152,6 +1152,7 @@ impl CommandList {
                     unsafe { e.executeCommandsInBuffer_indirectBuffer(icb, *range_out) };
                     table_clobbered = true;
                     self.rp_sync.enc_render_cache.mesh_stages_bound = false;
+                    self.rp_sync.enc_render_cache.frag_rov_bound = false;
                 }
                 DrawOp::Draw {
                     bind,
@@ -1285,7 +1286,10 @@ impl CommandList {
         }
         let ws = l.work.size();
         let pred = self.predication;
+        let mesh_rov = mesh && self.gfx.mesh.as_ref().is_some_and(|p| p.ps_uses_rov);
+        let gfx_rov = !compute && !mesh && self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov);
         if mesh
+            && !mesh_rov
             && (l.needs_expansion(count.is_some()) || pred.is_some() || max_count > 1)
             && indirect_icb::enabled()
         {
@@ -1293,6 +1297,7 @@ impl CommandList {
         }
         if !compute
             && !mesh
+            && !gfx_rov
             && (l.needs_expansion(count.is_some()) || pred.is_some())
             && l.vb_offsets.len() <= indirect_icb::MAX_VBO
             && indirect_icb::enabled()
@@ -1863,6 +1868,11 @@ impl CommandList {
             let (e, p) = self.begin_mesh(!expanded)?;
             for i in 0..max_count as u64 {
                 bind_root(&self.table, i);
+                if p.ps_uses_rov {
+                    if let Some(ft) = &self.frag_rov_table {
+                        bind_root(ft, i);
+                    }
+                }
                 crate::mesh::encode_dispatch_indirect(&e, &p, work_addr + i * work_stride)?;
             }
             if tlabs.is_some() {
@@ -1921,6 +1931,11 @@ impl CommandList {
                 index
             };
             bind_root(&self.table, i);
+            if p.ps_uses_rov {
+                if let Some(ft) = &self.frag_rov_table {
+                    bind_root(ft, i);
+                }
+            }
             if !l.vb_offsets.is_empty() {
                 if let Some(cb) = cmd_bytes {
                     for &(slot, voff) in &l.vb_offsets {
@@ -2276,6 +2291,7 @@ impl CommandList {
         self.set_table_addr(tess_tables_va, TESSELLATOR_TABLES_BIND_POINT as usize);
         self.set_table_addr(default_info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(default_vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
+        self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
 
         let mut ran = MTLStages::Object | MTLStages::Mesh;
         if !self.bar.pass_targets.is_empty()
@@ -2295,6 +2311,11 @@ impl CommandList {
                 unsafe {
                     self.table.setAddress_atIndex(tva, ARGUMENT_BUFFER_BIND_POINT as usize);
                     self.table.setAddress_atIndex(tva, ARGUMENT_BUFFER_HULL_DOMAIN_BIND_POINT as usize);
+                    if p.ps_uses_rov {
+                        if let Some(ft) = &self.frag_rov_table {
+                            ft.setAddress_atIndex(tva, ARGUMENT_BUFFER_BIND_POINT as usize);
+                        }
+                    }
                 }
             }
             if let Some(ref overrides) = per_cmd_overrides {
@@ -2793,6 +2814,7 @@ impl CommandList {
         // and state for later direct draws.
         e.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         self.rp_sync.enc_render_cache.mesh_stages_bound = false;
+        self.rp_sync.enc_render_cache.frag_rov_bound = false;
         self.invalidate_table_cache();
         self.gfx.dirty = GFX_DIRTY_ALL;
         Ok(())
@@ -2984,6 +3006,7 @@ impl CommandList {
         // Restore the encoder's argument table and dirty flags after ICB execution.
         e.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         self.rp_sync.enc_render_cache.mesh_stages_bound = false;
+        self.rp_sync.enc_render_cache.frag_rov_bound = false;
         self.invalidate_table_cache();
         self.gfx.dirty = GFX_DIRTY_ALL;
         Ok(())

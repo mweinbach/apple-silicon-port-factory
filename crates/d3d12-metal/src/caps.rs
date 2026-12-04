@@ -95,6 +95,9 @@ pub unsafe fn check_feature_support(feature: u32, data: &mut [u8]) -> Result<(),
         // D3D12_OPTIONS
         0 => {
             need(60)?;
+            let rovs = u32::from(
+                crate::metal::device().is_some_and(|d| d.supports_raster_order_groups()),
+            );
             put(
                 data,
                 &[
@@ -105,7 +108,7 @@ pub unsafe fn check_feature_support(feature: u32, data: &mut [u8]) -> Result<(),
                     3,  // ResourceBindingTier 3
                     F,  // PSSpecifiedStencilRefSupported (MSC support unverified)
                     T,  // TypedUAVLoadAdditionalFormats (game gate)
-                    F,  // ROVsSupported
+                    rovs, // ROVsSupported (hardware Metal raster_order_group + fragment bufROG)
                     0,  // ConservativeRasterizationTier
                     40, // MaxGPUVirtualAddressBitsPerResource
                     F,  // StandardSwizzle64KBSupported
@@ -394,7 +397,13 @@ mod tests {
         }
         let _restore = Restore(prev_p, prev_a);
 
-        assert_eq!(q(0, 60, &[]).unwrap(), vec![0, 0, 2, 0, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2]);
+        let expected_rovs = u32::from(
+            crate::metal::device().is_some_and(|d| d.supports_raster_order_groups()),
+        );
+        assert_eq!(
+            q(0, 60, &[]).unwrap(),
+            vec![0, 0, 2, 0, 3, 0, 1, expected_rovs, 0, 40, 0, 0, 0, 1, 2]
+        );
         assert!(matches!(q(0, 0x38, &[]), Err(CapsError::InvalidArg(_))));
         assert_eq!(q(7, 4, &[0x69]).unwrap(), vec![0x66]);
         assert_eq!(q(7, 4, &[0x65]).unwrap(), vec![0x65]);

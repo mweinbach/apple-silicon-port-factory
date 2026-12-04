@@ -139,6 +139,87 @@ pub(crate) fn cached_metallib_res_desc_heap_unused(sh: &CompiledShader) -> bool 
     v
 }
 
+/// Returns `true` when an MSC-compiled fragment `.metallib` actively uses MSC's ROV fragment
+/// uniform buffer (`uniform_frag` / `struct.UniformFramentStruct { bufROG }` at `buffer(5)`),
+/// which the runtime must populate with [`crate::metal::binding::static_rov_uniform_va`].
+///
+/// MSC declares `uniform_frag` on every fragment shader, tagging non-ROV shaders with
+/// `air.arg_unused` (`unused = 1` in the `RBUF` FlatBuffer `BufferBinding` entry). Only when
+/// `unused` is absent/0 does the shader load and write `uniform_frag->bufROG`.
+pub fn metallib_uses_rov_uniform(metallib: &[u8]) -> bool {
+    const NAME: &[u8] = b"uniform_frag\0";
+    const NAME_SKIP: [usize; 256] = {
+        let mut t = [NAME.len(); 256];
+        let mut i = 0;
+        while i + 1 < NAME.len() {
+            t[NAME[i] as usize] = NAME.len() - 1 - i;
+            i += 1;
+        }
+        t
+    };
+    if !metallib.starts_with(b"MTLB") || metallib.len() < 4 + 35 + NAME.len() {
+        return false;
+    }
+    let mut rbuf_pos = None;
+    let mut i = metallib.len() - 4;
+    loop {
+        if metallib[i] == b'R'
+            && metallib[i + 1] == b'B'
+            && metallib[i + 2] == b'U'
+            && metallib[i + 3] == b'F'
+        {
+            rbuf_pos = Some(i);
+            break;
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    let Some(rbuf_pos) = rbuf_pos else {
+        return false;
+    };
+    let tail = &metallib[rbuf_pos..];
+    let Some(rpos) = find_bytes_horspool(tail, NAME, &NAME_SKIP) else {
+        return false;
+    };
+    if rpos < 35 {
+        return false;
+    }
+    // Verify this is the `BufferBinding` entry for `uniform_frag` at `location_index = 5, count = 1`
+    // with `strlen = 12`. Preceding `[rpos - 35 .. rpos - 32]` is:
+    //   `[0x01, 0x02, 0x01]` -> access=ReadOnly(1), addrspace=Constant(2), unused=1 (non-ROV)
+    //   `[0x00, 0x01, 0x02]` -> access=ReadOnly(1), addrspace=Constant(2), unused omitted (active ROV)
+    if tail[rpos - 32..rpos - 24] != [5, 0, 0, 0, 1, 0, 0, 0]
+        || tail[rpos - 4..rpos] != [12, 0, 0, 0]
+    {
+        return false;
+    }
+    tail[rpos - 35..rpos - 32] != [0x01, 0x02, 0x01]
+}
+
+/// Process-wide cache of [`metallib_uses_rov_uniform`] keyed by `CompiledShader::key`.
+#[inline]
+pub(crate) fn cached_metallib_uses_rov_uniform(sh: &CompiledShader) -> bool {
+    if sh.key == 0 {
+        return metallib_uses_rov_uniform(&sh.metallib);
+    }
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<u128, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(&v) = cache.read().unwrap().get(&sh.key) {
+        return v;
+    }
+    let v = metallib_uses_rov_uniform(&sh.metallib);
+    let mut g = cache.write().unwrap();
+    if g.len() >= 32_768 {
+        g.clear();
+    }
+    g.insert(sh.key, v);
+    v
+}
+
 /// One entry of Metal Shader Converter's `"UsedResources"` reflection array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MscUsedResource {
