@@ -377,6 +377,7 @@ fn run(reference: bool) {
     texels(&g, reference);
     images::layers(&g, reference);
     images::cubes(&g, reference);
+    images::bounds(&g);
     numeric::run(&g, reference);
     guarded(&g, reference);
     paths(&g, reference);

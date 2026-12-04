@@ -228,3 +228,64 @@ pub(super) fn cubes(g: &Gpu, reference: bool) {
         assert_eq!(read(&report), expected);
     }
 }
+
+/// A bound R32 view supplies alpha one even on an out-of-bounds fetch.
+/// An unbound view returns all zeros. Invalid mip queries retain the level
+/// count but lose all three dimensions (D3D11.3 §22.4.6 and §22.4.14).
+pub(super) fn bounds(g: &Gpu) {
+    let rs = guard_root();
+    let l = rs.layout();
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(MTLTextureType::Type2DArray);
+    d.setPixelFormat(MTLPixelFormat::R32Uint);
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    unsafe {
+        d.setWidth(2);
+        d.setArrayLength(2);
+    }
+    let src = g.device.newTextureWithDescriptor(&d).unwrap();
+    for z in 0..2 {
+        let words = [0x70u32 + z as u32, 0x91];
+        // One complete 2 x 1 R32 slice from two words.
+        unsafe {
+            src.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                region(2, 1),
+                0,
+                z,
+                NonNull::new(words.as_ptr().cast_mut().cast()).unwrap(),
+                8,
+                8,
+            );
+        }
+    }
+    for k in g.kernels(include_bytes!("../../fixtures/bounds.dxil"), &rs, false) {
+        for bound in [true, false] {
+            let report = g.buffer(&[0xcd; 17 * 16]);
+            let slot = if bound {
+                Slot::texture(rid(src.gpuResourceID()), 0., 0)
+            } else {
+                Slot::NULL
+            };
+            let table = g.table(&[slot, Slot::buffer(report.gpuAddress(), 16 * 16)]);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&report, &table], &[&src], [1, 1, 1]);
+            let mut expected = vec![];
+            for lane in 0..8 {
+                if !bound {
+                    expected.extend([0; 8]);
+                    continue;
+                }
+                expected.extend([if lane == 0 { 0x71 } else { 0 }, 0, 0, 1]);
+                expected.extend(if (1..=3).contains(&lane) {
+                    [0, 0, 0, 1]
+                } else {
+                    [2, 1, 2, 1]
+                });
+            }
+            expected.extend([0xcdcdcdcd; 4]);
+            assert_eq!(read(&report), expected, "bound={bound}");
+        }
+    }
+}
