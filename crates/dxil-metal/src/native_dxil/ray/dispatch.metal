@@ -1,5 +1,14 @@
 // D3D12_DISPATCH_RAYS_DESC followed by the existing six argument words.
-// Native linkage uses the last word for a sticky, GPU-written diagnostic mask.
+// The last pointer supplies the queue admission and GPU diagnostic record.
+struct PFPermit { ulong address, bytes, tag; };
+struct PFAdmission {
+    atomic_uint faults;
+    uint ready;
+    const device PFPermit* permits;
+    uint buffers, views;
+    ulong heapSlots;
+};
+static_assert(sizeof(PFAdmission) == 32 && sizeof(PFPermit) == 24, "ray admission ABI");
 using namespace metal::raytracing;
 struct PFShaderTable { constant ulong* base; ulong bytes; ulong stride; };
 struct PFDispatch {
@@ -9,7 +18,7 @@ struct PFDispatch {
     uint width, height, depth, pad;
     constant uint* root;
     ulong resources, samplers, visible, intersections;
-    device atomic_uint* faults;
+    device PFAdmission* admission;
 };
 static_assert(sizeof(PFDispatch) == 152 && __builtin_offsetof(PFDispatch, root) == 104,
               "DispatchRaysArgument ABI");
@@ -31,24 +40,55 @@ struct PFHit {
 };
 enum PFTableKind : uint { PFLaunch, PFMiss, PFTriangle, PFProcedural, PFCallable };
 enum PFFault : uint { PFRange=1, PFIdentifier=2, PFLocal=4, PFPayload=8,
-                      PFDepth=16, PFFlags=32, PFAttributes=64, PFDescriptor=128, PFStorage=256 };
+                      PFDepth=16, PFFlags=32, PFAttributes=64, PFDescriptor=128, PFStorage=256, PFUnsubmitted=512 };
 inline void pf_fault(thread PFContext& ctx, uint reason) {
     ctx.failed = true;
-    atomic_fetch_or_explicit(ctx.args->faults, reason, memory_order_relaxed);
+    atomic_fetch_or_explicit(&ctx.args->admission->faults, reason, memory_order_relaxed);
 }
 
-// Inspect the live descriptor bytes before forming a typed Metal object.
-// D3D still requires valid, resident GPU addresses and compatible views.
+// Local roots can change on the GPU after queue submission. Validate each
+// address before following it. The queue pins the directory and its owners.
 struct PFSlot { ulong address, view, meta; };
-inline bool pf_slot(constant PFSlot& d, uint kind, uint unit) {
-    bool empty = !(d.address | d.view | d.meta);
-    switch (kind) {
-    case 16: return !(d.address & 255ul) && !d.view && !d.meta; // TLAS
-    case 2: case 4: case 5: case 7: case 9: return empty || (!d.address && d.view && (d.meta == 0ul || d.meta == 0x80000000ul));
-    case 14: return d.address && !d.view && !(d.meta >> 32) && isfinite(as_type<float>(uint(d.meta)));
-    default: return empty || (d.address && !(d.address & 3ul) && !d.view &&
-                              !(d.meta >> 32) && uint(d.meta) % unit == 0u);
+inline bool pf_range(const device PFAdmission* a, ulong va, ulong bytes) {
+    if (!va || (va & 3ul) || !bytes) return false;
+    uint lo = 0, hi = a->buffers;
+    while (lo < hi) {
+        uint m = lo + (hi - lo) / 2u;
+        if (a->permits[m].address <= va) lo = m + 1u;
+        else hi = m;
     }
+    if (!lo) return false;
+    PFPermit p = a->permits[lo - 1u];
+    return bytes <= p.bytes && va - p.address <= p.bytes - bytes;
+}
+
+inline bool pf_local_slot(thread PFContext& ctx, ulong table, uint index, bool cbv, ulong tag) {
+    const device PFAdmission* a = ctx.args->admission;
+    ulong base = ctx.args->resources;
+    if (!base || table < base || (table - base) % sizeof(PFSlot)) return false;
+    ulong first = (table - base) / sizeof(PFSlot);
+    if (first >= a->heapSlots || index >= a->heapSlots - first) return false;
+    PFSlot d = reinterpret_cast<constant PFSlot*>(table)[index];
+    if (!(d.address | d.view | d.meta)) return true;
+    if (d.view || d.meta > 0xfffffffful || !pf_range(a, d.address, d.meta)) return false;
+    if (cbv) return !(d.address & 255ul) && d.meta <= 65536ul && !(d.meta & 255ul);
+
+    // The 24-byte descriptor only gives a byte count. Match the exact view
+    // registered at creation, including access class and structured stride.
+    const device PFPermit* v = a->permits + a->buffers;
+    uint lo = 0, hi = a->views;
+    while (lo < hi) {
+        uint m = lo + (hi - lo) / 2u;
+        PFPermit p = v[m];
+        if (p.address != d.address) {
+            if (p.address < d.address) lo = m + 1u; else hi = m;
+        } else if (p.bytes != d.meta) {
+            if (p.bytes < d.meta) lo = m + 1u; else hi = m;
+        } else if (p.tag != tag) {
+            if (p.tag < tag) lo = m + 1u; else hi = m;
+        } else return true;
+    }
+    return false;
 }
 
 // Emitted alongside the state-specific identifier map.

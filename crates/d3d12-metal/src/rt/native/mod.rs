@@ -7,7 +7,7 @@ mod status;
 use super::pipeline::*;
 use dxil_metal::{dxbc::ProgramKind, native_dxil::ray, Error, RootSignature};
 pub(crate) use link::{Link, Runtime};
-pub(crate) use status::{Pending, Status};
+pub(crate) use status::{Completion, DispatchCheck, Pending, Status};
 use std::collections::HashMap;
 
 fn export(shader: &ShaderExport) -> ray::Export<'_> {

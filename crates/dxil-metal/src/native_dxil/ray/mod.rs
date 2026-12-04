@@ -8,6 +8,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod abi;
 mod emit;
 mod import;
 mod link;
