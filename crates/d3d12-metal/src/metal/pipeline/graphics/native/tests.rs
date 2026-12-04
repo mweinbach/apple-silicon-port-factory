@@ -295,10 +295,8 @@ fn ordered_views_need_device_support_and_matching_fragment_bindings() {
             discards: true,
         },
     );
-    let blend = fragment::portable_blend(&d.blend, &[], 1).unwrap();
-    let contract = inspect(&d, &blend).unwrap();
-    assert!(contract
-        .fragment
+    let fragment = NativeFragment::for_graphics(&d).unwrap();
+    assert!(fragment
         .validate(Some(&missing))
         .unwrap_err()
         .contains("raster order"));
@@ -319,9 +317,8 @@ fn ordered_views_need_device_support_and_matching_fragment_bindings() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/ordered_Heap.ps.dxil"
     )));
-    let contract = inspect(&d, &blend).unwrap();
-    assert!(contract
-        .fragment
+    let fragment = NativeFragment::for_graphics(&d).unwrap();
+    assert!(fragment
         .validate(Some(&missing))
         .unwrap_err()
         .contains("raster order"));

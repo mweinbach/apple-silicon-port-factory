@@ -13,7 +13,7 @@ use d3d12_metal::{
             portable_blend_state, portable_pixel_options, preflight_native_fragment,
             preflight_native_geometry, preflight_native_graphics, preflight_native_tessellation,
             pso_cache, ComputePipeline, GeometryRequests, GraphicsDesc, GraphicsPipeline,
-            TessellationRequests,
+            NativeFragment, TessellationRequests,
         },
         pso_manifest::blend_from_portable,
     },
@@ -306,20 +306,19 @@ impl<'a> Group<'a> {
                 .compile_compute(key.0, &requests[0])
                 .map_err(|e| failure(e).at("cs"))?]),
             Self::Graphics { d, .. } => {
+                // The standalone fragment check used by mesh lacks the ordinary
+                // graphics primitive order proof. Keep the group contract on hits too.
+                let mut fragment = None;
                 let (vs, ps) = p
-                    .compile_graphics(key.0, &requests[0], requests.get(1), || self.preflight())
+                    .compile_graphics(key.0, &requests[0], requests.get(1), || {
+                        fragment = Some(NativeFragment::for_graphics(d)?);
+                        Ok(())
+                    })
                     .map_err(failure)?;
-                preflight_native_fragment(
-                    d.ps,
-                    &d.blend,
-                    &d.rtv_formats,
-                    d.dsv_format,
-                    d.sample_count,
-                    d.sample_mask,
-                )
-                .map_err(|e| failure(e.into()))?
-                .validate(ps.as_deref())
-                .map_err(error)?;
+                fragment
+                    .ok_or_else(|| error("missing native graphics fragment contract".into()))?
+                    .validate(ps.as_deref())
+                    .map_err(error)?;
                 Ok(std::iter::once(vs).chain(ps).collect())
             }
             Self::Mesh { d, .. } => {

@@ -51,8 +51,17 @@ impl From<NativeGraphicsError> for dxil_metal::Error {
 /// either stage translates. The importer checks instructions, interpolation and bindings.
 /// Live creation separately checks device capabilities and non-portable encoder state.
 pub fn preflight_native_graphics(d: &GraphicsDesc<'_>) -> Result<(), NativeGraphicsError> {
-    let blend = fragment::portable_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-    inspect(d, &blend).map(drop)
+    NativeFragment::for_graphics(d).map(drop)
+}
+
+impl NativeFragment {
+    /// Keep the fragment contract from the complete ordinary graphics preflight.
+    /// Only that path can establish primitive order for rasterizer-ordered views.
+    /// Device support and live bindings are still checked by the renderer.
+    pub fn for_graphics(d: &GraphicsDesc<'_>) -> Result<Self, NativeGraphicsError> {
+        let blend = fragment::portable_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        inspect(d, &blend).map(|contract| contract.fragment)
+    }
 }
 
 const UINT: u32 = 1;

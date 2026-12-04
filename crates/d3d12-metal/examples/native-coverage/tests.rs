@@ -780,6 +780,42 @@ fn focused_link_never_credits_an_unselected_variant() {
 }
 
 #[test]
+#[ignore = "requires Xcode Metal tools and a Metal 4 GPU with raster order support"]
+fn ordered_graphics_keeps_primitive_order_proof() {
+    if !isolated_build_test("tests::ordered_graphics_keeps_primitive_order_proof", None) {
+        return;
+    }
+    let c = Capture::new();
+    let vs = include_bytes!("../../tests/fixtures/ordered.vs.dxil");
+    let ps = include_bytes!("../../tests/fixtures/ordered_Late.ps.dxil");
+    let root = RootSignatureDesc::covering_dxil(ps).unwrap();
+    let recipe = PsoRecipe::Graphics {
+        rs_hash: c.put(&root.to_rts0()),
+        vs_hash: c.signed(vs),
+        ps_hash: Some(c.signed(ps)),
+        blend: PortableBlendDesc::default(),
+        sample_mask: !0,
+        input_layout: vec![],
+        strip_cut: 0,
+        topology_type: 3,
+        rtv_formats: vec![],
+        dsv_format: 40,
+        sample_count: 1,
+        lazy_icb: false,
+        with_icb: false,
+        immut_opt: false,
+        pso_opt_v2: false,
+    };
+    c.write(&[frame(&recipe)]);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Link, Ok(None));
+    r.print();
+    assert_eq!(r.exit_code(true), 0);
+    assert_eq!(r.summary.totals.metallibs, 1);
+    assert_eq!(r.summary.totals.linked_psos, 1);
+    assert_eq!(r.summary.totals.dispatched, 0);
+}
+
+#[test]
 #[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
 fn strict_native_device_link() {
     if !isolated_build_test("tests::strict_native_device_link", None) {

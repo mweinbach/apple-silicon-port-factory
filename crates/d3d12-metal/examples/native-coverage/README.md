@@ -70,8 +70,10 @@ are re-signed, rewritten or implicitly converted. A cache-only caller can scan
 but cannot request compilation or compiler discovery.
 
 Compute, ordinary graphics, mesh, geometry and tessellation use the live
-renderer's group contracts. Mesh checks both amplification linkage and
-fragment state. Geometry and tessellation use the renderer's exact native
+renderer's group contracts. Ordinary graphics retains the fragment contract
+from the vertex and pixel preflight, including the primitive order check for
+rasterizer-ordered views. A standalone fragment check lacks that evidence.
+Mesh checks both amplification linkage and fragment state. Geometry and tessellation use the renderer's exact native
 stage options and validate the complete reflection contract, including an
 optional geometry stage after tessellation. The recorded PSO options are preserved at link. A
 portable recipe omits encoder-only state, so this cannot check that state.
