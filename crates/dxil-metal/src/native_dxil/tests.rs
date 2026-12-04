@@ -9,6 +9,7 @@ const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod gpu;
+mod storage;
 
 fn range(class: Class, reg: u32, count: u32, offset: u32) -> DescriptorRange {
     DescriptorRange {

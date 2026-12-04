@@ -40,7 +40,11 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
             }
         }
     }
+    plan.memory = super::memory::layout(ir)?;
     if let Some(g) = &ir.graphics {
+        if plan.memory.group_sync || ir.globals.values().any(|g| g.initial.is_none()) {
+            return Err(unsupported("group storage or synchronization in a raster stage"));
+        }
         g.check_writes(ir)?;
     }
     if let Some(m) = &ir.mesh {
@@ -62,6 +66,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         }
     }
     match i.op {
+        Op::Memory(ref op) => super::memory::check(ir, i, ty, op)?,
         Op::Compare { predicate, flags } => {
             let t = ir.ty(a[0])?;
             if ty != BOOL || ir.ty(a[1])? != t {
@@ -77,7 +82,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | FLOAT) {
+            if !matches!(ty, BOOL | UINT | FLOAT | Ty::Pointer { .. }) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
@@ -185,6 +190,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
             super::graphics::check(ir, i, op, plan, signature)?;
         }
+        80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
         57 => {
             signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
             let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;

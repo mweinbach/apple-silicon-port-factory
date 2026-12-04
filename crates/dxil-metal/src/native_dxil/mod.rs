@@ -15,6 +15,7 @@ mod graphics;
 mod ir;
 mod math;
 pub(crate) mod mesh;
+mod memory;
 mod metadata;
 mod stream;
 mod texture;

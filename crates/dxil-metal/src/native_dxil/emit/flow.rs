@@ -79,7 +79,7 @@ fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Resu
 }
 
 /// Postdominators are dominators of the reversed graph with a common exit.
-fn joins(ir: &Shader, pred: &[Vec<usize>]) -> Vec<Option<usize>> {
+pub(in super::super) fn joins(ir: &Shader, pred: &[Vec<usize>]) -> Vec<Option<usize>> {
     let end = ir.blocks.len();
     let mut incoming: Vec<_> = ir
         .blocks

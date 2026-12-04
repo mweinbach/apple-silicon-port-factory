@@ -9,6 +9,7 @@ use super::{
 use std::fmt::Write;
 
 mod flow;
+pub(super) use flow::joins;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -59,6 +60,7 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    super::memory::declarations(s, ir, &plan.memory);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
@@ -73,12 +75,17 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
         }
         blocks.push(text);
     }
-    flow::write(s, ir, &blocks, exit)
+    let flow = flow::write(s, ir, &blocks, exit)?;
+    if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
+        return Err(unsupported("group synchronization requires structured control flow"));
+    }
+    Ok(flow)
 }
 
 pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
+        Ty::Pointer { .. } => "uint",
         UINT => "uint",
         FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
@@ -89,6 +96,9 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
 
 pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     let v = ir.value(id)?;
+    if let Data::Address { bytes, .. } = v.data {
+        return Ok(format!("{bytes}u"));
+    }
     if matches!(v.data, Data::Result) {
         return Ok(format!("v{id}"));
     }
@@ -210,6 +220,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         return Ok(());
     } // Resolved symbolically in Plan.
     let expr = match i.op {
+        Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
         Op::Phi(_) => return Ok(()),
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
@@ -219,6 +230,9 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Dx { opcode: op @ 168..=173, .. } => {
             return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
                 .instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode: op @ (80 | 244 | 245), .. } => {
+            return super::memory::barrier::emit(s, ir, i, op);
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
