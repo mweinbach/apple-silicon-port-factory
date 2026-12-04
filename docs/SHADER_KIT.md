@@ -85,17 +85,21 @@ its producer decision with the base draw and still need a separate device key.
   Submission checks the final descriptors, allocations, formats, bounds,
   usage, aliasing and lifetimes. A valid replacement can fix a rejected list.
   Missing evidence can prevent execution even after a successful link.
+  See [guest errors and fences](design/D3D12_GUEST_SHADER_ERRORS.md) for how
+  the application observes rejected work.
 * [Indexed resources](../crates/dxil-metal/src/native_dxil/arrays/README.md)
   can narrow to a slot when a checked expression uses initialized inline root
   constants. An indirect patch to those words disables that proof. Arbitrary
   GPU values cannot be justified by scanning a small heap.
 * [Gather offsets](../crates/dxil-metal/src/native_dxil/texture/GATHER.md) and
   [typed buffers](design/NATIVE_DXIL_TYPED_BUFFERS.md),
+  [counters and coherent UAVs](../crates/dxil-metal/src/native_dxil/memory/UAV.md),
   [memory ordering](../crates/dxil-metal/NATIVE_DXIL_MEMORY.md),
   [waves](design/NATIVE_DXIL_WAVES.md) and
   [control flow](design/NATIVE_DXIL_CONVERGENCE.md) have independent checks.
   An operation involving a group, wave or derivative needs the right active
-  lanes. Moving it across an exit can change its result.
+  lanes. Moving it across an exit can change its result. A [missing value at
+  a join](design/NATIVE_DXIL_DEFINEDNESS.md) must be provably unobservable.
 * [Fragment exports](../crates/d3d12-metal/NATIVE_FRAGMENT_EXPORTS.md) account
   for physical attachment width and the lanes consumed by writes and blending.
   Padding an unused lane is possible. A missing source alpha needed by the
@@ -114,7 +118,8 @@ its producer decision with the base draw and still need a separate device key.
    path. Save the standalone request manifest, the portable pipeline manifest
    and the frame breakdown together. Use [frame-report](FRAME_RECIPE_REPORT.md)
    to associate a costly pass with an exact recipe. Check unknown and ambiguous
-   matches. Startup work can touch very different resources from gameplay.
+   matches. Check each compiled stage and its recorded producer in mixed runs.
+   Startup work can touch very different resources from gameplay.
 2. **Count pipeline outcomes.** Use the [coverage example](../crates/d3d12-metal/examples/native-coverage/README.md).
    Its default scan checks original inputs and native translation. Add
    `--metallib` for library compilation or `--pso` for real Metal linking.
@@ -165,7 +170,8 @@ Follow [portable builds and verification](PORTABLE_SHADER_COMPILERS.md).
 The standalone capture records requests the guest may create without linking.
 The pipeline capture owns complete groups, including helpers and specializations.
 Include both when both are used. The signed inventory checks the selected
-namespace and artifacts. Replay the full recipe set to catch missing links,
+namespace and artifacts. [Stage reuse](design/SHADER_STAGE_REUSE.md) can share
+a build between recipes while retaining their exact artifact keys. Replay the full recipe set to catch missing links,
 including hardware-specific variants.
 
 Ship target libraries, metadata and the inputs required for checked playback.
