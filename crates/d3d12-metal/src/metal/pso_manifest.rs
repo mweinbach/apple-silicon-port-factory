@@ -1102,8 +1102,13 @@ impl PsoManifest {
 
     fn load_records(dir: PathBuf, strict: bool) -> Result<Self, String> {
         let path = dir.join(RECORDS_FILE);
-        let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (entries, clean) = parse_records(&b);
+        let (entries, clean) = if strict {
+            let m = dxil_metal::pso_manifest::PortablePsoManifest::load(&dir)?;
+            (m.entries, m.clean_tail)
+        } else {
+            let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            parse_records(&b)
+        };
         if !clean {
             if strict {
                 return Err(format!(
@@ -1130,6 +1135,9 @@ impl PsoManifest {
     }
 
     pub fn read_blob(&self, hash: u128) -> Result<Vec<u8>, String> {
+        if ShaderPipeline::requires_precompiled() {
+            return dxil_metal::pso_manifest::PortablePsoManifest::read_blob_in(&self.dir, hash);
+        }
         let p = blob_path(&self.dir, hash);
         let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if hash128(&b) != hash {
@@ -1190,10 +1198,17 @@ pub(crate) fn discover_warm_launch_pso_dirs() -> Vec<PathBuf> {
 fn unseen_pso_dirs_with_digests(
     cache: &PipelineCache,
     candidate_dirs: &[PathBuf],
-) -> Vec<(PathBuf, u128)> {
+) -> Result<Vec<(PathBuf, u128)>, String> {
     let mut unseen = Vec::new();
     for dir in candidate_dirs {
-        let Ok(m) = dxil_metal::pso_manifest::PortablePsoManifest::load(dir) else { continue };
+        let m = match dxil_metal::pso_manifest::PortablePsoManifest::load(dir) {
+            Ok(m) => m,
+            Err(e) if ShaderPipeline::requires_precompiled() => return Err(e),
+            Err(_) => continue,
+        };
+        if !m.clean_tail && ShaderPipeline::requires_precompiled() {
+            return Err(format!("{}: torn or corrupt PSO manifest", dir.display()));
+        }
         let d = m.content_digest();
         // The same input manifest can produce different specialized ray links
         // or SM1–3 libraries. A live draw's archive cannot cover a portable pair.
@@ -1209,7 +1224,7 @@ fn unseen_pso_dirs_with_digests(
             unseen.push((dir.clone(), d));
         }
     }
-    unseen
+    Ok(unseen)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1442,7 +1457,7 @@ fn inspect_manifest_coverage(
     manifest_dirs: &[PathBuf],
     jobs: usize,
 ) -> Result<SelectiveRepairPlan, String> {
-    let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
+    let (manifests, items) = load_prewarm_manifests(manifest_dirs)?;
     let total_items = items.len();
     if items.is_empty() || cache.indexed_key_count() == 0 {
         return Ok(SelectiveRepairPlan {
@@ -1542,7 +1557,10 @@ pub fn warm_launch_prewarm_needed_in_cache(
     if !only_if_cold || cache.is_cold_device() {
         return true;
     }
-    let unseen = unseen_pso_dirs_with_digests(cache, manifest_dirs);
+    // Surface failures in the fallible prewarm pass instead of reporting warm.
+    let Ok(unseen) = unseen_pso_dirs_with_digests(cache, manifest_dirs) else {
+        return true;
+    };
     if unseen.is_empty() {
         return false;
     }
@@ -1894,6 +1912,18 @@ fn load_and_dedup_manifests(
     dedup_loaded_manifests(manifests)
 }
 
+// Development logs may be actively appended to. A player must never accept a
+// valid prefix of a damaged capture as evidence of complete preparation.
+fn load_prewarm_manifests(
+    dirs: &[PathBuf],
+) -> Result<(Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>), String> {
+    if !dirs.is_empty() && ShaderPipeline::requires_precompiled() {
+        load_and_dedup_manifests_strict(dirs)
+    } else {
+        Ok(load_and_dedup_manifests(dirs))
+    }
+}
+
 fn load_and_dedup_manifests_strict(
     manifest_dirs: &[PathBuf],
 ) -> Result<(Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>), String> {
@@ -2104,7 +2134,7 @@ pub fn prewarm_into_cache_with_progress(
     let plan = if !cache.is_compacting() && cache.indexed_key_count() > 0 {
         inspect_manifest_coverage(cache, manifest_dirs, jobs)?
     } else {
-        let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
+        let (manifests, items) = load_prewarm_manifests(manifest_dirs)?;
         let total_items = items.len();
         SelectiveRepairPlan {
             manifests,
@@ -2136,7 +2166,7 @@ pub fn prewarm_selective_into_cache_with_progress(
         });
     }
     if only_if_cold && !cache.is_cold_device() {
-        let unseen = unseen_pso_dirs_with_digests(cache, manifest_dirs);
+        let unseen = unseen_pso_dirs_with_digests(cache, manifest_dirs)?;
         if unseen.is_empty() {
             return Ok(PrewarmReport {
                 device_identity: cache.device_identity_str().to_string(),
@@ -2548,7 +2578,11 @@ fn prewarm_for_current_device_dirs_with_progress(
     if !run_shader_dirs.is_empty() {
         let mut manifests = Vec::new();
         for d in &run_shader_dirs {
-            if let Ok(m) = dxil_metal::manifest::Manifest::load(d) {
+            if ShaderPipeline::requires_precompiled() {
+                manifests.push(
+                    dxil_metal::manifest::Manifest::load_strict(d).map_err(|e| e.to_string())?,
+                );
+            } else if let Ok(m) = dxil_metal::manifest::Manifest::load(d) {
                 manifests.push(m);
             }
         }
