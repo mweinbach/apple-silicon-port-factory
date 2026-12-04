@@ -27,6 +27,7 @@ mod request;
 mod stream;
 mod texture;
 mod typed_buffer;
+mod unsigned64;
 mod verify;
 mod wave;
 

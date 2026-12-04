@@ -15,6 +15,7 @@ mod numeric;
 mod atomics;
 mod memory_cases;
 mod storage;
+mod unsigned64;
 mod waves;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;

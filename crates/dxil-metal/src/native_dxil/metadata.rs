@@ -282,6 +282,7 @@ impl<'a> Metadata<'a> {
                 | (1 << 23)
                 | (1 << 33)
                 | super::arrays::SHADER_FLAGS
+                | super::unsigned64::SHADER_FLAG
                 | super::wave::SHADER_FLAG
                 | super::graphics::shader_flags(profile.kind)
                 | super::mesh::shader_flags(profile.kind);
@@ -352,7 +353,8 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         (None, None) => (5, 0),
         _ => return Err(invalid("multiple stage interfaces")),
     };
-    let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES;
+    let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES
+        | super::unsigned64::FEATURE;
     if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
         known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
     }

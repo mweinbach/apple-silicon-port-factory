@@ -104,6 +104,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
             if !(t == FLOAT && predicate <= 15 && flags & !31 == 0
                 || t == UINT && (32..=41).contains(&predicate) && flags == 0
+                || t == ULONG && (32..=37).contains(&predicate) && flags == 0
                 || t == BOOL && matches!(predicate, 32 | 33) && flags == 0)
             {
                 return Err(unsupported(format!(
@@ -112,7 +113,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | FLOAT | Ty::Pointer { .. }) {
+            if !matches!(ty, BOOL | UINT | ULONG | FLOAT | Ty::Pointer { .. }) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
@@ -134,6 +135,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                 return Err(invalid("binary operand type mismatch"));
             }
             let ok = match ty {
+                ULONG => super::unsigned64::binary(code, flags),
                 UINT => code <= 12 && flags & !3 == 0,
                 FLOAT => matches!(code, 0..=2 | 4 | 6) && flags & !31 == 0,
                 BOOL => matches!(code, 10..=12) && flags == 0,
@@ -150,6 +152,8 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             if !matches!(
                 (code, src, ty),
                 (0, UINT, BOOL)
+                    | (0, ULONG, UINT | BOOL)
+                    | (1, UINT | BOOL, ULONG)
                     | (1 | 2, BOOL, UINT)
                     | (3 | 4 | 11, FLOAT, UINT)
                     | (5 | 6 | 11, UINT, FLOAT)
