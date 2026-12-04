@@ -3,6 +3,9 @@
 // -T cs_6_6 -E Transfer -D ELEMENT=int4   -Fo typed_sint.dxil
 // -T cs_6_5 -E Transfer -D ELEMENT=uint4  -Fo typed_uint.dxil
 // -T cs_6_6 -E Transfer -D ELEMENT=float4 -Fo typed_float.dxil
+// -T cs_6_6 -E Transfer -D "ELEMENT=unorm float4" -Fo typed_unorm.dxil
+// -T cs_6_6 -E Transfer -D "ELEMENT=snorm float4" -Fo typed_snorm.dxil
+// -T cs_6_6 -E Residency -Fo typed_residency.dxil
 #ifndef ELEMENT
 #define ELEMENT uint4
 #endif
@@ -32,4 +35,12 @@ void Transfer(uint lane : SV_DispatchThreadID) {
     report.Store4(lane * 40, asuint(value));
     report.Store4(lane * 40 + 16, asuint(dst[i]));
     report.Store2(lane * 40 + 32, uint2(n, m));
+}
+
+// Negative control. A normal bounds check cannot answer a residency query.
+[numthreads(1,1,1)]
+void Residency() {
+    uint status;
+    ELEMENT v = src.Load(first, status);
+    report.Store(0, CheckAccessFullyMapped(status) ? asuint(v.x) : 123u);
 }
