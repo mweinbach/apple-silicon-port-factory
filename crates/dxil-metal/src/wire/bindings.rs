@@ -127,6 +127,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     R::TypedBuffer(t) => (3, scalar(t)),
                     R::Texture2D(t) => (4, scalar(t)),
                     R::Texture2DArray(t) => (5, scalar(t)),
+                    R::TextureCube(t) => (7, scalar(t)),
                     R::Sampler => (6, 0),
                 };
                 w.u32(e.class as u32).u32(e.register).u8(kind).u32(param);
@@ -256,6 +257,7 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
         (3, n) => R::TypedBuffer(read_scalar(n)?),
         (4, n) => R::Texture2D(read_scalar(n)?),
         (5, n) => R::Texture2DArray(read_scalar(n)?),
+        (7, n) => R::TextureCube(read_scalar(n)?),
         (6, 0) => R::Sampler,
         _ => return Err(bad("DXBC binding kind")),
     };
