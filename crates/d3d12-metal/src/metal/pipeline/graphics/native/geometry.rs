@@ -4,12 +4,14 @@
 use super::*;
 use dxil_metal::native_dxil::geometry::{VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES};
 
-pub(in crate::metal::pipeline::graphics) struct GeometryContract {
+/// Checked input layout and stage link for a single original geometry group.
+pub struct NativeGeometry {
+    topology: u32,
     vertex: ShaderProducer,
     geometry: ShaderProducer,
     attributes: Vec<String>,
     fragment: NativeFragment,
-    pub fetch: Box<VertexFetch>,
+    pub(in crate::metal::pipeline::graphics) fetch: Box<VertexFetch>,
 }
 
 fn scalar_system(p: &Param<'_>, sv: u32, name: &str) -> bool {
@@ -73,10 +75,13 @@ fn link(
     Ok(())
 }
 
-pub(in crate::metal::pipeline::graphics) fn inspect(
+/// Check original signatures, portable state and vertex layout without loading
+/// a compiler. Importers check program instructions. Validate the resulting
+/// artifacts (including GS input topology) before using them on cache hits.
+pub fn preflight_native_geometry(
     d: &GraphicsDesc<'_>,
     gs: &[u8],
-) -> Result<GeometryContract, NativeGraphicsError> {
+) -> Result<NativeGeometry, NativeGraphicsError> {
     use NativeGraphicsError::{Invalid, Unsupported};
     let mut limits = Limits::default();
     let blend = fragment::portable_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
@@ -130,7 +135,8 @@ pub(in crate::metal::pipeline::graphics) fn inspect(
         .filter(|i| ordinary(i))
         .map(|i| format!("{}{}", i.semantic_name, i.semantic_index))
         .collect();
-    limits.finish(GeometryContract {
+    limits.finish(NativeGeometry {
+        topology: d.topology_type,
         vertex: v.producer,
         geometry: g.producer,
         attributes,
@@ -139,10 +145,15 @@ pub(in crate::metal::pipeline::graphics) fn inspect(
     })
 }
 
-impl GeometryContract {
-    pub(in crate::metal::pipeline::graphics) fn validate(
+impl NativeGeometry {
+    /// Runtime map to append to the vertex buffer descriptors at buffer 6.
+    pub fn vertex_fetch(&self) -> &VertexFetch {
+        &self.fetch
+    }
+
+    /// Verify every producer, entry and reflection contract before linking.
+    pub fn validate(
         &self,
-        topology: u32,
         vs: &CompiledShader,
         gs: &CompiledShader,
         ps: Option<&CompiledShader>,
@@ -165,6 +176,9 @@ impl GeometryContract {
         if inputs.len() != self.attributes.len()
             || inputs.iter().enumerate().any(|(i, f)| {
                 usize::from(f.attribute_index) != i
+                    || inputs[..i]
+                        .iter()
+                        .any(|prev| prev.name.eq_ignore_ascii_case(&f.name))
                     || !self
                         .attributes
                         .iter()
@@ -194,6 +208,7 @@ impl GeometryContract {
                 ))
             }
         };
+        let topology = self.topology;
         if topology != class {
             return Err(format!("geometry input primitive {input_primitive} conflicts with topology class {topology}"));
         }
