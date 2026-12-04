@@ -56,12 +56,20 @@ const GUARD: u32 = 0xdeadbeef;
 fn native_descriptor_submission() {
     if env::var_os("PORT_TEST_NATIVE_CHILD").is_some() {
         let q = Queue::new(ListType::Direct, "native descriptor tests").expect("Metal 4 queue");
+        // The first shader-visible view is created only after recording.
+        // Exercise a cold draw on the producer and a cold typed store on
+        // the loose cache player. Other operations must tolerate pool growth.
+        if env::var("PORT_SHADER_BACKEND").unwrap() == "inprocess" {
+            graphics::draw(&q);
+            dxbc(&q);
+        } else {
+            dxbc(&q);
+            graphics::draw(&q);
+        }
         control(&q, false);
         control(&q, true);
         sampled(&q, true);
         sampled(&q, false);
-        dxbc(&q);
-        graphics::draw(&q);
         packed::run(&q, true);
         batches::run(&q);
         arrays::tables(&q);
@@ -431,9 +439,15 @@ fn footprint(width: u32, height: u32) -> PlacedFootprint {
 // A single-mip SRV with MostDetailedMip=1. Level zero in the shader must
 // address this exact view, including when it lives in a Metal view pool.
 fn colors(q: &Queue) -> (Resource, Entry) {
+    let tex = colors_resource(q, [11., 22.]);
+    let slot = color_slot(&tex);
+    (tex, slot)
+}
+
+fn colors_resource(q: &Queue, [a, b]: [f32; 2]) -> Resource {
     let tex = texture(2, 1, 2, 0);
     let src = buffer(&[0; 64]);
-    write(&src, &[11., 0., 0., 1., 22., 0., 0., 1.].map(f32::to_bits));
+    write(&src, &[a, 0., 0., 1., b, 0., 0., 1.].map(f32::to_bits));
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
     list.begin(&alloc).unwrap();
@@ -447,8 +461,11 @@ fn colors(q: &Queue) -> (Resource, Entry) {
     list.close().unwrap();
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
-    let slot = views::srv_entry(Some(&tex), Some(&desc(&[2, 4, 0x1688, 0, 1, 1]))).unwrap();
-    (tex, slot)
+    tex
+}
+
+fn color_slot(tex: &Resource) -> Entry {
+    views::srv_entry(Some(tex), Some(&desc(&[2, 4, 0x1688, 0, 1, 1]))).unwrap()
 }
 
 fn sampled(q: &Queue, statics: bool) {
@@ -479,7 +496,7 @@ fn sampled(q: &Queue, statics: bool) {
     let rs = signature(params, samplers);
     let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "native samplers").unwrap());
     assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
-    let (tex, srv) = colors(q);
+    let tex = colors_resource(q, [11., 22.]);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "textures").unwrap();
     let sh = DescriptorHeap::new(heap_kind::SAMPLER, 2, true, "samplers").unwrap();
     let out = buffer(&[GUARD; 128]);
@@ -556,7 +573,7 @@ fn sampled(q: &Queue, statics: bool) {
     );
     rejected(q, &list, "ResourceMinLODClamp");
 
-    put(&heap, 0, srv);
+    put(&heap, 0, color_slot(&tex));
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     let pair = |a, b| [a, 0., 0., 1., b, 0., 0., 1.].map(f32::to_bits);
