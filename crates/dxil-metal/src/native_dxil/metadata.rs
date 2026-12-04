@@ -262,6 +262,9 @@ impl<'a> Metadata<'a> {
             }
             self.numthreads(ir, &mut props)?;
         } else {
+            if profile.kind == dxbc::ProgramKind::Geometry {
+                ir.geometry = Some(super::geometry::State::parse(self, ir, props.remove(&1))?);
+            }
             ir.graphics = Some(super::graphics::Interface::parse(
                 self,
                 ir,
@@ -302,6 +305,10 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         return Err(invalid("bad SFI0"));
     }
     let (stage, features) = match &ir.graphics {
+        Some(g) if ir.geometry.is_some() => {
+            g.check_container(c)?;
+            (2, 0)
+        }
         Some(g) => g.check_container(c)?,
         None => (5, 0),
     };
@@ -326,6 +333,9 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     let size = word(0)?;
     if size < 24 || size as usize + 4 > p.len() {
         return Err(invalid("bad PSV0 runtime size"));
+    }
+    if let Some(gs) = &ir.geometry {
+        gs.check_psv(p, size)?;
     }
     if c.expected_wave_lane_count() != Some((0, u32::MAX)) {
         return Err(unsupported("PSV0 wave size constraint"));
