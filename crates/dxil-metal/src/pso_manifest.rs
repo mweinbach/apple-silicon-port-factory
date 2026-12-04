@@ -149,6 +149,22 @@ pub enum PsoRecipe {
 }
 
 impl PsoRecipe {
+    /// Key of the primary pipeline used for compiler selection and renderer
+    /// attribution. Lazy indirect-command-buffer variants share its stages.
+    /// Keep the original manifest entry key for capture identity and replay.
+    pub fn renderer_key(&self) -> u128 {
+        let primary_icb = match self {
+            Self::Graphics { lazy_icb, .. } => !lazy_icb,
+            Self::Mesh { .. } => false,
+            _ => return hash128(&encode_recipe(self)),
+        };
+        let mut primary = self.clone();
+        if let Self::Graphics { with_icb, .. } | Self::Mesh { with_icb, .. } = &mut primary {
+            *with_icb = primary_icb;
+        }
+        hash128(&encode_recipe(&primary))
+    }
+
     /// Human-readable pipeline kind tag.
     pub fn kind_name(&self) -> &'static str {
         match self {
@@ -1208,6 +1224,46 @@ mod tests {
                 pso_opt_v2: true,
             },
         ]
+    }
+
+    #[test]
+    fn renderer_key_groups_icb_variants_but_preserves_capture_keys() {
+        let exact = |recipe: &PsoRecipe| hash128(&encode_recipe(recipe));
+        let check = |mut primary: PsoRecipe, lazy: bool| {
+            match &mut primary {
+                PsoRecipe::Graphics {
+                    lazy_icb, with_icb, ..
+                } => {
+                    *lazy_icb = lazy;
+                    *with_icb = !lazy;
+                }
+                PsoRecipe::Mesh { with_icb, .. } => *with_icb = false,
+                _ => unreachable!(),
+            }
+            let mut alternate = primary.clone();
+            match &mut alternate {
+                PsoRecipe::Graphics { with_icb, .. } | PsoRecipe::Mesh { with_icb, .. } => {
+                    *with_icb = !*with_icb;
+                }
+                _ => unreachable!(),
+            }
+            let key = exact(&primary);
+            assert_eq!(primary.renderer_key(), key);
+            assert_eq!(alternate.renderer_key(), key);
+            assert_ne!(exact(&alternate), key);
+            key
+        };
+        for recipe in sample_recipes() {
+            match recipe {
+                PsoRecipe::Graphics { .. } => {
+                    assert_ne!(check(recipe.clone(), true), check(recipe, false));
+                }
+                PsoRecipe::Mesh { .. } => {
+                    check(recipe, false);
+                }
+                _ => assert_eq!(recipe.renderer_key(), exact(&recipe)),
+            }
+        }
     }
 
     #[test]

@@ -4,10 +4,13 @@ use super::*;
 use arrays::raw;
 use dxil_metal::root_signature::flags;
 
+#[path = "root_words/mixed.rs"]
+mod mixed;
+
 const SHADER: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/root_slots66.dxil");
 
-fn pipeline(n: u32) -> (Arc<RootSignature>, Arc<ComputePipeline>) {
+fn layout(n: u32) -> Arc<RootSignature> {
     let mut desc = signature(
         vec![
             Param::DescriptorTable(vec![range(Class::Srv, 5, 4, n, 2)]),
@@ -22,7 +25,11 @@ fn pipeline(n: u32) -> (Arc<RootSignature>, Arc<ComputePipeline>) {
     .desc()
     .clone();
     desc.flags = flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | flags::SAMPLER_HEAP_DIRECTLY_INDEXED;
-    let rs = RootSignature::new_deferred(desc);
+    RootSignature::new_deferred(desc)
+}
+
+fn pipeline(n: u32) -> (Arc<RootSignature>, Arc<ComputePipeline>) {
+    let rs = layout(n);
     let p = Arc::new(ComputePipeline::new(rs.clone(), SHADER, "root selectors").unwrap());
     assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
     (rs, p)
@@ -114,6 +121,32 @@ pub(super) fn run(q: &Queue) {
     check(&out[0], 10, 11., 11);
     check(&out[1], 20, 22., 33);
 
+    // The table starts one slot into the resource heap. Both heap kinds
+    // and the interior table must reject their first out-of-range selection.
+    for (word, value) in [(4, 3), (5, (2 << 16) | 4), (6, 5)] {
+        let mut list = begin(&unbounded);
+        list.compute_root.set_constants(1, 4, &first).unwrap();
+        list.compute_root.set_constants(1, word, &[value]).unwrap();
+        list.dispatch(1, 1, 1).unwrap();
+        list.close().unwrap();
+        rejected(q, &list, "exceeds");
+    }
+
+    let mut list = begin(&unbounded);
+    list.compute_root.set_constants(1, 4, &first).unwrap();
+    list.compute_root
+        .set_root_signature(finite.0.clone())
+        .unwrap();
+    list.compute_root
+        .set_root_signature(unbounded.0.clone())
+        .unwrap();
+    list.compute_root.set_table(0, heap.gpu_base + 24).unwrap();
+    assert!(list
+        .dispatch(1, 1, 1)
+        .unwrap_err()
+        .contains("uninitialized"));
+    list.close().unwrap();
+
     // A patch to the packed selector requires both full 65536-slot ranges.
     // Even a valid CPU-visible argument cannot discharge that requirement.
     write(&args, &[4, 1, 1, 1]);
@@ -121,10 +154,6 @@ pub(super) fn run(q: &Queue) {
     list.compute_root.set_constants(1, 4, &first).unwrap();
     list.execute_indirect(&patch(5), 1, args.gpu_va, None, None)
         .unwrap();
-    let e = list.dispatch(1, 1, 1).unwrap_err();
-    assert!(e.contains("uninitialized") && e.contains("word 5"), "{e}");
-    list.compute_root.set_constants(1, 5, &[first[1]]).unwrap();
-    list.dispatch(1, 1, 1).unwrap();
     list.close().unwrap();
     rejected(q, &list, "exceeds");
 
@@ -135,15 +164,20 @@ pub(super) fn run(q: &Queue) {
     list.compute_root.set_constants(1, 4, &[3]).unwrap();
     let e = list.dispatch(1, 1, 1).unwrap_err();
     assert!(e.contains("outside the descriptor span"), "{e}");
-    list.compute_root.set_constants(1, 4, &[0]).unwrap();
+    list.compute_root.set_constants(1, 4, &[1]).unwrap();
     write(&args, &[0, 1, 1, 1]);
     list.execute_indirect(&patch(4), 1, args.gpu_va, None, None)
         .unwrap();
+    // The next dispatch must see zero in the patched word. Its other
+    // selectors retain their values without an explicit rebind.
+    list.compute_root.set_constants(1, 6, &[second[2]]).unwrap();
+    list.dispatch(1, 1, 1).unwrap();
     list.close().unwrap();
     rejected(q, &list, "slot 5");
-    put(&heap, 6, raw(&input[0], false));
+    put(&heap, 6, raw(&input[1], false));
     write(&args, &[2, 1, 1, 1]);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     check(&out[0], 20, 11., 11);
+    check(&out[1], 10, 11., 11);
 }

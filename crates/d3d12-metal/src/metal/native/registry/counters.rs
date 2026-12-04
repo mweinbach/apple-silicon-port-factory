@@ -102,8 +102,9 @@ impl Registry {
         {
             return Err("incompatible counter structure stride".into());
         }
+        let source = c.counter.source(slot, keep)?;
         let word = a
-            .check_counter_descriptor(&slot, fact.view)
+            .check_counter_descriptor(&source, fact.view)
             .map_err(|e| e.to_string())?;
         if word != fact.address {
             return Err("counter backing address mismatch".into());

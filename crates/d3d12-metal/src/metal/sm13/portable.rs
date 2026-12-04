@@ -53,6 +53,26 @@ fn check_target(target: MetalTarget) -> Result<()> {
     Ok(())
 }
 
+/// The iOS packager replays standalone requests twice on a Mac, including
+/// its cache-only readback. Verify the requested deployment without asking
+/// that Mac to open foreign AIR. Draws and recipe replay always use the GPU.
+pub(crate) fn replay_stage(shader: &CompiledShader) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if precompiled::active().is_none()
+        && std::env::var("PORT_PRECOMPILED_IOS_STAGE_REPLAY").as_deref() == Ok("1")
+    {
+        let target = dxil_metal::native::native_target().map_err(|e| e.to_string())?;
+        let actual = shader.sm13_build().map_err(|e| e.to_string())?.target;
+        if target.platform == ApplePlatform::MacOS || actual != target {
+            return Err(format!(
+                "SM1–3 iOS export needs the exact mobile deployment, requested {target:?}, got {actual:?}"
+            ));
+        }
+        return shader.validate_sm13().map_err(|e| e.to_string());
+    }
+    Shader::from_artifact(shader).map(drop)
+}
+
 fn identity(s: &CompiledShader) -> Result<(&sm::StageMetadata, &sm::Build, u128)> {
     let meta = s.sm13_metadata().map_err(|e| e.to_string())?;
     let build = s.sm13_build().map_err(|e| e.to_string())?;
@@ -319,7 +339,12 @@ pub(super) fn draw_pipeline(
                 ..
             },
         ) if profile == p && sealed == s && *sealed == precompiled::active().is_some() => {
-            require_pair(pairs, key)?;
+            if let Err(missing) = require_pair(pairs, key) {
+                // An invalid link can never be captured. Give the guest the
+                // same diagnostic as a live draw before suggesting a rebuild.
+                state.validate(vs.translation(), ps.translation())?;
+                return Err(missing);
+            }
             create(pipeline::pso_cache()?, state, key, vs, ps)
         }
         _ => Err("incompatible SM1–3 stage origins or deployment targets".into()),
@@ -335,12 +360,14 @@ pub fn link_prepared(
     vs: &CompiledShader,
     ps: &CompiledShader,
 ) -> Result<u128> {
+    // The offline linker also accepts caller-owned values that did not pass
+    // through the cache decoder. Check the same evidence before using them.
+    vs.validate_sm13().map_err(|e| e.to_string())?;
+    ps.validate_sm13().map_err(|e| e.to_string())?;
     let (_, v, _) = identity(vs)?;
     let (_, p, _) = identity(ps)?;
-    if v.namespace != p.namespace
+    if v.profile_key() != p.profile_key()
         || v.target != p.target
-        || v.library_hash != hash128(&vs.metallib)
-        || p.library_hash != hash128(&ps.metallib)
         || vs.stage != ShaderStage::Vertex
         || ps.stage != ShaderStage::Fragment
     {
