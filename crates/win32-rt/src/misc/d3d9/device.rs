@@ -3455,7 +3455,7 @@ unsafe extern "win64" fn dev_draw_indexed_primitive_up(
 }
 
 unsafe extern "win64" fn dev_process_vertices(
-    _this: PDevice9,
+    this: PDevice9,
     _src_start: u32,
     _dst_idx: u32,
     _count: u32,
@@ -3463,6 +3463,9 @@ unsafe extern "win64" fn dev_process_vertices(
     _decl: *mut c_void,
     _flags: u32,
 ) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D9 ProcessVertices", "programmable vertex processing into a buffer is unsupported");
+    }
     if dst_vb.is_null() { D3DERR_INVALIDCALL } else { D3D_OK }
 }
 
@@ -4079,11 +4082,14 @@ unsafe extern "win64" fn dev_get_ps_const_b(
 }
 
 unsafe extern "win64" fn dev_draw_patch(
-    _this: PDevice9,
+    this: PDevice9,
     _handle: u32,
     _segs: *const f32,
     _info: *const c_void,
 ) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D9 DrawPatch", "programmable patch tessellation is unsupported");
+    }
     D3D_OK
 }
 

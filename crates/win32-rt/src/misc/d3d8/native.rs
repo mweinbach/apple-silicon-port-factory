@@ -119,18 +119,30 @@ impl Layout {
     }
 }
 
+fn programmable(st: &Device8State) -> bool {
+    let fixed_vs = st.current_vs & 1 == 0
+        || st
+            .vs_shaders
+            .get(&st.current_vs)
+            .is_some_and(|s| s.func.is_none());
+    !fixed_vs || st.current_ps != 0
+}
+
+pub(super) unsafe fn active(this: PDevice8) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let dev = ComObj::inner(this);
+    dev.native && programmable(&dev.state.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 pub(super) unsafe fn submit(this: PDevice8, draw: Draw) -> HRESULT {
     if this.is_null() {
         return D3DERR_INVALIDCALL;
     }
     let dev = ComObj::inner(this);
     let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
-    let fixed_vs = st.current_vs & 1 == 0
-        || st
-            .vs_shaders
-            .get(&st.current_vs)
-            .is_some_and(|s| s.func.is_none());
-    if !dev.native || fixed_vs && st.current_ps == 0 {
+    if !dev.native || !programmable(&st) {
         st.draw_calls += 1;
         return D3D_OK;
     }
@@ -155,7 +167,10 @@ pub(super) unsafe fn submit(this: PDevice8, draw: Draw) -> HRESULT {
             com_call_release(p);
         }
     }
-    result.map_or_else(|e| sm13::fail("D3D8 DrawPrimitive", e), |_| D3D_OK)
+    result.map_or_else(
+        |e| sm13::fail(&format!("D3D8 {}", draw.name()), e),
+        |_| D3D_OK,
+    )
 }
 
 unsafe fn render(this: PDevice8, st: &Device8State, draw: &Draw) -> Result<(), String> {

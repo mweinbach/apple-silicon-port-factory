@@ -1804,7 +1804,10 @@ unsafe extern "win64" fn dev8_draw_idx_prim_up(
     native::submit(this, sm13::Draw { primitive, count, source })
 }
 
-unsafe extern "win64" fn dev8_process_vertices(_this: PDevice8, _ss: u32, _di: u32, _c: u32, vb: *mut c_void, _fl: u32) -> HRESULT {
+unsafe extern "win64" fn dev8_process_vertices(this: PDevice8, _ss: u32, _di: u32, _c: u32, vb: *mut c_void, _fl: u32) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D8 ProcessVertices", "programmable vertex processing into a buffer is unsupported");
+    }
     if vb.is_null() { D3DERR_INVALIDCALL } else { D3D_OK }
 }
 
@@ -2012,7 +2015,12 @@ unsafe extern "win64" fn dev8_get_ps_func(this: PDevice8, handle: u32, out: *mut
     let Some(toks) = st.ps_shaders.get(&handle) else { return D3DERR_INVALIDCALL; };
     sm13::get_function(&toks.bytes, out, size)
 }
-unsafe extern "win64" fn dev8_draw_patch(_this: PDevice8, _h: u32, _s: *const f32, _i: *const c_void) -> HRESULT { D3D_OK }
+unsafe extern "win64" fn dev8_draw_patch(this: PDevice8, _h: u32, _s: *const f32, _i: *const c_void) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D8 DrawPatch", "programmable patch tessellation is unsupported");
+    }
+    D3D_OK
+}
 unsafe extern "win64" fn dev8_delete_patch(_this: PDevice8, _h: u32) -> HRESULT { D3D_OK }
 
 fn device8_vtbl() -> *const usize {
