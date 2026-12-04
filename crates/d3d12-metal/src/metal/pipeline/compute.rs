@@ -182,6 +182,27 @@ pub struct ComputePipeline {
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
 
+// Use the same check for cache-key prediction and actual dispatch. A cached
+// native library must agree with the original dcl_thread_group, even when
+// Metal does not pin requiredThreadsPerThreadgroup on the PSO.
+pub(super) fn compute_threadgroup(shader: &CompiledShader, bytecode: &[u8]) -> Result<[u32; 3], String> {
+    let StageInfo::Compute { threadgroup_size } = shader.reflection.info else {
+        return Err(format!("compute shader without compute reflection: {:?}", shader.reflection.info));
+    };
+    if shader.producer == dxil_metal::ShaderProducer::NativeDxbc {
+        let declarations = dxil_metal::dxbc::Container::parse(bytecode)
+            .and_then(|c| c.legacy_declarations())
+            .map_err(|e| format!("native DXBC compute declarations: {e}"))?;
+        if declarations.threadgroup_size != Some(threadgroup_size) {
+            return Err(format!(
+                "native DXBC dcl_thread_group {:?} disagrees with compiled {threadgroup_size:?}",
+                declarations.threadgroup_size
+            ));
+        }
+    }
+    Ok(threadgroup_size)
+}
+
 impl ComputePipeline {
     /// Active interned GPU pass-timing / lifecycle contributor ID for this pipeline's current
     /// specialization (1 relaxed load on hot dispatch path).
@@ -396,12 +417,7 @@ impl ComputePipeline {
         immut_opt: bool,
     ) -> Result<u128, String> {
         let shader = Self::compile_recipe(rs, dxil, pin_tg, immut_opt)?;
-        let threadgroup = match shader.reflection.info {
-            StageInfo::Compute { threadgroup_size } => threadgroup_size,
-            ref other => {
-                return Err(format!("compute shader without compute reflection: {other:?}"));
-            }
-        };
+        let threadgroup = compute_threadgroup(&shader, dxil)?;
         let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
         let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
         let sched = ComputeSchedulingOpts::from_env();
@@ -419,12 +435,7 @@ impl ComputePipeline {
         immut_opt: bool,
     ) -> Result<ComputePipeline, String> {
         let shader = Self::compile_recipe(&rs, dxil, pin_tg, immut_opt)?;
-        let threadgroup = match shader.reflection.info {
-            StageInfo::Compute { threadgroup_size } => threadgroup_size,
-            ref other => {
-                return Err(format!("compute shader without compute reflection: {other:?}"));
-            }
-        };
+        let threadgroup = compute_threadgroup(&shader, dxil)?;
         let summary = ShaderStageSummary::new(dxil, &shader, &rs);
         let (access, hk_profile) = summary.for_compute(dxil, &rs, &shader);
         let lib = library(&shader)?;
