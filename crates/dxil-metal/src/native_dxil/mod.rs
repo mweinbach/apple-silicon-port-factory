@@ -14,11 +14,13 @@ mod emit;
 mod ir;
 mod math;
 mod metadata;
+mod ray_query;
 mod stream;
 mod texture;
 mod verify;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
