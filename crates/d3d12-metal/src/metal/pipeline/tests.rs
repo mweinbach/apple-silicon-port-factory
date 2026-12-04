@@ -1405,7 +1405,15 @@ fragment MrtOut mrt_fs() {
     let pdesc = MTL4RenderPipelineDescriptor::new();
     pdesc.setVertexFunctionDescriptor(Some(&function_descriptor(&lib, "mrt_vs")));
     pdesc.setFragmentFunctionDescriptor(Some(&function_descriptor(&lib, "mrt_fs")));
-    apply_color_attachments(&pdesc.colorAttachments(), &mtl_rtvs, count, &blend, false);
+    assert_eq!(count, rtv_formats.len());
+    apply_color_attachments(
+        &pdesc.colorAttachments(),
+        &mtl_rtvs,
+        &rtv_formats,
+        &blend,
+        false,
+        None,
+    );
     unsafe { pdesc.setRasterSampleCount(1) };
     let pso = pso_cache()
         .expect("pso_cache")

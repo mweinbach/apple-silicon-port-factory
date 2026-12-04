@@ -2,6 +2,7 @@
 //! control-flow emitter with compute. Signature IDs address DXIL elements.
 //! The Metal linker sees semantic names, independent of DXIL register packing.
 mod intrinsic;
+mod outputs;
 mod signature;
 mod stage;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
 pub(super) struct Interface {
     vertex: bool,
     early_depth: bool,
+    pub(in crate::native_dxil) targets: Option<crate::FragmentTargets>,
     pub inputs: Vec<Field>,
     pub outputs: Vec<Field>,
 }
@@ -81,8 +83,8 @@ impl Field {
         format!("s{}_{}", self.id, self.row)
     }
 
-    fn lane(&self, column: u32) -> String {
-        if self.width == 1 {
+    fn lane(&self, column: u32, width: u32) -> String {
+        if width == 1 {
             self.member()
         } else {
             format!("{}[{column}]", self.member())
@@ -178,6 +180,12 @@ impl Interface {
                 vertex_output_size_in_bytes: size.next_multiple_of(align),
                 needs_draw_params: false,
                 inputs,
+            });
+        }
+        if let Some(outputs) = self.linked_outputs()? {
+            return Ok(StageInfo::LinkedFragment {
+                outputs,
+                discards: uses(ir, 82),
             });
         }
         let mut num_render_targets = 0;

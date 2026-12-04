@@ -27,7 +27,7 @@ impl<'a> GeometryRequests<'a> {
         blend: &BlendState,
         native: bool,
     ) -> Self {
-        let mut ps_opts = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
+        let mut ps_opts = prepare::emulated_pixel_options(d, blend, native);
         if native && d.ps.is_some_and(native::geometry::reads_array_index) {
             ps_opts.geometry_tessellation_emulation = true;
             ps_opts.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());

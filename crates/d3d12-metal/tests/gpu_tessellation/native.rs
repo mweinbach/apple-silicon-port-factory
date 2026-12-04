@@ -42,6 +42,14 @@ fn mixed_key_includes_native_link_options_and_preserves_reference_requests() {
     let mut variants = reference.variants(&native);
     let key = variants.mixed_key(9, "test").unwrap();
     let ps = variants.pixel.unwrap();
+    assert!(ps.reference.options.native_fragment.is_none());
+    assert!(ps.native_options.native_fragment.is_some());
+    let fingerprint = "pf2-mixed-00000000000000000000000000000000";
+    let mut old_pixel = ps.native_options.clone();
+    old_pixel.native_fragment = None;
+    let mut old = reference.variants(&native);
+    old.pixel.as_mut().unwrap().native_options = &old_pixel;
+    assert_ne!(variants.mixed_key(9, fingerprint).unwrap(), old.mixed_key(9, fingerprint).unwrap());
     assert!(!ps.reference.options.geometry_tessellation_emulation);
     assert!(ps.reference.options.metal_function_name.is_none());
     let (hs, ds) = variants.tessellation.as_mut().unwrap();

@@ -115,6 +115,12 @@ fn reflection(r: &ShaderReflection, producer: ShaderProducer) -> Value {
         .val("function_constants", constants)
         .val("threadgroup_size", group)
         .val("producer_metadata", metadata);
+    if let Some((count, integers, discards)) = r.info.fragment_summary() {
+        result = result
+            .i64("render_targets", count.into())
+            .u64("integer_target_mask", integers.into())
+            .bool("discards", discards);
+    }
     match &r.info {
         StageInfo::Vertex { inputs, .. } => {
             result = result.val(
@@ -127,15 +133,22 @@ fn reflection(r: &ShaderReflection, producer: ShaderProducer) -> Value {
                 })),
             );
         }
-        StageInfo::Fragment {
-            num_render_targets,
-            rt_index_int,
-            discards,
-        } => {
+        StageInfo::LinkedFragment { outputs, .. } => {
+            let colors = outputs.colors.iter().enumerate().filter_map(|(i, field)| {
+                let f = field.as_ref()?;
+                Some(
+                    Obj::new()
+                        .usize("slot", i)
+                        .str("component", format!("{:?}", f.component))
+                        .u64("required_mask", f.mask.into())
+                        .u64("metal_width", f.width.into())
+                        .build(),
+                )
+            });
             result = result
-                .i64("render_targets", (*num_render_targets).into())
-                .u64("integer_target_mask", (*rt_index_int).into())
-                .bool("discards", *discards);
+                .val("color_exports", array(colors))
+                .str("depth_export", format!("{:?}", outputs.depth))
+                .bool("coverage_export", outputs.coverage);
         }
         _ => {}
     }
@@ -484,6 +497,40 @@ pub fn report(s: &OfflineShader) -> Obj {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_fragment_reports_exact_lanes_alongside_the_legacy_summary() {
+        use dxil_metal::{FragmentComponent, FragmentOutputs, FragmentTarget, ShaderStage};
+        let mut outputs = FragmentOutputs::default();
+        outputs.colors[3] = Some(FragmentTarget {
+            component: FragmentComponent::Sint,
+            mask: 2,
+            width: 4,
+        });
+        let r = ShaderReflection {
+            stage: ShaderStage::Fragment,
+            function_name: "pixel".into(),
+            resources: vec![],
+            needs_function_constants: false,
+            function_constants: vec![],
+            info: StageInfo::LinkedFragment {
+                outputs,
+                discards: true,
+            },
+            json: String::new(),
+        };
+        let report = reflection(&r, ShaderProducer::NativeDxil);
+        assert_eq!(report.get("render_targets").unwrap().as_u64(), Some(1));
+        assert_eq!(report.get("integer_target_mask").unwrap().as_u64(), Some(8));
+        assert_eq!(report.get("discards").unwrap().as_bool(), Some(true));
+        let colors = report.get("color_exports").unwrap().as_array().unwrap();
+        assert_eq!(colors.len(), 1);
+        let f = &colors[0];
+        assert_eq!(f.get("slot").unwrap().as_u64(), Some(3));
+        assert_eq!(f.get("required_mask").unwrap().as_u64(), Some(2));
+        assert_eq!(f.get("metal_width").unwrap().as_u64(), Some(4));
+        assert_eq!(f.get("component").unwrap().as_str(), Some("Sint"));
+    }
 
     #[test]
     fn direct_heap_preserves_unknown_extent_dynamic_index_and_atomic_access() {

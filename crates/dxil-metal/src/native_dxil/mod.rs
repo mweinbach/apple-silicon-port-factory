@@ -224,6 +224,9 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
+    if opts.native_fragment.is_some() && stage != ShaderStage::Fragment {
+        return Err(invalid("fragment targets on a non-pixel stage"));
+    }
     if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
         if helper.is_some() {
             return Err(invalid(
@@ -233,6 +236,13 @@ fn compile(
         return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
     let mut ir = decode::import(&module, &c, profile)?;
+    if let Some(targets) = opts.native_fragment {
+        crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
+        ir.graphics
+            .as_mut()
+            .ok_or_else(|| invalid("missing pixel interface"))?
+            .targets = Some(targets);
+    }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
     if helper.is_none() && tessellation::is_adapter(req, stage) {
         return tessellation::adapter(req, &ir, stage, plan, optimizations);
