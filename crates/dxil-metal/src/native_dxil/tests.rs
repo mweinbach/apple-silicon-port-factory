@@ -267,6 +267,7 @@ fn malformed_bitstreams_are_errors() {
     assert!(stream::module(&bad).is_err());
 }
 
+const TERMINAL_STORE: &[u8] = include_bytes!("fixtures/terminal_store.dxil");
 const TEXELS: &[u8] = include_bytes!("fixtures/texels.dxil");
 
 fn texel_root() -> std::sync::Arc<RootSignature> {
@@ -274,6 +275,31 @@ fn texel_root() -> std::sync::Arc<RootSignature> {
         range(Class::Srv, 0, 1, 0),
         range(Class::Uav, 0, 2, 1),
     ])])
+}
+
+#[test]
+fn only_the_last_store_can_drop_its_same_thread_fence() {
+    let rs = texel_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(TERMINAL_STORE, Some(&rs), &opts);
+    let base = translate_unoptimized(&req).unwrap();
+    assert_eq!(base.msl.matches(".fence()").count(), 2);
+    let only = translate_with_passes(
+        &req,
+        Passes {
+            terminal_texture_writes: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert_eq!(only.optimizations.len(), 1);
+    assert_eq!(only.optimizations[0].pass, "terminal_texture_writes");
+    for t in [only, translate(&req).unwrap()] {
+        assert_eq!(t.access, base.access);
+        assert_eq!(t.reflection, base.reflection);
+        assert_eq!(t.msl.matches(".fence()").count(), 1);
+        assert!(t.msl.find(".fence()").unwrap() < t.msl.rfind("t.tex.write(").unwrap());
+    }
 }
 
 #[test]

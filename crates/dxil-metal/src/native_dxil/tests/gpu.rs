@@ -507,6 +507,7 @@ fn run(reference: bool) {
     samplers(&g, reference);
     control(&g, reference);
     texels(&g, reference);
+    terminal_store(&g, reference);
     images::layers(&g, reference);
     images::cubes(&g, reference);
     images::bounds(&g);
@@ -541,6 +542,39 @@ fn read_texture(t: &Texture) -> Vec<u32> {
         );
     }
     data
+}
+
+fn terminal_store(g: &Gpu, reference: bool) {
+    let rs = texel_root();
+    let l = rs.layout();
+    let dst = g.texture(
+        MTLPixelFormat::RGBA32Sint,
+        9,
+        1,
+        MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+    );
+    let table = g.table(&[
+        Slot::NULL,
+        Slot::texture(rid(dst.gpuResourceID()), 0., 0),
+        Slot::NULL,
+    ]);
+    let mut root = l.new_argument_buffer();
+    root.set_descriptor_table(l, 0, table.gpuAddress());
+    let input: Vec<u32> = (100..136).collect();
+    let mut expected = input.clone();
+    // The ninth texel is a guard. The first eight lanes take 0..7 back edges.
+    for x in 0..8 {
+        for c in 0..4 {
+            let idx = 4 * x + c;
+            let n = input[idx] as i32 + x as i32 * [3, -7, 11, 1][c];
+            expected[idx] = (n ^ [17, 33, 65, 129][c]) as u32;
+        }
+    }
+    for k in g.kernels(TERMINAL_STORE, &rs, reference) {
+        upload(&dst, &input);
+        g.dispatch(&k, &root.bytes, &[&table], &[&dst], [1, 1, 1]);
+        assert_eq!(read_texture(&dst), expected);
+    }
 }
 
 fn texels(g: &Gpu, reference: bool) {

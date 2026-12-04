@@ -15,6 +15,8 @@ pub struct Passes {
     pub dead_values: bool,
     /// Omit unobserved words of ordinary read-only table and inline loads.
     pub narrow_reads: bool,
+    /// Omit a per-thread texture fence when no later operation can observe the write.
+    pub terminal_texture_writes: bool,
 }
 
 impl Passes {
@@ -24,6 +26,7 @@ impl Passes {
         common_expressions: false,
         dead_values: false,
         narrow_reads: false,
+        terminal_texture_writes: false,
     };
 }
 
@@ -35,6 +38,7 @@ impl Default for Passes {
             common_expressions: true,
             dead_values: true,
             narrow_reads: true,
+            terminal_texture_writes: true,
         }
     }
 }
@@ -102,8 +106,8 @@ pub(super) fn run_with(
             if checked != changes.len() {
                 // A failed postcondition is a compiler error. Never make it
                 // eligible for a compatibility fallback.
-                *plan = check(ir)
-                    .map_err(|e| invalid(format!("verification after {name}: {e}")))?;
+                *plan =
+                    check(ir).map_err(|e| invalid(format!("verification after {name}: {e}")))?;
                 checked = changes.len();
             }
             Ok(())
@@ -131,7 +135,73 @@ pub(super) fn run_with(
     if passes.narrow_reads {
         select_lanes(ir, plan, true, &mut changes)?;
     }
+    if passes.terminal_texture_writes && super::wave::is_compute(ir) {
+        terminal_texture_writes(ir, plan, &mut changes)?;
+    }
     Ok(changes)
+}
+
+// MSL section 6.13.17 defines texture.fence() in terms of subsequent reads
+// by this thread. Work backwards from every possible effect, independent of
+// which handle names a texture. This also catches a read on just one edge,
+// a barrier, an alias through another register and a back edge to the store.
+// Keep all device publication, access qualifiers and command barriers.
+fn terminal_texture_writes(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+) -> Result<()> {
+    if !plan
+        .access
+        .iter()
+        .any(|r| r.write && r.kind.texture_component().is_some())
+    {
+        return Ok(());
+    }
+    let pred = cfg::predecessors(&ir.blocks)?;
+    let last: Vec<_> = ir
+        .blocks
+        .iter()
+        .map(|b| b.code.iter().rfind(|i| !pure(i)))
+        .collect();
+    let mut work: Vec<_> = (0..last.len()).filter(|&b| last[b].is_some()).collect();
+    let mut later = vec![false; last.len()];
+    while let Some(b) = work.pop() {
+        for &p in &pred[b] {
+            if !std::mem::replace(&mut later[p], true) {
+                work.push(p);
+            }
+        }
+    }
+
+    // A scalarized instruction may share a source location. Only annotate
+    // locations that identify a single texture store in the verified body.
+    let mut stores = BTreeMap::new();
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if matches!(i.op, Op::Dx { opcode: 67, .. }) {
+            *stores.entry(i.loc).or_insert(0usize) += 1;
+        }
+    }
+    for (b, site) in last.into_iter().enumerate() {
+        let Some(i) = site else { continue };
+        if later[b] || !matches!(i.op, Op::Dx { opcode: 67, .. }) || stores[&i.loc] != 1 {
+            continue;
+        }
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        if !r.atomic
+            && !r.globally_coherent
+            && r.kind.texture_component().is_some()
+            && r.needs_texture_read_write(&plan.access)
+            && plan.terminal_texture_writes.insert(i.loc)
+        {
+            changes.push(Optimization::inst(
+                "terminal_texture_writes",
+                i,
+                "no subsequent memory operation on any path, omit the per-thread texture fence",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn pure(i: &Inst) -> bool {
@@ -263,7 +333,9 @@ fn key(values: &[Value], id: Id, i: &Inst) -> Option<(Expression, Vec<Id>)> {
             Op::Compare {
                 predicate,
                 flags: 0,
-            } if matches!(values[i.args[0]].ty, UINT | ULONG | BOOL) => Expression::Compare(predicate),
+            } if matches!(values[i.args[0]].ty, UINT | ULONG | BOOL) => {
+                Expression::Compare(predicate)
+            }
             Op::Extract(n) => Expression::Extract(n),
             Op::Dx {
                 opcode: op @ 93..=96,

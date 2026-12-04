@@ -79,7 +79,7 @@ pub(super) struct Value {
     pub data: Data,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Location {
     pub block: usize,
     pub instruction: usize,

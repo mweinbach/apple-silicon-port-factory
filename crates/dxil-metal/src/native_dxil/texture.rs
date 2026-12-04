@@ -480,7 +480,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 "      t.tex.write(as_type<{elem}4>({vector}({data})), {coords});"
             )
             .unwrap();
-            if read_write {
+            if read_write && !plan.terminal_texture_writes.contains(&i.loc) {
                 writeln!(s, "      t.tex.fence();").unwrap();
             }
         }

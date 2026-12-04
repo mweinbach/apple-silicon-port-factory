@@ -88,6 +88,16 @@ respect observed lanes because no descriptor limit protects extra reads.
 The DXIL disable-optimization flag suppresses all optional changes. A small
 allowlist keeps new memory, stage and subgroup operations ordered and live.
 
+For compute, `terminal_texture_writes` can omit the per-thread fence after
+an ordinary texture store. [MSL §6.13.17](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+defines the fence in terms of later reads by that thread. The pass walks
+backwards through all predecessors, including loop edges. It requires every
+path after the store to contain only pure work. A possible read through a
+different handle is enough to keep the fence. Atomic and globally coherent
+stores retain their ordering. Resource declarations, submission checks and
+command barriers are unchanged. The `terminal_store.hlsl` fixture checks
+the retained loop fence and the final store against an integer CPU result.
+
 ## Binding and submission contract
 
 Use the existing `RootSignatureLayout` and `runtime::DescriptorTableEntry`.

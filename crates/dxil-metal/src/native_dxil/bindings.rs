@@ -406,6 +406,8 @@ pub(super) struct Plan {
     /// Ordinary buffer lanes to issue. Root SRVs and UAVs have no bound,
     /// so a legacy load must never invent reads of unused adjacent words.
     pub load_lanes: BTreeMap<usize, u32>,
+    /// Only the compute emitter uses this proof. Binding and hazard facts stay intact.
+    pub terminal_texture_writes: std::collections::BTreeSet<super::ir::Location>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -425,6 +427,7 @@ impl Plan {
             handles: BTreeMap::new(),
             selections: arrays::Selections::new(rs),
             load_lanes: BTreeMap::new(),
+            terminal_texture_writes: Default::default(),
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {
