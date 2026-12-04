@@ -6,6 +6,8 @@ pub mod clear;
 pub mod cmdlist;
 pub mod descriptor;
 pub mod device;
+#[cfg(target_os = "macos")]
+pub mod dispatch_snapshot;
 pub mod dml_gpu;
 pub mod encstats;
 pub mod fence;

@@ -283,6 +283,8 @@ impl DescriptorHeap {
             let cpu = b.contents().as_ptr() as usize;
             let gpu = b.gpuAddress();
             super::native::register_heap(&b, kind, count);
+            #[cfg(target_os = "macos")]
+            super::dispatch_snapshot::record_heap(kind, &b);
             if kind == heap_kind::CBV_SRV_UAV {
                 let mut hs = live_heaps().write().unwrap();
                 hs.push(LiveHeap { gpu_base: gpu, byte_len: bytes as u64, cpu_base: cpu });
@@ -313,6 +315,10 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.shader_visible {
+            super::dispatch_snapshot::forget_heap(self.gpu_base);
+        }
         if self.shader_visible && self.kind == heap_kind::CBV_SRV_UAV {
             let mut hs = live_heaps().write().unwrap();
             hs.retain(|h| !(h.gpu_base == self.gpu_base && h.cpu_base == self.cpu_base));

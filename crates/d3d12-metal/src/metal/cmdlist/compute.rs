@@ -834,10 +834,30 @@ impl CommandList {
         self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, 1, 0);
         self.bind_table(root);
         let tg = pso.threadgroup;
+        #[cfg(target_os = "macos")]
+        let capture = if crate::metal::dispatch_snapshot::armed() {
+            crate::metal::dispatch_snapshot::begin(
+                &self.cb,
+                &e,
+                &pso,
+                self.compute_pso_tbuf_gen,
+                &self.compute_root,
+                root,
+                self.ring.as_deref(),
+                self.heaps,
+                [x, y, z],
+            )
+        } else {
+            None
+        };
         e.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: x as usize, height: y as usize, depth: z as usize },
             MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: tg[2] as usize },
         );
+        #[cfg(target_os = "macos")]
+        if let Some(capture) = capture {
+            capture.finish_encoding(&e);
+        }
         self.note_stage_ran(MTLStages::Dispatch);
         self.note_pipeline_stats_compute(x, y, z, tg);
         Ok(())

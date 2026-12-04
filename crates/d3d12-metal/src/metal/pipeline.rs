@@ -480,18 +480,33 @@ fn specialized_function_descriptor_with_tbuf(
     overrides: &[(&str, MTLDataType, &[u8])],
     tbuf_masks: (u64, u64),
 ) -> Retained<MTL4FunctionDescriptor> {
+    specialize_constants(
+        lib,
+        name,
+        shader.reflection.needs_function_constants,
+        &shader.reflection.function_constants,
+        overrides,
+        tbuf_masks,
+    )
+}
+
+pub(crate) fn specialize_constants(
+    lib: &MtlLibrary,
+    name: &str,
+    needs_constants: bool,
+    constants: &[dxil_metal::FunctionConstant],
+    overrides: &[(&str, MTLDataType, &[u8])],
+    tbuf_masks: (u64, u64),
+) -> Retained<MTL4FunctionDescriptor> {
     let base = function_descriptor(lib, name);
-    if overrides.is_empty()
-        && !shader.reflection.needs_function_constants
-        && shader.reflection.function_constants.is_empty()
-    {
+    if overrides.is_empty() && !needs_constants && constants.is_empty() {
         return Retained::into_super(base);
     }
     let vals = MTLFunctionConstantValues::new();
     let zero = [0u8; 64];
     let zero_ptr = std::ptr::NonNull::new(zero.as_ptr() as *mut std::ffi::c_void).unwrap();
     let (read_mask, write_mask) = tbuf_masks;
-    for fc in &shader.reflection.function_constants {
+    for fc in constants {
         if overrides.iter().any(|(n, _, _)| *n == fc.name) {
             continue;
         }

@@ -1,0 +1,263 @@
+//! Capture checks the graph before adding any GPU commands. File and public
+//! runner callers repeat these checks before allocating or binding resources.
+
+use super::*;
+use crate::{
+    format,
+    metal::{cmdlist::metal_pixel_format_view_compatible, m41::ForwardProgressUsage, resource},
+};
+use dxil_metal::{
+    dxbc::Container, runtime, DescriptorRangeType as Class, RootParameterLayoutKind as P, RootSignature,
+};
+use objc2_metal::{MTLPixelFormat, MTLTextureType};
+use std::collections::{HashMap, HashSet};
+
+fn valid_swizzle(swizzle: u32) -> bool {
+    swizzle.to_le_bytes().iter().all(|&c| c <= 5)
+}
+
+fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot) -> Result<(), String> {
+    let ty = match slot.psv_kind {
+        2 => MTLTextureType::Type2D,
+        4 => MTLTextureType::Type3D,
+        5 => MTLTextureType::TypeCube,
+        7 => MTLTextureType::Type2DArray,
+        9 => MTLTextureType::TypeCubeArray,
+        _ => return Err("expected a buffer or sampler, found a texture".into()),
+    };
+    let fits = |(start, n): (u32, u32), size| n > 0 && start.checked_add(n).is_some_and(|end| end <= size);
+    let fmt = MTLPixelFormat(v.format);
+    let info = format::typed_for_mtl(fmt).ok_or("unknown view pixel format")?;
+    let dimension = if ty == MTLTextureType::Type3D {
+        crate::types::dim::TEXTURE3D
+    } else {
+        crate::types::dim::TEXTURE2D
+    };
+    // Cube views select faces in a square 2D array. Metal takes a face
+    // interval for both kinds, including six faces per array element.
+    let cube = ty == MTLTextureType::TypeCube || ty == MTLTextureType::TypeCubeArray;
+    if d.Dimension != dimension
+        || v.ty != ty.0
+        || (ty == MTLTextureType::Type2D && v.slices.1 != 1)
+        || (cube && (d.Width != u64::from(d.Height) || !v.slices.1.is_multiple_of(6)))
+        || (ty == MTLTextureType::TypeCube && v.slices.1 != 6)
+        || !fits(v.mips, d.mip_levels())
+        || !fits(v.slices, d.array_size())
+        || !metal_pixel_format_view_compatible(format::resource_format(d.Format, false), fmt)
+        || info.is_depth_stencil()
+        || !valid_swizzle(v.swizzle)
+        || metadata >> 32 != 0
+        || !f32::from_bits(metadata as u32).is_finite()
+        || (slot.class == Class::Uav
+            && (info.is_bc()
+                || v.swizzle != resource::SWIZZLE_IDENTITY
+                || d.Flags & crate::types::resource_flags::ALLOW_UNORDERED_ACCESS == 0))
+    {
+        return Err(format!("invalid or unsupported texture view {v:?}"));
+    }
+    if v.min_lod_bits != 0 {
+        return Err("hardware min-LOD views cannot be reproduced on every replay device".into());
+    }
+    Ok(())
+}
+
+struct Resources<'a> {
+    images: &'a [ResourceImage],
+    used: HashSet<u32>,
+}
+
+impl Resources<'_> {
+    fn get(&mut self, id: u32) -> Result<ResourceDesc, String> {
+        self.used.insert(id);
+        self.images.get(id as usize).map(|r| r.desc).ok_or_else(|| format!("missing resource {id}"))
+    }
+
+    fn buffer(&mut self, id: u32, offset: u64, len: u64) -> Result<(), String> {
+        let d = self.get(id)?;
+        if !d.is_buffer() || len == 0 || offset.checked_add(len).is_none_or(|end| end > d.Width) {
+            return Err(format!("empty or out-of-range buffer binding on resource {id}"));
+        }
+        Ok(())
+    }
+
+    fn descriptor(&mut self, slot: Slot, d: &Descriptor) -> Result<(), String> {
+        let (id, offset, meta, texture) = match *d {
+            Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
+            Descriptor::Texture { resource, view, metadata, .. } => {
+                return check_texture(self.get(resource)?, view, metadata, slot)
+            }
+            Descriptor::Buffer { resource, offset, metadata, texture, .. }
+                if matches!(slot.psv_kind, 10..=13) =>
+            {
+                (resource, offset, metadata, texture)
+            }
+            _ => return Err("wrong descriptor kind".into()),
+        };
+        let size = meta & u32::MAX as u64;
+        self.buffer(id, offset, size)?;
+        let typed = slot.psv_kind == 10;
+        let counter = slot.psv_type == 9;
+        let element = (meta >> 32) & 255;
+        let sw = (meta >> runtime::SW_FORMAT_OFFSET) & runtime::SW_FORMAT_MASK;
+        if sw != 0 {
+            let mapping = ((meta >> runtime::SWIZZLE_OFFSET) & runtime::SWIZZLE_MASK) as u32;
+            let (fmt, bpe) = format::TABLE
+                .iter()
+                .filter_map(|f| runtime::SwTypedFormat::from_dxgi(f.dxgi))
+                .find(|(f, _)| *f as u64 == sw)
+                .ok_or("unknown software typed-buffer format")?;
+            if !typed
+                || texture.is_some()
+                || !size.is_multiple_of(bpe)
+                || (0..4).any(|i| ((mapping >> (3 * i)) & 7) > 5)
+                || meta != runtime::buffer_metadata_sw(size, fmt, mapping)
+            {
+                return Err("inconsistent software typed-buffer metadata".into());
+            }
+            return Ok(());
+        }
+        // A hardware SRV with a component mapping also carries its
+        // underlying format for the out-of-range channel defaults.
+        let mapped = typed
+            && slot.class == Class::Srv
+            && texture.is_some_and(|t| {
+                format::typed_for_mtl(MTLPixelFormat(t.view.format))
+                    .and_then(|f| runtime::SwTypedFormat::from_dxgi(f.dxgi))
+                    .is_some_and(|(fmt, _)| {
+                        fmt != runtime::SwTypedFormat::Native
+                            && meta == runtime::buffer_metadata_mapped(size, fmt)
+                    })
+            });
+        if (!mapped && meta != runtime::buffer_metadata(size, element as u32, typed))
+            || texture.is_some() != (typed || counter)
+        {
+            return Err("inconsistent typed buffer or UAV counter metadata".into());
+        }
+        let Some(t) = texture else {
+            return if element == 0 { Ok(()) } else { Err("unexpected buffer element offset".into()) };
+        };
+        let v = t.view;
+        let fmt = MTLPixelFormat(v.format);
+        let bpe = resource::texture_buffer_bpe(fmt);
+        let len = v.elements.checked_mul(bpe).ok_or("buffer texture length overflow")?;
+        self.buffer(t.resource, v.offset, len)?;
+        if v.elements <= element
+            || v.elements > resource::MAX_TEXTURE_BUFFER_WIDTH
+            || !valid_swizzle(v.swizzle)
+            || !v.offset.is_multiple_of(bpe)
+            || v.writable != (slot.class == Class::Uav)
+            || (v.writable && v.swizzle != resource::SWIZZLE_IDENTITY)
+            || (typed && (t.resource != id || v.offset != offset || len != size))
+            || (counter && (fmt != MTLPixelFormat::R32Uint || v.elements != element + 1))
+        {
+            return Err("invalid native buffer texture or counter view".into());
+        }
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    fn check_resources(&self) -> Result<(), String> {
+        let mut bytes = 0;
+        let mut placed = Vec::new();
+        for r in &self.resources {
+            bytes += 2 * transfer::Footprint::new(&r.desc)?.staging_size;
+            if bytes > MAX_STAGING {
+                return Err(format!("images exceed {MAX_STAGING} byte staging budget"));
+            }
+            if let Some(p) = r.placement {
+                if p.start >= p.end || (r.desc.is_buffer() && p.end - p.start < r.desc.Width) {
+                    return Err("invalid placed resource extent".into());
+                }
+                placed.push((p.heap, p.start, p.end));
+            }
+        }
+        placed.sort_unstable();
+        if placed.windows(2).any(|p| p[0].0 == p[1].0 && p[0].2 > p[1].1) {
+            return Err("overlapping placed allocations cannot be restored independently".into());
+        }
+        Ok(())
+    }
+
+    fn check_root(&self) -> Result<(), String> {
+        let rs = RootSignature::new_deferred(plan::signature(&self.root_signature)?);
+        let id = &self.identity;
+        let recipe = crate::metal::pso_manifest::compute_recipe_key(&rs, &self.dxil, id.pin_tg, id.immutable);
+        if recipe != id.recipe {
+            return Err(format!("portable recipe mismatch, computed {recipe:032x}"));
+        }
+        let layout = rs.layout();
+        if self.root.len() != layout.size.max(8) as usize {
+            return Err("wrong top-level argument length".into());
+        }
+        let mut constants = vec![0; self.root.len()];
+        for p in &layout.parameters {
+            if matches!(p.kind, P::Constants { .. }) {
+                let range = p.offset as usize..(p.offset + p.size) as usize;
+                constants[range.clone()].copy_from_slice(&self.root[range]);
+            }
+        }
+        if self.root != constants {
+            return Err("unrelocated pointer or nonzero padding in root image".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_metadata(&self) -> Result<(), String> {
+        self.kernel.validate()?;
+        if self.groups.iter().any(|&n| n == 0 || n > 65535) {
+            return Err(format!("invalid direct group counts {:?}", self.groups));
+        }
+        let sched = self.identity.scheduling;
+        if self.identity.device.is_empty()
+            || (sched.optimize_for_persistent_kernel
+                && sched.forward_progress == Some(ForwardProgressUsage::Weak))
+        {
+            return Err("missing device or inconsistent scheduling settings".into());
+        }
+        self.check_root()?;
+        let slots = self.slots()?;
+        // PSVRuntimeInfo2 and later include NumThreadsX/Y/Z. Older containers
+        // only have the runtime's actual reflected group size.
+        let c = Container::parse(&self.dxil).map_err(|e| e.to_string())?;
+        let psv = c.part(*b"PSV0").ok_or("missing PSV0")?;
+        let word = |i: usize| u32::from_le_bytes(psv[i..i + 4].try_into().unwrap());
+        // binding_plan already checked that the complete runtime info exists.
+        if word(0) >= 48 && [word(40), word(44), word(48)] != self.kernel.threads {
+            return Err("captured threadgroup differs from DXIL PSV0".into());
+        }
+        if slots.len() != self.bindings.len() || self.resources.len() > MAX_SLOTS {
+            return Err("incomplete or excessive capture bindings/resources".into());
+        }
+        self.check_resources()?;
+        let mut resources = Resources { images: &self.resources, used: HashSet::new() };
+        let mut tables = HashMap::new();
+        let mut entries = HashMap::new();
+        for (slot, binding) in slots.into_iter().zip(&self.bindings) {
+            let result = match (slot.source, binding) {
+                (Source::StaticSampler(_) | Source::Constants(_), Binding::Embedded) => Ok(()),
+                (Source::Root(_), Binding::Root { resource, offset }) => {
+                    resources.buffer(*resource, *offset, 1)
+                }
+                (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
+                    let sampler = slot.class == Class::Sampler;
+                    let base = index.checked_sub(offset).ok_or("invalid table base")?;
+                    if *index >= MAX_HEAP_ENTRIES
+                        || (sampler && *index >= 2048)
+                        || tables.insert(parameter, base).is_some_and(|old| old != base)
+                        || entries.insert((sampler, *index), descriptor).is_some_and(|old| old != descriptor)
+                    {
+                        return Err(format!("{slot:?}: oversized heap or inconsistent shared table entries"));
+                    }
+                    resources.descriptor(slot, descriptor)
+                }
+                _ => Err("missing or wrong relocation kind".into()),
+            };
+            result.map_err(|e| format!("{slot:?}: {e}"))?;
+        }
+        if resources.used.len() != self.resources.len() {
+            return Err("unreferenced resource in snapshot".into());
+        }
+        Ok(())
+    }
+}

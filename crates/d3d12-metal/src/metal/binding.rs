@@ -204,6 +204,14 @@ impl Default for UploadRing {
 }
 
 impl UploadRing {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn capture_source(&self, va: u64, len: usize) -> Option<(Retained<MtlBuffer>, usize)> {
+        self.chunks.iter().find_map(|chunk| {
+            let off = va.checked_sub(chunk.gpu_va)? as usize;
+            (off.checked_add(len)? <= chunk.cap).then(|| (chunk.buf.clone(), off))
+        })
+    }
+
     /// Create a GPU-only (`StorageModePrivate`) scratch ring for GPU-written/GPU-read
     /// transient buffers (e.g. `ExecuteIndirect` ICB expansion scratch). Never call
     /// [`Self::upload`] or dereference the CPU pointer returned by [`Self::alloc`] on it.
@@ -498,7 +506,7 @@ pub fn tessellator_tables_va() -> Result<u64, String> {
 // Static samplers
 // ---------------------------------------------------------------------------
 
-fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDesc {
+pub(crate) fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDesc {
     let border = match s.border_color {
         0 => [0.0; 4],
         1 | 3 => [0.0, 0.0, 0.0, 1.0],
@@ -643,6 +651,11 @@ impl RootState {
     pub(super) fn argument_u64(&self, offset: u32) -> Option<u64> {
         let at = offset as usize;
         Some(u64::from_le_bytes(self.args.as_ref()?.bytes.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn argument_image(&self) -> Option<&[u8]> {
+        self.args.as_ref().map(|args| args.bytes.as_slice())
     }
 
     /// `SetXxxRootSignature`: a different root signature resets all root

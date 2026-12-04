@@ -28,6 +28,8 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "macos")]
+pub(crate) use copy::metal_pixel_format_view_compatible;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
 pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
@@ -557,6 +559,8 @@ impl CommandList {
             super::temporal_queue::clear_recording(&self.cb);
             self.recording_allocator = Some(mtl_alloc.retain());
         }
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::clear_recording(&self.cb);
         self.cb.beginCommandBufferWithAllocator(mtl_alloc);
         if !self.label.is_empty() {
             self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(&self.label)));
