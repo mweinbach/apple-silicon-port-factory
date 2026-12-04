@@ -249,6 +249,75 @@ fn check_constants(module: &naga::Module, values: &BTreeMap<String, f64>) -> Res
     Ok(())
 }
 
+// Catch cases where the pinned writer drops an explicit level or the SPIR-V
+// reader assumes a depth LOD can be converted losslessly to an integer.
+fn check_image_levels(
+    source: ShaderSource<'_>,
+    module: &naga::Module,
+    info: &ModuleInfo,
+) -> Result<(), Error> {
+    use naga::{Expression as E, ImageClass, ImageDimension, ImageQuery, SampleLevel, TypeInner};
+    let ep = &module.entry_points[0];
+    let functions = module
+        .functions
+        .iter()
+        .map(|(h, f)| (f, &info[h]))
+        .chain(std::iter::once((&ep.function, info.get_entry_point(0))));
+    for (function, uses) in functions {
+        for (_, expr) in function.expressions.iter() {
+            let image = match *expr {
+                E::ImageSample {
+                    level: SampleLevel::Auto,
+                    ..
+                } => continue,
+                E::ImageSample {
+                    level: SampleLevel::Zero,
+                    depth_ref: Some(_),
+                    gather: None,
+                    ..
+                } if ep.stage == naga::ShaderStage::Fragment => {
+                    return Err(unsupported(
+                        "explicit zero comparison LOD is lost in fragment MSL",
+                    ))
+                }
+                E::ImageSample { image, .. }
+                | E::ImageLoad {
+                    image,
+                    level: Some(_),
+                    ..
+                }
+                | E::ImageQuery {
+                    image,
+                    query: ImageQuery::Size { level: Some(_) } | ImageQuery::NumLevels,
+                } => image,
+                _ => continue,
+            };
+            let TypeInner::Image { dim, class, .. } = uses[image].ty.inner_with(&module.types)
+            else {
+                continue;
+            };
+            if *dim == ImageDimension::D1 {
+                return Err(unsupported("explicit mip levels on a 1D Metal texture"));
+            }
+            if matches!(source, ShaderSource::Spirv(_))
+                && matches!(class, ImageClass::Depth { .. })
+                && matches!(
+                    expr,
+                    E::ImageSample {
+                        level: SampleLevel::Exact(_),
+                        ..
+                    }
+                )
+            {
+                return Err(unsupported(
+                    "SPIR-V depth sampling requires preserving the floating-point LOD",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The emitted entry, its exact binding plan and the compiler-independent
 /// request key. Accessors keep the key and the source in sync.
 #[derive(Clone, Debug)]
@@ -421,6 +490,7 @@ fn translate_inner(
 
     let ep = &module.entry_points[0];
     let uses = info.get_entry_point(0);
+    check_image_levels(source, &module, &info)?;
     options.limits.check(stage, ep.workgroup_size)?;
     let legacy_bindings;
     let layout = if keep == KeepUnused::Yes {
