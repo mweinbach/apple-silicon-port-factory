@@ -48,14 +48,15 @@ struct Variant {
 
 /// Prepared PFCDSP replay. Every variant sees the same allocations, views
 /// and preimages. Compatible variants also share the exact heap and root
-/// addresses. The caller must check all returned bytes before using times.
+/// addresses. Prepare variants before sampling to keep those addresses fixed.
+/// The caller must check all returned bytes before using times.
 pub struct TimedReplay<'a> {
     snapshot: &'a Snapshot,
     queue: Retained<MtlQueue>,
     images: Vec<Image>,
     rs: Arc<RootSignature>,
     compatible: Option<Bound>,
-    native_error: Option<String>,
+    started: bool,
     variants: Vec<Variant>,
 }
 
@@ -83,40 +84,40 @@ impl<'a> TimedReplay<'a> {
         d.attach_residency(&queue);
         let pso = checked_pipeline(snapshot, &snapshot.kernel, false)?;
         let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
-        let slots = snapshot.slots()?;
-        native::registered(|| {
-            let images = snapshot.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
-            // Older recordings can have enough view data for reference replay
-            // only. Keep the rejection and never admit native against that ABI.
-            let (args, native_error) = match compatible(snapshot, &images, &slots, &rs, true) {
-                Ok(args) => (args, None),
-                Err(e) => {
-                    // A rejected sampler must never enter the shared native
-                    // registry via the less restrictive reference builder.
-                    native::samplers(snapshot, &rs, &slots)?;
-                    (compatible(snapshot, &images, &slots, &rs, false)?, Some(e))
-                }
-            };
-            Ok(Self {
-                snapshot,
-                queue,
-                images,
-                rs,
-                compatible: Some(Bound::new(args)?),
-                native_error,
-                variants: vec![Variant { pso, native: None, linear: None }],
-            })
+        let images = native::registered(|| {
+            snapshot.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(Self {
+            snapshot,
+            queue,
+            images,
+            rs,
+            compatible: None,
+            started: false,
+            variants: vec![Variant { pso, native: None, linear: None }],
         })
     }
 
     /// Prepare a translation of this snapshot's original DXIL and root.
     /// Recheck the actual descriptors at *every* submission.
     pub fn prepare_native(&mut self, shader: Arc<CompiledShader>) -> Result<usize, String> {
-        if let Some(e) = &self.native_error {
-            return Err(e.clone());
+        if self.started {
+            return Err("prepare native variants before sampling".into());
         }
         let kernel = native_kernel(self.snapshot, &shader)?;
         let pso = checked_pipeline(self.snapshot, &kernel, true)?;
+        // Check every candidate's requirements using the ordinary relocation
+        // path. The source of every descriptor is the same snapshot and set
+        // of images. Reuse one relocated root, then admit its *actual* contents
+        // at each commit. Drop any temporary heaps inside the registration scope.
+        native::registered(|| {
+            let s = self.snapshot;
+            let args = compatible(s, &self.images, &s.slots()?, &self.rs, Some(&shader))?;
+            if self.compatible.is_none() {
+                self.compatible = Some(Bound::new(args)?);
+            }
+            Ok::<_, String>(())
+        })?;
         self.variants.push(Variant { pso, native: Some(shader), linear: None });
         Ok(self.variants.len() - 1)
     }
@@ -124,6 +125,9 @@ impl<'a> TimedReplay<'a> {
     /// Only the checked linear argument mapping differs. Resource identities
     /// and the captured dispatch, specialization and scheduling remain fixed.
     pub fn prepare_linear(&mut self, shader: &CompiledShader) -> Result<usize, String> {
+        if self.started {
+            return Err("prepare linear variants before sampling".into());
+        }
         let s = self.snapshot;
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
         let pso = checked_pipeline(s, &kernel, false)?;
@@ -137,6 +141,14 @@ impl<'a> TimedReplay<'a> {
     pub fn sample(&mut self, index: usize) -> Result<(GpuInterval, Vec<Vec<u8>>), String> {
         autoreleasepool(|_| {
             let v = self.variants.get_mut(index).ok_or("unknown replay variant")?;
+            if self.compatible.is_none() {
+                // No native variant passed preparation. The reference is
+                // still valid for older snapshots without D3D view origins.
+                let s = self.snapshot;
+                self.compatible =
+                    Some(Bound::new(compatible(s, &self.images, &s.slots()?, &self.rs, None)?)?);
+            }
+            self.started = true;
             let bound = v.linear.as_mut().or(self.compatible.as_mut()).expect("live replay arguments");
             submit(&self.queue, None, |e| {
                 for i in &self.images {
