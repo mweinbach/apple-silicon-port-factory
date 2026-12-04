@@ -48,16 +48,16 @@ fn strict_msc() -> bool {
     env::var("PORT_TEST_STRICT_TYPED_MSC").as_deref() == Ok("1")
 }
 
-fn signature() -> Arc<RootSignature> {
+fn signature(uavs: u32) -> Arc<RootSignature> {
     let param = |kind| RootParameter {
         kind,
         visibility: 0,
     };
-    let range = |range_type, base_shader_register, offset| DescriptorRange {
+    let range = |range_type, base_shader_register, offset, num_descriptors| DescriptorRange {
         range_type,
         base_shader_register,
         register_space: 1,
-        num_descriptors: 1,
+        num_descriptors,
         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
         offset_in_descriptors_from_table_start: offset,
     };
@@ -70,8 +70,8 @@ fn signature() -> Arc<RootSignature> {
                 num_32bit_values: 1,
             }),
             param(RootParameterKind::DescriptorTable(vec![
-                range(DescriptorRangeType::Srv, 3, 2),
-                range(DescriptorRangeType::Uav, 2, 5),
+                range(DescriptorRangeType::Srv, 3, 2, 1),
+                range(DescriptorRangeType::Uav, 2, 5, uavs),
             ])),
             param(RootParameterKind::Descriptor(
                 RootDescriptorKind::Uav,
@@ -187,7 +187,11 @@ fn bindings(p: &ComputePipeline, input: &[u8]) -> Vec<native_dxil::ResourceAcces
 
 impl Gpu {
     fn new(input: &[u8], producer: ShaderProducer) -> Self {
-        let rs = signature();
+        Self::with_uavs(input, producer, 1)
+    }
+
+    fn with_uavs(input: &[u8], producer: ShaderProducer, uavs: u32) -> Self {
+        let rs = signature(uavs);
         let mut shader = input.to_vec();
         dxbc::sign_container(&mut shader).unwrap();
         let p = ComputePipeline::new(rs, &shader, "typed transfer").unwrap();
@@ -195,7 +199,8 @@ impl Gpu {
         let access = bindings(&p, &shader);
         Self {
             queue: Queue::new(ListType::Direct, "typed transfer").unwrap(),
-            heap: DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 6, true, "typed table").unwrap(),
+            heap: DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 5 + uavs, true, "typed table")
+                .unwrap(),
             pipeline: Arc::new(p),
             access,
         }
@@ -204,6 +209,19 @@ impl Gpu {
     fn run(&self, src: Entry, dst: Entry, first: u32) -> [[u32; 10]; 8] {
         let data = self.dispatch(Some(src), dst, first, REPORT_BYTES);
         std::array::from_fn(|i| data[10 * i..10 * i + 10].try_into().unwrap())
+    }
+
+    // Called only when no submitted command can observe the heap.
+    fn write(&self, slot: u32, entry: Entry) {
+        assert!(slot < self.heap.count);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                entry.to_bytes().as_ptr(),
+                (self.heap.cpu_base as *mut u8).add(slot as usize * 24),
+                24,
+            )
+        };
+        descriptor::bump_desc_heap_gen();
     }
 
     fn dispatch(&self, src: Option<Entry>, dst: Entry, first: u32, len: usize) -> Vec<u32> {
@@ -221,19 +239,20 @@ impl Gpu {
             };
             assert!(access.clone().next().is_some());
             for a in access {
-                assert_eq!(a.descriptor_range(6).unwrap(), slot as u32..slot as u32 + 1);
+                assert_eq!(a.descriptor_range(self.heap.count).unwrap(), slot..slot + 1);
                 a.check_descriptor(&entry).unwrap();
             }
-            // The heap has six 24-byte slots and is idle between submissions.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    entry.to_bytes().as_ptr(),
-                    (self.heap.cpu_base as *mut u8).add(slot * 24),
-                    24,
-                )
-            };
+            self.write(slot, entry);
         }
-        descriptor::bump_desc_heap_gen();
+        self.submit(first, len, || {}).unwrap()
+    }
+
+    fn submit(
+        &self,
+        first: u32,
+        len: usize,
+        after_close: impl FnOnce(),
+    ) -> Result<Vec<u32>, String> {
         let mut report = buffer(len + 16);
         bytes(&mut report, 0, len + 16).fill(GUARD);
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -249,14 +268,18 @@ impl Gpu {
         list.compute_root.set_descriptor(2, report.gpu_va).unwrap();
         list.dispatch(1, 1, 1).unwrap();
         list.close().unwrap();
-        self.queue.submit(&[&list.cb]);
+        after_close();
+        if let Err(e) = self.queue.try_submit(&[&list.cb]) {
+            assert!(bytes(&mut report, 0, len + 16).iter().all(|&b| b == GUARD));
+            return Err(e);
+        }
         self.queue.wait_idle();
         alloc.reset();
         assert_eq!(bytes(&mut report, len, 16), &[GUARD; 16]);
-        bytes(&mut report, 0, len)
+        Ok(bytes(&mut report, 0, len)
             .chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect()
+            .collect())
     }
 }
 
@@ -279,7 +302,13 @@ fn child(dir: &Path, compiler: &str, backend: &str) -> Vec<u8> {
     .env("PORT_PSO_MANIFEST", "0")
     .env("PORT_SHADER_MANIFEST", "0")
     .env("MTL_DEBUG_LAYER", "1");
-    if compiler == "native" {
+    if compiler == "msc" && backend == "cache-only" {
+        cmd.env(
+            "PORT_SHADER_CACHE",
+            env::var_os("PORT_TYPED_BUFFER_PREVIOUS_CACHE").unwrap(),
+        );
+    }
+    if compiler == "native" || backend == "cache-only" {
         cmd.env("METAL_IRCONVERTER_DYLIB", dir.join("no-converter"));
     }
     assert!(
@@ -290,22 +319,29 @@ fn child(dir: &Path, compiler: &str, backend: &str) -> Vec<u8> {
 }
 
 fn dispatch(file: &Path) {
+    let replay = env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only";
     let producer = match env::var("PORT_SHADER_COMPILER").unwrap().as_str() {
         "native" => ShaderProducer::NativeDxil,
+        "msc" if replay => ShaderProducer::Unrecorded,
         "msc" => ShaderProducer::Msc,
         _ => unreachable!(),
     };
-    let mut output = vectors::exercise(producer);
-    output.extend(atomics::exercise(producer));
+    let mut output = vec![];
+    if producer != ShaderProducer::Unrecorded {
+        output.extend(vectors::exercise(producer));
+        output.extend(atomics::exercise(producer));
+    }
     if let Some(dirs) = env::var_os("PORT_TYPED_BUFFER_CASES") {
         for dir in env::split_paths(&dirs) {
             output.extend(captured::dispatch_case(&dir, producer));
         }
     }
+    assert!(
+        !output.is_empty(),
+        "previous cache replay requires inspected cases"
+    );
     fs::write(file, output).unwrap();
-    if producer == ShaderProducer::NativeDxil
-        && env::var("PORT_SHADER_BACKEND").unwrap() == "inprocess"
-    {
+    if producer == ShaderProducer::NativeDxil && !replay {
         if let Some(dirs) = env::var_os("PORT_TYPED_BUFFER_MANIFESTS") {
             for dir in env::split_paths(&dirs) {
                 captured::pipelines(&dir);
@@ -332,6 +368,19 @@ fn compare(reference: bool) {
         );
     }
     eprintln!("Compared {} bytes", actual.len());
+    if reference && env::var_os("PORT_TYPED_BUFFER_PREVIOUS_CACHE").is_some() {
+        // Only the inspected original programs can have pre-existing entries.
+        // Their canonical output follows the authored vectors in both runs.
+        let previous = child(&dir, "msc", "cache-only");
+        assert!(
+            actual.ends_with(&previous),
+            "previous cache output mismatch"
+        );
+        eprintln!(
+            "Compared {} bytes from previous cache entries",
+            previous.len()
+        );
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

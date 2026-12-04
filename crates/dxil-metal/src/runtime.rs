@@ -258,10 +258,11 @@ pub fn buffer_metadata(size: u64, texture_view_offset_in_elements: u32, typed_bu
 /// mapping even to out-of-range reads. Preserve the underlying format so
 /// native DXIL can return the unmapped missing-channel defaults. The software
 /// format field remains zero and MSC still reads the texture. Bits 48..54
-/// overlap the mapping field used only by software descriptors.
+/// overlap the mapping field used only by software descriptors. The native
+/// width comes from the texture, so saturate the auxiliary byte count.
 pub fn buffer_metadata_mapped(size: u64, format: SwTypedFormat) -> u64 {
     debug_assert!(format != SwTypedFormat::Native);
-    buffer_metadata(size, 0, true) | ((format as u64) << SWIZZLE_OFFSET)
+    buffer_metadata(size.min(BUF_SIZE_MASK), 0, true) | ((format as u64) << SWIZZLE_OFFSET)
 }
 
 /// Native R32 integer UAV. Its exact word range is also accessible through

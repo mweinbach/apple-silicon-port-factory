@@ -271,6 +271,15 @@ impl ResourceAccess {
         let high = slot.metadata >> 32;
         let ok = match self.kind {
             ResourceKind::TypedBuffer { component } => {
+                if !matches!(self.binding, Binding::Table { .. } | Binding::Heap { .. })
+                    || self.sampled
+                    || self.comparison
+                    || self.zero_bias
+                    || (self.write && self.class != Class::Uav)
+                    || (self.texel_load && !self.read)
+                {
+                    return Err(invalid("inconsistent typed buffer access"));
+                }
                 if self.atomic {
                     return super::typed_buffer::atomic::check(self, component, slot);
                 }
