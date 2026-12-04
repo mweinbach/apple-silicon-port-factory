@@ -1,5 +1,5 @@
 //! Real native command lists. Each run starts with private empty caches and
-//! replays the same fixtures in a fresh cache-only process with no converter.
+//! replays the same fixtures in fresh loose and sealed cache-only processes.
 #![cfg(target_os = "macos")]
 
 use d3d12_metal::{
@@ -23,6 +23,9 @@ use dxil_metal::{
 };
 use std::{env, fs, process::Command, sync::Arc};
 
+#[path = "common/converters.rs"]
+mod converters;
+
 #[path = "gpu_native_bindings/arrays.rs"]
 mod arrays;
 #[path = "gpu_native_bindings/atomics.rs"]
@@ -39,6 +42,8 @@ mod gather;
 mod graphics;
 #[path = "gpu_native_bindings/packed.rs"]
 mod packed;
+#[path = "gpu_native_bindings/portable.rs"]
+mod portable;
 #[path = "gpu_native_bindings/root_words.rs"]
 mod root_words;
 #[path = "gpu_native_bindings/uav.rs"]
@@ -57,10 +62,11 @@ const GUARD: u32 = 0xdeadbeef;
 #[test]
 fn native_descriptor_submission() {
     if env::var_os("PORT_TEST_NATIVE_CHILD").is_some() {
+        portable::activate();
         let q = Queue::new(ListType::Direct, "native descriptor tests").expect("Metal 4 queue");
         // The first shader-visible view is created only after recording.
         // Exercise a cold draw on the producer and a cold typed store on
-        // the loose cache player. Other operations must tolerate pool growth.
+        // both cache players. Other operations must tolerate pool growth.
         if env::var("PORT_SHADER_BACKEND").unwrap() == "inprocess" {
             graphics::draw(&q);
             dxbc(&q);
@@ -87,6 +93,7 @@ fn native_descriptor_submission() {
             capture::run(&q, true);
         }
         q.wait_idle();
+        converters::assert_no_converters();
         let pipeline = ShaderPipeline::global().unwrap();
         let stats = pipeline.stats();
         eprintln!(
@@ -98,13 +105,14 @@ fn native_descriptor_submission() {
         if env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
             assert_eq!(stats.compiles, 0);
             assert!(stats.disk_hits > 0);
+            if let Some(bundle) = dxil_metal::precompiled::active() {
+                assert_eq!(pipeline.converter_fingerprint(), bundle.namespace);
+            }
         } else {
             assert!(stats.compiles > 0);
-            fs::write(
-                env::var_os("PORT_TEST_NATIVE_CHILD").unwrap(),
-                pipeline.converter_fingerprint(),
-            )
-            .unwrap();
+            let file = std::path::PathBuf::from(env::var_os("PORT_TEST_NATIVE_CHILD").unwrap());
+            portable::utility(file.parent().unwrap());
+            fs::write(file, pipeline.converter_fingerprint()).unwrap();
         }
         return;
     }
@@ -122,8 +130,12 @@ fn native_descriptor_submission() {
     ));
     fs::create_dir(&root).unwrap();
     let fingerprint = root.join("namespace");
-    for backend in ["inprocess", "cache-only"] {
-        let mut cmd = Command::new(env::current_exe().unwrap());
+    for backend in ["inprocess", "cache-only", "sealed"] {
+        let mut cmd = Command::new(if backend == "sealed" {
+            portable::player(&root)
+        } else {
+            env::current_exe().unwrap()
+        });
         cmd.args([
             "--exact",
             "native_descriptor_submission",
@@ -131,23 +143,39 @@ fn native_descriptor_submission() {
             "--nocapture",
         ])
         .env("PORT_TEST_NATIVE_CHILD", &fingerprint)
+        .env("MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING", "1")
+        .env("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1")
+        .env("MTL_SHADER_VALIDATION_ABORT_ON_FAULT", "1")
         .env("PORT_SHADER_BACKEND", backend)
         .env("PORT_SHADER_CACHE", root.join("shaders"))
         .env("PORT_SHADER_CACHE_FALLBACK", "0")
         .env("PORT_PSO_CACHE", root.join("psos"))
+        .env("PORT_PSO_MANIFEST", "0")
+        .env("PORT_SHADER_MANIFEST", "0")
+        .env("PORT_PSO_MANIFEST_FALLBACK", "0")
+        .env("PORT_SHADER_MANIFEST_FALLBACK", "0")
+        .env_remove("PORT_TEST_SEALED_PLAYER")
+        .env_remove("PORT_REQUIRED_SHADER_NAMESPACE")
+        .env_remove("PORT_SHADER_SELECTION")
+        .env_remove("PORT_SHADER_TARGET")
         .env("METAL_IRCONVERTER_DYLIB", root.join("absent.dylib"))
         .env_remove("AW2_SHADER_FINGERPRINT")
         .env_remove("PORT_SHADER_FINGERPRINT");
-        if backend == "cache-only" {
+        if backend == "sealed" {
+            portable::prepare(&root, &mut cmd);
+        } else if backend == "cache-only" {
             cmd.env_remove("PORT_SHADER_COMPILER").env(
                 "PORT_SHADER_FINGERPRINT",
                 fs::read_to_string(&fingerprint).unwrap(),
             );
         } else {
-            cmd.env("PORT_SHADER_COMPILER", "native");
+            cmd.env("PORT_SHADER_COMPILER", "native")
+                .env("PORT_PSO_MANIFEST", root.join("recipes"))
+                .env("PORT_SHADER_MANIFEST", root.join("requests"));
         }
         assert!(cmd.status().unwrap().success(), "{backend} child failed");
     }
+    portable::verify(&root);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -582,21 +610,30 @@ fn sampled(q: &Queue, statics: bool) {
     let pair = |a, b| [a, 0., 0., 1., b, 0., 0., 1.].map(f32::to_bits);
     assert_eq!(read::<8>(&out), pair(22., 11.), "mirror then clamp");
     // Shader Validation checks the actual source of a copied pool slot.
-    // Retain this handle to observe set membership after the D3D owner dies.
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{MTLAllocation, MTLPixelFormat, MTLResidencySet, MTLTextureType};
     let device = d3d12_metal::metal::device().unwrap();
-    let view = tex
-        .texture_view(
+    let mip = |tex: &Resource| {
+        tex.texture_view(
             MTLPixelFormat::RGBA32Float,
             MTLTextureType::Type2D,
             (1, 1),
             (0, 1),
         )
-        .unwrap();
-    let source: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*view);
-    assert!(device.residency.containsAllocation(source));
+        .unwrap()
+    };
+    assert!(device
+        .residency
+        .containsAllocation(ProtocolObject::from_ref(&*mip(&tex))));
+
     record(&mut list);
+    // Only the gated submission below may pin this replacement. Earlier
+    // submissions can still have releases queued on the background reaper.
+    let late = colors_resource(q, [33., 44.]);
+    put(&heap, 0, color_slot(&late));
+    // Keep a handle to observe membership after the D3D owner dies.
+    let view = mip(&late);
+    let source: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*view);
     if !statics {
         put(&sh, 0, sampler(3, 0.0));
         put(&sh, 1, sampler(2, 0.0));
@@ -609,7 +646,10 @@ fn sampled(q: &Queue, statics: bool) {
     let gate = Fence::new(0).unwrap();
     q.wait(&gate, 1);
     let result = q.try_execute_command_lists(&mut [&mut list]);
-    drop((heap, sh, tex));
+    // Flush coalesced work while the gate is closed. This keeps the lease
+    // on the queue for the synchronous collection in wait_idle.
+    q.flush_timeline();
+    drop((heap, sh, tex, late));
     device.commit_residency();
     let resident_while_blocked = device.residency.containsAllocation(source);
     gate.signal_cpu(1);
@@ -620,9 +660,9 @@ fn sampled(q: &Queue, statics: bool) {
     assert_eq!(
         read::<8>(&out),
         if statics {
-            pair(22., 11.)
+            pair(44., 33.)
         } else {
-            pair(11., 22.)
+            pair(33., 44.)
         }
     );
     rejected(q, &stale, "no live bound heap");

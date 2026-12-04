@@ -3,6 +3,8 @@
 //! Metal controls, including a deliberately unlinked stage interface.
 #![cfg(target_os = "macos")]
 
+#[path = "common/converters.rs"]
+mod converters;
 #[path = "native_graphics/draw.rs"]
 mod draw;
 #[path = "native_graphics/exports.rs"]
@@ -12,6 +14,7 @@ mod layered;
 #[path = "native_graphics/legacy.rs"]
 mod legacy;
 
+use converters::assert_no_converters;
 use draw::*;
 use std::{path::Path, process::Command, sync::Arc};
 
@@ -234,28 +237,6 @@ fn archive_round_trip(dir: &Path, d: &GraphicsDesc<'_>) {
         "{}: cold primary + ICB compiled, strict archive replay hit both, predicted keys covered",
         verified.device_identity
     );
-}
-
-// The compiler and device cache are process globals. Exercise each policy (and a
-// separate sealed reader) in a new process with a private directory and namespace.
-fn assert_no_converters() {
-    // <mach-o/dyld.h>, sampled after all compilation and GPU submissions finish.
-    unsafe extern "C" {
-        fn _dyld_image_count() -> u32;
-        fn _dyld_get_image_name(index: u32) -> *const std::ffi::c_char;
-    }
-    for i in 0..unsafe { _dyld_image_count() } {
-        let ptr = unsafe { _dyld_get_image_name(i) };
-        if !ptr.is_null() {
-            let name =
-                unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().to_ascii_lowercase();
-            assert!(
-                !name.contains("libmetalirconverter") && !name.contains("libdxilconv"),
-                "strict or cache-only process loaded {name}"
-            );
-        }
-    }
-    eprintln!("dyld has neither converter loaded");
 }
 
 fn rejection(d: &GraphicsDesc<'_>, needle: &str) {
