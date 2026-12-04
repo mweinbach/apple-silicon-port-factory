@@ -65,13 +65,79 @@ impl CommandList {
     /// a constant zero slot and the indirect expanders can substitute static views
     /// for a null per-command view. Neither is a validated native input contract.
     #[inline]
-    pub(super) fn validate_native_draw(&self, changes_views: bool) -> Result<(), String> {
+    pub(super) fn validate_native_draw(
+        &self,
+        indexed: bool,
+        changes_views: bool,
+    ) -> Result<(), String> {
         let Some(p) = &self.gfx.pso else { return Ok(()) };
-        if !p.vs.producer.is_native() {
+        // Emulated pipelines use their own object/mesh fetch and topology rules.
+        if !p.vs.producer.is_native() || p.gs_emu.is_some() || p.tess_emu.is_some() {
             return Ok(());
         }
         if changes_views {
-            return Err("native ExecuteIndirect does not support per-command vertex/index views".into());
+            return Err(
+                "native ExecuteIndirect does not support per-command vertex/index views".into()
+            );
+        }
+        let topology = self.gfx.topology;
+        if !crate::topology::compatible(topology, p.topology_type)
+            || !crate::topology::topology(topology).is_some_and(|t| t.is_native())
+        {
+            return Err(format!("incompatible native draw topology {topology}"));
+        }
+        if indexed {
+            let (address, size, format) =
+                self.gfx.ib.ok_or("native indexed draw needs an index buffer")?;
+            if address == 0 || size == 0 {
+                return Err("native indexed draw needs a bound index buffer".into());
+            }
+            if !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
+                return Err("native indexed strip cut differs from Metal restart".into());
+            }
+        }
+        let views = self.gfx.viewports.len();
+        if !(1..=16).contains(&views) || self.gfx.scissors.len().max(1) != views {
+            return Err("native draw needs 1..16 viewports and matching scissors".into());
+        }
+        // The reference render pass can skip an unrepresentable sample pattern.
+        // Decline before recording direct work or queueing an indirect segment.
+        let samples = self.gfx.sample_positions.len();
+        if samples != 0
+            && (!matches!(samples, 2 | 4 | 8)
+                || samples != p.sample_count as usize
+                || !crate::metal::device()
+                    .is_some_and(|d| d.supports_programmable_sample_positions()))
+        {
+            return Err("native draw cannot apply these sample positions".into());
+        }
+        let multisampled = |v: &TargetView| {
+            v.ty == MTLTextureType::Type2DMultisample.0 as u32
+                || v.ty == MTLTextureType::Type2DMultisampleArray.0 as u32
+        };
+        if p.sample_count > 1
+            || self
+                .gfx
+                .rtvs
+                .iter()
+                .chain(self.gfx.dsv.iter())
+                .any(|v| v.resource != 0 && (v.slices != 1 || multisampled(v)))
+        {
+            let (rtvs, n) = self.effective_rtvs();
+            let rtvs = &rtvs[..n];
+            // SAFETY: As in draw_encoder_for, bound target descriptors refer to
+            // live resources through this draw. Check the effective pass before
+            // deferred ICB recording can change which PSO is bound.
+            let layers = unsafe { Self::draw_pass_layers(rtvs, self.gfx.dsv) };
+            for v in rtvs.iter().chain(self.gfx.dsv.iter()).filter(|v| v.resource != 0) {
+                if v.slices as usize != layers {
+                    return Err("native draw needs compatible layered target views".into());
+                }
+                let r = unsafe { &*(v.resource as *const Resource) };
+                if r.desc.SampleCount.max(1) != p.sample_count {
+                    return Err("native draw target sample count differs from pipeline".into());
+                }
+            }
         }
         let mut slots = p.vertex_slots;
         while slots != 0 {
@@ -1819,7 +1885,7 @@ impl CommandList {
         if vertices == 0 || instances == 0 {
             return Ok(());
         }
-        self.validate_native_draw(false)?;
+        self.validate_native_draw(false, false)?;
         let args = dxil_metal::runtime::RuntimeDrawParams {
             draw: dxil_metal::runtime::RuntimeDrawArgument {
                 vertex_count_per_instance: vertices,
@@ -1902,7 +1968,7 @@ impl CommandList {
         if indices == 0 || instances == 0 {
             return Ok(());
         }
-        self.validate_native_draw(false)?;
+        self.validate_native_draw(true, false)?;
         let (addr, size, fmt) = self.gfx.ib.ok_or("indexed draw without an index buffer")?;
         let f = crate::topology::index_format(fmt)
             .ok_or_else(|| format!("index format {fmt}"))?;
