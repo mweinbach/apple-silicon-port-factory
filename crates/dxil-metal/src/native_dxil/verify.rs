@@ -48,7 +48,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         g.check_writes(ir)?;
     }
     if let Some(m) = &ir.mesh {
-        m.check_flow(ir)?;
+        m.check_flow(ir, &plan.memory)?;
     }
     Ok(plan)
 }

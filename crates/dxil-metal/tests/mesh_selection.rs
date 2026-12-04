@@ -103,3 +103,88 @@ fn mesh_group_obeys_policy_before_loading_any_partner() {
     );
     assert_eq!(strict.stats().compiles, 0);
 }
+
+#[test]
+fn native_group_rechecks_linkage_on_hits_and_never_switches_abi() {
+    if !spirv_metal::metal_toolchain_supports_4_0() || !converter_available() {
+        assert!(
+            std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_none(),
+            "needs MSC and Metal tools"
+        );
+        return;
+    }
+    let root = RootSignature::new_deferred(
+        RootSignatureDesc::from_blob(include_bytes!(
+            "../../d3d12-metal/tests/fixtures/mesh.as.dxil"
+        ))
+        .unwrap(),
+    );
+    let opts = CompileOptions::default();
+    let a = CompileRequest::new(
+        include_bytes!("../../d3d12-metal/tests/fixtures/mesh.as.dxil"),
+        Some(&root),
+        &opts,
+    );
+    let m = CompileRequest::new(
+        include_bytes!("../../d3d12-metal/tests/fixtures/mesh.ms.dxil"),
+        Some(&root),
+        &opts,
+    );
+    let p = CompileRequest::new(
+        include_bytes!("../../d3d12-metal/tests/fixtures/mesh.ps.dxil"),
+        Some(&root),
+        &opts,
+    );
+    for policy in [CompilerPolicy::Native, CompilerPolicy::PreferNative] {
+        let pipe = pipeline(policy);
+        let group = pipe
+            .compile_mesh(17, Some(&a), &m, Some(&p), || Ok(()))
+            .unwrap();
+        for shader in [
+            group.amplification.unwrap(),
+            group.mesh,
+            group.pixel.unwrap(),
+        ] {
+            assert_eq!(shader.producer, ShaderProducer::NativeDxil);
+        }
+        let before = pipe.stats();
+        let invalid = || {
+            Err(Error::InvalidInput(
+                "cache must recheck renderer state".into(),
+            ))
+        };
+        assert_eq!(
+            cache::run_cache_only(|| pipe.compile_mesh(17, Some(&a), &m, Some(&p), invalid))
+                .unwrap_err(),
+            invalid().unwrap_err(),
+        );
+        assert_eq!(pipe.stats().compiles, before.compiles);
+    }
+    let a = CompileRequest::new(
+        include_bytes!("../../d3d12-metal/tests/fixtures/mesh_unbounded.as.dxil"),
+        Some(&root),
+        &opts,
+    );
+    let m = CompileRequest::new(
+        include_bytes!("../../d3d12-metal/tests/fixtures/mesh_gather.ms.dxil"),
+        Some(&root),
+        &opts,
+    );
+    let p = CompileRequest::new(
+        include_bytes!("../../d3d12-metal/tests/fixtures/mesh_shade.ps.dxil"),
+        Some(&root),
+        &opts,
+    );
+    let strict = pipeline(CompilerPolicy::Native);
+    let err = strict
+        .compile_mesh(23, Some(&a), &m, Some(&p), || Ok(()))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(ref s) if s.contains("1024")),
+        "{err:?}"
+    );
+    assert!(matches!(
+        pipeline(CompilerPolicy::PreferNative).compile_mesh(23, Some(&a), &m, Some(&p), || Err(Error::InvalidInput("bad state".into()))),
+        Err(Error::InvalidInput(s)) if s == "bad state"
+    ));
+}

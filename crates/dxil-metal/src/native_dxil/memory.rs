@@ -105,6 +105,8 @@ pub(super) struct Layout {
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
     pub group_sync: bool,
+    /// The getMeshPayload intrinsic returns a read-only object-data allocation.
+    pub payload: Option<Id>,
     locals: BTreeMap<Id, u32>,
 }
 
@@ -159,6 +161,11 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
             continue;
         }
         let sources = match i.op {
+            Op::Dx { opcode: 170, .. } if ir.mesh.is_some() => {
+                let base = *l.payload.get_or_insert(id);
+                l.origins.insert(id, base);
+                continue;
+            }
             Op::Memory(Access::Alloca { words }) => {
                 private += u64::from(words);
                 l.locals.insert(id, words);
@@ -198,6 +205,14 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
                 return Err(
                     unsupported(format!("pointer %{id} without a known allocation")).at(i.loc),
                 );
+            }
+        }
+        if let Some(base) = l.payload {
+            if i.args.iter().any(|id| l.origins.get(id) == Some(&base))
+                && !matches!(i.op, Op::Memory(Access::Load | Access::Offset { .. } | Access::Bitcast)
+                    | Op::Phi(_) | Op::Select)
+            {
+                return Err(invalid("mesh payload is read-only").at(i.loc));
             }
         }
         if matches!(i.op, Op::Memory(Access::Store)) {

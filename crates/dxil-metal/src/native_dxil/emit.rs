@@ -61,6 +61,12 @@ pub(super) enum ControlFlow {
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
     super::memory::declarations(s, ir, &plan.memory);
+    body_in_scope(s, ir, plan, exit)
+}
+
+/// Entry wrappers with a cooperative epilogue can declare storage outside
+/// the scope that implements per-invocation DXIL returns.
+pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");

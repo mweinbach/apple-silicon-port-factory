@@ -220,3 +220,10 @@ fn mesh_pixel_without_amplification() {
     // ExecuteIndirect-style: the group count comes from a GPU buffer.
     assert_quadrants(&render_with(&pso, 2, true, 0, 77), [true, true, false, false], 77);
 }
+
+#[path = "gpu_mesh/grid.rs"]
+mod grid;
+
+#[cfg(target_os = "macos")]
+#[path = "gpu_mesh/cache.rs"]
+mod cache;

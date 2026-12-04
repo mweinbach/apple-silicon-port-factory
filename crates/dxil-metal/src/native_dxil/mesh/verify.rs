@@ -1,4 +1,4 @@
-use super::super::{cfg, invalid, ir::*, unsupported, Result};
+use super::super::{cfg, invalid, ir::*, memory, unsupported, Result};
 use super::Interface;
 use crate::StageInfo;
 
@@ -8,9 +8,37 @@ impl Interface {
         ir: &Shader,
         i: &Inst,
         op: u32,
-        _name: &str,
+        name: &str,
         signature: impl Fn(&str, Ty, &[Ty]) -> Result<()>,
     ) -> Result<()> {
+        let a = &i.args;
+        if matches!(op, 170 | 173) {
+            // check_payload_types compared the full overload to the original
+            // named type. Verify the executable shape here as for other ops.
+            let family = name
+                .strip_prefix("dx.op.")
+                .ok_or_else(|| invalid("bad payload intrinsic"))?;
+            let ptr = |space| Ty::Pointer {
+                space,
+                scalar: None,
+            };
+            match (op, &self.info) {
+                (170, StageInfo::Mesh { .. }) if family.starts_with("getMeshPayload.") => {
+                    signature(family, ptr(memory::PRIVATE), &[])?
+                }
+                (173, StageInfo::Amplification { .. }) if family.starts_with("dispatchMesh.") => {
+                    signature(family, Ty::Void, &[UINT, UINT, UINT, ptr(memory::SHARED)])?;
+                    for &id in a {
+                        ir.defined(id)?;
+                    }
+                }
+                _ => return Err(invalid("payload operation or stage mismatch")),
+            }
+            if self.payload_words() == 0 {
+                return Err(invalid("missing mesh payload"));
+            }
+            return Ok(());
+        }
         let StageInfo::Mesh {
             max_vertex_output_count: vertices,
             max_primitive_output_count: primitives,
@@ -18,9 +46,8 @@ impl Interface {
             ..
         } = self.info
         else {
-            return Err(unsupported("amplification payload"));
+            return Err(invalid("mesh output in amplification stage"));
         };
-        let a = &i.args;
         let bounded = |id, limit| {
             ir.defined(id)?;
             if !matches!(ir.value(id)?.data, Data::Result) && ir.uint(id)? >= limit {
@@ -44,11 +71,10 @@ impl Interface {
                 bounded(a[2], vertices)?;
                 if primitive_topology == 2 {
                     bounded(a[3], vertices)?;
-                } else if !ir.undef(a[3]) {
-                    return Err(unsupported("line with a third index"));
+                } else if !ir.undef(a[3]) && ir.uint(a[3]).ok() != Some(0) {
+                    return Err(unsupported("line with a nonzero third index"));
                 }
             }
-            170 => return Err(unsupported("mesh payload")),
             171 | 172 => {
                 let (outputs, count, family) = if op == 171 {
                     (&self.vertex, vertices, "storeVertexOutput")
@@ -81,20 +107,36 @@ impl Interface {
 
     /// Output counts must be set once before any component or index writes.
     /// DXIL permits a group-uniform early exit that emits no geometry.
-    pub(in crate::native_dxil) fn check_flow(&self, ir: &Shader) -> Result<()> {
+    pub(in crate::native_dxil) fn check_flow(
+        &self,
+        ir: &Shader,
+        layout: &memory::Layout,
+    ) -> Result<()> {
+        if matches!(self.info, StageInfo::Amplification { .. }) {
+            return self.check_dispatch(ir, layout);
+        }
         let order = cfg::order(&ir.blocks)?;
         let dom = cfg::dominators(&order, &cfg::predecessors(&ir.blocks)?);
+        // Source locations remain stable across optimization. Use current
+        // block and instruction positions for dominance, even after pruning.
         let mut count = None;
-        for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if matches!(i.op, Op::Dx { opcode: 168, .. }) && count.replace(i.loc).is_some() {
-                return Err(invalid("multiple SetMeshOutputCounts calls").at(i.loc));
+        for (b, block) in ir.blocks.iter().enumerate() {
+            for (n, i) in block.code.iter().enumerate() {
+                if matches!(i.op, Op::Dx { opcode: 168, .. })
+                    && count.replace((b, n, i.loc)).is_some()
+                {
+                    return Err(invalid("multiple SetMeshOutputCounts calls").at(i.loc));
+                }
             }
         }
-        if let Some(loc) = count {
+        if let Some((block, _, loc)) = count {
+            if block != 0 && memory::barrier::varying_blocks(ir)?[block] {
+                return Err(unsupported("potentially divergent SetMeshOutputCounts").at(loc));
+            }
             let mut seen = vec![false; ir.blocks.len()];
-            let mut stack = ir.blocks[loc.block].exit.targets();
+            let mut stack = ir.blocks[block].exit.targets();
             while let Some(b) = stack.pop() {
-                if b == loc.block {
+                if b == block {
                     return Err(invalid("SetMeshOutputCounts in a loop").at(loc));
                 }
                 if !std::mem::replace(&mut seen[b], true) {
@@ -103,18 +145,18 @@ impl Interface {
             }
         }
         for &b in &order {
-            for i in &ir.blocks[b].code {
+            for (n, i) in ir.blocks[b].code.iter().enumerate() {
                 if matches!(
                     i.op,
                     Op::Dx {
                         opcode: 169 | 171 | 172,
                         ..
                     }
-                ) && !count.is_some_and(|c| {
-                    if c.block == b {
-                        c.instruction < i.loc.instruction
+                ) && !count.is_some_and(|(block, pos, _)| {
+                    if block == b {
+                        pos < n
                     } else {
-                        cfg::dominates(&dom, c.block, b)
+                        cfg::dominates(&dom, block, b)
                     }
                 }) {
                     return Err(invalid("SetMeshOutputCounts must dominate mesh writes").at(i.loc));

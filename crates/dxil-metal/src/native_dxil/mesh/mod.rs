@@ -2,8 +2,10 @@
 //! payload and raster interfaces even when no build tools are available.
 
 mod emit;
+mod grid;
 mod interface;
 mod link;
+mod payload;
 mod verify;
 
 use super::{graphics::SignatureRow, unsupported, Result};

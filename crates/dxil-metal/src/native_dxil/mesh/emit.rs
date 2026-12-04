@@ -2,7 +2,7 @@
 //! complete vertex or primitive per call. Stage scalar words separately so
 //! different lanes can populate one record without vector read-modify-write
 //! races. The original CFG returns to a single cooperative export.
-use super::super::{bindings::Plan, emit, invalid, ir::*, unsupported, Result};
+use super::super::{bindings::Plan, emit, invalid, ir::*, memory, unsupported, Result};
 use super::{Interface, Outputs};
 use crate::{runtime::ARGUMENT_BUFFER_BIND_POINT, StageInfo};
 use std::fmt::Write;
@@ -73,11 +73,20 @@ impl Interface {
     ) -> Result<()> {
         let a = &i.args;
         let v = |n: usize| emit::value(ir, a[n]);
+        if op == 173 {
+            writeln!(s, "  pf_children = uint3({}, {}, {});", v(0)?, v(1)?, v(2)?).unwrap();
+            return Ok(());
+        }
+        if op == 170 {
+            // The shared pointer representation carries the byte offset.
+            writeln!(s, "  v{} = 0u;", i.result.unwrap()).unwrap();
+            return Ok(());
+        }
         let StageInfo::Mesh {
             primitive_topology, ..
         } = self.info
         else {
-            return Err(unsupported("amplification payload"));
+            return Err(invalid("unverified amplification operation"));
         };
         match op {
             168 => writeln!(
@@ -123,6 +132,43 @@ impl Interface {
         Ok(())
     }
 
+    fn parameters(&self, s: &mut String, ir: &Shader, plan: &Plan) {
+        if !ir.resources.is_empty() {
+            writeln!(
+                s,
+                "  constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]],"
+            )
+            .unwrap();
+        }
+        s.push_str("  uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],\n  uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {\n");
+        memory::declarations(s, ir, &plan.memory);
+    }
+
+    fn cooperative_body(&self, s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
+        // Even when the DXIL CFG has multiple returns, both barriers sit in
+        // uniform entry scope. Only the source operations run in the lambda.
+        s.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n  [&]() {\n");
+        emit::body_in_scope(s, ir, plan, "return;")?;
+        s.push_str("  }();\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        Ok(())
+    }
+
+    fn object(&self, s: &mut String, ir: &Shader, plan: &Plan, entry: &str) -> Result<()> {
+        let words = self.payload_words();
+        let (_, dispatch) = self.dispatch(ir)?;
+        let base = dispatch.args[3];
+        let stride = ir.threads.iter().product::<u32>();
+        writeln!(s, "[[object]] void {entry}(object_data PFPayload& pf_payload [[payload]], metal::mesh_grid_properties pf_grid,").unwrap();
+        self.parameters(s, ir, plan);
+        // The transfer copies whole records. Initialize padding and unused
+        // elements so even a partially populated payload can be copied safely.
+        writeln!(s, "  uint3 pf_children;\n  for (uint j = local_index; j < {words}u; j += {stride}u) pf_mem{base}[j] = 0u;").unwrap();
+        self.cooperative_body(s, ir, plan)?;
+        writeln!(s, "  for (uint j = local_index; j < {words}u; j += {stride}u) pf_payload.words[j] = pf_mem{base}[j];").unwrap();
+        s.push_str("  if (local_index == 0u) pf_grid.set_threadgroups_per_grid(pf_children);\n}\n");
+        Ok(())
+    }
+
     pub(in crate::native_dxil) fn emit(
         &self,
         s: &mut String,
@@ -130,23 +176,29 @@ impl Interface {
         plan: &Plan,
         entry: &str,
     ) -> Result<()> {
+        let words = self.payload_words();
+        if words != 0 {
+            writeln!(s, "struct PFPayload {{ uint words[{words}]; }};").unwrap();
+        }
         let StageInfo::Mesh {
             max_vertex_output_count: vertices,
             max_primitive_output_count: primitives,
             primitive_topology,
-            max_payload_size_in_bytes,
             ..
         } = self.info
         else {
-            return Err(unsupported("amplification payload"));
+            return self.object(s, ir, plan, entry);
         };
-        if max_payload_size_in_bytes != 0 {
-            return Err(unsupported("mesh payload"));
-        }
         let stride = ir.threads.iter().product();
         let vertex_words = self.vertex.words * vertices;
         let primitive_words = self.primitive.words * primitives;
-        if (vertex_words + primitive_words) * 4 + 8 > 32768 {
+        let shared = ir
+            .globals
+            .values()
+            .filter(|g| g.initial.is_none())
+            .map(|g| g.words)
+            .sum::<u32>();
+        if (shared + vertex_words + primitive_words) * 4 + 8 > 32768 {
             return Err(unsupported(
                 "mesh output staging exceeds Metal threadgroup memory",
             ));
@@ -164,14 +216,17 @@ impl Interface {
             "triangle"
         };
         writeln!(s, "[[mesh]] void {entry}(metal::mesh<PFVertex, {primitive}, {vertices}, {primitives}, metal::topology::{topology}> pf_out,").unwrap();
-        if !ir.resources.is_empty() {
+        if words != 0 {
+            s.push_str("  const object_data PFPayload& pf_payload [[payload]],\n");
+        }
+        self.parameters(s, ir, plan);
+        if let Some(id) = plan.memory.payload {
             writeln!(
                 s,
-                "  constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]],"
+                "  const object_data uint* pf_mem{id} = pf_payload.words;"
             )
             .unwrap();
         }
-        s.push_str("  uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],\n  uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {\n");
         s.push_str(
             "  threadgroup uint2 pf_counts;\n  if (local_index == 0u) pf_counts = uint2(0u);\n",
         );
@@ -182,9 +237,7 @@ impl Interface {
                 writeln!(s, "  threadgroup uint {name}[{words}];\n  for (uint j = local_index; j < {words}u; j += {stride}u) {name}[j] = 0u;").unwrap();
             }
         }
-        s.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n  [&]() {\n");
-        emit::body(s, ir, plan, "return;")?;
-        s.push_str("  }();\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        self.cooperative_body(s, ir, plan)?;
         self.vertex.export(s, true, stride);
         self.primitive.export(s, false, stride);
         s.push_str("  if (local_index == 0u) pf_out.set_primitive_count(pf_counts.y);\n}\n");

@@ -253,6 +253,9 @@ impl Import {
             return Err(unsupported("non-void() entry signature"));
         }
         self.body(body)?;
+        if let Some(mesh) = &self.ir.mesh {
+            mesh.check_payload_types(&self)?;
+        }
         Ok(self.ir)
     }
 
