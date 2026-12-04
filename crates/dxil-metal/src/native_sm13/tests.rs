@@ -167,6 +167,42 @@ fn dead_write_removal_tracks_masks_and_preserves_discard() {
 }
 
 #[test]
+fn local_control_folds_before_reflection_and_runtime_control_keeps_both_arms() {
+    let mut w = PS3.to_vec();
+    w.splice(
+        10..10,
+        [
+            0x0200002f, 0xe00f0801, 0, // defb b1, false
+            0x05000030, 0xf00f0002, 0, 0, 0, 0, // defi i2, 0,0,0,0
+        ],
+    );
+    let t = translate_words(&w).unwrap();
+    assert!(t.inputs.is_empty());
+    assert_eq!(t.bindings, Bindings::default());
+    assert!(!t.msl.contains("if (") && !t.msl.contains("for ("));
+    assert_eq!(t.instructions - t.eliminated.len(), 2);
+    let reference = translate_with_options(&bytes(&w), false).unwrap();
+    assert_eq!(reference.inputs.len(), 1);
+    assert_eq!(reference.bindings.floats, [1]);
+    w[12] = 1;
+    assert_eq!(translate_words(&w).unwrap().inputs.len(), 1);
+    // Invalid even when DEFB makes the bad arm unreachable.
+    w[12] = 0;
+    w[23] = 0x80e40003;
+    assert!(translate_words(&w).is_err());
+
+    let mut dynamic = PS3.to_vec();
+    dynamic.splice(10..10, [0x02000001, 0x800f0000, 0xa0e40009]);
+    let t = translate_words(&dynamic).unwrap();
+    assert_eq!(t.eliminated, [10]); // both arms overwrite the earlier r0
+    assert_eq!(t.bindings.floats, [1]);
+    dynamic.drain(18..22); // no ELSE, bypass needs c9
+    let t = translate_words(&dynamic).unwrap();
+    assert!(t.eliminated.is_empty());
+    assert_eq!(t.bindings.floats, [1, 9]);
+}
+
+#[test]
 fn sm14_uses_destination_sampler_and_loses_alpha_at_phase() {
     let w = [
         0xffff0104, 66, 0x800f0003, 0xb0e40001, 0xfffd, 66, 0x800f0000, 0x89e40003, END,
@@ -253,8 +289,11 @@ fn errors_have_locations_and_do_not_accept_guessed_semantics() {
         assert!(e.to_string().contains("byte "));
     }
     let mut missing_else = PS3.to_vec();
-    missing_else.drain(16..20);
-    assert!(translate_words(&missing_else).is_err());
+    missing_else.drain(15..19); // ELSE and the write to r0, leaving ENDIF intact
+    assert!(translate_words(&missing_else)
+        .unwrap_err()
+        .message
+        .contains("undefined Temp"));
 }
 
 #[cfg(target_os = "macos")]
