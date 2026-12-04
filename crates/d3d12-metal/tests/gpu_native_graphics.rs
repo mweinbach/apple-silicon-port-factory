@@ -137,7 +137,8 @@ fn seed_control(dir: &Path, vs: &[u8], ps: &[u8], break_link: bool) {
                 Ok(CompiledShader {
                     // Model the emitter's *output contract* only, never persist in the user's cache.
                     producer: ShaderProducer::NativeDxil,
-                    native_bindings: None,
+                    // Both versions read exactly the same inline b0 constants.
+                    native_bindings: Some(dxil_metal::translate_native(&req).unwrap().bindings),
                     stage,
                     function_name: entry.into(),
                     key,
