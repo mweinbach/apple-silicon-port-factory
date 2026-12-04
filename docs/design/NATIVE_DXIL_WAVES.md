@@ -23,10 +23,12 @@ Metal supplies the lane and width. Collectives stay at their SSA instruction,
 including inside structured branches and loops. A forward-only block selector
 visits each block once after all predecessors, which preserves the mask across
 switch fallthrough. A selector loop can split a group across iterations.
-Calls before or after the loop are allowed when their guards run once.
-Calls inside repeated intervals decline, including the fallback that
-repeats a whole function. Optimizers must preserve these
-calls across mask changes. Entry wrappers append `wave::parameters(ir)` to an
+A call on a side exit can observe the lanes leaving on one iteration. A
+guard deferred past the loop can combine those lanes with later exits.
+The compiler rejects such calls until the first common join outside the
+loop, including for loops with several entry points. It also rejects calls
+inside repeated intervals and the fallback that repeats a whole function.
+Optimizers must preserve these calls across mask changes. Entry wrappers append `wave::parameters(ir)` to an
 existing parameter list and use the shared checked body.
 
 ## Operations

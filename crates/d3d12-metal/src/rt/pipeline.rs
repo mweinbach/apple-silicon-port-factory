@@ -707,46 +707,14 @@ impl StateObjectDesc {
     /// Resolve the local root signature for a hit group (checks the hit group export name first,
     /// then its constituent shader imports, then the default local root signature).
     pub fn local_rs_for_hit_group(&self, hg: &HitGroupDesc) -> Option<&Arc<RootSignature>> {
-        if let Some(rs) = self.export_local_rs.get(&hg.export) {
-            return Some(rs);
-        }
-        for imp in [hg.closest_hit.as_deref(), hg.any_hit.as_deref(), hg.intersection.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(rs) = self.export_local_rs.get(imp) {
-                return Some(rs);
-            }
-        }
-        self.default_local_rs.as_ref()
+        dxil_metal::ray::hit_local(hg, &self.export_local_rs, self.default_local_rs.as_ref())
     }
 
     /// Build the `RayTracingConfig` passed to Metal Shader Converter for every shader in this
     /// pipeline. Uses the `All` intrinsic defaults per `ADVICE_DXR.md` §3.2 so `AddToStateObject`
     /// never invalidates previously compiled shaders.
     pub fn ray_tracing_config(&self) -> RayTracingConfig {
-        let max_attr = self
-            .shader_config
-            .map_or(32, |c| c.MaxAttributeSizeInBytes.max(8));
-        let (max_depth, flags) = match self.pipeline_config {
-            Some(c) => (c.MaxTraceRecursionDepth as i32, c.Flags & 0x300),
-            None => (-1, 0),
-        };
-        RayTracingConfig {
-            max_attribute_size_in_bytes: max_attr,
-            pipeline_flags: flags,
-            closest_hit_intrinsics: 0x7FFF_FFFF,
-            miss_intrinsics: 0x7FFF,
-            any_hit_intrinsics: u64::MAX,
-            callable_intrinsics: 0x703F,
-            max_recursive_depth: max_depth,
-            // IRRayGenerationCompilationVisibleFunction = 1
-            ray_generation_mode: 1,
-            // IRIntersectionFunctionCompilationVisibleFunction = 0
-            intersection_function_mode: 0,
-            intersection_function_groups: false,
-            direct_state_access: false,
-        }
+        dxil_metal::ray::configuration(self.shader_config, self.pipeline_config)
     }
 }
 

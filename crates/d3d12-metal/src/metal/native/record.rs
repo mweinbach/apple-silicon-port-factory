@@ -22,6 +22,7 @@ pub(super) enum Source {
 
 pub(in crate::metal) struct Check {
     pub(super) key: u128,
+    pub(super) producer: ShaderProducer,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
     pub(super) needs_read_write: bool,
@@ -435,6 +436,7 @@ pub(in crate::metal) fn record<'a>(
             if let Some(source) = source {
                 out.push(Check {
                     key: shader.key,
+                    producer: shader.producer,
                     stage: shader.stage,
                     access,
                     needs_read_write,

@@ -245,6 +245,7 @@ pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
     native_checks: Option<Box<super::native::Plan>>,
+    native_view_chunks: usize,
     queue_temporal: bool,
     recording_allocator: Option<Retained<MtlAllocator>>,
     temporal_segments: Vec<super::temporal_queue::Segment>,
@@ -368,6 +369,7 @@ impl CommandList {
             kind,
             cb: d.dev.newCommandBuffer()?,
             native_checks: None,
+            native_view_chunks: 0,
             queue_temporal: false,
             recording_allocator: None,
             temporal_segments: Vec::new(),
@@ -554,7 +556,7 @@ impl CommandList {
                 self.cb = fresh;
             }
         }
-        super::native::begin(&mut self.cb)?;
+        self.native_view_chunks = super::native::begin(&mut self.cb)?;
         self.native_checks = None;
         let mtl_alloc: &MtlAllocator = extra_alloc.as_deref().unwrap_or(&alloc.a);
         if self.queue_temporal {
@@ -683,7 +685,7 @@ impl CommandList {
         }
         if let Some(checks) = self.native_checks.take() {
             let ring = self.ring.clone().ok_or("native recording lost its upload ring")?;
-            super::native::attach(&self.cb, checks, ring, self.icb.icb_scratch.clone());
+            super::native::attach(&self.cb, self.native_view_chunks, checks, ring, self.icb.icb_scratch.clone());
         }
         self.recording_allocator = None;
         self.open = false;

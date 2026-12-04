@@ -154,6 +154,12 @@ pub(super) fn emulated_pixel_options(
     let mut opts = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
     if !native {
         opts.native_fragment = None;
+    } else if d.ps.is_some_and(native::geometry::reads_array_index) {
+        // Both emulated pipelines preserve the raw leading indices for
+        // PS while routing the primitive within the active attachments.
+        opts.geometry_tessellation_emulation = true;
+        opts.metal_function_name =
+            Some(dxil_metal::native_dxil::geometry::ROUTED_FRAGMENT_ENTRY.into());
     }
     opts
 }

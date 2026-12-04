@@ -3,6 +3,7 @@
 //! and target to the producer decoded from each persisted shader, including
 //! synthesized entries which have no standalone request in the capture.
 
+mod ray;
 mod requests;
 
 use crate::{
@@ -400,6 +401,11 @@ impl Bundle {
                 // Check the exact link and stage dependencies even without a
                 // standalone manifest or a device that can load the library.
                 match &entry.recipe {
+                    PsoRecipe::Raytracing { state } if v2 => {
+                        ray::check(self, &manifest, state, entry.key).map_err(|e| {
+                            invalid(format!("DXR recipe {:032x}: {e}", entry.key))
+                        })?;
+                    }
                     PsoRecipe::Sm13 { state } => {
                         let pair = state
                             .read(&self.root, &self.namespace, |h| manifest.read_blob(h))

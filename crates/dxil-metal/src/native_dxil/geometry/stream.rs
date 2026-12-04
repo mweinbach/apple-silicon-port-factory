@@ -9,7 +9,7 @@ use super::{codegen::lanes, State, PAYLOAD_BYTES};
 use crate::{StageInfo, VertexAttribute};
 use std::fmt::Write;
 
-pub(super) fn routed(info: &StageInfo) -> bool {
+pub(in crate::native_dxil) fn routed(info: &StageInfo) -> bool {
     matches!(info, StageInfo::Geometry {
         rt_array_index_record_id: layer, viewport_array_index_record_id: viewport, ..
     } if *layer >= 0 || *viewport >= 0)

@@ -3,7 +3,18 @@
 //! all its forward predecessors. A lane leaving a loop carries its exact
 //! destination through the remaining guards and rejoins outside the loop.
 use super::{cfg, indented, transfer, Result, Shader};
-use crate::native_dxil::{unsupported, wave};
+use crate::native_dxil::unsupported;
+
+pub(super) fn check_loop_masks(
+    ir: &Shader,
+    loops: &cfg::Loops,
+    joins: &[Option<usize>],
+) -> Result<()> {
+    let regions = loops
+        .iter()
+        .map(|(&h, members)| (h, move |b| members.contains(&b)));
+    super::check_exit_masks(ir, joins, regions)
+}
 
 /// Group each loop at its header, keeping siblings in reverse postorder.
 /// A forward edge between siblings still goes forward. It can only enter
@@ -64,11 +75,6 @@ pub(super) fn write(
             indented(out, "do {", depth + 1);
             active.push((b, i + members.len()));
         }
-        if !active.is_empty() {
-            // Do not extend subgroup admission to repeated guards. A
-            // source wave can distinguish visits even within one group.
-            wave::reject_repeated_selector(&ir.blocks[b])?;
-        }
         let body = depth + 1 + usize::from(header.is_some());
         indented(out, &blocks[b], body);
         transfer(out, ir, b, exit, body)?;
@@ -102,7 +108,7 @@ pub(super) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_dxil::ir::{Block, Exit};
+    use crate::native_dxil::ir::{Block, Exit, Inst, Location, Op};
 
     #[test]
     fn an_interleaved_exit_waits_for_the_whole_loop() {
@@ -129,5 +135,37 @@ mod tests {
             cfg::natural_loops(&blocks, &order, &cfg::predecessors(&blocks).unwrap()).unwrap();
         assert_eq!(order, [0, 1, 3, 2, 4, 5]);
         assert_eq!(schedule(&order, &loops, blocks.len()), [0, 1, 2, 4, 3, 5]);
+
+        // Mask test only. A count at 3 might have counted just the lanes
+        // leaving on this iteration. Only 5 is a common outside join.
+        let joins = cfg::joins(&blocks, &cfg::predecessors(&blocks).unwrap());
+        let mut ir = Shader {
+            blocks,
+            ..Default::default()
+        };
+        let mut vote = Inst {
+            loc: Location {
+                block: 3,
+                instruction: 0,
+            },
+            result: None,
+            op: Op::Dx {
+                opcode: 135,
+                callee: 0,
+            },
+            args: vec![],
+        };
+        for b in [3, 4, 5] {
+            vote.loc.block = b;
+            ir.blocks[b].code.push(vote);
+            let proof = check_loop_masks(&ir, &loops, &joins);
+            if b == 5 {
+                proof.unwrap();
+            } else {
+                let err = proof.unwrap_err();
+                assert!(err.is_unsupported() && err.to_string().contains(&format!("block {b}")));
+            }
+            vote = ir.blocks[b].code.pop().unwrap();
+        }
     }
 }

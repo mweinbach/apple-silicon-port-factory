@@ -8,13 +8,14 @@ fn words(w: &[u32]) -> Vec<u8> {
     w.iter().copied().flat_map(u32::to_le_bytes).collect()
 }
 
-// Each float4 occupies a full register. Outputs use the inverse read/write mask.
-fn signature(input: bool, rows: &[(&str, u32, u32, u32)]) -> Vec<u8> {
+// Each row occupies its own register. Outputs use the inverse read/write mask.
+fn signature(input: bool, rows: &[(&str, u32, u32, u32)], mask: u32) -> Vec<u8> {
     let mut table = words(&[rows.len() as u32, 8]);
     let mut names = vec![];
     for &(name, index, system, reg) in rows {
         let offset = (8 + 24 * rows.len() + names.len()) as u32;
-        table.extend(words(&[offset, index, system, 3, reg, if input { 0x0f0f } else { 15 }]));
+        let rw = if input { mask } else { 15 ^ mask };
+        table.extend(words(&[offset, index, system, 3, reg, mask | (rw << 8)]));
         names.extend(name.bytes());
         names.push(0);
     }
@@ -24,7 +25,12 @@ fn signature(input: bool, rows: &[(&str, u32, u32, u32)]) -> Vec<u8> {
 }
 
 pub(super) fn pair(model: u32) -> (Vec<u8>, Vec<u8>) {
+    pair_with_mask(model, 15)
+}
+
+pub(super) fn pair_with_mask(model: u32, mask: u32) -> (Vec<u8>, Vec<u8>) {
     assert!(matches!(model, 4 | 5));
+    assert!(matches!(mask, 7 | 15));
     let tag = if model == 4 { *b"SHDR" } else { *b"SHEX" };
     let build = |stage: u32, input: Vec<u8>, output: Vec<u8>, body: &[u32]| {
         let mut code = words(&[(stage << 16) | (model << 4), 2 + body.len() as u32]);
@@ -33,8 +39,8 @@ pub(super) fn pair(model: u32) -> (Vec<u8>, Vec<u8>) {
     };
     let color = ("COLOR", 1, 0, 1);
     #[rustfmt::skip]
-    let vs = build(1, signature(true, &[("POSITION", 0, 0, 0), color]),
-        signature(false, &[("SV_Position", 0, 1, 0), color]), &[
+    let vs = build(1, signature(true, &[("POSITION", 0, 0, 0), color], 15),
+        signature(false, &[("SV_Position", 0, 1, 0), color], 15), &[
         0x0300005f, 0x1010f2, 0,                // dcl_input v0.xyzw
         0x0300005f, 0x1010f2, 1,                // dcl_input v1.xyzw
         0x04000067, 0x1020f2, 0, 1,             // dcl_output_siv o0.xyzw, position
@@ -45,13 +51,14 @@ pub(super) fn pair(model: u32) -> (Vec<u8>, Vec<u8>) {
         0x07000038, 0x102082, 1, 0x101e46, 1, 0x101e46, 0, // mul o1.w, v1.w, v0.w
         0x0100003e,                             // ret
     ]);
+    let dst = 0x102002 | (mask << 4); // o0.xyz or o0.xyzw
     #[rustfmt::skip]
-    let ps = build(0, signature(true, &[("Color", 1, 0, 1)]),
-        signature(false, &[("SV_Target", 0, 0, 0)]), &[
+    let ps = build(0, signature(true, &[("Color", 1, 0, 1)], 15),
+        signature(false, &[("SV_Target", 0, 0, 0)], mask), &[
         0x04000059, 0x208e46, 0, 1,              // dcl_constantBuffer cb0[1]
         0x03001062, 0x1010f2, 1,                 // dcl_input_ps linear v1.xyzw
-        0x03000065, 0x1020f2, 0,                 // dcl_output o0.xyzw
-        0x08000038, 0x1020f2, 0, 0x101e46, 1, 0x208e46, 0, 0, // mul o0, v1, cb0[0]
+        0x03000065, dst, 0,                      // dcl_output o0
+        0x08000038, dst, 0, 0x101e46, 1, 0x208e46, 0, 0, // mul o0, v1, cb0[0]
         0x0100003e,
     ]);
     (vs, ps)

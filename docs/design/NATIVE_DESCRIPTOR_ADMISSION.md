@@ -45,13 +45,46 @@ Apple describes the recording lifecycle in
 [Understanding the Metal 4 core API](https://developer.apple.com/documentation/metal/understanding-the-metal-4-core-api).
 General D3D closed-list replay would require re-encoding the whole command stream.
 
+## Views created after recording
+
+On the tested M3 Ultra, creating the first Metal texture view pool after
+closing a list could produce incorrect pixels, zero samples or unchanged
+typed-buffer outputs. Metal API and shader validation allowed submission.
+Waiting for an intervening commit did not repair the recording. Ordinary
+retained views also returned incorrect data when thousands of new IDs were
+allocated between recording and choosing the final view.
+
+Native recording now reserves Metal texture IDs before encoding begins.
+When a native-capable resource supplies a shader view, the renderer uses
+[Metal's default-view copy](https://developer.apple.com/documentation/metal/mtltextureviewpool/settextureview%28texture%3Aindex%3A%29)
+to publish the exact retained view in a pool slot. This includes whole
+textures, subviews, hardware typed buffers and counters. The association
+records the pool and the original Metal ID for atomic object checks. The
+descriptor contains the published ID. Byte copies, late replacements and
+GPU alias checks all use that ID. The queue retains both objects and slots
+through completion. A slot can be populated after closing a list.
+
+If the final slot belongs to a pool added after the recording began, the
+queue declines the batch. Supply a view from an earlier pool or record the
+list again. This check uses the actual pool allocation, without inferring
+anything from the numerical value of an opaque Metal ID. No descriptor
+contents are copied at record time.
+
+`PORT_TEXTURE_VIEW_POOL=0` disables lightweight view construction. Native
+admission still needs the reserved IDs, including with that setting.
+Native-capable processes pay for retained source views and their slots.
+Reference-only processes keep the existing optional view pool behavior.
+
 ## What the checks establish
 
 * Every potentially selected slot must be valid. This includes bounded dynamic
   and nonuniform selections, overlapping requirements, and direct resource and
   sampler heaps. A rebased constant or a compiler-proved finite range can fit
-  inside an unbounded D3D declaration. A selection with no proved upper bound
-  is declined. Scanning the remaining heap could touch unrelated volatile bytes.
+  inside an unbounded D3D declaration. A compiler-proved selector may also
+  use an initialized inline root word that no indirect argument can patch.
+  The selected view still passes the same final checks. A selection with
+  no proved upper bound is declined. Scanning the remaining heap could touch
+  unrelated volatile bytes.
 * Submitters may update volatile descriptors up to submission. Keep all candidate
   slots stable until completion and obey any stronger static declarations.
   See [Root Signature 1.1](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
@@ -105,17 +138,57 @@ General D3D closed-list replay would require re-encoding the whole command strea
 * In a native-capable process, eligible single-sample R32 integer UAV textures
   request Metal shader atomic usage at allocation. Committed and placed
   resources retain the actual creation flags. A view can omit the atomic bit
-  when queried. These allocations use ordinary retained Metal view objects
-  for subviews so the compiler can check the exact ID, type, format, swizzle,
+  when queried. The retained source view lets the compiler check its
+  exact ID, type, format, swizzle,
   device and usage at submission. Translation and coverage can therefore
   include texture atomics before the live views exist. Array and volume views
   must describe the represented slices and the full selected mip depth.
   Overlap checks compare actual mip and slice ranges across all stages of
   one operation.
-* Unproved view encodings, overlaps of placed resources, counter descriptors,
-  nonzero resource LOD clamps, unsupported sampler modes,
+* Compute structured UAV counters require exact data bounds and stride, a
+  live atomic R32_UINT counter view and the correct word address. Both
+  allocations are pinned. Unproved view encodings, overlaps of placed
+  resources, device-coherent accesses, nonzero resource LOD clamps,
+  unsupported sampler modes,
   partial 3D UAV depth ranges and unsupported typed access are declined. The
   checks do not establish parity for arbitrary shader math or texture operations.
+
+## Packed R11G11B10_FLOAT read and write
+
+Apple's [Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+list writes for ordinary RG11B10Float textures. The texture-buffer table lists
+separate read and write access. The format is absent from Apple's
+[Tier 2 read/write list](https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier2).
+An operation that loads an old pixel and stores its replacement through the
+same UAV really needs `access::read_write`. A write-only handle cannot express
+that load. Reinterpreting storage as R32_UINT would require a compatible view,
+explicit conversion and separate alias checks.
+
+There is one measured exception. Native DXIL compute may use a single table
+slot that both loads and stores a whole, single-mip, single-sample, non-array
+2D float UAV with matching packed storage. The renderer checks the **execution**
+device at submission, including on cache-only players. It requires Tier 2 and
+the exact identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)` on arm64
+macOS. An unknown build, localized identity mismatch or unproved view fails
+admission with a diagnostic. No device approval travels in the library.
+Texture buffers, other stages and the public D3D format bits keep their
+existing limits. Microsoft defines this as an
+[individually optional typed load format](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
+
+To qualify another execution device, run the independent reference test below
+and the native test with a candidate identity locally. Require exact guarded
+readback on that device under Metal validation, both fresh and cache-only.
+Retain the unsupported-device and invalid late-view controls. The fixture
+checks packed words, both loads around the store, default alpha and neighboring
+pixels. Its vectors cover negative clamp, finite overflow, infinity,
+subnormals and NaN classification. Replacing the final slot with a partial mip
+or another unsupported packed format must fail before either output changes.
+Rounding matters. The
+[MSL specification, section 1.6.7](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+leaves the default texture write mode to hardware. The halfway control checks
+the truncation required for narrowing by the
+[D3D conversion rules, section 3.2.2](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
+The measured result does not establish a family-wide capability.
 
 ## Reproduce
 
@@ -137,7 +210,11 @@ Coverage includes table edits after preparation, different valid submissions,
 a failed batch followed by repair, root snapshots, indirect constants and count,
 SM5 typed UAV guard words, a sampled mip, static and mutable samplers, VS/PS
 visibility, null reads and writes, indexed ranges, and release of a texture and
-both heaps behind a real queue wait. Additional cases exercise comparison and
+both heaps behind a real queue wait. A draw creates thousands of ordinary
+views after closing, publishes a mip in an existing pool, then grows the pool.
+It checks rejection of the newer ID, repair with the earlier slot and a
+different pixel from the newer view after re-recording.
+Additional cases exercise comparison and
 gradient reads, word atomics through overlapping roots and views, typed
 atomics with protected suffixes, placed texture mips and array and volume atomics.
 For independent Windows typed-buffer comparisons see
@@ -150,6 +227,8 @@ Metal Shader Converter.
 ```sh
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/contract-shaders" PORT_SHADER_CACHE_FALLBACK=0
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/contract-psos"
+PORT_SHADER_COMPILER=msc PORT_SHADER_BACKEND=inprocess MTL_SHADER_VALIDATION=1 \
+  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --ignored packed::reference --test-threads=1 --nocapture
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- texture_atomics_require_live_view_proof_even_for_write_only_source --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- --ignored dispatch_cached_memory dispatch_texture_atomics_native dispatch_texture_atomics_reference --test-threads=1
 PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess PORT_TEST_STRICT_WARP=1 \

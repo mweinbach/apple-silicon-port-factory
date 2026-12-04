@@ -17,6 +17,7 @@ use std::sync::{
 
 struct Recorded {
     claimed: AtomicBool,
+    visible_chunks: usize,
     plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
     scratch: Option<Arc<Mutex<UploadRing>>>,
@@ -63,24 +64,30 @@ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
 
 /// A prepared batch may still hold the old logical buffer after list locks
 /// have been released. Keep its checks, bytes and one-commit identity intact.
-pub(in crate::metal) fn begin(cb: &mut Retained<MtlCommandBuffer>) -> Result<(), String> {
+pub(in crate::metal) fn begin(cb: &mut Retained<MtlCommandBuffer>) -> Result<usize, String> {
     if RECORDINGS.load(Ordering::Acquire) != 0 && recording(cb).is_some() {
         use objc2_metal::MTLDevice;
         *cb = crate::metal::device()
             .and_then(|d| d.dev.newCommandBuffer())
             .ok_or("cannot allocate a fresh native command buffer")?;
     }
-    Ok(())
+    Ok(if super::registry::recording_views() {
+        crate::metal::view_pool::reserve_native()
+    } else {
+        0
+    })
 }
 
 pub(in crate::metal) fn attach(
     cb: &MtlCommandBuffer,
+    visible_chunks: usize,
     plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
     scratch: Option<Arc<Mutex<UploadRing>>>,
 ) {
     let obj = Recording::alloc().set_ivars(Recorded {
         claimed: AtomicBool::new(false),
+        visible_chunks,
         plan,
         ring,
         scratch,
@@ -135,6 +142,7 @@ pub(in crate::metal) fn admit<'a>(
         }
         claims.recordings.push(recording);
         let recorded = claims.recordings.last().unwrap().ivars();
+        hold.pins.visible_chunks = recorded.visible_chunks;
         hold.rings.push(recorded.ring.clone());
         hold.rings.extend(recorded.scratch.iter().cloned());
         let live = registry().read().unwrap();

@@ -12,6 +12,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+mod native_views;
+
 static MIN_BUFFER_VA: AtomicU64 = AtomicU64::new(u64::MAX);
 static MAX_BUFFER_VA: AtomicU64 = AtomicU64::new(0);
 
@@ -377,11 +379,19 @@ pub struct ResRegistry {
     buffers: Vec<BufRange>,
     tex_ids: HashMap<u64, usize, BuildHasherDefault<U64MixHasher>>,
     // Only populated for the linear experiment. Never dereference a registry identity.
-    linear: HashMap<usize, (u32, Option<u64>)>, // flags, exact committed 2D texture ID
+    linear: HashMap<usize, LinearBacking>,
     /// Globally unique generation stamped on every `buffers` mutation (0 = empty/unmodified).
     buf_gen: u64,
     /// Globally unique generation stamped on every `tex_ids` mutation (0 = empty/unmodified).
     tex_gen: u64,
+}
+
+struct LinearBacking {
+    flags: u32,
+    // Only the complete committed 2D texture qualifies. Its default
+    // view may also have an exact copy in a native publication slot.
+    texture: Option<u64>,
+    published: Option<u64>,
 }
 
 static RES_REGISTRY_GEN: AtomicU64 = AtomicU64::new(1);
@@ -422,15 +432,15 @@ impl ResRegistry {
     pub(super) fn linear_buffer(&self, va: u64, writable: bool) -> Option<(usize, u64)> {
         let i = self.buffers.partition_point(|b| b.start <= va).checked_sub(1)?;
         let b = &self.buffers[i];
-        let &(flags, _) = self.linear.get(&b.key)?;
+        let flags = self.linear.get(&b.key)?.flags;
         (va < b.end && self.is_strictly_disjoint(i) && linear_access(flags, writable))
             .then(|| (b.key, b.end - va))
     }
 
     pub(super) fn linear_texture(&self, id: u64, writable: bool) -> Option<usize> {
         let key = self.lookup_texture_id(id)?;
-        let &(flags, texture) = self.linear.get(&key)?;
-        (texture == Some(id) && linear_access(flags, writable)).then_some(key)
+        let l = self.linear.get(&key)?;
+        ((l.texture == Some(id) || l.published == Some(id)) && linear_access(l.flags, writable)).then_some(key)
     }
 
     #[inline(always)]
@@ -945,7 +955,7 @@ pub struct Resource {
     // in the private cache key, independent of the snapshot view geometry.
     buffer_views: Mutex<HashMap<(BufferViewKey, bool), Retained<MtlTexture>>>,
     pooled_views: Mutex<HashMap<ViewKey, super::view_pool::PooledView>>,
-    pooled_buffer_views: Mutex<HashMap<BufferViewKey, super::view_pool::PooledView>>,
+    pooled_buffer_views: Mutex<HashMap<(BufferViewKey, bool), super::view_pool::PooledView>>,
     cpu_mirror: Mutex<Vec<u8>>,
     registered_key: std::sync::atomic::AtomicUsize,
     uav_tracked_key: std::sync::atomic::AtomicUsize,
@@ -1562,10 +1572,13 @@ impl Resource {
         if super::linear::track_bindings() {
             reg.linear.remove(&prev);
             if self.placed_in.is_none() {
-                let tex = self.texture()
-                    .filter(|t| t.textureType() == MTLTextureType::Type2D)
-                    .map(mtl_tex_id);
-                reg.linear.insert(key, (self.desc.Flags, tex));
+                let tex = self.texture().filter(|t| t.textureType() == MTLTextureType::Type2D);
+                let published = tex.and_then(|t| pviews.get(&ViewKey {
+                    format: self.mtl_format.0, ty: t.textureType().0,
+                    mips: (0, t.mipmapLevelCount() as u32), slices: (0, 1),
+                    swizzle: SWIZZLE_IDENTITY, min_lod_bits: 0,
+                })).map(|p| p.id);
+                reg.linear.insert(key, LinearBacking { flags: self.desc.Flags, texture: tex.map(mtl_tex_id), published });
             }
         }
         if prev != 0 && self.gpu_va != 0 {
@@ -1799,7 +1812,8 @@ impl Resource {
         // buffer_views even when ordinary views use the Metal view pool.
         let t = self.buffer_texture(MTLPixelFormat::R32Uint, offset, elements, true, SWIZZLE_IDENTITY, true)?;
         let fact = dxil_metal::native_dxil::CounterView::from_metal(&t, counter_usage()).ok()?;
-        Some((mtl_tex_id(&t), fact))
+        let key = BufferViewKey { format: MTLPixelFormat::R32Uint.0, offset, elements, writable: true, swizzle: SWIZZLE_IDENTITY };
+        Some((self.native_buffer_id(key, true, &t)?, fact))
     }
 
     fn buffer_texture(
@@ -1843,8 +1857,9 @@ impl Resource {
 
     /// Lightweight `MTLResourceID` for a shader-visible texture view.
     ///
-    /// Returns the base texture's `gpuResourceID` for identity views, reuses an
-    /// already-cached view, or allocates from the Metal 4 [`super::view_pool`]
+    /// Native registrations use reserved IDs even for identity views. Other
+    /// resources return the base texture's ID for identity views, reuse an
+    /// already-cached view, or allocate from the Metal 4 [`super::view_pool`]
     /// without constructing an Objective-C `MTLTexture` object (falling back to
     /// [`Self::texture_view_swizzled`] when pooling is disabled or unavailable).
     pub fn texture_view_id(&self, fmt: MTLPixelFormat, ty: MTLTextureType, mips: (u32, u32), slices: (u32, u32)) -> Option<u64> {
@@ -1881,6 +1896,14 @@ impl Resource {
             0.0
         };
         let min_lod_bits = if abs_min_lod > 0.0 { abs_min_lod.to_bits() } else { 0 };
+        let key = ViewKey { format: fmt.0, ty: ty.0, mips, slices, swizzle, min_lod_bits };
+        if self.native.is_some() {
+            if let Some(p) = self.pooled_views.lock().unwrap().get(&key) {
+                return Some(p.id);
+            }
+            let view = self.texture_view_swizzled_min_lod(fmt, ty, mips, slices, swizzle, min_lod)?;
+            return self.native_texture_id(key, &view);
+        }
         if fmt == self.mtl_format
             && ty == t.textureType()
             && mips == full_mips
@@ -1890,12 +1913,6 @@ impl Resource {
         {
             return Some(mtl_tex_id(t));
         }
-        // The atomic contract inspects the actual bound view. A pool slot
-        // provides only its ID, so keep a classic view for these allocations.
-        if self.native.as_ref().is_some_and(|r| r.atomic_texture()) {
-            return self.texture_view_swizzled_min_lod(fmt, ty, mips, slices, swizzle, min_lod).map(|v| mtl_tex_id(&v));
-        }
-        let key = ViewKey { format: fmt.0, ty: ty.0, mips, slices, swizzle, min_lod_bits };
         if let Some(existing) = self.views.lock().unwrap().get(&key) {
             return Some(mtl_tex_id(existing));
         }
@@ -1947,12 +1964,19 @@ impl Resource {
         let dev = super::device()?;
         let b = self.buffer()?;
         let key = BufferViewKey { format: fmt.0, offset, elements, writable, swizzle };
+        if self.native.is_some() {
+            if let Some(p) = self.pooled_buffer_views.lock().unwrap().get(&(key, false)) {
+                return Some(p.id);
+            }
+            let view = self.buffer_texture_view_swizzled(fmt, offset, elements, writable, swizzle)?;
+            return self.native_buffer_id(key, false, &view);
+        }
         if let Some(existing) = self.buffer_views.lock().unwrap().get(&(key, false)) {
             return Some(mtl_tex_id(existing));
         }
         {
             let mut pbv_map = self.pooled_buffer_views.lock().unwrap();
-            if let Some(pv) = pbv_map.get(&key) {
+            if let Some(pv) = pbv_map.get(&(key, false)) {
                 return Some(pv.id);
             }
             let bytes_per_row = match validate_buffer_texture_view_args(dev, b, fmt, offset, elements, writable, swizzle) {
@@ -1971,7 +1995,7 @@ impl Resource {
                     }
                     #[cfg(target_os = "macos")]
                     super::dispatch_snapshot::record_view(self, key, || pv.id);
-                    pbv_map.insert(key, pv);
+                    pbv_map.insert((key, false), pv);
                     return Some(pv.id);
                 }
             }

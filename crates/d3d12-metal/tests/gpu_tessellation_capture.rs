@@ -3,28 +3,26 @@
 use d3d12_metal::{
     metal::{
         pipeline::{
-            portable_pixel_options, preflight_native_tessellation, GraphicsDesc,
-            NativeGraphicsError,
+            portable_blend_state, preflight_native_tessellation, GraphicsDesc, NativeGraphicsError,
+            TessellationRequests,
         },
         pso_manifest::{blend_from_portable, prewarm_into_cache, verify_cache_hits_in_dir},
     },
     state::{DepthStencilState, RasterState},
 };
 use dxil_metal::{
-    native_dxil::tessellation::stage_options,
     pso_cache::{PipelineCache, PipelineCacheConfig},
     pso_manifest::{
         blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PortablePsoManifest,
         PsoRecipe, RECORDS_FILE,
     },
-    translate_native, CompileRequest, CompilerPolicy, RootSignature, RootSignatureDesc,
-    ShaderStage,
+    translate_native, CompilerPolicy, RootSignature, RootSignatureDesc,
 };
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use std::collections::{BTreeMap, BTreeSet};
 
-// Count unbounded accesses separately. They can link, but queue admission
-// has no finite set of descriptors to validate for the draw.
+// Count unbounded static spans separately. A recorded immutable root word
+// can narrow some of them. This link-only check has no draw state.
 fn has_unbounded_access(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<bool, String> {
     let PsoRecipe::Tessellation {
         rs_hash,
@@ -70,26 +68,20 @@ fn has_unbounded_access(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<b
         Err(e) => panic!("invalid original group: {e}"),
     }
     let mut unbounded = false;
-    for (stage, bytes) in [
-        (ShaderStage::Vertex, Some(vs)),
-        (ShaderStage::Hull, Some(hs)),
-        (ShaderStage::Domain, Some(ds)),
-        (ShaderStage::Geometry, gs),
-        (ShaderStage::Fragment, ps),
-    ] {
-        let Some(bytes) = bytes else { continue };
-        let opts = if stage == ShaderStage::Fragment {
-            portable_pixel_options(
-                &blend_from_portable(*blend),
-                rtv_formats,
-                *sample_count,
-                *sample_mask,
-            )
-            .unwrap()
-        } else {
-            stage_options(stage)
-        };
-        match translate_native(&CompileRequest::new(&bytes, Some(&rs), &opts).stage(stage)) {
+    let blend = portable_blend_state(&d.blend, &d.rtv_formats, d.sample_count).unwrap();
+    let requests = TessellationRequests::new(&d, &hs, &ds, gs.as_deref(), &rs, &blend, true);
+    for request in [
+        Some(requests.vertex()),
+        Some(requests.hull()),
+        Some(requests.domain()),
+        requests.geometry(),
+        requests.fragment(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let stage = request.expected_stage.unwrap();
+        match translate_native(&request) {
             Ok(t) => {
                 if let dxil_metal::native::NativeBindings::Dxil(access) = t.bindings {
                     unbounded |= access

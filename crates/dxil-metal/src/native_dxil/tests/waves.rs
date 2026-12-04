@@ -134,14 +134,7 @@ fn verifier_checks_wave_signature_immediates_undef_and_mask_type() {
     }
 }
 
-#[test]
-fn selector_cannot_split_or_rejoin_a_wave() {
-    let rs = wave_root();
-    let mut ir = imported(WAVES);
-    // Put the final ballot inside a cycle with two entry edges. A plain
-    // switch can be structured and is not evidence of lost convergence.
-    let a = ir.blocks.len();
-    let b = a + 1;
+fn split_final_ballot(ir: &mut ir::Shader) -> (ir::Id, Vec<ir::Inst>) {
     let cond = ir
         .values
         .iter()
@@ -153,8 +146,75 @@ fn selector_cannot_split_or_rejoin_a_wave() {
         .iter()
         .rposition(|i| matches!(i.op, Op::Dx { opcode: 116, .. }))
         .unwrap();
-    let code = tail.code.split_off(ballot);
-    tail.exit = ir::Exit::Branch {
+    (cond, tail.code.split_off(ballot))
+}
+
+#[test]
+fn selector_waits_for_a_common_loop_exit_before_a_wave() {
+    // Shape only. A wave on the side exit can observe the iteration it
+    // left on. The selector emits that guard only once, after all visits.
+    for two_entries in [false, true] {
+        let rs = wave_root();
+        let mut ir = imported(WAVES);
+        let (cond, code) = split_final_ballot(&mut ir);
+        let a = ir.blocks.len();
+        let (b, side, join) = (a + 1, a + 2, a + 3);
+        ir.blocks[a - 1].exit = if two_entries {
+            ir::Exit::Branch {
+                cond,
+                yes: a,
+                no: b,
+            }
+        } else {
+            ir::Exit::Jump(a)
+        };
+        ir.blocks.extend([
+            ir::Block {
+                code: vec![],
+                exit: ir::Exit::Branch {
+                    cond,
+                    yes: b,
+                    no: join,
+                },
+            },
+            ir::Block {
+                code: vec![],
+                exit: ir::Exit::Branch {
+                    cond,
+                    yes: a,
+                    no: side,
+                },
+            },
+            ir::Block {
+                code,
+                exit: ir::Exit::Jump(join),
+            },
+            ir::Block::default(),
+        ]);
+        let plan = verify::check(&ir, Some(&rs)).unwrap();
+        let e = emit::source(&ir, &plan, "side").expect_err("deferred partial wave exit");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("structured control flow"),
+            "{e}"
+        );
+
+        ir.blocks[join].code = std::mem::take(&mut ir.blocks[side].code);
+        let plan = verify::check(&ir, Some(&rs)).unwrap();
+        let text = emit::source(&ir, &plan, "joined").unwrap();
+        assert!(text.rfind("while (block_id").unwrap() < text.rfind("simd_ballot(").unwrap());
+    }
+}
+
+#[test]
+fn selector_cannot_split_or_rejoin_a_wave() {
+    let rs = wave_root();
+    let mut ir = imported(WAVES);
+    // Put the final ballot inside a cycle with two entry edges. A plain
+    // switch can be structured and is not evidence of lost convergence.
+    let a = ir.blocks.len();
+    let b = a + 1;
+    let (cond, code) = split_final_ballot(&mut ir);
+    ir.blocks[a - 1].exit = ir::Exit::Branch {
         cond,
         yes: a,
         no: b,

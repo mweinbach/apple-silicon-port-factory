@@ -9,6 +9,7 @@ use dxil_metal::{
 const RGBA16_FLOAT: u32 = 10;
 const R32_FLOAT: u32 = 41;
 const D32_FLOAT: u32 = 40;
+const A8_UNORM: u32 = 65;
 const PROBE: [u32; 4] = [0x8000_0000, 0x7f80_0000, 0x7fc1_2345, 0xbfc0_0000];
 
 #[derive(Clone, Copy)]
@@ -141,6 +142,12 @@ pub(super) fn run(dir: &Path, replay: bool, vs: &[u8]) {
     check("masked", Case::DepthOnly, &d, &[]);
     d.rtv_formats.clear();
     check("unbound", Case::DepthOnly, &d, &[]);
+
+    // A single component need not be red. Read the physical alpha byte.
+    d.rtv_formats = vec![0, A8_UNORM];
+    d.blend.RenderTarget[0].BlendEnable = 0;
+    d.blend.RenderTarget[0].RenderTargetWriteMask = 8;
+    check("alpha-only", Case::Alpha, &d, &[(1, C::Float, 8, 4)]);
     effects(vs);
 }
 
@@ -199,6 +206,7 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
         let view = TargetView::rtv(&rt, None).unwrap();
         let clear = match (format, case) {
             (R32_UINT, _) => 3.,
+            (A8_UNORM, _) => 1.,
             (RGBA16_FLOAT, Case::Max) => 0.375,
             _ => 0.5,
         };
@@ -293,6 +301,13 @@ fn draw_and_compare(p: Arc<GraphicsPipeline>, case: Case) {
         for y in 0..N {
             for x in 0..N {
                 let live = x >= 4;
+                if *format == A8_UNORM {
+                    let index = i * size as usize + (y * PITCH + x) as usize;
+                    let byte = unsafe { *src.cast::<u8>().add(index) };
+                    // SV_Target1.a = 0.25, rounded to the nearest UNORM8.
+                    assert_eq!(byte, if live { 64 } else { 255 }, "alpha ({x},{y})");
+                    continue;
+                }
                 let half = 0.5f32.to_bits();
                 let expected: &[u32] = match *format {
                     // Half pairs (0.75, 1), (1.25, unchanged 0.5) after ONE + ONE.

@@ -157,18 +157,7 @@ impl Grid {
         let mut bytes = [0u8; 40];
         bytes[..24].copy_from_slice(&self.info.to_bytes());
         bytes[4..8].copy_from_slice(&index_bytes.to_le_bytes());
-        // validate_native_draw checked equal layer counts on the effective
-        // attachments. Native meshes use two otherwise unused ushort fields
-        // to select a legal layer and suppress disabled viewport slots.
-        let (rtvs, count) = list.effective_rtvs();
-        let layers = rtvs[..count]
-            .iter()
-            .chain(list.gfx.dsv.iter())
-            .find(|v| v.resource != 0)
-            .map_or(1, |v| v.slices.max(1));
-        let layers = u16::try_from(layers).map_err(|_| "too many geometry target layers")?;
-        bytes[12..14].copy_from_slice(&layers.to_le_bytes());
-        bytes[14..16].copy_from_slice(&(list.gfx.viewports.len() as u16).to_le_bytes());
+        bytes[12..16].copy_from_slice(&list.native_raster_limits()?);
         let prepare = if cut == 0 {
             None
         } else {
