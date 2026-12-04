@@ -134,6 +134,7 @@ fn record(case: &str, file: &Path) {
         "disabled" | "disabled-offset" => Some("disabled"),
         "native-live" => Some("reference capture needs"),
         "mutate" | "late-array" => Some("changed between recording"),
+        "late-origin" => Some("D3D description changed between recording and submission"),
         "release" => Some("released before submission"),
         "discard" => Some("discarded"),
         "missing" => Some("unidentified or null GPU address"),
@@ -184,7 +185,12 @@ fn check_views(s: &Snapshot, first: u32) {
             })
             .unwrap()
     };
-    let Descriptor::Buffer { resource: raw, offset: 16, .. } = *find(3) else { panic!("missing raw view") };
+    let Descriptor::Buffer { resource: raw, offset: 16, origin: Some(ViewDesc::Explicit(words)), .. } =
+        *find(3)
+    else {
+        panic!("missing raw view")
+    };
+    assert_eq!(words, [39, 1, 0x1688, 0, 4, 0, 7, 0, 1]);
     let Descriptor::Buffer { resource: typed, offset, texture, metadata, .. } = *find(4) else {
         panic!("missing typed view")
     };
@@ -456,6 +462,7 @@ fn verify(case: &str, file: &Path) {
             else {
                 unreachable!()
             };
+            assert_eq!(words[5], 1, "copy used the explicit one-mip SRV");
             words[8] = 1;
             let err = Runner::new(&bad).unwrap().run_native(&native).unwrap_err();
             assert!(err.contains("command buffer 0") && err.contains("unsupported SRV plane"), "{err}");
@@ -535,6 +542,7 @@ fn dispatch_round_trip() {
         "volume",
         "mutate",
         "late-array",
+        "late-origin",
         "release",
         "discard",
         "missing",

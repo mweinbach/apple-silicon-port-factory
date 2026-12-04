@@ -188,10 +188,24 @@ the original D3D view description, with unused union fields cleared. This
 preserves facts such as structured stride that Metal entry bytes can lose.
 Native execution requires an unambiguous description for each SRV and UAV.
 Older records without these fields still support exact reference replay.
-The original descriptor and root bytes are checked against
-GPU copies on both sides of the dispatch. A late descriptor update, a
-released resource, an unknown address, or ambiguous ownership invalidates
-the capture.
+
+The D3D12 bridge records each CPU descriptor write and follows simple,
+inline and scatter/gather copies, including copies from CPU-only heaps.
+For example, a raw view and a four-byte structured view can produce the
+same 24 bytes. The recorder keeps the description that actually reached
+the slot. It verifies the allocation identity, checks the description
+again at submission and compares the original descriptor and root bytes
+with GPU copies on both sides of the dispatch. A changed slot, released
+resource, unknown address or ambiguous ownership invalidates the capture.
+
+Other Rust bridges writing heaps directly can mirror writes with
+[`d3d12_metal::metal::dispatch_snapshot::slots`](../d3d12-metal/src/metal/dispatch_snapshot/capture/slots.rs).
+Use `cbv`, `view` and `sampler` with CPU handles, and `copy(dst, src, count)`
+with a count in entries. These calls only record metadata. Without these
+hooks, direct writers must keep the original descriptions stable. The
+recorder can recover a view from its allocation and bytes only when its
+description is unique. An ambiguous SRV or UAV can still replay the actual
+Metal entry in reference mode, but checked native replay declines it.
 
 Buffers contain their full logical byte range. Multiple views and interior
 pointers into the same allocation share one ID. Separate UAV counter
@@ -204,8 +218,8 @@ Uncompressed 3D textures contain successive Z planes within each mip.
 Rows contain logical texels or compressed blocks without staging padding.
 The contract preserves the actual Metal view format, ranges, swizzle,
 descriptor metadata, and dynamic or static sampler state. If Metal interns
-samplers, the recorder accepts an actual source description only when the
-bias and all active fields agree. A volume UAV uses
+samplers and no CPU write was recorded, all matching descriptions must
+agree on bias and active fields. A volume UAV uses
 the runtime's whole-mip Metal view. Replay cannot recover a narrower guest
 W range from that view. The native submission checks reject partial W ranges.
 
@@ -276,7 +290,8 @@ xcrun -sdk macosx metallib "$out/samplers.air" -o "$out/samplers.metallib"
 "$replay" --dispatch "$out/table.pfd" --metallib "$out/samplers.metallib" --entry static_order
 ```
 
-`views` covers an interior raw and typed SRV, root constants, a private mip
+`views` distinguishes a raw SRV from a byte-identical structured SRV.
+It covers an interior typed SRV, root constants, a private mip
 UAV, placed output and counter buffers, and bytes outside the write region.
 `views-offset` starts the typed SRV at element 1 and checks the actual byte
 offset and seven-element extent. The test also runs the same CPU check with
@@ -288,7 +303,10 @@ Reproducing a Metal result preserves any such differences.
 root and table CBVs, and RGB32 typed reads on a compute queue. A separate
 negative case changes just the final element of the volatile array before
 submission. The runtime must see the update and the recorder must reject
-the stale mapping. `volume` reads a swizzled BC1 mip smaller than a block,
+the stale mapping. Another case replaces an explicit one-mip SRV with an
+all-remaining-mips SRV between recording and submission. Even though their
+Metal bytes and output agree, capture rejects the changed description.
+`volume` reads a swizzled BC1 mip smaller than a block,
 samples cube and cube-array views of twelve faces, and updates the middle
 mip of a 3D UAV. The checks include untouched mips and every Z plane.
 The native tests cover both sampler cases, indexed arrays and the volume.
