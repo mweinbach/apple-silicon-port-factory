@@ -2,6 +2,9 @@
 //! A direct handle has no declaration, so its checked annotation is the type.
 use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
 
+// Bit 15 denotes comparison only on sampler annotations.
+pub(super) const COMPARISON: u32 = 1 << 15;
+
 pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Result<Kind> {
     match shape {
         10 => super::super::typed_buffer::kind(detail),
@@ -35,7 +38,7 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
         | if r.class == Class::Uav {
             1 << 12
         } else if r.kind == Kind::Sampler && r.comparison {
-            1 << 15
+            COMPARISON
         } else {
             0
         };
@@ -71,13 +74,15 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
     if basic & !0x1ffff != 0 {
         return Err(invalid("reserved direct heap annotation bits"));
     }
-    // Bit 15 on a sampler denotes comparison. On a UAV the same bit has a different meaning.
-    if basic == (14 | 1 << 15) && detail == 0 {
+    if basic & 255 == 14 && basic & COMPARISON != 0 {
+        if basic != (14 | COMPARISON) || detail != 0 {
+            return Err(invalid("malformed direct comparison sampler annotation"));
+        }
         return Ok((Class::Sampler, Kind::Sampler));
     }
     if basic & 0x1e000 != 0 {
         return Err(unsupported(format!(
-            "direct heap annotation {basic:#x} requires raster ordering, coherence, a counter or comparison sampling"
+            "direct heap annotation {basic:#x} requires raster ordering, coherence or a counter"
         )));
     }
     let shape = basic & 255;
@@ -108,5 +113,25 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
             };
             Ok((class, view_kind(class, shape, detail)?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_mode_is_specific_to_sampler_annotations() {
+        let sampler = 14 | COMPARISON;
+        for (basic, detail) in [(sampler, 1), (sampler | 0x1000, 0)] {
+            let error = direct(basic, detail).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("malformed direct comparison sampler"));
+        }
+        // Bit 15 on a UAV would require a different contract.
+        assert!(direct(2 | 0x1000 | COMPARISON, 0x105)
+            .unwrap_err()
+            .is_unsupported());
     }
 }
