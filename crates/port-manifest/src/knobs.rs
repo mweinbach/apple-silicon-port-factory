@@ -4686,6 +4686,24 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-loader", "win32-rt"],
     },
     KnobSpec {
+        name: "PORT_TEST_SPIRV_VAL",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional spirv-val executable for Vulkan compiler and Windows guest tests.",
+        affects_aot_key: false,
+        crates: &["dxil-metal", "port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_TEST_VULKAN_SAMPLES",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional Khronos Vulkan-Samples shaders directory for binary validation and GPU tests.",
+        affects_aot_key: false,
+        crates: &["dxil-metal", "port-loader"],
+    },
+    KnobSpec {
         name: "PORT_TEST_ZLIB_DLL",
         aliases: &[],
         kind: KnobType::Path,
@@ -4803,6 +4821,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
+        name: "PORT_VULKAN_SHADER_MODE",
+        aliases: &[],
+        kind: KnobType::Enum(&["off", "passthrough", "spirv", "spirv-required", "mixed-msl", "mixed-msl-required"]),
+        default: "off",
+        description: "Process Windows Vulkan pipelines with SPIR-V optimization or checked MoltenVK MSL. Required modes reject unsupported batches.",
+        affects_aot_key: false,
+        crates: &["port-loader", "win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_WAIT_DEBUGGER",
         aliases: &["AW2_WAIT_DEBUGGER"],
         kind: KnobType::U64,
@@ -4906,6 +4933,7 @@ mod tests {
         "HOME",
         "HOST_ONLY_GUEST_PROC_MARKER",
         "LOGNAME",
+        "MACOSX_DEPLOYMENT_TARGET",
         "MTL_CAPTURE_ENABLED",
         "OUT_DIR",
         "PATH",
@@ -4928,6 +4956,8 @@ mod tests {
     const ALLOWED_NON_KNOB_PORT_LITERALS: &[&str] = &[
         "PORT_ENV_",
         "PORT_LATE_MARKER_TEST",
+        "PORT_TEST_SPIRV_REPLAY_KEY", // Private parent-to-child cache replay test state.
+        "PORT_VK_SHADER", // Vulkan log prefix.
     ];
 
     // These inputs have no game.toml representation. Keep them out of KNOBS so

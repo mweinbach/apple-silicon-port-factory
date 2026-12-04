@@ -35,15 +35,17 @@
 //! - When no MoltenVK / Vulkan runtime is installed on the host, every entrypoint reports an
 //!   honest Vulkan error (`VK_ERROR_INCOMPATIBLE_DRIVER` / `VK_ERROR_INITIALIZATION_FAILED` /
 //!   `VK_FALSE`) and zeroes output handles rather than synthesizing fake handles.
-//! - Offline SPIR-V -> Metal precompilation lives in `dxil_metal::spirv_metal`
-//!   (`~/Translator/ShaderCache`); live Vulkan devices forward [`vkCreateShaderModule`] straight
-//!   to MoltenVK.
+//! - Live Vulkan defaults to driver passthrough. `PORT_VULKAN_SHADER_MODE` opts into
+//!   pipeline-time processing in `shaders`. The same wrappers handle static imports,
+//!   instance lookups and device lookups. See `docs/VULKAN_SHADERS.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+mod shaders;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -331,6 +333,7 @@ unsafe impl Sync for VulkanBackend {}
 
 #[derive(Clone, Copy)]
 struct InstanceProcs {
+    discrete_descriptors: bool,
     create_metal_surface_ext: Option<PfnVkCreateMetalSurfaceEXT>,
     create_macos_surface_mvk: Option<PfnVkCreateMacOSSurfaceMVK>,
     destroy_surface_khr: Option<PfnVkDestroySurfaceKHR>,
@@ -1760,9 +1763,12 @@ pub unsafe extern "win64" fn vkCreateInstance(
                 FALLBACK_GDPA.store(p as usize, Ordering::Release);
             }
         }
+        let discrete_descriptors =
+            shaders::discrete_instance(vk, req_refs.contains(&"VK_EXT_layer_settings"));
         live_instances().lock().unwrap().insert(
             out_inst,
             InstanceProcs {
+                discrete_descriptors,
                 create_metal_surface_ext,
                 create_macos_surface_mvk,
                 destroy_surface_khr,
@@ -2069,6 +2075,7 @@ pub unsafe extern "win64" fn vkCreateDevice(
     let res = f(physical_device, &translated, sanitize_allocator(allocator), &mut out);
     std::ptr::write_unaligned(device, out);
     if res == VK_SUCCESS && out != 0 {
+        shaders::device_created(out, &orig);
         live_devices().lock().unwrap().insert(out, physical_device);
     }
     res
@@ -2078,6 +2085,7 @@ pub unsafe extern "win64" fn vkDestroyDevice(device: usize, allocator: *const c_
     if device == 0 {
         return;
     }
+    shaders::forget_device(device);
     live_devices().lock().unwrap().remove(&device);
     live_queues().lock().unwrap().retain(|_, rec| rec.device != device);
     live_swapchains().lock().unwrap().retain(|_, rec| rec.device != device);
@@ -2137,8 +2145,7 @@ pub unsafe extern "win64" fn vkEnumerateDeviceExtensionProperties(
     res
 }
 
-/// Forwards SPIR-V shader module creation directly to the active MoltenVK `VkDevice`
-/// (offline SPIR-V -> Metal precompilation caches in `~/Translator/ShaderCache`).
+/// Keep the original driver module usable by every Vulkan consumer.
 pub unsafe extern "win64" fn vkCreateShaderModule(
     device: usize,
     create_info: *const VkShaderModuleCreateInfo,
@@ -2164,6 +2171,14 @@ pub unsafe extern "win64" fn vkCreateShaderModule(
     let info = std::ptr::read_unaligned(create_info);
     let mut out_mod = 0u64;
     let res = f(device, &info, sanitize_allocator(allocator), &mut out_mod);
+    if res == VK_SUCCESS {
+        shaders::created(
+            device,
+            out_mod,
+            shaders::Object::Module,
+            std::ptr::from_ref(&info).cast(),
+        );
+    }
     std::ptr::write_unaligned(shader_module, out_mod);
     res
 }
@@ -2179,6 +2194,7 @@ pub unsafe extern "win64" fn vkDestroyShaderModule(
     let Some(vk) = vulkan_backend() else {
         return;
     };
+    shaders::destroyed(device, shader_module, shaders::Object::Module);
     if let Some(ptr) = vk.device_proc_ptr(device, c"vkDestroyShaderModule") {
         let f: PfnVkDestroyShaderModule = std::mem::transmute(ptr);
         f(device, shader_module, sanitize_allocator(allocator));
@@ -4276,6 +4292,96 @@ unsafe fn forward_device_destroy_u64(
     }
 }
 
+pub unsafe extern "win64" fn vkCreateDescriptorSetLayout(
+    device: usize,
+    info: *const c_void,
+    allocator: *const c_void,
+    out: *mut u64,
+) -> i32 {
+    let status =
+        forward_device_create_u64(c"vkCreateDescriptorSetLayout", device, info, allocator, out);
+    if status == VK_SUCCESS {
+        shaders::created(
+            device,
+            out.read_unaligned(),
+            shaders::Object::DescriptorSetLayout,
+            info,
+        );
+    }
+    status
+}
+
+pub unsafe extern "win64" fn vkDestroyDescriptorSetLayout(
+    device: usize,
+    handle: u64,
+    allocator: *const c_void,
+) {
+    shaders::destroyed(device, handle, shaders::Object::DescriptorSetLayout);
+    forward_device_destroy_u64(c"vkDestroyDescriptorSetLayout", device, handle, allocator);
+}
+
+pub unsafe extern "win64" fn vkCreatePipelineLayout(
+    device: usize,
+    info: *const c_void,
+    allocator: *const c_void,
+    out: *mut u64,
+) -> i32 {
+    let status = forward_device_create_u64(c"vkCreatePipelineLayout", device, info, allocator, out);
+    if status == VK_SUCCESS {
+        shaders::created(
+            device,
+            out.read_unaligned(),
+            shaders::Object::PipelineLayout,
+            info,
+        );
+    }
+    status
+}
+
+pub unsafe extern "win64" fn vkDestroyPipelineLayout(
+    device: usize,
+    handle: u64,
+    allocator: *const c_void,
+) {
+    shaders::destroyed(device, handle, shaders::Object::PipelineLayout);
+    forward_device_destroy_u64(c"vkDestroyPipelineLayout", device, handle, allocator);
+}
+
+pub unsafe extern "win64" fn vkCreateRenderPass(
+    device: usize,
+    info: *const c_void,
+    allocator: *const c_void,
+    out: *mut u64,
+) -> i32 {
+    let status = forward_device_create_u64(c"vkCreateRenderPass", device, info, allocator, out);
+    if status == VK_SUCCESS {
+        shaders::created(
+            device,
+            out.read_unaligned(),
+            shaders::Object::RenderPass,
+            info,
+        );
+    }
+    status
+}
+
+pub unsafe extern "win64" fn vkDestroyRenderPass(
+    device: usize,
+    handle: u64,
+    allocator: *const c_void,
+) {
+    shaders::destroyed(device, handle, shaders::Object::RenderPass);
+    forward_device_destroy_u64(c"vkDestroyRenderPass", device, handle, allocator);
+}
+
+pub unsafe extern "win64" fn vkDestroyPipeline(
+    device: usize,
+    handle: u64,
+    allocator: *const c_void,
+) {
+    forward_device_destroy_u64(c"vkDestroyPipeline", device, handle, allocator);
+}
+
 unsafe fn forward_create_pipelines(
     name: &CStr,
     device: usize,
@@ -4294,30 +4400,22 @@ unsafe fn forward_create_pipelines(
     let Some(ptr) = vk.device_proc_ptr_with_aliases(device, name) else {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     };
-    let f: unsafe extern "C" fn(usize, u64, u32, *const c_void, *const c_void, *mut u64) -> i32 =
-        std::mem::transmute(ptr);
-    let count = create_info_count as usize;
-    let mut out = vec![0u64; count];
-    let out_ptr = if count == 0 {
-        std::ptr::null_mut()
-    } else {
-        out.as_mut_ptr()
-    };
-    let res = f(
+    let mut out = vec![0u64; create_info_count as usize];
+    let res = shaders::Call {
+        f: std::mem::transmute::<*const c_void, shaders::CreatePipelines>(ptr),
         device,
-        pipeline_cache,
-        create_info_count,
-        create_infos,
-        sanitize_allocator(allocator),
-        out_ptr,
-    );
+        cache: pipeline_cache,
+        allocator: sanitize_allocator(allocator),
+        out: &mut out,
+    }
+    .run(vk, name == c"vkCreateGraphicsPipelines", create_infos);
     for (i, &h) in out.iter().enumerate() {
         std::ptr::write_unaligned(pipelines.add(i), h);
     }
     res
 }
 
-unsafe extern "win64" fn tramp_vkCreateGraphicsPipelines(
+pub unsafe extern "win64" fn vkCreateGraphicsPipelines(
     device: usize,
     pipeline_cache: u64,
     create_info_count: u32,
@@ -4336,7 +4434,7 @@ unsafe extern "win64" fn tramp_vkCreateGraphicsPipelines(
     )
 }
 
-unsafe extern "win64" fn tramp_vkCreateComputePipelines(
+pub unsafe extern "win64" fn vkCreateComputePipelines(
     device: usize,
     pipeline_cache: u64,
     create_info_count: u32,
@@ -4454,8 +4552,15 @@ define_device_proc_interceptors! {
         "vkDestroyFence" => vkDestroyFence,
         "vkDestroyImageView" => vkDestroyImageView,
         // Multi-handle / custom-signature allocator-sanitizing device procs
-        "vkCreateGraphicsPipelines" => tramp_vkCreateGraphicsPipelines,
-        "vkCreateComputePipelines" => tramp_vkCreateComputePipelines,
+        "vkCreateDescriptorSetLayout" => vkCreateDescriptorSetLayout,
+        "vkDestroyDescriptorSetLayout" => vkDestroyDescriptorSetLayout,
+        "vkCreatePipelineLayout" => vkCreatePipelineLayout,
+        "vkDestroyPipelineLayout" => vkDestroyPipelineLayout,
+        "vkCreateRenderPass" => vkCreateRenderPass,
+        "vkDestroyRenderPass" => vkDestroyRenderPass,
+        "vkDestroyPipeline" => vkDestroyPipeline,
+        "vkCreateGraphicsPipelines" => vkCreateGraphicsPipelines,
+        "vkCreateComputePipelines" => vkCreateComputePipelines,
         "vkCreateDeferredOperationKHR" => tramp_vkCreateDeferredOperationKHR,
     }
     create {
@@ -4467,12 +4572,9 @@ define_device_proc_interceptors! {
         tramp_vkCreateImage => "vkCreateImage",
         tramp_vkCreateImageView => "vkCreateImageView",
         tramp_vkCreatePipelineCache => "vkCreatePipelineCache",
-        tramp_vkCreatePipelineLayout => "vkCreatePipelineLayout",
         tramp_vkCreateSampler => "vkCreateSampler",
-        tramp_vkCreateDescriptorSetLayout => "vkCreateDescriptorSetLayout",
         tramp_vkCreateDescriptorPool => "vkCreateDescriptorPool",
         tramp_vkCreateFramebuffer => "vkCreateFramebuffer",
-        tramp_vkCreateRenderPass => "vkCreateRenderPass",
         tramp_vkCreateRenderPass2 => "vkCreateRenderPass2",
         tramp_vkCreateRenderPass2KHR => "vkCreateRenderPass2KHR",
         tramp_vkCreateSamplerYcbcrConversion => "vkCreateSamplerYcbcrConversion",
@@ -4490,13 +4592,9 @@ define_device_proc_interceptors! {
         tramp_vkDestroyBufferView => "vkDestroyBufferView",
         tramp_vkDestroyImage => "vkDestroyImage",
         tramp_vkDestroyPipelineCache => "vkDestroyPipelineCache",
-        tramp_vkDestroyPipeline => "vkDestroyPipeline",
-        tramp_vkDestroyPipelineLayout => "vkDestroyPipelineLayout",
         tramp_vkDestroySampler => "vkDestroySampler",
-        tramp_vkDestroyDescriptorSetLayout => "vkDestroyDescriptorSetLayout",
         tramp_vkDestroyDescriptorPool => "vkDestroyDescriptorPool",
         tramp_vkDestroyFramebuffer => "vkDestroyFramebuffer",
-        tramp_vkDestroyRenderPass => "vkDestroyRenderPass",
         tramp_vkDestroySamplerYcbcrConversion => "vkDestroySamplerYcbcrConversion",
         tramp_vkDestroySamplerYcbcrConversionKHR => "vkDestroySamplerYcbcrConversionKHR",
         tramp_vkDestroyDescriptorUpdateTemplate => "vkDestroyDescriptorUpdateTemplate",
@@ -4956,6 +5054,15 @@ mod tests {
             "vkDeviceWaitIdle",
             "vkCreateShaderModule",
             "vkDestroyShaderModule",
+            "vkCreateDescriptorSetLayout",
+            "vkDestroyDescriptorSetLayout",
+            "vkCreatePipelineLayout",
+            "vkDestroyPipelineLayout",
+            "vkCreateRenderPass",
+            "vkDestroyRenderPass",
+            "vkCreateGraphicsPipelines",
+            "vkCreateComputePipelines",
+            "vkDestroyPipeline",
             "vkAllocateCommandBuffers",
             "vkCreateCommandPool",
             "vkCreateSemaphore",
@@ -5602,10 +5709,48 @@ mod tests {
                 vkGetDeviceProcAddr(device, c"vkDestroyBuffer".as_ptr()),
                 tramp_vkDestroyBuffer as *const () as *const c_void
             );
-            assert_eq!(
-                vkGetDeviceProcAddr(device, c"vkCreateGraphicsPipelines".as_ptr()),
-                tramp_vkCreateGraphicsPipelines as *const () as *const c_void
-            );
+            for (name, wrapper) in [
+                (c"vkCreateShaderModule", vkCreateShaderModule as *const ()),
+                (c"vkDestroyShaderModule", vkDestroyShaderModule as *const ()),
+                (
+                    c"vkCreateDescriptorSetLayout",
+                    vkCreateDescriptorSetLayout as *const (),
+                ),
+                (
+                    c"vkDestroyDescriptorSetLayout",
+                    vkDestroyDescriptorSetLayout as *const (),
+                ),
+                (
+                    c"vkCreatePipelineLayout",
+                    vkCreatePipelineLayout as *const (),
+                ),
+                (
+                    c"vkDestroyPipelineLayout",
+                    vkDestroyPipelineLayout as *const (),
+                ),
+                (c"vkCreateRenderPass", vkCreateRenderPass as *const ()),
+                (c"vkDestroyRenderPass", vkDestroyRenderPass as *const ()),
+                (
+                    c"vkCreateGraphicsPipelines",
+                    vkCreateGraphicsPipelines as *const (),
+                ),
+                (
+                    c"vkCreateComputePipelines",
+                    vkCreateComputePipelines as *const (),
+                ),
+                (c"vkDestroyPipeline", vkDestroyPipeline as *const ()),
+            ] {
+                assert_eq!(
+                    vkGetDeviceProcAddr(device, name.as_ptr()),
+                    wrapper.cast(),
+                    "{name:?}"
+                );
+                assert_eq!(
+                    vkGetInstanceProcAddr(inst, name.as_ptr()),
+                    wrapper.cast(),
+                    "{name:?}"
+                );
+            }
 
             let device_procs: &[&CStr] = &[
                 // VK_KHR_dynamic_rendering / 1.3
