@@ -376,6 +376,8 @@ impl TexIdCache {
 pub struct ResRegistry {
     buffers: Vec<BufRange>,
     tex_ids: HashMap<u64, usize, BuildHasherDefault<U64MixHasher>>,
+    // Only populated for the linear experiment. Never dereference a registry identity.
+    linear: HashMap<usize, (u32, Option<u64>)>, // flags, exact committed 2D texture ID
     /// Globally unique generation stamped on every `buffers` mutation (0 = empty/unmodified).
     buf_gen: u64,
     /// Globally unique generation stamped on every `tex_ids` mutation (0 = empty/unmodified).
@@ -417,6 +419,20 @@ fn bump_res_tex_gen() -> u64 {
 }
 
 impl ResRegistry {
+    pub(super) fn linear_buffer(&self, va: u64, writable: bool) -> Option<(usize, u64)> {
+        let i = self.buffers.partition_point(|b| b.start <= va).checked_sub(1)?;
+        let b = &self.buffers[i];
+        let &(flags, _) = self.linear.get(&b.key)?;
+        (va < b.end && self.is_strictly_disjoint(i) && linear_access(flags, writable))
+            .then(|| (b.key, b.end - va))
+    }
+
+    pub(super) fn linear_texture(&self, id: u64, writable: bool) -> Option<usize> {
+        let key = self.lookup_texture_id(id)?;
+        let &(flags, texture) = self.linear.get(&key)?;
+        (texture == Some(id) && linear_access(flags, writable)).then_some(key)
+    }
+
     #[inline(always)]
     pub(crate) fn buf_gen(&self) -> u64 {
         self.buf_gen
@@ -682,6 +698,14 @@ impl ResRegistry {
         let rk = self.tex_ids.get(&id).copied()?;
         cache.insert(tg, id, rk);
         Some(rk)
+    }
+}
+
+fn linear_access(flags: u32, writable: bool) -> bool {
+    if writable {
+        flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0
+    } else {
+        flags & resource_flags::DENY_SHADER_RESOURCE == 0
     }
 }
 
@@ -1517,6 +1541,15 @@ impl Resource {
         let pviews = self.pooled_views.lock().unwrap();
         let pbviews = self.pooled_buffer_views.lock().unwrap();
         let mut reg = res_registry().write().unwrap();
+        if super::linear::track_bindings() {
+            reg.linear.remove(&prev);
+            if self.placed_in.is_none() {
+                let tex = self.texture()
+                    .filter(|t| t.textureType() == MTLTextureType::Type2D)
+                    .map(mtl_tex_id);
+                reg.linear.insert(key, (self.desc.Flags, tex));
+            }
+        }
         if prev != 0 && self.gpu_va != 0 {
             reg.remove_buffer(self.gpu_va, prev);
         }
@@ -2031,6 +2064,9 @@ impl Drop for Resource {
             let views = self.views.get_mut().unwrap();
             let bviews = self.buffer_views.get_mut().unwrap();
             let mut reg = res_registry().write().unwrap();
+            if super::linear::track_bindings() {
+                reg.linear.remove(&rk);
+            }
             if self.gpu_va != 0 {
                 reg.remove_buffer(self.gpu_va, rk);
             }

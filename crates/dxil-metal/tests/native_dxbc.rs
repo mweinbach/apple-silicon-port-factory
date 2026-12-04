@@ -75,6 +75,22 @@ fn linked_sm4_and_sampler_visibility() {
 }
 
 #[test]
+fn cube_and_array_views_keep_distinct_bindings() {
+    let rs = graphics_root();
+    for (dimension, resource) in
+        [(6, Resource::TextureCube(Scalar::Float)), (8, Resource::Texture2DArray(Scalar::Float))]
+    {
+        let t = run(&sample_ps(dimension), Some(&rs)).unwrap();
+        let srv = t.bindings.iter().find(|b| b.class == Class::Srv).unwrap();
+        assert_eq!(srv.resource, resource);
+        assert!(srv.read && !srv.write);
+    }
+    let cube_array = run(&sample_ps(10), Some(&rs)).unwrap_err();
+    assert!(cube_array.is_unsupported());
+    assert!(cube_array.to_string().contains("dimension 10"));
+}
+
+#[test]
 fn root_padding_static_order_embedded_root_and_original_reflection() {
     let (_, f) = textured();
     let mut srv = range(Class::Srv, 3);
@@ -419,4 +435,38 @@ fn geometry_tracks_writes_across_branches_emits_and_back_edges() {
     let vs = translate(&CompileRequest::new(&guest_vs(), None, &opts)).unwrap();
     assert!(vs.msl.contains("[[object,") && vs.msl.contains("pf_fetch(ia, 0u"));
     assert!(matches!(vs.reflection.info, StageInfo::Vertex { needs_draw_params: true, .. }));
+}
+
+#[test]
+fn geometry_checks_scalar_system_registers_and_instance_limits() {
+    let bytes = instanced_geometry(2, true);
+    let opts = CompileOptions::default();
+    let program = native_dxbc::registers::decode(&CompileRequest::new(&bytes, None, &opts)).unwrap();
+    assert_eq!(program.geometry_instance_count(), Some(2));
+    let s = run(&bytes, None).unwrap();
+    assert!(matches!(s.reflection.info, StageInfo::Geometry { instance_count: 2, .. }));
+    assert!(s.msl.contains("uint4(primitiveID)") && s.msl.contains("uint4(gsInstanceID)"));
+    assert!(run(&instanced_geometry(32, false), None).is_ok());
+    for n in [0, 33, u32::MAX] {
+        let e = run(&instanced_geometry(n, true), None).unwrap_err();
+        assert!(!e.is_unsupported() && e.to_string().contains("instance count"), "{e}");
+    }
+    let c = dxbc::Container::parse(&bytes).unwrap();
+    let code: Vec<u32> = c.part(dxbc::FOURCC_SHEX).unwrap().chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap())).skip(2).collect();
+    let pos = ("SV_Position", 0, 1, 3, 0, 15, 1);
+    let inputs = [pos, ("SV_PrimitiveID", 0, 7, 1, u32::MAX, 1, 1)];
+    let mut bad = code.clone();
+    bad[3] = 513;
+    assert!(run(&shader(0x20050, &inputs, &[CLIP], &bad), None).unwrap_err().to_string().contains("1024"));
+    assert!(run(&shader(0x20040, &inputs, &[CLIP], &code), None).unwrap_err().to_string().contains("SM5"));
+    let mut explicit = code.clone();
+    explicit.splice(8..8, [0x0200005f, 0x25001]); // redundant scalar dcl_input
+    assert!(run(&shader(0x20050, &[pos], &[CLIP], &explicit), None).is_ok());
+    for declaration in [4..6, 6..8] {
+        let mut missing = code.clone();
+        missing.drain(declaration);
+        assert!(run(&shader(0x20050, &inputs, &[CLIP], &missing), None).unwrap_err().to_string().contains("undeclared"));
+    }
+    assert!(run(&solid_cyan(), None).is_ok());
 }

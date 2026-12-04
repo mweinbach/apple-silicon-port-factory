@@ -1,4 +1,4 @@
-//! PE scanning, Win32/app/anti-cheat/.NET auditing, static Rust AOT, and raw shader CLI handlers.
+//! PE scanning, Win32/app/anti-cheat/.NET auditing, static Rust AOT, and shader precompile CLI handlers.
 
 use super::{emit_json, usage_err, workspace_root, ArgCursor, DEFAULT_PROFILES_TSV};
 use anyhow::{Context, Result};
@@ -8,12 +8,11 @@ use port_factory::aot::{compile_pe_file_to_rust, AotOptions};
 use port_factory::audit_game::{audit_game_dir, AuditGameOptions, ReadinessLevel};
 use port_factory::dotnet::{audit_dotnet_paths, strip_ready_to_run_file, DotNetRuntimeKind};
 use port_factory::gpu_shaders::{
-    audit_pe_app_capabilities, convert_shader_file, format_app_capability_report,
-    inspect_shader_file, precompile_shaders_for_paths,
+    audit_pe_app_capabilities, format_app_capability_report, precompile_shaders_for_paths,
 };
 use port_factory::json_output::{
     anticheat_audit_data_json, app_audit_data_json, audit_game_data_json, dotnet_audit_data_json,
-    exit_codes, scan_data_json, shader_inspect_data_json, win32_audit_data_json, JsonEnvelope,
+    exit_codes, scan_data_json, win32_audit_data_json, JsonEnvelope,
     JsonObj, JsonValue,
 };
 use port_factory::scaffold::generate_embeddable_aot_crate;
@@ -524,128 +523,6 @@ pub fn cmd_aot_crate(args: &[String]) -> Result<i32> {
         "  Usage in Host Rust    : `{}::init_embedded_module();` then call any export!",
         summary.crate_name.replace('-', "_")
     );
-    Ok(exit_codes::OK)
-}
-
-pub fn cmd_shader_inspect(args: &[String]) -> Result<i32> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
-            s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
-            p => paths.push(PathBuf::from(p)),
-        }
-    }
-    if paths.is_empty() {
-        return Err(usage_err(
-            "usage: port-factory shader-inspect <FILE_OR_DIR...> [--json]",
-        ));
-    }
-    let mut inspections = Vec::new();
-    for p in &paths {
-        if p.is_file() {
-            let insp = inspect_shader_file(p)?;
-            if !json {
-                println!(
-                    "================================================================================"
-                );
-                print!("{}", insp.format_summary());
-            }
-            inspections.push(insp);
-        } else if p.is_dir() {
-            let rd = std::fs::read_dir(p)?;
-            for entry in rd.flatten() {
-                let ep = entry.path();
-                if ep.is_file() {
-                    if let Ok(insp) = inspect_shader_file(&ep) {
-                        if !json {
-                            println!(
-                                "================================================================================"
-                            );
-                            print!("{}", insp.format_summary());
-                        }
-                        inspections.push(insp);
-                    }
-                }
-            }
-        } else {
-            return Err(usage_err(format!("path does not exist: {}", p.display())));
-        }
-    }
-    if json {
-        let data = shader_inspect_data_json(&inspections);
-        return Ok(emit_json(&JsonEnvelope::ok("shader-inspect", data)));
-    }
-    Ok(exit_codes::OK)
-}
-
-pub fn cmd_shader_convert(args: &[String]) -> Result<i32> {
-    let mut input: Option<PathBuf> = None;
-    let mut out_metallib: Option<PathBuf> = None;
-    let mut out_msl: Option<PathBuf> = None;
-    let mut entry: Option<String> = None;
-
-    let mut cur = ArgCursor::new(args);
-    while let Some(a) = cur.next() {
-        match a {
-            "--out" | "-o" => {
-                out_metallib = Some(cur.next_path_or_err("--out requires OUT.metallib")?)
-            }
-            "--msl-out" | "--msl" => {
-                out_msl = Some(cur.next_path_or_err("--msl-out requires OUT.metal")?)
-            }
-            "--entry" | "-e" => {
-                entry = Some(cur.next_or_err("--entry requires NAME")?.to_string())
-            }
-            s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
-            p => input = Some(PathBuf::from(p)),
-        }
-    }
-    let Some(input) = input else {
-        return Err(usage_err(
-            "usage: port-factory shader-convert <INPUT> [--out OUT.metallib] [--msl-out OUT.metal] [--entry NAME]",
-        ));
-    };
-    let conv = convert_shader_file(
-        &input,
-        entry.as_deref(),
-        out_metallib.as_deref(),
-        out_msl.as_deref(),
-    )?;
-    println!("================================================================================");
-    println!("=== Native Raw Shader -> Apple Metal (.metallib) Conversion ===");
-    println!("================================================================================");
-    println!("  Input File           : {}", input.display());
-    println!(
-        "  Source Format        : {} ({})",
-        conv.source_format.code(),
-        conv.source_format.spec().family
-    );
-    println!("  Pipeline Executed    : {}", conv.pipeline_used);
-    println!("  Metal Stage          : {:?}", conv.compiled.stage);
-    println!("  Metal Entry Function : {}", conv.compiled.function_name);
-    println!(
-        "  Resource Bindings    : {}",
-        conv.compiled.reflection.resources.len()
-    );
-    if let Some(tg) = conv.compiled.reflection.threadgroup_size() {
-        println!(
-            "  Threadgroup Size     : [{} x {} x {}]",
-            tg[0], tg[1], tg[2]
-        );
-    }
-    println!(
-        "  Compiled .metallib   : {} bytes (magic={:?})",
-        conv.compiled.metallib.len(),
-        String::from_utf8_lossy(&conv.compiled.metallib[..4.min(conv.compiled.metallib.len())])
-    );
-    if let Some(ref out_p) = out_metallib {
-        println!("  Saved .metallib to   : {}", out_p.display());
-    }
-    if let Some(ref msl_p) = out_msl {
-        println!("  Saved .metal MSL to  : {}", msl_p.display());
-    }
     Ok(exit_codes::OK)
 }
 

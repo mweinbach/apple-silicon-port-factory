@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 # input  output  profile  entry  [extra dxc args...]
 FIXTURES=(
     "tests/fixtures/static_samplers.hlsl tests/fixtures/static_samplers.cs.dxil cs_6_0 main"
+    "tests/fixtures/linear_bindings.hlsl tests/fixtures/linear_bindings.cs.dxil cs_6_6 main"
+    "tests/fixtures/linear_texture.hlsl tests/fixtures/linear_texture.cs.dxil cs_6_6 main"
     # Validator 1.0 output: PSV0 without the entry name, so the entry comes from the bitcode.
     "tests/fixtures/entry_v2.hlsl tests/fixtures/entry_v2.vs.dxil vs_6_0 mainVS -validator-version 1.0"
     # SM 6.6 Hull shaders with PSV0 v2 (validator 1.6): entry point lives in !dx.entryPoints

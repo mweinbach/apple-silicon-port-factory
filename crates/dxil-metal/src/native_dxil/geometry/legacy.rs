@@ -132,13 +132,17 @@ pub(crate) fn legacy(p: &Program, entry: &str) -> Result<(String, StageInfo), Er
             g.max_output_vertices,
             1,
             g.output_topology,
-            1,
+            p.geometry_instance_count().expect("geometry stage"),
         )
         .map_err(convert)?;
         if !outputs.iter().any(|f| f.semantic == Semantic::Position) {
             return Err(Unsupported("raster geometry needs SV_Position".into()));
         }
         for (i, f) in p.inputs().iter().enumerate() {
+            // The checked vPrim declaration reads the invocation argument.
+            if f.register == u32::MAX {
+                continue;
+            }
             field(f, i, false)?;
             let r = f.register;
             if f.declared_mask != 0 {

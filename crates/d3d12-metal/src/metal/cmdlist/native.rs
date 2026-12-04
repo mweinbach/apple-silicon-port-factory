@@ -55,6 +55,15 @@ impl CommandList {
                 true
             }
             Work::Draw | Work::DrawIndexed if self.native_graphics() => false,
+            Work::DispatchMesh
+                if self
+                    .gfx
+                    .mesh
+                    .as_ref()
+                    .is_some_and(|p| p.mesh.producer.is_native()) =>
+            {
+                false
+            }
             _ => return Ok(false),
         };
         let end = l
@@ -90,6 +99,8 @@ impl CommandList {
         if compute {
             let p = self.compute_pso.clone().unwrap();
             self.record_native_bindings(true, &p.rs, [p.shader.as_ref()], &l.patches)?;
+        } else if l.work == Work::DispatchMesh {
+            self.record_native_mesh(&l.patches)?;
         } else {
             self.record_native_graphics(&l.patches)?;
         }

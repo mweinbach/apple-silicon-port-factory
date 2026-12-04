@@ -2,8 +2,8 @@
 //! cache policy and the action actually performed separate in build reports.
 
 use super::{
-    artifact::metal_entries, decode_aw2s, detect_shader_format, library_target, LibraryTarget,
-    RawShaderConversion, ShaderFormatId as Format,
+    artifact::metal_entries, decode_aw2s, detect_shader_format, RawShaderConversion,
+    ShaderFormatId as Format,
 };
 use crate::{
     cache,
@@ -152,6 +152,18 @@ pub fn cache_only(pipeline: Option<&ShaderPipeline>) -> bool {
     cache::build_disabled() || pipeline.is_some_and(|p| p.backend() == BackendKind::CacheOnly)
 }
 
+fn pipeline_action(pipe: &ShaderPipeline, shared: bool, read_only: bool) -> OfflineAction {
+    if read_only {
+        OfflineAction::CacheHit
+    } else if shared {
+        OfflineAction::Pipeline
+    } else if pipe.stats().compiles == 0 {
+        OfflineAction::CacheHit
+    } else {
+        OfflineAction::Compile
+    }
+}
+
 pub(super) fn glsl_stage(path: Option<&Path>) -> Option<ShaderStage> {
     match path?.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "vert" => Some(ShaderStage::Vertex),
@@ -279,16 +291,21 @@ pub fn process_shader(
 
     let direct = matches!(
         format,
-        Format::DxbcDxilSm6 | Format::DxbcFxcSm4_5 | Format::DxilRawBitcode
+        Format::DxbcDxilSm6
+            | Format::DxbcFxcSm4_5
+            | Format::DxilRawBitcode
+            | Format::D3dTokensSm1_3
     );
-    if cache_only(pipeline) && (!direct || opts.msl_only) {
+    let read_only = cache_only(pipeline)
+        || (format == Format::D3dTokensSm1_3 && ShaderPipeline::sm13_requires_cache());
+    if read_only && (!direct || opts.msl_only) {
         return Err(Error::Load("cache-only mode forbids offline translation and compilation. Supply an existing .aw2s or .metallib".into()));
     }
     let target = match opts.target {
         Some(t) => Some(t),
         // A sealed cache may run on a host with unrelated build settings.
         // Only an explicit lookup target constrains the recorded deployment.
-        None if std::env::var_os("PORT_SHADER_TARGET").is_some() && !cache_only(pipeline) => {
+        None if std::env::var_os("PORT_SHADER_TARGET").is_some() && !read_only => {
             Some(native::native_target()?)
         }
         None => None,
@@ -297,7 +314,7 @@ pub fn process_shader(
         Format::DxbcDxilSm6 | Format::DxbcFxcSm4_5 | Format::DxilRawBitcode => {
             direct::process(format, bytes, opts, pipeline, target)?
         }
-        Format::D3dTokensSm1_3 => sm13::process(bytes, opts, target)?,
+        Format::D3dTokensSm1_3 => sm13::process(bytes, opts, pipeline, target, read_only)?,
         Format::VulkanSpirvBinary | Format::WgslSource | Format::GlslSource => {
             naga_shader(format, path, bytes, opts, pipeline, target)?
         }
@@ -342,16 +359,7 @@ pub fn process_shader(
         super::artifact::verify_library(lib)?;
     }
     if let (Some(t), Some(lib)) = (output.requested_target, output.compiled()) {
-        let expected = LibraryTarget {
-            platform: t.platform,
-            min_os: t.min_os,
-        };
-        let actual = library_target(&lib.metallib);
-        if actual != Some(expected) {
-            return Err(invalid(format!(
-                "requested {expected:?}, library deployment tag is {actual:?}"
-            )));
-        }
+        t.check_deployment(&lib.metallib)?;
     }
     Ok(output)
 }

@@ -4,6 +4,8 @@
 use super::{ir::*, unsupported, Result};
 use std::collections::BTreeSet;
 
+mod edge;
+
 /// Return the leader-only phis that need initialized Metal storage for
 /// nonparticipating source values passed by value to a broadcast.
 pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<BTreeSet<Id>> {
@@ -45,7 +47,9 @@ pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<BTreeSet<Id>> {
         let id = i.result.unwrap();
         if super::wave::leader_input(ir, &defs, p, b, i) {
             leader_only.insert(id);
-        } else if !unobserved(ir, order, &defs, p, b, id) {
+        } else if !unobserved(ir, order, &defs, p, b, id)
+            && !edge::unobserved(ir, order, &defs, p, b, id)
+        {
             return Err(
                 unsupported(format!("possibly live undef for phi %{id} from block {p}")).at(i.loc),
             );

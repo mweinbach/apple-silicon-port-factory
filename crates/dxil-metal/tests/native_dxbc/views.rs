@@ -204,3 +204,65 @@ fn mip_clamp_and_read_after_texture_store() {
         }
     }
 }
+
+#[test]
+fn explicit_level_applies_sampler_bias_before_the_view_clamp() {
+    let Some(g) = Gpu::new() else { return };
+    let mut b = vec![];
+    inst(&mut b, 0x406a, &[]);
+    inst(&mut b, 90, &[0x106000, 0]);
+    inst(&mut b, 0x1858, &[0x107000, 0, 0x5555]);
+    inst(&mut b, 157, &[0x11e000, 0]);
+    inst(&mut b, 104, &[1]);
+    inst(&mut b, 155, &[1, 1, 1]);
+    // sample_l r0, (0,0), t0, s0, 1
+    inst(&mut b, 72, &[0x1000f2, 0, 0x4002, 0, 0, 0, 0, 0x107e46, 0, 0x106000, 0, 0x4001, 0x3f800000]);
+    inst(&mut b, 166, &[0x11e0f2, 0, 0x4001, 0, 0x100e46, 0]);
+    inst(&mut b, 62, &[]);
+    let rs = compute_root();
+    let f = g.native(&run(&shader(0x50050, &[], &[], &b), Some(&rs)).unwrap());
+    let d = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA32Float,
+            4,
+            4,
+            true,
+        )
+    };
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    let t = g.dev.newTextureWithDescriptor(&d).unwrap();
+    for mip in 0..3 {
+        let data = rgba(&[layer_color(mip)]);
+        unsafe {
+            t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(1, 1),
+                mip,
+                NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                16,
+            );
+        }
+    }
+    let d = MTLSamplerDescriptor::new();
+    d.setMipFilter(MTLSamplerMipFilter::Nearest);
+    d.setSupportArgumentBuffers(true);
+    let s = g.dev.newSamplerStateWithDescriptor(&d).unwrap();
+    for (bias, min_lod, mip) in [(-1., 0., 0), (0., 0., 1), (1., 0., 2), (-1., 2., 2)] {
+        let out = g.buffer(&[0xcd; 16]);
+        let mut entries = [Entry::NULL; 150];
+        entries[14] = Entry::texture(id(t.gpuResourceID()), min_lod, 0);
+        entries[142] = Entry::buffer(out.gpuAddress(), 16);
+        let table = g.table(&entries);
+        let samplers = g.table(&[Entry::sampler(id(s.gpuResourceID()), bias)]);
+        let mut root = rs.layout().new_argument_buffer();
+        root.set_descriptor_table(rs.layout(), 0, table.gpuAddress());
+        root.set_descriptor_table(rs.layout(), 1, samplers.gpuAddress());
+        g.dispatch(
+            &f,
+            size(1, 1),
+            &g.buffer(&root.bytes),
+            &[Obj::from_ref(&*table), Obj::from_ref(&*samplers), Obj::from_ref(&*t), Obj::from_ref(&*out)],
+        );
+        assert_eq!(read_words(&out), layer_color(mip).map(f32::to_bits), "bias {bias}, min_lod {min_lod}");
+    }
+}
