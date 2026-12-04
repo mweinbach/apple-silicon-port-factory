@@ -273,6 +273,23 @@ fn location(kind: &str, offset: u32, index: Option<u32>, words: Option<u32>) -> 
 
 fn bindings(plan: &NativeBindings) -> Value {
     match plan {
+        NativeBindings::OpenGl(m) => {
+            let build = m.build.as_ref().map_or(Value::Null, |b| {
+                Obj::new()
+                    .str("namespace", &b.namespace)
+                    .str("compiler", &b.compiler)
+                    .str("tools_hash", hash(b.tools_hash))
+                    .str("target", &b.target)
+                    .str("library_hash", hash(b.library_hash))
+                    .build()
+            });
+            Obj::new()
+                .str("kind", "opengl")
+                .str("original_hash", hash(m.original_hash))
+                .bool("optimize", m.optimize)
+                .val("build", build)
+                .build()
+        }
         // SM1–3 has a register image instead of D3D12 descriptor ranges.
         // The common StageMetadata reflection already spells out that layout
         // in reflection.producer_metadata. Preserve the associated identities.

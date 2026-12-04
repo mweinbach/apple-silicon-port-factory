@@ -17,6 +17,7 @@ const DXIL_V2: u8 = 3;
 // Readers that cannot enforce depth/sampler constraints must reject these entries.
 const DXIL_V3: u8 = 4;
 const SM13_V1: u8 = 13;
+const OPENGL_V1: u8 = 14;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -72,6 +73,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
             w.u8(SM13_V1);
             crate::native_sm13::encode_metadata(w, meta);
         }
+        NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
             w.u8(DXIL_V3).u64(entries.len() as u64);
             for e in entries {
@@ -282,6 +284,10 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         return Ok(NativeBindings::Sm13(Box::new(
             crate::native_sm13::decode_metadata(r)?,
         )));
+    }
+    if tag == OPENGL_V1 && producer == ShaderProducer::Naga {
+        return crate::spirv_metal::opengl::StageMetadata::decode(r)
+            .map(Box::new).map(NativeBindings::OpenGl);
     }
     let n = usize::try_from(r.u64()?).map_err(|_| bad("binding count"))?;
     let size = match (tag, producer) {

@@ -95,7 +95,7 @@ impl ShaderPipeline {
 impl ShaderCache {
     /// A strict read must never delete a corrupt file, repair it from another
     /// directory or let a writable cache override an activated package.
-    fn lookup_exact(&self, key: u128, player: bool) -> Result<Arc<CompiledShader>, Error> {
+    pub(super) fn lookup_exact(&self, key: u128, player: bool) -> Result<Arc<CompiledShader>, Error> {
         let ns = self.namespace();
         let active = precompiled::active();
         if active.is_some_and(|b| b.namespace != ns) {
