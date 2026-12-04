@@ -13,6 +13,7 @@ mod decode;
 mod emit;
 mod ir;
 mod metadata;
+pub mod ray;
 mod stream;
 mod verify;
 
