@@ -1,0 +1,162 @@
+//! Register-file bodies for linked vertex and geometry lowering. The caller
+//! owns the Metal entry, stage interfaces, primitive assembly and reflection.
+//! A decoded GS body alone is insufficient for a standalone Metal pipeline.
+use super::Error::{Invalid, Unsupported};
+use super::{
+    emit, ir,
+    operand::{Reader, Reg, Select},
+    Binding, Error, SignatureElement,
+};
+use crate::{CompileRequest, ShaderStage};
+
+/// D3D primitive and topology numbers from the declarations. Only stream
+/// zero, one GS instance and statically indexed primitive inputs are accepted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Geometry {
+    pub input_primitive: u32,
+    pub input_vertices: u32,
+    pub output_topology: u32,
+    pub max_output_vertices: u32,
+}
+
+/// Validated instructions and the original stage contract.
+#[derive(Debug)]
+pub struct Program {
+    p: ir::Program,
+    bindings: Vec<Binding>,
+}
+
+/// Supply the Metal standard library include once. Put each prelude and
+/// its containing function in their own namespace when composing stages.
+#[derive(Debug)]
+pub struct Source {
+    pub prelude: String,
+    pub body: String,
+}
+
+/// Extract a vertex or geometry body. The caller supplies the stage wrapper,
+/// so separate-stage-in and geometry-emulation options do not select an entry.
+pub fn decode(req: &CompileRequest<'_>) -> Result<Program, Error> {
+    let (p, bindings) = super::decode(req, true)?;
+    Ok(Program { p, bindings })
+}
+
+impl Program {
+    pub fn stage(&self) -> ShaderStage {
+        self.p.stage
+    }
+    pub fn inputs(&self) -> &[SignatureElement] {
+        &self.p.inputs
+    }
+    pub fn outputs(&self) -> &[SignatureElement] {
+        &self.p.outputs
+    }
+    pub fn bindings(&self) -> &[Binding] {
+        &self.bindings
+    }
+    pub fn geometry(&self) -> Option<Geometry> {
+        (self.p.stage == ShaderStage::Geometry).then_some(self.p.geometry.info)
+    }
+
+    /// Emit statements inside a caller-owned function. Provide
+    /// `constant uint *root` if there are bindings. `init` runs after register
+    /// declarations. Fill the declared lanes in `uint4 vN` (VS) or
+    /// `uint4 vN[vertex]` (GS). Values are raw register bits. `on_return`
+    /// must transfer control and may read `uint4 oN`. `on_emit` snapshots
+    /// those outputs and `on_cut` ends a strip. Each event is scoped in
+    /// braces, including conditional returns. Hooks are trusted MSL supplied
+    /// by the backend, never strings taken from guest bytecode.
+    pub fn emit(&self, init: &str, on_return: &str, on_emit: &str, on_cut: &str) -> Result<Source, Error> {
+        emit::body(&self.p, &self.bindings, init, on_return, on_emit, on_cut)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Declarations {
+    pub info: Geometry,
+    stream: bool,
+    instances: bool,
+}
+
+fn stream_zero(r: &mut Reader<'_>) -> Result<(), Error> {
+    let a = r.operand()?;
+    a.plain()?;
+    match (a.reg, a.select) {
+        (Reg::Stream(0), Select::None) => Ok(()),
+        (Reg::Stream(i), Select::None) => Err(Unsupported(format!("geometry stream {i}"))),
+        _ => Err(Invalid("expected geometry stream operand".into())),
+    }
+}
+
+impl Declarations {
+    pub fn declare(&mut self, op: u32, flags: u32, r: &mut Reader<'_>) -> Result<(), Error> {
+        ir::controls(flags, if matches!(op, 92 | 93) { 0x1f800 } else { 0 })?;
+        let n = flags >> 11;
+        match op {
+            92 if self.info.output_topology == 0 => {
+                if !matches!(n, 1 | 3 | 5) {
+                    return Err(Unsupported(format!("geometry output topology {n}")));
+                }
+                self.info.output_topology = n;
+            }
+            93 if self.info.input_primitive == 0 => {
+                let count = match n {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    6 => 4,
+                    7 => 6,
+                    _ => return Err(Unsupported(format!("geometry input primitive {n}"))),
+                };
+                self.vertices(count)?;
+                self.info.input_primitive = n;
+            }
+            94 if self.info.max_output_vertices == 0 => {
+                let count = r.word()?;
+                if !(1..=1024).contains(&count) {
+                    return Err(Invalid(format!("geometry max output count {count}")));
+                }
+                self.info.max_output_vertices = count;
+            }
+            143 if !self.stream => {
+                stream_zero(r)?;
+                self.stream = true;
+            }
+            206 if !self.instances => {
+                let count = r.word()?;
+                if count != 1 {
+                    return Err(Unsupported(format!("geometry instance count {count}")));
+                }
+                self.instances = true;
+            }
+            _ => return Err(Invalid("duplicate geometry declaration".into())),
+        }
+        Ok(())
+    }
+
+    pub fn vertices(&mut self, count: u32) -> Result<(), Error> {
+        if !matches!(count, 1..=4 | 6) || (self.info.input_vertices != 0 && self.info.input_vertices != count) {
+            return Err(Invalid(format!("conflicting geometry input vertex count {count}")));
+        }
+        self.info.input_vertices = count;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.info.input_primitive == 0 || self.info.output_topology == 0 || self.info.max_output_vertices == 0 {
+            return Err(Invalid("missing geometry primitive, topology or output count".into()));
+        }
+        Ok(())
+    }
+
+    pub fn event(&self, op: u32, r: &mut Reader<'_>) -> Result<ir::Op, Error> {
+        self.validate()?;
+        if op >= 117 {
+            stream_zero(r)?;
+            if !self.stream {
+                return Err(Invalid("operation on undeclared geometry stream".into()));
+            }
+        }
+        Ok(ir::Op::Stream { emit: matches!(op, 19 | 20 | 117 | 119), cut: matches!(op, 9 | 20 | 118 | 119) })
+    }
+}
