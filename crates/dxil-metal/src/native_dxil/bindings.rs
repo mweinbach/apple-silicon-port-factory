@@ -159,11 +159,11 @@ impl ResourceAccess {
                     return Ok(());
                 }
                 slot.gpu_va != 0
-                    && slot.gpu_va % 4 == 0
+                    && slot.gpu_va.is_multiple_of(4)
                     && slot.texture_view_id == 0
                     && high == 0
                     && unit != 0
-                    && low % unit == 0
+                    && low.is_multiple_of(unit)
             }
         };
         if ok {

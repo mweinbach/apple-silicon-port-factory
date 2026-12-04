@@ -589,8 +589,7 @@ mod tests {
         // A switch has two edges to block 1 and a default through block 2.
         // A wrapping add selects 0. Pruning must drop one repeated edge and
         // the incoming edge from the removed block before simplifying phis.
-        let mut ir = Shader::default();
-        ir.values = (0..10)
+        let values = (0..10)
             .map(|id| Value {
                 ty: UINT,
                 data: match id {
@@ -600,7 +599,7 @@ mod tests {
                 },
             })
             .collect();
-        ir.blocks = vec![
+        let blocks = vec![
             Block {
                 code: vec![inst(2, Op::Binary { code: 0, flags: 0 }, &[0, 1])],
                 exit: Exit::Switch {
@@ -627,7 +626,11 @@ mod tests {
                 exit: Exit::Return,
             },
         ];
-        ir
+        Shader {
+            values,
+            blocks,
+            ..Default::default()
+        }
     }
 
     #[test]

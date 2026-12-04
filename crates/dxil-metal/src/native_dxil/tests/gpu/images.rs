@@ -38,7 +38,7 @@ fn plane(t: &Texture, z: usize, mip: usize) -> (MTLRegion, usize) {
     }
 }
 
-fn put(t: &Texture, z: usize, mip: usize, data: &[[u32; 4]]) {
+pub(super) fn put(t: &Texture, z: usize, mip: usize, data: &[[u32; 4]]) {
     let (r, slice) = plane(t, z, mip);
     let n = r.size.width * r.size.height;
     assert_eq!(data.len(), n);
@@ -55,7 +55,7 @@ fn put(t: &Texture, z: usize, mip: usize, data: &[[u32; 4]]) {
     }
 }
 
-fn get(t: &Texture, z: usize) -> Vec<[u32; 4]> {
+pub(super) fn get(t: &Texture, z: usize) -> Vec<[u32; 4]> {
     let (r, slice) = plane(t, z, 0);
     let n = r.size.width * r.size.height;
     let mut data = vec![[0; 4]; n];
@@ -329,7 +329,7 @@ pub(super) fn gradients(g: &Gpu, reference: bool) {
 fn depth(layer: usize, mip: usize, x: usize, y: usize) -> f32 {
     // Constant level one isolates bias from the footprint of linear filtering.
     if mip == 1 {
-        return if layer % 2 == 0 { 0. } else { 1. };
+        return if layer.is_multiple_of(2) { 0. } else { 1. };
     }
     ((x + 2 * y + layer) % 4) as f32 * 0.25
 }
