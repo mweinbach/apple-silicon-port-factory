@@ -442,8 +442,8 @@ pub fn depth_stencil_state(s: &DepthStencilState) -> Result<Retained<MtlDepthSte
 pub use super::reflection::infer_vertex_input_format;
 use super::reflection::semantic_matches;
 
-/// Facts used for residency and hazard tracking. Native stages do not have MSC resource
-/// proofs. Keep all access classes possible and bypass the reference DXBC conversion path.
+/// Facts used for residency and hazard tracking. Linked native DXBC uses
+/// original declarations when they cover both installed stages.
 struct GraphicsAccess {
     pre_raster_reads: u8,
     vs_reads_cbv_or_ia: bool,
@@ -473,7 +473,11 @@ impl GraphicsAccess {
         vertex_slots: u32,
         pso_opt_v2: bool,
     ) -> Self {
-        if vs.producer.is_native() {
+        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
+        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
+        let tracked_dxbc = vs_sum.tracked_native_dxbc(vs)
+            && (ps.is_none() || ps_sum.as_ref().is_some_and(|(p, _, s)| s.tracked_native_dxbc(p)));
+        if vs.producer.is_native() && !tracked_dxbc {
             let both = READS_BUF | READS_TEX;
             let fragment = if ps.is_some() { both } else { 0 };
             if ps.is_some() {
@@ -499,8 +503,6 @@ impl GraphicsAccess {
                 ps_hk_profile: ps.map(|_| HandleKindProfile::OPAQUE),
             };
         }
-        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
-        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
         let msc_usage = msc_stage_usage();
         let sm66_gfx = sm66_gfx_stage_exact();
         let base_use_msc = pso_opt_v2 || msc_usage;
@@ -555,7 +557,7 @@ impl GraphicsAccess {
                     || !sm66_writes_uav
                     || ps_read_classes != both_classes
                     || !uses_uav));
-        if msc_usage
+        if !vs.producer.is_native() && msc_usage
             && !pso_opt_v2
             && (pre_raster_reads != both_classes || !writes_uav)
         {
