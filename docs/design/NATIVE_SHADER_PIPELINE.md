@@ -2,6 +2,9 @@
 
 **Design proposal · 4 December 2026 · baseline `28804e3b`**
 
+For the implementation, current limits and commands, see the [shader kit](../SHADER_KIT.md).
+The proposal below describes the starting point and the criteria for changing defaults.
+
 Build an offline compiler that can translate a game’s original shader bytecode, choose how
 the runtime binds resources, generate Metal Shading Language (MSL), and prove the result on
 the GPU. Start with D3D12 compute. Keep Apple’s Metal compiler for MSL, library generation

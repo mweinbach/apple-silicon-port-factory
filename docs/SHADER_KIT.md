@@ -1,0 +1,177 @@
+# Port Factory shader kit
+
+Use this guide to build a shader from its original program, find an expensive pass,
+measure a change and ship the chosen implementation. The compiler and cache live
+in [dxil-metal](../crates/dxil-metal/src/lib.rs). The
+[renderer](../crates/d3d12-metal/src/metal) binds actual resources and creates
+device pipelines. The [offline tools](OFFLINE_SHADERS.md) use the same stage
+interfaces. No game-specific shaders are built in.
+
+**Start with the default path for a baseline.** The project can translate supported
+Direct3D programs directly to Metal Shading Language (MSL). It can also process
+Vulkan shaders and link a subset of desktop OpenGL programs. Coverage depends
+on the program, pipeline state, resources and device. Keep the originals and
+record failures. A successful compile alone says little about a frame.
+
+## Choose an entry point
+
+| Input | How to use it | Current boundary |
+| --- | --- | --- |
+| D3D8/9 shader model 1–3 tokens | [Capture and reopen a pair](SM13_ARTIFACTS.md) with native compilation enabled | Checked token programs, layouts and draw states. A sealed draw needs the pair record as well as both libraries. |
+| D3D11 FXC shader model 4/5 | [Use the original DXBC](design/D3D11_NATIVE_DXBC.md) with the generated root signature | The native importer reads tokens directly. The compatibility path uses DXILConv and Metal Shader Converter (MSC). |
+| D3D12 DXIL and FXC | [Compute](../crates/dxil-metal/src/native_dxil/README.md) and [graphics](../crates/d3d12-metal/NATIVE_GRAPHICS.md) through the ordinary device and command lists | Preserve roots, layouts, topology, render targets, masks and specialization. Advanced stages have separate checks below. |
+| Windows Vulkan | [Process guest SPIR-V](VULKAN_SHADERS.md) with `PORT_VULKAN_SHADER_MODE=spirv` or `mixed-msl`. Append `-required` to reject unsupported batches. | Default passthrough. The MSL route covers compute and selected fragments. Vertex uses SPIR-V. MoltenVK still implements the device, resource binding, synchronization and presentation. |
+| Desktop GLSL through WGL | [Opt in](OPENGL_PROGRAMMABLE.md) with `PORT_GL_PROGRAMMABLE=1`. Use `--compiler opengl` for the same stage contract offline. | Checked vertex/fragment pairs and compute. The default software path and the advertised context version stay unchanged. |
+| SPIR-V, WGSL, Vulkan GLSL and Metal files | [Inspect or convert offline](OFFLINE_SHADERS.md) using the [Metal tools and Naga adapter](../crates/dxil-metal/SPIRV_METAL.md) | Respect the returned entry name, binding layout, buffer sizes and function constants. GLSL defaults to the Vulkan convention. WGSL here is an offline input. |
+
+Native Direct3D lowering reads the original bytecode, checks types and control
+flow, records resource accesses and emits MSL. The build Mac uses Xcode's Metal
+tools for libraries. Metal still generates the final code for the destination GPU.
+For independent comparisons retain an explicit MSC build. The optional
+[DXIL to SPIR-V reference](design/DXIL_SPIRV_REFERENCE.md) has its own limits.
+
+## Try a shader without a game
+
+Run from the repository root on an Apple Silicon Mac. Use a fresh directory so
+an older cache cannot hide a missing input. This example uses project fixtures.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --target aarch64-apple-darwin -p port-factory \
+  --bin port-factory --example shader_inputs
+bin="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug"
+work=$(mktemp -d)
+"$bin/examples/shader_inputs" "$work/src"
+export PORT_SHADER_CACHE="$work/cache" PORT_SHADER_CACHE_FALLBACK=0
+export PORT_SHADER_BACKEND=inprocess
+"$bin/port-factory" shader-inspect "$work/src/sample.dxil" --json
+"$bin/port-factory" shader-convert "$work/src/sample.dxil" --compiler native \
+  --root-signature "$work/src/sample.root" --stage compute --entry main \
+  --msl-out "$work/sample.metal" --out "$work/sample.metallib" \
+  --aw2s-out "$work/sample.aw2s" --reflection-out "$work/sample.json" --json
+```
+
+Use `--msl-only` to inspect supported source lowering without compiling a
+library. Keep reflection and the root with the library. A dump of instructions
+cannot tell you which views a later descriptor write will select.
+
+## Select a Direct3D implementation
+
+Set policy before creating the device. Use a separate writable cache per
+experiment. Choose a producer, where to run it and the target platform independently.
+
+| Setting | Effect |
+| --- | --- |
+| `PORT_SHADER_COMPILER=msc` | Default compatibility path for modern Direct3D. Useful for recording reference outputs and reading historical caches. |
+| `PORT_SHADER_COMPILER=native` | Require project lowering. An unsupported request fails, even with a reference library available. |
+| `PORT_SHADER_COMPILER=prefer-native` | Without a selection file, try the native group and allow compatibility on an explicit capability decline. Use this for exploration. A compiler error, a failed link or an invalid live binding still matters. |
+| `PORT_SHADER_SELECTION=FILE` with `prefer-native` | Pin the exact mixed compiler and explicitly chosen Direct3D groups. Listed groups require native support. Other selectable groups and standalone Direct3D requests use the reference path. An empty approval list is meaningful. |
+| `PORT_SHADER_BACKEND` | Choose where compilation happens. Use `inprocess`, `helper` or `cache-only` to forbid conversion. |
+| `PORT_SHADER_TARGET` | Choose the Apple platform and deployment version on the build host, for example `macos-27.0`, `ios-26.0` or `ios-simulator-26.0`. Those library targets are distinct. |
+
+Build a selection using the [portable selection example](PORTABLE_SHADER_COMPILERS.md).
+Use the exact source revision, compiler inputs, toolchain and target for that
+build. Regenerate the file whenever its fingerprint changes. Keep the complete
+pipeline together. For example, geometry and tessellation can change the
+interface seen by a pixel shader. Reusing a standalone pixel stage solely by
+bytecode hash can give the wrong interface. A lazy indirect pipeline can share
+its producer decision with the base draw and still need a separate device key.
+
+## Check what a program actually needs
+
+* The [descriptor contract](design/NATIVE_DESCRIPTOR_ADMISSION.md) survives a
+  library cache hit. Recording captures root arguments and candidate accesses.
+  Submission checks the final descriptors, allocations, formats, bounds,
+  usage, aliasing and lifetimes. A valid replacement can fix a rejected list.
+  Missing evidence can prevent execution even after a successful link.
+* [Indexed resources](../crates/dxil-metal/src/native_dxil/arrays/README.md)
+  can narrow to a slot when a checked expression uses initialized inline root
+  constants. An indirect patch to those words disables that proof. Arbitrary
+  GPU values cannot be justified by scanning a small heap.
+* [Typed buffers](design/NATIVE_DXIL_TYPED_BUFFERS.md),
+  [memory ordering](../crates/dxil-metal/NATIVE_DXIL_MEMORY.md),
+  [waves](design/NATIVE_DXIL_WAVES.md) and
+  [control flow](design/NATIVE_DXIL_CONVERGENCE.md) have independent checks.
+  An operation involving a group, wave or derivative needs the right active
+  lanes. Moving it across an exit can change its result.
+* [Fragment exports](../crates/d3d12-metal/NATIVE_FRAGMENT_EXPORTS.md) account
+  for physical attachment width and the lanes consumed by writes and blending.
+  Padding an unused lane is possible. A missing source alpha needed by the
+  blend equation prevents native selection.
+* [Geometry](design/NATIVE_GEOMETRY.md), [mesh](design/NATIVE_MESH_SHADERS.md)
+  and [tessellation](../crates/dxil-metal/src/native_dxil/tessellation/README.md) use linked interfaces. Check the complete recipe and device
+  limits, including the indirect variant if the guest needs it.
+* [Inline queries](design/NATIVE_DXIL_RAY_QUERY.md) use ordinary stage bindings.
+  A [native ray state](design/NATIVE_DXR.md) needs a complete export graph,
+  shader tables, traversal and submission checks. The [reference linker](design/DXR_SHADER_PIPELINE.md)
+  uses MSC and its own generated functions.
+
+## Optimize a pass
+
+1. **Record a baseline.** Exercise a representative scene on the compatibility
+   path. Save the standalone request manifest, the portable pipeline manifest
+   and the frame breakdown together. Use [frame-report](FRAME_RECIPE_REPORT.md)
+   to associate a costly pass with an exact recipe. Check unknown and ambiguous
+   matches. Startup work can touch very different resources from gameplay.
+2. **Count pipeline outcomes.** Use the [coverage example](../crates/d3d12-metal/examples/native-coverage/README.md).
+   Its default scan checks original inputs and native translation. Add
+   `--metallib` for library compilation or `--pso` for real Metal linking.
+   Inspect each reason for refusal. Neither step submits a draw.
+3. **Capture the data.** For a supported direct compute dispatch, follow
+   [the recorder guide](../crates/d3d12-replay/README.md). Use a new private
+   `PORT_D3D12_DISPATCH_CAPTURE` file, the full `PORT_D3D12_DISPATCH_RECIPE`
+   and a zero-based `PORT_D3D12_DISPATCH_INDEX`. An optional
+   `PORT_D3D12_DISPATCH_TRIGGER` file starts counting inside the desired scene.
+   Wait for completion. Keep snapshots out of the repository.
+4. **Establish correctness first.** Replay the recorded pipeline repeatedly.
+   Check that inputs exercise a write. Compare native, native with optional
+   passes disabled, and the linear MSC experiment where supported. Examine
+   changed bytes, guards, exact producer identity and independent expected
+   outputs. Reject a nondeterministic reference or explain a mismatch with
+   independent evidence. A failed comparison cannot authorize promotion.
+5. **Measure without recording or validation.** Use a release build, restore
+   inputs between trials and check the [measurement report](../crates/d3d12-replay/MEASUREMENT.md).
+   Compare paired observations and uncertainty with the repeated reference
+   and submission controls. Two equal libraries cannot establish a benefit
+   from an optimization pass, even if the MSL differs.
+6. **Repeat in the player.** Check actual scene output, frame times, stutters,
+   cold preparation and warm replay on the target. Use the
+   [promotion reviewer](../tools/shader-promotion/README.md) within its
+   supported scope. Keep diagnostic selections separate from release approvals.
+
+For a previously recorded file, run the following from a fresh shell. Set
+`CAPTURE` to its path. The timing command exits unsuccessfully if a requested
+comparison is incomplete. Preserve its JSON and inspect the reason.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --release -p d3d12-replay --target aarch64-apple-darwin
+replay="$CARGO_TARGET_DIR/aarch64-apple-darwin/release/d3d12-replay"
+work=$(mktemp -d)
+export PORT_SHADER_CACHE="$work/cache" PORT_SHADER_CACHE_FALLBACK=0
+"$replay" --dispatch "$CAPTURE" --inspect
+MTL_DEBUG_LAYER=1 "$replay" --measure-dispatch "$CAPTURE" --linear-msc \
+  --warmup 1 --trials 2 > "$work/validation.json"
+unset MTL_DEBUG_LAYER MTL_SHADER_VALIDATION
+"$replay" --measure-dispatch "$CAPTURE" --linear-msc \
+  --warmup 5 --trials 40 --seed 42 > "$work/timing.json"
+```
+
+## Prepare another machine
+
+Follow [portable builds and verification](PORTABLE_SHADER_COMPILERS.md).
+The standalone capture records requests the guest may create without linking.
+The pipeline capture owns complete groups, including helpers and specializations.
+Include both when both are used. The signed inventory checks the selected
+namespace and artifacts. Replay the full recipe set to catch missing links,
+including hardware-specific variants.
+
+Ship target libraries, metadata and the inputs required for checked playback.
+On each compatible destination, prepare its own Metal archives, then verify
+them from a new process with conversion disabled. Test a clean home and disabled
+fallback. A cache-only shader hit can still require a local pipeline build.
+Archive-only verification checks the stricter case. Keep shader instrumentation
+off when verifying saved archives and run instrumented draws separately.
+
+See the [design rationale](design/NATIVE_SHADER_PIPELINE.md) and
+[initial evidence](design/SHADER_PIPELINE_EVIDENCE.md) for the original goals.

@@ -5,14 +5,15 @@ caches compiled Metal 4 pipeline archives (`MTL4Archive`) on disk. Its default b
 (`features = ["metal"]`) is 100% game-agnostic and has no dependency on `aw2-data`; the optional
 `tools` feature adds the Northlight `.binrfx` prewarm CLI for Alan Wake 2.
 
-The [native shader compiler proposal](design/NATIVE_SHADER_PIPELINE.md) covers the planned
-DXIL-to-MSL path, the [capture analysis and GPU experiments](design/SHADER_PIPELINE_EVIDENCE.md),
-and the criteria for selecting it alongside the current converter. The rest of this page
-describes the existing pipeline.
+Start with the **[shader kit guide](SHADER_KIT.md)** for the native compilers,
+per-API controls, capture replay, optimization and packaging. This page describes
+the historical compatibility path and its measurements. The [initial proposal](design/NATIVE_SHADER_PIPELINE.md)
+and [capture analysis](design/SHADER_PIPELINE_EVIDENCE.md) explain why the
+project measures complete pipelines before changing producer selection.
 
 ---
 
-## 1. Supported Shader Inputs
+## 1. Compatibility inputs
 
 | Input format | Path to Metal | Runtime dependency |
 |---|---|---|

@@ -136,6 +136,14 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       injection).
 
 ### Shaders (`crates/dxil-metal/`)
+
+- [x] Add the [shader kit](SHADER_KIT.md) with direct imports, checked binding metadata,
+      pipeline selection, capture replay and offline libraries. Keep compatibility defaults.
+- [ ] Expand native coverage from reproducible declines. Track translation, device linking,
+      submission and correct execution separately. Keep an explicit refusal for unknown behavior.
+- [ ] Qualify individual optimizations with controlled output checks and repeated frame runs on
+      each target. Rebuild the selection when compiler inputs change. See the
+      [promotion procedure](../tools/shader-promotion/README.md).
 - [ ] Verify offline SPIR-V / WGSL → `.metallib` end-to-end once Xcode Metal Toolchain is
       installed (`xcodebuild -downloadComponent MetalToolchain`).
 - [x] Keep `dxil-metald` worker cleanly managed on process exit (`crates/dxil-metal/src/{bin/dxil-metald.rs,helper.rs}`):

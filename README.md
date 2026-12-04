@@ -48,12 +48,14 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
   - **Direct3D 12**: Metal 4 backend with DXR 1.1 ray tracing, mesh shaders, geometry shader
     emulation, GPU indirect command buffers, and native `MTL4FXSpatialScaler` /
     `MTL4FXTemporalScaler` MetalFX upscaling.
-  - **Direct3D 11.0 / 11.1**: COM device, immediate/deferred contexts, and SM 4/5 shaders routed
-    through `libdxilconv` → `dxil-metal` → Metal 4.
+  - **Direct3D 11.0 / 11.1** supports immediate and deferred contexts and feeds original
+    SM 4/5 bytecode to the shared compiler.
   - **Vulkan**: Dynamic `libMoltenVK.dylib` bridge translating `VK_KHR_win32_surface` to
     `VK_EXT_metal_surface` (`CAMetalLayer`) + `VK_KHR_portability_enumeration`.
-  - **Shaders**: DXIL SM 6.x (Apple Metal Shader Converter 4.0.1), FXC SM 4/5 (`libdxilconv`), and
-    SPIR-V/WGSL (`naga`), with portable `.metallib` and `MTL4Archive` PSO caches.
+  - **[Shader kit](docs/SHADER_KIT.md)** translates supported original Direct3D programs to Metal,
+    processes Vulkan shaders and links opt-in WGL programs. Inspect inputs, replay captured
+    compute work and package checked libraries for another machine. MSC remains the default
+    for modern Direct3D. Each destination prepares its own Metal pipeline archives.
 - **Audio (`crates/win32-rt/src/audio`, `crates/wwise-audio`)** — CoreAudio-backed WASAPI shim
   with device hotplug and real-time Mach scheduling for any game, plus an optional standalone Rust
   Wwise 2022.1 (v145) `.bnk`/`.wem` runtime.
