@@ -72,8 +72,12 @@ pub fn bytes(words: &[u32]) -> Vec<u8> {
 }
 
 pub fn graphics_spirv() -> Vec<u32> {
+    wgsl_spirv(GRAPHICS)
+}
+
+pub fn wgsl_spirv(source: &str) -> Vec<u32> {
     use naga::{back::spv, valid::*};
-    let module = naga::front::wgsl::parse_str(GRAPHICS).unwrap();
+    let module = naga::front::wgsl::parse_str(source).unwrap();
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .unwrap();
@@ -159,5 +163,51 @@ pub fn compute_spirv() -> Vec<u32> {
     emit(Op::Nop, &[]);
     emit(Op::Return, &[]);
     emit(Op::FunctionEnd, &[]);
+    words
+}
+
+/// Same dispatch in the older WorkgroupSize form. The literal LocalSize is a
+/// placeholder. Read the composite's X component in the live multiply too.
+pub fn composite_spirv() -> Vec<u32> {
+    let mut original = compute_spirv();
+    original[1] = 0x0001_0500;
+    original[3] = 34;
+    let mut words = original[..5].to_vec();
+    for (_, op, w) in super::spv::instructions(&original) {
+        match op.unwrap() {
+            Op::ExecutionModeId => {
+                words.extend([
+                    (6 << 16) | Op::ExecutionMode as u32,
+                    19,
+                    ExecutionMode::LocalSize as u32,
+                    1,
+                    1,
+                    1,
+                ]);
+                words.extend([
+                    (4 << 16) | Op::Decorate as u32,
+                    32,
+                    D::BuiltIn as u32,
+                    BuiltIn::WorkgroupSize as u32,
+                ]);
+            }
+            Op::Function => {
+                words.extend([
+                    (6 << 16) | Op::SpecConstantComposite as u32,
+                    4,
+                    32,
+                    18,
+                    17,
+                    17,
+                ]);
+                words.extend_from_slice(w);
+            }
+            Op::IMul if w[2] == 26 => {
+                words.extend([(5 << 16) | Op::CompositeExtract as u32, 3, 33, 32, 0]);
+                words.extend([w[0], 3, 26, 25, 33]);
+            }
+            _ => words.extend_from_slice(w),
+        }
+    }
     words
 }
