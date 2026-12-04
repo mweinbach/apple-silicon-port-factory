@@ -61,6 +61,16 @@ pub use root_signature::{
     RootSignatureLayout, RootSignatureVersion, StaticSampler, StaticSamplerTableLayout, TableRangeLayout, TopLevelArgumentBuffer,
 };
 
+/// Check original mesh stage linkage without importing shader bodies or
+/// opening Metal. Callers also check each translation and renderer state.
+pub fn preflight_native_mesh(
+    amplification: Option<&[u8]>,
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> Result<(), Error> {
+    native_dxil::mesh::check_link(amplification, mesh, pixel).map(drop)
+}
+
 /// Errors from this crate. Cloneable so cached failures can be handed to every requester.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
