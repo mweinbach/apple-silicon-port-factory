@@ -1,9 +1,10 @@
 //! Resolve logical ranges against the runtime layout. In particular table offsets
 //! are in descriptors, root offsets are in bytes, and static order is significant.
-use super::{invalid, unsupported, Result};
+use super::{arrays, invalid, unsupported, Result};
 use crate::{
-    DescriptorRangeType as Class, ResourceLocation, ResourceType, RootDescriptorKind,
-    RootParameterLayoutKind as Param, RootSignature,
+    root_signature::flags, DescriptorRangeType as Class, ResourceLocation, ResourceType,
+    RootDescriptorKind, RootParameterKind, RootParameterLayoutKind as Param, RootSignature,
+    RootSignatureVersion,
 };
 use std::collections::BTreeMap;
 
@@ -28,9 +29,35 @@ pub enum ResourceKind {
     Texture2d {
         component: u32,
     },
+    Texture2dArray {
+        component: u32,
+    },
+    Texture3d {
+        component: u32,
+    },
+    TextureCube {
+        component: u32,
+    },
+    TextureCubeArray {
+        component: u32,
+    },
 }
 
 impl ResourceKind {
+    /// DXIL component type for ordinary color textures. The view must match
+    /// both the dimension and numeric category. Signed = 4, unsigned = 5,
+    /// float = 9, signed normalized = 13, unsigned normalized = 14.
+    pub fn texture_component(self) -> Option<u32> {
+        match self {
+            Self::Texture2d { component }
+            | Self::Texture2dArray { component }
+            | Self::Texture3d { component }
+            | Self::TextureCube { component }
+            | Self::TextureCubeArray { component } => Some(component),
+            _ => None,
+        }
+    }
+
     pub(super) fn dxil(self) -> u32 {
         match self {
             Self::Raw => 11,
@@ -40,6 +67,10 @@ impl ResourceKind {
             Self::Sampler => 14,
             Self::Texture2d { .. } => 2,
             Self::TypedBuffer { .. } => 10,
+            Self::Texture3d { .. } => 4,
+            Self::TextureCube { .. } => 5,
+            Self::Texture2dArray { .. } => 7,
+            Self::TextureCubeArray { .. } => 9,
         }
     }
 }
@@ -50,6 +81,8 @@ pub(super) struct Resource {
     pub id: u32,
     pub space: u32,
     pub register: u32,
+    /// Inclusive DXIL upper bound, with u32::MAX for unbounded declarations.
+    pub upper: u32,
     pub kind: ResourceKind,
     pub name: String,
 }
@@ -58,24 +91,58 @@ pub(super) struct Resource {
 /// Table indices count 24-byte entries, including for static samplers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Binding {
-    Root { offset: u32 },
-    Constants { offset: u32, words: u32 },
-    Table { offset: u32, index: u32 },
-    StaticSampler { offset: u32, index: u32 },
+    Root {
+        offset: u32,
+    },
+    Constants {
+        offset: u32,
+        words: u32,
+    },
+    Table {
+        offset: u32,
+        index: u32,
+    },
+    StaticSampler {
+        offset: u32,
+        index: u32,
+    },
+    /// Absolute index in the currently bound resource (0) or sampler (1)
+    /// heap, chosen by class. There is no root parameter for this binding.
+    Heap {
+        index: u32,
+    },
 }
 
-/// Possible access across all executable paths, in declaration order.
+/// Possible access through one selection. Multiple selections may overlap
+/// or alias. Union their effects and validate all applicable contracts.
 /// A texture requires a compatible, resident view at dispatch. A root address
 /// carries no bounds; D3D requires the application to keep accesses in range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceAccess {
     pub class: Class,
+    /// Direct heap accesses have no register identity. Both fields are then
+    /// u32::MAX. Otherwise register and binding.index name the first candidate.
     pub space: u32,
     pub register: u32,
     pub kind: ResourceKind,
     pub binding: Binding,
+    /// Number of possible slots. None extends to the end of the bound heap.
+    /// A constant selection is rebased to its one exact slot.
+    pub count: Option<u32>,
+    /// Dynamic index's DXIL SSA value number for diagnostics. This is local to
+    /// the translated body and cannot be used to narrow the range at runtime.
+    pub index_value: Option<u32>,
+    /// DXIL permits a lane-varying selection. A false bit is no proof of a
+    /// constant slot, even for a single dispatch.
+    pub nonuniform: bool,
+    /// D3D descriptor range or root descriptor flags, with 1.0 defaults
+    /// expanded. Direct heaps and legacy records assume volatility.
+    pub flags: u32,
     pub read: bool,
     pub write: bool,
+    /// Includes a read-modify-write. A typed view also needs explicit
+    /// validation of the format and Metal atomic capabilities before use.
+    pub atomic: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
     /// True for texture loads and typed buffer loads. A size query alone
@@ -84,6 +151,45 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
+    /// Metal access mode for an ordinary UAV texture. Two handles (including
+    /// different registers) can address the same texture. Keep per-selection
+    /// effects exact while requiring a read/write-capable view and fencing
+    /// stores if any UAV texel read in this stage could observe them.
+    pub fn needs_texture_read_write(&self, stage: &[Self]) -> bool {
+        self.class == Class::Uav
+            && self.kind.texture_component().is_some()
+            && stage.iter().any(|other| {
+                other.class == Class::Uav
+                    && other.kind.texture_component().is_some()
+                    && (self.write && other.texel_load || self.texel_load && other.write)
+            })
+    }
+
+    /// Resolve candidate slots relative to the final table pointer (or heap
+    /// base for direct access). The caller supplies the remaining physical
+    /// extent, validates every possible view and keeps it resident. This does
+    /// not prove that a shader's runtime indices are in bounds.
+    pub fn descriptor_range(&self, slots: u32) -> Result<std::ops::Range<u32>> {
+        let first = match self.binding {
+            Binding::Table { index, .. }
+            | Binding::StaticSampler { index, .. }
+            | Binding::Heap { index } => index,
+            _ => return Err(invalid("root argument has no descriptor slot")),
+        };
+        let end = match self.count {
+            Some(n) => first
+                .checked_add(n)
+                .ok_or_else(|| invalid("descriptor span overflow"))?,
+            None => slots,
+        };
+        if first >= end || end > slots {
+            return Err(unsupported(format!(
+                "descriptor span {first}..{end} exceeds {slots} slots"
+            )));
+        }
+        Ok(first..end)
+    }
+
     /// Check what the runtime slot actually encodes, including the resource
     /// LOD clamp and byte bounds. Call on the final, stable descriptor at
     /// submission, also for static sampler slots. The caller must separately
@@ -93,7 +199,7 @@ impl ResourceAccess {
         use crate::runtime::DescriptorTableEntry;
         if !matches!(
             self.binding,
-            Binding::Table { .. } | Binding::StaticSampler { .. }
+            Binding::Table { .. } | Binding::StaticSampler { .. } | Binding::Heap { .. }
         ) {
             return Err(invalid("root argument has no descriptor slot"));
         }
@@ -103,9 +209,18 @@ impl ResourceAccess {
             ResourceKind::TypedBuffer { component } => {
                 return super::typed_buffer::check_descriptor(self.class, component, slot);
             }
+            // The D3D result VA is 256-byte aligned. Zero is a null TLAS
+            // (defined miss). Only the runtime can establish live AS residency.
+            ResourceKind::AccelerationStructure => {
+                self.class == Class::Srv
+                    && !self.write
+                    && slot.gpu_va % 256 == 0
+                    && slot.texture_view_id == 0
+                    && slot.metadata == 0
+            }
             // ResourceMinLODClamp is relative to the resource, but this slot
             // carries no MostDetailedMip. Never silently clamp view-relative LOD.
-            ResourceKind::Texture2d { .. } => {
+            kind if kind.texture_component().is_some() => {
                 if slot == &DescriptorTableEntry::NULL {
                     return Ok(());
                 }
@@ -149,10 +264,15 @@ impl ResourceAccess {
 }
 
 pub(super) struct Plan {
+    pub memory: super::memory::Layout,
     pub access: Vec<ResourceAccess>,
-    /// SSA handle to logical resource index.
+    /// SSA handle to access record. Different selections of a declaration
+    /// may have distinct records. Direct heaps have no declaration.
     pub handles: BTreeMap<usize, usize>,
-    pub unannotated: BTreeMap<usize, usize>,
+    pub selections: arrays::Selections,
+    /// Ordinary buffer lanes to issue. Root SRVs and UAVs have no bound,
+    /// so a legacy load must never invent reads of unused adjacent words.
+    pub load_lanes: BTreeMap<usize, u32>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -161,20 +281,33 @@ impl Plan {
         self.locations.values().cloned().collect()
     }
 
-    pub fn new(resources: &[Resource], rs: Option<&RootSignature>) -> Result<Self> {
+    pub fn new(
+        resources: &[Resource],
+        rs: Option<&RootSignature>,
+        visibility: u32,
+    ) -> Result<Self> {
         let mut plan = Self {
+            memory: Default::default(),
             access: vec![],
             handles: BTreeMap::new(),
-            unannotated: BTreeMap::new(),
+            selections: arrays::Selections::new(rs),
+            load_lanes: BTreeMap::new(),
             locations: BTreeMap::new(),
         };
+        if let Some(rs) = rs {
+            for p in &rs.desc().parameters {
+                if let RootParameterKind::DescriptorTable(ranges) = &p.kind {
+                    arrays::check_table(ranges)?;
+                }
+            }
+        }
         for r in resources {
             let rs = rs.ok_or_else(|| {
                 unsupported(
                     "resources require an explicit root signature (linear layout unavailable)",
                 )
             })?;
-            let binding = resolve(r, rs)?;
+            let (binding, flags, count) = resolve(r, rs, visibility)?;
             let (offset, size_bytes, resource_type) = match binding {
                 Binding::Constants { offset, words } => {
                     (offset, u64::from(words) * 4, ResourceType::Constant)
@@ -192,6 +325,7 @@ impl Plan {
                 Binding::Table { offset, .. } | Binding::StaticSampler { offset, .. } => {
                     (offset, 8, ResourceType::Table)
                 }
+                Binding::Heap { .. } => return Err(invalid("direct heap in root layout")),
             };
             let table = resource_type == ResourceType::Table;
             plan.locations
@@ -210,8 +344,13 @@ impl Plan {
                 register: r.register,
                 kind: r.kind,
                 binding,
+                count,
+                index_value: None,
+                nonuniform: false,
+                flags,
                 read: false,
                 write: false,
+                atomic: false,
                 sampled: false,
                 texel_load: false,
             });
@@ -220,15 +359,44 @@ impl Plan {
     }
 }
 
-fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
+fn resolve(
+    r: &Resource,
+    rs: &RootSignature,
+    visibility: u32,
+) -> Result<(Binding, u32, Option<u32>)> {
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
-        return Err(invalid("local signature as compute global root"));
+        return Err(invalid("local signature as global root"));
     }
+    // D3D12 reserves bits 6 and 7 for stream output and local signatures.
+    // Compute sees only ALL (0), which has no deny bit.
+    let deny = match visibility {
+        0 => 0,
+        1..=5 => 1 << visibility,
+        6 | 7 => 1 << (visibility + 2),
+        _ => return Err(invalid(format!("unknown stage visibility {visibility}"))),
+    };
+    if rs.desc().flags & deny != 0 {
+        return Err(invalid(format!(
+            "root denies stage visibility {visibility}"
+        )));
+    }
+    let visible = |v| v == 0 || v == visibility;
+    let contains = |reg| (r.register..=r.upper).contains(&reg);
+    let singleton = || {
+        if r.register == r.upper {
+            Ok(())
+        } else {
+            Err(unsupported(
+                "descriptor array requires a table range, not root arguments or static samplers",
+            ))
+        }
+    };
     let mut found = Vec::new();
-    for p in &rs.layout().parameters {
-        if p.visibility != 0 {
+    let v10 = rs.desc().version == RootSignatureVersion::V1_0;
+    for (p, desc) in rs.layout().parameters.iter().zip(&rs.desc().parameters) {
+        if !visible(p.visibility) {
             continue;
-        } // Compute sees only D3D12_SHADER_VISIBILITY_ALL.
+        }
         let offset = p.offset;
         match &p.kind {
             Param::Constants {
@@ -236,50 +404,64 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
                 register_space,
                 num_32bit_values,
             } if r.class == Class::Cbv
-                && *shader_register == r.register
+                && contains(*shader_register)
                 && *register_space == r.space =>
             {
-                found.push(Binding::Constants {
-                    offset,
-                    words: *num_32bit_values,
-                });
+                singleton()?;
+                found.push((
+                    Binding::Constants {
+                        offset,
+                        words: *num_32bit_values,
+                    },
+                    0,
+                    Some(1),
+                ));
             }
             Param::Descriptor {
                 kind,
                 shader_register,
                 register_space,
-            } if *shader_register == r.register && *register_space == r.space => {
+            } if contains(*shader_register) && *register_space == r.space => {
                 let class = match kind {
                     RootDescriptorKind::Cbv => Class::Cbv,
                     RootDescriptorKind::Srv => Class::Srv,
                     RootDescriptorKind::Uav => Class::Uav,
                 };
                 if class == r.class {
-                    if matches!(r.kind, ResourceKind::Texture2d { .. }) {
+                    singleton()?;
+                    if r.kind.texture_component().is_some() {
                         return Err(invalid("texture requires a table"));
                     }
                     if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
                         return Err(invalid("typed buffer requires a descriptor table"));
                     }
-                    found.push(Binding::Root { offset });
+                    let RootParameterKind::Descriptor(_, d) = &desc.kind else {
+                        return Err(invalid("root descriptor layout mismatch"));
+                    };
+                    let flags = if v10 {
+                        flags::ROOT_DESCRIPTOR_V1_0_DEFAULT
+                    } else {
+                        d.flags
+                    };
+                    found.push((Binding::Root { offset }, flags, Some(1)));
                 }
             }
             Param::DescriptorTable { ranges, .. } => {
-                for range in ranges {
-                    if range.range_type != r.class || range.register_space != r.space {
-                        continue;
-                    }
-                    let Some(delta) = r.register.checked_sub(range.base_shader_register) else {
+                let RootParameterKind::DescriptorTable(declared) = &desc.kind else {
+                    return Err(invalid("descriptor table layout mismatch"));
+                };
+                for (range, d) in ranges.iter().zip(declared) {
+                    let Some((index, count)) = arrays::table_span(r, range)? else {
                         continue;
                     };
-                    if range.num_descriptors.is_some_and(|n| delta >= n) {
-                        continue;
-                    }
-                    let index = range
-                        .descriptor_offset
-                        .checked_add(delta)
-                        .ok_or_else(|| invalid("descriptor index overflow"))?;
-                    found.push(Binding::Table { offset, index });
+                    let flags = if !v10 {
+                        d.flags
+                    } else if r.class == Class::Sampler {
+                        flags::RANGE_V1_0_DEFAULT_SAMPLER
+                    } else {
+                        flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                    };
+                    found.push((Binding::Table { offset, index }, flags, count));
                 }
             }
             _ => {}
@@ -287,7 +469,11 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
     }
     if r.class == Class::Sampler {
         for (i, s) in rs.desc().static_samplers.iter().enumerate() {
-            if s.visibility == 0 && s.register_space == r.space && s.shader_register == r.register {
+            if visible(s.visibility)
+                && s.register_space == r.space
+                && contains(s.shader_register)
+            {
+                singleton()?;
                 if s.flags != 0 {
                     return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));
                 }
@@ -295,10 +481,14 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
                     .layout()
                     .static_samplers
                     .ok_or_else(|| invalid("missing static sampler table"))?;
-                found.push(Binding::StaticSampler {
-                    offset: table.offset,
-                    index: i as u32,
-                });
+                found.push((
+                    Binding::StaticSampler {
+                        offset: table.offset,
+                        index: i as u32,
+                    },
+                    0,
+                    Some(1),
+                ));
             }
         }
     }

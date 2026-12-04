@@ -1,0 +1,142 @@
+use crate::{input::Input, report::Phase, requests::inspect};
+use dxil_metal::{
+    native::compiler_fingerprint, pso_manifest::RECORDS_FILE, BackendKind, CompilerPolicy,
+};
+use std::{
+    env,
+    io::{self, Write},
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::Command,
+};
+
+const USAGE: &str = "\
+native-coverage [--metallib | --pso] [--mixed-fingerprint] [--require-all] [--json] MANIFEST
+
+Read a records.p2m file or its directory and verify every referenced blob.
+By default translate original stages to MSL. --metallib builds strict native
+libraries. --pso also links through the local Metal renderer. Neither dispatches.
+--mixed-fingerprint additionally identifies the unfiltered prefer-native build
+in a separate process (requires the reference tools). No selection is written.
+--json writes the full report to stdout. The summary always goes to stderr.
+Invalid inputs, incomplete inventories and errors fail. --require-all also
+fails if any recipe is unsupported at the requested step.";
+
+// Set process-wide renderer policy before initializing Metal or any global
+// cache. Re-exec avoids mutating the environment of a multithreaded process.
+pub fn isolated_command(exe: &std::path::Path) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .env("PORT_SHADER_COMPILER", "native")
+        .env("PORT_SHADER_BACKEND", "inprocess")
+        .env("PORT_SHADER_CACHE", "0")
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env("PORT_SHADER_MANIFEST", "0")
+        .env("PORT_PSO_CACHE", "0")
+        .env("PORT_PSO_MANIFEST", "0")
+        .env_remove("PORT_METAL_PIPELINE_EXPORT")
+        .env_remove("PORT_SHADER_SELECTION")
+        .env_remove("PORT_SHADER_FINGERPRINT")
+        .env_remove("AW2_SHADER_FINGERPRINT");
+    command
+}
+
+fn mixed_identity() -> Result<String, String> {
+    // Only fingerprint in this process. Loading reference libraries into the
+    // strict validation process would compromise the evidence.
+    let mut command = isolated_command(&env::current_exe().map_err(|e| e.to_string())?);
+    let out = command
+        .arg("--print-mixed-identity")
+        .env("PORT_SHADER_COMPILER", "prefer-native")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "mixed identity failed ({}) {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let fp = String::from_utf8(out.stdout).map_err(|e| e.to_string())?;
+    let fp = fp.trim();
+    if CompilerPolicy::from_namespace(fp) != Some(CompilerPolicy::PreferNative)
+        || !fp.starts_with("pf2-mixed-")
+    {
+        return Err("expected the unfiltered mixed compiler identity".into());
+    }
+    Ok(fp.into())
+}
+
+pub fn run() -> Result<u8, String> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--print-mixed-identity" {
+        if env::var_os("PORT_SHADER_SELECTION").is_some() {
+            return Err("mixed identity requires no selection".into());
+        }
+        println!(
+            "{}",
+            compiler_fingerprint(CompilerPolicy::PreferNative).map_err(|e| e.to_string())?
+        );
+        return Ok(0);
+    }
+    let (mut requested, mut json, mut require_all, mut mixed) =
+        (Phase::Translate, false, false, false);
+    let mut manifest = None;
+    for arg in &args {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            Some("--json") => json = true,
+            Some("--require-all") => require_all = true,
+            Some("--mixed-fingerprint") => mixed = true,
+            Some("--metallib") if requested == Phase::Translate => requested = Phase::Metallib,
+            Some("--pso") if requested == Phase::Translate => requested = Phase::Link,
+            _ if !arg.to_string_lossy().starts_with('-') && manifest.is_none() => {
+                manifest = Some(PathBuf::from(arg))
+            }
+            _ => return Err(format!("unexpected argument {arg:?}\n{USAGE}")),
+        }
+    }
+    let mut dir = manifest.ok_or(USAGE)?;
+    if dir.file_name().is_some_and(|s| s == RECORDS_FILE) && !dir.is_dir() {
+        dir.pop();
+        if dir.as_os_str().is_empty() {
+            dir.push(".");
+        }
+    }
+    if requested >= Phase::Metallib || mixed {
+        if BackendKind::from_env() == Some(BackendKind::CacheOnly) {
+            return Err(
+                "build validation and mixed fingerprinting are disabled in cache-only mode".into(),
+            );
+        }
+        let mut command = isolated_command(&env::current_exe().map_err(|e| e.to_string())?);
+        if command
+            .get_envs()
+            .any(|(name, value)| env::var_os(name).as_deref() != value)
+        {
+            return Err(command.args(&args).exec().to_string());
+        }
+    }
+    let mut report = inspect(Input::load(&dir)?, requested);
+    if mixed {
+        match mixed_identity() {
+            Ok(fp) => report.mixed_compiler = Some(fp),
+            Err(e) => {
+                report.setup_errors.push(e);
+                report.coverage_complete = false;
+            }
+        }
+    }
+    report.print();
+    if json {
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        serde_json::to_writer(&mut out, &report).map_err(|e| e.to_string())?;
+        out.write_all(b"\n")
+            .and_then(|_| out.flush())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(report.exit_code(require_all))
+}

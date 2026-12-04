@@ -1,0 +1,578 @@
+//! End-to-end geometry using original shader containers. The second process
+//! rebuilds the device archive from the first process's portable recipes and
+//! repeats the draws with both converter and native translation unavailable.
+#![cfg(target_os = "macos")]
+
+use std::{path::PathBuf, process::Command, sync::Arc};
+
+use d3d12_metal::layout::PlacedFootprint;
+use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+use d3d12_metal::metal::pipeline::{
+    preflight_native_geometry, GraphicsDesc, GraphicsPipeline, NativeGraphicsError,
+};
+use d3d12_metal::metal::pso_manifest;
+use d3d12_metal::metal::queue::{ListType, Queue};
+use d3d12_metal::metal::resource::Resource;
+use d3d12_metal::state::{BlendDesc, DepthStencilState, RasterState};
+use d3d12_metal::topology::{d3d as topo, topology_type};
+use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, Rect, ResourceDesc};
+use dxil_metal::{
+    InputElement, RootParameter, RootParameterKind, RootSignature, RootSignatureDesc,
+    RootSignatureVersion,
+};
+use objc2_metal::*;
+
+macro_rules! shader {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../dxil-metal/tests/fixtures/geometry/",
+            $name,
+            ".dxil"
+        ))
+    };
+}
+
+const N: u32 = 32;
+const PITCH: u32 = 256;
+const CLEAR: [u8; 4] = [0; 4];
+
+fn root() -> Arc<RootSignature> {
+    RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameter {
+            visibility: 4,
+            kind: RootParameterKind::Constants {
+                shader_register: 1,
+                register_space: 0,
+                num_32bit_values: 1,
+            },
+        }],
+        static_samplers: vec![],
+        flags: 1,
+    })
+}
+
+fn desc(class: u32) -> GraphicsDesc<'static> {
+    let mut blend = BlendDesc::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = 15;
+    let element = |name: &str, format, slot, offset, per_instance| InputElement {
+        semantic_name: name.into(),
+        semantic_index: 0,
+        format,
+        input_slot: slot,
+        aligned_byte_offset: offset,
+        input_slot_class: per_instance,
+        instance_data_step_rate: per_instance,
+    };
+    GraphicsDesc {
+        vs: shader!("VS"),
+        ps: Some(shader!("Color")),
+        blend,
+        sample_mask: u32::MAX,
+        raster: RasterState {
+            cull: MTLCullMode::None,
+            ..Default::default()
+        },
+        depth_stencil: DepthStencilState::default(),
+        input_layout: vec![
+            element("position", 16, 2, 0, 0),
+            element("TAG", 62, 2, u32::MAX, 0),
+            element("Shift", 16, 5, 0, 1),
+        ],
+        strip_cut: 0,
+        topology_type: class,
+        rtv_formats: vec![28],
+        dsv_format: 0,
+        sample_count: 1,
+    }
+}
+
+fn resource(d: ResourceDesc, heap: u32) -> Resource {
+    Resource::new_committed(
+        &d,
+        &HeapProperties {
+            Type: heap,
+            ..Default::default()
+        },
+        MTLTextureUsage::empty(),
+        "geometry test",
+    )
+    .unwrap()
+}
+
+fn buffer(size: usize, heap: u32) -> Resource {
+    resource(
+        ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: size as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        },
+        heap,
+    )
+}
+
+fn upload(bytes: &[u8]) -> Resource {
+    let r = buffer(bytes.len(), heap_type::UPLOAD);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            r.buffer().unwrap().contents().as_ptr().cast(),
+            bytes.len(),
+        );
+    }
+    r
+}
+
+fn run(f: impl FnOnce(&mut CommandList)) {
+    let q = Queue::new(ListType::Direct, "geometry").unwrap();
+    let a = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&a).unwrap();
+    f(&mut l);
+    l.close().unwrap();
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+}
+
+fn render(
+    label: &str,
+    d: &GraphicsDesc<'_>,
+    gs: &[u8],
+    vertices: &[(f32, f32, u8)],
+    draw: impl FnOnce(&mut CommandList),
+    expected: impl Fn(u32, u32) -> [u8; 4],
+) {
+    let rs = root();
+    let pso = Arc::new(GraphicsPipeline::new_with_geometry(rs.clone(), d, gs, label).unwrap());
+    assert!(pso.vs.producer.is_native() && pso.gs_emu.as_ref().unwrap().gs.producer.is_native());
+    assert!(pso.gs_emu.as_ref().unwrap().stage_in.is_none());
+    let contract = preflight_native_geometry(d, gs).unwrap();
+    let mesh = &pso.gs_emu.as_ref().unwrap().gs;
+    contract.validate(&pso.vs, mesh, pso.ps.as_deref()).unwrap();
+    assert!(contract
+        .validate(&pso.vs, &pso.vs, pso.ps.as_deref())
+        .is_err());
+    assert!(contract.validate(&pso.vs, mesh, None).is_err());
+    let rt = resource(
+        ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: u64::from(N),
+            Height: N,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Format: 28,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        heap_type::DEFAULT,
+    );
+    let rb = buffer((N * PITCH) as usize, heap_type::READBACK);
+    let mut bytes = vec![];
+    for &(x, y, tag) in vertices {
+        // Pixel coordinates with lower-left origin. Poison padding and an
+        // unused field exercise APPEND, byte loads and dynamic stride.
+        bytes.extend((x / 16.0 - 1.0).to_le_bytes());
+        bytes.extend((y / 16.0 - 1.0).to_le_bytes());
+        bytes.extend([tag, 201, 202, 203, 204, 205, 206, 207]);
+    }
+    let vb = upload(&bytes);
+    let shifts: Vec<_> = [9.0f32, 9.0, 0.0, 0.0, 0.0, 0.75]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let instance = upload(&shifts);
+    run(|l| {
+        let rtv = TargetView::rtv(&rt, None).unwrap();
+        unsafe { l.clear_rtv(&rtv, [0.0; 4], &[]).unwrap() };
+        l.set_render_targets(vec![rtv], None);
+        l.set_viewports(vec![MTLViewport {
+            originX: 0.,
+            originY: 0.,
+            width: N.into(),
+            height: N.into(),
+            znear: 0.,
+            zfar: 1.,
+        }]);
+        l.set_scissors(vec![Rect {
+            left: 0,
+            top: 0,
+            right: N as i32,
+            bottom: N as i32,
+        }]);
+        l.gfx_root.set_root_signature(rs.clone()).unwrap();
+        l.set_graphics_pipeline(pso.clone());
+        l.gfx.vbs[2] = (vb.gpu_va, bytes.len() as u32, 16);
+        l.gfx.vbs[5] = (instance.gpu_va, shifts.len() as u32, 8);
+        l.gfx_root.set_constants(0, 0, &[91]).unwrap();
+        draw(l);
+        let fp = PlacedFootprint {
+            offset: 0,
+            format: 28,
+            width: N,
+            height: N,
+            depth: 1,
+            row_pitch: PITCH,
+            _pad: 0,
+        };
+        l.copy_texture_region(
+            CopyLoc::Footprint(&rb, fp),
+            [0; 3],
+            CopyLoc::Subresource(&rt, 0),
+            None,
+        )
+        .unwrap();
+    });
+    let data = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
+    for y in 0..N {
+        for x in 0..N {
+            let actual = unsafe {
+                data.add(((N - 1 - y) * PITCH + x * 4) as usize)
+                    .cast::<[u8; 4]>()
+                    .read()
+            };
+            assert_eq!(actual, expected(x, y), "{label} pixel ({x},{y})");
+        }
+    }
+}
+
+fn triangles() {
+    let vertices = [
+        (99., 99., 244),
+        (2., 2., 10),
+        (2., 8., 20),
+        (10., 2., 30),
+        (10., 8., 40),
+    ];
+    let d = desc(topology_type::TRIANGLE);
+    for format in [0, 57, 42] {
+        let indices: Vec<_> = [99u32, 5, 6, 7, 8]
+            .into_iter()
+            .flat_map(|i| i.to_le_bytes()[..if format == 57 { 2 } else { 4 }].to_vec())
+            .collect();
+        let ib = upload(&indices);
+        render(
+            &format!("triangle strip format {format}"),
+            &d,
+            shader!("Triangles"),
+            &vertices,
+            |l| {
+                l.gfx.topology = topo::TRIANGLESTRIP;
+                if format == 0 {
+                    l.draw(4, 2, 1, 1).unwrap();
+                } else {
+                    l.gfx.ib = Some((ib.gpu_va, indices.len() as u32, format));
+                    l.draw_indexed(4, 2, 1, -4, 1).unwrap();
+                }
+            },
+            |x, y| {
+                let copy = (x / 16) as u8;
+                let instance = (y / 12) as u8;
+                let (x, y) = (x % 16, y % 12);
+                if instance > 1 || !(2..10).contains(&x) || !(2..8).contains(&y) {
+                    return CLEAR;
+                }
+                // No pixel center lies on this diagonal. The odd triangle's
+                // input order is 1,3,2 and its leading vertex supplies flat DATA.
+                let first = (2 * x - 3) * 6 + (2 * y - 3) * 8 < 96;
+                let base = if format == 0 { 0 } else { 5 } + instance * 8;
+                if first {
+                    [10 + base, 21 + base, 1, 91 + copy]
+                } else {
+                    [21 + base, 43 + base, 2, 91 + copy]
+                }
+            },
+        );
+    }
+    render(
+        "empty stream",
+        &d,
+        shader!("Triangles"),
+        &vertices,
+        |l| {
+            l.gfx.topology = topo::TRIANGLELIST;
+            l.gfx_root.set_constants(0, 0, &[0]).unwrap();
+            l.draw(4, 1, 1, 1).unwrap();
+            l.gfx.topology = topo::LINELIST;
+            assert!(l
+                .draw(2, 1, 1, 1)
+                .unwrap_err()
+                .contains("conflicts with draw topology"));
+        },
+        |_, _| CLEAR,
+    );
+}
+
+fn index_restarts() {
+    let vertices = [
+        (99., 99., 244),
+        (2., 2., 10),
+        (2., 8., 20),
+        (10., 2., 30),
+        (10., 8., 40),
+        (2., 14., 55),
+        (2., 20., 66),
+        (10., 14., 77),
+    ];
+    for (format, mode, cut, topology) in [
+        (57, 1, 0xffff, topo::TRIANGLESTRIP),
+        (42, 2, u32::MAX, topo::TRIANGLELIST),
+    ] {
+        let mut d = desc(3);
+        d.strip_cut = mode;
+        // Cross a scan tile, include adjacent cuts and abandon two vertices.
+        // Raw indices are compared before applying the negative base.
+        let mut ids = vec![cut; 64];
+        if topology == topo::TRIANGLESTRIP {
+            ids.extend([5, 6, 7, 8, cut, 8, 6, cut, 9, 10, 11, cut]);
+        } else {
+            ids.extend([5, 6, 7, 8, 5, cut, 6, 8, 7, 9, 10, 11, cut]);
+        }
+        ids.extend([cut; 70]);
+        let bytes: Vec<_> = ids
+            .iter()
+            .flat_map(|i| i.to_le_bytes()[..if mode == 1 { 2 } else { 4 }].to_vec())
+            .collect();
+        let ib = upload(&bytes);
+        render(
+            "indexed primitive restart",
+            &d,
+            shader!("Triangles"),
+            &vertices,
+            |l| {
+                l.gfx.topology = topology;
+                l.gfx.ib = Some((ib.gpu_va, bytes.len() as u32, format));
+                l.draw_indexed(ids.len() as u32 - 1, 1, 1, -4, 1).unwrap();
+            },
+            |x, y| {
+                let copy = (x / 16) as u8;
+                let x = x % 16;
+                if !(2..10).contains(&x) || !(2..8).contains(&(y % 12)) || y >= 20 {
+                    return CLEAR;
+                }
+                let first = (2 * x - 3) * 6 + (2 * (y % 12) - 3) * 8 < 96;
+                match (y < 12, first) {
+                    (true, true) => [15, 26, 1, 91 + copy],
+                    (true, false) => [26, 48, 2, 91 + copy],
+                    (false, true) => [64, 76, 3, 91 + copy],
+                    _ => CLEAR,
+                }
+            },
+        );
+    }
+}
+
+fn streams() {
+    render(
+        "two restarted strips",
+        &desc(1),
+        shader!("Quads"),
+        &[(2., 2., 13)],
+        |l| {
+            l.gfx.topology = topo::POINTLIST;
+            l.draw(1, 1, 0, 1).unwrap();
+        },
+        |x, y| {
+            if !(2..10).contains(&(x % 16)) || !(2..10).contains(&y) {
+                return CLEAR;
+            }
+            [
+                13,
+                if x % 16 + y < 11 { 1 } else { 2 },
+                (x / 16 + 1) as u8,
+                255,
+            ]
+        },
+    );
+    render(
+        "points",
+        &desc(1),
+        shader!("Points"),
+        &[(2.5, 4.5, 13), (20.5, 17.5, 50)],
+        |l| {
+            l.gfx.topology = topo::POINTLIST;
+            l.draw(2, 1, 0, 1).unwrap();
+        },
+        |x, y| match (x, y) {
+            (2, 4) => [13, 1, 17, 255],
+            (20, 17) => [51, 2, 17, 255],
+            _ => CLEAR,
+        },
+    );
+    render(
+        "line with incomplete tail",
+        &desc(2),
+        shader!("Lines"),
+        &[(2., 4.5, 13), (10., 4.5, 50), (14., 18., 7)],
+        |l| {
+            l.gfx.topology = topo::LINELIST;
+            l.draw(3, 1, 0, 1).unwrap();
+        },
+        |x, y| {
+            if (2..10).contains(&x) && y == 4 {
+                [13, 1, 2, 255]
+            } else {
+                CLEAR
+            }
+        },
+    );
+}
+
+fn rejects() {
+    let reject = |d: &GraphicsDesc<'_>, gs, expected: &str| {
+        let e = GraphicsPipeline::new_with_geometry(root(), d, gs, "negative")
+            .err()
+            .expect("must decline");
+        assert!(e.contains(expected), "{e}");
+    };
+    let mut d = desc(3);
+    d.input_layout.pop();
+    reject(&d, shader!("Triangles"), "missing vertex input");
+    let mut d = desc(3);
+    d.ps = Some(shader!("VS"));
+    reject(&d, shader!("Triangles"), "expected Pixel");
+    reject(
+        &desc(1),
+        shader!("Triangles"),
+        "conflicts with topology class",
+    );
+    let mut d = desc(1);
+    d.ps = None;
+    reject(&d, shader!("Multiple"), "stream");
+}
+
+#[test]
+fn original_links_are_checked_without_a_device_or_compiler() {
+    let mut d = desc(3);
+    let c = preflight_native_geometry(&d, shader!("Triangles")).unwrap();
+    assert_eq!(c.vertex_fetch().slots, (1 << 2) | (1 << 5));
+    d.sample_mask = 0;
+    assert!(matches!(
+        preflight_native_geometry(&d, shader!("Triangles")),
+        Err(NativeGraphicsError::Unsupported(_))
+    ));
+    d.input_layout.pop();
+    assert!(matches!(
+        preflight_native_geometry(&d, shader!("Triangles")),
+        Err(NativeGraphicsError::Invalid(_))
+    ));
+    d.ps = None;
+    d.sample_mask = u32::MAX;
+    d.input_layout = desc(3).input_layout;
+    preflight_native_geometry(&d, shader!("Triangles")).unwrap();
+    let mut broken = shader!("Triangles").to_vec();
+    for s in broken
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"TAG\0").then_some(i))
+        .collect::<Vec<_>>()
+    {
+        broken[s] = b'X';
+    }
+    assert!(
+        matches!(preflight_native_geometry(&d, &broken), Err(NativeGraphicsError::Invalid(reason)) if reason.contains("VS to GS"))
+    );
+}
+
+// Optional private corpus. Only verified geometry recipes and their original
+// blobs are copied, under this test's temporary directory. The input tree is
+// never opened for writing or used as a cache fallback.
+fn captured(dir: &std::path::Path) {
+    use dxil_metal::pso_manifest::{
+        blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PortablePsoManifest,
+        PsoRecipe, RECORDS_FILE,
+    };
+    let Some(source) = std::env::var_os("PORT_GEOMETRY_MANIFEST") else {
+        return;
+    };
+    let m = PortablePsoManifest::load(PathBuf::from(source)).unwrap();
+    assert!(m.clean_tail);
+    let mut records = vec![];
+    let mut count = 0;
+    for e in &m.entries {
+        if !matches!(e.recipe, PsoRecipe::Geometry { .. }) {
+            continue;
+        }
+        for hash in e.recipe.blob_hashes() {
+            write_atomic_once(&blob_path(dir, hash), &m.read_blob(hash).unwrap()).unwrap();
+        }
+        records.extend(encode_framed_payload(&encode_recipe(&e.recipe)));
+        count += 1;
+    }
+    assert!(count > 0, "no geometry recipes in PORT_GEOMETRY_MANIFEST");
+    write_atomic_once(&dir.join(RECORDS_FILE), &records).unwrap();
+    let p = pso_manifest::prewarm_for_current_device_dirs(Some(&[dir.to_owned()]), Some(1), false)
+        .unwrap();
+    assert_eq!(p.pso_total, count, "{p:?}");
+    assert_eq!(p.pso_failed, 0, "{p:?}");
+    eprintln!("Built {count} original geometry recipes");
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU and the Xcode Metal toolchain"]
+fn native_geometry() {
+    if let Ok(dir) = std::env::var("PF_GEOMETRY_TEST_CHILD") {
+        if std::env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
+            let dirs = [PathBuf::from(dir)];
+            let p =
+                pso_manifest::prewarm_for_current_device_dirs(Some(&dirs), Some(1), false).unwrap();
+            assert!(p.pso_total >= 4 && p.pso_failed == 0, "{p:?}");
+            let v =
+                pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
+            assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
+            eprintln!("Geometry cache verification {v:?}");
+        } else {
+            captured(std::path::Path::new(&dir));
+        }
+        triangles();
+        index_restarts();
+        streams();
+        rejects();
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pf-geometry-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let recipes = dir.join("recipes");
+    for backend in ["inprocess", "cache-only"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "native_geometry",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("PF_GEOMETRY_TEST_CHILD", &recipes)
+            .env("MTL_DEBUG_LAYER", "1")
+            .env("PORT_SHADER_COMPILER", "native")
+            .env("PORT_SHADER_BACKEND", backend)
+            .env("PORT_SHADER_CACHE", dir.join("shaders"))
+            .env("PORT_PSO_CACHE", dir.join(backend))
+            .env("PORT_PSO_MANIFEST", &recipes)
+            .env("PORT_SHADER_MANIFEST", dir.join("shader-recipes"))
+            .env("PORT_SHADER_CACHE_FALLBACK", "0")
+            .env("PORT_PSO_MANIFEST_FALLBACK", "0")
+            .env_remove("PORT_SHADER_FINGERPRINT")
+            .env_remove("PORT_SHADER_SELECTION")
+            .env("METAL_IRCONVERTER_DYLIB", dir.join("missing-converter"))
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "{backend} child failed, artifacts in {}",
+            dir.display()
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

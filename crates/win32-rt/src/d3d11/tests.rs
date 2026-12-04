@@ -3622,7 +3622,7 @@ fn geometry_shaders() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         0x0100_0013, // emit
         0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x4040_0000, 0xbf80_0000, 0, 0x3f80_0000,
         0x0100_0013, // emit
-        0x0100_0014, // cut
+        0x0100_0009, // cut (0x14 is emitThenCut)
         0x0100_003e, // ret
     ]);
     let gs_dxbc = dxil_metal::dxbc::build_container(&[

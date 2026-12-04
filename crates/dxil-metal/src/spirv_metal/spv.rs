@@ -84,6 +84,50 @@ fn decoration(word: u32, at: usize) -> Result<D, Error> {
     }
 }
 
+// The pinned SPIR-V reader warns and skips unknown image operands. Reject
+// them before import so offsets, mip selection and memory flags cannot vanish.
+fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
+    use spirv::ImageOperands as I;
+    let (index, allowed, explicit_lod) = match op {
+        Op::ImageWrite => (4, I::empty(), false),
+        Op::ImageRead | Op::ImageFetch => (5, I::LOD | I::SAMPLE, false),
+        Op::ImageGather | Op::ImageDrefGather => (6, I::CONST_OFFSET, false),
+        Op::ImageSampleImplicitLod | Op::ImageSampleProjImplicitLod => {
+            (5, I::BIAS | I::CONST_OFFSET, false)
+        }
+        Op::ImageSampleDrefImplicitLod | Op::ImageSampleProjDrefImplicitLod => {
+            (6, I::BIAS | I::CONST_OFFSET, false)
+        }
+        Op::ImageSampleExplicitLod | Op::ImageSampleProjExplicitLod => {
+            (5, I::LOD | I::GRAD | I::CONST_OFFSET, true)
+        }
+        // Naga assumes the comparison LOD is zero, including for gradients.
+        Op::ImageSampleDrefExplicitLod | Op::ImageSampleProjDrefExplicitLod => {
+            return Err(unsupported(format!(
+                "SPIR-V {op:?} at word {at}: explicit depth comparison LOD cannot be preserved"
+            )))
+        }
+        _ => return Ok(()),
+    };
+    let bits = w.get(index).copied().unwrap_or(0);
+    if bits & !allowed.bits() != 0 {
+        return Err(unsupported(format!(
+            "SPIR-V {op:?} image operands {bits:#x} at word {at}"
+        )));
+    }
+    let mask = I::from_bits_truncate(bits);
+    // Each supported bit consumes one ID except Grad, which consumes two.
+    let count = bits.count_ones() as usize + usize::from(mask.contains(I::GRAD));
+    if w.len() != index + usize::from(w.len() > index) + count
+        || (explicit_lod && mask.contains(I::LOD) == mask.contains(I::GRAD))
+    {
+        return Err(invalid(format!(
+            "malformed {op:?} image operands at word {at}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Scalars {
     types: BTreeSet<u32>,
@@ -114,7 +158,9 @@ impl Scalars {
                     || *value < 1.0
                     || *value > u32::MAX as f64
                 {
-                    return Err(invalid(format!("bad LocalSizeId value {value} for %{id}")));
+                    return Err(invalid(format!(
+                        "bad workgroup dimension {value} for %{id}"
+                    )));
                 }
                 return Ok(*value as u32);
             }
@@ -137,7 +183,7 @@ impl Scalars {
         match op {
             Op::Load | Op::Store | Op::CopyMemory => {
                 let i = if op == Op::Load { 4 } else { 3 };
-                if w.get(i).is_some_and(|&mask| mask != 0) {
+                if w.iter().skip(i).any(|&mask| mask != 0) {
                     return Err(bad());
                 }
             }
@@ -156,11 +202,17 @@ impl Scalars {
                     return Err(bad());
                 }
             }
+            // Naga's MSL helper performs a single weak compare/exchange. SPIR-V's
+            // strong operation must retry spurious failures.
+            Op::AtomicCompareExchange => {
+                return Err(unsupported(format!(
+                    "SPIR-V AtomicCompareExchange at word {at} requires strong compare/exchange"
+                )))
+            }
             // Naga drops memory-order operands on atomics. Its MSL atomics are relaxed.
             Op::AtomicLoad
             | Op::AtomicStore
             | Op::AtomicExchange
-            | Op::AtomicCompareExchange
             | Op::AtomicIIncrement
             | Op::AtomicIDecrement
             | Op::AtomicIAdd
@@ -177,7 +229,6 @@ impl Scalars {
                 let s = Scope::from_u32(self.literal(operand(scope)?)?);
                 if !matches!(s, Some(Scope::Device | Scope::Workgroup))
                     || self.literal(operand(scope + 1)?)? != 0
-                    || (op == Op::AtomicCompareExchange && self.literal(operand(scope + 2)?)? != 0)
                 {
                     return Err(bad());
                 }
@@ -189,8 +240,8 @@ impl Scalars {
     }
 }
 
-/// Resolve scalar LocalSizeId operands for Naga, which only accepts literal
-/// LocalSize. Keep the constants themselves so arithmetic sees the same overrides.
+/// Resolve workgroup dimensions for Naga, which reads literal LocalSize.
+/// Keep the scalar overrides so other arithmetic sees the same values.
 pub(super) fn import(
     bytes: &[u8],
     flip_y: bool,
@@ -216,8 +267,9 @@ fn parse(
     let mut caps = Vec::new();
     let mut entries = BTreeSet::new();
     let mut memory_model = false;
-    let mut builtin_size = None;
-    let mut composites = BTreeMap::new();
+    let mut builtin_id = None;
+    let mut vec3 = BTreeMap::new();
+    let mut builtin = None;
     for (at, op, w) in instructions(&words) {
         let malformed = || invalid(format!("malformed {op:?} at word {at}"));
         match (op, w) {
@@ -254,20 +306,26 @@ fn parse(
                         .spec_ids
                         .insert(*id, *rest.first().ok_or_else(malformed)?);
                 }
-                Some(D::BuiltIn) if strict && rest == [spirv::BuiltIn::WorkgroupSize as u32] => {
-                    if builtin_size.replace(*id).is_some() {
+                Some(D::BuiltIn) if rest == [spirv::BuiltIn::WorkgroupSize as u32] => {
+                    if builtin_id.is_some() {
                         return Err(unsupported("multiple SPIR-V WorkgroupSize builtins"));
                     }
+                    builtin_id = Some(*id);
                 }
                 _ => {}
             },
             (Some(Op::MemberDecorate), [_, _, _, kind, ..]) => {
-                if strict {
-                    decoration(*kind, at)?;
+                if strict && decoration(*kind, at)? == D::Coherent {
+                    return Err(unsupported(format!(
+                        "SPIR-V member Coherent decoration at word {at}"
+                    )));
                 }
             }
             (Some(Op::TypeInt), [_, id, 32, _]) => {
                 scalars.types.insert(*id);
+            }
+            (Some(Op::TypeVector), [_, id, ty, 3]) if scalars.types.contains(ty) => {
+                vec3.insert(*id, *ty);
             }
             (Some(Op::Constant), [_, ty, id, v]) if scalars.types.contains(ty) => {
                 scalars.literals.insert(*id, *v);
@@ -275,8 +333,18 @@ fn parse(
             (Some(Op::SpecConstant), [_, ty, id, v]) if scalars.types.contains(ty) => {
                 scalars.defaults.insert(*id, *v);
             }
-            (Some(Op::ConstantComposite), [_, _, id, x, y, z]) => {
-                composites.insert(*id, [*x, *y, *z]);
+            (Some(Op::ConstantComposite | Op::SpecConstantComposite), [_, ty, id, x, y, z])
+                if Some(*id) == builtin_id =>
+            {
+                let scalar = *vec3.get(ty).ok_or_else(|| {
+                    invalid("expected a three-component 32-bit integer WorkgroupSize")
+                })?;
+                let size = [
+                    scalars.dimension(*x, values)?,
+                    scalars.dimension(*y, values)?,
+                    scalars.dimension(*z, values)?,
+                ];
+                builtin = Some((scalar, size));
             }
             (Some(Op::Nop), [_]) => {}
             (
@@ -298,26 +366,49 @@ fn parse(
             "expected Shader capability, memory model and at least one entry point",
         ));
     }
-    // WorkgroupSize takes precedence over LocalSize in Vulkan. Do not ignore
-    // specialization of the older composite builtin or a conflicting size.
-    let builtin_size = if let Some(id) = builtin_size {
-        let [x, y, z] = *composites.get(&id).ok_or_else(|| {
-            unsupported("specialized or nonliteral SPIR-V WorkgroupSize builtin. Use LocalSizeId")
-        })?;
-        Some([
-            scalars.literal(x)?,
-            scalars.literal(y)?,
-            scalars.literal(z)?,
-        ])
-    } else {
-        None
-    };
+    if builtin_id.is_some() && builtin.is_none() {
+        return Err(unsupported(
+            "SPIR-V WorkgroupSize requires a three-scalar constant composite",
+        ));
+    }
     let mut normalized = words[..5].to_vec();
+    let mut sized = BTreeSet::new();
     for (at, op, w) in instructions(&words) {
         let op =
             op.ok_or_else(|| unsupported(format!("SPIR-V opcode {} at word {at}", w[0] & 0xffff)))?;
         if op == Op::Nop {
             continue;
+        }
+        // Naga represents OpSpecConstantComposite without its own SpecId as
+        // a constant. Materialize the resolved vector so arithmetic using the
+        // builtin agrees with dispatch reflection, including non-default sizes.
+        if op == Op::SpecConstantComposite && w.get(2).copied() == builtin_id {
+            if let (Some((scalar, size)), [_, ty, id, _, _, _]) = (builtin, w) {
+                let base = normalized[3];
+                if base > super::MAX_ID_BOUND - 3 {
+                    return Err(unsupported(
+                        "SPIR-V ID bound leaves no room for WorkgroupSize",
+                    ));
+                }
+                normalized[3] += 3;
+                for (i, dimension) in size.into_iter().enumerate() {
+                    normalized.extend([
+                        (4 << 16) | Op::Constant as u32,
+                        scalar,
+                        base + i as u32,
+                        dimension,
+                    ]);
+                }
+                normalized.extend([
+                    (6 << 16) | Op::ConstantComposite as u32,
+                    *ty,
+                    *id,
+                    base,
+                    base + 1,
+                    base + 2,
+                ]);
+                continue;
+            }
         }
         if op == Op::ExecutionModeId
             || (op == Op::ExecutionMode && w.get(2) == Some(&(ExecutionMode::LocalSize as u32)))
@@ -330,7 +421,14 @@ fn parse(
             let [_, id, _, x, y, z] = *w else {
                 return Err(invalid(format!("bad workgroup size at word {at}")));
             };
-            let size = if op == Op::ExecutionModeId {
+            if !entries.contains(&id) || !sized.insert(id) {
+                return Err(invalid(format!(
+                    "duplicate or unknown workgroup entry %{id} at word {at}"
+                )));
+            }
+            let size = if let Some((_, size)) = builtin {
+                size
+            } else if op == Op::ExecutionModeId {
                 [
                     scalars.dimension(x, values)?,
                     scalars.dimension(y, values)?,
@@ -339,11 +437,6 @@ fn parse(
             } else {
                 [x, y, z]
             };
-            if builtin_size.is_some_and(|v| v != size) {
-                return Err(unsupported(format!(
-                    "conflicting SPIR-V WorkgroupSize and LocalSize at word {at}"
-                )));
-            }
             normalized.extend([
                 (6 << 16) | Op::ExecutionMode as u32,
                 id,
@@ -354,6 +447,7 @@ fn parse(
         }
         if strict {
             scalars.check_memory(op, w, at)?;
+            check_image(op, w, at)?;
         }
         normalized.extend_from_slice(w);
     }
@@ -362,7 +456,7 @@ fn parse(
         strict_capabilities: strict,
         block_ctx_dump_prefix: None,
     };
-    let module = naga::front::spv::Frontend::new(normalized.into_iter(), &options)
+    let mut module = naga::front::spv::Frontend::new(normalized.into_iter(), &options)
         .parse()
         .map_err(|e| {
             use naga::front::spv::Error as E;
@@ -381,6 +475,15 @@ fn parse(
         })?;
     if module.entry_points.len() != entries.len() {
         return Err(invalid("missing entry function"));
+    }
+    // Vulkan's WorkgroupSize builtin takes precedence even when no execution
+    // mode is present. Naga otherwise leaves that entry's size at zero.
+    if let Some((_, size)) = builtin {
+        for ep in &mut module.entry_points {
+            if ep.stage == naga::ShaderStage::Compute {
+                ep.workgroup_size = size;
+            }
+        }
     }
     Ok((module, caps))
 }

@@ -4,6 +4,7 @@
 use super::{invalid, unsupported, Result};
 use crate::bitcode::{Abbrev, Bits, Op, BLOCKINFO, MODULE_BLOCK};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 #[derive(Debug)]
 pub(super) struct Record {
@@ -43,7 +44,7 @@ pub(super) fn string(words: &[u64]) -> Result<String> {
 
 struct Reader<'a> {
     bits: Bits<'a>,
-    inherited: BTreeMap<u64, Vec<Abbrev>>,
+    inherited: BTreeMap<u64, Vec<Rc<Abbrev>>>,
     budget: usize,
 }
 
@@ -189,7 +190,7 @@ impl Reader<'_> {
                     let a = self.abbrev()?;
                     if id == Some(BLOCKINFO) {
                         let which = target.ok_or_else(|| invalid("BLOCKINFO without SETBID"))?;
-                        self.inherited.entry(which).or_default().push(a);
+                        self.inherited.entry(which).or_default().push(Rc::new(a));
                     } else {
                         local.push(a);
                     }
@@ -212,7 +213,7 @@ impl Reader<'_> {
                         .map(Vec::as_slice)
                         .unwrap_or_default();
                     if let Some(a) = inherited.get(index) {
-                        let a = a.clone();
+                        let a = Rc::clone(a);
                         self.record(&a)?
                     } else {
                         let a = local

@@ -4,8 +4,8 @@
 use std::fmt::Write;
 
 use super::{
-    map_naga_stage, BindingPlan, MslCompileOptions, OptimizationReport, ResourceAccess,
-    ShaderOptions, ShaderSource,
+    map_naga_stage, BindingPlan, ImageClass, MetalBindingType, MslCompileOptions,
+    OptimizationReport, ResourceAccess, ShaderOptions, ShaderSource, StorageAccess,
 };
 
 const PRODUCER: &str = "naga-30.0.1";
@@ -29,6 +29,37 @@ fn slot(n: Option<u8>) -> String {
     n.map_or_else(|| "null".to_owned(), |v| v.to_string())
 }
 
+fn binding_type(json: &mut String, ty: MetalBindingType) -> std::fmt::Result {
+    match ty {
+        MetalBindingType::Buffer => Ok(()),
+        MetalBindingType::Sampler { comparison } => write!(json, r#","comparison":{comparison}"#),
+        MetalBindingType::Texture {
+            dimension,
+            arrayed,
+            class,
+        } => {
+            write!(json, r#","dimension":"{dimension:?}","arrayed":{arrayed}"#)?;
+            match class {
+                ImageClass::Sampled { kind, multi } => write!(
+                    json,
+                    r#","image":"sampled","sample_type":"{kind:?}","multisampled":{multi}"#
+                ),
+                ImageClass::Depth { multi } => {
+                    write!(json, r#","image":"depth","multisampled":{multi}"#)
+                }
+                ImageClass::Storage { format, access } => write!(
+                    json,
+                    r#","image":"storage","format":"{format:?}","loadable":{},"storable":{},"atomic_capable":{}"#,
+                    access.contains(StorageAccess::LOAD),
+                    access.contains(StorageAccess::STORE),
+                    access.contains(StorageAccess::ATOMIC)
+                ),
+                ImageClass::External => unreachable!("external textures fail direct layout"),
+            }
+        }
+    }
+}
+
 pub(super) fn add_producer(json: &mut String, toolchain: &str, request_key: u128) {
     debug_assert!(json.ends_with('}'));
     json.pop();
@@ -40,16 +71,28 @@ pub(super) fn add_producer(json: &mut String, toolchain: &str, request_key: u128
     .unwrap();
 }
 
-pub(super) fn reflection(
-    source: ShaderSource<'_>,
-    ep: &naga::EntryPoint,
-    metal: &str,
-    options: &ShaderOptions,
-    plan: &BindingPlan,
-    spirv_caps: &[u32],
-    report: OptimizationReport,
-    msl: MslCompileOptions,
-) -> String {
+pub(super) struct Entry<'a> {
+    pub source: ShaderSource<'a>,
+    pub ep: &'a naga::EntryPoint,
+    pub metal: &'a str,
+    pub options: &'a ShaderOptions,
+    pub plan: &'a BindingPlan,
+    pub spirv_caps: &'a [u32],
+    pub report: OptimizationReport,
+    pub msl: MslCompileOptions,
+}
+
+pub(super) fn reflection(entry: Entry<'_>) -> String {
+    let Entry {
+        source,
+        ep,
+        metal,
+        options,
+        plan,
+        spirv_caps,
+        report,
+        msl,
+    } = entry;
     let push = plan.push_constants;
     let limits = options.limits;
     let mut json = format!(
@@ -62,8 +105,8 @@ pub(super) fn reflection(
         plan.resources.len(),
     );
     write!(json,
-        r#","has_push_constants":{},"push_constant_size":{},"push_constant_alignment":{},"push_constant_buffer":{},"sizes_buffer":{},"bindings":["#,
-        push.is_some(), push.map_or(0, |p| p.size), push.map_or(0, |p| p.alignment), slot(push.map(|p| p.buffer)), slot(plan.sizes_buffer),
+        r#","has_push_constants":{},"push_constant_size":{},"push_constant_alignment":{},"push_constant_buffer":{},"sizes_buffer":{},"sizes_word_count":{},"bindings":["#,
+        push.is_some(), push.map_or(0, |p| p.size), push.map_or(0, |p| p.alignment), slot(push.map(|p| p.buffer)), slot(plan.sizes_buffer), plan.sizes_word_count,
     ).unwrap();
     for (i, r) in plan.resources.iter().enumerate() {
         if i != 0 {
@@ -76,6 +119,7 @@ pub(super) fn reflection(
             r.access.contains(ResourceAccess::READ), r.access.contains(ResourceAccess::WRITE),
             r.access.contains(ResourceAccess::QUERY), r.access.contains(ResourceAccess::ATOMIC),
         ).unwrap();
+        binding_type(&mut json, r.ty).unwrap();
         if let Some(a) = r.runtime_array {
             write!(
                 json,
@@ -86,9 +130,23 @@ pub(super) fn reflection(
         }
         json.push('}');
     }
+    json.push_str(r#"],"threadgroup_memory":["#);
+    for (i, arg) in plan.threadgroup_memory.iter().enumerate() {
+        if i != 0 {
+            json.push(',');
+        }
+        write!(
+            json,
+            r#"{{"name":{},"index":{},"length":{}}}"#,
+            string(&arg.name),
+            arg.index,
+            arg.length
+        )
+        .unwrap();
+    }
     write!(json,
         r#"],"spirv_capabilities":{spirv_caps:?},"allowed_capabilities":{},"limits":{{"buffers":{},"textures":{},"samplers":{},"threads_per_group":{}}}"#,
-        options.capabilities.bits(), limits.buffers, limits.textures, limits.samplers, limits.threads_per_group,
+        options.effective_capabilities().bits(), limits.buffers, limits.textures, limits.samplers, limits.threads_per_group,
     ).unwrap();
     write!(json,
         r#","bounds":"{:?}","flip_spirv_y":{},"point_size":{},"naga_msl":[{},{}],"standard":{},"rtz":{},"optimize":{}"#,

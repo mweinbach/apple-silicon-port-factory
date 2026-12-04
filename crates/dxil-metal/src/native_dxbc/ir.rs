@@ -59,6 +59,7 @@ pub(super) enum Op {
     End,
     Jump(Jump, Option<Condition>),
     GroupBarrier,
+    Stream { emit: bool, cut: bool },
 }
 
 #[derive(Debug)]
@@ -79,6 +80,8 @@ enum Block {
 #[derive(Debug)]
 pub(super) struct Program {
     pub stage: ShaderStage,
+    pub optimizations: super::Optimizations,
+    pub geometry: super::registers::Declarations,
     pub group: Option<[u32; 3]>,
     pub inputs: Vec<SignatureElement>,
     pub outputs: Vec<SignatureElement>,
@@ -108,14 +111,13 @@ pub(super) fn controls(actual: u32, allowed: u32) -> Result<(), Error> {
 impl Program {
     pub fn decode(stage: ShaderStage, c: &Container<'_>, words: &[u32]) -> Result<Self, Error> {
         let instructions = tokens::instructions(words)?;
-        if !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment) {
-            return Err(Unsupported(format!("{stage:?} stage")));
-        }
         let mut p = Self {
             stage,
+            geometry: Default::default(),
+            optimizations: Default::default(),
             group: None,
-            inputs: signature::parse(c, true)?,
-            outputs: signature::parse(c, false)?,
+            inputs: signature::parse(c, stage, true)?,
+            outputs: signature::parse(c, stage, false)?,
             locals: BTreeMap::new(),
             resources: HashMap::new(),
             shared: BTreeMap::new(),
@@ -133,6 +135,9 @@ impl Program {
         }
         if !blocks.is_empty() {
             return Err(Invalid(format!("unterminated block {:?}", blocks.last().unwrap())));
+        }
+        if stage == ShaderStage::Geometry {
+            p.geometry.validate()?;
         }
         if stage == ShaderStage::Compute {
             if p.group.is_none() {
@@ -187,7 +192,7 @@ impl Program {
                 0 | 1 => Ok(()), // comments and debug metadata
                 3 if self.code.is_empty() && self.immediate.is_empty() => {
                     let data = &i.words[2..];
-                    if data.is_empty() || data.len() % 4 != 0 || data.len() > 4096 * 4 {
+                    if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > 4096 * 4 {
                         return Err(Invalid("invalid immediate constant buffer length".into()));
                     }
                     self.immediate = data.chunks_exact(4).map(|v| v.try_into().unwrap()).collect();
@@ -198,7 +203,7 @@ impl Program {
             };
         }
         let mut r = Reader(&i.words[1..]);
-        if matches!(opcode,88..=90 | 95..=104 | 106 | 155..=162) {
+        if matches!(opcode,88..=90 | 92..=104 | 106 | 143 | 155..=162 | 206) {
             if !self.code.is_empty() {
                 return Err(Invalid("declaration after executable code".into()));
             }
@@ -211,13 +216,11 @@ impl Program {
         if matches!(blocks.last(),Some(Block::Switch(labels)) if labels.is_empty()) && !matches!(opcode, 6 | 10 | 23) {
             return Err(Invalid("instruction before first switch label".into()));
         }
-        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 163..=171 | 173) {
+        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 127 | 163..=171 | 173) {
             let ext = Extensions::read(token, &mut r)?;
             Op::Memory(Memory::decode(self, opcode, flags, ext, &mut r)?)
-        } else if matches!(opcode, 127 | 128) {
-            return Err(Unsupported(
-                "gather4 with programmable texel offsets (D3D range exceeds Metal gather offsets)".into(),
-            ));
+        } else if matches!(opcode, 70 | 71 | 126 | 128) {
+            return Err(Unsupported("comparison sample or comparison gather".into()));
         } else if token >> 31 != 0 {
             return Err(Unsupported("extended non-resource instruction".into()));
         } else if let Some(alu) = Alu::decode(opcode) {
@@ -268,6 +271,10 @@ impl Program {
                 7 | 8 if !blocks.contains(&Block::Loop) => return Err(Invalid("continue outside loop".into())),
                 2 | 3 => Op::Jump(Jump::Break, cond),
                 7 | 8 => Op::Jump(Jump::Continue, cond),
+                9 | 19 | 20 | 117..=119 if self.stage == ShaderStage::Geometry => {
+                    self.geometry.event(opcode, &mut r)?
+                }
+                9 | 19 | 20 | 117..=119 => return Err(Invalid("geometry event outside geometry shader".into())),
                 13 if self.stage == ShaderStage::Fragment => {
                     self.discards = true;
                     Op::Jump(Jump::Discard, cond)
@@ -340,7 +347,6 @@ impl Program {
                 190 if self.stage == ShaderStage::Compute && flags == 0x1800 => Op::GroupBarrier,
                 190 => return Err(Unsupported(format!("sync scope {flags:#x}"))),
                 123 | 125 => return Err(Unsupported("fine derivatives".into())),
-                70 | 71 | 126..=128 => return Err(Unsupported("comparison sample or extended gather".into())),
                 105 => return Err(Unsupported("indexable temporary arrays".into())),
                 178 | 179 => return Err(Unsupported("UAV append/consume counter".into())),
                 191..=202 => return Err(Unsupported("double precision".into())),
@@ -367,6 +373,8 @@ impl Program {
 
     fn declare(&mut self, op: u32, flags: u32, r: &mut Reader<'_>) -> Result<(), Error> {
         match op {
+            92..=94 | 143 | 206 if self.stage == ShaderStage::Geometry => self.geometry.declare(op, flags, r)?,
+            92..=94 | 143 | 206 => return Err(Invalid("geometry declaration outside geometry shader".into())),
             95..=103 => {
                 let input = op <= 100;
                 let ps = matches!(op, 98..=100);
@@ -374,6 +382,15 @@ impl Program {
                 let a = r.operand()?;
                 let mask = a.mask()?;
                 let Reg::Local(local) = a.reg else { return Err(Invalid("invalid stage register".into())) };
+                let local = if self.stage == ShaderStage::Geometry && input {
+                    let Local::Vertex(n, reg) = local else {
+                        return Err(Invalid("geometry input requires a primitive vertex count".into()));
+                    };
+                    self.geometry.vertices(n)?;
+                    Local::Input(reg)
+                } else {
+                    local
+                };
                 let system = if matches!(op, 96 | 97 | 99 | 100 | 102 | 103) { r.word()? } else { 0 };
                 if self.stage == ShaderStage::Compute {
                     let valid = match local {
@@ -441,7 +458,7 @@ impl Program {
                 let used: u32 = self.shared.values().map(|g| g.bytes).sum();
                 if self.stage != ShaderStage::Compute
                     || bytes == 0
-                    || bytes % 4 != 0
+                    || !bytes.is_multiple_of(4)
                     || bytes > 32768 - used
                     || self.shared.insert(id, Shared { stride, bytes, atomic: false }).is_some()
                 {
@@ -503,6 +520,15 @@ impl Program {
     }
 
     fn local(&mut self, local: Local, mask: u8) -> Result<(), Error> {
+        let local = match (self.stage, local) {
+            (ShaderStage::Geometry, Local::Vertex(i, reg)) if i < self.geometry.info.input_vertices => {
+                Local::Input(reg)
+            }
+            (_, Local::Vertex(..)) | (ShaderStage::Geometry, Local::Input(_)) => {
+                return Err(Invalid(format!("invalid primitive input {local:?}")))
+            }
+            _ => local,
+        };
         if let Local::Temp(i) = local {
             if i >= self.temps.unwrap_or(0) {
                 return Err(Invalid(format!("r{i} outside dcl_temps")));
@@ -575,7 +601,7 @@ impl Program {
 }
 
 fn stride(n: u32) -> Result<u32, Error> {
-    if n == 0 || n % 4 != 0 || n > 2048 {
+    if n == 0 || !n.is_multiple_of(4) || n > 2048 {
         return Err(Invalid(format!("structured stride {n}")));
     }
     Ok(n)

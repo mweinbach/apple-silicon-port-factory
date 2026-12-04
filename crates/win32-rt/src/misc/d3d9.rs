@@ -7,6 +7,7 @@
 //! COM objects backed by `dxgi::adapter`, `d3d12::mtl`, and `macos::display`.
 
 mod device;
+pub(super) mod sm13;
 
 use crate::com::{
     com_add_ref, com_release, guid, name_iid, qi_helper, register_vtable_once, write_null_out,

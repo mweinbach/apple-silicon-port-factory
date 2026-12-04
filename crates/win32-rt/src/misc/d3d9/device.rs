@@ -2,6 +2,8 @@
 //! Direct3D 9 / 9Ex COM device, swapchain, surface, texture, volume, buffer,
 //! shader, vertex declaration, stateblock, and query implementations.
 
+mod native;
+
 use super::*;
 use crate::com::{
     com_add_ref, com_call_add_ref, com_call_release, com_release, qi_helper,
@@ -1123,7 +1125,7 @@ fn decl9_vtbl() -> *const usize {
 struct D3d9Shader {
     device: PDevice9,
     is_pixel: bool,
-    bytecode: Vec<u8>,
+    function: sm13::Function,
 }
 unsafe impl Send for D3d9Shader {}
 unsafe impl Sync for D3d9Shader {}
@@ -1163,18 +1165,7 @@ unsafe extern "win64" fn shader9_get_function(
     if this.is_null() || out_size.is_null() {
         return D3DERR_INVALIDCALL;
     }
-    let bc = &ComObj::inner(this).bytecode;
-    if out_data.is_null() {
-        std::ptr::write_unaligned(out_size, bc.len() as u32);
-        return D3D_OK;
-    }
-    let cap = std::ptr::read_unaligned(out_size) as usize;
-    std::ptr::write_unaligned(out_size, bc.len() as u32);
-    if cap < bc.len() {
-        return D3DERR_MOREDATA;
-    }
-    std::ptr::copy_nonoverlapping(bc.as_ptr(), out_data as *mut u8, bc.len());
-    D3D_OK
+    sm13::get_function(&ComObj::inner(this).function.bytes, out_data, out_size)
 }
 fn shader9_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
@@ -1187,26 +1178,6 @@ fn shader9_vtbl() -> *const usize {
             shader9_get_function as *const () as usize,
         ]
     })
-}
-
-/// Read null-terminated D3D9 shader token stream (ended by `0x0000_FFFF`).
-unsafe fn read_shader_bytecode(func: *const u32) -> Option<Vec<u8>> {
-    if func.is_null() {
-        return None;
-    }
-    let mut words = Vec::new();
-    for i in 0..65536usize {
-        let w = std::ptr::read_unaligned(func.add(i));
-        words.push(w);
-        if w == 0x0000_FFFF {
-            break;
-        }
-    }
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for w in words {
-        bytes.extend_from_slice(&w.to_le_bytes());
-    }
-    Some(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1647,6 +1618,7 @@ struct Device9State {
     depth_stencil: *mut c_void,
     textures: HashMap<u32, *mut c_void>,
     vertex_decl: *mut c_void,
+    use_fvf: bool,
     fvf: u32,
     vs: *mut c_void,
     ps: *mut c_void,
@@ -1700,6 +1672,7 @@ impl Device9State {
             depth_stencil: std::ptr::null_mut(),
             textures: HashMap::new(),
             vertex_decl: std::ptr::null_mut(),
+            use_fvf: false,
             fvf: 0,
             vs: std::ptr::null_mut(),
             ps: std::ptr::null_mut(),
@@ -1775,6 +1748,7 @@ impl Device9State {
 }
 
 pub(super) struct D3d9Device {
+    native: bool,
     d3d9: *mut c_void,
     is_ex: bool,
     creation: D3DDEVICE_CREATION_PARAMETERS,
@@ -1848,6 +1822,7 @@ pub(super) unsafe fn create_device9_obj(
     let dev = ComObj::new(
         device9_vtbl(),
         D3d9Device {
+            native: sm13::enabled(),
             d3d9,
             is_ex,
             creation: D3DDEVICE_CREATION_PARAMETERS {
@@ -2666,6 +2641,13 @@ unsafe extern "win64" fn dev_set_rt(this: PDevice9, idx: u32, surf: *mut c_void)
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if idx == 0 && ComObj::inner(this).native {
+            if let Some(obj) = ComObj::<D3d9Surface>::from_iface(surf, surface9_vtbl()) {
+                let d = obj.inner.desc;
+                st.viewport = sm13::full_viewport(d.width, d.height);
+                st.scissor = RECT { left: 0, top: 0, right: d.width as i32, bottom: d.height as i32 };
+            }
+        }
         std::mem::replace(&mut st.render_targets[idx as usize], surf)
     };
     if !old.is_null() {
@@ -3420,83 +3402,60 @@ crate::win64_bridge!(fn dev_get_npatch_mode_impl(PDevice9) -> f32);
 
 unsafe extern "win64" fn dev_draw_primitive(
     this: PDevice9,
-    _pt: u32,
-    _start: u32,
-    _count: u32,
+    primitive: u32,
+    start: u32,
+    count: u32,
 ) -> HRESULT {
-    if this.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .draw_calls += 1;
-    D3D_OK
+    native::submit(this, sm13::Draw { primitive, count, source: sm13::Source::Bound { start } })
 }
 
 unsafe extern "win64" fn dev_draw_indexed_primitive(
     this: PDevice9,
-    _pt: u32,
-    _base_v: i32,
-    _min_v: u32,
-    _num_v: u32,
-    _start_idx: u32,
-    _prim_count: u32,
+    primitive: u32,
+    base: i32,
+    min: u32,
+    num: u32,
+    start: u32,
+    count: u32,
 ) -> HRESULT {
-    if this.is_null() {
-        return D3DERR_INVALIDCALL;
-    }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .draw_calls += 1;
-    D3D_OK
+    let source = sm13::Source::Indexed { base, min, num, start };
+    native::submit(this, sm13::Draw { primitive, count, source })
 }
 
 unsafe extern "win64" fn dev_draw_primitive_up(
     this: PDevice9,
-    _pt: u32,
-    _prim_count: u32,
+    primitive: u32,
+    count: u32,
     data: *const c_void,
-    _stride: u32,
+    stride: u32,
 ) -> HRESULT {
-    if this.is_null() || data.is_null() {
+    if data.is_null() {
         return D3DERR_INVALIDCALL;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .draw_calls += 1;
-    D3D_OK
+    let source = sm13::Source::Up { data, stride };
+    native::submit(this, sm13::Draw { primitive, count, source })
 }
 
 unsafe extern "win64" fn dev_draw_indexed_primitive_up(
     this: PDevice9,
-    _pt: u32,
-    _min_v: u32,
-    _num_v: u32,
-    _prim_count: u32,
-    idx_data: *const c_void,
-    _idx_fmt: u32,
-    vtx_data: *const c_void,
-    _stride: u32,
+    primitive: u32,
+    min: u32,
+    num: u32,
+    count: u32,
+    indices: *const c_void,
+    format: u32,
+    data: *const c_void,
+    stride: u32,
 ) -> HRESULT {
-    if this.is_null() || idx_data.is_null() || vtx_data.is_null() {
+    if indices.is_null() || data.is_null() {
         return D3DERR_INVALIDCALL;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .draw_calls += 1;
-    D3D_OK
+    let source = sm13::Source::IndexedUp { min, num, indices, format, data, stride };
+    native::submit(this, sm13::Draw { primitive, count, source })
 }
 
 unsafe extern "win64" fn dev_process_vertices(
-    _this: PDevice9,
+    this: PDevice9,
     _src_start: u32,
     _dst_idx: u32,
     _count: u32,
@@ -3504,6 +3463,9 @@ unsafe extern "win64" fn dev_process_vertices(
     _decl: *mut c_void,
     _flags: u32,
 ) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D9 ProcessVertices", "programmable vertex processing into a buffer is unsupported");
+    }
     if dst_vb.is_null() { D3DERR_INVALIDCALL } else { D3D_OK }
 }
 
@@ -3518,11 +3480,22 @@ unsafe extern "win64" fn dev_create_vertex_decl(
     }
     let mut list = Vec::new();
     for i in 0..65usize {
-        let e = std::ptr::read_unaligned(elements.add(i));
+        let e = if ComObj::inner(this).native {
+            let mut bytes = [0u8; std::mem::size_of::<D3DVERTEXELEMENT9>()];
+            if !crate::crash::safe_read(elements.wrapping_add(i) as u64, &mut bytes) {
+                return sm13::fail("D3D9 CreateVertexDeclaration", "unreadable element");
+            }
+            std::ptr::read_unaligned(bytes.as_ptr().cast())
+        } else {
+            std::ptr::read_unaligned(elements.add(i))
+        };
         list.push(e);
         if e.stream == 0xFF && e.elem_type == 17 {
             break;
         }
+    }
+    if ComObj::inner(this).native && !list.last().is_some_and(|e| e.stream == 0xff && e.elem_type == 17) {
+        return sm13::fail("D3D9 CreateVertexDeclaration", "missing D3DDECL_END");
     }
     let obj = ComObj::new(
         decl9_vtbl(),
@@ -3547,6 +3520,7 @@ unsafe extern "win64" fn dev_set_vertex_decl(this: PDevice9, decl: *mut c_void) 
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        st.use_fvf = false;
         std::mem::replace(&mut st.vertex_decl, decl)
     };
     if !old.is_null() {
@@ -3579,11 +3553,9 @@ unsafe extern "win64" fn dev_set_fvf(this: PDevice9, fvf: u32) -> HRESULT {
     if this.is_null() {
         return D3DERR_INVALIDCALL;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .fvf = fvf;
+    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+    st.fvf = fvf;
+    st.use_fvf = true;
     D3D_OK
 }
 
@@ -3609,15 +3581,18 @@ unsafe extern "win64" fn dev_create_vs(
     if this.is_null() || out.is_null() {
         return D3DERR_INVALIDCALL;
     }
-    let Some(bc) = read_shader_bytecode(func) else {
-        return D3DERR_INVALIDCALL;
+    let function = match sm13::Function::read(
+        func, dxil_metal::ShaderStage::Vertex, ComObj::inner(this).native, false,
+    ) {
+        Ok(f) => f,
+        Err(e) => return sm13::fail("D3D9 CreateVertexShader", e),
     };
     let obj = ComObj::new(
         shader9_vtbl(),
         D3d9Shader {
             device: this,
             is_pixel: false,
-            bytecode: bc,
+            function,
         },
     );
     std::ptr::write_unaligned(out, obj as *mut c_void);
@@ -3928,15 +3903,18 @@ unsafe extern "win64" fn dev_create_ps(
     if this.is_null() || out.is_null() {
         return D3DERR_INVALIDCALL;
     }
-    let Some(bc) = read_shader_bytecode(func) else {
-        return D3DERR_INVALIDCALL;
+    let function = match sm13::Function::read(
+        func, dxil_metal::ShaderStage::Fragment, ComObj::inner(this).native, false,
+    ) {
+        Ok(f) => f,
+        Err(e) => return sm13::fail("D3D9 CreatePixelShader", e),
     };
     let obj = ComObj::new(
         shader9_vtbl(),
         D3d9Shader {
             device: this,
             is_pixel: true,
-            bytecode: bc,
+            function,
         },
     );
     std::ptr::write_unaligned(out, obj as *mut c_void);
@@ -4104,11 +4082,14 @@ unsafe extern "win64" fn dev_get_ps_const_b(
 }
 
 unsafe extern "win64" fn dev_draw_patch(
-    _this: PDevice9,
+    this: PDevice9,
     _handle: u32,
     _segs: *const f32,
     _info: *const c_void,
 ) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D9 DrawPatch", "programmable patch tessellation is unsupported");
+    }
     D3D_OK
 }
 

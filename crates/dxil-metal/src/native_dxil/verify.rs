@@ -16,10 +16,19 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let mut plan = Plan::new(&ir.resources, root)?;
+    let visibility = if ir.geometry.is_some() {
+        4
+    } else {
+        ir.mesh.as_ref().map(|m| m.visibility())
+        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0)
+    };
+    let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
     }
+    super::ray_query::verify_queries(ir, &reachable)?;
+    super::guards::verify(ir, &order)?;
+    super::wave::check_layout(ir)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
@@ -38,6 +47,24 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
             }
         }
     }
+    if let Some(g) = &ir.graphics {
+        g.check_stage(ir)?;
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if let Op::Dx {
+            opcode: 59 | 68 | 139,
+            ..
+        } = i.op
+        {
+            let id = i.result.unwrap();
+            plan.load_lanes.insert(id, lanes[id]);
+        }
+    }
+    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
+    plan.memory = super::memory::layout(ir)?;
+    if let Some(m) = &ir.mesh {
+        m.check_flow(ir, &plan.memory)?;
+    }
     Ok(plan)
 }
 
@@ -48,12 +75,28 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         .transpose()?
         .unwrap_or(Ty::Void);
     let a = &i.args;
+    let arity = match &i.op {
+        Op::Binary { .. } | Op::Compare { .. } => 2,
+        Op::Cast(_) | Op::Extract(_) => 1,
+        Op::Select => 3,
+        Op::Phi(pred) => pred.len(),
+        _ => a.len(), // Extension operations check their own signatures.
+    };
+    if a.len() != arity {
+        return Err(invalid("instruction operand count"));
+    }
     if !matches!(i.op, Op::Dx { .. }) {
         for &id in a {
+            // A phi is the only ordinary instruction allowed an undefined
+            // input, subject to the whole-function edge proof in guards.
+            if matches!(i.op, Op::Phi(_)) && ir.undef(id) {
+                continue;
+            }
             ir.defined(id)?;
         }
     }
     match i.op {
+        Op::Memory(ref op) => super::memory::check(ir, i, ty, op)?,
         Op::Compare { predicate, flags } => {
             let t = ir.ty(a[0])?;
             if ty != BOOL || ir.ty(a[1])? != t {
@@ -69,7 +112,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | FLOAT) {
+            if !matches!(ty, BOOL | UINT | FLOAT | Ty::Pointer { .. }) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
@@ -115,15 +158,30 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                 return Err(unsupported(format!("cast {code} from {src:?} to {ty:?}")));
             }
         }
+        Op::Extract(index) if ir.ty(a[0])? == Ty::Mask => {
+            if index >= 4 || ty != UINT {
+                return Err(invalid("wave mask extraction requires a word in 0..4"));
+            }
+        }
         Op::Extract(index) => {
+            if ir.ty(a[0])? == Ty::CompareExchange {
+                return match (index, ty) {
+                    (0, UINT) | (1, BOOL) => Ok(()),
+                    _ => Err(invalid(
+                        "cmpxchg extraction must be i32 field 0 or i1 field 1",
+                    )),
+                };
+            }
             if index >= 4 {
                 return Err(unsupported("resource residency status"));
             }
-            if !matches!(
-                ir.ty(a[0])?,
-                Ty::Resource(_) | Ty::CBuffer(_) | Ty::Dimensions
-            ) {
-                return Err(unsupported("aggregate extraction type"));
+            let expected = match ir.ty(a[0])? {
+                Ty::Resource(s) | Ty::CBuffer(s) => Ty::Scalar(s),
+                Ty::Dimensions => UINT,
+                _ => return Err(unsupported("aggregate extraction type")),
+            };
+            if ty != expected {
+                return Err(invalid("aggregate extraction result type"));
             }
         }
         Op::Dx { opcode, callee } => {
@@ -141,6 +199,17 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
     use Ty::{Handle as H, Void};
     let a = &i.args;
     let signature = |family: &str, ret: Ty, params: &[Ty]| -> Result<()> {
+        if let (Some((want, _)), Some((got, suffix))) = (
+            family.rsplit_once('.'),
+            name.strip_prefix("dx.op.").and_then(|n| n.rsplit_once('.')),
+        ) {
+            if want == got
+                && matches!(suffix, "i8" | "i16" | "i64" | "f16" | "f64")
+                && family != format!("{got}.{suffix}")
+            {
+                return Err(unsupported(format!("intrinsic overload {suffix}")));
+            }
+        }
         if name != format!("dx.op.{family}") || ty != ret || a.len() != params.len() {
             return Err(invalid(format!(
                 "expected dx.op.{family} {params:?} -> {ret:?}"
@@ -170,61 +239,30 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
-        57 => {
-            signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
-            let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;
-            let range = ir.uint(a[1])?;
-            let n = ir
-                .resources
-                .iter()
-                .position(|r| r.class == class && r.id == range)
-                .ok_or_else(|| invalid(format!("unknown {class:?} range {range}")))?;
-            check_index(ir, n, a[2], a[3])?;
-            plan.handles.insert(i.result.unwrap(), n);
+        168..=173 => {
+            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            mesh.check(ir, i, op, name, signature)?;
         }
-        217 => {
-            signature("createHandleFromBinding", H, &[Ty::Binding, UINT, BOOL])?;
-            let [lo, hi, space, class] = fields(ir, a[0], [UINT, UINT, UINT, BYTE])?;
-            let class = Class::from_raw(class).ok_or_else(|| invalid("resource class"))?;
-            if lo != hi {
-                return Err(unsupported("descriptor array binding"));
+        op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
+        97..=100 | 108 if ir.geometry.is_some() => {
+            super::geometry::check(ir, i, op, signature)?;
+        }
+        op if super::graphics::handles(op) && ir.graphics.is_some() => {
+            if ir.geometry.is_some() && !matches!(op, 4 | 5) {
+                return Err(unsupported("non-geometry graphics intrinsic"));
             }
-            let n = ir
-                .resources
-                .iter()
-                .position(|r| r.class == class && r.space == space && r.register == lo)
-                .ok_or_else(|| invalid(format!("unknown binding {class:?} {lo} space {space}")))?;
-            check_index(ir, n, a[1], a[2])?;
-            plan.unannotated.insert(i.result.unwrap(), n);
+            super::graphics::check(ir, i, op, plan, signature)?;
         }
-        216 => {
-            signature("annotateHandle", H, &[H, Ty::Properties])?;
-            let n = *plan
-                .unannotated
-                .get(&a[0])
-                .ok_or_else(|| invalid("annotation without a binding handle"))?;
-            let r = &ir.resources[n];
-            let [basic, detail] = fields(ir, a[1], [UINT, UINT])?;
-            // Bits 8..11 describe an optional stronger alignment. All loads
-            // use individual dwords. Never infer counter/coherence semantics.
-            let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
-            let matches = match r.kind {
-                Kind::Texture2d { component } | Kind::TypedBuffer { component } => {
-                    detail & 255 == component && (1..=4).contains(&(detail >> 8))
-                }
-                Kind::ConstantBuffer { bytes } => detail == bytes,
-                Kind::Structured { stride } => detail == stride,
-                Kind::AccelerationStructure => basic == expected && detail == 0,
-                Kind::Sampler | Kind::Raw => detail == 0,
-            };
-            if basic & !0xf00 != expected || !matches {
-                return Err(invalid(format!(
-                    "annotation ({basic:#x}, {detail:#x}) disagrees with {r:?}"
-                )));
-            }
-            plan.handles.insert(i.result.unwrap(), n);
+        80 | 244..=246 if ir.graphics.is_some() => {
+            return Err(unsupported("barrier in vertex or pixel stage"));
         }
+        78 | 79 => super::memory::atomic::verify(ir, plan, i, op, ty, signature)?,
+        80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
+        57 | 216..=218 => super::arrays::verify(ir, i, plan, op, signature)?,
         93..=96 => {
+            if ir.graphics.is_some() {
+                return Err(invalid("compute invocation ID in a graphics shader"));
+            }
             let family = [
                 "threadId.i32",
                 "groupId.i32",
@@ -244,7 +282,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 &[H, UINT],
             )?;
             let n = handle(plan, a[0])?;
-            if ir.resources[n].class != Class::Cbv {
+            if plan.access[n].class != Class::Cbv {
                 return Err(invalid("expected CBV"));
             }
             ir.defined(a[1])?;
@@ -281,7 +319,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 &params,
             )?;
             let n = handle(plan, a[0])?;
-            let r = &ir.resources[n];
+            let r = &plan.access[n];
             if !load && r.class != Class::Uav {
                 return Err(invalid("store through non-UAV"));
             }
@@ -320,38 +358,14 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 | 66 | 67 | 72 => return super::texture::verify(ir, plan, i, op, signature),
-        _ => return Err(unsupported("DXIL intrinsic")),
-    }
-    Ok(())
-}
-
-fn fields<const N: usize>(ir: &Shader, id: Id, types: [Ty; N]) -> Result<[u32; N]> {
-    let mut out = [0; N];
-    match &ir.value(id)?.data {
-        Data::Zero => {}
-        Data::Aggregate(fields) if fields.len() == N => {
-            for (i, &field) in fields.iter().enumerate() {
-                if ir.ty(field)? != types[i] {
-                    return Err(invalid("binding constant field type"));
-                }
-                out[i] = ir.uint(field)?;
-            }
+        62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
+        op if super::ray_query::is_opcode(op) => {
+            return super::ray_query::verify(ir, plan, i, op, signature)
         }
-        _ => return Err(invalid("expected constant binding aggregate")),
-    }
-    Ok(out)
-}
-
-fn check_index(ir: &Shader, n: usize, index: Id, nonuniform: Id) -> Result<()> {
-    if ir.uint(nonuniform)? != 0 {
-        return Err(unsupported("nonuniform descriptor index"));
-    }
-    if matches!(ir.value(index)?.data, Data::Result) {
-        return Err(unsupported("dynamic descriptor index"));
-    }
-    if ir.uint(index)? != ir.resources[n].register {
-        return Err(invalid("descriptor index outside declared range"));
+        _ if name.starts_with("dx.op.rayQuery_") || name.starts_with("dx.op.allocateRayQuery") => {
+            return Err(unsupported("RayQuery operation outside the DXR 1.1 inline set"))
+        }
+        _ => return Err(unsupported("DXIL intrinsic")),
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ pub(crate) fn prepare_bundled_utilities(archive_only: bool) -> anyhow::Result<us
         if let Some(dir) = export {
             port_factory::steam_library::compile_utility_library(
                 &dir,
-                &clear::source(),
+                &clear::bundled_source(),
                 pso_cache::rtz_fp_conversion_enabled(),
             )?;
         }

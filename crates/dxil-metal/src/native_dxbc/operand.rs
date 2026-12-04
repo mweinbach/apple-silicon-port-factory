@@ -8,7 +8,10 @@ use crate::DescriptorRangeType as Class;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Local {
     Temp(u32),
+    /// Internal temporary for repeated static CB reads in one arithmetic run.
+    ConstantValue(u32, u32),
     Input(u32),
+    Vertex(u32, u32),
     Output(u32),
     Depth,
     Dispatch,
@@ -21,7 +24,9 @@ impl Local {
     pub fn name(self) -> String {
         match self {
             Self::Temp(i) => format!("r{i}"),
+            Self::ConstantValue(slot, vector) => format!("pf_b{slot}_v{vector}"),
             Self::Input(i) => format!("v{i}"),
+            Self::Vertex(v, i) => format!("v{i}[{v}]"),
             Self::Output(i) => format!("o{i}"),
             Self::Depth => "depth_out".into(),
             Self::Dispatch => "dispatch_id".into(),
@@ -46,6 +51,7 @@ pub(super) enum Reg {
     ImmediateBuffer(Index),
     Handle(Key),
     Shared(u32),
+    Stream(u32),
     Null,
 }
 
@@ -159,7 +165,8 @@ impl Reader<'_> {
         let kind = (token >> 12) & 0xff;
         let dimensions = (token >> 20) & 3;
         let expected = match kind {
-            0..=2 | 6 | 7 | 9 | 30 | 31 => 1,
+            1 if dimensions == 2 => 2,
+            0..=2 | 6 | 7 | 9 | 16 | 30 | 31 => 1,
             8 => 2,
             4 | 12 | 13 | 32..=34 | 36 => 0,
             _ => return Err(Unsupported(format!("operand register file {kind}"))),
@@ -167,9 +174,15 @@ impl Reader<'_> {
         if dimensions != expected {
             return Err(Invalid(format!("register file {kind} expects {expected} indices, found {dimensions}")));
         }
+        if (token & 0x7fff_ffff) >> (22 + 3 * dimensions) != 0 {
+            return Err(Invalid("reserved index bits".into()));
+        }
         let mut indices = [Index::default(); 2];
         for i in 0..dimensions {
             let repr = (token >> (22 + 3 * i)) & 7;
+            if repr > 4 {
+                return Err(Invalid(format!("reserved index encoding {repr}")));
+            }
             if !matches!(repr, 0 | 2 | 3) {
                 return Err(Unsupported(format!("index encoding {repr}")));
             }
@@ -182,8 +195,8 @@ impl Reader<'_> {
                 }
                 let rel = self.decode(true)?;
                 rel.plain()?;
-                let Reg::Local(reg) = rel.reg else {
-                    return Err(Unsupported("non-register relative index".into()));
+                let Reg::Local(reg @ Local::Temp(_)) = rel.reg else {
+                    return Err(Invalid("relative index must use a temporary register".into()));
                 };
                 let lanes = rel.lanes()?;
                 if lanes != [lanes[0]; 4] {
@@ -196,6 +209,7 @@ impl Reader<'_> {
         let slot = indices[0].base;
         let reg = match kind {
             0 => Reg::Local(Local::Temp(slot)),
+            1 if dimensions == 2 => Reg::Local(Local::Vertex(slot, indices[1].base)),
             1 => Reg::Local(Local::Input(slot)),
             2 => Reg::Local(Local::Output(slot)),
             4 => Reg::Literal(match select {
@@ -209,6 +223,7 @@ impl Reader<'_> {
             9 => Reg::ImmediateBuffer(indices[0]),
             12 => Reg::Local(Local::Depth),
             13 => Reg::Null,
+            16 => Reg::Stream(slot),
             30 => Reg::Handle((Class::Uav, slot)),
             31 => Reg::Shared(slot),
             32 => Reg::Local(Local::Dispatch),

@@ -1,0 +1,308 @@
+use super::*;
+use ir::{Data, Op};
+
+pub(super) const WAVES: &[u8] = include_bytes!("../fixtures/waves.dxil");
+
+pub(super) fn wave_root() -> std::sync::Arc<RootSignature> {
+    root(
+        [RootDescriptorKind::Srv, RootDescriptorKind::Uav]
+            .into_iter()
+            .map(|kind| {
+                Param::Descriptor(
+                    kind,
+                    RootDescriptor {
+                        shader_register: 0,
+                        register_space: 0,
+                        flags: 0,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn original_waves_and_pipeline_width() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(WAVES, Some(&rs), &opts);
+    let t = crate::translate_native(&req).unwrap();
+    assert_eq!(t.producer, crate::ShaderProducer::NativeDxil);
+    assert!(t.msl.contains("[[thread_index_in_simdgroup]]"));
+    assert!(t.msl.contains("[[threads_per_simdgroup]]"));
+    assert!(t.msl.contains("simd_ballot"));
+    assert!(!t.msl.contains("block_id"));
+    let width = ComputeWaveRequirement::from_dxil(WAVES).unwrap();
+    width.check(32).unwrap();
+    for w in [0, 16, 64, 128] {
+        assert!(width.check(w).unwrap_err().is_unsupported());
+    }
+    ComputeWaveRequirement::from_dxil(CONTROL)
+        .unwrap()
+        .check(16)
+        .unwrap();
+}
+
+#[test]
+fn metadata_disagreement_is_invalid() {
+    let opts = CompileOptions::default();
+    let rs = wave_root();
+    for (tag, offset, value, why) in [
+        (dxbc::FOURCC_PSV0, 20, 16u32, "WaveSize disagree"),
+        (dxbc::FOURCC_SFI0, 0, 0u32, "omits WaveOps"),
+    ] {
+        let mut bytes = WAVES.to_vec();
+        let part = dxbc::Container::parse(&bytes).unwrap().part(tag).unwrap();
+        let at = part.as_ptr() as usize - bytes.as_ptr() as usize + offset;
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        let e = translate(&CompileRequest::new(&bytes, Some(&rs), &opts)).unwrap_err();
+        assert!(!e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[test]
+fn verifier_checks_wave_signature_immediates_undef_and_mask_type() {
+    let rs = wave_root();
+    for change in 0..4 {
+        let mut ir = imported(WAVES);
+        let i = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| matches!(i.op, Op::Dx { opcode: 119, .. }))
+            .unwrap();
+        let Op::Dx { callee, .. } = i.op else {
+            unreachable!()
+        };
+        let why = match change {
+            0 => {
+                ir.values[callee].data = Data::Function("dx.op.waveActiveOp.f32".into());
+                "expected dx.op.waveActiveOp"
+            }
+            1 => {
+                // The original i8 is shared with a resource binding constant.
+                i.args[2] = ir.values.len();
+                ir.values.push(ir::Value {
+                    ty: ir::BYTE,
+                    data: Data::Bits(2),
+                });
+                "wave signedness"
+            }
+            2 => {
+                i.args[0] = ir
+                    .values
+                    .iter()
+                    .position(|v| v.ty == ir::UINT && matches!(v.data, Data::Undef))
+                    .unwrap();
+                "live undef"
+            }
+            _ => {
+                let ballot = ir
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.code)
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 116, .. }))
+                    .unwrap();
+                ir.values[ballot.result.unwrap()].ty = ir::Ty::Dimensions;
+                "expected dx.op.waveActiveBallot"
+            }
+        };
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("bad wave accepted")
+            .to_string();
+        assert!(
+            e.contains(why) && e.contains("block ") && e.contains("opcode "),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn selector_cannot_split_or_rejoin_a_wave() {
+    let rs = wave_root();
+    let mut ir = imported(WAVES);
+    // Put the final ballot inside a cycle with two entry edges. A plain
+    // switch can be structured and is not evidence of lost convergence.
+    let a = ir.blocks.len();
+    let b = a + 1;
+    let cond = ir
+        .values
+        .iter()
+        .position(|v| v.ty == ir::BOOL && matches!(v.data, Data::Bits(_) | Data::Zero))
+        .unwrap();
+    let tail = ir.blocks.last_mut().unwrap();
+    let ballot = tail
+        .code
+        .iter()
+        .rposition(|i| matches!(i.op, Op::Dx { opcode: 116, .. }))
+        .unwrap();
+    let code = tail.code.split_off(ballot);
+    tail.exit = ir::Exit::Branch {
+        cond,
+        yes: a,
+        no: b,
+    };
+    ir.blocks.push(ir::Block {
+        code: vec![],
+        exit: ir::Exit::Jump(b),
+    });
+    ir.blocks.push(ir::Block {
+        code,
+        exit: ir::Exit::Branch {
+            cond,
+            yes: a,
+            no: b + 1,
+        },
+    });
+    ir.blocks.push(ir::Block::default());
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let e = emit::source(&ir, &plan, "selector").unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("structured control flow"),
+        "{e}"
+    );
+}
+
+pub(super) const SPATIAL: &[u8] = include_bytes!("../fixtures/spatial.dxil");
+pub(super) const LINEAR: &[u8] = include_bytes!("../fixtures/linear.dxil");
+pub(super) const PARTIAL: &[u8] = include_bytes!("../fixtures/partial.dxil");
+pub(super) const PARTITIONS: &[u8] = include_bytes!("../fixtures/partitions.dxil");
+
+#[test]
+fn original_quads_partitions_and_width_without_calls() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for (bytes, marker) in [
+        (SPATIAL, "pf_simd"),
+        (LINEAR, "pf_simd"),
+        (PARTIAL, "quad_shuffle"),
+        (PARTITIONS, "simd_broadcast("),
+    ] {
+        let t = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap();
+        assert!(t.msl.contains(marker));
+        let req = ComputeWaveRequirement::from_dxil(bytes).unwrap();
+        req.check(32).unwrap();
+        assert!(req.check(64).is_err());
+    }
+    let wide = include_bytes!("../fixtures/wide.dxil");
+    let e = translate(&CompileRequest::new(wide, Some(&rs), &opts)).unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("64..=64 excludes"),
+        "{e}"
+    );
+}
+
+#[test]
+fn decline_unproven_quad_layouts() {
+    let rs = wave_root();
+    for (shape, why) in [
+        ([3, 8, 1], "quad layout"),
+        ([4, 2, 1], "complete SIMD groups"),
+    ] {
+        let mut ir = imported(SPATIAL);
+        ir.threads = shape;
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("bad layout accepted");
+        assert!(e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[test]
+fn check_quad_and_partition_immediates() {
+    let rs = wave_root();
+    for (bytes, op, arg, why) in [
+        (SPATIAL, 122, 1, "quad lane"),
+        (SPATIAL, 123, 1, "quad direction"),
+        (SPATIAL, 222, 1, "quad vote kind"),
+        (PARTITIONS, 166, 5, "multi-prefix kind"),
+        (PARTITIONS, 166, 6, "multi-prefix signedness"),
+    ] {
+        let mut ir = imported(bytes);
+        let i = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find(|i| matches!(i.op, Op::Dx { opcode, .. } if opcode == op))
+            .unwrap();
+        let ty = ir.values[i.args[arg]].ty;
+        i.args[arg] = ir.values.len();
+        ir.values.push(ir::Value {
+            ty,
+            data: Data::Bits(9),
+        });
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("bad operand accepted");
+        assert!(!e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[test]
+fn pixel_waves_and_helper_contracts() {
+    let opts = CompileOptions::default();
+    let pixel = include_bytes!("../fixtures/pixel_waves.dxil");
+    let t = translate(&CompileRequest::new(pixel, None, &opts)).unwrap();
+    assert!(t.msl.contains("if (!simd_is_helper_thread())"));
+    assert!(t.msl.contains("quad_shuffle"));
+    let helper = include_bytes!("../fixtures/helper.dxil");
+    let t = translate(&CompileRequest::new(helper, None, &opts)).unwrap();
+    assert!(t.msl.contains("simd_is_helper_thread()"));
+    let include = include_bytes!("../fixtures/include_helpers.dxil");
+    let e = translate(&CompileRequest::new(include, None, &opts)).unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("WaveOpsIncludeHelperLanes"),
+        "{e}"
+    );
+}
+
+#[test]
+fn decline_unproven_float_equality_and_vertex_waves() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for (bytes, why) in [
+        (
+            &include_bytes!("../fixtures/equal.dxil")[..],
+            "floating wave equality",
+        ),
+        (
+            include_bytes!("../fixtures/match.dxil"),
+            "floating WaveMatch",
+        ),
+        (
+            include_bytes!("../fixtures/vertex_wave.dxil"),
+            "wave semantics for Vertex",
+        ),
+    ] {
+        let e = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap_err();
+        assert!(e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
+fn compile_waves_for_both_platforms() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for dxil in [
+            WAVES,
+            SPATIAL,
+            LINEAR,
+            PARTIAL,
+            PARTITIONS,
+            include_bytes!("../fixtures/pixel_waves.dxil"),
+            include_bytes!("../fixtures/helper.dxil"),
+        ] {
+            let t = translate(&CompileRequest::new(dxil, Some(&rs), &opts)).unwrap();
+            let lib = tools
+                .compile(&t.msl)
+                .unwrap_or_else(|e| panic!("{target:?} {}: {e}", t.source_entry));
+            assert!(lib.starts_with(b"MTLB"));
+        }
+    }
+}

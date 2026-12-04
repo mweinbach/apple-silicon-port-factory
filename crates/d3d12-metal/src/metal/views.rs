@@ -2,9 +2,10 @@
 //! 24-byte `IRDescriptorTableEntry`s (`dxil_metal::runtime`).
 //!
 //! Texture views and samplers produce Metal `MTLResourceID`s that go into the
-//! entry; non-identity texture and typed-buffer views are allocated from the
-//! Metal 4 [`super::view_pool`] (cached on their resource, recycled after GPU
-//! completion), while samplers live in a process-wide table.
+//! entry. Native views use the Metal 4 [`super::view_pool`]. Software typed
+//! buffers carry an exact byte range and a format tag instead of a texture ID.
+//! See `docs/design/TYPED_BUFFER_VIEWS.md` for the Direct3D format rules,
+//! GPU fixtures and reference limitations.
 
 use super::resource::{
     is_texture_buffer_format_supported, Resource, MAX_TEXTURE_BUFFER_WIDTH, SWIZZLE_IDENTITY,
@@ -14,7 +15,7 @@ use dxil_metal::runtime::{buffer_metadata_sw, BufferView, DescriptorTableEntry, 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -171,6 +172,7 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
     sd.setLodMaxClamp(if d.max_lod.is_finite() { d.max_lod.max(d.min_lod.max(0.0)) } else { f32::MAX });
     sd.setSupportArgumentBuffers(true);
     let s = dev.dev.newSamplerStateWithDescriptor(&sd).ok_or_else(|| format!("newSamplerState({d:?})"))?;
+    super::native::note_sampler(d, &s);
     m.insert(key, s.clone());
     Ok(s)
 }
@@ -240,57 +242,6 @@ fn texture_entry(id: Option<u64>, min_lod: f32) -> Result<Entry, String> {
     Ok(DescriptorTableEntry::texture(id, min_lod, 0).to_bytes())
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
-/// Align a typed texture-buffer start byte offset (`first * bpe`) down to a byte offset
-/// that satisfies BOTH Metal's `minimumTextureBufferAlignmentForPixelFormat` (`align`) AND
-/// whole-texel alignment (`(off - aligned) % bpe == 0`), so 12-byte `RGB32*` views never
-/// start mid-texel when `align` does not divide `bpe` (e.g. `align=16, bpe=12 -> lcm=48`).
-fn align_typed_buffer_offset(first: u64, bpe: u64, align: u64) -> Result<(u64, u64), String> {
-    let bpe = bpe.max(1);
-    let align = align.max(1);
-    let step = (align / gcd_u64(align, bpe))
-        .checked_mul(bpe)
-        .ok_or_else(|| format!("typed buffer alignment overflow (align={align}, bpe={bpe})"))?;
-    let off = first
-        .checked_mul(bpe)
-        .ok_or_else(|| format!("typed buffer offset overflow (first={first}, bpe={bpe})"))?;
-    let aligned = (off / step) * step;
-    let el_off = (off - aligned) / bpe;
-    debug_assert_eq!(aligned + el_off * bpe, off);
-    if el_off > 255 {
-        return Err(format!("typed buffer view element offset {el_off} > 255"));
-    }
-    Ok((aligned, el_off))
-}
-
-/// Planned byte offset and Metal texture-buffer geometry for a D3D12 typed buffer view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TypedBufferViewPlan {
-    aligned_offset: u64,
-    element_offset: u32,
-    width: u64,
-    bytes_per_row: u64,
-    metadata_size: u64,
-    clamped_to_buffer: bool,
-    clamped_to_max_width: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TypedBufferPlan {
-    /// Zero elements lie inside the backing buffer (`NumElements == 0` or `FirstElement` past end):
-    /// encode a null descriptor (D3D12 OOB reads return 0, writes are discarded).
-    Empty,
-    View(TypedBufferViewPlan),
-}
-
 /// Compute a validated raw or structured buffer view `(byte_offset, metadata_size)` inside
 /// `buf_len`, or `None` when the view is empty / starts past the end of the buffer.
 fn plan_raw_or_structured_buffer_view(buf_len: u64, elem: u64, first: u64, num: u32) -> Option<(u64, u64)> {
@@ -312,99 +263,52 @@ fn plan_raw_or_structured_buffer_view(buf_len: u64, elem: u64, first: u64, num: 
     Some((off, size.min(u32::MAX as u64)))
 }
 
-/// Plan a Metal `MTLTextureTypeTextureBuffer` backing a D3D12 typed buffer SRV/UAV.
-///
-/// Enforces every Metal hardware and debug-layer constraint:
-/// - `aligned_offset` is a multiple of `lcm(align, bpe)` with `element_offset <= 255`
-/// - `1 <= width <= max_width` (clamped if the D3D12 view exceeds Metal's `maxTextureBufferWidth`)
-/// - `aligned_offset + width * bpe <= buf_len` (clamped if `FirstElement + NumElements` overhangs)
-/// - `num == 0` or starting past the buffer end yields `TypedBufferPlan::Empty` (null descriptor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypedBufferPlan {
+    Empty,
+    Native { format: MTLPixelFormat, offset: u64, elements: u64, metadata_size: u64 },
+    Software { offset: u64, size: u32 },
+}
+
+/// Both representations see the same complete texels. Rounding down would
+/// expose a prefix. MSC 4.0.1 uses the texture origin and width directly
+/// for typed loads, stores and GetDimensions, even with an element bias in the
+/// descriptor. Only structured counters still use that bias.
 fn plan_typed_buffer_view(
     buf_len: u64,
     bpe: u64,
-    align: u64,
     first: u64,
     num: u32,
-    max_width: u64,
+    native: Option<(MTLPixelFormat, u64)>,
 ) -> Result<TypedBufferPlan, String> {
-    if bpe == 0 || max_width == 0 {
-        return Err(format!("invalid typed buffer geometry (bpe={bpe}, max_width={max_width})"));
+    if bpe == 0 {
+        return Err("zero-sized typed buffer element".into());
     }
-    if num == 0 {
-        return Ok(TypedBufferPlan::Empty);
-    }
-    let Some(start_byte) = first.checked_mul(bpe) else {
+    let Some(offset) = first.checked_mul(bpe) else {
         return Ok(TypedBufferPlan::Empty);
     };
-    if start_byte >= buf_len {
+    let elements = u64::from(num).min(buf_len.saturating_sub(offset) / bpe);
+    if elements == 0 {
         return Ok(TypedBufferPlan::Empty);
     }
-    let (aligned_offset, el_off) = align_typed_buffer_offset(first, bpe, align)?;
-    let avail_elements = (buf_len - aligned_offset) / bpe;
-    if avail_elements <= el_off {
-        return Ok(TypedBufferPlan::Empty);
+    let bytes = elements * bpe;
+    if let Some((format, alignment)) = native {
+        if elements <= MAX_TEXTURE_BUFFER_WIDTH && offset.is_multiple_of(alignment.max(1)) {
+            // The native texture width remains exact at 2^28 RGBA32 elements
+            // (4 GiB), even though MSC's auxiliary byte count saturates.
+            return Ok(TypedBufferPlan::Native { format, offset, elements, metadata_size: bytes.min(u32::MAX as u64) });
+        }
     }
-    let requested = (num as u64).saturating_add(el_off);
-    let in_bounds = requested.min(avail_elements);
-    let clamped_to_buffer = in_bounds < requested;
-    let width = in_bounds.min(max_width);
-    let clamped_to_max_width = width < in_bounds;
-    if width <= el_off {
-        return Err(format!(
-            "typed buffer view element offset {el_off} exceeds hardware maxTextureBufferWidth {max_width}"
-        ));
-    }
-    let bytes_per_row = width
-        .checked_mul(bpe)
-        .ok_or_else(|| format!("typed buffer bytesPerRow overflow ({width} * {bpe})"))?;
-    Ok(TypedBufferPlan::View(TypedBufferViewPlan {
-        aligned_offset,
-        element_offset: el_off as u32,
-        width,
-        bytes_per_row,
-        metadata_size: bytes_per_row.min(u32::MAX as u64),
-        clamped_to_buffer,
-        clamped_to_max_width,
-    }))
-}
-
-/// Deduplicated warning helper so oversized typed-buffer SRVs/UAVs are logged honestly once
-/// per distinct `(dxgi, writable, first, num, buf_len)` without spamming per-frame rebuilds.
-fn warn_clamped_typed_buffer_once(
-    dxgi: u32,
-    writable: bool,
-    first: u64,
-    num: u32,
-    buf_len: u64,
-    plan: &TypedBufferViewPlan,
-) {
-    static SEEN: OnceLock<Mutex<HashSet<(u32, bool, u64, u32, u64)>>> = OnceLock::new();
-    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut g = set.lock().unwrap();
-    if g.len() < 256 && g.insert((dxgi, writable, first, num, buf_len)) {
-        let kind = if writable { "UAV" } else { "SRV" };
-        let visible = plan.width - plan.element_offset as u64;
-        log::warn!(
-            target: "d3d",
-            "typed buffer {kind} ({}) requests {} elements (first={}, num={}, el_off={}, buf={} B) exceeding Metal maxTextureBufferWidth ({}); clamping to {} elements ({} visible, {} B); accesses at index >= {} will read 0 / drop writes",
-            format::name(dxgi),
-            num as u64 + plan.element_offset as u64,
-            first,
-            num,
-            plan.element_offset,
-            buf_len,
-            MAX_TEXTURE_BUFFER_WIDTH,
-            plan.width,
-            visible,
-            plan.bytes_per_row,
-            visible,
-        );
-    }
+    // The software helper derives both bounds and GetDimensions from this
+    // field. Saturation would silently lose the last complete elements.
+    let size = u32::try_from(bytes)
+        .map_err(|_| format!("{bytes} bytes exceed the software typed buffer's 32-bit byte count"))?;
+    Ok(TypedBufferPlan::Software { offset, size })
 }
 
 /// Buffer SRV/UAV (`D3D12_BUFFER_SRV`/`_UAV`): raw (flag 1), structured
-/// (stride) or typed (format, via a texture-buffer view). When `counter` is
-/// supplied on a writable raw/structured buffer UAV, its `R32Uint` texture-buffer
+/// (stride) or typed (format, native or software). When `counter` is
+/// supplied on a structured buffer UAV, its `R32Uint` texture-buffer
 /// view is attached in `texture_buffer_view_id` (matching `IRRuntimeCreateAppendBufferView`)
 /// so append/consume and `IncrementCounter`/`DecrementCounter` instructions hit the GPU counter.
 #[allow(clippy::too_many_arguments)]
@@ -425,6 +329,15 @@ fn buffer_entry(
     let raw = flags & 1 != 0;
     let base = r.gpu_va;
     let len = r.desc.Width.min(b.length() as u64);
+    if flags & !1 != 0 {
+        return Err(format!("unsupported buffer view flags {flags:#x}"));
+    }
+    if raw && dxgi != 39 {
+        return Err("raw buffer views require R32_TYPELESS".into());
+    }
+    if !raw && stride != 0 && dxgi != 0 {
+        return Err("structured buffer views require UNKNOWN format".into());
+    }
     if raw && stride != 0 {
         return Err(format!("raw buffer view cannot have non-zero StructureByteStride ({stride})"));
     }
@@ -463,7 +376,13 @@ fn buffer_entry(
             cr.register_ptr();
             let dev = super::device().ok_or("no device")?;
             let align = dev.dev.minimumTextureBufferAlignmentForPixelFormat(MTLPixelFormat::R32Uint).max(16) as u64;
-            let (aligned, el_off) = align_typed_buffer_offset(coff / 4, 4, align)?;
+            // The counter ABI explicitly indexes an R32Uint texture with an
+            // eight-bit element bias. Ordinary typed loads have no such step.
+            let aligned = (coff / align) * align;
+            let el_off = (coff - aligned) / 4;
+            if !aligned.is_multiple_of(4) || el_off > u64::from(u8::MAX) {
+                return Err(format!("cannot encode UAV counter offset {coff} with alignment {align}"));
+            }
             let tv_id = cr
                 .buffer_texture_view_id(MTLPixelFormat::R32Uint, aligned, 1 + el_off, true)
                 .ok_or("UAV counter texture buffer view creation failed")?;
@@ -476,119 +395,84 @@ fn buffer_entry(
             };
             return Ok(DescriptorTableEntry::buffer_view(&v).to_bytes());
         }
-        return Ok(DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false)).to_bytes());
+        let entry = DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false));
+        super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
+        return Ok(entry.to_bytes());
     }
+    // Check the guest contract first. A Metal texture format or a software
+    // conversion routine alone says nothing about legal Direct3D buffer views.
+    use format::support1::{BUFFER, SHADER_LOAD, TYPED_UNORDERED_ACCESS_VIEW};
+    let kind = if writable { "UAV" } else { "SRV" };
+    let required = BUFFER | if writable { TYPED_UNORDERED_ACCESS_VIEW } else { SHADER_LOAD };
     let fi = format::info(dxgi);
-    if matches!(fi.num, format::Num::Typeless | format::Num::Video)
-        || fi.is_bc()
-        || fi.is_depth_stencil()
-        || fi.block_w != 1
-        || fi.block_h != 1
-    {
-        return Err(format!("typed buffer view with unsupported format {}", format::name(dxgi)));
+    if format::support(dxgi).0 & required != required {
+        return Err(format!("unsupported typed buffer {kind} format {} ({dxgi})", fi.name));
+    }
+    // Keep the existing zero-as-identity convention for legacy descriptors.
+    let mapping = if mapping == 0 { DEFAULT_MAPPING } else { mapping };
+    if mapping & !0x1fff != 0 || (0..4).any(|c| ((mapping >> (3 * c)) & 7) > 5) {
+        return Err(format!("invalid typed buffer SRV component mapping {mapping:#x}"));
     }
     let dev = super::device().ok_or("no device")?;
-    let eff_mapping = if mapping == 0 { DEFAULT_MAPPING } else { mapping };
-    let encode_sw_typed = |sw_fmt: SwTypedFormat, sw_bpe: u64, reason: &str| -> Result<Entry, String> {
-        let Some((off, size)) = plan_raw_or_structured_buffer_view(len, sw_bpe, first, num) else {
-            return Ok(DescriptorTableEntry::NULL.to_bytes());
-        };
-        const DEFAULT_SWZ_12: u32 = DEFAULT_MAPPING & 0xfff;
-        let swz_12 = if writable { DEFAULT_SWZ_12 } else { eff_mapping & 0xfff };
-        note_sw_typed_view(sw_fmt, writable, swz_12 != DEFAULT_SWZ_12);
-        r.note_view_kind(super::resource::HK_TYPED_BUF);
-        log::debug!(
-            target: "d3d",
-            "typed buffer {} ({}) first={} num={} buf={} B using software raw-buffer fallback ({reason})",
-            if writable { "UAV" } else { "SRV" },
-            format::name(dxgi),
-            first,
-            num,
-            len,
-        );
-        let e = DescriptorTableEntry {
-            gpu_va: base + off,
-            texture_view_id: 0,
-            metadata: buffer_metadata_sw(size, sw_fmt, swz_12),
-        };
-        Ok(e.to_bytes())
+    // Metal 4.1 adds read-only RGB32 buffer formats on Apple10 and later.
+    let fmt = match dxgi {
+        6 => MTLPixelFormat(122), // RGB32Float
+        7 => MTLPixelFormat(120), // RGB32Uint
+        8 => MTLPixelFormat(121), // RGB32Sint
+        _ => fi.mtl,
     };
-    // Metal 4.1 (`macOS 27` / `iOS 27`, Apple10+): read-only 3-channel RGB32 texture buffers
-    // (`MTLPixelFormatRGB32{Uint=120, Sint=121, Float=122}`) support D3D12/D3D11 typed
-    // `Buffer<float3>` / `Buffer<uint3>` / `Buffer<int3>` SRVs natively. On Apple7–9 (or
-    // writable RGB32 UAVs, or oversized > 2^28 element views), fall back cleanly to the
-    // `dxil_metal::air_tbuf` software raw-buffer path via `IRDescriptorTableEntry.metadata`.
-    let native_fmt_bpe = if fi.mtl != MTLPixelFormat::Invalid && fi.bytes != 0 {
-        let f = fi.mtl;
-        is_texture_buffer_format_supported(dev, f, writable).then_some((f, fi.bytes as u64))
-    } else if !writable && dev.supports_rgb32_texture_buffer() {
-        match dxgi {
-            6 => Some((MTLPixelFormat(122), 12u64)), // DXGI_FORMAT_R32G32B32_FLOAT -> MTLPixelFormatRGB32Float
-            7 => Some((MTLPixelFormat(120), 12u64)), // DXGI_FORMAT_R32G32B32_UINT  -> MTLPixelFormatRGB32Uint
-            8 => Some((MTLPixelFormat(121), 12u64)), // DXGI_FORMAT_R32G32B32_SINT  -> MTLPixelFormatRGB32Sint
-            _ => None,
+    let native = is_texture_buffer_format_supported(dev, fmt, writable)
+        .then(|| (fmt, dev.dev.minimumTextureBufferAlignmentForPixelFormat(fmt) as u64));
+    let plan = plan_typed_buffer_view(len, fi.bytes as u64, first, num, native)
+        .map_err(|e| format!("typed buffer {kind} {} first={first} num={num}: {e}", fi.name))?;
+    if log::log_enabled!(target: "d3d", log::Level::Debug) && num != 0 {
+        let available = (len / u64::from(fi.bytes)).saturating_sub(first);
+        if u64::from(num) > available {
+            log::debug!(
+                target: "d3d",
+                "typed buffer {kind} {} first={first} num={num} exceeds {len} bytes, using {available} whole elements",
+                fi.name,
+            );
         }
-    } else {
-        None
-    };
-    let Some((mtl_fmt, bpe)) = native_fmt_bpe else {
-        if let Some((sw_fmt, sw_bpe)) = SwTypedFormat::from_dxgi(dxgi) {
-            return encode_sw_typed(sw_fmt, sw_bpe, "format unsupported by hardware texture buffers");
-        }
-        return Err(format!("typed buffer view with format {}", format::name(dxgi)));
-    };
-    let align = dev.dev.minimumTextureBufferAlignmentForPixelFormat(mtl_fmt).max(1) as u64;
-    let plan = match plan_typed_buffer_view(len, bpe, align, first, num, MAX_TEXTURE_BUFFER_WIDTH)? {
-        TypedBufferPlan::Empty => {
-            if num > 0 {
-                log::debug!(
-                    target: "d3d",
-                    "typed buffer {} ({}) first={} num={} starts past buffer length {} (null descriptor)",
-                    if writable { "UAV" } else { "SRV" },
-                    format::name(dxgi),
-                    first,
-                    num,
-                    len,
-                );
-            }
-            return Ok(DescriptorTableEntry::NULL.to_bytes());
-        }
-        TypedBufferPlan::View(p) => p,
-    };
-    if plan.clamped_to_max_width {
-        if let Some((sw_fmt, sw_bpe)) = SwTypedFormat::from_dxgi(dxgi) {
-            return encode_sw_typed(sw_fmt, sw_bpe, "exceeds Metal maxTextureBufferWidth");
-        }
-        warn_clamped_typed_buffer_once(dxgi, writable, first, num, len, &plan);
-    } else if plan.clamped_to_buffer {
-        log::debug!(
-            target: "d3d",
-            "typed buffer {} ({}) first={} num={} extends past buffer length {}; clamped to {} elements",
-            if writable { "UAV" } else { "SRV" },
-            format::name(dxgi),
-            first,
-            num,
-            len,
-            plan.width,
-        );
     }
-    let swz = if writable || (eff_mapping == DEFAULT_MAPPING && !matches!(dxgi, 47 | 22 | 88 | 93)) {
-        SWIZZLE_IDENTITY
-    } else {
-        swizzle(eff_mapping, dxgi)
+    let entry = match plan {
+        TypedBufferPlan::Empty => return Ok(DescriptorTableEntry::NULL.to_bytes()),
+        TypedBufferPlan::Native { format, offset, elements, metadata_size } => {
+            let swz = if writable { SWIZZLE_IDENTITY } else { swizzle(mapping, dxgi) };
+            let id = r
+                .buffer_texture_view_id_swizzled(format, offset, elements, writable, swz)
+                .ok_or_else(|| {
+                    format!("native typed buffer {kind} {} first={first} elements={elements} creation failed", fi.name)
+                })?;
+            let metadata = if !writable && mapping & 0xfff != dxil_metal::runtime::DEFAULT_SWIZZLE {
+                let (storage, _) = SwTypedFormat::from_dxgi(dxgi)
+                    .ok_or_else(|| format!("no mapped typed buffer encoding for {}", fi.name))?;
+                dxil_metal::runtime::buffer_metadata_mapped(metadata_size, storage)
+            } else {
+                dxil_metal::runtime::buffer_metadata(metadata_size, 0, true)
+            };
+            DescriptorTableEntry { gpu_va: base + offset, texture_view_id: id, metadata }
+        }
+        TypedBufferPlan::Software { offset, size } => {
+            let (sw_fmt, _) = SwTypedFormat::from_dxgi(dxgi)
+                .ok_or_else(|| format!("no software typed buffer {kind} encoding for {}", fi.name))?;
+            let swz = mapping & 0xfff;
+            note_sw_typed_view(sw_fmt, writable, swz != dxil_metal::runtime::DEFAULT_SWIZZLE);
+            log::debug!(
+                target: "d3d",
+                "software typed buffer {kind} {} first={first} num={num} offset={offset} bytes={size}",
+                fi.name,
+            );
+            DescriptorTableEntry {
+                gpu_va: base + offset,
+                texture_view_id: 0,
+                metadata: buffer_metadata_sw(size.into(), sw_fmt, swz),
+            }
+        }
     };
-    let tv_id = r
-        .buffer_texture_view_id_swizzled(mtl_fmt, plan.aligned_offset, plan.width, writable, swz)
-        .ok_or("texture buffer view creation failed")?;
     r.note_view_kind(super::resource::HK_TYPED_BUF);
-    let v = BufferView {
-        gpu_va: base + plan.aligned_offset,
-        size: plan.metadata_size,
-        texture_buffer_view_id: tv_id,
-        texture_view_offset_in_elements: plan.element_offset,
-        typed_buffer: true,
-    };
-    Ok(DescriptorTableEntry::buffer_view(&v).to_bytes())
+    super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
+    Ok(entry.to_bytes())
 }
 
 fn u32s(d: &[u8], i: usize) -> u32 {
@@ -622,7 +506,9 @@ pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
         let fmt = r.mtl_format;
         let ty = t.textureType();
         let view = r.texture_view_id(fmt, ty, (0, r.desc.mip_levels()), (0, r.desc.array_size()));
-        return texture_entry(view, 0.0);
+        return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
+            r, None, false, *e, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()),
+        ));
     };
     let dxgi = u32s(d, 0);
     let dimension = u32s(d, 1);
@@ -652,7 +538,7 @@ pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     // Single-slice 2D views of an array texture keep their slice.
     let view = r.texture_view_id_swizzled_min_lod(fmt, ty, mips, slices, swz, min_lod);
-    texture_entry(view, min_lod)
+    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, ty, fmt, mips, slices))
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc)`; `desc` = the
@@ -684,18 +570,32 @@ pub fn uav_entry_with_counter(
         }
         let t = r.texture().ok_or("no texture")?;
         let view = r.texture_view_id(r.mtl_format, t.textureType(), (0, 1), (0, r.desc.array_size()));
-        return texture_entry(view, 0.0);
+        return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
+            r, None, true, *e, t.textureType(), r.mtl_format, (0, 1), (0, r.desc.array_size()),
+        ));
     };
     let dxgi = u32s(d, 0);
     let dimension = u32s(d, 1);
     let u = &d[8..];
     if dimension == 1 {
         // FirstElement, NumElements, StructureByteStride, CounterOffset, Flags
-        let counter_arg = counter.map(|(cr, explicit_off)| {
-            let desc_off = u64at(u, 16);
-            (cr, if explicit_off != 0 { explicit_off } else { desc_off })
-        });
-        return buffer_entry(r, dxgi, DEFAULT_MAPPING, u64at(u, 0), u32s(u, 2), u32s(u, 3), u32s(u, 6), true, counter_arg);
+        let desc_off = u64at(u, 16);
+        if counter.is_none() && desc_off != 0 {
+            return Err("nonzero CounterOffsetInBytes requires a counter resource".into());
+        }
+        let counter_arg =
+            counter.map(|(cr, explicit_off)| (cr, if explicit_off != 0 { explicit_off } else { desc_off }));
+        return buffer_entry(
+            r,
+            dxgi,
+            DEFAULT_MAPPING,
+            u64at(u, 0),
+            u32s(u, 2),
+            u32s(u, 3),
+            u32s(u, 6),
+            true,
+            counter_arg,
+        );
     }
     if counter.is_some() {
         return Err(format!("UAV counter is only valid for structured buffer UAVs (dimension {dimension})"));
@@ -718,7 +618,7 @@ pub fn uav_entry_with_counter(
     };
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let view = r.texture_view_id(fmt, ty, (mip, 1), slices);
-    texture_entry(view, 0.0)
+    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, ty, fmt, (mip, 1), slices))
 }
 
 #[cfg(test)]
@@ -1112,100 +1012,77 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
     }
 
     #[test]
-    fn rgb32_typed_buffer_offset_aligns_to_lcm_of_metal_alignment_and_texel_size() {
-        // 12-byte RGB32 texels with Metal alignments that do not divide 12 (16, 64, 256).
+    fn rgb32_needs_an_exact_whole_texel_start_even_when_hardware_supports_it() {
+        let format = MTLPixelFormat(122);
         for align in [16u64, 64, 256] {
             for first in [0u64, 1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65] {
-                let (aligned, el_off) = align_typed_buffer_offset(first, 12, align).unwrap();
-                assert_eq!(aligned % align, 0, "align={align} first={first} aligned={aligned}");
-                assert_eq!(aligned % 12, 0, "align={align} first={first} must be whole-texel aligned");
+                let offset = first * 12;
+                let expected = if offset.is_multiple_of(align) {
+                    TypedBufferPlan::Native { format, offset, elements: 2, metadata_size: 24 }
+                } else {
+                    TypedBufferPlan::Software { offset, size: 24 }
+                };
                 assert_eq!(
-                    aligned + el_off * 12,
-                    first * 12,
-                    "align={align} first={first} -> aligned={aligned} el_off={el_off}"
+                    plan_typed_buffer_view(1024, 12, first, 2, Some((format, align))).unwrap(),
+                    expected,
+                    "align={align} first={first}",
                 );
-                assert!(el_off <= 255);
             }
         }
-        // Specific regression case: align=16, bpe=12, FirstElement=2 -> byte offset 24 -> aligned=0, el_off=2.
-        assert_eq!(align_typed_buffer_offset(2, 12, 16).unwrap(), (0, 2));
-        assert_eq!(align_typed_buffer_offset(5, 12, 16).unwrap(), (48, 1));
-        // Power-of-two texels stay identical to baseline alignment.
-        assert_eq!(align_typed_buffer_offset(5, 4, 16).unwrap(), (16, 1));
-        assert_eq!(align_typed_buffer_offset(3, 16, 16).unwrap(), (48, 0));
     }
 
     #[test]
     fn plan_typed_buffer_view_handles_limits_overhang_and_empty() {
-        // Exact mega-buffer case that used to abort in Metal validation:
-        // 2,145,386,496-byte buffer viewed as R8G8B8A8_UNORM (536,346,624 elements > 2^28).
+        use TypedBufferPlan::*;
+        let rgba = MTLPixelFormat::RGBA8Unorm;
+        let native = Some((rgba, 16));
+        let limit = MAX_TEXTURE_BUFFER_WIDTH;
         let mega = 2_145_386_496u64;
-        let plan = plan_typed_buffer_view(mega, 4, 16, 0, (mega / 4) as u32, MAX_TEXTURE_BUFFER_WIDTH).unwrap();
         assert_eq!(
-            plan,
-            TypedBufferPlan::View(TypedBufferViewPlan {
-                aligned_offset: 0,
-                element_offset: 0,
-                width: MAX_TEXTURE_BUFFER_WIDTH,
-                bytes_per_row: MAX_TEXTURE_BUFFER_WIDTH * 4,
-                metadata_size: MAX_TEXTURE_BUFFER_WIDTH * 4,
-                clamped_to_buffer: false,
-                clamped_to_max_width: true,
-            })
+            plan_typed_buffer_view((limit + 1) * 4, 4, 0, limit as u32 + 1, native).unwrap(),
+            Software { offset: 0, size: (limit as u32 + 1) * 4 },
         );
-
-        // Exact hardware ceiling (2^28) must not report clamping, and a 4 GiB 16-byte view
-        // must saturate `metadata_size` at u32::MAX rather than wrapping to 0.
-        let four_gib = MAX_TEXTURE_BUFFER_WIDTH * 16;
-        let p4 = plan_typed_buffer_view(four_gib, 16, 16, 0, MAX_TEXTURE_BUFFER_WIDTH as u32, MAX_TEXTURE_BUFFER_WIDTH).unwrap();
         assert_eq!(
-            p4,
-            TypedBufferPlan::View(TypedBufferViewPlan {
-                aligned_offset: 0,
-                element_offset: 0,
-                width: MAX_TEXTURE_BUFFER_WIDTH,
-                bytes_per_row: four_gib,
-                metadata_size: u32::MAX as u64,
-                clamped_to_buffer: false,
-                clamped_to_max_width: false,
-            })
+            plan_typed_buffer_view(mega, 4, 0, (mega / 4) as u32, native).unwrap(),
+            Software { offset: 0, size: mega as u32 },
         );
-
-        // High-offset window beyond 2^28 elements stays unclamped because width <= 2^28.
-        let high = plan_typed_buffer_view(mega, 4, 16, 300_000_001, 1024, MAX_TEXTURE_BUFFER_WIDTH).unwrap();
+        // Only the visible span determines eligibility. A high start can be
+        // native, but rounding it down would expose a preceding element.
         assert_eq!(
-            high,
-            TypedBufferPlan::View(TypedBufferViewPlan {
-                aligned_offset: 1_200_000_000,
-                element_offset: 1,
-                width: 1025,
-                bytes_per_row: 4100,
-                metadata_size: 4100,
-                clamped_to_buffer: false,
-                clamped_to_max_width: false,
-            })
+            plan_typed_buffer_view(mega, 4, 300_000_000, 1024, native).unwrap(),
+            Native { format: rgba, offset: 1_200_000_000, elements: 1024, metadata_size: 4096 },
         );
-
-        // Partial overhang clamps cleanly to buffer capacity.
-        let overhang = plan_typed_buffer_view(64, 4, 16, 5, 100, MAX_TEXTURE_BUFFER_WIDTH).unwrap();
         assert_eq!(
-            overhang,
-            TypedBufferPlan::View(TypedBufferViewPlan {
-                aligned_offset: 16,
-                element_offset: 1,
-                width: 12,
-                bytes_per_row: 48,
-                metadata_size: 48,
-                clamped_to_buffer: true,
-                clamped_to_max_width: false,
-            })
+            plan_typed_buffer_view(mega, 4, 300_000_001, 1024, native).unwrap(),
+            Software { offset: 1_200_000_004, size: 4096 },
         );
-
-        // Empty, past-end, overflow, and sub-element tail all yield Empty (null descriptor).
-        assert_eq!(plan_typed_buffer_view(64, 4, 16, 0, 0, MAX_TEXTURE_BUFFER_WIDTH).unwrap(), TypedBufferPlan::Empty);
-        assert_eq!(plan_typed_buffer_view(64, 4, 16, 16, 4, MAX_TEXTURE_BUFFER_WIDTH).unwrap(), TypedBufferPlan::Empty);
-        assert_eq!(plan_typed_buffer_view(64, 4, 16, u64::MAX, 4, MAX_TEXTURE_BUFFER_WIDTH).unwrap(), TypedBufferPlan::Empty);
-        assert_eq!(plan_typed_buffer_view(6, 4, 16, 1, 4, MAX_TEXTURE_BUFFER_WIDTH).unwrap(), TypedBufferPlan::Empty);
+        // Drop partial trailing texels in both representations, including
+        // software-only formats. A large overhang alone does not force software.
+        assert_eq!(
+            plan_typed_buffer_view(67, 4, 4, u32::MAX, native).unwrap(),
+            Native { format: rgba, offset: 16, elements: 12, metadata_size: 48 },
+        );
+        assert_eq!(plan_typed_buffer_view(67, 4, 5, 100, native).unwrap(), Software { offset: 20, size: 44 });
+        assert_eq!(plan_typed_buffer_view(35, 12, 1, 10, None).unwrap(), Software { offset: 12, size: 12 });
+        for backing in [native, None] {
+            assert_eq!(plan_typed_buffer_view(64, 4, 0, 0, backing).unwrap(), Empty);
+            assert_eq!(plan_typed_buffer_view(64, 4, 16, 4, backing).unwrap(), Empty);
+            assert_eq!(plan_typed_buffer_view(64, 4, u64::MAX, 4, backing).unwrap(), Empty);
+            assert_eq!(plan_typed_buffer_view(6, 4, 1, 4, backing).unwrap(), Empty);
+        }
+        // At exactly 4 GiB a native texture still has the full width. A
+        // software descriptor has only the 32-bit byte count and must fail.
+        let wide = MTLPixelFormat::RGBA32Uint;
+        assert_eq!(
+            plan_typed_buffer_view(limit * 16, 16, 0, limit as u32, Some((wide, 16))).unwrap(),
+            Native { format: wide, offset: 0, elements: limit, metadata_size: u32::MAX as u64 },
+        );
+        assert!(plan_typed_buffer_view(limit * 16, 16, 0, limit as u32, None).unwrap_err().contains("32-bit"));
+        assert!(plan_typed_buffer_view(u64::MAX, 16, 0, limit as u32 + 1, Some((wide, 16))).is_err());
+        assert_eq!(
+            plan_typed_buffer_view(u64::MAX, 1, 1 << 33, u32::MAX, native).unwrap(),
+            Software { offset: 1 << 33, size: u32::MAX },
+        );
     }
 
     #[test]
@@ -1254,25 +1131,19 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         assert_eq!((meta_native >> SW_FORMAT_OFFSET) & 0x3f, 0);
         assert_eq!(meta_native >> 63, 1);
 
-        // 2) R32G32B32_SINT UAV (always software) and SRV (software on Apple7–9) encode valid
-        //    non-null software descriptors with exact gpu_va, byte size, format, and swizzle.
+        // 2) RGB32 is SRV-only. A software store codec is not a Direct3D capability.
+        reset_sw_typed_masks_for_test();
         let mut uav_rgb32 = [0u8; 40];
         uav_rgb32[0..4].copy_from_slice(&8u32.to_le_bytes()); // DXGI_FORMAT_R32G32B32_SINT
         uav_rgb32[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3D12_UAV_DIMENSION_BUFFER
         uav_rgb32[8..16].copy_from_slice(&2u64.to_le_bytes()); // FirstElement = 2 (24 B)
         uav_rgb32[16..20].copy_from_slice(&10u32.to_le_bytes()); // NumElements = 10 (120 B)
-        let e_uav = uav_entry(Some(&buf), Some(&uav_rgb32)).unwrap();
-        let va_uav = u64::from_le_bytes(e_uav[0..8].try_into().unwrap());
-        let tid_uav = u64::from_le_bytes(e_uav[8..16].try_into().unwrap());
-        let meta_uav = u64::from_le_bytes(e_uav[16..24].try_into().unwrap());
-        assert_eq!(va_uav, buf.gpu_va + 24);
-        assert_eq!(tid_uav, 0);
-        assert_eq!(meta_uav & 0xffff_ffff, 120);
-        assert_eq!((meta_uav >> SW_FORMAT_OFFSET) & 0x3f, SwTypedFormat::R32G32B32Sint as u64);
-        assert_eq!((meta_uav >> SWIZZLE_OFFSET) & 0xfff, (DEFAULT_MAPPING & 0xfff) as u64);
-        assert_eq!(meta_uav >> 63, 1);
+        assert!(uav_entry(Some(&buf), Some(&uav_rgb32)).unwrap_err().contains("UAV"));
+        if tbuf_spec_enabled() {
+            assert_eq!(active_sw_typed_masks(), (0, 0));
+        }
 
-        let custom_swz = 2u32 | (1u32 << 3) | (0u32 << 6) | (4u32 << 9); // B, G, R, 0
+        let custom_swz = 0x1000u32 | 2 | (1 << 3) | (4 << 9); // B, G, R, 0
         let mut srv_rgb32 = [0u8; 40];
         srv_rgb32[0..4].copy_from_slice(&8u32.to_le_bytes()); // DXGI_FORMAT_R32G32B32_SINT
         srv_rgb32[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3D12_SRV_DIMENSION_BUFFER
@@ -1281,14 +1152,20 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         srv_rgb32[24..28].copy_from_slice(&5u32.to_le_bytes()); // NumElements = 5 (60 B)
         let e_srv = srv_entry(Some(&buf), Some(&srv_rgb32)).unwrap();
         let meta_srv = u64::from_le_bytes(e_srv[16..24].try_into().unwrap());
-        if !dev.supports_rgb32_texture_buffer() {
-            assert_eq!(u64::from_le_bytes(e_srv[0..8].try_into().unwrap()), buf.gpu_va + 12);
-            assert_eq!(u64::from_le_bytes(e_srv[8..16].try_into().unwrap()), 0);
-            assert_eq!(meta_srv & 0xffff_ffff, 60);
+        let rgb_native = dev.supports_rgb32_texture_buffer()
+            && 12 % dev.dev.minimumTextureBufferAlignmentForPixelFormat(MTLPixelFormat(121)).max(1) == 0;
+        assert_eq!(u64::from_le_bytes(e_srv[0..8].try_into().unwrap()), buf.gpu_va + 12);
+        assert_eq!(u64::from_le_bytes(e_srv[8..16].try_into().unwrap()) != 0, rgb_native);
+        assert_eq!(meta_srv & 0xffff_ffff, 60);
+        assert_eq!(meta_srv >> 63, 1);
+        if !rgb_native {
             assert_eq!((meta_srv >> SW_FORMAT_OFFSET) & 0x3f, SwTypedFormat::R32G32B32Sint as u64);
-            assert_eq!((meta_srv >> SWIZZLE_OFFSET) & 0xfff, custom_swz as u64);
-            assert_eq!(meta_srv >> 63, 1);
+            assert_eq!((meta_srv >> SWIZZLE_OFFSET) & 0xfff, (custom_swz & 0xfff) as u64);
         }
+        // Also exercise the native RGB32 branch on capable devices.
+        srv_rgb32[16..24].copy_from_slice(&0u64.to_le_bytes());
+        let aligned = srv_entry(Some(&buf), Some(&srv_rgb32)).unwrap();
+        assert_eq!(u64::from_le_bytes(aligned[8..16].try_into().unwrap()) != 0, dev.supports_rgb32_texture_buffer());
 
         // 3) Oversized typed buffer (> MAX_TEXTURE_BUFFER_WIDTH = 2^28 elements) falls back to
         //    the unclamped software descriptor instead of truncating at 2^28 elements, and an
@@ -1316,6 +1193,11 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         assert_eq!(meta_big & 0xffff_ffff, big_len, "oversized typed buffer must NOT clamp to 2^28");
         assert_eq!((meta_big >> SW_FORMAT_OFFSET) & 0x3f, SwTypedFormat::R8Uint as u64);
         assert_eq!(meta_big >> 63, 1);
+        if !tbuf_spec_enabled() {
+            assert_eq!(active_sw_typed_masks(), (u64::MAX, u64::MAX));
+            reset_sw_typed_masks_for_test();
+            return;
+        }
         let (r_mask_id, w_mask_id) = active_sw_typed_masks();
         assert_ne!(r_mask_id & dxil_metal::air_tbuf::tbuf_format_bit(SwTypedFormat::R8Uint), 0);
         assert_eq!(
@@ -1334,6 +1216,27 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
             0,
             "non-identity swizzle must arm TBUF_SWIZZLE_BIT"
         );
+        // Zero is a legacy identity input. D3D's always-set bit makes the
+        // all-red mapping distinguishable even though its low 12 bits are zero.
+        for (mapping, expected) in [(0u32, DEFAULT_MAPPING & 0xfff), (0x1000, 0)] {
+            srv_big[8..12].copy_from_slice(&mapping.to_le_bytes());
+            let entry = srv_entry(Some(&big_buf), Some(&srv_big)).unwrap();
+            let meta = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+            assert_eq!(meta, buffer_metadata_sw(big_len, SwTypedFormat::R8Uint, expected));
+        }
+
+        // A legal software UAV activates both directions.
+        let mut bgra = uav_rgb32;
+        bgra[0..4].copy_from_slice(&87u32.to_le_bytes());
+        let entry = uav_entry(Some(&buf), Some(&bgra)).unwrap();
+        assert_eq!(u64::from_le_bytes(entry[0..8].try_into().unwrap()), buf.gpu_va + 8);
+        assert_eq!(u64::from_le_bytes(entry[8..16].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(entry[16..24].try_into().unwrap()),
+            buffer_metadata_sw(40, SwTypedFormat::B8G8R8A8Unorm, dxil_metal::runtime::DEFAULT_SWIZZLE),
+        );
+        let bit = dxil_metal::air_tbuf::tbuf_format_bit(SwTypedFormat::B8G8R8A8Unorm);
+        assert_eq!(active_sw_typed_masks(), (r_mask_swz | bit, bit));
         reset_sw_typed_masks_for_test();
     }
 }

@@ -303,6 +303,20 @@ fn graphics_selects_by_stage_and_uses_disjoint_resource_namespaces() {
     assert_ne!(fs.request_key(), vs.request_key());
     assert!(fs.translation().msl_source.contains("[[texture(3)]]"));
     assert!(fs.translation().msl_source.contains("[[sampler(3)]]"));
+    assert!(fs.bindings().resources.iter().any(|r| r.ty
+        == MetalBindingType::Texture {
+            dimension: ImageDimension::D2,
+            arrayed: false,
+            class: ImageClass::Sampled {
+                kind: ScalarKind::Float,
+                multi: false
+            },
+        }));
+    assert!(fs
+        .bindings()
+        .resources
+        .iter()
+        .any(|r| r.ty == MetalBindingType::Sampler { comparison: false }));
     opts.stage = Some(ShaderStage::Compute);
     assert!(translate_test(source, &opts).is_err());
 }
@@ -347,6 +361,17 @@ fn texture_narrowing_requires_transitive_write_only_use() {
     let fill = translate_test(source, &selected("fill")).unwrap();
     assert_eq!(fill.optimization().write_only_textures, 1);
     assert!(fill.translation().msl_source.contains("access::write"));
+    assert_eq!(
+        fill.bindings().resources[0].ty,
+        MetalBindingType::Texture {
+            dimension: ImageDimension::D2,
+            arrayed: false,
+            class: ImageClass::Storage {
+                format: StorageFormat::Rgba32Uint,
+                access: StorageAccess::STORE
+            },
+        }
+    );
     let mut opts = selected("fill");
     opts.optimize = false;
     assert!(translate_test(source, &opts)
@@ -416,8 +441,26 @@ fn canonical_keys_cover_effective_options_and_cache_only_misses() {
 }
 
 #[test]
-#[ignore = "requires the macOS Metal toolchain"]
+#[ignore = "requires the macOS Metal toolchain and Python 3"]
 fn library_keys_and_disk_replay_match_without_tools() {
+    const REPLAY: &str = "PORT_TEST_SPIRV_REPLAY_KEY";
+    if let Ok(value) = std::env::var(REPLAY) {
+        let key = u128::from_str_radix(&value, 16).unwrap();
+        assert!(toolchain::cache_only());
+        assert!(MetalToolchain::discover(MetalTarget::macos(26, 0)).is_err());
+        let config = CacheConfig {
+            disk_dir: Some(std::env::current_dir().unwrap()),
+            ..CacheConfig::memory_only()
+        };
+        let cache = ShaderCache::new(config, "native-test");
+        let hit = load_cached(&cache, key).unwrap();
+        assert_eq!(hit.key, key);
+        assert!(load_cached(&cache, key ^ 1).is_err());
+        assert_eq!(cache.stats().disk_hits, 1);
+        assert_eq!(cache.stats().compiles, 0);
+        std::fs::write("replayed.metallib", &hit.metallib).unwrap();
+        return;
+    }
     let dir = toolchain::Scratch::new().unwrap();
     let config = CacheConfig {
         disk_dir: Some(dir.0.clone()),
@@ -433,6 +476,61 @@ fn library_keys_and_disk_replay_match_without_tools() {
     assert_eq!(compiled.key, key);
     assert_eq!(cache.stats().compiles, 1);
     assert!(compiled.reflection.json.contains(tools.identity()));
+    // Start with no process-local producer or cached value, no tool search
+    // path and no fallback directory. Only the packaged key and namespace travel.
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "spirv_metal::checks::library_keys_and_disk_replay_match_without_tools",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .current_dir(&dir.0)
+        .env("HOME", &dir.0)
+        .env("PATH", &dir.0)
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env("PORT_SHADER_BACKEND", "cache-only")
+        .env(REPLAY, format!("{key:032x}"))
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join("replayed.metallib")).unwrap(),
+        compiled.metallib
+    );
+    // Parse as an independent cache consumer, including the compiler identity
+    // and both texture namespaces. Avoid a production JSON dependency.
+    let fragment = translate_test(ShaderSource::Wgsl(GRAPHICS), &selected("fs")).unwrap();
+    let parsed = Command::new("python3")
+        .arg("-c")
+        .arg(
+            r#"
+import json, sys
+compute, fragment = map(json.loads, sys.argv[1:])
+assert len(compute["request_key"]) == 32 and "compiler=" in compute["toolchain"]
+assert compute["binding_abi"] == "direct-metal-v1"
+assert compute["sizes_word_count"] == 1
+assert any(r.get("size_index") == 0 and r["write"] for r in compute["bindings"])
+by_slot = {r["metal"]: r for r in fragment["bindings"]}
+assert by_slot["texture"]["sample_type"] == "Float"
+assert by_slot["texture"]["dimension"] == "D2"
+assert by_slot["sampler"]["comparison"] is False
+"#,
+        )
+        .arg(&compiled.reflection.json)
+        .arg(&fragment.translation().reflection.json)
+        .output()
+        .unwrap();
+    assert!(
+        parsed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&parsed.stderr)
+    );
     let other = ShaderCache::new(config, "native-test");
     crate::cache::run_cache_only(|| {
         let hit = load_cached(&other, key).unwrap();
@@ -506,5 +604,346 @@ fn cross_compile_frontends() {
                 translated.translation().metal_function_name
             );
         }
+    }
+}
+
+#[test]
+fn binary_pass_preserves_original_words_and_references() {
+    use spirv::Op;
+    let mut original = compute_spirv();
+    let bytes_le = bytes(&original);
+    let embedded = extract_pe_spirv_shaders("fixture", &bytes_le);
+    assert_eq!(embedded.len(), 1);
+    assert_eq!(embedded[0].spirv_bytes, bytes_le);
+    let result = optimize_spirv(&bytes_le).unwrap();
+    assert!(result.changed());
+    assert_eq!(
+        (result.removed_nops, result.removed_dead_instructions),
+        (1, 2)
+    );
+
+    // The last live instruction is the store. Preserve the exact header,
+    // specialization, body through that store and the two terminating words.
+    let store_end = spv::instructions(&original)
+        .find_map(|(at, op, w)| (op == Some(Op::Store)).then_some(at + w.len()))
+        .unwrap();
+    let mut expected = original[..store_end].to_vec();
+    expected.extend_from_slice(&original[original.len() - 2..]);
+    assert_eq!(result.bytes, bytes(&expected));
+    let again = optimize_spirv(&result.bytes).unwrap();
+    assert!(!again.changed());
+    assert_eq!(again.bytes, result.bytes);
+    let be = |w: &[u32]| w.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+    assert_eq!(optimize_spirv(&be(&original)).unwrap().bytes, be(&expected));
+
+    // Renumber the dead sum to 28. The BuiltIn GlobalInvocationId literal
+    // elsewhere in the module is also 28, so retain that sum conservatively.
+    let mut collision = original.clone();
+    collision[store_end + 2] = 28;
+    collision[store_end + 5 + 3] = 28;
+    let kept = optimize_spirv(&bytes(&collision)).unwrap();
+    assert_eq!(kept.removed_dead_instructions, 1);
+
+    // A debug name keeps the otherwise unreferenced final product and its
+    // operand live. Only the Nop may be deleted.
+    let first_decoration = spv::instructions(&original)
+        .find(|(_, op, _)| *op == Some(Op::Decorate))
+        .unwrap()
+        .0;
+    original.splice(
+        first_decoration..first_decoration,
+        [(3 << 16) | Op::Name as u32, 29, b'x' as u32],
+    );
+    let named = optimize_spirv(&bytes(&original)).unwrap();
+    assert_eq!(
+        (named.removed_nops, named.removed_dead_instructions),
+        (1, 0)
+    );
+    assert_eq!(named.bytes.len(), original.len() * 4 - 4);
+
+    let graphics = bytes(&graphics_spirv());
+    let unchanged = optimize_spirv(&graphics).unwrap();
+    assert!(!unchanged.changed());
+    assert_eq!(unchanged.bytes, graphics);
+    assert!(optimize_spirv(&bytes_le[..bytes_le.len() - 1]).is_err());
+    original[5] = Op::Nop as u32;
+    assert!(optimize_spirv(&bytes(&original)).is_err());
+}
+
+fn validate_spirv(module: &[u8]) {
+    let dir = toolchain::Scratch::new().unwrap();
+    let file = dir.0.join("shader.spv");
+    std::fs::write(&file, module).unwrap();
+    let check = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&file)
+        .output()
+        .expect("install Khronos SPIRV-Tools and add spirv-val to PATH");
+    assert!(
+        check.status.success(),
+        "spirv-val: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
+fn independent_spirv_validation() {
+    for original in [
+        sample_vulkan_compute_spirv(),
+        bytes(&compute_spirv()),
+        bytes(&composite_spirv()),
+        bytes(&graphics_spirv()),
+    ] {
+        let optimized = optimize_spirv(&original).unwrap();
+        validate_spirv(&original);
+        validate_spirv(&optimized.bytes);
+    }
+}
+
+#[test]
+fn legacy_entry_keeps_module_wide_slots_and_size_words() {
+    let src = r#"
+        @group(1) @binding(7) var<storage, read_write> first: array<u32>;
+        @group(2) @binding(3) var<storage, read_write> second: array<u32>;
+        @compute @workgroup_size(1) fn a() { first[0] = arrayLength(&first); }
+        @compute @workgroup_size(1) fn b() { second[0] = arrayLength(&second); }
+    "#;
+    let old = translate_wgsl_to_msl(src, Some("b")).unwrap();
+    assert!(
+        old.msl_source.contains("[[buffer(1)]]"),
+        "{}",
+        old.msl_source
+    );
+    assert!(old.reflection.json.contains(r#""size_index":1"#));
+    assert!(old.reflection.json.contains(r#""sizes_word_count":2"#));
+    let compact = translate_test(ShaderSource::Wgsl(src), &selected("b")).unwrap();
+    let plan = compact.bindings();
+    assert_eq!(plan.sizes_word_count, 1);
+    assert_eq!(plan.resources[0].slot, MetalSlot::Buffer(0));
+    assert_eq!(plan.resources[0].runtime_array.unwrap().size_index, 0);
+}
+
+#[test]
+fn atomic_buffer_access_and_effective_capabilities_are_reflected() {
+    let src = ShaderSource::Wgsl(
+        r#"
+        struct Counters { count: array<atomic<u32>,4> }
+        @group(0) @binding(0) var<storage,read_write> counters: Counters;
+        fn increment() { atomicAdd(&counters.count[1], 1u); }
+        @compute @workgroup_size(1) fn main() { increment(); }
+    "#,
+    );
+    let mut options = ShaderOptions::default();
+    let t = translate_test(src, &options).unwrap();
+    assert!(t.bindings().resources[0]
+        .access
+        .contains(ResourceAccess::ATOMIC | ResourceAccess::READ | ResourceAccess::WRITE));
+    assert!(t.translation().reflection.json.contains(r#""atomic":true"#));
+    options.capabilities = ShaderCapabilities::all();
+    assert_eq!(
+        t.request_key(),
+        translate_test(src, &options).unwrap().request_key()
+    );
+}
+
+#[test]
+fn point_topology_controls_the_vertex_interface() {
+    let source = ShaderSource::Glsl {
+        stage: ShaderStage::Vertex,
+        source: "#version 450\nvoid main() { gl_Position = vec4(0,0,0,1); gl_PointSize = 5.; }",
+    };
+    let mut opts = ShaderOptions::default();
+    let triangles = translate_test(source, &opts).unwrap();
+    assert!(!triangles
+        .translation()
+        .msl_source
+        .contains("[[point_size]]"));
+    opts.point_size = true;
+    let points = translate_test(source, &opts).unwrap();
+    assert!(points.translation().msl_source.contains("[[point_size]]"));
+    assert_ne!(triangles.request_key(), points.request_key());
+}
+
+#[test]
+fn composite_workgroup_size_controls_dispatch_and_supports_specialization() {
+    let mut words = composite_spirv();
+    for with_mode in [true, false] {
+        if !with_mode {
+            let at = spv::instructions(&words)
+                .find(|(_, op, _)| *op == Some(spirv::Op::ExecutionMode))
+                .unwrap()
+                .0;
+            words.drain(at..at + 6);
+        }
+        let bytes = bytes(&words);
+        assert_eq!(
+            summarize_spirv(&bytes).unwrap().entry_points[0].workgroup_size,
+            [4, 1, 1]
+        );
+        let mut options = ShaderOptions::default();
+        options.constants.insert("7".into(), 8.);
+        let t = translate_test(ShaderSource::Spirv(&bytes), &options).unwrap();
+        assert_eq!(
+            t.translation().reflection.threadgroup_size(),
+            Some([8, 1, 1])
+        );
+        options.constants.insert("7".into(), 0.);
+        assert!(translate_test(ShaderSource::Spirv(&bytes), &options).is_err());
+    }
+}
+
+#[test]
+fn memory_operations_are_preserved_or_rejected_before_emission() {
+    use spirv::Op;
+    let common = "@group(0) @binding(0) var<storage,read_write> v: atomic<u32>; @compute @workgroup_size(4) fn main()";
+    let cas = wgsl_spirv(&format!(
+        "{common} {{ _ = atomicCompareExchangeWeak(&v, 1u, 2u); }}"
+    ));
+    assert!(spv::instructions(&cas).any(|(_, op, _)| op == Some(Op::AtomicCompareExchange)));
+    let source = bytes(&cas);
+    let err = translate_test(ShaderSource::Spirv(&source), &ShaderOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("strong compare/exchange"), "{err}");
+
+    let mut add = wgsl_spirv(&format!(
+        "{common} {{ workgroupBarrier(); atomicAdd(&v, 2u); }}"
+    ));
+    let input = bytes(&add);
+    let t = translate_test(ShaderSource::Spirv(&input), &ShaderOptions::default()).unwrap();
+    assert!(t.translation().msl_source.contains("threadgroup_barrier"));
+    assert!(t.bindings().resources[0]
+        .access
+        .contains(ResourceAccess::ATOMIC));
+    let i = spv::instructions(&add)
+        .find(|(_, op, _)| *op == Some(Op::AtomicIAdd))
+        .unwrap()
+        .0;
+    add[i + 5] = add[i + 6]; // Reuse the constant 2 as Acquire semantics.
+    let err =
+        translate_test(ShaderSource::Spirv(&bytes(&add)), &ShaderOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("ordering"), "{err}");
+}
+
+#[test]
+fn specialized_threadgroup_memory_is_padded_and_bounded() {
+    let src = ShaderSource::Wgsl(
+        r#"
+        override count: u32 = 5;
+        var<workgroup> sparse: array<u32, count>;
+        var<workgroup> unused: u32;
+        var<workgroup> counter: atomic<u32>;
+        @compute @workgroup_size(1) fn main() {
+            sparse[0] = 1u;
+            atomicAdd(&counter, sparse[0]);
+        }
+    "#,
+    );
+    let mut opts = ShaderOptions::default();
+    let t = translate_test(src, &opts).unwrap();
+    assert_eq!(
+        t.bindings().threadgroup_memory,
+        [
+            ThreadgroupMemory {
+                name: "sparse".into(),
+                index: 0,
+                length: 32
+            },
+            ThreadgroupMemory {
+                name: "counter".into(),
+                index: 1,
+                length: 16
+            },
+        ]
+    );
+    assert!(t
+        .translation()
+        .reflection
+        .json
+        .contains(r#""threadgroup_memory":[{"name":"sparse","index":0,"length":32}"#));
+    opts.constants.insert("count".into(), 4.);
+    assert_eq!(
+        translate_test(src, &opts)
+            .unwrap()
+            .bindings()
+            .threadgroup_memory[0]
+            .length,
+        16
+    );
+    opts.constants.insert("count".into(), 8192.);
+    let err = translate_test(src, &opts).unwrap_err();
+    assert!(err.to_string().contains("32 KiB"), "{err}");
+}
+
+#[test]
+fn selected_switch_keeps_break_and_discards_only_unreachable_cases() {
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(0) var<storage,read_write> a: u32;
+        @group(0) @binding(1) var<storage,read_write> b: u32;
+        override mode: i32 = -1;
+        @compute @workgroup_size(1) fn main() {
+            for (var i = 0u; i < 2u; i++) {
+                switch mode {
+                    case -1, 0: { a += 1u; break; }
+                    default: { b += 1u; }
+                }
+            }
+        }
+    "#,
+    );
+    for (mode, binding) in [(-1., 0), (0., 0), (1., 1)] {
+        let mut opts = ShaderOptions::default();
+        opts.constants.insert("mode".into(), mode);
+        let t = translate_test(source, &opts).unwrap();
+        assert_eq!(t.optimization().branches_folded, 1);
+        assert_eq!(t.bindings().resources.len(), 1);
+        assert_eq!(t.bindings().resources[0].source.slot, binding);
+        opts.optimize = false;
+        assert_eq!(
+            translate_test(source, &opts)
+                .unwrap()
+                .bindings()
+                .resources
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn image_operands_and_lod_gaps_are_diagnostics() {
+    let mut words = graphics_spirv();
+    let at = spv::instructions(&words)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ImageSampleExplicitLod))
+        .unwrap()
+        .0;
+    words[at + 5] |= spirv::ImageOperands::MIN_LOD.bits();
+    let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("fs")).unwrap_err();
+    assert!(err.to_string().contains("image operands"), "{err}");
+
+    for (source, expected) in [
+        (
+            r#"
+            @group(0) @binding(0) var tex: texture_1d<f32>;
+            @group(0) @binding(1) var samp: sampler;
+            @fragment fn fs() -> @location(0) vec4<f32> {
+                return textureSampleLevel(tex, samp, 0.5, 2.0);
+            }
+        "#,
+            "1D Metal texture",
+        ),
+        (
+            r#"
+            @group(0) @binding(0) var tex: texture_depth_2d;
+            @group(0) @binding(1) var samp: sampler_comparison;
+            @fragment fn fs() -> @location(0) f32 {
+                return textureSampleCompareLevel(tex, samp, vec2(0.5), 0.0);
+            }
+        "#,
+            "comparison LOD",
+        ),
+    ] {
+        let err = translate_test(ShaderSource::Wgsl(source), &selected("fs")).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
     }
 }

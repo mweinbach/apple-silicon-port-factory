@@ -107,9 +107,6 @@ const FORMATS: &[(Channels, &[SwTypedFormat])] = &[
             R10G10B10A2Unorm,
             B8G8R8A8Unorm,
             B8G8R8X8Unorm,
-            A8Unorm,
-            R8G8B8A8UnormSrgb,
-            B8G8R8A8UnormSrgb,
         ],
     ),
 ];
@@ -172,7 +169,8 @@ pub(super) fn check_descriptor(
     if slot.gpu_va == 0 || size == 0 {
         return Err(unsupported("empty non-null typed buffer descriptor"));
     }
-    if tag == 0 {
+    let mapping = ((meta >> SWIZZLE_OFFSET) & SWIZZLE_MASK) as u32;
+    if tag == 0 && mapping == 0 {
         // The pixel format and actual texture width are opaque here. The
         // caller must validate view compatibility and residency separately.
         let prefix = (meta >> TEX_VIEW_OFFSET) & TEX_VIEW_MASK;
@@ -181,23 +179,46 @@ pub(super) fn check_descriptor(
         }
         return Ok(());
     }
+    // A mapped native texture already applies the swizzle. The renderer
+    // uses that field to identify which channels the view actually stores.
+    let code = if tag == 0 { u64::from(mapping) } else { tag };
     let (fmt, storage) = formats()
-        .find(|(f, _)| *f as u64 == tag)
-        .ok_or_else(|| unsupported(format!("unknown software typed buffer format {tag}")))?;
+        .find(|(f, _)| *f as u64 == code)
+        .ok_or_else(|| unsupported(format!("unsupported typed buffer format tag {code}")))?;
     if storage != channels && !(channels == Channels::Float && storage.msl() == "float") {
         return Err(unsupported(format!(
             "typed buffer component {component} with {fmt:?}"
         )));
     }
-    let mapping = ((meta >> SWIZZLE_OFFSET) & SWIZZLE_MASK) as u32;
+    if tag == 0 {
+        if class != Class::Srv
+            || slot.texture_view_id == 0
+            || meta != buffer_metadata_mapped(size, fmt)
+        {
+            return Err(unsupported(
+                "mapped native typed buffer descriptor encoding",
+            ));
+        }
+        return Ok(());
+    }
     if class == Class::Uav
-        && (mapping != DEFAULT_SWIZZLE || matches!(fmt, R8G8B8A8UnormSrgb | B8G8R8A8UnormSrgb))
+        && (mapping != DEFAULT_SWIZZLE
+            || matches!(
+                fmt,
+                R32G32B32Float | R32G32B32Sint | R32G32B32Uint | B8G8R8X8Unorm
+            ))
     {
-        return Err(unsupported("swizzled or sRGB typed buffer UAV"));
+        return Err(unsupported("swizzled or read-only typed buffer UAV"));
+    }
+    if size == BUF_SIZE_MASK && fmt.bpe() > 1 {
+        return Err(unsupported(
+            "ambiguous saturated software typed buffer size",
+        ));
     }
     if slot.texture_view_id != 0
         || meta != buffer_metadata_sw(size, fmt, mapping)
         || (0..4).any(|i| (mapping >> (3 * i)) & 7 > 5)
+        || size % fmt.bpe() != 0
         || slot.gpu_va % fmt.bpe().min(4) != 0
         || slot.gpu_va.checked_add(size).is_none()
     {
@@ -213,9 +234,16 @@ pub(super) fn preamble() -> &'static str {
         writeln!(s, "inline bool typed(ulong m) {{ return (m >> {TYPED_BUFFER_OFFSET}) != 0; }}").unwrap();
         writeln!(s, "inline uint format(ulong m) {{ return uint(m >> {SW_FORMAT_OFFSET}) & {SW_FORMAT_MASK}u; }}").unwrap();
         writeln!(s, "inline uint prefix(ulong m) {{ return uint(m >> {TEX_VIEW_OFFSET}) & {TEX_VIEW_MASK}u; }}").unwrap();
+        writeln!(s, "inline uint mapping(ulong m) {{ return uint(m >> {SWIZZLE_OFFSET}) & {SWIZZLE_MASK}u; }}").unwrap();
+        writeln!(s, "constant uint identity = {DEFAULT_SWIZZLE}u;").unwrap();
+        s.push_str("enum : uint {\n");
+        for (fmt, _) in formats() {
+            writeln!(s, "{fmt:?} = {}u,", fmt as u32).unwrap();
+        }
+        s.push_str("};\n");
         s.push_str("inline uint stride(uint f) { switch (f) {\n");
         for (fmt, _) in formats() {
-            writeln!(s, "case {}u: return {}u; // {fmt:?}", fmt as u32, fmt.bpe()).unwrap();
+            writeln!(s, "case {fmt:?}: return {}u;", fmt.bpe()).unwrap();
         }
         s.push_str("default: return 0u; } }\n");
         s.push_str(include_str!("typed_buffer.metal"));
@@ -226,7 +254,7 @@ pub(super) fn preamble() -> &'static str {
 
 pub(super) fn emit(
     s: &mut String,
-    _ir: &Shader,
+    ir: &Shader,
     i: &Inst,
     op: u32,
     r: &ResourceAccess,
@@ -235,11 +263,29 @@ pub(super) fn emit(
         return Err(invalid("expected typed buffer"));
     };
     let t = Channels::from_dxil(component)?.msl();
+    let vector = if t == "float" { "float4" } else { "uint4" };
     let access = if r.write { "read_write" } else { "read" };
     let slot = emit::table(r, &format!("pf_tb::Slot<{t}, access::{access}>"))?;
+    let v = |n: usize| emit::value(ir, i.args[n]);
     match op {
+        68 => writeln!(
+            s,
+            "  v{} = as_type<{vector}>(pf_tb::load({slot}, {}));",
+            i.result.unwrap(),
+            v(1)?
+        )
+        .unwrap(),
+        69 => {
+            let lanes = (3..7).map(v).collect::<Result<Vec<_>>>()?.join(", ");
+            writeln!(
+                s,
+                "  pf_tb::store({slot}, {}, as_type<{t}4>({vector}({lanes})));",
+                v(1)?
+            )
+            .unwrap();
+        }
         72 => writeln!(s, "  v{}.x = pf_tb::width({slot});", i.result.unwrap()).unwrap(),
-        _ => return Err(unsupported(format!("typed buffer opcode {op}"))),
+        _ => return Err(invalid(format!("unverified typed buffer opcode {op}"))),
     }
     Ok(())
 }

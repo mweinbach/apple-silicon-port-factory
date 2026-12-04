@@ -1,29 +1,28 @@
 //! Offline shader translation and Apple library compilation.
-//!
-//! Use [`MetalToolchain::discover`] for a batch or
-//! [`compile_msl_to_metallib_for_target`] for one MSL translation unit.
-//! These explicit SDK targets are shared with native Direct3D emitters.
-//! The legacy helpers retain their macOS defaults.
+#![doc = include_str!("../SPIRV_METAL.md")]
 
 mod bindings;
 mod frontend;
 mod metadata;
 mod optimize;
 mod spv;
+mod spv_opt;
 mod toolchain;
 
 #[cfg(test)]
 mod checks;
 
 pub use bindings::{
-    BindingOptions, BindingPlan, MetalBinding, MetalLimits, MetalSlot, PushConstants,
-    ResourceAccess, RuntimeArray,
+    BindingOptions, BindingPlan, MetalBinding, MetalBindingType, MetalLimits, MetalSlot,
+    PushConstants, ResourceAccess, RuntimeArray, ThreadgroupMemory,
 };
 pub use frontend::{
     compile, entry_points, load_cached, translate, BoundsCheckPolicy, ShaderCapabilities,
     ShaderOptions, ShaderSource, ShaderTranslation,
 };
+pub use naga::{ImageClass, ImageDimension, ScalarKind, StorageAccess, StorageFormat};
 pub use optimize::OptimizationReport;
+pub use spv_opt::{optimize_spirv, SpirvOptimization};
 pub use toolchain::{
     compile_msl_to_metallib_for_target, ApplePlatform, MetalTarget, MetalToolchain,
 };
@@ -49,6 +48,8 @@ fn unsupported(message: impl Into<String>) -> Error {
 pub const SPIRV_MAGIC_LE: u32 = 0x0723_0203;
 /// Byte-swapped `SPIR-V` magic number (`0x03022307`, big-endian bytes `[0x07, 0x23, 0x02, 0x03]`).
 pub const SPIRV_MAGIC_BE: u32 = 0x0302_2307;
+// Match the SPIRV-Tools default universal limit.
+const MAX_ID_BOUND: u32 = 0x003f_ffff;
 
 /// Parsed 20-byte (5-word) Vulkan `SPIR-V` binary module header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +94,7 @@ impl SpirvHeader {
         let generator_magic = rd(8);
         let bound = rd(12);
         let schema = rd(16);
-        if bound == 0 || bound > 0x0040_0000 || schema != 0 {
+        if bound == 0 || bound > MAX_ID_BOUND || schema != 0 {
             return None;
         }
         let tool_id = (generator_magic >> 16) as u16;
@@ -290,9 +291,8 @@ pub struct MslCompileOptions {
     /// Naga MSL target `(major, minor)`: `(3, 1)` legacy default, `(4, 0)` enables MSL 4.0
     /// `metal::vertex_value<T>` (`PerVertex` / `VK_KHR_fragment_shader_barycentric`).
     pub naga_lang_version: (u8, u8),
-    /// Preferred `-std=` standard passed to `xcrun -sdk macosx metal` (`"metal3.1"`, `"metal4.0"`,
-    /// or `"metal4.1"`). Automatically falls back to `"metal4.0"` -> `"metal3.1"` if the host
-    /// Metal toolchain is older than requested.
+    /// Standard passed to the Apple compiler, for example `"metal4.0"`.
+    /// Only the legacy helpers fall back to an earlier language standard.
     pub std_version: &'static str,
     /// Pass MSL 4.1 `-fmetal-rtz-fp-conversion` (Spec §1.6.3) to use round-toward-zero narrowing
     /// float conversions for non-Metal API compatibility when compiling under `metal4.1`.
@@ -530,8 +530,8 @@ pub fn compile_wgsl_uncached_with_opts(
     Ok((shader.compile(&tools)?, shader.output.msl_source))
 }
 
-/// Compiles a Vulkan `SPIR-V` module through `cache` (`~/Translator/ShaderCache`), returning
-/// the cached or newly compiled [`CompiledShader`].
+/// Compile through the caller's cache using the resolved legacy Mac toolchain.
+/// For a fresh cache-only process, persist the artifact key and use [`load_cached`].
 pub fn compile_spirv_cached(
     cache: &ShaderCache,
     spirv_bytes: &[u8],
@@ -589,7 +589,7 @@ fn probe_embedded_spirv_len(bytes: &[u8]) -> Option<usize> {
     }
     let bound = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
     let schema = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
-    if !(2..=0x0010_0000).contains(&bound) || schema != 0 {
+    if !(2..=MAX_ID_BOUND).contains(&bound) || schema != 0 {
         return None;
     }
     // First instruction in a valid SPIR-V shader must be OpCapability (opcode 17, word_count 2)
@@ -630,8 +630,9 @@ fn probe_embedded_spirv_len(bytes: &[u8]) -> Option<usize> {
                     last_function_end_word = w_idx + 1;
                 }
             }
-            // Invalid opcode outside SPIR-V core/extension range when not in a function
-            0 | 6000..=u16::MAX => break,
+            // A one-word OpNop is legal in a function and should survive extraction.
+            0 if wc != 1 => break,
+            6000..=u16::MAX if spirv::Op::from_u32(opcode.into()).is_none() => break,
             _ => {}
         }
         w_idx += wc;

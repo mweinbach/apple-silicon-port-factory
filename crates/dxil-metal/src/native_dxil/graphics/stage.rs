@@ -1,0 +1,160 @@
+//! Generate the linked Metal stage boundary around the common SSA body.
+use super::super::{bindings::Plan, emit, ir::Shader, unsupported, Result};
+use super::{uses, Component, Field, Interface, Semantic};
+use crate::runtime::{ARGUMENT_BUFFER_BIND_POINT, STAGE_IN_ATTRIBUTE_START_INDEX};
+use std::fmt::Write;
+
+impl Field {
+    pub(in crate::native_dxil) fn declaration(&self, fragment_input: bool) -> Result<String> {
+        let scalar = match self.component {
+            Component::Float => "float",
+            Component::Int => "int",
+            Component::Uint => "uint",
+        };
+        let width = if self.width == 1 {
+            String::new()
+        } else {
+            self.width.to_string()
+        };
+        let attribute = match self.semantic {
+            Semantic::Attribute(n) => format!(
+                "attribute({})",
+                STAGE_IN_ATTRIBUTE_START_INDEX + u64::from(n)
+            ),
+            Semantic::Varying => {
+                let mut attr = format!("user({})", super::varying(&self.name, self.index)?);
+                if fragment_input {
+                    write!(attr, ", {}", self.interpolation).unwrap();
+                }
+                attr
+            }
+            Semantic::Position => "position".into(),
+            Semantic::Layer => "render_target_array_index".into(),
+            Semantic::Viewport => "viewport_array_index".into(),
+            Semantic::Target => format!("color({})", self.index),
+            Semantic::Depth(mode) => format!("depth({mode})"),
+            Semantic::Coverage => "sample_mask".into(),
+            _ => return Err(unsupported(format!("{} is a system argument", self.name))),
+        };
+        Ok(format!(
+            "  {scalar}{width} {} [[{attribute}]];\n",
+            self.member()
+        ))
+    }
+
+    pub(super) fn load(&self, column: u32) -> String {
+        use Semantic::*;
+        match self.semantic {
+            // Metal includes the draw bases in both IDs. Subtract in unsigned
+            // arithmetic, including when an indexed draw has a negative base.
+            VertexId => "(pf_vertex - pf_base_vertex)".into(),
+            InstanceId => "(pf_instance - pf_base_instance)".into(),
+            Position => format!("pf_position[{column}]"), // already (x, y, z, 1/w)
+            FrontFace => "(pf_front ? ~0u : 0u)".into(),
+            PrimitiveId => "pf_primitive".into(),
+            Layer => "pf_layer".into(),
+            Viewport => "pf_viewport".into(),
+            Attribute(_) | Varying if self.component == Component::Int => {
+                format!("as_type<uint>(pf_in.{})", self.lane(column))
+            }
+            Attribute(_) | Varying => format!("pf_in.{}", self.lane(column)),
+            _ => unreachable!("verified loadInput"),
+        }
+    }
+}
+
+impl Interface {
+    pub(in crate::native_dxil) fn emit(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+        entry: &str,
+    ) -> Result<()> {
+        use Semantic::*;
+        let has = |kind| self.inputs.iter().any(|f| f.semantic == kind);
+        let mut args = Vec::new();
+        let mut input = String::new();
+        for f in &self.inputs {
+            if matches!(f.semantic, Attribute(_) | Varying) {
+                input.push_str(&f.declaration(!self.vertex)?);
+            }
+        }
+        if !input.is_empty() {
+            writeln!(s, "struct PFInput {{\n{input}}};").unwrap();
+            args.push("PFInput pf_in [[stage_in]]".to_string());
+        }
+        args.extend(super::super::arrays::parameters(plan));
+        if !ir.resources.is_empty() {
+            args.push(format!(
+                "constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]]"
+            ));
+        }
+        for (needed, declaration) in [
+            (has(VertexId), "uint pf_vertex [[vertex_id]]"),
+            (
+                has(VertexId) || uses(ir, 256),
+                "uint pf_base_vertex [[base_vertex]]",
+            ),
+            (has(InstanceId), "uint pf_instance [[instance_id]]"),
+            (
+                has(InstanceId) || uses(ir, 257),
+                "uint pf_base_instance [[base_instance]]",
+            ),
+            (has(Position), "float4 pf_position [[position]]"),
+            (has(FrontFace), "bool pf_front [[front_facing]]"),
+            (has(PrimitiveId), "uint pf_primitive [[primitive_id]]"),
+            (has(Layer), "uint pf_layer [[render_target_array_index]]"),
+            (has(Viewport), "uint pf_viewport [[viewport_array_index]]"),
+            // DXC marks sample-frequency shading even when the declared
+            // SV_SampleIndex is never read by an instruction.
+            (has(SampleIndex), "uint pf_sample [[sample_id]]"),
+            (uses(ir, 91), "uint pf_coverage [[sample_mask]]"),
+        ] {
+            if needed {
+                args.push(declaration.into());
+            }
+        }
+        if let Some(params) = super::super::wave::parameters(ir).strip_prefix(", ") {
+            args.push(params.into());
+        }
+        let result = if self.outputs.is_empty() {
+            "void"
+        } else {
+            s.push_str("struct PFOutput {\n");
+            for f in &self.outputs {
+                s.push_str(&f.declaration(false)?);
+            }
+            s.push_str("};\n");
+            "PFOutput"
+        };
+        if self.early_depth {
+            s.push_str("[[early_fragment_tests]]\n");
+        }
+        let stage = if self.vertex { "vertex" } else { "fragment" };
+        // Keep a caller-selected library name (including MSL keywords) separate
+        // from internal identifiers. translate validates the spelling first.
+        writeln!(
+            s,
+            "[[host_name(\"{entry}\")]]\n{stage} {result} pf_{stage}_main({}) {{",
+            args.join(", ")
+        )
+        .unwrap();
+        let exit = if self.outputs.is_empty() {
+            "return;"
+        } else {
+            s.push_str("  PFOutput pf_out;\n");
+            "return pf_out;"
+        };
+        let flow = emit::body(s, ir, plan, exit)?;
+        if flow == emit::ControlFlow::BlockSelector
+            && [60, 61, 83, 84, 85, 86].iter().any(|&op| uses(ir, op))
+        {
+            return Err(unsupported(
+                "fragment derivatives require structured control flow",
+            ));
+        }
+        s.push_str("}\n");
+        Ok(())
+    }
+}

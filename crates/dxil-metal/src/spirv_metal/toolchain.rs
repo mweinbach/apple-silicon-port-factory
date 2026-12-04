@@ -75,6 +75,30 @@ impl MetalTarget {
             ApplePlatform::IosSimulator => format!("ios{major}.{minor}{patch}-simulator"),
         }
     }
+
+    // The offline MTLB header carries a platform tag followed by the minimum
+    // version. Check the linked output as well as probing the compiler's AIR.
+    // An unfamiliar tag cannot establish an explicit cross-build destination.
+    fn check_deployment(self, header: &[u8]) -> Result<(), Error> {
+        let platform = match self.platform {
+            ApplePlatform::MacOS => 0x81,
+            ApplePlatform::Ios => 0x82,
+            ApplePlatform::IosSimulator => 0x87,
+        };
+        let [a, b] = self.min_os.0.to_le_bytes();
+        let [c, d] = self.min_os.1.to_le_bytes();
+        let actual = &header[11..16];
+        if actual != [platform, a, b, c, d] {
+            return Err(Error::Convert {
+                code: ErrorCode::UnableToVerifyModule,
+                message: format!(
+                    "metallib deployment bytes {actual:02x?} do not identify {}",
+                    self.os("")
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn cache_only() -> bool {
@@ -114,13 +138,24 @@ fn run(cmd: &mut Command, label: &str, code: ErrorCode) -> Result<String, Error>
 }
 
 fn query(cmd: &mut Command, label: &str) -> Result<String, Error> {
-    let text =
-        run(cmd, label, ErrorCode::CompilationError).map_err(|e| Error::Load(e.to_string()))?;
+    let text = run(cmd, label, ErrorCode::CompilationError).map_err(|e| match e {
+        Error::Convert { message, .. } => Error::Load(message),
+        other => other,
+    })?;
     text.lines()
         .next()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| Error::Load(format!("empty response from {label}")))
+}
+
+// Legacy callers match Load for a missing tool. Its Display prefix names
+// Metal Shader Converter, which has no role in explicit offline builds.
+fn native_error(error: Error) -> Error {
+    match error {
+        Error::Load(message) => Error::Metal(message),
+        other => other,
+    }
 }
 
 fn tool_id(path: &Path, name: &str) -> Result<String, Error> {
@@ -143,6 +178,7 @@ pub struct MetalToolchain {
     sdk: PathBuf,
     metal: PathBuf,
     metallib: PathBuf,
+    target: Option<MetalTarget>,
     msl: MslCompileOptions,
     flags: Vec<String>,
     identity: String,
@@ -160,7 +196,7 @@ impl MetalToolchain {
         if target.msl.rtz_fp_conversion && target.msl.std_version != "metal4.1" {
             return Err(Error::InvalidInput("RTZ requires -std=metal4.1".into()));
         }
-        Self::resolve(Some(target), target.msl)
+        Self::resolve(Some(target), target.msl).map_err(native_error)
     }
 
     fn resolve(target: Option<MetalTarget>, msl: MslCompileOptions) -> Result<Self, Error> {
@@ -182,6 +218,7 @@ impl MetalToolchain {
                 format!("-mtargetos={}", t.os("")),
                 "-fno-fast-math".into(),
                 "-ffp-contract=off".into(),
+                "-Werror=date-time".into(),
             ]);
         }
         if msl.rtz_fp_conversion {
@@ -191,6 +228,7 @@ impl MetalToolchain {
             sdk: xcrun(&["--show-sdk-path"])?.into(),
             metal: xcrun(&["--find", "metal"])?.into(),
             metallib: xcrun(&["--find", "metallib"])?.into(),
+            target,
             msl,
             flags,
             identity: String::new(),
@@ -282,6 +320,15 @@ impl MetalToolchain {
 
     /// Compile a complete MSL translation unit to a portable library for the resolved SDK.
     pub fn compile(&self, source: &str) -> Result<Vec<u8>, Error> {
+        let result = self.compile_resolved(source);
+        if self.target.is_some() {
+            result.map_err(native_error)
+        } else {
+            result
+        }
+    }
+
+    fn compile_resolved(&self, source: &str) -> Result<Vec<u8>, Error> {
         require_host()?;
         let dir = Scratch::new()?;
         fs::write(dir.0.join("shader.metal"), source)
@@ -314,6 +361,9 @@ impl MetalToolchain {
                 code: ErrorCode::UnableToVerifyModule,
                 message: "metallib emitted a missing or inconsistent library header".into(),
             });
+        }
+        if let Some(target) = self.target {
+            target.check_deployment(&bytes)?;
         }
         Ok(bytes)
     }
@@ -404,7 +454,7 @@ mod tests {
             assert!(!super::super::metal_toolchain_available());
             assert!(matches!(
                 MetalToolchain::discover(MetalTarget::macos(26, 0)),
-                Err(Error::Load(_))
+                Err(Error::Metal(_))
             ));
         });
     }
@@ -434,11 +484,23 @@ mod tests {
                 lib,
                 compile_msl_to_metallib_for_target(source, target).unwrap()
             );
-            cache::run_cache_only(|| assert!(matches!(tools.compile(source), Err(Error::Load(_)))));
+            cache::run_cache_only(|| {
+                assert!(matches!(tools.compile(source), Err(Error::Metal(_))))
+            });
         }
         let err = MetalToolchain::discover(MetalTarget::macos(13, 0)).unwrap_err();
         assert!(err.to_string().contains("targets"), "{err}");
         let tools = MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap();
+        let minor = MetalToolchain::discover(MetalTarget::macos(26, 1)).unwrap();
+        assert_ne!(tools.key(source), minor.key(source));
+        let lib = minor.compile(source).unwrap();
+        assert_eq!(&lib[11..16], &[0x81, 26, 0, 1, 0]);
+        assert!(MetalTarget::ios(26, 1).check_deployment(&lib).is_err());
+        assert!(MetalTarget::macos(26, 0).check_deployment(&lib).is_err());
+        let err = tools
+            .compile("kernel void k(device ushort *p) { p[0] = __TIME__[0]; }")
+            .unwrap_err();
+        assert!(err.to_string().contains("date-time"), "{err}");
         let err = tools.compile("kernel void broken(").unwrap_err();
         assert!(matches!(
             err,

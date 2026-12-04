@@ -1,0 +1,174 @@
+use super::super::atomics::{uav_root, SHARED, UAV};
+use super::*;
+
+const GUARD: u32 = 0xcdcd_cdcd;
+const NONE: u32 = u32::MAX;
+
+/// Each exchange writes its unique lane ID and observes its predecessor.
+/// Following those links backwards from the final value must visit every
+/// lane exactly once, ending at the initial sentinel. No scheduling assumption.
+fn exchange_chain(mut last: u32, previous: &[u32]) {
+    let mut visited = vec![false; previous.len()];
+    for _ in previous {
+        let i = last as usize;
+        assert!(!visited[i]);
+        visited[i] = true;
+        last = previous[i];
+    }
+    assert_eq!(last, NONE);
+}
+
+fn tickets(mut old: Vec<u32>, start: u32) {
+    for x in &mut old {
+        *x = x.wrapping_sub(start);
+    }
+    old.sort_unstable();
+    assert!(old.iter().copied().eq(0..old.len() as u32));
+}
+
+fn shared(g: &Gpu, reference: bool) {
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let l = rs.layout();
+    for k in g.kernels(SHARED, &rs, reference) {
+        let out = g.buffer(&bytes(&[GUARD; 4 * 268 + 7]));
+        let mut root = l.new_argument_buffer();
+        root.set_root_descriptor(l, 0, out.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&out], &[], [4, 1, 1]);
+        let data = read(&out);
+        assert_eq!(&data[4 * 268..], &[GUARD; 7]);
+        for group in 0..4u32 {
+            let row = &data[group as usize * 268..];
+            let items = &row[..256];
+            let summary = &row[256..268];
+            let winner = summary[1];
+            assert!(winner < 64);
+            let start = 0xffff_ffe0 + group;
+            tickets(items.iter().step_by(4).copied().collect(), start);
+            exchange_chain(
+                summary[2],
+                &items[2..].iter().step_by(4).copied().collect::<Vec<_>>(),
+            );
+            for (lane, item) in items.chunks_exact(4).enumerate() {
+                assert_eq!(item[1], if lane as u32 == winner { NONE } else { winner });
+                assert_eq!(item[3], winner);
+            }
+            let xor = (0..64).fold(0, |acc, i| acc ^ (i * 13 + group));
+            // Lane 31 contributes INT_MIN instead of -1. The largest
+            // unsigned input is therefore -2. The minimum unsigned is 0.
+            assert_eq!(
+                summary,
+                &[
+                    start.wrapping_add(64),
+                    winner,
+                    summary[2],
+                    0xffff_0000,
+                    0,
+                    0xffff,
+                    (-2i32) as u32,
+                    xor,
+                    992,
+                    1024,
+                    i32::MIN as u32,
+                    31,
+                ]
+            );
+        }
+    }
+}
+
+fn uav(g: &Gpu, reference: bool) {
+    let rs = uav_root();
+    let l = rs.layout();
+    for k in g.kernels(UAV, &rs, reference) {
+        // The null and shortened table tests exercise the native backend's
+        // bounds policy without exposing out-of-view memory to the reference.
+        for visible in [12usize, 11, 0] {
+            if k.reference && visible != 12 {
+                continue;
+            }
+            let mut raw = [GUARD; 19];
+            let start = 0xffff_ff80u32;
+            raw[1..8].copy_from_slice(&[start, NONE, 0, 0, NONE, 0, NONE]);
+            let buf = g.buffer(&bytes(&raw));
+            let mut records = [GUARD; 16];
+            for n in [4, 8] {
+                records[n + 1..n + 4].copy_from_slice(&[i32::MAX as u32, i32::MIN as u32, NONE]);
+            }
+            let rec = g.buffer(&bytes(&records));
+            let dst = g.buffer(&bytes(&[GUARD; 1033]));
+            let slot = if visible == 0 {
+                Slot::NULL
+            } else {
+                Slot::buffer(buf.gpuAddress(), visible as u64 * 4)
+            };
+            let table = g.table(&[slot]);
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, table.gpuAddress());
+            root.set_root_descriptor(l, 1, rec.gpuAddress());
+            root.set_root_descriptor(l, 2, dst.gpuAddress());
+            g.dispatch(&k, &root.bytes, &[&table, &buf, &rec, &dst], &[], [4, 1, 1]);
+            let data = read(&dst);
+            let words = read(&buf);
+            let observed = read(&rec);
+            assert_eq!(&data[1028..], &[GUARD; 5]);
+            let lanes = data[..1024].chunks_exact(4);
+            if visible != 0 {
+                tickets(lanes.clone().map(|v| v[0]).collect(), start);
+                exchange_chain(words[7], &lanes.clone().map(|v| v[1]).collect::<Vec<_>>());
+                let xor = (0..256).fold(0, |acc, t| acc ^ (t * 37));
+                raw[1..8].copy_from_slice(&[
+                    start.wrapping_add(256),
+                    0xffff_0000,
+                    0xffff,
+                    xor,
+                    0,
+                    NONE,
+                    words[7],
+                ]);
+            }
+            for (t, item) in lanes.enumerate() {
+                if visible == 0 {
+                    assert_eq!(&item[..2], &[0, 0]);
+                }
+                let group = t / 64;
+                let n = 4 * ((group & 1) + 1);
+                let winner = observed[n + 3];
+                assert!(winner < 256 && (winner / 64) % 2 == (group & 1) as u32);
+                assert_eq!(item[2], if t as u32 == winner { NONE } else { winner });
+                let x = if t == 97 { i32::MIN } else { t as i32 - 99 };
+                records[n + 1] = (records[n + 1] as i32).min(x) as u32;
+                records[n + 2] = (records[n + 2] as i32).max(x) as u32;
+                records[n + 3] = winner;
+                let addr = 8 + group;
+                if addr < visible {
+                    let initial = group as u32 + 1;
+                    // Each failed CAS precedes this thread's own increment.
+                    assert!((initial..initial + 64).contains(&item[3]));
+                    raw[addr] = initial + 64;
+                    assert_eq!(data[1024 + group], raw[addr]);
+                } else {
+                    assert_eq!(item[3], 0);
+                    assert_eq!(data[1024 + group], 0);
+                }
+            }
+            assert_eq!(observed, records);
+            assert_eq!(words, raw);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_atomics_native() {
+    let g = Gpu::new();
+    shared(&g, false);
+    uav(&g, false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and the reference converter"]
+fn dispatch_atomics_reference() {
+    let g = Gpu::new();
+    shared(&g, true);
+    uav(&g, true);
+}
