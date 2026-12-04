@@ -857,6 +857,14 @@ pub fn source() -> String {
     s
 }
 
+/// Offline utility library shared by the exporter and the cache-only player.
+/// Keep on-demand source compilation scoped to the kernels actually in use.
+pub fn bundled_source() -> String {
+    let mut src = source();
+    src.push_str(crate::rt::kernels::SOURCE);
+    src
+}
+
 pub type MtlComputePso = ProtocolObject<dyn MTLComputePipelineState>;
 pub type MtlRenderPso = ProtocolObject<dyn MTLRenderPipelineState>;
 pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
@@ -967,7 +975,8 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
     for name in names {
         kernel_for_dispatch(name, true)?;
     }
-    Ok(ordinary.len() * 2)
+    // The bundled DXR acceleration-structure kernels use one descriptor each.
+    Ok(ordinary.len() * 2 + crate::rt::kernels::prewarm_bundled()?)
 }
 
 /// A clear kernel by name (`port_fill`, `port_clear_<2d|2da|1d|1da|3d>_<f|u|i>`).

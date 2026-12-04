@@ -20,6 +20,9 @@ impl CommandList {
     /// `SetDescriptorHeaps`: GPU addresses of the shader-visible heaps
     /// (0 = none of that type).
     pub fn set_descriptor_heaps(&mut self, resource: u64, sampler: u64) {
+        if self.heaps != [resource, sampler] {
+            self.compute_root.linear_heap_change();
+        }
         self.heaps = [resource, sampler];
         self.heap0_cpu = (resource != 0)
             .then(|| descriptor::resolve_shader_heap(resource))
@@ -107,10 +110,14 @@ impl CommandList {
             };
             return self.execute_indirect(&layout, 1, args, None, None);
         }
+        let native = pso.shader.producer.is_native();
+        if native {
+            self.record_native_bindings(true, &pso.rs, [pso.shader.as_ref()], &[])?;
+        }
         self.flush_icb_prepass_if_pending();
         self.pt_split();
         let root = self.flush_root(true)?;
-        let e = if self.ib_tight_active() {
+        let e = if !native && self.ib_tight_active() {
             let mut scratch_uav = std::mem::take(&mut self.ib.ib_scratch_uav);
             let mut scratch_read = std::mem::take(&mut self.ib.ib_scratch_read);
             let mut scratch_op = std::mem::take(&mut self.ib.ib_scratch_op);
@@ -818,22 +825,56 @@ impl CommandList {
         } else {
             self.compute().ok_or("compute encoder")?
         };
-        if !self.compute_pso_bound
-            || pso.needs_tbuf_respec()
-            || self.compute_pso_tbuf_gen != Some(pso.tbuf_spec_gen())
-        {
-            let (mtl_pso, gen) = pso.active_pso_with_gen()?;
-            e.setComputePipelineState(&mtl_pso);
-            self.compute_pso_bound = true;
-            self.compute_pso_tbuf_gen = Some(gen);
+        // Keep the original root, barriers and indirect state intact. Switch both the
+        // PSO and slot 2 only after every live guard succeeds. The table address cache
+        // sees the actual upload, so a subsequent compatible bind restores slot 2.
+        let linear = pso.linear_trial().and_then(|trial| {
+            trial.direct(self.ring.as_deref()?, &self.compute_root, self.heaps)
+        });
+        if let Some((candidate, address)) = linear {
+            e.setComputePipelineState(&candidate.pso);
+            self.compute_pso_bound = false;
+            self.compute_pso_tbuf_gen = None;
+            self.pt_record_work(candidate.contributor, candidate.shader_key as u64, 0, 1, 0);
+            self.bind_table(address);
+        } else {
+            if !self.compute_pso_bound
+                || pso.needs_tbuf_respec()
+                || self.compute_pso_tbuf_gen != Some(pso.tbuf_spec_gen())
+            {
+                let (mtl_pso, gen) = pso.active_pso_with_gen()?;
+                e.setComputePipelineState(&mtl_pso);
+                self.compute_pso_bound = true;
+                self.compute_pso_tbuf_gen = Some(gen);
+            }
+            self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, 1, 0);
+            self.bind_table(root);
         }
-        self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, 1, 0);
-        self.bind_table(root);
         let tg = pso.threadgroup;
+        #[cfg(target_os = "macos")]
+        let capture = if crate::metal::dispatch_snapshot::armed() {
+            crate::metal::dispatch_snapshot::begin(
+                &self.cb,
+                &e,
+                &pso,
+                self.compute_pso_tbuf_gen,
+                &self.compute_root,
+                root,
+                self.ring.as_deref(),
+                self.heaps,
+                [x, y, z],
+            )
+        } else {
+            None
+        };
         e.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: x as usize, height: y as usize, depth: z as usize },
             MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: tg[2] as usize },
         );
+        #[cfg(target_os = "macos")]
+        if let Some(capture) = capture {
+            capture.finish_encoding(&e);
+        }
         self.note_stage_ran(MTLStages::Dispatch);
         self.note_pipeline_stats_compute(x, y, z, tg);
         Ok(())

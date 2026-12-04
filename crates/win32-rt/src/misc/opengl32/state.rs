@@ -601,6 +601,7 @@ pub enum ListCommand {
 
 #[derive(Default)]
 pub struct SharedObjects {
+    pub gl: super::programmable::Shared,
     pub next_tex_id: u32,
     pub textures: HashMap<u32, TextureObj>,
     pub next_list_id: u32,
@@ -610,6 +611,7 @@ pub struct SharedObjects {
 impl SharedObjects {
     pub fn new() -> Self {
         Self {
+            gl: Default::default(),
             next_tex_id: 1,
             textures: HashMap::new(),
             next_list_id: 1,
@@ -718,6 +720,7 @@ pub struct AttribSnapshot {
 }
 
 pub struct GlContext {
+    pub programmable: Option<Box<super::programmable::State>>,
     pub hdc: usize,
     pub _layer_plane: i32,
     pub pixel_format: i32,
@@ -849,6 +852,7 @@ impl GlContext {
             hdc,
             _layer_plane: layer_plane,
             pixel_format,
+            programmable: super::programmable::opted_in().then(Default::default),
             shared: Arc::new(Mutex::new(SharedObjects::new())),
             error: GL_NO_ERROR,
             swap_interval: 1,
@@ -1061,6 +1065,10 @@ impl GlContext {
     /// plotting points/vertices into the software framebuffer so simple draws and
     /// `glReadPixels` produce real output.
     pub fn rasterize_submitted_vertices(&mut self, mode: u32, verts: &[VertexRecord]) {
+        if super::programmable::active(self) {
+            self.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if verts.is_empty() {
             return;
         }

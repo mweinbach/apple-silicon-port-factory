@@ -1,0 +1,446 @@
+//! Write MSL from checked IR. Keep every memory operation at its original
+//! program point. Descriptor contents belong to the dispatch, never the PSO.
+use super::{
+    bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
+    invalid,
+    ir::*,
+    unsupported, wave, Result,
+};
+use std::fmt::Write;
+
+mod flow;
+
+const HEADER: &str = r#"#include <metal_stdlib>
+using namespace metal;
+#pragma clang fp contract(off)
+struct PFAddress { device uint* data; };
+struct PFBuffer { device uint* data; ulong view; ulong meta; };
+struct PFSampler { sampler state; ulong unused; ulong meta; };
+template<typename T> struct PFTexture { ulong unused; T tex; ulong meta; };
+template<typename T> struct PFTable { constant T* slots; };
+static_assert(sizeof(PFBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
+
+template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
+    return p != nullptr && offset + 4ul <= size ? p[offset >> 2] : 0u;
+}
+inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && offset + 4ul <= size) p[offset >> 2] = bits;
+}
+"#;
+
+fn common_preamble() -> String {
+    let mut s = String::from(HEADER);
+    s.push_str(super::math::HELPERS);
+    s.push_str(super::memory::atomic::HELPERS);
+    s
+}
+
+/// Includes helpers for linked stages whose plans may differ.
+pub(super) fn preamble() -> String {
+    let mut s = common_preamble();
+    s.push_str(super::typed_buffer::preamble());
+    s
+}
+
+pub(super) fn preamble_for(plan: &Plan) -> String {
+    let mut s = if plan.access.iter().any(|r| matches!(r.kind, Kind::TypedBuffer { .. })) {
+        preamble()
+    } else {
+        common_preamble()
+    };
+    if plan.access.iter().any(|r| r.counter) {
+        s.push_str(super::memory::uav::COUNTER);
+    }
+    s
+}
+
+pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+    let mut s = preamble_for(plan);
+    super::ray_query::preamble(&mut s, ir);
+    if let Some(m) = &ir.mesh {
+        m.emit(&mut s, ir, plan, entry)?;
+        return Ok(s);
+    }
+    if let Some(g) = &ir.graphics {
+        g.emit(&mut s, ir, plan, entry)?;
+        return Ok(s);
+    }
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    let mut args = super::arrays::parameters(plan);
+    args.push(format!(
+        "constant uint* root [[buffer({})]]",
+        crate::runtime::ARGUMENT_BUFFER_BIND_POINT
+    ));
+    writeln!(
+        s,
+        "kernel void pf_compute_impl({}, uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+        args.join(", "),
+        wave::compute_parameters(ir),
+        wave::parameters(ir)
+    )
+    .unwrap();
+    wave::compute_ids(&mut s, ir)?;
+    body(&mut s, ir, plan, "return;")?;
+    s.push_str("}\n");
+    Ok(s)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlFlow {
+    Structured,
+    /// One guarded visit per source iteration, including crossing transfers.
+    Scoped,
+    BlockSelector,
+}
+
+/// Common stage body. Stage wrappers supply the exit (for example a return
+/// of an output struct). Reject BlockSelector for convergence-sensitive ops.
+pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    super::memory::declarations(s, ir, &plan.memory);
+    body_in_scope(s, ir, plan, exit)
+}
+
+/// Wrappers with cooperative epilogues declare group storage outside the
+/// scope that implements per-invocation returns.
+pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    body_with(s, ir, plan, exit, |_, _, _| Ok(false))
+}
+
+/// Keep CFG emission and simultaneous phi copies common to all stages.
+pub(super) fn body_with(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+    mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
+) -> Result<ControlFlow> {
+    // Linked stages can have their own semantic verifier. Never omit an
+    // undefined edge copy without the same proof on the final graph.
+    let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
+    let mut blocks = Vec::new();
+    for (n, b) in ir.blocks.iter().enumerate() {
+        let mut text = format!("// block {n}\n");
+        for i in &b.code {
+            if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
+                continue;
+            }
+            if let Some(id) = i.result {
+                if plan.load_lanes.get(&id) == Some(&0) {
+                    continue;
+                }
+                let ty = ir.ty(id)?;
+                if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
+                    writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
+                    writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if leader_only.contains(&id) {
+                    // An observable broadcast always has a defining leader.
+                    // Metal still passes the other lanes' storage by value.
+                    writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
+                } else if ty != Ty::Handle {
+                    writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
+                }
+            }
+            instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+        }
+        blocks.push(text);
+    }
+    let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
+    let flow = flow::write(s, ir, &blocks, exit, convergent)?;
+    if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
+        return Err(unsupported(
+            "group synchronization requires structured control flow",
+        ));
+    }
+    Ok(flow)
+}
+
+pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
+    Ok(match ty {
+        BOOL => "bool",
+        Ty::Pointer { .. } => "uint",
+        Ty::CompareExchange => "uint2",
+        UINT => "uint",
+        ULONG => "ulong",
+        FLOAT => "float",
+        Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
+        Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
+        _ => return Err(unsupported(format!("MSL value type {ty:?}"))),
+    })
+}
+
+pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
+    let v = ir.value(id)?;
+    if let Data::Address { bytes, .. } = v.data {
+        return Ok(format!("{bytes}u"));
+    }
+    if matches!(v.data, Data::Result) {
+        return Ok(format!("v{id}"));
+    }
+    if v.ty == ULONG {
+        return Ok(format!("0x{:016x}ul", ir.bits(id)?));
+    }
+    let bits = ir.uint(id)?;
+    Ok(match v.ty {
+        BOOL => (bits != 0).to_string(),
+        UINT => format!("{bits}u"),
+        FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
+        _ => return Err(unsupported(format!("literal {:?}", v.ty))),
+    })
+}
+
+pub(super) use super::arrays::table;
+
+/// The linked ray emitter checks GPU-supplied local root addresses against
+/// resident ranges using the very same offset as the memory operation.
+pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String> {
+    let v = |n: usize| value(ir, i.args[n]);
+    Ok(match kind {
+        Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
+        Kind::Raw => format!("ulong({})", v(1)?),
+        Kind::Structured { stride } => {
+            format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
+        }
+        _ => return Err(invalid("non-buffer binding")),
+    })
+}
+
+pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
+    match r.binding {
+        Binding::Constants { offset, words } => {
+            writeln!(
+                s,
+                "    constant uint* p = root + {};\n    ulong size = {}ul;",
+                offset / 4,
+                u64::from(words) * 4
+            )
+            .unwrap();
+        }
+        Binding::Root { offset } => {
+            let size = match r.kind {
+                Kind::ConstantBuffer { bytes } => format!("{bytes}ul"),
+                _ => "~0ul".into(), // D3D root SRV/UAV carries only a GPU address.
+            };
+            writeln!(s,"    device uint* p = reinterpret_cast<constant PFAddress*>(root + {})->data;\n    ulong size = {size};",offset/4).unwrap();
+        }
+        _ => {
+            writeln!(s,"    constant PFBuffer& slot = {};\n    device uint* p = slot.data;\n    ulong size = uint(slot.meta);",table(r,"PFBuffer")?).unwrap();
+        }
+    }
+    Ok(())
+}
+
+fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
+    if ty == FLOAT && code == 6 {
+        return Ok(format!("fmod({x}, {y})"));
+    }
+    let sym = match code {
+        0 => "+",
+        1 => "-",
+        2 => "*",
+        3 | 4 => "/",
+        5 | 6 => "%",
+        7 => "<<",
+        8 | 9 => ">>",
+        10 => "&",
+        11 => "|",
+        12 => "^",
+        _ => return Err(invalid("unverified binary operation")),
+    };
+    Ok(if ty == UINT && matches!(code, 4 | 6 | 9) {
+        format!("as_type<uint>(as_type<int>({x}) {sym} as_type<int>({y}))")
+    } else {
+        format!("({x} {sym} {y})")
+    })
+}
+
+fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
+    Ok(match code {
+        0 if ty == UINT => format!("uint({x})"),
+        0 => format!("(({x} & 1u) != 0u)"),
+        1 if ty == ULONG => format!("ulong({x})"),
+        1 => format!("uint({x})"),
+        2 => format!("(0u - uint({x}))"),
+        3 => format!("pf_ftou({x})"),
+        4 => format!("pf_ftoi({x})"),
+        5 => format!("float({x})"),
+        6 => format!("float(as_type<int>({x}))"),
+        11 => format!("as_type<{}>({x})", msl_type(ty)?),
+        _ => return Err(invalid("unverified cast")),
+    })
+}
+
+fn compare(pred: u32, x: &str, y: &str) -> String {
+    // LLVM distinguishes ordered != and unordered ==. MSL comparisons with
+    // NaNs are false except for != when compiled without fast math.
+    let unordered = format!("(isnan({x}) || isnan({y}))");
+    match pred {
+        0 => "false".into(),
+        15 => "true".into(),
+        1 | 32 => format!("({x} == {y})"),
+        6 => format!("(!{unordered} && {x} != {y})"),
+        7 => format!("!{unordered}"),
+        8 => unordered,
+        9 => format!("({unordered} || {x} == {y})"),
+        14 | 33 => format!("({x} != {y})"),
+        2..=5 | 10..=13 | 34..=41 => {
+            let symbol = [">", ">=", "<", "<="][((pred - 2) % 4) as usize];
+            match pred {
+                10..=13 => format!("({unordered} || {x} {symbol} {y})"),
+                38..=41 => format!("(as_type<int>({x}) {symbol} as_type<int>({y}))"),
+                _ => format!("({x} {symbol} {y})"),
+            }
+        }
+        _ => unreachable!("verified comparison predicate"),
+    }
+}
+
+pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
+    let a = &i.args;
+    let v = |j: usize| value(ir, a[j]);
+    let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
+    let ty = i.result.map(|id| ir.values[id].ty).unwrap_or(Ty::Void);
+    if ty == Ty::Handle {
+        return Ok(());
+    } // Resolved symbolically in Plan.
+    let expr = match i.op {
+        Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
+        Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
+        Op::Phi(_) => return Ok(()),
+        Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
+        Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
+        Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
+        Op::Cast(code) => cast(ty, code, &v(0)?)?,
+        Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
+        Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx {
+            opcode: op @ (4 | 5 | 97..=100 | 108),
+            ..
+        } if ir.geometry.is_some() => {
+            return super::geometry::instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode, .. }
+            if super::tessellation::handles(opcode) && ir.tessellation.is_some() =>
+        {
+            return ir
+                .tessellation
+                .as_ref()
+                .unwrap()
+                .instruction(s, ir, i, opcode);
+        }
+        Op::Dx { opcode: op @ 168..=173, .. } => {
+            return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
+                .instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
+        Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
+            return super::graphics::instruction(s, ir, plan, i, opcode);
+        }
+        Op::Dx { opcode: 70, .. } => {
+            return super::memory::uav::update(s, ir, i, resource(0));
+        }
+        Op::Dx {
+            opcode: op @ (78 | 79),
+            ..
+        } => {
+            return super::memory::atomic::emit(s, ir, i, op, resource(0));
+        }
+        Op::Dx {
+            opcode: op @ (80 | 244 | 245),
+            ..
+        } => {
+            return super::memory::barrier::emit(s, ir, i, op);
+        }
+        Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
+            let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
+            super::math::expression(opcode, &args)?
+        }
+        Op::Dx {
+            opcode: 93..=95, ..
+        } => {
+            let Op::Dx { opcode, .. } = i.op else {
+                unreachable!()
+            };
+            format!(
+                "{}[{}]",
+                ["tid", "group", "local_id"][(opcode - 93) as usize],
+                ir.uint(a[0])?
+            )
+        }
+        Op::Dx { opcode: 96, .. } => "local_index".into(),
+        Op::Dx {
+            opcode: op @ (68 | 69 | 72),
+            ..
+        } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
+            return super::typed_buffer::emit(s, ir, i, op, resource(0), &plan.access);
+        }
+        Op::Dx {
+            opcode: 59 | 68 | 69 | 139 | 140,
+            ..
+        } => {
+            let r = resource(0);
+            writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
+            buffer(s, r)?;
+            let prefix = if super::memory::atomic::may_alias(&plan.access, r) {
+                "pf_atomic"
+            } else {
+                "pf"
+            };
+            let base = buffer_offset(ir, i, r.kind)?;
+            writeln!(s, "    ulong base = {base};").unwrap();
+            if let Some(id) = i.result {
+                let mask = *plan
+                    .load_lanes
+                    .get(&id)
+                    .ok_or_else(|| invalid("missing verified load lanes"))?;
+                for j in 0..4 {
+                    if mask & (1 << j) != 0 {
+                        let component =
+                            if matches!(ty, Ty::CBuffer(Scalar::F32) | Ty::Resource(Scalar::F32)) {
+                                "float"
+                            } else {
+                                "uint"
+                            };
+                        writeln!(
+                            s,
+                            "    v{id}[{j}] = as_type<{component}>({prefix}_load(p, size, base + {}ul));",
+                            j * 4
+                        )
+                        .unwrap();
+                    }
+                }
+            } else {
+                let mask = ir.uint(a[7])?;
+                for j in 0..4 {
+                    if mask & (1 << j) != 0 {
+                        writeln!(
+                            s,
+                            "    {prefix}_store(p, size, base + {}ul, as_type<uint>({}));",
+                            j * 4,
+                            v(3 + j)?
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            s.push_str("  }\n");
+            return Ok(());
+        }
+        Op::Dx {
+            opcode: op @ (62 | 63 | 65 | 66 | 67 | 72 | 73),
+            ..
+        } => return super::texture::emit(s, ir, plan, i, op),
+        Op::Dx { opcode, .. } if super::ray_query::is_opcode(opcode) => {
+            return super::ray_query::emit(s, ir, plan, i, opcode)
+        }
+        _ => return Err(unsupported(format!("emission of {:?}", i.op))),
+    };
+    writeln!(
+        s,
+        "  v{} = {expr};",
+        i.result.ok_or_else(|| invalid("missing result"))?
+    )
+    .unwrap();
+    Ok(())
+}

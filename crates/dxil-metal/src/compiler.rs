@@ -128,6 +128,9 @@ pub struct CompileOptions {
     pub depth_feedback: Tristate,
     /// Bitmask of render targets with integer formats (fragment shaders).
     pub int_rt_mask: u8,
+    /// Native pixel output contract for a linked pipeline. Standalone translation
+    /// leaves this unset and exports every declaration. MSC ignores this field.
+    pub native_fragment: Option<crate::FragmentTargets>,
     /// Fragment output sample mask (`None` = all samples).
     pub sample_mask: Option<u32>,
     /// Rename the emitted Metal entry point.
@@ -175,8 +178,15 @@ fn default_min_gpu_family() -> GpuFamily {
 
 impl Default for CompileOptions {
     fn default() -> Self {
+        Self::for_family(default_min_gpu_family())
+    }
+}
+
+impl CompileOptions {
+    /// Construct defaults without opening a Metal device (portable manifests).
+    pub(crate) fn for_family(min_gpu_family: GpuFamily) -> Self {
         Self {
-            min_gpu_family: default_min_gpu_family(),
+            min_gpu_family,
             min_macos: Some(DEFAULT_MIN_MACOS.to_string()),
             compatibility_flags: 0,
             validation_flags: validation::NONE,
@@ -186,6 +196,7 @@ impl Default for CompileOptions {
             dual_source_blending: Tristate::DecideAtRuntime,
             depth_feedback: Tristate::DecideAtRuntime,
             int_rt_mask: 0,
+            native_fragment: None,
             sample_mask: None,
             metal_function_name: None,
             ray_tracing: None,
@@ -282,8 +293,31 @@ impl<'a> CompileRequest<'a> {
         k.u128(dxil_hash);
         k.u128(self.root_signature.map_or(0, |r| r.hash()));
         k.u128(self.local_root_signature.map_or(0, |r| r.hash()));
-        k.bytes(self.entry_point.unwrap_or("").as_bytes());
+        // Capture and runtime can spell the same non-library entry explicitly
+        // or implicitly. New namespaces use one identity in both directions.
+        // Preserve historical MSC and portable manifest keys byte for byte.
+        let mut entry = self.entry_point.unwrap_or("");
+        if !entry.is_empty() && crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some() {
+            if let Ok(container) = Container::parse(self.dxil) {
+                if container.program().is_some_and(|p| p.kind != crate::dxbc::ProgramKind::Library)
+                    && container.entry_point().as_deref().unwrap_or("main") == entry
+                {
+                    entry = "";
+                }
+            }
+        }
+        k.bytes(entry.as_bytes());
         self.options.hash_into(&mut k);
+        // Keep historical MSC keys. Portable requests and both native policies
+        // must distinguish even two all-float layouts with the same output count.
+        if let Some(targets) = &self.options.native_fragment {
+            if converter_fingerprint.is_empty()
+                || crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some()
+            {
+                k.bytes(b"native-fragment/v1")
+                    .bytes(&crate::fragment::encode(targets));
+            }
+        }
         k.bytes(converter_fingerprint.as_bytes());
         if fp64_lower {
             k.bytes(b"fp64-lower/v1");
@@ -296,6 +330,11 @@ impl<'a> CompileRequest<'a> {
 /// A converted shader.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledShader {
+    /// Actual producer, including on a cache hit or compatibility fallback.
+    pub producer: crate::ShaderProducer,
+    /// Exact native resource requirements. Portable players consume this
+    /// without loading a converter or inferring accesses from MSC reflection.
+    pub native_bindings: Option<crate::native::NativeBindings>,
     /// `MTLB` metallib bytes (load with `newLibraryWithData:`).
     pub metallib: Vec<u8>,
     /// Metal function name inside the metallib.
@@ -358,7 +397,7 @@ impl Drop for RtConfig {
 /// A configured compiler plus the objects it borrows (must outlive compilation).
 type ConfiguredCompiler = (Compiler, Option<RtConfig>, Option<CString>, Option<CString>, Option<std::sync::Arc<RootSignature>>);
 
-fn root_sig_covers(desc: &RootSignatureDesc, ty: DescriptorRangeType, space: u32, reg: u32) -> bool {
+pub(crate) fn root_sig_covers(desc: &RootSignatureDesc, ty: DescriptorRangeType, space: u32, reg: u32) -> bool {
     if ty == DescriptorRangeType::Sampler && desc.static_samplers.iter().any(|s| s.register_space == space && s.shader_register == reg) {
         return true;
     }
@@ -506,8 +545,11 @@ fn make_compiler(api: &Api, req: &CompileRequest) -> Result<ConfiguredCompiler, 
 
 /// Compiles one shader without touching any cache.
 pub fn compile_uncached(req: &CompileRequest) -> Result<CompiledShader, Error> {
-    let api = ffi::api()?;
     let container = Container::parse(req.dxil)?;
+    if crate::ray::is_ray_request(req, &container) {
+        crate::ray::require_conversion()?;
+    }
+    let api = ffi::api()?;
     if container.is_sm4_bytecode() {
         // FXC output: convert to DXIL with dxilconv (optional library). A missing library is
         // `Error::Load`, which the cache doesn't persist, so installing it later takes effect.
@@ -606,6 +648,8 @@ unsafe fn finish(api: &Api, out: &Object, req: &CompileRequest) -> Result<Compil
         None => raw_metallib,
     };
     Ok(CompiledShader {
+        producer: crate::ShaderProducer::Msc,
+        native_bindings: None,
         metallib,
         function_name: reflection.function_name.clone(),
         stage,
@@ -623,8 +667,18 @@ pub fn compile_combined_hit_group(
     local_root_signature: Option<&RootSignature>,
     options: &CompileOptions,
 ) -> Result<CompiledShader, Error> {
-    let api = ffi::api()?;
+    crate::ray::require_conversion()?;
     let base = intersection.or(any_hit).ok_or_else(|| Error::InvalidInput("hit group needs intersection or any-hit".into()))?;
+    if let Some((bytes, name)) = intersection {
+        crate::ray::validate_input(bytes, name, dxbc::ProgramKind::Intersection)?;
+    }
+    if let Some((bytes, name)) = any_hit {
+        crate::ray::validate_input(bytes, name, dxbc::ProgramKind::AnyHit)?;
+    }
+    if let (Some((i, _)), Some((a, _))) = (intersection, any_hit) {
+        crate::ray::check_fusion_libraries(i, a)?;
+    }
+    let api = ffi::api()?;
     let req = CompileRequest {
         dxil: base.0,
         entry_point: Some(base.1),
@@ -635,41 +689,44 @@ pub fn compile_combined_hit_group(
     };
     let (compiler, _rt, _os, _name, _lrs) = make_compiler(api, &req)?;
     unsafe {
-        let mk = |p: Option<(&[u8], &str)>| -> Result<(Object, Option<CString>, Option<Vec<u8>>), Error> {
-            match p {
-                Some((b, n)) => {
-                    let lowered = crate::bitcode::lower_dxil_container(b);
-                    let bytes = lowered.as_deref().unwrap_or(b);
-                    Ok((
-                        Object((api.IRObjectCreateFromDXIL)(bytes.as_ptr(), bytes.len(), IRBytecodeOwnershipNone)),
-                        Some(CString::new(n).map_err(|e| Error::InvalidInput(e.to_string()))?),
-                        lowered,
-                    ))
-                }
-                None => Ok((Object(std::ptr::null_mut()), None, None)),
-            }
+        // MSC requires both entries to share the *same IRObject*, even
+        // when two copies of the input container are byte-for-byte equal.
+        let lowered = crate::bitcode::lower_dxil_container(base.0);
+        let bytes = lowered.as_deref().unwrap_or(base.0);
+        let object = Object((api.IRObjectCreateFromDXIL)(bytes.as_ptr(), bytes.len(), IRBytecodeOwnershipNone));
+        if object.0.is_null() {
+            return Err(Error::InvalidInput(format!("invalid DXR bytecode for '{}'", base.1)));
+        }
+        let name = |p: Option<(&[u8], &str)>| {
+            p.map(|(_, n)| CString::new(n).map_err(|e| Error::InvalidInput(e.to_string()))).transpose()
         };
-        let (io, iname, _ilowered) = mk(intersection)?;
-        let (ao, aname, _alowered) = mk(any_hit)?;
+        let iname = name(intersection)?;
+        let aname = name(any_hit)?;
         let mut err = std::ptr::null_mut();
         let out = Object((api.IRCompilerAllocCombineCompileAndLink)(
             compiler.0,
             iname.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-            io.0,
+            if iname.is_some() { object.0 } else { std::ptr::null_mut() },
             aname.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-            ao.0,
+            if aname.is_some() { object.0 } else { std::ptr::null_mut() },
             &mut err,
         ));
         if out.0.is_null() {
             return Err(take_error(api, err, "IRCompilerAllocCombineCompileAndLink"));
         }
-        finish(api, &out, &req)
+        if !err.is_null() {
+            (api.IRErrorDestroy)(err);
+        }
+        let mut shader = finish(api, &out, &req)?;
+        shader.key = crate::ray::combined_key(intersection, any_hit, root_signature, local_root_signature, options, &api.fingerprint);
+        Ok(shader)
     }
 }
 
 /// Bitmask of ray tracing intrinsics an export uses (`IRObjectGatherRaytracingIntrinsics`),
 /// for [`RayTracingConfig`] intrinsic masks.
 pub fn gather_raytracing_intrinsics(dxil: &[u8], entry_point: &str) -> Result<u64, Error> {
+    crate::ray::require_conversion()?;
     let api = ffi::api()?;
     let e = CString::new(entry_point).map_err(|e| Error::InvalidInput(e.to_string()))?;
     let lowered = crate::bitcode::lower_dxil_container(dxil);
@@ -770,6 +827,8 @@ pub fn synthesize_stage_in(vertex: &CompiledShader, layout: &[InputElement], opt
 pub fn stage_in_shader(vertex: &CompiledShader, layout: &[InputElement], options: &CompileOptions, key: u128) -> Result<CompiledShader, Error> {
     let metallib = synthesize_stage_in(vertex, layout, options)?;
     Ok(CompiledShader {
+        producer: crate::ShaderProducer::Msc,
+        native_bindings: None,
         function_name: STAGE_IN_FUNCTION_NAME.to_string(),
         stage: ShaderStage::StageIn,
         reflection: ShaderReflection {
@@ -788,9 +847,10 @@ pub fn stage_in_shader(vertex: &CompiledShader, layout: &[InputElement], options
 
 /// Synthesizes the indirect ray dispatch kernel (`IRMetalLibSynthesizeIndirectRayDispatchFunction`).
 pub fn synthesize_indirect_ray_dispatch(options: &CompileOptions) -> Result<Vec<u8>, Error> {
+    crate::ray::require_conversion()?;
     let api = ffi::api()?;
     let dummy = CompileRequest::new(&[], None, options);
-    let (compiler, ..) = make_compiler(api, &dummy)?;
+    let (compiler, _rt, _os, _name, _lrs) = make_compiler(api, &dummy)?;
     let lib = MetalLib::new(api);
     if !unsafe { (api.IRMetalLibSynthesizeIndirectRayDispatchFunction)(compiler.0, lib.0) } {
         return Err(Error::Convert { code: crate::ErrorCode::Unknown, message: "indirect ray dispatch synthesis failed".into() });
@@ -800,9 +860,10 @@ pub fn synthesize_indirect_ray_dispatch(options: &CompileOptions) -> Result<Vec<
 
 /// Synthesizes the indirect intersection function for the current hit group configuration.
 pub fn synthesize_indirect_intersection(options: &CompileOptions) -> Result<Vec<u8>, Error> {
+    crate::ray::require_conversion()?;
     let api = ffi::api()?;
     let dummy = CompileRequest::new(&[], None, options);
-    let (compiler, ..) = make_compiler(api, &dummy)?;
+    let (compiler, _rt, _os, _name, _lrs) = make_compiler(api, &dummy)?;
     let lib = MetalLib::new(api);
     if !unsafe { (api.IRMetalLibSynthesizeIndirectIntersectionFunction)(compiler.0, lib.0) } {
         return Err(Error::Convert {

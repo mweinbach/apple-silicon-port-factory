@@ -4,6 +4,7 @@
 mod bindings;
 mod frontend;
 mod metadata;
+pub mod opengl;
 mod optimize;
 mod spv;
 mod spv_opt;
@@ -16,6 +17,7 @@ pub use bindings::{
     BindingOptions, BindingPlan, MetalBinding, MetalBindingType, MetalLimits, MetalSlot,
     PushConstants, ResourceAccess, RuntimeArray, ThreadgroupMemory,
 };
+pub(crate) use frontend::legacy as translate_legacy;
 pub use frontend::{
     compile, entry_points, load_cached, translate, BoundsCheckPolicy, ShaderCapabilities,
     ShaderOptions, ShaderSource, ShaderTranslation,

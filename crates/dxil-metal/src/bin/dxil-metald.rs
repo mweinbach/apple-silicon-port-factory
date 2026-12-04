@@ -1,4 +1,4 @@
-//! `dxil-metald`: out-of-process Metal Shader Converter worker (native arm64).
+//! `dxil-metald`: out-of-process shader compiler worker (native arm64).
 //!
 //! Spawned by [`dxil_metal::helper::HelperClient`] (the D3D12 layer in the x86_64 loader, or
 //! `dxil-metal prewarm` with `AW2_SHADER_BACKEND=helper`); speaks the framed protocol on
@@ -6,8 +6,8 @@
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        match dxil_metal::ffi::api() {
-            Ok(api) => println!("{} protocol v{} ({})", dxil_metal::helper::HELPER_NAME, dxil_metal::helper::PROTOCOL_VERSION, api.fingerprint),
+        match dxil_metal::CompilerPolicy::from_env().and_then(dxil_metal::native::compiler_fingerprint) {
+            Ok(fingerprint) => println!("{} protocol v{} ({fingerprint})", dxil_metal::helper::HELPER_NAME, dxil_metal::helper::PROTOCOL_VERSION),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);

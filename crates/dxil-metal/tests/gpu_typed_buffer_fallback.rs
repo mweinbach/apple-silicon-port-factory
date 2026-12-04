@@ -4,11 +4,16 @@
 //! layout `{ gpuVA, textureViewID, metadata }` emitted by Metal Shader Converter, rewrites the
 //! compiled `.metallib` through `air_tbuf::rewrite_metallib_typed_buffers`, loads it on the
 //! real Metal GPU, and verifies:
-//! - Native hardware `texture_buffer_1d` fast path (`sw_format == 0`) for reads, writes, width, fence.
+//! - Native hardware `texture_buffer_1d` fast path (`sw_format == 0`) with and without format tags.
 //! - Software fallback (`sw_format != 0`) for `R32G32B32_{SINT,UINT,FLOAT}` (unsupported natively
 //!   on Apple7–9), `R16_UINT`, `R32_UINT`, `R8G8B8A8_UNORM`, `R10G10B10A2_UNORM`, `R11G11B10_FLOAT`,
 //!   `R16G16B16A16_FLOAT`, `R8G8B8A8_SNORM`, custom 12-bit `Shader4ComponentMapping` swizzles,
 //!   out-of-bounds zero reads / dropped writes, and `get_width()`.
+//!
+//! These are codec tests with hand-built descriptors. In particular, the sRGB
+//! codecs and RGB32 writes do not grant D3D buffer view support. See the
+//! d3d12-metal gpu_buffer_views test for guest validation and the WARP comparison
+//! of missing channels on out-of-range reads.
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
 use std::path::PathBuf;
@@ -26,13 +31,60 @@ use dxil_metal::air_tbuf::{
     rewrite_metallib_typed_buffers, rewrite_metallib_typed_buffers_info, tbuf_format_bit,
     TBUF_READ_MASK_FC_NAME, TBUF_SWIZZLE_BIT, TBUF_WRITE_MASK_FC_NAME,
 };
-use dxil_metal::runtime::{
-    buffer_metadata, buffer_metadata_sw, BufferView, DescriptorTableEntry, SwTypedFormat,
-    DEFAULT_SWIZZLE,
-};
+use dxil_metal::runtime::{buffer_metadata_sw, BufferView, DescriptorTableEntry, SwTypedFormat, DEFAULT_SWIZZLE};
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSString, NSURL};
 use objc2_metal::*;
+
+// Four 32-bit texels. Use the same native view for comparisons with legacy
+// entries so the only difference seen by the AIR helper is the metadata.
+fn native_texture(
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    fmt: MTLPixelFormat,
+) -> Retained<ProtocolObject<dyn MTLTexture>> {
+    let td = unsafe {
+        MTLTextureDescriptor::textureBufferDescriptorWithPixelFormat_width_resourceOptions_usage(
+            fmt,
+            4,
+            buf.resourceOptions(),
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::PixelFormatView,
+        )
+    };
+    buf.newTextureWithDescriptor_offset_bytesPerRow(&td, 0, 16).expect("native texture buffer")
+}
+
+enum NativeTag {
+    Legacy,
+    Mapped(SwTypedFormat),
+    WordUav(SwTypedFormat),
+}
+
+fn native_entry(
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    tex: &ProtocolObject<dyn MTLTexture>,
+    tag: NativeTag,
+) -> DescriptorTableEntry {
+    let mut entry = DescriptorTableEntry::buffer_view(&BufferView {
+        gpu_va: buf.gpuAddress(),
+        size: 16,
+        texture_buffer_view_id: unsafe { std::mem::transmute::<MTLResourceID, u64>(tex.gpuResourceID()) },
+        texture_view_offset_in_elements: 0,
+        typed_buffer: true,
+    });
+    assert_ne!(entry.texture_view_id, 0);
+    assert_eq!(entry.metadata, (1u64 << 63) | 16);
+    // Exercise the wire layout independently of the current view encoder.
+    // Bits 48–53 carry the original format and bit 54 marks an R32 word
+    // UAV. Only bits 40–45 select the software path.
+    entry.metadata |= match tag {
+        NativeTag::Legacy => 0,
+        NativeTag::Mapped(fmt) => (fmt as u64) << 48,
+        NativeTag::WordUav(fmt) => ((fmt as u64) << 48) | (1 << 54),
+    };
+    assert_eq!((entry.metadata >> 40) & 63, 0);
+    entry
+}
 
 const MSL_TEST_SRC: &str = r#"
 #include <metal_stdlib>
@@ -334,16 +386,7 @@ fn air_tbuf_rewriter_native_and_software_formats_execute_on_metal_gpu() {
     assert_eq!(&f_written[..3], &f_in);
     assert_eq!(f_written[3], 0);
 
-    // --- Case 2: Native hardware fast path (`sw_format == 0`) still executes unmodified! ---
-    let make_tbuf = |buf: &ProtocolObject<dyn MTLBuffer>, fmt: MTLPixelFormat, width: usize| {
-        let td = MTLTextureDescriptor::new();
-        td.setTextureType(MTLTextureType::TypeTextureBuffer);
-        td.setPixelFormat(fmt);
-        unsafe { td.setWidth(width); }
-        td.setStorageMode(MTLStorageMode::Shared);
-        td.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
-        buf.newTextureWithDescriptor_offset_bytesPerRow(&td, 0, width * 4).expect("tbuf")
-    };
+    // --- Case 2: Native reads, writes, width and fence with legacy and tagged entries. ---
     let nf_src_b = alloc_buf(64);
     let nf_dst_b = alloc_buf(64);
     let nu_src_b = alloc_buf(64);
@@ -354,46 +397,63 @@ fn air_tbuf_rewriter_native_and_software_formats_execute_on_metal_gpu() {
         std::ptr::write_unaligned(nf_src_b.contents().as_ptr() as *mut [u8; 4], [255, 128, 0, 255]);
         std::ptr::write_unaligned(nu_src_b.contents().as_ptr() as *mut u32, 0xdead_beef);
         std::ptr::write_unaligned(ns_src_b.contents().as_ptr() as *mut i32, -4242);
+        for src in [&nf_src_b, &nu_src_b, &ns_src_b] {
+            let p = src.contents().as_ptr().cast::<u32>();
+            p.add(3).write_unaligned(0x9070_3020);
+            p.add(4).write_unaligned(0xabab_abab);
+        }
     }
-    let tf0 = make_tbuf(&nf_src_b, MTLPixelFormat::RGBA8Unorm, 4);
-    let tf1 = make_tbuf(&nf_dst_b, MTLPixelFormat::RGBA8Unorm, 4);
-    let tu0 = make_tbuf(&nu_src_b, MTLPixelFormat::R32Uint, 4);
-    let tu1 = make_tbuf(&nu_dst_b, MTLPixelFormat::R32Uint, 4);
-    let ts0 = make_tbuf(&ns_src_b, MTLPixelFormat::R32Sint, 4);
-    let ts1 = make_tbuf(&ns_dst_b, MTLPixelFormat::R32Sint, 4);
-    let native_desc = |buf: &ProtocolObject<dyn MTLBuffer>, tex: &ProtocolObject<dyn MTLTexture>| {
-        let tid: u64 = unsafe { std::mem::transmute::<MTLResourceID, u64>(tex.gpuResourceID()) };
-        DescriptorTableEntry::buffer_view(&BufferView {
-            gpu_va: buf.gpuAddress(),
-            size: 16,
-            texture_buffer_view_id: tid,
-            texture_view_offset_in_elements: 0,
-            typed_buffer: true,
-        })
+    let tf0 = native_texture(&nf_src_b, MTLPixelFormat::RGBA8Unorm);
+    let tf1 = native_texture(&nf_dst_b, MTLPixelFormat::RGBA8Unorm);
+    let tu0 = native_texture(&nu_src_b, MTLPixelFormat::R32Uint);
+    let tu1 = native_texture(&nu_dst_b, MTLPixelFormat::R32Uint);
+    let ts0 = native_texture(&ns_src_b, MTLPixelFormat::R32Sint);
+    let ts1 = native_texture(&ns_dst_b, MTLPixelFormat::R32Sint);
+    let run_native = |tagged: bool| {
+        let tag = |value| if tagged { value } else { NativeTag::Legacy };
+        for dst in [&nf_dst_b, &nu_dst_b, &ns_dst_b] {
+            unsafe { dst.contents().as_ptr().cast::<u8>().write_bytes(0xa5, 20) };
+        }
+        let result = run_case(
+            [
+                native_entry(&nf_src_b, &tf0, tag(NativeTag::Mapped(SwTypedFormat::R8G8B8A8Unorm))),
+                native_entry(&nf_dst_b, &tf1, NativeTag::Legacy),
+            ],
+            [
+                native_entry(&nu_src_b, &tu0, tag(NativeTag::Mapped(SwTypedFormat::R32Uint))),
+                native_entry(&nu_dst_b, &tu1, tag(NativeTag::WordUav(SwTypedFormat::R32Uint))),
+            ],
+            [
+                native_entry(&ns_src_b, &ts0, tag(NativeTag::Mapped(SwTypedFormat::R32Sint))),
+                native_entry(&ns_dst_b, &ts1, tag(NativeTag::WordUav(SwTypedFormat::R32Sint))),
+            ],
+            &[
+                ProtocolObject::from_ref(&*tf0),
+                ProtocolObject::from_ref(&*tf1),
+                ProtocolObject::from_ref(&*tu0),
+                ProtocolObject::from_ref(&*tu1),
+                ProtocolObject::from_ref(&*ts0),
+                ProtocolObject::from_ref(&*ts1),
+            ],
+            5, // One thread past the view. Compare the observed read, and guard the store.
+        );
+        for (src, dst) in [(&nf_src_b, &nf_dst_b), (&nu_src_b, &nu_dst_b), (&ns_src_b, &ns_dst_b)] {
+            let words = unsafe { dst.contents().as_ptr().cast::<[u32; 5]>().read_unaligned() };
+            let expected = unsafe { src.contents().as_ptr().cast::<[u32; 4]>().read_unaligned() };
+            assert_eq!(&words[..4], &expected, "native store (tagged={tagged})");
+            assert_eq!(words[4], 0xa5a5_a5a5, "store escaped the native view (tagged={tagged})");
+        }
+        result
     };
-    // Confirm native metadata has sw_format == 0!
-    assert_eq!((buffer_metadata(16, 0, true) >> 40) & 0x3f, 0);
-
-    let (rf2, ru2, rs2, rw2) = run_case(
-        [native_desc(&nf_src_b, &tf0), native_desc(&nf_dst_b, &tf1)],
-        [native_desc(&nu_src_b, &tu0), native_desc(&nu_dst_b, &tu1)],
-        [native_desc(&ns_src_b, &ts0), native_desc(&ns_dst_b, &ts1)],
-        &[
-            ProtocolObject::from_ref(&*tf0),
-            ProtocolObject::from_ref(&*tf1),
-            ProtocolObject::from_ref(&*tu0),
-            ProtocolObject::from_ref(&*tu1),
-            ProtocolObject::from_ref(&*ts0),
-            ProtocolObject::from_ref(&*ts1),
-        ],
-        4,
-    );
+    let legacy = run_native(false);
+    assert_eq!(run_native(true), legacy, "format tags changed native AIR behavior");
+    let (rf2, ru2, rs2, rw2) = legacy;
     assert_eq!(rw2, [4, 4, 4], "native get_width mismatch");
     assert!((rf2[0][0] - 1.0).abs() < 1e-3 && (rf2[0][1] - (128.0 / 255.0)).abs() < 1e-2);
     assert_eq!(ru2[0], [0xdead_beef, 0, 0, 1]);
     assert_eq!(rs2[0], [-4242, 0, 0, 1]);
-    assert_eq!(unsafe { *(nu_dst_b.contents().as_ptr() as *const u32) }, 0xdead_beef);
-    assert_eq!(unsafe { *(ns_dst_b.contents().as_ptr() as *const i32) }, -4242);
+    assert_eq!(ru2[3][0], 0x9070_3020);
+    assert_eq!(ru2[4][0], 0);
 
     // --- Case 3: Custom 12-bit Shader4ComponentMapping swizzle (B, G, R, 0) on R32G32B32_FLOAT ---
     let swz_bgro = 2u32 | (1u32 << 3) | (0u32 << 6) | (4u32 << 9);
@@ -446,35 +506,55 @@ fn air_tbuf_rewriter_native_and_software_formats_execute_on_metal_gpu() {
         let packed_u10: u32 = 1023u32 | (511u32 << 10) | (255u32 << 20) | (3u32 << 30);
         std::ptr::write_unaligned(u10_src.contents().as_ptr() as *mut u32, packed_u10);
     }
-    let (rf4, ru4, _, _) = run_case(
-        [
-            sw_desc(&srgb_src, 4, SwTypedFormat::R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE),
-            sw_desc(&snorm_dst, 4, SwTypedFormat::R8G8B8A8Snorm, DEFAULT_SWIZZLE),
-        ],
-        [
-            sw_desc(&u10_src, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
-            sw_desc(&u10_dst, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
-        ],
-        [
-            sw_desc(&src_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
-            sw_desc(&dst_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
-        ],
-        &[
-            ProtocolObject::from_ref(&*srgb_src),
-            ProtocolObject::from_ref(&*snorm_dst),
-            ProtocolObject::from_ref(&*u10_src),
-            ProtocolObject::from_ref(&*u10_dst),
-            ProtocolObject::from_ref(&*src_s),
-            ProtocolObject::from_ref(&*dst_s),
-        ],
-        1,
-    );
+    let run_srgb = |fmt, mapping, threads| {
+        run_case(
+            [
+                sw_desc(&srgb_src, 4, fmt, mapping),
+                sw_desc(&snorm_dst, 4, SwTypedFormat::R8G8B8A8Snorm, DEFAULT_SWIZZLE),
+            ],
+            [
+                sw_desc(&u10_src, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
+                sw_desc(&u10_dst, 4, SwTypedFormat::R10G10B10A2Uint, DEFAULT_SWIZZLE),
+            ],
+            [
+                sw_desc(&src_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+                sw_desc(&dst_s, 36, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+            ],
+            &[
+                ProtocolObject::from_ref(&*srgb_src),
+                ProtocolObject::from_ref(&*snorm_dst),
+                ProtocolObject::from_ref(&*u10_src),
+                ProtocolObject::from_ref(&*u10_dst),
+                ProtocolObject::from_ref(&*src_s),
+                ProtocolObject::from_ref(&*dst_s),
+            ],
+            threads,
+        )
+    };
+    let (rf4, ru4, _, _) = run_srgb(SwTypedFormat::R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE, 1);
     assert!(rf4[0][0].abs() < 1e-4);
     assert!((rf4[0][1] - 0.215_860_5).abs() < 1e-3, "sRGB->linear mismatch: {:?}", rf4[0]);
     assert!((rf4[0][2] - 1.0).abs() < 1e-3);
     assert!((rf4[0][3] - (128.0 / 255.0)).abs() < 1e-3);
     assert_eq!(ru4[0], [1023, 511, 255, 3]);
     assert_eq!(unsafe { *(u10_dst.contents().as_ptr() as *const u32) }, 1023 | (511 << 10) | (255 << 20) | (3 << 30));
+
+    // BGRA sRGB is another internal codec. The mapping A,G,B,R is applied
+    // after channel order and color conversion. Alpha remains linear. Leave
+    // a guard texel after the declared range in both source and destination.
+    unsafe {
+        let p = srgb_src.contents().as_ptr().cast::<[u8; 4]>();
+        p.add(1).write([255; 4]);
+        snorm_dst.contents().as_ptr().cast::<[u8; 4]>().add(1).write([0xa5; 4]);
+    }
+    let agbr = 3 | (1 << 3) | (2 << 6);
+    let (bgra, _, _, widths) = run_srgb(SwTypedFormat::B8G8R8A8UnormSrgb, agbr, 2);
+    assert_eq!(widths[0], 1);
+    assert!((bgra[0][0] - 128.0 / 255.0).abs() < 1e-6, "linear alpha {:?}", bgra[0]);
+    assert!((bgra[0][1] - 0.215_860_5).abs() < 1e-4, "decoded green {:?}", bgra[0]);
+    assert_eq!(&bgra[0][2..], &[0.0, 1.0]);
+    assert_eq!(bgra[1], [0.0; 4]);
+    assert_eq!(unsafe { snorm_dst.contents().as_ptr().cast::<[u8; 4]>().add(1).read() }, [0xa5; 4]);
 
     let (rf5, _, _, _) = run_case(
         [
@@ -618,73 +698,87 @@ fn air_tbuf_rewriter_atomics_execute_on_metal_gpu() {
 
     let bu_data = alloc_buf(64);
     let bs_data = alloc_buf(64);
-    unsafe {
-        std::ptr::write_unaligned(bu_data.contents().as_ptr() as *mut u32, 20u32);
-        std::ptr::write_unaligned(bs_data.contents().as_ptr() as *mut i32, 5i32);
-    }
-    let du = DescriptorTableEntry {
-        gpu_va: bu_data.gpuAddress(),
+    let tu = native_texture(&bu_data, MTLPixelFormat::R32Uint);
+    let ts = native_texture(&bs_data, MTLPixelFormat::R32Sint);
+    let software = |buf: &ProtocolObject<dyn MTLBuffer>, format| DescriptorTableEntry {
+        gpu_va: buf.gpuAddress(),
         texture_view_id: 0,
-        metadata: buffer_metadata_sw(16, SwTypedFormat::R32Uint, DEFAULT_SWIZZLE),
-    };
-    let ds = DescriptorTableEntry {
-        gpu_va: bs_data.gpuAddress(),
-        texture_view_id: 0,
-        metadata: buffer_metadata_sw(16, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+        metadata: buffer_metadata_sw(16, format, DEFAULT_SWIZZLE),
     };
     let du_buf = alloc_buf(24);
     let ds_buf = alloc_buf(24);
     let out_u = alloc_buf(64);
     let out_s = alloc_buf(64);
     let args_buf = alloc_buf(std::mem::size_of::<AtomicArgs>());
-    unsafe {
-        std::ptr::copy_nonoverlapping(du.to_bytes().as_ptr(), du_buf.contents().as_ptr() as *mut u8, 24);
-        std::ptr::copy_nonoverlapping(ds.to_bytes().as_ptr(), ds_buf.contents().as_ptr() as *mut u8, 24);
-        std::ptr::write_unaligned(
-            args_buf.contents().as_ptr() as *mut AtomicArgs,
-            AtomicArgs {
-                u: du_buf.gpuAddress(),
-                s: ds_buf.gpuAddress(),
-                out_u: out_u.gpuAddress(),
-                out_s: out_s.gpuAddress(),
-            },
-        );
-    }
-
-    let cb = queue.commandBuffer().unwrap();
-    let enc = cb.computeCommandEncoder().unwrap();
-    enc.setComputePipelineState(&pso);
-    unsafe { enc.setBuffer_offset_atIndex(Some(&args_buf), 0, 0) };
-    for r in [
-        ProtocolObject::from_ref(&*du_buf),
-        ProtocolObject::from_ref(&*ds_buf),
-        ProtocolObject::from_ref(&*bu_data),
-        ProtocolObject::from_ref(&*bs_data),
-        ProtocolObject::from_ref(&*out_u),
-        ProtocolObject::from_ref(&*out_s),
+    for (kind, du, ds) in [
+        ("software", software(&bu_data, SwTypedFormat::R32Uint), software(&bs_data, SwTypedFormat::R32Sint)),
+        (
+            "native",
+            native_entry(&bu_data, &tu, NativeTag::Legacy),
+            native_entry(&bs_data, &ts, NativeTag::Legacy),
+        ),
+        (
+            "tagged native",
+            native_entry(&bu_data, &tu, NativeTag::WordUav(SwTypedFormat::R32Uint)),
+            native_entry(&bs_data, &ts, NativeTag::WordUav(SwTypedFormat::R32Sint)),
+        ),
     ] {
-        enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        unsafe {
+            let u = bu_data.contents().as_ptr().cast::<u32>();
+            let s = bs_data.contents().as_ptr().cast::<i32>();
+            u.write_unaligned(20);
+            s.write_unaligned(5);
+            u.add(5).write_unaligned(0);
+            s.add(5).write_unaligned(0);
+            out_u.contents().as_ptr().cast::<u8>().write_bytes(0xa5, 32);
+            out_s.contents().as_ptr().cast::<u8>().write_bytes(0xa5, 20);
+            std::ptr::copy_nonoverlapping(du.to_bytes().as_ptr(), du_buf.contents().as_ptr() as *mut u8, 24);
+            std::ptr::copy_nonoverlapping(ds.to_bytes().as_ptr(), ds_buf.contents().as_ptr() as *mut u8, 24);
+            std::ptr::write_unaligned(
+                args_buf.contents().as_ptr() as *mut AtomicArgs,
+                AtomicArgs {
+                    u: du_buf.gpuAddress(),
+                    s: ds_buf.gpuAddress(),
+                    out_u: out_u.gpuAddress(),
+                    out_s: out_s.gpuAddress(),
+                },
+            );
+        }
+        let cb = queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        unsafe { enc.setBuffer_offset_atIndex(Some(&args_buf), 0, 0) };
+        for r in [
+            ProtocolObject::from_ref(&*du_buf),
+            ProtocolObject::from_ref(&*ds_buf),
+            ProtocolObject::from_ref(&*bu_data),
+            ProtocolObject::from_ref(&*bs_data),
+            ProtocolObject::from_ref(&*tu),
+            ProtocolObject::from_ref(&*ts),
+            ProtocolObject::from_ref(&*out_u),
+            ProtocolObject::from_ref(&*out_s),
+        ] {
+            enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "GPU err: {:?}", cb.error());
+        let ru: [u32; 8] = unsafe { *(out_u.contents().as_ptr() as *const [u32; 8]) };
+        let rs: [i32; 5] = unsafe { *(out_s.contents().as_ptr() as *const [i32; 5]) };
+        // 20 -> +10=30 -> min(5)=5 -> max(42)=42 -> &0xf=0xa -> |0xf0=0xfa -> ^0xff=0x05 -> xchg(777)
+        assert_eq!(ru, [20, 30, 5, 42, 0x0a, 0xfa, 0x05, 0], "unsigned {kind} atomics mismatch");
+        assert_eq!(unsafe { *(bu_data.contents().as_ptr() as *const u32) }, 777);
+        assert_eq!(unsafe { *(bu_data.contents().as_ptr().cast::<u32>().add(5)) }, 0, "OOB atomic wrote memory");
+        // 5 -> +(-15)=-10 -> min(-100)=-100 -> max(-50)=-50 -> xchg(-1234)
+        assert_eq!(rs, [5, -10, -100, -50, 0], "signed {kind} atomics mismatch");
+        assert_eq!(unsafe { *(bs_data.contents().as_ptr() as *const i32) }, -1234);
+        assert_eq!(unsafe { *(bs_data.contents().as_ptr().cast::<i32>().add(5)) }, 0, "OOB signed atomic wrote memory");
     }
-    enc.dispatchThreadgroups_threadsPerThreadgroup(
-        MTLSize { width: 1, height: 1, depth: 1 },
-        MTLSize { width: 1, height: 1, depth: 1 },
-    );
-    enc.endEncoding();
-    cb.commit();
-    cb.waitUntilCompleted();
-    assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "GPU err: {:?}", cb.error());
-
-    let ru: [u32; 8] = unsafe { *(out_u.contents().as_ptr() as *const [u32; 8]) };
-    let rs: [i32; 5] = unsafe { *(out_s.contents().as_ptr() as *const [i32; 5]) };
-    // 20 -> +10=30 -> min(5)=5 -> max(42)=42 -> &0xf=0xa -> |0xf0=0xfa -> ^0xff=0x05 -> xchg(777)
-    assert_eq!(ru, [20, 30, 5, 42, 0x0a, 0xfa, 0x05, 0], "unsigned software atomics mismatch");
-    assert_eq!(unsafe { *(bu_data.contents().as_ptr() as *const u32) }, 777);
-    assert_eq!(unsafe { *(bu_data.contents().as_ptr().cast::<u32>().add(5)) }, 0, "OOB atomic wrote memory");
-
-    // 5 -> +(-15)=-10 -> min(-100)=-100 -> max(-50)=-50 -> xchg(-1234)
-    assert_eq!(rs, [5, -10, -100, -50, 0], "signed software atomics mismatch");
-    assert_eq!(unsafe { *(bs_data.contents().as_ptr() as *const i32) }, -1234);
-    assert_eq!(unsafe { *(bs_data.contents().as_ptr().cast::<i32>().add(5)) }, 0, "OOB signed atomic wrote memory");
 }
 
 #[test]

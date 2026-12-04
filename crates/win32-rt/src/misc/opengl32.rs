@@ -1,8 +1,7 @@
 // Ported from Wine 11.23 dlls/opengl32/ (LGPL-2.1-or-later)
 //! `opengl32.dll`: WGL context/pixel-format manager and OpenGL 1.1 runtime.
 //!
-//! Features:
-//! - Full WGL 1.0 API (`wglCreateContext`, `wglDeleteContext`, `wglMakeCurrent`,
+//! - WGL entry points (`wglCreateContext`, `wglDeleteContext`, `wglMakeCurrent`,
 //!   `wglGetCurrentContext`, `wglGetCurrentDC`, `wglGetProcAddress`,
 //!   `wglGetDefaultProcAddress`, `wglShareLists`, `wglChoosePixelFormat`,
 //!   `wglDescribePixelFormat`, `wglGetPixelFormat`, `wglSetPixelFormat`,
@@ -10,14 +9,18 @@
 //!   `wglUseFontOutlinesA/W`, `wglCreateLayerContext`, `wglDescribeLayerPlane`,
 //!   `wglSwapLayerBuffers`, `wglGet/Set/RealizeLayerPaletteEntries`) + WGL
 //!   ARB/EXT extensions via `wglGetProcAddress`.
-//! - Complete OpenGL 1.1 entry points with real matrix stacks, state machine,
+//! - OpenGL 1.1 entry points with matrix stacks, state machine,
 //!   shared texture & display-list stores, client vertex arrays, immediate-mode
 //!   software triangle/quad rasterization, and `glReadPixels`.
 //! - ALL floating-point exports (`f32`/`f64`) are marshaled through
 //!   `crate::win64_bridge!` + `EXTRA_EXPORTS` for exact ARM64 Win64 XMM ABI.
 //! - Optional macOS `OpenGL.framework` dylib availability probe guarded behind
 //!   `#[cfg(target_os = "macos")]` (iOS-safe).
+//! - Set `PORT_GL_PROGRAMMABLE=1` before creating a context to resolve a
+//!   subset of shader procedures through WGL. See `docs/OPENGL_PROGRAMMABLE.md`
+//!   for the checked GLSL interface and sealed playback requirements.
 
+mod programmable;
 mod state;
 
 use self::state::*;
@@ -184,15 +187,23 @@ unsafe extern "win64" fn wgl_make_context_current_arb(
 unsafe extern "win64" fn wgl_create_context_attribs_arb(
     hdc: usize,
     share_hglrc: usize,
-    _attribs: *const i32,
+    attribs: *const i32,
 ) -> usize {
     if hdc == 0 {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return 0;
     }
+    let checked = programmable::opted_in();
+    if checked {
+        if let Err(code) = programmable::context_attributes(attribs) {
+            crate::teb::set_last_error(code);
+            return 0;
+        }
+    }
     let hglrc = create_context(hdc, 0);
-    if share_hglrc != 0 {
-        let _ = wglShareLists(share_hglrc, hglrc);
+    if share_hglrc != 0 && wglShareLists(share_hglrc, hglrc) == FALSE && checked {
+        delete_context(hglrc);
+        return 0;
     }
     hglrc
 }
@@ -334,7 +345,7 @@ fn lookup_wgl_extension(name: &str) -> Option<usize> {
         "wglGetCurrentReadDCARB" | "wglGetCurrentReadDCEXT" => {
             wgl_get_current_read_dc_arb as *const () as usize
         }
-        _ => return None,
+        _ => programmable::lookup(name)?,
     };
     crate::register_native_va(p as u64, p);
     Some(p)
@@ -476,7 +487,17 @@ pub unsafe extern "win64" fn wglShareLists(src_hglrc: usize, dst_hglrc: usize) -
         return TRUE;
     }
     let shared = Arc::clone(&src_ctx.lock().unwrap_or_else(|e| e.into_inner()).shared);
-    dst_ctx.lock().unwrap_or_else(|e| e.into_inner()).shared = shared;
+    let mut dst = dst_ctx.lock().unwrap_or_else(|e| e.into_inner());
+    if dst.programmable.is_some() && !Arc::ptr_eq(&dst.shared, &shared) {
+        // Existing references could otherwise bind unrelated objects with
+        // the same integer names in the incoming namespace.
+        let old = dst.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if !old.gl.unused() || !old.textures.is_empty() || !old.lists.is_empty() {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    dst.shared = shared;
     TRUE
 }
 
@@ -982,6 +1003,9 @@ fn execute_list_commands(ctx: &mut GlContext, cmds: &[ListCommand], depth: usize
 }
 
 fn query_state_f64(ctx: &GlContext, pname: u32) -> Option<Vec<f64>> {
+    if let Some(value) = ctx.programmable.as_ref().and_then(|s| s.query(pname)) {
+        return Some(vec![value]);
+    }
     let pfd = PIXEL_FORMATS
         .get(ctx.pixel_format.saturating_sub(1) as usize)
         .copied()
@@ -1100,6 +1124,9 @@ pub unsafe extern "win64" fn glGetString(name: u32) -> *const u8 {
     match name {
         GL_VENDOR => VENDOR_STR.as_ptr(),
         GL_RENDERER => {
+            if with_current_ctx(|ctx| ctx.programmable.is_some()).unwrap_or(false) {
+                return b"Port Factory software and programmable Metal 4 subset\0".as_ptr();
+            }
             if macos_opengl_dylib_available() {
                 RENDERER_MACOS_STR.as_ptr()
             } else {
@@ -1640,6 +1667,10 @@ pub unsafe fn glScaled(x: f64, y: f64, z: f64) {
 
 pub unsafe extern "win64" fn glBegin(mode: u32) {
     with_current_ctx(|ctx| {
+        if programmable::active(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if mode > GL_POLYGON {
             ctx.set_error(GL_INVALID_ENUM);
             return;
@@ -1956,6 +1987,9 @@ pub unsafe extern "win64" fn glDeleteTextures(n: i32, textures: *const u32) {
         for id in ids {
             if id != 0 {
                 sh.textures.remove(&id);
+                if let Some(s) = &mut ctx.programmable {
+                    s.forget_texture(id);
+                }
                 if ctx.bound_tex_1d == id {
                     ctx.bound_tex_1d = 0;
                 }
@@ -1984,6 +2018,10 @@ pub unsafe extern "win64" fn glBindTexture(target: u32, texture: u32) {
                 .or_insert_with(|| TextureObj::new(target));
             if entry.target == 0 {
                 entry.target = target;
+            } else if ctx.programmable.is_some() && entry.target != target {
+                drop(sh);
+                ctx.set_error(GL_INVALID_OPERATION);
+                return;
             }
         }
         match target {
@@ -2000,7 +2038,7 @@ pub unsafe extern "win64" fn glIsTexture(texture: u32) -> u8 {
     }
     with_current_ctx(|ctx| {
         let sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if sh.textures.contains_key(&texture) {
+        if sh.textures.get(&texture).is_some_and(|t| ctx.programmable.is_none() || t.target != 0) {
             GL_TRUE
         } else {
             GL_FALSE
@@ -2099,21 +2137,30 @@ pub unsafe extern "win64" fn glTexImage2D(
         let bpc = type_byte_size(data_type);
         let row_bytes = (width as usize).saturating_mul(comps).saturating_mul(bpc);
         let align = ctx.unpack.alignment.max(1) as usize;
-        let stride = if ctx.unpack.row_length > 0 {
-            (ctx.unpack.row_length as usize)
-                .saturating_mul(comps)
-                .saturating_mul(bpc)
+        let (stride, offset) = if ctx.programmable.is_some() {
+            if border != 0 || !matches!(internal_format, 4 | 0x1908 | 0x8058) {
+                ctx.set_error(GL_INVALID_OPERATION);
+                return;
+            }
+            match programmable::pixels::upload(ctx, level, width, height, format, data_type, pixels) {
+                Ok(layout) => layout,
+                Err(e) => { ctx.set_error(e); return; }
+            }
         } else {
-            (row_bytes + align - 1) / align * align
+            let stride = if ctx.unpack.row_length > 0 {
+                (ctx.unpack.row_length as usize).saturating_mul(comps).saturating_mul(bpc)
+            } else {
+                (row_bytes + align - 1) / align * align
+            };
+            let skip_px = ctx.unpack.skip_pixels.max(0) as usize * comps * bpc;
+            (stride, (ctx.unpack.skip_rows.max(0) as usize).saturating_mul(stride).saturating_add(skip_px))
         };
         let total = row_bytes.saturating_mul(height as usize);
         let mut buf = vec![0u8; total];
         if !pixels.is_null() && total > 0 {
             let src = pixels as *const u8;
-            let skip_rows = ctx.unpack.skip_rows.max(0) as usize;
-            let skip_px = ctx.unpack.skip_pixels.max(0) as usize * comps * bpc;
             for y in 0..height as usize {
-                let s_off = (y + skip_rows).saturating_mul(stride).saturating_add(skip_px);
+                let s_off = y.saturating_mul(stride).saturating_add(offset);
                 let d_off = y * row_bytes;
                 std::ptr::copy_nonoverlapping(src.add(s_off), buf.as_mut_ptr().add(d_off), row_bytes);
             }
@@ -2199,30 +2246,41 @@ pub unsafe extern "win64" fn glTexSubImage2D(
     data_type: u32,
     pixels: *const c_void,
 ) {
-    if pixels.is_null() {
-        return;
-    }
     with_current_ctx(|ctx| {
+        if pixels.is_null() {
+            if ctx.programmable.is_some() && width != 0 && height != 0 {
+                ctx.set_error(GL_INVALID_VALUE);
+            }
+            return;
+        }
         if target != GL_TEXTURE_2D || level < 0 || width < 0 || height < 0 || xoffset < 0 || yoffset < 0 {
             ctx.set_error(GL_INVALID_VALUE);
             return;
         }
         let tex_id = ctx.bound_tex_2d;
         let unpack_align = ctx.unpack.alignment.max(1) as usize;
+        let layout = if ctx.programmable.is_some() {
+            match programmable::pixels::upload(ctx, level, width, height, format, data_type, pixels) {
+                Ok(layout) => Some(layout),
+                Err(e) => { ctx.set_error(e); return; }
+            }
+        } else {
+            None
+        };
         let mut oob = false;
         {
             let mut sh = ctx.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(lvl) = sh.textures.get_mut(&tex_id).and_then(|t| t.levels.get_mut(&level)) {
-                if xoffset + width > lvl.width || yoffset + height > lvl.height {
+                if xoffset > lvl.width - width || yoffset > lvl.height - height {
                     oob = true;
                 } else if format == lvl.format && data_type == lvl.data_type {
                     let bpp = format_components(format) * type_byte_size(data_type);
                     let dst_stride = lvl.width as usize * bpp;
                     let src_row = width as usize * bpp;
-                    let src_stride = (src_row + unpack_align - 1) / unpack_align * unpack_align;
+                    let (src_stride, offset) = layout.unwrap_or(((src_row + unpack_align - 1) / unpack_align * unpack_align, 0));
                     for y in 0..height as usize {
                         let d_off = (yoffset as usize + y) * dst_stride + xoffset as usize * bpp;
-                        let s_off = y * src_stride;
+                        let s_off = y * src_stride + offset;
                         if d_off + src_row <= lvl.rgba_pixels.len() {
                             std::ptr::copy_nonoverlapping(
                                 (pixels as *const u8).add(s_off),
@@ -2231,7 +2289,15 @@ pub unsafe extern "win64" fn glTexSubImage2D(
                             );
                         }
                     }
+                } else if layout.is_some() {
+                    drop(sh);
+                    ctx.set_error(GL_INVALID_OPERATION);
+                    return;
                 }
+            } else if layout.is_some() {
+                drop(sh);
+                ctx.set_error(GL_INVALID_OPERATION);
+                return;
             }
         }
         if oob {
@@ -2281,6 +2347,7 @@ pub unsafe extern "win64" fn glCopyTexImage1D(
     width: i32,
     border: i32,
 ) {
+    if programmable::pixels::reject_copy() { return; }
     glTexImage1D(target, level, internal_format as i32, width, border, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
 }
 
@@ -2294,11 +2361,16 @@ pub unsafe extern "win64" fn glCopyTexImage2D(
     height: i32,
     border: i32,
 ) {
+    if programmable::pixels::reject_copy() { return; }
     glTexImage2D(target, level, internal_format as i32, width, height, border, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
 }
 
-pub unsafe extern "win64" fn glCopyTexSubImage1D(_target: u32, _level: i32, _xoff: i32, _x: i32, _y: i32, _w: i32) {}
-pub unsafe extern "win64" fn glCopyTexSubImage2D(_target: u32, _level: i32, _xoff: i32, _yoff: i32, _x: i32, _y: i32, _w: i32, _h: i32) {}
+pub unsafe extern "win64" fn glCopyTexSubImage1D(_target: u32, _level: i32, _xoff: i32, _x: i32, _y: i32, _w: i32) {
+    programmable::pixels::reject_copy();
+}
+pub unsafe extern "win64" fn glCopyTexSubImage2D(_target: u32, _level: i32, _xoff: i32, _yoff: i32, _x: i32, _y: i32, _w: i32, _h: i32) {
+    programmable::pixels::reject_copy();
+}
 
 pub unsafe extern "win64" fn glTexParameteri(target: u32, pname: u32, param: i32) {
     with_current_ctx(|ctx| {
@@ -2433,6 +2505,12 @@ pub unsafe extern "win64" fn glGetTexImage(
         return;
     }
     with_current_ctx(|ctx| {
+        if ctx.programmable.is_some() {
+            if let Err(e) = programmable::pixels::get_texture(ctx, target, level, format, data_type, pixels) {
+                ctx.set_error(e);
+            }
+            return;
+        }
         let Some(tex_id) = bound_tex_id(ctx, target) else {
             ctx.set_error(GL_INVALID_ENUM);
             return;
@@ -2536,6 +2614,10 @@ pub unsafe extern "win64" fn glGetTexGendv(coord: u32, pname: u32, params: *mut 
 
 pub unsafe extern "win64" fn glVertexPointer(size: i32, data_type: u32, stride: i32, ptr: *const c_void) {
     with_current_ctx(|ctx| {
+        if programmable::array_bound(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if !(2..=4).contains(&size) || stride < 0 {
             ctx.set_error(GL_INVALID_VALUE);
             return;
@@ -2546,6 +2628,10 @@ pub unsafe extern "win64" fn glVertexPointer(size: i32, data_type: u32, stride: 
 
 pub unsafe extern "win64" fn glNormalPointer(data_type: u32, stride: i32, ptr: *const c_void) {
     with_current_ctx(|ctx| {
+        if programmable::array_bound(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if stride < 0 { ctx.set_error(GL_INVALID_VALUE); return; }
         ctx.normal_array = ArrayPointer { size: 3, data_type, stride, ptr: ptr as usize };
     });
@@ -2553,6 +2639,10 @@ pub unsafe extern "win64" fn glNormalPointer(data_type: u32, stride: i32, ptr: *
 
 pub unsafe extern "win64" fn glColorPointer(size: i32, data_type: u32, stride: i32, ptr: *const c_void) {
     with_current_ctx(|ctx| {
+        if programmable::array_bound(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if !(3..=4).contains(&size) || stride < 0 { ctx.set_error(GL_INVALID_VALUE); return; }
         ctx.color_array = ArrayPointer { size, data_type, stride, ptr: ptr as usize };
     });
@@ -2560,6 +2650,10 @@ pub unsafe extern "win64" fn glColorPointer(size: i32, data_type: u32, stride: i
 
 pub unsafe extern "win64" fn glTexCoordPointer(size: i32, data_type: u32, stride: i32, ptr: *const c_void) {
     with_current_ctx(|ctx| {
+        if programmable::array_bound(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if !(1..=4).contains(&size) || stride < 0 { ctx.set_error(GL_INVALID_VALUE); return; }
         ctx.texcoord_array = ArrayPointer { size, data_type, stride, ptr: ptr as usize };
     });
@@ -2567,6 +2661,10 @@ pub unsafe extern "win64" fn glTexCoordPointer(size: i32, data_type: u32, stride
 
 pub unsafe extern "win64" fn glIndexPointer(data_type: u32, stride: i32, ptr: *const c_void) {
     with_current_ctx(|ctx| {
+        if programmable::array_bound(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if stride < 0 { ctx.set_error(GL_INVALID_VALUE); return; }
         ctx.index_array = ArrayPointer { size: 1, data_type, stride, ptr: ptr as usize };
     });
@@ -2574,18 +2672,30 @@ pub unsafe extern "win64" fn glIndexPointer(data_type: u32, stride: i32, ptr: *c
 
 pub unsafe extern "win64" fn glEdgeFlagPointer(stride: i32, ptr: *const c_void) {
     with_current_ctx(|ctx| {
+        if programmable::array_bound(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if stride < 0 { ctx.set_error(GL_INVALID_VALUE); return; }
         ctx.edge_flag_array = ArrayPointer { size: 1, data_type: GL_UNSIGNED_BYTE, stride, ptr: ptr as usize };
     });
 }
 
-pub unsafe extern "win64" fn glInterleavedArrays(_format: u32, _stride: i32, _pointer: *const c_void) {}
+pub unsafe extern "win64" fn glInterleavedArrays(_format: u32, _stride: i32, _pointer: *const c_void) {
+    with_current_ctx(|ctx| {
+        if ctx.programmable.is_some() { ctx.set_error(GL_INVALID_OPERATION); }
+    });
+}
 
 pub unsafe extern "win64" fn glArrayElement(index: i32) {
     if index < 0 {
         return;
     }
     with_current_ctx(|ctx| {
+        if programmable::active(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         let i = index as usize;
         if ctx.client_enabled.contains(&GL_COLOR_ARRAY) {
             let c = read_array_elem_f64(&ctx.color_array, i, [1.0, 1.0, 1.0, 1.0]);
@@ -2620,6 +2730,10 @@ pub unsafe extern "win64" fn glDrawArrays(mode: u32, first: i32, count: i32) {
         }
         if count < 0 || first < 0 {
             ctx.set_error(GL_INVALID_VALUE);
+            return;
+        }
+        if programmable::active(ctx) {
+            programmable::draw(ctx, mode, first as u32, count as u32, None);
             return;
         }
         if count == 0 || !ctx.client_enabled.contains(&GL_VERTEX_ARRAY) || ctx.vertex_array.ptr == 0 {
@@ -2674,6 +2788,15 @@ pub unsafe extern "win64" fn glDrawElements(
             ctx.set_error(GL_INVALID_ENUM);
             return;
         }
+        if programmable::active(ctx) {
+            programmable::draw(ctx, mode, 0, count as u32, Some((index_type, indices as usize)));
+            return;
+        }
+        if programmable::elements_bound(ctx) {
+            // A buffer byte offset is never a legacy client pointer.
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if count == 0 || indices.is_null() || !ctx.client_enabled.contains(&GL_VERTEX_ARRAY) || ctx.vertex_array.ptr == 0 {
             return;
         }
@@ -2726,10 +2849,13 @@ pub unsafe extern "win64" fn glReadPixels(
     data_type: u32,
     pixels: *mut c_void,
 ) {
-    if pixels.is_null() {
-        return;
-    }
     with_current_ctx(|ctx| {
+        if pixels.is_null() {
+            if ctx.programmable.is_some() && width != 0 && height != 0 {
+                ctx.set_error(GL_INVALID_VALUE);
+            }
+            return;
+        }
         if width < 0 || height < 0 {
             ctx.set_error(GL_INVALID_VALUE);
             return;
@@ -2738,20 +2864,28 @@ pub unsafe extern "win64" fn glReadPixels(
         let bpc = type_byte_size(data_type);
         let row_bytes = (width as usize).saturating_mul(comps).saturating_mul(bpc);
         let align = ctx.pack.alignment.max(1) as usize;
-        let stride = if ctx.pack.row_length > 0 {
-            (ctx.pack.row_length as usize) * comps * bpc
+        let (stride, offset) = if ctx.programmable.is_some() {
+            match programmable::pixels::read(ctx, width, height, format, data_type, pixels) {
+                Ok(layout) => layout,
+                Err(e) => { ctx.set_error(e); return; }
+            }
         } else {
-            (row_bytes + align - 1) / align * align
+            let stride = if ctx.pack.row_length > 0 {
+                (ctx.pack.row_length as usize) * comps * bpc
+            } else {
+                (row_bytes + align - 1) / align * align
+            };
+            let skip_rows = ctx.pack.skip_rows.max(0) as usize;
+            let skip_px = ctx.pack.skip_pixels.max(0) as usize * comps * bpc;
+            (stride, skip_rows * stride + skip_px)
         };
         let dst = pixels as *mut u8;
-        let skip_rows = ctx.pack.skip_rows.max(0) as usize;
-        let skip_px = ctx.pack.skip_pixels.max(0) as usize * comps * bpc;
 
         for row in 0..height as usize {
-            let sy = y + row as i32;
-            let row_base = (row + skip_rows) * stride + skip_px;
+            let sy = y.saturating_add(row as i32);
+            let row_base = row * stride + offset;
             for col in 0..width as usize {
-                let sx = x + col as i32;
+                let sx = x.saturating_add(col as i32);
                 let (rgba, depth) = if sx >= 0
                     && sy >= 0
                     && (sx as usize) < ctx.fb_width
@@ -2820,9 +2954,20 @@ pub unsafe extern "win64" fn glDrawPixels(
     _data_type: u32,
     _pixels: *const c_void,
 ) {
+    reject_programmable_pixels();
 }
 
-pub unsafe extern "win64" fn glCopyPixels(_x: i32, _y: i32, _width: i32, _height: i32, _ty: u32) {}
+pub unsafe extern "win64" fn glCopyPixels(_x: i32, _y: i32, _width: i32, _height: i32, _ty: u32) {
+    reject_programmable_pixels();
+}
+
+fn reject_programmable_pixels() {
+    with_current_ctx(|ctx| {
+        if programmable::active(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+        }
+    });
+}
 
 unsafe extern "win64" fn gl_bitmap_impl(
     _width: i32,
@@ -2834,6 +2979,10 @@ unsafe extern "win64" fn gl_bitmap_impl(
     _bitmap: *const u8,
 ) {
     with_current_ctx(|ctx| {
+        if programmable::active(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         ctx.current_raster_pos[0] += xmove as f64;
         ctx.current_raster_pos[1] += ymove as f64;
     });
@@ -2880,10 +3029,16 @@ unsafe extern "win64" fn gl_pixel_storef_impl(pname: u32, param: f32) {
 crate::win64_bridge!(fn gl_pixel_storef_impl(u32, f32) -> ());
 
 pub unsafe extern "win64" fn glPixelTransferi(pname: u32, param: i32) {
-    with_current_ctx(|ctx| { ctx.pixel_transfer.insert(pname, param as f32); });
+    gl_pixel_transferf_impl(pname, param as f32);
 }
 unsafe extern "win64" fn gl_pixel_transferf_impl(pname: u32, param: f32) {
-    with_current_ctx(|ctx| { ctx.pixel_transfer.insert(pname, param); });
+    with_current_ctx(|ctx| {
+        if ctx.programmable.is_some() {
+            ctx.set_error(GL_INVALID_OPERATION);
+        } else {
+            ctx.pixel_transfer.insert(pname, param);
+        }
+    });
 }
 crate::win64_bridge!(fn gl_pixel_transferf_impl(u32, f32) -> ());
 unsafe extern "win64" fn gl_pixel_zoom_impl(xfactor: f32, yfactor: f32) {
@@ -3008,6 +3163,10 @@ pub unsafe extern "win64" fn glListBase(base: u32) {
 
 pub unsafe extern "win64" fn glNewList(list: u32, mode: u32) {
     with_current_ctx(|ctx| {
+        if programmable::active(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if list == 0 {
             ctx.set_error(GL_INVALID_VALUE);
             return;
@@ -3040,6 +3199,10 @@ pub unsafe extern "win64" fn glEndList() {
 
 pub unsafe extern "win64" fn glCallList(list: u32) {
     with_current_ctx(|ctx| {
+        if programmable::active(ctx) {
+            ctx.set_error(GL_INVALID_OPERATION);
+            return;
+        }
         if ctx.record_list_cmd(ListCommand::CallList(list)) {
             return;
         }

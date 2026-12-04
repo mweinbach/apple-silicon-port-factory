@@ -4,6 +4,9 @@
 use crate::hash::dxbc_checksum;
 use crate::Error;
 
+mod declarations;
+pub use declarations::LegacyDeclarations;
+
 pub const FOURCC_DXIL: [u8; 4] = *b"DXIL";
 pub const FOURCC_RTS0: [u8; 4] = *b"RTS0";
 pub const FOURCC_SFI0: [u8; 4] = *b"SFI0";
@@ -164,7 +167,7 @@ impl<'a> Container<'a> {
             return Some(Vec::new());
         }
         let stride = rd32(d, q + 4)? as usize;
-        if stride < 16 || n > 1 << 16 {
+        if stride < 16 || n > 1 << 16 || n > d.get(q + 8..)?.len() / stride {
             return None;
         }
         (0..n)
@@ -187,10 +190,92 @@ impl<'a> Container<'a> {
         self.part(FOURCC_RDAT).and_then(parse_rdat_functions).unwrap_or_default()
     }
 
-    /// Every resource binding the shader declares: PSV0 for regular shaders, the RDAT resource
-    /// table for libraries.
+    /// Resolve the single embedded global root supported by the DXR linker.
+    /// DXC stores library subobjects in RDAT part 6. A GlobalRootSignature
+    /// record stores a byte offset and size into RawBytes (part 5) after kind
+    /// and name. Reject other associations instead of losing them on replay.
+    pub fn library_global_root_signature(&self) -> Result<Option<&'a [u8]>, Error> {
+        let mut root = self.part(FOURCC_RTS0);
+        let Some(r) = self.part(FOURCC_RDAT) else { return Ok(root) };
+        let bad = || Error::InvalidInput("invalid DXR RDAT subobject table or root signature range".into());
+        // Unlike optional reflection, a malformed subobject table must not
+        // be mistaken for an absent one, even after valid function records.
+        let parts = rd32(r, 4).ok_or_else(bad)? as usize;
+        if parts > 64 {
+            return Err(bad());
+        }
+        let (mut raw, mut table) = (None, None);
+        for i in 0..parts {
+            let off = rd32(r, 8 + i * 4).ok_or_else(bad)? as usize;
+            let kind = rd32(r, off).ok_or_else(bad)?;
+            let size = rd32(r, off + 4).ok_or_else(bad)? as usize;
+            let data = r.get(off + 8..off + 8 + size).ok_or_else(bad)?;
+            let slot = match kind {
+                5 => &mut raw,
+                6 => &mut table,
+                _ => continue,
+            };
+            if slot.replace(data).is_some() {
+                return Err(bad());
+            }
+        }
+        let Some(table) = table else { return Ok(root) };
+        let count = rd32(table, 0).ok_or_else(bad)? as usize;
+        let stride = rd32(table, 4).ok_or_else(bad)? as usize;
+        if stride < 16 || count > (table.len() - 8) / stride {
+            return Err(bad());
+        }
+        for i in 0..count {
+            let row = &table[8 + i * stride..];
+            let kind = rd32(row, 0).ok_or_else(bad)?;
+            if kind != 1 {
+                return Err(Error::InvalidInput(format!("unsupported DXR RDAT subobject kind {kind}")));
+            }
+            let raw = raw.ok_or_else(bad)?;
+            let offset = rd32(row, 8).ok_or_else(bad)? as usize;
+            let size = rd32(row, 12).ok_or_else(bad)? as usize;
+            let bytes = raw.get(offset..offset.checked_add(size).ok_or_else(bad)?).ok_or_else(bad)?;
+            if root.is_some_and(|prev| prev != bytes) {
+                return Err(Error::InvalidInput("conflicting embedded DXR global roots".into()));
+            }
+            root = Some(bytes);
+        }
+        Ok(root)
+    }
+
+    /// Register ranges and kinds from the original program. A missing or unreadable
+    /// declaration list is unknown. Only a successfully read empty list means no bindings.
+    /// Unlike `psv_resources`, this also works on FXC containers without PSV0 or RDEF.
+    pub fn declared_resources(&self) -> Option<Vec<PsvResource>> {
+        if self.is_sm4_bytecode() {
+            return self.legacy_declarations().ok().map(|d| d.resources);
+        }
+        // Every version includes PSVRuntimeInfo0 (stage union and wave limits).
+        // A zero-filled/truncated header must not prove an empty access set.
+        let mut tables = self.parts.iter().filter(|p| p.fourcc == FOURCC_PSV0);
+        if rd32(tables.next()?.data, 0)? < 24 || tables.next().is_some() {
+            return None;
+        }
+        let resources = self.psv_resources()?;
+        // Inconsistent SRV/UAV kinds (e.g. Sampler) can otherwise turn into
+        // zero tracked handle kinds. A zero kind is legal for v0 records.
+        resources.iter().all(|r| {
+            r.lower_bound != u32::MAX && r.lower_bound <= r.upper_bound && match r.res_type {
+                1 => matches!(r.kind, 0 | 14),
+                2 => matches!(r.kind, 0 | 13),
+                3 | 6 => matches!(r.kind, 0..=10 | 15 | 17 | 18),
+                4 => matches!(r.kind, 0 | 11 | 16),
+                7 => matches!(r.kind, 0 | 11),
+                5 | 8 | 9 => matches!(r.kind, 0 | 12),
+                _ => false,
+            }
+        }).then_some(resources)
+    }
+
+    /// Every resource binding the shader declares, from SHDR/SHEX, PSV0 or library RDAT.
     pub fn resource_bindings(&self) -> Option<Vec<ResourceBinding>> {
-        if let Some(psv) = self.psv_resources() {
+        if self.is_sm4_bytecode() || self.part(FOURCC_PSV0).is_some() {
+            let psv = self.declared_resources()?;
             return Some(
                 psv.iter()
                     .filter_map(|r| {
@@ -225,7 +310,7 @@ impl<'a> Container<'a> {
         if !self.program().is_some_and(|p| p.kind == ProgramKind::Pixel) {
             return false;
         }
-        if (self.feature_flags() & SFI0_FORBIDDEN) != 0 {
+        if self.part(FOURCC_SFI0).is_some_and(|p| p.len() < 8) || (self.feature_flags() & SFI0_FORBIDDEN) != 0 {
             return false;
         }
         if let Some(psv) = self.part(FOURCC_PSV0) {
@@ -243,52 +328,10 @@ impl<'a> Container<'a> {
                 return false;
             }
         }
-        let Some((d, stride, name_off_pos, sv_pos)) = [
-            (*b"OSG1", 32usize, 4usize, 12usize),
-            (*b"OSG5", 28usize, 4usize, 12usize),
-            (*b"OSGN", 24usize, 0usize, 8usize),
-        ]
-        .into_iter()
-        .find_map(|(fcc, stride, noff_p, sv_p)| {
-            self.part(fcc).map(|d| (d, stride, noff_p, sv_p))
-        }) else {
-            return false;
-        };
-        let Some(count) = rd32(d, 0).map(|n| n as usize) else {
-            return false;
-        };
-        let Some(table_end) = count.checked_mul(stride).and_then(|n| n.checked_add(8)) else {
-            return false;
-        };
-        if table_end > d.len() {
-            return false;
-        }
-        for i in 0..count {
-            let base = 8 + i * stride;
-            let (Some(noff), Some(sv)) = (
-                rd32(d, base + name_off_pos).map(|n| n as usize),
-                rd32(d, base + sv_pos),
-            ) else {
-                return false;
-            };
-            // Allow only D3D_NAME_UNDEFINED (0) or D3D_NAME_TARGET (64).
-            if sv != 0 && sv != 64 {
-                return false;
-            }
-            let Some(tail) = d.get(noff..) else {
-                return false;
-            };
-            let Some(nul) = tail.iter().position(|&b| b == 0) else {
-                return false;
-            };
-            let Ok(sem) = std::str::from_utf8(&tail[..nul]) else {
-                return false;
-            };
-            if !sem.eq_ignore_ascii_case("SV_Target") {
-                return false;
-            }
-        }
-        true
+        crate::signature::read_signature(self, crate::signature::SignatureKind::Output)
+            .is_ok_and(|params| params.iter().all(|p| {
+                matches!(p.system_value_type, 0 | 64) && p.semantic_name.eq_ignore_ascii_case("SV_Target")
+            }))
     }
 }
 
@@ -412,7 +455,7 @@ fn parse_rdat_functions(r: &[u8]) -> Option<Vec<LibraryFunction>> {
         .collect()
 }
 
-/// A resource binding range, from PSV0 or RDAT.
+/// A resource binding range from SHDR/SHEX, PSV0 or RDAT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceBinding {
     /// `D3D12_DESCRIPTOR_RANGE_TYPE`: 0 SRV, 1 UAV, 2 CBV, 3 sampler.
@@ -423,7 +466,7 @@ pub struct ResourceBinding {
     pub upper_bound: u32,
 }
 
-/// One `PSVResourceBindInfo0` entry.
+/// One PSV binding or an equivalent original token declaration in the same units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PsvResource {
     /// `PSVResourceType`: 1 sampler, 2 CBV, 3-5 SRV (typed/raw/structured),
@@ -717,6 +760,16 @@ mod tests {
             ]);
             assert!(!Container::parse(&blob).unwrap().ps_has_only_target_outputs());
         }
+
+        // A duplicate output table or an invalid offset cannot prove that
+        // eliding the fragment stage preserves depth/stencil side effects.
+        let empty = make_osg1_part(&[]);
+        let duplicate = build_container(&[
+            (FOURCC_DXIL, &dxil_ps), (*b"OSG1", &empty), (*b"OSGN", &empty),
+        ]);
+        assert!(!Container::parse(&duplicate).unwrap().ps_has_only_target_outputs());
+        let bad_offset = build_container(&[(FOURCC_DXIL, &dxil_ps), (*b"OSG1", &[0; 8])]);
+        assert!(!Container::parse(&bad_offset).unwrap().ps_has_only_target_outputs());
 
         // PSV0 DepthOutput=1 fails even if OSG1 is empty.
         let blob_psv_depth = build_container(&[

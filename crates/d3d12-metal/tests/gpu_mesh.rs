@@ -1,9 +1,9 @@
-//! GPU test: D3D12 mesh-shader pipelines (AS + MS + PS, and MS + PS) through the Metal Shader
-//! Converter and a Metal 4 mesh render pipeline, rendered offscreen and read back.
+//! GPU test: D3D12 mesh-shader pipelines (AS + MS + PS, and MS + PS) through the selected shader
+//! compiler and a Metal 4 mesh render pipeline, rendered offscreen and read back.
 //!
 //! Fixture: tests/fixtures/mesh.hlsl (our own shader). Four quads, one per quadrant; the
 //! amplification shader culls those whose bit is set in root constant 0, and root constant 1 is
-//! the grey level of quad 3. Native arm64 only; skips without a Metal 4 device or the converter.
+//! the grey level of quad 3. Native arm64 only; skips without a Metal 4 device or requested build tools.
 
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use d3d12_metal::mesh::{self, MeshDesc, MeshPipeline};
 use d3d12_metal::state::{BlendDesc, DepthStencilState, RasterState};
 use dxil_metal::dxbc;
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::StageInfo;
+use dxil_metal::{BackendKind, CompilerPolicy, RootSignatureDesc, StageInfo};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -34,19 +34,35 @@ fn signed(b: &[u8]) -> Vec<u8> {
 }
 
 fn ready() -> bool {
-    if !dxil_metal::converter_available() {
-        eprintln!("skipping: metal shader converter not available");
-        return false;
-    }
-    if d3d12_metal::metal::device().is_none() {
-        eprintln!("skipping: no Metal 4 device");
+    let cache = matches!(BackendKind::from_env(), Some(BackendKind::CacheOnly));
+    let unavailable = if d3d12_metal::metal::device().is_none() {
+        Some("no Metal 4 device")
+    } else if !cache && CompilerPolicy::from_env().unwrap() == CompilerPolicy::Msc && !dxil_metal::converter_available() {
+        Some("no Metal Shader Converter")
+    } else {
+        None
+    };
+    if let Some(why) = unavailable {
+        assert!(std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_none(), "{why}");
+        eprintln!("skipping: {why}");
         return false;
     }
     true
 }
 
+// The grid and line fixtures crash MSC in its linker on the test host.
+// Keep the original quadrant checks available on both producers. Announce
+// every native-only case skipped when running that reference suite.
+fn native_ready() -> bool {
+    if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Msc {
+        eprintln!("skipping native-only mesh test on MSC");
+        return false;
+    }
+    ready()
+}
+
 fn root_signature() -> Arc<RootSignature> {
-    RootSignature::from_blob(&signed(AS)).expect("embedded root signature")
+    RootSignature::new_deferred(RootSignatureDesc::from_blob(&signed(AS)).expect("embedded root signature"))
 }
 
 fn desc<'a>(amplification: Option<&'a [u8]>, mesh: &'a [u8], pixel: &'a [u8]) -> MeshDesc<'a> {
@@ -73,6 +89,10 @@ struct Target {
 /// Renders one `DispatchMesh(groups, 1, 1)` (from a GPU argument buffer when `indirect`)
 /// with root constants `[cull_mask, grey, 0, 0]` and returns the RGBA8 pixels.
 fn render_with(p: &MeshPipeline, groups: u32, indirect: bool, cull_mask: u32, grey: u32) -> Vec<[u8; 4]> {
+    render_constants(p, groups, indirect, [cull_mask, grey, 0, 0])
+}
+
+fn render_constants(p: &MeshPipeline, groups: u32, indirect: bool, words: [u32; 4]) -> Vec<[u8; 4]> {
     let d = d3d12_metal::metal::device().unwrap();
     let dev = &d.dev;
 
@@ -81,10 +101,10 @@ fn render_with(p: &MeshPipeline, groups: u32, indirect: bool, cull_mask: u32, gr
     td.setStorageMode(MTLStorageMode::Shared);
     let target = Target { tex: dev.newTextureWithDescriptor(&td).expect("texture") };
 
-    // Top-level argument buffer: root constants (param 0).
+    // Top-level argument buffer with four root constants in parameter zero.
     let layout = p.rs.layout();
     let mut tlab = layout.new_argument_buffer();
-    tlab.set_constants(layout, 0, 0, &[cull_mask, grey, 0, 0]);
+    tlab.set_constants(layout, 0, 0, &words);
     let ab = dev.newBufferWithLength_options(tlab.bytes.len().max(16), MTLResourceOptions::StorageModeShared).expect("buffer");
     unsafe { std::ptr::copy_nonoverlapping(tlab.bytes.as_ptr(), ab.contents().as_ptr() as *mut u8, tlab.bytes.len()) };
 
@@ -144,13 +164,6 @@ fn render(p: &MeshPipeline, groups: u32, cull_mask: u32, grey: u32) -> Vec<[u8; 
     render_with(p, groups, false, cull_mask, grey)
 }
 
-/// Pixel at the centre of quadrant `q` (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right).
-fn quadrant(px: &[[u8; 4]], q: usize) -> [u8; 4] {
-    let x = if q & 1 == 1 { SIZE * 3 / 4 } else { SIZE / 4 };
-    let y = if q & 2 == 2 { SIZE * 3 / 4 } else { SIZE / 4 };
-    px[y * SIZE + x]
-}
-
 fn expected(q: usize, grey: u8) -> [u8; 4] {
     match q {
         0 => [255, 0, 0, 255],
@@ -161,9 +174,25 @@ fn expected(q: usize, grey: u8) -> [u8; 4] {
 }
 
 fn assert_quadrants(px: &[[u8; 4]], visible: [bool; 4], grey: u8) {
-    let got: Vec<[u8; 4]> = (0..4).map(|q| quadrant(px, q)).collect();
-    let want: Vec<[u8; 4]> = (0..4).map(|q| if visible[q] { expected(q, grey) } else { CLEAR }).collect();
-    assert_eq!(got, want, "quadrant centres (visible {visible:?})");
+    assert_eq!(px.len(), SIZE * SIZE);
+    for (i, &pixel) in px.iter().enumerate() {
+        let (x, y) = (i % SIZE, i / SIZE);
+        let q = usize::from(x >= SIZE / 2) + 2 * usize::from(y >= SIZE / 2);
+        let want = if visible[q] { expected(q, grey) } else { CLEAR };
+        assert_eq!(pixel, want, "pixel ({x},{y}), visible {visible:?}");
+    }
+}
+
+fn check_producers(p: &MeshPipeline) {
+    let native = CompilerPolicy::from_env().unwrap() != CompilerPolicy::Msc;
+    for stage in p.amplification.iter().chain([&p.mesh]).chain(p.pixel.iter()) {
+        assert_eq!(stage.producer.is_native(), native, "unexpected producer {:?}", stage.producer);
+        if native {
+            assert!(stage.reflection.json.is_empty());
+            assert!(!stage.reflection.needs_function_constants);
+            assert!(stage.reflection.function_constants.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -173,17 +202,20 @@ fn amplification_mesh_pixel() {
     }
     let (a, m, p) = (signed(AS), signed(MS), signed(PS));
     let pso = MeshPipeline::new(root_signature(), &desc(Some(&a), &m, &p), "gpu_mesh AS+MS").expect("mesh pipeline");
+    check_producers(&pso);
     assert_eq!(pso.object_threads, Some([4, 1, 1]));
     assert_eq!(pso.mesh_threads, [4, 1, 1]);
     assert_eq!(pso.payload_bytes, 16, "payload is uint[4]");
     assert!(matches!(pso.mesh.reflection.info, StageInfo::Mesh { max_vertex_output_count: 4, max_primitive_output_count: 2, primitive_topology: 2, .. }), "{:?}", pso.mesh.reflection.info);
 
-    // Everything visible; then cull quad 2 (the AS compacts the payload, so quad 3 moves to
-    // mesh group 2); then cull all (DispatchMesh(0,...) from the AS).
-    assert_quadrants(&render(&pso, 1, 0b0000, 128), [true; 4], 128);
-    assert_quadrants(&render(&pso, 1, 0b0100, 200), [true, true, false, true], 200);
-    assert_quadrants(&render(&pso, 1, 0b1111, 50), [false; 4], 50);
-    assert_quadrants(&render_with(&pso, 1, true, 0b0001, 9), [false, true, true, true], 9);
+    // Cover every compacted index, including an empty child grid.
+    for mask in 0..16 {
+        let grey = (mask * 17) as u8;
+        let visible = std::array::from_fn(|q| mask & (1 << q) == 0);
+        for indirect in [false, true] {
+            assert_quadrants(&render_with(&pso, 1, indirect, mask, grey.into()), visible, grey);
+        }
+    }
 }
 
 #[test]
@@ -193,6 +225,7 @@ fn mesh_pixel_without_amplification() {
     }
     let (m, p) = (signed(MS_DIRECT), signed(PS));
     let pso = MeshPipeline::new(root_signature(), &desc(None, &m, &p), "gpu_mesh MS").expect("mesh pipeline");
+    check_producers(&pso);
     assert_eq!((pso.object_threads, pso.payload_bytes), (None, 0));
     // DispatchMesh(3, 1, 1) draws quads 0..3; the 4th stays clear.
     assert_quadrants(&render(&pso, 3, 0, 77), [true, true, true, false], 77);
@@ -202,3 +235,13 @@ fn mesh_pixel_without_amplification() {
     // ExecuteIndirect-style: the group count comes from a GPU buffer.
     assert_quadrants(&render_with(&pso, 2, true, 0, 77), [true, true, false, false], 77);
 }
+
+#[path = "gpu_mesh/grid.rs"]
+mod grid;
+
+#[cfg(target_os = "macos")]
+#[path = "gpu_mesh/cache.rs"]
+mod cache;
+
+#[path = "gpu_mesh/bindings.rs"]
+mod bindings;

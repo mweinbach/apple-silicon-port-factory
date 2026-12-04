@@ -368,6 +368,8 @@ impl ShaderTranslation {
         let mut reflection = self.output.reflection.clone();
         metadata::add_producer(&mut reflection.json, tools.identity(), self.request_key);
         Ok(CompiledShader {
+            producer: crate::ShaderProducer::Naga,
+            native_bindings: None,
             metallib: tools.compile(&self.output.msl_source)?,
             function_name: self.output.metal_function_name.clone(),
             stage: self.output.stage,
@@ -416,7 +418,7 @@ pub fn translate(
     translate_inner(source, options, msl, false)
 }
 
-pub(super) fn legacy(
+pub(crate) fn legacy(
     source: ShaderSource<'_>,
     entry: Option<&str>,
     msl: MslCompileOptions,

@@ -38,9 +38,9 @@ pub const NON_INDEXED_DRAW: u16 = 0;
 /// the `GetDescriptorHandleIncrementSize` the D3D12 layer should report for shader-visible heaps.
 pub const DESCRIPTOR_TABLE_ENTRY_SIZE: usize = 24;
 
-const BUF_SIZE_MASK: u64 = 0xffff_ffff;
-const TEX_VIEW_OFFSET: u64 = 32;
-const TEX_VIEW_MASK: u64 = 0xff;
+pub(crate) const BUF_SIZE_MASK: u64 = 0xffff_ffff;
+pub(crate) const TEX_VIEW_OFFSET: u64 = 32;
+pub(crate) const TEX_VIEW_MASK: u64 = 0xff;
 /// Bits `40..46` of `IRDescriptorTableEntry.metadata` carry [`SwTypedFormat`] (`0` = native
 /// Metal hardware `MTLTextureTypeTextureBuffer`, non-zero = software raw-buffer decode/encode
 /// in [`crate::air_tbuf`] for views exceeding Metal's `maxTextureBufferWidth` or lacking
@@ -53,7 +53,7 @@ pub const SWIZZLE_OFFSET: u64 = 48;
 pub const SWIZZLE_MASK: u64 = 0xfff;
 /// 12-bit identity `Shader4ComponentMapping` (`R=0, G=1, B=2, A=3`, i.e., `0x1688 & 0xfff`).
 pub const DEFAULT_SWIZZLE: u32 = 0x0688;
-const TYPED_BUFFER_OFFSET: u64 = 63;
+pub(crate) const TYPED_BUFFER_OFFSET: u64 = 63;
 
 /// Software typed-buffer format tag packed in bits `40..46` of
 /// `IRDescriptorTableEntry.metadata`. `Native` (`0`) selects the unmodified Metal
@@ -252,6 +252,29 @@ pub fn buffer_metadata(size: u64, texture_view_offset_in_elements: u32, typed_bu
     (size & BUF_SIZE_MASK)
         | ((texture_view_offset_in_elements as u64 & TEX_VIEW_MASK) << TEX_VIEW_OFFSET)
         | ((typed_buffer as u64) << TYPED_BUFFER_OFFSET)
+}
+
+/// Native texture buffer with a non-identity SRV mapping. Metal applies that
+/// mapping even to out-of-range reads. Preserve the underlying format so
+/// native DXIL can return the unmapped missing-channel defaults. The software
+/// format field remains zero and MSC still reads the texture. Bits 48..54
+/// overlap the mapping field used only by software descriptors. The native
+/// width comes from the texture, so saturate the auxiliary byte count.
+pub fn buffer_metadata_mapped(size: u64, format: SwTypedFormat) -> u64 {
+    debug_assert!(format != SwTypedFormat::Native);
+    buffer_metadata(size.min(BUF_SIZE_MASK), 0, true) | ((format as u64) << SWIZZLE_OFFSET)
+}
+
+/// Native R32 integer UAV. Its exact word range is also accessible through
+/// gpu_va. Bit 54 distinguishes this from a mapped native SRV of the same
+/// format. Only interpret this bit when the software format field is zero.
+pub fn buffer_metadata_word_uav(size: u64, signed: bool) -> u64 {
+    let format = if signed {
+        SwTypedFormat::R32Sint
+    } else {
+        SwTypedFormat::R32Uint
+    };
+    buffer_metadata_mapped(size, format) | (1 << (SWIZZLE_OFFSET + 6))
 }
 
 /// Metadata encoding for a software-emulated typed buffer view (oversized `> 2^28` elements or

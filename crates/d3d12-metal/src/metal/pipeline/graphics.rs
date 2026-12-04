@@ -1,6 +1,19 @@
 //! Graphics and geometry-emulated pipelines, depth-stencil state cache, and
 //! input-layout vertex format helpers.
 
+mod geometry;
+mod native;
+mod prepare;
+mod tessellation;
+
+pub use tessellation::{preflight_native_tessellation, NativeTessellation, TessellationRequests};
+
+pub use geometry::GeometryRequests;
+pub use native::geometry::{preflight_native_geometry, NativeGeometry};
+pub use native::{preflight_native_fragment, preflight_native_graphics, NativeFragment, NativeGraphicsError};
+use prepare::PreparedGraphics;
+pub(crate) use prepare::pixel_options;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -26,7 +39,7 @@ use super::opts::{
 };
 use super::reflection::{ComputeAccess, ShaderStageSummary, READS_BUF, READS_TEX};
 use super::{
-    apply_immutable_pipeline_options, compile, effective_tbuf_masks, function_descriptor,
+    apply_immutable_pipeline_options, effective_tbuf_masks, function_descriptor,
     initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
     shader_function_descriptor, shader_function_descriptor_with_tbuf,
     specialized_function_descriptor, MtlLibrary, MtlRenderPipeline, PsoRef,
@@ -196,7 +209,8 @@ pub(crate) fn can_elide_null_fragment(
     rtv_count: usize,
     sample_mask_active: bool,
 ) -> bool {
-    if blend.alpha_to_coverage
+    if ps.producer.is_native()
+        || blend.alpha_to_coverage
         || blend.dual_source
         || !blend.unsupported_logic_ops.is_empty()
         || sample_mask_active
@@ -247,15 +261,23 @@ pub(crate) fn elided_null_ps_needs_blend_disable(
 pub(crate) fn apply_color_attachments(
     ca: &MTL4RenderPipelineColorAttachmentDescriptorArray,
     mtl_formats: &[MTLPixelFormat; MAX_RENDER_TARGETS],
-    rtv_count: usize,
+    formats: &[u32],
     blend: &BlendState,
     pso_opt_v2: bool,
+    linked: Option<dxil_metal::FragmentTargets>,
 ) {
-    for (i, &pf) in mtl_formats.iter().enumerate().take(rtv_count) {
+    for (i, (&pf, &format)) in mtl_formats.iter().zip(formats).enumerate() {
         let a = unsafe { ca.objectAtIndexedSubscript(i) };
         a.setPixelFormat(pf);
         if pf != MTLPixelFormat::Invalid {
-            blend.attachments[i].apply_to_with_opt(&a, pso_opt_v2);
+            if let Some(colors) = &linked {
+                // The stage key commits to this projection and the state key
+                // includes the original formats, blend equations and masks.
+                // Keep enabled native blends even for ONE * src + ZERO * dst.
+                NativeFragment::attachment(format, blend.attachments[i], colors[i]).apply_to(&a);
+            } else {
+                blend.attachments[i].apply_to_with_opt(&a, pso_opt_v2);
+            }
         }
     }
 }
@@ -280,6 +302,7 @@ pub struct GraphicsDesc<'a> {
 /// Metal 4 object+mesh geometry shader emulation metadata attached to a [`GraphicsPipeline`]
 /// built via [`GraphicsPipeline::new_with_geometry`].
 pub struct GeometryEmulation {
+    pub(crate) native_fetch: Option<Box<dxil_metal::native_dxil::geometry::VertexFetch>>,
     pub gs: Arc<CompiledShader>,
     pub stage_in: Option<Arc<CompiledShader>>,
     pub vertex_output_size_in_bytes: u32,
@@ -291,6 +314,8 @@ pub struct GeometryEmulation {
 /// built via [`GraphicsPipeline::new_with_tessellation`] (VS+HS in object stage,
 /// tessellator+DS+(optional GS or passthrough) in mesh stage, optional PS in fragment stage).
 pub struct TessellationEmulation {
+    /// Native object input table. Reference pipelines synthesize stage-in instead.
+    pub native_fetch: Option<Box<dxil_metal::native_dxil::geometry::VertexFetch>>,
     pub hs: Arc<CompiledShader>,
     pub ds: Arc<CompiledShader>,
     pub gs: Option<Arc<CompiledShader>>,
@@ -431,52 +456,181 @@ pub fn depth_stencil_state(s: &DepthStencilState) -> Result<Retained<MtlDepthSte
     Ok(m.entry(*s).or_insert(st).clone())
 }
 
-fn semantic_matches(reflected: &str, name: &str, index: u32) -> bool {
-    // The converter reports e.g. "TEXCOORD3" (index appended).
-    let n = name.len();
-    reflected.len() >= n
-        && reflected[..n].eq_ignore_ascii_case(name)
-        && reflected[n..].parse::<u32>().unwrap_or(0) == index
-        && (reflected.len() > n || index == 0)
+pub use super::reflection::infer_vertex_input_format;
+use super::reflection::semantic_matches;
+
+/// Facts used for residency and hazard tracking. Linked native DXBC uses
+/// original declarations when they cover both installed stages.
+struct GraphicsAccess {
+    pre_raster_reads: u8,
+    vs_reads_cbv_or_ia: bool,
+    writes_uav: bool,
+    sm66_pre_raster_reads: u8,
+    sm66_vs_reads_cbv_or_ia: bool,
+    sm66_writes_uav: bool,
+    sm66_narrowed: bool,
+    vs_writes_uav: bool,
+    ps_writes_uav: bool,
+    ps_read_classes: u8,
+    ps_srv_uav_classes: u8,
+    uses_uav: bool,
+    ps_uses_rov: bool,
+    vs_access: ComputeAccess,
+    ps_access: Option<ComputeAccess>,
+    vs_hk_profile: HandleKindProfile,
+    ps_hk_profile: Option<HandleKindProfile>,
 }
 
-/// Infers a 4-component DXGI format (`R32G32B32A32_FLOAT` = 2, `_UINT` = 3, `_SINT` = 4)
-/// for a vertex shader input from the DXBC `ISG1` / `ISGN` input signature chunk when the
-/// PSO's `input_layout` omits that attribute.
-pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
-    let rd32 = |b: &[u8], o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
-    if let Ok(c) = dxil_metal::dxbc::Container::parse(vs_dxil) {
-        for (fcc, stride, name_off_pos, idx_pos, comp_pos) in [
-            (*b"ISG1", 32usize, 4usize, 8usize, 16usize),
-            (*b"ISGN", 24usize, 0usize, 4usize, 12usize),
-        ] {
-            if let Some(d) = c.part(fcc) {
-                let count = rd32(d, 0).unwrap_or(0) as usize;
-                for i in 0..count {
-                    let base = 8 + i * stride;
-                    let (Some(noff), Some(idx), Some(comp)) = (
-                        rd32(d, base + name_off_pos),
-                        rd32(d, base + idx_pos),
-                        rd32(d, base + comp_pos),
-                    ) else {
-                        break;
-                    };
-                    if let Some(tail) = d.get(noff as usize..) {
-                        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-                        let sem = std::str::from_utf8(&tail[..end]).unwrap_or("");
-                        if semantic_matches(reflected_name, sem, idx) {
-                            return match comp {
-                                1 => 3, // DXGI_FORMAT_R32G32B32A32_UINT
-                                2 => 4, // DXGI_FORMAT_R32G32B32A32_SINT
-                                _ => 2, // DXGI_FORMAT_R32G32B32A32_FLOAT
-                            };
-                        }
-                    }
-                }
+impl GraphicsAccess {
+    fn new(
+        d: &GraphicsDesc<'_>,
+        rs: &RootSignature,
+        vs: &CompiledShader,
+        ps: Option<&CompiledShader>,
+        vertex_slots: u32,
+        pso_opt_v2: bool,
+    ) -> Self {
+        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
+        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
+        let tracked_dxbc = vs_sum.tracked_native_dxbc(vs)
+            && (ps.is_none() || ps_sum.as_ref().is_some_and(|(p, _, s)| s.tracked_native_dxbc(p)));
+        if vs.producer.is_native() && !tracked_dxbc {
+            let both = READS_BUF | READS_TEX;
+            let fragment = if ps.is_some() { both } else { 0 };
+            if ps.is_some() {
+                note_frag_buf_write();
             }
+            return Self {
+                pre_raster_reads: both,
+                vs_reads_cbv_or_ia: true,
+                writes_uav: true,
+                sm66_pre_raster_reads: both,
+                sm66_vs_reads_cbv_or_ia: true,
+                sm66_writes_uav: true,
+                sm66_narrowed: false,
+                vs_writes_uav: true,
+                ps_writes_uav: ps.is_some(),
+                ps_read_classes: fragment,
+                ps_srv_uav_classes: fragment,
+                uses_uav: true,
+                ps_uses_rov: false,
+                vs_access: ComputeAccess::opaque(),
+                ps_access: ps.map(|_| ComputeAccess::opaque()),
+                vs_hk_profile: HandleKindProfile::OPAQUE,
+                ps_hk_profile: ps.map(|_| HandleKindProfile::OPAQUE),
+            };
+        }
+        let msc_usage = msc_stage_usage();
+        let sm66_gfx = sm66_gfx_stage_exact();
+        let base_use_msc = pso_opt_v2 || msc_usage;
+        let dxil_pre_raster = vs_sum.stage_reads_resources(vs, false);
+        let base_pre_raster = if base_use_msc {
+            vs_sum.stage_reads_resources(vs, true)
+        } else {
+            dxil_pre_raster
+        };
+        let sm66_pre_raster_reads = vs_sum.stage_srv_uav_classes(vs, rs, true);
+        let dxil_vs_cbv = vertex_slots != 0 || vs_sum.stage_may_read_cbv(rs, false);
+        let base_vs_cbv = dxil_vs_cbv;
+        let sm66_vs_reads_cbv_or_ia = vertex_slots != 0 || vs_sum.stage_may_read_cbv(rs, true);
+        let dxil_writes_uav = vs_sum.shader_writes_uav(false)
+            || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_uav(false));
+        let vs_writes_uav = vs_sum.shader_writes_uav(true);
+        let ps_writes_uav = ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_uav(true));
+        let base_writes_uav = if base_use_msc {
+            vs_writes_uav || ps_writes_uav
+        } else {
+            dxil_writes_uav
+        };
+        if ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_buf_uav()) {
+            note_frag_buf_write();
+        }
+        let sm66_writes_uav = vs_writes_uav || ps_writes_uav;
+        let pre_raster_reads = if sm66_gfx { sm66_pre_raster_reads } else { base_pre_raster };
+        let vs_reads_cbv_or_ia = if sm66_gfx { sm66_vs_reads_cbv_or_ia } else { base_vs_cbv };
+        let writes_uav = if sm66_gfx { sm66_writes_uav } else { base_writes_uav };
+        let (ps_srv_uav_classes, ps_read_classes) = match &ps_sum {
+            Some((p, _, s)) => {
+                let srv_uav = s.stage_srv_uav_classes(p, rs, true);
+                let mut m = srv_uav;
+                if s.stage_may_read_cbv(rs, true) {
+                    m |= READS_BUF;
+                }
+                (srv_uav, m)
+            }
+            None => (0, 0),
+        };
+        let uses_uav = writes_uav
+            || vs_sum.shader_uses_uav(rs)
+            || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_uses_uav(rs));
+        let both_classes = READS_TEX | READS_BUF;
+        let msc_proven =
+            vs_sum.msc_proven() && ps_sum.as_ref().is_none_or(|(_, _, s)| s.msc_proven());
+        let sm66_narrowed = sm66_pre_raster_reads != dxil_pre_raster
+            || sm66_vs_reads_cbv_or_ia != dxil_vs_cbv
+            || sm66_writes_uav != dxil_writes_uav
+            || (msc_proven
+                && (sm66_pre_raster_reads != both_classes
+                    || !sm66_writes_uav
+                    || ps_read_classes != both_classes
+                    || !uses_uav));
+        if !vs.producer.is_native() && msc_usage
+            && !pso_opt_v2
+            && (pre_raster_reads != both_classes || !writes_uav)
+        {
+            crate::metal::encstats::inc(&crate::metal::encstats::c::msc_stage_usage_hit);
+        }
+        let (vs_access, vs_hk_profile) = vs_sum.for_stage(d.vs, rs, vs, true);
+        let (ps_access, ps_hk_profile) = match &ps_sum {
+            Some((p, b, s)) => {
+                let (acc, hk) = s.for_stage(b, rs, p, false);
+                (Some(acc), Some(hk))
+            }
+            None => (None, None),
+        };
+        let ps_uses_rov = ps
+            .is_some_and(|p| super::reflection::cached_metallib_uses_rov_uniform(p));
+        let ps_writes_uav = ps_writes_uav || ps_uses_rov;
+        let writes_uav = writes_uav || ps_uses_rov;
+        let sm66_writes_uav = sm66_writes_uav || ps_uses_rov;
+        let uses_uav = uses_uav || ps_uses_rov;
+        Self {
+            pre_raster_reads,
+            vs_reads_cbv_or_ia,
+            writes_uav,
+            sm66_pre_raster_reads,
+            sm66_vs_reads_cbv_or_ia,
+            sm66_writes_uav,
+            sm66_narrowed,
+            vs_writes_uav,
+            ps_writes_uav,
+            ps_read_classes,
+            ps_srv_uav_classes,
+            uses_uav,
+            ps_uses_rov,
+            vs_access,
+            ps_access,
+            vs_hk_profile,
+            ps_hk_profile,
         }
     }
-    2 // DXGI_FORMAT_R32G32B32A32_FLOAT
+}
+
+fn require_msc_link_stage(shader: &CompiledShader, expected: ShaderStage) -> Result<(), String> {
+    if shader.stage != expected || !dxil_metal::CompilerPolicy::Msc.accepts(shader.producer) {
+        return Err(format!(
+            "mesh/geometry/tessellation link requires MSC {expected:?}, got {} {:?}",
+            shader.producer.as_str(), shader.stage
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stage_in(stage_in: Option<&CompiledShader>) -> Result<(), String> {
+    if let Some(shader) = stage_in {
+        require_msc_link_stage(shader, ShaderStage::StageIn)?;
+    }
+    Ok(())
 }
 
 impl GraphicsPipeline {
@@ -518,10 +672,7 @@ impl GraphicsPipeline {
         )
     }
 
-    /// Build a graphics pipeline that includes a D3D11/D3D12 Geometry Shader (`gs`) using
-    /// Apple Metal Shader Converter geometry emulation on a Metal 4 mesh render pipeline:
-    /// VS (`<name>.dxil_irconverter_object_shader`) + linked stage-in function in the object
-    /// stage, GS in the mesh stage, and optional PS in the fragment stage.
+    /// Link the original VS, GS and optional PS into a Metal 4 object/mesh pipeline.
     pub fn new_with_geometry(
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -590,87 +741,14 @@ impl GraphicsPipeline {
     ) -> Result<u128, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(crate::topology::input_topology(d.topology_type));
-        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
-        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
-        else {
-            return Err(format!(
-                "geometry PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
-        );
-        for inp in inputs {
-            if layout
-                .iter()
-                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-            }
-        }
-        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            match sp.stage_in(&vs, &[], &vs_opts) {
-                Ok(si) => Some(si),
-                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
-                Err(_) => None,
-            }
-        };
-        let mut gs_opts = CompileOptions::default();
-        gs_opts.geometry_tessellation_emulation = true;
-        let gs = compile(ShaderStage::Geometry, gs_dxil, rs, &gs_opts)?;
-        if !matches!(gs.reflection.info, StageInfo::Geometry { .. }) {
-            return Err(format!(
-                "geometry PSO: geometry shader without geometry reflection: {:?}",
-                gs.reflection.info
-            ));
-        }
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full =
-            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let ps = match d.ps {
-            Some(b) => Some(compile(ShaderStage::Fragment, b, rs, &ps_opts)?),
-            None => None,
-        };
-        Ok(Self::geometry_pso_cache_key(
-            vs.key,
-            gs.key,
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        ))
+        let recipe = crate::metal::pso_manifest::geometry_recipe_key(rs, d, gs_dxil, immut_opt, pso_opt_v2);
+        Ok(geometry::Stages::load(rs, d, gs_dxil, &blend, recipe, true)?
+            .key(d, blend, immut_opt, pso_opt_v2))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_geometry_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_geometry_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -679,7 +757,7 @@ impl GraphicsPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
-        let (blend, mtl_rtvs, rtv_count) =
+        let (blend, mtl_rtvs, _) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(
@@ -688,133 +766,19 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(crate::topology::input_topology(d.topology_type));
-        let vs = compile(ShaderStage::Vertex, d.vs, &rs, &vs_opts)?;
-        let StageInfo::Vertex { needs_draw_params, vertex_output_size_in_bytes, inputs, .. } =
-            &vs.reflection.info
-        else {
-            return Err(format!(
-                "geometry PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
-        );
-        let mut vertex_slots = 0u32;
-        for inp in inputs {
-            if let Some(e) = layout
-                .iter()
-                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                if e.input_slot < MAX_VERTEX_SLOTS {
-                    vertex_slots |= 1 << e.input_slot;
-                }
-            } else {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-                vertex_slots |= 1 << (MAX_VERTEX_SLOTS - 1);
-            }
-        }
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            // Even for input-less VS, synthesize stage-in if MSC succeeds (mirrors IRRuntimeNewGeometryEmulationPipeline).
-            ShaderPipeline::global().ok().and_then(|sp| sp.stage_in(&vs, &[], &vs_opts).ok())
-        };
-
-        let mut gs_opts = CompileOptions::default();
-        gs_opts.geometry_tessellation_emulation = true;
-        let gs = compile(ShaderStage::Geometry, gs_dxil, &rs, &gs_opts)?;
-        let (max_input_prims, gs_instance_count) = match &gs.reflection.info {
-            StageInfo::Geometry {
-                max_input_primitives_per_mesh_threadgroup,
-                instance_count,
-                ..
-            } => ((*max_input_primitives_per_mesh_threadgroup).max(1), (*instance_count).max(1)),
-            other => {
-                return Err(format!(
-                    "geometry PSO: geometry shader without geometry reflection: {other:?}"
-                ));
-            }
-        };
-
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full =
-            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let ps = match d.ps {
-            Some(b) => Some(compile(ShaderStage::Fragment, b, &rs, &ps_opts)?),
-            None => None,
-        };
-
+        let recipe = crate::metal::pso_manifest::geometry_recipe_key(&rs, d, gs_dxil, immut_opt, pso_opt_v2);
+        let stages = geometry::Stages::load(&rs, d, gs_dxil, &blend, recipe, false)?;
+        let pso_key = stages.key(d, blend, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
-        let vlib = library(&vs)?;
-        let obj_name = format!("{}.dxil_irconverter_object_shader", vs.function_name);
-        let tess_off: [u8; 1] = [0];
-        let obj_fn = specialized_function_descriptor(
-            &vlib,
-            &obj_name,
-            &vs,
-            &[("tessellationEnabled", MTLDataType::Bool, &tess_off)],
-        );
-        desc.setObjectFunctionDescriptor(Some(&obj_fn));
-
-        if let Some(si) = &stage_in {
-            let silib = library(si)?;
-            let sifn: Retained<MTL4FunctionDescriptor> =
-                Retained::into_super(function_descriptor(&silib, &si.function_name));
-            let linked = NSArray::from_retained_slice(&[sifn]);
-            let linking = MTL4StaticLinkingDescriptor::new();
-            linking.setFunctionDescriptors(Some(&linked));
-            desc.setObjectStaticLinkingDescriptor(Some(&linking));
-        }
-
-        let glib = library(&gs)?;
-        let vs_out_bytes = (vertex_output_size as i32).to_ne_bytes();
-        let so_off: [u8; 1] = [0];
-        let mesh_fn = specialized_function_descriptor(
-            &glib,
-            &gs.function_name,
-            &gs,
-            &[
-                ("tessellationEnabled", MTLDataType::Bool, &tess_off),
-                ("streamOutEnabled", MTLDataType::Bool, &so_off),
-                ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-            ],
-        );
-        desc.setMeshFunctionDescriptor(Some(&mesh_fn));
-
-        if let Some(ps) = &ps {
-            let plib = library(ps)?;
-            desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor(&plib, ps)));
-        }
+        stages.functions(&desc)?;
+        let geometry::Stages {
+            vs, gs, ps, stage_in, vertex_slots, native_fetch, vertex_output_size,
+            needs_draw_params, max_input_prims, gs_instance_count,
+        } = stages;
 
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));
         }
-        desc.setPayloadMemoryLength(16384);
-        desc.setMaxTotalThreadgroupsPerMeshGrid(crate::mesh::MAX_MESH_GRID_THREADGROUPS as usize);
         if immut_opt {
             apply_immutable_pipeline_options(&desc);
             desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
@@ -831,7 +795,14 @@ impl GraphicsPipeline {
         }
 
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2);
+        apply_color_attachments(
+            &ca,
+            &mtl_rtvs,
+            &d.rtv_formats,
+            &blend,
+            pso_opt_v2,
+            NativeFragment::linked_colors(&vs, ps.as_deref())?,
+        );
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled
@@ -839,32 +810,13 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let pso_key = Self::geometry_pso_cache_key(
-            vs.key,
-            gs.key,
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        );
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(pso_key), &desc)
             .map_err(|e| format!("geometry render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::geometry_recipe_key(
-                    &rs,
-                    d,
-                    gs_dxil,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe);
         let shader_key = vs.key as u64
             ^ (gs.key as u64).rotate_left(2)
             ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
@@ -905,8 +857,12 @@ impl GraphicsPipeline {
         let vs_sum = ShaderStageSummary::new(d.vs, &vs, &rs);
         let gs_sum = ShaderStageSummary::new(gs_dxil, &gs, &rs);
         let ps_sum = ps.as_ref().zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, &rs)));
-        let pre_raster_reads = vs_sum.stage_reads_resources(&vs, pso_opt_v2)
-            | gs_sum.stage_reads_resources(&gs, pso_opt_v2);
+        let pre_raster_reads = if native_fetch.is_some() {
+            READS_BUF | READS_TEX
+        } else {
+            vs_sum.stage_reads_resources(&vs, pso_opt_v2)
+                | gs_sum.stage_reads_resources(&gs, pso_opt_v2)
+        };
         let vs_writes_uav = vs_sum.shader_writes_uav(true) || gs_sum.shader_writes_uav(true);
         let ps_writes_uav = ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_uav(true));
         let writes_uav = vs_writes_uav || ps_writes_uav;
@@ -925,7 +881,12 @@ impl GraphicsPipeline {
             || vs_sum.shader_uses_uav(&rs)
             || gs_sum.shader_uses_uav(&rs)
             || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_uses_uav(&rs));
-        let (vs_access, vs_hk_profile) = vs_sum.for_stage(d.vs, &rs, &vs, true);
+        // The pre-raster slot plan must cover both object and mesh reads.
+        let (vs_access, vs_hk_profile) = if native_fetch.is_some() {
+            (ComputeAccess::opaque(), HandleKindProfile::OPAQUE)
+        } else {
+            vs_sum.for_stage(d.vs, &rs, &vs, true)
+        };
         let (ps_access, ps_hk_profile) = match &ps_sum {
             Some((p, b, s)) => {
                 let (acc, hk) = s.for_stage(b, &rs, p, false);
@@ -951,7 +912,7 @@ impl GraphicsPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
             depth_bounds: ds.depth_bounds,
-            needs_draw_params: *needs_draw_params,
+            needs_draw_params,
             topology_type: d.topology_type,
             strip_cut: d.strip_cut,
             rtv_formats: d.rtv_formats.clone(),
@@ -980,6 +941,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             gs_emu: Some(GeometryEmulation {
+                native_fetch,
                 gs,
                 stage_in,
                 vertex_output_size_in_bytes: vertex_output_size,
@@ -994,8 +956,7 @@ impl GraphicsPipeline {
     }
 
     /// Build a graphics pipeline that emulates D3D11/D3D12 Hull + Domain tessellation
-    /// (with an optional Geometry Shader) using Apple Metal Shader Converter's Metal 4
-    /// object+mesh tessellation emulation pipeline.
+    /// (with an optional Geometry Shader) using Metal 4 object and mesh functions.
     pub fn new_with_tessellation(
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -1082,125 +1043,15 @@ impl GraphicsPipeline {
     ) -> Result<u128, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
-        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
+        let recipe = crate::metal::pso_manifest::tessellation_recipe_key(
+            rs, d, hs_dxil, ds_dxil, gs_dxil, immut_opt, pso_opt_v2,
         );
-        for inp in inputs {
-            if layout
-                .iter()
-                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-            }
-        }
-        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            match sp.stage_in(&vs, &[], &vs_opts) {
-                Ok(si) => Some(si),
-                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
-                Err(_) => None,
-            }
-        };
-        let mut hs_opts = CompileOptions::default();
-        hs_opts.geometry_tessellation_emulation = true;
-        hs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let hs = compile(ShaderStage::Hull, hs_dxil, rs, &hs_opts)?;
-        let StageInfo::Hull { tessellator_output_primitive, max_tessellation_factor, .. } =
-            &hs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: hull shader without hull reflection: {:?}",
-                hs.reflection.info
-            ));
-        };
-        let output_primitive = *tessellator_output_primitive;
-        let max_tess_factor =
-            if max_tessellation_factor.is_finite() && *max_tessellation_factor > 0.0 {
-                *max_tessellation_factor
-            } else {
-                64.0
-            };
-        let mut ds_opts = CompileOptions::default();
-        ds_opts.geometry_tessellation_emulation = true;
-        let ds = compile(ShaderStage::Domain, ds_dxil, rs, &ds_opts)?;
-        if !matches!(ds.reflection.info, StageInfo::Domain { .. }) {
-            return Err(format!(
-                "tessellation PSO: domain shader without domain reflection: {:?}",
-                ds.reflection.info
-            ));
-        }
-        let gs = match gs_dxil {
-            Some(gb) => {
-                let mut gs_opts = CompileOptions::default();
-                gs_opts.geometry_tessellation_emulation = true;
-                let g = compile(ShaderStage::Geometry, gb, rs, &gs_opts)?;
-                if !matches!(g.reflection.info, StageInfo::Geometry { .. }) {
-                    return Err(format!(
-                        "tessellation PSO: geometry shader without geometry reflection: {:?}",
-                        g.reflection.info
-                    ));
-                }
-                Some(g)
-            }
-            None => None,
-        };
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full =
-            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let ps = match d.ps {
-            Some(b) => Some(compile(ShaderStage::Fragment, b, rs, &ps_opts)?),
-            None => None,
-        };
-        Ok(Self::tessellation_pso_cache_key(
-            vs.key,
-            hs.key,
-            ds.key,
-            gs.as_ref().map_or(0, |g| g.key),
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            output_primitive,
-            max_tess_factor,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        ))
+        let prepared = tessellation::Prepared::new(rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, recipe, true)?;
+        Ok(prepared.key(blend, d, immut_opt, pso_opt_v2))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_tessellation_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_tessellation_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -1211,7 +1062,7 @@ impl GraphicsPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
-        let (blend, mtl_rtvs, rtv_count) =
+        let (blend, mtl_rtvs, _) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(
@@ -1220,226 +1071,19 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let vs = compile(ShaderStage::Vertex, d.vs, &rs, &vs_opts)?;
-        let StageInfo::Vertex { needs_draw_params, vertex_output_size_in_bytes, inputs, .. } =
-            &vs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
+        let recipe = crate::metal::pso_manifest::tessellation_recipe_key(
+            &rs, d, hs_dxil, ds_dxil, gs_dxil, immut_opt, pso_opt_v2,
         );
-        let mut vertex_slots = 0u32;
-        for inp in inputs {
-            if let Some(e) = layout
-                .iter()
-                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                if e.input_slot < MAX_VERTEX_SLOTS {
-                    vertex_slots |= 1 << e.input_slot;
-                }
-            } else {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-                vertex_slots |= 1 << (MAX_VERTEX_SLOTS - 1);
-            }
-        }
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            ShaderPipeline::global().ok().and_then(|sp| sp.stage_in(&vs, &[], &vs_opts).ok())
-        };
-
-        let mut hs_opts = CompileOptions::default();
-        hs_opts.geometry_tessellation_emulation = true;
-        hs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let hs = compile(ShaderStage::Hull, hs_dxil, &rs, &hs_opts)?;
-        let StageInfo::Hull {
-            max_patches_per_object_threadgroup,
-            max_object_threads_per_patch,
-            input_control_point_count,
-            tessellator_output_primitive,
-            max_tessellation_factor,
-            ..
-        } = &hs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: hull shader without hull reflection: {:?}",
-                hs.reflection.info
-            ));
-        };
-        let hs_max_patches = (*max_patches_per_object_threadgroup).max(1);
-        let hs_threads_per_patch = (*max_object_threads_per_patch).max(1);
-        let hs_input_cps = (*input_control_point_count).max(1);
-        let output_primitive = *tessellator_output_primitive;
-        let max_tess_factor = if max_tessellation_factor.is_finite() && *max_tessellation_factor > 0.0 {
-            *max_tessellation_factor
-        } else {
-            64.0
-        };
-
-        let mut ds_opts = CompileOptions::default();
-        ds_opts.geometry_tessellation_emulation = true;
-        let ds = compile(ShaderStage::Domain, ds_dxil, &rs, &ds_opts)?;
-        let ds_max_input_prims = match &ds.reflection.info {
-            StageInfo::Domain { max_input_prims_per_mesh_threadgroup, .. } => {
-                (*max_input_prims_per_mesh_threadgroup).max(1)
-            }
-            other => {
-                return Err(format!(
-                    "tessellation PSO: domain shader without domain reflection: {other:?}"
-                ));
-            }
-        };
-
-        let (gs, gs_max_input_prims, gs_instance_count) = match gs_dxil {
-            Some(gb) => {
-                let mut gs_opts = CompileOptions::default();
-                gs_opts.geometry_tessellation_emulation = true;
-                let g = compile(ShaderStage::Geometry, gb, &rs, &gs_opts)?;
-                let (mp, ic) = match &g.reflection.info {
-                    StageInfo::Geometry {
-                        max_input_primitives_per_mesh_threadgroup,
-                        instance_count,
-                        ..
-                    } => ((*max_input_primitives_per_mesh_threadgroup).max(1), (*instance_count).max(1)),
-                    other => {
-                        return Err(format!(
-                            "tessellation PSO: geometry shader without geometry reflection: {other:?}"
-                        ));
-                    }
-                };
-                (Some(g), mp, ic)
-            }
-            None => (None, ds_max_input_prims, 1),
-        };
-
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full =
-            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let ps = match d.ps {
-            Some(b) => Some(compile(ShaderStage::Fragment, b, &rs, &ps_opts)?),
-            None => None,
-        };
-
+        let prepared = tessellation::Prepared::new(&rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, recipe, false)?;
+        let pso_key = prepared.key(blend, d, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
-        let vlib = library(&vs)?;
-        let hlib = library(&hs)?;
-        let dlib = library(&ds)?;
-
-        // Object stage: VS wrapper specialized with tessellationEnabled = true,
-        // statically linked with stage-in function + irconverter_hull_shader.
-        let tess_on: [u8; 1] = [1];
-        let obj_name = format!("{}.dxil_irconverter_object_shader", vs.function_name);
-        let obj_fn = specialized_function_descriptor(
-            &vlib,
-            &obj_name,
-            &vs,
-            &[("tessellationEnabled", MTLDataType::Bool, &tess_on)],
-        );
-        desc.setObjectFunctionDescriptor(Some(&obj_fn));
-
-        let vs_out_bytes = (vertex_output_size as i32).to_ne_bytes();
-        let max_tess_bytes = max_tess_factor.to_ne_bytes();
-        let hull_fn = specialized_function_descriptor(
-            &hlib,
-            "irconverter_hull_shader",
-            &hs,
-            &[
-                ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-                ("max_tessellation_factor_fc", MTLDataType::Float, &max_tess_bytes),
-            ],
-        );
-        let mut obj_linked: Vec<Retained<MTL4FunctionDescriptor>> = Vec::with_capacity(2);
-        if let Some(si) = &stage_in {
-            let silib = library(si)?;
-            obj_linked.push(Retained::into_super(function_descriptor(&silib, &si.function_name)));
-        }
-        obj_linked.push(hull_fn);
-        let obj_linking = MTL4StaticLinkingDescriptor::new();
-        obj_linking.setFunctionDescriptors(Some(&NSArray::from_retained_slice(&obj_linked)));
-        desc.setObjectStaticLinkingDescriptor(Some(&obj_linking));
-
-        // Mesh stage: either real GS (tessellationEnabled = true) or MSC's passthrough
-        // geometry shader inside domainLibrary, statically linked with irconverter_tessellator
-        // + irconverter_dxil_domain_shader.
-        let mesh_fn = if let Some(g) = &gs {
-            let glib = library(g)?;
-            let so_off: [u8; 1] = [0];
-            specialized_function_descriptor(
-                &glib,
-                &g.function_name,
-                g,
-                &[
-                    ("tessellationEnabled", MTLDataType::Bool, &tess_on),
-                    ("streamOutEnabled", MTLDataType::Bool, &so_off),
-                    ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-                ],
-            )
-        } else {
-            let passthrough_name = match output_primitive {
-                1 => dxil_metal::runtime::POINT_PASSTHROUGH_GEOMETRY_SHADER,
-                2 => dxil_metal::runtime::LINE_PASSTHROUGH_GEOMETRY_SHADER,
-                _ => dxil_metal::runtime::TRIANGLE_PASSTHROUGH_GEOMETRY_SHADER,
-            };
-            Retained::into_super(function_descriptor(&dlib, passthrough_name))
-        };
-        desc.setMeshFunctionDescriptor(Some(&mesh_fn));
-
-        let tess_fn = specialized_function_descriptor(
-            &hlib,
-            "irconverter_tessellator",
-            &hs,
-            &[
-                ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-                ("max_tessellation_factor_fc", MTLDataType::Float, &max_tess_bytes),
-            ],
-        );
-        let domain_fn = specialized_function_descriptor(
-            &dlib,
-            "irconverter_dxil_domain_shader",
-            &ds,
-            &[],
-        );
-        let mesh_linked = NSArray::from_retained_slice(&[tess_fn, domain_fn]);
-        let mesh_linking = MTL4StaticLinkingDescriptor::new();
-        mesh_linking.setFunctionDescriptors(Some(&mesh_linked));
-        desc.setMeshStaticLinkingDescriptor(Some(&mesh_linking));
-
-        if let Some(ps) = &ps {
-            let plib = library(ps)?;
-            desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor(&plib, ps)));
-        }
+        prepared.configure(&desc)?;
+        let tessellation::Prepared { vs, ps, emulation, vertex_slots, needs_draw_params } = prepared;
+        let (hs, ds, gs) = (&emulation.hs, &emulation.ds, &emulation.gs);
 
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));
         }
-        desc.setPayloadMemoryLength(16384);
         desc.setMaxTotalThreadgroupsPerMeshGrid(crate::mesh::MAX_MESH_GRID_THREADGROUPS as usize);
         if immut_opt {
             apply_immutable_pipeline_options(&desc);
@@ -1457,7 +1101,14 @@ impl GraphicsPipeline {
         }
 
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2);
+        apply_color_attachments(
+            &ca,
+            &mtl_rtvs,
+            &d.rtv_formats,
+            &blend,
+            pso_opt_v2,
+            NativeFragment::linked_colors(&vs, ps.as_deref())?,
+        );
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled
@@ -1465,38 +1116,13 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let pso_key = Self::tessellation_pso_cache_key(
-            vs.key,
-            hs.key,
-            ds.key,
-            gs.as_ref().map_or(0, |g| g.key),
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            output_primitive,
-            max_tess_factor,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        );
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(pso_key), &desc)
             .map_err(|e| format!("tessellation render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::tessellation_recipe_key(
-                    &rs,
-                    d,
-                    hs_dxil,
-                    ds_dxil,
-                    gs_dxil,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe);
         let shader_key = vs.key as u64
             ^ (hs.key as u64).rotate_left(2)
             ^ (ds.key as u64).rotate_left(3)
@@ -1540,14 +1166,20 @@ impl GraphicsPipeline {
             d.depth_stencil
         };
         let vs_sum = ShaderStageSummary::new(d.vs, &vs, &rs);
-        let hs_sum = ShaderStageSummary::new(hs_dxil, &hs, &rs);
-        let ds_sum = ShaderStageSummary::new(ds_dxil, &ds, &rs);
+        let hs_sum = ShaderStageSummary::new(hs_dxil, hs, &rs);
+        let ds_sum = ShaderStageSummary::new(ds_dxil, ds, &rs);
         let gs_sum = gs.as_ref().zip(gs_dxil).map(|(g, b)| (g, ShaderStageSummary::new(b, g, &rs)));
         let ps_sum = ps.as_ref().zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, &rs)));
-        let pre_raster_reads = vs_sum.stage_reads_resources(&vs, pso_opt_v2)
-            | hs_sum.stage_reads_resources(&hs, pso_opt_v2)
-            | ds_sum.stage_reads_resources(&ds, pso_opt_v2)
-            | gs_sum.as_ref().map_or(0, |(g, s)| s.stage_reads_resources(g, pso_opt_v2));
+        // The VS alone cannot describe HS, patch, DS and optional GS reads.
+        // Keep visibility conservative even when per-stage narrowing is on.
+        let pre_raster_reads = if emulation.native_fetch.is_some() {
+            READS_BUF | READS_TEX
+        } else {
+            vs_sum.stage_reads_resources(&vs, pso_opt_v2)
+                | hs_sum.stage_reads_resources(hs, pso_opt_v2)
+                | ds_sum.stage_reads_resources(ds, pso_opt_v2)
+                | gs_sum.as_ref().map_or(0, |(g, s)| s.stage_reads_resources(g, pso_opt_v2))
+        };
         let vs_writes_uav = vs_sum.shader_writes_uav(true)
             || hs_sum.shader_writes_uav(true)
             || ds_sum.shader_writes_uav(true)
@@ -1571,7 +1203,11 @@ impl GraphicsPipeline {
             || ds_sum.shader_uses_uav(&rs)
             || gs_sum.as_ref().is_some_and(|(_, s)| s.shader_uses_uav(&rs))
             || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_uses_uav(&rs));
-        let (vs_access, vs_hk_profile) = vs_sum.for_stage(d.vs, &rs, &vs, true);
+        let (vs_access, vs_hk_profile) = if emulation.native_fetch.is_some() {
+            (ComputeAccess::opaque(), HandleKindProfile::OPAQUE)
+        } else {
+            vs_sum.for_stage(d.vs, &rs, &vs, true)
+        };
         let (ps_access, ps_hk_profile) = match &ps_sum {
             Some((p, b, s)) => {
                 let (acc, hk) = s.for_stage(b, &rs, p, false);
@@ -1597,7 +1233,7 @@ impl GraphicsPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds_state)?,
             depth_bounds: ds_state.depth_bounds,
-            needs_draw_params: *needs_draw_params,
+            needs_draw_params,
             topology_type: d.topology_type,
             strip_cut: d.strip_cut,
             rtv_formats: d.rtv_formats.clone(),
@@ -1626,20 +1262,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             gs_emu: None,
-            tess_emu: Some(TessellationEmulation {
-                hs,
-                ds,
-                gs,
-                stage_in,
-                output_primitive,
-                vs_output_size_in_bytes: vertex_output_size,
-                gs_max_input_primitives_per_mesh_threadgroup: gs_max_input_prims,
-                hs_max_patches_per_object_threadgroup: hs_max_patches,
-                hs_input_control_point_count: hs_input_cps,
-                hs_max_object_threads_per_patch: hs_threads_per_patch,
-                hs_max_tessellation_factor: max_tess_factor,
-                gs_instance_count,
-            }),
+            tess_emu: Some(emulation),
             icb_desc: None,
             icb_pso: OnceLock::new(),
             tbuf_spec: None,
@@ -1708,127 +1331,12 @@ impl GraphicsPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<Vec<u128>, String> {
-        let (blend, mtl_rtvs, rtv_count) =
-            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let vs = compile(ShaderStage::Vertex, d.vs, rs, &CompileOptions::default())?;
-        let StageInfo::Vertex { inputs, .. } = &vs.reflection.info else {
-            return Err(format!("vertex shader without vertex reflection: {:?}", vs.reflection.info));
-        };
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full =
-            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let (ps, elided_null_ps) = match d.ps {
-            Some(b) => {
-                let compiled = compile(ShaderStage::Fragment, b, rs, &ps_opts)?;
-                if can_elide_null_fragment(
-                    b,
-                    &compiled,
-                    rs,
-                    &blend,
-                    &mtl_rtvs,
-                    rtv_count,
-                    ps_opts.sample_mask.is_some(),
-                ) {
-                    (None, true)
-                } else {
-                    (Some(compiled), false)
-                }
-            }
-            None => (None, false),
-        };
-        let disable_elided_blend = elided_null_ps_needs_blend_disable(
-            elided_null_ps,
-            pso_opt_v2,
-            &blend,
-            &mtl_rtvs,
-            rtv_count,
-        );
-        let (vs_r, vs_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&vs.reflection);
-        let (ps_r, ps_w) = ps
-            .as_ref()
-            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
-        let has_tbuf_r = vs_r || ps_r;
-        let has_tbuf_w = vs_w || ps_w;
-        let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
-
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
-        );
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal graphics pso v3");
-        key.u128(vs.key).u128(ps.as_ref().map_or(0, |p| p.key));
-        for inp in inputs {
-            let fallback;
-            let e = match layout
-                .iter()
-                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                Some(e) => e,
-                None => {
-                    fallback = InputElement {
-                        semantic_name: inp.name.clone(),
-                        semantic_index: 0,
-                        format: infer_vertex_input_format(d.vs, &inp.name),
-                        input_slot: MAX_VERTEX_SLOTS - 1,
-                        aligned_byte_offset: 0,
-                        input_slot_class: 1,
-                        instance_data_step_rate: 0,
-                    };
-                    &fallback
-                }
-            };
-            if e.input_slot >= MAX_VERTEX_SLOTS {
-                return Err(format!(
-                    "input slot {} (max {})",
-                    e.input_slot,
-                    MAX_VERTEX_SLOTS - 1
-                ));
-            }
-            let _fmt = crate::format_ext::vertex_format(e.format).ok_or_else(|| {
-                format!("vertex format {} ({})", e.format, crate::format::info(e.format).name)
-            })?;
-            let attr_idx = dxil_metal::runtime::STAGE_IN_ATTRIBUTE_START_INDEX as usize
-                + inp.attribute_index as usize;
-            if attr_idx >= MAX_VERTEX_ATTRIBUTES {
-                return Err(format!(
-                    "vertex attribute index {attr_idx} (max {})",
-                    MAX_VERTEX_ATTRIBUTES - 1
-                ));
-            }
-            key.u32(inp.attribute_index as u32)
-                .u32(e.format)
-                .u32(e.input_slot)
-                .u32(e.aligned_byte_offset)
-                .u32(e.input_slot_class)
-                .u32(e.instance_data_step_rate);
-        }
-        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
-            .write_to(&mut key);
-
-        let mut base_key = key.finish();
-        if immut_opt {
-            base_key ^= IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            base_key ^= SHADER_PSO_OPT_V2_SALT;
-        }
-        if disable_elided_blend {
-            base_key ^= NULL_PS_BLEND_DISABLE_SALT;
-        }
-        let primary_base_key =
-            if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
-        let primary_key =
-            mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
-        let mut out = Vec::with_capacity(if with_icb && lazy_icb { 2 } else { 1 });
-        out.push(primary_key);
+        let p = PreparedGraphics::new(rs, d, lazy_icb, immut_opt, pso_opt_v2)?;
+        let mut keys = vec![p.primary_key];
         if with_icb && lazy_icb {
-            out.push(mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
+            keys.push(p.icb_key);
         }
-        Ok(out)
+        Ok(keys)
     }
 
     pub(crate) fn new_in_cache(
@@ -1840,8 +1348,12 @@ impl GraphicsPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
-        let (blend, mtl_rtvs, rtv_count) =
-            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let PreparedGraphics {
+            vs, ps, needs_draw_params, fetches, blend, mtl_rtvs,
+            elided_null_ps, disable_elided_blend, vs_has_fc, ps_has_fc,
+            has_tbuf_r, has_tbuf_w, read_vol, write_vol, init_r, init_w,
+            base_key, primary_base_key, primary_key, icb_key, recipe_key,
+        } = PreparedGraphics::new(&rs, d, lazy_icb, immut_opt, pso_opt_v2)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(
                 target: "d3d",
@@ -1849,54 +1361,9 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let vs = compile(ShaderStage::Vertex, d.vs, &rs, &CompileOptions::default())?;
-        let StageInfo::Vertex { needs_draw_params, inputs, .. } = &vs.reflection.info else {
-            return Err(format!("vertex shader without vertex reflection: {:?}", vs.reflection.info));
-        };
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full =
-            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let (ps, elided_null_ps) = match d.ps {
-            Some(b) => {
-                let compiled = compile(ShaderStage::Fragment, b, &rs, &ps_opts)?;
-                if can_elide_null_fragment(
-                    b,
-                    &compiled,
-                    &rs,
-                    &blend,
-                    &mtl_rtvs,
-                    rtv_count,
-                    ps_opts.sample_mask.is_some(),
-                ) {
-                    (None, true)
-                } else {
-                    (Some(compiled), false)
-                }
-            }
-            None => (None, false),
-        };
-        let disable_elided_blend = elided_null_ps_needs_blend_disable(
-            elided_null_ps,
-            pso_opt_v2,
-            &blend,
-            &mtl_rtvs,
-            rtv_count,
-        );
-
         let desc = MTL4RenderPipelineDescriptor::new();
         let vlib = library(&vs)?;
         let plib = ps.as_ref().map(|p| library(p)).transpose()?;
-        let (vs_r, vs_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&vs.reflection);
-        let (ps_r, ps_w) = ps
-            .as_ref()
-            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
-        let has_tbuf_r = vs_r || ps_r;
-        let has_tbuf_w = vs_w || ps_w;
-        let (read_vol, write_vol, init_r, init_w) =
-            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         desc.setVertexFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
             &vlib,
             &vs,
@@ -1931,95 +1398,21 @@ impl GraphicsPipeline {
             desc.setAlphaToOneState(MTL4AlphaToOneState::Disabled);
         }
 
-        // Vertex fetch: match the layout's elements to the shader's inputs.
-        // If a PSO's input layout omits a declared VS input (e.g. an unused attribute or a
-        // synthesized default layout), bind a constant step-rate fallback on slot MAX_VERTEX_SLOTS - 1
-        // with the scalar format inferred from the DXBC input signature.
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
-        );
         desc.setSupportIndirectCommandBuffers(if lazy_icb {
             MTL4IndirectCommandBufferSupportState::Disabled
         } else {
             MTL4IndirectCommandBufferSupportState::Enabled
         });
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal graphics pso v3");
-        key.u128(vs.key).u128(ps.as_ref().map_or(0, |p| p.key));
-        let mut vertex_slots = 0u32;
-        if !inputs.is_empty() {
-            let vd = MTLVertexDescriptor::new();
-            for inp in inputs {
-                let fallback;
-                let e = match layout
-                    .iter()
-                    .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-                {
-                    Some(e) => e,
-                    None => {
-                        fallback = InputElement {
-                            semantic_name: inp.name.clone(),
-                            semantic_index: 0,
-                            format: infer_vertex_input_format(d.vs, &inp.name),
-                            input_slot: MAX_VERTEX_SLOTS - 1,
-                            aligned_byte_offset: 0,
-                            input_slot_class: 1,
-                            instance_data_step_rate: 0,
-                        };
-                        &fallback
-                    }
-                };
-                if e.input_slot >= MAX_VERTEX_SLOTS {
-                    return Err(format!(
-                        "input slot {} (max {})",
-                        e.input_slot,
-                        MAX_VERTEX_SLOTS - 1
-                    ));
-                }
-                let fmt = crate::format_ext::vertex_format(e.format).ok_or_else(|| {
-                    format!("vertex format {} ({})", e.format, crate::format::info(e.format).name)
-                })?;
-                let attr_idx = dxil_metal::runtime::STAGE_IN_ATTRIBUTE_START_INDEX as usize
-                    + inp.attribute_index as usize;
-                if attr_idx >= MAX_VERTEX_ATTRIBUTES {
-                    return Err(format!(
-                        "vertex attribute index {attr_idx} (max {})",
-                        MAX_VERTEX_ATTRIBUTES - 1
-                    ));
-                }
-                let a = unsafe { vd.attributes().objectAtIndexedSubscript(attr_idx) };
-                a.setFormat(fmt);
-                unsafe {
-                    a.setOffset(e.aligned_byte_offset as usize);
-                    a.setBufferIndex(vertex_buffer_index(e.input_slot));
-                }
-                let l = unsafe {
-                    vd.layouts().objectAtIndexedSubscript(vertex_buffer_index(e.input_slot))
-                };
-                unsafe { l.setStride(usize::MAX) }; // MTLBufferLayoutStrideDynamic
-                if e.input_slot_class == 1 {
-                    if e.instance_data_step_rate == 0 {
-                        l.setStepFunction(MTLVertexStepFunction::Constant);
-                        unsafe { l.setStepRate(0) };
-                    } else {
-                        l.setStepFunction(MTLVertexStepFunction::PerInstance);
-                        unsafe { l.setStepRate(e.instance_data_step_rate as usize) };
-                    }
-                }
-                vertex_slots |= 1 << e.input_slot;
-                key.u32(inp.attribute_index as u32)
-                    .u32(e.format)
-                    .u32(e.input_slot)
-                    .u32(e.aligned_byte_offset)
-                    .u32(e.input_slot_class)
-                    .u32(e.instance_data_step_rate);
-            }
-            desc.setVertexDescriptor(Some(&vd));
-        }
-
+        let vertex_slots = prepare::install_fetches(&desc, &fetches);
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2 || disable_elided_blend);
+        apply_color_attachments(
+            &ca,
+            &mtl_rtvs,
+            &d.rtv_formats,
+            &blend,
+            pso_opt_v2 || disable_elided_blend,
+            NativeFragment::linked_colors(&vs, ps.as_deref())?,
+        );
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled
@@ -2027,39 +1420,13 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
         desc.setInputPrimitiveTopology(crate::topology::topology_class(d.topology_type));
-        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
-            .write_to(&mut key);
-
-        let mut base_key = key.finish();
-        if immut_opt {
-            base_key ^= IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            base_key ^= SHADER_PSO_OPT_V2_SALT;
-        }
-        if disable_elided_blend {
-            base_key ^= NULL_PS_BLEND_DISABLE_SALT;
-        }
-        let primary_base_key =
-            if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
-        let primary_key =
-            mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::graphics_recipe_key(
-                    &rs,
-                    d,
-                    lazy_icb,
-                    !lazy_icb,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe_key);
         let shader_key = vs.key as u64 ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
         let contrib_key = ContributorKey {
             shader_key,
@@ -2111,8 +1478,8 @@ impl GraphicsPipeline {
                         has_write: has_tbuf_w,
                         read_volatile: read_vol,
                         write_volatile: write_vol,
-                        vs_has_fc: vs_r || vs_w,
-                        ps_has_fc: ps_r || ps_w,
+                        vs_has_fc,
+                        ps_has_fc,
                         lazy_icb,
                         base_primary_key: primary_base_key,
                         base_icb_key: base_key,
@@ -2141,8 +1508,6 @@ impl GraphicsPipeline {
                     })),
                 )
             } else {
-                let icb_key =
-                    mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
                 let mut icb_contrib = contrib_key;
                 icb_contrib.base_device_key = Some(base_key);
                 icb_contrib.device_key = Some(icb_key);
@@ -2160,85 +1525,9 @@ impl GraphicsPipeline {
                 "graphics PSO enables the depth bounds test, which is reported unsupported; ignored"
             );
         }
-        let vs_sum = ShaderStageSummary::new(d.vs, &vs, &rs);
-        let ps_sum = ps.as_ref().zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, &rs)));
-        let msc_usage = msc_stage_usage();
-        let sm66_gfx = sm66_gfx_stage_exact();
-        let base_use_msc = pso_opt_v2 || msc_usage;
-        let dxil_pre_raster = vs_sum.stage_reads_resources(&vs, false);
-        let base_pre_raster = if base_use_msc {
-            vs_sum.stage_reads_resources(&vs, true)
-        } else {
-            dxil_pre_raster
-        };
-        let sm66_pre_raster_reads = vs_sum.stage_srv_uav_classes(&vs, &rs, true);
-        let dxil_vs_cbv = vertex_slots != 0 || vs_sum.stage_may_read_cbv(&rs, false);
-        let base_vs_cbv = dxil_vs_cbv;
-        let sm66_vs_reads_cbv_or_ia = vertex_slots != 0 || vs_sum.stage_may_read_cbv(&rs, true);
-        let dxil_writes_uav = vs_sum.shader_writes_uav(false)
-            || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_uav(false));
-        let vs_writes_uav = vs_sum.shader_writes_uav(true);
-        let ps_writes_uav = ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_uav(true));
-        let base_writes_uav = if base_use_msc {
-            vs_writes_uav || ps_writes_uav
-        } else {
-            dxil_writes_uav
-        };
-        if ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_buf_uav()) {
-            note_frag_buf_write();
-        }
-        let sm66_writes_uav = vs_writes_uav || ps_writes_uav;
-        let pre_raster_reads = if sm66_gfx { sm66_pre_raster_reads } else { base_pre_raster };
-        let vs_reads_cbv_or_ia = if sm66_gfx { sm66_vs_reads_cbv_or_ia } else { base_vs_cbv };
-        let writes_uav = if sm66_gfx { sm66_writes_uav } else { base_writes_uav };
-        let (ps_srv_uav_classes, ps_read_classes) = match &ps_sum {
-            Some((p, _, s)) => {
-                let srv_uav = s.stage_srv_uav_classes(p, &rs, true);
-                let mut m = srv_uav;
-                if s.stage_may_read_cbv(&rs, true) {
-                    m |= READS_BUF;
-                }
-                (srv_uav, m)
-            }
-            None => (0, 0),
-        };
-        let uses_uav = writes_uav
-            || vs_sum.shader_uses_uav(&rs)
-            || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_uses_uav(&rs));
-        let both_classes = READS_TEX | READS_BUF;
-        let msc_proven =
-            vs_sum.msc_proven() && ps_sum.as_ref().is_none_or(|(_, _, s)| s.msc_proven());
-        let sm66_narrowed = sm66_pre_raster_reads != dxil_pre_raster
-            || sm66_vs_reads_cbv_or_ia != dxil_vs_cbv
-            || sm66_writes_uav != dxil_writes_uav
-            || (msc_proven
-                && (sm66_pre_raster_reads != both_classes
-                    || !sm66_writes_uav
-                    || ps_read_classes != both_classes
-                    || !uses_uav));
-        if msc_usage
-            && !pso_opt_v2
-            && (pre_raster_reads != both_classes || !writes_uav)
-        {
-            crate::metal::encstats::inc(&crate::metal::encstats::c::msc_stage_usage_hit);
-        }
-        let (vs_access, vs_hk_profile) = vs_sum.for_stage(d.vs, &rs, &vs, true);
-        let (ps_access, ps_hk_profile) = match &ps_sum {
-            Some((p, b, s)) => {
-                let (acc, hk) = s.for_stage(b, &rs, p, false);
-                (Some(acc), Some(hk))
-            }
-            None => (None, None),
-        };
-        let ps_uses_rov = ps
-            .as_ref()
-            .is_some_and(|p| super::reflection::cached_metallib_uses_rov_uniform(p));
-        let ps_writes_uav = ps_writes_uav || ps_uses_rov;
-        let writes_uav = writes_uav || ps_uses_rov;
-        let sm66_writes_uav = sm66_writes_uav || ps_uses_rov;
-        let uses_uav = uses_uav || ps_uses_rov;
-        let vs_plans = super::StageSlotPlans::from_access(&vs_access);
-        let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
+        let access = GraphicsAccess::new(d, &rs, &vs, ps.as_deref(), vertex_slots, pso_opt_v2);
+        let vs_plans = super::StageSlotPlans::from_access(&access.vs_access);
+        let ps_plans = access.ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
             uid,
             contrib_id: AtomicU32::new(contrib_id),
@@ -2249,33 +1538,33 @@ impl GraphicsPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
             depth_bounds: ds.depth_bounds,
-            needs_draw_params: *needs_draw_params,
+            needs_draw_params,
             topology_type: d.topology_type,
             strip_cut: d.strip_cut,
             rtv_formats: d.rtv_formats.clone(),
             dsv_format: d.dsv_format,
             sample_count: d.sample_count.max(1),
             vertex_slots,
-            pre_raster_reads,
-            vs_reads_cbv_or_ia,
-            writes_uav,
-            sm66_pre_raster_reads,
-            sm66_vs_reads_cbv_or_ia,
-            sm66_writes_uav,
-            sm66_narrowed,
-            vs_writes_uav,
-            ps_writes_uav,
-            ps_read_classes,
-            ps_srv_uav_classes,
-            uses_uav,
-            ps_uses_rov,
-            vs_access,
-            ps_access,
+            pre_raster_reads: access.pre_raster_reads,
+            vs_reads_cbv_or_ia: access.vs_reads_cbv_or_ia,
+            writes_uav: access.writes_uav,
+            sm66_pre_raster_reads: access.sm66_pre_raster_reads,
+            sm66_vs_reads_cbv_or_ia: access.sm66_vs_reads_cbv_or_ia,
+            sm66_writes_uav: access.sm66_writes_uav,
+            sm66_narrowed: access.sm66_narrowed,
+            vs_writes_uav: access.vs_writes_uav,
+            ps_writes_uav: access.ps_writes_uav,
+            ps_read_classes: access.ps_read_classes,
+            ps_srv_uav_classes: access.ps_srv_uav_classes,
+            uses_uav: access.uses_uav,
+            ps_uses_rov: access.ps_uses_rov,
+            vs_access: access.vs_access,
+            ps_access: access.ps_access,
             vs_plans,
             ps_plans,
-            vs_hk_profile,
-            ps_hk_profile,
-            vs: vs.clone(),
+            vs_hk_profile: access.vs_hk_profile,
+            ps_hk_profile: access.ps_hk_profile,
+            vs,
             ps,
             gs_emu: None,
             tess_emu: None,
@@ -2664,6 +1953,8 @@ impl GraphicsPipeline {
             format!("test-msl-ps:{label}:{fs_name}:{msl}").as_bytes(),
         );
         let dummy_vs = Arc::new(CompiledShader {
+            producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: vs_name.to_string(),
             stage: ShaderStage::Vertex,
@@ -2685,6 +1976,8 @@ impl GraphicsPipeline {
             key: vs_key,
         });
         let dummy_ps = Arc::new(CompiledShader {
+            producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: fs_name.to_string(),
             stage: ShaderStage::Fragment,

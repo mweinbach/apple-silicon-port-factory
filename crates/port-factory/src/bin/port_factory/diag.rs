@@ -860,18 +860,76 @@ pub fn cmd_pc_map(args: &[String]) -> Result<i32> {
     }
 }
 
+fn read_cs_shortlist(file: &std::path::Path) -> Result<std::collections::BTreeSet<u128>> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| usage_err(format!("read --cs-shortlist {}: {e}", file.display())))?;
+    let mut hashes = std::collections::BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let hash = u128::from_str_radix(s, 16)
+            .ok()
+            .filter(|_| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| {
+                usage_err(format!(
+                    "{}:{}: expected one 32-digit original CS hex hash",
+                    file.display(),
+                    i + 1
+                ))
+            })?;
+        hashes.insert(hash);
+    }
+    Ok(hashes)
+}
+
 pub fn cmd_frame_report(args: &[String]) -> Result<i32> {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         return Err(usage_err(
-            "usage: port-factory frame-report <BREAKDOWN.json> [--frame N] [--top N] [--json]",
+            "usage: port-factory frame-report <BREAKDOWN.json> [--pso-manifest DIR [--scene NAME] [--cs-shortlist FILE]] [--frame N] [--top N] [--json]\n\
+             --pso-manifest verifies records.p2m and its blobs, then ranks compute captures.\n\
+             --cs-shortlist restricts pilot nominations to original compute hashes, one full hex hash per line.\n\
+             --scene labels this report (default: input path). --frame uses only retained encoders for that frame.\n\
+             --top limits human output. JSON includes all rows in data.pso_join.",
         ));
     }
     let mut path: Option<PathBuf> = None;
     let mut opts = port_factory::frame_report::FrameReportOptions::default();
+    let mut manifest = None;
+    let mut scene = None;
+    let mut shortlist = None;
     let mut json = false;
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
         match a {
+            "--pso-manifest" => {
+                if manifest.is_some() {
+                    return Err(usage_err("supply one --pso-manifest for this report"));
+                }
+                let dir = cur
+                    .next_opt_value()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| usage_err("--pso-manifest requires DIR"))?;
+                manifest = Some(PathBuf::from(dir));
+            }
+            "--cs-shortlist" => {
+                if shortlist.is_some() {
+                    return Err(usage_err("supply one --cs-shortlist for this report"));
+                }
+                let file = cur
+                    .next_opt_value()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| usage_err("--cs-shortlist requires FILE"))?;
+                shortlist = Some(PathBuf::from(file));
+            }
+            "--scene" => {
+                let label = cur
+                    .next_opt_value()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| usage_err("--scene requires NAME"))?;
+                scene = Some(label.to_owned());
+            }
             "--frame" => {
                 let raw = cur.next_or_err("--frame requires N")?;
                 opts.frame = Some(
@@ -892,9 +950,35 @@ pub fn cmd_frame_report(args: &[String]) -> Result<i32> {
         }
     }
     let path = path.ok_or_else(|| usage_err("frame-report requires <BREAKDOWN.json>"))?;
+    if scene.is_some() && manifest.is_none() {
+        return Err(usage_err("--scene requires --pso-manifest"));
+    }
+    if shortlist.is_some() && manifest.is_none() {
+        return Err(usage_err("--cs-shortlist requires --pso-manifest"));
+    }
     let doc = port_factory::frame_report::load_breakdown_json(&path)?;
+    let join = if let Some(manifest) = manifest {
+        let scene = scene.unwrap_or_else(|| path.display().to_string());
+        let hashes = shortlist.as_deref().map(read_cs_shortlist).transpose()?;
+        match port_factory::frame_report::join_frame_recipes(
+            &doc, &manifest, &scene, opts.frame, hashes.as_ref(),
+        ) {
+            Ok(join) => Some(join),
+            Err(e) => {
+                let code = exit_codes::VERIFICATION_FAILED;
+                let message = format!("cannot verify portable recipes: {e:#}");
+                if json {
+                    return Ok(emit_json(&JsonEnvelope::error("frame-report", code, message)));
+                }
+                eprintln!("Error: {message}");
+                return Ok(code);
+            }
+        }
+    } else {
+        None
+    };
     if json {
-        if let Some(fr) = opts.frame {
+        let mut data = if let Some(fr) = opts.frame {
             let found = doc
                 .get("correlated_frames")
                 .and_then(|v| v.as_array())
@@ -903,21 +987,21 @@ pub fn cmd_frame_report(args: &[String]) -> Result<i32> {
                         .find(|cf| cf.get("frame").and_then(|x| x.as_u64()) == Some(fr))
                         .cloned()
                 })
-                .unwrap_or(port_factory::json_output::JsonValue::Null);
-            let data = port_factory::json_output::JsonValue::Object(vec![
-                ("frame".into(), port_factory::json_output::JsonValue::UInt(fr)),
-                (
-                    "clock_domain".into(),
-                    doc.get("clock_domain")
-                        .cloned()
-                        .unwrap_or(port_factory::json_output::JsonValue::Null),
-                ),
-                ("correlated_frame".into(), found),
-            ]);
-            return Ok(emit_json(&JsonEnvelope::ok("frame-report", data)));
+                .unwrap_or(JsonValue::Null);
+            JsonObj::new()
+                .u64("frame", fr)
+                .val("clock_domain", doc.get("clock_domain").cloned().unwrap_or(JsonValue::Null))
+                .val("correlated_frame", found)
+                .build()
+        } else {
+            doc
+        };
+        if let (JsonValue::Object(fields), Some(join)) = (&mut data, join) {
+            fields.retain(|(k, _)| k != "pso_join");
+            fields.push(("pso_join".into(), join));
         }
-        return Ok(emit_json(&JsonEnvelope::ok("frame-report", doc)));
+        return Ok(emit_json(&JsonEnvelope::ok("frame-report", data)));
     }
-    print!("{}", port_factory::frame_report::format_frame_report(&doc, &opts));
+    print!("{}", port_factory::frame_report::format_frame_report_with_join(&doc, &opts, join.as_ref()));
     Ok(exit_codes::OK)
 }

@@ -205,6 +205,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
 pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
     let mut opts = PsoPrewarmOptions::new(workspace_root());
     let mut json = false;
+    let mut sm13_libraries_only = false;
 
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
@@ -239,6 +240,7 @@ pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
                 }
                 opts.jobs = Some(n);
             }
+            "--sm13-libraries-only" => sm13_libraries_only = true,
             "--verify" => opts.verify = true,
             "--verify-only" => {
                 opts.verify = true;
@@ -275,6 +277,19 @@ pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
         if !mp.is_file() {
             return Err(usage_err(format!("manifest file not found: {}", mp.display())));
         }
+    }
+
+    if sm13_libraries_only {
+        let export = port_factory::pso_prewarm::sm13::run(&opts)?;
+        if json {
+            return Ok(emit_json(&JsonEnvelope::ok("pso-prewarm", export.to_json_data())));
+        }
+        println!(
+            "Exported {} SM1–3 libraries, {} recipes and {} standalone requests to {} for {:?} {}.{}.\nPORT_SHADER_FINGERPRINT={}\nDevice preparation and package sealing remain separate steps.",
+            export.libraries, export.recipes, export.standalone, export.root.display(),
+            export.target.platform, export.target.min_os.0, export.target.min_os.1, export.namespace
+        );
+        return Ok(0);
     }
 
     let rep = run_pso_prewarm(&opts)?;
@@ -411,6 +426,8 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut aot_max_funcs = 0usize;
     let mut extra_aot_objs: Vec<PathBuf> = Vec::new();
     let mut precompile_shaders = true;
+    let mut shader_manifest = None;
+    let mut pso_manifest = None;
     let mut bundle_shader_cache_from: Option<PathBuf> = None;
     let mut codesign_identity: Option<String> = None;
     let mut provisioning_profile: Option<PathBuf> = None;
@@ -451,6 +468,12 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
                 extra_aot_objs.push(cur.next_path_or_err("--extra-aot-obj requires FILE.o")?)
             }
             "--no-precompile-shaders" => precompile_shaders = false,
+            "--shader-manifest" => {
+                shader_manifest = Some(cur.next_path_or_err("--shader-manifest requires DIR")?);
+            }
+            "--pso-manifest" => {
+                pso_manifest = Some(cur.next_path_or_err("--pso-manifest requires DIR")?);
+            }
             "--bundle-shader-cache" => {
                 bundle_shader_cache_from = Some(
                     cur.next_opt_value()
@@ -554,6 +577,8 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     opts.aot_max_funcs = aot_max_funcs;
     opts.extra_aot_objs = extra_aot_objs;
     opts.precompile_shaders = precompile_shaders;
+    opts.shader_manifest = shader_manifest;
+    opts.pso_manifest = pso_manifest;
     opts.bundle_shader_cache_from = bundle_shader_cache_from;
     opts.codesign_identity = codesign_identity;
     opts.provisioning_profile = provisioning_profile;

@@ -1,0 +1,369 @@
+# Replaying a direct compute dispatch
+
+The existing `d3d12-replay <trace>` modes read the call trace. The separate
+`--dispatch` mode runs one self-contained capture on macOS with Metal 4.
+It compares every byte of every bound resource against the result of the
+original runtime dispatch. Each run restores the captured inputs, including
+previous UAV contents.
+
+## Record one command
+
+Run from the repository root. Choose a **new** output file. Captures contain
+executable shader code and arbitrary application data, possibly including
+proprietary or private material. Keep them local, outside version control.
+Only load trusted files and candidate libraries.
+
+```sh
+export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
+unset PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_TRIGGER PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
+mkdir -p "$CARGO_TARGET_DIR/dispatch"
+file="$CARGO_TARGET_DIR/dispatch/one.pfd"
+
+MTL_DEBUG_LAYER=1 \
+PORT_SHADER_COMPILER=msc \
+PORT_D3D12_DISPATCH_CAPTURE="$file" \
+PORT_D3D12_DISPATCH_INDEX=0 \
+cargo runner --manifest "$manifest" --game-dir "$game_dir"
+```
+
+Set `manifest` and `game_dir` to the usual local launch inputs. The same
+environment works with a built runner. Set these options **before startup**.
+
+| Option | Meaning |
+| --- | --- |
+| `PORT_D3D12_DISPATCH_CAPTURE` | New output path. Unset or empty disables all recording. |
+| `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
+| `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
+| `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
+
+To skip loading screens, set the trigger to an unused absolute path before launch.
+Create the file with `touch` when the scene is ready. The recorder remembers resources
+and descriptor copies from startup. It leaves the trigger in place and keeps counting
+if you remove it. Use a fresh trigger for each run.
+
+The index counts nonempty direct calls to the runtime's
+`CommandList::dispatch` on either direct or compute lists. It follows encoding
+order across threads. Submission order, indirect work and frame numbers do
+not enter the count. Concurrent recording can change that order between runs.
+Predicated work takes the indirect path. An unsupported selection consumes
+the attempt, logs the reason and leaves the original command in place.
+Choose a different index or recipe on the next run.
+
+For discovery, set `RUST_LOG=info,dispatch_capture=debug` and select a large
+index during a short run. The debug log lists matching indices, recipe keys,
+entries and groups up to selection. Then record the desired occurrence.
+
+Wait for the new file or `[dispatch capture] wrote` in the runner log before
+stopping the process. Some guests redirect stderr. Publication follows
+successful Metal commit feedback and validation.
+A missing match, an early exit, or a rejected capture yields no new file.
+The writer publishes a complete owner-only file without overwriting a
+previous capture. In a harness, submit and flush the queue, then call
+`wait_for_capture(Duration)` to wait for the path or a diagnostic. Queue
+timeline completion can precede feedback.
+
+## Inspect and replay
+
+```sh
+cargo build -p d3d12-replay --target aarch64-apple-darwin
+replay="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/d3d12-replay"
+"$replay" --dispatch "$file" --inspect
+MTL_DEBUG_LAYER=1 PORT_SHADER_BACKEND=cache-only "$replay" --dispatch "$file"
+MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --linear-msc
+MTL_DEBUG_LAYER=1 PORT_SHADER_COMPILER=native "$replay" --dispatch "$file" --native
+MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$entry"
+```
+
+* Inspection validates the file and prints keys, dispatch dimensions,
+  relocations, view metadata, resource descriptions and image hashes without
+  dispatching.
+* Reference replay loads the embedded metallib and creates a fresh Metal 4
+  pipeline with the recorded entry, threadgroup, specialization and runtime
+  pipeline settings. It needs neither the original application nor a
+  converter. The device and OS must support that library and its views.
+* Candidate modes require reference agreement first. `--linear-msc` uses MSC
+  without the root signature and remaps bindings with its linear reflection.
+  `--metallib` takes a caller-supplied compatible kernel with the same dispatch
+  shape and no function constants. Only use it when you have verified the ABI.
+* `--native` compiles the original DXIL and root signature under the strict
+  native policy. It prints the actual producer, candidate key and library
+  hash. It checks the final pipeline's wave width and records the native
+  binding requirements before encoding. An unsupported translation, missing access
+  metadata or incompatible view fails the run. The default offline backend
+  is in-process. An explicit helper or cache-only backend still applies.
+  Set `PORT_SHADER_CACHE` to a private directory before the first build.
+  To test the persisted candidate, repeat with `PORT_SHADER_BACKEND=cache-only`.
+  Select the exact `PORT_SHADER_FINGERPRINT` if the directory contains several
+  native namespaces. A cache-only miss is an error.
+* Each comparison prints per-resource byte counts, bytes changed by the
+  original dispatch, mismatches, the first differing offset and byte values,
+  and a hash. A mismatch or error exits nonzero. A match means exact agreement
+  on these inputs. If no byte changed, the report warns that a no-op could
+  also match. Choose a dispatch with observable writes. Nondeterministic
+  writes or floating-point differences can fail this strict check. Use a
+  separate CPU or platform reference to establish source-level correctness.
+
+## Use the runner from another compiler
+
+The macOS API is [`d3d12_replay::dispatch`](src/dispatch.rs). This example
+takes an already compiled candidate with the runtime root ABI.
+
+```rust
+use d3d12_replay::dispatch::{Kernel, Layout, Runner, Snapshot};
+
+fn check(file: &std::path::Path, library: Vec<u8>, entry: &str) -> Result<(), String> {
+    let s = Snapshot::load(file)?;
+    let runner = Runner::new(&s)?;
+    let reference = runner.reference()?;
+    if !reference.passed() { return Err(reference.to_string()); }
+
+    let kernel = Kernel::new(library, entry, s.kernel.threads);
+    let result = runner.run(&kernel, Layout::Compatible)?;
+    if !result.passed() { return Err(result.to_string()); }
+    Ok(())
+}
+```
+
+* `Snapshot::{load,decode,encode,write_new,validate,slots}` expose the contract.
+  Use `s.dxil` and the bare canonical `s.root_signature` as compiler inputs.
+  Join `s.identity.recipe` to the portable manifest. Keep the full shader and
+  device pipeline keys, device string, specialization generation, function
+  constants and typed-buffer masks when reporting which variant ran.
+* `binding_plan(dxil, rts0)` and `s.slots()` return register class, space,
+  register, PSV type, kind, array extent and source. Zip slots with
+  `s.bindings`. A source identifies the root parameter, table offset or
+  static sampler declaration. Resource IDs index `s.resources`.
+* `Layout::Compatible` rebuilds the original 24-byte descriptor entries and
+  root pointers. Resource heap, sampler heap and root image use Metal buffer
+  indices 0, 1 and 2. A candidate must implement this ABI for the recorded
+  registers. The CLI cannot infer that contract from arbitrary machine code.
+* `Layout::Linear(&[ResourceLocation])` builds a flat 24-byte
+  descriptor array at buffer 2. Give a unique, aligned byte offset for every
+  class/space/register. Set `size_bytes` to 24 per entry, including each
+  array element. Bounded arrays must stay contiguous. A single reflected
+  array extent can cover multiple entries. The dispatch module re-exports
+  `ResourceLocation`, `ResourceType`, register `Class`, `ResourceDesc` and
+  `FunctionConstant` for callers building their own layouts. Root addresses
+  expand to buffer entries covering the remaining allocation. Inline constants
+  become resident CBVs. Static samplers follow register lookup and declaration
+  order.
+* For native DXIL, use `let shader = runner.compile_native()?` followed by
+  `runner.run_native(&shader)?` or `runner.readback_native(&shader)?`.
+  A caller can also supply a `CompiledShader` for this same original DXIL
+  and root signature. Preserve `NativeBindings::Dxil` through this call.
+  The check covers every possible slot of bounded selections, including
+  nonuniform indices. It requires coverage of all captured declarations.
+  Integer typed buffer atomics require an exact R32_UINT or R32_SINT UAV
+  and compatible access through every alias. It rejects direct heaps,
+  unknown extents, texture atomics, reduction samplers and unsupported
+  numeric classes. Root buffers still
+  depend on the original shader respecting its allocation bounds.
+* For a compatible converted stage, `Kernel::from_compiled(&shader, s.kernel.tbuf_masks)`
+  carries reflection and the runtime's zero defaults for ordinary constants.
+  `Runner::linear_msc()` runs the automatic control. Use
+  `Runner::compile_linear_msc()` and `Runner::run_linear(&shader)` separately
+  to inspect the producer, key and reflection. The CLI prints producer, key,
+  entry and library hash for both compiled candidates. `Runner::readback`
+  returns all packed postimages for custom analysis. `compare(&s, &images)`
+  checks outputs from another executor. A completed unequal run returns a
+  `Comparison` with `passed() == false`. Invalid input or GPU failure returns
+  an error. No candidate silently falls back to the reference.
+* The recorder accepts compatible MSC references and legacy cache entries
+  without a producer tag. It embeds the exact library and specialization.
+  A native reference would also need its binding requirements persisted in
+  the file. Keep recording on the reference path. New runtime layouts need
+  their own relocations.
+
+Native replay creates private shader-visible heaps, rebuilds the D3D views
+and checks their exact relocated Metal entries. It passes the uploaded root
+image through `CommandList::record_native_bindings` and submits the closed
+recording through `Queue::try_submit`. This uses the same
+[descriptor checks](../../docs/design/NATIVE_DESCRIPTOR_ADMISSION.md) as a
+live dispatch. Registration is scoped to the replay thread, so an MSC host
+can run a native candidate without changing its global policy. Every mode
+waits for Metal commit feedback before comparing bytes.
+
+## What the file preserves
+
+[PFCDSP v1](../d3d12-metal/src/metal/dispatch_snapshot/codec.rs) is little
+endian, versioned and checksummed for accidental corruption. It carries the
+original DXIL, root signature, Metal library, pipeline identity, groups and
+threads, inline root bytes, and symbolic relocations. GPU pointers in the
+root image are cleared. Each declared table register records its absolute
+heap index and the fields needed to reconstruct the actual entry. Unused
+slots stay zero. When available, the buffer and texture records also carry
+the original D3D view description, with unused union fields cleared. This
+preserves facts such as structured stride that Metal entry bytes can lose.
+Native execution requires an unambiguous description for each SRV and UAV.
+Older records without these fields still support exact reference replay.
+
+The D3D12 bridge records each CPU descriptor write and follows simple,
+inline and scatter/gather copies, including copies from CPU-only heaps.
+For example, a raw view and a four-byte structured view can produce the
+same 24 bytes. The recorder keeps the description that actually reached
+the slot. It verifies the allocation identity, checks the description
+again at submission and compares the original descriptor and root bytes
+with GPU copies on both sides of the dispatch. A changed slot, released
+resource, unknown address or ambiguous ownership invalidates the capture.
+
+Other Rust bridges writing heaps directly can mirror writes with
+[`d3d12_metal::metal::dispatch_snapshot::slots`](../d3d12-metal/src/metal/dispatch_snapshot/capture/slots.rs).
+Use `cbv`, `view` and `sampler` with CPU handles, and `copy(dst, src, count)`
+with a count in entries. These calls only record metadata. Without these
+hooks, direct writers must keep the original descriptions stable. The
+recorder can recover a view from its allocation and bytes only when its
+description is unique. An ambiguous SRV or UAV can still replay the actual
+Metal entry in reference mode, but checked native replay declines it.
+
+Buffers contain their full logical byte range. Multiple views and interior
+pointers into the same allocation share one ID. Separate UAV counter
+allocations are included. Placed resources record a local heap ID and a
+half-open byte interval. Disjoint placements are restored independently.
+Overlapping distinct placements are rejected. Single-plane 2D color textures
+include every mip of every slice, in D3D subresource order with mip varying
+fastest. Cube and cube-array views address faces of the same 2D array.
+Uncompressed 3D textures contain successive Z planes within each mip.
+Rows contain logical texels or compressed blocks without staging padding.
+Single-sample 2D D32 and D32S8 resources retain every slice and mip.
+For D32S8, all four-byte depth values come first in subresource order,
+followed by the one-byte stencil values in the same order. The unused X24
+bits and transfer padding have no logical value. Both planes are restored
+and compared even if only one is read. Depth views must be identity SRVs.
+Reference and linear replay also support stencil SRVs of D32S8. Checked
+native depth sampling requires a D32 comparison view and the matching
+comparison sampler. It declines combined depth/stencil storage.
+The contract preserves the actual Metal view format, ranges, swizzle,
+descriptor metadata, and dynamic or static sampler state. If Metal interns
+samplers and no CPU write was recorded, all matching descriptions must
+agree on bias and active fields. A volume UAV uses
+the runtime's whole-mip Metal view. Replay cannot recover a narrower guest
+W range from that view. The native submission checks reject partial W ranges.
+
+The recorder inserts ordered blits before and after the selected dispatch
+on its actual encoder. It keeps staging resident through submission, including
+deferred commits. Discarded recordings and resubmission racing the first
+readback cannot publish a successful capture. With recording disabled the
+hooks do no catalog updates, copies, extra barriers or feedback installation.
+Enabled capture retains metadata and adds synchronization. Do timing runs
+with capture off.
+
+## Limits
+
+* Direct DXIL compute with complete typed PSV bindings, feature flags, a
+  compatible root signature and at least one output UAV. Every declared
+  register must resolve, including all elements of bounded arrays. A root
+  signature may allow direct heap indexing if the shader does not use it.
+* No indirect arguments, predication, actual direct heap indexing, unbounded
+  shader ranges, null or missing entries, opaque pointer graphs, ray tracing,
+  sampler feedback, or legacy bytecode. Resource contents and inline numbers
+  are opaque data. Only declared binding addresses can be relocated.
+* No MSAA, D24, D16, video planes, compressed volumes or hardware min-LOD views.
+  Native typed views require replay-device format and alignment support.
+  The current limits are 65,536 declared slots, 512 MiB of combined resource
+  staging including both pitched images, and a 640 MiB file.
+* Use normal application synchronization. Keep descriptors stable while
+  recording and synchronize the entire captured allocations against CPU and
+  other-queue writes. Capture cannot make a racing workload deterministic.
+  Metal recompiles locally. A match on one device or OS says nothing about
+  another until tested.
+
+## Reproduce the controls without game assets
+
+The [example](examples/capture_dispatch.rs) uses the production pipeline,
+command lists and queues. Recording these project-owned fixtures and the
+automatic linear control needs MSC. The integration test also needs the
+Xcode Metal tools. Use fresh output paths on each invocation.
+
+```sh
+export MTL_DEBUG_LAYER=1
+unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX PORT_D3D12_DISPATCH_TRIGGER
+unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
+export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
+export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"
+export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
+for case in table static views views-offset arrays volume words planes compare; do
+  f="$CARGO_TARGET_DIR/dispatch/$case.pfd"
+  cargo run -p d3d12-replay --example capture_dispatch --target aarch64-apple-darwin -- "$f" "$case" || exit 1
+  "$replay" --dispatch "$f" --linear-msc || exit 1
+done
+cargo test -p d3d12-replay --test gpu_dispatch --target aarch64-apple-darwin -- \
+  --include-ignored --test-threads=1 --nocapture
+PORT_SHADER_COMPILER=native "$replay" --dispatch "$CARGO_TARGET_DIR/dispatch/table.pfd" --native
+PORT_SHADER_BACKEND=cache-only "$replay" --dispatch "$CARGO_TARGET_DIR/dispatch/table.pfd" --native
+```
+
+The sampler cases use mirror and clamp in a dynamic table or reversed static
+declaration order. The test checks both against CPU results, runs native DXIL
+and a separate handwritten library, reverses the bindings and expects a mismatch. To try that
+negative control manually, the last command below **must fail**.
+
+```sh
+out="$CARGO_TARGET_DIR/dispatch"
+xcrun -sdk macosx metal -std=metal4.0 -fno-fast-math -c \
+  crates/d3d12-replay/tests/fixtures/samplers.metal -o "$out/samplers.air"
+xcrun -sdk macosx metallib "$out/samplers.air" -o "$out/samplers.metallib"
+"$replay" --dispatch "$out/table.pfd" --metallib "$out/samplers.metallib" --entry table_order
+"$replay" --dispatch "$out/table.pfd" --metallib "$out/samplers.metallib" --entry static_order
+```
+
+`views` distinguishes a raw SRV from a byte-identical structured SRV.
+It covers an interior typed SRV, root constants, a private mip
+UAV, placed output and counter buffers, and bytes outside the write region.
+`views-offset` starts the typed SRV at element 1 and checks the actual byte
+offset and seven-element extent. The test also runs the same CPU check with
+capture disabled. See the [typed view comparison](../../docs/design/TYPED_BUFFER_VIEWS.md)
+for the separate out-of-range R8 W-channel difference against Windows WARP.
+Reproducing a Metal result preserves any such differences.
+
+To see that distinction, record the first dispatch of the typed buffer
+probe. Use the same private cache environment as above and a new path.
+
+```sh
+f="$CARGO_TARGET_DIR/dispatch/bounds.pfd"
+PORT_D3D12_DISPATCH_CAPTURE="$f" PORT_D3D12_DISPATCH_INDEX=0 \
+  PORT_SHADER_COMPILER=msc PORT_SHADER_BACKEND=inprocess \
+  cargo test -p d3d12-metal --test gpu_buffer_views --target aarch64-apple-darwin -- \
+    dxil_typed_views --test-threads=1 --nocapture
+PORT_TEST_STRICT_WARP=1 PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess \
+  cargo test -p d3d12-metal --test gpu_buffer_views --target aarch64-apple-darwin -- \
+    dxil_typed_views --test-threads=1 --nocapture
+"$replay" --dispatch "$f" --linear-msc
+"$replay" --dispatch "$f" --native
+```
+
+On the tested M3 Ultra, native matched all 30 words in each of the six
+checked-in WARP cases. MSC 4.0.1 wrote zero to word 15 where WARP wrote
+one. The last command therefore **failed** the comparison against the
+recorded MSC result at byte 60, while the linear control matched. The
+[Windows reference](../d3d12-metal/tests/fixtures/buffer_views.warp.txt)
+is a software renderer readback. No Windows GPU result is implied.
+
+`arrays` exercises two views of one texture array, an indexed register range,
+root and table CBVs, and RGB32 typed reads on a compute queue. A separate
+negative case changes just the final element of the volatile array before
+submission. The runtime must see the update and the recorder must reject
+the stale mapping. Another case replaces an explicit one-mip SRV with an
+all-remaining-mips SRV between recording and submission. Even though their
+Metal bytes and output agree, capture rejects the changed description.
+`volume` reads a swizzled BC1 mip smaller than a block,
+samples cube and cube-array views of twelve faces, and updates the middle
+mip of a 3D UAV. The checks include untouched mips and every Z plane.
+The native tests cover both sampler cases, indexed arrays and the volume.
+Changing only the D3D plane of the last indexed SRV leaves its Metal entry
+unchanged. The checked queue must reject that submission. The view fixtures
+with UAV counters work as reference and linear controls. Native replay
+currently rejects counter UAVs.
+
+`words` performs a signed minimum and unsigned addition through two
+interior typed UAVs. Every lane owns its element. The test checks the
+complete buffers after both passes against CPU values, including untouched
+prefixes and suffixes. Changing just the unsigned view to a consistent
+signed view must fail native submission.
+
+`planes` reads both depth and stencil through separate views of the second
+mip of one array slice. The test checks every texel of both planes against
+CPU values, including the unused mip and slice. `compare` uses D32 and a
+dynamic comparison sampler. Native replay must reproduce the same result.
+
+The small HLSL sources next to the DXIL fixtures include DXC rebuild commands.
+The harness signs those containers in memory before creating pipelines.

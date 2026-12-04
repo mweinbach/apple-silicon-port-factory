@@ -1,0 +1,214 @@
+//! Graphics stages share the importer, root layout, instruction verifier and
+//! control-flow emitter with compute. Signature IDs address DXIL elements.
+//! The Metal linker sees semantic names, independent of DXIL register packing.
+mod intrinsic;
+mod outputs;
+mod signature;
+mod stage;
+#[cfg(test)]
+mod tests;
+
+use super::{ir::*, unsupported, Result};
+use crate::{dxbc::ProgramKind, CompileOptions, StageInMode, StageInfo, Tristate, VertexAttribute};
+pub(super) use intrinsic::{check, handles, instruction};
+pub(super) use signature::{signature_rows, varying, SignatureRow};
+
+const EARLY_DEPTH: u64 = 1 << 3;
+const VIEWPORT_OR_LAYER: u64 = 1 << 9;
+// DXC sets TiledResources even for an ordinary fully resident SRV when
+// Sample supplies an instruction LOD clamp. Residency status stays unsupported.
+const TILED_RESOURCES: u64 = 1 << 12;
+const UAV_ALL_STAGES: u64 = 1 << 16;
+const EXTENDED_DRAW: u64 = 1 << 38;
+
+pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
+    match kind {
+        ProgramKind::Vertex => VIEWPORT_OR_LAYER | UAV_ALL_STAGES | EXTENDED_DRAW,
+        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES | TILED_RESOURCES,
+        _ => 0,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Interface {
+    vertex: bool,
+    early_depth: bool,
+    pub(in crate::native_dxil) targets: Option<crate::FragmentTargets>,
+    pub inputs: Vec<Field>,
+    pub outputs: Vec<Field>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Component {
+    Float,
+    Int,
+    Uint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Semantic {
+    Attribute(u8),
+    Varying,
+    VertexId,
+    InstanceId,
+    Position,
+    Layer,
+    Viewport,
+    PrimitiveId,
+    SampleIndex,
+    FrontFace,
+    Coverage,
+    Target,
+    Depth(&'static str),
+}
+
+/// One semantic index, including one row of an array or matrix. Columns on
+/// loadInput/storeOutput are relative to this field, even in a packed register.
+#[derive(Debug)]
+pub(super) struct Field {
+    pub id: u32,
+    pub row: u32,
+    pub name: String,
+    pub index: u32,
+    pub semantic: Semantic,
+    pub component: Component,
+    pub width: u32,
+    pub interpolation: &'static str,
+    pub register: u32,
+    pub mask: u32,
+}
+
+impl Field {
+    pub(super) fn member(&self) -> String {
+        format!("s{}_{}", self.id, self.row)
+    }
+
+    fn lane(&self, column: u32, width: u32) -> String {
+        if width == 1 {
+            self.member()
+        } else {
+            format!("{}[{column}]", self.member())
+        }
+    }
+}
+
+fn uses(ir: &Shader, opcode: u32) -> bool {
+    ir.blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .any(|i| matches!(i.op, Op::Dx { opcode: op, .. } if op == opcode))
+}
+
+pub(super) fn derivative(i: &Inst) -> bool {
+    matches!(
+        i.op,
+        Op::Dx {
+            opcode: 60 | 61 | 83..=86,
+            ..
+        }
+    )
+}
+
+pub(super) fn uses_derivatives(ir: &Shader) -> bool {
+    ir.graphics.is_some() && ir.blocks.iter().flat_map(|b| &b.code).any(derivative)
+}
+
+impl Interface {
+    pub(super) fn flat_input(&self, ir: &Shader, i: &Inst) -> bool {
+        !self.vertex
+            && ir.geometry.is_none()
+            && self
+                .field(ir, &i.args, true)
+                .is_ok_and(|(_, f, _)| f.semantic == Semantic::Varying && f.interpolation == "flat")
+    }
+
+    pub(in crate::native_dxil) fn visibility(&self) -> u32 {
+        if self.vertex {
+            1
+        } else {
+            5
+        }
+    }
+
+    pub(in crate::native_dxil) fn reflection(
+        &self,
+        ir: &Shader,
+        opts: &CompileOptions,
+    ) -> Result<StageInfo> {
+        if opts.geometry_tessellation_emulation
+            || opts.input_topology.is_some()
+            || opts.stage_in_mode != StageInMode::MetalVertexFetch
+            || opts.dual_source_blending == Tristate::ForceEnabled
+            || opts.depth_feedback == Tristate::ForceEnabled
+            || opts.sample_mask.is_some_and(|m| m != u32::MAX)
+        {
+            return Err(unsupported(format!("graphics compile options {opts:?}")));
+        }
+        if self.vertex {
+            if !self
+                .outputs
+                .iter()
+                .any(|f| f.semantic == Semantic::Position)
+            {
+                return Err(unsupported("raster vertex entry needs SV_Position"));
+            }
+            let inputs = self
+                .inputs
+                .iter()
+                .filter_map(|f| {
+                    let Semantic::Attribute(attribute_index) = f.semantic else {
+                        return None;
+                    };
+                    Some(VertexAttribute {
+                        name: format!("{}{}", f.name, f.index),
+                        attribute_index,
+                    })
+                })
+                .collect();
+            // Size of the MSL output struct. All supported scalar fields are
+            // dwords. Metal aligns and pads three-component vectors like four.
+            let mut size = 0u32;
+            let mut align = 1;
+            for f in &self.outputs {
+                let bytes = 4 * f.width.next_power_of_two();
+                align = align.max(bytes);
+                size = size.next_multiple_of(bytes) + bytes;
+            }
+            return Ok(StageInfo::Vertex {
+                instance_id_index: -1,
+                vertex_id_index: -1,
+                vertex_output_size_in_bytes: size.next_multiple_of(align),
+                needs_draw_params: false,
+                inputs,
+            });
+        }
+        if let Some(outputs) = self.linked_outputs()? {
+            return Ok(StageInfo::LinkedFragment {
+                outputs,
+                discards: uses(ir, 82),
+            });
+        }
+        let mut num_render_targets = 0;
+        let mut rt_index_int = 0;
+        for f in &self.outputs {
+            if f.semantic == Semantic::Target {
+                // Count declared colors, including sparse target layouts.
+                // Only the integer mask is indexed by attachment number.
+                num_render_targets += 1;
+                if f.component != Component::Float {
+                    rt_index_int |= 1 << f.index;
+                } else if opts.int_rt_mask & (1 << f.index) != 0 {
+                    return Err(unsupported(format!(
+                        "float SV_Target{} on integer attachment",
+                        f.index
+                    )));
+                }
+            }
+        }
+        Ok(StageInfo::Fragment {
+            num_render_targets,
+            rt_index_int,
+            discards: uses(ir, 82),
+        })
+    }
+}

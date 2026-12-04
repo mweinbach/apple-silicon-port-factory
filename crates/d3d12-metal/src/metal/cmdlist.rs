@@ -22,11 +22,16 @@ mod encoder;
 mod exact_binds;
 mod indirect;
 mod metalfx_rt;
+mod native;
 mod opts;
 mod state;
 #[cfg(test)]
 mod tests;
 
+#[cfg(target_os = "macos")]
+pub(crate) use copy::metal_pixel_format_view_compatible;
+#[cfg(target_os = "macos")]
+pub(crate) use copy::plane_option;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
 pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
@@ -239,6 +244,7 @@ impl Drop for CommandAllocator {
 pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
+    native_checks: Option<Box<super::native::Plan>>,
     queue_temporal: bool,
     recording_allocator: Option<Retained<MtlAllocator>>,
     temporal_segments: Vec<super::temporal_queue::Segment>,
@@ -361,6 +367,7 @@ impl CommandList {
         Some(CommandList {
             kind,
             cb: d.dev.newCommandBuffer()?,
+            native_checks: None,
             queue_temporal: false,
             recording_allocator: None,
             temporal_segments: Vec::new(),
@@ -547,11 +554,15 @@ impl CommandList {
                 self.cb = fresh;
             }
         }
+        super::native::begin(&mut self.cb)?;
+        self.native_checks = None;
         let mtl_alloc: &MtlAllocator = extra_alloc.as_deref().unwrap_or(&alloc.a);
         if self.queue_temporal {
             super::temporal_queue::clear_recording(&self.cb);
             self.recording_allocator = Some(mtl_alloc.retain());
         }
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::clear_recording(&self.cb);
         self.cb.beginCommandBufferWithAllocator(mtl_alloc);
         if !self.label.is_empty() {
             self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(&self.label)));
@@ -669,6 +680,10 @@ impl CommandList {
                 std::mem::swap(&mut self.cb, &mut segment.cb);
             }
             super::temporal_queue::attach_recording(&self.cb, std::mem::take(&mut self.temporal_segments));
+        }
+        if let Some(checks) = self.native_checks.take() {
+            let ring = self.ring.clone().ok_or("native recording lost its upload ring")?;
+            super::native::attach(&self.cb, checks, ring, self.icb.icb_scratch.clone());
         }
         self.recording_allocator = None;
         self.open = false;

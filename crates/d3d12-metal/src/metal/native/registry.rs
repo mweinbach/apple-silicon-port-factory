@@ -1,0 +1,358 @@
+//! Only native-capable processes need the additional creation facts. The ordinary
+//! barrier registry stores movable resource identity keys, which cannot be
+//! dereferenced to acquire ownership at submit time.
+// Keep access to the private registry and pins scoped to this module.
+#[path = "ray.rs"]
+mod ray;
+mod counters;
+pub(in crate::metal) use counters::note_counter;
+pub(super) use ray::admit_rays;
+use super::views::View;
+use crate::metal::{
+    descriptor::heap_kind,
+    device,
+    heap::Heap,
+    resource::{MtlBuffer, MtlTexture, Resource},
+    view_pool::{self, PoolSlot},
+};
+use crate::types::resource_flags;
+use dxil_metal::{
+    runtime::DescriptorTableEntry as Slot, CompilerPolicy, DescriptorRangeType as Class,
+};
+use objc2::{rc::Retained, runtime::ProtocolObject, Message};
+use objc2_metal::{MTLAllocation, MTLBuffer, MTLTextureUsage};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
+};
+
+// Cache-only players may inherit the compiler from their sealed namespace.
+// Do not initialize ShaderPipeline (and potentially a converter) to track resources.
+pub(in crate::metal) fn enabled() -> bool {
+    // A private offline candidate can run alongside an MSC reference in
+    // the same process. Its resources live entirely on the replay scope.
+    #[cfg(target_os = "macos")]
+    if crate::metal::dispatch_snapshot::registering_native_replay() {
+        return true;
+    }
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        CompilerPolicy::from_env().is_ok_and(|p| p != CompilerPolicy::Msc)
+            || crate::metal::env_canonical_or_alias(
+                "PORT_SHADER_FINGERPRINT",
+                "AW2_SHADER_FINGERPRINT",
+            )
+            .is_some_and(|s| CompilerPolicy::from_namespace(s.trim()).is_some())
+    }) || dxil_metal::precompiled::active()
+        .is_some_and(|b| CompilerPolicy::from_namespace(&b.namespace).is_some())
+}
+
+/// One lease for the backing allocation and all its views. The original
+/// owner unregisters before destruction. A submitted batch may still need
+/// the Metal IDs, pool slots and residency until its queue timeline passes.
+pub(in crate::metal) struct Resident {
+    allocation: Retained<ProtocolObject<dyn MTLAllocation>>,
+    explicit: bool,
+    flags: u32,
+    _parent: Option<Arc<Heap>>,
+    alias: Option<Arc<AtomicBool>>,
+    retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
+}
+
+// Metal allocations and views may be retained/released on any thread. No
+// mutable Metal state is accessed here. The device serializes residency edits.
+unsafe impl Send for Resident {}
+unsafe impl Sync for Resident {}
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        if let Some((_, slots)) = self.retired.get_mut() {
+            view_pool::retire_slots(std::mem::take(slots));
+        }
+        if self.explicit {
+            if let Some(d) = device() {
+                d.remove_resident(&self.allocation);
+            }
+        }
+    }
+}
+
+impl Resident {
+    fn pin(self: &Arc<Self>, keep: &mut Pins) -> Result<(), String> {
+        if self
+            .alias
+            .as_ref()
+            .is_some_and(|a| a.load(Ordering::Acquire))
+        {
+            return Err("overlapping placed allocation".into());
+        }
+        keep.entry(Arc::as_ptr(self) as usize)
+            .or_insert_with(|| self.clone());
+        Ok(())
+    }
+}
+
+pub(super) type Pins = HashMap<usize, Arc<Resident>>;
+type Key = (Class, Slot);
+
+struct HeapRecord {
+    owner: Arc<Resident>,
+    cpu: usize,
+    kind: u32,
+    count: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Registry {
+    heaps: HashMap<u64, HeapRecord>,
+    buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
+    views: HashMap<Key, (Arc<Resident>, Result<View, &'static str>)>,
+    counters: HashMap<Slot, counters::Counter>,
+    pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
+}
+
+static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();
+
+pub(super) fn registry() -> &'static RwLock<Registry> {
+    LIVE.get_or_init(Default::default)
+}
+
+pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
+    if !enabled() {
+        return;
+    }
+    let owner = Arc::new(Resident {
+        allocation: ProtocolObject::from_ref(b).retain(),
+        explicit: true,
+        flags: 0,
+        _parent: None,
+        alias: None,
+        retired: OnceLock::new(),
+    });
+    registry().write().unwrap().heaps.insert(
+        b.gpuAddress(),
+        HeapRecord {
+            owner,
+            cpu: b.contents().as_ptr() as usize,
+            kind,
+            count,
+        },
+    );
+}
+
+/// True if the native lease handles removal from the residency set.
+pub(in crate::metal) fn unregister_heap(base: u64) -> bool {
+    // A registered heap may be released outside the scope that enabled
+    // tracking. Its actual registration determines who owns residency.
+    let Some(live) = LIVE.get() else { return false };
+    let heap = live.write().unwrap().heaps.remove(&base);
+    heap.is_some()
+}
+
+pub(in crate::metal) struct Registration {
+    owner: Arc<Resident>,
+    base: u64,
+    keys: Mutex<Vec<Key>>,
+    counter_keys: Mutex<Vec<Slot>>,
+    pub(super) creation_usage: MTLTextureUsage,
+}
+
+impl Registration {
+    pub(in crate::metal) fn new(
+        r: &Resource,
+        explicit: bool,
+        alias: Option<Arc<AtomicBool>>,
+        creation_usage: MTLTextureUsage,
+    ) -> Option<Box<Self>> {
+        if !enabled() {
+            return None;
+        }
+        let owner = Arc::new(Resident {
+            allocation: r.allocation().retain(),
+            explicit,
+            flags: r.desc.Flags,
+            _parent: r.placed_in.clone(),
+            alias,
+            retired: OnceLock::new(),
+        });
+        if let Some(b) = r.buffer() {
+            let bytes = r.desc.Width.min(b.length() as u64);
+            registry()
+                .write()
+                .unwrap()
+                .buffers
+                .entry(r.gpu_va)
+                .or_default()
+                .push((bytes, owner.clone()));
+        }
+        Some(Box::new(Self {
+            owner,
+            base: r.gpu_va,
+            keys: Mutex::new(Vec::new()),
+            counter_keys: Mutex::new(Vec::new()),
+            creation_usage,
+        }))
+    }
+
+    pub(in crate::metal) fn atomic_texture(&self) -> bool {
+        self.creation_usage.contains(MTLTextureUsage::ShaderAtomic)
+    }
+
+    pub(super) fn view(&self, class: Class, slot: Slot, fact: Result<View, &'static str>) {
+        // Copies of the 24 bytes retain the same facts. If the encoding loses
+        // information (e.g. two different structured strides), fail closed.
+        use std::collections::hash_map::Entry;
+        if slot == Slot::NULL {
+            return;
+        }
+        let key = (class, slot);
+        let mut live = registry().write().unwrap();
+        match live.views.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert((self.owner.clone(), fact));
+                self.keys.lock().unwrap().push(key);
+            }
+            Entry::Occupied(mut e) => {
+                let (owner, old) = e.get_mut();
+                if !Arc::ptr_eq(owner, &self.owner) || *old != fact {
+                    *old = Err("ambiguous descriptor encoding (different views share these bytes)");
+                }
+            }
+        }
+    }
+
+    pub(in crate::metal) fn retire<'a>(
+        self: Box<Self>,
+        views: impl Iterator<Item = &'a Retained<MtlTexture>>,
+        slots: &mut Vec<PoolSlot>,
+    ) {
+        {
+            let mut live = registry().write().unwrap();
+            if let Some(bufs) = live.buffers.get_mut(&self.base) {
+                bufs.retain(|(_, o)| !Arc::ptr_eq(o, &self.owner));
+                if bufs.is_empty() {
+                    live.buffers.remove(&self.base);
+                }
+            }
+            for key in self.keys.into_inner().unwrap() {
+                live.views.remove(&key);
+            }
+            for key in self.counter_keys.into_inner().unwrap() {
+                if live.counters.get(&key).is_some_and(|c| c.uses(&self.owner)) {
+                    live.counters.remove(&key);
+                }
+            }
+        }
+        // No new pins are possible after unregistering. Only copy classic
+        // view retains when this resource actually outlives its D3D owner.
+        if Arc::strong_count(&self.owner) > 1 {
+            let _ = self
+                .owner
+                .retired
+                .set((views.cloned().collect(), std::mem::take(slots)));
+        }
+    }
+}
+
+impl Registry {
+    pub(super) fn slots(
+        &self,
+        base: u64,
+        table: u64,
+        access: &dxil_metal::native_dxil::ResourceAccess,
+        keep: &mut Pins,
+    ) -> Result<impl Iterator<Item = (u32, Slot)> + '_, String> {
+        let heap = self
+            .heaps
+            .get(&base)
+            .ok_or_else(|| format!("no live bound heap at {base:#x}"))?;
+        let expected = if access.class == Class::Sampler {
+            heap_kind::SAMPLER
+        } else {
+            heap_kind::CBV_SRV_UAV
+        };
+        if heap.kind != expected {
+            return Err("wrong descriptor heap kind".into());
+        }
+        let stride = size_of::<Slot>() as u64;
+        let first = table
+            .checked_sub(base)
+            .filter(|d| d % stride == 0)
+            .ok_or("misaligned or foreign descriptor table")?
+            / stride;
+        let remaining = u64::from(heap.count)
+            .checked_sub(first)
+            .ok_or("table beyond bound heap")?;
+        let indices = access
+            .descriptor_range(remaining as u32)
+            .map_err(|e| e.to_string())?;
+        heap.owner.pin(keep)?;
+        // The iterator borrows the registry, excluding heap destruction.
+        // D3D writers must leave candidate slots stable from submission to
+        // GPU completion. Never form a slice over unrelated mutable entries.
+        Ok(indices.map(move |index| {
+            let offset = (first + u64::from(index)) * stride;
+            let ptr = (heap.cpu + offset as usize) as *const Slot;
+            (index, unsafe { ptr.read_unaligned() })
+        }))
+    }
+
+    pub(super) fn buffer(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<(), String> {
+        self.buffer_end(va, bytes, None, keep).map(|_| ())
+    }
+
+    pub(super) fn buffer_end(
+        &self,
+        va: u64,
+        bytes: u64,
+        class: Option<Class>,
+        keep: &mut Pins,
+    ) -> Result<u64, String> {
+        let (&start, bufs) = self
+            .buffers
+            .range(..=va)
+            .next_back()
+            .ok_or_else(|| format!("unknown buffer address {va:#x}"))?;
+        let [(len, owner)] = bufs.as_slice() else {
+            return Err("ambiguous buffer address".into());
+        };
+        if bytes == 0 || (va - start).checked_add(bytes).is_none_or(|end| end > *len) {
+            return Err(format!(
+                "buffer range {va:#x} + {bytes} is outside a live allocation"
+            ));
+        }
+        match class {
+            Some(Class::Uav) if owner.flags & resource_flags::ALLOW_UNORDERED_ACCESS == 0 => {
+                return Err("buffer lacks ALLOW_UNORDERED_ACCESS".into())
+            }
+            Some(Class::Srv) if owner.flags & resource_flags::DENY_SHADER_RESOURCE != 0 => {
+                return Err("buffer has DENY_SHADER_RESOURCE".into())
+            }
+            _ => {}
+        }
+        owner.pin(keep)?;
+        start
+            .checked_add(*len)
+            .ok_or_else(|| "buffer end overflow".into())
+    }
+
+    pub(super) fn view(
+        &self,
+        class: Class,
+        slot: Slot,
+        keep: &mut Pins,
+    ) -> Result<(usize, &View), String> {
+        let (owner, fact) = self
+            .views
+            .get(&(class, slot))
+            .ok_or("no matching live view for the final descriptor bytes")?;
+        owner.pin(keep)?;
+        Ok((
+            Arc::as_ptr(owner) as usize,
+            fact.as_ref().map_err(|e| e.to_string())?,
+        ))
+    }
+}

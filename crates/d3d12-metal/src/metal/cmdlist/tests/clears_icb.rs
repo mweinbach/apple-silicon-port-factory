@@ -3317,6 +3317,8 @@ fn layered_msl_pipeline(additive: bool, num_rtvs: usize) -> Arc<GraphicsPipeline
         json: String::new(),
     };
     let vs = Arc::new(CompiledShader {
+        producer: dxil_metal::ShaderProducer::Msc,
+        native_bindings: None,
         metallib: Vec::new(),
         function_name: "layered_vs".into(),
         stage: dxil_metal::ShaderStage::Vertex,
@@ -3324,6 +3326,8 @@ fn layered_msl_pipeline(additive: bool, num_rtvs: usize) -> Arc<GraphicsPipeline
         key: 0,
     });
     let ps = Arc::new(CompiledShader {
+        producer: dxil_metal::ShaderProducer::Msc,
+        native_bindings: None,
         metallib: Vec::new(),
         function_name: "layered_fs".into(),
         stage: dxil_metal::ShaderStage::Fragment,

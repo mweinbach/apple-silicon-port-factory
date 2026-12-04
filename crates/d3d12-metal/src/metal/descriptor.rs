@@ -268,6 +268,8 @@ impl DescriptorHeap {
             return Err("RTV/DSV heaps cannot be shader-visible".into());
         }
         let bytes = (count.max(1) as usize) * size as usize;
+        #[cfg(target_os = "macos")]
+        super::dispatch_snapshot::slots::init();
         let (storage, cpu_base, gpu_base, gpu_bytes) = if shader_visible {
             let d = super::device().ok_or("no device")?;
             let cache = if heap_cpu_cached() { MTLResourceOptions::CPUCacheModeDefaultCache } else { MTLResourceOptions::CPUCacheModeWriteCombined };
@@ -282,6 +284,9 @@ impl DescriptorHeap {
             d.add_resident(ProtocolObject::from_ref(&*b));
             let cpu = b.contents().as_ptr() as usize;
             let gpu = b.gpuAddress();
+            super::native::register_heap(&b, kind, count);
+            #[cfg(target_os = "macos")]
+            super::dispatch_snapshot::record_heap(kind, &b);
             if kind == heap_kind::CBV_SRV_UAV {
                 let mut hs = live_heaps().write().unwrap();
                 hs.push(LiveHeap { gpu_base: gpu, byte_len: bytes as u64, cpu_base: cpu });
@@ -295,7 +300,11 @@ impl DescriptorHeap {
             let cpu = v.as_mut_ptr() as usize;
             (Storage::Host(v), cpu, 0, 0)
         };
-        Ok(DescriptorHeap { kind, count, shader_visible, cpu_base, gpu_base, gpu_bytes, storage })
+        let heap = DescriptorHeap { kind, count, shader_visible, cpu_base, gpu_base, gpu_bytes, storage };
+        if shader_visible && super::linear::track_bindings() {
+            super::linear::register_heap(&heap);
+        }
+        Ok(heap)
     }
 
     pub fn descriptor_size(&self) -> u32 {
@@ -312,6 +321,19 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if matches!(self.kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
+            super::dispatch_snapshot::slots::forget_heap(self.cpu_base, self.count.max(1) as usize);
+        }
+        #[cfg(target_os = "macos")]
+        if self.shader_visible {
+            super::dispatch_snapshot::forget_heap(self.gpu_base);
+        }
+        if super::linear::track_bindings() {
+            if let Some(buffer) = self.buffer() {
+                super::linear::forget_heap(buffer.gpuAddress());
+            }
+        }
         if self.shader_visible && self.kind == heap_kind::CBV_SRV_UAV {
             let mut hs = live_heaps().write().unwrap();
             hs.retain(|h| !(h.gpu_base == self.gpu_base && h.cpu_base == self.cpu_base));
@@ -323,7 +345,9 @@ impl Drop for DescriptorHeap {
             super::device::note_desc_free(self.gpu_bytes);
         }
         if let (Storage::Gpu(b), Some(d)) = (&self.storage, super::device()) {
-            d.remove_resident(ProtocolObject::from_ref(&**b));
+            if !super::native::unregister_heap(self.gpu_base) {
+                d.remove_resident(ProtocolObject::from_ref(&**b));
+            }
         }
     }
 }

@@ -1,0 +1,358 @@
+//! Load descriptor pointers at the resolved root byte offsets. Resource IDs
+//! occupy the second word for textures and the first for samplers. Inspect
+//! the raw ID before loading an opaque Metal handle from the same bytes.
+use super::binding::name;
+use super::emit::{assign, bits, float, lane, swizzle};
+use super::ir::Program;
+use super::memory::{Action, Memory, Sample, Target};
+use super::signature::lanes;
+use super::{Binding, Error, Location, Resource};
+use crate::DescriptorRangeType as Class;
+use std::fmt::Write;
+
+pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut String) {
+    if bindings.is_empty() {
+        return;
+    }
+    types.push_str(include_str!("descriptors.metal"));
+    if bindings.iter().any(|b| matches!(b.resource, Resource::TypedBuffer(_))) {
+        super::typed::helpers(types);
+    }
+    for b in bindings {
+        let n = name((b.class, b.register));
+        let cb_words = if let Resource::ConstantBuffer { vectors } = b.resource { vectors * 4 } else { 0 };
+        match b.location {
+            Location::Constants { offset, words } => {
+                writeln!(
+                    init,
+                    "  auto {n}_data = root + {};\n  const uint {n}_words = {}u;",
+                    offset / 4,
+                    words.min(cb_words)
+                )
+                .unwrap();
+                continue;
+            }
+            Location::RootDescriptor { offset } => {
+                writeln!(init, "  auto {n}_data = *reinterpret_cast<device uint *constant *>(root + {});", offset / 4)
+                    .unwrap();
+                // D3D root descriptors do not carry a length. A raw/structured
+                // root address requires an in-bounds caller, just as in D3D12.
+                if cb_words != 0 {
+                    writeln!(init, "  const uint {n}_words = {cb_words}u;").unwrap();
+                } else {
+                    writeln!(init, "  const ulong {n}_bytes = ~0ul;").unwrap();
+                }
+                continue;
+            }
+            Location::Table { offset, index } | Location::StaticSampler { offset, index } => {
+                writeln!(
+                    init,
+                    "  auto {n}_table = *reinterpret_cast<device const PFEntry *constant *>(root + {});",
+                    offset / 4
+                )
+                .unwrap();
+                writeln!(init, "  auto {n} = {n}_table ? {n}_table + {index}u : nullptr;").unwrap();
+            }
+            Location::Linear { offset } => {
+                writeln!(init, "  auto {n} = reinterpret_cast<constant PFEntry *>(root + {});", offset / 4).unwrap();
+            }
+        }
+        let space = if matches!(b.location, Location::Linear { .. }) { "constant" } else { "device const" };
+        match b.resource {
+            Resource::RawBuffer | Resource::StructuredBuffer { .. } | Resource::ConstantBuffer { .. } => {
+                writeln!(init, "  auto {n}_data = {n} ? reinterpret_cast<device uint *>({n}->data) : nullptr;")
+                    .unwrap();
+                if cb_words != 0 {
+                    writeln!(init, "  const uint {n}_words = {n} ? min({cb_words}u, uint({n}->meta) / 4u) : 0u;")
+                        .unwrap();
+                } else {
+                    writeln!(init, "  const ulong {n}_bytes = {n} ? uint({n}->meta) : 0u;").unwrap();
+                }
+            }
+            Resource::Sampler => {
+                writeln!(init, "  auto {n}_view = reinterpret_cast<{space} PFSampler *>({n});").unwrap();
+                writeln!(init, "  const bool {n}_valid = {n} && *reinterpret_cast<{space} ulong *>({n}) != 0ul;")
+                    .unwrap();
+            }
+            Resource::TypedBuffer(t)
+            | Resource::Texture2D(t)
+            | Resource::Texture2DArray(t)
+            | Resource::TextureCube(t) => {
+                let (ty, base) = match b.resource {
+                    Resource::TypedBuffer(_) => ("texture_buffer", "read"),
+                    Resource::Texture2D(_) => ("texture2d", "sample"),
+                    Resource::Texture2DArray(_) => ("texture2d_array", "sample"),
+                    Resource::TextureCube(_) => ("texturecube", "sample"),
+                    _ => unreachable!(),
+                };
+                let access = match (b.read, b.write) {
+                    (true, true) => "read_write",
+                    (_, true) => "write",
+                    _ if b.class == Class::Uav => "read",
+                    _ => base,
+                };
+                writeln!(
+                    types,
+                    "struct PF_{n} {{ ulong unused; {ty}<{}, access::{access}> tex; ulong meta; }};",
+                    t.msl()
+                )
+                .unwrap();
+                writeln!(types, "static_assert(sizeof(PF_{n}) == 24, \"descriptor stride\");").unwrap();
+                writeln!(init, "  auto {n}_view = reinterpret_cast<{space} PF_{n} *>({n});").unwrap();
+            }
+        }
+    }
+}
+
+pub(super) fn emit(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String) -> Result<(), Error> {
+    if m.result.is_some() {
+        s.push_str("uint4 result(0u);\n");
+    }
+    if let Action::Store { value, .. } | Action::Atomic { value, .. } = &m.action {
+        writeln!(s, "const uint4 value = {};", bits(*value, false)).unwrap();
+    }
+    // A texture fence orders this thread's store before a subsequent load
+    // of the same read_write view. Other synchronization scopes need explicit
+    // lowering and are rejected at decode.
+    let fence = matches!(m.target,Target::Binding(k) if p.resources[&k].read && p.resources[&k].write);
+    match m.resource {
+        Resource::RawBuffer | Resource::StructuredBuffer { .. } => buffer(p, bindings, m, s)?,
+        Resource::TypedBuffer(t) => typed(m, s, t.msl(), fence),
+        Resource::Texture2D(t) | Resource::Texture2DArray(t) | Resource::TextureCube(t) => {
+            texture(m, s, t.msl(), fence)
+        }
+        _ => unreachable!(),
+    }
+    if let Some((dst, sw)) = m.result {
+        assign(s, dst, &format!("result{}", swizzle(sw)));
+    }
+    Ok(())
+}
+
+fn buffer(p: &Program, bindings: &[Binding], m: &Memory, s: &mut String) -> Result<(), Error> {
+    let (ptr, len, atomic, valid) = match m.target {
+        Target::Binding(key) => {
+            let n = name(key);
+            if matches!(m.action, Action::BufferSize)
+                && bindings
+                    .iter()
+                    .any(|b| (b.class, b.register) == key && matches!(b.location, Location::RootDescriptor { .. }))
+            {
+                return Err(Error::Unsupported(format!("bufinfo needs a length for root descriptor {n}")));
+            }
+            (format!("{n}_data"), format!("{n}_bytes"), false, format!("{n}_data && "))
+        }
+        Target::Shared(id) => {
+            let g = p.shared[&id];
+            (format!("g{id}"), format!("{}ul", g.bytes), g.atomic, String::new())
+        }
+    };
+    let stride = match m.resource {
+        Resource::StructuredBuffer { stride } => stride,
+        _ => 1,
+    };
+    let (coord, member) = match m.action {
+        Action::BufferSize => {
+            writeln!(s, "if ({ptr}) result = uint4(uint({len} / {stride}u));").unwrap();
+            return Ok(());
+        }
+        Action::Load { coord, member } | Action::Store { coord, member, .. } => (coord, member),
+        Action::Atomic { coord, .. } => (coord, None),
+        _ => unreachable!(),
+    };
+    writeln!(s, "const uint4 addr = {};", bits(coord, false)).unwrap();
+    let member = member.map(|a| format!("{}.x", bits(a, false))).unwrap_or_else(|| "addr.y".into());
+    let count = if stride == 1 {
+        s.push_str("const ulong pos = addr.x;\n");
+        len
+    } else {
+        writeln!(s, "const ulong member = {member};\nconst ulong pos = ulong(addr.x) * {stride}u + member;").unwrap();
+        // Prevent a malformed member offset from escaping into the next element.
+        format!("min(ulong({len}), ulong(addr.x) * {stride}u + {stride}u)")
+    };
+    writeln!(s, "if ({valid}(pos & 3ul) == 0ul) {{\n  const ulong end = {count};").unwrap();
+    // Read only lanes the instruction consumes. Besides preserving aliasing,
+    // this matters for root descriptors without a byte count.
+    let mask = match &m.action {
+        Action::Store { mask, .. } => *mask,
+        Action::Atomic { .. } => 1,
+        _ => {
+            let (dst, sw) = m.result.unwrap();
+            lanes(dst.mask).fold(0, |acc, l| acc | 1 << sw[l as usize])
+        }
+    };
+    for l in lanes(mask) {
+        let elem = format!("{ptr}[pos / 4ul + {l}u]");
+        let ch = lane(l);
+        let statement = match &m.action {
+            Action::Store { .. } if atomic => {
+                format!("atomic_store_explicit(&{elem}, value.{ch}, memory_order_relaxed)")
+            }
+            Action::Store { .. } => format!("{elem} = value.{ch}"),
+            Action::Atomic { op, .. } => format!("atomic_fetch_{op}_explicit(&{elem}, value.x, memory_order_relaxed)"),
+            _ if atomic => format!("result.{ch} = atomic_load_explicit(&{elem}, memory_order_relaxed)"),
+            _ => format!("result.{ch} = {elem}"),
+        };
+        writeln!(s, "  if (pos + {}ul <= end) {statement};", (l + 1) * 4).unwrap();
+    }
+    s.push_str("}\n");
+    Ok(())
+}
+
+fn binding(m: &Memory) -> String {
+    let Target::Binding(k) = m.target else { unreachable!() };
+    name(k)
+}
+
+fn typed(m: &Memory, s: &mut String, ty: &str, fence: bool) {
+    let n = binding(m);
+    if let Action::Load { coord, .. } | Action::Store { coord, .. } = m.action {
+        writeln!(s, "const uint index = {}.x;", bits(coord, false)).unwrap();
+    }
+    writeln!(s,"if ({n}) {{\n  const ulong meta = {n}->meta;\n  const uint fmt = pf_format(meta);\n  if (fmt != 0u && {n}->data) {{").unwrap();
+    match m.action {
+        Action::Load { .. } => writeln!(s, "    result = pf_sw_read({n}->data, meta, index);").unwrap(),
+        Action::Store { .. } => writeln!(s, "    pf_sw_write({n}->data, meta, index, value);").unwrap(),
+        Action::BufferSize => s.push_str("    result = uint4(uint(meta) / max(pf_layout(fmt).bytes, 1u));\n"),
+        _ => unreachable!(),
+    }
+    writeln!(s,"  }} else if ({n}->id != 0ul) {{\n    auto tex = {n}_view->tex;\n    const uint first = uint(meta >> 32) & 255u;").unwrap();
+    if matches!(m.action, Action::BufferSize) {
+        s.push_str("    result = uint4(tex.get_width() - min(first, tex.get_width()));\n");
+    } else if matches!(m.action, Action::Load { .. }) {
+        // The one-past-end coordinate uses Metal's defined out-of-bounds
+        // result, including alpha=1 for formats with no alpha. Avoid wrap
+        // when an invalid D3D index is added to a nonzero alignment offset.
+        s.push_str("    const uint i = uint(min(ulong(index) + first, ulong(tex.get_width())));\n");
+        s.push_str("    result = as_type<uint4>(tex.read(i));\n");
+    } else {
+        s.push_str("    if (ulong(index) + first < tex.get_width()) {\n");
+        writeln!(s, "      tex.write(as_type<{ty}4>(value), index + first);").unwrap();
+        if fence {
+            s.push_str("      tex.fence();\n");
+        }
+        s.push_str("    }\n");
+    }
+    s.push_str("  }\n}\n");
+}
+
+fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
+    let n = binding(m);
+    let array = matches!(m.resource, Resource::Texture2DArray(_));
+    let cube = matches!(m.resource, Resource::TextureCube(_));
+    let [x, y] = m.offset;
+    let offset = format!("int2({x}, {y})");
+    writeln!(s, "if ({n} && {n}->id != 0ul) {{\n  auto tex = {n}_view->tex;").unwrap();
+    let zero_slice = if array || cube { ", 0u" } else { "" };
+    let out_of_bounds = format!("tex.read(uint2(tex.get_width(),0u){zero_slice}, 0u)");
+    // The legacy descriptor has no base-mip field. The native binding
+    // contract requires the clamp in the view's mip number space.
+    let clamp = format!("max(as_type<float>(uint({n}->meta)), 0.0f)");
+    match &m.action {
+        Action::Load { coord, .. } | Action::Store { coord, .. } => {
+            let Target::Binding((class, _)) = m.target else { unreachable!() };
+            let srv = class == Class::Srv;
+            writeln!(s, "  const uint4 addr = {};\n  const uint2 xy = addr.xy + uint2({offset});", bits(*coord, false))
+                .unwrap();
+            let mip = if srv { "addr.w" } else { "0u" };
+            let slice = if array { ", addr.z" } else { "" };
+            let check = if array { " && addr.z < tex.get_array_size()" } else { "" };
+            let mip_check = if srv {
+                writeln!(s, "  const float min_lod = {clamp};").unwrap();
+                "addr.w < tex.get_num_mip_levels() && min_lod <= float(tex.get_num_mip_levels()-1u) && floor(min_lod) <= float(addr.w) && "
+            } else {
+                ""
+            };
+            writeln!(s, "  if ({mip_check}xy.x < tex.get_width({mip}) && xy.y < tex.get_height({mip}){check}) {{")
+                .unwrap();
+            if matches!(m.action, Action::Store { .. }) {
+                writeln!(s, "    tex.write(as_type<{ty}4>(value), xy{slice});").unwrap();
+                if fence {
+                    s.push_str("    tex.fence();\n");
+                }
+            } else {
+                writeln!(s, "    result = as_type<uint4>(tex.read(xy{slice}, {mip}));").unwrap();
+                writeln!(s, "  }} else {{\n    result = as_type<uint4>({out_of_bounds});").unwrap();
+            }
+            s.push_str("  }\n");
+        }
+        Action::Sample { coord, sampler, mode } => {
+            let sam = name(*sampler);
+            writeln!(
+                s,
+                "  if ({sam}_valid) {{\n    auto state = {sam}_view->state;\n    const float4 uv = {};",
+                float(*coord)
+            )
+            .unwrap();
+            let uv = if array {
+                "uv.xy, min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)"
+            } else if cube {
+                "uv.xyz"
+            } else {
+                "uv.xy"
+            };
+            let texel_offset = if cube { String::new() } else { format!(", {offset}") };
+            let bias = format!("as_type<float>(uint({sam}->meta))");
+            let (extra, missing) = if let Sample::Gather(ch, _) = mode {
+                (" && min_lod < 1.0f", format!("{ty}4({out_of_bounds}.{})", lane(*ch)))
+            } else {
+                ("", out_of_bounds)
+            };
+            writeln!(s, "    const float min_lod = {clamp};").unwrap();
+            let method = match mode {
+                Sample::Gather(ch, programmable) => {
+                    // D3D sign extends the low six bits. Analysis proved both
+                    // components fit the narrower Metal range on every path.
+                    let offset = if let Some(v) = programmable {
+                        format!(", (int2(({}.xy & 63u) ^ 32u) - 32)", bits(*v, false))
+                    } else {
+                        texel_offset
+                    };
+                    format!("gather(state, {uv}{offset}, component::{})", lane(*ch))
+                }
+                Sample::Level(lod) => {
+                    // D3D11 sections 7.18 and 22.4.18 apply sampler bias
+                    // even when the instruction supplies an explicit LOD.
+                    format!("sample(state, {uv}, level(max({}.x + {bias}, min_lod)){texel_offset})", float(*lod))
+                }
+                Sample::Implicit | Sample::Bias(_) | Sample::Grad(..) => {
+                    let lod = match mode {
+                        Sample::Implicit => format!("bias({bias})"),
+                        Sample::Bias(v) => format!("bias({bias} + {}.x)", float(*v)),
+                        Sample::Grad(dx, dy) => {
+                            let (grad, sw) = if cube { ("gradientcube", "xyz") } else { ("gradient2d", "xy") };
+                            format!("{grad}({}.{sw} * exp2({bias}), {}.{sw} * exp2({bias}))", float(*dx), float(*dy))
+                        }
+                        _ => unreachable!(),
+                    };
+                    format!("sample(state, {uv}, {lod}, min_lod_clamp(min_lod){texel_offset})")
+                }
+            };
+            writeln!(
+                s,
+                "    if (min_lod <= float(tex.get_num_mip_levels()-1u){extra}) result = as_type<uint4>(tex.{method});"
+            )
+            .unwrap();
+            writeln!(s, "    else result = as_type<uint4>({missing});\n  }}").unwrap();
+        }
+        Action::TextureSize { mip, mode } => {
+            let count = if array { "tex.get_array_size()" } else { "0u" };
+            writeln!(
+                s,
+                "  const uint mip = {}.x;\n  result.w = tex.get_num_mip_levels();\n  result.z = {count};",
+                bits(*mip, false)
+            )
+            .unwrap();
+            s.push_str("  if (mip < result.w) result.xy = uint2(tex.get_width(mip), tex.get_height(mip));\n");
+            if *mode != 2 {
+                s.push_str("  float4 sizes = float4(result);\n");
+                if *mode == 1 {
+                    s.push_str("  sizes.xy = 1.0f / sizes.xy;\n");
+                }
+                s.push_str("  result = as_type<uint4>(sizes);\n");
+            }
+        }
+        _ => unreachable!(),
+    }
+    s.push_str("}\n");
+}

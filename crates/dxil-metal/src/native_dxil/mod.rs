@@ -1,0 +1,310 @@
+#![doc = include_str!("README.md")]
+
+mod arrays;
+mod bindings;
+mod cfg;
+mod convergence;
+mod decode;
+mod emit;
+pub mod geometry;
+mod graphics;
+mod guards;
+mod ir;
+mod math;
+pub(crate) mod mesh;
+mod memory;
+mod metadata;
+mod optimize;
+pub mod ray;
+mod ray_query;
+mod request;
+mod stream;
+pub mod tessellation;
+mod texture;
+mod typed_buffer;
+mod unsigned64;
+mod verify;
+mod wave;
+
+pub use arrays::RootIndex;
+pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use memory::uav::CounterView;
+pub use optimize::{Optimization, Passes};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+pub use wave::ComputeWaveRequirement;
+
+use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
+use std::fmt;
+
+// Portable mesh groups validate the exact requested exports on cache hits.
+pub(crate) const OBJECT_ENTRY: &str = "port_object";
+pub(crate) const MESH_ENTRY: &str = "port_mesh";
+pub(crate) const FRAGMENT_ENTRY: &str = "port_fragment";
+
+/// Only an explicit capability decline is eligible for a compatibility producer.
+/// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Invalid(String),
+    Unsupported(String),
+}
+
+impl Error {
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported(_))
+    }
+
+    fn at(self, where_: impl fmt::Display) -> Self {
+        match self {
+            Self::Invalid(s) => invalid(format!("{where_}: {s}")),
+            Self::Unsupported(s) => unsupported(format!("{where_}: {s}")),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(s) => write!(f, "invalid DXIL request: {s}"),
+            Self::Unsupported(s) => write!(f, "unsupported native DXIL: {s}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+type Result<T> = std::result::Result<T, Error>;
+fn invalid(s: impl Into<String>) -> Error {
+    Error::Invalid(s.into())
+}
+fn unsupported(s: impl Into<String>) -> Error {
+    Error::Unsupported(s.into())
+}
+
+/// Source and metadata for the existing root-signature ABI. The Metal entry is
+/// `reflection.function_name`. Native reflection has no converter JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Translation {
+    pub msl: String,
+    pub reflection: ShaderReflection,
+    /// Logical resources and possible accesses. These do not establish
+    /// non-aliasing, residency, descriptor stability or barrier elision.
+    pub access: Vec<ResourceAccess>,
+    pub source_entry: String,
+    /// Ordered explanations of the optional changes applied to checked SSA.
+    pub optimizations: Vec<Optimization>,
+}
+
+/// Translate a single original shader. An omitted stage or entry is derived
+/// from the container and its entry metadata. No external compiler is loaded.
+/// Before compute dispatch, check the final pipeline width against
+/// [`ComputeWaveRequirement::from_dxil`] for this same input.
+pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::default())
+}
+
+/// Same importer, verification, ABI and emitter, without optional passes.
+pub fn translate_unoptimized(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::NONE)
+}
+
+/// Select individual transformations for differential tests. A source
+/// DisableOptimizations flag suppresses all optional transformations.
+pub fn translate_with_passes(req: &CompileRequest<'_>, passes: Passes) -> Result<Translation> {
+    compile(req, passes, None, None)
+}
+
+/// Debug output for offline inspection. The IR spelling is intentionally
+/// unstable and must not be used as a cache key or a serialization format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inspection {
+    pub input_ir: String,
+    pub output_ir: String,
+    pub translation: Translation,
+}
+
+/// Return verified SSA dumps as well as bindings, MSL and pass explanations.
+pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
+    let mut dumps = (String::new(), String::new());
+    let translation = compile(req, passes, Some(&mut dumps), None)?;
+    Ok(Inspection {
+        input_ir: dumps.0,
+        output_ir: dumps.1,
+        translation,
+    })
+}
+
+fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result<Translation> {
+    compile(req, Passes::default(), None, helper)
+}
+
+fn compile(
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    dumps: Option<&mut (String, String)>,
+    helper: Option<ShaderStage>,
+) -> Result<Translation> {
+    let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
+    request::container(req.dxil, &c, req.expected_stage)?;
+    if c.is_sm4_bytecode() {
+        return Err(unsupported("legacy SHDR/SHEX bytecode"));
+    }
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0, dxbc::FOURCC_RTS0] {
+        if c.parts.iter().filter(|p| p.fourcc == tag).count() > 1 {
+            return Err(invalid(format!(
+                "duplicate {} part",
+                String::from_utf8_lossy(&tag)
+            )));
+        }
+    }
+    let part = c
+        .part(dxbc::FOURCC_DXIL)
+        .ok_or_else(|| invalid("missing DXIL part"))?;
+    let profile =
+        dxbc::ProgramInfo::parse(part).ok_or_else(|| invalid("bad DXIL program header"))?;
+    let (stage, default_name) = match profile.kind {
+        dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
+        dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
+        dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
+        dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, FRAGMENT_ENTRY),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, MESH_ENTRY),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, OBJECT_ENTRY),
+        other => return Err(unsupported(format!("shader stage {other:?}"))),
+    };
+    if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
+        return Err(invalid(format!("expected {expected:?}, got {stage:?}")));
+    }
+    if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
+        return Err(unsupported(format!(
+            "profile {} DXIL {:#x}",
+            profile.profile(),
+            profile.dxil_version
+        )));
+    }
+    if part.len() < 24
+        || u32::from_le_bytes(part[4..8].try_into().unwrap()) as usize * 4 != part.len()
+        || u32::from_le_bytes(part[16..20].try_into().unwrap()) < 16
+    {
+        return Err(invalid("invalid DXIL program size or bitcode offset"));
+    }
+    let bytes =
+        crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
+    let module = stream::module(bytes)?;
+    if let Some(e) = req.entry_point {
+        request::entry(&module, e)?;
+    }
+    let opts = req.options;
+    if req.local_root_signature.is_some()
+        || opts.ray_tracing.is_some()
+        || opts.hit_group_type.is_some()
+    {
+        return Err(unsupported("local roots or ray tracing options"));
+    }
+    if opts.function_constant_space.is_some()
+        || opts.framebuffer_fetch_space.is_some()
+        || opts.compatibility_flags
+            & !(crate::compat::BOUNDS_CHECK
+                | crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+                | crate::compat::SAMPLER_LOD_BIAS)
+            != 0
+        || opts.validation_flags != 0
+        || !opts.ignore_debug_info
+    {
+        return Err(unsupported(format!("compile options {opts:?}")));
+    }
+    if !opts.ignore_embedded_root_signature && c.part(dxbc::FOURCC_RTS0).is_some() {
+        return Err(unsupported("embedded root signature selection"));
+    }
+    let function_name = opts.metal_function_name.as_deref().unwrap_or(default_name);
+    if function_name.is_empty()
+        || !function_name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+    {
+        return Err(unsupported(format!("Metal entry name {function_name:?}")));
+    }
+    if opts.native_fragment.is_some() && stage != ShaderStage::Fragment {
+        return Err(invalid("fragment targets on a non-pixel stage"));
+    }
+    if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
+        if helper.is_some() {
+            return Err(invalid(
+                "geometry helper requested for a tessellation entry",
+            ));
+        }
+        return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
+    }
+    let mut ir = decode::import(&module, &c, profile)?;
+    if let Some(targets) = opts.native_fragment {
+        crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
+        ir.graphics
+            .as_mut()
+            .ok_or_else(|| invalid("missing pixel interface"))?
+            .targets = Some(targets);
+    }
+    let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if helper.is_none() && tessellation::is_adapter(req, stage) {
+        return tessellation::adapter(req, &ir, stage, plan, optimizations);
+    }
+    if helper.is_some()
+        || stage == ShaderStage::Geometry
+        || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
+    {
+        let mode = helper.map_or(geometry::Mode::Entry, geometry::Mode::Helper);
+        return geometry::translate(req, &ir, stage, function_name, mode, plan, optimizations);
+    }
+    let routed = (stage == ShaderStage::Fragment
+        && opts.geometry_tessellation_emulation
+        && function_name == geometry::ROUTED_FRAGMENT_ENTRY)
+        .then(|| geometry::route_fragment(&mut ir, opts))
+        .transpose()?;
+    let opts = routed.as_ref().unwrap_or(opts);
+    let info = match (&ir.graphics, &ir.mesh) {
+        (Some(graphics), None) => graphics.reflection(&ir, opts)?,
+        (None, Some(mesh)) => mesh.reflection(opts)?,
+        (None, None) => StageInfo::Compute {
+            threadgroup_size: ir.threads,
+        },
+        _ => return Err(invalid("multiple stage interfaces")),
+    };
+    let msl = emit::source(&ir, &plan, function_name)?;
+    Ok(Translation {
+        msl,
+        reflection: ShaderReflection {
+            stage,
+            function_name: function_name.to_owned(),
+            resources: plan.locations(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info,
+            json: String::new(),
+        },
+        access: plan.access,
+        source_entry: ir.entry,
+        optimizations,
+    })
+}
+
+/// Hull and patch share a module but have independent SSA and binding plans.
+/// Append both functions when the caller requests the verified dumps.
+fn lower(
+    ir: &mut ir::Shader,
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    mut dumps: Option<&mut (String, String)>,
+) -> Result<(bindings::Plan, Vec<Optimization>)> {
+    let mut plan = verify::check(ir, req.root_signature)?;
+    if let Some(d) = dumps.as_deref_mut() {
+        d.0.push_str(&ir.dump());
+    }
+    let changes = optimize::run(ir, req.root_signature, &mut plan, passes)?;
+    if let Some(d) = dumps {
+        d.1.push_str(&ir.dump());
+    }
+    Ok((plan, changes))
+}
+
+#[cfg(test)]
+mod tests;

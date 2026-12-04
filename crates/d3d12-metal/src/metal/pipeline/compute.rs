@@ -3,9 +3,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use dxil_metal::native_dxil::ComputeWaveRequirement;
 use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::{CompileOptions, CompiledShader, ShaderStage, StageInfo};
+use dxil_metal::{CompileOptions, CompileRequest, CompiledShader, CompilerPolicy, ShaderPipeline, ShaderStage, StageInfo};
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use objc2_metal::*;
@@ -15,10 +16,11 @@ use super::lifecycle::{self, PipelineBuildReason};
 use super::opts::{cs_pso_tg, shader_immutable_opt, IMMUTABLE_OPT_KEY_SALT};
 use super::reflection::{ComputeAccess, ShaderStageSummary};
 use super::{
-    apply_immutable_pipeline_options, compile, effective_tbuf_masks, function_descriptor,
+    apply_immutable_pipeline_options, effective_tbuf_masks, function_descriptor,
     initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
     shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
+use crate::metal::linear::LinearTrial;
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
 use crate::metal::passtiming::{
     self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
@@ -149,6 +151,7 @@ pub fn compute_pipeline_from_function_tg_opts(
 /// Lazy re-specialization state for compute pipelines whose shader uses `dxil_metal::air_tbuf`
 /// function constants. Allocated only for shaders with typed-buffer operations (~9% of PSOs).
 pub(crate) struct ComputeTbufSpec {
+    wave: Option<ComputeWaveRequirement>,
     has_read: bool,
     has_write: bool,
     read_volatile: bool,
@@ -178,11 +181,39 @@ pub struct ComputePipeline {
     pub(crate) slot_plans: super::StageSlotPlans,
     pub hk_profile: HandleKindProfile,
     pub(crate) tbuf_spec: Option<Arc<ComputeTbufSpec>>,
+    // Only attached to opt-in runtime PSOs. Prewarm and expected keys stay compatible.
+    pub(crate) linear: Option<Arc<LinearTrial>>,
 }
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
 
+// Use the same check for cache-key prediction and actual dispatch. A cached
+// native library must agree with the original dcl_thread_group, even when
+// Metal does not pin requiredThreadsPerThreadgroup on the PSO.
+pub(super) fn compute_threadgroup(shader: &CompiledShader, bytecode: &[u8]) -> Result<[u32; 3], String> {
+    let StageInfo::Compute { threadgroup_size } = shader.reflection.info else {
+        return Err(format!("compute shader without compute reflection: {:?}", shader.reflection.info));
+    };
+    if shader.producer == dxil_metal::ShaderProducer::NativeDxbc {
+        let declarations = dxil_metal::dxbc::Container::parse(bytecode)
+            .and_then(|c| c.legacy_declarations())
+            .map_err(|e| format!("native DXBC compute declarations: {e}"))?;
+        if declarations.threadgroup_size != Some(threadgroup_size) {
+            return Err(format!(
+                "native DXBC dcl_thread_group {:?} disagrees with compiled {threadgroup_size:?}",
+                declarations.threadgroup_size
+            ));
+        }
+    }
+    Ok(threadgroup_size)
+}
+
 impl ComputePipeline {
+    /// Optional MSC linear control, including readiness and actual dispatch counts.
+    pub fn linear_trial(&self) -> Option<&LinearTrial> {
+        self.linear.as_deref()
+    }
+
     /// Active interned GPU pass-timing / lifecycle contributor ID for this pipeline's current
     /// specialization (1 relaxed load on hot dispatch path).
     #[inline(always)]
@@ -284,12 +315,17 @@ impl ComputePipeline {
         let (new_pso, build_meta) = pso_cache()?
             .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline (tbuf respec): {e}"))?;
+        if let Some(wave) = spec.wave {
+            wave.check(new_pso.threadExecutionWidth()).map_err(|e| e.to_string())?;
+        }
         let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
         let mut variant_key = spec.base_contrib.clone();
         variant_key.device_key = Some(cache_key);
         variant_key.variant.tbuf_read_mask = eff_r;
         variant_key.variant.tbuf_write_mask = eff_w;
         variant_key.variant.tbuf_spec_gen = next_gen;
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::record_variant(&variant_key);
         let new_cid = intern_pipeline_contributor(&variant_key);
         self.contrib_id.store(new_cid, Ordering::Release);
         lifecycle::finish_build(
@@ -339,9 +375,41 @@ impl ComputePipeline {
         immut_opt: bool,
     ) -> Result<ComputePipeline, String> {
         let rs_for_manifest = rs.clone();
-        let out = Self::new_in_cache(pso_cache()?, rs, dxil, label, pin_tg, immut_opt)?;
+        let mut out = Self::new_in_cache(pso_cache()?, rs, dxil, label, pin_tg, immut_opt)?;
         crate::metal::pso_manifest::note_compute(&rs_for_manifest, dxil, pin_tg, immut_opt);
+        if crate::metal::linear::enabled() {
+            out.linear = Some(LinearTrial::start(&out, dxil, pin_tg, immut_opt));
+        }
         Ok(out)
+    }
+
+    pub(crate) fn configure_descriptor(
+        desc: &MTL4ComputePipelineDescriptor,
+        threadgroup: [u32; 3],
+        pin_tg: bool,
+        immut_opt: bool,
+        sched: &ComputeSchedulingOpts,
+    ) {
+        if pin_tg {
+            let total = (threadgroup[0] as usize)
+                .saturating_mul(threadgroup[1] as usize)
+                .saturating_mul(threadgroup[2] as usize);
+            if total > 0 && total <= 1024 {
+                desc.setMaxTotalThreadsPerThreadgroup(total);
+                desc.setRequiredThreadsPerThreadgroup(MTLSize {
+                    width: threadgroup[0] as usize,
+                    height: threadgroup[1] as usize,
+                    depth: threadgroup[2] as usize,
+                });
+                desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
+            }
+        }
+        if immut_opt {
+            apply_immutable_pipeline_options(desc);
+            desc.setSupportBinaryLinking(false);
+            desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+        }
+        apply_compute_scheduling_options(desc, sched);
     }
 
     fn compute_base_cache_key(
@@ -369,6 +437,23 @@ impl ComputePipeline {
         base_cache_key
     }
 
+    fn compile_recipe(
+        rs: &RootSignature,
+        dxil: &[u8],
+        pin_tg: bool,
+        immut_opt: bool,
+    ) -> Result<Arc<CompiledShader>, String> {
+        let pipe = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(dxil, Some(rs), &opts).stage(ShaderStage::Compute);
+        if pipe.policy() == CompilerPolicy::PreferNative {
+            let key = crate::metal::pso_manifest::compute_recipe_key(rs, dxil, pin_tg, immut_opt);
+            pipe.compile_compute(key, &req)
+        } else {
+            pipe.compile(&req)
+        }.map_err(|e| format!("compute shader: {e}"))
+    }
+
     /// Computes the exact `PipelineCache` compute key for a portable compute recipe without
     /// creating any `MTLLibrary` or `MTLComputePipelineState`. Call inside `run_cache_only` to
     /// inspect coverage without invoking the shader converter.
@@ -378,13 +463,8 @@ impl ComputePipeline {
         pin_tg: bool,
         immut_opt: bool,
     ) -> Result<u128, String> {
-        let shader = compile(ShaderStage::Compute, dxil, rs, &CompileOptions::default())?;
-        let threadgroup = match shader.reflection.info {
-            StageInfo::Compute { threadgroup_size } => threadgroup_size,
-            ref other => {
-                return Err(format!("compute shader without compute reflection: {other:?}"));
-            }
-        };
+        let shader = Self::compile_recipe(rs, dxil, pin_tg, immut_opt)?;
+        let threadgroup = compute_threadgroup(&shader, dxil)?;
         let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
         let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
         let sched = ComputeSchedulingOpts::from_env();
@@ -401,13 +481,8 @@ impl ComputePipeline {
         pin_tg: bool,
         immut_opt: bool,
     ) -> Result<ComputePipeline, String> {
-        let shader = compile(ShaderStage::Compute, dxil, &rs, &CompileOptions::default())?;
-        let threadgroup = match shader.reflection.info {
-            StageInfo::Compute { threadgroup_size } => threadgroup_size,
-            ref other => {
-                return Err(format!("compute shader without compute reflection: {other:?}"));
-            }
-        };
+        let shader = Self::compile_recipe(&rs, dxil, pin_tg, immut_opt)?;
+        let threadgroup = compute_threadgroup(&shader, dxil)?;
         let summary = ShaderStageSummary::new(dxil, &shader, &rs);
         let (access, hk_profile) = summary.for_compute(dxil, &rs, &shader);
         let lib = library(&shader)?;
@@ -427,32 +502,9 @@ impl ComputePipeline {
         {
             desc.setLabel(Some(&NSString::from_str(&l)));
         }
-        if pin_tg {
-            let total = (threadgroup[0] as usize)
-                .saturating_mul(threadgroup[1] as usize)
-                .saturating_mul(threadgroup[2] as usize);
-            if total > 0 && total <= 1024 {
-                desc.setMaxTotalThreadsPerThreadgroup(total);
-                desc.setRequiredThreadsPerThreadgroup(MTLSize {
-                    width: threadgroup[0] as usize,
-                    height: threadgroup[1] as usize,
-                    depth: threadgroup[2] as usize,
-                });
-                desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
-            }
-        }
-        if immut_opt {
-            apply_immutable_pipeline_options(&desc);
-            desc.setSupportBinaryLinking(false);
-            desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
-        }
         let sched = ComputeSchedulingOpts::from_env();
-        let sched_salt = if sched.is_active() {
-            apply_compute_scheduling_options(&desc, &sched);
-            sched.cache_key_salt()
-        } else {
-            0
-        };
+        Self::configure_descriptor(&desc, threadgroup, pin_tg, immut_opt, &sched);
+        let sched_salt = sched.cache_key_salt();
         let base_cache_key =
             Self::compute_base_cache_key(shader.key, threadgroup, pin_tg, immut_opt, &sched);
         let cache_key =
@@ -461,6 +513,15 @@ impl ComputePipeline {
         let (pso, build_meta) = cache
             .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline: {e}"))?;
+        // Check the actual pipeline, including archive hits. The portable
+        // library alone cannot establish the destination execution width.
+        let wave = if shader.producer == dxil_metal::ShaderProducer::NativeDxil {
+            let req = ComputeWaveRequirement::from_dxil(dxil).map_err(|e| e.to_string())?;
+            req.check(pso.threadExecutionWidth()).map_err(|e| e.to_string())?;
+            Some(req)
+        } else {
+            None
+        };
         let uid = super::next_pso_uid();
         let portable_recipe_key =
             (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
@@ -493,6 +554,8 @@ impl ComputePipeline {
                 sched_salt,
             },
         };
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::record_pipeline(&contrib_key, &rs, dxil, sched);
         let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,
@@ -505,6 +568,7 @@ impl ComputePipeline {
         let tbuf_spec =
             needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
                 Arc::new(ComputeTbufSpec {
+                    wave,
                     has_read: has_tbuf_r,
                     has_write: has_tbuf_w,
                     read_volatile: read_vol,
@@ -533,6 +597,7 @@ impl ComputePipeline {
             slot_plans,
             hk_profile,
             tbuf_spec,
+            linear: None,
         })
     }
 
@@ -564,6 +629,8 @@ impl ComputePipeline {
             format!("test-msl-cs:{label}:{fn_name}:{msl}").as_bytes(),
         );
         let shader = Arc::new(CompiledShader {
+            producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: fn_name.to_string(),
             stage: ShaderStage::Compute,
@@ -604,6 +671,7 @@ impl ComputePipeline {
             slot_plans,
             hk_profile: HandleKindProfile::OPAQUE,
             tbuf_spec: None,
+            linear: None,
         })
     }
 
@@ -689,6 +757,7 @@ impl ComputePipeline {
         let tbuf_spec =
             needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
                 Arc::new(ComputeTbufSpec {
+                    wave: None,
                     has_read: has_tbuf_r,
                     has_write: has_tbuf_w,
                     read_volatile: read_vol,
@@ -718,6 +787,7 @@ impl ComputePipeline {
             slot_plans,
             hk_profile: HandleKindProfile::OPAQUE,
             tbuf_spec,
+            linear: None,
         })
     }
 }

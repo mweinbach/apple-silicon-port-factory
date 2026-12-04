@@ -94,6 +94,12 @@ pub enum StageInfo {
         rt_index_int: u8,
         discards: bool,
     },
+    /// A native pixel entry specialized for the output merger. A count and
+    /// integer bitset alone cannot validate sparse slots, signedness or depth.
+    LinkedFragment {
+        outputs: crate::FragmentOutputs,
+        discards: bool,
+    },
     Geometry {
         outputs: Vec<VertexAttribute>,
         is_passthrough: bool,
@@ -143,6 +149,23 @@ pub enum StageInfo {
     RayTracing {
         is_indirect_intersection_function: bool,
     },
+}
+
+impl StageInfo {
+    /// Color count, integer slot mask and discard use for either fragment ABI.
+    pub fn fragment_summary(&self) -> Option<(i32, u8, bool)> {
+        match self {
+            Self::Fragment { num_render_targets, rt_index_int, discards } => {
+                Some((*num_render_targets, *rt_index_int, *discards))
+            }
+            Self::LinkedFragment { outputs, discards } => Some((
+                outputs.colors.iter().flatten().count() as i32,
+                crate::fragment::integer_mask(&outputs.colors),
+                *discards,
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

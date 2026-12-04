@@ -1,0 +1,252 @@
+# Native coverage of portable pipeline recipes
+
+Run this macOS example against a read-only portable PSO manifest. Give it
+`records.p2m` or the directory containing that file and `blobs/`. A packaged
+cache normally keeps these under `ShaderCache/pso/pso_manifest`. Keep reports
+local. They contain identifiers, entries and compiler diagnostics.
+
+```sh
+export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked -p d3d12-metal --target aarch64-apple-darwin --example native-coverage
+tool="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/examples/native-coverage"
+manifest="$SHADER_CACHE/pso/pso_manifest"
+
+PORT_SHADER_BACKEND=cache-only "$tool" --json "$manifest" >scan.json
+"$tool" --metallib --json "$manifest" >libraries.json
+MTL_DEBUG_LAYER=1 "$tool" --pso --mixed-fingerprint --json "$manifest" >device.json
+```
+
+Set `SHADER_CACHE` to your capture root first. Save the checkout revision with
+each run. The human summary goes to stderr. `--json` writes one schema v1
+object to stdout, including on a partial scan. Exit 0 allows ordinary
+unsupported cases. `--require-all` also fails those. Exit 4 means incomplete
+inventory, invalid input, a build or setup error, or a failed requirement.
+A later invalid stage or tool error still fails the run if a different blocker
+appears first. Exit 1 covers usage and fatal I/O errors.
+
+### Retest specific failures
+
+Use `--validate-recipe` with `--metallib` or `--pso` to restrict expensive
+builds. Repeat the flag for more records. Supply exact `portable_recipe_key`
+values, including the desired ICB variant. This does not change compiler policy.
+
+```sh
+key=$(jq -er 'first(.summary.first_blockers[] | select(.phase == "link") | .example_recipe)' device.json)
+MTL_DEBUG_LAYER=1 "$tool" --pso --validate-recipe "$key" --json "$manifest" >retest.json
+```
+
+The report lists the requested keys in `build_recipes`. It still verifies
+and attempts translation across the full inventory. Other records keep
+`not_run` for library and device checks, even when they share a stage or
+base pipeline with a named record. Every named record must pass or the
+command fails. An absent key is a usage error. `coverage_complete` and
+`--require-all` still refer to the entire manifest.
+
+## What a pass establishes
+
+| Field | Required evidence |
+| --- | --- |
+| `translation` | All original requests translate to native MSL with the expected producer and stage. Graphics must also pass the renderer's signature, input layout and state preflight. |
+| `metallib` | `--metallib` or `--pso` built the complete group under strict native policy. Each library has the expected request key, entry, producer and stage. |
+| `linked_pso` | `--pso` created the recorded variants on the local Metal device through the renderer. The returned stages match the strict libraries. Every device key has evidence of a build during this invocation. |
+| `dispatch` | Always `not_run`. Recipes do not supply draw or dispatch inputs, expected pixels, execution counts or timing. |
+
+Translation uses the compiler's dispatch admission checks. A stage that can
+emit MSL only with extra live view guarantees can still be unsupported here.
+Translation needs no external converter, Apple compiler or GPU. Like the
+renderer, the tool queries the default Metal device when available to choose
+a minimum GPU family. Check `gpu_family` when comparing hosts. For library
+validation install the Xcode Metal tools. `PORT_SHADER_TARGET` selects the
+offline target, for example `ios-26.0` for a cross-build. Device linking requires
+the macOS target and a Metal 4 device. Validation re-executes with strict native
+policy, no selection, in-process compilation, memory-only caches and manifest
+writes disabled. Link runs with further shader compilation forbidden. Missing
+libraries, elided stages and reference producers cannot pass. No captured bytes
+are re-signed, rewritten or implicitly converted. A cache-only caller can scan
+but cannot request compilation or compiler discovery.
+
+Compute, ordinary graphics, mesh, geometry and tessellation use the live
+renderer's group contracts. Mesh checks both amplification linkage and
+fragment state. Geometry and tessellation use the renderer's exact native
+stage options and validate the complete reflection contract, including an
+optional geometry stage after tessellation. The recorded PSO options are preserved at link. A
+portable recipe omits encoder-only state, so this cannot check that state.
+Unknown kinds stay in the denominator and make the inventory incomplete.
+
+Ray tracing (kind 8) uses the full portable state as its group key. The
+reader verifies every global and local root and original library, checks the
+resolved graph with the renderer's replay reader, and lists aliases, original
+entries and library profiles. `ray_state` records root associations, hit
+imports, the pairs requiring fusion and the names of the generated reference
+helpers for comparison. A native link has **one** request and library for
+the entire state. See `ray_state.native` for the record-to-alias mapping,
+identifier layout key, dispatch entry and artifact hashes. There is no
+standalone request key for an alias. A skipped export, reference library or
+missing dispatch kernel cannot pass. An unknown nested ray version leaves
+the inventory incomplete.
+
+SM1–3 pairs (kind 9) need only the recipe and original token blobs. The
+reader uses the recorded per-stage `optimize` switches, verifies the token
+profiles and checks linkage, the vertex declaration and fixed state. No
+root signature, DXBC wrapper or separate shader manifest is required. Each
+`request_key` is the shared portable shader manifest identity. The
+`native_stage_key` identifies the translation. With `--mixed-fingerprint`,
+`mixed_stage_key` predicts the corresponding native library lookup.
+The scanner inventories PSO recipes only. Standalone shader records in
+`records.aw2m` do not enter this denominator.
+
+OpenGL (kind 10) uses the original GLSL sources, including the recorded
+optimization switch on each stage. The report shows either `vs` and `fs`
+or a single `cs`. The `glsl_...` profile describes the original version
+directive. The shared translator decides support. The tool checks the
+complete program interface and fixed draw contract before crediting
+translation. These requests use the portable manifest key, the OpenGL
+stage key with an empty namespace in `native_stage_key`, and optionally
+the unfiltered mixed lookup in `mixed_stage_key`.
+
+The direct OpenGL compiler reports `naga` as its producer. Only this
+adapter accepts it. It requires the typed OpenGL binding metadata, original
+source identity, exact optimization flags and verified library provenance
+in the strict namespace. A generic Naga library cannot pass. OpenGL and
+SM1–3 records have no measured selection key.
+
+For DXBC and DXIL raster and compute, `device_variants[].evidence` identifies renderer
+lifecycle events. A memory hit needs a matching earlier build in this run.
+Three other paths bypass those events. Each requires exactly one new device
+pipeline build and zero cache hits or failures during the isolated call.
+
+* `state_object_and_device_build_counter` checks the returned native ray
+  state object, all identifiers, the single library and its key.
+* `sm13_pair_and_device_build_counter` links the two prepared libraries
+  through `metal::sm13::link_prepared` and the renderer's draw descriptor.
+  This proves a local device link. Sealed replay separately requires every
+  persisted dependency. The scanner never activates or verifies a package.
+* `opengl_program_and_device_build_counter` uses `Program::link_prepared`
+  and the renderer's device key. It compares the returned layout and every
+  linked stage's metadata with the supplied libraries.
+
+## Joining and comparing reports
+
+All keys are 32 lowercase hex digits. Use full keys across tools. Counts are
+unique recorded recipes, independent of invocation frequency.
+
+* `records_hash` hashes the entire file. `manifest_digest` hashes the sorted
+  unique verified frame keys. It describes only the inventoried set on a partial
+  scan. Each frame must pass length and XXH64 checks. Opaque or malformed
+  checksummed frames retain their raw payload hash, version, kind, first offset,
+  framed size and occurrence count in the original file. Scanning continues
+  after them. An untrustworthy frame stops the scan and reports the remaining
+  byte count. All decodable blob references must match their content addresses.
+  Known stage adapters also check the original container checksum, profile and
+  canonical root image. `inventory_complete` and `coverage_complete` separately
+  describe input accounting and success at the requested level.
+* `recipes[].portable_recipe_key` identifies the exact recorded payload.
+  `policy_key` is its compute recipe hash or its graphics recipe hash with
+  `with_icb = !lazy_icb`. Other kinds have no selection key. Join a renderer
+  frame's `portable_recipe_key` against **renderer_recipe_key**. For compute
+  and ordinary graphics this equals `policy_key`. For mesh it identifies
+  the base recipe with `with_icb = false`. Other supported groups retain
+  their exact key. Group duplicate renderer keys before summing frame
+  weights and check the requested device variant. A lazy ICB request
+  may have a separate recorded row. `required_icb_states` lists each needed
+  variant. Successful `device_keys` follow that order. `device_variants` records
+  the evidence for each variant, including in-run reuse. Device and artifact keys can change
+  with the compiler namespace, device, OS or runtime specialization.
+* For DXBC and DXIL stage groups, `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
+  for the original bytes, root, implicit entry and native renderer options.
+  `reference_request_key` retains the historical lookup request where the
+  two sets of options differ.
+  For ordinary stage groups, `group_key` hashes ordered stage names and request keys using
+  `native-coverage/stage-requests/v1`. Equal groups can still differ in fixed
+  state, layout, policy or link outcome. Compare `profile`, `source_entry`,
+  `msl_hash`, `producer`, `metal_entry`, `artifact_key` and `metallib_hash` where
+  available. `summary.compile_attempts` counts actual library builds before reuse.
+* `blocker` records the first failing phase and typed category
+  (`unsupported`, `invalid` or `error`). Stage diagnostics remain separately
+  available even for rejected groups. `summary.first_blockers` groups by
+  category, phase, stage and short reason, retaining affected recipe, request
+  and shader counts and an example key. A group failure includes all stages in
+  those distinct counts. Read `blocker.detail` for the original diagnostic.
+* With `--mixed-fingerprint`, the raster and compute rows also give the
+  compiler's `mixed_group_key` and each stage's exact `mixed_stage_key`
+  for the **unfiltered** mixed namespace. Geometry and tessellation include
+  both request variants in the group identity and use the reference request
+  for the stage lookup. For whole ray states, `ray_state.mixed_dispatch_key`
+  identifies the single dispatch library. These are predicted lookup keys. Computing them
+  runs neither reference translation nor policy selection.
+
+```sh
+jq '.summary.first_blockers[:10]' scan.json
+jq -r '.recipes[] | [.portable_recipe_key, .renderer_recipe_key, .policy_key, .group_key,
+  .translation, .metallib, .linked_pso, .dispatch, .blocker.category] | @tsv' device.json
+```
+
+To find lost device coverage on the same input, compare exact recorded keys.
+Check the compiler identities separately. They normally change across builds.
+
+```sh
+jq -s '
+  def linked: [.recipes[] | select(.linked_pso == "passed") | .portable_recipe_key];
+  if any(.[]; .requested != "link" or (.inventory_complete | not) or (.setup_errors | length) > 0)
+    or ([.[] | [.records_hash, .target, .gpu_family, .device, .build_recipes]] | unique | length) != 1
+  then error("need two comparable device reports")
+  else (.[0] | linked) - (.[1] | linked) end
+' previous.json device.json
+```
+
+To annotate the rows from [frame-report](../../../../docs/FRAME_RECIPE_REPORT.md),
+use the same verified recipe set for both commands. Keep each frame row once
+and attach all matching coverage records. An empty array means the join has
+no verified match. Inspect the variant and device keys before interpreting
+link evidence. A frame's original device key can differ from a strict build.
+
+```sh
+cargo opsdb -- frame-report "$REPORT" --pso-manifest "$manifest" --json >joined.json
+jq --slurpfile scan device.json '
+  .data.pso_join as $frame | $scan[0] as $s |
+  if ($scan | length) != 1 or $s.schema_version != 1 or $frame.schema_version != 1
+     or ($s.inventory_complete | not) or $s.setup_errors != []
+     or $s.manifest_digest != $frame.manifest.content_digest
+  then error("need matching complete inventories") else . end |
+  (reduce ($s.recipes[] | select(.renderer_recipe_key != null)) as $r
+    ({}; .[$r.renderer_recipe_key] += [$r | {portable_recipe_key, policy_key,
+      required_icb_states, device_keys, translation, metallib, linked_pso, dispatch, blocker}])
+  ) as $by_key |
+  $frame.rows[] | .coverage = (if .match_status == "matched"
+    then $by_key[.portable_recipe_key | ascii_downcase] // [] else [] end)
+' joined.json
+```
+
+Optional `--mixed-fingerprint` calls
+`dxil_metal::native::compiler_fingerprint(CompilerPolicy::PreferNative)` with
+`PORT_SHADER_SELECTION` removed in a separate process. It requires reference
+tools and the macOS target. The resulting `mixed_compiler` identifies the
+unfiltered mixed build for an independent measurement gate. `native_compiler`
+identifies the strict build used for validation. This tool writes no selection.
+Use only independently proven policy keys for promotion. Linking supplies no
+correctness or performance measurement.
+
+For a separately approved `PORT_SHADER_SELECTION`, the first two lines are
+`port-shader-selection-v1` and `compiler <mixed_compiler>`. Follow them with
+one `native <policy_key>` line per approved key, sorted and deduplicated.
+Use UTF-8 with LF after every line and no comments. Recompute the unfiltered
+identity for the exact build and target before consuming measured approvals.
+
+## Tests
+
+```sh
+cargo test --locked -p d3d12-metal --example native-coverage --target aarch64-apple-darwin -- --test-threads=1
+MTL_DEBUG_LAYER=1 cargo test --locked -p d3d12-metal --example native-coverage --target aarch64-apple-darwin -- --ignored --test-threads=1
+cargo check --locked -p d3d12-metal --lib --example native-coverage --target aarch64-apple-ios
+```
+
+The ignored tests require Xcode Metal tools. The cross-build test builds
+iOS libraries from original legacy, raster, compute and OpenGL inputs and
+checks that no device work received credit. The two device tests need a
+physical Metal 4 GPU. They link
+project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
+depth-only pipeline, direct and amplified mesh pipelines, geometry,
+tessellation with and without geometry, a procedural ray state, an
+original SM2 token pair and OpenGL draw and compute programs. They check both variants of lazy graphics and mesh
+ICB recipes, including reuse of an earlier build in the same process and
+restricted validation of one exact record.

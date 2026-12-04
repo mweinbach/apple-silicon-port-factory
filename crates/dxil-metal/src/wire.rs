@@ -178,6 +178,14 @@ pub(crate) fn put_reflection(w: &mut Writer, s: &ShaderReflection) {
         StageInfo::Fragment { num_render_targets, rt_index_int, discards } => {
             w.u8(3).i32(*num_render_targets).u8(*rt_index_int).bool(*discards);
         }
+        StageInfo::LinkedFragment { outputs, discards } => {
+            w.u8(10);
+            w.buf
+                .extend_from_slice(&crate::fragment::encode(&outputs.colors));
+            w.u8(outputs.depth as u8)
+                .bool(outputs.coverage)
+                .bool(*discards);
+        }
         StageInfo::Geometry {
             outputs,
             is_passthrough,
@@ -315,6 +323,7 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
         },
         8 => StageInfo::Amplification { threadgroup_size: r.u32x3()?, max_payload_size_in_bytes: r.u32()? },
         9 => StageInfo::RayTracing { is_indirect_intersection_function: r.bool()? },
+        10 => fragment::reflection(r)?,
         _ => return Err(bad("stage info tag")),
     };
     let json = r.string()?;
@@ -323,17 +332,43 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
 
 /// Shader body (everything but the key).
 pub(crate) fn put_shader(w: &mut Writer, s: &CompiledShader) {
+    w.u8(s.producer as u8);
     w.u32(s.stage.to_raw()).str(&s.function_name);
     put_reflection(w, &s.reflection);
     w.bytes(&s.metallib);
+    if let Some(entries) = &s.native_bindings {
+        bindings::put(w, entries);
+    }
 }
 
+mod bindings;
+mod fragment;
+
 pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Error> {
+    let producer = crate::ShaderProducer::decode(r.u8()?)?;
+    let mut shader = get_shader_body(r, key, producer)?;
+    if r.remaining() != 0 {
+        shader.native_bindings = Some(bindings::get(r, producer)?);
+    }
+    if producer == crate::ShaderProducer::NativeSm13 {
+        shader.validate_sm13()?;
+    }
+    if matches!(shader.native_bindings, Some(crate::native::NativeBindings::OpenGl(_))) {
+        crate::spirv_metal::opengl::validate_artifact(&shader)?;
+    }
+    Ok(shader)
+}
+
+pub(crate) fn get_shader_body(
+    r: &mut Reader,
+    key: u128,
+    producer: crate::ShaderProducer,
+) -> Result<CompiledShader, Error> {
     let stage = ShaderStage::from_raw(r.u32()?);
     let function_name = r.string()?;
     let reflection = get_reflection(r)?;
     let metallib = r.bytes()?.to_vec();
-    Ok(CompiledShader { metallib, function_name, stage, reflection, key })
+    Ok(CompiledShader { producer, native_bindings: None, metallib, function_name, stage, reflection, key })
 }
 
 // ---- errors -----------------------------------------------------------------------------------
@@ -347,6 +382,7 @@ pub(crate) fn put_error(w: &mut Writer, e: &Error) {
         Error::Io(m) => w.u8(4).str(m),
         Error::Helper(m) => w.u8(5).str(m),
         Error::Metal(m) => w.u8(6).str(m),
+        Error::Unsupported(m) => w.u8(7).str(m),
     };
 }
 
@@ -359,6 +395,7 @@ pub(crate) fn get_error(r: &mut Reader) -> Result<Error, Error> {
         4 => Error::Io(r.string()?),
         5 => Error::Helper(r.string()?),
         6 => Error::Metal(r.string()?),
+        7 => Error::Unsupported(r.string()?),
         _ => return Err(bad("error tag")),
     })
 }
@@ -366,6 +403,12 @@ pub(crate) fn get_error(r: &mut Reader) -> Result<Error, Error> {
 // ---- options ----------------------------------------------------------------------------------
 
 pub(crate) fn put_options(w: &mut Writer, o: &CompileOptions) {
+    // A versioned prefix outside the GPU family enum lets old readers reject
+    // an extended request. Ordinary MSC records keep their exact encoding.
+    if let Some(targets) = &o.native_fragment {
+        w.u32(fragment::OPTIONS_V1);
+        w.buf.extend_from_slice(&crate::fragment::encode(targets));
+    }
     w.u32(o.min_gpu_family as u32).opt_str(o.min_macos.as_deref());
     w.u32(o.compatibility_flags).u32(o.validation_flags).u32(o.stage_in_mode as u32);
     w.opt_u32(o.input_topology.map(|t| t as u32));
@@ -387,7 +430,13 @@ pub(crate) fn put_options(w: &mut Writer, o: &CompileOptions) {
 }
 
 pub(crate) fn get_options(r: &mut Reader) -> Result<CompileOptions, Error> {
-    let min_gpu_family = match r.u32()? {
+    let first = r.u32()?;
+    let (native_fragment, family) = if first == fragment::OPTIONS_V1 {
+        (Some(fragment::targets(r)?), r.u32()?)
+    } else {
+        (None, first)
+    };
+    let min_gpu_family = match family {
         1006 => GpuFamily::Apple6,
         1007 => GpuFamily::Apple7,
         1008 => GpuFamily::Apple8,
@@ -401,7 +450,8 @@ pub(crate) fn get_options(r: &mut Reader) -> Result<CompileOptions, Error> {
         2 => Tristate::ForceDisabled,
         _ => Tristate::DecideAtRuntime,
     };
-    Ok(CompileOptions {
+    let options = CompileOptions {
+        native_fragment,
         min_gpu_family,
         min_macos: r.opt_string()?,
         compatibility_flags: r.u32()?,
@@ -442,7 +492,11 @@ pub(crate) fn get_options(r: &mut Reader) -> Result<CompileOptions, Error> {
         ignore_embedded_root_signature: r.bool()?,
         function_constant_space: r.opt_u32()?,
         framebuffer_fetch_space: r.opt_u32()?,
-    })
+    };
+    if let Some(targets) = &options.native_fragment {
+        crate::fragment::validate(targets, options.int_rt_mask).map_err(|s| bad(&s))?;
+    }
+    Ok(options)
 }
 
 pub(crate) fn put_input_layout(w: &mut Writer, layout: &[InputElement]) {
@@ -514,7 +568,7 @@ mod tests {
             },
             json: "{}".into(),
         };
-        let s = CompiledShader { metallib: vec![1, 2, 3], function_name: "vs".into(), stage: ShaderStage::Vertex, reflection: refl, key: 7 };
+        let s = CompiledShader { producer: crate::ShaderProducer::NativeDxil, native_bindings: None, metallib: vec![1, 2, 3], function_name: "vs".into(), stage: ShaderStage::Vertex, reflection: refl, key: 7 };
         let mut w = Writer::default();
         put_shader(&mut w, &s);
         assert_eq!(get_shader(&mut Reader::new(&w.buf), 7).unwrap(), s);
@@ -523,6 +577,7 @@ mod tests {
             Error::Convert { code: ErrorCode::UnsupportedInstruction, message: "x".into() },
             Error::StageMismatch { expected: ShaderStage::Vertex, actual: ShaderStage::Fragment },
             Error::Helper("crashed".into()),
+            Error::Unsupported("nonuniform texture index".into()),
         ] {
             let mut w = Writer::default();
             put_error(&mut w, &e);

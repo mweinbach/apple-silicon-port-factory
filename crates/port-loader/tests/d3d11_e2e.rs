@@ -1,7 +1,8 @@
 //! End-to-end integration tests that compile a real Windows x86-64 Direct3D 11
 //! PE executable on the fly with `zig cc -target x86_64-windows-gnu` and run it
-//! through `port-runner` on Apple Silicon (SM 5.0 DXBC -> `libdxilconv.dylib`
-//! -> `libmetalirconverter.dylib` -> Metal 4), verifying:
+//! through `port-runner` on Apple Silicon. Each runs cold and as a cache-only
+//! replay. PORT_SHADER_COMPILER=native requires native DXBC for every installed
+//! stage with both converter libraries blocked. The guests verify
 //! - Win32 `HWND` creation (`RegisterClassExW` + `CreateWindowExW`) and message pump
 //! - `D3D11CreateDeviceAndSwapChain` + COM `QueryInterface` chain (`ID3D11Device1`,
 //!   `IDXGIDevice1`/`IDXGIDevice3`, `IDXGIAdapter`, `IDXGIFactory2`, `IDXGISurface2`)
@@ -11,14 +12,18 @@
 //! - Backbuffer staging copy + CPU `Map(READ)` asserting exact RGBA8 rendered pixels
 //! - Window resize (`SetWindowPos`) + `IDXGISwapChain::ResizeBuffers` (both explicit
 //!   `320x200` and auto `0x0` -> `192x160`), re-fetching backbuffer + pixel readback
-//! - SM 5.0 compute shader `Dispatch` + staging readback
+//! - SM 4.0 SHDR vertex and SM 5.0 SHEX pixel stages with different b0 buffers
+//! - SM 5.0 compute shader `Dispatch` and `DispatchIndirect` + staging readback
 //! - Both `PORT_HEADLESS=1` offscreen mode and real `NSWindow` + `CAMetalLayer` mode.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use dxil_metal::CompilerPolicy;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+
+#[path = "d3d11_e2e/runner.rs"]
+mod runner;
+use runner::run_guest;
 
 struct TempDir(PathBuf);
 
@@ -30,8 +35,7 @@ impl TempDir {
             "port-runner-d3d11-e2e-{tag}-{}-{id}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        std::fs::create_dir(&dir).expect("create fresh temp test dir");
         Self(dir)
     }
 
@@ -103,7 +107,33 @@ fn has_metal_irconverter() -> bool {
         || Path::new("/opt/metal-shaderconverter/lib/libmetalirconverter.dylib").is_file()
 }
 
+fn guest_policy() -> CompilerPolicy {
+    let policy = CompilerPolicy::from_env().expect("shader compiler policy");
+    if std::env::var_os("PORT_REQUIRE_NATIVE_TESTS").is_some() {
+        assert!(
+            std::env::var_os("PORT_SHADER_COMPILER").is_none() || policy == CompilerPolicy::Native,
+            "PORT_REQUIRE_NATIVE_TESTS conflicts with PORT_SHADER_COMPILER={}",
+            policy.as_str()
+        );
+        return CompilerPolicy::Native;
+    }
+    policy
+}
+
 fn check_prerequisites() -> Option<PathBuf> {
+    let required = guest_policy() != CompilerPolicy::Msc;
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // Keep the guest tests registered everywhere. Compiling them out
+        // would let a required run report success with zero tests.
+        assert!(!required, "required D3D11 guest needs Apple Silicon macOS");
+        eprintln!("skipping d3d11_e2e: requires Apple Silicon macOS");
+        return None;
+    }
+    if required {
+        // The explicit native and mixed lanes are required. Neither needs a
+        // reference compiler to be present before attempting the guest.
+        return Some(find_zig().expect("required D3D11 guest needs zig (install zig or set ZIG)"));
+    }
     let Some(zig) = find_zig() else {
         eprintln!("skipping d3d11_e2e: zig not found (install zig or set ZIG)");
         return None;
@@ -145,69 +175,39 @@ fn compile_c_source(zig: &Path, work_dir: &Path, stem: &str, src: &str) -> PathB
 }
 
 fn compile_guest_exe(zig: &Path, work_dir: &Path) -> PathBuf {
-    compile_c_source(zig, work_dir, "d3d11_e2e_guest", GUEST_C_SOURCE)
+    let src = with_shader("kVsScale", &scale_vertex_dxbc(), GUEST_C_SOURCE);
+    compile_c_source(zig, work_dir, "d3d11_e2e_guest", &src)
 }
 
-fn run_guest_in_port_runner(work_dir: &Path, exe_path: &Path, headless: bool) -> (Option<i32>, String, PathBuf) {
-    let log_dir = work_dir.join("logs");
-    let drive_c = work_dir.join("drive_c");
-    let aot_dir = work_dir.join("aot");
-    let ctl_dir = work_dir.join("ctl");
-    std::fs::create_dir_all(&log_dir).unwrap();
-    std::fs::create_dir_all(&drive_c).unwrap();
-    std::fs::create_dir_all(&aot_dir).unwrap();
-    std::fs::create_dir_all(&ctl_dir).unwrap();
-    std::fs::write(ctl_dir.join("cmd.txt"), "shot d3d11_frame.png\n").expect("write ctl cmd.txt");
+fn with_shader(name: &str, dxbc: &[u8], guest: &str) -> String {
+    let bytes = dxbc.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+    format!("static const unsigned char {name}[] = {{{bytes}}};\n{guest}")
+}
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
-    cmd.arg("--pe")
-        .arg(exe_path)
-        .env("PORT_LOG_DIR", &log_dir)
-        .env("PORT_AOT_DIR", &aot_dir)
-        .env("PORT_CONTROL_DIR", &ctl_dir)
-        .env("AW2_DRIVE_C", &drive_c)
-        .env("TRANSLATOR_HOME", &drive_c)
-        .env("RUST_LOG", "info")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn words(w: &[u32]) -> Vec<u8> {
+    w.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
 
-    if headless {
-        cmd.env("PORT_HEADLESS", "1").env("AW2_HEADLESS", "1");
-    } else {
-        cmd.env_remove("PORT_HEADLESS").env_remove("AW2_HEADLESS");
-    }
-
-    let mut child = cmd.spawn().expect("spawn port-runner");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let code = loop {
-        if let Some(st) = child.try_wait().expect("try_wait port-runner") {
-            break st.code();
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
-
-    let out = child.wait_with_output().expect("collect child output");
-    let mut combined = String::new();
-    let log_file = log_dir.join("port-runner.log");
-    if let Ok(file_log) = std::fs::read_to_string(&log_file) {
-        combined.push_str(&file_log);
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stdout.is_empty() {
-        combined.push_str("\n--- stdout ---\n");
-        combined.push_str(&stdout);
-    }
-    if !stderr.is_empty() {
-        combined.push_str("\n--- stderr ---\n");
-        combined.push_str(&stderr);
-    }
-    (code, combined, ctl_dir)
+// Original vs_4_0 SHDR with its own b0, used alongside the existing ps_5_0.
+fn scale_vertex_dxbc() -> Vec<u8> {
+    let mut input = words(&[1, 8, 32, 0, 0, 3, 0, 0x0f0f]);
+    input.extend_from_slice(b"POSITION\0\0\0\0");
+    let mut output = words(&[1, 8, 32, 0, 1, 3, 0, 0x000f]);
+    output.extend_from_slice(b"SV_Position\0");
+    #[rustfmt::skip]
+    let program = words(&[
+        0x10040, 22,
+        0x04000059, 0x00208e46, 0, 1, // dcl_constantbuffer cb0[1]
+        0x0300005f, 0x001010f2, 0,    // dcl_input v0.xyzw
+        0x04000067, 0x001020f2, 0, 1, // dcl_output_siv o0.xyzw, position
+        0x08000038, 0x001020f2, 0, 0x00101e46, 0, 0x00208e46, 0, 0, // mul o0, v0, cb0[0]
+        0x0100003e,
+    ]);
+    dxil_metal::dxbc::build_container(&[
+        (*b"ISGN", &input),
+        (*b"OSGN", &output),
+        (*b"SHDR", &program),
+    ])
 }
 
 fn assert_control_channel_answered(ctl_dir: &Path, mode: &str, log: &str) {
@@ -244,15 +244,16 @@ fn assert_control_channel_answered(ctl_dir: &Path, mode: &str, log: &str) {
     );
 }
 
-fn assert_guest_output_clean(code: Option<i32>, log: &str, mode: &str) {
-    assert_eq!(code, Some(0), "d3d11_e2e ({mode}) failed (exit={code:?}):\n{log}");
+fn assert_guest_output_clean(log: &str, mode: &str) {
     for marker in [
         "D3D11_E2E: window created",
         "D3D11_E2E: device+swapchain created",
         "D3D11_E2E: QI chain verified",
+        "D3D11_E2E: original signatures and thread group verified",
         "D3D11_E2E: 256x256 frame1 corner=(0,64,255,255) center=(0,255,0,255)",
         "D3D11_E2E: 256x256 frame2 corner=(0,64,255,255) center=(0,255,0,255)",
         "D3D11_E2E: 320x200 corner=(128,0,128,255) center=(255,255,0,255) far=(128,0,128,255)",
+        "D3D11_E2E: separate VS and PS b0 verified",
         "D3D11_E2E: auto-resize 192x160 verified",
         "D3D11_E2E: compute dispatch verified (64/64 float4 exact match)",
         "D3D11_E2E: PASS ALL",
@@ -262,20 +263,124 @@ fn assert_guest_output_clean(code: Option<i32>, log: &str, mode: &str) {
             "d3d11_e2e ({mode}) missing expected marker {marker:?}:\n{log}"
         );
     }
-    for forbidden in [
-        "FAIL:",
-        "PANIC",
-        "UNIMPLEMENTED",
-        "format conversion not implemented",
-        "MTLDebugComputeCommandEncoder",
-        "MTLDebugRenderCommandEncoder",
-        "failed assertion",
-    ] {
-        assert!(
-            !log.contains(forbidden),
-            "d3d11_e2e ({mode}) reported error {forbidden:?}:\n{log}"
-        );
+}
+
+fn sparse_compute_dxbc(cb: u32) -> Vec<u8> {
+    // Authored cs_5_0. No RDEF, PSV, compiler-generated names or embedded root.
+    // dst.Store(4 * tid.x, src.Load(4 * tid.x) + cb[0].x)
+    #[rustfmt::skip]
+    let body: &[u32] = &[
+        0x0100406a,                             // enable raw/structured buffers
+        0x04000059, 0x00208e46, cb, 1,         // dcl_constantbuffer
+        0x030000a1, 0x00107000, 3,             // dcl_resource_raw t3
+        0x0300009d, 0x0011e000, 1,             // dcl_uav_raw u1
+        0x0200005f, 0x00020012,                 // dcl_input vThreadID.x
+        0x02000068, 2,                          // dcl_temps 2
+        0x0400009b, 4, 1, 1,                   // dcl_thread_group 4, 1, 1
+        0x06000029, 0x00100012, 0, 0x0002000a, 0x00004001, 2, // ishl r0.x, tid.x, 2
+        0x070000a5, 0x00100012, 1, 0x0010000a, 0, 0x00107006, 3, // ld_raw r1.x, r0.x, t3.xxxx
+        0x0800001e, 0x00100012, 1, 0x0010000a, 1, 0x0020800a, cb, 0, // iadd r1.x, r1.x, cb[0].x
+        0x070000a6, 0x0011e012, 1, 0x0010000a, 0, 0x0010000a, 1, // store_raw u1.x, r0.x, r1.x
+        0x0100003e,
+    ];
+    let program: Vec<_> = [0x50050, body.len() as u32 + 2]
+        .iter()
+        .chain(body)
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let empty = [0, 0, 0, 0, 8, 0, 0, 0];
+    dxil_metal::dxbc::build_container(&[
+        (*b"ISGN", &empty),
+        (*b"OSGN", &empty),
+        (*b"SHEX", &program),
+    ])
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sparse_translation_matches_the_runtime_root_and_access_plan() {
+    use d3d12_metal::metal::pipeline::{ComputeAccess, ComputeBind};
+    use dxil_metal::{native_dxbc, CompileOptions, CompileRequest, DescriptorRangeType};
+    let bytes = sparse_compute_dxbc(2);
+    let root = win32_rt::d3d11::state::build_compute_root_signature();
+    let options = CompileOptions::default();
+    let shader =
+        native_dxbc::translate(&CompileRequest::new(&bytes, Some(&root), &options)).unwrap();
+    assert!(shader.reflection.json.is_empty());
+    assert_eq!(shader.reflection.threadgroup_size(), Some([4, 1, 1]));
+    assert_eq!(shader.bindings.len(), 3);
+    let access = ComputeAccess::from_dxil(&bytes, &root);
+    for binding in shader.bindings {
+        let native_dxbc::Location::Table { offset: 0, index } = binding.location else {
+            panic!("expected compute resource table, got {binding:?}");
+        };
+        let slot = ComputeBind::TableEntry {
+            param: 0,
+            byte_offset: u64::from(index) * 24,
+        };
+        let writes = binding.class == DescriptorRangeType::Uav;
+        assert_eq!((binding.read, binding.write), (!writes, writes));
+        let slots = if writes {
+            &access.uav_slots
+        } else {
+            &access.read_slots
+        };
+        assert!(slots.as_ref().unwrap().contains(&slot), "{binding:?}");
     }
+}
+
+#[test]
+fn d3d11_e2e_sparse_compute() {
+    let Some(zig) = check_prerequisites() else {
+        return;
+    };
+    let mut src = with_shader(
+        "kShader",
+        &sparse_compute_dxbc(2),
+        include_str!("d3d11_e2e/sparse.c"),
+    );
+    let strict = guest_policy() == CompilerPolicy::Native;
+    if strict {
+        // b14 cannot fit in the D3D11 root. A separate program fits the
+        // root and reaches the compiler (or the cache miss on replay).
+        src = with_shader(
+            "kOutsideRoot",
+            &sparse_compute_dxbc(14),
+            &format!("#define REQUIRE_NATIVE\n{src}"),
+        );
+        let bad_program = words(&[
+            0x50050, 8, 0x0400009b, 4, 1, 1, 0x010007ff, // reserved opcode
+            0x0100003e,
+        ]);
+        let bad = dxil_metal::dxbc::build_container(&[(*b"SHEX", &bad_program)]);
+        src = with_shader("kBadBody", &bad, &src);
+    }
+    let tmp = TempDir::new("sparse");
+    let exe = compile_c_source(&zig, tmp.path(), "d3d11_sparse", &src);
+    run_guest(tmp.path(), &exe, true, &["cs"], |log, _| {
+        if strict {
+            assert!(
+                log.contains("D3D11_SPARSE: rejected b14 and invalid body during validation and creation"),
+                "{log}"
+            );
+            assert!(
+                log.contains(
+                    "D3D11_SPARSE: rejected structured t3 at submit, no stale readback or query"
+                ) && log.lines().any(|line| {
+                    line.contains("D3D11 rejected recording: command buffer 0, native descriptor admission")
+                        && line.contains("Srv3 space 0 Raw")
+                        && line.contains("incompatible live view Structured(4)")
+                }),
+                "{log}"
+            );
+        }
+        assert!(
+            log.contains(
+                "D3D11_SPARSE: b2 t3 u1, two dispatches, 64 results and 16 guards verified"
+            ),
+            "{log}"
+        );
+    });
 }
 
 #[test]
@@ -285,12 +390,20 @@ fn d3d11_e2e_headless_offscreen() {
     };
     let tmp = TempDir::new("headless");
     let exe = compile_guest_exe(&zig, tmp.path());
-    let (code, log, ctl_dir) = run_guest_in_port_runner(tmp.path(), &exe, true);
-    assert_guest_output_clean(code, &log, "headless");
-    assert_control_channel_answered(&ctl_dir, "headless", &log);
-    assert!(
-        log.contains("swapchain: 256x256 DXGI_FORMAT_R8G8B8A8_UNORM") && log.contains("offscreen"),
-        "expected offscreen swapchain log:\n{log}"
+    run_guest(
+        tmp.path(),
+        &exe,
+        true,
+        &["vs", "vs", "ps", "cs"],
+        |log, ctl_dir| {
+            assert_guest_output_clean(log, "headless");
+            assert_control_channel_answered(ctl_dir, "headless", log);
+            assert!(
+                log.contains("swapchain: 256x256 DXGI_FORMAT_R8G8B8A8_UNORM")
+                    && log.contains("offscreen"),
+                "expected offscreen swapchain log:\n{log}"
+            );
+        },
     );
 }
 
@@ -301,17 +414,24 @@ fn d3d11_e2e_windowed_nswindow_swapchain() {
     };
     let tmp = TempDir::new("windowed");
     let exe = compile_guest_exe(&zig, tmp.path());
-    let (code, log, ctl_dir) = run_guest_in_port_runner(tmp.path(), &exe, false);
-    assert_guest_output_clean(code, &log, "windowed");
-    assert_control_channel_answered(&ctl_dir, "windowed", &log);
-    assert!(
-        log.contains("NSWindow for hwnd"),
-        "windowed run did not create a real NSWindow:\n{log}"
-    );
-    assert!(
-        log.contains("swapchain: 256x256 DXGI_FORMAT_R8G8B8A8_UNORM")
-            && !log.contains("2 buffers, offscreen"),
-        "windowed run unexpectedly fell back to offscreen swapchain:\n{log}"
+    run_guest(
+        tmp.path(),
+        &exe,
+        false,
+        &["vs", "vs", "ps", "cs"],
+        |log, ctl_dir| {
+            assert_guest_output_clean(log, "windowed");
+            assert_control_channel_answered(ctl_dir, "windowed", log);
+            assert!(
+                log.contains("NSWindow for hwnd"),
+                "windowed run did not create a real NSWindow:\n{log}"
+            );
+            assert!(
+                log.contains("swapchain: 256x256 DXGI_FORMAT_R8G8B8A8_UNORM")
+                    && !log.contains("2 buffers, offscreen"),
+                "windowed run unexpectedly fell back to offscreen swapchain:\n{log}"
+            );
+        },
     );
 }
 
@@ -327,8 +447,27 @@ fn d3d11_e2e_stress_4096_draws_map_discard() {
         return;
     };
     let tmp = TempDir::new("stress4096");
-    let exe = compile_c_source(&zig, tmp.path(), "d3d11_stress_4096", STRESS_GUEST_C_SOURCE);
-    let (code, log, _ctl_dir) = run_guest_in_port_runner(tmp.path(), &exe, true);
+    let strict = guest_policy() == CompilerPolicy::Native;
+    let define = if strict { "#define REQUIRE_NATIVE\n" } else { "" };
+    let src = format!("{define}{STRESS_GUEST_C_SOURCE}");
+    let exe = compile_c_source(&zig, tmp.path(), "d3d11_stress_4096", &src);
+    run_guest(tmp.path(), &exe, true, &["vs", "ps"], |log, _| {
+        assert_stress(log);
+        if strict {
+            assert!(
+                log.contains("D3D11_STRESS: rejected array t0 on indirect draw at Present")
+                    && log.lines().any(|line| {
+                        line.contains("D3D11 rejected recording: command buffer 0, native descriptor admission")
+                            && line.contains("Srv0 space 0 Texture2d")
+                            && line.contains("incompatible live view Texture")
+                    }),
+                "{log}"
+            );
+        }
+    });
+}
+
+fn assert_stress(log: &str) {
     let mut stress_frames = 0usize;
     for line in log.lines() {
         if line.contains("D3D11_STRESS:") || line.contains("d3d11 frame stats:") {
@@ -361,28 +500,14 @@ fn d3d11_e2e_stress_4096_draws_map_discard() {
             }
         }
     }
-    assert_eq!(code, Some(0), "d3d11_stress_4096 failed (exit={code:?}):\n{log}");
     assert!(
-        log.contains("D3D11_STRESS: PASS"),
-        "d3d11_stress_4096 missing PASS marker:\n{log}"
+        log.contains("D3D11_STRESS: center=(0,255,255,255)") && log.contains("D3D11_STRESS: PASS"),
+        "d3d11_stress_4096 missing readback or PASS marker:\n{log}"
     );
     assert_eq!(
         stress_frames, 3,
         "expected 3 measured 4096-draw frame stat lines:\n{log}"
     );
-    for forbidden in [
-        "FAIL:",
-        "PANIC",
-        "UNIMPLEMENTED",
-        "MTLDebugComputeCommandEncoder",
-        "MTLDebugRenderCommandEncoder",
-        "failed assertion",
-    ] {
-        assert!(
-            !log.contains(forbidden),
-            "d3d11_stress_4096 reported error {forbidden:?}:\n{log}"
-        );
-    }
 }
 
 const STRESS_GUEST_C_SOURCE: &str = r##"
@@ -650,6 +775,34 @@ int main(void) {
         }
     }
 
+#ifdef REQUIRE_NATIVE
+    // Same 24-byte slot encoding, incompatible texture dimension. The
+    // indirect draw must carry the same pixel-stage checks as a direct draw.
+    ID3D11Texture2D *array;
+    ID3D11ShaderResourceView *array_srv;
+    tex_desc.Usage = D3D11_USAGE_DEFAULT;
+    tex_desc.ArraySize = 2;
+    CHECK_HR(ID3D11Device_CreateTexture2D(dev, &tex_desc, NULL, &array), "CreateTexture2D(array)");
+    CHECK_HR(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)array, NULL, &array_srv), "CreateSRV(array)");
+    UINT args[4] = {6, 1, 0, 0};
+    D3D11_BUFFER_DESC arg_desc = {0};
+    arg_desc.ByteWidth = sizeof(args);
+    arg_desc.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    D3D11_SUBRESOURCE_DATA init = {args, 0, 0};
+    ID3D11Buffer *arg_buf;
+    CHECK_HR(ID3D11Device_CreateBuffer(dev, &arg_desc, &init, &arg_buf), "CreateBuffer(args)");
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &array_srv);
+    ID3D11DeviceContext_DrawInstancedIndirect(ctx, arg_buf, 0);
+    CHECK_COND(ID3D11Device_GetDeviceRemovedReason(dev) == S_OK, "before Present");
+    CHECK_COND(IDXGISwapChain_Present(sc, 0, 0) == DXGI_ERROR_DEVICE_REMOVED, "reject array t0");
+    CHECK_COND(ID3D11Device_GetDeviceRemovedReason(dev) == DXGI_ERROR_INVALID_CALL, "invalid draw reason");
+    CHECK_COND(IDXGISwapChain_Present(sc, 0, DXGI_PRESENT_TEST) == DXGI_ERROR_DEVICE_REMOVED, "Present(TEST)");
+    ID3D11Buffer_Release(arg_buf);
+    ID3D11ShaderResourceView_Release(array_srv);
+    ID3D11Texture2D_Release(array);
+    puts("D3D11_STRESS: rejected array t0 on indirect draw at Present");
+#endif
     ID3D11DeviceContext_ClearState(ctx);
     ID3D11DeviceContext_Flush(ctx);
     ID3D11Buffer_Release(dyn_cb);
@@ -681,6 +834,7 @@ const GUEST_C_SOURCE: &str = r##"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11shader.h>
 #include <d3d11_1.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
@@ -786,6 +940,35 @@ static const uint8_t kCsWriteCb0Dxbc[184] = {
     } \
 } while (0)
 
+/* Query the guest ABI on the original containers, including stripped shaders
+ * with no RDEF. The renderer may use a different internal representation. */
+static void check_reflection(void) {
+    const GUID iid = {0x8d536ca1, 0x0cca, 0x4956, {0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84}};
+    typedef HRESULT (WINAPI *Reflect)(const void *, SIZE_T, REFIID, void **);
+    HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
+    CHECK_COND(dll != NULL, "load d3dcompiler_47");
+    Reflect reflect = (Reflect)GetProcAddress(dll, "D3DReflect");
+    CHECK_COND(reflect != NULL, "resolve D3DReflect");
+    struct ID3D11ShaderReflection *r = NULL;
+    D3D11_SIGNATURE_PARAMETER_DESC param = {0};
+    CHECK_HR(reflect(kVsPassthroughDxbc, sizeof(kVsPassthroughDxbc), &iid, (void **)&r), "reflect VS");
+    CHECK_HR(r->lpVtbl->GetInputParameterDesc(r, 0, &param), "VS input");
+    CHECK_COND(!strcmp(param.SemanticName, "POSITION") && param.SemanticIndex == 0 && param.Register == 0
+               && param.ComponentType == D3D_REGISTER_COMPONENT_FLOAT32 && param.Mask == 15
+               && param.ReadWriteMask == 15, "original VS input signature");
+    CHECK_HR(r->lpVtbl->GetOutputParameterDesc(r, 0, &param), "VS output");
+    CHECK_COND(param.SystemValueType == D3D_NAME_POSITION && param.Register == 0 && param.Mask == 15,
+               "original VS output signature");
+    r->lpVtbl->Release(r);
+    CHECK_HR(reflect(kCsWriteCb0Dxbc, sizeof(kCsWriteCb0Dxbc), &iid, (void **)&r), "reflect CS");
+    UINT x = 0, y = 0, z = 0;
+    CHECK_COND(r->lpVtbl->GetThreadGroupSize(r, &x, &y, &z) == 64 && x == 64 && y == 1 && z == 1,
+               "original CS thread group");
+    r->lpVtbl->Release(r);
+    FreeLibrary(dll);
+    puts("D3D11_E2E: original signatures and thread group verified");
+}
+
 static int near_u8(uint8_t got, uint8_t expect, int tol) {
     int d = (int)got - (int)expect;
     if (d < 0) d = -d;
@@ -857,6 +1040,7 @@ static void create_depth_and_staging(
 }
 
 int main(void) {
+    check_reflection();
     HINSTANCE hinst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -1205,6 +1389,15 @@ int main(void) {
 
     const float clear_purple[4] = {0.5f, 0.0f, 0.5f, 1.0f};
     const float color_yellow[4] = {1.0f, 1.0f, 0.0f, 1.0f};
+    /* The SHDR vertex shader halves the width via VS b0. PS b0 holds color.
+     * If either stage resolves the other table, the pixel checks below fail. */
+    const float scale[4] = {0.5f, 1.0f, 1.0f, 1.0f};
+    D3D11_SUBRESOURCE_DATA scale_init = {scale, 16, 16};
+    ID3D11Buffer *scale_cb = NULL;
+    ID3D11VertexShader *scale_vs = NULL;
+    CHECK_HR(ID3D11Device_CreateBuffer(dev, &cb_desc, &scale_init, &scale_cb), "CreateBuffer(VS b0)");
+    CHECK_HR(ID3D11Device_CreateVertexShader(dev, kVsScale, sizeof(kVsScale), NULL, &scale_vs),
+             "CreateVertexShader(SHDR)");
 
     for (int frame = 0; frame < 3; ++frame) {
         pump_messages();
@@ -1220,7 +1413,8 @@ int main(void) {
         ID3D11DeviceContext_IASetInputLayout(ctx, il);
         ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vb, &stride, &offset);
         ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
+        ID3D11DeviceContext_VSSetShader(ctx, scale_vs, NULL, 0);
+        ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, &scale_cb);
         ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
         ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &cb);
 
@@ -1242,6 +1436,8 @@ int main(void) {
             read_pixel(&rb_map, 8, 8, &br, &bg, &bb, &ba);
             read_pixel(&rb_map, 160, 100, &cr, &cg, &cb_px, &ca);
             read_pixel(&rb_map, 310, 190, &fr, &fg, &fb, &fa);
+            uint8_t sr, sg, sb, sa;
+            read_pixel(&rb_map, 100, 100, &sr, &sg, &sb, &sa);
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)staging, 0);
 
             printf("D3D11_E2E: 320x200 corner=(%u,%u,%u,%u) center=(%u,%u,%u,%u) far=(%u,%u,%u,%u)\n",
@@ -1253,11 +1449,17 @@ int main(void) {
                        "320x200 center pixel == near yellow");
             CHECK_COND(near_u8(fr, 128, 1) && fg == 0 && near_u8(fb, 128, 1) && fa == 255,
                        "320x200 far-right pixel (310,190) == clear purple");
+            CHECK_COND(near_u8(sr, 128, 1) && sg == 0 && near_u8(sb, 128, 1) && sa == 255,
+                       "VS b0 scaled edge at (100,100) == clear purple");
+            puts("D3D11_E2E: separate VS and PS b0 verified");
         }
 
         HRESULT phr = IDXGISwapChain_Present(sc, 0, 0);
         CHECK_COND(phr == S_OK || phr == DXGI_STATUS_OCCLUDED, "Present(320x200)");
     }
+
+    ID3D11VertexShader_Release(scale_vs);
+    ID3D11Buffer_Release(scale_cb);
 
     /* 6b. Auto-size ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0) tracks SetWindowPos client size */
     ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);

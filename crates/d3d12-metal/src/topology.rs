@@ -212,7 +212,9 @@ pub fn primitive_count(topo: u32, vertex_count: u32) -> u64 {
         d3d::LINELIST_ADJ => v / 4,
         d3d::LINESTRIP_ADJ => v.saturating_sub(3),
         d3d::TRIANGLELIST_ADJ => v / 6,
-        d3d::TRIANGLESTRIP_ADJ => v.saturating_sub(2) / 2,
+        // Six vertices for the first triangle, then two per additional
+        // triangle. An unpaired trailing vertex never completes a primitive.
+        d3d::TRIANGLESTRIP_ADJ => v.saturating_sub(4) / 2,
         d3d::PATCHLIST_1..=d3d::PATCHLIST_32 => {
             let cp = (topo - d3d::PATCHLIST_1 + 1) as u64;
             v / cp
@@ -308,7 +310,10 @@ mod tests {
         assert_eq!(primitive_count(d3d::LINELIST_ADJ, 8), 2);
         assert_eq!(primitive_count(d3d::LINESTRIP_ADJ, 6), 3);
         assert_eq!(primitive_count(d3d::TRIANGLELIST_ADJ, 12), 2);
-        assert_eq!(primitive_count(d3d::TRIANGLESTRIP_ADJ, 8), 3);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP_ADJ, 5), 0);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP_ADJ, 6), 1);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP_ADJ, 7), 1);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP_ADJ, 8), 2);
         assert_eq!(primitive_count(d3d::PATCHLIST_1 + 3, 12), 3); // 4 control points per patch
         assert_eq!(primitive_count(d3d::UNDEFINED, 10), 0);
     }

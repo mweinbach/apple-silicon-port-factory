@@ -91,6 +91,11 @@ impl CommandList {
                 return;
             }
             self.binds.bound_table_addrs[slot] = addr;
+            // Geometry and tessellation bind a descriptor array at the same
+            // index as ordinary IA slot zero. Invalidate the other view.
+            if slot == vertex_buffer_index(0) {
+                self.binds.bound_vbs[0] = (u64::MAX, usize::MAX);
+            }
         }
         unsafe { self.table.setAddress_atIndex(addr, slot) };
     }
@@ -104,6 +109,9 @@ impl CommandList {
                 return;
             }
             self.binds.bound_vbs[s] = (addr, stride);
+            if s == 0 {
+                self.binds.bound_table_addrs[vertex_buffer_index(0)] = u64::MAX;
+            }
         }
         unsafe {
             self.table
@@ -765,6 +773,10 @@ impl CommandList {
             self.end_encoder();
             self.need_full(FullWhy::Internal);
         }
+    }
+
+    pub(in crate::metal) fn has_pass_log(&self) -> bool {
+        self.pt.is_some()
     }
 
     /// The pass timing log of the closed recording (moved to the submission).

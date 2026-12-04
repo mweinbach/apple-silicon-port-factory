@@ -1,0 +1,319 @@
+//! Keep the linked ABI independent of a particular graphics recipe. Object
+//! and mesh libraries may be cached separately. Only the object knows the
+//! control-point stride, so it travels with the patch.
+use super::super::{
+    arrays,
+    bindings::Plan,
+    emit,
+    graphics::{Component, Field, Semantic},
+};
+use super::*;
+use crate::StageInfo;
+use std::fmt::Write;
+
+pub(in crate::native_dxil) fn is_adapter(req: &CompileRequest<'_>, stage: ShaderStage) -> bool {
+    let opts = req.options;
+    opts.geometry_tessellation_emulation
+        && match stage {
+            ShaderStage::Vertex => opts.input_topology == Some(InputTopology::Patch),
+            ShaderStage::Geometry => opts.metal_function_name.as_deref() == Some(GEOMETRY_ENTRY),
+            _ => false,
+        }
+}
+
+pub(in crate::native_dxil) fn adapter(
+    req: &CompileRequest<'_>,
+    ir: &Shader,
+    stage: ShaderStage,
+    plan: Plan,
+    optimizations: Vec<Optimization>,
+) -> Result<Translation> {
+    let name = if stage == ShaderStage::Vertex {
+        VERTEX_ENTRY
+    } else {
+        GEOMETRY_ENTRY
+    };
+    if (stage == ShaderStage::Vertex && req.options.stage_in_mode != StageInMode::SeparateFunction)
+        || req
+            .options
+            .metal_function_name
+            .as_deref()
+            .is_some_and(|n| n != name)
+    {
+        return Err(unsupported(
+            "incompatible linked tessellation adapter options",
+        ));
+    }
+    if ir.globals.values().any(|g| g.initial.is_none()) {
+        return Err(unsupported("group storage in tessellation"));
+    }
+    let mut args = String::from("root");
+    for (heap, _) in arrays::heaps(&plan) {
+        write!(args, ", {heap}").unwrap();
+    }
+    let mut t = geometry::translate(
+        req,
+        ir,
+        stage,
+        name,
+        geometry::Mode::Linked,
+        plan,
+        optimizations,
+    )?;
+    t.reflection.function_name = name.into();
+    if stage == ShaderStage::Geometry {
+        payload(&mut t.msl);
+        t.msl.push_str(
+            &include_str!("geometry.metal")
+                .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_ARGS", &args)
+                .replace("PF_DOMAIN", DOMAIN_ENTRY)
+                .replace("PF_GEOMETRY", GEOMETRY_ENTRY),
+        );
+        return Ok(t);
+    }
+    // The HS library is cached independently. Its visible VS import
+    // always includes both heaps, even when the VS only reads one.
+    writeln!(
+        t.msl,
+        r#"
+extern "C" [[visible]] PFRegisters {VERTEX_ENTRY}(constant uint* root,
+        constant ulong* pf_resources, constant ulong* pf_samplers, constant PFVertexInputs& ia,
+        uint vertexID, uint instanceID, uint base, uint first) {{
+    return pf_run_vertex({args}, ia, vertexID, instanceID, base, first);
+}}
+"#
+    )
+    .unwrap();
+    Ok(t)
+}
+
+fn payload(s: &mut String) {
+    s.push_str(geometry::REGISTER_MSL);
+    s.push_str(include_str!("pattern.metal"));
+    writeln!(
+        s,
+        r#"
+[[maybe_unused]] constant constexpr uint pfPerGroup = {PRIMITIVES_PER_GROUP}u;
+[[maybe_unused]] constant constexpr uint pfGroupsPerObject = {GROUPS_PER_OBJECT}u;
+struct PFTessPayload {{
+    uint4 point[{CONTROL_ROWS}];
+    PFRegisters constants;
+    PFPattern pattern;
+    uint patchID, stride, first, instances;
+}};
+static_assert(sizeof(PFTessPayload) == {PAYLOAD_BYTES}, "tessellation payload ABI");
+"#
+    )
+    .unwrap();
+}
+
+fn body(s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
+    s.push_str("PFRegisters result = {};\n");
+    emit::body(s, ir, plan, "return result;")?;
+    s.push_str("}\n");
+    Ok(())
+}
+
+impl Interface {
+    pub(super) fn object(
+        &self,
+        ir: &Shader,
+        plan: &Plan,
+        pc: &Shader,
+        pc_plan: &Plan,
+    ) -> Result<(String, StageInfo)> {
+        let Phase::Hull(h) = self.phase else {
+            return Err(invalid("expected hull function"));
+        };
+        let mut s = emit::preamble();
+        payload(&mut s);
+        s.push_str(geometry::VERTEX_FETCH_MSL);
+        s.push_str(include_str!("draw.metal"));
+        let stride = signature::rows(&self.output);
+        let patch_rows = signature::rows(&self.patch);
+        for (name, n) in [
+            ("Inputs", self.inputs),
+            ("Outputs", h.outputs),
+            ("Stride", stride),
+            ("InputRows", signature::rows(&self.input)),
+            ("OutputRows", (stride * h.outputs).max(1)),
+            ("PatchRows", patch_rows),
+        ] {
+            writeln!(s, "constant constexpr uint pf{name} = {n}u;").unwrap();
+        }
+        s.push_str("inline PFRegisters pf_hull(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
+        body(&mut s, ir, plan)?;
+        s.push_str("inline PFRegisters pf_patch(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
+        body(&mut s, pc, pc_plan)?;
+        s.push_str("inline PFPattern pf_factors(thread const PFRegisters& c) {\n  float factors[6] = {};\n");
+        for f in &self.patch {
+            if let Some(n) = signature::factor(f) {
+                writeln!(
+                    s,
+                    "  factors[{n}] = as_type<float>(c.row[{}][{}]);",
+                    f.register, f.column
+                )
+                .unwrap();
+            }
+        }
+        writeln!(
+            s,
+            "  return pf_pattern({}u, {}u, {}u, as_type<float>({}u), factors);\n}}",
+            self.domain,
+            h.partition,
+            h.topology,
+            h.limit.to_bits()
+        )
+        .unwrap();
+        s.push_str(
+            &include_str!("object.metal")
+                .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_VERTEX_ENTRY", VERTEX_ENTRY)
+                .replace("PF_OBJECT_ENTRY", OBJECT_ENTRY),
+        );
+        Ok((
+            s,
+            StageInfo::Hull {
+                max_patches_per_object_threadgroup: 1,
+                max_object_threads_per_patch: self.inputs.max(h.outputs),
+                patch_constants_size: patch_rows * 16,
+                patch_constant_function: pc.entry.clone(),
+                static_payload_size: 0,
+                payload_size_per_patch: PAYLOAD_BYTES,
+                input_control_point_count: self.inputs,
+                output_control_point_count: h.outputs,
+                output_control_point_size: stride * 16,
+                tessellator_domain: self.domain,
+                tessellator_partitioning: h.partition,
+                tessellator_output_primitive: h.topology,
+                tessellation_type_half: false,
+                max_tessellation_factor: h.limit,
+            },
+        ))
+    }
+
+    pub(super) fn mesh(&self, ir: &Shader, plan: &Plan) -> Result<(String, StageInfo)> {
+        let mut s = emit::preamble();
+        payload(&mut s);
+        s.push_str(r#"
+inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
+    [[maybe_unused]] uint patchID = payload.patchID;
+    [[maybe_unused]] float3 location = float3(uv.x, uv.y, 65536u - uv.x - uv.y) * (1.0f / 65536.0f);
+"#);
+        body(&mut s, ir, plan)?;
+        s.push_str(&r#"
+extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
+    return pf_domain(root, pf_resources, pf_samplers, payload, uv);
+}
+"#.replace("PF_DOMAIN", DOMAIN_ENTRY));
+        // A preceding domain function may omit position when GS supplies
+        // it. Only create raster entries when the output can be rasterized.
+        if self.output.iter().any(|f| f.kind == 3) {
+            self.raster(&mut s, 1, "point")?;
+            if self.domain == 1 {
+                self.raster(&mut s, 2, "line")?;
+            } else {
+                self.raster(&mut s, 3, "triangle")?;
+            }
+        }
+        Ok((
+            s,
+            StageInfo::Domain {
+                tessellator_domain: self.domain,
+                max_input_prims_per_mesh_threadgroup: PRIMITIVES_PER_GROUP,
+                input_control_point_count: self.inputs,
+                input_control_point_size: signature::rows(&self.input) * 16,
+                patch_constants_size: signature::rows(&self.patch) * 16,
+                tessellation_type_half: false,
+            },
+        ))
+    }
+
+    fn raster(&self, s: &mut String, width: u32, topology: &str) -> Result<()> {
+        let vertex = format!("PFTessVertex{width}");
+        writeln!(s, "struct {vertex} {{").unwrap();
+        // All generated primitives inherit the input patch ID. Use the same
+        // Metal primitive attribute as explicit geometry shader outputs.
+        let mut unpack = String::new();
+        let mut primitive = String::from("  uint patchID [[primitive_id]];\n");
+        let mut leading = String::from("route.patchID = payload.patchID;\n");
+        for f in &self.output {
+            let (component, ty) = match f.component {
+                4 => (Component::Int, "int"),
+                5 => (Component::Uint, "uint"),
+                _ => (Component::Float, "float"),
+            };
+            let field = Field {
+                id: f.id,
+                row: f.row,
+                name: f.name.clone(),
+                index: f.index,
+                semantic: match f.kind {
+                    3 => Semantic::Position,
+                    4 => Semantic::Layer,
+                    5 => Semantic::Viewport,
+                    _ => Semantic::Varying,
+                },
+                component,
+                width: f.width,
+                interpolation: "",
+                register: f.register,
+                mask: ((1 << f.width) - 1) << f.column,
+            };
+            if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+                primitive.push_str(&field.declaration(false)?);
+                writeln!(
+                    leading,
+                    "route.{} = result.row[{}][{}];",
+                    field.member(),
+                    f.register,
+                    f.column
+                )
+                .unwrap();
+                continue;
+            }
+            s.push_str(&field.declaration(false)?);
+            for col in 0..f.width {
+                let suffix = if f.width == 1 {
+                    String::new()
+                } else {
+                    format!("[{col}]")
+                };
+                writeln!(
+                    unpack,
+                    "v.{}{suffix} = as_type<{ty}>(result.row[{}][{}]);",
+                    field.member(),
+                    f.register,
+                    f.column + col
+                )
+                .unwrap();
+            }
+        }
+        if width == 1 {
+            s.push_str("  float size [[point_size]];\n");
+            unpack.push_str("v.size = 1.0f;\n");
+        }
+        s.push_str("};\n");
+        // D3D takes both routing indices from the leading vertex. The
+        // tessellator preserves it when changing triangle winding.
+        let route = format!("PFTessRoute{width}");
+        writeln!(s, "struct {route} {{\n{primitive}}};").unwrap();
+        writeln!(
+            unpack,
+            "if (i == 0) {{ {route} route;\n{leading}output.set_primitive(lane, route); }}"
+        )
+        .unwrap();
+        s.push_str(
+            &include_str!("mesh.metal")
+                .replace("PF_ENTRY", mesh_entry(width)?)
+                .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_VERTEX", &vertex)
+                .replace("PF_ROUTE", &route)
+                .replace("PF_WIDTH", &format!("{width}u"))
+                .replace("PF_TOPOLOGY", topology)
+                .replace("PF_UNPACK", &unpack),
+        );
+        Ok(())
+    }
+}

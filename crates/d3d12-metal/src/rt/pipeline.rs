@@ -5,38 +5,26 @@
 //! * A `COLLECTION` state object holds parsed libraries, hit groups, root signatures, exports,
 //!   and subobject associations so it can be referenced via `EXISTING_COLLECTION` or grown via
 //!   `AddToStateObject`.
-//! * A `RAYTRACING_PIPELINE` state object compiles its DXIL exports and hit groups into Metal
-//!   visible functions, synthesizes `RaygenIndirection` + the triangle/procedural intersection
-//!   wrappers, statically links them into a single `MTLComputePipelineState`, builds the resident
-//!   `MTLVisibleFunctionTable` and `MTLIntersectionFunctionTable`, and populates the 32-byte
-//!   `IRShaderIdentifier` map for every shader and hit-group export.
+//! * An executable state links all selected exports into a Metal compute pipeline.
+//!   The reference producer uses resident function tables. Native DXIL builds a
+//!   single traversal kernel. Each producer owns its opaque 32-byte identifiers.
 #![allow(non_snake_case)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use dxil_metal::compiler::{
-    compile_combined_hit_group, compile_uncached, synthesize_indirect_intersection,
-    synthesize_indirect_ray_dispatch, CompileOptions, CompileRequest, CompiledShader,
-    RayTracingConfig,
-};
+use dxil_metal::compiler::RayTracingConfig;
 use dxil_metal::dxbc::{self, Container, ProgramKind};
-use dxil_metal::hash::{hash128, KeyHasher};
+pub use dxil_metal::pso_manifest::ray::{HitGroupDesc, PipelineConfig, ShaderConfig};
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::runtime::{
-    INDIRECT_PROCEDURAL_INTERSECTION_FUNCTION_NAME, INDIRECT_TRIANGLE_INTERSECTION_FUNCTION_NAME,
-};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 
-use crate::metal::binding::static_sampler_table;
-use crate::metal::pipeline::{
-    function_descriptor, library, pso_cache, shader_function_descriptor, MtlComputePipeline,
-    MtlLibrary,
-};
+use crate::metal::pipeline::{pso_cache, MtlComputePipeline, MtlLibrary};
+use crate::metal::pso_manifest;
+use super::{link::Link, recipe::RayCapture};
 
 // ---------------------------------------------------------------------------
 // D3D12 state-object constants & x64 struct layouts
@@ -76,7 +64,7 @@ pub const PIPELINE_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 pub const SHADER_IDENTIFIER_SIZE: usize = 32;
 
 /// `kIRRayDispatchIndirectionKernelName`.
-pub const RAY_DISPATCH_INDIRECTION_KERNEL_NAME: &str = "RaygenIndirection";
+pub use dxil_metal::ray::RAY_DISPATCH_INDIRECTION_KERNEL_NAME;
 /// `kIRRayDispatchArgumentsBindPoint`.
 pub const RAY_DISPATCH_ARGUMENTS_BIND_POINT: usize = 3;
 
@@ -159,22 +147,6 @@ pub struct RawHitGroupDesc {
     pub AnyHitShaderImport: *const u16,
     pub ClosestHitShaderImport: *const u16,
     pub IntersectionShaderImport: *const u16,
-}
-
-/// `D3D12_RAYTRACING_SHADER_CONFIG` (8 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ShaderConfig {
-    pub MaxPayloadSizeInBytes: u32,
-    pub MaxAttributeSizeInBytes: u32,
-}
-
-/// `D3D12_RAYTRACING_PIPELINE_CONFIG1` (8 bytes; `CONFIG` has only the first `u32`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PipelineConfig {
-    pub MaxTraceRecursionDepth: u32,
-    pub Flags: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -291,18 +263,8 @@ pub struct DxilLibraryDesc {
     pub exports: Vec<ExportSpec>,
 }
 
-/// One `D3D12_HIT_GROUP_DESC`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HitGroupDesc {
-    pub export: String,
-    pub hit_group_type: u32,
-    pub any_hit: Option<String>,
-    pub closest_hit: Option<String>,
-    pub intersection: Option<String>,
-}
-
 /// A resolved shader export from a DXIL library.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderExport {
     /// Exported name in the state object.
     pub export_name: String,
@@ -319,9 +281,9 @@ pub struct StateObjectDesc {
     pub ty: u32,
     pub flags: u32,
     pub node_mask: u32,
-    /// Resolved shader exports in insertion order (`export_name` -> `ShaderExport`).
+    /// Resolved shader exports in name order (`export_name` -> `ShaderExport`).
     pub exports: BTreeMap<String, ShaderExport>,
-    /// Resolved hit groups in insertion order (`export` -> `HitGroupDesc`).
+    /// Resolved hit groups in name order (`export` -> `HitGroupDesc`).
     pub hit_groups: BTreeMap<String, HitGroupDesc>,
     /// Global root signature (`D3D12_GLOBAL_ROOT_SIGNATURE`).
     pub global_rs: Option<Arc<RootSignature>>,
@@ -334,15 +296,18 @@ pub struct StateObjectDesc {
     pub pipeline_config: Option<PipelineConfig>,
 }
 
-unsafe fn read_wstr_opt(p: *const u16) -> Option<String> {
+unsafe fn read_wstr_opt(p: *const u16) -> Result<Option<String>, String> {
     if p.is_null() {
-        return None;
+        return Ok(None);
     }
-    let mut n = 0usize;
-    while *p.add(n) != 0 {
-        n += 1;
+    let mut words = Vec::new();
+    loop {
+        let w = p.add(words.len()).read_unaligned();
+        if w == 0 {
+            return String::from_utf16(&words).map(Some).map_err(|_| "invalid UTF-16 DXR name".into());
+        }
+        words.push(w);
     }
-    Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)))
 }
 
 unsafe fn read_exports(num: u32, p: *const RawExportDesc) -> Result<Vec<ExportSpec>, String> {
@@ -354,12 +319,32 @@ unsafe fn read_exports(num: u32, p: *const RawExportDesc) -> Result<Vec<ExportSp
     }
     let mut out = Vec::with_capacity(num as usize);
     for i in 0..num as usize {
-        let e = &*p.add(i);
-        let name = read_wstr_opt(e.Name).ok_or_else(|| format!("export {i} has null Name"))?;
-        let export_to_rename = read_wstr_opt(e.ExportToRename);
+        let e = p.add(i).read_unaligned();
+        let name = read_wstr_opt(e.Name)?.ok_or_else(|| format!("export {i} has null Name"))?;
+        let export_to_rename = read_wstr_opt(e.ExportToRename)?;
         out.push(ExportSpec { name, export_to_rename, flags: e.Flags });
     }
     Ok(out)
+}
+
+pub(super) fn assign_root(
+    slot: &mut Option<Arc<RootSignature>>,
+    root: &Arc<RootSignature>,
+    scope: &str,
+) -> Result<(), String> {
+    if slot.as_ref().is_some_and(|prev| prev.hash() != root.hash()) {
+        return Err(format!("conflicting DXR {scope} root signatures"));
+    }
+    *slot = Some(root.clone());
+    Ok(())
+}
+
+fn assign_config<T: Copy + PartialEq>(slot: &mut Option<T>, value: T, kind: &str) -> Result<(), String> {
+    if slot.is_some_and(|old| old != value) {
+        return Err(format!("conflicting DXR {kind} configurations"));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 impl StateObjectDesc {
@@ -379,7 +364,7 @@ impl StateObjectDesc {
         if raw.is_null() {
             return Err("null D3D12_STATE_OBJECT_DESC".into());
         }
-        let d = &*raw;
+        let d = raw.read_unaligned();
         if !matches!(
             d.Type,
             STATE_OBJECT_TYPE_COLLECTION | STATE_OBJECT_TYPE_RAYTRACING_PIPELINE | STATE_OBJECT_TYPE_EXECUTABLE
@@ -399,65 +384,62 @@ impl StateObjectDesc {
             None => StateObjectDesc { ty: d.Type, node_mask: 1, ..Default::default() },
         };
 
-        let subobjects = if d.NumSubobjects == 0 {
-            &[][..]
-        } else {
-            std::slice::from_raw_parts(d.pSubobjects, d.NumSubobjects as usize)
-        };
+        // Guest pointers need not be naturally aligned. Keep the original
+        // addresses only until associations are resolved, never in a recipe.
+        let subobjects = || (0..d.NumSubobjects as usize).map(|idx| {
+            let ptr = d.pSubobjects.add(idx);
+            (idx, ptr as usize, ptr.read_unaligned())
+        });
 
         // Map subobject address -> parsed local/global root signature or config for
         // `D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION`.
         enum AssocTarget {
             LocalRs(Arc<RootSignature>),
-            GlobalRs(Arc<RootSignature>),
-            ShaderConfig(ShaderConfig),
-            PipelineConfig(PipelineConfig),
+            Uniform,
             Other,
         }
         let mut by_addr: HashMap<usize, AssocTarget> = HashMap::new();
-        let mut local_rs_seen: Vec<Arc<RootSignature>> = Vec::new();
-        let mut explicit_local_assoc = false;
+        let mut unassociated = BTreeMap::new();
 
         // Pass 1: parse all subobjects except export associations.
-        for (idx, sub) in subobjects.iter().enumerate() {
-            let sub_addr = sub as *const RawStateSubobject as usize;
+        for (idx, sub_addr, sub) in subobjects() {
             if sub.pDesc.is_null() {
                 return Err(format!("subobject {idx} (type {}) has null pDesc", sub.Type));
             }
             match sub.Type {
                 subobject_type::STATE_OBJECT_CONFIG => {
-                    let flags = *(sub.pDesc as *const u32);
+                    let flags = sub.pDesc.cast::<u32>().read_unaligned();
                     out.flags |= flags;
                     by_addr.insert(sub_addr, AssocTarget::Other);
                 }
                 subobject_type::NODE_MASK => {
-                    out.node_mask = *(sub.pDesc as *const u32);
+                    out.node_mask = sub.pDesc.cast::<u32>().read_unaligned();
                     by_addr.insert(sub_addr, AssocTarget::Other);
                 }
                 subobject_type::GLOBAL_ROOT_SIGNATURE => {
-                    let ptr = *(sub.pDesc as *const *mut c_void);
+                    let ptr = sub.pDesc.cast::<*mut c_void>().read_unaligned();
                     if !ptr.is_null() {
                         let rs = resolve_rs(ptr)
                             .ok_or_else(|| format!("subobject {idx}: invalid global root signature {ptr:?}"))?;
-                        out.global_rs = Some(rs.clone());
-                        by_addr.insert(sub_addr, AssocTarget::GlobalRs(rs));
+                        assign_root(&mut out.global_rs, &rs, "global")?;
+                        by_addr.insert(sub_addr, AssocTarget::Uniform);
                     } else {
                         by_addr.insert(sub_addr, AssocTarget::Other);
                     }
                 }
                 subobject_type::LOCAL_ROOT_SIGNATURE => {
-                    let ptr = *(sub.pDesc as *const *mut c_void);
+                    let ptr = sub.pDesc.cast::<*mut c_void>().read_unaligned();
                     if !ptr.is_null() {
                         let rs = resolve_rs(ptr)
                             .ok_or_else(|| format!("subobject {idx}: invalid local root signature {ptr:?}"))?;
-                        local_rs_seen.push(rs.clone());
+                        unassociated.insert(sub_addr, rs.clone());
                         by_addr.insert(sub_addr, AssocTarget::LocalRs(rs));
                     } else {
                         by_addr.insert(sub_addr, AssocTarget::Other);
                     }
                 }
                 subobject_type::DXIL_LIBRARY => {
-                    let lib = &*(sub.pDesc as *const RawDxilLibraryDesc);
+                    let lib = sub.pDesc.cast::<RawDxilLibraryDesc>().read_unaligned();
                     if lib.pShaderBytecode.is_null() || lib.BytecodeLength == 0 {
                         return Err(format!("subobject {idx}: empty DXIL_LIBRARY bytecode"));
                     }
@@ -468,7 +450,7 @@ impl StateObjectDesc {
                     by_addr.insert(sub_addr, AssocTarget::Other);
                 }
                 subobject_type::EXISTING_COLLECTION => {
-                    let ec = &*(sub.pDesc as *const RawExistingCollectionDesc);
+                    let ec = sub.pDesc.cast::<RawExistingCollectionDesc>().read_unaligned();
                     let col = resolve_collection(ec.pExistingCollection).ok_or_else(|| {
                         format!("subobject {idx}: invalid existing collection {:?}", ec.pExistingCollection)
                     })?;
@@ -477,8 +459,8 @@ impl StateObjectDesc {
                     by_addr.insert(sub_addr, AssocTarget::Other);
                 }
                 subobject_type::HIT_GROUP => {
-                    let hg = &*(sub.pDesc as *const RawHitGroupDesc);
-                    let export = read_wstr_opt(hg.HitGroupExport)
+                    let hg = sub.pDesc.cast::<RawHitGroupDesc>().read_unaligned();
+                    let export = read_wstr_opt(hg.HitGroupExport)?
                         .ok_or_else(|| format!("subobject {idx}: HIT_GROUP has null HitGroupExport"))?;
                     if hg.Type != HIT_GROUP_TYPE_TRIANGLES && hg.Type != HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE {
                         return Err(format!("subobject {idx}: invalid hit group type {}", hg.Type));
@@ -486,101 +468,84 @@ impl StateObjectDesc {
                     let desc = HitGroupDesc {
                         export: export.clone(),
                         hit_group_type: hg.Type,
-                        any_hit: read_wstr_opt(hg.AnyHitShaderImport),
-                        closest_hit: read_wstr_opt(hg.ClosestHitShaderImport),
-                        intersection: read_wstr_opt(hg.IntersectionShaderImport),
+                        any_hit: read_wstr_opt(hg.AnyHitShaderImport)?,
+                        closest_hit: read_wstr_opt(hg.ClosestHitShaderImport)?,
+                        intersection: read_wstr_opt(hg.IntersectionShaderImport)?,
                     };
-                    out.hit_groups.insert(export, desc);
+                    out.insert_group(desc)?;
                     by_addr.insert(sub_addr, AssocTarget::Other);
                 }
                 subobject_type::RAYTRACING_SHADER_CONFIG => {
-                    let cfg = *(sub.pDesc as *const ShaderConfig);
-                    out.merge_shader_config(cfg);
-                    by_addr.insert(sub_addr, AssocTarget::ShaderConfig(cfg));
+                    let cfg = sub.pDesc.cast::<ShaderConfig>().read_unaligned();
+                    assign_config(&mut out.shader_config, cfg, "shader")?;
+                    by_addr.insert(sub_addr, AssocTarget::Uniform);
                 }
                 subobject_type::RAYTRACING_PIPELINE_CONFIG => {
-                    let depth = *(sub.pDesc as *const u32);
+                    let depth = sub.pDesc.cast::<u32>().read_unaligned();
                     let cfg = PipelineConfig {
                         MaxTraceRecursionDepth: depth,
-                        Flags: out.pipeline_config.map_or(0, |c| c.Flags),
+                        Flags: 0,
                     };
-                    out.merge_pipeline_config(cfg);
-                    by_addr.insert(sub_addr, AssocTarget::PipelineConfig(cfg));
+                    assign_config(&mut out.pipeline_config, cfg, "pipeline")?;
+                    by_addr.insert(sub_addr, AssocTarget::Uniform);
                 }
                 subobject_type::RAYTRACING_PIPELINE_CONFIG1 => {
-                    let cfg = *(sub.pDesc as *const PipelineConfig);
-                    out.merge_pipeline_config(cfg);
-                    by_addr.insert(sub_addr, AssocTarget::PipelineConfig(cfg));
+                    let cfg = sub.pDesc.cast::<PipelineConfig>().read_unaligned();
+                    assign_config(&mut out.pipeline_config, cfg, "pipeline")?;
+                    by_addr.insert(sub_addr, AssocTarget::Uniform);
                 }
                 subobject_type::SUBOBJECT_TO_EXPORTS_ASSOCIATION
                 | subobject_type::DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION => {
                     // Handled in Pass 2 so forward references within `pSubobjects` work.
                 }
                 other => {
-                    log::warn!(target: "d3d", "CreateStateObject: ignoring subobject type {other} at index {idx}");
-                    by_addr.insert(sub_addr, AssocTarget::Other);
+                    return Err(format!("unsupported DXR subobject type {other} at index {idx}"));
                 }
             }
         }
 
         // Pass 2: resolve `SUBOBJECT_TO_EXPORTS_ASSOCIATION`.
-        for (idx, sub) in subobjects.iter().enumerate() {
+        for (idx, _, sub) in subobjects() {
             match sub.Type {
                 subobject_type::SUBOBJECT_TO_EXPORTS_ASSOCIATION => {
-                    let assoc = &*(sub.pDesc as *const RawSubobjectToExportsAssociation);
+                    let assoc = sub.pDesc.cast::<RawSubobjectToExportsAssociation>().read_unaligned();
                     let target_addr = assoc.pSubobjectToAssociate as usize;
-                    let Some(target) = by_addr.get(&target_addr) else {
-                        log::warn!(
-                            target: "d3d",
-                            "CreateStateObject: subobject {idx} association points to unknown subobject {:?}",
-                            assoc.pSubobjectToAssociate
-                        );
-                        continue;
-                    };
-                    let mut names = Vec::with_capacity(assoc.NumExports as usize);
-                    if assoc.NumExports > 0 && !assoc.pExports.is_null() {
-                        for i in 0..assoc.NumExports as usize {
-                            if let Some(s) = read_wstr_opt(*assoc.pExports.add(i)) {
-                                names.push(s);
-                            }
-                        }
+                    let target = by_addr.get(&target_addr)
+                        .ok_or_else(|| format!("subobject {idx} association has no target in this state"))?;
+                    if assoc.NumExports > 0 && assoc.pExports.is_null() {
+                        return Err(format!("subobject {idx}: missing association exports"));
                     }
                     match target {
                         AssocTarget::LocalRs(rs) => {
-                            explicit_local_assoc = true;
-                            if names.is_empty() {
-                                out.default_local_rs = Some(rs.clone());
-                            } else {
-                                for n in names {
-                                    out.export_local_rs.insert(n, rs.clone());
-                                }
+                            unassociated.remove(&target_addr);
+                            if assoc.NumExports == 0 {
+                                assign_root(&mut out.default_local_rs, rs, "default local")?;
+                            }
+                            for i in 0..assoc.NumExports as usize {
+                                let n = read_wstr_opt(assoc.pExports.add(i).read_unaligned())?
+                                    .ok_or_else(|| format!("subobject {idx}: null association export {i}"))?;
+                                out.associate_local(&n, rs)?;
                             }
                         }
-                        AssocTarget::GlobalRs(rs) => {
-                            out.global_rs = Some(rs.clone());
-                        }
-                        AssocTarget::ShaderConfig(cfg) => out.merge_shader_config(*cfg),
-                        AssocTarget::PipelineConfig(cfg) => out.merge_pipeline_config(*cfg),
-                        AssocTarget::Other => {}
+                        // Only a single global signature and matching configs
+                        // are supported. Pass 1 already installed those values.
+                        AssocTarget::Uniform => {}
+                        AssocTarget::Other => return Err(format!("subobject {idx}: unsupported association target")),
                     }
                 }
                 subobject_type::DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION => {
-                    let assoc = &*(sub.pDesc as *const RawDxilSubobjectToExportsAssociation);
-                    let sub_name = read_wstr_opt(assoc.SubobjectToAssociate).unwrap_or_default();
-                    log::debug!(
-                        target: "d3d",
-                        "CreateStateObject: DXIL subobject association '{sub_name}' ({} exports)",
-                        assoc.NumExports
-                    );
+                    let assoc = sub.pDesc.cast::<RawDxilSubobjectToExportsAssociation>().read_unaligned();
+                    let name = read_wstr_opt(assoc.SubobjectToAssociate)?.unwrap_or_default();
+                    return Err(format!("unsupported DXR association to DXIL-defined subobject '{name}'"));
                 }
                 _ => {}
             }
         }
 
-        // If a single `LOCAL_ROOT_SIGNATURE` subobject was provided with no explicit
-        // `SUBOBJECT_TO_EXPORTS_ASSOCIATION`, treat it as the default local root signature.
-        if !explicit_local_assoc && out.default_local_rs.is_none() && local_rs_seen.len() == 1 {
-            out.default_local_rs = local_rs_seen.into_iter().next();
+        // An unassociated local root is a default even when other local
+        // roots have explicit associations. Different defaults conflict.
+        for rs in unassociated.values() {
+            assign_root(&mut out.default_local_rs, rs, "default local")?;
         }
 
         Ok(out)
@@ -598,129 +563,138 @@ impl StateObjectDesc {
         cur.Flags |= cfg.Flags;
     }
 
+    fn associate_local(&mut self, name: &str, rs: &Arc<RootSignature>) -> Result<(), String> {
+        let prev = self.export_local_rs.entry(name.into()).or_insert_with(|| rs.clone());
+        if prev.hash() != rs.hash() {
+            return Err(format!("conflicting DXR local roots for '{name}'"));
+        }
+        Ok(())
+    }
+
+    fn insert_export(&mut self, export: ShaderExport) -> Result<(), String> {
+        let name = &export.export_name;
+        if self.hit_groups.contains_key(name) || self.exports.get(name).is_some_and(|e| e != &export) {
+            return Err(format!("conflicting DXR export '{name}'"));
+        }
+        self.exports.insert(name.clone(), export);
+        Ok(())
+    }
+
+    fn insert_group(&mut self, group: HitGroupDesc) -> Result<(), String> {
+        let name = &group.export;
+        if self.exports.contains_key(name) || self.hit_groups.get(name).is_some_and(|g| g != &group) {
+            return Err(format!("conflicting DXR hit group '{name}'"));
+        }
+        self.hit_groups.insert(name.clone(), group);
+        Ok(())
+    }
+
     /// Add exports from a DXIL library subobject.
     pub fn add_dxil_library(&mut self, lib: &DxilLibraryDesc) -> Result<(), String> {
         let container = Container::parse(&lib.dxil).map_err(|e| format!("DXIL library: {e}"))?;
-        let funcs = container.library_functions();
+        // Resolve any embedded default only after collecting explicit roots
+        // from all subobjects and imported collections, in either input order.
+        let (funcs, _) = library_entries(&container)?;
 
-        // If the DXIL library embeds a global root signature (`RTS0`) and none has been set yet,
-        // pick it up as a fallback.
-        if self.global_rs.is_none() && container.part(dxbc::FOURCC_RTS0).is_some() {
-            if let Ok(p) = dxil_metal::ShaderPipeline::global() {
-                if let Ok(rs) = p.root_signature(&lib.dxil) {
-                    self.global_rs = Some(rs);
-                }
-            }
-        }
-
+        let export = |name: &str, target: &str, kind| ShaderExport {
+            export_name: name.to_string(),
+            target_name: target.to_string(),
+            kind,
+            dxil: lib.dxil.clone(),
+        };
         if lib.exports.is_empty() {
             for f in &funcs {
                 if is_rt_kind(f.kind) {
-                    self.exports.insert(
-                        f.unmangled_name.clone(),
-                        ShaderExport {
-                            export_name: f.unmangled_name.clone(),
-                            target_name: f.unmangled_name.clone(),
-                            kind: f.kind,
-                            dxil: lib.dxil.clone(),
-                        },
-                    );
+                    self.insert_export(export(&f.unmangled_name, &f.unmangled_name, f.kind))?;
                 }
             }
         } else {
             for exp in &lib.exports {
-                let target = exp.export_to_rename.as_deref().unwrap_or(&exp.name);
-                // Match against RDAT unmangled or mangled function name.
-                if let Some(f) = funcs.iter().find(|f| f.unmangled_name == target || f.name == target) {
-                    if is_rt_kind(f.kind) {
-                        self.exports.insert(
-                            exp.name.clone(),
-                            ShaderExport {
-                                export_name: exp.name.clone(),
-                                target_name: f.unmangled_name.clone(),
-                                kind: f.kind,
-                                dxil: lib.dxil.clone(),
-                            },
-                        );
-                    }
-                } else if funcs.is_empty() {
-                    // Fallback if a container lacks RDAT: assume export exists and let MSC resolve.
-                    self.exports.insert(
-                        exp.name.clone(),
-                        ShaderExport {
-                            export_name: exp.name.clone(),
-                            target_name: target.to_string(),
-                            kind: ProgramKind::RayGeneration,
-                            dxil: lib.dxil.clone(),
-                        },
-                    );
-                } else {
-                    // Export may name a hit group or subobject defined inside the library; ignore if
-                    // not a function export unless no functions matched at all.
-                    log::debug!(
-                        target: "d3d",
-                        "DXIL_LIBRARY: export '{}' (target '{target}') not in RDAT function table",
-                        exp.name
-                    );
+                if exp.flags != 0 {
+                    return Err(format!("unsupported DXR flags {} on export '{}'", exp.flags, exp.name));
                 }
+                let target = exp.export_to_rename.as_deref().unwrap_or(&exp.name);
+                let f = funcs.iter().find(|f| f.unmangled_name == target || f.name == target)
+                    .ok_or_else(|| format!("DXR library has no RDAT export '{target}'"))?;
+                if !is_rt_kind(f.kind) {
+                    return Err(format!("unsupported DXR export '{target}' of kind {:?}", f.kind));
+                }
+                self.insert_export(export(&exp.name, &f.unmangled_name, f.kind))?;
             }
         }
         Ok(())
     }
 
-    /// Merge an existing `COLLECTION` state object into this description.
+    /// Merge a `COLLECTION`. Its default local root belongs only to its
+    /// own exports. Do not apply it to unrelated libraries in the parent.
     pub fn merge_collection(&mut self, col: &StateObjectDesc, exports: &[ExportSpec]) -> Result<(), String> {
         if exports.is_empty() {
-            for (k, v) in &col.exports {
-                self.exports.insert(k.clone(), v.clone());
+            // Group associations already cover their components. Turning the
+            // collection default into an explicit association on a component
+            // could conflict with its group's local root.
+            let grouped: std::collections::HashSet<_> = col.hit_groups.values()
+                .flat_map(|g| [&g.closest_hit, &g.any_hit, &g.intersection])
+                .filter_map(|n| n.as_deref())
+                .collect();
+            for (name, shader) in &col.exports {
+                self.insert_export(shader.clone())?;
+                if !grouped.contains(name.as_str()) {
+                    if let Some(rs) = col.local_rs_for_export(name) {
+                        self.associate_local(name, rs)?;
+                    }
+                }
             }
-            for (k, v) in &col.hit_groups {
-                self.hit_groups.insert(k.clone(), v.clone());
+            for group in col.hit_groups.values() {
+                self.insert_group(group.clone())?;
+                if let Some(rs) = col.local_rs_for_hit_group(group) {
+                    self.associate_local(&group.export, rs)?;
+                }
             }
-            for (k, v) in &col.export_local_rs {
-                self.export_local_rs.entry(k.clone()).or_insert_with(|| v.clone());
+            // Collections can also associate imports resolved by the parent.
+            for (name, rs) in &col.export_local_rs {
+                self.associate_local(name, rs)?;
             }
         } else {
             for exp in exports {
+                if exp.flags != 0 {
+                    return Err(format!("unsupported DXR flags {} on export '{}'", exp.flags, exp.name));
+                }
                 let src_name = exp.export_to_rename.as_deref().unwrap_or(&exp.name);
                 if let Some(se) = col.exports.get(src_name) {
                     let mut cloned = se.clone();
                     cloned.export_name = exp.name.clone();
-                    self.exports.insert(exp.name.clone(), cloned);
-                    if let Some(lrs) = col.local_rs_for_export(src_name) {
-                        self.export_local_rs.insert(exp.name.clone(), lrs.clone());
+                    self.insert_export(cloned)?;
+                    if let Some(rs) = col.local_rs_for_export(src_name) {
+                        self.associate_local(&exp.name, rs)?;
                     }
                 } else if let Some(hg) = col.hit_groups.get(src_name) {
                     let mut cloned = hg.clone();
                     cloned.export = exp.name.clone();
-                    for imp in [cloned.closest_hit.as_deref(), cloned.any_hit.as_deref(), cloned.intersection.as_deref()]
-                        .into_iter()
-                        .flatten()
-                    {
+                    for imp in [&hg.closest_hit, &hg.any_hit, &hg.intersection].into_iter().flatten() {
                         if let Some(se) = col.exports.get(imp) {
-                            self.exports.entry(imp.to_string()).or_insert_with(|| se.clone());
+                            self.insert_export(se.clone())?;
+                        }
+                        if let Some(rs) = col.export_local_rs.get(imp) {
+                            self.associate_local(imp, rs)?;
                         }
                     }
-                    self.hit_groups.insert(exp.name.clone(), cloned);
-                    if let Some(lrs) = col.local_rs_for_export(src_name) {
-                        self.export_local_rs.insert(exp.name.clone(), lrs.clone());
+                    self.insert_group(cloned)?;
+                    if let Some(rs) = col.local_rs_for_hit_group(hg) {
+                        self.associate_local(&exp.name, rs)?;
                     }
                 } else {
                     return Err(format!("existing collection has no export '{src_name}'"));
                 }
             }
         }
-        if self.global_rs.is_none() {
-            self.global_rs = col.global_rs.clone();
-        }
-        if self.default_local_rs.is_none() {
-            self.default_local_rs = col.default_local_rs.clone();
+        if let Some(rs) = &col.global_rs {
+            assign_root(&mut self.global_rs, rs, "global")?;
         }
         if let Some(sc) = col.shader_config {
-            self.merge_shader_config(sc);
+            assign_config(&mut self.shader_config, sc, "shader")?;
         }
         if let Some(pc) = col.pipeline_config {
-            self.merge_pipeline_config(pc);
+            assign_config(&mut self.pipeline_config, pc, "pipeline")?;
         }
         Ok(())
     }
@@ -776,6 +750,28 @@ impl StateObjectDesc {
     }
 }
 
+pub(super) fn library_entries<'a>(
+    container: &Container<'a>,
+) -> Result<(Vec<dxbc::LibraryFunction>, Option<&'a [u8]>), String> {
+    if container.program().is_none_or(|p| p.kind != ProgramKind::Library) {
+        return Err("DXR state requires a DXIL library".into());
+    }
+    let embedded = container.library_global_root_signature().map_err(|e| e.to_string())?;
+    let funcs = container.library_functions();
+    if funcs.is_empty() {
+        return Err("DXR library has no readable RDAT function table".into());
+    }
+    // MSC is addressed by the original unmangled name. Refuse ambiguous
+    // overloads even when the D3D export was selected by its mangled name.
+    let mut names = std::collections::HashSet::new();
+    for f in funcs.iter().filter(|f| is_rt_kind(f.kind)) {
+        if !names.insert(&f.unmangled_name) {
+            return Err(format!("ambiguous DXR library entry '{}'", f.unmangled_name));
+        }
+    }
+    Ok((funcs, embedded))
+}
+
 fn is_rt_kind(k: ProgramKind) -> bool {
     matches!(
         k,
@@ -797,13 +793,22 @@ pub type MtlIntersectionFunctionTable = ProtocolObject<dyn MTLIntersectionFuncti
 
 /// Compiled Metal 4 resources for an executable `RAYTRACING_PIPELINE` state object.
 pub struct RaytracingPipeline {
-    /// Linked compute pipeline with `RaygenIndirection` as the entry kernel and all visible +
-    /// intersection wrapper functions statically linked.
+    /// Portable state-object identity and the exact specialized link used by the device cache.
+    pub recipe_key: u128,
+    pub cache_key: u128,
+    /// The producer of every linked function, including the generated helpers.
+    pub producer: &'static str,
+    /// Exact namespace used to resolve the whole link.
+    pub compiler_fingerprint: String,
+    /// Tier-1 dependencies in link order, or one whole-state native library.
+    pub shader_keys: Vec<u128>,
+    /// Linked dispatch kernel.
     pub pso: Retained<MtlComputePipeline>,
     /// Resident visible function table (index 0 = null, 1..=N = compiled visible functions).
-    pub vft: Retained<MtlVisibleFunctionTable>,
+    pub vft: Option<Retained<MtlVisibleFunctionTable>>,
     /// Resident intersection function table (index 0 = triangle wrapper, index 1 = procedural wrapper).
-    pub ift: Retained<MtlIntersectionFunctionTable>,
+    pub ift: Option<Retained<MtlIntersectionFunctionTable>>,
+    pub(crate) native: Option<super::native::Runtime>,
     pub vft_gpu_id: u64,
     pub ift_gpu_id: u64,
     /// Kept alive for the lifetime of the pipeline.
@@ -812,11 +817,22 @@ pub struct RaytracingPipeline {
 unsafe impl Send for RaytracingPipeline {}
 unsafe impl Sync for RaytracingPipeline {}
 
+impl RaytracingPipeline {
+    /// Single linked artifact and the global bindings of all executable stages.
+    pub fn native_shader(&self) -> Option<&dxil_metal::CompiledShader> {
+        self.native.as_ref().map(|rt| rt.shader.as_ref())
+    }
+}
+
 impl Drop for RaytracingPipeline {
     fn drop(&mut self) {
         if let Some(d) = crate::metal::device() {
-            d.remove_resident(ProtocolObject::from_ref(&*self.vft));
-            d.remove_resident(ProtocolObject::from_ref(&*self.ift));
+            if let Some(table) = &self.vft {
+                d.remove_resident(ProtocolObject::from_ref(&**table));
+            }
+            if let Some(table) = &self.ift {
+                d.remove_resident(ProtocolObject::from_ref(&**table));
+            }
         }
     }
 }
@@ -834,7 +850,7 @@ pub struct StateObject {
 
 impl StateObject {
     /// Build a `StateObject` from its parsed description.
-    pub fn new(desc: StateObjectDesc) -> Result<Arc<StateObject>, String> {
+    pub fn new(mut desc: StateObjectDesc) -> Result<Arc<StateObject>, String> {
         if desc.ty == STATE_OBJECT_TYPE_COLLECTION {
             return Ok(Arc::new(StateObject {
                 desc,
@@ -843,7 +859,17 @@ impl StateObject {
                 stack_size: std::sync::atomic::AtomicU64::new(0),
             }));
         }
-        let (pipeline, identifiers) = compile_raytracing_pipeline(&desc)?;
+        let capture = RayCapture::new(&desc)?;
+        desc.global_rs = capture.global_rs.clone();
+        let link = Link::resolve(&desc, capture.key)?;
+        let (pipeline, identifiers) = link.build(&desc, pso_cache()?)?;
+        if !pso_manifest::is_prewarming() && !dxil_metal::cache::is_cache_only_mode() {
+            if let Some(writer) = pso_manifest::global_writer() {
+                if let Err(e) = writer.record_ray_capture(&capture) {
+                    log::warn!(target: "d3d", "DXR manifest record failed: {e}");
+                }
+            }
+        }
         let default_stack = desc
             .pipeline_config
             .map_or(1, |c| c.MaxTraceRecursionDepth.max(1) as u64)
@@ -856,345 +882,22 @@ impl StateObject {
         }))
     }
 
-    /// Look up the 32-byte `IRShaderIdentifier` for `export_name`.
+    /// Report sticky GPU validation faults for this native link. Reference
+    /// pipelines and collections have no equivalent diagnostic word.
+    ///
+    /// Wait for queue collection (e.g. Queue::wait_idle) before checking.
+    /// A still-recorded or in-flight dispatch reports pending. No GPU memory
+    /// is read by the caller.
+    pub fn check_dispatch_status(&self) -> Result<(), String> {
+        let native = self.pipeline.as_ref().and_then(|p| p.native.as_ref())
+            .ok_or("state has no native DispatchRays diagnostics")?;
+        native.status.check()
+    }
+
+    /// Look up the opaque 32-byte shader identifier for `export_name`.
     pub fn shader_identifier(&self, export_name: &str) -> Option<&ShaderIdentifier> {
         self.identifiers.get(export_name)
     }
-}
-
-fn new_mtl_library(bytes: &[u8], label: &str) -> Result<Retained<MtlLibrary>, String> {
-    let d = crate::metal::device().ok_or("no Metal device")?;
-    let data = dispatch2::DispatchData::from_bytes(bytes);
-    let lib = d
-        .dev
-        .newLibraryWithData_error(&data)
-        .map_err(|e| format!("newLibraryWithData({label}): {e}"))?;
-    Ok(lib)
-}
-
-fn compile_export_visible_fn(
-    exp: &ShaderExport,
-    global_rs: Option<&RootSignature>,
-    local_rs: Option<&RootSignature>,
-    rt_cfg: &RayTracingConfig,
-    hit_group_type: Option<u32>,
-    unique_fn_name: &str,
-) -> Result<Arc<CompiledShader>, String> {
-    let opts = CompileOptions {
-        metal_function_name: Some(unique_fn_name.to_string()),
-        ray_tracing: Some(*rt_cfg),
-        hit_group_type,
-        ..CompileOptions::default()
-    };
-    let mut req = CompileRequest::new(&exp.dxil, global_rs, &opts).entry_point(&exp.target_name);
-    if let Some(lrs) = local_rs {
-        req = req.local_root_signature(lrs);
-    }
-    match dxil_metal::ShaderPipeline::global() {
-        Ok(p) => p.compile(&req).map_err(|e| format!("compile export '{}' ({}): {e}", exp.export_name, exp.target_name)),
-        Err(_) => compile_uncached(&req)
-            .map(Arc::new)
-            .map_err(|e| format!("compile export '{}' ({}): {e}", exp.export_name, exp.target_name)),
-    }
-}
-
-fn compile_hit_group_intersection_fn(
-    hg: &HitGroupDesc,
-    intersection: Option<&ShaderExport>,
-    any_hit: Option<&ShaderExport>,
-    global_rs: Option<&RootSignature>,
-    local_rs: Option<&RootSignature>,
-    rt_cfg: &RayTracingConfig,
-    unique_fn_name: &str,
-) -> Result<Arc<CompiledShader>, String> {
-    match (intersection, any_hit) {
-        (Some(isect), Some(ah)) => {
-            let opts = CompileOptions {
-                metal_function_name: Some(unique_fn_name.to_string()),
-                ray_tracing: Some(*rt_cfg),
-                hit_group_type: Some(hg.hit_group_type),
-                ..CompileOptions::default()
-            };
-            compile_combined_hit_group(
-                Some((&isect.dxil, isect.target_name.as_str())),
-                Some((&ah.dxil, ah.target_name.as_str())),
-                global_rs,
-                local_rs,
-                &opts,
-            )
-            .map(Arc::new)
-            .map_err(|e| format!("compile combined hit group '{}': {e}", hg.export))
-        }
-        (Some(exp), None) | (None, Some(exp)) => compile_export_visible_fn(
-            exp,
-            global_rs,
-            local_rs,
-            rt_cfg,
-            Some(hg.hit_group_type),
-            unique_fn_name,
-        ),
-        (None, None) => Err(format!("hit group '{}' has neither intersection nor any-hit shader", hg.export)),
-    }
-}
-
-fn local_samplers_va(local_rs: Option<&Arc<RootSignature>>) -> Result<u64, String> {
-    match local_rs {
-        Some(rs) => Ok(static_sampler_table(rs)?.unwrap_or(0)),
-        None => Ok(0),
-    }
-}
-
-fn compile_raytracing_pipeline(
-    desc: &StateObjectDesc,
-) -> Result<(RaytracingPipeline, HashMap<String, ShaderIdentifier>), String> {
-    let d = crate::metal::device().ok_or("no Metal device")?;
-    let rt_cfg = desc.ray_tracing_config();
-    let global_rs = desc.global_rs.as_deref();
-
-    let mut pso_key = KeyHasher::new("d3d12-metal rt pipeline v1");
-    let base_opts = CompileOptions { ray_tracing: Some(rt_cfg), ..CompileOptions::default() };
-
-    // 1. Synthesize the `RaygenIndirection` compute kernel and the two indirect intersection
-    //    wrapper functions (triangle = slot 0, procedural = slot 1).
-    let indirection_bytes = synthesize_indirect_ray_dispatch(&base_opts)
-        .map_err(|e| format!("synthesize_indirect_ray_dispatch: {e}"))?;
-    pso_key.u128(hash128(&indirection_bytes));
-    let indirection_lib = new_mtl_library(&indirection_bytes, "RaygenIndirection")?;
-
-    let tri_opts = CompileOptions { hit_group_type: Some(HIT_GROUP_TYPE_TRIANGLES), ..base_opts.clone() };
-    let tri_bytes = synthesize_indirect_intersection(&tri_opts)
-        .map_err(|e| format!("synthesize_indirect_intersection(triangle): {e}"))?;
-    pso_key.u128(hash128(&tri_bytes));
-    let tri_lib = new_mtl_library(&tri_bytes, "IndirectTriangleIntersection")?;
-
-    let proc_opts = CompileOptions { hit_group_type: Some(HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE), ..base_opts };
-    let proc_bytes = synthesize_indirect_intersection(&proc_opts)
-        .map_err(|e| format!("synthesize_indirect_intersection(procedural): {e}"))?;
-    pso_key.u128(hash128(&proc_bytes));
-    let proc_lib = new_mtl_library(&proc_bytes, "IndirectProceduralIntersection")?;
-
-    let mut libraries: Vec<Retained<MtlLibrary>> = vec![indirection_lib.clone(), tri_lib.clone(), proc_lib.clone()];
-
-    // Visible functions: 1-based VFT slot -> (MTLLibrary, CompiledShader).
-    // Slot 0 is reserved for the null handle.
-    let mut vft_entries: Vec<(Retained<MtlLibrary>, Arc<dxil_metal::CompiledShader>)> = Vec::new();
-    let mut identifiers: HashMap<String, ShaderIdentifier> = HashMap::new();
-
-    // Cache `(export_name, local_rs_hash, hit_group_type) -> vft_index` so multiple hit groups
-    // sharing the same closest-hit shader and local root signature share the same VFT slot.
-    let mut compiled_export_slots: HashMap<(String, u128, Option<u32>), u64> = HashMap::new();
-
-    // 2. Compile standalone raygen, miss, and callable exports.
-    //    (Closest-hit, any-hit, and intersection shaders are compiled per hit group in step 3,
-    //    where hit-group local root signature associations and hit group types are known.)
-    for (export_name, exp) in &desc.exports {
-        if !matches!(
-            exp.kind,
-            ProgramKind::RayGeneration | ProgramKind::Miss | ProgramKind::Callable
-        ) {
-            continue;
-        }
-        let local_rs = desc.local_rs_for_export(export_name);
-        let lrs_hash = local_rs.map_or(0, |r| r.hash());
-        let slot = if let Some(&s) = compiled_export_slots.get(&(export_name.clone(), lrs_hash, None)) {
-            s
-        } else {
-            let vft_slot = (vft_entries.len() + 1) as u64;
-            let fn_name = format!("aw2_rt_fn_{vft_slot}");
-            let compiled = compile_export_visible_fn(
-                exp,
-                global_rs,
-                local_rs.map(|r| r.as_ref()),
-                &rt_cfg,
-                None,
-                &fn_name,
-            )?;
-            pso_key.u128(compiled.key);
-            let lib = library(&compiled)?;
-            libraries.push(lib.clone());
-            vft_entries.push((lib, compiled));
-            compiled_export_slots.insert((export_name.clone(), lrs_hash, None), vft_slot);
-            vft_slot
-        };
-
-        let samplers_va = local_samplers_va(local_rs)?;
-        identifiers.insert(
-            export_name.clone(),
-            ShaderIdentifier {
-                intersection_shader_handle: 0,
-                shader_handle: slot,
-                local_root_signature_samplers_buffer: samplers_va,
-                pad0: 0,
-            },
-        );
-    }
-
-    // 3. Compile hit groups (closest-hit into `shader_handle`, fused any-hit/intersection into
-    //    `intersection_shader_handle`).
-    for (hg_name, hg) in &desc.hit_groups {
-        let local_rs = desc.local_rs_for_hit_group(hg);
-        let lrs_hash = local_rs.map_or(0, |r| r.hash());
-
-        let closest_hit_slot = match &hg.closest_hit {
-            Some(ch_name) if !ch_name.is_empty() => {
-                let exp = desc
-                    .exports
-                    .get(ch_name)
-                    .ok_or_else(|| format!("hit group '{hg_name}': unknown closest-hit import '{ch_name}'"))?;
-                let key = (ch_name.clone(), lrs_hash, Some(hg.hit_group_type));
-                if let Some(&s) = compiled_export_slots.get(&key) {
-                    s
-                } else {
-                    let vft_slot = (vft_entries.len() + 1) as u64;
-                    let fn_name = format!("aw2_rt_fn_{vft_slot}");
-                    let compiled = compile_export_visible_fn(
-                        exp,
-                        global_rs,
-                        local_rs.map(|r| r.as_ref()),
-                        &rt_cfg,
-                        Some(hg.hit_group_type),
-                        &fn_name,
-                    )?;
-                    pso_key.u128(compiled.key);
-                    let lib = library(&compiled)?;
-                    libraries.push(lib.clone());
-                    vft_entries.push((lib, compiled));
-                    compiled_export_slots.insert(key, vft_slot);
-                    vft_slot
-                }
-            }
-            _ => 0,
-        };
-
-        let ah_exp = match &hg.any_hit {
-            Some(n) if !n.is_empty() => Some(
-                desc.exports
-                    .get(n)
-                    .ok_or_else(|| format!("hit group '{hg_name}': unknown any-hit import '{n}'"))?,
-            ),
-            _ => None,
-        };
-        let isect_exp = match &hg.intersection {
-            Some(n) if !n.is_empty() => Some(
-                desc.exports
-                    .get(n)
-                    .ok_or_else(|| format!("hit group '{hg_name}': unknown intersection import '{n}'"))?,
-            ),
-            _ => None,
-        };
-
-        let intersection_slot = if ah_exp.is_some() || isect_exp.is_some() {
-            let vft_slot = (vft_entries.len() + 1) as u64;
-            let fn_name = format!("aw2_rt_fn_{vft_slot}");
-            let compiled = compile_hit_group_intersection_fn(
-                hg,
-                isect_exp,
-                ah_exp,
-                global_rs,
-                local_rs.map(|r| r.as_ref()),
-                &rt_cfg,
-                &fn_name,
-            )?;
-            pso_key.u128(compiled.key);
-            let lib = library(&compiled)?;
-            libraries.push(lib.clone());
-            vft_entries.push((lib, compiled));
-            vft_slot
-        } else {
-            0
-        };
-
-        let samplers_va = local_samplers_va(local_rs)?;
-        identifiers.insert(
-            hg_name.clone(),
-            ShaderIdentifier {
-                intersection_shader_handle: intersection_slot,
-                shader_handle: closest_hit_slot,
-                local_root_signature_samplers_buffer: samplers_va,
-                pad0: 0,
-            },
-        );
-    }
-
-    // 4. Statically link `RaygenIndirection` + all visible functions + both intersection wrappers
-    //    into an `MTLComputePipelineState`.
-    let mut linked_descs: Vec<Retained<MTL4FunctionDescriptor>> = Vec::with_capacity(vft_entries.len() + 2);
-    linked_descs.push(Retained::into_super(function_descriptor(
-        &tri_lib,
-        INDIRECT_TRIANGLE_INTERSECTION_FUNCTION_NAME,
-    )));
-    linked_descs.push(Retained::into_super(function_descriptor(
-        &proc_lib,
-        INDIRECT_PROCEDURAL_INTERSECTION_FUNCTION_NAME,
-    )));
-    for (lib, compiled) in &vft_entries {
-        linked_descs.push(shader_function_descriptor(lib, compiled));
-    }
-
-    let linking = MTL4StaticLinkingDescriptor::new();
-    let linked_array = NSArray::from_retained_slice(&linked_descs);
-    linking.setFunctionDescriptors(Some(&linked_array));
-
-    let pso_desc = MTL4ComputePipelineDescriptor::new();
-    pso_desc.setComputeFunctionDescriptor(Some(&function_descriptor(
-        &indirection_lib,
-        RAY_DISPATCH_INDIRECTION_KERNEL_NAME,
-    )));
-    pso_desc.setStaticLinkingDescriptor(Some(&linking));
-    pso_desc.setLabel(Some(&NSString::from_str("aw2 raytracing pipeline")));
-
-    let pso = pso_cache()?
-        .compute_pipeline(Some(pso_key.finish()), &pso_desc)
-        .map_err(|e| format!("raytracing compute pipeline: {e}"))?;
-
-    // 5. Build and populate the `MTLVisibleFunctionTable` (slot 0 = null, slots 1..=N = functions).
-    let vft_desc = MTLVisibleFunctionTableDescriptor::new();
-    unsafe { vft_desc.setFunctionCount(vft_entries.len() + 1) };
-    let vft = pso
-        .newVisibleFunctionTableWithDescriptor(&vft_desc)
-        .ok_or("newVisibleFunctionTableWithDescriptor failed")?;
-    for (i, (_lib, compiled)) in vft_entries.iter().enumerate() {
-        let slot = i + 1;
-        let fn_name = &compiled.function_name;
-        let handle = pso
-            .functionHandleWithName(&NSString::from_str(fn_name))
-            .ok_or_else(|| format!("functionHandleWithName({fn_name}) returned nil"))?;
-        unsafe { vft.setFunction_atIndex(Some(&handle), slot) };
-    }
-
-    // 6. Build and populate the `MTLIntersectionFunctionTable` (slot 0 = triangle, slot 1 = procedural).
-    let ift_desc = MTLIntersectionFunctionTableDescriptor::new();
-    ift_desc.setFunctionCount(2);
-    let ift = pso
-        .newIntersectionFunctionTableWithDescriptor(&ift_desc)
-        .ok_or("newIntersectionFunctionTableWithDescriptor failed")?;
-    let tri_handle = pso
-        .functionHandleWithName(&NSString::from_str(INDIRECT_TRIANGLE_INTERSECTION_FUNCTION_NAME))
-        .ok_or("functionHandleWithName(triangle wrapper) returned nil")?;
-    let proc_handle = pso
-        .functionHandleWithName(&NSString::from_str(INDIRECT_PROCEDURAL_INTERSECTION_FUNCTION_NAME))
-        .ok_or("functionHandleWithName(procedural wrapper) returned nil")?;
-    ift.setFunction_atIndex(Some(&tri_handle), 0);
-    ift.setFunction_atIndex(Some(&proc_handle), 1);
-
-    // Make VFT and IFT resident on the device.
-    d.add_resident(ProtocolObject::from_ref(&*vft));
-    d.add_resident(ProtocolObject::from_ref(&*ift));
-
-    let vft_gpu_id: u64 = unsafe { std::mem::transmute::<MTLResourceID, u64>(vft.gpuResourceID()) };
-    let ift_gpu_id: u64 = unsafe { std::mem::transmute::<MTLResourceID, u64>(ift.gpuResourceID()) };
-
-    Ok((
-        RaytracingPipeline {
-            pso,
-            vft,
-            ift,
-            vft_gpu_id,
-            ift_gpu_id,
-            libraries,
-        },
-        identifiers,
-    ))
 }
 
 #[cfg(test)]
@@ -1303,5 +1006,67 @@ mod tests {
         assert!(parsed.local_rs_for_hit_group(hg).is_some());
         assert_eq!(parsed.shader_config, Some(sc_raw));
         assert_eq!(parsed.pipeline_config, Some(pc_raw));
+    }
+
+    #[test]
+    fn resolves_unaligned_explicit_and_implicit_local_roots_by_original_subobject_address() {
+        // The byte immediately after each aligned word boundary models a guest
+        // descriptor, string or pointer array with no alignment guarantee.
+        unsafe fn odd<T: Copy>(storage: &mut [u64], value: T) -> *mut T {
+            assert!(std::mem::size_of_val(storage) > std::mem::size_of::<T>());
+            let p = storage.as_mut_ptr().cast::<u8>().add(1).cast::<T>();
+            p.write_unaligned(value);
+            p
+        }
+        let fallback = RootSignature::new_deferred(dxil_metal::RootSignatureDesc::covering(&[]));
+        let mut alternate = fallback.desc().clone();
+        alternate.flags = dxil_metal::root_signature::flags::LOCAL_ROOT_SIGNATURE;
+        let explicit = RootSignature::new_deferred(alternate);
+        let mut name = [0; 1];
+        let mut names = [0; 2];
+        let mut roots = [[0; 2]; 2];
+        let mut associations = [0; 4];
+        let mut subs = [0; 7];
+        let mut desc = [0; 3];
+        unsafe {
+            let n = odd(&mut name, [b'x' as u16, 0]).cast::<u16>() as *const u16;
+            let root = |p| RawStateSubobject {
+                Type: subobject_type::LOCAL_ROOT_SIGNATURE,
+                _pad: 0,
+                pDesc: p,
+            };
+            let a = odd(&mut roots[0], 1usize as *mut c_void);
+            let b = odd(&mut roots[1], 2usize as *mut c_void);
+            let first = odd(&mut subs, root(a.cast()));
+            first.add(1).write_unaligned(root(b.cast()));
+            let assoc = odd(&mut associations, RawSubobjectToExportsAssociation {
+                pSubobjectToAssociate: first.add(1),
+                NumExports: 1,
+                _pad: 0,
+                pExports: odd(&mut names, n),
+            });
+            first.add(2).write_unaligned(RawStateSubobject {
+                Type: subobject_type::SUBOBJECT_TO_EXPORTS_ASSOCIATION,
+                _pad: 0,
+                pDesc: assoc.cast(),
+            });
+            let raw = odd(&mut desc, RawStateObjectDesc {
+                Type: STATE_OBJECT_TYPE_COLLECTION,
+                NumSubobjects: 3,
+                pSubobjects: first,
+            });
+            let parse = || StateObjectDesc::from_raw(raw, None, |p| match p as usize {
+                1 => Some(fallback.clone()),
+                2 => Some(explicit.clone()),
+                _ => None,
+            }, |_| None);
+            let parsed = parse().unwrap();
+            assert_eq!(parsed.local_rs_for_export("x").unwrap().hash(), explicit.hash());
+            assert_eq!(parsed.local_rs_for_export("y").unwrap().hash(), fallback.hash());
+            let mut invalid = assoc.read_unaligned();
+            invalid.pSubobjectToAssociate = std::ptr::null();
+            assoc.write_unaligned(invalid);
+            assert!(parse().err().unwrap().contains("no target"));
+        }
     }
 }

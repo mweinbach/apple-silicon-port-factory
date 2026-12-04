@@ -1,5 +1,5 @@
-//! GPU test: D3D12 Hull + Domain tessellation (+ optional Geometry Shader) through the Metal
-//! Shader Converter and Metal 4 object+mesh tessellation emulation (`GraphicsPipeline::new_with_tessellation`),
+//! GPU test: D3D12 Hull + Domain tessellation (+ optional Geometry Shader) through the selected
+//! compiler and Metal 4 object+mesh tessellation emulation (`GraphicsPipeline::new_with_tessellation`),
 //! rendered offscreen through `CommandList` and verified on readback under `MTL_DEBUG_LAYER=1`.
 //!
 //! Fixtures: `tests/fixtures/tessellation.hlsl` (SM 6.6 with PSV0 v2 and non-"main" entry points).
@@ -27,7 +27,12 @@ use d3d12_metal::topology::{d3d as topo, topology_type};
 use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, Rect, ResourceDesc};
 use dxil_metal::dxbc;
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::InputElement;
+use dxil_metal::{BackendKind, CompilerPolicy, InputElement, ShaderPipeline};
+
+#[path = "gpu_tessellation/capture.rs"]
+mod capture;
+#[path = "gpu_tessellation/native.rs"]
+mod native;
 use objc2_metal::*;
 
 const VS_TRI: &[u8] = include_bytes!("fixtures/tess_tri.vs.dxil");
@@ -61,11 +66,14 @@ fn signed(b: &[u8]) -> Vec<u8> {
 }
 
 fn ready() -> bool {
-    if !dxil_metal::converter_available() {
+    let explicit = CompilerPolicy::from_env().unwrap() != CompilerPolicy::Msc
+        || BackendKind::from_env() == Some(BackendKind::CacheOnly);
+    if !explicit && !dxil_metal::converter_available() {
         eprintln!("skipping: metal shader converter not available");
         return false;
     }
     if d3d12_metal::metal::device().is_none() {
+        assert!(!explicit, "requested tessellation run requires a Metal 4 device");
         eprintln!("skipping: no Metal 4 device");
         return false;
     }
@@ -73,7 +81,22 @@ fn ready() -> bool {
 }
 
 fn root_signature() -> Arc<RootSignature> {
-    RootSignature::from_blob(&signed(VS_TRI)).expect("embedded root signature")
+    ShaderPipeline::global().unwrap().root_signature(&signed(VS_TRI)).expect("embedded root signature")
+}
+
+fn check_producers(pso: &GraphicsPipeline) {
+    let emu = pso.tess_emu.as_ref().unwrap();
+    let native = pso.vs.producer.is_native();
+    if ShaderPipeline::global().unwrap().policy() == CompilerPolicy::Native {
+        assert!(native);
+    }
+    for stage in [&emu.hs, &emu.ds].into_iter().chain(emu.gs.iter()).chain(pso.ps.iter()) {
+        assert_eq!(stage.producer.is_native(), native);
+    }
+    assert_eq!(emu.native_fetch.is_some(), native);
+    if native {
+        assert!(emu.stage_in.is_none());
+    }
 }
 
 fn input_layout() -> Vec<InputElement> {
@@ -165,31 +188,19 @@ fn readback_buf(size: u64, label: &str) -> Resource {
 }
 
 fn rt_texture(label: &str) -> Resource {
-    let rd = ResourceDesc {
-        Dimension: dim::TEXTURE2D,
-        Width: SIZE as u64,
-        Height: SIZE,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleCount: 1,
-        Flags: resource_flags::ALLOW_RENDER_TARGET,
-        ..Default::default()
-    };
-    let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
-    Resource::new_committed(&rd, &hp, MTLTextureUsage::empty(), label).unwrap()
+    attachment(DXGI_FORMAT_R8G8B8A8_UNORM, resource_flags::ALLOW_RENDER_TARGET, label)
 }
 
-fn dsv_texture(label: &str) -> Resource {
+fn attachment(format: u32, flags: u32, label: &str) -> Resource {
     let rd = ResourceDesc {
         Dimension: dim::TEXTURE2D,
         Width: SIZE as u64,
         Height: SIZE,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_D32_FLOAT,
+        Format: format,
         SampleCount: 1,
-        Flags: resource_flags::ALLOW_DEPTH_STENCIL,
+        Flags: flags,
         ..Default::default()
     };
     let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
@@ -207,7 +218,7 @@ fn run(f: impl FnOnce(&mut CommandList)) {
     l.begin(&a).unwrap();
     f(&mut l);
     l.close().unwrap();
-    q.submit(&[&l.cb]);
+    q.try_submit(&[&l.cb]).expect("admit tessellation bindings");
     q.wait_idle();
 }
 
@@ -224,9 +235,14 @@ fn read_f32(rb: &Resource, x: u32, y: u32) -> f32 {
 }
 
 fn setup_rt_pass(l: &mut CommandList, rt: &Resource, pso: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>) {
+    check_producers(pso);
     let rtv = TargetView::rtv(rt, None).unwrap();
     unsafe { l.clear_rtv(&rtv, [0.0, 0.0, 0.0, 1.0], &[]).unwrap() };
     l.set_render_targets(vec![rtv], None);
+    bind_pass(l, pso, rs);
+}
+
+fn bind_pass(l: &mut CommandList, pso: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>) {
     l.set_viewports(vec![MTLViewport {
         originX: 0.0,
         originY: 0.0,
@@ -472,7 +488,10 @@ fn tessellation_with_geometry_shader() {
 
 #[test]
 fn tessellation_depth_only() {
+    let depth_probe = std::env::var_os("PORT_TEST_TESS_DEPTH");
+    let original_probe = std::env::var_os("PORT_TEST_TESS_ORIGINAL");
     if !ready() {
+        assert!(depth_probe.is_none() && original_probe.is_none(), "requested probe needs Metal 4 and its selected compiler");
         return;
     }
     let (vs, hs, ds) = (signed(VS_TRI), signed(HS_TRI), signed(DS_TRI));
@@ -483,6 +502,7 @@ fn tessellation_depth_only() {
             .expect("depth-only tessellation PSO"),
     );
 
+    check_producers(&pso);
     let verts = [
         Vertex { pos: [-1.0, -1.0, 0.25, 1.0], col: [1.0; 4] },
         Vertex { pos: [-1.0, 3.0, 0.25, 1.0], col: [1.0; 4] },
@@ -490,29 +510,37 @@ fn tessellation_depth_only() {
     ];
     let vb = upload_buf(&verts, "tess_depth_vb");
     let srv_buf = upload_buf(&[[0.0f32; 4]], "tess_depth_srv");
-    let dsv_tex = dsv_texture("tess_depth_dsv");
+    let rb = render_depth(&pso, &rs, |l| {
+        l.gfx.vbs[0] = (vb.gpu_va, std::mem::size_of_val(&verts) as u32, std::mem::size_of::<Vertex>() as u32);
+        l.gfx.topology = topo::PATCHLIST_1 + 2;
+        l.gfx_root.set_constants(0, 0, &f32s_to_u32s([2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0])).unwrap();
+        l.gfx_root.set_descriptor(1, srv_buf.gpu_va).unwrap();
+        l.draw(3, 1, 0, 0).unwrap();
+    });
+    let depth = read_f32(&rb, SIZE / 2, SIZE / 2);
+    assert!((depth - 0.25).abs() < 1e-4, "depth-only tessellation must write z=0.25, got {depth}");
+    if let Some(dir) = depth_probe {
+        capture::verify(std::path::Path::new(&dir), capture::Mode::Depth);
+    }
+    if let Some(dir) = original_probe {
+        capture::verify(std::path::Path::new(&dir), capture::Mode::Original);
+    }
+}
+
+fn render_depth(
+    pso: &Arc<GraphicsPipeline>,
+    rs: &Arc<RootSignature>,
+    draw: impl FnOnce(&mut CommandList),
+) -> Resource {
+    let dsv_tex = attachment(DXGI_FORMAT_D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "tess_depth_dsv");
     let rb = readback_buf((ROW_PITCH * SIZE) as u64, "tess_depth_rb");
 
     run(|l| {
         let dsv = TargetView::dsv(&dsv_tex, None).unwrap();
         unsafe { l.clear_dsv(&dsv, true, 1.0, false, 0, &[]).unwrap() };
         l.set_render_targets(vec![], Some(dsv));
-        l.set_viewports(vec![MTLViewport {
-            originX: 0.0,
-            originY: 0.0,
-            width: SIZE as f64,
-            height: SIZE as f64,
-            znear: 0.0,
-            zfar: 1.0,
-        }]);
-        l.set_scissors(vec![Rect { left: 0, top: 0, right: SIZE as i32, bottom: SIZE as i32 }]);
-        l.gfx_root.set_root_signature(rs.clone()).unwrap();
-        l.set_graphics_pipeline(pso.clone());
-        l.gfx.vbs[0] = (vb.gpu_va, std::mem::size_of_val(&verts) as u32, std::mem::size_of::<Vertex>() as u32);
-        l.gfx.topology = topo::PATCHLIST_1 + 2;
-        l.gfx_root.set_constants(0, 0, &f32s_to_u32s([2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 0.0])).unwrap();
-        l.gfx_root.set_descriptor(1, srv_buf.gpu_va).unwrap();
-        l.draw(3, 1, 0, 0).unwrap();
+        bind_pass(l, pso, rs);
+        draw(l);
         let fp = PlacedFootprint {
             offset: 0,
             format: DXGI_FORMAT_D32_FLOAT,
@@ -525,6 +553,5 @@ fn tessellation_depth_only() {
         l.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&dsv_tex, 0), None)
             .unwrap();
     });
-    let depth = read_f32(&rb, SIZE / 2, SIZE / 2);
-    assert!((depth - 0.25).abs() < 1e-4, "depth-only tessellation must write z=0.25, got {depth}");
+    rb
 }

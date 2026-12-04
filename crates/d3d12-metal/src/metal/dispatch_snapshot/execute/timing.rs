@@ -1,0 +1,258 @@
+//! Serial, single-dispatch submissions for offline measurements.
+//!
+//! A Metal timestamp command can overlap *subsequent* work, even at precise
+//! granularity. Instead, use both GPU endpoints of an isolated commit. The
+//! upload and download commits complete separately, outside those endpoints.
+
+use super::super::transfer::Encoder;
+use super::*;
+use crate::metal::queue::MtlQueue;
+use objc2::{rc::autoreleasepool, runtime::ProtocolObject};
+use std::{ptr::NonNull, sync::mpsc};
+
+/// Raw MTL4CommitFeedback times, in seconds on the host uptime clock.
+/// Includes the GPU cost of the one-command submission and its encoder.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuInterval {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+
+impl GpuInterval {
+    fn checked(self) -> Result<Self, String> {
+        if self.start_seconds > 0.0 && self.end_seconds > self.start_seconds && self.end_seconds.is_finite()
+        {
+            Ok(self)
+        } else {
+            Err(format!("missing or invalid Metal GPU interval {self:?}"))
+        }
+    }
+}
+
+struct Bound {
+    args: Arguments,
+    table: Retained<binding::MtlArgumentTable>,
+}
+
+impl Bound {
+    fn new(args: Arguments) -> Result<Self, String> {
+        Ok(Self { table: args.table()?, args })
+    }
+}
+
+struct Variant {
+    pso: Retained<pipeline::MtlComputePipeline>,
+    native: Option<Arc<CompiledShader>>,
+    linear: Option<Bound>,
+}
+
+/// Prepared PFCDSP replay. Every variant sees the same allocations, views
+/// and preimages. Compatible variants also share the exact heap and root
+/// addresses. Prepare variants before sampling to keep those addresses fixed.
+/// The caller must check all returned bytes before using times.
+pub struct TimedReplay<'a> {
+    snapshot: &'a Snapshot,
+    queue: Retained<MtlQueue>,
+    images: Vec<Image>,
+    rs: Arc<RootSignature>,
+    compatible: Option<Bound>,
+    started: bool,
+    variants: Vec<Variant>,
+}
+
+impl Drop for TimedReplay<'_> {
+    fn drop(&mut self) {
+        // DescriptorHeap::drop consults the same thread-local registration
+        // switch as creation. Remove both private heaps even in an MSC host.
+        native::registered(|| drop(self.compatible.take()));
+    }
+}
+
+impl<'a> TimedReplay<'a> {
+    /// The recorded compatible kernel always has index zero.
+    pub const RECORDED: usize = 0;
+
+    pub fn new(snapshot: &'a Snapshot) -> Result<Self, String> {
+        snapshot.validate()?;
+        let d = device().ok_or("no Metal 4 device")?;
+        let desc = MTL4CommandQueueDescriptor::new();
+        desc.setLabel(Some(&NSString::from_str("isolated dispatch timing")));
+        let queue = d
+            .dev
+            .newMTL4CommandQueueWithDescriptor_error(&desc)
+            .map_err(|e| format!("creating measurement queue: {e}"))?;
+        d.attach_residency(&queue);
+        let pso = checked_pipeline(snapshot, &snapshot.kernel, false)?;
+        let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
+        let images = native::registered(|| {
+            snapshot.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(Self {
+            snapshot,
+            queue,
+            images,
+            rs,
+            compatible: None,
+            started: false,
+            variants: vec![Variant { pso, native: None, linear: None }],
+        })
+    }
+
+    /// Prepare a translation of this snapshot's original DXIL and root.
+    /// Recheck the actual descriptors at *every* submission.
+    pub fn prepare_native(&mut self, shader: Arc<CompiledShader>) -> Result<usize, String> {
+        if self.started {
+            return Err("prepare native variants before sampling".into());
+        }
+        let kernel = native_kernel(self.snapshot, &shader)?;
+        let pso = checked_pipeline(self.snapshot, &kernel, true)?;
+        // Check every candidate's requirements using the ordinary relocation
+        // path. The source of every descriptor is the same snapshot and set
+        // of images. Reuse one relocated root, then admit its *actual* contents
+        // at each commit. Drop any temporary heaps inside the registration scope.
+        native::registered(|| {
+            let s = self.snapshot;
+            let args = compatible(s, &self.images, &s.slots()?, &self.rs, Some(&shader))?;
+            if self.compatible.is_none() {
+                self.compatible = Some(Bound::new(args)?);
+            }
+            Ok::<_, String>(())
+        })?;
+        self.variants.push(Variant { pso, native: Some(shader), linear: None });
+        Ok(self.variants.len() - 1)
+    }
+
+    /// Only the checked linear argument mapping differs. Resource identities
+    /// and the captured dispatch, specialization and scheduling remain fixed.
+    pub fn prepare_linear(&mut self, shader: &CompiledShader) -> Result<usize, String> {
+        if self.started {
+            return Err("prepare linear variants before sampling".into());
+        }
+        let s = self.snapshot;
+        let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
+        let pso = checked_pipeline(s, &kernel, false)?;
+        let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;
+        self.variants.push(Variant { pso, native: None, linear: Some(Bound::new(args)?) });
+        Ok(self.variants.len() - 1)
+    }
+
+    /// Restore every logical subresource, run one dispatch and read every
+    /// postimage, including untouched bytes. Each phase waits for GPU feedback.
+    pub fn sample(&mut self, index: usize) -> Result<(GpuInterval, Vec<Vec<u8>>), String> {
+        autoreleasepool(|_| {
+            let v = self.variants.get_mut(index).ok_or("unknown replay variant")?;
+            if self.compatible.is_none() {
+                // No native variant passed preparation. The reference is
+                // still valid for older snapshots without D3D view origins.
+                let s = self.snapshot;
+                self.compatible =
+                    Some(Bound::new(compatible(s, &self.images, &s.slots()?, &self.rs, None)?)?);
+            }
+            self.started = true;
+            let bound = v.linear.as_mut().or(self.compatible.as_mut()).expect("live replay arguments");
+            submit(&self.queue, None, |e| {
+                for i in &self.images {
+                    i.footprint.copy(e, &i.resource.backing, &i.upload, true);
+                }
+            })?;
+            let check = v.native.as_deref().map(|s| (&mut bound.args, &*self.rs, s));
+            let interval = submit(&self.queue, check, |e| {
+                e.setArgumentTable(Some(&bound.table));
+                e.setComputePipelineState(&v.pso);
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    size(self.snapshot.groups),
+                    size(self.snapshot.kernel.threads),
+                );
+            })?
+            .checked()?;
+            submit(&self.queue, None, |e| {
+                for i in &self.images {
+                    i.footprint.copy(e, &i.resource.backing, &i.readback, false);
+                }
+            })?;
+            // All writers completed and the private queue is exclusively ours.
+            let bytes = self.images.iter().map(|i| unsafe { i.footprint.download(&i.readback) }).collect();
+            Ok((interval, bytes))
+        })
+    }
+
+    /// Minimal nonempty submission control. An empty encoder may be elided.
+    /// Report this independently, since a four-byte copy uses the blit stage.
+    pub fn control(&mut self) -> Result<GpuInterval, String> {
+        autoreleasepool(|_| {
+            let src = Shared::upload(&[1, 2, 3, 4])?;
+            let dst = Shared::upload(&[0; 4])?;
+            let time = submit(&self.queue, None, |e| unsafe {
+                e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(&src.0, 0, &dst.0, 0, 4);
+            })?
+            .checked()?;
+            if unsafe { dst.read() } != [1, 2, 3, 4] {
+                return Err("four-byte timing control readback mismatch".into());
+            }
+            Ok(time)
+        })
+    }
+}
+
+// One freshly recorded buffer per commit. No global feedback hook, deferred
+// batching, presentation or other queue users can widen the measured interval.
+fn submit(
+    queue: &MtlQueue,
+    check: Option<(&mut Arguments, &RootSignature, &CompiledShader)>,
+    encode: impl FnOnce(&Encoder),
+) -> Result<GpuInterval, String> {
+    let d = device().ok_or("no Metal 4 device")?;
+    let alloc = CommandAllocator::new(ListType::Compute).ok_or("creating replay allocator")?;
+    let mut list = CommandList::new(ListType::Compute).ok_or("creating replay list")?;
+    list.begin(&alloc)?;
+    if let Some((args, rs, shader)) = check {
+        if let Err(e) = args.record_native(&mut list, rs, shader) {
+            list.close()?;
+            return Err(e);
+        }
+    }
+    let Some(e) = list.cb.computeCommandEncoder() else {
+        list.close()?;
+        return Err("creating timing encoder".into());
+    };
+    encode(&e);
+    e.endEncoding();
+    list.close()?;
+
+    // Same admission and residency as Queue::try_submit. Keep the pins,
+    // recording, allocator, and all caller-owned objects through feedback.
+    let _pins = crate::metal::native::admit([&*list.cb])?;
+    let (tx, rx) = mpsc::channel();
+    {
+        let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
+            let fb = unsafe { fb.as_ref() };
+            let result = match fb.error() {
+                Some(e) => Err(format!("Metal timing commit failed: {e}")),
+                None => Ok(GpuInterval { start_seconds: fb.GPUStartTime(), end_seconds: fb.GPUEndTime() }),
+            };
+            let _ = tx.send(result);
+        });
+        let opts = MTL4CommitOptions::new();
+        let mut cb = NonNull::from(&*list.cb);
+        // Metal copies the callback and consumes the one-element array at commit.
+        unsafe { opts.addFeedbackHandler(&*handler as *const _ as *mut _) };
+        d.with_committed_residency(|| unsafe {
+            queue.commit_count_options(NonNull::from(&mut cb), 1, &opts)
+        });
+    }
+    rx.recv().map_err(|_| "missing Metal timing feedback")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_reversed_gpu_times_are_errors() {
+        for (start_seconds, end_seconds) in
+            [(0., 1.), (1., 1.), (2., 1.), (f64::NAN, 2.), (1., f64::INFINITY)]
+        {
+            assert!(GpuInterval { start_seconds, end_seconds }.checked().is_err());
+        }
+    }
+}

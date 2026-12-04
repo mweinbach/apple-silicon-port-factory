@@ -36,10 +36,15 @@ pub use dxil_hk::{
     DxilHkDetail, DxilSrvRangeHk, HandleKindProfile,
 };
 pub use graphics::{
-    depth_stencil_state, infer_vertex_input_format, vertex_buffer_index, GeometryEmulation,
-    GraphicsDesc, GraphicsPipeline, MtlDepthStencil, TessellationEmulation, MAX_VERTEX_SLOTS,
+    preflight_native_geometry, GeometryRequests, NativeGeometry,
+    depth_stencil_state, infer_vertex_input_format, preflight_native_fragment, preflight_native_graphics,
+    preflight_native_tessellation, NativeTessellation, TessellationRequests,
+    vertex_buffer_index, GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeFragment, NativeGraphicsError,
+    TessellationEmulation, MAX_VERTEX_SLOTS,
 };
-pub(crate) use graphics::{apply_color_attachments, resolve_render_targets_and_blend};
+pub(crate) use graphics::{
+    apply_color_attachments, pixel_options, resolve_render_targets_and_blend,
+};
 #[cfg(test)]
 pub(crate) use graphics::can_elide_null_fragment;
 #[cfg(test)]
@@ -57,6 +62,7 @@ pub(crate) use slot_plan::{
     StageSlotPlans, TableRunSnap, MAX_STAGE_TRACKED_PARAMS,
 };
 pub use reflection::{
+    declarations_cover_native_bindings,
     metallib_res_desc_heap_unused, metallib_uses_rov_uniform, msc_resource_usages,
     msc_stage_may_read_cbv_from_reflection,
     msc_used_resources, shader_uses_uav, shader_writes_buf_uav, shader_writes_uav,
@@ -68,6 +74,30 @@ pub use reflection::{
 pub type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
 pub type MtlComputePipeline = ProtocolObject<dyn MTLComputePipelineState>;
 pub type MtlRenderPipeline = ProtocolObject<dyn MTLRenderPipelineState>;
+
+/// Resolve portable render targets with the same assumptions as native
+/// preflight. Live creation checks capabilities on the actual device.
+pub fn portable_blend_state(
+    blend: &crate::state::BlendDesc,
+    formats: &[u32],
+    samples: u32,
+) -> Result<crate::state::BlendState, String> {
+    graphics::resolve_render_targets_and_blend_with(blend, formats, samples, true, |n| {
+        n.is_power_of_two() && n <= 32
+    })
+    .map(|(state, _, _)| state)
+}
+
+/// Reconstruct a portable pixel request without opening a device.
+pub fn portable_pixel_options(
+    blend: &crate::state::BlendDesc,
+    formats: &[u32],
+    samples: u32,
+    mask: u32,
+) -> Result<CompileOptions, String> {
+    let state = portable_blend_state(blend, formats, samples)?;
+    Ok(pixel_options(&state, formats, samples, mask))
+}
 
 struct Cache(PipelineCache);
 unsafe impl Send for Cache {}
@@ -278,6 +308,24 @@ pub fn library(s: &CompiledShader) -> Result<Retained<MtlLibrary>, String> {
         return Ok(l.clone());
     }
     let d = super::device().ok_or("no device")?;
+    // A portable native library can be loaded on a different device. Its
+    // retained binding plan identifies actual scene reads even without PSV0.
+    // Feature advertisement remains independently controlled by rt::enabled.
+    if matches!(
+        &s.native_bindings,
+        Some(dxil_metal::native::NativeBindings::Dxil(access)) if access.iter().any(|r|
+            r.read && r.kind == dxil_metal::native_dxil::ResourceKind::AccelerationStructure)
+    ) {
+        if !d.dev.supportsRaytracing() {
+            return Err("native DXIL inline RayQuery requires Metal ray tracing support".into());
+        }
+        if matches!(
+            s.reflection.stage,
+            ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Mesh | ShaderStage::Amplification
+        ) && !d.dev.supportsRaytracingFromRender() {
+            return Err("native DXIL inline RayQuery in a render stage requires supportsRaytracingFromRender".into());
+        }
+    }
     let lib = objc2::rc::autoreleasepool(|_| {
         if let Some(lib) = dxil_metal::pso_cache::export_library(&d.dev, s).map_err(|e| e.to_string())? {
             return Ok(lib);
@@ -457,18 +505,33 @@ fn specialized_function_descriptor_with_tbuf(
     overrides: &[(&str, MTLDataType, &[u8])],
     tbuf_masks: (u64, u64),
 ) -> Retained<MTL4FunctionDescriptor> {
+    specialize_constants(
+        lib,
+        name,
+        shader.reflection.needs_function_constants,
+        &shader.reflection.function_constants,
+        overrides,
+        tbuf_masks,
+    )
+}
+
+pub(crate) fn specialize_constants(
+    lib: &MtlLibrary,
+    name: &str,
+    needs_constants: bool,
+    constants: &[dxil_metal::FunctionConstant],
+    overrides: &[(&str, MTLDataType, &[u8])],
+    tbuf_masks: (u64, u64),
+) -> Retained<MTL4FunctionDescriptor> {
     let base = function_descriptor(lib, name);
-    if overrides.is_empty()
-        && !shader.reflection.needs_function_constants
-        && shader.reflection.function_constants.is_empty()
-    {
+    if overrides.is_empty() && !needs_constants && constants.is_empty() {
         return Retained::into_super(base);
     }
     let vals = MTLFunctionConstantValues::new();
     let zero = [0u8; 64];
     let zero_ptr = std::ptr::NonNull::new(zero.as_ptr() as *mut std::ffi::c_void).unwrap();
     let (read_mask, write_mask) = tbuf_masks;
-    for fc in &shader.reflection.function_constants {
+    for fc in constants {
         if overrides.iter().any(|(n, _, _)| *n == fc.name) {
             continue;
         }

@@ -41,6 +41,8 @@ const BUNDLE_LAUNCHER_TEMPLATE: &str = include_str!("../../assets/bundle_launche
 /// Package only the verified shader outputs and their portable pipeline recipes.
 #[derive(Debug, Clone, Default)]
 pub struct PrecompiledOptions {
+    /// With an explicit v2 PSO manifest, omit this for a recipe-only build.
+    /// Rebuilding a historical v1 app requires its original standalone capture.
     pub shader_manifest: Option<PathBuf>,
     pub include_moltenvk: bool,
     pub native: Option<NativePipelines>,
@@ -811,6 +813,8 @@ pub fn generate_bundle_launcher_source(cfg: &BundleLauncherConfig<'_>) -> String
 }
 
 fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str) -> String {
+    let policy = dxil_metal::precompiled::namespace_policy(namespace)
+        .map_or("", dxil_metal::CompilerPolicy::as_str);
     let is_non_steam_store = cfg
         .store
         .map(str::trim)
@@ -833,6 +837,7 @@ fn launcher_source(cfg: &BundleLauncherConfig<'_>, namespace: &str) -> String {
 
     let replacements: &[(&str, String)] = &[
         ("__SHADER_NAMESPACE_DEBUG__", format!("{namespace:?}")),
+        ("__SHADER_COMPILER_DEBUG__", format!("{policy:?}")),
         ("__CLEAN_TITLE_DEBUG__", format!("{:?}", cfg.clean_title)),
         ("__STORE_DEBUG__", format!("{:?}", store_display)),
         ("__APP_ID_DEBUG__", format!("{:?}", cfg.app_id)),
@@ -952,6 +957,13 @@ pub fn convert_steam_game(
     workspace_root: &Path,
     opts: &SteamConvertOptions,
 ) -> Result<SteamConvertResult> {
+    if opts.format == ConversionFormat::MacOsApp
+        && opts.precompiled.is_none()
+        && (dxil_metal::CompilerPolicy::from_env()? != dxil_metal::CompilerPolicy::Msc
+            || std::env::var_os("PORT_SHADER_SELECTION").is_some())
+    {
+        bail!("development apps bundle the MSC runtime. Use --precompiled-shaders with the captured requests and recipes to package a native or mixed compiler");
+    }
     if opts.precompiled.is_some()
         && (opts.format != ConversionFormat::MacOsApp
             || !opts.precompile_shaders
@@ -970,13 +982,15 @@ pub fn convert_steam_game(
     let mut pso_manifest_from = opts.pso_manifest_from.clone();
     let mut source_game = None;
     let mut source_name = None;
+    let mut source_manifest = None;
     let mut target = opts.target.trim().to_owned();
     if let Some(profile) = precompiled.as_mut() {
         let app = Path::new(&target);
         if app.extension().is_some_and(|s| s == "app") && app.is_dir() {
             let resources = app.canonicalize()?.join("Contents/Resources");
             let game = resources.join("Game").canonicalize()?;
-            let manifest = GameManifest::parse(&fs::read_to_string(resources.join("game.toml"))?);
+            let text = fs::read_to_string(resources.join("game.toml"))?;
+            let manifest = GameManifest::parse(&text);
             let exe = game
                 .join(manifest.exe.context("bundle manifest has no exe")?)
                 .canonicalize()?;
@@ -987,10 +1001,27 @@ pub fn convert_steam_game(
             target = exe.to_string_lossy().into_owned();
             source_game = Some(game);
             source_name = manifest.name;
+            source_manifest = Some(text);
             let capture = resources.join("ShaderCache");
-            profile
-                .shader_manifest
-                .get_or_insert_with(|| capture.join("manifest"));
+            if dxil_metal::precompiled::macos_inventory_required(&capture)? {
+                let source = dxil_metal::precompiled::Bundle::verify(&capture)
+                    .context("verifying the source app shader inventory")?;
+                if profile.shader_manifest.is_none() {
+                    profile.shader_manifest = source.standalone_manifest();
+                }
+                anyhow::ensure!(
+                    source.requests == 0 || profile.shader_manifest.is_some(),
+                    "v1 apps omit records.aw2m. Pass --shader-manifest DIR with the original capture"
+                );
+                eprintln!(
+                    "source inventory records {} standalone requests and {} recipes. The rebuilt app covers the supplied captures",
+                    source.requests, source.recipes
+                );
+            } else if capture.join("manifest/records.aw2m").try_exists()? {
+                profile
+                    .shader_manifest
+                    .get_or_insert_with(|| capture.join("manifest"));
+            }
             pso_manifest_from.get_or_insert_with(|| capture.join(dxil_metal::precompiled::RECIPES));
         }
     }
@@ -1272,24 +1303,23 @@ pub fn convert_steam_game(
                     .join("target/converted")
                     .join(format!("{clean_title}.app"))
             });
-            let stage = if precompiled.is_some() {
+            dxil_metal::precompiled::ensure_unsealed_destination(&out_app)?;
+            let stage = if let Some(profile) = &precompiled {
+                // The staging directory is a sibling of the output. Keep it
+                // outside the tree about to be copied, including for raw PEs.
+                dxil_metal::precompiled::ensure_outside_bundle(
+                    &resolved_entry.install_dir,
+                    &out_app,
+                )?;
+                for src in profile.shader_manifest.iter().chain(&pso_manifest_from) {
+                    dxil_metal::precompiled::ensure_outside_bundle(src, &out_app)?;
+                }
                 anyhow::ensure!(
                     !out_app.try_exists()?,
                     "choose a new output for a precompiled app: {}",
                     out_app.display()
                 );
-                let absolute = std::path::absolute(&out_app)?;
-                let parent = absolute.parent().context("missing output parent")?;
-                fs::create_dir_all(parent)?;
-                let dir = parent.join(format!(
-                    ".port-stage-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos()
-                ));
-                fs::create_dir(&dir)?;
-                Some(TempDirGuard::new(dir))
+                Some(TempDirGuard::beside(&out_app)?)
             } else {
                 anyhow::ensure!(
                     !out_app
@@ -1312,6 +1342,7 @@ pub fn convert_steam_game(
                 &exec_ident,
                 &destination,
                 precompiled.as_ref(),
+                source_manifest,
                 opts.precompile_shaders,
                 shader_limit,
                 opts.max_aot_functions,
@@ -1368,6 +1399,7 @@ fn package_macos_game_bundle(
     exec_ident: &str,
     out_app: &Path,
     precompiled: Option<&PrecompiledOptions>,
+    source_manifest: Option<String>,
     precompile_shaders: bool,
     shader_limit: usize,
     max_aot_functions: usize,
@@ -1483,13 +1515,19 @@ fn package_macos_game_bundle(
     let display_name = acquire_manifest
         .and_then(|a| a.title.as_deref())
         .unwrap_or(clean_title);
-    let manifest_toml = find_repo_game_manifest(
-        workspace_root,
-        resolved_steam_app_id.unwrap_or("custom"),
-        &exe_rel,
-    )
-    .map(|curated| {
-        merge_acquire_and_v8_into_curated_manifest(&curated, v8_jitless, acquire_manifest)
+    // When rebaking an app, replay the exact settings that produced its capture.
+    // In particular, repository defaults can change the utility rounding mode.
+    let rebaking = source_manifest.is_some();
+    let manifest_toml = source_manifest
+        .or_else(|| {
+            find_repo_game_manifest(
+                workspace_root,
+                resolved_steam_app_id.unwrap_or("custom"),
+                &exe_rel,
+            )
+            .map(|curated| {
+                merge_acquire_and_v8_into_curated_manifest(&curated, v8_jitless, acquire_manifest)
+            })
     })
     .unwrap_or_else(|| {
         generate_bundle_game_manifest_toml(&BundleManifestInput {
@@ -1531,7 +1569,10 @@ fn package_macos_game_bundle(
                 workspace_root,
                 &loader_bin,
                 &resources_dir,
-                manifest_app_id.as_deref(),
+                // A source app already supplied its own captures, including
+                // an intentionally absent standalone manifest. Do not merge
+                // in a host recording when rebuilding with the default MSC.
+                manifest_app_id.as_deref().filter(|_| !rebaking),
                 pso_manifest_from,
                 profile,
             )
@@ -1539,11 +1580,7 @@ fn package_macos_game_bundle(
         .transpose()?;
     let bake_secs = t_bake.elapsed().as_secs_f64();
 
-    // 4. Apply Post-Install (`steam_appid.txt` only for Steam + `steam_registry.tsv`)
-    let post_steam_id = resolved_steam_app_id.unwrap_or("0");
-    let post = apply_post_install(&entry.install_dir, post_steam_id, &resources_dir)?;
-
-    // 5. Copy/clone all game files (EXEs, DLLs, assets) into `Contents/Resources/Game`
+    // 4. Copy/clone all game files (EXEs, DLLs, assets) into `Contents/Resources/Game`
     let t_copy = Instant::now();
     let bundle_game_dir = resources_dir.join("Game");
     let same_dir = fs::canonicalize(&entry.install_dir)
@@ -1576,7 +1613,16 @@ fn package_macos_game_bundle(
             })?;
         }
     }
-    let _ = apply_post_install(&entry.install_dir, post_steam_id, &bundle_game_dir);
+    // 5. Post-install can write steam_appid.txt in the directory it scans.
+    // A precompiled source can itself be a signed, read-only app.
+    let post_steam_id = resolved_steam_app_id.unwrap_or("0");
+    let post_dir = if baked.is_some() {
+        &bundle_game_dir
+    } else {
+        &entry.install_dir
+    };
+    let post = apply_post_install(post_dir, post_steam_id, &resources_dir)?;
+    let _ = apply_post_install(post_dir, post_steam_id, &bundle_game_dir);
     stage_timings.payload_copy_secs = t_copy.elapsed().as_secs_f64();
 
     // 6. Shader Pre-Compilation (parallel across cores, defaulting to all shaders unless capped
@@ -1725,7 +1771,27 @@ fn package_macos_game_bundle(
     } else {
         entry.install_dir.as_path()
     };
-    let mut prewarm_cmd = Command::new(&loader_bin);
+    // The staged runner activates the same read-only inventory as the launcher.
+    // A workspace runner would rediscover the host's compiler and cache here.
+    let mut prewarm_cmd = Command::new(if baked.is_some() {
+        &dst_runner
+    } else {
+        &loader_bin
+    });
+    let aot_home;
+    if let Some(baked) = &baked {
+        aot_home = TempDirGuard::create_unique("port-precompiled-aot")?;
+        prewarm_cmd
+            .env("HOME", aot_home.path())
+            .env("TMPDIR", aot_home.path())
+            .env("PORT_LOG_DIR", aot_home.path().join("logs"))
+            .env("TRANSLATOR_HOME", aot_home.path().join("drive"))
+            .env("AW2_DRIVE_C", aot_home.path().join("drive"))
+            .env("PORT_REQUIRED_SHADER_NAMESPACE", &baked.bundle.namespace)
+            .env("PORT_SHADER_COMPILER", baked.bundle.policy().as_str())
+            .env_remove("PORT_SHADER_SELECTION")
+            .env_remove("PORT_SHADER_TARGET");
+    }
     prewarm_cmd
         .arg("--manifest")
         .arg(&manifest_path)

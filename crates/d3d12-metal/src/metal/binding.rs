@@ -190,6 +190,8 @@ pub fn trim_pool_keep(max_bytes_per_mode: u64) -> usize {
 /// Linear allocator of resident GPU memory (shared CPU-upload or private GPU-only scratch).
 /// Reset with its command allocator (D3D12 guarantees the GPU is done with it then).
 pub struct UploadRing {
+    // Drain before recycling mapped status words or releasing linked states.
+    pub(crate) rt_dispatches: Vec<crate::rt::native::Pending>,
     chunks: Vec<RingChunk>,
     cur: usize,
     off: usize,
@@ -199,16 +201,24 @@ unsafe impl Send for UploadRing {}
 
 impl Default for UploadRing {
     fn default() -> Self {
-        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: false }
+        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: false, rt_dispatches: Vec::new() }
     }
 }
 
 impl UploadRing {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn capture_source(&self, va: u64, len: usize) -> Option<(Retained<MtlBuffer>, usize)> {
+        self.chunks.iter().find_map(|chunk| {
+            let off = va.checked_sub(chunk.gpu_va)? as usize;
+            (off.checked_add(len)? <= chunk.cap).then(|| (chunk.buf.clone(), off))
+        })
+    }
+
     /// Create a GPU-only (`StorageModePrivate`) scratch ring for GPU-written/GPU-read
     /// transient buffers (e.g. `ExecuteIndirect` ICB expansion scratch). Never call
     /// [`Self::upload`] or dereference the CPU pointer returned by [`Self::alloc`] on it.
     pub fn new_gpu_scratch() -> Self {
-        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: true }
+        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: true, rt_dispatches: Vec::new() }
     }
 
     /// Rewind the cursor to offset 0 without dropping chunks (safe between closed render
@@ -242,6 +252,7 @@ impl UploadRing {
     }
 
     pub fn reset(&mut self) {
+        self.rt_dispatches.clear();
         self.cur = 0;
         self.off = 0;
         // On macOS, command allocators cycle every frame so retaining chunks locally
@@ -252,6 +263,16 @@ impl UploadRing {
         self.recycle_excess_chunks();
     }
 
+    /// Predicated direct commands synthesize their indirect arguments in
+    /// this list's upload ring. These addresses have no D3D Resource owner.
+    pub(super) fn contains_upload(&self, va: u64, bytes: u64) -> bool {
+        self.chunks.iter().take(self.cur + 1).enumerate().any(|(i, chunk)| {
+            let used = if i == self.cur { self.off } else { chunk.cap };
+            va.checked_sub(chunk.gpu_va).and_then(|off| off.checked_add(bytes))
+                .is_some_and(|end| end <= used as u64)
+        })
+    }
+
     /// Copy `bytes` in; returns their GPU address.
     #[inline]
     pub fn upload(&mut self, bytes: &[u8], align: usize) -> Result<u64, String> {
@@ -259,6 +280,30 @@ impl UploadRing {
         let (va, p) = self.alloc(bytes.len(), align)?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
         Ok(va)
+    }
+
+    /// Publish a fresh shared range only after filling it successfully. On error
+    /// the closure must not have published the address or encoded any GPU work.
+    pub(super) fn try_upload(
+        &mut self,
+        n: usize,
+        align: usize,
+        fill: impl FnOnce(u64, &mut [u8]) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        if self.private_storage {
+            return Err("CPU upload needs a shared command allocator ring".into());
+        }
+        let saved = (self.cur, self.off);
+        let result = self.alloc(n, align).and_then(|(va, ptr)| {
+            // SAFETY: alloc reserved a fresh, exclusive range of shared MTLBuffer
+            // storage. The allocator keeps it resident through GPU completion.
+            fill(va, unsafe { std::slice::from_raw_parts_mut(ptr, n) })?;
+            Ok(va)
+        });
+        if result.is_err() {
+            (self.cur, self.off) = saved;
+        }
+        result
     }
 
     /// Reserve `n` bytes (contents undefined, e.g. GPU-written scratch);
@@ -345,6 +390,7 @@ impl UploadRing {
 
 impl Drop for UploadRing {
     fn drop(&mut self) {
+        self.rt_dispatches.clear();
         if !self.chunks.is_empty() {
             // CommandAllocator guarantees GPU completion before Drop; recycle into RING_POOL
             // so future allocators reuse resident chunks without residency churn.
@@ -498,7 +544,7 @@ pub fn tessellator_tables_va() -> Result<u64, String> {
 // Static samplers
 // ---------------------------------------------------------------------------
 
-fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDesc {
+pub(crate) fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDesc {
     let border = match s.border_color {
         0 => [0.0; 4],
         1 | 3 => [0.0, 0.0, 0.0, 1.0],
@@ -519,6 +565,18 @@ fn static_sampler_desc(s: &StaticSampler) -> super::views::SamplerDesc {
 struct SamplerTables(RwLock<HashMap<u128, (Retained<MtlBuffer>, u64)>>);
 unsafe impl Send for SamplerTables {}
 unsafe impl Sync for SamplerTables {}
+static STATIC_TABLES: OnceLock<SamplerTables> = OnceLock::new();
+
+/// Read the immutable slot actually bound by this root image, in declaration order.
+pub(super) fn static_sampler_slot(hash: u128, va: u64, index: u32) -> Option<DescriptorTableEntry> {
+    let tables = STATIC_TABLES.get()?.0.read().unwrap();
+    let (buf, base) = tables.get(&hash)?;
+    let offset = index as usize * size_of::<DescriptorTableEntry>();
+    if *base != va || offset + size_of::<DescriptorTableEntry>() > buf.length() {
+        return None;
+    }
+    Some(unsafe { buf.contents().cast::<DescriptorTableEntry>().as_ptr().add(index as usize).read_unaligned() })
+}
 
 thread_local! {
     /// Lock-free thread-local cache of `(RootSignature::hash() -> static sampler table GPU VA)`.
@@ -538,8 +596,7 @@ pub fn static_sampler_table(rs: &RootSignature) -> Result<Option<u64>, String> {
     if let Some(va) = SAMPLER_VA_TLS.with(|c| c.borrow().get(&hash).copied()) {
         return Ok(Some(va));
     }
-    static T: OnceLock<SamplerTables> = OnceLock::new();
-    let t = T.get_or_init(|| SamplerTables(RwLock::new(HashMap::new())));
+    let t = STATIC_TABLES.get_or_init(|| SamplerTables(RwLock::new(HashMap::new())));
     if let Some(&(_, va)) = t.0.read().unwrap().get(&hash) {
         SAMPLER_VA_TLS.with(|c| {
             c.borrow_mut().insert(hash, va);
@@ -578,6 +635,24 @@ pub fn static_sampler_table(rs: &RootSignature) -> Result<Option<u64>, String> {
     Ok(Some(va))
 }
 
+/// Copy the exact immutable table used by the compatible shader, in declaration order.
+pub(super) fn static_sampler_entries(rs: &RootSignature) -> Result<(u64, Vec<DescriptorTableEntry>), String> {
+    let Some(va) = static_sampler_table(rs)? else {
+        return Ok((0, Vec::new()));
+    };
+    let tables = STATIC_TABLES.get().unwrap().0.read().unwrap();
+    let (buffer, _) = tables.get(&rs.hash()).ok_or("missing static sampler table")?;
+    // SAFETY: static_sampler_table initialized these repr(C) entries once in shared
+    // storage. The cache retains the buffer permanently and never changes its contents.
+    let entries = unsafe {
+        std::slice::from_raw_parts(
+            buffer.contents().as_ptr().cast::<DescriptorTableEntry>(),
+            rs.desc().static_samplers.len(),
+        )
+    };
+    Ok((va, entries.to_vec()))
+}
+
 // ---------------------------------------------------------------------------
 // Root state
 // ---------------------------------------------------------------------------
@@ -586,6 +661,8 @@ pub fn static_sampler_table(rs: &RootSignature) -> Result<Option<u64>, String> {
 pub struct RootState {
     pub rs: Option<Arc<RootSignature>>,
     args: Option<TopLevelArgumentBuffer>,
+    // Shared by linear argument encoding and native descriptor selection.
+    pub(super) written: Option<super::linear::Written>,
     dirty: bool,
     /// GPU address of the last uploaded image.
     pub bound: u64,
@@ -614,6 +691,7 @@ impl Default for RootState {
         Self {
             rs: None,
             args: None,
+            written: None,
             dirty: false,
             bound: 0,
             bind_gen: 0,
@@ -629,6 +707,21 @@ impl Default for RootState {
 }
 
 impl RootState {
+    pub(super) fn argument_u64(&self, offset: u32) -> Option<u64> {
+        let at = offset as usize;
+        Some(u64::from_le_bytes(self.args.as_ref()?.bytes.get(at..at + 8)?.try_into().ok()?))
+    }
+
+    pub(super) fn argument_image(&self) -> Option<&[u8]> {
+        self.args.as_ref().map(|a| a.bytes.as_slice())
+    }
+
+    pub(super) fn linear_heap_change(&mut self) {
+        if let Some(written) = &mut self.written {
+            written.invalidate_tables(self.param_table_mask);
+        }
+    }
+
     /// `SetXxxRootSignature`: a different root signature resets all root
     /// arguments; setting the current one again keeps them.
     pub fn set_root_signature(&mut self, rs: Arc<RootSignature>) -> Result<(), String> {
@@ -665,6 +758,8 @@ impl RootState {
         self.param_desc_mask = desc_mask;
         self.param_offsets = offsets;
         self.rs_hash = rs.hash();
+        self.written = (super::linear::track_bindings() || super::native::enabled())
+            .then(|| super::linear::Written::new(rs.layout().parameters.len()));
         self.args = Some(args);
         self.rs = Some(rs);
         self.dirty = true;
@@ -676,6 +771,9 @@ impl RootState {
     pub fn set_table(&mut self, i: u32, gpu_handle: u64) -> Result<(), String> {
         let idx = i as usize;
         if idx < 64 && (self.param_table_mask & (1u64 << idx)) != 0 {
+            if let Some(written) = &mut self.written {
+                written.mark(idx, 0, 2);
+            }
             if self.dedup && self.param_u64_vals[idx] == gpu_handle {
                 super::encstats::inc(&super::encstats::c::enc_state_skip);
                 return Ok(());
@@ -725,6 +823,9 @@ impl RootState {
     pub fn set_descriptor(&mut self, i: u32, va: u64) -> Result<(), String> {
         let idx = i as usize;
         if idx < 64 && (self.param_desc_mask & (1u64 << idx)) != 0 {
+            if let Some(written) = &mut self.written {
+                written.mark(idx, 0, 2);
+            }
             if self.dedup && self.param_u64_vals[idx] == va {
                 super::encstats::inc(&super::encstats::c::enc_state_skip);
                 return Ok(());
@@ -787,6 +888,9 @@ impl RootState {
         }
         if values.is_empty() {
             return Ok(());
+        }
+        if let Some(written) = &mut self.written {
+            written.mark(idx, dest, values.len() as u32);
         }
         if dedup {
             let base = p.offset as usize + (dest as usize) * 4;
