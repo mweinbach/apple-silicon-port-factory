@@ -26,21 +26,10 @@ inline uint pf_decode(uint raw, uint width, PFKind kind) {
         case PF_FLOAT:
             if (width == 32) return raw;
             // Binary16 and the unsigned 11/10-bit formats share the same exponent.
-            return as_type<uint>(float(as_type<half>(ushort(raw << (width == 16 ? 0u : 15u - width)))));
+            return pf_expand(raw << (width == 16 ? 0u : 15u - width));
         case PF_SNORM: return as_type<uint>(max(-1.0f, float(value) / float(sign - 1u)));
         default: return as_type<uint>(float(raw) / float(pf_max(width)));
     }
-}
-inline uint pf_ufloat(float f, uint mantissa) {
-    uint inf = 31u << mantissa;
-    if (isnan(f)) return inf | (1u << (mantissa - 1u));
-    if (f <= 0.0f) return 0u;
-    if (isinf(f)) return inf;
-    uint bits = as_type<uint>(f);
-    uint exponent = bits >> 23;
-    if (exponent < 113u) return uint(f * float(1u << (14u + mantissa)));
-    if (exponent > 142u) return inf - 1u;
-    return ((exponent - 112u) << mantissa) | ((bits & 0x7fffffu) >> (23u - mantissa));
 }
 inline uint pf_encode(uint bits, uint width, PFKind kind) {
     if (width == 32) return bits;
@@ -54,7 +43,7 @@ inline uint pf_encode(uint bits, uint width, PFKind kind) {
         case PF_FLOAT:
             // D3D narrows floating formats toward zero, saturating finite
             // overflow. A native half cast would round to nearest here.
-            if (width == 16) return ((bits >> 16) & 0x8000u) | pf_ufloat(abs(f), 10u);
+            if (width == 16) return pf_pack_half(f);
             return pf_ufloat(f, width - 5u);
         case PF_SNORM: return uint(int(round(clamp(f, -1.0f, 1.0f) * float(hi)))) & limit;
         default: return uint(round(clamp(f, 0.0f, 1.0f) * float(limit)));

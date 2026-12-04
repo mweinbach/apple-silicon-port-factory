@@ -175,6 +175,32 @@ fn system_values_are_builtins_and_integer_varyings_are_flat() {
 }
 
 #[test]
+fn sparse_targets_depth_and_discard_have_native_reflection() {
+    let mut b = vec![];
+    inst(&mut b, 101, &[0x1020f2, 0]);
+    inst(&mut b, 101, &[0x102012, 3]);
+    inst(&mut b, 101, &[0xc001]);
+    inst(&mut b, 13, &[0x4001, 1]);
+    inst(&mut b, 54, &[0x1020f2, 0, 0x4001, 0]);
+    inst(&mut b, 54, &[0x102012, 3, 0x4001, 9]);
+    inst(&mut b, 54, &[0xc001, 0x4001, 0x3f000000]);
+    inst(&mut b, 62, &[]);
+    let outputs = [COLOR, ("SV_Target", 3, 64, 1, 3, 1, 14), ("SV_Depth", 0, 65, 3, u32::MAX, 1, 14)];
+    let bytes = shader(0x50, &[], &outputs, &b);
+    let mut opts = CompileOptions { int_rt_mask: 8, sample_mask: Some(5), ..Default::default() };
+    let t = translate(&CompileRequest::new(&bytes, None, &opts)).unwrap();
+    assert_eq!(t.reflection.info, StageInfo::Fragment { num_render_targets: 2, rt_index_int: 8, discards: true });
+    for attr in ["color(0)", "color(3)", "depth(any)", "sample_mask"] {
+        assert!(t.msl.contains(&format!("[[{attr}]]")));
+    }
+    assert!(t.msl.contains("discard_fragment()"));
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    gpu::check_source(&t);
+    opts.int_rt_mask = 9;
+    assert!(translate(&CompileRequest::new(&bytes, None, &opts)).unwrap_err().is_unsupported());
+}
+
+#[test]
 fn corrupted_containers_cannot_request_reference_fallback() {
     let mut stale = guest_vs();
     stale[4] ^= 1;

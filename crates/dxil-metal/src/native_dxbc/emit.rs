@@ -37,10 +37,7 @@ fn index(i: Index) -> String {
     }
 }
 
-/// Return the selected vector's bit pattern. Float move modifiers affect
-/// only the sign bit, including on NaNs and subnormal values. Integer negate
-/// is modulo 2^32, even for INT_MIN.
-pub(super) fn bits(a: Operand, float_modifier: bool) -> String {
+fn selected(a: Operand) -> String {
     let mut v = match a.reg {
         Reg::Local(local) => local.name(),
         Reg::Literal(v) => literal(v),
@@ -49,14 +46,33 @@ pub(super) fn bits(a: Operand, float_modifier: bool) -> String {
         _ => unreachable!("validated source"),
     };
     v.push_str(&swizzle(a.lanes().expect("validated source swizzle")));
-    match (a.modifier, float_modifier) {
-        (Modifier::None, _) => v,
-        (Modifier::Neg, true) => format!("({v} ^ 0x80000000u)"),
-        (Modifier::Abs, true) => format!("({v} & 0x7fffffffu)"),
-        (Modifier::AbsNeg, true) => format!("({v} | 0x80000000u)"),
-        (Modifier::Neg, false) => format!("(0u - {v})"),
-        (Modifier::Abs, false) => format!("abs(as_type<int4>({v}))"),
-        (Modifier::AbsNeg, false) => format!("(0u - abs(as_type<int4>({v})))"),
+    v
+}
+
+// Float modifiers affect only the sign bit, including on NaNs, signed zero
+// and packed half values passed to f16tof32.
+fn float_bits(a: Operand, sign: u32) -> String {
+    let v = selected(a);
+    match a.modifier {
+        Modifier::None => v,
+        Modifier::Neg => format!("({v} ^ {sign:#x}u)"),
+        Modifier::Abs => format!("({v} & {:#x}u)", !sign),
+        Modifier::AbsNeg => format!("({v} | {sign:#x}u)"),
+    }
+}
+
+/// Return the selected vector's bit pattern. Integer negate is modulo
+/// 2^32, even for INT_MIN.
+pub(super) fn bits(a: Operand, float_modifier: bool) -> String {
+    if float_modifier {
+        return float_bits(a, 0x80000000);
+    }
+    let v = selected(a);
+    match a.modifier {
+        Modifier::None => v,
+        Modifier::Neg => format!("(0u - {v})"),
+        Modifier::Abs => format!("abs(as_type<int4>({v}))"),
+        Modifier::AbsNeg => format!("(0u - abs(as_type<int4>({v})))"),
     }
 }
 
@@ -160,6 +176,7 @@ pub(super) fn body(
                     let v = match ty {
                         Scalar::Float => float(a),
                         Scalar::Int => format!("as_type<int4>({})", bits(a, false)),
+                        Scalar::Uint if *op == super::alu::Alu::F16to32 => float_bits(a, 0x8000),
                         Scalar::Uint => bits(a, op.move_bits(i)),
                     };
                     writeln!(s, "const auto {} = {v};", b"abcd"[i] as char).unwrap();

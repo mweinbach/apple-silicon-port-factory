@@ -1,5 +1,7 @@
 //! Serial Metal 4 execution. No disk cache or game installation. Only the
 //! explicitly selected differential test opens either reference converter.
+#[path = "arithmetic.rs"]
+mod arithmetic;
 #[path = "capture.rs"]
 mod capture;
 #[path = "views.rs"]
@@ -30,6 +32,12 @@ enum Scene {
 struct Gpu {
     dev: Retained<Obj<dyn MTLDevice>>,
     compiler: Retained<Obj<dyn MTL4Compiler>>,
+}
+
+pub(super) fn check_source(t: &native_dxbc::Translation) {
+    if let Some(g) = Gpu::new() {
+        g.native(t);
+    }
 }
 
 fn id(v: MTLResourceID) -> u64 {
