@@ -104,6 +104,11 @@ impl Recipes {
 fn stage_hashes(recipe: &PsoRecipe) -> J {
     use PsoRecipe::*;
     let stages = match *recipe {
+        Raytracing { ref state } => {
+            return J::Object(state.exports.iter().map(|(alias, export)| {
+                (alias.clone(), J::Str(hex(export.dxil_hash)))
+            }).collect());
+        }
         Compute { cs_hash, .. } => vec![("cs", Some(cs_hash))],
         Graphics { vs_hash, ps_hash, .. } => vec![("vs", Some(vs_hash)), ("ps", ps_hash)],
         Mesh { as_hash, ms_hash, ps_hash, .. } => {
@@ -127,18 +132,26 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
     let read = |hash| manifest.read_blob(hash).map_err(anyhow::Error::msg);
     let mut excluded = BTreeSet::new();
     let mut unknown = Vec::new();
-    let root = match RootSignatureDesc::from_blob(&read(recipe.root_sig_hash())?) {
-        Ok(rs) => JsonObj::new()
-            .str("flags", format!("{:#x}", rs.flags))
-            .bool("permits_resource_heap_indexing", rs.flags & flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED != 0)
-            .bool("permits_sampler_heap_indexing", rs.flags & flags::SAMPLER_HEAP_DIRECTLY_INDEXED != 0)
-            .usize("parameters", rs.parameters.len())
-            .usize("static_samplers", rs.static_samplers.len())
-            .build(),
-        Err(e) => {
-            unknown.push(format!("root_signature: {e}"));
-            J::Null
+    let global = match recipe {
+        PsoRecipe::Raytracing { state } => state.global_rs,
+        _ => Some(recipe.root_sig_hash()),
+    };
+    let root = if let Some(hash) = global {
+        match RootSignatureDesc::from_blob(&read(hash)?) {
+            Ok(rs) => JsonObj::new()
+                .str("flags", format!("{:#x}", rs.flags))
+                .bool("permits_resource_heap_indexing", rs.flags & flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED != 0)
+                .bool("permits_sampler_heap_indexing", rs.flags & flags::SAMPLER_HEAP_DIRECTLY_INDEXED != 0)
+                .usize("parameters", rs.parameters.len())
+                .usize("static_samplers", rs.static_samplers.len())
+                .build(),
+            Err(e) => {
+                unknown.push(format!("root_signature: {e}"));
+                J::Null
+            }
         }
+    } else {
+        J::Null
     };
     let (compute, options) = if let PsoRecipe::Compute { cs_hash, pin_tg, immut_opt, .. } = recipe {
         (
@@ -159,7 +172,7 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
     Ok(JsonObj::new()
         .str("kind", recipe.kind_name())
         .val("stage_hashes", stage_hashes(recipe))
-        .str("root_signature_hash", hex(recipe.root_sig_hash()))
+        .val("root_signature_hash", global.map_or(J::Null, |hash| J::Str(hex(hash))))
         .val("root_signature", root)
         .val("compute", compute)
         .val("compute_options", options)
