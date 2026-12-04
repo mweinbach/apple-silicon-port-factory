@@ -35,6 +35,9 @@ pub const PAYLOAD_BYTES: u32 = 6 * 512 + 16;
 /// keep these requests distinct from historical MSC stage requests.
 pub const OBJECT_ENTRY: &str = "pf_geometry_object_v3";
 pub const MESH_ENTRY: &str = "pf_geometry_mesh";
+/// A DXIL pixel shader reading the original GS array indices needs flat
+/// copies, since the rasterizer can select a different layer or viewport.
+pub const ROUTED_FRAGMENT_ENTRY: &str = "pf_geometry_fragment_indices";
 
 /// The optional assembly pass scans this many indices at a time in object.metal.
 /// Ordinary groups have a single thread, including the actual raster draws.
@@ -54,8 +57,42 @@ pub fn vertex_helper(req: &CompileRequest<'_>) -> Result<Translation> {
 /// Invoke once in a one-thread mesh group. It finalizes the primitive count.
 /// The returned MSL can follow vertex_helper's MSL in the same translation unit.
 /// This fixed signature rejects direct heaps. Mesh entries can use them.
+/// Array routing also needs the draw's layer and viewport limits.
 pub fn geometry_helper(req: &CompileRequest<'_>) -> Result<Translation> {
     super::translate_as(req, Some(ShaderStage::Geometry))
+}
+
+/// The input signatures have already been verified as system values. Keep
+/// their original names and columns, changing only the Metal transport.
+pub(super) fn route_fragment(
+    ir: &mut Shader,
+    opts: &crate::CompileOptions,
+) -> Result<crate::CompileOptions> {
+    let interface = ir
+        .graphics
+        .as_mut()
+        .ok_or_else(|| invalid("missing pixel signature"))?;
+    let mut routed = false;
+    for field in &mut interface.inputs {
+        if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+            if field.interpolation != "flat" {
+                return Err(invalid(format!(
+                    "{} must use constant pixel interpolation",
+                    field.name
+                )));
+            }
+            field.semantic = Semantic::Varying;
+            routed = true;
+        }
+    }
+    if !routed {
+        return Err(invalid(
+            "geometry index fragment entry requires an array index input",
+        ));
+    }
+    let mut ordinary = opts.clone();
+    ordinary.geometry_tessellation_emulation = false;
+    Ok(ordinary)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,20 +276,29 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Res
     Ok(())
 }
 
+/// Standalone helpers have a fixed public signature. A linked caller owns
+/// its wrapper and can forward the heaps selected by the checked plan.
+pub(super) enum Mode {
+    Entry,
+    Helper(ShaderStage),
+    Linked,
+}
+
 pub(super) fn translate(
     req: &CompileRequest<'_>,
     ir: &Shader,
     stage: ShaderStage,
     name: &str,
-    helper: Option<ShaderStage>,
+    mode: Mode,
     plan: super::bindings::Plan,
     optimizations: Vec<super::Optimization>,
 ) -> Result<Translation> {
-    if helper.is_some_and(|s| s != stage) {
-        return Err(invalid(format!(
-            "requested {helper:?} helper for {stage:?}"
-        )));
+    if let Mode::Helper(expected) = mode {
+        if expected != stage {
+            return Err(invalid(format!("requested {expected:?} helper for {stage:?}")));
+        }
     }
+    let entry = matches!(mode, Mode::Entry);
     let opts = req.options;
     if opts.dual_source_blending == Tristate::ForceEnabled
         || opts.depth_feedback == Tristate::ForceEnabled
@@ -262,7 +308,7 @@ pub(super) fn translate(
             "fragment options on a geometry pipeline pre-raster stage",
         ));
     }
-    if helper.is_none() && stage == ShaderStage::Vertex && name != OBJECT_ENTRY {
+    if entry && stage == ShaderStage::Vertex && name != OBJECT_ENTRY {
         return Err(unsupported(
             "a linked geometry vertex request must select the native object entry",
         ));
@@ -295,7 +341,7 @@ pub(super) fn translate(
         }
     }
     let heaps = codegen::HeapArgs::new(&plan);
-    if helper.is_some() && !heaps.is_empty() {
+    if matches!(mode, Mode::Helper(_)) && !heaps.is_empty() {
         return Err(unsupported(
             "direct heaps in a standalone geometry pipeline helper",
         ));
@@ -320,14 +366,18 @@ pub(super) fn translate(
         ),
         _ => return Err(invalid("geometry adapter stage")),
     };
-    if helper.is_none() {
-        codegen::entry(&mut msl, stage, name, &heaps);
+    if entry {
+        codegen::entry(&mut msl, stage, name, &heaps, &info);
+    } else if stream::routed(&info) {
+        return Err(unsupported(
+            "geometry array routing needs draw-time layer and viewport limits",
+        ));
     }
     Ok(Translation {
         msl,
         reflection: ShaderReflection {
             stage,
-            function_name: if helper.is_some() { inline_name } else { name }.into(),
+            function_name: if entry { name } else { inline_name }.into(),
             resources: plan.locations(),
             needs_function_constants: false,
             function_constants: Vec::new(),

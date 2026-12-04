@@ -1,6 +1,9 @@
 use super::*;
 use crate::state::BlendDesc;
-use dxil_metal::{ShaderReflection, VertexAttribute};
+use dxil_metal::{
+    FragmentComponent, FragmentDepth, FragmentOutputs, FragmentTarget, ShaderReflection,
+    VertexAttribute,
+};
 
 fn element(name: &str, index: u32, format: u32, slot: u32) -> InputElement {
     InputElement {
@@ -15,13 +18,15 @@ fn element(name: &str, index: u32, format: u32, slot: u32) -> InputElement {
 }
 
 fn desc() -> GraphicsDesc<'static> {
+    let mut blend = BlendDesc::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = 15;
     GraphicsDesc {
         vs: include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/linked.vs.dxil")),
         ps: Some(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/linked.ps.dxil"
         ))),
-        blend: BlendDesc::default(),
+        blend,
         sample_mask: u32::MAX,
         raster: Default::default(),
         depth_stencil: Default::default(),
@@ -162,9 +167,12 @@ fn vertex() -> CompiledShader {
 }
 
 fn pixel() -> CompiledShader {
+    let mut outputs = FragmentOutputs::default();
+    outputs.colors[0] =
+        Some(FragmentTarget { component: FragmentComponent::Float, mask: 15, width: 4 });
     metadata(
         ShaderStage::Fragment,
-        StageInfo::Fragment { num_render_targets: 1, rt_index_int: 0, discards: false },
+        StageInfo::LinkedFragment { outputs, discards: false },
     )
 }
 
@@ -224,14 +232,30 @@ fn sparse_integer_targets_require_exact_reflection() {
     ps.outputs[0].semantic_index = 2;
     ps.outputs[0].register = 2;
     ps.outputs[0].component_type = UINT;
-    let fragment = NativeFragment::new(Some(&ps), &[0, 0, 42], 0, 1, &mut limits).unwrap();
+    let blend = crate::state::blend_state(&d.blend);
+    let fragment =
+        NativeFragment::new(Some(&ps), &d.blend, &blend, &[0, 0, 42], 0, 1, &mut limits).unwrap();
     limits.finish(()).unwrap();
     let mut shader = pixel();
     assert!(fragment.validate(Some(&shader)).is_err());
     shader.reflection.info =
         StageInfo::Fragment { num_render_targets: 1, rt_index_int: 4, discards: false };
+    assert!(fragment.validate(Some(&shader)).is_err(), "legacy counts cannot prove the link");
+    let mut outputs = FragmentOutputs::default();
+    outputs.colors[2] =
+        Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 1 });
+    shader.reflection.info = StageInfo::LinkedFragment { outputs, discards: false };
     fragment.validate(Some(&shader)).unwrap();
-    shader.reflection.info =
-        StageInfo::Fragment { num_render_targets: 3, rt_index_int: 4, discards: false };
-    assert!(fragment.validate(Some(&shader)).is_err());
+    for change in 0..5 {
+        let mut wrong = outputs;
+        match change {
+            0 => wrong.colors.swap(1, 2),
+            1 => wrong.colors[2].as_mut().unwrap().component = FragmentComponent::Sint,
+            2 => wrong.colors[2].as_mut().unwrap().width = 4,
+            3 => wrong.depth = FragmentDepth::Any,
+            _ => wrong.coverage = true,
+        }
+        shader.reflection.info = StageInfo::LinkedFragment { outputs: wrong, discards: false };
+        assert!(fragment.validate(Some(&shader)).is_err(), "case {change}");
+    }
 }

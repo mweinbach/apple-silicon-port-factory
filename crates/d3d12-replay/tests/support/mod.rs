@@ -1,5 +1,7 @@
 //! Project-owned GPU inputs shared by the executable example and integration test.
 pub mod arrays;
+pub mod atomic_words;
+pub mod depth;
 pub mod volume;
 use d3d12_metal::{
     layout::copyable_footprints,
@@ -188,6 +190,16 @@ fn copy_texture(l: &mut CommandList, t: &Resource, fill: impl FnOnce(&mut [u8], 
 /// The input texture and guard bytes arrive via earlier GPU copies. A later
 /// copy overwrites the selected output, ruling out end-of-list snapshots.
 pub fn record(case: &str) -> Result<(), String> {
+    record_with_trigger(case, || {})
+}
+
+pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(), String> {
+    if case == "words" {
+        return atomic_words::record();
+    }
+    if matches!(case, "planes" | "compare") {
+        return depth::record(case == "compare");
+    }
     if matches!(case, "arrays" | "late-array" | "late-origin") {
         return arrays::record(case);
     }
@@ -315,6 +327,7 @@ pub fn record(case: &str) -> Result<(), String> {
     l.barrier();
     l.dispatch(0, 1, 1).unwrap();
     l.dispatch(groups, 1, 1).unwrap();
+    after_first();
     l.barrier();
     l.copy_buffer(&out, 0, &init, 0, n as u64).unwrap();
     if view_test {

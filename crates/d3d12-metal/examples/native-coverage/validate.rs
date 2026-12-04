@@ -32,6 +32,7 @@ pub struct DeviceVariant {
 
 pub struct Validator {
     requested: Phase,
+    build_recipes: BTreeSet<Key>,
     pipeline: Option<&'static ShaderPipeline>,
     device_ready: bool,
     pub mixed: Option<String>,
@@ -86,6 +87,7 @@ impl Validator {
         }
         Self {
             requested,
+            build_recipes: report.build_recipes.clone(),
             pipeline,
             device_ready: report.device.is_some(),
             mixed: report.mixed_compiler.clone(),
@@ -165,7 +167,10 @@ impl Validator {
         row: &mut Recipe,
     ) -> Result<Option<&'static ShaderPipeline>, Blocker> {
         row.translation = Check::Passed;
-        if self.requested < Phase::Metallib {
+        if self.requested < Phase::Metallib
+            || (!self.build_recipes.is_empty()
+                && !self.build_recipes.contains(&row.portable_recipe_key))
+        {
             return Ok(None);
         }
         let p = self.pipeline.ok_or_else(|| {
@@ -191,6 +196,20 @@ impl Validator {
         Ok(true)
     }
 
+    // Some renderer paths create a pipeline outside raster/compute lifecycle
+    // tracing. Isolate the exact link and require one fresh device build.
+    pub fn link_direct(
+        &mut self,
+        row: &mut Recipe,
+        evidence: &'static str,
+        link: impl FnOnce(&dxil_metal::pso_cache::PipelineCache) -> Result<Key, Blocker>,
+    ) -> Result<(), Blocker> {
+        let cache = pso_cache().map_err(link_error)?;
+        let before = cache.stats();
+        let key = objc2::rc::autoreleasepool(|_| run_cache_only(|| link(cache)))?;
+        self.record_direct_build(row, key, before, cache.stats(), evidence)
+    }
+
     pub fn record_direct_build(
         &mut self,
         row: &mut Recipe,
@@ -206,7 +225,6 @@ impl Validator {
         {
             return Err(link_error("expected one isolated device pipeline build"));
         }
-        row.required_icb_states = vec![false];
         self.direct.push(DeviceVariant {
             portable_recipe_key: row.portable_recipe_key,
             device_key: key,

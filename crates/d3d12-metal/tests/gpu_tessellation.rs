@@ -29,8 +29,8 @@ use dxil_metal::dxbc;
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::{BackendKind, CompilerPolicy, InputElement, ShaderPipeline};
 
-#[path = "gpu_tessellation/capture_depth.rs"]
-mod capture_depth;
+#[path = "gpu_tessellation/capture.rs"]
+mod capture;
 #[path = "gpu_tessellation/native.rs"]
 mod native;
 use objc2_metal::*;
@@ -188,31 +188,19 @@ fn readback_buf(size: u64, label: &str) -> Resource {
 }
 
 fn rt_texture(label: &str) -> Resource {
-    let rd = ResourceDesc {
-        Dimension: dim::TEXTURE2D,
-        Width: SIZE as u64,
-        Height: SIZE,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        SampleCount: 1,
-        Flags: resource_flags::ALLOW_RENDER_TARGET,
-        ..Default::default()
-    };
-    let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
-    Resource::new_committed(&rd, &hp, MTLTextureUsage::empty(), label).unwrap()
+    attachment(DXGI_FORMAT_R8G8B8A8_UNORM, resource_flags::ALLOW_RENDER_TARGET, label)
 }
 
-fn dsv_texture(label: &str) -> Resource {
+fn attachment(format: u32, flags: u32, label: &str) -> Resource {
     let rd = ResourceDesc {
         Dimension: dim::TEXTURE2D,
         Width: SIZE as u64,
         Height: SIZE,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_D32_FLOAT,
+        Format: format,
         SampleCount: 1,
-        Flags: resource_flags::ALLOW_DEPTH_STENCIL,
+        Flags: flags,
         ..Default::default()
     };
     let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
@@ -251,6 +239,10 @@ fn setup_rt_pass(l: &mut CommandList, rt: &Resource, pso: &Arc<GraphicsPipeline>
     let rtv = TargetView::rtv(rt, None).unwrap();
     unsafe { l.clear_rtv(&rtv, [0.0, 0.0, 0.0, 1.0], &[]).unwrap() };
     l.set_render_targets(vec![rtv], None);
+    bind_pass(l, pso, rs);
+}
+
+fn bind_pass(l: &mut CommandList, pso: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>) {
     l.set_viewports(vec![MTLViewport {
         originX: 0.0,
         originY: 0.0,
@@ -496,9 +488,10 @@ fn tessellation_with_geometry_shader() {
 
 #[test]
 fn tessellation_depth_only() {
-    let probe = std::env::var_os("PORT_TEST_TESS_DEPTH");
+    let depth_probe = std::env::var_os("PORT_TEST_TESS_DEPTH");
+    let original_probe = std::env::var_os("PORT_TEST_TESS_ORIGINAL");
     if !ready() {
-        assert!(probe.is_none(), "requested depth probe needs Metal 4 and its selected compiler");
+        assert!(depth_probe.is_none() && original_probe.is_none(), "requested probe needs Metal 4 and its selected compiler");
         return;
     }
     let (vs, hs, ds) = (signed(VS_TRI), signed(HS_TRI), signed(DS_TRI));
@@ -526,8 +519,11 @@ fn tessellation_depth_only() {
     });
     let depth = read_f32(&rb, SIZE / 2, SIZE / 2);
     assert!((depth - 0.25).abs() < 1e-4, "depth-only tessellation must write z=0.25, got {depth}");
-    if let Some(dir) = probe {
-        capture_depth::verify(std::path::Path::new(&dir));
+    if let Some(dir) = depth_probe {
+        capture::verify(std::path::Path::new(&dir), capture::Mode::Depth);
+    }
+    if let Some(dir) = original_probe {
+        capture::verify(std::path::Path::new(&dir), capture::Mode::Original);
     }
 }
 
@@ -536,24 +532,14 @@ fn render_depth(
     rs: &Arc<RootSignature>,
     draw: impl FnOnce(&mut CommandList),
 ) -> Resource {
-    let dsv_tex = dsv_texture("tess_depth_dsv");
+    let dsv_tex = attachment(DXGI_FORMAT_D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "tess_depth_dsv");
     let rb = readback_buf((ROW_PITCH * SIZE) as u64, "tess_depth_rb");
 
     run(|l| {
         let dsv = TargetView::dsv(&dsv_tex, None).unwrap();
         unsafe { l.clear_dsv(&dsv, true, 1.0, false, 0, &[]).unwrap() };
         l.set_render_targets(vec![], Some(dsv));
-        l.set_viewports(vec![MTLViewport {
-            originX: 0.0,
-            originY: 0.0,
-            width: SIZE as f64,
-            height: SIZE as f64,
-            znear: 0.0,
-            zfar: 1.0,
-        }]);
-        l.set_scissors(vec![Rect { left: 0, top: 0, right: SIZE as i32, bottom: SIZE as i32 }]);
-        l.gfx_root.set_root_signature(rs.clone()).unwrap();
-        l.set_graphics_pipeline(pso.clone());
+        bind_pass(l, pso, rs);
         draw(l);
         let fp = PlacedFootprint {
             offset: 0,

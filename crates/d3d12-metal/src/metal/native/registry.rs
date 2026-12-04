@@ -4,6 +4,8 @@
 // Keep access to the private registry and pins scoped to this module.
 #[path = "ray.rs"]
 mod ray;
+mod counters;
+pub(in crate::metal) use counters::note_counter;
 pub(super) use ray::admit_rays;
 use super::views::View;
 use crate::metal::{
@@ -108,6 +110,7 @@ pub(super) struct Registry {
     heaps: HashMap<u64, HeapRecord>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
     views: HashMap<Key, (Arc<Resident>, Result<View, &'static str>)>,
+    counters: HashMap<Slot, counters::Counter>,
     pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
 }
 
@@ -153,6 +156,7 @@ pub(in crate::metal) struct Registration {
     owner: Arc<Resident>,
     base: u64,
     keys: Mutex<Vec<Key>>,
+    counter_keys: Mutex<Vec<Slot>>,
     pub(super) creation_usage: MTLTextureUsage,
 }
 
@@ -188,6 +192,7 @@ impl Registration {
             owner,
             base: r.gpu_va,
             keys: Mutex::new(Vec::new()),
+            counter_keys: Mutex::new(Vec::new()),
             creation_usage,
         }))
     }
@@ -234,6 +239,11 @@ impl Registration {
             }
             for key in self.keys.into_inner().unwrap() {
                 live.views.remove(&key);
+            }
+            for key in self.counter_keys.into_inner().unwrap() {
+                if live.counters.get(&key).is_some_and(|c| c.uses(&self.owner)) {
+                    live.counters.remove(&key);
+                }
             }
         }
         // No new pins are possible after unregistering. Only copy classic

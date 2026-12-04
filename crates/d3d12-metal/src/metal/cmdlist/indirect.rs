@@ -1253,10 +1253,26 @@ impl CommandList {
         if !matches!(l.work, Work::Draw | Work::DrawIndexed | Work::DispatchMesh) {
             self.disc_unmark(0);
         }
+        let compute = l.work == Work::Dispatch;
+        // GPU patches apply to separate root images. The old template cannot
+        // establish these words for subsequent draws or dispatches. A path
+        // that explicitly resets them can mark the new values again.
+        let forget_patches = |list: &mut Self| {
+            let root = if compute {
+                &mut list.compute_root
+            } else {
+                &mut list.gfx_root
+            };
+            if let Some(written) = &mut root.written {
+                for patch in &l.patches {
+                    written.forget(patch.param as usize, patch.dest_dword, patch.dwords);
+                }
+            }
+        };
         if max_count == 0 {
+            forget_patches(self);
             return Ok(());
         }
-        let compute = l.work == Work::Dispatch;
         #[cfg(target_os = "macos")]
         if compute && crate::metal::dispatch_snapshot::armed() {
             crate::metal::dispatch_snapshot::note_indirect();
@@ -1286,19 +1302,11 @@ impl CommandList {
             return Err("ExecuteIndirect dispatch without a compute PSO".into());
         }
         let native_compute = self.record_native_indirect(l, max_count, args, count)?;
+        forget_patches(self);
         if matches!(l.work, Work::Draw | Work::DrawIndexed) && self.gfx.pso.as_ref().is_some_and(|p| {
             p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
         }) {
             return self.execute_indirect_geometry(l, max_count, args, count);
-        }
-        if compute {
-            if let Some(written) = &mut self.compute_root.linear_written {
-                // The GPU patches a separate compatible image. Do not infer the
-                // next direct dispatch's bindings from the old CPU template.
-                for patch in &l.patches {
-                    written.invalidate(patch.param as usize);
-                }
-            }
         }
         let mesh = l.work == Work::DispatchMesh;
         if mesh && self.gfx.mesh.is_none() {

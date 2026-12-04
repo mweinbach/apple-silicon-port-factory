@@ -3,6 +3,7 @@
 mod arrays;
 mod bindings;
 mod cfg;
+mod convergence;
 mod decode;
 mod emit;
 pub mod geometry;
@@ -25,7 +26,9 @@ mod unsigned64;
 mod verify;
 mod wave;
 
+pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use memory::uav::CounterView;
 pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 pub use wave::ComputeWaveRequirement;
@@ -222,6 +225,9 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
+    if opts.native_fragment.is_some() && stage != ShaderStage::Fragment {
+        return Err(invalid("fragment targets on a non-pixel stage"));
+    }
     if matches!(stage, ShaderStage::Hull | ShaderStage::Domain) {
         if helper.is_some() {
             return Err(invalid(
@@ -231,6 +237,13 @@ fn compile(
         return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
     let mut ir = decode::import(&module, &c, profile)?;
+    if let Some(targets) = opts.native_fragment {
+        crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
+        ir.graphics
+            .as_mut()
+            .ok_or_else(|| invalid("missing pixel interface"))?
+            .targets = Some(targets);
+    }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
     if helper.is_none() && tessellation::is_adapter(req, stage) {
         return tessellation::adapter(req, &ir, stage, plan, optimizations);
@@ -239,8 +252,15 @@ fn compile(
         || stage == ShaderStage::Geometry
         || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
     {
-        return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
+        let mode = helper.map_or(geometry::Mode::Entry, geometry::Mode::Helper);
+        return geometry::translate(req, &ir, stage, function_name, mode, plan, optimizations);
     }
+    let routed = (stage == ShaderStage::Fragment
+        && opts.geometry_tessellation_emulation
+        && function_name == geometry::ROUTED_FRAGMENT_ENTRY)
+        .then(|| geometry::route_fragment(&mut ir, opts))
+        .transpose()?;
+    let opts = routed.as_ref().unwrap_or(opts);
     let info = match (&ir.graphics, &ir.mesh) {
         (Some(graphics), None) => graphics.reflection(&ir, opts)?,
         (None, Some(mesh)) => mesh.reflection(opts)?,

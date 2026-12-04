@@ -15,7 +15,7 @@ Only load trusted files and candidate libraries.
 
 ```sh
 export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
-unset PORT_D3D12_DISPATCH_RECIPE PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
+unset PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_TRIGGER PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 mkdir -p "$CARGO_TARGET_DIR/dispatch"
 file="$CARGO_TARGET_DIR/dispatch/one.pfd"
 
@@ -34,6 +34,12 @@ environment works with a built runner. Set these options **before startup**.
 | `PORT_D3D12_DISPATCH_CAPTURE` | New output path. Unset or empty disables all recording. |
 | `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
 | `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
+| `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
+
+To skip loading screens, set the trigger to an unused absolute path before launch.
+Create the file with `touch` when the scene is ready. The recorder remembers resources
+and descriptor copies from startup. It leaves the trigger in place and keeps counting
+if you remove it. Use a fresh trigger for each run.
 
 The index counts nonempty direct calls to the runtime's
 `CommandList::dispatch` on either direct or compute lists. It follows encoding
@@ -147,8 +153,10 @@ fn check(file: &std::path::Path, library: Vec<u8>, entry: &str) -> Result<(), St
   and root signature. Preserve `NativeBindings::Dxil` through this call.
   The check covers every possible slot of bounded selections, including
   nonuniform indices. It requires coverage of all captured declarations.
-  It rejects direct heaps, unknown extents, typed atomics, comparison and
-  reduction samplers, and unsupported numeric classes. Root buffers still
+  Integer typed buffer atomics require an exact R32_UINT or R32_SINT UAV
+  and compatible access through every alias. It rejects direct heaps,
+  unknown extents, texture atomics, reduction samplers and unsupported
+  numeric classes. Root buffers still
   depend on the original shader respecting its allocation bounds.
 * For a compatible converted stage, `Kernel::from_compiled(&shader, s.kernel.tbuf_masks)`
   carries reflection and the runtime's zero defaults for ordinary constants.
@@ -216,6 +224,14 @@ include every mip of every slice, in D3D subresource order with mip varying
 fastest. Cube and cube-array views address faces of the same 2D array.
 Uncompressed 3D textures contain successive Z planes within each mip.
 Rows contain logical texels or compressed blocks without staging padding.
+Single-sample 2D D32 and D32S8 resources retain every slice and mip.
+For D32S8, all four-byte depth values come first in subresource order,
+followed by the one-byte stencil values in the same order. The unused X24
+bits and transfer padding have no logical value. Both planes are restored
+and compared even if only one is read. Depth views must be identity SRVs.
+Reference and linear replay also support stencil SRVs of D32S8. Checked
+native depth sampling requires a D32 comparison view and the matching
+comparison sampler. It declines combined depth/stencil storage.
 The contract preserves the actual Metal view format, ranges, swizzle,
 descriptor metadata, and dynamic or static sampler state. If Metal interns
 samplers and no CPU write was recorded, all matching descriptions must
@@ -241,7 +257,7 @@ with capture off.
   shader ranges, null or missing entries, opaque pointer graphs, ray tracing,
   sampler feedback, or legacy bytecode. Resource contents and inline numbers
   are opaque data. Only declared binding addresses can be relocated.
-* No depth/stencil, MSAA, multi-plane, compressed volumes or hardware min-LOD views.
+* No MSAA, D24, D16, video planes, compressed volumes or hardware min-LOD views.
   Native typed views require replay-device format and alignment support.
   The current limits are 65,536 declared slots, 512 MiB of combined resource
   staging including both pitched images, and a 640 MiB file.
@@ -260,12 +276,12 @@ Xcode Metal tools. Use fresh output paths on each invocation.
 
 ```sh
 export MTL_DEBUG_LAYER=1
-unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX
+unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX PORT_D3D12_DISPATCH_TRIGGER
 unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"
 export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
-for case in table static views views-offset arrays volume; do
+for case in table static views views-offset arrays volume words planes compare; do
   f="$CARGO_TARGET_DIR/dispatch/$case.pfd"
   cargo run -p d3d12-replay --example capture_dispatch --target aarch64-apple-darwin -- "$f" "$case" || exit 1
   "$replay" --dispatch "$f" --linear-msc || exit 1
@@ -299,6 +315,29 @@ capture disabled. See the [typed view comparison](../../docs/design/TYPED_BUFFER
 for the separate out-of-range R8 W-channel difference against Windows WARP.
 Reproducing a Metal result preserves any such differences.
 
+To see that distinction, record the first dispatch of the typed buffer
+probe. Use the same private cache environment as above and a new path.
+
+```sh
+f="$CARGO_TARGET_DIR/dispatch/bounds.pfd"
+PORT_D3D12_DISPATCH_CAPTURE="$f" PORT_D3D12_DISPATCH_INDEX=0 \
+  PORT_SHADER_COMPILER=msc PORT_SHADER_BACKEND=inprocess \
+  cargo test -p d3d12-metal --test gpu_buffer_views --target aarch64-apple-darwin -- \
+    dxil_typed_views --test-threads=1 --nocapture
+PORT_TEST_STRICT_WARP=1 PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess \
+  cargo test -p d3d12-metal --test gpu_buffer_views --target aarch64-apple-darwin -- \
+    dxil_typed_views --test-threads=1 --nocapture
+"$replay" --dispatch "$f" --linear-msc
+"$replay" --dispatch "$f" --native
+```
+
+On the tested M3 Ultra, native matched all 30 words in each of the six
+checked-in WARP cases. MSC 4.0.1 wrote zero to word 15 where WARP wrote
+one. The last command therefore **failed** the comparison against the
+recorded MSC result at byte 60, while the linear control matched. The
+[Windows reference](../d3d12-metal/tests/fixtures/buffer_views.warp.txt)
+is a software renderer readback. No Windows GPU result is implied.
+
 `arrays` exercises two views of one texture array, an indexed register range,
 root and table CBVs, and RGB32 typed reads on a compute queue. A separate
 negative case changes just the final element of the volatile array before
@@ -314,6 +353,17 @@ Changing only the D3D plane of the last indexed SRV leaves its Metal entry
 unchanged. The checked queue must reject that submission. The view fixtures
 with UAV counters work as reference and linear controls. Native replay
 currently rejects counter UAVs.
+
+`words` performs a signed minimum and unsigned addition through two
+interior typed UAVs. Every lane owns its element. The test checks the
+complete buffers after both passes against CPU values, including untouched
+prefixes and suffixes. Changing just the unsigned view to a consistent
+signed view must fail native submission.
+
+`planes` reads both depth and stencil through separate views of the second
+mip of one array slice. The test checks every texel of both planes against
+CPU values, including the unused mip and slice. `compare` uses D32 and a
+dynamic comparison sampler. Native replay must reproduce the same result.
 
 The small HLSL sources next to the DXIL fixtures include DXC rebuild commands.
 The harness signs those containers in memory before creating pipelines.

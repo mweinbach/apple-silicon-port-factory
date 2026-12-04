@@ -8,6 +8,10 @@ mod group;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
+mod opengl;
+#[cfg(target_os = "macos")]
+mod portable;
+#[cfg(target_os = "macos")]
 mod ray;
 #[cfg(target_os = "macos")]
 mod report;

@@ -38,6 +38,9 @@ internal handle map indexes these records. Several selections can share a
 declaration, and root reflection alone cannot enumerate accesses. The
 binding codec reads the original singleton records conservatively. Tag 3
 adds selections and tag 4 also carries comparison and gradient requirements.
+Tag 5 carries UAV counters and device coherence. Tag 6 includes those fields
+and an optional `root_index` on each access. Only stages with at least one
+such proof need tag 6. Older records keep their conservative intervals.
 
 * A constant selection names exactly one slot. For a dynamic selection,
   `register` and the binding index identify the first possible register and
@@ -48,6 +51,22 @@ adds selections and tag 4 also carries comparison and gradient requirements.
 * `index_value` is a local SSA number for diagnostics. `nonuniform` retains
   the DXIL permission for lanes to differ. Even a wave-uniform selection can
   change across waves, iterations and dispatches.
+* `root_index` is independent of uniformity. The verifier can follow an
+  integer extract from a constant row of an inline CBV through logical right
+  shifts, masks and a final wrapping add or subtract. The CLI reports the byte
+  offset as `root_offset_bytes`. The result of
+  `((word >> shift) & mask).wrapping_add(add)` is the absolute DXIL register
+  or direct heap index. Only call `select_root_word(offset, word)` with the
+  initialized, immutable word from this command's visible global root.
+  It checks the original interval and rebases the table slot exactly once.
+  Keep the full stage for alias decisions. The shader still executes its own
+  index expression. GPU addresses, table CBVs, mutable words and local ray
+  records cannot supply this proof.
+  D3D command recording tracks explicit writes, including writes of zero.
+  It declines an uninitialized selector. For a word covered by an indirect
+  GPU patch it keeps the original interval and requires every candidate to
+  pass. It never uses a CPU mirror of the indirect arguments. A patch to a
+  different word leaves the selector intact.
 * `flags` preserves the original range or root descriptor flags, expanding
   [version 1.0 defaults](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
   Apply class-specific defaults to omitted data flags in later versions.
@@ -115,7 +134,14 @@ cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   compile_descriptor_libraries descriptor_requirements_survive_cache_only \
   dispatch_descriptor_selections dispatch_descriptor_edge dispatch_descriptor_cache_only \
   compare_descriptor_selections --ignored --test-threads=1
+cargo test -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- \
+  native_descriptor_submission --test-threads=1 --nocapture
 ```
+
+The last test runs command recording, submission and cache-only replay. Its
+`descriptor_root.hlsl` case combines a nonzero table base, an unbounded range,
+a two-slot sampler heap and a wrapping UAV index. It changes selected views
+after recording, exercises partial GPU patches, and checks all output words.
 
 For a read-only portable recipe collection, set `PORT_NATIVE_DXIL_MANIFEST`
 to the directory containing `records.p2m` and `blobs/`. The first test below

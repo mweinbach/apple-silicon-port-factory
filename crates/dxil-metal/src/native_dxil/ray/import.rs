@@ -31,7 +31,6 @@ pub(super) enum RayOp {
     Ignore,
     End,
     Handle,
-    VectorLoad { ty: &'static str, count: u32 },
 }
 
 pub(super) struct Checked {
@@ -60,8 +59,8 @@ fn entry(
     if md.contains("dx.dxrPayloadAnnotations") {
         return Err(unsupported("ray payload access qualifiers"));
     }
-    if profile.minor >= 7 {
-        return Err(unsupported("ray library SM 6.7+"));
+    if f.features & 0x100 != 0 {
+        return Err(unsupported("tiled resources or residency in ray export"));
     }
     if f.features & !0x10080c != 0 {
         return Err(unsupported(format!(
@@ -86,11 +85,15 @@ fn entry(
         if let Some(id) = props.remove(&0) {
             let flags = ir.bits(md.value(id)?)?;
             shader_flags |= flags;
+            // Another export can query residency. The selected export's RDAT
+            // bits and executable resource return uses are checked separately.
+            let library_tiled = if fun == 0 { 1 << 12 } else { 0 };
             // Optimization, resource and precision capabilities. Executable
             // types, access modes and every intrinsic are checked separately.
             let known = 3
                 | 16
                 | 256
+                | library_tiled
                 | (1 << 13)
                 | (1 << 15)
                 | (1 << 16)
@@ -294,20 +297,6 @@ fn resources(
     })
 }
 
-fn vector(reader: &Import, id: Id) -> Result<Option<(&'static str, u32)>> {
-    let Some(Type::Vector(elem, count)) = reader.types.get(reader.value_types[id]) else {
-        return Ok(None);
-    };
-    let ty = match (reader.shape(*elem)?, count) {
-        (UINT, 2) => "uint2",
-        (UINT, 4) => "uint4",
-        (FLOAT, 2) => "float2",
-        (FLOAT, 4) => "float4",
-        _ => return Err(unsupported("vector other than two or four dwords")),
-    };
-    Ok(Some((ty, *count as u32)))
-}
-
 /// Offset SSA can flow through branches and loops. Check a slice at its
 /// actual use so even a pointer that temporarily leaves the allocation is
 /// legal when a later GEP brings it back. The common layout proves provenance.
@@ -324,7 +313,6 @@ fn check_storage(
             Some(RayOp::Trace(words) | RayOp::Call(words) | RayOp::Report(words)) => {
                 (*i.args.last().unwrap(), words * 4, true)
             }
-            Some(RayOp::VectorLoad { count, .. }) => (i.args[0], count * 4, false),
             None if matches!(i.op, Op::Memory(Access::Load | Access::Store)) => {
                 (i.args[0], 4, matches!(i.op, Op::Memory(Access::Store)))
             }
@@ -402,7 +390,7 @@ pub(super) fn read(
     }
     reader.ir.entry = f.name.clone();
     reader.ir.disable_optimizations = flags & 1 != 0;
-    reader.body(body)?;
+    reader.body(module, body)?;
     super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
     // The library-wide tier flag can come from a different export (or from
     // ordinary DXR 1.1). Check its query requirements only on query users.
@@ -483,22 +471,6 @@ pub(super) fn read(
                     }
                     loaded.insert(id, index);
                     RayOp::Handle
-                }
-                Op::Memory(Access::Load) => {
-                    let id = i.result.ok_or_else(|| invalid("void load"))?;
-                    let Some((ty, count)) = vector(&reader, id)? else {
-                        return Ok(false);
-                    };
-                    ir.defined(i.args[0])?;
-                    RayOp::VectorLoad { ty, count }
-                }
-                Op::Extract(lane) if vector(&reader, i.args[0])?.is_some() => {
-                    ir.defined(i.args[0])?;
-                    if !matches!(ir.value(i.args[0])?.data, Data::Result) {
-                        return Err(unsupported("constant vector extraction"));
-                    }
-                    // The importer checked the element type and immediate index.
-                    RayOp::System(format!("v{}[{lane}]", i.args[0]))
                 }
                 Op::Dx { opcode, callee } => {
                     let Data::Function(name) = &ir.value(callee)?.data else {

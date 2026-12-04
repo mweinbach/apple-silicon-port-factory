@@ -24,11 +24,18 @@ void Launch() {
     p.t = -1.0;
     p.aux = 0;
     RayDesc r;
-    bool stationary = mode == 5;
-    r.Origin = float3(float(i.x) + 0.25, 0.25, stationary ? 1.0 : -1.0);
-    r.Direction = float3(0.0, 0.0, stationary ? 0.0 : 1.0);
-    r.TMin = stationary ? 0.0 : (mode == 4 ? 2.0 : 0.25);
-    r.TMax = stationary ? 0.0 : (mode == 4 ? 2.0 : 10.0);
+    r.Origin = float3(float(i.x) + 0.25, 0.25, -1.0);
+    r.Direction = float3(0.0, 0.0, 1.0);
+    r.TMin = 0.25;
+    r.TMax = 10.0;
+    // Join whole vectors across the endpoint and stationary cases.
+    if (mode == 4) {
+        r.TMin = r.TMax = 2.0;
+    } else if (mode == 5) {
+        r.Origin.z = 1.0;
+        r.Direction = 0.0;
+        r.TMin = r.TMax = 0.0;
+    }
     TraceRay(scene, flags, mask, firstRecord, multiplier, missRecord, r, p);
     Args a;
     a.x = p.result;

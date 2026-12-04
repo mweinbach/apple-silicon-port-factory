@@ -1,11 +1,10 @@
-//! Shader manifest: a converter-independent record of the compile requests the game actually
-//! made (DXIL, root signatures, entry point, stage, options), so a later `dxil-metal prewarm
-//! --manifest` can warm exactly the cache keys the game will ask for, including material
-//! shaders that only exist at PSO-creation time.
+//! Record original shader requests independently of the chosen compiler. A
+//! later build can replay them for another target, including handles created
+//! without ever drawing. Use [`Manifest::input`] for the original bytes.
 //!
 //! Layout of a manifest directory:
 //! - `records.aw2m`: append-only records, each `u32 len | payload | u64 xxh64(payload)`;
-//!   a torn or corrupt tail is ignored on load.
+//!   development reads recover a valid prefix and strict reads reject damage.
 //! - `dxil/<xx>/<hash128>.dxil`: DXIL containers, content-addressed.
 //! - `inputs/<xx>/<hash128>.bin`: original non-DXBC stage inputs (v2 records).
 //! - `rs/<hash128>.rts0`: root signatures (canonical RTS0), keyed by
@@ -31,7 +30,7 @@ use crate::Error;
 mod portable;
 pub use portable::ManifestKind;
 
-const RECORDS: &str = "records.aw2m";
+pub(crate) const RECORDS: &str = "records.aw2m";
 const RECORD_VERSION: u8 = 1;
 
 /// One recorded compile request.
@@ -59,7 +58,7 @@ fn dxil_path(dir: &Path, hash: u128) -> PathBuf {
     dir.join("dxil").join(&hex[..2]).join(format!("{hex}.dxil"))
 }
 
-fn rs_path(dir: &Path, hash: u128) -> PathBuf {
+pub(crate) fn rs_path(dir: &Path, hash: u128) -> PathBuf {
     dir.join("rs").join(format!("{hash:032x}.rts0"))
 }
 
@@ -207,6 +206,9 @@ impl ManifestWriter {
     /// Default: `<cache root>/manifest` when the disk cache is enabled (see
     /// [`CacheConfig::from_env`](crate::CacheConfig::from_env)).
     pub fn from_env() -> Option<Self> {
+        if crate::precompiled::active().is_some() {
+            return None;
+        }
         let dir = match std::env::var_os("PORT_SHADER_MANIFEST")
             .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
         {
@@ -315,6 +317,9 @@ impl Manifest {
     /// (`PORT_SHADER_MANIFEST_FALLBACK`, `<PORT_SHADER_CACHE_FALLBACK>/manifest`, and app-bundle
     /// `Resources/ShaderCache/manifest`).
     pub fn discover_fallback_dirs() -> Vec<PathBuf> {
+        if let Some(bundle) = crate::precompiled::active() {
+            return bundle.standalone_manifest().into_iter().collect();
+        }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS).is_file() && !out.contains(&d) {
@@ -348,6 +353,11 @@ impl Manifest {
     /// per-game `<shader cache>/manifests/<id>`) plus any read-only bundled fallback
     /// (`PORT_SHADER_MANIFEST_FALLBACK` / `Contents/Resources/ShaderCache/manifest`).
     pub fn discover_dirs() -> Vec<PathBuf> {
+        // Sealed activation disables recording. Its read-only capture remains
+        // authoritative even if a caller changes the development overrides.
+        if let Some(bundle) = crate::precompiled::active() {
+            return bundle.standalone_manifest().into_iter().collect();
+        }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS).is_file() && !out.contains(&d) {
@@ -384,11 +394,9 @@ impl Manifest {
         out
     }
 
-    /// Merges and deduplicates one or more Tier-1 shader manifest directories into `dst_dir`,
-    /// copying only referenced valid DXIL and RTS0 blobs and writing `records.aw2m` atomically.
-    /// Resolves missing or corrupt blobs across all input manifests and returns an error if any
-    /// entry's required DXIL or root-signature blob cannot be resolved (never silently dropping
-    /// Tier-1 entries from an exported bundle).
+    /// Merge and deduplicate Tier-1 requests into `dst_dir`. Resolve each
+    /// referenced stage input and optional root signature across the source
+    /// directories. Fail if no valid copy exists. Write `records.aw2m` atomically.
     /// Returns `(entries_written, blobs_copied)`.
     pub fn export_portable(src_dirs: &[PathBuf], dst_dir: &Path) -> Result<(usize, usize), Error> {
         let mut manifests = Vec::with_capacity(src_dirs.len());
@@ -557,7 +565,7 @@ impl Manifest {
     /// Canonical RTS0 bytes of a recorded root signature (refusing symlinks/non-regular files and
     /// verifying that the decoded RTS0 canonical hash matches `hash`).
     pub fn root_signature_blob(&self, hash: u128) -> Result<Vec<u8>, Error> {
-        let rel = PathBuf::from("rs").join(format!("{hash:032x}.rts0"));
+        let rel = rs_path(Path::new(""), hash);
         let p = self.dir.join(&rel);
         let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
             .map_err(|err| io(&p, err))?;

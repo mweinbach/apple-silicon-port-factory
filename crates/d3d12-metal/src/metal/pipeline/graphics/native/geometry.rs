@@ -2,7 +2,9 @@
 //! The object payload uses physical registers. The raster link additionally
 //! needs matching Metal user varying widths and names.
 use super::*;
-use dxil_metal::native_dxil::geometry::{VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES};
+use dxil_metal::native_dxil::geometry::{
+    VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES, ROUTED_FRAGMENT_ENTRY,
+};
 
 /// Checked input layout and stage link for a single original geometry group.
 pub struct NativeGeometry {
@@ -11,7 +13,16 @@ pub struct NativeGeometry {
     geometry: ShaderProducer,
     attributes: Vec<String>,
     fragment: NativeFragment,
+    routed_fragment: bool,
     pub(in crate::metal::pipeline::graphics) fetch: Box<VertexFetch>,
+}
+
+// Request construction also runs for reference-only groups. Use this only to
+// select the optional native entry. Preflight diagnoses malformed signatures.
+pub(in crate::metal::pipeline::graphics) fn reads_array_index(bytes: &[u8]) -> bool {
+    Container::parse(bytes)
+        .and_then(|c| read_signature(&c, SignatureKind::Input))
+        .is_ok_and(|inputs| inputs.iter().any(array_index))
 }
 
 fn scalar_system(p: &Param<'_>, sv: u32, name: &str) -> bool {
@@ -37,9 +48,10 @@ fn link(
         {
             continue;
         }
-        // A consuming fragment stage requires an explicit geometry output.
-        // Metal mesh primitive_id is assigned from the leading GS vertex.
-        if !(ordinary(p) || position(p) || raster && scalar_system(p, 7, "SV_PrimitiveID")) {
+        // The GS must supply these primitive attributes explicitly. Metal
+        // takes each value from the leading vertex of the emitted primitive.
+        let primitive = raster && (array_index(p) || scalar_system(p, 7, "SV_PrimitiveID"));
+        if !(ordinary(p) || position(p) || primitive) {
             limits.decline(format!("{label} system input {p:?}"));
             continue;
         }
@@ -116,8 +128,23 @@ pub fn preflight_native_geometry(
     if let Some(p) = &p {
         link(&g.outputs, &p.inputs, true, &mut limits).map_err(Invalid)?;
     }
-    let fragment = NativeFragment::new(p.as_ref(), &d.rtv_formats, d.dsv_format, d.sample_count, &mut limits)
-        .map_err(Invalid)?;
+    let routed_fragment = p.as_ref().is_some_and(|p| p.inputs.iter().any(array_index));
+    if routed_fragment
+        && p.as_ref()
+            .is_some_and(|p| p.producer != ShaderProducer::NativeDxil)
+    {
+        limits.decline("geometry array indices as legacy pixel inputs");
+    }
+    let fragment = NativeFragment::new(
+        p.as_ref(),
+        &d.blend,
+        &blend,
+        &d.rtv_formats,
+        d.dsv_format,
+        d.sample_count,
+        &mut limits,
+    )
+    .map_err(Invalid)?;
     let fetch = Box::new(VertexFetch::new(d.vs, &d.input_layout).map_err(|e| {
         if e.is_unsupported() {
             Unsupported(e.to_string())
@@ -137,6 +164,7 @@ pub fn preflight_native_geometry(
         geometry: g.producer,
         attributes,
         fragment,
+        routed_fragment,
         fetch,
     })
 }
@@ -157,6 +185,9 @@ impl NativeGeometry {
         check_stage(vs, ShaderStage::Vertex, self.vertex)?;
         check_stage(gs, ShaderStage::Geometry, self.geometry)?;
         self.fragment.validate(ps)?;
+        if self.routed_fragment != ps.is_some_and(|p| p.function_name == ROUTED_FRAGMENT_ENTRY) {
+            return Err("incompatible geometry fragment array indices".into());
+        }
         if vs.function_name != OBJECT_ENTRY || gs.function_name != MESH_ENTRY {
             return Err("unexpected native geometry entry".into());
         }

@@ -3,7 +3,7 @@
 use super::*;
 use dxil_metal::root_signature::flags;
 
-fn raw(r: &Resource, writable: bool) -> Entry {
+pub(super) fn raw(r: &Resource, writable: bool) -> Entry {
     let words = (r.desc.Width / 4) as u32;
     if writable {
         views::uav_entry(Some(r), Some(&desc(&[39, 1, 0, 0, words, 0, 0, 0, 1]))).unwrap()

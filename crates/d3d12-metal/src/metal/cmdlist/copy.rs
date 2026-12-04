@@ -38,7 +38,7 @@ pub fn split_subresource(r: &Resource, s: u32) -> (u32, u32, u32) {
     (s % mips, (s / mips) % arr, s / (mips * arr))
 }
 
-fn plane_option(tex: &MtlTexture, plane: u32) -> MTLBlitOption {
+pub(crate) fn plane_option(tex: &MtlTexture, plane: u32) -> MTLBlitOption {
     match (tex.pixelFormat(), plane) {
         (MTLPixelFormat::Depth32Float_Stencil8, 0) => MTLBlitOption::DepthFromDepthStencil,
         (MTLPixelFormat::Depth32Float_Stencil8, _) => MTLBlitOption::StencilFromDepthStencil,

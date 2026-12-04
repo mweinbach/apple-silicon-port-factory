@@ -1,0 +1,133 @@
+//! Keep a natural loop together even when DFS interleaves its exits with
+//! its body. Each guard runs once per enclosing source iteration, after
+//! all its forward predecessors. A lane leaving a loop carries its exact
+//! destination through the remaining guards and rejoins outside the loop.
+use super::{cfg, indented, transfer, Result, Shader};
+use crate::native_dxil::{unsupported, wave};
+
+/// Group each loop at its header, keeping siblings in reverse postorder.
+/// A forward edge between siblings still goes forward. It can only enter
+/// another loop at its header, which came after the source in that order.
+fn schedule(order: &[usize], loops: &cfg::Loops, count: usize) -> Vec<usize> {
+    let mut parent = vec![count; count];
+    for &h in order {
+        if let Some(members) = loops.get(&h) {
+            for &b in members {
+                if b != h {
+                    // Outer headers precede inner ones. The last wins.
+                    parent[b] = h;
+                }
+            }
+        }
+    }
+    let mut children = vec![Vec::new(); count + 1];
+    for &b in order.iter().rev() {
+        children[parent[b]].push(b);
+    }
+    let mut pending = std::mem::take(&mut children[count]);
+    let mut result = Vec::with_capacity(order.len());
+    while let Some(b) = pending.pop() {
+        result.push(b);
+        pending.append(&mut children[b]);
+    }
+    result
+}
+
+pub(super) fn write(
+    out: &mut String,
+    ir: &Shader,
+    blocks: &[String],
+    exit: &str,
+    order: &[usize],
+    loops: &cfg::Loops,
+) -> Result<()> {
+    let order = schedule(order, loops, blocks.len());
+    let mut pos = vec![0; blocks.len()];
+    for (i, &b) in order.iter().enumerate() {
+        pos[b] = i;
+    }
+    indented(out, "uint block_id = 0u;", 1);
+    let mut active = vec![];
+    // At a mandatory join every lane still in the function is transferring
+    // here. Emit the block unconditionally, including any synchronization.
+    let mut skip_until = 0;
+    for (i, &b) in order.iter().enumerate() {
+        let depth = 1 + 2 * active.len();
+        if i < skip_until {
+            indented(out, &format!("if (block_id == {b}u) {{"), depth);
+        } else {
+            // Scope parallel-copy temporaries even without a guard.
+            indented(out, "{", depth);
+        }
+        let header = loops.get(&b);
+        if let Some(members) = header {
+            indented(out, "do {", depth + 1);
+            active.push((b, i + members.len()));
+        }
+        if !active.is_empty() {
+            // Do not extend subgroup admission to repeated guards. A
+            // source wave can distinguish visits even within one group.
+            wave::reject_repeated_selector(&ir.blocks[b])?;
+        }
+        let body = depth + 1 + usize::from(header.is_some());
+        indented(out, &blocks[b], body);
+        transfer(out, ir, b, exit, body)?;
+        for to in ir.blocks[b].exit.targets() {
+            // A continue skips the rest of this iteration, including any
+            // nested loops. A break can cross several scopes at once.
+            let until = if pos[to] > i {
+                pos[to]
+            } else {
+                let Some(&(_, end)) = active.iter().find(|&&(h, _)| h == to) else {
+                    return Err(unsupported("back edge outside its natural loop"));
+                };
+                end
+            };
+            skip_until = skip_until.max(until);
+        }
+        if header.is_none() {
+            indented(out, "}", depth);
+        }
+        while active.last().is_some_and(|&(_, end)| end == i + 1) {
+            let (h, _) = active.pop().unwrap();
+            let depth = 1 + 2 * active.len();
+            indented(out, &format!("}} while (block_id == {h}u);"), depth + 1);
+            indented(out, "}", depth);
+        }
+    }
+    indented(out, "__builtin_unreachable();", 1);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_dxil::ir::{Block, Exit};
+
+    #[test]
+    fn an_interleaved_exit_waits_for_the_whole_loop() {
+        // A lane can leave at the header via 3, or later directly to 5.
+        // DFS puts 3 between the header and latch. Executing 3 on those
+        // separate visits could split its derivative or subgroup mask.
+        let branch = |yes, no| Exit::Branch { cond: 0, yes, no };
+        let blocks: Vec<_> = [
+            Exit::Jump(1),
+            branch(3, 2),
+            Exit::Jump(4),
+            Exit::Jump(5),
+            branch(1, 5),
+            Exit::Return,
+        ]
+        .into_iter()
+        .map(|exit| Block {
+            exit,
+            ..Default::default()
+        })
+        .collect();
+        let order = cfg::order(&blocks).unwrap();
+        let loops =
+            cfg::natural_loops(&blocks, &order, &cfg::predecessors(&blocks).unwrap()).unwrap();
+        assert_eq!(order, [0, 1, 3, 2, 4, 5]);
+        assert_eq!(schedule(&order, &loops, blocks.len()), [0, 1, 2, 4, 3, 5]);
+    }
+}

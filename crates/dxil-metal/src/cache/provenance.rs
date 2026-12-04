@@ -6,7 +6,7 @@ use crate::{
     CompiledShader, Error, ShaderProducer, ShaderStage as S,
 };
 
-pub(super) fn check(bytes: &[u8], shader: &CompiledShader) -> Result<(), Error> {
+pub(crate) fn check(bytes: &[u8], shader: &CompiledShader) -> Result<(), Error> {
     let bad = || {
         Error::Io(format!(
             "inconsistent Direct3D stage or binding provenance for {:032x} ({})",

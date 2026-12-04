@@ -7,6 +7,8 @@ use super::{invalid, value, Exit, Op, Result, Shader};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+mod scoped;
+
 fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
     let mut ids = vec![];
     for i in &ir.blocks[to].code {
@@ -77,6 +79,29 @@ fn cases(
     Ok(())
 }
 
+fn transfer(s: &mut String, ir: &Shader, b: usize, exit: &str, depth: usize) -> Result<()> {
+    let edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
+        let mut t = String::new();
+        copies(&mut t, ir, b, to)?;
+        writeln!(t, "block_id = {to}u;").unwrap();
+        indented(s, &t, depth);
+        Ok(())
+    };
+    match ir.blocks[b].exit {
+        Exit::Return => indented(s, exit, depth),
+        Exit::Jump(to) => edge(s, to, depth)?,
+        Exit::Branch { cond, yes, no } => {
+            indented(s, &format!("if ({}) {{", value(ir, cond)?), depth);
+            edge(s, yes, depth + 1)?;
+            indented(s, "} else {", depth);
+            edge(s, no, depth + 1)?;
+            indented(s, "}", depth);
+        }
+        Exit::Switch { .. } => cases(s, ir, b, depth, |s, to| edge(s, to, depth + 1))?,
+    }
+    Ok(())
+}
+
 /// A forward transfer only needs a guard on each following block. A
 /// backward transfer needs to revisit its destination. Enclose that interval
 /// in a do/while testing its header, extending outer intervals until they
@@ -139,25 +164,7 @@ fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Resu
         }
         indented(&mut s, &format!("if (block_id == {b}u) {{"), depth);
         indented(&mut s, &blocks[b], depth + 1);
-        let edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
-            let mut t = String::new();
-            copies(&mut t, ir, b, to)?;
-            writeln!(t, "block_id = {to}u;").unwrap();
-            indented(s, &t, depth);
-            Ok(())
-        };
-        match ir.blocks[b].exit {
-            Exit::Return => indented(&mut s, exit, depth + 1),
-            Exit::Jump(to) => edge(&mut s, to, depth + 1)?,
-            Exit::Branch { cond, yes, no } => {
-                indented(&mut s, &format!("if ({}) {{", value(ir, cond)?), depth + 1);
-                edge(&mut s, yes, depth + 2)?;
-                indented(&mut s, "} else {", depth + 1);
-                edge(&mut s, no, depth + 2)?;
-                indented(&mut s, "}", depth + 1);
-            }
-            Exit::Switch { .. } => cases(&mut s, ir, b, depth + 1, |s, to| edge(s, to, depth + 2))?,
-        }
+        transfer(&mut s, ir, b, exit, depth + 1)?;
         indented(&mut s, "}", depth);
         while active.last().is_some_and(|&(_, last)| last == i) {
             let (head, _) = active.pop().unwrap();
@@ -178,68 +185,10 @@ fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Resu
     Ok(s)
 }
 
-/// Postdominators are dominators of the reversed graph with a common exit.
-pub(in super::super) fn joins(ir: &Shader, pred: &[Vec<usize>]) -> Vec<Option<usize>> {
-    let end = ir.blocks.len();
-    let mut incoming: Vec<_> = ir
-        .blocks
-        .iter()
-        .map(|b| match b.exit {
-            Exit::Return => vec![end],
-            _ => b.exit.targets(),
-        })
-        .collect();
-    incoming.push(vec![]);
-    let mut stack = vec![(end, false)];
-    let mut seen = vec![false; end + 1];
-    let mut order = vec![];
-    while let Some((b, done)) = stack.pop() {
-        if done {
-            order.push(b);
-            continue;
-        }
-        if std::mem::replace(&mut seen[b], true) {
-            continue;
-        }
-        stack.push((b, true));
-        if b == end {
-            stack.extend(
-                ir.blocks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| matches!(b.exit, Exit::Return))
-                    .map(|(i, _)| (i, false)),
-            );
-        } else {
-            stack.extend(pred[b].iter().map(|&p| (p, false)));
-        }
-    }
-    order.reverse();
-    cfg::dominators(&order, &incoming)
-}
-
-/// Collect natural loops by following predecessors of each back edge up to
-/// its dominating header. A common break target allows a plain MSL while.
-fn loops(ir: &Shader, order: &[usize], pred: &[Vec<usize>]) -> Option<BTreeMap<usize, usize>> {
-    let parent = cfg::dominators(order, pred);
-    let mut members = BTreeMap::<usize, BTreeSet<usize>>::new();
-    for &b in order {
-        for h in ir.blocks[b].exit.targets() {
-            if !cfg::dominates(&parent, h, b) {
-                continue;
-            }
-            let set = members.entry(h).or_default();
-            set.insert(h);
-            let mut stack = vec![b];
-            while let Some(n) = stack.pop() {
-                if set.insert(n) {
-                    stack.extend(pred[n].iter().copied().filter(|&p| parent[p].is_some()));
-                }
-            }
-        }
-    }
+/// A common break target allows a plain MSL while.
+fn single_exits(ir: &Shader, members: &cfg::Loops) -> Option<BTreeMap<usize, usize>> {
     let mut result = BTreeMap::new();
-    for (h, set) in members {
+    for (&h, set) in members {
         let mut exits = set
             .iter()
             .flat_map(|&b| ir.blocks[b].exit.targets())
@@ -380,15 +329,17 @@ pub(super) fn write(
     ir: &Shader,
     blocks: &[String],
     exit: &str,
+    convergent: bool,
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
-    if let Some(loops) = loops(ir, &order, &pred) {
+    let natural = cfg::natural_loops(&ir.blocks, &order, &pred);
+    if let Some(loops) = natural.as_ref().and_then(|m| single_exits(ir, m)) {
         let mut regions = Regions {
             ir,
             blocks,
             exit,
-            joins: joins(ir, &pred),
+            joins: cfg::joins(&ir.blocks, &pred),
             loops,
             emitted: BTreeSet::new(),
             text: String::new(),
@@ -398,6 +349,12 @@ pub(super) fn write(
         {
             indented(out, &regions.text, 1);
             return Ok(super::ControlFlow::Structured);
+        }
+    }
+    if convergent {
+        if let Some(loops) = natural {
+            scoped::write(out, ir, blocks, exit, &order, &loops)?;
+            return Ok(super::ControlFlow::Scoped);
         }
     }
     indented(out, &dispatch(ir, blocks, exit, &order)?, 1);

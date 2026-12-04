@@ -97,7 +97,7 @@ fn put(heap: &DescriptorHeap, slot: usize, value: views::Entry) {
 
 #[test]
 pub(super) fn closed_list_checks_every_stage_before_each_submission() {
-    if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Msc || !ready() {
+    if !native_ready() {
         return;
     }
     let a = signed(include_bytes!("../fixtures/mesh_heap.as.dxil"));
@@ -237,7 +237,7 @@ pub(super) fn closed_list_checks_every_stage_before_each_submission() {
 
 #[test]
 pub(super) fn primitive_layer_and_viewport_route_and_reach_the_pixel_stage() {
-    if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Msc || !ready() {
+    if !native_ready() {
         return;
     }
     let m = signed(include_bytes!("../fixtures/mesh_layers.ms.dxil"));

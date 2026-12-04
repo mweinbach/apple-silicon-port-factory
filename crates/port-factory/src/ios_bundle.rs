@@ -136,6 +136,8 @@ pub struct IosBundleOptions {
     pub precompile_shaders: bool,
     /// Replay a captured records.aw2m for this iOS target using strict native compilation.
     pub shader_manifest: Option<PathBuf>,
+    /// Portable recipes whose complete stage set can be checked offline.
+    pub pso_manifest: Option<PathBuf>,
     /// Optional existing host shader cache root (e.g. `~/Translator/ShaderCache`) whose portable
     /// Tier-1 `.aw2s` shaders & manifests are copied into `<App>.app/ShaderCache` (no `*.mtl4a`).
     pub bundle_shader_cache_from: Option<PathBuf>,
@@ -170,6 +172,7 @@ impl IosBundleOptions {
             extra_aot_objs: Vec::new(),
             precompile_shaders: true,
             shader_manifest: None,
+            pso_manifest: None,
             bundle_shader_cache_from: None,
             codesign_identity: None,
             provisioning_profile: None,
@@ -214,6 +217,9 @@ pub struct IosBundleVerifyReport {
     pub portable_shader_files: usize,
     pub shader_namespace: Option<String>,
     pub shader_producers: std::collections::BTreeMap<&'static str, usize>,
+    /// Checked portable inputs. Device pipeline creation needs a separate run.
+    pub verified_shader_requests: usize,
+    pub verified_pipeline_recipes: usize,
     pub host_mtl4a_files: usize,
     pub macos_framework_leaks: Vec<String>,
     pub codesign_ok: bool,
@@ -624,6 +630,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         .bundle_shader_cache_from
         .iter()
         .chain(&opts.shader_manifest)
+        .chain(&opts.pso_manifest)
     {
         precompiled::ensure_outside_bundle(src, &opts.out_path)?;
     }
@@ -1337,6 +1344,8 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
     let pin = extract_plist_string(&plist_xml, shaders::PLIST_KEY);
     let mut shader_namespace = None;
     let mut shader_producers = Default::default();
+    let mut verified_shader_requests = 0;
+    let mut verified_pipeline_recipes = 0;
     let platform = match macho_platform_id {
         2 => Some(precompiled::Platform::Ios),
         7 => Some(precompiled::Platform::IosSimulator),
@@ -1362,6 +1371,8 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
                 if !codesign_ok {
                     issues.push("invalid code signature on precompiled iOS bundle".into());
                 }
+                verified_shader_requests = profile.bundle.requests;
+                verified_pipeline_recipes = profile.bundle.recipes;
                 shader_namespace = Some(profile.bundle.namespace);
                 shader_producers = profile.producers;
             }
@@ -1388,6 +1399,8 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
         portable_shader_files,
         shader_namespace,
         shader_producers,
+        verified_shader_requests,
+        verified_pipeline_recipes,
         host_mtl4a_files,
         macos_framework_leaks,
         codesign_ok,
@@ -1425,8 +1438,8 @@ pub fn format_ios_bundle_verify_report(r: &IosBundleVerifyReport) -> String {
     ));
     if let Some(namespace) = &r.shader_namespace {
         s.push_str(&format!(
-            "  Shader inventory    : {namespace}, libraries by producer {:?}\n",
-            r.shader_producers
+            "  Shader inventory    : {namespace}, {} standalone requests, {} portable recipes, libraries by producer {:?}\n",
+            r.verified_shader_requests, r.verified_pipeline_recipes, r.shader_producers
         ));
     } else {
         s.push_str("  Shader inventory    : none verified. Loose library targets and coverage are unknown\n");

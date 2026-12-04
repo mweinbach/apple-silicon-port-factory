@@ -24,6 +24,8 @@ use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release
 use crate::json_output::{exit_codes, JsonObj, JsonValue};
 use crate::vfs::WinFs;
 
+pub mod sm13;
+
 /// Options for [`run_pso_prewarm`].
 #[derive(Debug, Clone)]
 pub struct PsoPrewarmOptions {
@@ -34,7 +36,7 @@ pub struct PsoPrewarmOptions {
     pub game_dir: Option<PathBuf>,
     /// Explicit portable PSO manifest director(ies) (`records.p2m` + `blobs/`).
     pub pso_manifest_dirs: Vec<PathBuf>,
-    /// Explicit portable Tier-1 shader manifest directory (`records.aw2m` + `dxil/` + `rs/`).
+    /// Explicit portable Tier-1 shader manifest directory (`records.aw2m` and its input blobs).
     pub shader_manifest_dir: Option<PathBuf>,
     /// Override writable Tier-1 `.aw2s` shader cache root (`PORT_SHADER_CACHE`).
     pub shader_cache_dir: Option<PathBuf>,
@@ -964,19 +966,20 @@ pub(crate) fn run_pso_prewarm_with_build(
     };
     if let Some(bundle) = &sealed {
         let root = &bundle.root;
+        ensure!(
+            pso_dirs == [root.join(precompiled::RECIPES)]
+                && shader_manifest_dir == bundle.standalone_manifest()
+                && opts.shader_cache_dir.is_none()
+                && resolved_manifest_toml == root.parent().map(|d| d.join("game.toml")),
+            "a sealed app must replay its own manifests and shader cache. Use --pso-cache for a separate writable device cache"
+        );
         if !opts.inspect_only {
             if let Some(dir) = &opts.pso_cache_dir {
                 precompiled::ensure_unsealed_destination(dir)?;
             }
             ensure!(
                 opts.export_bundle_dir.is_none(),
-                "a sealed app omits the standalone shader capture. Replay it directly, export recipes with --inspect, or rebuild with --precompiled-shaders and the original --shader-manifest"
-            );
-            ensure!(
-                pso_dirs == [root.join(precompiled::RECIPES)]
-                    && shader_manifest_dir.is_none() && opts.shader_cache_dir.is_none()
-                    && resolved_manifest_toml == root.parent().map(|d| d.join("game.toml")),
-                "a sealed app must replay its own manifests and shader cache. Use --pso-cache for a separate writable device cache"
+                "replay a sealed app directly. Use --inspect --export-bundle to copy its recorded inputs, or --precompiled-shaders to rebuild"
             );
         }
     } else if !opts.inspect_only {
@@ -1331,6 +1334,7 @@ pub(crate) fn run_pso_prewarm_with_build(
         }
     }
     if let Some(bundle) = replay.filter(|_| report.runner_exit_code == 0) {
+        let requests = bundle.standalone_requests();
         let stats = report
             .runner
             .as_ref()
@@ -1339,13 +1343,21 @@ pub(crate) fn run_pso_prewarm_with_build(
             (opts.verify_only
                 || (stats.pso_total == bundle.recipes
                     && stats.pso_compiled == bundle.recipes
+                    && stats.pso_failed == 0
+                    && stats.tier1_total == requests
+                    && stats.tier1_compiled == requests
+                    && stats.tier1_failed == 0
                     && stats.tier1_new_compiles == 0))
                 && (!(opts.verify || opts.verify_only)
                     || (stats.verify_ran
                         && stats.verify_passed
                         && stats.verify_pso_total == bundle.recipes
                         && stats.verify_pso_hits == bundle.recipes
+                        && stats.verify_pso_misses == 0
                         && stats.verify_compiles == 0
+                        && stats.verify_tier1_total == requests
+                        && stats.verify_tier1_hits == requests
+                        && stats.verify_tier1_misses == 0
                         && stats.verify_tier1_compiles == 0)),
             "incomplete sealed replay of {} recipes: {stats:?}",
             bundle.recipes

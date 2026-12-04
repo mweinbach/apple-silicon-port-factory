@@ -44,6 +44,7 @@ pub(super) fn verify_launch(launcher: &Path, recipes: usize, has_archives: bool)
         .and_then(Path::parent)
         .context("missing Contents")?;
     let bundle = Bundle::verify(&contents.join("Resources/ShaderCache"))?;
+    let requests = bundle.standalone_requests();
     let run = |mode: &str| -> Result<RunnerPrewarmStats> {
         let mut cmd = Command::new(launcher);
         cmd.args([mode, "--json"])
@@ -88,6 +89,8 @@ pub(super) fn verify_launch(launcher: &Path, recipes: usize, has_archives: bool)
             warm.pso_total == recipes
                 && warm.pso_compiled == recipes
                 && warm.pso_failed == 0
+                && warm.tier1_total == requests
+                && warm.tier1_compiled == requests
                 && warm.tier1_new_compiles == 0
                 && warm.tier1_failed == 0
                 && warm.utility_pipelines > 0,
@@ -106,10 +109,13 @@ pub(super) fn verify_launch(launcher: &Path, recipes: usize, has_archives: bool)
             && stats.verify_pso_hits == recipes
             && stats.verify_pso_misses == 0
             && stats.verify_compiles == 0
+            && stats.verify_tier1_total == requests
+            && stats.verify_tier1_hits == requests
+            && stats.verify_tier1_misses == 0
             && stats.verify_tier1_compiles == 0,
         "signed app failed isolated pipeline replay: {stats:?}"
     );
-    eprintln!("signed launcher verified {recipes} recipes and {} bundled utility variants with zero shader conversions ({} recipe archive hits, {builds} device builds during prewarm)",
+    eprintln!("signed launcher verified {requests} standalone requests, {recipes} recipes and {} bundled utility variants with zero shader conversions ({} recipe archive hits, {builds} device builds during prewarm)",
         stats.utility_pipelines, stats.verify_archive_hits);
     Ok(())
 }
@@ -326,6 +332,9 @@ pub fn export_legacy_inputs(root: &Path) -> Result<()> {
         }
     }
     for entry in &pipelines.entries {
+        if !dxil_metal::precompiled::uses_dxbc_inputs(&entry.recipe) {
+            continue;
+        }
         for hash in entry.recipe.blob_hashes() {
             if seen.insert(hash) {
                 save(pipelines.read_blob(hash).map_err(anyhow::Error::msg)?)?;
@@ -388,14 +397,14 @@ pub(super) fn bake(
     let entries = shaders.as_ref().map_or(&[][..], |s| &s.entries);
     let requests = entries.iter().map(|e| e.key).collect::<HashSet<_>>().len();
     if requests == 0 {
-        ensure!(
-            policy != CompilerPolicy::Msc,
-            "MSC packaging needs a nonempty game capture, pass --shader-manifest DIR"
-        );
         eprintln!("packaging recorded pipelines only. Use --shader-manifest DIR to include standalone stages");
     }
     let target = CompileOptions::default();
     for entry in entries {
+        if entry.kind != dxil_metal::manifest::ManifestKind::Direct3D {
+            ensure!(policy != CompilerPolicy::Msc, "typed stage {:032x} requires PORT_SHADER_COMPILER=native or prefer-native", entry.key);
+            continue;
+        }
         ensure!(
             entry.options.min_macos == target.min_macos
                 && entry.options.min_gpu_family == target.min_gpu_family,
@@ -485,7 +494,7 @@ pub(super) fn bake(
         pipelines.content_digest() == source.content_digest(),
         "pipeline export changed the recipe set"
     );
-    if requests != 0 {
+    if policy == CompilerPolicy::Msc && requests != 0 {
         fs::remove_dir_all(root.join("manifest"))?;
     }
     let bundle = Bundle {
@@ -514,6 +523,10 @@ pub(super) fn bake(
         dxil_metal::precompiled::Platform::MacOS,
         dxil_metal::compiler::DEFAULT_MIN_MACOS,
     )?;
+    ensure!(
+        !sealed.producers.contains_key("unrecorded"),
+        "a new release must record the producer of every shader. Rebuild the compiler and capture"
+    );
     let shaders = sealed.producers.values().sum();
     eprintln!("verified {requests} shader requests and {} pipeline recipes, {shaders} persisted Metal libraries by producer {:?} ({})",
         bundle.recipes, sealed.producers, bundle.namespace);

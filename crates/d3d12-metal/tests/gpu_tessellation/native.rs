@@ -42,6 +42,17 @@ fn mixed_key_includes_native_link_options_and_preserves_reference_requests() {
     let mut variants = reference.variants(&native);
     let key = variants.mixed_key(9, "test").unwrap();
     let ps = variants.pixel.unwrap();
+    assert!(ps.reference.options.native_fragment.is_none());
+    assert!(ps.native_options.native_fragment.is_some());
+    let fingerprint = "pf2-mixed-00000000000000000000000000000000";
+    let mut old_pixel = ps.native_options.clone();
+    old_pixel.native_fragment = None;
+    let mut old = reference.variants(&native);
+    old.pixel.as_mut().unwrap().native_options = &old_pixel;
+    assert_ne!(
+        variants.mixed_key(9, fingerprint).unwrap(),
+        old.mixed_key(9, fingerprint).unwrap()
+    );
     assert!(!ps.reference.options.geometry_tessellation_emulation);
     assert!(ps.reference.options.metal_function_name.is_none());
     let (hs, ds) = variants.tessellation.as_mut().unwrap();
@@ -572,7 +583,13 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
     let ds = signed(include_bytes!(
         "../../../dxil-metal/tests/fixtures/tessellation/heaps.ds.dxil"
     ));
-    let (vs, ps, gs) = (signed(VS_TRI), signed(PS_COLOR), signed(GS_SWIZZLE));
+    let vs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/heaps.vs.dxil"
+    ));
+    let gs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/heaps.gs.dxil"
+    ));
+    let ps = signed(PS_COLOR);
     let rs = ShaderPipeline::global()
         .unwrap()
         .root_signature(&hs)
@@ -583,9 +600,12 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
         col: [0.; 4],
     });
     let vb = upload_buf(&verts, "positions");
-    let values =
-        [[0.25f32, 0.], [1., 0.5], [2., 1.], [0.75, 0.]].map(|v| upload_buf(&v, "heap data"));
-    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "patch heap").unwrap();
+    let values = [[0.25f32, 0.], [1., 0.5], [2., 1.], [0.75, 0.], [0.5, 0.]]
+        .map(|v| upload_buf(&v, "heap data"));
+    let (_texture, texel) = capture::sampled_texel([0.5, 0., 0., 1.]);
+    let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 1, true, "vertex sampler heap").unwrap();
+    unsafe { (samplers.cpu_base as *mut views::Entry).write_unaligned(capture::sampler()) };
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 6, true, "patch heap").unwrap();
     let put = |i: usize, slot: views::Entry| {
         assert!(i < heap.count as usize);
         // No GPU work can consume this descriptor while the CPU updates it.
@@ -604,9 +624,10 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
     {
         dst.copy_from_slice(&word.to_le_bytes());
     }
-    let entries = values
+    let raw = values
         .each_ref()
         .map(|r| views::srv_entry(Some(r), Some(&desc)).unwrap());
+    let entries = [raw[0], raw[1], raw[2], raw[3], texel, raw[4]];
     for (i, entry) in entries.iter().enumerate() {
         put(i, *entry);
     }
@@ -629,7 +650,7 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&a).unwrap();
         setup_rt_pass(&mut l, &rt, &p, &rs);
-        l.set_descriptor_heaps(heap.gpu_base, 0);
+        l.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
         l.gfx_root
             .set_constants(0, 0, &[u32::from(geometry)])
             .unwrap();
@@ -639,22 +660,39 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
         copy_back_rgba(&mut l, &rb, &rt);
         l.close().unwrap();
 
-        // The changed slot is never selected for this draw. It is reachable
-        // in the patch function and must be checked at each submission.
-        let other = if geometry { 1 } else { 2 };
+        // Corrupt one selected descriptor at a time after recording. Every
+        // phase must participate, even the patch function inside the HS.
+        let selected = 1 + usize::from(geometry);
+        for (slot, stage) in [
+            (4, "Vertex"),
+            (0, "Hull"),
+            (selected, "Hull"),
+            (3, "Domain"),
+            (5, "Geometry"),
+        ] {
+            if !geometry && slot == 5 {
+                continue;
+            }
+            put(slot, [0xff; 24]);
+            let e = q.try_submit(&[&l.cb]).unwrap_err();
+            assert!(
+                e.contains(&format!("admission for {stage}"))
+                    && e.contains(&format!("slot {slot}")),
+                "{e}"
+            );
+            put(slot, entries[slot]);
+        }
+        // The immutable recorded root word selects exactly one of the two
+        // patch descriptors. A bad view in the other slot must be harmless.
+        let other = 3 - selected;
         put(other, [0xff; 24]);
-        let e = q.try_submit(&[&l.cb]).unwrap_err();
-        assert!(
-            e.contains("admission for Hull") && e.contains(&format!("slot {other}")),
-            "{e}"
-        );
-        put(other, entries[other]);
         q.try_submit(&[&l.cb]).unwrap();
         q.wait_idle();
+        put(other, entries[other]);
         let expected = if geometry {
-            [191, 255, 64, 255]
+            [96, 255, 64, 128]
         } else {
-            [64, 128, 191, 255]
+            [64, 128, 191, 128]
         };
         for y in 0..SIZE {
             for x in 0..SIZE {

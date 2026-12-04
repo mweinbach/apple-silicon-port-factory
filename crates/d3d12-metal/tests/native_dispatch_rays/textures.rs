@@ -314,6 +314,8 @@ fn indexed_textures_across_exports() {
     for bytes in [
         include_bytes!("../fixtures/native_texture_65.dxil").as_slice(),
         include_bytes!("../fixtures/native_texture.dxil").as_slice(),
+        include_bytes!("../fixtures/native_texture_67.dxil").as_slice(),
+        include_bytes!("../fixtures/native_texture_69.dxil").as_slice(),
     ] {
         Case {
             dxil: signed(bytes),

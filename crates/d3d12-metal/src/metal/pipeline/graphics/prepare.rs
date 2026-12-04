@@ -144,6 +144,20 @@ pub(crate) fn pixel_options(
     opts
 }
 
+/// Emulated groups keep the historical request as their mixed lookup anchor.
+/// Only the native variant specializes exports. Both requests enter the group key.
+pub(super) fn emulated_pixel_options(
+    d: &GraphicsDesc<'_>,
+    blend: &BlendState,
+    native: bool,
+) -> CompileOptions {
+    let mut opts = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
+    if !native {
+        opts.native_fragment = None;
+    }
+    opts
+}
+
 struct LinkedStages {
     vs: Arc<CompiledShader>,
     ps: Option<Arc<CompiledShader>>,
@@ -204,7 +218,6 @@ pub(super) struct PreparedGraphics {
     pub fetches: Vec<Fetch>,
     pub blend: BlendState,
     pub mtl_rtvs: [MTLPixelFormat; MAX_RENDER_TARGETS],
-    pub rtv_count: usize,
     pub elided_null_ps: bool,
     pub disable_elided_blend: bool,
     pub vs_has_fc: bool,
@@ -304,7 +317,6 @@ impl PreparedGraphics {
             fetches,
             blend,
             mtl_rtvs,
-            rtv_count,
             elided_null_ps,
             disable_elided_blend,
             vs_has_fc: vs_r || vs_w,

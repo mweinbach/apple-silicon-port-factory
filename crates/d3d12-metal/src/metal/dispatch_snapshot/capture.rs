@@ -92,6 +92,18 @@ impl Recorder {
             .unwrap_or_else(|| "0".into())
             .parse()
             .map_err(|_| "invalid zero-based PORT_D3D12_DISPATCH_INDEX")?;
+        let trigger = std::env::var_os("PORT_D3D12_DISPATCH_TRIGGER")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(path) = &trigger {
+            if path == &dest {
+                return Err("dispatch trigger and capture need separate paths".into());
+            }
+            report(
+                log::Level::Info,
+                format_args!("counting starts when {} exists", path.display()),
+            );
+        }
         report(
             log::Level::Info,
             format_args!("waiting for matching direct dispatch {index} -> {}", dest.display()),
@@ -102,7 +114,10 @@ impl Recorder {
             recipe,
             index,
             phase: AtomicU8::new(COLLECT),
-            catalog: Mutex::default(),
+            catalog: Mutex::new(Catalog {
+                trigger,
+                ..Catalog::default()
+            }),
             result: Mutex::new(None),
             ready: Condvar::new(),
         }))
@@ -167,6 +182,7 @@ struct Recipe {
 
 #[derive(Default)]
 struct Catalog {
+    trigger: Option<PathBuf>,
     count: u64,
     slots: slots::Table,
     pipelines: HashMap<u64, Recipe>,
@@ -178,6 +194,28 @@ struct Catalog {
 // The retained Metal buffers/textures support cross-thread use. Access to this
 // metadata is serialized until the recording thread takes sole ownership.
 unsafe impl Send for Catalog {}
+
+impl Catalog {
+    // The recording lock orders the first observation with the occurrence
+    // counter. Keep collecting resources and copied views during startup.
+    fn triggered(&mut self) -> Result<bool, String> {
+        let Some(path) = &self.trigger else {
+            return Ok(true);
+        };
+        match path.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("dispatch trigger {}: {e}", path.display())),
+            Ok(m) if !m.is_file() => Err(format!(
+                "dispatch trigger {} must be a regular file",
+                path.display()
+            )),
+            Ok(_) => {
+                self.trigger = None;
+                Ok(true)
+            }
+        }
+    }
+}
 
 #[inline]
 fn track(f: impl FnOnce(&mut Catalog)) {
@@ -711,6 +749,16 @@ pub(crate) fn begin(
                 return None;
             }
         }
+        match c.triggered() {
+            Ok(true) => (),
+            Ok(false) => return None,
+            Err(e) => {
+                recorder.phase.store(STOP, Ordering::Relaxed);
+                drop(c);
+                recorder.complete(Err(e));
+                return None;
+            }
+        }
         let index = c.count;
         c.count += 1;
         if log::log_enabled!(target: "dispatch_capture",log::Level::Debug) {
@@ -859,6 +907,29 @@ pub(crate) fn begin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_trigger_waits_for_a_file_then_stays_active() {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dispatch-trigger-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("ready");
+        let mut c = Catalog {
+            trigger: Some(dir.clone()),
+            ..Catalog::default()
+        };
+        assert!(c.triggered().unwrap_err().contains("regular file"));
+        c.trigger = Some(marker.clone());
+        assert!(!c.triggered().unwrap());
+        std::fs::write(&marker, b"").unwrap();
+        assert!(c.triggered().unwrap());
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(c.triggered().unwrap());
+    }
 
     #[test]
     fn sampler_identity_ignores_only_inactive_fields() {

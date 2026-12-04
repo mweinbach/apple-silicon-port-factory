@@ -9,14 +9,20 @@ use super::{
 };
 use crate::{dxbc, root_signature::flags, runtime, DescriptorRangeType as Class, RootSignature};
 use index::Bounds;
-use std::{cell::OnceCell, collections::BTreeMap};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 mod index;
 mod layout;
 mod properties;
+mod root;
 
 pub(super) use layout::{check_table, descriptor_flags, table_span, upper};
 pub(super) use properties::view_kind;
+pub(super) use root::derive;
+pub use root::RootIndex;
 
 pub(super) const SHADER_FLAGS: u64 = 3 << 30;
 pub(super) const FEATURES: u64 = 3 << 25;
@@ -94,6 +100,9 @@ struct Declaration {
 }
 
 pub(super) struct Selections {
+    // DXC can annotate GetDimensions/data uses without bit 15 on the
+    // very same declaration. Only a counter handle can issue opcode 70.
+    pub counter_handles: BTreeSet<Id>,
     root_flags: Option<u32>,
     pending: BTreeMap<Id, Pending>,
     declared: BTreeMap<usize, Declaration>,
@@ -103,6 +112,7 @@ pub(super) struct Selections {
 impl Selections {
     pub fn new(root: Option<&RootSignature>) -> Self {
         Self {
+            counter_handles: BTreeSet::new(),
             root_flags: root.map(|r| r.desc().flags),
             pending: BTreeMap::new(),
             declared: BTreeMap::new(),
@@ -261,6 +271,9 @@ pub(super) fn verify(
                 .ok_or_else(|| invalid(format!("unknown {class:?} range {range}")))?;
             let selection = selectors.selection(ir, a[2], a[3])?;
             let n = selectors.declared(&mut plan.access, n, selection)?;
+            if plan.access[n].counter {
+                selectors.counter_handles.insert(id);
+            }
             plan.handles.insert(id, n);
         }
         217 => {
@@ -317,6 +330,7 @@ pub(super) fn verify(
                         },
                         count: selection.count(),
                         index_value: selection.value,
+                        root_index: None,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
                         read: false,
@@ -332,6 +346,9 @@ pub(super) fn verify(
                     plan.access.len() - 1
                 }
             };
+            if plan.access[n].counter && basic & (1 << 15) != 0 {
+                selectors.counter_handles.insert(id);
+            }
             plan.handles.insert(id, n);
         }
         _ => return Err(invalid("unknown handle opcode")),
