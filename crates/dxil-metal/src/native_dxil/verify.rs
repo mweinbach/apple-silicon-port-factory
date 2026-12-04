@@ -23,6 +23,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir, &order)?;
+    super::wave::check_layout(ir)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
