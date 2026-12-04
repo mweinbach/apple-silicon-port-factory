@@ -209,33 +209,51 @@ prewarms unchanged accepted recipes, reopens the device archive and checks
 exact hits. It also runs a separate diagnostic with only original pre-raster
 stages and D32 output. Neither link count establishes draw correctness.
 
-For a physical readback use a **trusted external fixture** with legal synthetic
-inputs for the selected shaders. This probe keeps VS, HS including the patch
-function, DS, optional GS and the root. It omits the original PS and uses a
-32×32 D32 target, no culling, depth clear 1, less test, one indexed instance
-and no IA attributes. Its directory contains the following files.
+For physical readback supply a **trusted external fixture** with legal synthetic
+inputs for the selected shaders. Choose a mode by setting one directory variable.
+
+* `PORT_TEST_TESS_DEPTH` uses the original VS, HS including its patch function,
+  DS, optional GS and root. This diagnostic omits the original PS and uses D32.
+* `PORT_TEST_TESS_ORIGINAL` retains every stage, blend state, sample mask, format
+  and archive option in each original recipe. The probe accepts one sample,
+  contiguous color targets and D32, D32S8 or D16. It compares **every byte** of
+  every color target, including channels that must retain their clear values.
+  Some captures mask out all color writes. For those recipes only the depth
+  image demonstrates shader output.
+
+Both modes use a synthetic 32×32 draw with no culling, depth clear 1, less
+test with writes, stencil disabled, one indexed instance and no IA attributes.
+The directory contains the following files.
 
 | File | Contents |
 | --- | --- |
-| `recipes` | Whitespace-separated hexadecimal original recipe keys sharing this input and expected depth |
+| `recipes` | Whitespace-separated hexadecimal original recipe keys sharing this input and expected images |
 | `indices.u16` | Little-endian control point indices for whole patches |
+| `tables/P.constants` | Little-endian 32-bit root words starting at word zero of root parameter P |
 | `tables/P.N.cbv` | Constant buffer bytes, a multiple of 256, at descriptor N of root table P |
 | `tables/P.N.buffer` | 40-byte D3D12 buffer SRV description followed by buffer bytes |
 | `tables/P.N.rgba` | Four little-endian float32 values for a single-texel texture |
+| `tables/P.N.array`, `.cube`, `.volume` | One RGBA32F texel repeated across a 32×32 two-layer array, six single-texel cube faces or a 1×1×2 volume |
 | `tables/P.N.sampler` | Empty file for a nearest clamp sampler |
 | `depth.f32` | Independent expected depth, row-major little-endian float32 |
 | `tolerance` | Nonnegative finite absolute depth tolerance in decimal |
+| `colorN.raw` | Original mode only. Tightly packed expected bytes for color attachment N after a clear to four ones and the draw |
 
-The comparison requires exact coverage, nonempty output and finite depths
-in range, independently of tolerance. Optionally set `PORT_TEST_TESS_DEPTH_DUMP`
-to a **new** output file for all readbacks in recipe order. Run once per
-producer with separate output files to compare directly.
+Use `heap` in place of P for directly indexed descriptors. These occupy the
+prefix of each heap, followed by tables in parameter order. All referenced
+resources and sampler objects must use valid slots and views. The test uses
+normal submission checks.
+
+Depth comparison requires exact coverage, nonempty output and finite depths
+in range, independently of tolerance. Set `PORT_TEST_TESS_DEPTH_DUMP` to a
+**new** file for float32 depth readbacks in recipe order. Run once per mode
+and producer with separate output files to compare directly.
 
 ```sh
-# Set PORT_TEST_TESS_DEPTH to the fixture directory before running this test.
+# Set PORT_TEST_TESS_DEPTH or PORT_TEST_TESS_ORIGINAL first.
 cargo test -p d3d12-metal --test gpu_tessellation --target aarch64-apple-darwin -- \
   tessellation_depth_only --test-threads=1 --nocapture
 ```
 
-Without that variable this test only exercises the repository's own depth
-control. The private inputs, capture data and readbacks stay outside Git.
+With neither directory set the test only exercises the repository's own
+depth control. Private inputs, capture data and readbacks stay outside Git.
