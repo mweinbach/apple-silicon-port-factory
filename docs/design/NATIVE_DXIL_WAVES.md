@@ -22,8 +22,10 @@ container evidence conservatively requires 32. This check needs no converter.
 Metal supplies the lane and width. Collectives stay at their SSA instruction,
 including inside structured branches and loops. A forward-only block selector
 visits each block once after all predecessors, which preserves the mask across
-switch fallthrough. A selector with a backward edge can split a group across
-iterations and is rejected. Optimizers must preserve these
+switch fallthrough. A selector loop can split a group across iterations.
+Calls before or after the loop are allowed when their guards run once.
+Calls inside repeated intervals decline, including the fallback that
+repeats a whole function. Optimizers must preserve these
 calls across mask changes. Entry wrappers append `wave::parameters(ir)` to an
 existing parameter list and use the shared checked body.
 

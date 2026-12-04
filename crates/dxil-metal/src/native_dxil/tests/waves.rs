@@ -178,6 +178,32 @@ fn selector_cannot_split_or_rejoin_a_wave() {
         e.is_unsupported() && e.to_string().contains("structured control flow"),
         "{e}"
     );
+
+    // Move the same calls back before that interval. Their guards now run
+    // once, even though the later loop still needs a selector.
+    let code = std::mem::take(&mut ir.blocks[b].code);
+    ir.blocks[a - 1].code.extend(code);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let text = emit::source(&ir, &plan, "selector").unwrap();
+    assert!(text.contains("while (block_id"));
+
+    // Enough additional intervals force the whole-function sweep. Now
+    // even those earlier calls would be emitted inside a repeated guard.
+    for _ in 0..64 {
+        let last = ir.blocks.len() - 1;
+        ir.blocks[last].exit = ir::Exit::Branch {
+            cond,
+            yes: last,
+            no: last + 1,
+        };
+        ir.blocks.push(ir::Block::default());
+    }
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let e = emit::source(&ir, &plan, "selector").unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("structured control flow"),
+        "{e}"
+    );
 }
 
 pub(super) const SPATIAL: &[u8] = include_bytes!("../fixtures/spatial.dxil");
@@ -314,6 +340,7 @@ fn compile_waves_for_both_platforms() {
             LEADER,
             CONDITIONAL,
             FALLTHROUGH,
+            AFTER_LOOP,
             SINGLE_SYNC,
             WIDTH_SYNC,
             include_bytes!("../fixtures/pixel_waves.dxil"),
@@ -331,6 +358,7 @@ fn compile_waves_for_both_platforms() {
 pub(super) const LEADER: &[u8] = include_bytes!("../fixtures/leader.dxil");
 pub(super) const CONDITIONAL: &[u8] = include_bytes!("../fixtures/conditional.dxil");
 pub(super) const FALLTHROUGH: &[u8] = include_bytes!("../fixtures/fallthrough.dxil");
+pub(super) const AFTER_LOOP: &[u8] = include_bytes!("../fixtures/after_loop.dxil");
 
 #[test]
 fn an_empty_election_requires_guarded_uses() {
@@ -505,6 +533,23 @@ fn crossing_forward_edges_have_no_selector_iterations() {
     ] {
         assert!(t.msl.contains("block_id"));
         assert!(!t.msl.contains("while (block_id"));
+    }
+}
+
+#[test]
+fn waves_can_surround_a_repeated_selector() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(AFTER_LOOP, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        let first = t.msl.find("simd_ballot(").unwrap();
+        let start = t.msl.find("do {").unwrap();
+        let end = t.msl.rfind("while (block_id").unwrap();
+        let last = t.msl.rfind("simd_ballot(").unwrap();
+        assert!(first < start && start < end && end < last);
     }
 }
 
