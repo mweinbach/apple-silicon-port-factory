@@ -4686,24 +4686,6 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-loader", "win32-rt"],
     },
     KnobSpec {
-        name: "PORT_TEST_SPIRV_VAL",
-        aliases: &[],
-        kind: KnobType::Path,
-        default: "",
-        description: "Optional spirv-val executable for Vulkan compiler and Windows guest tests.",
-        affects_aot_key: false,
-        crates: &["dxil-metal", "port-loader"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_VULKAN_SAMPLES",
-        aliases: &[],
-        kind: KnobType::Path,
-        default: "",
-        description: "Optional Khronos Vulkan-Samples shaders directory for binary validation and GPU tests.",
-        affects_aot_key: false,
-        crates: &["dxil-metal", "port-loader"],
-    },
-    KnobSpec {
         name: "PORT_TEST_ZLIB_DLL",
         aliases: &[],
         kind: KnobType::Path,
@@ -4933,7 +4915,6 @@ mod tests {
         "HOME",
         "HOST_ONLY_GUEST_PROC_MARKER",
         "LOGNAME",
-        "MACOSX_DEPLOYMENT_TARGET",
         "MTL_CAPTURE_ENABLED",
         "OUT_DIR",
         "PATH",
@@ -4956,7 +4937,6 @@ mod tests {
     const ALLOWED_NON_KNOB_PORT_LITERALS: &[&str] = &[
         "PORT_ENV_",
         "PORT_LATE_MARKER_TEST",
-        "PORT_TEST_SPIRV_REPLAY_KEY", // Private parent-to-child cache replay test state.
         "PORT_VK_SHADER", // Vulkan log prefix.
     ];
 
@@ -5030,7 +5010,7 @@ mod tests {
         ("PORT_TEST_MESH_PROBES", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_PRECOMPILED_V1", TestInput, &["port-factory"]),
         ("PORT_TEST_RAY_QUERY_BOUNDARIES", TestInput, &["d3d12-metal"]),
-        ("PORT_TEST_SPIRV_VAL", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_SPIRV_VAL", TestInput, &["dxil-metal", "port-loader"]),
         ("PORT_TEST_STRICT_TYPED_MSC", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_STRICT_WARP", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_TESS_COLOR_EXPECT", TestInput, &["d3d12-metal"]),
@@ -5044,7 +5024,7 @@ mod tests {
         ("PORT_TEST_UAV_KEY", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_UAV_MANIFEST", TestInput, &["d3d12-metal"]),
         ("PORT_TEST_UAV_WORDS", TestInput, &["d3d12-metal"]),
-        ("PORT_TEST_VULKAN_SAMPLES", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_VULKAN_SAMPLES", TestInput, &["dxil-metal", "port-loader"]),
         ("PORT_TEST_WAVE_TEXTURE_CASES", TestInput, &["dxil-metal"]),
         ("PORT_TYPED_BUFFER_CASES", TestInput, &["d3d12-metal"]),
         ("PORT_TYPED_BUFFER_MANIFESTS", TestInput, &["d3d12-metal"]),
@@ -5059,7 +5039,6 @@ mod tests {
         ("PF_MEASURE_TEST", TestChild, &["d3d12-replay"]),
         ("PORT_COVERAGE_SETUP_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_COVERAGE_TEST_CHILD", TestChild, &["d3d12-metal"]),
-        ("PORT_COVERAGE_CLI_TEST", TestChild, &["d3d12-metal"]),
         ("PORT_DXR_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_SM13_TEST_BASE", TestChild, &["d3d12-metal"]),
         ("PORT_SM13_TEST_PHASE", TestChild, &["d3d12-metal"]),
@@ -5497,13 +5476,15 @@ mod tests {
         let manifest = GameManifest::parse(
             r#"[knobs]
                 PORT_GL_PROGRAMMABLE = true
+                PORT_VULKAN_SHADER_MODE = "mixed-msl-required"
                 PORT_SHADER_BACKEND = "helper"
                 PORT_SHADER_COMPILER = "prefer-native"
                 PORT_SHADER_TARGET = "macos-27.0"
                 PORT_SHADER_SELECTION = "approved recipes.txt"
             "#,
         );
-        assert_eq!(manifest.knobs.len(), 5);
+        assert_eq!(manifest.knobs.len(), 6);
+        assert_eq!(manifest.knobs["PORT_VULKAN_SHADER_MODE"], "mixed-msl-required");
         assert_eq!(manifest.knobs["PORT_GL_PROGRAMMABLE"], "1");
         assert!(validate_manifest_knobs(&manifest.knobs).is_empty());
         assert_eq!(
