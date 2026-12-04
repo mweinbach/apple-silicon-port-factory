@@ -232,3 +232,72 @@ fn exact_prewarm_and_archive_reopen() {
     assert_eq!((hits.pso_hits, hits.archive_hits, hits.compiles), (2, 2, 0));
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+#[ignore = "requires strict native and a physical Metal 4 device"]
+fn domain_contract_is_checked_on_direct_and_indirect_submission() {
+    native();
+    let rs = root_signature();
+    let (vs, hs, ds, gs, ps) = (
+        signed(VS_TRI),
+        signed(HS_TRI),
+        signed(DS_TRI),
+        signed(GS_SWIZZLE),
+        signed(PS_COLOR),
+    );
+    let d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    let contract = preflight_native_tessellation(&d, &hs, &ds, Some(&gs)).unwrap();
+    let p = Arc::new(
+        GraphicsPipeline::new_with_tessellation(
+            rs.clone(),
+            &d,
+            &hs,
+            &ds,
+            Some(&gs),
+            "checked tessellation",
+        )
+        .unwrap(),
+    );
+    let t = p.tess_emu.as_ref().unwrap();
+    assert!(contract
+        .validate(&p.vs, &t.hs, &t.ds, None, p.ps.as_deref())
+        .is_err());
+    let q = Queue::new(ListType::Direct, "tessellation binding checks").unwrap();
+    let rt = rt_texture("contract");
+    let vb = upload_buf(&[0u32; 24], "controls");
+    let args = upload_buf(&[3u32, 1, 0, 0, 0, 0], "arguments");
+    for indirect in [false, true] {
+        let a = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.begin(&a).unwrap();
+        setup_rt_pass(&mut l, &rt, &p, &rs);
+        l.gfx.topology = topo::PATCHLIST_1 + 2;
+        l.gfx.vbs[0] = (vb.gpu_va, 96, 32);
+        l.gfx_root.set_constants(0, 0, &[0; 8]).unwrap();
+        // Only the domain shader uses this root SRV. Even if factors cull
+        // every patch, admission must reject a null root address.
+        l.gfx_root.set_descriptor(1, 0).unwrap();
+        if indirect {
+            let change = IndirectLayout::new(
+                24,
+                &[(arg::SHADER_RESOURCE_VIEW, [1, 0, 0]), (arg::DRAW, [0; 3])],
+            )
+            .unwrap();
+            let e = l
+                .execute_indirect(&change, 1, args.gpu_va, None, None)
+                .unwrap_err();
+            assert!(e.contains("root address"), "{e}");
+            let draw = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+            l.execute_indirect(&draw, 1, args.gpu_va, None, None)
+                .unwrap();
+        } else {
+            l.draw(3, 1, 0, 0).unwrap();
+        }
+        l.close().unwrap();
+        let e = q.try_submit(&[&l.cb]).unwrap_err();
+        assert!(
+            e.contains("admission for Domain") && e.contains("root address"),
+            "{e}"
+        );
+    }
+}

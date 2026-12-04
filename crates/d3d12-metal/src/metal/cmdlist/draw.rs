@@ -1581,6 +1581,7 @@ impl CommandList {
         if obj_tg_count_x == 0 {
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
 
         self.pt_split();
         let ring = self.ring.clone().ok_or("command list is not open")?;
@@ -1728,6 +1729,7 @@ impl CommandList {
         if obj_tg_count_x == 0 {
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         let obj_tg_size = patches_per_obj_tg.saturating_mul(threads_per_patch).max(1);
         let mesh_tg_size = max_input_prims;
 
@@ -1900,6 +1902,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2003,6 +2006,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
+        self.record_native_graphics(&[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(true)

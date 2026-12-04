@@ -228,7 +228,7 @@ fn run(f: impl FnOnce(&mut CommandList)) {
     l.begin(&a).unwrap();
     f(&mut l);
     l.close().unwrap();
-    q.submit(&[&l.cb]);
+    q.try_submit(&[&l.cb]).expect("admit tessellation bindings");
     q.wait_idle();
 }
 
