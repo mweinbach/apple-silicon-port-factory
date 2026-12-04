@@ -22,7 +22,11 @@ The root image stays at Metal buffer 2. A table pointer there addresses
 buffers 0 and 1 respectively. Direct handles get their view type from the
 [DXIL resource annotation](https://github.com/microsoft/DirectXShaderCompiler/blob/main/include/dxc/DXIL/DxilResourceProperties.h).
 A direct selection has no reflected root parameter. Its access record uses
-`Binding::Heap` and both register fields are `u32::MAX`.
+`Binding::Heap` and both register fields are `u32::MAX`. Use the binding
+kind to identify a direct selection. A finite table can include register
+4294967295. In the `native_bindings` JSON from `shader-convert` and
+`shader-inspect`, direct selections have null register and space, while
+table selections retain their logical numbers.
 
 A handle retains its SSA index until the resource operation. Each lane uses
 its own value. There is no broadcast, guessed slot, CPU snapshot or shader
@@ -135,7 +139,7 @@ case changes a mip view and both table and heap samplers before submission.
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
 export PORT_SHADER_CACHE="$PWD/out/descriptor-tests/shaders" PORT_SHADER_CACHE_FALLBACK=0
-export PORT_PSO_CACHE="$PWD/out/descriptor-tests/pso" PORT_PSO_CACHE_FALLBACK=0
+export PORT_PSO_CACHE="$PWD/out/descriptor-tests/pso"
 export PORT_PSO_MANIFEST=0 PORT_SHADER_MANIFEST=0
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   native_dxil::arrays native_dxil::tests::selections wire::bindings --test-threads=1
