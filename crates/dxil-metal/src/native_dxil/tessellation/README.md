@@ -30,7 +30,8 @@ the original factors and arbitrary supported patch data alongside them.
   primitive's `[[primitive_id]]`. Ordinary varyings use the shared semantic
   names and PS interpolation. The leading vertex supplies array and viewport
   indices. The Direct3D specification (§11.7.9) allows a repeatable choice of
-  leading vertex. This implementation follows the CPU reference order.
+  leading vertex. This implementation follows the CPU reference order. The
+  reference converter picked a different legal corner in one flat-ID control.
 * With geometry, the DS visible function supplies ordered packed rows to
   `pf_run_geometry`. The GS gets the original patch ID and its instance ID.
   If PS consumes a primitive ID, the GS must explicitly write it. There is one
@@ -69,8 +70,17 @@ original interfaces and artifacts without compiling missing stages.
 | 0, 1 | Resource and sampler heaps |
 | 2 | Shared root image with stage visibility applied during translation |
 | 4 | Draw parameters, including index or vertex start and instance base |
-| 5 | 24-byte runtime draw info, index buffer length in bytes, padding to 32 bytes |
+| 5 | 24-byte runtime draw info, 32-bit index buffer length in bytes, 16-bit layer count and 16-bit viewport count |
 | 6 | 31 runtime vertex buffer records and the shared `VertexFetch` layout |
+
+If PS consumes an array or viewport index, both paths use the shared geometry
+fragment entry and pass the original value as a flat varying. Raster selection
+uses slice zero outside the active array and viewport zero outside the 16 D3D
+slots. An in-range viewport slot without a bound viewport disables that
+primitive. The domain mesh sets Metal's primitive cull flag. The linked GS
+omits the primitive. See sections 15.8.1 and 15.15 of the specification below.
+These bounds travel with each draw, including indirect draws. The native entry
+names in `stage_options` distinguish this ABI from earlier artifacts.
 
 For native GS draws the grid axes are batch, patch and instance. For indirect
 draws the fixed batch count precedes the GPU-generated patch and instance
@@ -168,7 +178,9 @@ rebuild script using `DXC_COMPILE` and `DXCOMPILER`. Tests read the original
 containers and sign the renderer inputs. They cover separate hull and patch
 definitions, packed constants, cross-stage mismatches, descriptor admission,
 layer and viewport routing, interpolation, indices, base offsets, indirect
-draws and the complete 8192-triangle quad. A GS control transforms the
+draws and the complete 8192-triangle quad. Invalid views in an indirect draw's
+selectable interval must fail at submission even if an immutable direct
+selector can exclude the same slot. A GS control transforms the
 original patch ID, emits two instances and crosses a mesh batch boundary.
 
 From the workspace root, use private directories on a machine with Metal 4.

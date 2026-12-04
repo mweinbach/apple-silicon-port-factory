@@ -2192,9 +2192,8 @@ impl CommandList {
             };
             tp.patches[..patches.len()].copy_from_slice(&patches);
             let kernel_params_va = r.upload(tp.bytes(), 256)?;
-            let ib_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
             let info = make_draw_info(default_index);
-            let default_info_va = r.upload(emu.draw_info(info, ib_bytes, &mut [0; 32]), 16)?;
+            let default_info_va = self.upload_tess_draw_info(&mut r, emu, info)?;
             let default_vbs_va = r.upload(emu.vertices(&self.gfx.vbs, &mut [0; 1008]), 16)?;
             (
                 root,
