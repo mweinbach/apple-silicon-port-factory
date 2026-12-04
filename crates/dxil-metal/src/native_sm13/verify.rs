@@ -20,6 +20,7 @@ fn validate(p: &Program) -> Result<Masks> {
     let mut defined = Masks::new();
     let mut outputs = Masks::new();
     let mut stack = Vec::new();
+    let mut before_write = None;
     for ins in &p.code {
         let at = ins.at;
         let op = ins.op;
@@ -28,9 +29,10 @@ fn validate(p: &Program) -> Result<Masks> {
                 Op::If => matches!(s.reg, Bool(_)),
                 Op::Rep => matches!(s.reg, Int(_)),
                 Op::Sample(_) if n == 1 => matches!(s.reg, Sampler(_)),
+                Op::IfCompare(_) if s.reg == VFace => true,
                 _ => matches!(
                     s.reg,
-                    Temp(_) | Input(_) | Float(_) | Texture(_) | Coord(_) | VPos | VFace
+                    Temp(_) | Input(_) | Float(_) | Texture(_) | Coord(_) | VPos
                 ),
             };
             if !valid {
@@ -51,6 +53,9 @@ fn validate(p: &Program) -> Result<Masks> {
                 }
             } else if matches!(reg, Float(_) | Int(_) | Bool(_) | Sampler(_)) {
                 15
+            } else if let Some((_, mask)) = before_write.filter(|&(r, _)| ins.coissued && r == reg)
+            {
+                mask
             } else {
                 defined.get(&reg).copied().unwrap_or(0)
             };
@@ -116,6 +121,7 @@ fn validate(p: &Program) -> Result<Masks> {
             return Err(Error::unsupported(at, "control nesting exceeds 24"));
         }
         if let Some(d) = ins.dst {
+            before_write = Some((d.reg, defined.get(&d.reg).copied().unwrap_or(0)));
             if p.is_output(d.reg) {
                 if matches!(d.reg, Output(_))
                     && p.version.major == 3
@@ -138,7 +144,15 @@ fn validate(p: &Program) -> Result<Masks> {
                     format!("illegal destination {:?}", d.reg),
                 ));
             }
-            *defined.entry(d.reg).or_default() |= d.mask;
+            // SM2 SINCOS invalidates unwritten xyz. SM1.4 TEXCRD leaves
+            // alpha (and z on divide) undefined even if rN was written before.
+            let mask = defined.entry(d.reg).or_default();
+            if op == Op::SinCos && p.version.major == 2 {
+                *mask &= 8;
+            } else if op == Op::TexCoord && !p.version.early_pixel() {
+                *mask = 0;
+            }
+            *mask |= d.mask;
         }
     }
     if !stack.is_empty() {
@@ -181,14 +195,167 @@ fn validate(p: &Program) -> Result<Masks> {
     Ok(outputs)
 }
 
-fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
-    // For structured flow retain both branches and all loop-carried values.
-    if p.code.iter().any(|i| i.op.flow()) {
-        return Vec::new();
+// Fold only exact, shader-local control values. Do this *after* validation
+// so malformed instructions cannot hide behind a constant condition.
+fn prune_static_flow(p: &mut Program, removed: &mut Vec<usize>) {
+    let mut stack = Vec::new();
+    let mut active = true;
+    p.code.retain(|ins| {
+        let keep = match ins.op {
+            Op::If | Op::IfCompare(_) | Op::Rep => {
+                let source = ins.src[0];
+                let value = p.definitions.get(&source.reg).and_then(|v| match ins.op {
+                    Op::If => Some((v[0] != 0) ^ (source.modifier == 13)),
+                    Op::Rep if v[0] as i32 <= 0 => Some(false),
+                    _ => None,
+                });
+                stack.push((active, value));
+                let keep = active && value.is_none();
+                active &= value.unwrap_or(true);
+                keep
+            }
+            Op::Else => {
+                let &(outer, value) = stack.last().unwrap();
+                active = outer && value != Some(true);
+                outer && value.is_none()
+            }
+            Op::EndIf | Op::EndRep => {
+                let (outer, value) = stack.pop().unwrap();
+                active = outer;
+                outer && value.is_none()
+            }
+            _ => active,
+        };
+        if !keep {
+            removed.push(ins.at);
+        }
+        keep
+    });
+}
+
+// FXC copies constants to temporaries to meet register read-port limits.
+// Within a basic block, redirect uses of an unchanged copy to its immutable
+// source. Preserve consumer modifiers and swizzles. The liveness pass below
+// removes the MOV only if every remaining use was covered by the copied lanes.
+fn propagate_copies(p: &mut Program) {
+    if p.version.major == 1 {
+        return; // mutable tN, co-issue and legacy range rules
     }
-    let mut removed = Vec::new();
-    for ins in p.code.iter().rev() {
+    let mut copies = [None; 32]; // SM2/3 temporary register file
+    for i in 0..p.code.len() {
+        if p.code[i].op.flow() {
+            copies.fill(None);
+            continue;
+        }
+        let reads = p.code[i].reads(p);
+        let ins = &mut p.code[i];
+        for s in &mut ins.src {
+            let Temp(n) = s.reg else { continue };
+            if let Some((reg, mask)) = copies[n as usize] {
+                if reads.iter().all(|&(r, m)| r != s.reg || m & mask == m) {
+                    s.reg = reg;
+                }
+            }
+        }
         if let Some(d) = ins.dst {
+            if let Temp(n) = d.reg {
+                let copy = ins.op == Op::Mov && !d.saturate && d.shift == 0;
+                copies[n as usize] = ins.src.first().and_then(|s| {
+                    (copy
+                        && matches!(s.reg, Float(_) | Input(_) | Texture(_))
+                        && s.swizzle == 0xe4
+                        && s.modifier == 0
+                        && s.relative.is_none())
+                    .then_some((s.reg, d.mask))
+                });
+            }
+        }
+    }
+}
+
+// FXC frequently ends a pixel shader with "op rN, ...; mov oC0, rN".
+// Forward only the final whole-register store. The temporary has no later
+// users, the producer still reads its old sources, and no math is reordered.
+fn forward_final_store(p: &mut Program, removed: &mut Vec<usize>) {
+    let [.., producer, store] = p.code.as_slice() else {
+        return;
+    };
+    if p.version.major == 1 || store.op != Op::Mov {
+        return;
+    }
+    let (Some(from), Some(to)) = (producer.dst, store.dst) else {
+        return;
+    };
+    let src = store.src[0];
+    if !matches!(from.reg, Temp(_))
+        || !p.is_output(to.reg)
+        || from.reg != src.reg
+        || from.mask != 15
+        || to.mask != 15
+        || to.saturate
+        || src.swizzle != 0xe4
+        || src.modifier != 0
+    {
+        return;
+    }
+    removed.insert(removed.partition_point(|&at| at < store.at), store.at);
+    p.code.pop();
+    p.code.last_mut().unwrap().dst = Some(Dest {
+        reg: to.reg,
+        ..from
+    });
+}
+
+fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
+    let mut removed = Vec::new();
+    prune_static_flow(p, &mut removed);
+    propagate_copies(p);
+
+    // Walk each arm backwards from the same join. At the condition take
+    // the union, including the bypass path of an IF without ELSE.
+    let mut branches = Vec::new();
+    let mut repeating = false;
+    for (index, ins) in p.code.iter().enumerate().rev() {
+        if p.code.get(index + 1).is_some_and(|i| i.coissued) {
+            continue; // already processed with the second half
+        }
+        if ins.coissued {
+            let pair = [&p.code[index - 1], ins];
+            let writes = pair.map(|i| i.dst.unwrap());
+            if writes
+                .iter()
+                .all(|d| live.get(&d.reg).copied().unwrap_or(0) & d.mask == 0)
+            {
+                removed.extend(pair.map(|i| i.at));
+                continue;
+            }
+            for d in writes {
+                *live.entry(d.reg).or_default() &= !d.mask;
+            }
+            for (r, mask) in pair.into_iter().flat_map(|i| i.reads(p)) {
+                *live.entry(r).or_default() |= mask;
+            }
+            continue;
+        }
+        match ins.op {
+            Op::EndIf => branches.push((live.clone(), None)),
+            Op::Else => {
+                let (after, other) = branches.last_mut().unwrap();
+                *other = Some(std::mem::replace(&mut live, after.clone()));
+            }
+            Op::If | Op::IfCompare(_) => {
+                let (after, other) = branches.pop().unwrap();
+                for (r, mask) in other.unwrap_or(after) {
+                    *live.entry(r).or_default() |= mask;
+                }
+            }
+            // A dynamic REP can run zero times or carry any read into the
+            // next iteration. Keep its body and propagate every read out.
+            Op::EndRep => repeating = true,
+            Op::Rep => repeating = false,
+            _ => (),
+        }
+        if let Some(d) = ins.dst.filter(|_| !repeating) {
             let mask = live.entry(d.reg).or_default();
             if *mask & d.mask == 0 {
                 removed.push(ins.at);
@@ -201,8 +368,9 @@ fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
             *live.entry(reg).or_default() |= mask;
         }
     }
-    removed.reverse();
+    removed.sort_unstable();
     p.code.retain(|i| removed.binary_search(&i.at).is_err());
+    forward_final_store(p, &mut removed);
     removed
 }
 

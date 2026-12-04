@@ -25,6 +25,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
+#[path = "gpu_dispatch_rays/portable.rs"]
+mod portable;
+
 const LIB_DXIL: &[u8] = include_bytes!("fixtures/dispatch_rays.lib.dxil");
 
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -78,17 +81,18 @@ fn global_rs() -> Arc<RootSignature> {
         },
         visibility: 0,
     };
-    RootSignature::new(RootSignatureDesc {
+    RootSignature::new_deferred(RootSignatureDesc {
         version: RootSignatureVersion::V1_1,
         parameters: vec![srv(0), uav(0), srv(1), consts(0, 4)],
         static_samplers: Vec::new(),
         flags: 0,
     })
-    .expect("global root signature")
 }
 
 fn ready() -> bool {
-    if !dxil_metal::converter_available() {
+    if dxil_metal::BackendKind::from_env() != Some(dxil_metal::BackendKind::CacheOnly)
+        && !dxil_metal::converter_available()
+    {
         eprintln!("skipping: metal shader converter not available");
         return false;
     }
@@ -171,6 +175,15 @@ fn build_test_scene(alloc: &CommandAllocator, list: &mut CommandList) -> TestSce
             },
         }],
     };
+    build_scene(alloc, list, blas_inputs, vec![vb, ib])
+}
+
+fn build_scene(
+    alloc: &CommandAllocator,
+    list: &mut CommandList,
+    blas_inputs: Inputs,
+    mut keep: Vec<Buffer>,
+) -> TestScene {
     let blas_buf = shared(&[0u8; 512]);
     let tlas_buf = shared(&[0u8; 512]);
     let scratch_buf = shared(&[0u8; 65536]);
@@ -233,10 +246,8 @@ fn build_test_scene(alloc: &CommandAllocator, list: &mut CommandList) -> TestSce
     .expect("build TLAS");
     submit_and_wait(list);
 
-    TestScene {
-        tlas_va,
-        _keep: vec![vb, ib, blas_buf, tlas_buf, scratch_buf, inst_buf],
-    }
+    keep.extend([blas_buf, tlas_buf, scratch_buf, inst_buf]);
+    TestScene { tlas_va, _keep: keep }
 }
 
 fn vb_ib_addr(b: &Buffer) -> u64 {
@@ -463,7 +474,7 @@ fn dispatch_rays_collection_add_to_state_object_and_local_rs() {
         static_samplers: Vec::new(),
         flags: dxil_metal::root_signature::flags::LOCAL_ROOT_SIGNATURE,
     };
-    let lrs = RootSignature::new(lrs_desc).expect("local root signature");
+    let lrs = RootSignature::new_deferred(lrs_desc);
 
     // 1. Build a `COLLECTION` state object from raw D3D12 subobjects containing the library
     //    exports (`RayGenMain`, `MissMain`, `ClosestHitLocal`).
@@ -743,7 +754,7 @@ fn shipped_game_dxr_state_objects_and_rayquery_psos() {
         {
             let grs_desc = RootSignatureDesc::covering_dxil(&prog.dxbc_bytes)
                 .unwrap_or_else(|| panic!("{} library covering_dxil returned None", rfx.file_name));
-            let grs = RootSignature::new(grs_desc).expect("covering global root signature");
+            let grs = RootSignature::new_deferred(grs_desc);
 
             let mut desc = StateObjectDesc {
                 ty: STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
@@ -816,7 +827,7 @@ fn shipped_game_dxr_state_objects_and_rayquery_psos() {
                 continue;
             }
             let grs_desc = RootSignatureDesc::covering_dxil(&prog.dxbc_bytes).expect("covering_dxil");
-            let grs = RootSignature::new(grs_desc).expect("root signature");
+            let grs = RootSignature::new_deferred(grs_desc);
             let _pso = d3d12_metal::metal::pipeline::ComputePipeline::new(
                 grs,
                 &prog.dxbc_bytes,

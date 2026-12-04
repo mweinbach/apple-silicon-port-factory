@@ -443,34 +443,11 @@ pub fn depth_stencil_state(s: &DepthStencilState) -> Result<Retained<MtlDepthSte
     Ok(m.entry(*s).or_insert(st).clone())
 }
 
-fn semantic_matches(reflected: &str, name: &str, index: u32) -> bool {
-    // The converter reports e.g. "TEXCOORD3" (index appended).
-    let n = name.len();
-    reflected.get(..n).is_some_and(|s| s.eq_ignore_ascii_case(name))
-        && reflected[n..].parse::<u32>().unwrap_or(0) == index
-        && (reflected.len() > n || index == 0)
-}
+pub use super::reflection::infer_vertex_input_format;
+use super::reflection::semantic_matches;
 
-/// Infers a 4-component DXGI format (`R32G32B32A32_FLOAT` = 2, `_UINT` = 3, `_SINT` = 4)
-/// for a vertex shader input from the DXBC `ISG1` / `ISGN` input signature chunk when the
-/// PSO's `input_layout` omits that attribute.
-pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
-    use dxil_metal::signature::{read_signature, SignatureKind};
-
-    let inputs = dxil_metal::dxbc::Container::parse(vs_dxil)
-        .and_then(|c| read_signature(&c, SignatureKind::Input));
-    let component = inputs.as_deref().unwrap_or_default().iter()
-        .find(|p| semantic_matches(reflected_name, p.semantic_name, p.semantic_index))
-        .map(|p| p.component_type);
-    match component {
-        Some(1) => 3, // DXGI_FORMAT_R32G32B32A32_UINT
-        Some(2) => 4, // DXGI_FORMAT_R32G32B32A32_SINT
-        _ => 2,       // DXGI_FORMAT_R32G32B32A32_FLOAT
-    }
-}
-
-/// Facts used for residency and hazard tracking. Native stages do not have MSC resource
-/// proofs. Keep all access classes possible and bypass the reference DXBC conversion path.
+/// Facts used for residency and hazard tracking. Linked native DXBC uses
+/// original declarations when they cover both installed stages.
 struct GraphicsAccess {
     pre_raster_reads: u8,
     vs_reads_cbv_or_ia: bool,
@@ -500,7 +477,11 @@ impl GraphicsAccess {
         vertex_slots: u32,
         pso_opt_v2: bool,
     ) -> Self {
-        if vs.producer.is_native() {
+        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
+        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
+        let tracked_dxbc = vs_sum.tracked_native_dxbc(vs)
+            && (ps.is_none() || ps_sum.as_ref().is_some_and(|(p, _, s)| s.tracked_native_dxbc(p)));
+        if vs.producer.is_native() && !tracked_dxbc {
             let both = READS_BUF | READS_TEX;
             let fragment = if ps.is_some() { both } else { 0 };
             if ps.is_some() {
@@ -526,8 +507,6 @@ impl GraphicsAccess {
                 ps_hk_profile: ps.map(|_| HandleKindProfile::OPAQUE),
             };
         }
-        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
-        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
         let msc_usage = msc_stage_usage();
         let sm66_gfx = sm66_gfx_stage_exact();
         let base_use_msc = pso_opt_v2 || msc_usage;
@@ -582,7 +561,7 @@ impl GraphicsAccess {
                     || !sm66_writes_uav
                     || ps_read_classes != both_classes
                     || !uses_uav));
-        if msc_usage
+        if !vs.producer.is_native() && msc_usage
             && !pso_opt_v2
             && (pre_raster_reads != both_classes || !writes_uav)
         {
@@ -2303,6 +2282,7 @@ impl GraphicsPipeline {
         );
         let dummy_vs = Arc::new(CompiledShader {
             producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: vs_name.to_string(),
             stage: ShaderStage::Vertex,
@@ -2325,6 +2305,7 @@ impl GraphicsPipeline {
         });
         let dummy_ps = Arc::new(CompiledShader {
             producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: fs_name.to_string(),
             stage: ShaderStage::Fragment,

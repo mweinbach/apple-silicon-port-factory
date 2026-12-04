@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     dxbc,
-    native_dxil::{decode, stream as bitstream, translate},
+    native_dxil::{decode, stream as bitstream, translate, verify},
     CompileOptions, RootParameter, RootParameterKind, RootSignature, RootSignatureDesc,
     RootSignatureVersion, StageInfo,
 };

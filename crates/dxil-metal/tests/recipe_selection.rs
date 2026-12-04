@@ -64,6 +64,12 @@ fn exercise(dir: &Path, backend: BackendKind) -> String {
     let reference = p.compile_compute(2, &req).unwrap();
     assert_eq!(native.producer, ShaderProducer::NativeDxil);
     assert_eq!(reference.producer, ShaderProducer::Msc);
+    assert!(reference.native_bindings.is_none());
+    let Some(native::NativeBindings::Dxil(bindings)) = &native.native_bindings else {
+        panic!("native artifact lost its binding requirements");
+    };
+    assert!(bindings.iter().any(|b| b.sampled));
+    assert!(bindings.iter().any(|b| b.write));
     assert_ne!(native.key, reference.key);
     assert!(native.metallib.starts_with(b"MTLB") && reference.metallib.starts_with(b"MTLB"));
     // Standalone stage requests cannot infer a pipeline approval.

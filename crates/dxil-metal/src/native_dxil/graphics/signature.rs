@@ -4,7 +4,7 @@
 use super::super::{invalid, ir::Shader, metadata::Metadata, unsupported, Result};
 use super::{Component, Field, Interface, Semantic, EARLY_DEPTH};
 use crate::{
-    dxbc::{self, Container, ProgramKind},
+    dxbc::{Container, ProgramKind},
     signature::{read_signature, SignatureKind},
 };
 use std::collections::BTreeSet;
@@ -17,7 +17,11 @@ impl Interface {
         signatures: u64,
         flags: u64,
     ) -> Result<Self> {
-        let vertex = stage == ProgramKind::Vertex;
+        let vertex = match stage {
+            ProgramKind::Vertex => true,
+            ProgramKind::Pixel => false,
+            _ => return Err(unsupported(format!("graphics interface for {stage:?}"))),
+        };
         let (input, output) = if signatures == 0 {
             (0, 0)
         } else {
@@ -55,15 +59,12 @@ impl Interface {
     pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
         check_packed(c, &self.inputs, SignatureKind::Input)?;
         check_packed(c, &self.outputs, SignatureKind::Output)?;
-        if c.part(dxbc::FOURCC_SFI0).is_some() && (c.feature_flags() & 2 != 0) != self.early_depth {
-            return Err(invalid("SFI0 early depth flag disagrees with entry"));
-        }
         // PSV stage and extra SFI0 capabilities. Viewport/layer, UAVs at every
         // stage, and (VS only) extended draw information have native mappings.
         Ok(if self.vertex {
             (1, 0x2004 | (1 << 32))
         } else {
-            (0, 0x2006)
+            (0, 0x2004 | 0x100) // TiledResources also marks instruction LOD clamps.
         })
     }
 }

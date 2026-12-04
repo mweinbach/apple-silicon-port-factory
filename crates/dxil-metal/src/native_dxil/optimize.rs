@@ -1,0 +1,734 @@
+//! Optional transformations over verified SSA. Instruction result IDs and
+//! source positions are stable. Nothing speculates loads or changes the order
+//! of effects. New stage, subgroup and memory opcodes are effectful by default.
+use super::{bindings::Plan, cfg, invalid, ir::*, verify, Result};
+use crate::RootSignature;
+use std::collections::BTreeMap;
+
+/// Passes run in field order. Repeated rounds expose simplifications after
+/// constant branches and phi edges disappear. Each changed pass is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Passes {
+    pub simplify: bool,
+    pub prune_control_flow: bool,
+    pub common_expressions: bool,
+    pub dead_values: bool,
+    /// Omit unobserved words of ordinary read-only table and inline loads.
+    pub narrow_reads: bool,
+}
+
+impl Passes {
+    pub const NONE: Self = Self {
+        simplify: false,
+        prune_control_flow: false,
+        common_expressions: false,
+        dead_values: false,
+        narrow_reads: false,
+    };
+}
+
+impl Default for Passes {
+    fn default() -> Self {
+        Self {
+            simplify: true,
+            prune_control_flow: true,
+            common_expressions: true,
+            dead_values: true,
+            narrow_reads: true,
+        }
+    }
+}
+
+/// A single rewrite. Positions refer to the original function, even after
+/// blocks have been removed. A missing instruction denotes a block or exit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Optimization {
+    pub pass: &'static str,
+    pub block: usize,
+    pub instruction: Option<usize>,
+    pub value: Option<usize>,
+    pub reason: String,
+}
+
+impl Optimization {
+    fn inst(pass: &'static str, i: &Inst, reason: impl Into<String>) -> Self {
+        Self {
+            pass,
+            block: i.loc.block,
+            instruction: Some(i.loc.instruction),
+            value: i.result,
+            reason: reason.into(),
+        }
+    }
+    fn flow(block: usize, reason: impl Into<String>) -> Self {
+        Self {
+            pass: "prune_control_flow",
+            block,
+            instruction: None,
+            value: None,
+            reason: reason.into(),
+        }
+    }
+}
+
+pub(super) fn run(
+    ir: &mut Shader,
+    root: Option<&RootSignature>,
+    plan: &mut Plan,
+    passes: Passes,
+) -> Result<Vec<Optimization>> {
+    let mut changes = vec![];
+    if ir.disable_optimizations || passes == Passes::NONE {
+        return Ok(changes);
+    }
+    let mut original: Vec<_> = (0..ir.blocks.len()).collect();
+    // Bound work on chains of loop-carried phis. Stopping short of a fixed
+    // point can leave work for Metal, without changing the result.
+    for _ in 0..4 {
+        let start = changes.len();
+        let mut checked = start;
+        let mut validate = |name: &str, ir: &Shader, changes: &[Optimization]| -> Result<()> {
+            if checked != changes.len() {
+                // A failed postcondition is a compiler error. Never make it
+                // eligible for a compatibility fallback.
+                *plan = verify::check(ir, root)
+                    .map_err(|e| invalid(format!("verification after {name}: {e}")))?;
+                checked = changes.len();
+            }
+            Ok(())
+        };
+        if passes.simplify {
+            rewrite(ir, false, &mut changes)?;
+            validate("simplify", ir, &changes)?;
+        }
+        if passes.prune_control_flow {
+            prune(ir, &mut original, &mut changes)?;
+            validate("prune_control_flow", ir, &changes)?;
+        }
+        if passes.common_expressions {
+            rewrite(ir, true, &mut changes)?;
+            validate("common_expressions", ir, &changes)?;
+        }
+        if passes.dead_values {
+            dead_values(ir, &mut changes);
+            validate("dead_values", ir, &changes)?;
+        }
+        if changes.len() == start {
+            break;
+        }
+    }
+    if passes.narrow_reads {
+        select_lanes(ir, plan, true, &mut changes)?;
+    }
+    Ok(changes)
+}
+
+fn pure(i: &Inst) -> bool {
+    match i.op {
+        Op::Dx { opcode, .. } => {
+            matches!(opcode, 93..=96) || super::math::signature(opcode).is_some()
+        }
+        _ => matches!(
+            i.op,
+            Op::Binary { .. }
+                | Op::Cast(_)
+                | Op::Compare { .. }
+                | Op::Select
+                | Op::Phi(_)
+                | Op::Extract(_)
+        ),
+    }
+}
+
+fn bits(values: &[Value], id: Id) -> Option<u32> {
+    match values[id].data {
+        Data::Zero => Some(0),
+        Data::Bits(x) => x.try_into().ok(),
+        _ => None,
+    }
+}
+
+/// Only exact bit manipulations and unflagged integer operations. Skip
+/// exceptional divisions, oversized shifts, poison promises and host FP.
+fn binary(code: u32, x: u32, y: u32) -> Option<u32> {
+    Some(match code {
+        0 => x.wrapping_add(y),
+        1 => x.wrapping_sub(y),
+        2 => x.wrapping_mul(y),
+        3 => x.checked_div(y)?,
+        4 => (x as i32).checked_div(y as i32)? as u32,
+        5 => x.checked_rem(y)?,
+        6 => (x as i32).checked_rem(y as i32)? as u32,
+        7 => x.checked_shl(y)?,
+        8 => x.checked_shr(y)?,
+        9 => (x as i32).checked_shr(y)? as u32,
+        10 => x & y,
+        11 => x | y,
+        12 => x ^ y,
+        _ => return None,
+    })
+}
+
+fn fold(values: &[Value], id: Id, i: &Inst) -> Option<u32> {
+    let a = &i.args;
+    let x = bits(values, *a.first()?)?;
+    let y = || bits(values, a[1]);
+    Some(match i.op {
+        Op::Binary { code, flags: 0 } if matches!(values[id].ty, UINT | BOOL) => {
+            binary(code, x, y()?)?
+        }
+        Op::Cast(0) if values[id].ty == BOOL && values[a[0]].ty == UINT => x & 1,
+        Op::Cast(1) if values[id].ty == UINT && values[a[0]].ty == BOOL => x,
+        Op::Cast(2) if values[id].ty == UINT && values[a[0]].ty == BOOL => 0u32.wrapping_sub(x),
+        Op::Cast(11)
+            if matches!(
+                (values[id].ty, values[a[0]].ty),
+                (FLOAT, UINT) | (UINT, FLOAT)
+            ) =>
+        {
+            x
+        }
+        Op::Compare {
+            predicate: p @ 32..=41,
+            flags: 0,
+        } if matches!(values[a[0]].ty, UINT | BOOL) => {
+            let y = y()?;
+            let (s, t) = (x as i32, y as i32);
+            u32::from(match p {
+                32 => x == y,
+                33 => x != y,
+                34 => x > y,
+                35 => x >= y,
+                36 => x < y,
+                37 => x <= y,
+                38 => s > t,
+                39 => s >= t,
+                40 => s < t,
+                41 => s <= t,
+                _ => unreachable!(),
+            })
+        }
+        _ => return None,
+    })
+}
+
+fn identity(values: &[Value], id: Id, i: &Inst) -> Option<Id> {
+    let a = &i.args;
+    match i.op {
+        Op::Select if a[1] == a[2] => Some(a[1]),
+        Op::Select => Some(if bits(values, a[0])? != 0 { a[1] } else { a[2] }),
+        Op::Phi(_) if !matches!(values[a[0]].data, Data::Undef) && a.iter().all(|v| *v == a[0]) => {
+            Some(a[0])
+        }
+        Op::Binary { code, flags: 0 } if values[id].ty == UINT => {
+            match (code, bits(values, a[0]), bits(values, a[1])) {
+                (0 | 1 | 7..=9 | 11 | 12, _, Some(0))
+                | (2..=4, _, Some(1))
+                | (10, _, Some(u32::MAX)) => Some(a[0]),
+                (0 | 11 | 12, Some(0), _) | (2, Some(1), _) | (10, Some(u32::MAX), _) => Some(a[1]),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// These expressions have deterministic bit results. Their types are fixed
+/// by the opcode and operand IDs. Never CSE floating arithmetic, memory,
+/// atomics, queries, derivatives or subgroup results, even in one block.
+#[derive(PartialOrd, Ord, PartialEq, Eq)]
+enum Expression {
+    Binary(u32, u32),
+    Compare(u32),
+    Extract(u32),
+    ThreadId(u32),
+}
+fn key(values: &[Value], id: Id, i: &Inst) -> Option<(Expression, Vec<Id>)> {
+    Some((
+        match i.op {
+            Op::Binary { code, flags } if matches!(values[id].ty, UINT | BOOL) => {
+                Expression::Binary(code, flags)
+            }
+            Op::Compare {
+                predicate,
+                flags: 0,
+            } if matches!(values[i.args[0]].ty, UINT | BOOL) => Expression::Compare(predicate),
+            Op::Extract(n) => Expression::Extract(n),
+            Op::Dx {
+                opcode: op @ 93..=96,
+                ..
+            } => Expression::ThreadId(op),
+            _ => return None,
+        },
+        i.args.clone(),
+    ))
+}
+
+fn canonical(aliases: &mut [Id], mut id: Id) -> Id {
+    while aliases[id] != id {
+        aliases[id] = aliases[aliases[id]];
+        id = aliases[id];
+    }
+    id
+}
+
+fn rewrite(ir: &mut Shader, cse: bool, changes: &mut Vec<Optimization>) -> Result<()> {
+    let mut aliases: Vec<_> = (0..ir.values.len()).collect();
+    let mut replaced = false;
+    for b in cfg::order(&ir.blocks)? {
+        let mut expressions = BTreeMap::new();
+        ir.blocks[b].code.retain_mut(|i| {
+            for id in &mut i.args {
+                *id = canonical(&mut aliases, *id);
+            }
+            if !pure(i) {
+                expressions.clear();
+                return true;
+            }
+            let Some(id) = i.result else { return true };
+            let (pass, other) = if cse {
+                let Some(key) = key(&ir.values, id, i) else {
+                    return true;
+                };
+                ("common_expressions", *expressions.entry(key).or_insert(id))
+            } else {
+                if let Some(x) = fold(&ir.values, id, i) {
+                    changes.push(Optimization::inst(
+                        "simplify",
+                        i,
+                        format!("exact constant {x:#010x}"),
+                    ));
+                    ir.values[id].data = Data::Bits(x.into());
+                    return false;
+                }
+                let Some(other) = identity(&ir.values, id, i) else {
+                    return true;
+                };
+                ("simplify", other)
+            };
+            let other = canonical(&mut aliases, other);
+            if other == id {
+                return true;
+            }
+            aliases[id] = other;
+            replaced = true;
+            changes.push(Optimization::inst(
+                pass,
+                i,
+                format!("equivalent to %{other}"),
+            ));
+            false
+        });
+    }
+    // Back-edge uses can precede the definition that was just replaced.
+    if replaced {
+        for b in &mut ir.blocks {
+            for i in &mut b.code {
+                for id in &mut i.args {
+                    *id = canonical(&mut aliases, *id);
+                }
+            }
+            match &mut b.exit {
+                Exit::Branch { cond, .. } | Exit::Switch { selector: cond, .. } => {
+                    *cond = canonical(&mut aliases, *cond)
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop untaken edges, then unreachable blocks. Multiple switch edges can
+/// target one block. Phi multiplicity tracks the new predecessor multiset.
+fn prune(
+    ir: &mut Shader,
+    original: &mut Vec<usize>,
+    changes: &mut Vec<Optimization>,
+) -> Result<()> {
+    let mut changed = false;
+    for (n, b) in ir.blocks.iter_mut().enumerate() {
+        let to = match &b.exit {
+            Exit::Branch { cond, yes, no } => {
+                bits(&ir.values, *cond).map(|x| if x != 0 { *yes } else { *no })
+            }
+            Exit::Switch {
+                selector,
+                default,
+                cases,
+            } => bits(&ir.values, *selector).map(|x| {
+                cases
+                    .iter()
+                    .find(|c| c.0 == x)
+                    .map(|c| c.1)
+                    .unwrap_or(*default)
+            }),
+            _ => None,
+        };
+        if let Some(to) = to {
+            b.exit = Exit::Jump(to);
+            changed = true;
+            changes.push(Optimization::flow(
+                original[n],
+                format!("constant edge to block {}", original[to]),
+            ));
+        }
+    }
+    let order = cfg::order(&ir.blocks)?;
+    if !changed && order.len() == ir.blocks.len() {
+        return Ok(());
+    }
+    let mut remap = vec![None; ir.blocks.len()];
+    for b in order {
+        remap[b] = Some(0);
+    }
+    let mut origins = vec![];
+    for (old, to) in remap.iter_mut().enumerate() {
+        if let Some(to) = to {
+            *to = origins.len();
+            origins.push(original[old]);
+        } else {
+            changes.push(Optimization::flow(original[old], "unreachable block"));
+        }
+    }
+    let update = |b: &mut usize| *b = remap[*b].expect("reachable edge");
+    ir.blocks = std::mem::take(&mut ir.blocks)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, mut b)| {
+            remap[n]?;
+            match &mut b.exit {
+                Exit::Return => {}
+                Exit::Jump(to) => update(to),
+                Exit::Branch { yes, no, .. } => {
+                    update(yes);
+                    update(no);
+                }
+                Exit::Switch { default, cases, .. } => {
+                    update(default);
+                    for (_, to) in cases {
+                        update(to);
+                    }
+                }
+            }
+            Some(b)
+        })
+        .collect();
+    *original = origins;
+    let pred = cfg::predecessors(&ir.blocks)?;
+    for (b, predecessors) in ir.blocks.iter_mut().zip(pred) {
+        let mut counts = BTreeMap::new();
+        for p in predecessors {
+            *counts.entry(p).or_insert(0usize) += 1;
+        }
+        for i in &mut b.code {
+            let Op::Phi(from) = &mut i.op else { break };
+            let mut remaining = counts.clone();
+            let old = from.len();
+            for (p, v) in std::mem::take(from)
+                .into_iter()
+                .zip(std::mem::take(&mut i.args))
+            {
+                let Some(to) = remap[p] else { continue };
+                let Some(n) = remaining.get_mut(&to) else {
+                    continue;
+                };
+                if *n != 0 {
+                    *n -= 1;
+                    from.push(to);
+                    i.args.push(v);
+                }
+            }
+            let removed = old - from.len();
+            if removed != 0 {
+                changes.push(Optimization::inst(
+                    "prune_control_flow",
+                    i,
+                    format!("removed {removed} incoming edges"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Trace uses backwards from effects and terminators. This can remove dead
+/// cycles of loop phis. Unknown effects retain every operand.
+fn dead_values(ir: &mut Shader, changes: &mut Vec<Optimization>) {
+    let mut defs = vec![None; ir.values.len()];
+    let mut stack = vec![];
+    for b in &ir.blocks {
+        stack.extend(b.exit.operand());
+        for i in &b.code {
+            if let Some(id) = i.result.filter(|_| pure(i)) {
+                defs[id] = Some(i.args.as_slice());
+            } else {
+                stack.extend_from_slice(&i.args);
+            }
+        }
+    }
+    let mut live = vec![false; defs.len()];
+    while let Some(id) = stack.pop() {
+        if !std::mem::replace(&mut live[id], true) {
+            if let Some(args) = defs[id] {
+                stack.extend_from_slice(args);
+            }
+        }
+    }
+    for b in &mut ir.blocks {
+        b.code.retain(|i| {
+            if pure(i) && i.result.is_some_and(|id| !live[id]) {
+                changes.push(Optimization::inst(
+                    "dead_values",
+                    i,
+                    "no path to a live use or effect",
+                ));
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// This is a lowering decision on an already verified graph. Every requested
+/// lane is checked before selection. Scalarize legacy address-only loads even
+/// in baseline mode because no descriptor size can protect invented reads.
+/// Optional narrowing never changes an ordinary UAV's explicit load mask.
+pub(super) fn select_lanes(
+    ir: &Shader,
+    plan: &mut Plan,
+    optional: bool,
+    changes: &mut Vec<Optimization>,
+) -> Result<()> {
+    use super::bindings::{Binding, ResourceKind};
+    use crate::DescriptorRangeType as Class;
+    let mut used = vec![0u32; ir.values.len()];
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if let Op::Extract(lane @ 0..=3) = i.op {
+            used[i.args[0]] |= 1 << lane;
+        } else {
+            for &arg in &i.args {
+                used[arg] = 15;
+            }
+        }
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let Op::Dx {
+            opcode: op @ (59 | 68 | 139),
+            ..
+        } = i.op
+        else {
+            continue;
+        };
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        if !matches!(
+            r.kind,
+            ResourceKind::ConstantBuffer { .. }
+                | ResourceKind::Raw
+                | ResourceKind::Structured { .. }
+        ) {
+            continue;
+        }
+        let id = i.result.unwrap();
+        if let Binding::Constants { words, .. } = r.binding {
+            if used[id] != 0 {
+                let row = ir.uint(i.args[1]).map_err(|_| {
+                    super::unsupported("dynamic row in inline root constants").at(i.loc)
+                })?;
+                let end = u64::from(row) * 4 + u64::from(32 - used[id].leading_zeros());
+                if end > u64::from(words) {
+                    return Err(invalid(format!(
+                        "inline CBV needs {end} words, root supplies {words}"
+                    ))
+                    .at(i.loc));
+                }
+            }
+        }
+        let required = op != 139 && matches!(r.binding, Binding::Root { .. });
+        if !required && (!optional || r.class == Class::Uav) {
+            continue;
+        }
+        let Some(mask) = plan.load_lanes.get_mut(&id) else {
+            continue;
+        };
+        let next = *mask & used[id];
+        if next != *mask {
+            if optional {
+                changes.push(Optimization::inst(
+                    "narrow_reads",
+                    i,
+                    format!(
+                        "only extracted words are observable, mask {:#x} -> {next:#x}",
+                        *mask
+                    ),
+                ));
+            }
+            *mask = next;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inst(id: usize, op: Op, args: &[Id]) -> Inst {
+        Inst {
+            loc: Location {
+                block: 0,
+                instruction: id,
+            },
+            result: Some(id),
+            op,
+            args: args.to_vec(),
+        }
+    }
+    fn graph() -> Shader {
+        // A switch has two edges to block 1 and a default through block 2.
+        // A wrapping add selects 0. Pruning must drop one repeated edge and
+        // the incoming edge from the removed block before simplifying phis.
+        let mut ir = Shader::default();
+        ir.values = (0..10)
+            .map(|id| Value {
+                ty: UINT,
+                data: match id {
+                    0 => Data::Bits(u32::MAX.into()),
+                    1 => Data::Bits(1),
+                    _ => Data::Result,
+                },
+            })
+            .collect();
+        ir.blocks = vec![
+            Block {
+                code: vec![inst(2, Op::Binary { code: 0, flags: 0 }, &[0, 1])],
+                exit: Exit::Switch {
+                    selector: 2,
+                    default: 2,
+                    cases: vec![(0, 1), (7, 1)],
+                },
+            },
+            Block {
+                code: vec![inst(3, Op::Phi(vec![0, 0]), &[1, 1])],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                code: vec![],
+                exit: Exit::Jump(3),
+            },
+            Block {
+                code: vec![
+                    inst(4, Op::Phi(vec![1, 2]), &[3, 0]),
+                    inst(5, Op::Binary { code: 2, flags: 1 }, &[4, 1]),
+                    inst(6, Op::Binary { code: 2, flags: 1 }, &[4, 1]),
+                    inst(7, Op::Binary { code: 12, flags: 0 }, &[5, 6]),
+                ],
+                exit: Exit::Return,
+            },
+        ];
+        ir
+    }
+
+    #[test]
+    fn checked_passes_and_original_locations() {
+        let mut ir = graph();
+        let mut plan = verify::check(&ir, None).unwrap();
+        let changes = run(&mut ir, None, &mut plan, Passes::default()).unwrap();
+        assert_eq!(ir.blocks.len(), 3);
+        assert!(ir.blocks.iter().all(|b| b.code.is_empty()));
+        assert_eq!(ir.uint(2).unwrap(), 0);
+        assert!(changes
+            .iter()
+            .any(|c| c.pass == "prune_control_flow" && c.block == 2));
+        assert!(changes
+            .iter()
+            .any(|c| c.pass == "common_expressions" && c.value == Some(6)));
+        assert!(changes.iter().any(|c| c.pass == "dead_values"));
+        assert!(run(&mut ir, None, &mut plan, Passes::default())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn duplicate_switch_edges_are_counted() {
+        let mut ir = graph();
+        ir.blocks[0].exit = Exit::Switch {
+            selector: 1,
+            default: 2,
+            cases: vec![(0, 1), (1, 1)],
+        };
+        let mut plan = verify::check(&ir, None).unwrap();
+        run(
+            &mut ir,
+            None,
+            &mut plan,
+            Passes {
+                prune_control_flow: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(ir.blocks[1].code[0].args, vec![1]);
+        assert_eq!(ir.blocks[2].code[0].args, vec![3]);
+    }
+
+    #[test]
+    fn exceptional_integer_cases_and_float_bits() {
+        assert_eq!(binary(4, 0x80000000, u32::MAX), None);
+        assert_eq!(binary(3, 5, 0), None);
+        assert_eq!(binary(7, 1, 32), None);
+        assert_eq!(binary(9, 0x80000000, 31), Some(u32::MAX));
+        let values = [
+            Value {
+                ty: FLOAT,
+                data: Data::Bits(0x7fc01234),
+            },
+            Value {
+                ty: UINT,
+                data: Data::Result,
+            },
+        ];
+        assert_eq!(
+            fold(&values, 1, &inst(1, Op::Cast(11), &[0])),
+            Some(0x7fc01234)
+        );
+        assert_eq!(
+            fold(
+                &values,
+                0,
+                &inst(0, Op::Binary { code: 0, flags: 0 }, &[0, 0])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn preserve_future_effects_and_their_inputs() {
+        let mut ir = graph();
+        let effects = [4, 5, 60, 69, 78, 79, 80, 82, 110, 178, 214, 999];
+        for opcode in effects {
+            ir.blocks[3]
+                .code
+                .push(inst(8, Op::Dx { opcode, callee: 0 }, &[7]));
+        }
+        // Exercise the liveness classifier directly. These fabricated opcodes
+        // and call shapes would be rejected by the real input verifier.
+        let mut changes = vec![];
+        dead_values(&mut ir, &mut changes);
+        assert!(changes.is_empty());
+        assert_eq!(ir.blocks[3].code.len(), 4 + effects.len());
+    }
+
+    #[test]
+    fn source_can_disable_all_passes() {
+        let mut ir = graph();
+        ir.disable_optimizations = true;
+        let before = ir.dump();
+        let mut plan = verify::check(&ir, None).unwrap();
+        assert!(run(&mut ir, None, &mut plan, Passes::default())
+            .unwrap()
+            .is_empty());
+        assert_eq!(before, ir.dump());
+    }
+}

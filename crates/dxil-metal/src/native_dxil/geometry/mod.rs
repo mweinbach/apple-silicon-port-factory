@@ -22,7 +22,7 @@ pub(crate) use legacy::legacy;
 mod stream;
 
 use super::{
-    emit, graphics::Semantic, invalid, ir::*, metadata::Metadata, unsupported, verify, Result,
+    emit, graphics::Semantic, invalid, ir::*, metadata::Metadata, unsupported, Result,
     Translation,
 };
 use crate::{CompileRequest, ShaderReflection, ShaderStage, Tristate};
@@ -239,6 +239,8 @@ pub(super) fn translate(
     stage: ShaderStage,
     name: &str,
     helper: Option<ShaderStage>,
+    plan: super::bindings::Plan,
+    optimizations: Vec<super::Optimization>,
 ) -> Result<Translation> {
     if helper.is_some_and(|s| s != stage) {
         return Err(invalid(format!(
@@ -269,7 +271,7 @@ pub(super) fn translate(
         return Err(unsupported("UAV in a geometry pre-raster stage"));
     }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if matches!(i.op, Op::Dx { opcode: 78..=80 | 110..=123 | 135..=136 | 165..=167 | 221..=222, .. })
+        if matches!(i.op, Op::Dx { opcode, .. } if matches!(opcode, 78..=80 | 244..=246) || super::wave::is_opcode(opcode))
         {
             return Err(unsupported(
                 "atomic, barrier, wave or quad in a geometry pre-raster stage",
@@ -277,7 +279,9 @@ pub(super) fn translate(
             .at(i.loc));
         }
     }
-    let plan = verify::check(ir, req.root_signature)?;
+    if super::ray_query::has_scene(ir) {
+        return Err(unsupported("inline ray query in a geometry pre-raster stage"));
+    }
     let mut msl = format!(
         "#ifndef PF_DXIL_STAGE_COMMON\n#define PF_DXIL_STAGE_COMMON\n{}\n#endif\n{REGISTER_MSL}",
         emit::preamble()
@@ -301,6 +305,7 @@ pub(super) fn translate(
             info,
             json: String::new(),
         },
+        optimizations,
         access: plan.access,
         source_entry: ir.entry.clone(),
     })

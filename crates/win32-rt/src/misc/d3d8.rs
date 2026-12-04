@@ -5,6 +5,8 @@
 //! `IDirect3DTexture8`, `IDirect3DCubeTexture8`, `IDirect3DVolumeTexture8`,
 //! `IDirect3DVertexBuffer8`, `IDirect3DIndexBuffer8`, and `IDirect3DSwapChain8`.
 
+mod native;
+
 use crate::com::{
     com_add_ref, com_call_add_ref, com_call_release, com_release, guid, name_iid, qi_helper,
     register_vtable_once, write_null_out, ComObj, Guid, PrivateData,
@@ -12,7 +14,7 @@ use crate::com::{
 use crate::d3d12::mtl;
 use crate::dxgi::adapter::{REVISION_APPLE, SUBSYS_APPLE, UMD_DRIVER_VERSION, VENDOR_APPLE};
 use crate::misc::d3d9::{
-    self, D3DCAPS9, D3DDEVICE_CREATION_PARAMETERS, D3DDISPLAYMODE, D3DGAMMARAMP,
+    self, sm13, D3DCAPS9, D3DDEVICE_CREATION_PARAMETERS, D3DDISPLAYMODE, D3DGAMMARAMP,
     D3DINDEXBUFFER_DESC, D3DLIGHT9, D3DLOCKED_BOX, D3DLOCKED_RECT, D3DMATERIAL9, D3DMATRIX,
     D3DRASTER_STATUS, D3DVERTEXBUFFER_DESC, D3DVIEWPORT9, D3DDEVTYPE_HAL, D3DDEVTYPE_NULLREF,
     D3DERR_INVALIDCALL, D3DERR_MOREDATA, D3DERR_NOTAVAILABLE, D3DERR_NOTFOUND,
@@ -1001,7 +1003,8 @@ fn swapchain8_vtbl() -> *const usize {
 
 struct Vs8Record {
     decl: Vec<u32>,
-    func: Vec<u32>,
+    func: Option<sm13::Function>,
+    layout: Option<native::Layout>,
 }
 
 struct Device8State {
@@ -1023,7 +1026,7 @@ struct Device8State {
     palettes: HashMap<u32, Vec<u32>>,
     current_palette: u32,
     vs_shaders: HashMap<u32, Vs8Record>,
-    ps_shaders: HashMap<u32, Vec<u32>>,
+    ps_shaders: HashMap<u32, sm13::Function>,
     stateblocks: HashMap<u32, HashMap<u32, u32>>,
     next_handle: u32,
     current_vs: u32,
@@ -1104,6 +1107,7 @@ impl Device8State {
 }
 
 struct D3d8Device {
+    native: bool,
     d3d8: *mut c_void,
     creation: D3DDEVICE_CREATION_PARAMETERS,
     swapchain0: Mutex<PSwapChain8>,
@@ -1455,6 +1459,12 @@ unsafe extern "win64" fn dev8_set_rt(this: PDevice8, rt: *mut c_void, ds: *mut c
     if !ds.is_null() { com_call_add_ref(ds); }
     let (old_rt, old_ds) = {
         let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        if ComObj::inner(this).native && !rt.is_null() {
+            if let Some(obj) = ComObj::<D3d8Surface>::from_iface(rt, surface8_vtbl()) {
+                let d = obj.inner.desc;
+                st.viewport = sm13::full_viewport(d.width, d.height);
+            }
+        }
         let ort = if !rt.is_null() { std::mem::replace(&mut st.rt, rt) } else { std::ptr::null_mut() };
         let ods = std::mem::replace(&mut st.ds, ds);
         (ort, ods)
@@ -1741,49 +1751,64 @@ unsafe extern "win64" fn dev8_get_cur_pal(this: PDevice8, out: *mut u32) -> HRES
     std::ptr::write_unaligned(out, n);
     D3D_OK
 }
-unsafe extern "win64" fn dev8_draw_prim(this: PDevice8, _pt: u32, _s: u32, _c: u32) -> HRESULT {
-    if this.is_null() { return D3DERR_INVALIDCALL; }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).draw_calls += 1;
-    D3D_OK
-}
-unsafe extern "win64" fn dev8_draw_idx_prim(this: PDevice8, _pt: u32, _min: u32, _nv: u32, _si: u32, _pc: u32) -> HRESULT {
-    if this.is_null() { return D3DERR_INVALIDCALL; }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).draw_calls += 1;
-    D3D_OK
-}
-unsafe extern "win64" fn dev8_draw_prim_up(this: PDevice8, _pt: u32, _pc: u32, data: *const c_void, _st: u32) -> HRESULT {
-    if this.is_null() || data.is_null() { return D3DERR_INVALIDCALL; }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).draw_calls += 1;
-    D3D_OK
-}
-unsafe extern "win64" fn dev8_draw_idx_prim_up(
+unsafe extern "win64" fn dev8_draw_prim(
     this: PDevice8,
-    _pt: u32,
-    _min: u32,
-    _nv: u32,
-    _pc: u32,
-    idx: *const c_void,
-    _fmt: u32,
-    vtx: *const c_void,
-    _st: u32,
+    primitive: u32,
+    start: u32,
+    count: u32,
 ) -> HRESULT {
-    if this.is_null() || idx.is_null() || vtx.is_null() { return D3DERR_INVALIDCALL; }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).draw_calls += 1;
-    D3D_OK
-}
-unsafe extern "win64" fn dev8_process_vertices(_this: PDevice8, _ss: u32, _di: u32, _c: u32, vb: *mut c_void, _fl: u32) -> HRESULT {
-    if vb.is_null() { D3DERR_INVALIDCALL } else { D3D_OK }
+    native::submit(this, sm13::Draw { primitive, count, source: sm13::Source::Bound { start } })
 }
 
-unsafe fn read_tokens_until(ptr: *const u32, end_tok: u32) -> Vec<u32> {
-    if ptr.is_null() { return Vec::new(); }
-    let mut v = Vec::new();
-    for i in 0..4096usize {
-        let w = std::ptr::read_unaligned(ptr.add(i));
-        v.push(w);
-        if w == end_tok { break; }
+unsafe extern "win64" fn dev8_draw_idx_prim(
+    this: PDevice8,
+    primitive: u32,
+    min: u32,
+    num: u32,
+    start: u32,
+    count: u32,
+) -> HRESULT {
+    let source = sm13::Source::Indexed { base: 0, min, num, start };
+    native::submit(this, sm13::Draw { primitive, count, source })
+}
+
+unsafe extern "win64" fn dev8_draw_prim_up(
+    this: PDevice8,
+    primitive: u32,
+    count: u32,
+    data: *const c_void,
+    stride: u32,
+) -> HRESULT {
+    if data.is_null() {
+        return D3DERR_INVALIDCALL;
     }
-    v
+    let source = sm13::Source::Up { data, stride };
+    native::submit(this, sm13::Draw { primitive, count, source })
+}
+
+unsafe extern "win64" fn dev8_draw_idx_prim_up(
+    this: PDevice8,
+    primitive: u32,
+    min: u32,
+    num: u32,
+    count: u32,
+    indices: *const c_void,
+    format: u32,
+    data: *const c_void,
+    stride: u32,
+) -> HRESULT {
+    if indices.is_null() || data.is_null() {
+        return D3DERR_INVALIDCALL;
+    }
+    let source = sm13::Source::IndexedUp { min, num, indices, format, data, stride };
+    native::submit(this, sm13::Draw { primitive, count, source })
+}
+
+unsafe extern "win64" fn dev8_process_vertices(this: PDevice8, _ss: u32, _di: u32, _c: u32, vb: *mut c_void, _fl: u32) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D8 ProcessVertices", "programmable vertex processing into a buffer is unsupported");
+    }
+    if vb.is_null() { D3DERR_INVALIDCALL } else { D3D_OK }
 }
 
 unsafe extern "win64" fn dev8_create_vs(
@@ -1794,12 +1819,31 @@ unsafe extern "win64" fn dev8_create_vs(
     _usage: u32,
 ) -> HRESULT {
     if this.is_null() || decl.is_null() || out_handle.is_null() { return D3DERR_INVALIDCALL; }
-    let d_toks = read_tokens_until(decl, 0xFFFF_FFFF);
-    let f_toks = if func.is_null() { Vec::new() } else { read_tokens_until(func, 0x0000_FFFF) };
+    let native = ComObj::inner(this).native;
+    let decl = match native::declaration(decl) {
+        Ok(d) => d,
+        Err(e) => return sm13::fail("D3D8 CreateVertexShader declaration", e),
+    };
+    let func = if func.is_null() {
+        None
+    } else {
+        match sm13::Function::read(func, dxil_metal::ShaderStage::Vertex, native, true) {
+            Ok(f) => Some(f),
+            Err(e) => return sm13::fail("D3D8 CreateVertexShader", e),
+        }
+    };
+    let layout = if native && func.is_some() {
+        match native::Layout::parse(&decl) {
+            Ok(l) => Some(l),
+            Err(e) => return sm13::fail("D3D8 CreateVertexShader declaration", e),
+        }
+    } else {
+        None
+    };
     let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
     let handle = (st.next_handle << 1) | 1; // D3D8 vertex shader handles have bit 0 set (distinguishing from FVF)
     st.next_handle = st.next_handle.wrapping_add(1).max(1);
-    st.vs_shaders.insert(handle, Vs8Record { decl: d_toks, func: f_toks });
+    st.vs_shaders.insert(handle, Vs8Record { decl, func, layout });
     std::ptr::write_unaligned(out_handle, handle);
     D3D_OK
 }
@@ -1862,18 +1906,8 @@ unsafe extern "win64" fn dev8_get_vs_func(this: PDevice8, handle: u32, out: *mut
     if this.is_null() || size.is_null() { return D3DERR_INVALIDCALL; }
     let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rec) = st.vs_shaders.get(&handle) else { return D3DERR_INVALIDCALL; };
-    let need = (rec.func.len() * 4) as u32;
-    if out.is_null() {
-        std::ptr::write_unaligned(size, need);
-        return D3D_OK;
-    }
-    let cap = std::ptr::read_unaligned(size);
-    std::ptr::write_unaligned(size, need);
-    if cap < need { return D3DERR_MOREDATA; }
-    for (i, &w) in rec.func.iter().enumerate() {
-        std::ptr::write_unaligned((out as *mut u32).add(i), w);
-    }
-    D3D_OK
+    let bytes = rec.func.as_ref().map_or(&[][..], |f| f.bytes.as_slice());
+    sm13::get_function(bytes, out, size)
 }
 unsafe extern "win64" fn dev8_set_stream_source(this: PDevice8, stream: u32, vb: *mut c_void, stride: u32) -> HRESULT {
     if this.is_null() || stream >= 16 { return D3DERR_INVALIDCALL; }
@@ -1924,7 +1958,12 @@ unsafe extern "win64" fn dev8_get_indices(this: PDevice8, out_ib: *mut *mut c_vo
 }
 unsafe extern "win64" fn dev8_create_ps(this: PDevice8, func: *const u32, out_handle: *mut u32) -> HRESULT {
     if this.is_null() || func.is_null() || out_handle.is_null() { return D3DERR_INVALIDCALL; }
-    let toks = read_tokens_until(func, 0x0000_FFFF);
+    let toks = match sm13::Function::read(
+        func, dxil_metal::ShaderStage::Fragment, ComObj::inner(this).native, true,
+    ) {
+        Ok(f) => f,
+        Err(e) => return sm13::fail("D3D8 CreatePixelShader", e),
+    };
     let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
     let h = st.next_handle;
     st.next_handle = st.next_handle.wrapping_add(1).max(1);
@@ -1974,20 +2013,14 @@ unsafe extern "win64" fn dev8_get_ps_func(this: PDevice8, handle: u32, out: *mut
     if this.is_null() || size.is_null() { return D3DERR_INVALIDCALL; }
     let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(toks) = st.ps_shaders.get(&handle) else { return D3DERR_INVALIDCALL; };
-    let need = (toks.len() * 4) as u32;
-    if out.is_null() {
-        std::ptr::write_unaligned(size, need);
-        return D3D_OK;
-    }
-    let cap = std::ptr::read_unaligned(size);
-    std::ptr::write_unaligned(size, need);
-    if cap < need { return D3DERR_MOREDATA; }
-    for (i, &w) in toks.iter().enumerate() {
-        std::ptr::write_unaligned((out as *mut u32).add(i), w);
+    sm13::get_function(&toks.bytes, out, size)
+}
+unsafe extern "win64" fn dev8_draw_patch(this: PDevice8, _h: u32, _s: *const f32, _i: *const c_void) -> HRESULT {
+    if native::active(this) {
+        return sm13::fail("D3D8 DrawPatch", "programmable patch tessellation is unsupported");
     }
     D3D_OK
 }
-unsafe extern "win64" fn dev8_draw_patch(_this: PDevice8, _h: u32, _s: *const f32, _i: *const c_void) -> HRESULT { D3D_OK }
 unsafe extern "win64" fn dev8_delete_patch(_this: PDevice8, _h: u32) -> HRESULT { D3D_OK }
 
 fn device8_vtbl() -> *const usize {
@@ -2260,6 +2293,7 @@ unsafe extern "win64" fn d3d8_create_device(
     let dev = ComObj::new(
         device8_vtbl(),
         D3d8Device {
+            native: sm13::enabled(),
             d3d8: this as *mut c_void,
             creation: D3DDEVICE_CREATION_PARAMETERS {
                 adapter_ordinal: adapter,
