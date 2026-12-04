@@ -10,8 +10,9 @@
 //! [`super::queue::defer_release_all`] so a slot is never overwritten while
 //! in-flight GPU work may still reference its previous descriptor.
 //!
-//! Set `PORT_TEXTURE_VIEW_POOL=0` to disable pooling and fall back to classic
-//! `newTextureViewWithPixelFormat:...` / `newTextureWithDescriptor:offset:bytesPerRow:`.
+//! Set `PORT_TEXTURE_VIEW_POOL=0` to disable lightweight view construction.
+//! Native descriptor admission still reserves IDs before recording and copies
+//! the default view of each retained texture into one of those slots.
 
 use super::resource::{MtlBuffer, MtlTexture};
 use objc2::msg_send;
@@ -109,6 +110,10 @@ fn alloc_chunk(chunk_idx: usize) -> Option<PoolChunk> {
     let dev = super::device()?;
     let desc_cls = AnyClass::get(c"MTLResourceViewPoolDescriptor")?;
     objc2::rc::autoreleasepool(|_| unsafe {
+        let responds: Bool = msg_send![&*dev.dev, respondsToSelector: objc2::sel!(newTextureViewPoolWithDescriptor:error:)];
+        if !responds.as_bool() {
+            return None;
+        }
         let desc: Retained<AnyObject> = msg_send![desc_cls, new];
         let _: () = msg_send![&*desc, setResourceViewCount: CHUNK_SLOTS];
         let label = NSString::from_str(&format!("port d3d12 texture view pool #{chunk_idx}"));
@@ -128,6 +133,41 @@ fn alloc_chunk(chunk_idx: usize) -> Option<PoolChunk> {
         }
         Some(PoolChunk { pool: pool.unwrap(), next_slot: 0 })
     })
+}
+
+/// Metal can miss IDs whose storage first appeared after encoding, including
+/// implicit IDs of ordinary retained views. Reserve space before beginning a
+/// native recording. Chunks never move or disappear. Later writes to a slot
+/// in one of these chunks are valid, including after the list is closed.
+pub(super) fn reserve_native() -> usize {
+    let mut state = global_pool().lock().unwrap();
+    if let Some(slot) = state.alloc_slot() {
+        state.return_slot_unused(slot);
+    }
+    state.chunks.len()
+}
+
+/// Copy the exact default view, including any format, swizzle, mip or slice
+/// selection already applied to `tex`. Its implicit ID stays available for
+/// the stronger Metal object checks on atomic textures and counters.
+pub(super) fn copy_native(tex: &MtlTexture) -> Option<PooledView> {
+    let mut state = global_pool().lock().unwrap();
+    let slot = state.alloc_slot()?;
+    let pool = &state.chunks[slot.chunk as usize].pool;
+    let id = unsafe {
+        let rid: MTLResourceID = msg_send![&**pool, setTextureView: tex, atIndex: slot.slot as usize];
+        std::mem::transmute::<MTLResourceID, u64>(rid)
+    };
+    if id == 0 {
+        state.return_slot_unused(slot);
+        return None;
+    }
+    if tex.textureType() == MTLTextureType::TypeTextureBuffer {
+        state.total_buffer_views += 1;
+    } else {
+        state.total_texture_views += 1;
+    }
+    Some(PooledView { id, slot })
 }
 
 impl PoolState {

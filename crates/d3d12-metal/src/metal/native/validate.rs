@@ -167,7 +167,7 @@ impl Check {
             }
             _ => {}
         }
-        let (owner, view) = live.view(a.class, slot, keep)?;
+        let (owner, view, source) = live.view(a.class, slot, keep)?;
         let words = self.words(Some(&slot));
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
@@ -222,7 +222,7 @@ impl Check {
                     let t = atomic
                         .as_ref()
                         .ok_or("no ShaderAtomic allocation provenance")?;
-                    a.check_atomic_texture(&slot, &t.view, t.usage)
+                    a.check_atomic_texture(&source, &t.view, t.usage)
                         .map_err(|e| e.to_string())?;
                 }
 
