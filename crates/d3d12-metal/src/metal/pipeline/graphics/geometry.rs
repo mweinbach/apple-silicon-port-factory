@@ -2,7 +2,7 @@
 //! creation take this path, including original signature checks on cache hits.
 use super::*;
 use dxil_metal::native_dxil::geometry::{VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES};
-use dxil_metal::{CompileRequest, CompilerPolicy};
+use dxil_metal::{CompileRequest, LinkedStages, StageVariants};
 
 /// Own the exact stage options used by live rendering, coverage and prewarm.
 /// Reference groups additionally synthesize stage-in after obtaining the VS.
@@ -46,6 +46,25 @@ impl<'a> GeometryRequests<'a> {
         }
     }
 
+    /// Pair both ABIs for a single cache decision. The pixel options are identical.
+    pub fn variants<'b>(&'b self, native: &'b Self) -> LinkedStages<StageVariants<'b>> {
+        LinkedStages {
+            vertex: StageVariants {
+                reference: self.vertex(),
+                native_options: &native.vs_opts,
+            },
+            tessellation: None,
+            geometry: Some(StageVariants {
+                reference: self.geometry(),
+                native_options: &native.gs_opts,
+            }),
+            pixel: self.fragment().map(|reference| StageVariants {
+                reference,
+                native_options: &native.ps_opts,
+            }),
+        }
+    }
+
     pub fn vertex(&self) -> CompileRequest<'_> {
         CompileRequest::new(self.vs, Some(self.rs), &self.vs_opts).stage(ShaderStage::Vertex)
     }
@@ -80,28 +99,22 @@ impl Stages {
         d: &GraphicsDesc<'_>,
         gs_bytes: &[u8],
         blend: &BlendState,
+        recipe_key: u128,
         coverage: bool,
     ) -> Result<Self, String> {
         let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        // Keep ungrouped mixed-policy stages together on the reference ABI.
-        let contract = (sp.policy() == CompilerPolicy::Native)
-            .then(|| preflight_native_geometry(d, gs_bytes))
-            .transpose()
+        let requests = GeometryRequests::new(d, gs_bytes, rs, blend, false);
+        let native = GeometryRequests::new(d, gs_bytes, rs, blend, true);
+        let (stages, contract) = sp
+            .compile_emulated_graphics(recipe_key, &requests.variants(&native), || {
+                preflight_native_geometry(d, gs_bytes).map_err(Into::into)
+            })
             .map_err(|e| e.to_string())?;
-        let requests = GeometryRequests::new(d, gs_bytes, rs, blend, contract.is_some());
-        let compile = |req: CompileRequest<'_>| {
-            let stage = req
-                .expected_stage
-                .expect("geometry requests always specify their stage");
-            let shader = sp
-                .compile(&req)
-                .map_err(|e| format!("{stage:?} shader: {e}"))?;
-            if contract.is_none() {
-                require_msc_link_stage(&shader, stage)?;
-            }
-            Ok::<_, String>(shader)
-        };
-        let vs = compile(requests.vertex())?;
+        let vs = stages.vertex;
+        let gs = stages
+            .geometry
+            .expect("geometry group includes its geometry stage");
+        let ps = stages.pixel;
         let StageInfo::Vertex {
             needs_draw_params,
             vertex_output_size_in_bytes,
@@ -119,7 +132,6 @@ impl Stages {
         } else {
             reference_layout(sp, d, &vs, inputs, requests.vertex().options, coverage)?
         };
-        let gs = compile(requests.geometry())?;
         let StageInfo::Geometry {
             max_input_primitives_per_mesh_threadgroup,
             instance_count,
@@ -131,7 +143,6 @@ impl Stages {
                 gs.reflection.info
             ));
         };
-        let ps = requests.fragment().map(compile).transpose()?;
         if let Some(c) = &contract {
             c.validate(&vs, &gs, ps.as_deref())?;
         }

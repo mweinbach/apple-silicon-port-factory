@@ -48,7 +48,7 @@ pub mod spirv_metal;
 pub mod vulkan_shader;
 mod wire;
 
-pub use cache::{BackendKind, CacheConfig, CacheStats, MeshStages, ShaderCache, ShaderPipeline};
+pub use cache::{BackendKind, CacheConfig, CacheStats, LinkedStages, MeshStages, ShaderCache, ShaderPipeline, StageVariants};
 pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{

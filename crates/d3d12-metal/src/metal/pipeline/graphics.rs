@@ -747,7 +747,8 @@ impl GraphicsPipeline {
     ) -> Result<u128, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        Ok(geometry::Stages::load(rs, d, gs_dxil, &blend, true)?
+        let recipe = crate::metal::pso_manifest::geometry_recipe_key(rs, d, gs_dxil, immut_opt, pso_opt_v2);
+        Ok(geometry::Stages::load(rs, d, gs_dxil, &blend, recipe, true)?
             .key(d, blend, immut_opt, pso_opt_v2))
     }
 
@@ -770,7 +771,8 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let stages = geometry::Stages::load(&rs, d, gs_dxil, &blend, false)?;
+        let recipe = crate::metal::pso_manifest::geometry_recipe_key(&rs, d, gs_dxil, immut_opt, pso_opt_v2);
+        let stages = geometry::Stages::load(&rs, d, gs_dxil, &blend, recipe, false)?;
         let pso_key = stages.key(d, blend, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
         stages.functions(&desc)?;
@@ -812,15 +814,7 @@ impl GraphicsPipeline {
             .map_err(|e| format!("geometry render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::geometry_recipe_key(
-                    &rs,
-                    d,
-                    gs_dxil,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe);
         let shader_key = vs.key as u64
             ^ (gs.key as u64).rotate_left(2)
             ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
