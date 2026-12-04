@@ -79,6 +79,8 @@ pub fn export(pso: &[PathBuf], standalone: Option<&Path>, dst: &Path) -> Result<
         dst.extension().is_none_or(|e| e != "app"),
         "--sm13-libraries-only exports to a separate ShaderCache directory"
     );
+    // Check the final location before creating even a temporary directory.
+    precompiled::ensure_unsealed_destination(dst)?;
     if dst.try_exists()? {
         ensure!(
             dst.symlink_metadata()?.is_dir() && fs::read_dir(dst)?.next().is_none(),
@@ -392,5 +394,15 @@ mod tests {
             .to_string()
             .contains("absent or empty"));
         assert_eq!(fs::read(out.join("keep")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn refuses_to_stage_inside_a_sealed_package() {
+        let temp = TempDirGuard::create_unique("sm13-sealed").unwrap();
+        fs::write(temp.path().join(precompiled::INDEX), b"sealed").unwrap();
+        let dst = temp.path().join("nested/export");
+        let err = export(&[temp.path().join("input")], None, &dst).unwrap_err();
+        assert!(err.to_string().contains("sealed shader bundle"), "{err}");
+        assert!(!temp.path().join("nested").exists());
     }
 }

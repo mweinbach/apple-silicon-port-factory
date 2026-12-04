@@ -9,6 +9,7 @@ use dxil_metal::{
 use std::{
     collections::BTreeSet,
     env,
+    ffi::OsString,
     io::{self, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
@@ -93,16 +94,21 @@ pub fn recipe_key(value: &str) -> Result<Key, String> {
 }
 
 pub fn run() -> Result<u8, String> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    run_with(env::args_os().skip(1).collect(), io::stdout())
+}
+
+pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, String> {
     if args.len() == 1 && args[0] == "--print-mixed-identity" {
         require_build_mode()?;
         if env::var_os("PORT_SHADER_SELECTION").is_some() {
             return Err("mixed identity requires no selection".into());
         }
-        println!(
+        writeln!(
+            output,
             "{}",
             compiler_fingerprint(CompilerPolicy::PreferNative).map_err(|e| e.to_string())?
-        );
+        )
+        .map_err(|e| e.to_string())?;
         return Ok(0);
     }
     let (mut requested, mut json, mut require_all, mut mixed) =
@@ -113,7 +119,7 @@ pub fn run() -> Result<u8, String> {
     while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
-                println!("{USAGE}");
+                writeln!(output, "{USAGE}").map_err(|e| e.to_string())?;
                 return Ok(0);
             }
             Some("--json") => json = true,
@@ -167,7 +173,7 @@ pub fn run() -> Result<u8, String> {
     );
     report.print();
     if json {
-        let mut out = io::BufWriter::new(io::stdout().lock());
+        let mut out = io::BufWriter::new(output);
         serde_json::to_writer(&mut out, &report).map_err(|e| e.to_string())?;
         out.write_all(b"\n")
             .and_then(|_| out.flush())

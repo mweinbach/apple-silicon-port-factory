@@ -1,14 +1,44 @@
 //! Unified environment-knob registry for Apple Silicon Port Factory.
 //!
-//! Every `PORT_*`, legacy `AW2_*`, and project-specific environment knob read across
-//! `crates/` is declared once in [`KNOBS`] with its canonical name, legacy aliases,
-//! type, default value, description, AOT cache-key impact, and reading crates.
+//! [`KNOBS`] describes the settings accepted in `game.toml` and reported by
+//! `port-runner --knobs`. Add `--json` for machine-readable output.
+//! The source audit separately tracks build inputs, private process arguments
+//! and test controls. Adding one of those to the audit does not expose it as a
+//! game setting.
 //!
-//! Precedence everywhere is strictly:
-//! `process env (canonical) > process env (alias) > game.toml [knobs] > default`.
+//! Startup prefers a nonempty canonical environment value, then a legacy alias, then
+//! `game.toml`'s `[knobs]` entry. Reported defaults leave the environment unset.
 //!
-//! Unit tests in this module scan all Rust sources under `crates/` and fail if any
-//! unregistered environment variable is read.
+//! ## Shader builds
+//!
+//! Set `PORT_SHADER_COMPILER` to `native` to require native translation or to
+//! `prefer-native` to allow MSC compatibility on macOS. The default is `msc`.
+//! `PORT_SHADER_BACKEND` independently selects execution. A cache-only miss
+//! fails. Leave the compiler unset to let a sealed inventory supply its policy.
+//! The runner reports startup inputs before bundle activation or tool discovery.
+//! `port-factory` checks the package target and passes build settings to the
+//! runner. `dxil-metal` checks target and selection when opening a compiler.
+//!
+//! ```toml
+//! [knobs]
+//! PORT_SHADER_COMPILER = "prefer-native"
+//! PORT_SHADER_TARGET = "macos-27.0"
+//! PORT_SHADER_SELECTION = "approved-recipes.txt"
+//! ```
+//!
+//! Selection is optional. Use an absolute path if the build changes directories.
+//! The compiler reads `port-shader-selection-v1` on the first line,
+//! `compiler <mixed namespace before selection>` on the second, and one
+//! `native <32 lowercase hex digits>` per approved portable pipeline recipe.
+//! Listed recipes require native translation. Unlisted recipes use MSC.
+//! Without a file, `prefer-native` tries native translation where supported.
+//! A sealed player uses the resulting namespace and drops the build inputs.
+//! These settings leave the CPU AOT key unchanged.
+//!
+//! Programmable OpenGL is a separate opt-in. Set `PORT_GL_PROGRAMMABLE = true`
+//! in `[knobs]` (or `PORT_GL_PROGRAMMABLE=1` in the environment) before WGL
+//! context creation. This exposes a subset of GLSL procedures on a current
+//! context. The advertised OpenGL version and Direct3D policy stay unchanged.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -73,7 +103,7 @@ pub struct KnobSpec {
     /// Whether changing this knob alters generated ARM64 AOT/JIT code or stubs
     /// and therefore must partition the `.aot` cache key.
     pub affects_aot_key: bool,
-    /// Workspace crates under `crates/` that read this knob.
+    /// Workspace consumers, including tools and tests that set or clear the knob.
     pub crates: &'static [&'static str],
 }
 
@@ -855,7 +885,7 @@ pub fn format_json(
     out
 }
 
-/// Complete sorted registry of all Port Factory environment knobs.
+/// Sorted registry of settings accepted in a game manifest.
 pub const KNOBS: &[KnobSpec] = &[
     KnobSpec {
         name: "DXC_BIN",
@@ -882,7 +912,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to Apple Metal Shader Converter (libmetalirconverter.dylib).",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_A64_ENCODINGS",
@@ -2286,16 +2316,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to libdxilconv.dylib for FXC SM 4/5 -> DXIL conversion.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory", "port-loader"],
-    },
-    KnobSpec {
-        name: "PORT_DXR_CHILD",
-        aliases: &[],
-        kind: KnobType::String,
-        default: "",
-        description: "Internal child-test selector for DXR cache and compiler subprocess tests.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_EH_CHILD",
@@ -2674,6 +2695,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Experimental v2 graphics-to-pixel-shader overlap.",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
+    },
+    KnobSpec {
+        name: "PORT_GL_PROGRAMMABLE",
+        aliases: &[],
+        kind: KnobType::Enum(&["0", "1"]),
+        default: "0",
+        description: "Set 1 before WGL context creation to expose a subset of GLSL vertex, fragment and compute procedures on Metal. The default keeps software OpenGL 1.1.",
+        affects_aot_key: false,
+        crates: &["port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_GPU_CAPTURE",
@@ -3546,7 +3576,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Path to declarative game.toml manifest.",
         affects_aot_key: false,
-        crates: &["port-factory", "port-manifest"],
+        crates: &["port-factory", "port-loader", "port-manifest"],
     },
     KnobSpec {
         name: "PORT_MAX_DISPLAY_WIDTH",
@@ -3717,7 +3747,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Build-only directory for the portable runtime utility Metal library.",
         affects_aot_key: false,
-        crates: &["port-factory", "port-loader"],
+        crates: &["dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_MID_QB_STAGESYNC",
@@ -3978,7 +4008,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Parallel worker count for cold-device shader/PSO prewarming (0 = auto).",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PREWARM_TRACE",
@@ -4021,7 +4051,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &["AW2_PSO_MANIFEST"],
         kind: KnobType::Path,
         default: "",
-        description: "Writable directory for GPU/OS-independent PSO recipe manifests.",
+        description: "Writable directory for portable pipeline recipes (records.p2m and blobs). Set 0 or off to disable recording.",
         affects_aot_key: false,
         crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
@@ -4030,9 +4060,9 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Path,
         default: "",
-        description: "Read-only fallback directory for bundled PSO recipe manifests.",
+        description: "Additional read-only pipeline recipe directory. Unset it to exclude this input even when automatic cache discovery is disabled.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_MAX_ARCHIVES",
@@ -4165,9 +4195,9 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::String,
         default: "",
-        description: "Shader namespace required by a precompiled app launcher.",
+        description: "Internal launcher check. Require a verified shader inventory with this exact namespace.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_RETINA",
@@ -4299,37 +4329,37 @@ pub const KNOBS: &[KnobSpec] = &[
         name: "PORT_SHADERD_WORKERS",
         aliases: &["AW2_SHADERD_WORKERS"],
         kind: KnobType::Usize,
-        default: "0",
-        description: "Number of dxil-metald worker processes (0 = available parallelism).",
+        default: "",
+        description: "Maximum dxil-metald workers. Unset uses available parallelism. An explicit zero limits the pool to one.",
         affects_aot_key: false,
-        crates: &["dxil-metal"],
+        crates: &["dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_BACKEND",
         aliases: &["AW2_SHADER_BACKEND"],
         kind: KnobType::Enum(&["auto", "inprocess", "helper", "cache-only"]),
         default: "auto",
-        description: "Shader conversion backend: auto, inprocess, helper, or cache-only.",
+        description: "Execution mode. Choose auto, inprocess, helper (dxil-metald) or cache-only. Cache-only fails on misses and is automatic on iOS and in sealed bundles.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE",
         aliases: &["AW2_SHADER_CACHE"],
         kind: KnobType::Path,
         default: "",
-        description: "Writable Tier-1 .metallib shader disk cache directory (0 disables).",
+        description: "Writable Tier-1 shader cache root for .aw2s libraries and metadata. Set 0 or off to disable disk caching.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_FALLBACK",
         aliases: &[],
         kind: KnobType::Path,
         default: "",
-        description: "Read-only fallback Tier-1 shader cache directory (e.g. bundled .app; 0/off/none disables all fallback discovery).",
+        description: "Read-only Tier-1 shader cache root. Set 0, off or none to disable discovery outside sealed bundles. Explicit manifest paths remain separate.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_MEM_MB",
@@ -4345,7 +4375,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Enum(&["msc", "native", "prefer-native"]),
         default: "msc",
-        description: "Shader producer policy. When unset, a cache-only player can inherit its sealed namespace.",
+        description: "Direct3D compiler policy. Use msc (default), native (require support) or prefer-native (allow MSC compatibility on macOS). Leave unset to inherit a sealed policy.",
         affects_aot_key: false,
         crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
@@ -4354,9 +4384,9 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &["AW2_SHADER_FINGERPRINT"],
         kind: KnobType::String,
         default: "",
-        description: "Override Tier-1 shader cache namespace fingerprint.",
+        description: "Select an exact precompiled shader namespace for cache-only lookup. It must match any explicit compiler policy. Sealed bundles supply their own namespace.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_IMMUTABLE_OPT",
@@ -4372,7 +4402,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Enum(&["0", "1"]),
         default: "0",
-        description: "Set to 1 for the macOS MSC linear compute comparison. Guarded direct dispatch only.",
+        description: "Set 1 before startup to compare the MSC linear layout on eligible direct compute dispatches on macOS. Disabled for cache-only execution and export.",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
     },
@@ -4381,7 +4411,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &["AW2_SHADER_MANIFEST"],
         kind: KnobType::Path,
         default: "",
-        description: "Path to writable Tier-1 shader manifest file.",
+        description: "Writable Tier-1 request directory containing records.aw2m and input blobs. Set 0 or off to disable recording.",
         affects_aot_key: false,
         crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
@@ -4390,9 +4420,9 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Path,
         default: "",
-        description: "Read-only fallback Tier-1 shader manifest directory/file.",
+        description: "Additional read-only Tier-1 request directory containing records.aw2m. Unset it to exclude this explicit input.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_PSO_OPT_V2",
@@ -4402,6 +4432,24 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Refine SM 6.6 pipeline usage from MSC reflection and elide dead TBDR blend reads.",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
+    },
+    KnobSpec {
+        name: "PORT_SHADER_SELECTION",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional port-shader-selection-v1 file for the exact prefer-native build. Listed recipes require native. Unlisted recipes use MSC. Unset allows all eligible recipes.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_SHADER_TARGET",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Metal build platform and minimum OS (macos-X.Y, ios-X.Y or ios-simulator-X.Y). Native defaults to macos-27.0. Mixed builds require macOS. Sealed playback uses the recorded target.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADOW",
@@ -4429,24 +4477,6 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Skip invoking registered SetUnhandledExceptionFilter callbacks.",
         affects_aot_key: false,
         crates: &["win32-rt"],
-    },
-    KnobSpec {
-        name: "PORT_SM13_ANGLE_DIR",
-        aliases: &[],
-        kind: KnobType::Path,
-        default: "",
-        description: "Optional directory of compiled ANGLE Direct3D 9 blit headers for the SM1–3 guest tests.",
-        affects_aot_key: false,
-        crates: &["port-loader"],
-    },
-    KnobSpec {
-        name: "PORT_SM13_SDL_SOURCE",
-        aliases: &[],
-        kind: KnobType::Path,
-        default: "",
-        description: "Optional SDL2 SDL_shaders_d3d.c input for the SM1–3 YUV guest test.",
-        affects_aot_key: false,
-        crates: &["port-loader"],
     },
     KnobSpec {
         name: "PORT_SM66_CS_STAGE_EXACT",
@@ -4645,60 +4675,6 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Duration in seconds for interactive physical-gamepad test.",
         affects_aot_key: false,
         crates: &["win32-rt"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_LINEAR_CONSTANTS",
-        aliases: &[],
-        kind: KnobType::List,
-        default: "",
-        description: "Optional comma-separated CBV words for the linear compute readback test.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_LINEAR_CS",
-        aliases: &[],
-        kind: KnobType::String,
-        default: "",
-        description: "Audited compute blob hash for the linear readback test.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_LINEAR_EXPECT",
-        aliases: &[],
-        kind: KnobType::List,
-        default: "",
-        description: "Expected comma-separated UAV prefix words for the linear readback test.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_LINEAR_INPUT",
-        aliases: &[],
-        kind: KnobType::List,
-        default: "",
-        description: "Optional comma-separated SRV words for the linear compute readback test.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_LINEAR_LIST",
-        aliases: &[],
-        kind: KnobType::Path,
-        default: "",
-        description: "File of compute blob hashes for the linear pipeline build test.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
-    },
-    KnobSpec {
-        name: "PORT_TEST_LINEAR_MANIFEST",
-        aliases: &[],
-        kind: KnobType::Path,
-        default: "",
-        description: "Read-only portable recipe directory for the linear compute tests.",
-        affects_aot_key: false,
-        crates: &["d3d12-metal"],
     },
     KnobSpec {
         name: "PORT_TEST_MOLTENVK",
@@ -4905,7 +4881,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "~/Translator",
         description: "Virtual Windows C:\\ root directory (alias: AW2_DRIVE_C).",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
 
 ];
@@ -4925,10 +4901,8 @@ mod tests {
         "CHILD_TAG",
         "CLAUDECODE",
         "CONTROLLER_THREAD_ID",
-        "D3D12_REPLAY_TEST_CASE",
         "DEVELOPER_DIR",
         "DOTNET_ROOT",
-        "DXIL_METALD_TEST_ROLE",
         "HOME",
         "HOST_ONLY_GUEST_PROC_MARKER",
         "LOGNAME",
@@ -4956,6 +4930,123 @@ mod tests {
         "PORT_LATE_MARKER_TEST",
     ];
 
+    // These inputs have no game.toml representation. Keep them out of KNOBS so
+    // startup cannot inject worker arguments or advertise test fixtures to players.
+    // The audit checks both directions of the consumer list and the source context.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Scope {
+        Build,
+        Host,
+        Internal,
+        TestInput,
+        TestChild,
+    }
+
+    use Scope::*;
+
+    const OTHER_ENV: &[(&str, Scope, &[&str])] = &[
+        // dxil-metal/build.rs supplies this identity to env! at compile time.
+        ("PORT_SHADER_BUILD", Build, &["dxil-metal"]),
+        // Apple tool settings used by the target probe, timing reports and tests.
+        ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal"]),
+        ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
+        ("MTL_SHADER_COMPILER_CACHE_DIR", Host, &["port-loader"]),
+        ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay"]),
+        // pso-prewarm passes a verified inventory root, an optional writable
+        // cache base, or a destination for legacy reflection to its runner.
+        ("PORT_PRECOMPILED_REPLAY_ROOT", Internal, &["port-factory", "port-loader"]),
+        ("PORT_PRECOMPILED_REPLAY_CACHE", Internal, &["port-factory", "port-loader"]),
+        ("PORT_PRECOMPILED_EXPORT_REFLECTION", Internal, &["dxil-metal", "port-factory", "port-loader"]),
+
+        // Optional inputs supplied by developers to the indicated test suites.
+        // Some switches check presence, others require exactly "1". Do not
+        // normalize these through the manifest's boolean conversion.
+        ("PORT_DXBC_COMPARE_SHIFTED", TestInput, &["dxil-metal"]),
+        ("PORT_DXBC_PSO_MANIFEST", TestInput, &["dxil-metal"]),
+        ("PORT_GEOMETRY_MANIFEST", TestInput, &["d3d12-metal"]),
+        ("PORT_GEOMETRY_TEST_MSC_COMBINED", TestInput, &["d3d12-metal"]),
+        ("PORT_NATIVE_DXIL_ASSERT_NO_CONVERTER", TestInput, &["dxil-metal"]),
+        ("PORT_NATIVE_DXIL_CASE", TestInput, &["dxil-metal"]),
+        ("PORT_NATIVE_DXIL_CASES", TestInput, &["dxil-metal"]),
+        ("PORT_NATIVE_DXIL_COPY", TestInput, &["dxil-metal"]),
+        ("PORT_NATIVE_DXIL_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_NATIVE_RAY_CLOSEST", TestInput, &["d3d12-metal"]),
+        ("PORT_NATIVE_RAY_DISTANCE_LIBRARY", TestInput, &["d3d12-metal"]),
+        ("PORT_NATIVE_RAY_LIBRARIES", TestInput, &["dxil-metal"]),
+        ("PORT_NATIVE_RAY_MISS", TestInput, &["d3d12-metal"]),
+        ("PORT_NATIVE_RAY_TEXTURE_CASE", TestInput, &["d3d12-metal"]),
+        ("PORT_RAY_QUERY_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_REQUIRE_NATIVE_TESTS", TestInput, &["d3d12-metal", "dxil-metal", "port-loader"]),
+        // External ANGLE blit headers and SDL2 shader source for the SM1–3 guest tests.
+        ("PORT_SM13_ANGLE_DIR", TestInput, &["port-loader"]),
+        ("PORT_SM13_SDL_SOURCE", TestInput, &["port-loader"]),
+        ("PORT_TESS_REFERENCE", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_COUNTER_CS", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_COUNTER_WORDS", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_DXBC_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_TEST_GRAPHICS_KEYS", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_GRAPHICS_LIBRARIES", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_GRAPHICS_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        // The linear trials take a recipe directory, shader hash or list, and
+        // comma-separated words for constants, input and expected output.
+        ("PORT_TEST_LINEAR_CONSTANTS", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_LINEAR_CS", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_LINEAR_EXPECT", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_LINEAR_INPUT", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_LINEAR_LIST", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_LINEAR_MANIFEST", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_MESH_CACHE", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_MESH_PROBES", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_PRECOMPILED_V1", TestInput, &["port-factory"]),
+        ("PORT_TEST_RAY_QUERY_BOUNDARIES", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_SPIRV_VAL", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_STRICT_TYPED_MSC", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_STRICT_WARP", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_TESS_DEPTH", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_TESS_DEPTH_DUMP", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_TESS_IOS", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_TESS_LIBRARIES", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_TESS_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_TEST_TESS_ORIGINAL", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_UAV_KEY", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_UAV_MANIFEST", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_UAV_WORDS", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_VULKAN_SAMPLES", TestInput, &["dxil-metal"]),
+        ("PORT_TEST_WAVE_TEXTURE_CASES", TestInput, &["dxil-metal"]),
+        ("PORT_TYPED_BUFFER_CASES", TestInput, &["d3d12-metal"]),
+        ("PORT_TYPED_BUFFER_MANIFESTS", TestInput, &["d3d12-metal"]),
+        ("PORT_TYPED_BUFFER_PREVIOUS_CACHE", TestInput, &["d3d12-metal"]),
+
+        // Private subprocess arguments set by the test harness itself.
+        ("D3D12_REPLAY_TEST_CASE", TestChild, &["d3d12-replay"]),
+        ("DXIL_METALD_TEST_ROLE", TestChild, &["dxil-metal"]),
+        ("PF_GEOMETRY_TEST_CHILD", TestChild, &["d3d12-metal"]),
+        ("PF_LINKED_CONTROL_CHILD", TestChild, &["d3d12-metal"]),
+        ("PF_LINKED_MODE", TestChild, &["d3d12-metal"]),
+        ("PF_MEASURE_TEST", TestChild, &["d3d12-replay"]),
+        ("PORT_COVERAGE_SETUP_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_COVERAGE_TEST_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_DXR_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_SM13_TEST_BASE", TestChild, &["d3d12-metal"]),
+        ("PORT_SM13_TEST_PHASE", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_ACTIVATE_INVENTORY", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_GL_CONTEXT_CHILD", TestChild, &["win32-rt"]),
+        ("PORT_TEST_GRAPHICS_CHILD", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_MESH_CACHE_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_TEST_OPENGL_TOOLS_CHILD", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_RAY_SELECTION_PHASE", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_RAY_SELECTION_ROOT", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_RECORDED_GRAPHICS_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_SELECTION_MODE", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_SELECTION_ROOT", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_SM13_CHILD", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_SPIRV_REPLAY_KEY", TestChild, &["dxil-metal"]),
+        ("PORT_TEST_STRICT_PROBE_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_TEST_WAVE_CHILD", TestChild, &["d3d12-metal"]),
+        ("PORT_TYPED_TEST_RESULT", TestChild, &["d3d12-metal"]),
+    ];
+
     fn workspace_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -4966,11 +5057,10 @@ mod tests {
     }
 
     fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
+        let entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()));
+        for entry in entries {
+            let p = entry.unwrap().path();
             if p.is_dir() {
                 if p.file_name().is_some_and(|n| n == "target") {
                     continue;
@@ -4982,22 +5072,60 @@ mod tests {
         }
     }
 
-    /// Scan a Rust source file (skipping line/block comments) and return:
-    /// - `(line, name)` for every `env::var("...")` / `env::var_os("...")` call, and
-    /// - `(line, name)` for every `"PORT_..."` / `"AW2_..."` string literal in code.
-    fn scan_rust_env_reads(src: &str) -> (Vec<(usize, String)>, Vec<(usize, String)>) {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Access {
+        Read,
+        BuildMacro,
+        Literal,
+    }
+
+    #[derive(Debug)]
+    struct EnvUse {
+        line: usize,
+        name: String,
+        access: Access,
+        in_test: bool,
+    }
+
+    #[derive(Default)]
+    struct Source {
+        uses: Vec<EnvUse>,
+        test_modules: Vec<String>,
+    }
+
+    // Recognize the test gates used here, after masking comments and literals.
+    // An unfamiliar condition stays subject to the production checks.
+    fn test_gate(header: &str) -> bool {
+        for attribute in header.split_inclusive(']') {
+            if !attribute.trim_start().starts_with('#') {
+                break;
+            }
+            let compact: String = attribute.split_whitespace().collect();
+            if matches!(compact.as_str(), "#[test]" | "#[cfg(test)]")
+                || compact.starts_with("#[cfg(all(test,")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect literal environment reads and references to known or project
+    /// names once per occurrence. This source check does not expand macros.
+    /// Track test bodies up to their matching brace, including nested scopes.
+    fn scan_rust_env_reads(src: &str) -> Source {
         let bytes = src.as_bytes();
         let n = bytes.len();
         let mut i = 0usize;
         let mut line = 1usize;
 
-        // Track non-comment code tokens as a flat string alongside parsed string literals.
-        let mut env_calls = Vec::new();
-        let mut port_lits = Vec::new();
-        let mut code_buf = String::with_capacity(n);
+        let mut source = Source::default();
+        let mut bodies = Vec::new();
+        let mut code_buf = String::new();
 
         while i < n {
             let b = bytes[i];
+            let in_test = bodies.last().copied().unwrap_or(false);
             if b == b'\n' {
                 line += 1;
                 code_buf.push('\n');
@@ -5064,7 +5192,7 @@ mod tests {
                                 }
                                 if h == hashes {
                                     let lit = &src[content_start..j];
-                                    record_string_lit(&code_buf, lit_line, lit, &mut env_calls, &mut port_lits);
+                                    record_string_lit(&code_buf, lit_line, lit, in_test, &mut source);
                                     i = j + 1 + hashes;
                                     code_buf.push_str("\"\"");
                                     break;
@@ -5123,42 +5251,124 @@ mod tests {
                     lit.push(ch as char);
                     i += 1;
                 }
-                record_string_lit(&code_buf, lit_line, &lit, &mut env_calls, &mut port_lits);
+                record_string_lit(&code_buf, lit_line, &lit, in_test, &mut source);
                 code_buf.push_str("\"\"");
                 continue;
             }
 
-            code_buf.push(b as char);
+            match b {
+                b'{' => {
+                    bodies.push(in_test || test_gate(&code_buf));
+                    code_buf.clear();
+                }
+                b'}' => {
+                    bodies.pop();
+                    code_buf.clear();
+                }
+                b';' => {
+                    // A top-level gated `mod name;` also protects the separate
+                    // source file and its child modules under Rust's usual paths.
+                    if bodies.is_empty() && test_gate(&code_buf) {
+                        let item = code_buf.rsplit(']').next().unwrap();
+                        let mut words = item.split_whitespace().rev();
+                        if let (Some(name), Some("mod")) = (words.next(), words.next()) {
+                            source.test_modules.push(name.to_owned());
+                        }
+                    }
+                    code_buf.clear();
+                }
+                _ => code_buf.push(b as char),
+            }
             i += 1;
         }
 
-        (env_calls, port_lits)
+        source
     }
 
-    fn is_knob_ident(s: &str) -> bool {
-        (s.starts_with("PORT_") || s.starts_with("AW2_"))
-            && s.len() > 4
-            && s.bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    // Include setters and indirect references, even for names without a
+    // project prefix (e.g. a subprocess overriding METAL_IRCONVERTER_DYLIB).
+    fn is_env_literal(s: &str) -> bool {
+        if !s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+            return false;
+        }
+        // Subprocesses filter inherited environments by bare namespace prefix.
+        let suffix = s.strip_prefix("PORT_").or_else(|| s.strip_prefix("AW2_"));
+        suffix.is_some_and(|tail| !tail.is_empty())
+            || lookup(s).is_some()
+            || OTHER_ENV.iter().any(|&(name, _, _)| name == s)
     }
 
     fn record_string_lit(
         code_before: &str,
         line: usize,
         lit: &str,
-        env_calls: &mut Vec<(usize, String)>,
-        port_lits: &mut Vec<(usize, String)>,
+        in_test: bool,
+        source: &mut Source,
     ) {
-        let trimmed = code_before.trim_end();
-        if let Some(before_paren) = trimmed.strip_suffix('(') {
-            let fn_head = before_paren.trim_end();
-            if fn_head.ends_with("env::var") || fn_head.ends_with("env::var_os") {
-                env_calls.push((line, lit.to_string()));
+        let head = code_before
+            .trim_end()
+            .strip_suffix('(')
+            .unwrap_or("")
+            .trim_end();
+        let access = if head.ends_with("env::var") || head.ends_with("env::var_os") {
+            Access::Read
+        } else if is_env_literal(lit) {
+            let callee = head
+                .rsplit(|c: char| !c.is_alphanumeric() && c != '_' && c != '!')
+                .next();
+            if matches!(callee, Some("env!" | "option_env!")) {
+                Access::BuildMacro
+            } else {
+                Access::Literal
             }
+        } else {
+            return;
+        };
+        source.uses.push(EnvUse {
+            line,
+            name: lit.to_owned(),
+            access,
+            // A gated constant need not have a braced body.
+            in_test: in_test || test_gate(code_before),
+        });
+    }
+
+    fn check_use(reference: &EnvUse, rel: &Path, test_file: bool) -> Result<(), String> {
+        let name = reference.name.as_str();
+        let crate_name = rel.iter().next().unwrap().to_str().unwrap();
+        let in_test = test_file || reference.in_test;
+        if let Some(&(_, scope, crates)) = OTHER_ENV.iter().find(|&&(n, _, _)| n == name) {
+            if !crates.contains(&crate_name) {
+                return Err(format!("{scope:?} {name} belongs to {crates:?}"));
+            }
+            if (scope == Build) != (reference.access == Access::BuildMacro) {
+                return Err(format!("{name} has the wrong compile-time or runtime scope"));
+            }
+            if matches!(scope, TestInput | TestChild) && !in_test {
+                return Err(format!("{scope:?} {name} used outside a test"));
+            }
+            return Ok(());
         }
-        if is_knob_ident(lit) {
-            port_lits.push((line, lit.to_string()));
+        if (reference.access == Access::Read && STANDARD_EXTERNAL_ENV_VARS.contains(&name))
+            || (reference.access == Access::Literal && ALLOWED_NON_KNOB_PORT_LITERALS.contains(&name))
+        {
+            return Ok(());
         }
+        let spec = lookup(name).ok_or_else(|| format!("unregistered environment name {name:?}"))?;
+        // The manifest parser tests use registered names as sample keys.
+        if reference.access == Access::Literal
+            && in_test
+            && rel == Path::new("port-manifest/src/manifest.rs")
+        {
+            return Ok(());
+        }
+        if !spec.crates.contains(&crate_name) {
+            return Err(format!(
+                "{} (via {name}) is missing {crate_name} in {:?}",
+                spec.name, spec.crates
+            ));
+        }
+        Ok(())
     }
 
     #[test]
@@ -5213,88 +5423,162 @@ mod tests {
                 "alias {alias} collides with a canonical knob name"
             );
         }
+        let mut private = HashSet::new();
+        for &(name, _, crates) in OTHER_ENV {
+            assert!(private.insert(name), "duplicate environment name {name}");
+            assert!(
+                lookup_ignore_ascii_case(name).is_none(),
+                "{name} is manifest-visible"
+            );
+            assert!(!STANDARD_EXTERNAL_ENV_VARS.contains(&name));
+            assert!(!ALLOWED_NON_KNOB_PORT_LITERALS.contains(&name));
+            assert!(
+                !crates.is_empty() && crates.windows(2).all(|p| p[0] < p[1]),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn shader_settings_keep_build_and_harness_inputs_out_of_manifests() {
+        let compiler = lookup("PORT_SHADER_COMPILER").unwrap();
+        assert_eq!(
+            compiler.kind,
+            KnobType::Enum(&["msc", "native", "prefer-native"])
+        );
+        assert_eq!(compiler.default, "msc");
+        let gl = lookup("PORT_GL_PROGRAMMABLE").unwrap();
+        assert_eq!(gl.kind, KnobType::Enum(&["0", "1"]));
+        assert_eq!(gl.default, "0");
+        for (name, kind) in [
+            ("PORT_SHADER_TARGET", KnobType::String),
+            ("PORT_SHADER_SELECTION", KnobType::Path),
+        ] {
+            let spec = lookup(name).unwrap();
+            assert_eq!(spec.kind, kind);
+            assert_eq!(spec.default, "");
+        }
+        let manifest = GameManifest::parse(
+            r#"[knobs]
+                PORT_GL_PROGRAMMABLE = true
+                PORT_SHADER_BACKEND = "helper"
+                PORT_SHADER_COMPILER = "prefer-native"
+                PORT_SHADER_TARGET = "macos-27.0"
+                PORT_SHADER_SELECTION = "approved recipes.txt"
+            "#,
+        );
+        assert_eq!(manifest.knobs.len(), 5);
+        assert_eq!(manifest.knobs["PORT_GL_PROGRAMMABLE"], "1");
+        assert!(validate_manifest_knobs(&manifest.knobs).is_empty());
+        assert_eq!(
+            aot_key_hash_with(Some(&manifest.knobs)),
+            aot_key_hash_with(None)
+        );
+
+        for &(name, _, _) in OTHER_ENV {
+            let mut invalid = GameManifest::default();
+            invalid.knobs.insert(name.into(), "1".into());
+            let error = resolve_all_for_manifest(Some(&invalid)).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn audit_rejects_leaked_test_inputs_and_runtime_build_overrides() {
+        let src = r##"
+            #[cfg(all(test, target_os = "macos"))]
+            mod fixtures;
+            #[cfg(test)]
+            mod cases {
+                fn read() { env::var_os(r#"PORT_NATIVE_DXIL_MANIFEST"#); }
+                const BRACE: &str = "}";
+            }
+            // #[cfg(test)] mod fake {
+            #[cfg(any(test, target_os = "macos"))]
+            fn production() {
+                key.starts_with("PORT_") || key.starts_with("AW2_");
+                env::var("PORT_NATIVE_DXIL_MANIFEST");
+                env::var("PORT_TEST_NATIVE_CHILD");
+                env!("PORT_SHADER_BUILD");
+                env::var_os("PORT_SHADER_BUILD");
+                env::var("PORT_TEST_NOT_REGISTERED");
+            }
+            #[cfg(test)]
+            const CHILD: &str = "PORT_TEST_NATIVE_CHILD";
+        "##;
+        let source = scan_rust_env_reads(src);
+        assert_eq!(source.test_modules, ["fixtures"]);
+        let file = Path::new("dxil-metal/src/consumer.rs");
+        let [fixture, leaked_input, child, build, runtime, unknown, gated_const] =
+            source.uses.as_slice()
+        else {
+            panic!("unexpected source references: {:?}", source.uses);
+        };
+        assert!(check_use(fixture, file, false).is_ok());
+        assert!(check_use(leaked_input, file, false).is_err());
+        assert!(check_use(child, file, false).is_err());
+        assert!(check_use(child, file, true).is_ok());
+        assert!(check_use(child, Path::new("pe-image/tests/case.rs"), true).is_err());
+        assert!(check_use(build, file, false).is_ok());
+        assert!(check_use(runtime, file, false).is_err());
+        assert!(check_use(unknown, file, true).is_err());
+        assert!(check_use(gated_const, file, false).is_ok());
     }
 
     #[test]
     fn every_env_read_in_crates_is_registered() {
-        let root = workspace_root();
-        let crates_dir = root.join("crates");
-        let self_path = crates_dir.join("port-manifest/src/knobs.rs");
-        let manifest_path = crates_dir.join("port-manifest/src/manifest.rs");
+        let crates_dir = workspace_root().join("crates");
         let mut files = Vec::new();
         collect_rs_files(&crates_dir, &mut files);
         files.sort();
 
-        let ext_allowed: HashSet<&str> = STANDARD_EXTERNAL_ENV_VARS.iter().copied().collect();
-        let lit_allowed: HashSet<&str> = ALLOWED_NON_KNOB_PORT_LITERALS.iter().copied().collect();
-
-        let mut violations = Vec::new();
-
-        for file in files {
-            if file == self_path {
-                continue;
-            }
+        // Index gated modules before checking their files. Directory iteration
+        // order need not put the declaring module before its children.
+        let mut test_roots = HashSet::new();
+        let mut sources = Vec::new();
+        for file in &files {
             let rel = file.strip_prefix(&crates_dir).unwrap();
-            let crate_name = rel
-                .components()
-                .next()
-                .and_then(|c| c.as_os_str().to_str())
-                .unwrap_or("");
-            let Ok(src) = std::fs::read_to_string(&file) else {
+            if rel == Path::new("port-manifest/src/knobs.rs") {
                 continue;
-            };
-            let (env_calls, port_lits) = scan_rust_env_reads(&src);
-
-            for (line, name) in env_calls {
-                if ext_allowed.contains(name.as_str()) {
-                    continue;
-                }
-                match lookup(&name) {
-                    None => violations.push(format!(
-                        "{}:{line}: unregistered env::var({name:?}) — add it to crates/port-manifest/src/knobs.rs",
-                        rel.display()
-                    )),
-                    Some(spec) => {
-                        if !spec.crates.contains(&crate_name) {
-                            violations.push(format!(
-                                "{}:{line}: knob {} (via {name}) read in crate {crate_name:?}, which is not listed in spec.crates {:?}",
-                                rel.display(),
-                                spec.name,
-                                spec.crates
-                            ));
-                        }
-                    }
-                }
             }
-
-            for (line, name) in port_lits {
-                if lit_allowed.contains(name.as_str()) {
-                    continue;
-                }
-                match lookup(&name) {
-                    None => violations.push(format!(
-                        "{}:{line}: unregistered knob literal {name:?} — add it to crates/port-manifest/src/knobs.rs",
-                        rel.display()
-                    )),
-                    Some(spec) => {
-                        // `manifest.rs` unit tests reference arbitrary registered knobs as sample `[knobs]` fixtures;
-                        // actual `env::var*` reads in `manifest.rs` are still crate-checked in the `env_calls` loop above.
-                        if file != manifest_path && !spec.crates.contains(&crate_name) {
-                            violations.push(format!(
-                                "{}:{line}: knob {} (via {name}) referenced in crate {crate_name:?}, which is not listed in spec.crates {:?}",
-                                rel.display(),
-                                spec.name,
-                                spec.crates
-                            ));
-                        }
-                    }
-                }
+            let src = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", file.display()));
+            let source = scan_rust_env_reads(&src);
+            if !source.test_modules.is_empty() {
+                let dir = match rel.file_stem().unwrap().to_str().unwrap() {
+                    "lib" | "main" | "mod" => rel.parent().unwrap().to_owned(),
+                    _ => rel.with_extension(""),
+                };
+                test_roots.extend(source.test_modules.iter().map(|name| dir.join(name)));
+            }
+            if !source.uses.is_empty() {
+                sources.push((rel, source.uses));
             }
         }
 
+        let mut violations = Vec::new();
+        let mut seen = HashSet::new();
+        for (rel, uses) in &sources {
+            let crate_name = rel.iter().next().unwrap().to_str().unwrap();
+            let test_file = rel.starts_with(Path::new(crate_name).join("tests"))
+                || rel.with_extension("").ancestors().any(|p| test_roots.contains(p));
+            for reference in uses {
+                seen.insert((reference.name.as_str(), crate_name));
+                if let Err(reason) = check_use(reference, rel, test_file) {
+                    violations.push(format!("{}:{}: {reason}", rel.display(), reference.line));
+                }
+            }
+        }
+        for &(name, scope, crates) in OTHER_ENV {
+            for &consumer in crates {
+                if !seen.contains(&(name, consumer)) {
+                    violations.push(format!("stale {scope:?} registration for {name} in {consumer}"));
+                }
+            }
+        }
         assert!(
             violations.is_empty(),
-            "found {} unregistered or misattributed knob read(s) across crates/:\n{}",
+            "found {} environment registry violation(s) across crates/. Update port-manifest/src/knobs.rs:\n{}",
             violations.len(),
             violations.join("\n")
         );

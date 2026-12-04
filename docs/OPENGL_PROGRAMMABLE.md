@@ -116,7 +116,9 @@ export PORT_PREWARM_SHADERS=off PORT_SHADER_MANIFEST=off PORT_PSO_MANIFEST=off
 
 Keep the exact library namespace and target when moving the portable data.
 Use a single matching namespace or explicitly select it with
-`PORT_SHADER_FINGERPRINT`. Transfer the typed libraries and original link
+`PORT_SHADER_FINGERPRINT`. When set, `PORT_SHADER_TARGET` must match the
+recorded platform and deployment version even with a single namespace.
+Transfer the typed libraries and original link
 records with their blobs. Include standalone records for every compiled
 stage, even those never linked successfully. Metal archives are specific
 to a device and OS build. Explicit destination preparation may create these

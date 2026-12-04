@@ -1773,11 +1773,8 @@ mod tests {
             let y = if qi & 2 == 2 { SIZE * 3 / 4 } else { SIZE / 4 };
             px[y * SIZE + x]
         };
-        // Also test:
-        // (1) GPU-written DEFAULT args/count/pred buffers synchronized before the in-pass
-        //     Vertex expander (P1 review fix), and
-        // (2) repeated submission of the same closed mesh CommandList without Reset,
-        //     retaining mesh ICB ownership until CommandList::begin / CommandAllocator::reset.
+        // Check GPU-written arguments, count and predicate in both encodings.
+        // When ICBs are supported, retain a second lease across allocator reset.
         {
             alloc.reset();
             let rtv_ms = mk_tex("mesh icb rtv_ms");
@@ -1828,14 +1825,12 @@ mod tests {
             ).unwrap();
             l.close().unwrap();
 
-            // 1st submission of closed list: recording ownership must stay active afterward.
+            let expect_icb = crate::metal::indirect_icb::enabled()
+                && !crate::metal::device::shader_validation_enabled();
             let cb_ptr = Retained::as_ptr(&l.cb) as usize;
-            let _ = q.execute_command_lists(&mut [&mut l]);
+            q.try_execute_command_lists(&mut [&mut l]).expect("indirect mesh submission");
             q.wait_idle();
-            assert!(
-                has_active_mesh_icbs(),
-                "closed mesh command list must retain recording-level ICB ownership after submission"
-            );
+            assert_eq!(has_active_mesh_icbs(), expect_icb);
             let pxm = unsafe { std::slice::from_raw_parts(rb_ms.cpu_ptr().unwrap() as *const [u8; 4], SIZE * SIZE) };
             assert_eq!(quad(pxm, 0), [255, 0, 0, 255], "MS-only Q0 red");
             assert_eq!(quad(pxm, 1), [0, 255, 0, 255], "MS-only Q1 green");
@@ -1845,8 +1840,8 @@ mod tests {
             // Simulate a second outstanding submission lease on the still-closed list:
             // resetting the allocator drops recording-level ownership, while the chunk must
             // stay out of `MESH_ICB_POOL` until the second lease drops too.
-            let lease2 = retain_mesh_icbs_for_cb(cb_ptr)
-                .expect("closed mesh command list must yield a lease on repeated retention");
+            let lease2 = retain_mesh_icbs_for_cb(cb_ptr);
+            assert_eq!(lease2.is_some(), expect_icb);
             let pool_before_reset = MESH_ICB_POOL.lock().unwrap().len();
             alloc.reset();
             assert!(
@@ -1859,11 +1854,12 @@ mod tests {
                 "chunk must not recycle while an outstanding submission lease is still alive"
             );
             drop(lease2);
-            assert!(
-                MESH_ICB_POOL.lock().unwrap().len() > pool_before_reset
-                    || MESH_ICB_POOL.lock().unwrap().len() == MAX_POOLED_MESH_ICBS,
-                "dropping the final submission lease must recycle the mesh ICB chunk"
-            );
+            let recycled = MESH_ICB_POOL.lock().unwrap().len();
+            if expect_icb {
+                assert!(recycled > pool_before_reset || recycled == MAX_POOLED_MESH_ICBS);
+            } else {
+                assert_eq!(recycled, pool_before_reset);
+            }
         }
         assert_eq!(quad(px0, 0), [255, 0, 0, 255], "Q0 red");
         assert_eq!(quad(px0, 1), [0, 0, 0, 255], "Q1 must stay culled (count=2 + cull_mask=0b0010)");

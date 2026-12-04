@@ -1694,6 +1694,37 @@ impl CommandList {
         Ok(())
     }
 
+    // validate_native_draw checked equal layer counts on the effective
+    // attachments. Geometry and tessellation use these same ushort limits.
+    fn native_raster_limits(&self) -> Result<[u8; 4], String> {
+        let (rtvs, count) = self.effective_rtvs();
+        let layers = rtvs[..count]
+            .iter()
+            .chain(self.gfx.dsv.iter())
+            .find(|v| v.resource != 0)
+            .map_or(1, |v| v.slices.max(1));
+        let layers = u16::try_from(layers).map_err(|_| "too many native target layers")?;
+        let views = u16::try_from(self.gfx.viewports.len()).map_err(|_| "too many viewports")?;
+        Ok((u32::from(layers) | (u32::from(views) << 16)).to_le_bytes())
+    }
+
+    pub(super) fn upload_tess_draw_info(
+        &self,
+        ring: &mut binding::UploadRing,
+        emu: &crate::metal::pipeline::TessellationEmulation,
+        info: dxil_metal::runtime::RuntimeDrawInfo,
+    ) -> Result<u64, String> {
+        if emu.native_fetch.is_none() {
+            return ring.upload(&info.to_bytes(), 16);
+        }
+        let mut bytes = [0; 32];
+        bytes[..24].copy_from_slice(&info.to_bytes());
+        let ib_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
+        bytes[24..28].copy_from_slice(&ib_bytes.to_le_bytes());
+        bytes[28..32].copy_from_slice(&self.native_raster_limits()?);
+        ring.upload(&bytes, 16)
+    }
+
     /// Encodes a draw through a tessellation-emulation pipeline (Metal 4 object + mesh +
     /// fragment), mirroring Apple's `IRRuntime4Draw[Indexed]PatchesTessellationEmulation`.
     fn draw_tessellation_emulated(
@@ -1760,8 +1791,7 @@ impl CommandList {
                 0
             };
             let pa = r.upload(draw_params, 16)?;
-            let ib_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
-            let ia = r.upload(emu.draw_info(draw_info, ib_bytes, &mut [0; 32]), 16)?;
+            let ia = self.upload_tess_draw_info(&mut r, emu, draw_info)?;
             let va = r.upload(emu.vertices(&self.gfx.vbs, &mut [0; 1008]), 16)?;
             (root, pa, ia, va)
         };

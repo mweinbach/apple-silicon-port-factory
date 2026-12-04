@@ -171,6 +171,26 @@ fn player(phase: &str, base: &Path, root: &Path) {
     let recipes = [root.join(RECIPES)];
     let stages = [root.join("manifest")];
     match phase {
+        "mobile-readback" | "mobile-wrong" => {
+            let report = replay::verify_cache_hits_in_dir_with_shaders(
+                &base.join("archives/mobile"),
+                &[],
+                &stages,
+                1,
+            )
+            .unwrap();
+            assert_eq!((report.pso_total, report.tier1_compiles), (0, 0));
+            if phase == "mobile-readback" {
+                assert!(report.passed());
+                assert_eq!(report.tier1_hits, 3);
+                // Packaging may inspect the iOS files. It cannot make them
+                // executable on the build Mac.
+                expect_failure(&vertex().err().unwrap(), "cannot run on MacOS");
+            } else {
+                assert!(!report.passed());
+                assert_eq!(report.tier1_misses, 3);
+            }
+        }
         "missing" | "truncated" | "wrong-key" | "bad-library" | "ios" | "minimum" => {
             let want = match phase {
                 "missing" => "missing precompiled library",
@@ -250,6 +270,21 @@ fn player(phase: &str, base: &Path, root: &Path) {
             eprintln!("verify {report:?}");
             assert!(report.passed());
             assert_eq!((report.archive_hits, report.tier1_hits), (1, 3));
+            // The offline linker accepts public CompiledShader values. A
+            // mismatched key must fail before any device pipeline lookup.
+            let m = PortablePsoManifest::load(&recipes[0]).unwrap();
+            let PsoRecipe::Sm13 { state } = &m.entries[0].recipe else {
+                panic!("expected an SM1–3 recipe")
+            };
+            let [vs, ps] = state
+                .read(root, pipe.converter_fingerprint(), |h| m.read_blob(h))
+                .unwrap();
+            let mut changed = (*vs).clone();
+            changed.key ^= 1;
+            expect_failure(
+                &link_prepared(pso_cache().unwrap(), state, &changed, &ps).unwrap_err(),
+                "request key",
+            );
             let v = vertex().unwrap();
             let p = pixel(true);
             assert!(v.translation().msl.is_empty() && p.translation().msl.is_empty());
@@ -336,6 +371,7 @@ fn child(base: &Path, phase: &str, pack: &str) {
         "AW2_SHADER_BACKEND",
         "PORT_SHADER_SELECTION",
         "PORT_SHADER_TARGET",
+        "PORT_PRECOMPILED_IOS_STAGE_REPLAY",
         "PORT_METAL_PIPELINE_EXPORT",
     ] {
         cmd.env_remove(k);
@@ -368,6 +404,15 @@ fn child(base: &Path, phase: &str, pack: &str) {
     }
     if phase == "minimum" {
         cmd.env("PORT_SHADER_TARGET", "macos-26.0");
+    }
+    if matches!(phase, "mobile-readback" | "mobile-wrong") {
+        let target = if phase == "mobile-readback" {
+            "ios-26.0"
+        } else {
+            "ios-simulator-26.0"
+        };
+        cmd.env("PORT_PRECOMPILED_IOS_STAGE_REPLAY", "1")
+            .env("PORT_SHADER_TARGET", target);
     }
     eprintln!("SM1–3 {phase} ({pack})");
     assert!(
@@ -418,6 +463,8 @@ fn live_capture_to_fresh_player() {
     run("verify");
     run("minimum");
     child(&base, "ios", "ios");
+    child(&base, "mobile-readback", "ios");
+    child(&base, "mobile-wrong", "ios");
 
     let ns = fs::read_to_string(root.with_extension("namespace")).unwrap();
     let file = |words, stage| {

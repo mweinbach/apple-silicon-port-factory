@@ -655,7 +655,7 @@ pub fn in_pass() -> bool {
     })
 }
 
-/// `PORT_EI_ICB` (alias `AW2_EI_ICB`, default on).
+/// Whether the caller requests ICBs (`PORT_EI_ICB`, alias `AW2_EI_ICB`, default on).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -663,6 +663,32 @@ pub fn enabled() -> bool {
             .or_else(|| std::env::var_os("AW2_EI_ICB"))
             .is_none_or(|v| v != "0")
     })
+}
+
+/// Both draw and mesh expansion set inheritBuffers=false to patch each
+/// command's roots. Apple requires pipeline AND buffer inheritance under
+/// Shader Validation. On M3 Ultra the unsupported combination can leave the
+/// entire attachment untouched without reporting an error. Keep validation
+/// active and let ExecuteIndirect expand on the GPU into ordinary arguments.
+/// https://developer.apple.com/documentation/xcode/validating-your-apps-metal-shader-usage
+pub(super) fn use_for_expansion(layout: &super::indirect::IndirectLayout) -> Result<bool, String> {
+    if !enabled() {
+        return Ok(false);
+    }
+    if !super::device::shader_validation_enabled() {
+        return Ok(true);
+    }
+    // The ordinary path can consult CPU mirrors for these views. A GPU
+    // writer can still replace them after recording, so that route cannot
+    // preserve a per-command ICB binding here.
+    if !layout.vb_offsets.is_empty() || layout.ib_offset.is_some() {
+        return Err("Metal Shader Validation cannot expand ICB draws with per-command vertex or index views".into());
+    }
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| {
+        log::warn!(target: "d3d", "Metal Shader Validation requires inherited ICB buffers. ExecuteIndirect will use GPU-expanded indirect arguments.");
+    });
+    Ok(false)
 }
 
 /// Minimum vertex buffer bind count needed by an `ExecuteIndirect` draw (`6` IR runtime

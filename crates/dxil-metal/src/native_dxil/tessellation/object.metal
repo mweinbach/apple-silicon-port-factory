@@ -1,7 +1,7 @@
 // Each object has exactly one input patch. With GS, adjacent object groups
 // process consecutive ranges of up to 1024 (primitive, GS instance) pairs.
 // RuntimeDrawInfo.gsInstances is zero for the direct domain-to-raster path.
-struct PFTessDrawInfo { PFDrawInfo draw; uint indexBytes; };
+struct PFTessDrawInfo { PFDrawInfo draw; uint indexBytes; ushort layers, viewports; };
 static_assert(sizeof(PFTessDrawInfo) == 32, "tessellation draw ABI");
 extern "C" [[visible]] PFRegisters PF_VERTEX_ENTRY(constant uint*, constant ulong*, constant ulong*,
                                                   constant PFVertexInputs&,

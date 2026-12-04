@@ -214,6 +214,13 @@ fn archive_round_trip(dir: &Path, d: &GraphicsDesc<'_>) {
     let rep = prewarm_into_cache(&cold, &manifests, 1).unwrap();
     assert_eq!((rep.pso_compiled, rep.pso_failed, cold.stats().compiles), (1, 0, 2), "{rep:?}");
     drop(cold);
+    // Apple's live shader instrumentation is incompatible with binary archives.
+    // Keep both builds and all rendering checks. Exercise archive reload in the
+    // companion API-validation run.
+    if device.shader_validation {
+        eprintln!("Shader Validation active. Repeat with API validation alone for binary archive reload.");
+        return;
+    }
     let verified = verify_cache_hits_in_dir(&archive, &manifests, 1).unwrap();
     assert!(verified.passed(), "{verified:?}");
     assert_eq!((verified.archive_hits, verified.compiles), (2, 0));
@@ -433,6 +440,13 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
                     invalid_link(&v, &p);
                 }
             }
+            // SM4 uses a separate register emitter. Prove that an RGB return
+            // links against four physical channels and preserves destination A.
+            let (v, p) = legacy::pair_with_mask(4, 7);
+            let mut d = legacy::desc(&v, &p, 2);
+            rejection(&d, "needs lanes");
+            d.blend.RenderTarget[0].RenderTargetWriteMask = 7;
+            exercise(&d, ShaderProducer::NativeDxbc, Vertices::LegacyRgb);
             strict_declines(vs, ps);
         }
         "mixed" => mixed(dir, replay, vs, ps),
@@ -465,7 +479,8 @@ fn child(dir: &Path, mode: &str, policy: &str, namespace: Option<&str>) {
         .env("PORT_SHADER_MANIFEST", "off")
         .env("PORT_PSO_MANIFEST", "off")
         .env("PORT_SHADER_CACHE_FALLBACK", "0")
-        .env("PORT_PSO_CACHE_FALLBACK", "0")
+        .env_remove("PORT_PSO_MANIFEST_FALLBACK")
+        .env_remove("PORT_SHADER_MANIFEST_FALLBACK")
         .env("PORT_EI_ICB", "1")
         .env("PORT_ENC_STATS", "1")
         .env("MTL_DEBUG_LAYER", "1")

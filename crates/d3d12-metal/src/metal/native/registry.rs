@@ -59,9 +59,17 @@ pub(in crate::metal) struct Resident {
     flags: u32,
     _parent: Option<Arc<Heap>>,
     alias: Option<Arc<AtomicBool>>,
-    // Published ID -> (pool chunk, original retained view's implicit ID).
-    published: Mutex<HashMap<u64, (u32, u64)>>,
+    published: Mutex<HashMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
+}
+
+struct PublishedView {
+    chunk: u32,
+    source_id: u64,
+    // A copy of a subview can require the source texture itself in the
+    // residency set, even when its parent allocation is already resident.
+    // The default view of the backing texture uses the existing membership.
+    separate: Option<Retained<ProtocolObject<dyn MTLAllocation>>>,
 }
 
 // Metal allocations and views may be retained/released on any thread. No
@@ -74,8 +82,13 @@ impl Drop for Resident {
         if let Some((_, slots)) = self.retired.get_mut() {
             view_pool::retire_slots(std::mem::take(slots));
         }
-        if self.explicit {
-            if let Some(d) = device() {
+        if let Some(d) = device() {
+            for view in self.published.get_mut().unwrap().values() {
+                if let Some(source) = &view.separate {
+                    d.remove_resident(source);
+                }
+            }
+            if self.explicit {
                 d.remove_resident(&self.allocation);
             }
         }
@@ -104,20 +117,19 @@ impl Resident {
         if slot.texture_view_id == 0 {
             return Ok(slot);
         }
-        let &(chunk, id) = self
-            .published
-            .lock()
-            .unwrap()
+        let published = self.published.lock().unwrap();
+        let view = published
             .get(&slot.texture_view_id)
             .ok_or("texture ID has no live native publication")?;
-        if chunk as usize >= keep.visible_chunks {
+        if view.chunk as usize >= keep.visible_chunks {
             return Err(format!(
-                "texture view pool {chunk} was created after recording began. \
-                 Record the list again with the new view available"
+                "texture view pool {} was created after recording began. \
+                 Record the list again with the new view available",
+                view.chunk
             ));
         }
         Ok(Slot {
-            texture_view_id: id,
+            texture_view_id: view.source_id,
             ..slot
         })
     }
@@ -241,12 +253,19 @@ impl Registration {
         self.creation_usage.contains(MTLTextureUsage::ShaderAtomic)
     }
 
-    pub(in crate::metal) fn publish(&self, p: view_pool::PooledView, id: u64) {
-        self.owner
-            .published
-            .lock()
-            .unwrap()
-            .insert(p.id, (p.slot.chunk, id));
+    pub(in crate::metal) fn publish(&self, p: view_pool::PooledView, id: u64, view: &MtlTexture) {
+        let source = ProtocolObject::<dyn MTLAllocation>::from_ref(view);
+        let separate = (!std::ptr::eq(source, &*self.owner.allocation)).then(|| {
+            // A pool slot was just created on this device. Stage residency
+            // before returning its ID to the descriptor writer. The last
+            // submission lease removes it together with the parent.
+            device().expect("native view pool device").add_resident(source);
+            source.retain()
+        });
+        self.owner.published.lock().unwrap().insert(
+            p.id,
+            PublishedView { chunk: p.slot.chunk, source_id: id, separate },
+        );
     }
 
     pub(super) fn view(&self, class: Class, slot: Slot, fact: Result<View, &'static str>) {

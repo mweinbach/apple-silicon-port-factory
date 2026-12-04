@@ -1735,7 +1735,7 @@ fn replay_portable_stage(
     let bytes = manifest.input(entry).map_err(|e| e.to_string())?;
     let shader = entry.compile_portable(pipe, &bytes).map_err(|e| e.to_string())?;
     if matches!(entry.kind, dxil_metal::manifest::ManifestKind::Sm13 { .. }) {
-        super::sm13::Shader::from_artifact(&shader)?;
+        super::sm13::replay_stage(&shader)?;
     }
     Ok(())
 }

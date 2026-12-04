@@ -827,12 +827,20 @@ mod tests {
 
     #[test]
     fn pixel_options() {
-        use dxil_metal::{CompileOptions, Tristate};
+        use dxil_metal::{CompileOptions, FragmentComponent, FragmentTarget, Tristate};
         let mut d = BlendDesc::default();
         d.RenderTarget[0] = rt(blend::ONE, blend::ZERO, 1);
         // R8G8B8A8_UNORM, R16_UINT, R32_SINT
         let o = pixel_compile_options(&blend_state(&d), &[28, 57, 43]);
-        assert_eq!(o, CompileOptions { int_rt_mask: 0b110, ..Default::default() });
+        let mut slots = [None; 8];
+        slots[0] = Some(FragmentTarget { component: FragmentComponent::Float, mask: 15, width: 4 });
+        slots[1] = Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 1 });
+        slots[2] = Some(FragmentTarget { component: FragmentComponent::Sint, mask: 1, width: 1 });
+        assert_eq!(o, CompileOptions {
+            int_rt_mask: 0b110,
+            native_fragment: Some(slots),
+            ..Default::default()
+        });
         d.RenderTarget[0] = rt(blend::ONE, blend::INV_SRC1_COLOR, 1);
         let o = pixel_compile_options(&blend_state(&d), &[28]);
         assert_eq!((o.dual_source_blending, o.int_rt_mask), (Tristate::ForceEnabled, 0));

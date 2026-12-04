@@ -1926,7 +1926,7 @@ fn icb_fast_v3_executes_ps_and_vs_only_depth_draws_across_recycled_icb_ring_on_g
         q.submit(&[&l.cb]);
         q.wait_idle();
 
-        assert_eq!(stats::c::icb_hoist_saved.load(Relaxed) - hoist0, 1);
+        assert_eq!(stats::c::icb_hoist_saved.load(Relaxed) - hoist0, u64::from(expect_icb()));
         let words = buf_words(&rb_ds, 64 * 8);
         let d_top = f32::from_bits(words[0]);
         let d_bot = f32::from_bits(words[4 * 64]);
@@ -1960,7 +1960,12 @@ fn icb_fast_v3_executes_ps_and_vs_only_depth_draws_across_recycled_icb_ring_on_g
         assert_eq!(buf_words(&rb_rt, 1)[0], 0xffff_0000, "Recycled slot 0 PS ICB v3 draw must output blue (not stale green)");
     }
 
-    assert!(stats::c::icb_v3_fast.load(Relaxed) >= v3_0 + 4, "expected >= 4 icb_v3_fast dispatches");
+    let v3 = stats::c::icb_v3_fast.load(Relaxed) - v3_0;
+    if expect_icb() {
+        assert!(v3 >= 4, "expected >= 4 icb_v3_fast dispatches");
+    } else {
+        assert_eq!(v3, 0);
+    }
 }
 
 #[test]

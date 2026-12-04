@@ -1250,29 +1250,37 @@ impl CommandList {
         args_cpu: Option<&[u8]>,
         count: Option<u64>,
     ) -> Result<(), String> {
+        self.encode_indirect(l, max_count, args, args_cpu, count)?;
+        // D3D resets exactly the arguments named by the signature, including
+        // when no commands ran. A later pipeline may switch producers while
+        // inheriting the same root. Update the real image as well as its
+        // write mask, after every path has finished using its template.
+        if !l.patches.is_empty() && crate::metal::native::enabled() {
+            let root = if l.work == Work::Dispatch {
+                &mut self.compute_root
+            } else {
+                &mut self.gfx_root
+            };
+            root.reset_indirect(&l.patches)?;
+        }
+        Ok(())
+    }
+
+    fn encode_indirect(
+        &mut self,
+        l: &IndirectLayout,
+        max_count: u32,
+        args: u64,
+        args_cpu: Option<&[u8]>,
+        count: Option<u64>,
+    ) -> Result<(), String> {
         if !matches!(l.work, Work::Draw | Work::DrawIndexed | Work::DispatchMesh) {
             self.disc_unmark(0);
         }
-        let compute = l.work == Work::Dispatch;
-        // GPU patches apply to separate root images. The old template cannot
-        // establish these words for subsequent draws or dispatches. A path
-        // that explicitly resets them can mark the new values again.
-        let forget_patches = |list: &mut Self| {
-            let root = if compute {
-                &mut list.compute_root
-            } else {
-                &mut list.gfx_root
-            };
-            if let Some(written) = &mut root.written {
-                for patch in &l.patches {
-                    written.forget(patch.param as usize, patch.dest_dword, patch.dwords);
-                }
-            }
-        };
         if max_count == 0 {
-            forget_patches(self);
             return Ok(());
         }
+        let compute = l.work == Work::Dispatch;
         #[cfg(target_os = "macos")]
         if compute && crate::metal::dispatch_snapshot::armed() {
             crate::metal::dispatch_snapshot::note_indirect();
@@ -1302,7 +1310,23 @@ impl CommandList {
             return Err("ExecuteIndirect dispatch without a compute PSO".into());
         }
         let native_compute = self.record_native_indirect(l, max_count, args, count)?;
-        forget_patches(self);
+        if !l.patches.is_empty() {
+            let root = if compute { &mut self.compute_root } else { &mut self.gfx_root };
+            if let Some(written) = &mut root.written {
+                if crate::metal::native::enabled() {
+                    // Stay conservative if encoding fails before reset.
+                    for p in &l.patches {
+                        written.forget(p.param as usize, p.dest_dword, p.dwords);
+                    }
+                } else if compute {
+                    // The standalone linear path keeps the old template and
+                    // requires a fresh bind of the whole affected parameter.
+                    for p in &l.patches {
+                        written.invalidate(p.param as usize);
+                    }
+                }
+            }
+        }
         if matches!(l.work, Work::Draw | Work::DrawIndexed) && self.gfx.pso.as_ref().is_some_and(|p| {
             p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
         }) {
@@ -1324,7 +1348,7 @@ impl CommandList {
         if mesh
             && !mesh_rov
             && (l.needs_expansion(count.is_some()) || pred.is_some() || max_count > 1)
-            && indirect_icb::enabled()
+            && indirect_icb::use_for_expansion(l)?
         {
             return self.execute_indirect_mesh_icb(l, max_count, args, count);
         }
@@ -1333,7 +1357,7 @@ impl CommandList {
             && !gfx_rov
             && (l.needs_expansion(count.is_some()) || pred.is_some())
             && l.vb_offsets.len() <= indirect_icb::MAX_VBO
-            && indirect_icb::enabled()
+            && indirect_icb::use_for_expansion(l)?
         {
             return self.execute_indirect_icb(l, max_count, args, count);
         }
@@ -2192,9 +2216,8 @@ impl CommandList {
             };
             tp.patches[..patches.len()].copy_from_slice(&patches);
             let kernel_params_va = r.upload(tp.bytes(), 256)?;
-            let ib_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
             let info = make_draw_info(default_index);
-            let default_info_va = r.upload(emu.draw_info(info, ib_bytes, &mut [0; 32]), 16)?;
+            let default_info_va = self.upload_tess_draw_info(&mut r, emu, info)?;
             let default_vbs_va = r.upload(emu.vertices(&self.gfx.vbs, &mut [0; 1008]), 16)?;
             (
                 root,

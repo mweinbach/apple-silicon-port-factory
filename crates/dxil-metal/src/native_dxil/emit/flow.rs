@@ -1,7 +1,7 @@
 //! Reconstruct diamonds, switches and natural loops with a single exit. For
 //! crossing regions and multiple loop exits, use a guarded block selector.
 //! Both paths execute identical SSA edge copies. A wave call in the selector
-//! must be outside every repeated interval. Group sync still needs structure.
+//! must be outside every repeated interval and its partial exits.
 use super::super::cfg;
 use super::{invalid, value, Exit, Op, Result, Shader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,7 +112,7 @@ fn transfer(s: &mut String, ir: &Shader, b: usize, exit: &str, depth: usize) -> 
 /// This avoids an artificial loop carrying every SSA value through one giant
 /// switch (particularly expensive for large acyclic graphs). Keep reporting
 /// BlockSelector because subgroup convergence still needs separate proof.
-fn intervals(ir: &Shader, order: &[usize]) -> Vec<Option<usize>> {
+fn intervals(ir: &Shader, order: &[usize]) -> (Vec<Option<usize>>, Vec<usize>) {
     let mut pos = vec![0; ir.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         pos[b] = i;
@@ -134,16 +134,61 @@ fn intervals(ir: &Shader, order: &[usize]) -> Vec<Option<usize>> {
         end[i] = Some(last);
         nested.push((i, last));
     }
-    end
+    (end, pos)
 }
 
-fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Result<String> {
-    let mut end = intervals(ir, order);
+/// Keep the repeated-selector restriction through the first common join
+/// outside each loop. In particular, a side exit can contain a wave call
+/// *before* a source break. Deferring that block until after the loop could
+/// combine lanes which took the exit on different iterations.
+fn check_exit_masks<F: Fn(usize) -> bool>(
+    ir: &Shader,
+    joins: &[Option<usize>],
+    loops: impl Iterator<Item = (usize, F)>,
+) -> Result<()> {
+    let mut seen = vec![None; ir.blocks.len()];
+    for (header, contains) in loops {
+        let mut stop = joins[header];
+        while let Some(b) = stop.filter(|b| *b < ir.blocks.len() && contains(*b)) {
+            stop = joins[b];
+        }
+        let mut pending = vec![header];
+        while let Some(b) = pending.pop() {
+            if Some(b) == stop || seen[b] == Some(header) {
+                continue;
+            }
+            seen[b] = Some(header);
+            super::wave::reject_repeated_selector(&ir.blocks[b])?;
+            pending.extend(ir.blocks[b].exit.targets());
+        }
+    }
+    Ok(())
+}
+
+fn dispatch(
+    ir: &Shader,
+    blocks: &[String],
+    exit: &str,
+    order: &[usize],
+    joins: &[Option<usize>],
+) -> Result<String> {
+    let (mut end, pos) = intervals(ir, order);
     // Bound lexical nesting for the Metal parser. Very large numbers of
     // loops can always use repeated flat sweeps over the guarded blocks.
     let flat = end.iter().flatten().count() > 64;
     if flat {
         end.fill(None);
+    } else {
+        // Multiple entries can preclude a natural loop. Use the actual
+        // repeated regions in the generated program to identify exits.
+        let pos = &pos;
+        let loops = end.iter().enumerate().filter_map(|(first, last)| {
+            let last = (*last)?;
+            Some((order[first], move |b: usize| {
+                (first..=last).contains(&pos[b])
+            }))
+        });
+        check_exit_masks(ir, joins, loops)?;
     }
     let mut active = vec![];
     let mut s = String::from("uint block_id = 0u;\n");
@@ -206,7 +251,7 @@ struct Regions<'a> {
     ir: &'a Shader,
     blocks: &'a [String],
     exit: &'a str,
-    joins: Vec<Option<usize>>,
+    joins: &'a [Option<usize>],
     loops: BTreeMap<usize, usize>,
     emitted: BTreeSet<usize>,
     text: String,
@@ -333,31 +378,32 @@ pub(super) fn write(
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
-    let natural = cfg::natural_loops(&ir.blocks, &order, &pred);
-    if let Some(loops) = natural.as_ref().and_then(|m| single_exits(ir, m)) {
-        let mut regions = Regions {
-            ir,
-            blocks,
-            exit,
-            joins: cfg::joins(&ir.blocks, &pred),
-            loops,
-            emitted: BTreeSet::new(),
-            text: String::new(),
-        };
-        if regions.region(0, blocks.len(), None, 0).is_some()
-            && regions.emitted.len() == order.len()
-        {
-            indented(out, &regions.text, 1);
-            return Ok(super::ControlFlow::Structured);
+    let joins = cfg::joins(&ir.blocks, &pred);
+    if let Some(natural) = cfg::natural_loops(&ir.blocks, &order, &pred) {
+        if let Some(loops) = single_exits(ir, &natural) {
+            let mut regions = Regions {
+                ir,
+                blocks,
+                exit,
+                joins: &joins,
+                loops,
+                emitted: BTreeSet::new(),
+                text: String::new(),
+            };
+            if regions.region(0, blocks.len(), None, 0).is_some()
+                && regions.emitted.len() == order.len()
+            {
+                indented(out, &regions.text, 1);
+                return Ok(super::ControlFlow::Structured);
+            }
         }
-    }
-    if convergent {
-        if let Some(loops) = natural {
-            scoped::write(out, ir, blocks, exit, &order, &loops)?;
+        if convergent {
+            scoped::check_loop_masks(ir, &natural, &joins)?;
+            scoped::write(out, ir, blocks, exit, &order, &natural)?;
             return Ok(super::ControlFlow::Scoped);
         }
     }
-    indented(out, &dispatch(ir, blocks, exit, &order)?, 1);
+    indented(out, &dispatch(ir, blocks, exit, &order, &joins)?, 1);
     Ok(super::ControlFlow::BlockSelector)
 }
 
@@ -402,11 +448,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            intervals(&ir, &[0, 1, 2, 3, 4, 5]),
+            intervals(&ir, &[0, 1, 2, 3, 4, 5]).0,
             [None, Some(4), Some(4), None, None, None]
         );
         let order = cfg::order(&ir.blocks).unwrap();
-        let end = intervals(&ir, &order);
+        let (end, _) = intervals(&ir, &order);
         for (i, &b) in order.iter().enumerate() {
             for to in ir.blocks[b].exit.targets() {
                 let j = order.iter().position(|&n| n == to).unwrap();

@@ -218,6 +218,52 @@ fn sparse_targets_depth_and_discard_have_native_reflection() {
     gpu::check_source(&t);
     opts.int_rt_mask = 9;
     assert!(translate(&CompileRequest::new(&bytes, None, &opts)).unwrap_err().is_unsupported());
+
+    // Drop o0, widen scalar o3 without observing its spare lanes and keep depth.
+    let mut colors = [None; 8];
+    colors[3] = Some(FragmentTarget { component: FragmentComponent::Uint, mask: 1, width: 4 });
+    opts.native_fragment = Some(colors);
+    opts.int_rt_mask = 8;
+    opts.sample_mask = None;
+    let t = translate(&CompileRequest::new(&bytes, None, &opts)).unwrap();
+    assert_eq!(
+        t.reflection.info,
+        StageInfo::LinkedFragment {
+            outputs: FragmentOutputs { colors, depth: FragmentDepth::Any, coverage: false },
+            discards: true,
+        }
+    );
+    assert!(!t.msl.contains("[[color(0)]]"));
+    assert!(t.msl.contains("uint4 o1 [[color(3)]]") && t.msl.contains("[[depth(any)]]"));
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    gpu::check_source(&t);
+    colors[3].as_mut().unwrap().mask = 3;
+    opts.native_fragment = Some(colors);
+    assert!(translate(&CompileRequest::new(&bytes, None, &opts)).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn pixel_register_writes_are_required_on_every_path_only_for_observable_lanes() {
+    let mut b = vec![];
+    inst(&mut b, 101, &[0x1020f2, 0]); // dcl_output o0.xyzw
+    // The signature correctly reports possible writes to all four lanes.
+    // Only y lacks a write on one of the return paths.
+    inst(&mut b, 54, &[0x1020d2, 0, 0x4001, 1]); // mov o0.xzw
+    inst(&mut b, 31, &[0x4001, 1]); // if_z, not taken
+    inst(&mut b, 54, &[0x102022, 0, 0x4001, 2]); // mov o0.y
+    inst(&mut b, 21, &[]);
+    inst(&mut b, 62, &[]);
+    let bytes = shader(0x50, &[], &[COLOR], &b);
+    let compile = |mask| {
+        let mut targets = [None; 8];
+        targets[0] = Some(FragmentTarget { component: FragmentComponent::Float, mask, width: 4 });
+        let opts = CompileOptions { native_fragment: Some(targets), ..Default::default() };
+        translate(&CompileRequest::new(&bytes, None, &opts))
+    };
+    assert!(compile(1).unwrap().msl.contains("[[color(0)]]"));
+    assert!(!compile(0).unwrap().msl.contains("[[color("));
+    let e = compile(3).unwrap_err();
+    assert!(e.is_unsupported() && e.to_string().contains("incomplete SV_Target0"), "{e}");
 }
 
 #[test]
