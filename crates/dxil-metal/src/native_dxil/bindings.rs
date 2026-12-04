@@ -280,6 +280,8 @@ impl ResourceAccess {
                     && !self.atomic
                     && !self.sampled
                     && !self.texel_load
+                    && !self.comparison
+                    && !self.zero_bias
                     && slot.gpu_va % 256 == 0
                     && slot.texture_view_id == 0
                     && slot.metadata == 0
