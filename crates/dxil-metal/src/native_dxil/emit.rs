@@ -9,6 +9,7 @@ use super::{
 use std::fmt::Write;
 
 mod flow;
+pub(super) use flow::joins;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -74,7 +75,11 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
         }
         blocks.push(text);
     }
-    flow::write(s, ir, &blocks, exit)
+    let flow = flow::write(s, ir, &blocks, exit)?;
+    if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
+        return Err(unsupported("group synchronization requires structured control flow"));
+    }
+    Ok(flow)
 }
 
 pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
@@ -224,6 +229,9 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
+        }
+        Op::Dx { opcode: op @ (80 | 244 | 245), .. } => {
+            return super::memory::barrier::emit(s, ir, i, op);
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;

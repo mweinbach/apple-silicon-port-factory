@@ -13,6 +13,8 @@ mod images;
 
 mod storage;
 
+mod storage;
+
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
 type Texture = Retained<Obj<dyn MTLTexture>>;
 

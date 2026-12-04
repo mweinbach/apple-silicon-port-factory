@@ -11,6 +11,8 @@ use super::{
 };
 use std::{collections::BTreeMap, fmt::Write};
 
+pub(super) mod barrier;
+
 pub(super) const PRIVATE: u32 = 0;
 pub(super) const SHARED: u32 = 3;
 
@@ -102,6 +104,7 @@ pub(super) struct Layout {
     /// Every executable alias, including loop-carried pointers, resolves to
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
+    pub group_sync: bool,
     locals: BTreeMap<Id, u32>,
 }
 
@@ -131,6 +134,12 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
             shared * 4
         )));
     }
+    if shared != 0 && ir.threads.contains(&0) {
+        return Err(unsupported(
+            "threadgroup storage requires a stage with group dimensions",
+        ));
+    }
+    l.group_sync = barrier::check_convergence(ir)?;
     for (id, v) in ir.values.iter().enumerate() {
         if let Data::Address { base, bytes } = v.data {
             if !ir.globals.contains_key(&base)

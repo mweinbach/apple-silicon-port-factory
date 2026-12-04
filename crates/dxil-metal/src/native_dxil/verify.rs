@@ -190,6 +190,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
             super::graphics::check(ir, i, op, plan, signature)?;
         }
+        80 | 244..=246 if ir.graphics.is_some() => {
+            return Err(unsupported("barrier in vertex or pixel stage"));
+        }
+        80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
         57 => {
             signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
             let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;
