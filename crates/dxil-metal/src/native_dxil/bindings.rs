@@ -150,6 +150,9 @@ pub struct ResourceAccess {
     /// Dynamic index's DXIL SSA value number for diagnostics. This is local to
     /// the translated body and cannot be used to narrow the range at runtime.
     pub index_value: Option<u32>,
+    /// Optional exact selector derived from one inline root constant.
+    /// Keep the full interval unless that word is known for this command.
+    pub root_index: Option<super::RootIndex>,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.
     pub nonuniform: bool,
@@ -221,6 +224,7 @@ impl ResourceAccess {
             binding,
             count,
             index_value: None,
+            root_index: None,
             nonuniform: false,
             flags,
             read: false,
