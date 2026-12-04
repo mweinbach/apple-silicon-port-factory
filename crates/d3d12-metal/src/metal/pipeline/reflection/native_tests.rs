@@ -240,6 +240,8 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             read: true,
             write: false,
             atomic: false,
+            comparison: false,
+            zero_bias: false,
             sampled: true,
             texel_load: false,
         }]));
