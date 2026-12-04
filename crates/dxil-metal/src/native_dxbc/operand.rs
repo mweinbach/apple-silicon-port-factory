@@ -9,6 +9,7 @@ use crate::DescriptorRangeType as Class;
 pub(super) enum Local {
     Temp(u32),
     Input(u32),
+    Vertex(u32, u32),
     Output(u32),
     Depth,
     Dispatch,
@@ -22,6 +23,7 @@ impl Local {
         match self {
             Self::Temp(i) => format!("r{i}"),
             Self::Input(i) => format!("v{i}"),
+            Self::Vertex(v, i) => format!("v{i}[{v}]"),
             Self::Output(i) => format!("o{i}"),
             Self::Depth => "depth_out".into(),
             Self::Dispatch => "dispatch_id".into(),
@@ -46,6 +48,7 @@ pub(super) enum Reg {
     ImmediateBuffer(Index),
     Handle(Key),
     Shared(u32),
+    Stream(u32),
     Null,
 }
 
@@ -159,7 +162,8 @@ impl Reader<'_> {
         let kind = (token >> 12) & 0xff;
         let dimensions = (token >> 20) & 3;
         let expected = match kind {
-            0..=2 | 6 | 7 | 9 | 30 | 31 => 1,
+            1 if dimensions == 2 => 2,
+            0..=2 | 6 | 7 | 9 | 16 | 30 | 31 => 1,
             8 => 2,
             4 | 12 | 13 | 32..=34 | 36 => 0,
             _ => return Err(Unsupported(format!("operand register file {kind}"))),
@@ -182,8 +186,8 @@ impl Reader<'_> {
                 }
                 let rel = self.decode(true)?;
                 rel.plain()?;
-                let Reg::Local(reg) = rel.reg else {
-                    return Err(Unsupported("non-register relative index".into()));
+                let Reg::Local(reg @ Local::Temp(_)) = rel.reg else {
+                    return Err(Invalid("relative index must use a temporary register".into()));
                 };
                 let lanes = rel.lanes()?;
                 if lanes != [lanes[0]; 4] {
@@ -196,6 +200,7 @@ impl Reader<'_> {
         let slot = indices[0].base;
         let reg = match kind {
             0 => Reg::Local(Local::Temp(slot)),
+            1 if dimensions == 2 => Reg::Local(Local::Vertex(slot, indices[1].base)),
             1 => Reg::Local(Local::Input(slot)),
             2 => Reg::Local(Local::Output(slot)),
             4 => Reg::Literal(match select {
@@ -209,6 +214,7 @@ impl Reader<'_> {
             9 => Reg::ImmediateBuffer(indices[0]),
             12 => Reg::Local(Local::Depth),
             13 => Reg::Null,
+            16 => Reg::Stream(slot),
             30 => Reg::Handle((Class::Uav, slot)),
             31 => Reg::Shared(slot),
             32 => Reg::Local(Local::Dispatch),

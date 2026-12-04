@@ -55,15 +55,19 @@ impl Gpu {
     }
 
     fn native(&self, t: &native_dxbc::Translation) -> Function {
+        self.source(&t.msl, &t.reflection.function_name)
+    }
+
+    fn source(&self, source: &str, entry: &str) -> Function {
         let opts = MTLCompileOptions::new();
         opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
         opts.setMathMode(MTLMathMode::Safe);
         opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
         let desc = MTL4LibraryDescriptor::new();
-        desc.setSource(Some(&NSString::from_str(&t.msl)));
+        desc.setSource(Some(&NSString::from_str(source)));
         desc.setOptions(Some(&opts));
         let lib = self.compiler.newLibraryWithDescriptor_error(&desc).expect("native MSL");
-        let name = NSString::from_str(&t.reflection.function_name);
+        let name = NSString::from_str(entry);
         lib.newFunctionWithName(&name).expect("reflected Metal entry");
         let f = MTL4LibraryFunctionDescriptor::new();
         f.setLibrary(Some(&lib));
@@ -482,4 +486,57 @@ fn read_words(b: &Buffer) -> Vec<u32> {
     assert_eq!(b.length() % 4, 0);
     // StorageModeShared, called only after waiting on the submission event.
     unsafe { std::slice::from_raw_parts(b.contents().as_ptr().cast::<u32>(), b.length() / 4) }.to_vec()
+}
+
+// Exercise the VS and GS register bodies in a single library. A kernel
+// captures emit/cut events directly, independently of mesh rasterization.
+#[test]
+fn linked_register_body_events() {
+    use native_dxbc::registers::decode;
+    let Some(g) = Gpu::new() else { return };
+    let rs = geometry_root();
+    let opts = CompileOptions::default();
+    let vs = decode(&CompileRequest::new(&guest_vs(), Some(&rs), &opts))
+        .unwrap()
+        .emit("v0=uint4(x,10u,20u,30u);", "return o0;", "", "")
+        .unwrap();
+    let gs = decode(&CompileRequest::new(&geometry(0, 0), Some(&rs), &opts))
+        .unwrap()
+        .emit(
+            "for(uint i=0;i<3;++i) v0[i]=vs::run(i);",
+            "return;",
+            "sink[n++]=uint4(o0.xyz,o1.x);",
+            "sink[n++]=uint4(123u);",
+        )
+        .unwrap();
+    let source = format!(
+        r#"#include <metal_stdlib>
+using namespace metal;
+namespace vs {{
+{}
+uint4 run(uint x) {{ {} }}
+}}
+namespace gs {{
+{}
+constant uint params[]={{77u}};
+void run(device uint4 *sink) {{
+    constant uint *root=params;
+    uint n=0;
+    {}
+}}
+}}
+kernel void events(device uint4 *sink [[buffer(2)]]) {{ gs::run(sink); }}
+"#,
+        vs.prelude, vs.body, gs.prelude, gs.body
+    );
+    let f = g.source(&source, "events");
+    let sink = g.buffer(&[0xcd; 80]);
+    g.dispatch(&f, size(1, 1), &sink, &[]);
+    assert_eq!(
+        read_words(&sink),
+        [
+            2, 10, 20, 77, 1, 10, 20, 77, 0, 10, 20, 77, 123, 123, 123, 123, 0xcdcdcdcd, 0xcdcdcdcd, 0xcdcdcdcd,
+            0xcdcdcdcd
+        ]
+    );
 }

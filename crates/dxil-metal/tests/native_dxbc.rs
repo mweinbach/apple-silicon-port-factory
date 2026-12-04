@@ -252,3 +252,32 @@ fn grouped_access_facts_come_from_instructions() {
     }
     assert_eq!(t.msl.matches("threadgroup_barrier(").count(), 2);
 }
+
+#[test]
+fn geometry_is_a_body_only_and_requires_all_events() {
+    use native_dxbc::registers::{decode, Geometry};
+    let rs = geometry_root();
+    let opts = CompileOptions { geometry_tessellation_emulation: true, ..Default::default() };
+    let body = |b: &[u8]| decode(&CompileRequest::new(b, Some(&rs), &opts));
+    let bytes = geometry(0, 0);
+    assert!(run(&bytes, Some(&rs)).unwrap_err().is_unsupported());
+    let gs = body(&bytes).unwrap();
+    assert_eq!(gs.stage(), ShaderStage::Geometry);
+    assert_eq!(
+        gs.geometry(),
+        Some(Geometry { input_primitive: 3, input_vertices: 3, output_topology: 5, max_output_vertices: 3 })
+    );
+    assert_eq!(gs.inputs().len(), 1);
+    assert_eq!(gs.outputs().len(), 2);
+    assert_eq!(gs.bindings()[0].location, Location::Constants { offset: 0, words: 1 });
+    assert!(gs.emit("", "return;", "", "").unwrap_err().is_unsupported());
+    assert!(gs.emit("", "return;", "snapshot();", "").unwrap_err().is_unsupported());
+    let s = gs.emit("setup();", "return;", "snapshot();", "cut();").unwrap();
+    assert_eq!(s.body.matches("snapshot();").count(), 3);
+    assert_eq!(s.body.matches("cut();").count(), 1);
+    assert!(!body(&geometry(3, 0)).unwrap_err().is_unsupported());
+    assert!(body(&geometry(0, 1)).unwrap_err().is_unsupported());
+    let vs = body(&guest_vs()).unwrap();
+    assert!(vs.geometry().is_none());
+    assert!(vs.emit("v0=position;", "return o0;", "", "").unwrap().body.contains("return o0;"));
+}

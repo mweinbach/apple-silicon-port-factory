@@ -59,6 +59,7 @@ pub(super) enum Op {
     End,
     Jump(Jump, Option<Condition>),
     GroupBarrier,
+    Stream { emit: bool, cut: bool },
 }
 
 #[derive(Debug)]
@@ -79,6 +80,7 @@ enum Block {
 #[derive(Debug)]
 pub(super) struct Program {
     pub stage: ShaderStage,
+    pub geometry: super::registers::Declarations,
     pub group: Option<[u32; 3]>,
     pub inputs: Vec<SignatureElement>,
     pub outputs: Vec<SignatureElement>,
@@ -108,11 +110,9 @@ pub(super) fn controls(actual: u32, allowed: u32) -> Result<(), Error> {
 impl Program {
     pub fn decode(stage: ShaderStage, c: &Container<'_>, words: &[u32]) -> Result<Self, Error> {
         let instructions = tokens::instructions(words)?;
-        if !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment) {
-            return Err(Unsupported(format!("{stage:?} stage")));
-        }
         let mut p = Self {
             stage,
+            geometry: Default::default(),
             group: None,
             inputs: signature::parse(c, stage, true)?,
             outputs: signature::parse(c, stage, false)?,
@@ -133,6 +133,9 @@ impl Program {
         }
         if !blocks.is_empty() {
             return Err(Invalid(format!("unterminated block {:?}", blocks.last().unwrap())));
+        }
+        if stage == ShaderStage::Geometry {
+            p.geometry.validate()?;
         }
         if stage == ShaderStage::Compute {
             if p.group.is_none() {
@@ -198,7 +201,7 @@ impl Program {
             };
         }
         let mut r = Reader(&i.words[1..]);
-        if matches!(opcode,88..=90 | 95..=104 | 106 | 155..=162) {
+        if matches!(opcode,88..=90 | 92..=104 | 106 | 143 | 155..=162 | 206) {
             if !self.code.is_empty() {
                 return Err(Invalid("declaration after executable code".into()));
             }
@@ -268,6 +271,10 @@ impl Program {
                 7 | 8 if !blocks.contains(&Block::Loop) => return Err(Invalid("continue outside loop".into())),
                 2 | 3 => Op::Jump(Jump::Break, cond),
                 7 | 8 => Op::Jump(Jump::Continue, cond),
+                9 | 19 | 20 | 117..=119 if self.stage == ShaderStage::Geometry => {
+                    self.geometry.event(opcode, &mut r)?
+                }
+                9 | 19 | 20 | 117..=119 => return Err(Invalid("geometry event outside geometry shader".into())),
                 13 if self.stage == ShaderStage::Fragment => {
                     self.discards = true;
                     Op::Jump(Jump::Discard, cond)
@@ -367,6 +374,8 @@ impl Program {
 
     fn declare(&mut self, op: u32, flags: u32, r: &mut Reader<'_>) -> Result<(), Error> {
         match op {
+            92..=94 | 143 | 206 if self.stage == ShaderStage::Geometry => self.geometry.declare(op, flags, r)?,
+            92..=94 | 143 | 206 => return Err(Invalid("geometry declaration outside geometry shader".into())),
             95..=103 => {
                 let input = op <= 100;
                 let ps = matches!(op, 98..=100);
@@ -374,6 +383,15 @@ impl Program {
                 let a = r.operand()?;
                 let mask = a.mask()?;
                 let Reg::Local(local) = a.reg else { return Err(Invalid("invalid stage register".into())) };
+                let local = if self.stage == ShaderStage::Geometry && input {
+                    let Local::Vertex(n, reg) = local else {
+                        return Err(Invalid("geometry input requires a primitive vertex count".into()));
+                    };
+                    self.geometry.vertices(n)?;
+                    Local::Input(reg)
+                } else {
+                    local
+                };
                 let system = if matches!(op, 96 | 97 | 99 | 100 | 102 | 103) { r.word()? } else { 0 };
                 if self.stage == ShaderStage::Compute {
                     let valid = match local {
@@ -503,6 +521,15 @@ impl Program {
     }
 
     fn local(&mut self, local: Local, mask: u8) -> Result<(), Error> {
+        let local = match (self.stage, local) {
+            (ShaderStage::Geometry, Local::Vertex(i, reg)) if i < self.geometry.info.input_vertices => {
+                Local::Input(reg)
+            }
+            (_, Local::Vertex(..)) | (ShaderStage::Geometry, Local::Input(_)) => {
+                return Err(Invalid(format!("invalid primitive input {local:?}")))
+            }
+            _ => local,
+        };
         if let Local::Temp(i) = local {
             if i >= self.temps.unwrap_or(0) {
                 return Err(Invalid(format!("r{i} outside dcl_temps")));

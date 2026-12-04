@@ -60,6 +60,7 @@ pub(super) fn resolve(
     let (visibility, deny) = match stage {
         ShaderStage::Vertex => (1, 0x2),
         ShaderStage::Fragment => (5, 0x20),
+        ShaderStage::Geometry => (4, 0x10),
         ShaderStage::Compute => (0, 0),
         _ => return Err(Unsupported(format!("root visibility for {stage:?}"))),
     };

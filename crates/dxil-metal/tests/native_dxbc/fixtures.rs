@@ -227,3 +227,37 @@ pub fn grouped()->Vec<u8>{
     op(62,&[]);
     shader(0x50050,&[],&[],&b)
 }
+
+// Single-stream triangle input. Reverse the vertex order, tag each
+// snapshot from a GS-visible constant, then cut and return.
+pub fn geometry(last_vertex: u32, stream: u32) -> Vec<u8> {
+    let mut b = vec![];
+    let mut op = |token, args: &[u32]| inst(&mut b, token, args);
+    op(89, &[0x208e46, 1, 1]);
+    op(97, &[0x2010f2, 3, 0, 1]);
+    op(93 | (3 << 11), &[]);
+    op(143, &[0x110000, stream]);
+    op(92 | (5 << 11), &[]);
+    op(103, &[0x1020f2, 0, 1]);
+    op(103, &[0x102012, 1, 4]);
+    op(94, &[3]);
+    for (i, v) in [2, 1, last_vertex].into_iter().enumerate() {
+        op(54, &[0x1020f2, 0, 0x201e46, v, 0]);
+        op(54, &[0x102012, 1, 0x20800a, 1, 0]);
+        op(if i == 2 { 119 } else { 117 }, &[0x110000, stream]);
+    }
+    op(62, &[]);
+    shader(
+        0x20050,
+        &[("SV_Position", 0, 1, 3, 0, 15, 15)],
+        &[CLIP, ("SV_RenderTargetArrayIndex", 0, 4, 1, 1, 1, 14)],
+        &b,
+    )
+}
+
+pub fn geometry_root() -> Arc<RootSignature> {
+    RootSignature::new_deferred(desc(vec![RootParameter {
+        visibility: 4,
+        kind: RootParameterKind::Constants { shader_register: 1, register_space: 0, num_32bit_values: 1 },
+    }]))
+}
