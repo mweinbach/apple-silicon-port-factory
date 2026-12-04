@@ -1,7 +1,8 @@
 # DXIL descriptor selection
 
 The shared importer checks the register class, space, inclusive bounds, PSV
-declarations when present, handle signatures and annotations. SM 6.6 direct
+declarations when present, handle signatures and annotations. The metadata
+count distinguishes a finite range ending at UINT_MAX from an unbounded one. SM 6.6 direct
 access also needs the corresponding shader feature and global root flag.
 Custom stage importers must perform the same profile checks. Stage wrappers
 using the shared body must include `arrays::parameters(plan)` or decline direct
@@ -60,7 +61,7 @@ declaration, and root reflection alone cannot enumerate accesses.
   block use of the native result. Never infer an index from a prior frame.
 * Union read, write, atomic, sampling and texel access across overlapping
   selections and actual resource aliases. Retain residency and barriers.
-  For ordinary UAV textures, `needs_texture_read_write(&stage_access)`
+  For ordinary UAV textures and hardware typed buffer views, `needs_texture_read_write(&stage_access)`
   indicates where Metal requires read/write support. The emitter fences
   stores that another UAV handle may read. Cross-class or incompatible
   view aliases need an independent proof before admission.
@@ -89,7 +90,7 @@ cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   native_dxil::arrays native_dxil::tests::selections wire::bindings --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   compile_descriptor_libraries descriptor_requirements_survive_cache_only \
-  dispatch_descriptor_selections compare_descriptor_selections --ignored --test-threads=1
+  dispatch_descriptor_selections dispatch_descriptor_edge compare_descriptor_selections --ignored --test-threads=1
 ```
 
 For a read-only portable recipe collection, set `PORT_NATIVE_DXIL_MANIFEST`

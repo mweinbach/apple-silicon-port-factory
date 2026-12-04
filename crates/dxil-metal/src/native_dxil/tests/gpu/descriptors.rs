@@ -314,3 +314,104 @@ fn compare_descriptor_selections() {
     direct(&g, true);
     alias(&g, true);
 }
+
+/// One heap supplies both the table and absolute SM 6.6 selections. Two
+/// independently indexed UAVs alias the same view. Check both storage paths.
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_descriptor_edge() {
+    use crate::runtime::{buffer_metadata_sw, BufferView, SwTypedFormat, DEFAULT_SWIZZLE};
+    let g = Gpu::new();
+    let rs = edge_root(2);
+    let l = rs.layout();
+    let t = translate(&CompileRequest::new(
+        EDGE,
+        Some(&rs),
+        &CompileOptions::default(),
+    ))
+    .unwrap();
+    let first = g.buffer(&bytes(&[37, 83]));
+    let last = g.buffer(&bytes(&[91, 127]));
+    for k in g.kernels(EDGE, &rs, false) {
+        for software in [false, true] {
+            let out = g.buffer(&bytes(&[GUARD; LANES * 4 + 4]));
+            let data = g.buffer(&bytes(&[GUARD; (LANES + 3) * 4]));
+            let d = MTLTextureDescriptor::new();
+            d.setTextureType(MTLTextureType::TypeTextureBuffer);
+            d.setPixelFormat(MTLPixelFormat::RGBA32Uint);
+            unsafe {
+                d.setWidth(LANES + 2);
+            }
+            d.setStorageMode(MTLStorageMode::Shared);
+            d.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+            let texture = data
+                .newTextureWithDescriptor_offset_bytesPerRow(&d, 0, (LANES + 2) * 16)
+                .unwrap();
+            let hardware = Slot::buffer_view(&BufferView {
+                gpu_va: data.gpuAddress() + 32,
+                size: LANES as u64 * 16,
+                texture_buffer_view_id: rid(texture.gpuResourceID()),
+                texture_view_offset_in_elements: 2,
+                typed_buffer: true,
+            });
+            let raw = Slot::buffer(
+                data.gpuAddress() + 32,
+                buffer_metadata_sw(
+                    (LANES + 1) as u64 * 16,
+                    SwTypedFormat::R32G32B32A32Uint,
+                    DEFAULT_SWIZZLE,
+                ),
+            );
+            let (before, after) = if software {
+                (hardware, raw)
+            } else {
+                (raw, hardware)
+            };
+            let mut slots = [
+                Slot::NULL,
+                Slot::buffer(first.gpuAddress(), 8),
+                Slot::buffer(last.gpuAddress(), 8),
+                Slot::buffer(out.gpuAddress(), LANES as u64 * 16),
+                Slot::NULL,
+                before,
+                before,
+            ];
+            let heap = g.table(&slots);
+            slots[5..].fill(after);
+            for r in &t.access {
+                check_slots(r, &slots);
+            }
+            let mut root = l.new_argument_buffer();
+            root.set_descriptor_table(l, 0, heap.gpuAddress());
+            g.dispatch_bound(
+                &k,
+                &root.bytes,
+                (&[&first, &last, &out, &data], &[&texture]),
+                [2, 1, 1],
+                [Some(&heap), None],
+                || rewrite(&heap, &slots),
+            );
+            let width = LANES as u32 + u32::from(software);
+            let mut expected = vec![GUARD; LANES * 4 + 4];
+            for id in 0..LANES {
+                expected[4 * id..4 * id + 4].copy_from_slice(&[
+                    [37, 91][id & 1],
+                    127,
+                    width,
+                    id as u32,
+                ]);
+            }
+            assert_eq!(
+                read(&out),
+                expected,
+                "read through alias, software={software}"
+            );
+            expected.splice(0..0, [GUARD; 8]);
+            assert_eq!(
+                read(&data),
+                expected,
+                "prefixed view and guards, software={software}"
+            );
+        }
+    }
+}

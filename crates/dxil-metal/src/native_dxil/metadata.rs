@@ -221,7 +221,9 @@ impl<'a> Metadata<'a> {
             for &node in self.node(list)? {
                 let r = self.resource(ir, class, node)?;
                 if !ids.insert((n, r.id))
-                    || slots.insert((n, r.space, r.register), r.upper).is_some()
+                    || slots
+                        .insert((n, r.space, r.register), r.upper.unwrap_or(u32::MAX))
+                        .is_some()
                 {
                     return Err(invalid("duplicate resource id or register"));
                 }
@@ -410,7 +412,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
                 p.res_type == ty
                     && p.space == r.space
                     && p.lower_bound == r.register
-                    && p.upper_bound == r.upper
+                    && p.upper_bound == r.upper.unwrap_or(u32::MAX)
                     && (p.kind == 0 || p.kind == r.kind.dxil())
             })
             .ok_or_else(|| invalid(format!("PSV0 disagrees with {r:?}")))?;
