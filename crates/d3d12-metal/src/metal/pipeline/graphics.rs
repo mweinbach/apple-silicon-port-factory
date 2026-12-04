@@ -431,53 +431,8 @@ pub fn depth_stencil_state(s: &DepthStencilState) -> Result<Retained<MtlDepthSte
     Ok(m.entry(*s).or_insert(st).clone())
 }
 
-fn semantic_matches(reflected: &str, name: &str, index: u32) -> bool {
-    // The converter reports e.g. "TEXCOORD3" (index appended).
-    let n = name.len();
-    reflected.len() >= n
-        && reflected[..n].eq_ignore_ascii_case(name)
-        && reflected[n..].parse::<u32>().unwrap_or(0) == index
-        && (reflected.len() > n || index == 0)
-}
-
-/// Infers a 4-component DXGI format (`R32G32B32A32_FLOAT` = 2, `_UINT` = 3, `_SINT` = 4)
-/// for a vertex shader input from the DXBC `ISG1` / `ISGN` input signature chunk when the
-/// PSO's `input_layout` omits that attribute.
-pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
-    let rd32 = |b: &[u8], o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
-    if let Ok(c) = dxil_metal::dxbc::Container::parse(vs_dxil) {
-        for (fcc, stride, name_off_pos, idx_pos, comp_pos) in [
-            (*b"ISG1", 32usize, 4usize, 8usize, 16usize),
-            (*b"ISGN", 24usize, 0usize, 4usize, 12usize),
-        ] {
-            if let Some(d) = c.part(fcc) {
-                let count = rd32(d, 0).unwrap_or(0) as usize;
-                for i in 0..count {
-                    let base = 8 + i * stride;
-                    let (Some(noff), Some(idx), Some(comp)) = (
-                        rd32(d, base + name_off_pos),
-                        rd32(d, base + idx_pos),
-                        rd32(d, base + comp_pos),
-                    ) else {
-                        break;
-                    };
-                    if let Some(tail) = d.get(noff as usize..) {
-                        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-                        let sem = std::str::from_utf8(&tail[..end]).unwrap_or("");
-                        if semantic_matches(reflected_name, sem, idx) {
-                            return match comp {
-                                1 => 3, // DXGI_FORMAT_R32G32B32A32_UINT
-                                2 => 4, // DXGI_FORMAT_R32G32B32A32_SINT
-                                _ => 2, // DXGI_FORMAT_R32G32B32A32_FLOAT
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
-    2 // DXGI_FORMAT_R32G32B32A32_FLOAT
-}
+pub use super::reflection::infer_vertex_input_format;
+use super::reflection::semantic_matches;
 
 impl GraphicsPipeline {
     /// Active interned GPU pass-timing / lifecycle contributor ID for direct draws.

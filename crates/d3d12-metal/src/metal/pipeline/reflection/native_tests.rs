@@ -13,6 +13,12 @@ fn words(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+fn psv(records: &[u32]) -> Vec<u8> {
+    let mut data = words(&[24, 0, 0, 0, 0, 0, u32::MAX]);
+    data.extend(words(records));
+    data
+}
+
 fn legacy(version: u32, body: &[u32]) -> Vec<u8> {
     let mut tokens = vec![version, body.len() as u32 + 2];
     tokens.extend_from_slice(body);
@@ -142,7 +148,7 @@ fn pixel_and_vertex_registers_resolve_only_visible_tables() {
 fn native_dxil_uses_psv_even_with_empty_resource_locations() {
     let mut sh = native(ShaderStage::Fragment);
     sh.producer = ShaderProducer::NativeDxil;
-    let psv = words(&[0, 1, 24, 3, 0, 0, 0, 2, 0]); // t0 Texture2D
+    let psv = psv(&[1, 24, 3, 0, 0, 0, 2, 0]); // t0 Texture2D
     let bytes = build_container(&[(*b"PSV0", &psv)]);
     let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(&bytes).unwrap());
     assert_eq!(stage_reads_resources_with(&sh, &bytes, true), READS_TEX);
@@ -225,9 +231,10 @@ fn malformed_native_psv_cannot_erase_accesses() {
     let mut sh = native(ShaderStage::Fragment);
     sh.producer = ShaderProducer::NativeDxil;
     for psv in [
-        words(&[0, 1, 24, 3, 0, 0, 0, 14, 0]), // SRV with sampler kind
-        words(&[0, 1, 24, 3, 0, 0, 0, 2]),     // truncated last record
-        words(&[0, 1, 16, 2, 0, 1, 0]),        // inverted range
+        words(&[0, 0]),                   // missing runtime info
+        psv(&[1, 24, 3, 0, 0, 0, 14, 0]), // SRV with sampler kind
+        psv(&[1, 24, 3, 0, 0, 0, 2]),     // truncated last record
+        psv(&[1, 16, 2, 0, 1, 0]),        // inverted range
     ] {
         let bytes = build_container(&[(*b"PSV0", &psv)]);
         assert!(RootSignatureDesc::covering_dxil(&bytes).is_none());
@@ -243,4 +250,20 @@ fn malformed_native_psv_cannot_erase_accesses() {
             .read_slots
             .is_none());
     }
+}
+
+#[test]
+fn ia_matches_the_complete_semantic_and_original_signature_offset() {
+    assert!(semantic_matches("texCoord3", "TEXCOORD", 3));
+    assert!(semantic_matches("POSITION", "position", 0));
+    assert!(!semantic_matches("TEXCOORD0", "TEX", 0));
+    assert!(!semantic_matches("TEXCOORD+3", "TEXCOORD", 3));
+    assert!(!semantic_matches("é0", "x", 0));
+    // A shorter, differently typed prefix appears first. Both are real inputs.
+    let mut isgn = words(&[2, 12, 0, 60, 0, 0, 1, 0, 0x101, 64, 0, 0, 2, 1, 0xf0f]);
+    isgn.extend_from_slice(b"TEX\0TEXCOORD\0");
+    let bytes = build_container(&[(*b"ISGN", &isgn)]);
+    assert_eq!(infer_vertex_input_format(&bytes, "TEX0"), 3);
+    assert_eq!(infer_vertex_input_format(&bytes, "texcoord0"), 4);
+    assert_eq!(infer_vertex_input_format(&bytes, "texcoord2"), 2);
 }

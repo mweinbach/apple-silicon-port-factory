@@ -21,6 +21,33 @@ const MAX_BOUNDED_ARRAY: u32 = 128;
 pub const READS_TEX: u8 = 1;
 pub const READS_BUF: u8 = 2;
 
+/// Vertex reflection appends the numeric semantic index. An omitted suffix
+/// means zero. A different name with the same prefix must never bind this slot.
+pub(super) fn semantic_matches(reflected: &str, name: &str, index: u32) -> bool {
+    let Some((base, suffix)) = reflected.split_at_checked(name.len()) else { return false };
+    base.eq_ignore_ascii_case(name)
+        && if suffix.is_empty() {
+            index == 0
+        } else {
+            suffix.bytes().all(|b| b.is_ascii_digit()) && suffix.parse::<u32>() == Ok(index)
+        }
+}
+
+/// Infer the four-component DXGI format for a missing IA element. Preserve the
+/// reference float default if the original signature cannot identify its type.
+pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
+    use dxil_metal::signature::{read_signature, SignatureKind};
+    let input = Container::parse(vs_dxil).and_then(|c| read_signature(&c, SignatureKind::Input));
+    let param = input.ok().and_then(|params| {
+        params.into_iter().find(|p| semantic_matches(reflected_name, p.semantic_name, p.semantic_index))
+    });
+    match param.map(|p| p.component_type) {
+        Some(1) => 3, // DXGI_FORMAT_R32G32B32A32_UINT
+        Some(2) => 4, // DXGI_FORMAT_R32G32B32A32_SINT
+        _ => 2,       // DXGI_FORMAT_R32G32B32A32_FLOAT
+    }
+}
+
 /// Fast Horspool substring search for a fixed non-empty needle (avoids byte-by-byte
 /// `slice::windows(24)` scanning over tens/hundreds of KiB `.metallib` blobs).
 #[inline]
