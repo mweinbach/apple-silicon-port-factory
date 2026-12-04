@@ -35,7 +35,7 @@ enum Query {
     CommitProcedural,
     Scalar(Ty, Getter),
     Vector(u32, Getter),
-    Matrix(&'static str),
+    Matrix(Getter),
 }
 
 // Metal restricts intersection_query to function-local variables. Its name
@@ -44,6 +44,7 @@ enum Query {
 enum Getter {
     Metal(&'static str),
     Saved(&'static str),
+    Committed(&'static str, &'static str),
     Derived(&'static str),
 }
 
@@ -51,6 +52,9 @@ impl Getter {
     fn read(self, id: Id) -> String {
         match self {
             Self::Metal(method) => format!("q{id}.{method}()"),
+            Self::Committed(field, method) => {
+                format!("(v{id}.boxes ? v{id}.hit.{field} : q{id}.{method}())")
+            }
             Self::Saved(field) => format!("v{id}.{field}"),
             Self::Derived(method) => format!("v{id}.{method}(q{id})"),
         }
@@ -68,16 +72,28 @@ fn operation(op: u32) -> Option<Query> {
         182 => CommitTriangle,
         183 => CommitProcedural,
         184 => Scalar(UINT, Derived("status")),
-        185 => Scalar(UINT, Derived("candidate_type")),
-        186 => Matrix("get_candidate_object_to_world_transform()"),
-        187 => Matrix("get_candidate_world_to_object_transform()"),
-        188 => Matrix("get_committed_object_to_world_transform()"),
-        189 => Matrix("get_committed_world_to_object_transform()"),
+        185 => Scalar(UINT, Saved("boxes")),
+        186 => Matrix(Metal("get_candidate_object_to_world_transform")),
+        187 => Matrix(Metal("get_candidate_world_to_object_transform")),
+        188 => Matrix(Committed(
+            "object_to_world",
+            "get_committed_object_to_world_transform",
+        )),
+        189 => Matrix(Committed(
+            "world_to_object",
+            "get_committed_world_to_object_transform",
+        )),
         190 => Scalar(BOOL, Metal("is_candidate_non_opaque_bounding_box")),
         191 => Scalar(BOOL, Metal("is_candidate_triangle_front_facing")),
-        192 => Scalar(BOOL, Metal("is_committed_triangle_front_facing")),
+        192 => Scalar(
+            BOOL,
+            Committed("front", "is_committed_triangle_front_facing"),
+        ),
         193 => Vector(2, Metal("get_candidate_triangle_barycentric_coord")),
-        194 => Vector(2, Metal("get_committed_triangle_barycentric_coord")),
+        194 => Vector(
+            2,
+            Committed("barycentrics", "get_committed_triangle_barycentric_coord"),
+        ),
         195 => Scalar(UINT, Saved("flags")),
         196 => Vector(3, Saved("world.origin")),
         197 => Vector(3, Saved("world.direction")),
@@ -90,13 +106,13 @@ fn operation(op: u32) -> Option<Query> {
         203 => Scalar(UINT, Metal("get_candidate_geometry_id")),
         204 => Scalar(UINT, Metal("get_candidate_primitive_id")),
         205 => Vector(3, Metal("get_candidate_ray_origin")),
-        206 => Vector(3, Metal("get_candidate_ray_direction")),
-        207 => Scalar(UINT, Metal("get_committed_instance_id")),
-        208 => Scalar(UINT, Metal("get_committed_user_instance_id")),
-        209 => Scalar(UINT, Metal("get_committed_geometry_id")),
-        210 => Scalar(UINT, Metal("get_committed_primitive_id")),
-        211 => Vector(3, Metal("get_committed_ray_origin")),
-        212 => Vector(3, Metal("get_committed_ray_direction")),
+        206 => Vector(3, Derived("candidate_direction")),
+        207 => Scalar(UINT, Committed("index", "get_committed_instance_id")),
+        208 => Scalar(UINT, Committed("user_id", "get_committed_user_instance_id")),
+        209 => Scalar(UINT, Committed("geometry", "get_committed_geometry_id")),
+        210 => Scalar(UINT, Committed("primitive", "get_committed_primitive_id")),
+        211 => Vector(3, Committed("origin", "get_committed_ray_origin")),
+        212 => Vector(3, Committed("direction", "get_committed_ray_direction")),
         214 => Scalar(UINT, Derived("candidate_contribution")),
         215 => Scalar(UINT, Derived("committed_contribution")),
         _ => return None,
@@ -211,6 +227,7 @@ pub(super) fn verify(
                 .map_err(|_| invalid("RayQuery template flags must be constant"))?,
         )?,
         Trace => {
+            state::check_ray(ir, &a[4..])?;
             let n = *plan
                 .handles
                 .get(&a[1])
@@ -259,7 +276,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, opcode: u
                         "RayQuery requires a root or descriptor-table acceleration structure SRV",
                     )),
                 };
-            format!("v{id}.trace(q{id}, reinterpret_cast<const device PFAccelerationStructure*>({address}), {}, {}, metal::raytracing::ray(float3({}, {}, {}), float3({}, {}, {}), {}, {}))",
+            format!("v{id}.trace(reinterpret_cast<const device PFAccelerationStructure*>({address}), {}, {}, metal::raytracing::ray(float3({}, {}, {}), float3({}, {}, {}), {}, {}))",
                 v(2)?, v(3)?, v(4)?, v(5)?, v(6)?, v(8)?, v(9)?, v(10)?, v(7)?, v(11)?)
         }
         Proceed => format!("v{id}.proceed(q{id})"),
@@ -269,7 +286,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, opcode: u
         Scalar(_, field) => field.read(id),
         Vector(_, field) => format!("{}[{}]", field.read(id), ir.uint(a[1])?),
         // DXIL supplies row then column. Metal float4x3 is column-major.
-        Matrix(field) => format!("q{id}.{field}[{}][{}]", ir.uint(a[2])?, v(1)?),
+        Matrix(field) => format!("{}[{}][{}]", field.read(id), ir.uint(a[2])?, v(1)?),
     };
     s.push_str("  ");
     if let Some(id) = i.result {

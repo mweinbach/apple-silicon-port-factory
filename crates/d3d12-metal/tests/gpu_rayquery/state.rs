@@ -3,7 +3,7 @@
 use super::{bytes_of, mk_buf, pipeline, ready};
 use d3d12_metal::metal::{
     cmdlist::{CommandAllocator, CommandList},
-    descriptor::{bump_desc_heap_range, heap_kind, DescriptorHeap},
+    descriptor::{bump_desc_heap_range, heap_kind, DescriptorHeap, RESOURCE_DESCRIPTOR_SIZE},
     queue::{ListType, Queue},
     resource::Resource,
     views::srv_entry,
@@ -31,6 +31,8 @@ const ABORT: u32 = 2;
 const COMMIT_ABORT: u32 = 3;
 const ABORT_BEFORE_PROCEED: u32 = 4;
 const FAR_ONLY: u32 = 5;
+const AT_MIN: u32 = 6;
+const AT_MAX: u32 = 7;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -186,6 +188,89 @@ fn cases() -> Vec<(Ray, &'static [Hit])> {
         (ray(132, 2, COMMIT_ABORT), pair),
         (ray(132, 2, FAR_ONLY), pair),
         (ray(132, 2 | 0x204, ACCEPT), pair),
+        // Mixed geometry. An earlier triangle can survive rejected boxes or
+        // be superseded by the shader. The reverse order is also legal.
+        (ray(6, 0, ACCEPT), &[Auto(2), Box(1, true)]),
+        (ray(6, 0, REJECT), &[Auto(2), Box(1, true)]),
+        (ray(6, 4, ACCEPT), &[Auto(2), Box(1, true)]),
+        (ray(6, 1, ACCEPT), &[Auto(2), Box(1, false)]),
+        (ray(6, 1 | 4, ACCEPT), &[Auto(2), Box(1, false)]),
+        (ray(6, 1 | 0x200, ACCEPT), &[Auto(2)]),
+        (ray(6, 2, ACCEPT), &[Triangle(2), Box(1, true)]),
+        (ray(6, 2, COMMIT_ABORT), &[Triangle(2), Box(1, true)]),
+    ]
+}
+
+fn boundary_cases() -> Vec<(Ray, &'static [Hit])> {
+    let boxes: &[Hit] = &[Hit::Box(1, true), Hit::Box(3, false)];
+    let ray = Ray {
+        origin: [3.75, 2., -2.],
+        min: 0.125,
+        direction: [0., 0., 2.],
+        max: 8.,
+        flags: 0,
+        mask: 10,
+        action: AT_MIN,
+    };
+    let point = Ray {
+        origin: [3.75, 2., 3.],
+        direction: [0.; 3],
+        ..ray
+    };
+    vec![
+        (Ray { min: 2.25, ..ray }, boxes),
+        (
+            Ray {
+                max: 2.,
+                action: AT_MAX,
+                ..ray
+            },
+            boxes,
+        ),
+        (Ray { min: 3., ..ray }, boxes),
+        (
+            Ray {
+                min: 2.25,
+                max: 2.25,
+                ..ray
+            },
+            boxes,
+        ),
+        (
+            Ray {
+                origin: point.origin,
+                min: 0.,
+                max: 0.,
+                ..ray
+            },
+            boxes,
+        ),
+        (
+            Ray {
+                min: f32::INFINITY,
+                max: f32::INFINITY,
+                ..ray
+            },
+            &[],
+        ),
+        (point, boxes),
+        (Ray { flags: 4, ..point }, boxes),
+        (
+            Ray {
+                mask: 2,
+                action: ACCEPT,
+                ..point
+            },
+            &[Hit::Box(1, true)],
+        ),
+        (
+            Ray {
+                mask: 132,
+                flags: 0x200,
+                ..point
+            },
+            &[],
+        ),
     ]
 }
 
@@ -193,13 +278,13 @@ fn f(v: f32) -> u32 {
     v.to_bits()
 }
 
-// Inverting the instance transform maps this ray to (.25, .125, -8)
-// (or z = -12 for the farther triangle), with direction (0, 0, 4).
-// It intersects triangle 1 in geometry 1 at t=2 or 3 and the box over [2,3].
-fn object(rows: &mut [Row], index: u32) {
+// Inverting the instance transform maps every test ray to x=.25, y=.125.
+// The ordinary moving ray intersects triangle 1 in geometry 1 at t=2 or 3
+// and the box over [2,3].
+fn object(rows: &mut [Row], index: u32, ray: Ray) {
     let z = if index == 2 { -8. } else { -4. };
-    rows[0] = [f(0.25), f(0.125), f(z - 4.), 0];
-    rows[1] = [0, 0, f(4.), 0];
+    rows[0] = [f(0.25), f(0.125), f(2. * ray.origin[2] + z), 0];
+    rows[1] = [0, 0, f(2. * ray.direction[2]), 0];
     rows[2..5].copy_from_slice(&transform(index).map(|r| r.map(f)));
     rows[5] = [0, f(0.25), 0, f(-0.25)];
     rows[6] = if index == 2 {
@@ -213,8 +298,8 @@ fn object(rows: &mut [Row], index: u32) {
 fn expected(r: Ray, order: impl Iterator<Item = Hit>, root: bool) -> [Row; ROWS] {
     let mut out = [UNWRITTEN; ROWS];
     out[0] = [8 | r.flags, 0, f(r.min), f(r.max)];
-    out[1] = [f(3.75), f(2.), f(-2.), 0];
-    out[2] = [0, 0, f(2.), 0];
+    out[1] = [f(3.75), f(2.), f(r.origin[2]), 0];
+    out[2] = [0, 0, f(r.direction[2]), 0];
     let (mut visits, mut status, mut t) = (0, 0, r.max);
     for hit in order {
         let index = match hit {
@@ -225,7 +310,11 @@ fn expected(r: Ray, order: impl Iterator<Item = Hit>, root: bool) -> [Row; ROWS]
         let geom = u32::from(!procedural);
         let front = u32::from(index == 0);
         let distance = if procedural {
-            2.25
+            match r.action {
+                AT_MIN => r.min,
+                AT_MAX => r.max,
+                _ => 2.25,
+            }
         } else if index == 0 {
             2.
         } else {
@@ -242,7 +331,7 @@ fn expected(r: Ray, order: impl Iterator<Item = Hit>, root: bool) -> [Row; ROWS]
                 Hit::Box(_, non_opaque) => [non_opaque as u32, 0, 0, 0],
                 _ => [front, f(distance), f(0.25), f(0.125)],
             };
-            object(&mut out[6..14], index);
+            object(&mut out[6..14], index, r);
             if r.action == ABORT {
                 break;
             }
@@ -259,18 +348,25 @@ fn expected(r: Ray, order: impl Iterator<Item = Hit>, root: bool) -> [Row; ROWS]
         out[17] = [geom, 0, 0, 0];
         if !procedural {
             out[18] = [front, f(0.25), f(0.125), 0];
+        } else {
+            out[18] = UNWRITTEN;
         }
-        object(&mut out[19..27], index);
+        object(&mut out[19..27], index, r);
         if r.flags & 4 != 0 || (candidate && r.action == COMMIT_ABORT) {
             break;
         }
     }
     out[15] = [visits, 0, status, f(t)];
-    let other = root && r.min < 2. && r.max > 2.;
-    out[27] = [other as u32, f(if other { 2. } else { r.max }), 0x201, 0];
-    out[28] = [9, 0, f(7.), 0];
-    out[29] = [0, root as u32, f(if root { 3. } else { 7. }), 0];
-    if root {
+    let at = |z, lo, hi| {
+        let t = (z - r.origin[2]) / r.direction[2];
+        (root && t > lo && t < hi).then_some(t)
+    };
+    let other = at(2., r.min, r.max);
+    out[27] = [other.is_some() as u32, f(other.unwrap_or(r.max)), 0x201, 0];
+    out[28] = [9, 0, f(7.), f(0.125)];
+    let last = at(4., 0.125, 7.);
+    out[29] = [0, last.is_some() as u32, f(last.unwrap_or(7.)), 0];
+    if last.is_some() {
         out[30] = [2, ID + ROOT_BIAS + 2, CONTRIBUTION + ROOT_BIAS + 2, 0];
     }
     out
@@ -312,7 +408,11 @@ fn difference(got: &[Row], want: [Row; ROWS]) -> Option<String> {
     None
 }
 
-fn build(list: &mut CommandList, inputs: Inputs, scratch: &mut Vec<Resource>) -> Resource {
+pub(super) fn build(
+    list: &mut CommandList,
+    inputs: Inputs,
+    scratch: &mut Vec<Resource>,
+) -> Resource {
     let info = prebuild_info(&inputs).unwrap();
     let dest = mk_buf(&vec![0; info.ResultDataMaxSizeInBytes as usize]);
     let tmp = mk_buf(&vec![0; info.ScratchDataSizeInBytes as usize]);
@@ -330,6 +430,17 @@ fn build(list: &mut CommandList, inputs: Inputs, scratch: &mut Vec<Resource>) ->
     list.barrier();
     scratch.push(tmp);
     dest
+}
+
+pub(super) fn write_scene(heap: &DescriptorHeap, slot: usize, va: u64) {
+    assert!(slot < heap.count as usize);
+    let mut desc = [0u8; 40];
+    desc[4..8].copy_from_slice(&11u32.to_le_bytes());
+    desc[16..24].copy_from_slice(&va.to_le_bytes());
+    let entry = srv_entry(None, Some(&desc)).unwrap();
+    let dst = heap.cpu_base + slot * entry.len();
+    unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), dst as *mut u8, entry.len()) };
+    bump_desc_heap_range(dst, entry.len());
 }
 
 #[test]
@@ -404,7 +515,14 @@ fn rayquery_state_and_transforms() {
         )
     });
 
-    let cases = cases();
+    let mut cases = cases();
+    if p.shader.producer == dxil_metal::ShaderProducer::NativeDxil {
+        // MSC on the test device drops inclusive and stationary candidates.
+        // These cases use the DXR CPU oracle and must run in the native lane.
+        cases.extend(boundary_cases());
+    } else {
+        eprintln!("run with PORT_SHADER_COMPILER=native for inclusive and stationary box cases");
+    }
     let n = cases.len();
     let groups = (n as u32).div_ceil(8);
     let rows = ROWS * (groups as usize * 8 + 1);
@@ -424,14 +542,8 @@ fn rayquery_state_and_transforms() {
     .into_iter()
     .enumerate()
     {
-        let mut desc = [0u8; 40];
-        desc[4..8].copy_from_slice(&11u32.to_le_bytes());
-        desc[16..24].copy_from_slice(&table_va.to_le_bytes());
-        let entry = srv_entry(None, Some(&desc)).unwrap();
-        let base = 3 * i * entry.len();
-        let dst = heap.cpu_base + base + 2 * entry.len();
-        unsafe { std::ptr::copy_nonoverlapping(entry.as_ptr(), dst as *mut u8, entry.len()) };
-        bump_desc_heap_range(dst, entry.len());
+        write_scene(&heap, 3 * i + 2, table_va);
+        let base = 3 * i * RESOURCE_DESCRIPTOR_SIZE as usize;
         let result = mk_buf(bytes_of(&vec![UNWRITTEN; rows]));
         list.compute_root
             .set_table(0, heap.gpu_base + base as u64)

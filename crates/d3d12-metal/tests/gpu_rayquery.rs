@@ -19,6 +19,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
+#[path = "gpu_rayquery/render.rs"]
+mod render;
 #[path = "gpu_rayquery/state.rs"]
 mod state;
 
@@ -66,6 +68,12 @@ fn pipeline(bytes: &[u8], label: &str) -> ComputePipeline {
     let p = ComputePipeline::new(rs, &signed(bytes), label).expect("compute pipeline");
     if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Native {
         assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+        let Some(dxil_metal::native::NativeBindings::Dxil(access)) = &p.shader.native_bindings else {
+            panic!("missing native binding plan for {label}");
+        };
+        let mut scenes = access.iter().filter(|r| r.kind == dxil_metal::native_dxil::ResourceKind::AccelerationStructure);
+        assert_eq!(scenes.clone().count(), 2);
+        assert!(scenes.all(|r| r.read && !r.write && !r.atomic && !r.sampled && !r.texel_load));
     }
     eprintln!("{label} on {} via {}", d3d12_metal::metal::device().unwrap().dev.name(), p.shader.producer.as_str());
     p

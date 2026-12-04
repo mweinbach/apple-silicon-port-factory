@@ -63,6 +63,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             q.CommitNonOpaqueTriangleHit();
             q.CommitNonOpaqueTriangleHit(); // idempotent for this candidate
+        } else if (r.action == 6) {
+            q.CommitProceduralPrimitiveHit(r.tMin);
+        } else if (r.action == 7) {
+            q.CommitProceduralPrimitiveHit(r.tMax);
         } else {
             // The two procedural intersections are inside the test box.
             q.CommitProceduralPrimitiveHit(2.75);
@@ -93,9 +97,10 @@ void main(uint3 tid : SV_DispatchThreadID) {
     Out[b+27] = uint4(status, distance, other.RayFlags(), againOther);
 
     // Reusing a query must reset the world ray, flags, committed hit and scene.
+    ray.TMin = 0.125;
     ray.TMax = 7;
     q.TraceRayInline(RootScene, RAY_FLAG_FORCE_OPAQUE, 4, ray);
-    Out[b+28] = uint4(q.RayFlags(), q.CommittedStatus(), asuint(q.CommittedRayT()), 0);
+    Out[b+28] = uint4(q.RayFlags(), q.CommittedStatus(), asuint(q.CommittedRayT()), asuint(q.RayTMin()));
     bool candidate = q.Proceed();
     Out[b+29] = uint4(candidate, q.CommittedStatus(), asuint(q.CommittedRayT()), 0);
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)

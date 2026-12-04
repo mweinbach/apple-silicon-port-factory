@@ -58,7 +58,7 @@ fn original_query_uses_read_only_root_and_table_headers() {
         (1, Binding::Root { offset: 8 })
     );
     assert_eq!(t.msl.matches("PFIntersectionQuery q").count(), 2);
-    assert!(t.msl.contains("q.reset(r, h->scene"));
+    assert!(t.msl.contains("q.reset(world, header->scene"));
     assert!(t.msl.contains("get_committed_user_instance_id()"));
     assert!(t.msl.contains("get_committed_instance_id()"));
     let slot = Slot::buffer(0x1200, 0);
@@ -239,7 +239,7 @@ fn sm66_state_input_exercises_every_inline_opcode_and_nonzero_table_offset() {
     );
     assert!(table.read && !table.write);
     assert_eq!(t.msl.matches("PFIntersectionQuery q").count(), 2);
-    assert_eq!(t.msl.matches(".trace(q").count(), 3);
+    assert_eq!(t.msl.matches(".trace(").count(), 3);
 }
 
 #[test]
@@ -316,4 +316,51 @@ fn initialization_must_hold_on_every_incoming_edge() {
         ir.blocks[arm].code.extend(moved);
     });
     assert!(matches!(e, Error::Unsupported(s) if s.contains("before TraceRayInline")));
+}
+
+#[test]
+fn optimizer_preserves_order_and_identity_even_with_unused_proceed_results() {
+    fn effects(ir: &Shader) -> Vec<(usize, usize, u32, usize)> {
+        ir.blocks
+            .iter()
+            .flat_map(|b| &b.code)
+            .filter_map(|i| match i.op {
+                Op::Dx { opcode, .. } if super::is_opcode(opcode) => Some((
+                    i.loc.block,
+                    i.loc.instruction,
+                    opcode,
+                    i.result.filter(|_| opcode == 178).unwrap_or(i.args[0]),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(STATE).unwrap());
+    let mut ir = import(STATE);
+    let before = effects(&ir);
+    let mut plan = verify::check(&ir, Some(&root)).unwrap();
+    optimize::run(&mut ir, Some(&root), &mut plan, Passes::default()).unwrap();
+    assert_eq!(effects(&ir), before);
+}
+
+#[test]
+fn constant_ray_domain_diagnostics() {
+    let edit = |values: &[(usize, f32)]| {
+        rejected(|ir| {
+            for &(arg, value) in values {
+                let id = ir.values.len();
+                ir.values.push(Value {
+                    ty: ir::FLOAT,
+                    data: Data::Bits(value.to_bits().into()),
+                });
+                call(ir, 179).args[arg] = id;
+            }
+        })
+    };
+    assert!(matches!(edit(&[(8, f32::NAN)]), Error::Invalid(s) if s.contains("NaN")));
+    assert!(
+        matches!(edit(&[(5, f32::INFINITY)]), Error::Unsupported(s) if s.contains("non-finite"))
+    );
+    assert!(matches!(edit(&[(7, -0.5)]), Error::Invalid(s) if s.contains("negative")));
+    assert!(matches!(edit(&[(7, 2.),(11, 1.)]), Error::Invalid(s) if s.contains("TMin exceeds")));
 }

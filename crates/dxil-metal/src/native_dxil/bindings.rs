@@ -198,6 +198,9 @@ impl ResourceAccess {
             ResourceKind::AccelerationStructure => {
                 self.class == Class::Srv
                     && !self.write
+                    && !self.atomic
+                    && !self.sampled
+                    && !self.texel_load
                     && slot.gpu_va % 256 == 0
                     && slot.texture_view_id == 0
                     && slot.metadata == 0
