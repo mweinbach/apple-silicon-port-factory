@@ -1,16 +1,19 @@
 //! A ray library can feed many exports, and two exports may feed one fused
 //! function. Keep the whole recorded state as the unit of coverage.
+mod native;
 use crate::{
     report::{Blocker, Category, Key, Phase, Recipe, Stage},
     requests::{blob, profile, root, Blobs},
+    validate::Validator,
 };
-use d3d12_metal::metal::pso_manifest::validate_ray_state_inputs;
+use d3d12_metal::metal::pso_manifest::restore_ray_state_inputs;
 use dxil_metal::{dxbc::ProgramKind, pso_manifest::RayStateRecipe, ray::RayHelper};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 pub struct RayState {
+    native: Option<native::NativeLink>,
     state_type: u32,
     flags: u32,
     node_mask: u32,
@@ -34,13 +37,19 @@ struct HitGroup {
     fused_intersection_any_hit: bool,
 }
 
-pub fn inspect(row: &mut Recipe, state: &RayStateRecipe, blobs: &Blobs) -> Result<(), Blocker> {
+pub fn inspect(
+    row: &mut Recipe,
+    state: &RayStateRecipe,
+    blobs: &Blobs,
+    validator: &mut Validator,
+) -> Result<(), Blocker> {
     // The complete state key includes aliases, root associations, hit imports,
     // specialization and ray configuration. A per-export request would omit
     // dependencies and suggest an independently selectable artifact.
     row.group_key = Some(row.portable_recipe_key);
     row.root_hash = state.global_rs.map(Key);
     row.ray_state = Some(RayState {
+        native: None,
         state_type: state.ty,
         flags: state.flags,
         node_mask: state.node_mask,
@@ -105,13 +114,10 @@ pub fn inspect(row: &mut Recipe, state: &RayStateRecipe, blobs: &Blobs) -> Resul
     for hash in roots {
         root(blobs, hash)?;
     }
-    validate_ray_state_inputs(state, |hash| {
+    let desc = restore_ray_state_inputs(state, |hash| {
         blob(blobs, hash).map(<[u8]>::to_vec).map_err(|b| b.detail)
     })
     .map_err(|e| Blocker::new(Category::Invalid, Phase::Input, e))?;
     row.inputs_verified = true;
-    Err(Blocker::new(
-        Category::Unsupported, Phase::Preflight,
-        "no verified native DXR group path covering exports, fused groups, generated helpers and link",
-    ))
+    native::validate(row, state, desc, validator)
 }

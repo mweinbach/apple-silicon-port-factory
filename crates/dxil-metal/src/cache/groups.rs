@@ -12,8 +12,9 @@ use std::{cell::LazyCell, sync::Arc};
 
 mod linked;
 pub use linked::{LinkedStages, StageVariants};
-mod ray;
 mod mesh;
+mod ray;
+pub use ray::ray_dispatch_key;
 pub use mesh::MeshStages;
 
 type Pair = (Arc<CompiledShader>, Option<Arc<CompiledShader>>);
@@ -70,6 +71,31 @@ pub fn group_stage_key(group: u128, request: u128) -> u128 {
         .u128(group)
         .u128(request)
         .finish()
+}
+
+// Evaluate all eligible members before committing to one ABI. A capability
+// decline in one stage must never hide malformed input in a later stage.
+fn choose_group(
+    recipe: u128,
+    approved: Option<bool>,
+    checks: impl IntoIterator<Item = Result<(), Error>>,
+) -> Result<Route, Error> {
+    let mut decline = None;
+    for check in checks {
+        match check {
+            Ok(()) => (),
+            Err(Error::Unsupported(reason)) if approved.is_none() => {
+                decline.get_or_insert(reason);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(reason) = decline {
+        log::info!(target: "shaders", "linked recipe {recipe:032x} uses MSC: {reason}");
+        Ok(Route::Reference)
+    } else {
+        Ok(Route::Native)
+    }
 }
 
 impl ShaderPipeline {
@@ -148,26 +174,14 @@ impl ShaderPipeline {
                 if self.approved(recipe_key) == Some(false) {
                     return Ok(Route::Reference);
                 }
-                let check = || {
-                    (*layout).clone()?;
-                    // Check both before building either stage. An invalid stage
-                    // remains an error even if its partner is unsupported.
-                    let vertex = translate_for_dispatch(&vs);
-                    let pixel = ps.as_ref().map(translate_for_dispatch).transpose();
-                    match (vertex, pixel) {
-                        (Ok(_), Ok(_)) => Ok(()),
-                        (_, Err(e)) if !matches!(e, Error::Unsupported(_)) => Err(e),
-                        (Err(e), _) | (_, Err(e)) => Err(e),
-                    }
-                };
-                match check() {
-                    Ok(()) => Ok(Route::Native),
-                    Err(Error::Unsupported(reason)) if self.approved(recipe_key).is_none() => {
-                        log::info!(target: "shaders", "graphics recipe {recipe_key:032x} uses MSC: {reason}");
-                        Ok(Route::Reference)
-                    }
-                    Err(e) => Err(e),
-                }
+                let stages = std::iter::once(&vs)
+                    .chain(ps.as_ref())
+                    .map(|s| translate_for_dispatch(s).map(drop));
+                choose_group(
+                    recipe_key,
+                    self.approved(recipe_key),
+                    std::iter::once((*layout).clone()).chain(stages),
+                )
             });
             let build =
                 |req: &CompileRequest<'_>| self.compile_routed(req, Some(key), || (*route).clone());

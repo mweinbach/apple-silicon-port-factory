@@ -2,6 +2,7 @@
 //! and mesh libraries may be cached separately. Only the object knows the
 //! control-point stride, so it travels with the patch.
 use super::super::{
+    arrays,
     bindings::Plan,
     emit,
     graphics::{Component, Field, Semantic},
@@ -46,7 +47,7 @@ pub(in crate::native_dxil) fn adapter(
     if ir.globals.values().any(|g| g.initial.is_none()) {
         return Err(unsupported("group storage in tessellation"));
     }
-    if !super::super::arrays::parameters(&plan).is_empty() {
+    if !arrays::parameters(&plan).is_empty() {
         return Err(unsupported(
             "direct heaps in linked tessellation vertex or geometry",
         ));
@@ -55,7 +56,12 @@ pub(in crate::native_dxil) fn adapter(
     t.reflection.function_name = name.into();
     if stage == ShaderStage::Geometry {
         payload(&mut t.msl);
-        t.msl.push_str(include_str!("geometry.metal"));
+        t.msl.push_str(
+            &include_str!("geometry.metal")
+                .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_DOMAIN", DOMAIN_ENTRY)
+                .replace("PF_GEOMETRY", GEOMETRY_ENTRY),
+        );
         return Ok(t);
     }
     t.msl.push_str(
@@ -123,9 +129,9 @@ impl Interface {
         ] {
             writeln!(s, "constant constexpr uint pf{name} = {n}u;").unwrap();
         }
-        s.push_str("inline PFRegisters pf_hull(constant uint* root, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
+        s.push_str("inline PFRegisters pf_hull(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
         body(&mut s, ir, plan)?;
-        s.push_str("inline PFRegisters pf_patch(constant uint* root, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
+        s.push_str("inline PFRegisters pf_patch(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
         body(&mut s, pc, pc_plan)?;
         s.push_str("inline PFPattern pf_factors(thread const PFRegisters& c) {\n  float factors[6] = {};\n");
         for f in &self.patch {
@@ -147,7 +153,7 @@ impl Interface {
             h.limit.to_bits()
         )
         .unwrap();
-        s.push_str(include_str!("object.metal"));
+        s.push_str(&include_str!("object.metal").replace("PF_HEAPS", &arrays::linked_parameters()));
         Ok((
             s,
             StageInfo::Hull {
@@ -173,16 +179,16 @@ impl Interface {
         let mut s = emit::preamble();
         payload(&mut s);
         s.push_str(r#"
-inline PFRegisters pf_domain(constant uint* root, object_data const PFTessPayload& payload, uint2 uv) {
+inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
     [[maybe_unused]] uint patchID = payload.patchID;
     [[maybe_unused]] float3 location = float3(uv.x, uv.y, 65536u - uv.x - uv.y) * (1.0f / 65536.0f);
 "#);
         body(&mut s, ir, plan)?;
-        s.push_str(r#"
-extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_data const PFTessPayload& payload, uint2 uv) {
-    return pf_domain(root, payload, uv);
+        s.push_str(&r#"
+extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
+    return pf_domain(root, pf_resources, pf_samplers, payload, uv);
 }
-"#);
+"#.replace("PF_DOMAIN", DOMAIN_ENTRY));
         // A preceding domain function may omit position when GS supplies
         // it. Only create raster entries when the output can be rasterized.
         if self.output.iter().any(|f| f.kind == 3) {
@@ -209,7 +215,11 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
     fn raster(&self, s: &mut String, width: u32, topology: &str) -> Result<()> {
         let vertex = format!("PFTessVertex{width}");
         writeln!(s, "struct {vertex} {{").unwrap();
+        // All generated primitives inherit the input patch ID. Use the same
+        // Metal primitive attribute as explicit geometry shader outputs.
         let mut unpack = String::new();
+        let mut primitive = String::from("  uint patchID [[primitive_id]];\n");
+        let mut leading = String::from("route.patchID = payload.patchID;\n");
         for f in &self.output {
             let (component, ty) = match f.component {
                 4 => (Component::Int, "int"),
@@ -221,10 +231,11 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
                 row: f.row,
                 name: f.name.clone(),
                 index: f.index,
-                semantic: if f.kind == 3 {
-                    Semantic::Position
-                } else {
-                    Semantic::Varying
+                semantic: match f.kind {
+                    3 => Semantic::Position,
+                    4 => Semantic::Layer,
+                    5 => Semantic::Viewport,
+                    _ => Semantic::Varying,
                 },
                 component,
                 width: f.width,
@@ -232,6 +243,18 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
                 register: f.register,
                 mask: ((1 << f.width) - 1) << f.column,
             };
+            if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+                primitive.push_str(&field.declaration(false)?);
+                writeln!(
+                    leading,
+                    "route.{} = result.row[{}][{}];",
+                    field.member(),
+                    f.register,
+                    f.column
+                )
+                .unwrap();
+                continue;
+            }
             s.push_str(&field.declaration(false)?);
             for col in 0..f.width {
                 let suffix = if f.width == 1 {
@@ -254,10 +277,21 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
             unpack.push_str("v.size = 1.0f;\n");
         }
         s.push_str("};\n");
+        // D3D takes both routing indices from the leading vertex. The
+        // tessellator preserves it when changing triangle winding.
+        let route = format!("PFTessRoute{width}");
+        writeln!(s, "struct {route} {{\n{primitive}}};").unwrap();
+        writeln!(
+            unpack,
+            "if (i == 0) {{ {route} route;\n{leading}output.set_primitive(lane, route); }}"
+        )
+        .unwrap();
         s.push_str(
             &include_str!("mesh.metal")
                 .replace("PF_ENTRY", mesh_entry(width)?)
+                .replace("PF_HEAPS", &arrays::linked_parameters())
                 .replace("PF_VERTEX", &vertex)
+                .replace("PF_ROUTE", &route)
                 .replace("PF_WIDTH", &format!("{width}u"))
                 .replace("PF_TOPOLOGY", topology)
                 .replace("PF_UNPACK", &unpack),

@@ -23,6 +23,8 @@ type Function = Retained<MTL4FunctionDescriptor>;
 enum Scene {
     Guest,
     GuestSample,
+    Cube(usize),
+    Array(usize),
     Static,
     Textured,
     Coarse,
@@ -52,6 +54,10 @@ fn region(w: usize, h: usize) -> MTLRegion {
 }
 fn rgba(v: &[[f32; 4]]) -> Vec<u8> {
     v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn layer_color(i: usize) -> [f32; 4] {
+    [i as f32 + 1., 7., 3., 1.]
 }
 
 impl Gpu {
@@ -143,6 +149,34 @@ impl Gpu {
         d.setUsage(usage);
         d.setStorageMode(MTLStorageMode::Shared);
         self.dev.newTextureWithDescriptor(&d).unwrap()
+    }
+
+    fn layered_texture(&self, cube: bool) -> Texture {
+        let d = MTLTextureDescriptor::new();
+        d.setTextureType(if cube { MTLTextureType::TypeCube } else { MTLTextureType::Type2DArray });
+        d.setPixelFormat(MTLPixelFormat::RGBA32Float);
+        d.setStorageMode(MTLStorageMode::Shared);
+        d.setUsage(MTLTextureUsage::ShaderRead);
+        unsafe {
+            d.setWidth(2);
+            d.setHeight(2);
+            d.setArrayLength(if cube { 1 } else { 3 });
+        }
+        let t = self.dev.newTextureWithDescriptor(&d).unwrap();
+        for i in 0..if cube { 6 } else { 3 } {
+            let data = rgba(&[layer_color(i); 4]);
+            unsafe {
+                t.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    region(2, 2),
+                    0,
+                    i,
+                    NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                    32,
+                    64,
+                );
+            }
+        }
+        t
     }
 
     fn submit(
@@ -290,6 +324,8 @@ impl Gpu {
         let (v, p) = match scene {
             Scene::Guest => (guest_vs(), guest_ps()),
             Scene::GuestSample | Scene::Static => (guest_vs(), guest_sample_ps()),
+            Scene::Cube(_) => (guest_vs(), sample_ps(6)),
+            Scene::Array(_) => (guest_vs(), sample_ps(8)),
             Scene::Textured => textured(),
             Scene::Ids => system_ids(),
             Scene::Coarse => coarse(),
@@ -327,23 +363,38 @@ impl Gpu {
         data.extend(vertices.into_iter().flat_map(f32::to_le_bytes));
         let vb = self.buffer(&data);
         let target = self.texture(8, 8, MTLTextureUsage::RenderTarget);
-        let tex = self.texture(2, 2, MTLTextureUsage::ShaderRead);
         let texels = [[1.0, 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.], [1., 1., 1., 1.]];
-        let data = rgba(&texels);
-        unsafe {
-            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-                region(2, 2),
-                0,
-                NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
-                32,
-            );
-        }
+        let tex = match scene {
+            Scene::Cube(_) => self.layered_texture(true),
+            Scene::Array(_) => self.layered_texture(false),
+            _ => {
+                let t = self.texture(2, 2, MTLTextureUsage::ShaderRead);
+                let data = rgba(&texels);
+                unsafe {
+                    t.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                        region(2, 2),
+                        0,
+                        NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                        32,
+                    );
+                }
+                t
+            }
+        };
         let sd = MTLSamplerDescriptor::new();
         sd.setSupportArgumentBuffers(true);
         let sampler = self.dev.newSamplerStateWithDescriptor(&sd).unwrap();
         let entry = Entry::sampler(id(sampler.gpuResourceID()), 0.0);
         let samplers = if scene == Scene::Static { self.table(&[Entry::NULL, entry]) } else { self.table(&[entry]) };
-        let color = [0.25, 0.75, 0.5, 1.0];
+        let color = match scene {
+            Scene::Cube(i) => {
+                let mut dir = [0.; 4];
+                dir[i / 2] = if i % 2 == 0 { 1. } else { -1. };
+                dir
+            }
+            Scene::Array(i) => [0.5, 0.5, i as f32, 1.],
+            _ => [0.25, 0.75, 0.5, 1.0],
+        };
         let constants = self.buffer(&rgba(&[color]));
         let mut entries = [Entry::NULL; 150];
         entries[0] = Entry::buffer(constants.gpuAddress(), 16);
@@ -408,6 +459,7 @@ impl Gpu {
             let want = match scene {
                 Scene::Guest => color,
                 Scene::GuestSample | Scene::Static => texels[2],
+                Scene::Cube(i) | Scene::Array(i) => layer_color(i),
                 Scene::Textured => std::array::from_fn(|j| texel[j] * color[j]),
                 Scene::Ids => [0., 0., 1., 1.],
                 Scene::Coarse => [1., 0., 0., 1.],
@@ -416,6 +468,10 @@ impl Gpu {
         }
         got
     }
+}
+
+fn layered_scenes() -> impl Iterator<Item = Scene> {
+    (0..6).map(Scene::Cube).chain((0..3).map(Scene::Array))
 }
 
 #[test]
@@ -433,6 +489,9 @@ fn native_guest_and_textured_readback() {
     for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured, Scene::Ids, Scene::Static] {
         g.render(false, scene);
     }
+    for scene in layered_scenes() {
+        g.render(false, scene);
+    }
 }
 
 #[test]
@@ -447,6 +506,9 @@ fn differential_guest_and_textured_readback() {
         assert_eq!(g.guest_compute(false, software, 0), g.guest_compute(true, software, 0));
     }
     for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured] {
+        assert_eq!(g.render(false, scene), g.render(true, scene));
+    }
+    for scene in layered_scenes() {
         assert_eq!(g.render(false, scene), g.render(true, scene));
     }
     if std::env::var_os("PORT_DXBC_COMPARE_SHIFTED").is_some() {

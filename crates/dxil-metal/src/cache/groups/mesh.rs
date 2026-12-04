@@ -2,8 +2,9 @@
 //! lazy so a cache-only player never has to import LLVM or probe build tools.
 use super::{mesh_group_key, stage};
 use crate::{
-    native_dxil::mesh::check_link, selection::Route, native::translate_for_dispatch, CompileRequest,
-    CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer, ShaderStage,
+    native::translate_for_dispatch, native_dxil::mesh::check_link, selection::Route,
+    CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer,
+    ShaderStage,
 };
 use std::{cell::LazyCell, sync::Arc};
 
@@ -58,27 +59,16 @@ impl ShaderPipeline {
             }
             // Inspect every member before compiling the first. An unsupported
             // partner must not hide malformed input or a bad renderer request.
-            let mut decline = None;
             let stages = requests
                 .into_iter()
                 .flatten()
                 .map(|r| translate_for_dispatch(r).map(|_| ()));
             let abi = link.as_ref().map(|_| ()).map_err(Clone::clone);
-            for check in [abi, (*state).clone()].into_iter().chain(stages) {
-                match check {
-                    Ok(()) => {}
-                    Err(Error::Unsupported(reason)) if approved.is_none() => {
-                        decline.get_or_insert(reason);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if let Some(reason) = decline {
-                log::info!(target: "shaders", "mesh recipe {recipe_key:032x} uses MSC: {reason}");
-                Ok(Route::Reference)
-            } else {
-                Ok(Route::Native)
-            }
+            super::choose_group(
+                recipe_key,
+                approved,
+                [abi, (*state).clone()].into_iter().chain(stages),
+            )
         });
         if self.policy == CompilerPolicy::Native {
             link.as_ref().map_err(Clone::clone)?;

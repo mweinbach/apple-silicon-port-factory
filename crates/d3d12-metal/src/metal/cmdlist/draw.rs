@@ -1577,7 +1577,7 @@ impl CommandList {
         }
         let p = self.gfx.pso.clone().ok_or("geometry draw without a graphics PSO")?;
         let emu = p.gs_emu.as_ref().ok_or("not a geometry-emulation PSO")?;
-        let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
+        let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, indexed)?;
         if grid.groups == 0 {
             return Ok(());
         }
@@ -2087,10 +2087,28 @@ impl CommandList {
             self.note_pipeline_stats_mesh(x, y, z);
             return Ok(());
         }
+        self.record_native_mesh(&[])?;
         let (e, p) = self.begin_mesh(false)?;
         crate::mesh::encode_dispatch(&e, &p, x, y, z)?;
         self.note_pipeline_stats_mesh(x, y, z);
         Ok(())
+    }
+
+    /// Snapshot the entire linked group once. Indirect expansion, predication
+    /// and ICB execution share the same check before their first encoder.
+    pub(super) fn record_native_mesh(
+        &mut self,
+        patches: &[crate::metal::indirect::RootPatch],
+    ) -> Result<(), String> {
+        let p = self.gfx.mesh.as_ref().ok_or("DispatchMesh without a mesh PSO")?;
+        if !p.mesh.producer.is_native() {
+            return Ok(());
+        }
+        let p = p.clone();
+        let stages = p.amplification.as_deref().into_iter()
+            .chain([p.mesh.as_ref()])
+            .chain(p.pixel.as_deref());
+        self.record_native_bindings(false, &p.rs, stages, patches)
     }
 
     /// Mesh draw setup: render pass, table at the mesh stages, pipeline and

@@ -7,7 +7,7 @@ use dxil_metal::{
 
 fn procedural(c: &Capture) -> RayStateRecipe {
     // Original public aliases, group imports and a distinct local root. The
-    // fixture exercises graph inspection only and is never sent to a converter.
+    // base graph leaves shader and pipeline configuration to its caller.
     let dxil_hash = c.signed(include_bytes!(
         "../../../tests/fixtures/procedural.lib.dxil"
     ));
@@ -67,6 +67,7 @@ fn ray(state: RayStateRecipe) -> PsoRecipe {
 fn records_all_ray_dependencies_without_native_credit() {
     let c = Capture::new();
     let mut state = procedural(&c);
+    state.flags = 1; // Outside the supported native state flags.
     let first = frame(&ray(state.clone()));
     state.exports.get_mut("Filter").unwrap().target_name = "Reject".into();
     c.write(&[first, frame(&ray(state))]);
@@ -124,4 +125,139 @@ fn checks_original_ray_entries_local_roots_and_nested_versions() {
     assert_eq!(r.exit_code(false), 4);
     assert!(r.blob_errors[&Key(h)].contains("hash mismatch"));
     assert_eq!(r.summary.totals.invalid, 1);
+}
+
+pub fn linked(c: &Capture) -> PsoRecipe {
+    use dxil_metal::{
+        pso_manifest::ray::{PipelineConfig, ShaderConfig},
+        root_signature::{RootDescriptor, RootDescriptorKind},
+    };
+    let mut state = procedural(c);
+    let mut global = RootSignatureDesc::covering(&[]);
+    global.parameters = [RootDescriptorKind::Srv, RootDescriptorKind::Uav]
+        .into_iter()
+        .map(|kind| RootParameter {
+            visibility: 0,
+            kind: RootParameterKind::Descriptor(
+                kind,
+                RootDescriptor {
+                    shader_register: 0,
+                    register_space: 0,
+                    flags: 0,
+                },
+            ),
+        })
+        .collect();
+    global.flags = 0;
+    state.global_rs = Some(c.put(&global.to_rts0()));
+    state.shader_config = Some(ShaderConfig {
+        MaxPayloadSizeInBytes: 4,
+        MaxAttributeSizeInBytes: 8,
+    });
+    state.pipeline_config = Some(PipelineConfig {
+        MaxTraceRecursionDepth: 1,
+        Flags: 0,
+    });
+    let dxil_hash = state.exports["Ray"].dxil_hash;
+    state.exports.insert(
+        "Miss".into(),
+        RayExport {
+            target_name: "Miss".into(),
+            kind: ProgramKind::Miss,
+            dxil_hash,
+        },
+    );
+    ray(state)
+}
+
+#[test]
+fn complete_native_ray_state_is_one_request_including_fused_imports() {
+    let c = Capture::new();
+    let mut r = linked(&c);
+    c.write(&[frame(&r)]);
+    let report = c.report();
+    report.print();
+    assert_eq!(report.exit_code(true), 0);
+    assert_eq!(report.summary.distinct_requests, 1);
+    let row = &report.recipes[0];
+    assert_eq!(row.translation, Check::Passed);
+    assert_eq!(row.metallib, Check::NotRun);
+    assert_eq!(row.policy_key, None);
+    let graph = serde_json::to_value(&row.ray_state).unwrap();
+    assert_eq!(
+        graph["native"]["records"]["Group"],
+        serde_json::json!(["Test", "Filter", "Color"])
+    );
+    assert_eq!(
+        graph["native"]["metal_entry"],
+        dxil_metal::native_dxil::ray::ENTRY
+    );
+    assert!(graph["native"]["msl_hash"].is_string());
+    assert!(graph["native"]["artifact_key"].is_null());
+
+    // A separately named, unused hit export is recorded but cannot earn
+    // coverage from an existing record using the same original function.
+    let PsoRecipe::Raytracing { state } = &mut r else {
+        unreachable!()
+    };
+    state
+        .exports
+        .insert("Unused".into(), state.exports["Color"].clone());
+    c.write(&[frame(&r)]);
+    let report = c.report();
+    assert_eq!(report.summary.totals.translated, 0);
+    assert_eq!(report.summary.totals.unsupported, 1);
+    assert!(report.recipes[0]
+        .blocker
+        .as_ref()
+        .unwrap()
+        .detail
+        .contains("Unused"));
+}
+
+#[test]
+fn state_build_needs_exclusive_evidence_and_missing_configuration_is_invalid() {
+    use crate::validate::Validator;
+    use dxil_metal::pso_cache::PipelineCacheStats;
+
+    let c = Capture::new();
+    c.write(&[frame(&ray(procedural(&c)))]);
+    let mut report = c.report();
+    assert!(report.inventory_complete);
+    assert_eq!(report.summary.totals.invalid, 1);
+    assert_eq!(
+        report.recipes[0].blocker.as_ref().unwrap().phase,
+        Phase::Preflight
+    );
+    let mut validator = Validator::new(&mut report);
+    let row = &mut report.recipes[0];
+    let before = PipelineCacheStats::default();
+    let built = PipelineCacheStats {
+        compiles: 1,
+        ..before
+    };
+    for after in [
+        before,
+        PipelineCacheStats {
+            compiles: 2,
+            ..before
+        },
+        PipelineCacheStats {
+            memory_hits: 1,
+            ..built
+        },
+        PipelineCacheStats {
+            archive_hits: 1,
+            ..built
+        },
+        PipelineCacheStats {
+            failures: 1,
+            ..built
+        },
+    ] {
+        assert!(validator
+            .record_state_build(row, Key(1), before, after)
+            .is_err());
+        assert_ne!(row.linked_pso, Check::Passed);
+    }
 }

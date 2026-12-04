@@ -146,7 +146,7 @@ impl Pipeline<'_> {
         if self.records.len() > u32::MAX as usize {
             return Err(unsupported("too many ray shader records"));
         }
-        let mut key = KeyHasher::new("native DXR shader identifiers v1");
+        let mut key = KeyHasher::new("native DXR shader identifiers v2");
         key.u32(self.max_payload_bytes)
             .u32(self.max_attribute_bytes)
             .u32(self.max_trace_depth)

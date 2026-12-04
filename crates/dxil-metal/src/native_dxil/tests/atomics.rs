@@ -6,6 +6,7 @@ pub(super) const SHARED: &[u8] = include_bytes!("../fixtures/shared_atomic.dxil"
 pub(super) const UAV: &[u8] = include_bytes!("../fixtures/uav_atomic.dxil");
 pub(super) const ALIAS: &[u8] = include_bytes!("../fixtures/alias.dxil");
 pub(super) const LAYERS: &[u8] = include_bytes!("../fixtures/layers_atomic.dxil");
+pub(super) const PUBLISH: &[u8] = include_bytes!("../fixtures/publish.dxil");
 
 pub(super) fn alias_root() -> std::sync::Arc<RootSignature> {
     root(vec![
@@ -60,6 +61,51 @@ fn llvm_atomics_keep_order_and_all_aliases_use_the_atomic_allocation() {
         assert_eq!(t.msl.matches("memory_order_seq_cst").count(), 24);
         assert_eq!(t.msl.matches("threadgroup_barrier(").count(), 2);
         assert!(t.msl.contains("uint2(old, uint(ok))"));
+    }
+}
+
+#[test]
+fn shared_order_fences_surround_only_the_requested_edges() {
+    use memory::atomic::Operation;
+    let rs = root(vec![storage::uav(0)]);
+    for (order, before, after) in [
+        (Order::Monotonic, false, false),
+        (Order::Acquire, false, true),
+        (Order::Release, true, false),
+        (Order::AcqRel, true, true),
+        (Order::SeqCst, true, true),
+    ] {
+        // DXC emits seq_cst. Exercise the other verified LLVM orders on
+        // the same graph, independently of the two explicit HLSL fences.
+        let mut ir = imported(PUBLISH);
+        let a = ir
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.code)
+            .find_map(|i| match &mut i.op {
+                Op::Memory(Access::Atomic(a)) if a.op == Operation::Exchange => Some(a),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(a.order, Order::SeqCst);
+        a.order = order;
+        let plan = verify::check(&ir, Some(&rs)).unwrap();
+        let s = emit::source(&ir, &plan, "publish").unwrap();
+        let (_, scope) = s.split_once("threadgroup atomic_uint* cell = ").unwrap();
+        let (scope, _) = scope.split_once("\n  }\n").unwrap();
+        let (release, acquire) = scope.split_once("atomic_exchange_explicit(").unwrap();
+        let fence = "atomic_thread_fence(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_threadgroup)";
+        assert_eq!(
+            release.matches(fence).count(),
+            usize::from(before),
+            "{order:?}"
+        );
+        assert_eq!(
+            acquire.matches(fence).count(),
+            usize::from(after),
+            "{order:?}"
+        );
+        assert_eq!(s.matches("threadgroup_barrier(").count(), 2);
     }
 }
 
@@ -187,6 +233,7 @@ fn compile_memory_sdks() {
             (storage::REDUCE, single.clone()),
             (storage::SCOPED, single.clone()),
             (SHARED, single.clone()),
+            (PUBLISH, single.clone()),
             (UAV, uav_root()),
             (TEXTURE, texture_root()),
             (ALIAS, alias_root()),

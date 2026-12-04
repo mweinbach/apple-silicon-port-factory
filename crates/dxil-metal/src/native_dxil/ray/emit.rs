@@ -100,6 +100,7 @@ pub(super) fn source(p: &Pipeline<'_>, layout: &Layout, bodies: &str) -> String 
     writeln!(s,"kernel void {ENTRY}(constant PFDispatch& args [[buffer(3)]], uint3 tid [[thread_position_in_grid]]) {{").unwrap();
     s.push_str(
         r#"  PFContext ctx = {&args, tid, false};
+  if (args.admission->ready != 1u) { pf_fault(ctx, PFUnsubmitted); return; }
   PFRecord record = pf_record(ctx, {args.launch, args.launchBytes, 0}, 0, PFLaunch);
   PFHit hit = {};
   if (!ctx.failed) pf_launch<0>(ctx, record, {}, {}, hit);
@@ -120,44 +121,45 @@ fn declare(s: &mut String, ir: &Shader, i: &Inst) -> Result<()> {
 /// Local records can contain GPU-authored descriptor table addresses.
 fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Result<()> {
     use super::super::ResourceKind as Kind;
+    // The queue already checked and pinned the final global descriptors.
+    if !stage.local[n] {
+        return Ok(());
+    }
     let r = &stage.plan.access[n];
-    let root = if stage.local[n] {
-        "record.local"
-    } else {
-        "ctx.args->root"
+    let address = |offset: u32| {
+        format!(
+            "(*reinterpret_cast<constant ulong*>(record.local + {}))",
+            offset / 4
+        )
+    };
+    let (bytes, stride, cbv) = match r.kind {
+        Kind::ConstantBuffer { bytes } => (bytes, 0, true),
+        Kind::Structured { stride } if stride % 4 == 0 && (4..=2048).contains(&stride) => {
+            (stride, stride, false)
+        }
+        Kind::Raw => (4, 0, false),
+        other => {
+            return Err(super::unsupported(format!(
+                "local ray descriptor {other:?}"
+            )))
+        }
     };
     let check = match r.binding {
-        Binding::Heap { .. } => return Err(super::unsupported("direct heap in ray stage")),
-        Binding::Constants { .. } => format!("!{root}"),
+        Binding::Constants { .. } => return Ok(()),
         Binding::Root { offset } => {
-            let align = if r.kind == Kind::AccelerationStructure {
-                256
-            } else {
-                4
-            };
-            format!(
-                "!{root} || (*reinterpret_cast<constant ulong*>({root} + {}) & {}ul)",
-                offset / 4,
-                align - 1
-            )
+            let va = address(offset);
+            let mask = if cbv { 255 } else { 3 };
+            format!("({va} & {mask}ul) || !pf_range(ctx.args->admission, {va}, {bytes}ul)")
         }
-        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
-            let unit = match r.kind {
-                Kind::Structured { stride } => stride,
-                Kind::Raw | Kind::ConstantBuffer { .. } => 4,
-                Kind::AccelerationStructure | Kind::Sampler => 1,
-                kind if kind.texture_component().is_some() => 1,
-                kind => return Err(super::unsupported(format!("ray descriptor kind {kind:?}"))),
-            };
-            let address = format!(
-                "*reinterpret_cast<constant ulong*>({root} + {})",
-                offset / 4
-            );
-            let slots = format!(
-                "reinterpret_cast<constant PFTable<PFSlot>*>({root} + {})->slots",
-                offset / 4
-            );
-            format!("!{root} || !({address}) || (({address}) & 7ul) || !pf_slot({slots}[{index}u], {}u, {unit}u)",r.kind.dxil())
+        Binding::Table { offset, index } => {
+            let va = address(offset);
+            let tag = super::abi::view_tag(r.class, stride);
+            format!("!pf_local_slot(ctx, {va}, {index}u, {cbv}, {tag}ul)")
+        }
+        _ => {
+            return Err(super::unsupported(
+                "direct heap or static sampler in local ray root",
+            ))
         }
     };
     writeln!(

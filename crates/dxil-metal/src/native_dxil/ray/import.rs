@@ -256,6 +256,11 @@ fn resources(
                 if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
                     return Err(unsupported("typed buffer in linked ray stage"));
                 }
+                if scope && r.kind == ResourceKind::AccelerationStructure {
+                    return Err(unsupported(
+                        "local acceleration structures require live TLAS validation",
+                    ));
+                }
                 if scope
                     && (r.kind.texture_component().is_some() || r.kind == ResourceKind::Sampler)
                 {

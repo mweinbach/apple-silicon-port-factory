@@ -123,11 +123,17 @@ pub fn graphics_root() -> Arc<RootSignature> {
     RootSignature::new_deferred(desc(params))
 }
 
+pub fn guest_sample_ps() -> Vec<u8> {
+    sample_ps(3)
+}
+
+// The D3D11 runtime tests use this same token sequence with a cube or array
+// declaration and the third coordinate supplied by cb0[0].z.
 #[rustfmt::skip]
-pub fn guest_sample_ps()->Vec<u8>{
+pub fn sample_ps(dimension:u32)->Vec<u8>{
     shader(0x50,&[],&[COLOR],&[
         0x0100086a,0x04000059,0x208e46,0,1,
-        0x0300005a,0x106000,0,0x04001858,0x107000,0,0x5555,
+        0x0300005a,0x106000,0,0x04000058|(dimension<<11),0x107000,0,0x5555,
         0x03000065,0x1020f2,0,
         0x0a000045,0x1020f2,0,0x208e46,0,0,0x107e46,0,0x106000,0,
         0x0100003e,
@@ -286,4 +292,48 @@ pub fn gather(left:u32,right:u32,insert:&[u32])->Vec<u8>{
     inst(&mut b,166,&[0x11e0f2,0,0x10000a,0,0x100e46,1]);
     inst(&mut b,62,&[]);
     shader(0x50050,&[],&[],&b)
+}
+
+/// A one-pixel triangle per (draw instance, primitive, GS instance).
+/// X encodes vPrim. Y encodes vGSInstanceID plus the VS input offset.
+#[rustfmt::skip]
+pub fn instanced_geometry(instances: u32, combined: bool) -> Vec<u8> {
+    let mut code = vec![
+        0x0100085d,                   // dcl_inputprimitive point
+        0x0100285c,                   // dcl_outputtopology trianglestrip
+        0x0200005e, 3,                // dcl_maxout 3
+        0x020000ce, instances,        // dcl_gsinstances
+        0x0200005f, 0xb001,           // dcl_input vPrim
+        0x05000061, 0x201012, 1, 0, 1,// dcl_input_siv v[1][0].x, position
+        0x04000067, 0x1020f2, 0, 1,   // dcl_output_siv o0, position
+        0x02000068, 1,                // dcl_temps 1
+        0x04000056, 0x100012, 0, 0xb001,   // utof r0.x, vPrim
+        0x04000056, 0x100022, 0, 0x25001,  // utof r0.y, vGSInstanceID
+        0x09000032, 0x100032, 0, 0x100046, 0, 0x4001, 0x3f000000, 0x4001, 0xbef00000,
+        0x0a000032, 0x100022, 0, 0x20100a, 0, 0, 0x4001, 0x3e800000, 0x10001a, 0,
+        0x08000036, 0x1000c2, 0, 0x4002, 0, 0, 0x3f000000, 0x3f800000,
+        // Three offsets of 3/4 pixel. Only the center lies inside.
+        0x0a000000, 0x1020f2, 0, 0x100e46, 0, 0x4002, 0xbd400000, 0xbd400000, 0, 0,
+        0x01000013,
+        0x0a000000, 0x1020f2, 0, 0x100e46, 0, 0x4002, 0, 0x3d400000, 0, 0,
+        0x01000013,
+        0x0a000000, 0x1020f2, 0, 0x100e46, 0, 0x4002, 0x3d400000, 0xbd400000, 0, 0,
+    ];
+    if combined {
+        code.push(0x01000014); // emitThenCut
+    } else {
+        code.extend([0x01000013, 0x01000009]); // emit, cut
+    }
+    code.push(0x0100003e);
+    shader(0x20050, &[("SV_Position", 0, 1, 3, 0, 15, 1),
+                      ("SV_PrimitiveID", 0, 7, 1, u32::MAX, 1, 1)], &[CLIP], &code)
+}
+
+#[rustfmt::skip]
+pub fn solid_cyan() -> Vec<u8> {
+    shader(0x50, &[], &[COLOR], &[
+        0x03000065, 0x1020f2, 0,
+        0x08000036, 0x1020f2, 0, 0x4002, 0, 0x3f800000, 0x3f800000, 0x3f800000,
+        0x0100003e,
+    ])
 }

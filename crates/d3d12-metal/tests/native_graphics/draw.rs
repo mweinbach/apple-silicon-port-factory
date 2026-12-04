@@ -253,9 +253,8 @@ pub(super) fn exercise(d: &GraphicsDesc<'_>, expected: ShaderProducer, vertices:
     assert_eq!(pso.ps.as_ref().unwrap().producer, expected);
     assert_eq!(pso.vertex_slots, (1 << 2) | (1 << 5));
     if expected.is_native() {
-        let typed = ShaderPipeline::global().unwrap().converter_fingerprint() != CONTROL_NS;
         for shader in [&pso.vs, pso.ps.as_ref().unwrap()] {
-            assert_eq!(shader.native_bindings.is_some(), typed);
+            assert!(shader.native_bindings.is_some());
         }
         assert!(pso.vs_access.heap_indexed_or_unknown);
         assert!(pso.ps_access.as_ref().unwrap().heap_indexed_or_unknown);

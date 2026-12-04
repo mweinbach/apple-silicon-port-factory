@@ -1494,7 +1494,10 @@ fn get_or_build_gfx_pso(
         }
         (None, None, None) => GraphicsPipeline::new(device.gfx_rs.clone(), &gdesc, &label)?,
     });
-    let usage = GfxPsoUsage::from_pipeline(&pso);
+    // Reflect exactly the specialized stage bytes supplied to the PSO.
+    let usage = GfxPsoUsage::for_draw(&pso, [
+        Some(&vs_bc), ps_bc.as_deref(), gs_bc.as_deref(), hs_bc.as_deref(), ds_bc.as_deref(),
+    ])?;
     let cached = Arc::new(CachedGfxPso { pso, usage });
     device.gfx_psos.lock().unwrap().insert(key, cached.clone());
     if live_state {

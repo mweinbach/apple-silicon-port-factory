@@ -376,6 +376,8 @@ impl TexIdCache {
 pub struct ResRegistry {
     buffers: Vec<BufRange>,
     tex_ids: HashMap<u64, usize, BuildHasherDefault<U64MixHasher>>,
+    // Only populated for the linear experiment. Never dereference a registry identity.
+    linear: HashMap<usize, (u32, Option<u64>)>, // flags, exact committed 2D texture ID
     /// Globally unique generation stamped on every `buffers` mutation (0 = empty/unmodified).
     buf_gen: u64,
     /// Globally unique generation stamped on every `tex_ids` mutation (0 = empty/unmodified).
@@ -417,6 +419,20 @@ fn bump_res_tex_gen() -> u64 {
 }
 
 impl ResRegistry {
+    pub(super) fn linear_buffer(&self, va: u64, writable: bool) -> Option<(usize, u64)> {
+        let i = self.buffers.partition_point(|b| b.start <= va).checked_sub(1)?;
+        let b = &self.buffers[i];
+        let &(flags, _) = self.linear.get(&b.key)?;
+        (va < b.end && self.is_strictly_disjoint(i) && linear_access(flags, writable))
+            .then(|| (b.key, b.end - va))
+    }
+
+    pub(super) fn linear_texture(&self, id: u64, writable: bool) -> Option<usize> {
+        let key = self.lookup_texture_id(id)?;
+        let &(flags, texture) = self.linear.get(&key)?;
+        (texture == Some(id) && linear_access(flags, writable)).then_some(key)
+    }
+
     #[inline(always)]
     pub(crate) fn buf_gen(&self) -> u64 {
         self.buf_gen
@@ -682,6 +698,14 @@ impl ResRegistry {
         let rk = self.tex_ids.get(&id).copied()?;
         cache.insert(tg, id, rk);
         Some(rk)
+    }
+}
+
+fn linear_access(flags: u32, writable: bool) -> bool {
+    if writable {
+        flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0
+    } else {
+        flags & resource_flags::DENY_SHADER_RESOURCE == 0
     }
 }
 
@@ -1007,6 +1031,16 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     {
         usage |= MTLTextureUsage::ShaderWrite;
     }
+    // Only these native UAVs can use the checked Metal texture atomic path.
+    // Use the same descriptor for the placement query and the allocation.
+    if flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0
+        && matches!(ty, MTLTextureType::Type2D | MTLTextureType::Type2DArray | MTLTextureType::Type3D)
+        && matches!(fmt, MTLPixelFormat::R32Uint | MTLPixelFormat::R32Sint)
+        && super::native::enabled()
+        && super::device().is_some_and(|d| d.dev.supportsFamily(MTLGPUFamily::Apple6))
+    {
+        usage |= MTLTextureUsage::ShaderAtomic;
+    }
     let fi = format::info(desc.Format);
     // PixelFormatView disables lossless compression, and Metal needs it only
     // for views that change the pixel layout: sRGB/linear casts don't, and
@@ -1192,6 +1226,7 @@ impl Resource {
 
     fn new_committed_inner(desc: &ResourceDesc, heap: &HeapProperties, extra_usage: MTLTextureUsage, label: &str) -> Result<Resource, CreateError> {
         let d = super::device().ok_or_else(|| CreateError::Unsupported("no device".into()))?;
+        let mut creation_usage = MTLTextureUsage::empty();
         let (backing, gpu_va, mtl_format, committed_bytes) = if desc.is_buffer() {
             if desc.Height != 1 || desc.DepthOrArraySize != 1 || desc.Format != 0 {
                 return Err(CreateError::InvalidArg(format!("bad buffer desc {desc:?}")));
@@ -1235,6 +1270,9 @@ impl Resource {
                 );
             }
             note_rt_uav(desc, &t, label, false);
+            if super::native::enabled() {
+                creation_usage = td.usage();
+            }
             (Backing::Texture(t), 0, fmt, alloc)
         };
         let mut norm_desc = *desc;
@@ -1270,7 +1308,7 @@ impl Resource {
         };
         r.set_label(label);
         d.add_resident(r.allocation());
-        r.native = super::native::Registration::new(&r, true, None);
+        r.native = super::native::Registration::new(&r, true, None, creation_usage);
         #[cfg(target_os = "macos")]
         super::dispatch_snapshot::record_resource(&r, None);
         Ok(r)
@@ -1290,6 +1328,7 @@ impl Resource {
         let d = super::device().ok_or_else(|| CreateError::Unsupported("no device".into()))?;
         let hp = heap.desc.Properties;
         let heap_cap = heap.heap.size() as u64;
+        let mut creation_usage = MTLTextureUsage::empty();
         let (backing, gpu_va, mtl_format, alloc_len) = if desc.is_buffer() {
             if desc.Height != 1 || desc.DepthOrArraySize != 1 || desc.Format != 0 {
                 return Err(CreateError::InvalidArg(format!("bad buffer desc {desc:?}")));
@@ -1347,6 +1386,9 @@ impl Resource {
                 .ok_or_else(|| CreateError::OutOfMemory(format!("heap newTexture({desc:?}) at {offset:#x}")))?;
             let alen = (MTLResource::allocatedSize(&*t) as u64).max(1);
             note_rt_uav(desc, &t, label, true);
+            if super::native::enabled() {
+                creation_usage = td.usage();
+            }
             (Backing::Texture(t), 0, fmt, alen)
         };
         let mut norm_desc = *desc;
@@ -1421,7 +1463,7 @@ impl Resource {
         if r.explicit_resident {
             d.add_resident(r.allocation());
         }
-        r.native = super::native::Registration::new(&r, r.explicit_resident, r.placed_alias.clone());
+        r.native = super::native::Registration::new(&r, r.explicit_resident, r.placed_alias.clone(), creation_usage);
         #[cfg(target_os = "macos")]
         super::dispatch_snapshot::record_resource(&r, Some((std::sync::Arc::as_ptr(heap) as usize, lo, hi)));
         Ok(r)
@@ -1499,6 +1541,15 @@ impl Resource {
         let pviews = self.pooled_views.lock().unwrap();
         let pbviews = self.pooled_buffer_views.lock().unwrap();
         let mut reg = res_registry().write().unwrap();
+        if super::linear::track_bindings() {
+            reg.linear.remove(&prev);
+            if self.placed_in.is_none() {
+                let tex = self.texture()
+                    .filter(|t| t.textureType() == MTLTextureType::Type2D)
+                    .map(mtl_tex_id);
+                reg.linear.insert(key, (self.desc.Flags, tex));
+            }
+        }
         if prev != 0 && self.gpu_va != 0 {
             reg.remove_buffer(self.gpu_va, prev);
         }
@@ -1795,6 +1846,11 @@ impl Resource {
         {
             return Some(mtl_tex_id(t));
         }
+        // The atomic contract inspects the actual bound view. A pool slot
+        // provides only its ID, so keep a classic view for these allocations.
+        if self.native.as_ref().is_some_and(|r| r.atomic_texture()) {
+            return self.texture_view_swizzled_min_lod(fmt, ty, mips, slices, swizzle, min_lod).map(|v| mtl_tex_id(&v));
+        }
         let key = ViewKey { format: fmt.0, ty: ty.0, mips, slices, swizzle, min_lod_bits };
         if let Some(existing) = self.views.lock().unwrap().get(&key) {
             return Some(mtl_tex_id(existing));
@@ -2008,6 +2064,9 @@ impl Drop for Resource {
             let views = self.views.get_mut().unwrap();
             let bviews = self.buffer_views.get_mut().unwrap();
             let mut reg = res_registry().write().unwrap();
+            if super::linear::track_bindings() {
+                reg.linear.remove(&rk);
+            }
             if self.gpu_va != 0 {
                 reg.remove_buffer(self.gpu_va, rk);
             }

@@ -37,6 +37,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+pub mod shader;
+
 /// Current stable JSON envelope schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -1490,6 +1492,13 @@ pub fn shader_inspect_item_json(insp: &ShaderInspection) -> JsonValue {
             ),
         )
         .usize("resource_count", insp.resource_count)
+        .bool("resource_count_known", insp.resource_count_known)
+        .val("declared_ranges", shader::declared_ranges(insp.declared_ranges.as_deref()))
+        .val("library_exports", shader::library_exports(&insp.library_exports))
+        .val(
+            "root_signature",
+            insp.root_signature.as_ref().map_or(JsonValue::Null, shader::root_signature),
+        )
         .bool(
             "has_root_signature_or_push_constants",
             insp.has_root_signature_or_push_constants,
@@ -1497,6 +1506,8 @@ pub fn shader_inspect_item_json(insp: &ShaderInspection) -> JsonValue {
         .str("wave_or_workgroup_info", insp.wave_or_workgroup_info.clone())
         .usize("embedded_dxbc_count", insp.embedded_dxbc_count)
         .usize("embedded_spirv_count", insp.embedded_spirv_count)
+        .val("library_target", shader::target(insp.library_target))
+        .val("cache", insp.cached.as_ref().map_or(JsonValue::Null, shader::cache))
         .build()
 }
 

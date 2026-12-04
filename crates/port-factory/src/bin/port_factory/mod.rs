@@ -6,6 +6,7 @@ pub mod bundle;
 pub mod db;
 pub mod diag;
 pub mod scan;
+pub mod shader;
 pub mod steam;
 
 use anyhow::Result;
@@ -126,11 +127,13 @@ pub fn usage() -> ! {
                                                 Audit desktop/CLI/IPC, GPU backends & embedded shaders\n\
            dotnet-audit <PE_FILE_OR_DIR...> [--strip-r2r OUT_FILE] [--json]\n\
                                                 Audit .NET CLR / CoreCLR / ReadyToRun / Unity Mono / IL2CPP\n\
-           shader-formats [--sync] [--json]     List standardized DX12/DX11/Vulkan/Metal shader file formats\n\
+           shader-formats [--sync] [--json]     List shader inputs and supported operations\n\
            shader-inspect <FILE_OR_DIR...> [--json]\n\
-                                                Auto-detect & inspect raw shader files (.dxil/.dxbc/.spv/.wgsl)\n\
-           shader-convert <INPUT> [--out OUT.metallib] [--msl-out OUT.metal] [--entry NAME]\n\
-                                                Convert raw DX12/DX11/Vulkan/WGSL shader file to Metal .metallib\n\
+           shader-inspect <PE> --offset N [--source-out FILE] [--json]\n\
+                                                Inspect shader entries, Metal exports and verified .aw2s records\n\
+           shader-convert <INPUT> [--compiler NAME] [--target OS-VERSION] [--stage STAGE] [--entry NAME] [--root-signature FILE]\n\
+                                  [--msl-only] [--msl-out FILE] [--out FILE] [--aw2s-out FILE] [--reflection-out FILE] [--json]\n\
+                                                Offline Direct3D, SPIR-V, WGSL, GLSL and Metal tools. See shader-convert --help\n\
            precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N]\n\
                                                 AOT extract & convert DX12/DX11/Vulkan shaders to Metal .metallib\n\
          \n\

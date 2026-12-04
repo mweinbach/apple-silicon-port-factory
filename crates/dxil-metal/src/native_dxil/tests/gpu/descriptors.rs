@@ -166,11 +166,15 @@ fn direct(g: &Gpu, reference: bool) {
         &CompileOptions::default(),
     ))
     .unwrap();
+    dispatch_direct(g, &t.access, g.kernels(DIRECT, &rs, reference));
+}
+
+fn dispatch_direct(g: &Gpu, access: &[ResourceAccess], kernels: impl IntoIterator<Item = Kernel>) {
     let tex = [0, 1, 2].map(|i| colors(g, i));
     let samplers = states(g);
     let salt = 0x6543ba98;
     let cb = g.buffer(&bytes(&[salt; 64]));
-    for k in g.kernels(DIRECT, &rs, reference) {
+    for k in kernels {
         for null in [false, true] {
             if null && k.reference {
                 continue;
@@ -188,7 +192,7 @@ fn direct(g: &Gpu, reference: bool) {
                 resources[7 + i] = Slot::buffer(out[i].gpuAddress(), LANES as u64 * 16);
                 sampler[2 + i] = Slot::sampler(rid(samplers[i].gpuResourceID()), 0.);
             }
-            for r in &t.access {
+            for r in access {
                 check_slots(
                     r,
                     if r.class == Class::Sampler {
@@ -233,6 +237,80 @@ fn direct(g: &Gpu, reference: bool) {
                     k.reference
                 );
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and Xcode Metal tools"]
+fn dispatch_descriptor_cache_only() {
+    let g = Gpu::new();
+    replay_cache(&[(DIRECT, direct_root())], |shader| {
+        let Some(crate::native::NativeBindings::Dxil(access)) = &shader.native_bindings else {
+            panic!("missing cached descriptor requirements");
+        };
+        dispatch_direct(&g, access, [g.metallib(shader)]);
+    });
+}
+
+fn interlocked(g: &Gpu, reference: bool) {
+    let rs = direct_root();
+    let t = translate(&CompileRequest::new(
+        TICKETS,
+        Some(&rs),
+        &CompileOptions::default(),
+    ))
+    .unwrap();
+    let counter = t.access.iter().find(|r| r.atomic).unwrap();
+    let dst = t.access.iter().find(|r| !r.atomic).unwrap();
+    let rw = MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+    let usage = rw | MTLTextureUsage::ShaderAtomic;
+    let starts = [0xffff_fff4u32, 123, 0x8000_0001];
+    let images = starts.map(|_| g.texture(MTLPixelFormat::R32Uint, 3, 1, usage));
+    // Two slots select the same image. The first counter wraps with
+    // contention across lanes and groups. No ticket order is guaranteed.
+    let target = [0, 1, 0, 2];
+    for k in g.kernels(TICKETS, &rs, reference) {
+        let out = g.buffer(&bytes(&[GUARD; LANES + 2]));
+        let mut slots = [Slot::NULL; 6];
+        slots[0] = Slot::buffer(out.gpuAddress(), LANES as u64 * 4);
+        check_slots(dst, &slots);
+        for (i, image) in images.iter().enumerate() {
+            upload(image, &[GUARD, starts[i], GUARD]);
+        }
+        for index in counter.descriptor_range(slots.len() as u32).unwrap() {
+            let image = &images[target[index as usize - 2]];
+            let slot = Slot::texture(rid(image.gpuResourceID()), 0., 0);
+            assert!(counter.check_descriptor(&slot).is_err());
+            assert!(counter.check_atomic_texture(&slot, image, rw).is_err());
+            counter.check_atomic_texture(&slot, image, usage).unwrap();
+            slots[index as usize] = slot;
+        }
+        let mut initial = slots;
+        initial[2..].rotate_left(1);
+        let heap = g.table(&initial);
+        g.dispatch_bound(
+            &k,
+            &[0; 8],
+            (&[&out], &[&images[0], &images[1], &images[2]]),
+            [2, 1, 1],
+            [Some(&heap), None],
+            || rewrite(&heap, &slots),
+        );
+        let words = read(&out);
+        assert_eq!(&words[LANES..], &[GUARD; 2]);
+        for (i, image) in images.iter().enumerate() {
+            let mut tickets = (0..LANES)
+                .filter(|lane| target[lane & 3] == i)
+                .map(|lane| words[lane].wrapping_sub(starts[i]))
+                .collect::<Vec<_>>();
+            tickets.sort_unstable();
+            let count = tickets.len() as u32;
+            assert_eq!(tickets, (0..count).collect::<Vec<_>>());
+            assert_eq!(
+                read_texture(image),
+                [GUARD, starts[i].wrapping_add(count), GUARD]
+            );
         }
     }
 }
@@ -298,20 +376,22 @@ fn alias(g: &Gpu, reference: bool) {
 }
 
 #[test]
-#[ignore = "requires a physical Metal 4 device"]
+#[ignore = "requires a physical Metal 4 device with texture atomics"]
 fn dispatch_descriptor_selections() {
     let g = Gpu::new();
     tables(&g, false);
     direct(&g, false);
+    interlocked(&g, false);
     alias(&g, false);
 }
 
 #[test]
-#[ignore = "requires a physical Metal 4 device and the compatibility converter"]
+#[ignore = "requires physical Metal 4 with texture atomics and the compatibility converter"]
 fn compare_descriptor_selections() {
     let g = Gpu::new();
     tables(&g, true);
     direct(&g, true);
+    interlocked(&g, true);
     alias(&g, true);
 }
 

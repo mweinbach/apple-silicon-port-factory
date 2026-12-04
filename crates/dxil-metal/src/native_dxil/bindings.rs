@@ -178,12 +178,16 @@ impl ResourceAccess {
                     && (self.write && other.texel_load || self.texel_load && other.write)
             });
         }
+        // An interlocked texture operation reads a texel even when there
+        // is no separate TextureLoad. It also requires a live atomic view.
         self.kind.texture_component().is_some()
-            && stage.iter().any(|other| {
-                other.class == Class::Uav
-                    && other.kind.texture_component().is_some()
-                    && (self.write && other.texel_load || self.texel_load && other.write)
-            })
+            && (self.atomic
+                || stage.iter().any(|other| {
+                    other.class == Class::Uav
+                        && other.kind.texture_component().is_some()
+                        && (self.write && (other.texel_load || other.atomic)
+                            || self.texel_load && other.write)
+                }))
     }
 
     pub(super) fn declared(r: &Resource, binding: Binding, flags: u32, count: Option<u32>) -> Self {

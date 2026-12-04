@@ -1291,6 +1291,15 @@ impl CommandList {
         }) {
             return self.execute_indirect_geometry(l, max_count, args, count);
         }
+        if compute {
+            if let Some(written) = &mut self.compute_root.linear_written {
+                // The GPU patches a separate compatible image. Do not infer the
+                // next direct dispatch's bindings from the old CPU template.
+                for patch in &l.patches {
+                    written.invalidate(patch.param as usize);
+                }
+            }
+        }
         let mesh = l.work == Work::DispatchMesh;
         if mesh && self.gfx.mesh.is_none() {
             return Err("ExecuteIndirect DispatchMesh without a mesh PSO".into());

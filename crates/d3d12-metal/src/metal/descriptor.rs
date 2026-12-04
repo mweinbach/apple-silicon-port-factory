@@ -300,7 +300,11 @@ impl DescriptorHeap {
             let cpu = v.as_mut_ptr() as usize;
             (Storage::Host(v), cpu, 0, 0)
         };
-        Ok(DescriptorHeap { kind, count, shader_visible, cpu_base, gpu_base, gpu_bytes, storage })
+        let heap = DescriptorHeap { kind, count, shader_visible, cpu_base, gpu_base, gpu_bytes, storage };
+        if shader_visible && super::linear::track_bindings() {
+            super::linear::register_heap(&heap);
+        }
+        Ok(heap)
     }
 
     pub fn descriptor_size(&self) -> u32 {
@@ -324,6 +328,11 @@ impl Drop for DescriptorHeap {
         #[cfg(target_os = "macos")]
         if self.shader_visible {
             super::dispatch_snapshot::forget_heap(self.gpu_base);
+        }
+        if super::linear::track_bindings() {
+            if let Some(buffer) = self.buffer() {
+                super::linear::forget_heap(buffer.gpuAddress());
+            }
         }
         if self.shader_visible && self.kind == heap_kind::CBV_SRV_UAV {
             let mut hs = live_heaps().write().unwrap();
