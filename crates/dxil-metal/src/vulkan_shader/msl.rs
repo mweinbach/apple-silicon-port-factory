@@ -312,6 +312,11 @@ fn binding_plan(
     for (_, var) in module.global_variables.iter() {
         let kind = match var.space {
             AddressSpace::Private => continue,
+            AddressSpace::WorkGroup => {
+                return Err(Failure::Unsupported(
+                    "direct MoltenVK cannot bind Naga threadgroup memory".into(),
+                ))
+            }
             AddressSpace::Immediate => {
                 if layout.push_bytes == 0 || block_size(module, var.ty)? > layout.push_bytes {
                     return Err(Failure::Unsupported("push constant range".into()));
@@ -435,6 +440,13 @@ pub fn compile_moltenvk_msl(
     )
     .map_err(|e| Failure::Compiler(format!("Vulkan to MSL: {e}")))?;
     let plan = translated.bindings();
+    // The encoder belongs to MoltenVK. Even a compiler-generated allocation
+    // would need setThreadgroupMemoryLength for each emitted index.
+    if !plan.threadgroup_memory.is_empty() {
+        return Err(Failure::Unsupported(
+            "emitted MSL requires explicit threadgroup memory bindings".into(),
+        ));
+    }
     if plan.sizes_buffer.is_some()
         || plan
             .push_constants

@@ -118,7 +118,7 @@ pub(super) fn run(
         }
     }
     if passes.narrow_reads {
-        select_lanes(ir, plan, true, &mut changes);
+        select_lanes(ir, plan, true, &mut changes)?;
     }
     Ok(changes)
 }
@@ -500,7 +500,7 @@ pub(super) fn select_lanes(
     plan: &mut Plan,
     optional: bool,
     changes: &mut Vec<Optimization>,
-) {
+) -> Result<()> {
     use super::bindings::{Binding, ResourceKind};
     use crate::DescriptorRangeType as Class;
     let mut used = vec![0u32; ir.values.len()];
@@ -530,11 +530,25 @@ pub(super) fn select_lanes(
         ) {
             continue;
         }
+        let id = i.result.unwrap();
+        if let Binding::Constants { words, .. } = r.binding {
+            if used[id] != 0 {
+                let row = ir.uint(i.args[1]).map_err(|_| {
+                    super::unsupported("dynamic row in inline root constants").at(i.loc)
+                })?;
+                let end = u64::from(row) * 4 + u64::from(32 - used[id].leading_zeros());
+                if end > u64::from(words) {
+                    return Err(invalid(format!(
+                        "inline CBV needs {end} words, root supplies {words}"
+                    ))
+                    .at(i.loc));
+                }
+            }
+        }
         let required = op != 139 && matches!(r.binding, Binding::Root { .. });
         if !required && (!optional || r.class == Class::Uav) {
             continue;
         }
-        let id = i.result.unwrap();
         let Some(mask) = plan.load_lanes.get_mut(&id) else {
             continue;
         };
@@ -553,6 +567,7 @@ pub(super) fn select_lanes(
             *mask = next;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

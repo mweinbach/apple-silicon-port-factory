@@ -254,6 +254,16 @@ pub fn buffer_metadata(size: u64, texture_view_offset_in_elements: u32, typed_bu
         | ((typed_buffer as u64) << TYPED_BUFFER_OFFSET)
 }
 
+/// Native texture buffer with a non-identity SRV mapping. Metal applies that
+/// mapping even to out-of-range reads. Preserve the underlying format so
+/// native DXIL can return the unmapped missing-channel defaults. The software
+/// format field remains zero and MSC still reads the texture. Bits 48..54
+/// overlap the mapping field used only by software descriptors.
+pub fn buffer_metadata_mapped(size: u64, format: SwTypedFormat) -> u64 {
+    debug_assert!(format != SwTypedFormat::Native);
+    buffer_metadata(size, 0, true) | ((format as u64) << SWIZZLE_OFFSET)
+}
+
 /// Metadata encoding for a software-emulated typed buffer view (oversized `> 2^28` elements or
 /// format unsupported by native Metal texture buffers such as `R32G32B32_*` on Apple7–9).
 pub fn buffer_metadata_sw(size: u64, sw_format: SwTypedFormat, swizzle_12bit: u32) -> u64 {

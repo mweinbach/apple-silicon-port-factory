@@ -58,6 +58,50 @@ fn bytes(w: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+fn portable_metadata_keeps_each_register_file_without_source() {
+    use crate::wire::{Reader, Writer};
+    for fixture in [VS1, PS1, PAIRED, VS2, SINCOS, PS2, VS3, PS3] {
+        let bytes = bytes(fixture);
+        for optimize in [false, true] {
+            let mut t = translate_with_options(&bytes, optimize).unwrap();
+            let meta = t.metadata(&bytes, optimize);
+            assert_eq!(meta.stage_key, t.stage_key(&bytes));
+            t.msl.clear();
+            assert_eq!(meta.translation, t);
+            let mut w = Writer::default();
+            encode_metadata(&mut w, &meta);
+            let decode = |b: &[u8]| decode_metadata(&mut Reader::new(b));
+            assert_eq!(decode(&w.buf).unwrap(), meta);
+            for n in 0..w.buf.len() {
+                assert!(decode(&w.buf[..n]).is_err());
+            }
+            w.buf.push(0);
+            assert!(decode(&w.buf).is_err());
+            w.buf.pop();
+            w.buf[1] ^= 1;
+            assert!(decode(&w.buf).is_err(), "stale ABI");
+        }
+    }
+}
+
+#[test]
+fn portable_key_separates_requests_even_when_the_msl_matches() {
+    let input = bytes(VS1);
+    let key = artifact_key("a", &input, ShaderStage::Vertex, true);
+    assert_ne!(key, artifact_key("b", &input, ShaderStage::Vertex, true));
+    assert_ne!(key, artifact_key("a", &input, ShaderStage::Fragment, true));
+    assert_ne!(key, artifact_key("a", &input, ShaderStage::Vertex, false));
+    let mut commented = VS1.to_vec();
+    commented.insert(commented.len() - 1, 0xfffe);
+    let commented = bytes(&commented);
+    assert_eq!(
+        translate(&input).unwrap().msl,
+        translate(&commented).unwrap().msl
+    );
+    assert_ne!(key, artifact_key("a", &commented, ShaderStage::Vertex, true));
+}
+
+#[test]
 fn frame_only_at_instruction_boundaries() {
     for fixture in [VS1, PS1, PAIRED, VS2, SINCOS, PS2, VS3, PS3] {
         let mut w = vec![fixture[0], 0x0003fffe, 0x42415443, END, 0xffffffff];
@@ -260,6 +304,46 @@ fn local_control_folds_before_reflection_and_runtime_control_keeps_both_arms() {
     let t = translate_words(&dynamic).unwrap();
     assert!(t.eliminated.is_empty());
     assert_eq!(t.bindings.floats, [1, 9]);
+}
+
+#[test]
+fn copy_propagation_respects_partial_writes_swizzles_and_control_flow() {
+    let w = [
+        0xffff0200, 0x02000001, 0x80090001, 0xa0e40002, // mov r1.xw, c2
+        0x03000005, 0x800f0000, 0x81ff0001, 0xa0e40003, // mul r0, -r1.w, c3
+        0x03000002, 0x800f0000, 0x80000001, 0x80e40000, // add r0, r1.x, r0
+        0x02000001, 0x800f0800, 0x80e40000, END,
+    ];
+    let t = translate_words(&w).unwrap();
+    assert_eq!(t.eliminated, [1, 12]);
+    assert!(t.msl.contains("(-k.c[2].wwww) * k.c[3]"));
+    assert!(t.msl.contains("oC0 = (k.c[2].xxxx + r0)"));
+    assert!(!t.msl.contains("float4 r1"));
+
+    // Reading through an overlapping write or branch must observe the
+    // current r1. Saturation also prevents forwarding the original c2.
+    let mut changed = w.to_vec();
+    changed.splice(4..4, [0x02000001, 0x80010001, 0xa0e40004]);
+    let t = translate_words(&changed).unwrap();
+    assert!(t.msl.contains("r1.wwww"));
+    assert_eq!(t.bindings.floats, [2, 3, 4]);
+    let mut branch = w.to_vec();
+    branch[0] = 0xffff0300;
+    branch.splice(
+        4..4,
+        [
+            0x01000028, 0xe0e40800, 0x02000001, 0x80090001, 0xa0e40004, 43,
+        ],
+    );
+    let t = translate_words(&branch).unwrap();
+    assert!(t.msl.contains("r1.wwww"));
+    assert_eq!(t.bindings.floats, [2, 3, 4]);
+    let mut saturated = w;
+    saturated[2] |= 1 << 20;
+    assert!(translate_words(&saturated)
+        .unwrap()
+        .msl
+        .contains("saturate(k.c[2])"));
 }
 
 #[test]

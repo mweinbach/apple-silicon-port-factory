@@ -9,7 +9,12 @@ pub(in crate::native_dxil) fn handles(op: u32) -> bool {
 }
 
 impl Interface {
-    fn field(&self, ir: &Shader, args: &[Id], load: bool) -> Result<(usize, &Field, u32)> {
+    pub(in crate::native_dxil) fn field(
+        &self,
+        ir: &Shader,
+        args: &[Id],
+        load: bool,
+    ) -> Result<(usize, &Field, u32)> {
         let [id, row, column, _] = *args else {
             return Err(invalid(
                 "expected signature id, row, column and value or vertex axis",
@@ -52,21 +57,37 @@ impl Interface {
         let mut todo = VecDeque::from([0]);
         while let Some(b) = todo.pop_front() {
             let mut set = incoming[b].as_ref().unwrap().clone();
+            let complete = |set: &[u8], what: &str| -> Result<()> {
+                for (f, &mask) in self.outputs.iter().zip(set) {
+                    if mask != (1 << f.width) - 1 {
+                        return Err(unsupported(format!(
+                            "block {b} may {what} incomplete {}{} (mask {mask:#x})",
+                            f.name, f.index
+                        )));
+                    }
+                }
+                Ok(())
+            };
             for i in &ir.blocks[b].code {
                 if matches!(i.op, Op::Dx { opcode: 5, .. }) {
                     let (n, _, col) = self.field(ir, &i.args, false)?;
                     set[n] |= 1 << col;
                 }
-            }
-            if matches!(ir.blocks[b].exit, Exit::Return) {
-                for (f, &mask) in self.outputs.iter().zip(&set) {
-                    if mask != (1 << f.width) - 1 {
-                        return Err(unsupported(format!(
-                            "block {b} may return incomplete {}{} (mask {mask:#x})",
-                            f.name, f.index
-                        )));
-                    }
+                if ir.geometry.is_some()
+                    && matches!(
+                        i.op,
+                        Op::Dx {
+                            opcode: 97 | 99,
+                            ..
+                        }
+                    )
+                {
+                    complete(&set, "emit").map_err(|e| e.at(i.loc))?;
+                    set.fill(0);
                 }
+            }
+            if ir.geometry.is_none() && matches!(ir.blocks[b].exit, Exit::Return) {
+                complete(&set, "return")?;
             }
             for next in ir.blocks[b].exit.targets() {
                 if let Some(prev) = &mut incoming[next] {
@@ -116,7 +137,12 @@ pub(in crate::native_dxil) fn check(
                     ty,
                     &[UINT, UINT, BYTE, UINT],
                 )?;
-                if !ir.undef(a[3]) {
+                if let Some(gs) = &ir.geometry {
+                    if f.semantic == Semantic::PrimitiveId {
+                        return Err(invalid("SV_PrimitiveID requires dx.op.primitiveID"));
+                    }
+                    gs.check_vertex(ir, a[3])?;
+                } else if !ir.undef(a[3]) {
                     return Err(invalid("unexpected vertex axis"));
                 }
             } else {

@@ -488,3 +488,73 @@ fn nested_transfers_keep_the_convergence_gate() {
     );
     assert!(text.contains("switch (") && !text.contains("block_id"));
 }
+
+#[test]
+fn malformed_requests_cannot_be_hidden_by_stage_or_option_declines() {
+    let opts = CompileOptions::default();
+    let rs = control_root();
+    let err = |bytes: &[u8]| {
+        translate(&CompileRequest::new(bytes, Some(&rs), &opts).stage(ShaderStage::Compute))
+            .unwrap_err()
+    };
+    let mut bad = CONTROL.to_vec();
+    let part = *dxbc::Container::parse(CONTROL)
+        .unwrap()
+        .parts
+        .iter()
+        .find(|p| p.fourcc == dxbc::FOURCC_DXIL)
+        .unwrap();
+    let off = part.data.as_ptr() as usize - CONTROL.as_ptr() as usize;
+    bad[off + 2..off + 4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(err(&bad),Error::Invalid(s) if s.contains("expected Compute")));
+    let mut bad = CONTROL.to_vec();
+    bad.copy_within(32..36, 36);
+    assert!(matches!(err(&bad),Error::Invalid(s) if s.contains("overlapping")));
+    let mut desc = rs.desc().clone();
+    let Param::Constants {
+        num_32bit_values, ..
+    } = &mut desc.parameters[0].kind
+    else {
+        unreachable!()
+    };
+    *num_32bit_values = 2;
+    let short = RootSignature::new_deferred(desc);
+    assert!(
+        matches!(translate(&CompileRequest::new(CONTROL,Some(&short),&opts)),
+        Err(Error::Invalid(s)) if s.contains("inline CBV needs 3 words"))
+    );
+    let opts = CompileOptions {
+        metal_function_name: Some("bad\") {".into()),
+        ..Default::default()
+    };
+    assert!(translate(&CompileRequest::new(CONTROL, Some(&rs), &opts))
+        .unwrap_err()
+        .is_unsupported());
+}
+
+#[test]
+fn invalid_arity_and_result_type_are_diagnostics() {
+    let rs = control_root();
+    let mut ir = imported(CONTROL);
+    let i = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, ir::Op::Extract(_)))
+        .unwrap();
+    i.args.clear();
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("operand count"))
+    );
+    let mut ir = imported(CONTROL);
+    let i = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, ir::Op::Extract(_)))
+        .unwrap();
+    ir.values[i.result.unwrap()].ty = ir::FLOAT;
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("extraction result type"))
+    );
+}

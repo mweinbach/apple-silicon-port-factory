@@ -13,6 +13,12 @@ fn words(w: &[u32]) -> Vec<u8> {
     w.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+fn psv(records: &[u32]) -> Vec<u8> {
+    let mut data = words(&[24, 0, 0, 0, 0, 0, u32::MAX]);
+    data.extend(words(records));
+    data
+}
+
 fn legacy(version: u32, body: &[u32]) -> Vec<u8> {
     let mut tokens = vec![version, body.len() as u32 + 2];
     tokens.extend_from_slice(body);
@@ -143,7 +149,7 @@ fn pixel_and_vertex_registers_resolve_only_visible_tables() {
 fn native_dxil_uses_psv_even_with_empty_resource_locations() {
     let mut sh = native(ShaderStage::Fragment);
     sh.producer = ShaderProducer::NativeDxil;
-    let psv = words(&[0, 1, 24, 3, 0, 0, 0, 2, 0]); // t0 Texture2D
+    let psv = psv(&[1, 24, 3, 0, 0, 0, 2, 0]); // t0 Texture2D
     let bytes = build_container(&[(*b"PSV0", &psv)]);
     let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(&bytes).unwrap());
     assert_eq!(stage_reads_resources_with(&sh, &bytes, true), READS_TEX);
@@ -226,9 +232,10 @@ fn malformed_native_psv_cannot_erase_accesses() {
     let mut sh = native(ShaderStage::Fragment);
     sh.producer = ShaderProducer::NativeDxil;
     for psv in [
-        words(&[0, 1, 24, 3, 0, 0, 0, 14, 0]), // SRV with sampler kind
-        words(&[0, 1, 24, 3, 0, 0, 0, 2]),     // truncated last record
-        words(&[0, 1, 16, 2, 0, 1, 0]),        // inverted range
+        words(&[0, 0]),                   // missing runtime info
+        psv(&[1, 24, 3, 0, 0, 0, 14, 0]), // SRV with sampler kind
+        psv(&[1, 24, 3, 0, 0, 0, 2]),     // truncated last record
+        psv(&[1, 16, 2, 0, 1, 0]),        // inverted range
     ] {
         let bytes = build_container(&[(*b"PSV0", &psv)]);
         assert!(RootSignatureDesc::covering_dxil(&bytes).is_none());
@@ -244,4 +251,184 @@ fn malformed_native_psv_cannot_erase_accesses() {
             .read_slots
             .is_none());
     }
+}
+
+#[test]
+fn ia_matches_the_complete_semantic_and_original_signature_offset() {
+    assert!(semantic_matches("texCoord3", "TEXCOORD", 3));
+    assert!(semantic_matches("POSITION", "position", 0));
+    assert!(!semantic_matches("TEXCOORD0", "TEX", 0));
+    assert!(!semantic_matches("TEXCOORD+3", "TEXCOORD", 3));
+    assert!(!semantic_matches("é0", "x", 0));
+    // A shorter, differently typed prefix appears first. Both are real inputs.
+    let mut isgn = words(&[2, 12, 0, 60, 0, 0, 1, 0, 0x101, 64, 0, 0, 2, 1, 0xf0f]);
+    isgn.extend_from_slice(b"TEX\0TEXCOORD\0");
+    let bytes = build_container(&[(*b"ISGN", &isgn)]);
+    assert_eq!(infer_vertex_input_format(&bytes, "TEX0"), 3);
+    assert_eq!(infer_vertex_input_format(&bytes, "texcoord0"), 4);
+    assert_eq!(infer_vertex_input_format(&bytes, "texcoord2"), 2);
+}
+
+#[test]
+fn persisted_access_cannot_be_hidden_by_empty_or_disagreeing_declarations() {
+    use dxil_metal::{
+        native::NativeBindings,
+        native_dxbc::{Binding, Location, Resource},
+    };
+    let mut sh = native(ShaderStage::Fragment);
+    sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        class: DescriptorRangeType::Uav,
+        register: 2,
+        resource: Resource::RawBuffer,
+        location: Location::Table {
+            offset: 0,
+            index: 0,
+        },
+        read: false,
+        write: true,
+    }]));
+    let valid = legacy(0x50, &[0x0300009d, 0x0011e000, 2, 0x0100003e]);
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(&valid).unwrap());
+    let summary = ShaderStageSummary::new(&valid, &sh, &rs);
+    assert!(summary.tracked_native_dxbc(&sh));
+    assert_eq!(
+        summary.for_stage(&valid, &rs, &sh, false).0.uav_slots,
+        Some(vec![ComputeBind::TableEntry {
+            param: 0,
+            byte_offset: 0
+        }])
+    );
+    for bytes in [
+        legacy(0x50, &[0x0100003e]),
+        legacy(0x50, &[0x0300009d, 0x0011e000, 1, 0x0100003e]), // wrong register
+        legacy(0x50, &[0x030000a1, 0x00107000, 2, 0x0100003e]), // SRV
+        legacy(0x50, &[0x0400189c, 0x0011e000, 2, 0x5555, 0x0100003e]), // texture
+    ] {
+        assert!(Container::parse(&bytes)
+            .unwrap()
+            .declared_resources()
+            .is_some());
+        let summary = ShaderStageSummary::new(&bytes, &sh, &rs);
+        assert!(!summary.tracked_native_dxbc(&sh));
+        assert!(summary.shader_writes_uav(true));
+        assert!(shader_uses_uav(&sh, &bytes, &rs));
+        assert!(shader_writes_uav(&sh, &bytes, true));
+        assert!(shader_writes_buf_uav(&sh, &bytes));
+        assert_eq!(stage_reads_resources(&sh, &bytes), READS_BUF | READS_TEX);
+        assert!(stage_may_read_cbv_buffer_with(&sh, &bytes, &rs, true));
+        let access = ComputeAccess::from_dxil_and_shader(&bytes, &rs, &sh);
+        assert!(access.uav_slots.is_none() && access.read_slots.is_none());
+    }
+}
+
+/// Optional integration check with original compute programs and their captured
+/// roots. This creates real PSOs but has no captured buffer contents to dispatch.
+#[test]
+#[ignore = "requires PORT_TEST_DXBC_MANIFEST, strict native policy and a Metal 4 device"]
+fn captured_native_compute_bindings_reach_the_installed_slot_plan() {
+    use crate::metal::pipeline::ComputePipeline;
+    use dxil_metal::{
+        native::NativeBindings,
+        native_dxbc::{self, Location},
+        pso_manifest::{PortablePsoManifest, PsoRecipe},
+        CompileOptions, CompileRequest, CompilerPolicy, ShaderPipeline,
+    };
+    let pipeline = ShaderPipeline::global().unwrap();
+    assert_eq!(pipeline.policy(), CompilerPolicy::Native);
+    let manifest =
+        PortablePsoManifest::load(std::env::var_os("PORT_TEST_DXBC_MANIFEST").unwrap()).unwrap();
+    assert!(manifest.clean_tail);
+    let mut seen = std::collections::HashSet::new();
+    let (mut installed, mut declined, mut checked) = (0, 0, 0);
+    for entry in &manifest.entries {
+        let PsoRecipe::Compute {
+            rs_hash,
+            cs_hash,
+            pin_tg,
+            immut_opt,
+        } = entry.recipe
+        else {
+            continue;
+        };
+        if !seen.insert((rs_hash, cs_hash, pin_tg, immut_opt)) {
+            continue;
+        }
+        let bytes = manifest.read_blob(cs_hash).unwrap();
+        let c = Container::parse(&bytes).unwrap();
+        if !c.is_sm4_bytecode() {
+            continue;
+        }
+        let rs = RootSignature::new_deferred(
+            RootSignatureDesc::from_blob(&manifest.read_blob(rs_hash).unwrap()).unwrap(),
+        );
+        // Classify only explicit frontend declines. A missing cache entry,
+        // broken pipeline, malformed input or differing report is a failure.
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(&bytes, Some(&rs), &opts).stage(ShaderStage::Compute);
+        let expected = match native_dxbc::translate(&req) {
+            Ok(t) => t.bindings,
+            Err(e) if e.is_unsupported() => {
+                eprintln!("unsupported {cs_hash:032x}: {e}");
+                declined += 1;
+                continue;
+            }
+            Err(e) => panic!("{cs_hash:032x}: {e}"),
+        };
+        let p = ComputePipeline::new_with_all_opts(
+            rs.clone(),
+            &bytes,
+            "original DXBC",
+            pin_tg,
+            immut_opt,
+        )
+        .unwrap();
+        assert_eq!(p.shader.producer, ShaderProducer::NativeDxbc);
+        let Some(NativeBindings::Dxbc(bindings)) = &p.shader.native_bindings else {
+            panic!("missing binding report")
+        };
+        assert_eq!(*bindings, expected);
+        let d = c.legacy_declarations().unwrap();
+        assert_eq!(d.threadgroup_size, Some(p.threadgroup));
+        assert!(declarations_cover_native_bindings(&d.resources, &p.shader));
+        let param = |offset| {
+            rs.layout()
+                .parameters
+                .iter()
+                .position(|p| p.offset == offset)
+                .unwrap() as u16
+        };
+        for b in bindings {
+            if b.class == DescriptorRangeType::Sampler {
+                continue;
+            }
+            let slot = match b.location {
+                Location::Constants { .. } => continue,
+                Location::RootDescriptor { offset } => ComputeBind::RootVa {
+                    param: param(offset),
+                },
+                Location::Table { offset, index } => ComputeBind::TableEntry {
+                    param: param(offset),
+                    byte_offset: u64::from(index) * 24,
+                },
+                _ => panic!("unexpected captured binding {b:?}"),
+            };
+            let slots = if b.class == DescriptorRangeType::Uav {
+                &p.access.uav_slots
+            } else {
+                &p.access.read_slots
+            };
+            assert!(
+                slots.as_ref().is_some_and(|s| s.contains(&slot)),
+                "{cs_hash:032x} {b:?}"
+            );
+            checked += 1;
+        }
+        installed += 1;
+    }
+    assert!(
+        installed > 0 && checked > 0,
+        "capture needs supported, bounded legacy compute"
+    );
+    eprintln!("{:?} {} installed {installed} legacy compute PSOs, checked {checked} bindings, declined {declined}",
+        pipeline.backend(), pipeline.cache().namespace());
 }

@@ -1,6 +1,8 @@
 //! Graphics & mesh state setters, lazy `OMSetRenderTargets` render-pass open,
 //! direct draws, geometry-shader emulation, and `DispatchMesh`.
 
+mod geometry;
+
 use super::opts::rp_discard;
 use super::state::{
     available_slices, layered, view_flags, ClearKind, DirectBind, DrawOp, DrawSeg, DrawSegExact,
@@ -26,7 +28,8 @@ use crate::types::Rect;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder,
+    MTL4ArgumentTable, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder,
+    MTL4VisibilityOptions,
     MTL4RenderPassDescriptor, MTLClearColor, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderStages, MTLSamplePosition, MTLScissorRect, MTLSize, MTLStages, MTLStoreAction,
     MTLTexture, MTLTextureType, MTLViewport,
@@ -65,13 +68,79 @@ impl CommandList {
     /// a constant zero slot and the indirect expanders can substitute static views
     /// for a null per-command view. Neither is a validated native input contract.
     #[inline]
-    pub(super) fn validate_native_draw(&self, changes_views: bool) -> Result<(), String> {
+    pub(super) fn validate_native_draw(
+        &self,
+        indexed: bool,
+        changes_views: bool,
+    ) -> Result<(), String> {
         let Some(p) = &self.gfx.pso else { return Ok(()) };
-        if !p.vs.producer.is_native() {
+        // Emulated pipelines use their own object/mesh fetch and topology rules.
+        if !p.vs.producer.is_native() || p.gs_emu.is_some() || p.tess_emu.is_some() {
             return Ok(());
         }
         if changes_views {
-            return Err("native ExecuteIndirect does not support per-command vertex/index views".into());
+            return Err(
+                "native ExecuteIndirect does not support per-command vertex/index views".into()
+            );
+        }
+        let topology = self.gfx.topology;
+        if !crate::topology::compatible(topology, p.topology_type)
+            || !crate::topology::topology(topology).is_some_and(|t| t.is_native())
+        {
+            return Err(format!("incompatible native draw topology {topology}"));
+        }
+        if indexed {
+            let (address, size, format) =
+                self.gfx.ib.ok_or("native indexed draw needs an index buffer")?;
+            if address == 0 || size == 0 {
+                return Err("native indexed draw needs a bound index buffer".into());
+            }
+            if !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
+                return Err("native indexed strip cut differs from Metal restart".into());
+            }
+        }
+        let views = self.gfx.viewports.len();
+        if !(1..=16).contains(&views) || self.gfx.scissors.len().max(1) != views {
+            return Err("native draw needs 1..16 viewports and matching scissors".into());
+        }
+        // The reference render pass can skip an unrepresentable sample pattern.
+        // Decline before recording direct work or queueing an indirect segment.
+        let samples = self.gfx.sample_positions.len();
+        if samples != 0
+            && (!matches!(samples, 2 | 4 | 8)
+                || samples != p.sample_count as usize
+                || !crate::metal::device()
+                    .is_some_and(|d| d.supports_programmable_sample_positions()))
+        {
+            return Err("native draw cannot apply these sample positions".into());
+        }
+        let multisampled = |v: &TargetView| {
+            v.ty == MTLTextureType::Type2DMultisample.0 as u32
+                || v.ty == MTLTextureType::Type2DMultisampleArray.0 as u32
+        };
+        if p.sample_count > 1
+            || self
+                .gfx
+                .rtvs
+                .iter()
+                .chain(self.gfx.dsv.iter())
+                .any(|v| v.resource != 0 && (v.slices != 1 || multisampled(v)))
+        {
+            let (rtvs, n) = self.effective_rtvs();
+            let rtvs = &rtvs[..n];
+            // SAFETY: As in draw_encoder_for, bound target descriptors refer to
+            // live resources through this draw. Check the effective pass before
+            // deferred ICB recording can change which PSO is bound.
+            let layers = unsafe { Self::draw_pass_layers(rtvs, self.gfx.dsv) };
+            for v in rtvs.iter().chain(self.gfx.dsv.iter()).filter(|v| v.resource != 0) {
+                if v.slices as usize != layers {
+                    return Err("native draw needs compatible layered target views".into());
+                }
+                let r = unsafe { &*(v.resource as *const Resource) };
+                if r.desc.SampleCount.max(1) != p.sample_count {
+                    return Err("native draw target sample count differs from pipeline".into());
+                }
+            }
         }
         let mut slots = p.vertex_slots;
         while slots != 0 {
@@ -1491,8 +1560,7 @@ impl CommandList {
         Ok(Some(args_out))
     }
 
-    /// Encodes a draw through an MSC geometry-emulation pipeline (Metal 4 object + mesh +
-    /// fragment), mirroring Apple's `IRRuntime4Draw[Indexed]PrimitivesGeometryEmulation`.
+    /// Encode a geometry draw through the linked object and mesh functions.
     fn draw_geometry_emulated(
         &mut self,
         indexed: Option<(u16, u64)>,
@@ -1505,67 +1573,16 @@ impl CommandList {
         }
         let p = self.gfx.pso.clone().ok_or("geometry draw without a graphics PSO")?;
         let emu = p.gs_emu.as_ref().ok_or("not a geometry-emulation PSO")?;
-        let ir_prim = crate::topology::ir_primitive_type(self.gfx.topology)
-            .ok_or_else(|| format!("unsupported geometry-shader topology {}", self.gfx.topology))?;
-        let prim_verts: u32 = match ir_prim {
-            0 => 1,     // Point
-            1 | 2 => 2, // Line, LineStrip
-            3 | 4 => 3, // Triangle, TriangleStrip
-            5 | 7 => 4, // LineWithAdj, LineStripWithAdj
-            6 => 6,     // TriangleWithAdj
-            _ => return Err(format!("invalid IRRuntimePrimitiveType {ir_prim}")),
-        };
-        let overlap: u32 = match ir_prim {
-            2 => 1, // LineStrip
-            4 => 2, // TriangleStrip
-            7 => 3, // LineStripWithAdj
-            _ => 0,
-        };
-        if count <= overlap {
-            return Ok(());
-        }
-
-        const TOTAL_PAYLOAD_BYTES: u32 = 16384;
-        const PAYLOAD_METADATA_BYTES: u32 = 32;
-        const MAX_THREADS_PER_TG: u32 = 256;
-        let payload_vtx_bytes = TOTAL_PAYLOAD_BYTES - PAYLOAD_METADATA_BYTES;
-        let vtx_bytes = emu.vertex_output_size_in_bytes.max(16);
-        let max_vtx_by_payload = ((payload_vtx_bytes / vtx_bytes) / prim_verts) * prim_verts;
-        let max_input_prims = emu.max_input_primitives_per_mesh_threadgroup.max(1);
-        let max_prim_by_amp =
-            crate::mesh::MAX_MESH_GRID_THREADGROUPS.saturating_mul(max_input_prims);
-        let max_prims_per_obj_tg = (max_vtx_by_payload / prim_verts)
-            .min(max_prim_by_amp)
-            .min(MAX_THREADS_PER_TG / prim_verts)
-            .max(1);
-        let obj_tg_vtx_stride = max_prims_per_obj_tg * prim_verts;
-        let obj_tg_count_x = (count - overlap).div_ceil(obj_tg_vtx_stride);
+        let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
+        let (obj_tg_count_x, obj_tg_size, mesh_tg_size) =
+            (grid.groups, grid.object_threads, grid.mesh_threads);
         if obj_tg_count_x == 0 {
             return Ok(());
         }
-        let obj_tg_size = obj_tg_vtx_stride + overlap;
-        let mesh_tg_size = max_input_prims;
-
-        let (index_type, index_buffer) = match indexed {
-            Some((ir_idx, ib_va)) => (ir_idx, ib_va),
-            None => (NON_INDEXED_DRAW, 0),
-        };
-        let draw_info = dxil_metal::runtime::RuntimeDrawInfo {
-            index_type,
-            primitive_topology: ir_prim,
-            threads_per_patch: prim_verts as u8,
-            max_input_primitives_per_mesh_threadgroup: max_input_prims as u16,
-            object_threadgroup_vertex_stride: obj_tg_vtx_stride as u16,
-            mesh_threadgroup_primitive_stride: max_input_prims as u16,
-            gs_instance_count: instances.min(u16::MAX as u32) as u16,
-            patches_per_object_threadgroup: max_prims_per_obj_tg as u16,
-            input_control_points_per_patch: prim_verts as u16,
-            index_buffer,
-        };
 
         self.pt_split();
         let ring = self.ring.clone().ok_or("command list is not open")?;
-        let (root, params_va, info_va, vbs_va) = {
+        let (root, params_va, (info_va, prepare_va), vbs_va) = {
             let mut r = ring.lock().unwrap();
             let root = if self.gfx_root.rs.is_some() {
                 if self.gfx_root.is_dirty() {
@@ -1577,15 +1594,21 @@ impl CommandList {
                 0
             };
             let pa = r.upload(draw_params, 16)?;
-            let ia = r.upload(&draw_info.to_bytes(), 16)?;
-            let mut vb_bytes = [0u8; 31 * 16];
+            let ia = grid.upload(&mut r)?;
+            let mut vb_bytes = [0u8; 31 * 16 + 32 * 16];
             for s in 0..31usize {
                 let (addr, size, stride) =
                     if s < self.gfx.vbs.len() { self.gfx.vbs[s] } else { (0, 0, 0) };
                 let rv = dxil_metal::runtime::RuntimeVertexBuffer { addr, length: size, stride };
                 vb_bytes[s * 16..(s + 1) * 16].copy_from_slice(&rv.to_bytes());
             }
-            let va = r.upload(&vb_bytes, 16)?;
+            let bytes = if let Some(fetch) = &emu.native_fetch {
+                vb_bytes[31 * 16..].copy_from_slice(fetch.bytes());
+                &vb_bytes[..]
+            } else {
+                &vb_bytes[..31 * 16]
+            };
+            let va = r.upload(bytes, 16)?;
             (root, pa, ia, va)
         };
 
@@ -1627,8 +1650,25 @@ impl CommandList {
         }
         self.bind_table(root);
         self.set_table_addr(params_va, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
-        self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
+        if let Some(prepare) = prepare_va {
+            // The same object entry builds a restart map and spawns no mesh
+            // groups in this pass. Keep the map private to this draw and
+            // order its writes before the rasterizing groups read it.
+            self.set_table_addr(prepare, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
+            let one = MTLSize { width: 1, height: 1, depth: 1 };
+            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                one,
+                MTLSize { width: dxil_metal::native_dxil::geometry::ASSEMBLY_THREADS, ..one },
+                one,
+            );
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Object,
+                MTLStages::Object,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+        self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
 
         let mut ran = MTLStages::Object | MTLStages::Mesh;
@@ -1819,7 +1859,7 @@ impl CommandList {
         if vertices == 0 || instances == 0 {
             return Ok(());
         }
-        self.validate_native_draw(false)?;
+        self.validate_native_draw(false, false)?;
         let args = dxil_metal::runtime::RuntimeDrawParams {
             draw: dxil_metal::runtime::RuntimeDrawArgument {
                 vertex_count_per_instance: vertices,
@@ -1834,7 +1874,14 @@ impl CommandList {
             return Ok(());
         }
         if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.is_some()) {
-            self.draw_geometry_emulated(None, vertices, instances, &args.to_bytes())?;
+            // The non-indexed arguments occupy four words of the five-word union.
+            let mut params = [0u8; 20];
+            for (dst, word) in params.chunks_exact_mut(4)
+                .zip([vertices, instances, first_vertex, first_instance])
+            {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            self.draw_geometry_emulated(None, vertices, instances, &params)?;
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
@@ -1902,7 +1949,7 @@ impl CommandList {
         if indices == 0 || instances == 0 {
             return Ok(());
         }
-        self.validate_native_draw(false)?;
+        self.validate_native_draw(true, false)?;
         let (addr, size, fmt) = self.gfx.ib.ok_or("indexed draw without an index buffer")?;
         let f = crate::topology::index_format(fmt)
             .ok_or_else(|| format!("index format {fmt}"))?;

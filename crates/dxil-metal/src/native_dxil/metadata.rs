@@ -271,6 +271,7 @@ impl<'a> Metadata<'a> {
         ir.entry = self.string(name)?;
         if self.value(f)? != function
             || ir.entry.is_empty()
+            || ir.entry.contains('\0')
             || !matches!(&ir.value(function)?.data, Data::Function(n) if *n==ir.entry)
         {
             return Err(invalid("entry does not name the defined function"));
@@ -306,6 +307,9 @@ impl<'a> Metadata<'a> {
             }
             self.numthreads(ir, &mut props)?;
         } else {
+            if profile.kind == dxbc::ProgramKind::Geometry {
+                ir.geometry = Some(super::geometry::State::parse(self, ir, props.remove(&1))?);
+            }
             ir.graphics = Some(super::graphics::Interface::parse(
                 self,
                 ir,
@@ -346,6 +350,10 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         return Err(invalid("bad SFI0"));
     }
     let (stage, features) = match &ir.graphics {
+        Some(g) if ir.geometry.is_some() => {
+            g.check_container(c)?;
+            (2, 0)
+        }
         Some(g) => g.check_container(c)?,
         None => (5, 0),
     };
@@ -374,6 +382,9 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     let size = word(0)?;
     if size < 24 || size as usize + 4 > p.len() {
         return Err(invalid("bad PSV0 runtime size"));
+    }
+    if let Some(gs) = &ir.geometry {
+        gs.check_psv(p, size)?;
     }
     if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));

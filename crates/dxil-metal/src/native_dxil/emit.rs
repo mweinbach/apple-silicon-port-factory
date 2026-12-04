@@ -58,7 +58,10 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s, "kernel void {entry}(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    writeln!(s, "kernel void pf_compute_impl(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
         crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::compute_parameters(ir), wave::parameters(ir)).unwrap();
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
@@ -259,6 +262,12 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx {
+            opcode: op @ (4 | 5 | 97..=100 | 108),
+            ..
+        } if ir.geometry.is_some() => {
+            return super::geometry::instruction(s, ir, i, op);
+        }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);

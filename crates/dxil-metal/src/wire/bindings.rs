@@ -14,6 +14,7 @@ use crate::{
 const DXIL_V1: u8 = 1;
 const DXBC_V1: u8 = 2;
 const DXIL_V2: u8 = 3;
+const SM13_V1: u8 = 13;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -65,6 +66,10 @@ fn decode_location(tag: u8, offset: u32, index: u32) -> Result<L, Error> {
 
 pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
     match bindings {
+        NativeBindings::Sm13(meta) => {
+            w.u8(SM13_V1);
+            crate::native_sm13::encode_metadata(w, meta);
+        }
         NativeBindings::Dxil(entries) => {
             w.u8(DXIL_V2).u64(entries.len() as u64);
             for e in entries {
@@ -251,6 +256,11 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
 
 pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<NativeBindings, Error> {
     let tag = r.u8()?;
+    if tag == SM13_V1 && producer == ShaderProducer::NativeSm13 {
+        return Ok(NativeBindings::Sm13(Box::new(
+            crate::native_sm13::decode_metadata(r)?,
+        )));
+    }
     let n = usize::try_from(r.u64()?).map_err(|_| bad("binding count"))?;
     let size = match (tag, producer) {
         (DXIL_V1, ShaderProducer::NativeDxil) => 27,

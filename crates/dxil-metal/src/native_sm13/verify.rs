@@ -233,6 +233,46 @@ fn prune_static_flow(p: &mut Program, removed: &mut Vec<usize>) {
     });
 }
 
+// FXC copies constants to temporaries to meet register read-port limits.
+// Within a basic block, redirect uses of an unchanged copy to its immutable
+// source. Preserve consumer modifiers and swizzles. The liveness pass below
+// removes the MOV only if every remaining use was covered by the copied lanes.
+fn propagate_copies(p: &mut Program) {
+    if p.version.major == 1 {
+        return; // mutable tN, co-issue and legacy range rules
+    }
+    let mut copies = [None; 32]; // SM2/3 temporary register file
+    for i in 0..p.code.len() {
+        if p.code[i].op.flow() {
+            copies.fill(None);
+            continue;
+        }
+        let reads = p.code[i].reads(p);
+        let ins = &mut p.code[i];
+        for s in &mut ins.src {
+            let Temp(n) = s.reg else { continue };
+            if let Some((reg, mask)) = copies[n as usize] {
+                if reads.iter().all(|&(r, m)| r != s.reg || m & mask == m) {
+                    s.reg = reg;
+                }
+            }
+        }
+        if let Some(d) = ins.dst {
+            if let Temp(n) = d.reg {
+                let copy = ins.op == Op::Mov && !d.saturate && d.shift == 0;
+                copies[n as usize] = ins.src.first().and_then(|s| {
+                    (copy
+                        && matches!(s.reg, Float(_) | Input(_) | Texture(_))
+                        && s.swizzle == 0xe4
+                        && s.modifier == 0
+                        && s.relative.is_none())
+                    .then_some((s.reg, d.mask))
+                });
+            }
+        }
+    }
+}
+
 // FXC frequently ends a pixel shader with "op rN, ...; mov oC0, rN".
 // Forward only the final whole-register store. The temporary has no later
 // users, the producer still reads its old sources, and no math is reordered.
@@ -269,6 +309,7 @@ fn forward_final_store(p: &mut Program, removed: &mut Vec<usize>) {
 fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
     let mut removed = Vec::new();
     prune_static_flow(p, &mut removed);
+    propagate_copies(p);
 
     // Walk each arm backwards from the same join. At the condition take
     // the union, including the bypass path of an IF without ELSE.
@@ -375,11 +416,7 @@ pub(super) fn analyze(p: &mut Program, optimize: bool) -> Result<Translation> {
     }
     Ok(Translation {
         version: p.version,
-        entry_point: if p.version.vertex() {
-            "sm13_vertex"
-        } else {
-            "sm13_pixel"
-        },
+        entry_point: p.version.entry_point(),
         msl: String::new(),
         inputs,
         outputs: outputs.into_iter().map(|(r, m)| p.io(r, m)).collect(),
