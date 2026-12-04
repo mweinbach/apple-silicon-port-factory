@@ -51,6 +51,7 @@ pub(super) enum View {
         ty: Texture,
         dxgi: u32,
         depth: bool,
+        whole_packed_uav: bool,
         mips: (u32, u32),
         slices: (u32, u32),
         atomic: Option<Box<AtomicView>>,
@@ -259,6 +260,20 @@ pub(in crate::metal) fn note_texture(
             ty,
             dxgi,
             depth,
+            // The extra read/write evidence covers only a whole, ordinary
+            // 2D RG11B10 allocation. A reinterpreted or partial view needs
+            // separate evidence even if its final pixel format matches.
+            whole_packed_uav: writable
+                && dxgi == 26
+                && r.desc.Format == dxgi
+                && r.desc.Dimension == crate::types::dim::TEXTURE2D
+                && r.desc.array_size() == 1
+                && mips == (0, 1)
+                && slices == (0, 1)
+                && t.textureType() == Texture::Type2D
+                && t.pixelFormat() == MTLPixelFormat::RG11B10Float
+                && t.mipmapLevelCount() == 1
+                && t.usage().contains(Usage::ShaderRead),
             mips,
             slices,
             atomic,

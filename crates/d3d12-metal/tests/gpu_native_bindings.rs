@@ -35,6 +35,8 @@ mod capture;
 mod comparison;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
+#[path = "gpu_native_bindings/packed.rs"]
+mod packed;
 #[path = "gpu_native_bindings/texture1d.rs"]
 mod texture1d;
 // The shared fixture also has helpers gated by the sibling crate metal feature.
@@ -56,6 +58,7 @@ fn native_descriptor_submission() {
         sampled(&q, false);
         dxbc(&q);
         graphics::draw(&q);
+        packed::run(&q, true);
         batches::run(&q);
         arrays::tables(&q);
         arrays::direct(&q);

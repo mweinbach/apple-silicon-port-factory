@@ -11,7 +11,7 @@ use crate::{
     rt::accel,
 };
 use dxil_metal::{
-    native_dxil::{ResourceAccess, ResourceKind as Kind},
+    native_dxil::ResourceKind as Kind,
     runtime::DescriptorTableEntry as Slot,
     DescriptorRangeType as Class,
 };
@@ -161,10 +161,11 @@ impl Check {
                     );
                 }
                 format(
-                    a,
+                    self,
                     component,
                     *dxgi,
                     self.needs_read_write && slot.texture_view_id != 0 && !words,
+                    false,
                 )?;
                 *bytes
             }
@@ -174,6 +175,7 @@ impl Check {
                     ty,
                     dxgi,
                     depth,
+                    whole_packed_uav,
                     mips,
                     slices,
                     atomic,
@@ -210,10 +212,11 @@ impl Check {
                 aliases.texture(owner, *mips, *slices, mode);
 
                 return format(
-                    a,
+                    self,
                     kind.texture_component().unwrap(),
                     *dxgi,
                     self.needs_read_write,
+                    *whole_packed_uav,
                 );
             }
             _ => return Err(format!("incompatible live view {view:?}")),
@@ -247,7 +250,14 @@ fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Res
     Ok(())
 }
 
-fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(), String> {
+fn format(
+    check: &Check,
+    component: u32,
+    dxgi: u32,
+    rw: bool,
+    whole_packed_uav: bool,
+) -> Result<(), String> {
+    let a = &check.access;
     let info = format::info(dxgi);
     let compatible = match component {
         4 => info.num == Num::Sint,
@@ -264,12 +274,17 @@ fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(),
         ));
     }
     let (support, extra) = format::support(dxgi);
+    let mut can_load = extra & format::support2::UAV_TYPED_LOAD != 0;
     if rw {
         static TIER: std::sync::OnceLock<Tier> = std::sync::OnceLock::new();
         let tier = *TIER.get_or_init(|| {
             crate::metal::device().map_or(Tier::TierNone, |d| d.dev.readWriteTextureSupport())
         });
-        if extra & format::support2::UAV_TYPED_LOAD == 0
+        if dxgi == 26 && matches!(a.kind, Kind::Texture2d { .. }) {
+            super::packed::admit(check, whole_packed_uav, tier)?;
+            can_load = true;
+        }
+        if !can_load
             || !(tier == Tier::Tier2 || tier == Tier::Tier1 && matches!(dxgi, 41..=43))
         {
             return Err(format!(
@@ -280,7 +295,7 @@ fn format(a: &ResourceAccess, component: u32, dxgi: u32, rw: bool) -> Result<(),
     }
     if a.class == Class::Uav
         && (support & format::support1::TYPED_UNORDERED_ACCESS_VIEW == 0
-            || a.texel_load && extra & format::support2::UAV_TYPED_LOAD == 0
+            || a.texel_load && !can_load
             || a.write && extra & format::support2::UAV_TYPED_STORE == 0)
     {
         return Err(format!("unsupported typed UAV access to {}", info.name));
