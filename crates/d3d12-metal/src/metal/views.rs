@@ -223,7 +223,7 @@ pub fn cbv_entry(va: u64, size: u32) -> Entry {
 /// D3D12 `Shader4ComponentMapping` → packed Metal swizzle, also folding the
 /// stencil-in-G convention of `X24_TYPELESS_G8_UINT`/`X32_TYPELESS_G8X24_UINT`
 /// (Metal stencil views return stencil in R).
-fn swizzle(mapping: u32, dxgi: u32) -> u32 {
+pub(super) fn swizzle(mapping: u32, dxgi: u32) -> u32 {
     let stencil_in_g = matches!(dxgi, 47 | 22);
     let bgrx = matches!(dxgi, 88 | 93); // B8G8R8X8: alpha reads as 1
     let mut out = 0u32;
@@ -232,7 +232,14 @@ fn swizzle(mapping: u32, dxgi: u32) -> u32 {
         let s = match m {
             0..=3 => {
                 let ch = if stencil_in_g {
-                    if m == 1 { 0 } else { 4 } // G → stencil (Metal R), others 0
+                    // X32_TYPELESS_G8X24_UINT has an absent UINT alpha.
+                    // Apply D3D's default one before the caller's mapping.
+                    // Leave the separately emulated D24 family unchanged.
+                    match m {
+                        1 => 0, // G → stencil (Metal R)
+                        3 if dxgi == 22 => 5,
+                        _ => 4,
+                    }
                 } else if bgrx && m == 3 {
                     5
                 } else {
@@ -737,6 +744,9 @@ mod tests {
         assert_eq!(swizzle(DEFAULT_MAPPING, 88), 0x0104_0302);
         // Stencil SRV (X24_TYPELESS_G8_UINT) reads stencil from G.
         assert_eq!(swizzle(DEFAULT_MAPPING, 47), 0x0000_0200);
+        assert_eq!(swizzle(DEFAULT_MAPPING, 22), 0x0100_0200);
+        // A, G, forced zero, forced one.
+        assert_eq!(swizzle(0x1000 | 3 | (1 << 3) | (4 << 6) | (5 << 9), 22), 0x0100_0201);
         // FORCE_VALUE_1 in all channels: 5 | 5<<3 | 5<<6 | 5<<9.
         assert_eq!(swizzle(0x0B6D, 28), 0x0101_0101);
     }

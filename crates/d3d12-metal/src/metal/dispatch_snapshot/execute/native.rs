@@ -141,6 +141,8 @@ pub(super) fn samplers(
 }
 
 pub(super) fn recreate(
+    snapshot: &Snapshot,
+    rs: &RootSignature,
     slot: Slot,
     desc: &Descriptor,
     images: &[Image],
@@ -190,6 +192,31 @@ pub(super) fn recreate(
         views::uav_entry_with_counter(r, Some((counter, 0)), bytes.as_ref())?
     } else if uav {
         views::uav_entry(r, bytes.as_ref())?
+    } else if matches!((desc, origin),
+        (Descriptor::Texture { view, .. }, ViewDesc::Explicit([22, _, 0x1688, ..]))
+            if view.format == MTLPixelFormat::X32_Stencil8.0 && view.swizzle == 0x0000_0200
+    ) {
+        // Earlier identity X32 views returned (0, stencil, 0, 0).
+        // Keep the recorded Metal swizzle exactly. A private force-zero W
+        // descriptor is equivalent only if the original DXIL cannot read W.
+        let mask = dxil_metal::native_dxil::compute_texture_load_components(
+            &snapshot.dxil,
+            rs,
+            slot.space,
+            slot.register,
+        )
+        .map_err(|e| format!("cannot verify legacy stencil component use: {e}"))?;
+        if mask & 8 != 0 {
+            return Err("legacy stencil view has zero alpha but the shader reads W. Recapture this dispatch".into());
+        }
+        let mut legacy = bytes.ok_or("missing legacy stencil SRV")?;
+        const RGB_ZERO_ALPHA: u32 = 0x1000 | (4 << 9) | (2 << 6) | (1 << 3);
+        legacy[8..12].copy_from_slice(&RGB_ZERO_ALPHA.to_le_bytes());
+        eprintln!(
+            "dispatch replay preserving legacy stencil zero alpha for t{} space {} (verified component mask {mask:#x})",
+            slot.register, slot.space,
+        );
+        views::srv_entry(r, Some(&legacy))?
     } else {
         views::srv_entry(r, bytes.as_ref())?
     };

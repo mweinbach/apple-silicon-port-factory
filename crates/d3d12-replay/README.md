@@ -229,9 +229,9 @@ For D32S8, all four-byte depth values come first in subresource order,
 followed by the one-byte stencil values in the same order. The unused X24
 bits and transfer padding have no logical value. Both planes are restored
 and compared even if only one is read. Depth views must be identity SRVs.
-Reference and linear replay also support stencil SRVs of D32S8. Checked
-native depth sampling requires a D32 comparison view and the matching
-comparison sampler. It declines combined depth/stencil storage.
+Reference and linear replay also support stencil SRVs of D32S8.
+Checked native replay supports D32 comparison sampling and the specific
+combined depth/stencil views described below.
 The contract preserves the actual Metal view format, ranges, swizzle,
 descriptor metadata, and dynamic or static sampler state. If Metal interns
 samplers and no CPU write was recorded, all matching descriptions must
@@ -281,7 +281,7 @@ unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"
 export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
-for case in table static views views-offset arrays volume words planes compare; do
+for case in table static views views-offset arrays volume words planes compare stencil; do
   f="$CARGO_TARGET_DIR/dispatch/$case.pfd"
   cargo run -p d3d12-replay --example capture_dispatch --target aarch64-apple-darwin -- "$f" "$case" || exit 1
   "$replay" --dispatch "$f" --linear-msc || exit 1
@@ -378,3 +378,48 @@ dynamic comparison sampler. Native replay must reproduce the same result.
 
 The small HLSL sources next to the DXIL fixtures include DXC rebuild commands.
 The harness signs those containers in memory before creating pipelines.
+
+## D32S8 in native compute
+
+The checked queue accepts single-sample `R32G8X24_TYPELESS` depth/stencil
+storage with explicit 2D or 2D array SRVs and zero minimum LOD. It verifies
+the parent allocation, format, slice and mip range, component mapping and
+the Metal view actually copied into the final descriptor slot. Both planes
+share one resource for alias checks. The [Direct3D plane assignments](https://microsoft.github.io/DirectX-Specs/d3d/PlanarDepthStencilDDISpec.html)
+determine which view is legal.
+
+| Plane | D3D SRV | Checked native DXIL use |
+| --- | --- | --- |
+| 0 | `R32_FLOAT_X8X24_TYPELESS` | Identity comparison depth view. The same binding can also load scalar depth. The ordinary float texture binding used by `planes` is rejected. |
+| 1 | `X32_TYPELESS_G8X24_UINT` | Unsigned integer loads from a Metal `X32_Stencil8` view. |
+
+Metal exposes stencil in red. D3D supplies it in green. With the default
+mapping, the four integer components are `(0, stencil, 0, 1)`. Explicit
+mappings can reorder them and select constants. The missing alpha follows
+[Direct3D section 19.1.3.3](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
+This correction applies to DXGI 22. D24 emulation remains outside this check.
+
+Older recordings can have an identity D3D mapping and a Metal view that
+returns zero alpha. Reference and linear runs always use the recorded
+view. For that exact historical pattern, native replay checks the original
+compute DXIL with `dxil_metal::native_dxil::compute_texture_load_components`.
+If W can be observed, or the check cannot establish which channels are
+used, recapture. Otherwise replay reports the verified mask and requests
+an explicit zero W in its private heap. The resulting Metal descriptor
+must agree with the recorded view byte for byte after relocation. This
+analysis also runs on cache hits and requires no external compiler.
+
+The `stencil` fixture checks depth loads, comparison sampling, identity
+and remapped stencil, missing channels and an out-of-range load. The test
+changes eight stencil bytes, verifies that the old answer fails and checks
+all images against new CPU values. It also runs the live native command,
+tests historical views with and without a W read, and rejects mismatched
+plane, swizzle and signedness. To enable GPU shader diagnostics as well
+as API validation, run the serial test with the following environment.
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+cargo test -p d3d12-replay --test gpu_dispatch --target aarch64-apple-darwin -- \
+  --include-ignored --test-threads=1 --nocapture
+```

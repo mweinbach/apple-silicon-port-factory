@@ -200,8 +200,8 @@ pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(),
     if case == "words" {
         return atomic_words::record();
     }
-    if matches!(case, "planes" | "compare") {
-        return depth::record(case == "compare");
+    if let Some(case) = depth::Case::named(case) {
+        return depth::record(case);
     }
     if matches!(case, "arrays" | "late-array" | "late-origin") {
         return arrays::record(case);

@@ -2,6 +2,8 @@
 //! processes. This also isolates the runtime's one-shot configuration.
 #![cfg(target_os = "macos")]
 
+#[path = "gpu_dispatch/stencil.rs"]
+mod stencil;
 mod support;
 
 use d3d12_replay::dispatch::*;
@@ -509,17 +511,16 @@ fn verify(case: &str, file: &Path) {
     let views = matches!(case, "views" | "views-offset");
     let stat = case == "static";
     assert_eq!(s.identity.dispatch_index, if case == "views" { 0 } else { 1 });
-    if matches!(case, "planes" | "compare") {
-        let compare = case == "compare";
-        assert_eq!(s.dxil, support::depth::shader(compare));
-        assert_eq!(s.root_signature, support::depth::root(compare).to_rts0());
+    if let Some(depth_case) = support::depth::Case::named(case) {
+        assert_eq!(s.dxil, support::depth::shader(depth_case));
+        assert_eq!(s.root_signature, support::depth::root(depth_case).to_rts0());
         assert_eq!(s.resources.len(), 2);
         let depth = s.resources.iter().find(|r| !r.desc.is_buffer()).unwrap();
         let output = s.resources.iter().find(|r| r.desc.is_buffer()).unwrap();
-        assert_eq!(depth.before, support::depth::data(compare).1);
+        assert_eq!(depth.before, support::depth::data(depth_case).1);
         assert_eq!(depth.after, depth.before);
-        assert_eq!(output.before, [0x53; 96]);
-        assert_eq!(output.after, support::depth::expected(compare));
+        assert_eq!(output.before, vec![0x53; output.after.len()]);
+        assert_eq!(output.after, support::depth::expected(depth_case));
     } else if case == "volume" {
         assert_eq!(s.resources.len(), 3);
         let bc = &s.resources[0];
@@ -571,18 +572,19 @@ fn verify(case: &str, file: &Path) {
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
     if case == "planes" {
-        // The combined storage is reproducible on MSC. Native admission
-        // still has to prove a supported view for both aspects.
+        // An ordinary float texture binding cannot read the depth aspect.
         let native = r.compile_native().unwrap();
         let err = r.run_native(&native).unwrap_err();
-        assert!(err.contains("native descriptor admission") && err.contains("format"), "{err}");
+        assert!(err.contains("native descriptor admission") && err.contains("depth comparison"), "{err}");
     }
-    if views || matches!(case, "volume" | "arrays" | "words" | "compare") {
+    if views || matches!(case, "volume" | "arrays" | "words" | "compare" | "stencil") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");
         if views {
             support::counter::check_view_aliases(&s, &native, case == "views-offset");
+        } else if case == "stencil" {
+            stencil::verify(&s, &native);
         } else if case == "words" {
             check_atomic_words(&s, &native);
         } else if case == "arrays" {
@@ -641,7 +643,7 @@ fn verify(case: &str, file: &Path) {
         assert_eq!(slices, [(1, 1), (2, 1)]);
     } else if views {
         check_views(&s, if case == "views-offset" { 1 } else { TYPED_FIRST })
-    } else if !matches!(case, "volume" | "words" | "planes" | "compare") {
+    } else if !matches!(case, "volume" | "words" | "planes" | "compare" | "stencil") {
         check_samplers(dir, file, &s, stat)
     }
 }
@@ -655,6 +657,7 @@ fn dispatch_round_trip() {
         match action {
             "verify" => verify(case, &file),
             "record" => record(case, &file),
+            "live" => support::record(case).unwrap(),
             _ => panic!("unknown child action"),
         }
         return;
@@ -679,6 +682,7 @@ fn dispatch_round_trip() {
         "words",
         "planes",
         "compare",
+        "stencil",
         "mutate",
         "late-array",
         "late-origin",
@@ -717,10 +721,25 @@ fn dispatch_round_trip() {
                 | "words"
                 | "planes"
                 | "compare"
+                | "stencil"
         ) {
             cmd.env_remove("PORT_D3D12_DISPATCH_CAPTURE")
                 .env("D3D12_REPLAY_TEST_CASE", format!("verify/{case}"));
             eprintln!("{case} replay\n{}", checked(&mut cmd));
+            if case == "stencil" {
+                cmd.env("D3D12_REPLAY_TEST_CASE", "live/stencil")
+                    .env("PORT_SHADER_COMPILER", "native")
+                    .env("METAL_IRCONVERTER_DYLIB", dir.join("absent.dylib"));
+                eprintln!("live native stencil\n{}", checked(&mut cmd));
+                let cached = checked(
+                    cli(&dir, &file)
+                        .arg("--native")
+                        .env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"))
+                        .env("PATH", dir.join("empty-home")),
+                );
+                assert!(cached.contains("producer=native-dxil"), "{cached}");
+                assert_eq!(cached.matches("MATCH\n").count(), 2, "{cached}");
+            }
         }
     }
     fs::remove_dir_all(&dir).unwrap();
