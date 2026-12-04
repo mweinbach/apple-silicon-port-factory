@@ -212,6 +212,13 @@ impl DirectCompiler {
         self.policy
     }
 
+    pub(crate) fn compile_linked_msl(&self, source: &str) -> Result<Vec<u8>, Error> {
+        let (_, tools) = self.native.as_ref().ok_or_else(|| {
+            Error::Unsupported("linked MSL requires a native Metal toolchain".into())
+        })?;
+        tools.compile(source)
+    }
+
     pub(crate) fn compile(
         &self,
         req: &CompileRequest<'_>,

@@ -99,7 +99,7 @@ fn native_refusal() {
     let desc = procedural_state("Accept");
     let options = CompileOptions { ray_tracing: Some(desc.ray_tracing_config()), ..Default::default() };
     let want = |s: String| assert!(s.contains("native") && s.contains("DXR"), "{s}");
-    want(state_error(desc));
+    // Whole-state native translation is allowed. Direct MSC calls stay forbidden.
     want(dxil_metal::compiler::synthesize_indirect_ray_dispatch(&options).unwrap_err().to_string());
     want(dxil_metal::compiler::synthesize_indirect_intersection(&options).unwrap_err().to_string());
     want(
@@ -209,12 +209,11 @@ fn phase(root: &Path, phase: &str) {
             assert!(err.contains("producer mismatch") || err.contains("missing or invalid"), "{err}");
             assert_no_converter();
         }
-        "native" | "native-cache" => {
+        "native-cache" => {
             native_refusal();
-            let err = pso::prewarm_into_cache(pso_cache().unwrap(), &dirs, 1).unwrap_err();
-            assert!(err.contains("native") && err.contains("DXR"), "{err}");
-            let err = pso::verify_cache_hits_in_dir(&destination, &dirs, 1).unwrap_err();
-            assert!(err.contains("native") && err.contains("DXR"), "{err}");
+            // A reference-only bundle must fail closed when native is requested.
+            let err = state_error(procedural_state("Accept"));
+            assert!(err.contains("namespace") || err.contains("missing or invalid"), "{err}");
             assert_no_converter();
         }
         "damaged" => {
@@ -293,7 +292,7 @@ fn portable_state_roundtrip() {
     let root = env::temp_dir().join(format!("pf-dxr-{}-{nonce}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let mut phases =
-        vec!["capture", "rebuild", "cold", "warm", "thread", "stale", "native", "native-cache", "damaged"];
+        vec!["capture", "rebuild", "cold", "warm", "thread", "stale", "native-cache", "damaged"];
     if Command::new("xcrun")
         .args(["--sdk", "macosx", "--find", "metal"])
         .output()
@@ -363,11 +362,6 @@ fn portable_state_roundtrip() {
                 }
                 if phase == "native-cache" {
                     cmd.env("PORT_SHADER_COMPILER", "native");
-                }
-                if phase == "native" {
-                    // Even on a conversion host a warm reference result must
-                    // be rejected before opening the converter.
-                    cmd.env("PORT_SHADER_COMPILER", "native").env("PORT_SHADER_BACKEND", "inprocess");
                 }
             }
         }

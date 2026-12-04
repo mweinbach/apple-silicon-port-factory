@@ -1329,7 +1329,6 @@ fn inspect_manifest_coverage(
     jobs: usize,
 ) -> Result<SelectiveRepairPlan, String> {
     let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
-    check_ray_policy(&manifests)?;
     let total_items = items.len();
     if items.is_empty() || cache.indexed_key_count() == 0 {
         return Ok(SelectiveRepairPlan {
@@ -1793,19 +1792,6 @@ fn load_and_dedup_manifests_strict(
     Ok(dedup_loaded_manifests(manifests))
 }
 
-// Opening a general shader pipeline can load the converter or start a worker.
-// Reject an unsupported ray link before doing either, including on warm hits.
-fn check_ray_policy(manifests: &[PsoManifest]) -> Result<(), String> {
-    if let Err(e) = dxil_metal::ray::require_reference() {
-        if manifests.iter().flat_map(|m| &m.entries)
-            .any(|entry| matches!(entry.recipe, PsoRecipe::Raytracing { .. }))
-        {
-            return Err(e.to_string());
-        }
-    }
-    Ok(())
-}
-
 fn dedup_loaded_manifests(
     manifests: Vec<PsoManifest>,
 ) -> (Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>) {
@@ -1844,7 +1830,6 @@ fn execute_prewarm_plan(
     jobs: usize,
     on_progress: impl Fn(PrewarmProgress) + Send + Sync,
 ) -> Result<PrewarmReport, String> {
-    check_ray_policy(&plan.manifests)?;
     let t0 = Instant::now();
     let mut report = PrewarmReport {
         device_identity: cache.device_identity_str().to_string(),
@@ -2110,7 +2095,6 @@ pub fn verify_cache_hits_in_dir_with_shaders(
         load_and_dedup_manifests_strict(manifest_dirs)?
     };
     report.pso_total = items.len();
-    check_ray_policy(&manifests)?;
 
     let mut shader_manifests = Vec::with_capacity(shader_manifest_dirs.len());
     for d in shader_manifest_dirs {
@@ -2425,12 +2409,6 @@ fn prewarm_for_current_device_dirs_with_progress(
         return Ok(report);
     }
     let (pso_dirs, run_shader_dirs) = (all_pso_dirs, shader_dirs);
-    if dxil_metal::ray::require_reference().is_err() {
-        // Cold prewarm normally opens the compiler for standalone shaders
-        // before it loads the PSO manifests.
-        check_ray_policy(&load_and_dedup_manifests(&pso_dirs).0)?;
-    }
-
     log::info!(
         target: "d3d",
         "shader/PSO prewarm starting for {} (cold_device={}, shader_manifests={}, pso_manifests={}, threads={})",
@@ -2615,10 +2593,6 @@ pub fn hydrate_warm_cache_background() {
             let t0 = Instant::now();
             let (manifests, items) = load_and_dedup_manifests(&pso_dirs);
             if items.is_empty() {
-                return;
-            }
-            if let Err(e) = check_ray_policy(&manifests) {
-                log::warn!(target: "d3d", "pso hydration: {e}");
                 return;
             }
             let Ok(shader_pipe) = ShaderPipeline::global() else {
