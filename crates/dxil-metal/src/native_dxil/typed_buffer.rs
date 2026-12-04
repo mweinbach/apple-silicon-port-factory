@@ -258,13 +258,18 @@ pub(super) fn emit(
     i: &Inst,
     op: u32,
     r: &ResourceAccess,
+    stage: &[ResourceAccess],
 ) -> Result<()> {
     let ResourceKind::TypedBuffer { component } = r.kind else {
         return Err(invalid("expected typed buffer"));
     };
     let t = Channels::from_dxil(component)?.msl();
     let vector = if t == "float" { "float4" } else { "uint4" };
-    let access = if r.write { "read_write" } else { "read" };
+    let access = if r.needs_texture_read_write(stage) {
+        "read_write"
+    } else {
+        "read"
+    };
     let slot = emit::table(r, &format!("pf_tb::Slot<{t}, access::{access}>"))?;
     let v = |n: usize| emit::value(ir, i.args[n]);
     match op {

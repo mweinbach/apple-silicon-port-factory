@@ -12,9 +12,13 @@ use std::ptr::NonNull;
 mod images;
 mod numeric;
 
+mod tessellation;
 mod atomics;
+mod descriptors;
 mod memory_cases;
 mod storage;
+mod subgroup_captures;
+mod unsigned64;
 mod waves;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
@@ -116,22 +120,26 @@ impl Gpu {
             ..*req
         })
         .unwrap();
+        Kernel {
+            reference: true,
+            ..self.metallib(&shader)
+        }
+    }
+
+    fn metallib(&self, shader: &crate::CompiledShader) -> Kernel {
         let dir = std::env::temp_dir().join(format!(
-            "native-dxil-reference-{}-{:032x}",
+            "native-dxil-library-{}-{:032x}",
             std::process::id(),
             shader.key
         ));
         std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("reference.metallib");
+        let file = dir.join("shader.metallib");
         std::fs::write(&file, &shader.metallib).unwrap();
         let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
         let lib = self.device.newLibraryWithURL_error(&url);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
-        Kernel {
-            reference: true,
-            ..self.pipeline(&lib.unwrap(), &shader.reflection)
-        }
+        self.pipeline(&lib.unwrap(), &shader.reflection)
     }
 
     fn kernels(&self, dxil: &[u8], rs: &RootSignature, reference: bool) -> Vec<Kernel> {
@@ -188,12 +196,27 @@ impl Gpu {
         textures: &[&Texture],
         groups: [u32; 3],
     ) {
+        self.dispatch_bound(k, root, (buffers, textures), groups, [None; 2], || {});
+    }
+
+    fn dispatch_bound(
+        &self,
+        k: &Kernel,
+        root: &[u8],
+        (buffers, textures): (&[&Buffer], &[&Texture]),
+        groups: [u32; 3],
+        heaps: [Option<&Buffer>; 2],
+        before_commit: impl FnOnce(),
+    ) {
         let d = &self.device;
         let root = self.buffer(root);
         let set = d
             .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
             .unwrap();
-        for b in std::iter::once(&root).chain(buffers.iter().copied()) {
+        for b in std::iter::once(&root)
+            .chain(buffers.iter().copied())
+            .chain(heaps.into_iter().flatten())
+        {
             set.addAllocation(Obj::from_ref(&**b));
         }
         for t in textures {
@@ -208,9 +231,14 @@ impl Gpu {
         let desc = MTL4ArgumentTableDescriptor::new();
         desc.setMaxBufferBindCount(3);
         let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
-        // Slot 2 is in range. The root and all indirect allocations stay
+        // Slots 0..=2 are in range. The root and all indirect allocations stay
         // resident and alive until the shared event signals completion.
         unsafe {
+            for (i, heap) in heaps.into_iter().enumerate() {
+                if let Some(heap) = heap {
+                    args.setAddress_atIndex(heap.gpuAddress(), i);
+                }
+            }
             args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
         }
         let enc = cb.computeCommandEncoder().unwrap();
@@ -219,6 +247,7 @@ impl Gpu {
         enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
         enc.endEncoding();
         cb.endCommandBuffer();
+        before_commit();
         let done = d.newSharedEvent().unwrap();
         let mut pointer = NonNull::from(&*cb);
         unsafe {
@@ -243,15 +272,24 @@ fn region(w: usize, h: usize) -> MTLRegion {
     }
 }
 
+fn row_words(t: &Texture) -> usize {
+    let channels = match t.pixelFormat() {
+        MTLPixelFormat::R32Sint | MTLPixelFormat::R32Uint => 1,
+        MTLPixelFormat::RGBA32Float | MTLPixelFormat::RGBA32Uint | MTLPixelFormat::RGBA32Sint => 4,
+        format => panic!("unexpected fixture format {format:?}"),
+    };
+    t.width() * channels
+}
+
 fn upload(texture: &Texture, data: &[u32]) {
-    assert_eq!(texture.width() * texture.height() * 4, data.len());
-    // All fixture textures are tightly packed RGBA32 in shared storage.
+    assert_eq!(row_words(texture) * texture.height(), data.len());
+    // Tightly packed 32-bit channels in shared storage.
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region(texture.width(), texture.height()),
             0,
             NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
-            texture.width() * 16,
+            row_words(texture) * 4,
         );
     }
 }
@@ -400,12 +438,12 @@ fn dispatch_against_reference() {
 }
 
 fn read_texture(t: &Texture) -> Vec<u32> {
-    let mut data = vec![0; t.width() * t.height() * 4];
-    // Shared RGBA32 storage, after the completion event.
+    let mut data = vec![0; row_words(t) * t.height()];
+    // Shared storage, after the completion event.
     unsafe {
         t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
             NonNull::new(data.as_mut_ptr().cast()).unwrap(),
-            t.width() * 16,
+            row_words(t) * 4,
             region(t.width(), t.height()),
             0,
         );
@@ -522,19 +560,10 @@ fn compile_manifest() {
     });
 }
 
-/// The caller supplies a trusted original kernel whose documented contract
-/// copies one color texel per XY invocation. No lookup by shader identity
-/// occurs in the compiler. Use the actual recipe root and original bytecode.
-fn captured_copy(reference: bool) {
+fn original_compute(hash: u128) -> (Vec<u8>, std::sync::Arc<RootSignature>) {
     use crate::pso_manifest::{PortablePsoManifest, PsoRecipe};
-    use std::collections::BTreeMap;
     let manifest = PortablePsoManifest::load(
         std::env::var_os("PORT_NATIVE_DXIL_MANIFEST").expect("portable recipe directory"),
-    )
-    .unwrap();
-    let hash = u128::from_str_radix(
-        &std::env::var("PORT_NATIVE_DXIL_COPY").expect("original copy shader blob hash"),
-        16,
     )
     .unwrap();
     let roots = manifest
@@ -555,6 +584,20 @@ fn captured_copy(reference: bool) {
     let bytes = manifest.read_blob(hash).unwrap();
     let blob = manifest.read_blob(*roots.first().unwrap()).unwrap();
     let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&blob).unwrap());
+    (bytes, rs)
+}
+
+/// The caller supplies a trusted original kernel whose documented contract
+/// copies one color texel per XY invocation. No lookup by shader identity
+/// occurs in the compiler. Use the actual recipe root and original bytecode.
+fn captured_copy(reference: bool) {
+    use std::collections::BTreeMap;
+    let hash = u128::from_str_radix(
+        &std::env::var("PORT_NATIVE_DXIL_COPY").expect("original copy shader blob hash"),
+        16,
+    )
+    .unwrap();
+    let (bytes, rs) = original_compute(hash);
     let opts = CompileOptions::default();
     let t = translate(&CompileRequest::new(&bytes, Some(&rs), &opts)).unwrap();
     let [src, dst] = t.access.as_slice() else {

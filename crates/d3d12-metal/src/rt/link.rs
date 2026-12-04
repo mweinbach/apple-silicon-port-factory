@@ -55,9 +55,67 @@ fn visible_stage(kind: ProgramKind) -> Result<ShaderStage, String> {
 }
 
 type Identifiers = HashMap<String, ShaderIdentifier>;
-type LinkedPipeline = (Retained<MtlComputePipeline>, Vec<Retained<MtlLibrary>>);
+pub(super) type LinkedPipeline = (Retained<MtlComputePipeline>, Vec<Retained<MtlLibrary>>);
 
-pub(crate) struct Link {
+pub(crate) enum Link {
+    Native(super::native::Link),
+    Reference(ReferenceLink),
+}
+
+impl Link {
+    pub fn resolve(desc: &StateObjectDesc, recipe_key: u128) -> Result<Self, String> {
+        // Thread-local cache-only callers can be the first user of the shader
+        // pipeline. Do not start a worker or open MSC merely to look up a key.
+        let offline;
+        let pipe =
+            if dxil_metal::cache::is_cache_only_mode() && ShaderPipeline::stats_if_initialized().is_none() {
+                offline = ShaderPipeline::with_backend(CacheConfig::from_env(), BackendKind::CacheOnly)
+                    .map_err(|e| e.to_string())?;
+                &offline
+            } else {
+                ShaderPipeline::global().map_err(|e| e.to_string())?
+            };
+        let base =
+            CompileOptions { ray_tracing: Some(desc.ray_tracing_config()), ..CompileOptions::default() };
+        let dispatch = pipe.compile_ray_dispatch(recipe_key, &base, || super::native::pipeline(desc))
+            .map_err(|e| format!("DXR recipe {recipe_key:032x} failed. {e}"))?;
+        match dispatch {
+            ray::Dispatch::Native { shader, layout } => {
+                Ok(Self::Native(super::native::Link::new(pipe, recipe_key, shader, layout)))
+            }
+            ray::Dispatch::Reference(shader) => {
+                ReferenceLink::resolve(pipe, desc, recipe_key, base, shader).map(Self::Reference)
+            }
+        }
+    }
+
+    fn key(&self) -> u128 {
+        match self {
+            Self::Native(link) => link.key(),
+            Self::Reference(link) => link.key(),
+        }
+    }
+
+    fn load_pipeline(&self, cache: &PipelineCache, key: u128) -> Result<LinkedPipeline, String> {
+        match self {
+            Self::Native(link) => link.load_pipeline(cache, key),
+            Self::Reference(link) => link.load_pipeline(cache, key),
+        }
+    }
+
+    pub fn build(
+        &self,
+        desc: &StateObjectDesc,
+        cache: &PipelineCache,
+    ) -> Result<(RaytracingPipeline, Identifiers), String> {
+        match self {
+            Self::Native(link) => link.build(cache),
+            Self::Reference(link) => link.build(desc, cache),
+        }
+    }
+}
+
+pub(crate) struct ReferenceLink {
     recipe_key: u128,
     fingerprint: String,
     helpers: [Arc<CompiledShader>; 3],
@@ -66,7 +124,7 @@ pub(crate) struct Link {
     slots: BTreeMap<String, (u64, u64)>,
 }
 
-impl Link {
+impl ReferenceLink {
     fn next_options(&self, base: &CompileOptions, hit_group_type: Option<u32>) -> CompileOptions {
         CompileOptions {
             // Preserve the existing entry naming and standalone .aw2s keys.
@@ -95,28 +153,20 @@ impl Link {
         Ok(self.visible.len() as u64)
     }
 
-    pub fn resolve(desc: &StateObjectDesc, recipe_key: u128) -> Result<Self, String> {
-        ray::require_reference().map_err(|e| e.to_string())?;
-        // Thread-local cache-only callers can be the first user of the shader
-        // pipeline. Do not start a worker or open MSC merely to look up a key.
-        let offline;
-        let pipe =
-            if dxil_metal::cache::is_cache_only_mode() && ShaderPipeline::stats_if_initialized().is_none() {
-                offline = ShaderPipeline::with_backend(CacheConfig::from_env(), BackendKind::CacheOnly)
-                    .map_err(|e| e.to_string())?;
-                &offline
-            } else {
-                ShaderPipeline::global().map_err(|e| e.to_string())?
-            };
+    fn resolve(
+        pipe: &ShaderPipeline,
+        desc: &StateObjectDesc,
+        recipe_key: u128,
+        base: CompileOptions,
+        dispatch: Arc<CompiledShader>,
+    ) -> Result<Self, String> {
         let compiler = ReferenceCompiler::new(pipe).map_err(|e| e.to_string())?;
-        let base =
-            CompileOptions { ray_tracing: Some(desc.ray_tracing_config()), ..CompileOptions::default() };
         let helper = |kind| compiler.helper(kind, &base).map_err(|e| format!("DXR {kind:?}: {e}"));
         let mut link = Self {
             recipe_key,
             fingerprint: pipe.converter_fingerprint().to_owned(),
             helpers: [
-                helper(RayHelper::Dispatch)?,
+                dispatch,
                 helper(RayHelper::Triangle)?,
                 helper(RayHelper::Procedural)?,
             ],
@@ -304,8 +354,9 @@ impl Link {
                 compiler_fingerprint: self.fingerprint.clone(),
                 shader_keys: self.helpers.iter().chain(&self.visible).map(|s| s.key).collect(),
                 pso,
-                vft,
-                ift,
+                vft: Some(vft),
+                ift: Some(ift),
+                native: None,
                 vft_gpu_id,
                 ift_gpu_id,
                 libraries,
@@ -322,7 +373,6 @@ fn cached_link(
 ) -> Result<Link, String> {
     // Warm launch can consult the ledger before any other code has chosen
     // the live compiler. Do not guess a namespace from arbitrary disk entries.
-    ray::require_reference().map_err(|e| e.to_string())?;
     if !dxil_metal::cache::is_cache_only_mode() {
         ShaderPipeline::global().map_err(|e| e.to_string())?;
     }

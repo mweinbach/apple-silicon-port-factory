@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 from decision import assess
-from frames import attribute, check_samples, summarize, unwrap
+from frames import checked_attribution, inspect_contributors, summarize, unwrap
 from proof import (
     Refusal,
     canonical,
@@ -169,7 +169,8 @@ class Study:
                     f" first-use stall {stall:g} ms (descriptive)"
                 )
 
-    def timed(self, run, scene, workload, details):
+    def timed(self, run, scene_name, workload, details):
+        scene = self.plan["scenes"][scene_name]
         fields(run, self.RUN + " prewarmed verbose shader_compiles peak_bytes report")
         arm = self.identify(run, scene, False)
         require(
@@ -201,8 +202,7 @@ class Study:
         # Include the observed warmup, even when the measured ranges are disjoint.
         times = (report["origin_ns"], report["end_ns"])
         self.windows.append(times)
-        rows = attribute(report, self.manifest, self.keys)
-        check_samples(doc, self.manifest, rows)
+        rows = checked_attribution(doc, report, self.manifest, self.keys, scene_name)
         for key, row in rows.items():
             device = (row["device_key"], row["stages"])
             require(
@@ -234,7 +234,8 @@ class Study:
         details.append((arm, report["limiter"], rows))
         return arm, times, metrics
 
-    def timings(self, scene, pairs):
+    def timings(self, scene_name, pairs):
+        scene = self.plan["scenes"][scene_name]
         aa, ab = scene["aa_pairs"], scene["ab_pairs"]
         require(len(items(pairs, "pairs")) == aa + ab, "pair count differs from plan")
         controls, trials, details, workload = [], [], [], {}
@@ -245,7 +246,7 @@ class Study:
                 runs = []
                 for j, run in enumerate(pair, 1):
                     with where(f"run {j}"):
-                        arm, times, metrics = self.timed(run, scene, workload, details)
+                        arm, times, metrics = self.timed(run, scene_name, workload, details)
                         require(times[0] > end, "reused, overlapping or out-of-order report clock")
                         end = times[1]
                         runs.append((arm, metrics))
@@ -363,7 +364,7 @@ def evaluate(args):
         )
         with where(scene):
             records = fields(evidence["scenes"][scene], "pairs replays")
-            controls, trials = study.timings(spec, records["pairs"])
+            controls, trials = study.timings(scene, records["pairs"])
             study.correctness(spec, records["replays"])
             failures.extend(assess(scene, spec["role"], controls, trials))
     windows = sorted(study.windows)
@@ -444,15 +445,11 @@ def main(argv=None):
             result = compilers(args.trial)
         else:
             raw = args.report.read_bytes()
-            result = summarize(parse(raw))
+            doc = unwrap(parse(raw))
+            result = summarize(doc)
             result["report"] = {"path": str(args.report), "sha256": sha(raw)}
             if args.pso_manifest:
-                manifest = inventory(args.pso_manifest)
-                result["manifest"] = manifest["manifest"]
-                for row in result["contributors"]:
-                    raw_key = row["key"]["portable_recipe_key"]
-                    row["policy_key"] = manifest["aliases"].get(raw_key)
-                    row["excluded_kind"] = manifest["excluded"].get(raw_key)
+                inspect_contributors(doc, result, inventory(args.pso_manifest))
             result["scope"] = "Single report only. A manifest match does not prove native execution."
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         return 0

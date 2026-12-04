@@ -644,9 +644,21 @@ pub(super) fn import(
     let flags = metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let ir = reader.read_void(module, function)?;
-    super::arrays::check_profile(&ir, profile, c, flags)?;
-    super::wave::check_module(&ir, c, module)?;
-    super::ray_query::check_profile(&ir, profile, c)?;
+    check_profile(&ir, module, c, profile, flags)?;
+    Ok(ir)
+}
+
+pub(super) fn check_profile(
+    ir: &Shader,
+    module: &stream::Block,
+    c: &dxbc::Container<'_>,
+    profile: dxbc::ProgramInfo,
+    flags: u64,
+) -> Result<()> {
+    super::unsigned64::check_profile(ir, c, flags)?;
+    super::arrays::check_profile(ir, profile, c, flags)?;
+    super::wave::check_module(ir, c, module)?;
+    super::ray_query::check_profile(ir, profile, c)?;
     if profile.minor < 8 {
         if let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
             matches!(
@@ -660,7 +672,7 @@ pub(super) fn import(
             return Err(invalid("extended barrier requires shader model 6.8").at(i.loc));
         }
     }
-    Ok(ir)
+    Ok(())
 }
 
 #[cfg(test)]
