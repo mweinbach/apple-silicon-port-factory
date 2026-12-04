@@ -250,6 +250,7 @@ fn region(w: usize, h: usize) -> MTLRegion {
 fn row_words(t: &Texture) -> usize {
     let channels = match t.pixelFormat() {
         MTLPixelFormat::R32Sint | MTLPixelFormat::R32Uint => 1,
+        MTLPixelFormat::RG32Uint => 2,
         MTLPixelFormat::RGBA32Float | MTLPixelFormat::RGBA32Uint | MTLPixelFormat::RGBA32Sint => 4,
         format => panic!("unexpected fixture format {format:?}"),
     };

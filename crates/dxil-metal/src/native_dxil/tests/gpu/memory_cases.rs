@@ -110,6 +110,7 @@ fn run(g: &Gpu, k: &Kernel, rs: &RootSignature, resources: &[ResourceAccess], di
             if let ResourceKind::Texture2d { component } = r.kind {
                 let format = match (component, r.atomic) {
                     (9, false) => MTLPixelFormat::RGBA32Float,
+                    (5, false) => MTLPixelFormat::RG32Uint,
                     (4, true) => MTLPixelFormat::R32Sint,
                     (5, true) => MTLPixelFormat::R32Uint,
                     _ => panic!("unsupported case texture {:?}", r.kind),
