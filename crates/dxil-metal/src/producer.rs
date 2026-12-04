@@ -125,6 +125,11 @@ impl CompilerPolicy {
 /// Direct calls from guest reflection, generated helpers and legacy shims
 /// must respect a required-native process, even outside ShaderPipeline.
 pub(crate) fn require_reference_allowed(library: &str) -> Result<(), Error> {
+    if crate::cache::build_disabled() {
+        return Err(Error::Load(format!(
+            "{library} is disabled during cache-only execution"
+        )));
+    }
     if CompilerPolicy::from_env()? == CompilerPolicy::Native {
         return Err(Error::Unsupported(format!(
             "{library} is disabled by PORT_SHADER_COMPILER=native"
