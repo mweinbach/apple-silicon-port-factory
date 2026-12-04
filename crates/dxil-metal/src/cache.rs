@@ -700,7 +700,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Entry format (v3): magic, key, [`wire::put_shader`] body (producer, stage, function name, decoded
 /// reflection incl. converter JSON, metallib), trailing XXH128 of everything before it.
 /// Decoding is pure Rust, so disk hits never need the converter.
-fn encode_entry(s: &CompiledShader) -> Vec<u8> {
+pub(crate) fn encode_entry(s: &CompiledShader) -> Vec<u8> {
     let mut w = Writer::with_capacity(s.metallib.len() + s.reflection.json.len() + 512);
     w.buf.extend_from_slice(FILE_MAGIC);
     w.u128(s.key);

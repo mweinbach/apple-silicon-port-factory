@@ -149,6 +149,13 @@ pub struct MetalToolchain {
 }
 
 impl MetalToolchain {
+    /// Resolve the historical macOS language fallback, deployment target and
+    /// compiler math defaults. Pass [`MslCompileOptions::from_env`] for the CLI.
+    pub fn discover_legacy(options: MslCompileOptions) -> Result<Self, Error> {
+        require_host()?;
+        legacy_tools(options)
+    }
+
     pub fn discover(target: MetalTarget) -> Result<Self, Error> {
         if target.msl.rtz_fp_conversion && target.msl.std_version != "metal4.1" {
             return Err(Error::InvalidInput("RTZ requires -std=metal4.1".into()));
@@ -349,10 +356,10 @@ pub(super) fn legacy_tools(requested: MslCompileOptions) -> Result<MetalToolchai
     Ok(found)
 }
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Self, Error> {
+    pub(super) fn new() -> Result<Self, Error> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]

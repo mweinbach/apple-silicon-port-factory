@@ -1,0 +1,458 @@
+use super::*;
+use crate::{CacheConfig, StageInfo};
+use fixtures::*;
+
+mod fixtures;
+
+fn translate_test(
+    source: ShaderSource<'_>,
+    options: &ShaderOptions,
+) -> Result<ShaderTranslation, Error> {
+    translate(source, options, MetalTarget::macos(26, 0).msl)
+}
+
+fn selected(name: &str) -> ShaderOptions {
+    ShaderOptions {
+        entry_point: Some(name.into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn wgsl_specialization_changes_reachable_code_and_layout() {
+    let source = ShaderSource::Wgsl(COMPUTE);
+    assert_eq!(entry_points(source).unwrap().len(), 2);
+    let err = translate_test(source, &ShaderOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ambiguous") && err.contains("second"), "{err}");
+    assert_eq!(
+        translate_wgsl_to_msl(COMPUTE, None)
+            .unwrap()
+            .entry_point_name,
+        "main"
+    );
+
+    let mut opts = selected("main");
+    opts.constants.insert("3".into(), 8.0);
+    opts.bindings.slots.insert((2, 7), MetalSlot::Buffer(5));
+    let t = translate_test(source, &opts).unwrap();
+    assert_eq!(
+        t.translation().reflection.threadgroup_size(),
+        Some([8, 1, 1])
+    );
+    assert_eq!(t.optimization().branches_folded, 1);
+    assert_eq!(t.optimization().functions_removed, 1);
+    assert_eq!(t.optimization().globals_removed, 1);
+    assert!(t.optimization().expressions_removed > 0);
+    assert_eq!(t.bindings().resources.len(), 2);
+    assert_eq!(t.bindings().sizes_buffer, Some(29));
+    let output = t
+        .bindings()
+        .resources
+        .iter()
+        .find(|r| r.source.space == 2)
+        .unwrap();
+    assert_eq!(output.slot, MetalSlot::Buffer(5));
+    assert_eq!(
+        output.runtime_array,
+        Some(RuntimeArray {
+            size_index: 0,
+            offset: 0,
+            stride: 4
+        })
+    );
+    assert!(output
+        .access
+        .contains(ResourceAccess::WRITE | ResourceAccess::QUERY));
+    let msl = &t.translation().msl_source;
+    assert!(
+        msl.contains("[[buffer(5)]]") && msl.contains("[[buffer(29)]]"),
+        "{msl}"
+    );
+    assert!(!msl.contains("from_input") && !msl.contains("second"));
+    assert!(t
+        .translation()
+        .reflection
+        .json
+        .contains(r#""size_index":0"#));
+
+    opts.optimize = false;
+    let reference = translate_test(source, &opts).unwrap();
+    assert_ne!(t.request_key(), reference.request_key());
+    assert_eq!(reference.optimization(), OptimizationReport::default());
+    assert_eq!(reference.bindings().resources.len(), 3);
+    assert_eq!(
+        reference
+            .bindings()
+            .resources
+            .iter()
+            .find(|r| r.source.space == 2)
+            .unwrap()
+            .runtime_array
+            .unwrap()
+            .size_index,
+        1
+    );
+
+    opts.optimize = true;
+    opts.constants.insert("extra".into(), 1.0);
+    let other = translate_test(source, &opts).unwrap();
+    assert_ne!(other.request_key(), t.request_key());
+    assert!(other
+        .bindings()
+        .resources
+        .iter()
+        .any(|r| r.source.space == 1 && r.access.contains(ResourceAccess::READ)));
+    assert!(!other
+        .bindings()
+        .resources
+        .iter()
+        .any(|r| r.source.space == 0));
+
+    let mut second = selected("second");
+    assert!(translate_test(source, &second)
+        .unwrap_err()
+        .to_string()
+        .contains("unrelated"));
+    second.constants.insert("unrelated".into(), 17.0);
+    assert_eq!(
+        translate_test(source, &second)
+            .unwrap()
+            .bindings()
+            .resources
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn invalid_overrides_capabilities_and_slots_are_diagnosed() {
+    let source = ShaderSource::Wgsl(COMPUTE);
+    for (key, value) in [
+        ("03", 4.),
+        ("width", 4.),
+        ("3", 0.),
+        ("3", 3.5),
+        ("3", 2048.),
+        ("3", -1.),
+        ("extra", 2.),
+        ("extra", f64::NAN),
+    ] {
+        let mut opts = selected("main");
+        opts.constants.insert(key.into(), value);
+        assert!(translate_test(source, &opts).is_err(), "{key}={value}");
+    }
+    for (binding, slot, expected) in [
+        ((2, 7), MetalSlot::Buffer(29), "collision"),
+        ((2, 7), MetalSlot::Buffer(31), "exceeds"),
+        ((2, 7), MetalSlot::Texture(0), "needs a Metal buffer"),
+        ((7, 7), MetalSlot::Buffer(2), "no active resource"),
+    ] {
+        let mut opts = selected("main");
+        opts.bindings.slots.insert(binding, slot);
+        let err = translate_test(source, &opts).unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+    let mut opts = selected("main");
+    opts.bindings.slots.insert((0, 3), MetalSlot::Buffer(0));
+    let t = translate_test(source, &opts).unwrap();
+    assert_eq!(
+        t.bindings()
+            .resources
+            .iter()
+            .find(|r| r.source.space == 2)
+            .unwrap()
+            .slot,
+        MetalSlot::Buffer(1)
+    );
+    opts.limits.buffers = 1;
+    opts.bindings.sizes_buffer = 0;
+    assert!(translate_test(source, &opts).is_err());
+
+    let spv = bytes(&compute_spirv());
+    let mut opts = ShaderOptions::default();
+    opts.capabilities.remove(ShaderCapabilities::IMMEDIATES);
+    assert!(translate_test(ShaderSource::Spirv(&spv), &opts).is_err());
+    let invalid = "@compute @workgroup_size(1) fn main(@location(1) bad: u32) {}";
+    let err = translate_test(ShaderSource::Wgsl(invalid), &ShaderOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("validation"), "{err}");
+}
+
+#[test]
+fn spirv_specialization_push_constants_endianness_and_errors() {
+    let words = compute_spirv();
+    let input = bytes(&words);
+    let summary = summarize_spirv(&input).unwrap();
+    assert_eq!(summary.entry_points[0].workgroup_size, [4, 1, 1]);
+    assert_eq!(summary.push_constant_size, 4);
+    let source = ShaderSource::Spirv(&input);
+    let mut opts = ShaderOptions::default();
+    let default = translate_test(source, &opts).unwrap();
+    assert_eq!(default.spirv_capabilities(), &[1]);
+    assert_eq!(
+        default.translation().reflection.threadgroup_size(),
+        Some([4, 1, 1])
+    );
+    opts.constants.insert("7".into(), 8.);
+    opts.bindings.push_constant_buffer = 12;
+    opts.bindings.sizes_buffer = 13;
+    let specialized = translate_test(source, &opts).unwrap();
+    assert_ne!(default.request_key(), specialized.request_key());
+    assert_eq!(
+        specialized.translation().reflection.threadgroup_size(),
+        Some([8, 1, 1])
+    );
+    assert_eq!(
+        specialized.bindings().push_constants,
+        Some(PushConstants {
+            buffer: 12,
+            size: 4,
+            alignment: 4
+        })
+    );
+    assert_eq!(specialized.bindings().sizes_buffer, Some(13));
+    assert!(specialized
+        .translation()
+        .msl_source
+        .contains("[[buffer(12)]]"));
+    let big: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+    assert_eq!(
+        translate_test(ShaderSource::Spirv(&big), &opts)
+            .unwrap()
+            .translation()
+            .msl_source,
+        specialized.translation().msl_source
+    );
+    opts.bindings.sizes_buffer = 12;
+    assert!(translate_test(source, &opts)
+        .unwrap_err()
+        .to_string()
+        .contains("collision"));
+
+    let fail = |w: &[u32]| {
+        translate_test(ShaderSource::Spirv(&bytes(w)), &ShaderOptions::default())
+            .unwrap_err()
+            .to_string()
+    };
+    let mut bad = words.clone();
+    bad[5] = 0;
+    assert!(fail(&bad).contains("word 5"));
+    bad = words.clone();
+    bad[9] = spirv::MemoryModel::Vulkan as u32;
+    assert!(fail(&bad).contains("memory model"));
+    bad = words.clone();
+    bad.splice(
+        7..7,
+        [
+            2 << 16 | spirv::Op::Capability as u32,
+            spirv::Capability::Kernel as u32,
+        ],
+    );
+    assert!(fail(&bad).contains("capability"));
+    bad = words.clone();
+    let at = spv::instructions(&bad)
+        .find(|(_, op, _)| *op == Some(spirv::Op::Decorate))
+        .unwrap()
+        .0;
+    bad[at + 2] = spirv::Decoration::Component as u32;
+    assert!(fail(&bad).contains("Component"));
+    let mut short = spv::words(&sample_vulkan_compute_spirv()).unwrap();
+    let at = spv::instructions(&short)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ExecutionMode))
+        .unwrap()
+        .0;
+    short[at] = 3 << 16 | spirv::Op::ExecutionMode as u32;
+    short.drain(at + 3..at + 6);
+    assert!(fail(&short).contains("workgroup size"));
+}
+
+#[test]
+fn graphics_selects_by_stage_and_uses_disjoint_resource_namespaces() {
+    let mut words = graphics_spirv();
+    // Vulkan permits the same entry name at distinct execution stages.
+    let entries: Vec<_> = spv::instructions(&words)
+        .filter(|(_, op, _)| *op == Some(spirv::Op::EntryPoint))
+        .map(|(i, _, _)| i)
+        .collect();
+    assert_eq!(entries.len(), 2);
+    for i in entries {
+        words[i + 3] = u32::from_le_bytes(*b"go\0\0");
+    }
+    let input = bytes(&words);
+    let source = ShaderSource::Spirv(&input);
+    assert!(translate_test(source, &selected("go"))
+        .unwrap_err()
+        .to_string()
+        .contains("ambiguous"));
+    let mut opts = selected("go");
+    opts.stage = Some(ShaderStage::Vertex);
+    let vs = translate_test(source, &opts).unwrap();
+    assert!(vs.bindings().resources.is_empty());
+    let StageInfo::Vertex { inputs, .. } = &vs.translation().reflection.info else {
+        panic!("expected vertex reflection")
+    };
+    assert_eq!(inputs[0].attribute_index, 2);
+    opts.stage = Some(ShaderStage::Fragment);
+    opts.bindings.slots.insert((1, 4), MetalSlot::Texture(3));
+    opts.bindings.slots.insert((2, 4), MetalSlot::Sampler(3));
+    let fs = translate_test(source, &opts).unwrap();
+    assert_eq!(fs.bindings().resources.len(), 2);
+    assert_ne!(fs.request_key(), vs.request_key());
+    assert!(fs.translation().msl_source.contains("[[texture(3)]]"));
+    assert!(fs.translation().msl_source.contains("[[sampler(3)]]"));
+    opts.stage = Some(ShaderStage::Compute);
+    assert!(translate_test(source, &opts).is_err());
+}
+
+#[test]
+fn fragment_reflects_integer_targets_and_transitive_discard() {
+    let src = r#"
+        struct Colors { @location(0) a: vec4<f32>, @location(3) b: vec4<u32> }
+        fn reject_pixel(x: f32) { if x < 1.0 { discard; } }
+        @fragment fn shade(@builtin(position) p: vec4<f32>) -> Colors {
+            reject_pixel(p.x);
+            return Colors(vec4<f32>(1.0), vec4<u32>(7u));
+        }
+    "#;
+    let t = translate_test(ShaderSource::Wgsl(src), &ShaderOptions::default()).unwrap();
+    assert_eq!(
+        t.translation().reflection.info,
+        StageInfo::Fragment {
+            num_render_targets: 2,
+            rt_index_int: 8,
+            discards: true
+        }
+    );
+}
+
+#[test]
+fn texture_narrowing_requires_transitive_write_only_use() {
+    let src = r#"
+        @group(0) @binding(0) var image: texture_storage_2d<rgba32uint, read_write>;
+        fn read_pixel() -> vec4<u32> { return textureLoad(image, vec2<i32>(0)); }
+        @compute @workgroup_size(1) fn copy() {
+            textureStore(image, vec2<i32>(1), read_pixel());
+        }
+        @compute @workgroup_size(1) fn fill() {
+            textureStore(image, vec2<i32>(0), vec4<u32>(9u));
+        }
+    "#;
+    let source = ShaderSource::Wgsl(src);
+    let copy = translate_test(source, &selected("copy")).unwrap();
+    assert_eq!(copy.optimization().write_only_textures, 0);
+    assert!(copy.translation().msl_source.contains("access::read_write"));
+    let fill = translate_test(source, &selected("fill")).unwrap();
+    assert_eq!(fill.optimization().write_only_textures, 1);
+    assert!(fill.translation().msl_source.contains("access::write"));
+    let mut opts = selected("fill");
+    opts.optimize = false;
+    assert!(translate_test(source, &opts)
+        .unwrap()
+        .translation()
+        .msl_source
+        .contains("access::read_write"));
+}
+
+#[test]
+fn offline_glsl_requires_a_supported_stage_and_uses_the_same_layout() {
+    for (stage, source) in [
+        (ShaderStage::Compute, GLSL_COMPUTE),
+        (ShaderStage::Vertex, GLSL_VERTEX),
+        (ShaderStage::Fragment, GLSL_FRAGMENT),
+    ] {
+        let src = ShaderSource::Glsl { stage, source };
+        assert_eq!(entry_points(src).unwrap(), vec![("main".into(), stage)]);
+        let t = translate_test(src, &ShaderOptions::default()).unwrap();
+        assert_eq!(t.translation().stage, stage);
+        assert_eq!(
+            t.bindings().resources.len(),
+            match stage {
+                ShaderStage::Compute => 1,
+                ShaderStage::Vertex => 0,
+                _ => 2,
+            }
+        );
+    }
+    for (stage, source) in [
+        (ShaderStage::Mesh, GLSL_VERTEX),
+        (ShaderStage::Fragment, "#version 450\nvoid main( {}"),
+    ] {
+        assert!(translate_test(
+            ShaderSource::Glsl { stage, source },
+            &ShaderOptions::default()
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn canonical_keys_cover_effective_options_and_cache_only_misses() {
+    let spv = sample_vulkan_compute_spirv();
+    let source = ShaderSource::Spirv(&spv);
+    let mut opts = ShaderOptions::default();
+    let key = translate_test(source, &opts).unwrap().request_key();
+    opts.entry_point = Some("main".into());
+    opts.stage = Some(ShaderStage::Compute);
+    assert_eq!(translate_test(source, &opts).unwrap().request_key(), key);
+    let check =
+        |o: &ShaderOptions| assert_ne!(translate_test(source, o).unwrap().request_key(), key);
+    opts.bounds = BoundsCheckPolicy::Unchecked;
+    check(&opts);
+    opts = ShaderOptions::default();
+    opts.limits.textures -= 1;
+    check(&opts);
+    opts = ShaderOptions::default();
+    opts.capabilities.remove(ShaderCapabilities::SHADER_FLOAT16);
+    check(&opts);
+    let cache = ShaderCache::new(CacheConfig::memory_only(), "test");
+    assert!(load_cached(&cache, key)
+        .unwrap_err()
+        .to_string()
+        .contains("cache-only miss"));
+    assert_eq!(cache.stats().compiles, 0);
+}
+
+#[test]
+#[ignore = "requires the macOS Metal toolchain"]
+fn library_keys_and_disk_replay_match_without_tools() {
+    let dir = toolchain::Scratch::new().unwrap();
+    let config = CacheConfig {
+        disk_dir: Some(dir.0.clone()),
+        ..CacheConfig::memory_only()
+    };
+    let cache = ShaderCache::new(config.clone(), "native-test");
+    let tools = MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap();
+    let source = ShaderSource::Wgsl(COMPUTE);
+    let opts = selected("main");
+    let shader = translate(source, &opts, tools.msl_options()).unwrap();
+    let key = shader.key(&tools).unwrap();
+    let compiled = shader.compile_cached(&cache, &tools).unwrap();
+    assert_eq!(compiled.key, key);
+    assert_eq!(cache.stats().compiles, 1);
+    assert!(compiled.reflection.json.contains(tools.identity()));
+    let other = ShaderCache::new(config, "native-test");
+    crate::cache::run_cache_only(|| {
+        let hit = load_cached(&other, key).unwrap();
+        assert_eq!(hit.key, key);
+        assert_eq!(hit.metallib, compiled.metallib);
+        assert_eq!(hit.reflection, compiled.reflection);
+        assert_eq!(other.stats().disk_hits, 1);
+        assert_eq!(shader.compile_cached(&other, &tools).unwrap().key, key);
+        assert!(load_cached(&other, key ^ 1).is_err());
+        assert_eq!(other.stats().compiles, 0);
+    });
+    let legacy = MetalToolchain::discover_legacy(MslCompileOptions::legacy_msl31()).unwrap();
+    assert!(shader.key(&legacy).is_err());
+    let spv = sample_vulkan_compute_spirv();
+    let (uncached, _) = compile_spirv_uncached(&spv, None).unwrap();
+    let cached = compile_spirv_cached(&cache, &spv, Some("main")).unwrap();
+    assert_eq!(uncached.key, cached.key);
+    assert_eq!(uncached.metallib, cached.metallib);
+    crate::cache::run_cache_only(|| {
+        assert_eq!(
+            compile_spirv_cached(&cache, &spv, None).unwrap().key,
+            cached.key
+        )
+    });
+}
