@@ -11,6 +11,7 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+pub mod geometry;
 mod ir;
 mod metadata;
 mod stream;
