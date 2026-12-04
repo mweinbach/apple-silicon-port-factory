@@ -107,55 +107,84 @@ fn expression(p: &Program, i: &Instruction, args: &[String]) -> String {
     let arg = |n| args.get(n).map_or("", String::as_str);
     let (a, b, c) = (arg(0), arg(1), arg(2));
     match i.op {
-        Op::Mov=>a.into(),Op::Add=>format!("({a} + {b})"),Op::Sub=>format!("({a} - {b})"),
-        Op::Mad=>format!("({a} * {b} + {c})"),Op::Mul=>format!("({a} * {b})"),
-        Op::Rcp=>format!("float4({a}.x == 0.0f ? 0x1.fffffep127f : 1.0f / {a}.x)"),
-        Op::Rsq=>format!("float4({a}.x == 0.0f ? 0x1.fffffep127f : rsqrt(abs({a}.x)))"),
-        Op::Dp3=>format!("float4(dot({a}.xyz, {b}.xyz))"),Op::Dp4=>format!("float4(dot({a}, {b}))"),
-        Op::Min=>format!("min({a}, {b})"),Op::Max=>format!("max({a}, {b})"),
-        Op::Slt=>format!("select(float4(0), float4(1), {a} < {b})"),Op::Sge=>format!("select(float4(0), float4(1), {a} >= {b})"),
-        Op::Exp=>format!("float4(exp2({a}.x))"),
-        Op::Log=>format!("float4({a}.x == 0.0f ? -0x1.fffffep127f : log2(abs({a}.x)))"),
-        Op::Lit=>format!("float4(1.0f, max({a}.x, 0.0f), {a}.x > 0.0f ? pow(max({a}.y, 0.0f), clamp({a}.w, -128.0f, 128.0f)) : 0.0f, 1.0f)"),
-        Op::Dst=>format!("float4(1.0f, {a}.y * {b}.y, {a}.z, {b}.w)"),
-        Op::Lrp=>format!("({a} * {b} + (1.0f - {a}) * {c})"),
-        Op::Frc=>format!("({a} - floor({a}))"),
-        Op::Matrix{width,..}=>{
-            let suffix=if width==3 {".xyz"}else{""};
-            let mut parts=args[1..].iter().map(|row|format!("dot({a}{suffix}, {row}{suffix})")).collect::<Vec<_>>();
-            parts.resize(4,"0.0f".into());
-            format!("float4({})",parts.join(", "))
+        Op::Mov => a.into(),
+        Op::Add => format!("({a} + {b})"),
+        Op::Sub => format!("({a} - {b})"),
+        Op::Mad => format!("({a} * {b} + {c})"),
+        Op::Mul => format!("({a} * {b})"),
+        Op::Rcp => format!("float4({a}.x == 0.0f ? 0x1.fffffep127f : 1.0f / {a}.x)"),
+        Op::Rsq => format!("float4({a}.x == 0.0f ? 0x1.fffffep127f : rsqrt(abs({a}.x)))"),
+        Op::Dp3 => format!("float4(dot({a}.xyz, {b}.xyz))"),
+        Op::Dp4 => format!("float4(dot({a}, {b}))"),
+        Op::Min => format!("min({a}, {b})"),
+        Op::Max => format!("max({a}, {b})"),
+        Op::Slt => format!("select(float4(0), float4(1), {a} < {b})"),
+        Op::Sge => format!("select(float4(0), float4(1), {a} >= {b})"),
+        Op::Exp => format!("float4(exp2({a}.x))"),
+        Op::ExpParts => {
+            format!("float4(exp2(floor({a}.x)), {a}.x - floor({a}.x), exp2({a}.x), 1.0f)")
         }
-        Op::Pow=>format!("float4(pow(abs({a}.x), {b}.x))"),
-        Op::Crs=>format!("float4(cross({a}.xyz, {b}.xyz), 0.0f)"),
-        Op::Abs=>format!("abs({a})"),
-        Op::Nrm=>format!("({a} * (dot({a}.xyz, {a}.xyz) == 0.0f ? 0x1.fffffep127f : rsqrt(dot({a}.xyz, {a}.xyz))))"),
-        Op::SinCos=>format!("float4(cos({a}.x), sin({a}.x), 0.0f, 0.0f)"),
-        Op::Cnd=>format!("select({c}, {b}, {a} > 0.5f)"),
-        Op::Cmp=>format!("select({c}, {b}, {a} >= 0.0f)"),
-        Op::Dp2Add=>format!("float4(dot({a}.xy, {b}.xy) + {c}.x)"),
-        Op::Dsx=>format!("dfdx({a})"),Op::Dsy=>format!("dfdy({a})"),
-        Op::TexCoord if p.version.early_pixel()=>format!("float4(saturate({a}.xyz), 1.0f)"),
-        Op::TexCoord=>a.into(),
-        Op::Sample(mode)=>{
-            let Sampler(n)=i.src[1].reg else {unreachable!()};
-            let dim=if p.samplers[&n]==Dimension::D2 {"xy"}else{"xyz"};
-            let coord=if mode==Sampling::Project {format!("{a}.xy / {a}.w")}else{format!("{a}.{dim}")};
-            let extra=match mode {
-                Sampling::Implicit|Sampling::Project=>String::new(),
-                Sampling::Bias=>format!(", bias({a}.w)"),
-                Sampling::Level=>format!(", level({a}.w)"),
-                Sampling::Grad=>format!(", gradient2d({c}.xy, {}.xy)",args[3]),
+        Op::Log => format!("float4({a}.x == 0.0f ? -0x1.fffffep127f : log2(abs({a}.x)))"),
+        Op::Lit => {
+            let power = format!("pow(max({a}.y, 0.0f), clamp({a}.w, -128.0f, 128.0f))");
+            format!("float4(1.0f, max({a}.x, 0.0f), {a}.x > 0.0f ? {power} : 0.0f, 1.0f)")
+        }
+        Op::Dst => format!("float4(1.0f, {a}.y * {b}.y, {a}.z, {b}.w)"),
+        Op::Lrp => format!("({a} * {b} + (1.0f - {a}) * {c})"),
+        Op::Frc => format!("({a} - floor({a}))"),
+        Op::Matrix { width, .. } => {
+            let suffix = if width == 3 { ".xyz" } else { "" };
+            let mut parts = args[1..]
+                .iter()
+                .map(|row| format!("dot({a}{suffix}, {row}{suffix})"))
+                .collect::<Vec<_>>();
+            parts.resize(4, "0.0f".into());
+            format!("float4({})", parts.join(", "))
+        }
+        Op::Pow => format!("float4(pow(abs({a}.x), {b}.x))"),
+        Op::Crs => format!("float4(cross({a}.xyz, {b}.xyz), 0.0f)"),
+        Op::Abs => format!("abs({a})"),
+        Op::Nrm => {
+            let len2 = format!("dot({a}.xyz, {a}.xyz)");
+            format!("({a} * ({len2} == 0.0f ? 0x1.fffffep127f : rsqrt({len2})))")
+        }
+        Op::SinCos => format!("float4(cos({a}.x), sin({a}.x), 0.0f, 0.0f)"),
+        Op::Cnd => format!("select({c}, {b}, {a} > 0.5f)"),
+        Op::Cmp => format!("select({c}, {b}, {a} >= 0.0f)"),
+        Op::Dp2Add => format!("float4(dot({a}.xy, {b}.xy) + {c}.x)"),
+        Op::Dsx => format!("dfdx({a})"),
+        Op::Dsy => format!("dfdy({a})"),
+        Op::TexCoord if p.version.early_pixel() => format!("float4(saturate({a}.xyz), 1.0f)"),
+        Op::TexCoord => a.into(),
+        Op::Sample(mode) => {
+            let Sampler(n) = i.src[1].reg else {
+                unreachable!()
             };
-            format!("tex{n}.sample(s{n}, {coord}{extra}){}",swizzle(i.src[1]))
+            let dim = if p.samplers[&n] == Dimension::D2 {
+                "xy"
+            } else {
+                "xyz"
+            };
+            let coord = if mode == Sampling::Project {
+                format!("{a}.xy / {a}.w")
+            } else {
+                format!("{a}.{dim}")
+            };
+            let extra = match mode {
+                Sampling::Implicit | Sampling::Project => String::new(),
+                Sampling::Bias => format!(", bias({a}.w)"),
+                Sampling::Level => format!(", level({a}.w)"),
+                Sampling::Grad => format!(", gradient2d({c}.xy, {}.xy)", args[3]),
+            };
+            format!("tex{n}.sample(s{n}, {coord}{extra}){}", swizzle(i.src[1]))
         }
-        _=>unreachable!("non-value instruction"),
+        _ => unreachable!("non-value instruction"),
     }
 }
 
 fn body(s: &mut String, p: &Program) {
     let mut depth = 1;
-    for i in &p.code {
+    for (index, i) in p.code.iter().enumerate() {
         if matches!(i.op, Op::Else | Op::EndIf | Op::EndRep) {
             depth -= 1;
         }
@@ -196,10 +225,22 @@ fn body(s: &mut String, p: &Program) {
                     value = format!("int4(clamp(rint({value}), -65536.0f, 65536.0f))");
                 }
                 let lanes = mask(d.mask);
-                format!("{}{lanes} = {value}{lanes};", name(d.reg))
+                if p.code.get(index + 1).is_some_and(|i| i.coissued) {
+                    // Delay the first write until both expressions have read
+                    // the old register values, including cross-lane swizzles.
+                    format!("const float4 pair{} = {value};", i.at)
+                } else {
+                    format!("{}{lanes} = {value}{lanes};", name(d.reg))
+                }
             }
         };
         writeln!(s, "{pad}{line}").unwrap();
+        if i.coissued {
+            let first = &p.code[index - 1];
+            let d = first.dst.unwrap();
+            let lanes = mask(d.mask);
+            writeln!(s, "{pad}{}{lanes} = pair{}{lanes};", name(d.reg), first.at).unwrap();
+        }
         if matches!(i.op, Op::If | Op::IfCompare(_) | Op::Else | Op::Rep) {
             depth += 1;
         }

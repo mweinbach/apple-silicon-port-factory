@@ -20,6 +20,7 @@ fn validate(p: &Program) -> Result<Masks> {
     let mut defined = Masks::new();
     let mut outputs = Masks::new();
     let mut stack = Vec::new();
+    let mut before_write = None;
     for ins in &p.code {
         let at = ins.at;
         let op = ins.op;
@@ -28,9 +29,10 @@ fn validate(p: &Program) -> Result<Masks> {
                 Op::If => matches!(s.reg, Bool(_)),
                 Op::Rep => matches!(s.reg, Int(_)),
                 Op::Sample(_) if n == 1 => matches!(s.reg, Sampler(_)),
+                Op::IfCompare(_) if s.reg == VFace => true,
                 _ => matches!(
                     s.reg,
-                    Temp(_) | Input(_) | Float(_) | Texture(_) | Coord(_) | VPos | VFace
+                    Temp(_) | Input(_) | Float(_) | Texture(_) | Coord(_) | VPos
                 ),
             };
             if !valid {
@@ -51,6 +53,9 @@ fn validate(p: &Program) -> Result<Masks> {
                 }
             } else if matches!(reg, Float(_) | Int(_) | Bool(_) | Sampler(_)) {
                 15
+            } else if let Some((_, mask)) = before_write.filter(|&(r, _)| ins.coissued && r == reg)
+            {
+                mask
             } else {
                 defined.get(&reg).copied().unwrap_or(0)
             };
@@ -116,6 +121,7 @@ fn validate(p: &Program) -> Result<Masks> {
             return Err(Error::unsupported(at, "control nesting exceeds 24"));
         }
         if let Some(d) = ins.dst {
+            before_write = Some((d.reg, defined.get(&d.reg).copied().unwrap_or(0)));
             if p.is_output(d.reg) {
                 if matches!(d.reg, Output(_))
                     && p.version.major == 3
@@ -138,7 +144,15 @@ fn validate(p: &Program) -> Result<Masks> {
                     format!("illegal destination {:?}", d.reg),
                 ));
             }
-            *defined.entry(d.reg).or_default() |= d.mask;
+            // SM2 SINCOS invalidates unwritten xyz. SM1.4 TEXCRD leaves
+            // alpha (and z on divide) undefined even if rN was written before.
+            let mask = defined.entry(d.reg).or_default();
+            if op == Op::SinCos && p.version.major == 2 {
+                *mask &= 8;
+            } else if op == Op::TexCoord && !p.version.early_pixel() {
+                *mask = 0;
+            }
+            *mask |= d.mask;
         }
     }
     if !stack.is_empty() {
@@ -227,7 +241,28 @@ fn eliminate(p: &mut Program, mut live: Masks) -> Vec<usize> {
     // the union, including the bypass path of an IF without ELSE.
     let mut branches = Vec::new();
     let mut repeating = false;
-    for ins in p.code.iter().rev() {
+    for (index, ins) in p.code.iter().enumerate().rev() {
+        if p.code.get(index + 1).is_some_and(|i| i.coissued) {
+            continue; // already processed with the second half
+        }
+        if ins.coissued {
+            let pair = [&p.code[index - 1], ins];
+            let writes = pair.map(|i| i.dst.unwrap());
+            if writes
+                .iter()
+                .all(|d| live.get(&d.reg).copied().unwrap_or(0) & d.mask == 0)
+            {
+                removed.extend(pair.map(|i| i.at));
+                continue;
+            }
+            for d in writes {
+                *live.entry(d.reg).or_default() &= !d.mask;
+            }
+            for (r, mask) in pair.into_iter().flat_map(|i| i.reads(p)) {
+                *live.entry(r).or_default() |= mask;
+            }
+            continue;
+        }
         match ins.op {
             Op::EndIf => branches.push((live.clone(), None)),
             Op::Else => {
