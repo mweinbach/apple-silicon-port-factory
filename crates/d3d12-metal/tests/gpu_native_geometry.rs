@@ -38,7 +38,6 @@ macro_rules! shader {
 }
 
 const N: u32 = 32;
-const PITCH: u32 = 256;
 const CLEAR: [u8; 4] = [0; 4];
 
 fn root() -> Arc<RootSignature> {
@@ -139,21 +138,36 @@ fn frame(
     before_submit: impl FnOnce(&Queue, &CommandList),
     expected: impl Fn(u32, u32) -> [u8; 4],
 ) {
+    pixels(label, 28, 1, draw, before_submit, |x, y, _| expected(x, y))
+}
+
+fn pixels<const BYTES: usize>(
+    label: &str,
+    format: u32,
+    layers: u16,
+    draw: impl FnOnce(&mut CommandList),
+    before_submit: impl FnOnce(&Queue, &CommandList),
+    expected: impl Fn(u32, u32, u32) -> [u8; BYTES],
+) {
+    let pitch = (N * BYTES as u32).next_multiple_of(256);
     let rt = resource(
         ResourceDesc {
             Dimension: dim::TEXTURE2D,
             Width: u64::from(N),
             Height: N,
-            DepthOrArraySize: 1,
+            DepthOrArraySize: layers,
             MipLevels: 1,
             SampleCount: 1,
-            Format: 28,
+            Format: format,
             Flags: resource_flags::ALLOW_RENDER_TARGET,
             ..Default::default()
         },
         heap_type::DEFAULT,
     );
-    let rb = buffer((N * PITCH) as usize, heap_type::READBACK);
+    let rb = buffer(
+        (u32::from(layers) * N * pitch) as usize,
+        heap_type::READBACK,
+    );
     let q = Queue::new(ListType::Direct, "geometry").unwrap();
     let a = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
@@ -176,35 +190,44 @@ fn frame(
         bottom: N as i32,
     }]);
     draw(&mut l);
-    let fp = PlacedFootprint {
-        offset: 0,
-        format: 28,
-        width: N,
-        height: N,
-        depth: 1,
-        row_pitch: PITCH,
-        _pad: 0,
-    };
-    l.copy_texture_region(
-        CopyLoc::Footprint(&rb, fp),
-        [0; 3],
-        CopyLoc::Subresource(&rt, 0),
-        None,
-    )
-    .unwrap();
+    for layer in 0..u32::from(layers) {
+        let fp = PlacedFootprint {
+            offset: u64::from(layer * N * pitch),
+            format,
+            width: N,
+            height: N,
+            depth: 1,
+            row_pitch: pitch,
+            _pad: 0,
+        };
+        l.copy_texture_region(
+            CopyLoc::Footprint(&rb, fp),
+            [0; 3],
+            CopyLoc::Subresource(&rt, layer),
+            None,
+        )
+        .unwrap();
+    }
     l.close().unwrap();
     before_submit(&q, &l);
     q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();
     let data = rb.buffer().unwrap().contents().as_ptr().cast::<u8>();
-    for y in 0..N {
-        for x in 0..N {
-            let actual = unsafe {
-                data.add(((N - 1 - y) * PITCH + x * 4) as usize)
-                    .cast::<[u8; 4]>()
-                    .read()
-            };
-            assert_eq!(actual, expected(x, y), "{label} pixel ({x},{y})");
+    for layer in 0..u32::from(layers) {
+        for y in 0..N {
+            let row = (layer * N + N - 1 - y) * pitch;
+            for x in 0..N {
+                let actual = unsafe {
+                    data.add((row + x * BYTES as u32) as usize)
+                        .cast::<[u8; BYTES]>()
+                        .read()
+                };
+                assert_eq!(
+                    actual,
+                    expected(x, y, layer),
+                    "{label} layer {layer} pixel ({x},{y})"
+                );
+            }
         }
     }
 }
@@ -341,6 +364,110 @@ fn words(data: &[u32]) -> Resource {
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>(),
     )
+}
+
+// Every decoded input travels through the original VS, GS and PS to a uint4
+// target. Each input primitive occupies one row and each register one pixel.
+fn vertex_registers() {
+    let element = |name: &str, format, slot, rate: Option<u32>| InputElement {
+        semantic_name: name.into(),
+        semantic_index: 0,
+        format,
+        input_slot: slot,
+        aligned_byte_offset: 0,
+        input_slot_class: u32::from(rate.is_some()),
+        instance_data_step_rate: rate.unwrap_or(0),
+    };
+    let mut d = desc(1);
+    d.vs = shader!("Pull");
+    d.ps = Some(shader!("Bits"));
+    d.rtv_formats = vec![3]; // R32G32B32A32_UINT
+    d.input_layout = vec![
+        element("normal", 51, 2, None),  // R8G8_SNORM
+        element("VALUE", 38, 5, None),   // R16G16_SINT
+        element("step", 34, 9, Some(2)), // R16G16_FLOAT
+        element("pin", 42, 23, Some(0)), // R32_UINT
+    ];
+    let rs = root();
+    let p = Arc::new(
+        GraphicsPipeline::new_with_geometry(rs.clone(), &d, shader!("Dump"), "vertex bits")
+            .unwrap(),
+    );
+    assert!(p.gs_emu.as_ref().unwrap().gs.producer.is_native());
+    // Two views alias one buffer. The signed view ends before the last
+    // element, which contains poison. Its missing W must still default to 1.
+    let data = words(&[
+        u32::MAX,
+        u32::MAX,
+        0xabcd_7f80,
+        0x7fff_8000,
+        0xabcd_8100,
+        0xfffe_0001,
+        0xabcd_007f,
+        0xfeed_beef,
+    ]);
+    let step = words(&[u32::MAX, 0xc000_3c00, 0x3800_c200]);
+    let pin = words(&[0, 0xfedc_2211, 0, 0]);
+    let ib = words(&[999, 7, 5, 6]);
+    let args = words(&[3, 3, 1, (-4i32) as u32, 1]);
+    let layout = IndirectLayout::new(20, &[(arg::DRAW_INDEXED, [0; 3])]).unwrap();
+    for indexed in [false, true] {
+        pixels::<16>(
+            "vertex register bits",
+            3,
+            1,
+            |l| {
+                l.set_graphics_pipeline(p.clone());
+                l.gfx_root.set_root_signature(rs.clone()).unwrap();
+                l.gfx.topology = topo::POINTLIST;
+                l.gfx.vbs[2] = (data.gpu_va, 32, 8);
+                l.gfx.vbs[5] = (data.gpu_va + 4, 20, 8);
+                l.gfx.vbs[9] = (step.gpu_va, 12, 4);
+                l.gfx.vbs[23] = (pin.gpu_va, 16, 4);
+                if indexed {
+                    l.gfx.ib = Some((ib.gpu_va, 16, 42));
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(3, 3, 1, 1).unwrap();
+                }
+            },
+            |_, _| {},
+            |x, y, _| {
+                let (instance, primitive) = (y / 4, y % 4);
+                if x >= 5 || instance >= 3 || primitive >= 3 {
+                    return [0; 16];
+                }
+                let n = if indexed {
+                    [2, 0, 1][primitive as usize]
+                } else {
+                    primitive
+                };
+                let bits = match x {
+                    0 => {
+                        let (a, b) = [(-1., 1.), (0., -1.), (1., 0.)][n as usize];
+                        [a, b, 0., 1.].map(f32::to_bits)
+                    }
+                    1 => {
+                        let (a, b) = [(-32768, 32767), (1, -2), (0, 0)][n as usize];
+                        [a as u32, b as u32, 0, 1]
+                    }
+                    2 => {
+                        let (a, b) = if instance < 2 { (1., -2.) } else { (-3., 0.5) };
+                        [a, b, 0., 1.].map(f32::to_bits)
+                    }
+                    3 => [0xfedc_2211, 0, 0, 1],
+                    _ => [
+                        if indexed { n + 5 } else { n },
+                        instance,
+                        primitive,
+                        0x1357_9bdf,
+                    ],
+                };
+                std::array::from_fn(|i| bits[i / 4].to_le_bytes()[i % 4])
+            },
+        );
+    }
 }
 
 fn indirect() {
@@ -814,6 +941,82 @@ fn primitive_semantics() {
     ));
 }
 
+fn layered_strip() {
+    let mut d = desc(1);
+    d.ps = Some(shader!("RoutedColor"));
+    let rs = root();
+    let p = Arc::new(
+        GraphicsPipeline::new_with_geometry(rs.clone(), &d, shader!("Route"), "layered strip")
+            .unwrap(),
+    );
+    assert!(p.gs_emu.as_ref().unwrap().gs.producer.is_native());
+    let vb = words(&[0, 0, 23, 0]);
+    let args = words(&[1, 1, 0, 0]);
+    let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+    for mode in 0..3 {
+        pixels(
+            "leading layer, viewport and winding",
+            28,
+            2,
+            |l| {
+                l.set_graphics_pipeline(p.clone());
+                l.gfx_root.set_root_signature(rs.clone()).unwrap();
+                l.gfx_root.set_constants(0, 0, &[mode]).unwrap();
+                l.gfx.topology = topo::POINTLIST;
+                l.gfx.vbs[2] = (vb.gpu_va, 16, 16);
+                l.gfx.vbs[5] = (vb.gpu_va, 8, 8);
+                l.set_viewports(
+                    [0., 16.]
+                        .map(|origin| MTLViewport {
+                            originX: origin,
+                            originY: 0.,
+                            width: 16.,
+                            height: 32.,
+                            znear: 0.,
+                            zfar: 1.,
+                        })
+                        .to_vec(),
+                );
+                l.set_scissors(
+                    [0, 16]
+                        .map(|left| Rect {
+                            left,
+                            right: left + 16,
+                            top: 0,
+                            bottom: 32,
+                        })
+                        .to_vec(),
+                );
+                if mode == 1 {
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(1, 1, 0, 0).unwrap();
+                }
+            },
+            |_, _| {},
+            |x, y, layer| {
+                if !(2..10).contains(&(x % 16)) || !(2..8).contains(&y) {
+                    return CLEAR;
+                }
+                let n = u32::from((2 * (x % 16) - 3) * 6 + (2 * y - 3) * 8 >= 96);
+                // Outside the array or the 16 viewport slots, rasterize at
+                // zero and preserve the shader value. An unbound slot drops
+                // only its own primitive. The second triangle still completes.
+                let (slice, viewport, raw_layer, raw_view) = match mode {
+                    1 => (0, 0, 5 + n, 21 - n),
+                    2 if n == 0 => return CLEAR,
+                    _ => (n, 1 - n, n, 1 - n),
+                };
+                if layer != slice || x / 16 != viewport {
+                    return CLEAR;
+                }
+                [23 + n as u8, 1 + raw_layer as u8, 1 + raw_view as u8, 255]
+            },
+        );
+    }
+}
+
 fn legacy_instances(native: bool, combined: bool, format: u32) {
     let vs = legacy::guest_vs();
     let gs = legacy::instanced_geometry(2, combined);
@@ -1061,9 +1264,11 @@ fn native_geometry() {
             return;
         }
         triangles();
+        vertex_registers();
         index_restarts();
         indirect();
         primitive_semantics();
+        layered_strip();
         adjacent_strips();
         stage_bindings(false);
         stage_bindings(true);

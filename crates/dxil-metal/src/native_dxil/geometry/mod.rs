@@ -35,6 +35,9 @@ pub const PAYLOAD_BYTES: u32 = 6 * 512 + 16;
 /// keep these requests distinct from historical MSC stage requests.
 pub const OBJECT_ENTRY: &str = "pf_geometry_object_v3";
 pub const MESH_ENTRY: &str = "pf_geometry_mesh";
+/// A DXIL pixel shader reading the original GS array indices needs flat
+/// copies, since the rasterizer can select a different layer or viewport.
+pub const ROUTED_FRAGMENT_ENTRY: &str = "pf_geometry_fragment_indices";
 
 /// The optional assembly pass scans this many indices at a time in object.metal.
 /// Ordinary groups have a single thread, including the actual raster draws.
@@ -54,8 +57,37 @@ pub fn vertex_helper(req: &CompileRequest<'_>) -> Result<Translation> {
 /// Invoke once in a one-thread mesh group. It finalizes the primitive count.
 /// The returned MSL can follow vertex_helper's MSL in the same translation unit.
 /// This fixed signature rejects direct heaps. Mesh entries can use them.
+/// Array routing also needs the draw's layer and viewport limits.
 pub fn geometry_helper(req: &CompileRequest<'_>) -> Result<Translation> {
     super::translate_as(req, Some(ShaderStage::Geometry))
+}
+
+/// The input signatures have already been verified as system values. Keep
+/// their original names and columns, changing only the Metal transport.
+pub(super) fn route_fragment(
+    ir: &mut Shader,
+    opts: &crate::CompileOptions,
+) -> Result<crate::CompileOptions> {
+    let interface = ir
+        .graphics
+        .as_mut()
+        .ok_or_else(|| invalid("missing pixel signature"))?;
+    let mut routed = false;
+    for field in &mut interface.inputs {
+        if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+            field.semantic = Semantic::Varying;
+            field.interpolation = "flat";
+            routed = true;
+        }
+    }
+    if !routed {
+        return Err(invalid(
+            "geometry index fragment entry requires an array index input",
+        ));
+    }
+    let mut ordinary = opts.clone();
+    ordinary.geometry_tessellation_emulation = false;
+    Ok(ordinary)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -321,7 +353,11 @@ pub(super) fn translate(
         _ => return Err(invalid("geometry adapter stage")),
     };
     if helper.is_none() {
-        codegen::entry(&mut msl, stage, name, &heaps);
+        codegen::entry(&mut msl, stage, name, &heaps, &info);
+    } else if stream::routed(&info) {
+        return Err(unsupported(
+            "geometry array routing needs draw-time layer and viewport limits",
+        ));
     }
     Ok(Translation {
         msl,
