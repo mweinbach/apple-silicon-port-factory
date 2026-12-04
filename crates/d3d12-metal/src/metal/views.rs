@@ -456,7 +456,9 @@ fn buffer_entry(
                 .ok_or_else(|| {
                     format!("native typed buffer {kind} {} first={first} elements={elements} creation failed", fi.name)
                 })?;
-            let metadata = if !writable && mapping & 0xfff != dxil_metal::runtime::DEFAULT_SWIZZLE {
+            let metadata = if writable && matches!(dxgi, 42 | 43) {
+                dxil_metal::runtime::buffer_metadata_word_uav(metadata_size, dxgi == 43)
+            } else if !writable && mapping & 0xfff != dxil_metal::runtime::DEFAULT_SWIZZLE {
                 let (storage, _) = SwTypedFormat::from_dxgi(dxgi)
                     .ok_or_else(|| format!("no mapped typed buffer encoding for {}", fi.name))?;
                 dxil_metal::runtime::buffer_metadata_mapped(metadata_size, storage)

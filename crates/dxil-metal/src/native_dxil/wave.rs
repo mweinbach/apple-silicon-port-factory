@@ -1,14 +1,16 @@
 //! Wave calls observe the lanes active at this instruction, including loop
 //! iteration and branch participation. Keep them in place in SSA. Hoisting,
-//! commoning across masks or dispatching blocks through a selector is unsound.
+//! commoning across masks or mixing iterations in a selector is unsound.
 use super::{dxbc::ProgramKind, emit::value, invalid, ir::*, unsupported, Result};
 use std::fmt::Write;
 
 mod admission;
+mod leader;
 mod partition;
 mod quad;
 pub use admission::ComputeWaveRequirement;
 pub(super) use admission::{check_module, entry, Context, FEATURE, SHADER_FLAG};
+pub(super) use leader::leader_input;
 pub(super) use quad::{check_layout, compute_ids, compute_parameters};
 
 pub(super) fn is_opcode(op: u32) -> bool {
@@ -20,6 +22,29 @@ fn group_stage(kind: ProgramKind) -> bool {
         kind,
         ProgramKind::Compute | ProgramKind::Mesh | ProgramKind::Amplification
     )
+}
+
+/// Uniform across one *converged* group invocation, independently of the
+/// input value. The barrier fixed point still taints results in divergent
+/// blocks and phis reached through varying edges. The final PSO admission
+/// check fixes the hardware width. Neither the logical coordinate mapping
+/// nor partial occupancy changes ceil(group_threads / width).
+pub(super) fn group_uniform(ir: &Shader, i: &Inst) -> bool {
+    let Op::Dx { opcode, .. } = i.op else {
+        return false;
+    };
+    if !ir.wave.profile.is_some_and(|p| group_stage(p.kind)) {
+        return false;
+    }
+    match opcode {
+        112 => true, // Width is the same in every wave, even the tail.
+        113..=116 | 118..=120 | 135 => ir
+            .threads
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .is_some_and(|n| (1..=admission::WIDTH).contains(&n)),
+        _ => false,
+    }
 }
 
 fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {

@@ -18,7 +18,7 @@ use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
 mod groups;
-pub use groups::MeshStages;
+pub use groups::{graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 
@@ -1044,6 +1044,20 @@ impl ShaderPipeline {
         group: Option<u128>,
         route: impl FnOnce() -> Result<Route, Error>,
     ) -> Result<Arc<CompiledShader>, Error> {
+        self.compile_variant(req, req.options, group, route)
+    }
+
+    // Geometry and tessellation need different Metal entry names on their two
+    // routes. The group key commits to BOTH requests. Use the historical
+    // request for manifest capture and exact lookup so a player need never
+    // predict a compiler decision. Only a build miss needs the chosen options.
+    fn compile_variant(
+        &self,
+        req: &CompileRequest,
+        native_options: &CompileOptions,
+        group: Option<u128>,
+        route: impl FnOnce() -> Result<Route, Error>,
+    ) -> Result<Arc<CompiledShader>, Error> {
         if req.entry_point == Some("") {
             return Err(Error::InvalidInput("empty entry point name".into()));
         }
@@ -1059,7 +1073,7 @@ impl ShaderPipeline {
         let mut key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, &self.fingerprint);
         if let Some(group) = group {
             debug_assert_eq!(self.policy, CompilerPolicy::PreferNative);
-            key = KeyHasher::new("port-factory/recipe-stage/v1").u128(group).u128(key).finish();
+            key = group_stage_key(group, key);
         }
         let fb_ns = self
             .cache
@@ -1094,10 +1108,19 @@ impl ShaderPipeline {
         if let Some(fk) = fb_key {
             self.cache.remember_fallback_key(key, fk);
         }
-        let inner = CompileRequest { expected_stage: None, ..*req };
+        let build = || {
+            let route = route()?;
+            let options = if route == Route::Native { native_options } else { req.options };
+            let inner = CompileRequest { expected_stage: None, options, ..*req };
+            match &self.backend {
+                Backend::InProcess(compiler) => compiler.compile(&inner, route),
+                Backend::Helper(c) => c.compile_routed(&inner, key, route),
+                Backend::CacheOnly => Err(Error::Load("cannot build a shader in cache-only mode".into())),
+            }
+        };
         let s = match &self.backend {
-            Backend::InProcess(compiler) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || compiler.compile(&inner, route()?)),
-            Backend::Helper(c) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || c.compile_routed(&inner, key, route()?)),
+            Backend::InProcess(_) | Backend::Helper(_) =>
+                self.cache.get_or_compile_with_fallback_key(key, fb_key, build),
             Backend::CacheOnly => self.cache.lookup_only(key, fb_key).ok_or_else(|| Error::Load(format!(
                 "precompiled shader cache miss for key {key:032x} (namespace={}, stage={:?}, entry={:?}, input={dxil_hash:032x}). Record this variant and rebuild the shader bundle",
                 self.fingerprint, req.expected_stage, req.entry_point

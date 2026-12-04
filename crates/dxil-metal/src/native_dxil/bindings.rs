@@ -81,9 +81,11 @@ pub(super) struct Resource {
     pub id: u32,
     pub space: u32,
     pub register: u32,
-    /// Inclusive DXIL upper bound, with u32::MAX for unbounded declarations.
-    pub upper: u32,
+    /// Inclusive logical upper bound. Only the metadata count distinguishes
+    /// an unbounded range from a finite range ending at UINT_MAX.
+    pub upper: Option<u32>,
     pub kind: ResourceKind,
+    pub comparison_sampler: bool,
     pub name: String,
 }
 
@@ -140,29 +142,69 @@ pub struct ResourceAccess {
     pub flags: u32,
     pub read: bool,
     pub write: bool,
-    /// Includes a read-modify-write. A typed view also needs explicit
-    /// validation of the format and Metal atomic capabilities before use.
+    /// Includes a read-modify-write. Check the actual format and capabilities
+    /// of the backing memory path (buffer words or a Metal texture).
     pub atomic: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
     /// True for texture loads and typed buffer loads. A size query alone
     /// does not require a read/write Metal texture.
     pub texel_load: bool,
+    /// On a sampler require a comparison filter and its exact predicate.
+    /// On an SRV require an identity-mapped Depth32Float view. The 24-byte
+    /// slot cannot prove either property. Check the actual view and state.
+    pub comparison: bool,
+    /// Explicit gradients cannot also apply a separate sampler LOD bias.
+    /// Check the final sampler slot with `check_descriptor` before submission.
+    pub zero_bias: bool,
 }
 
 impl ResourceAccess {
-    /// Metal access mode for an ordinary UAV texture. Two handles (including
+    /// Metal access mode for UAV textures and hardware typed buffers. Two handles (including
     /// different registers) can address the same texture. Keep per-selection
     /// effects exact while requiring a read/write-capable view and fencing
     /// stores if any UAV texel read in this stage could observe them.
     pub fn needs_texture_read_write(&self, stage: &[Self]) -> bool {
-        self.class == Class::Uav
-            && self.kind.texture_component().is_some()
+        if self.class != Class::Uav {
+            return false;
+        }
+        if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
+            // An interlocked handle always uses device words. Every other
+            // typed UAV could still select a hardware texture at submission.
+            return !self.atomic && stage.iter().any(|other| {
+                other.class == Class::Uav
+                    && !other.atomic
+                    && matches!(other.kind, ResourceKind::TypedBuffer { .. })
+                    && (self.write && other.texel_load || self.texel_load && other.write)
+            });
+        }
+        self.kind.texture_component().is_some()
             && stage.iter().any(|other| {
                 other.class == Class::Uav
                     && other.kind.texture_component().is_some()
                     && (self.write && other.texel_load || self.texel_load && other.write)
             })
+    }
+
+    pub(super) fn declared(r: &Resource, binding: Binding, flags: u32, count: Option<u32>) -> Self {
+        Self {
+            class: r.class,
+            space: r.space,
+            register: r.register,
+            kind: r.kind,
+            binding,
+            count,
+            index_value: None,
+            nonuniform: false,
+            flags,
+            read: false,
+            write: false,
+            atomic: false,
+            sampled: false,
+            texel_load: false,
+            comparison: r.comparison_sampler,
+            zero_bias: false,
+        }
     }
 
     /// Resolve candidate slots relative to the final table pointer (or heap
@@ -180,6 +222,12 @@ impl ResourceAccess {
             Some(n) => first
                 .checked_add(n)
                 .ok_or_else(|| invalid("descriptor span overflow"))?,
+            None if matches!(self.binding, Binding::Table { .. }) => {
+                // A table near the top of register space may run out of
+                // logical registers before it runs out of physical slots.
+                let last = first.saturating_add(u32::MAX - self.register);
+                slots.min(last.saturating_add(1))
+            }
             None => slots,
         };
         if first >= end || end > slots {
@@ -196,6 +244,18 @@ impl ResourceAccess {
     /// establish matching view type, format/stride, sampler support, lifetime
     /// and residency. Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        if self.atomic
+            && self.kind.texture_component().is_some()
+            && *slot != crate::runtime::DescriptorTableEntry::NULL
+        {
+            return Err(unsupported(
+                "atomic texture requires a live view, format and ShaderAtomic usage check",
+            ));
+        }
+        self.check_slot(slot)
+    }
+
+    pub(super) fn check_slot(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
         use crate::runtime::DescriptorTableEntry;
         if !matches!(
             self.binding,
@@ -207,6 +267,9 @@ impl ResourceAccess {
         let high = slot.metadata >> 32;
         let ok = match self.kind {
             ResourceKind::TypedBuffer { component } => {
+                if self.atomic {
+                    return super::typed_buffer::atomic::check(self, component, slot);
+                }
                 return super::typed_buffer::check_descriptor(self.class, component, slot);
             }
             // The D3D result VA is 256-byte aligned. Zero is a null TLAS
@@ -214,6 +277,9 @@ impl ResourceAccess {
             ResourceKind::AccelerationStructure => {
                 self.class == Class::Srv
                     && !self.write
+                    && !self.atomic
+                    && !self.sampled
+                    && !self.texel_load
                     && slot.gpu_va % 256 == 0
                     && slot.texture_view_id == 0
                     && slot.metadata == 0
@@ -230,6 +296,9 @@ impl ResourceAccess {
                 slot.gpu_va == 0 && slot.texture_view_id != 0 && high == 0
             }
             ResourceKind::Sampler => {
+                if self.zero_bias && f32::from_bits(low) != 0.0 {
+                    return Err(unsupported("nonzero sampler bias with explicit gradients"));
+                }
                 slot.gpu_va != 0
                     && slot.texture_view_id == 0
                     && high == 0
@@ -245,11 +314,11 @@ impl ResourceAccess {
                     return Ok(());
                 }
                 slot.gpu_va != 0
-                    && slot.gpu_va % 4 == 0
+                    && slot.gpu_va.is_multiple_of(4)
                     && slot.texture_view_id == 0
                     && high == 0
                     && unit != 0
-                    && low % unit == 0
+                    && low.is_multiple_of(unit)
             }
         };
         if ok {
@@ -338,22 +407,8 @@ impl Plan {
                     size_bytes,
                     name: if table { String::new() } else { r.name.clone() },
                 });
-            plan.access.push(ResourceAccess {
-                class: r.class,
-                space: r.space,
-                register: r.register,
-                kind: r.kind,
-                binding,
-                count,
-                index_value: None,
-                nonuniform: false,
-                flags,
-                read: false,
-                write: false,
-                atomic: false,
-                sampled: false,
-                texel_load: false,
-            });
+            plan.access
+                .push(ResourceAccess::declared(r, binding, flags, count));
         }
         Ok(plan)
     }
@@ -367,6 +422,25 @@ fn resolve(
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid("local signature as global root"));
     }
+    let found = candidates(r, rs, visibility)?;
+    match found[..] {
+        [b] => Ok(b),
+        _ => Err(invalid(format!(
+            "{} visible bindings for {:?} register {} space {}",
+            found.len(),
+            r.class,
+            r.register,
+            r.space
+        ))),
+    }
+}
+
+/// Ray exports resolve against both the global root and the record's local root.
+pub(super) fn candidates(
+    r: &Resource,
+    rs: &RootSignature,
+    visibility: u32,
+) -> Result<Vec<(Binding, u32, Option<u32>)>> {
     // D3D12 reserves bits 6 and 7 for stream output and local signatures.
     // Compute sees only ALL (0), which has no deny bit.
     let deny = match visibility {
@@ -381,9 +455,9 @@ fn resolve(
         )));
     }
     let visible = |v| v == 0 || v == visibility;
-    let contains = |reg| (r.register..=r.upper).contains(&reg);
+    let contains = |reg| (r.register..=r.upper.unwrap_or(u32::MAX)).contains(&reg);
     let singleton = || {
-        if r.register == r.upper {
+        if r.upper == Some(r.register) {
             Ok(())
         } else {
             Err(unsupported(
@@ -441,7 +515,7 @@ fn resolve(
                     let flags = if v10 {
                         flags::ROOT_DESCRIPTOR_V1_0_DEFAULT
                     } else {
-                        d.flags
+                        arrays::descriptor_flags(d.flags, None)?
                     };
                     found.push((Binding::Root { offset }, flags, Some(1)));
                 }
@@ -455,7 +529,7 @@ fn resolve(
                         continue;
                     };
                     let flags = if !v10 {
-                        d.flags
+                        arrays::descriptor_flags(d.flags, Some(r.class))?
                     } else if r.class == Class::Sampler {
                         flags::RANGE_V1_0_DEFAULT_SAMPLER
                     } else {
@@ -469,10 +543,7 @@ fn resolve(
     }
     if r.class == Class::Sampler {
         for (i, s) in rs.desc().static_samplers.iter().enumerate() {
-            if visible(s.visibility)
-                && s.register_space == r.space
-                && contains(s.shader_register)
-            {
+            if visible(s.visibility) && s.register_space == r.space && contains(s.shader_register) {
                 singleton()?;
                 if s.flags != 0 {
                     return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));
@@ -492,14 +563,5 @@ fn resolve(
             }
         }
     }
-    match found[..] {
-        [b] => Ok(b),
-        _ => Err(invalid(format!(
-            "{} visible bindings for {:?} register {} space {}",
-            found.len(),
-            r.class,
-            r.register,
-            r.space
-        ))),
-    }
+    Ok(found)
 }

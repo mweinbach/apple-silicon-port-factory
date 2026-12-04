@@ -38,6 +38,7 @@ pub use dxil_hk::{
 pub use graphics::{
     preflight_native_geometry, GeometryRequests, NativeGeometry,
     depth_stencil_state, infer_vertex_input_format, preflight_native_fragment, preflight_native_graphics,
+    preflight_native_tessellation, NativeTessellation, TessellationRequests,
     vertex_buffer_index, GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeFragment, NativeGraphicsError,
     TessellationEmulation, MAX_VERTEX_SLOTS,
 };
@@ -301,6 +302,24 @@ pub fn library(s: &CompiledShader) -> Result<Retained<MtlLibrary>, String> {
         return Ok(l.clone());
     }
     let d = super::device().ok_or("no device")?;
+    // A portable native library can be loaded on a different device. Its
+    // retained binding plan identifies actual scene reads even without PSV0.
+    // Feature advertisement remains independently controlled by rt::enabled.
+    if matches!(
+        &s.native_bindings,
+        Some(dxil_metal::native::NativeBindings::Dxil(access)) if access.iter().any(|r|
+            r.read && r.kind == dxil_metal::native_dxil::ResourceKind::AccelerationStructure)
+    ) {
+        if !d.dev.supportsRaytracing() {
+            return Err("native DXIL inline RayQuery requires Metal ray tracing support".into());
+        }
+        if matches!(
+            s.reflection.stage,
+            ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Mesh | ShaderStage::Amplification
+        ) && !d.dev.supportsRaytracingFromRender() {
+            return Err("native DXIL inline RayQuery in a render stage requires supportsRaytracingFromRender".into());
+        }
+    }
     let lib = objc2::rc::autoreleasepool(|_| {
         if let Some(lib) = dxil_metal::pso_cache::export_library(&d.dev, s).map_err(|e| e.to_string())? {
             return Ok(lib);

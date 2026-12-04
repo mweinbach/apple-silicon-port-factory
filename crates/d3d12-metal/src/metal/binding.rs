@@ -190,6 +190,8 @@ pub fn trim_pool_keep(max_bytes_per_mode: u64) -> usize {
 /// Linear allocator of resident GPU memory (shared CPU-upload or private GPU-only scratch).
 /// Reset with its command allocator (D3D12 guarantees the GPU is done with it then).
 pub struct UploadRing {
+    // Drain before recycling mapped status words or releasing linked states.
+    pub(crate) rt_dispatches: Vec<crate::rt::native::Pending>,
     chunks: Vec<RingChunk>,
     cur: usize,
     off: usize,
@@ -199,7 +201,7 @@ unsafe impl Send for UploadRing {}
 
 impl Default for UploadRing {
     fn default() -> Self {
-        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: false }
+        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: false, rt_dispatches: Vec::new() }
     }
 }
 
@@ -216,7 +218,7 @@ impl UploadRing {
     /// transient buffers (e.g. `ExecuteIndirect` ICB expansion scratch). Never call
     /// [`Self::upload`] or dereference the CPU pointer returned by [`Self::alloc`] on it.
     pub fn new_gpu_scratch() -> Self {
-        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: true }
+        UploadRing { chunks: Vec::new(), cur: 0, off: 0, private_storage: true, rt_dispatches: Vec::new() }
     }
 
     /// Rewind the cursor to offset 0 without dropping chunks (safe between closed render
@@ -250,6 +252,7 @@ impl UploadRing {
     }
 
     pub fn reset(&mut self) {
+        self.rt_dispatches.clear();
         self.cur = 0;
         self.off = 0;
         // On macOS, command allocators cycle every frame so retaining chunks locally
@@ -258,6 +261,16 @@ impl UploadRing {
         // chunks through `RING_POOL` so steady-state frames still have zero residency churn.
         #[cfg(target_os = "ios")]
         self.recycle_excess_chunks();
+    }
+
+    /// Predicated direct commands synthesize their indirect arguments in
+    /// this list's upload ring. These addresses have no D3D Resource owner.
+    pub(super) fn contains_upload(&self, va: u64, bytes: u64) -> bool {
+        self.chunks.iter().take(self.cur + 1).enumerate().any(|(i, chunk)| {
+            let used = if i == self.cur { self.off } else { chunk.cap };
+            va.checked_sub(chunk.gpu_va).and_then(|off| off.checked_add(bytes))
+                .is_some_and(|end| end <= used as u64)
+        })
     }
 
     /// Copy `bytes` in; returns their GPU address.
@@ -353,6 +366,7 @@ impl UploadRing {
 
 impl Drop for UploadRing {
     fn drop(&mut self) {
+        self.rt_dispatches.clear();
         if !self.chunks.is_empty() {
             // CommandAllocator guarantees GPU completion before Drop; recycle into RING_POOL
             // so future allocators reuse resident chunks without residency churn.

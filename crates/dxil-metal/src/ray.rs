@@ -1,4 +1,4 @@
-//! The linked DXR group currently has one producer, Metal Shader Converter.
+//! Linked DXR dispatch selection and Metal Shader Converter reference members.
 //! A single selection covers visible exports, fused groups and generated helpers.
 //! All are ordinary checksummed Tier-1 entries. Only the first kind can use the
 //! existing worker and standalone shader manifest. The PSO recipe owns the group.
@@ -18,6 +18,13 @@ use crate::{
     ShaderStage, StageInfo,
 };
 use std::sync::Arc;
+
+/// The dispatch artifact fixes the ABI of the complete state. Only reference
+/// links need additional visible functions and intersection helpers.
+pub enum Dispatch {
+    Native { shader: Arc<CompiledShader>, layout: crate::native_dxil::ray::Layout },
+    Reference(Arc<CompiledShader>),
+}
 
 pub const PRODUCER: &str = "msc-reference";
 pub const RAY_DISPATCH_INDIRECTION_KERNEL_NAME: &str = "RaygenIndirection";
@@ -300,6 +307,23 @@ impl<'a> ReferenceCompiler<'a> {
         let _ = self.local_verified.set(());
         if self.pipe.backend() == BackendKind::Helper {
             log::info!(target: "shaders", "DXR synthesis and fusion use matching in-process {PRODUCER} on cache misses");
+        }
+        Ok(())
+    }
+
+    // Mixed dispatch uses its canonical recipe key. Generate the actual
+    // library directly under that key, without a second cached copy.
+    pub(crate) fn build_dispatch(&self, base: &CompileOptions, key: u128) -> Result<CompiledShader, Error> {
+        self.check_local_converter()?;
+        let shader = RayHelper::Dispatch.generate(base, key)?;
+        self.check_dispatch(&shader, key)?;
+        Ok(shader)
+    }
+
+    pub(crate) fn check_dispatch(&self, shader: &CompiledShader, key: u128) -> Result<(), Error> {
+        validate_artifact(shader, RayHelper::Dispatch.name(), false, key, false)?;
+        if shader.key != key || shader.stage != ShaderStage::Compute {
+            return Err(Error::InvalidInput(format!("invalid DXR dispatch key or stage {key:032x}")));
         }
         Ok(())
     }

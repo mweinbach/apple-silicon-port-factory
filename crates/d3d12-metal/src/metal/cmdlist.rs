@@ -242,7 +242,7 @@ impl Drop for CommandAllocator {
 pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
-    native_checks: Option<Vec<super::native::Check>>,
+    native_checks: Option<Box<super::native::Plan>>,
     queue_temporal: bool,
     recording_allocator: Option<Retained<MtlAllocator>>,
     temporal_segments: Vec<super::temporal_queue::Segment>,
@@ -681,7 +681,7 @@ impl CommandList {
         }
         if let Some(checks) = self.native_checks.take() {
             let ring = self.ring.clone().ok_or("native recording lost its upload ring")?;
-            super::native::attach(&self.cb, checks, ring);
+            super::native::attach(&self.cb, checks, ring, self.icb.icb_scratch.clone());
         }
         self.recording_allocator = None;
         self.open = false;

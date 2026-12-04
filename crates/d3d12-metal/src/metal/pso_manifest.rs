@@ -86,6 +86,22 @@ fn blend_to_portable(b: BlendDesc) -> PortableBlendDesc {
     }
 }
 
+/// Check a resolved ray graph against its original, content-addressed blobs using
+/// the replay reader. This neither starts a converter nor links a pipeline.
+pub fn validate_ray_state_inputs(
+    state: &dxil_metal::pso_manifest::RayStateRecipe,
+    read_blob: impl Fn(u128) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    crate::rt::recipe::restore(state, |hash| {
+        let bytes = read_blob(hash)?;
+        if hash128(&bytes) != hash {
+            return Err(format!("DXR blob {hash:032x} hash mismatch"));
+        }
+        Ok(bytes)
+    })
+    .map(drop)
+}
+
 /// Reconstruct the renderer blend description for offline inspection or replay.
 pub fn blend_from_portable(b: PortableBlendDesc) -> BlendDesc {
     let mut rts = [RenderTargetBlendDesc::default(); 8];
@@ -1359,7 +1375,6 @@ fn inspect_manifest_coverage(
     jobs: usize,
 ) -> Result<SelectiveRepairPlan, String> {
     let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
-    check_ray_policy(&manifests)?;
     let total_items = items.len();
     if items.is_empty() || cache.indexed_key_count() == 0 {
         return Ok(SelectiveRepairPlan {
@@ -1811,19 +1826,6 @@ fn load_and_dedup_manifests_strict(
     Ok(dedup_loaded_manifests(manifests))
 }
 
-// Opening a general shader pipeline can load the converter or start a worker.
-// Reject an unsupported ray link before doing either, including on warm hits.
-fn check_ray_policy(manifests: &[PsoManifest]) -> Result<(), String> {
-    if let Err(e) = dxil_metal::ray::require_reference() {
-        if manifests.iter().flat_map(|m| &m.entries)
-            .any(|entry| matches!(entry.recipe, PsoRecipe::Raytracing { .. }))
-        {
-            return Err(e.to_string());
-        }
-    }
-    Ok(())
-}
-
 fn dedup_loaded_manifests(
     manifests: Vec<PsoManifest>,
 ) -> (Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>) {
@@ -1862,7 +1864,6 @@ fn execute_prewarm_plan(
     jobs: usize,
     on_progress: impl Fn(PrewarmProgress) + Send + Sync,
 ) -> Result<PrewarmReport, String> {
-    check_ray_policy(&plan.manifests)?;
     let t0 = Instant::now();
     let mut report = PrewarmReport {
         device_identity: cache.device_identity_str().to_string(),
@@ -2128,7 +2129,6 @@ pub fn verify_cache_hits_in_dir_with_shaders(
         load_and_dedup_manifests_strict(manifest_dirs)?
     };
     report.pso_total = items.len();
-    check_ray_policy(&manifests)?;
 
     let mut shader_manifests = Vec::with_capacity(shader_manifest_dirs.len());
     for d in shader_manifest_dirs {
@@ -2443,12 +2443,6 @@ fn prewarm_for_current_device_dirs_with_progress(
         return Ok(report);
     }
     let (pso_dirs, run_shader_dirs) = (all_pso_dirs, shader_dirs);
-    if dxil_metal::ray::require_reference().is_err() {
-        // Cold prewarm normally opens the compiler for standalone shaders
-        // before it loads the PSO manifests.
-        check_ray_policy(&load_and_dedup_manifests(&pso_dirs).0)?;
-    }
-
     log::info!(
         target: "d3d",
         "shader/PSO prewarm starting for {} (cold_device={}, shader_manifests={}, pso_manifests={}, threads={})",
@@ -2635,10 +2629,6 @@ pub fn hydrate_warm_cache_background() {
             if items.is_empty() {
                 return;
             }
-            if let Err(e) = check_ray_policy(&manifests) {
-                log::warn!(target: "d3d", "pso hydration: {e}");
-                return;
-            }
             let Ok(shader_pipe) = ShaderPipeline::global() else {
                 return;
             };
@@ -2713,6 +2703,78 @@ mod tests {
     use dxil_metal::InputElement;
 
     const CS_FIXTURE: &[u8] = include_bytes!("../../../dxil-metal/tests/fixtures/static_samplers.cs.dxil");
+
+    /// Replay selected original graphics recipes without writing to the source manifest.
+    /// See NATIVE_GRAPHICS.md for the private shader directory and selection arguments.
+    #[test]
+    #[ignore = "requires a local capture, selected keys and a Metal 4 device"]
+    fn captured_graphics_links_and_archive_keys() {
+        let _guard = PrewarmGuard::enter();
+        let m =
+            PsoManifest::load(std::env::var_os("PORT_TEST_GRAPHICS_MANIFEST").unwrap()).unwrap();
+        let selection = std::env::var("PORT_TEST_GRAPHICS_KEYS").unwrap();
+        let entries: Vec<_> = selection
+            .split(',')
+            .map(|key| {
+                let key = u128::from_str_radix(key.trim(), 16).unwrap();
+                m.entries
+                    .iter()
+                    .find(|e| e.key == key && matches!(e.recipe, PsoRecipe::Graphics { .. }))
+                    .unwrap_or_else(|| panic!("missing graphics recipe {key:032x}"))
+            })
+            .collect();
+        let dev = crate::metal::device().expect("Metal 4 device");
+        let shaders = ShaderPipeline::global().unwrap();
+        let load_rs = |m: &PsoManifest, h| {
+            shaders.root_signature(&m.read_blob(h)?).map_err(|e| e.to_string())
+        };
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "pf-captured-{}-{}",
+            std::process::id(),
+            nonce.as_nanos()
+        ));
+        let cfg =
+            PipelineCacheConfig { dir: Some(dir.clone()), max_archives: 16, flush_on_drop: false };
+        let cold = PipelineCache::open(&dev.dev, &cfg).unwrap();
+        for entry in &entries {
+            replay_one_recipe(&cold, &m, entry, &load_rs)
+                .unwrap_or_else(|e| panic!("graphics {:032x}: {e}", entry.key));
+        }
+        cold.flush().unwrap().expect("fresh device archive");
+        drop(cold);
+
+        let warm = PipelineCache::open(&dev.dev, &cfg).unwrap();
+        let mut keys = std::collections::HashSet::new();
+        dxil_metal::cache::run_cache_only(|| {
+            dxil_metal::pso_cache::run_archive_only(|| {
+                for entry in &entries {
+                    for expected in expected_keys_for_recipe(&m, entry, &load_rs).unwrap() {
+                        let ExpectedCacheKey::Render(key) = expected else {
+                            panic!("expected render key")
+                        };
+                        assert!(
+                            warm.has_indexed_render_key(key),
+                            "missing predicted key {key:032x}"
+                        );
+                        keys.insert(key);
+                    }
+                    replay_one_recipe(&warm, &m, entry, &load_rs).unwrap();
+                }
+            })
+        });
+        assert_eq!(warm.stats().compiles, 0);
+        assert_eq!(warm.stats().archive_hits as usize, keys.len());
+        assert!(!keys.is_empty());
+        eprintln!(
+            "{:?}: {} graphics recipes linked, {} distinct archive hits, zero recompiles",
+            shaders.policy(),
+            entries.len(),
+            keys.len()
+        );
+        drop(warm);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn fixed_cs_dxil() -> Vec<u8> {
         let mut b = CS_FIXTURE.to_vec();

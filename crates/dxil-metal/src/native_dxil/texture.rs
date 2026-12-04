@@ -1,4 +1,4 @@
-//! Color textures and size queries. Keep sampler identity dynamic even for
+//! Textures and size queries. Keep sampler identity dynamic even for
 //! static samplers. The runtime stores bias separately from the sampler state.
 //! See ResourceAccess::check_descriptor for required dispatch checks.
 use super::{
@@ -12,6 +12,9 @@ use super::{
 };
 use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
+
+mod explicit;
+pub(super) use explicit::check_sampling;
 
 /// Coordinate arity, offset arity and the array axis are independent. For
 /// example a 2D array takes three coordinates but only two address offsets.
@@ -171,6 +174,7 @@ pub(super) fn verify(
     let r = &plan.access[n];
     let srv = r.class == Class::Srv;
     match op {
+        63 | 65 => return explicit::verify(ir, plan, i, op, signature),
         // Graphics validates the stage before forwarding implicit-LOD 60/61.
         60..=62 | 73 => {
             let s = shape(r.kind)?;
@@ -299,9 +303,12 @@ pub(super) fn verify(
 }
 
 pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
+    if r.comparison {
+        return explicit::depth_descriptor(r);
+    }
     let access = if r.sampled {
         "sample"
-    } else if r.write && r.texel_load {
+    } else if r.write && (r.texel_load || r.atomic) {
         "read_write"
     } else if r.write {
         "write"
@@ -327,6 +334,9 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
     let r = resource(0);
+    if r.atomic && matches!(op, 66 | 67) {
+        return super::memory::atomic::texture::load_store(s, ir, i, r, op);
+    }
     let srv = r.class == Class::Srv;
     writeln!(s, "  {{ // {} dx.op {op}", i.loc).unwrap();
     if op == 72 && matches!(r.kind, Kind::Raw | Kind::Structured { .. }) {
@@ -367,6 +377,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     }
     writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
+        63 | 65 => explicit::emit(s, ir, plan, i, op)?,
         60..=62 | 73 => {
             writeln!(
                 s,
@@ -413,12 +424,16 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             } else {
                 "sample"
             };
-            writeln!(
-                s,
-                "      v{} = as_type<{vector}>(t.tex.{method}(smp.state, {args}));",
-                i.result.unwrap()
-            )
-            .unwrap();
+            let id = i.result.unwrap();
+            if r.comparison {
+                writeln!(s, "      v{id}.x = t.tex.sample(smp.state, {args});").unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "      v{id} = as_type<{vector}>(t.tex.{method}(smp.state, {args}));"
+                )
+                .unwrap();
+            }
         }
         66 => {
             let offsets = dim.offsets(ir, &a[5..8])?;
@@ -430,12 +445,16 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             };
             // Native out-of-range reads preserve absent-channel defaults
             // (notably alpha) and the view's component mapping.
-            writeln!(
-                s,
-                "      v{} = as_type<{vector}>(t.tex.read({coords}{mip}));",
-                i.result.unwrap()
-            )
-            .unwrap();
+            let id = i.result.unwrap();
+            if r.comparison {
+                writeln!(s, "      v{id}.x = t.tex.read({coords}{mip});").unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "      v{id} = as_type<{vector}>(t.tex.read({coords}{mip}));"
+                )
+                .unwrap();
+            }
         }
         67 => {
             let coords = dim.texel_coords(ir, &a[1..4], &[])?;

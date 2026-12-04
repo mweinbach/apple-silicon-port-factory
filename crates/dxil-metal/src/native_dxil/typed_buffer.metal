@@ -113,7 +113,7 @@ inline vec<T, 4> load(constant Slot<T, A>& v, uint index) {
         if (offset < n && index < n - offset) return v.tex.read(index + offset);
         // D3D supplies format defaults on a miss, even with an SRV mapping.
         // A mapped Metal texture would apply its mapping to the defaults too.
-        uint storage = mapping(v.meta);
+        uint storage = mapping(v.meta) & 63u;
         if (storage != 0u) return decode(storage, nullptr, stride(storage), T(0));
         return v.tex.read(n);
     }
@@ -200,8 +200,15 @@ inline void encode(uint f, device uchar* p, uint bytes, float4 v) {
     }
 }
 
-template<typename T>
-inline void store(constant Slot<T, access::read_write>& v, uint index, vec<T, 4> value) {
+// A later load through this or another handle in the same thread must
+// observe the converted value. A write-only texture cannot be fenced.
+template<typename T> inline void after_store(constant Slot<T, access::write>&) {}
+template<typename T> inline void after_store(constant Slot<T, access::read_write>& v) {
+    v.tex.fence();
+}
+
+template<typename T, access A>
+inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value) {
     if (!typed(v.meta)) return;
     uint f = format(v.meta);
     if (f == 0u) {
@@ -209,8 +216,7 @@ inline void store(constant Slot<T, access::read_write>& v, uint index, vec<T, 4>
         uint n = v.tex.get_width(), offset = prefix(v.meta);
         if (offset < n && index < n - offset) {
             v.tex.write(value, index + offset);
-            // A later load in this thread must see the converted stored value.
-            v.tex.fence();
+            after_store(v);
         }
     } else {
         uint bytes = stride(f);

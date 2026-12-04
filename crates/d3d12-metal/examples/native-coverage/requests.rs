@@ -52,7 +52,6 @@ pub fn policy_key(recipe: &PsoRecipe) -> Option<Key> {
 
 type Slot = (ProgramKind, ShaderStage, u128);
 
-#[allow(unreachable_patterns)] // A newer codec can decode groups (e.g. DXR) without a native request adapter.
 fn slots(recipe: &PsoRecipe) -> Option<(u128, Vec<Slot>)> {
     use ProgramKind as P;
     use ShaderStage as S;
@@ -191,7 +190,7 @@ pub fn options(recipe: &PsoRecipe, stage: ShaderStage) -> Result<CompileOptions,
     Ok(opts)
 }
 
-fn root(blobs: &Blobs, hash: u128) -> Result<std::sync::Arc<RootSignature>, Blocker> {
+pub fn root(blobs: &Blobs, hash: u128) -> Result<std::sync::Arc<RootSignature>, Blocker> {
     let bytes = blob(blobs, hash)?;
     let desc =
         RootSignatureDesc::from_blob(bytes).map_err(|e| Blocker::compiler(Phase::Input, e))?;
@@ -206,7 +205,7 @@ fn root(blobs: &Blobs, hash: u128) -> Result<std::sync::Arc<RootSignature>, Bloc
     Ok(RootSignature::new_deferred(desc))
 }
 
-fn profile(stage: &mut Stage, bytes: &[u8], expected: ProgramKind) -> Result<(), Blocker> {
+pub fn profile(stage: &mut Stage, bytes: &[u8], expected: ProgramKind) -> Result<(), Blocker> {
     let invalid = |msg: &str| Blocker::new(Category::Invalid, Phase::Input, msg);
     let c = Container::parse(bytes).map_err(|e| Blocker::compiler(Phase::Input, e))?;
     let program = c
@@ -227,7 +226,9 @@ fn profile(stage: &mut Stage, bytes: &[u8], expected: ProgramKind) -> Result<(),
     if !dxbc::verify_checksum(bytes) {
         return Err(invalid("DXBC checksum mismatch"));
     }
-    stage.source_entry = if c.is_sm4_bytecode() {
+    stage.source_entry = if expected == ProgramKind::Library {
+        None // Each ray export supplies its own original entry.
+    } else if c.is_sm4_bytecode() {
         Some("main".into())
     } else {
         c.entry_point()
@@ -266,6 +267,11 @@ impl Cache {
             .blob_hashes
             .iter()
             .try_for_each(|h| blob(blobs, h.0).map(|_| ()));
+        if let PsoRecipe::Raytracing { state } = recipe {
+            // The adapter checks every root and library, retaining the graph
+            // and any available profiles even when an individual blob is bad.
+            return crate::ray::inspect(row, state, blobs);
+        }
         let Some((rs_hash, slots)) = slots(recipe) else {
             verified?;
             return Err(Blocker::new(

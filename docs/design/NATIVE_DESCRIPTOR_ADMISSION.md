@@ -79,6 +79,10 @@ General D3D closed-list replay would require re-encoding the whole command strea
   A null acceleration structure is a miss. A non-null one requires a registered
   TLAS and its result buffer. Existing AS build ordering, BLAS lifetimes and
   retirement rules still apply.
+* Native indirect compute and ordinary draws also check argument stride,
+  patch sources, the full maximum command extent, count and predicate addresses.
+  The queue pins those allocations and the internal upload and scratch rings.
+  GPU-written counts never narrow the candidate range on the CPU.
 * Unproved view encodings, overlaps of placed resources, counter descriptors,
   nonzero resource LOD clamps, unsupported sampler modes, nonzero sampler bias,
   partial 3D UAV depth ranges and unsupported typed access are declined. The
@@ -106,3 +110,23 @@ SM5 typed UAV guard words, a sampled mip, static and mutable samplers, VS/PS
 visibility, null reads and writes, indexed ranges, and release of a texture and
 both heaps behind a real queue wait. For independent Windows typed-buffer
 comparisons see [the buffer view tests](TYPED_BUFFER_VIEWS.md).
+
+### External compute recipes
+
+Optionally supply a trusted, deterministic single-group compute recipe from
+a local portable PSO manifest. It must use one table UAV, raw or structured
+with a four-byte stride. Give its hexadecimal recipe key and the expected
+comma-separated decimal words. The test binds an offset view between guard
+words, replaces it with an incompatible view after recording, checks the
+rejection, restores the valid slot and checks every word. Neither process
+modifies the manifest. The optional reference run requires MSC and uses the
+same original shader, root signature, offset and input.
+
+```sh
+export PORT_TEST_UAV_MANIFEST="$manifest" PORT_TEST_UAV_KEY="$key" PORT_TEST_UAV_WORDS="$words"
+cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
+PORT_SHADER_BACKEND=inprocess PORT_SHADER_COMPILER=msc \
+  PORT_SHADER_CACHE="$CARGO_TARGET_DIR/reference-shaders" PORT_SHADER_CACHE_FALLBACK=0 \
+  PORT_PSO_CACHE="$CARGO_TARGET_DIR/reference-psos" \
+  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --ignored capture::captured_reference --test-threads=1 --nocapture
+```
