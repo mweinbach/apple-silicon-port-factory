@@ -362,6 +362,16 @@ fn control(g: &Gpu, reference: bool) {
 
 fn run(reference: bool) {
     let g = Gpu::new();
+    // The public entry name is looked up in the library exactly, including
+    // names that would be keywords if used as MSL source identifiers.
+    let opts = CompileOptions {
+        metal_function_name: Some("kernel".into()),
+        ..Default::default()
+    };
+    let rs = control_root();
+    let t = translate(&CompileRequest::new(CONTROL, Some(&rs), &opts)).unwrap();
+    assert_eq!(t.reflection.function_name, "kernel");
+    g.native(&t);
     samplers(&g, reference);
     control(&g, reference);
     texels(&g, reference);

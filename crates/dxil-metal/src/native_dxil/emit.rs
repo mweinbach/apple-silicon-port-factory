@@ -36,7 +36,10 @@ pub(super) fn preamble() -> String {
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble();
-    writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT).unwrap();
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    writeln!(s,"kernel void pf_compute_impl(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT).unwrap();
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
     Ok(s)

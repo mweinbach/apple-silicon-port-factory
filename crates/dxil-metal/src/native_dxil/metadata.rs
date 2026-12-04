@@ -240,6 +240,7 @@ impl<'a> Metadata<'a> {
         ir.entry = self.string(name)?;
         if self.value(f)? != function
             || ir.entry.is_empty()
+            || ir.entry.contains('\0')
             || !matches!(&ir.value(function)?.data, Data::Function(n) if *n==ir.entry)
         {
             return Err(invalid("entry does not name the defined function"));
