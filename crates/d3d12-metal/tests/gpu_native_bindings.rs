@@ -129,6 +129,10 @@ fn native_descriptor_submission() {
 }
 
 fn buffer(words: &[u32]) -> Resource {
+    buffer_with_flags(words, resource_flags::ALLOW_UNORDERED_ACCESS)
+}
+
+fn buffer_with_flags(words: &[u32], flags: u32) -> Resource {
     let desc = ResourceDesc {
         Dimension: dim::BUFFER,
         Width: std::mem::size_of_val(words) as u64,
@@ -137,7 +141,7 @@ fn buffer(words: &[u32]) -> Resource {
         MipLevels: 1,
         SampleCount: 1,
         Layout: 1,
-        Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+        Flags: flags,
         ..Default::default()
     };
     let hp = HeapProperties {
@@ -588,6 +592,13 @@ fn dxbc(q: &Queue) {
         |fmt, first, n| views::uav_entry(Some(&out), Some(&desc(&[fmt, 1, first, 0, n]))).unwrap();
     put(&heap, 142, typed(3, 0, 64));
     rejected(q, &list, "numeric format");
+    let read_only = buffer_with_flags(&[GUARD; 264], 0);
+    for first in [0, 1] {
+        let denied =
+            views::uav_entry(Some(&read_only), Some(&desc(&[2, 1, first, 0, 63]))).unwrap();
+        put(&heap, 142, denied);
+        rejected(q, &list, "ALLOW_UNORDERED_ACCESS");
+    }
     for first in [0, 1] {
         if first != 0 {
             record(&mut list);
