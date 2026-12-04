@@ -15,7 +15,9 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    pub(crate) fn load(policy: CompilerPolicy, compiler: &str) -> Result<Option<Self>, Error> {
+    // Check the host's requested approvals even when a launcher changes the
+    // worker environment. Only the compiler itself has to discover tools.
+    pub(crate) fn requested(policy: CompilerPolicy) -> Result<Option<Self>, Error> {
         let Some(file) = std::env::var_os("PORT_SHADER_SELECTION") else {
             return Ok(None);
         };
@@ -26,7 +28,13 @@ impl Selection {
         }
         let input = std::fs::read_to_string(&file)
             .map_err(|e| Error::Io(format!("reading shader selection {file:?}: {e}")))?;
-        let selected = Self::parse(&input)?;
+        Self::parse(&input).map(Some)
+    }
+
+    pub(crate) fn load(policy: CompilerPolicy, compiler: &str) -> Result<Option<Self>, Error> {
+        let Some(selected) = Self::requested(policy)? else {
+            return Ok(None);
+        };
         if selected.compiler != compiler {
             return Err(Error::InvalidInput(format!(
                 "shader selection targets {}, this compiler is {compiler}",

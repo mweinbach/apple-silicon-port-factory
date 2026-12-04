@@ -6,7 +6,7 @@ use super::{Backend, ShaderPipeline};
 use crate::{
     cache,
     hash::KeyHasher,
-    native::{DirectCompiler, NativeBindings},
+    native::NativeBindings,
     native_dxil::{self, ray},
     ray::{Dispatch, RayHelper, ReferenceCompiler},
     CompileOptions, CompiledShader, CompilerPolicy, Error, ShaderProducer, ShaderReflection,
@@ -55,25 +55,7 @@ fn validate_native(shader: &CompiledShader, key: u128) -> Result<(), Error> {
 
 impl ShaderPipeline {
     fn build_native_ray(&self, key: u128, t: ray::Translation) -> Result<CompiledShader, Error> {
-        let local;
-        let compiler = match &self.backend {
-            Backend::InProcess(c) => c.as_ref(),
-            Backend::Helper(_) => {
-                // The standalone worker protocol carries individual requests.
-                // Match the selected worker's exact build for whole-state MSL.
-                local = DirectCompiler::open(self.policy())?;
-                log::info!(target:"shaders","building linked native DXR {key:032x} on the matching local toolchain");
-                &local
-            }
-            Backend::CacheOnly => {
-                return Err(Error::Load("missing cached native DXR library".into()))
-            }
-        };
-        if compiler.fingerprint() != self.converter_fingerprint() {
-            return Err(Error::Load(
-                "native DXR build host differs from the selected compiler namespace".into(),
-            ));
-        }
+        let compiler = self.matching_local_compiler()?;
         let globals = t.stages.into_iter().flat_map(|s| s.global).collect();
         let shader = CompiledShader {
             producer: ShaderProducer::NativeDxil,
@@ -126,7 +108,7 @@ impl ShaderPipeline {
             if approved != Some(false) {
                 let translated = pipeline().and_then(|p| ray::translate(p).map_err(import));
                 match translated {
-                    Ok(t) => return self.build_native_ray(key, t),
+                    Ok(t) => return self.cache().compile_and_store(key, || self.build_native_ray(key, t)),
                     Err(Error::Unsupported(reason))
                         if self.policy() == CompilerPolicy::PreferNative && approved.is_none() =>
                     {
@@ -135,9 +117,12 @@ impl ShaderPipeline {
                     Err(e) => return Err(e),
                 }
             }
-            ReferenceCompiler::new(self)?.build_dispatch(base, key)
+            let reference = ReferenceCompiler::new(self)?;
+            self.cache().build_shared(key, self.reference_dispatch_work(base), || {
+                reference.build_dispatch(base, key)
+            })
         };
-        let load = || self.cache().get_or_compile(key, build);
+        let load = || self.cache().get_or_build(key, None, build);
         let shader = if matches!(self.backend, Backend::CacheOnly) || cache::build_disabled() {
             cache::run_cache_only(load).map_err(|e|Error::Load(format!(
                 "DXR dispatch library {key:032x} missing or invalid for recipe {recipe_key:032x}. Rebuild that recipe. {e}"

@@ -169,6 +169,53 @@ pub fn parse_target(raw: &str) -> Result<MetalTarget, Error> {
     }
 }
 
+pub(crate) fn mixed_target() -> Result<MetalTarget, Error> {
+    let target = native_target()?;
+    if target.platform != ApplePlatform::MacOS {
+        return Err(Error::Unsupported(
+            "mixed MSC and native libraries require a common macOS target".into(),
+        ));
+    }
+    Ok(target)
+}
+
+fn check_target(req: &CompileRequest<'_>, target: MetalTarget) -> Result<(), Error> {
+    if target.platform == ApplePlatform::MacOS {
+        if let Some(os) = req.options.min_macos.as_deref() {
+            if version(os)? != target.min_os {
+                return Err(Error::InvalidInput(format!(
+                    "request targets macOS {os}, native tools selected {}.{}",
+                    target.min_os.0, target.min_os.1
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Standalone manifest requests have no group approval. Only exploratory
+/// compute can still choose either producer. Check its target (and that of
+/// exploratory graphics) before sharing a build with a forced route.
+pub(crate) fn mixed_default(
+    req: &CompileRequest<'_>,
+    selected: bool,
+    target: MetalTarget,
+) -> Result<Route, Error> {
+    if selected {
+        return Ok(Route::Reference);
+    }
+    check_target(req, target)?;
+    if Container::parse(req.dxil)?
+        .program()
+        .is_some_and(|p| p.kind == ProgramKind::Compute)
+    {
+        Ok(Route::Default)
+    } else {
+        log::info!(target: "shaders", "using MSC for {:032x}: linked stages require a group decision", hash128(req.dxil));
+        Ok(Route::Reference)
+    }
+}
+
 /// Loaded only on an actual compilation host. The client and the player use
 /// the returned identity as an opaque exact namespace.
 pub(crate) struct DirectCompiler {
@@ -193,12 +240,11 @@ impl DirectCompiler {
                 native: None,
             });
         }
-        let target = native_target()?;
-        if policy == CompilerPolicy::PreferNative && target.platform != ApplePlatform::MacOS {
-            return Err(Error::Unsupported(
-                "mixed MSC and native libraries require a common macOS target".into(),
-            ));
-        }
+        let target = if policy == CompilerPolicy::PreferNative {
+            mixed_target()?
+        } else {
+            native_target()?
+        };
         let tools = MetalToolchain::discover(target)?;
         let fingerprint = if policy == CompilerPolicy::Native {
             native_namespace(&tools)
@@ -247,10 +293,23 @@ impl DirectCompiler {
         })
     }
 
+    pub(crate) fn target(&self) -> Option<MetalTarget> {
+        self.native.as_ref().map(|(target, _)| *target)
+    }
+
     pub(crate) fn compile(
         &self,
         req: &CompileRequest<'_>,
         route: Route,
+    ) -> Result<CompiledShader, Error> {
+        self.compile_with(req, route, || translate_for_dispatch(req))
+    }
+
+    pub(crate) fn compile_with(
+        &self,
+        req: &CompileRequest<'_>,
+        route: Route,
+        translate: impl FnOnce() -> Result<NativeTranslation, Error>,
     ) -> Result<CompiledShader, Error> {
         if route != Route::Default && self.policy != CompilerPolicy::PreferNative {
             return Err(Error::InvalidInput(
@@ -265,35 +324,19 @@ impl DirectCompiler {
             shader.key = req.cache_key(self.fingerprint());
             Ok(shader)
         };
-        if route == Route::Reference || (route == Route::Default && self.selection.is_some()) {
+        let route = if self.policy == CompilerPolicy::PreferNative && route == Route::Default {
+            mixed_default(req, self.selection.is_some(), *target)?
+        } else {
+            route
+        };
+        if route == Route::Reference {
             return reference();
         }
-        if target.platform == ApplePlatform::MacOS {
-            if let Some(os) = req.options.min_macos.as_deref() {
-                if version(os)? != target.min_os {
-                    return Err(Error::InvalidInput(format!(
-                        "request targets macOS {os}, native tools selected {}.{}",
-                        target.min_os.0, target.min_os.1
-                    )));
-                }
-            }
-        }
-        // Mixed builds opt in by complete group. Until a linked group is
-        // approved together, keep all its stages and synthesized helpers on MSC.
-        let mixed = self.policy == CompilerPolicy::PreferNative && route == Route::Default;
-        let candidate = if mixed
-            && Container::parse(req.dxil)?
-                .program()
-                .is_none_or(|p| p.kind != ProgramKind::Compute)
-        {
-            Err(Error::Unsupported(
-                "linked stages require a group decision".into(),
-            ))
-        } else {
-            translate_for_dispatch(req)
-        };
-        let translated = match candidate {
-            Err(Error::Unsupported(reason)) if mixed => {
+        check_target(req, *target)?;
+        let translated = match translate() {
+            Err(Error::Unsupported(reason))
+                if self.policy == CompilerPolicy::PreferNative && route == Route::Default =>
+            {
                 log::info!(target: "shaders", "using MSC for {:032x}: {reason}", hash128(req.dxil));
                 return reference();
             }

@@ -119,7 +119,7 @@ impl ShaderPipeline {
                         }
                         let checks = stages
                             .iter()
-                            .map(|s| translate_for_dispatch(&s.native()).map(drop));
+                            .map(|s| self.check_native(&s.native()));
                         choose_group(
                             recipe,
                             approved,

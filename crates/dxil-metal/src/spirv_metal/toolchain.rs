@@ -2,7 +2,7 @@
 //! Neither discovery nor compilation loads Metal Shader Converter.
 
 use super::{effective_metal_std, MslCompileOptions};
-use crate::{cache, hash::KeyHasher, BackendKind, Error, ErrorCode};
+use crate::{cache, hash::KeyHasher, Error, ErrorCode};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -138,7 +138,7 @@ fn check_library_header(bytes: &[u8]) -> Result<(), Error> {
 }
 
 pub(super) fn cache_only() -> bool {
-    cache::is_cache_only_mode() || BackendKind::from_env() == Some(BackendKind::CacheOnly)
+    cache::source_compilation_disabled()
 }
 
 pub(super) fn require_host() -> Result<(), Error> {

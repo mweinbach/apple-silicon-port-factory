@@ -2,7 +2,6 @@
 //! lazy so a cache-only player never has to import LLVM or probe build tools.
 use super::{mesh_group_key, stage};
 use crate::{
-    native::translate_for_dispatch,
     native_dxil::{self, mesh::check_link},
     selection::Route,
     CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer,
@@ -73,7 +72,7 @@ impl ShaderPipeline {
             let stages = requests
                 .into_iter()
                 .flatten()
-                .map(|r| translate_for_dispatch(r).map(|_| ()));
+                .map(|r| self.check_native(r));
             let abi = link.as_ref().map(|_| ()).map_err(Clone::clone);
             super::choose_group(
                 recipe_key,

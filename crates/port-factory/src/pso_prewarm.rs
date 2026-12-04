@@ -94,6 +94,9 @@ pub struct RunnerPrewarmStats {
     pub tier1_failed: usize,
     pub tier1_cache_hits: usize,
     pub tier1_new_compiles: usize,
+    pub tier1_stage_reuses: usize,
+    pub tier1_native_probes: usize,
+    pub tier1_native_probe_hits: usize,
     pub utility_pipelines: usize,
     pub pso_total: usize,
     pub pso_compiled: usize,
@@ -315,6 +318,9 @@ impl PsoPrewarmReport {
                 .usize("tier1_failed", r.tier1_failed)
                 .usize("tier1_cache_hits", r.tier1_cache_hits)
                 .usize("tier1_new_compiles", r.tier1_new_compiles)
+                .usize("tier1_stage_reuses", r.tier1_stage_reuses)
+                .usize("tier1_native_probes", r.tier1_native_probes)
+                .usize("tier1_native_probe_hits", r.tier1_native_probe_hits)
                 .usize("utility_pipelines", r.utility_pipelines)
                 .usize("pso_total", r.pso_total)
                 .usize("pso_compiled", r.pso_compiled)
@@ -789,6 +795,9 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
         tier1_failed: extract_json_u64(data, "tier1_failed").unwrap_or(0) as usize,
         tier1_cache_hits: extract_json_u64(data, "tier1_cache_hits").unwrap_or(0) as usize,
         tier1_new_compiles: extract_json_u64(data, "tier1_new_compiles").unwrap_or(0) as usize,
+        tier1_stage_reuses: extract_json_u64(data, "tier1_stage_reuses").unwrap_or(0) as usize,
+        tier1_native_probes: extract_json_u64(data, "tier1_native_probes").unwrap_or(0) as usize,
+        tier1_native_probe_hits: extract_json_u64(data, "tier1_native_probe_hits").unwrap_or(0) as usize,
         utility_pipelines: extract_json_u64(data, "utility_pipelines").unwrap_or(0) as usize,
         pso_total: extract_json_u64(data, "pso_total").unwrap_or(0) as usize,
         pso_compiled: extract_json_u64(data, "pso_compiled").unwrap_or(0) as usize,
@@ -1200,6 +1209,7 @@ pub(crate) fn run_pso_prewarm_with_build(
             )
             && (CompilerPolicy::from_env() != Ok(CompilerPolicy::Native)
                 || dxil_metal::BackendKind::from_env() == Some(dxil_metal::BackendKind::Helper))
+            && dxil_metal::precompiled::active().is_none()
             && std::env::var_os("PORT_SHADERD").is_none()
             && std::env::var_os("AW2_SHADERD").is_none()
         {
@@ -1486,9 +1496,21 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
         let _ = writeln!(s, "  Cold Device      : {}", r.was_cold_device);
         let _ = writeln!(
             s,
-            "  Tier-1 Shaders   : {}/{} ready (cache_hits={}, new_compiles={}, failed={})",
-            r.tier1_compiled, r.tier1_total, r.tier1_cache_hits, r.tier1_new_compiles, r.tier1_failed
+            "  Tier-1 Shaders   : {}/{} standalone requests ready (failed={})",
+            r.tier1_compiled, r.tier1_total, r.tier1_failed
         );
+        let _ = writeln!(
+            s,
+            "  Stage work       : cache_hits={}, new_compiles={}, stage_reuses={}",
+            r.tier1_cache_hits, r.tier1_new_compiles, r.tier1_stage_reuses
+        );
+        if r.tier1_native_probes != 0 || r.tier1_native_probe_hits != 0 {
+            let _ = writeln!(
+                s,
+                "  Native checks    : probes={}, probe_hits={}",
+                r.tier1_native_probes, r.tier1_native_probe_hits
+            );
+        }
         let _ = writeln!(
             s,
             "  Metal 4 PSOs     : {}/{} ready (archive_hits={}, memory_hits={}, new_compiles={}, failed={})",
@@ -1617,6 +1639,9 @@ mod tests {
     "tier1_failed": 0,
     "tier1_cache_hits": 4,
     "tier1_new_compiles": 6,
+    "tier1_stage_reuses": 11,
+    "tier1_native_probes": 4,
+    "tier1_native_probe_hits": 8,
     "pso_compiled": 12,
     "pso_total": 12,
     "pso_failed": 0,
@@ -1642,10 +1667,35 @@ mod tests {
         let parsed = parse_runner_prewarm_json(sample_json).expect("parse runner json");
         assert_eq!(parsed.device_identity, "Apple M3 Ultra | Version 27.0");
         assert_eq!(parsed.pso_new_compiles, 9);
+        assert_eq!(parsed.tier1_new_compiles, 6);
+        assert_eq!(parsed.tier1_stage_reuses, 11);
+        assert_eq!(parsed.tier1_native_probes, 4);
+        assert_eq!(parsed.tier1_native_probe_hits, 8);
         assert!(parsed.verify_ran);
         assert!(parsed.verify_passed);
         assert_eq!(parsed.verify_archive_hits, 12);
         assert_eq!(parsed.verify_compiles, 0);
+    }
+
+    #[test]
+    fn linked_stage_work_is_separate_from_standalone_rows_and_optional_in_old_json() {
+        let mut stats = parse_runner_prewarm_json(
+            r#"{"device_identity":"test","tier1_total":0,"tier1_new_compiles":2}"#,
+        )
+        .unwrap();
+        assert_eq!(stats.tier1_stage_reuses, 0);
+        assert_eq!(stats.tier1_native_probes, 0);
+        assert_eq!(stats.tier1_native_probe_hits, 0);
+        stats.tier1_stage_reuses = 6;
+        stats.tier1_native_probes = 3;
+        stats.tier1_native_probe_hits = 5;
+        let text = format_pso_prewarm_report(&PsoPrewarmReport {
+            runner: Some(stats),
+            ..Default::default()
+        });
+        assert!(text.contains("0/0 standalone requests ready"));
+        assert!(text.contains("new_compiles=2, stage_reuses=6"));
+        assert!(text.contains("probes=3, probe_hits=5"));
     }
 
     #[test]

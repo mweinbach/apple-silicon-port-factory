@@ -5,7 +5,6 @@
 //! sharing. Prewarm, live creation and coverage must all call these methods.
 use super::{Backend, ShaderPipeline};
 use crate::hash::KeyHasher;
-use crate::native::translate_for_dispatch;
 use crate::selection::Route;
 use crate::{CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderStage};
 use std::{cell::LazyCell, sync::Arc};
@@ -176,7 +175,7 @@ impl ShaderPipeline {
                 }
                 let stages = std::iter::once(&vs)
                     .chain(ps.as_ref())
-                    .map(|s| translate_for_dispatch(s).map(drop));
+                    .map(|s| self.check_native(s));
                 choose_group(
                     recipe_key,
                     self.approved(recipe_key),
