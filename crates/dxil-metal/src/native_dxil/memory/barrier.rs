@@ -132,7 +132,7 @@ fn follows_operands(i: &Inst) -> bool {
         | Op::Select
         | Op::Phi(_) => true,
         Op::Dx { opcode, .. } => {
-            matches!(opcode, 57 | 59 | 94 | 216 | 217) || math::signature(opcode).is_some()
+            matches!(opcode, 57 | 59 | 94 | 216..=218) || math::signature(opcode).is_some()
         }
         _ => false,
     }

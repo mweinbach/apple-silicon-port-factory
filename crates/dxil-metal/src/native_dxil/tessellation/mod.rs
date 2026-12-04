@@ -153,7 +153,7 @@ pub(super) fn translate(
     };
     let entry = md.value(entry)?;
     let mut reader = decode::Import::module(module)?;
-    md.entry(&mut reader.ir, profile, entry)?;
+    let flags = md.entry(&mut reader.ir, profile, entry)?;
     metadata::check_container(c, &reader.ir)?;
     let t = reader
         .ir
@@ -195,13 +195,14 @@ pub(super) fn translate(
         None
     };
     let mut ir = reader.read_void(module, entry)?;
-    super::wave::check_module(&ir, c, module)?;
+    decode::check_profile(&ir, module, c, profile, flags)?;
     let (plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
     let t = ir.tessellation.as_ref().unwrap();
     let mut access = plan.access.clone();
     let mut resources = plan.locations();
     let (stage, msl, info) = if let Some(mut pc) = patch {
-        super::wave::check_module(&pc, c, module)?;
+        decode::check_profile(&pc, module, c, profile, flags)
+            .map_err(|e| e.at("patch constant"))?;
         let (pc_plan, changes) =
             super::lower(&mut pc, req, passes, dumps).map_err(|e| e.at("patch constant"))?;
         optimizations.extend(changes.into_iter().map(|mut change| {

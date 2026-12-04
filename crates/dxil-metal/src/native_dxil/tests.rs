@@ -7,6 +7,7 @@ use crate::{
 
 mod atomics;
 mod corpus;
+mod selections;
 
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 

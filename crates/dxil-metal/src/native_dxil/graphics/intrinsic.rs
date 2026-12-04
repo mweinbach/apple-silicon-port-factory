@@ -9,6 +9,15 @@ pub(in crate::native_dxil) fn handles(op: u32) -> bool {
 }
 
 impl Interface {
+    pub(in crate::native_dxil) fn check_stage(&self, ir: &Shader) -> Result<()> {
+        // The shared importer also accepts compute storage. A vertex or
+        // fragment invocation has no threadgroup in which to allocate or sync.
+        if ir.globals.values().any(|g| g.initial.is_none()) || super::uses(ir, 80) {
+            return Err(unsupported("threadgroup storage or barrier in graphics"));
+        }
+        self.check_writes(ir)
+    }
+
     pub(in crate::native_dxil) fn field(
         &self,
         ir: &Shader,
@@ -48,7 +57,7 @@ impl Interface {
     /// A DXIL return exposes the whole output struct. Intersect definitely
     /// written lanes on incoming edges, including loop back edges. Decline
     /// partial output paths instead of manufacturing their missing values.
-    pub(in crate::native_dxil) fn check_writes(&self, ir: &Shader) -> Result<()> {
+    fn check_writes(&self, ir: &Shader) -> Result<()> {
         if self.outputs.is_empty() {
             return Ok(());
         }
@@ -163,7 +172,12 @@ pub(in crate::native_dxil) fn check(
             signature("unary.f32", FLOAT, &[FLOAT])?;
             ir.defined(a[0])?;
         }
-        90 => signature("sampleIndex.i32", UINT, &[])?,
+        90 => {
+            signature("sampleIndex.i32", UINT, &[])?;
+            if !g.inputs.iter().any(|f| f.semantic == Semantic::SampleIndex) {
+                return Err(invalid("sampleIndex without SV_SampleIndex"));
+            }
+        }
         91 => signature("coverage.i32", UINT, &[])?,
         256 => signature("startVertexLocation.i32", UINT, &[])?,
         257 => signature("startInstanceLocation.i32", UINT, &[])?,

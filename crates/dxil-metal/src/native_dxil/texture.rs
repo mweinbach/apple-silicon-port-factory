@@ -213,6 +213,14 @@ pub(super) fn verify(
             if !srv || plan.access[sampler].kind != Kind::Sampler {
                 return Err(invalid("sampling requires an SRV and sampler"));
             }
+            // A lane-varying null check can split a derivative quad. Only
+            // explicit LOD is independent of neighboring fragment lanes.
+            if ir.graphics.is_some()
+                && op != 62
+                && (r.nonuniform || plan.access[sampler].nonuniform)
+            {
+                return Err(unsupported("nonuniform sampling with implicit derivatives"));
+            }
             s.coordinates(ir, &a[2..6])?;
             plan.access[n].read = true;
             plan.access[n].sampled = true;
@@ -269,7 +277,10 @@ pub(super) fn verify(
                 Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. }
             ) {
                 absent(ir, a[1])?;
-                if !matches!(plan.access[n].binding, Binding::Table { .. }) {
+                if !matches!(
+                    plan.access[n].binding,
+                    Binding::Table { .. } | Binding::Heap { .. }
+                ) {
                     return Err(unsupported("GetDimensions on an unsized root address"));
                 }
             } else {
@@ -288,7 +299,6 @@ pub(super) fn verify(
 }
 
 pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
-    let (_, component) = component(r.kind)?;
     let access = if r.sampled {
         "sample"
     } else if r.write && r.texel_load {
@@ -298,6 +308,11 @@ pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
     } else {
         "read"
     };
+    descriptor_mode(r, access)
+}
+
+fn descriptor_mode(r: &ResourceAccess, access: &str) -> Result<String> {
+    let (_, component) = component(r.kind)?;
     table(
         r,
         &format!(
@@ -335,7 +350,13 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     } else {
         "float4"
     };
-    writeln!(s, "    constant auto& t = {};", descriptor(r)?).unwrap();
+    let read_write = r.needs_texture_read_write(&plan.access);
+    let slot = if read_write {
+        descriptor_mode(r, "read_write")?
+    } else {
+        descriptor(r)?
+    };
+    writeln!(s, "    constant auto& t = {slot};").unwrap();
     if let Some(id) = i.result {
         writeln!(
             s,
@@ -424,7 +445,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 "      t.tex.write(as_type<{elem}4>({vector}({data})), {coords});"
             )
             .unwrap();
-            if r.texel_load {
+            if read_write {
                 writeln!(s, "      t.tex.fence();").unwrap();
             }
         }

@@ -21,7 +21,8 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     } else if let Some(t) = &ir.tessellation {
         t.visibility()
     } else {
-        ir.graphics.as_ref().map_or(0, |g| g.visibility())
+        ir.mesh.as_ref().map(|m| m.visibility())
+        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0)
     };
     let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
@@ -49,7 +50,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         }
     }
     if let Some(g) = &ir.graphics {
-        g.check_writes(ir)?;
+        g.check_stage(ir)?;
     }
     if let Some(t) = &ir.tessellation {
         t.check_body(ir, &plan)?;
@@ -66,6 +67,9 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     }
     super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
     plan.memory = super::memory::layout(ir)?;
+    if let Some(m) = &ir.mesh {
+        m.check_flow(ir, &plan.memory)?;
+    }
     Ok(plan)
 }
 
@@ -240,6 +244,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        168..=173 => {
+            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            mesh.check(ir, i, op, name, signature)?;
+        }
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
         97..=100 | 108 if ir.geometry.is_some() => {
             super::geometry::check(ir, i, op, signature)?;
@@ -261,65 +269,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         }
         78 | 79 => super::memory::atomic::verify(ir, plan, i, op, ty, signature)?,
         80 | 244..=246 => super::memory::barrier::verify(ir, plan, i, op, signature)?,
-        57 => {
-            signature("createHandle", H, &[BYTE, UINT, UINT, BOOL])?;
-            let class = Class::from_raw(ir.uint(a[0])?).ok_or_else(|| invalid("resource class"))?;
-            let range = ir.uint(a[1])?;
-            let n = ir
-                .resources
-                .iter()
-                .position(|r| r.class == class && r.id == range)
-                .ok_or_else(|| invalid(format!("unknown {class:?} range {range}")))?;
-            check_index(ir, n, a[2], a[3])?;
-            plan.handles.insert(i.result.unwrap(), n);
-        }
-        217 => {
-            signature("createHandleFromBinding", H, &[Ty::Binding, UINT, BOOL])?;
-            let [lo, hi, space, class] = fields(ir, a[0], [UINT, UINT, UINT, BYTE])?;
-            let class = Class::from_raw(class).ok_or_else(|| invalid("resource class"))?;
-            if lo != hi {
-                return Err(unsupported("descriptor array binding"));
-            }
-            let n = ir
-                .resources
-                .iter()
-                .position(|r| r.class == class && r.space == space && r.register == lo)
-                .ok_or_else(|| invalid(format!("unknown binding {class:?} {lo} space {space}")))?;
-            check_index(ir, n, a[1], a[2])?;
-            plan.unannotated.insert(i.result.unwrap(), n);
-        }
-        216 => {
-            signature("annotateHandle", H, &[H, Ty::Properties])?;
-            let n = *plan
-                .unannotated
-                .get(&a[0])
-                .ok_or_else(|| invalid("annotation without a binding handle"))?;
-            let r = &plan.access[n];
-            let [basic, detail] = fields(ir, a[1], [UINT, UINT])?;
-            // Bits 8..11 describe an optional stronger alignment. All loads
-            // use individual dwords. Never infer counter/coherence semantics.
-            let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
-            let matches = match r.kind {
-                Kind::Texture2d { component }
-                | Kind::Texture2dArray { component }
-                | Kind::Texture3d { component }
-                | Kind::TextureCube { component }
-                | Kind::TextureCubeArray { component }
-                | Kind::TypedBuffer { component } => {
-                    detail & 255 == component && (1..=4).contains(&(detail >> 8))
-                }
-                Kind::ConstantBuffer { bytes } => detail == bytes,
-                Kind::Structured { stride } => detail == stride,
-                Kind::AccelerationStructure => basic == expected && detail == 0,
-                Kind::Sampler | Kind::Raw => detail == 0,
-            };
-            if basic & !0xf00 != expected || !matches {
-                return Err(invalid(format!(
-                    "annotation ({basic:#x}, {detail:#x}) disagrees with {r:?}"
-                )));
-            }
-            plan.handles.insert(i.result.unwrap(), n);
-        }
+        57 | 216..=218 => super::arrays::verify(ir, i, plan, op, signature)?,
         93..=96 => {
             if ir.graphics.is_some() {
                 return Err(invalid("compute invocation ID in a graphics shader"));
@@ -427,36 +377,6 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             return Err(unsupported("RayQuery operation outside the DXR 1.1 inline set"))
         }
         _ => return Err(unsupported("DXIL intrinsic")),
-    }
-    Ok(())
-}
-
-fn fields<const N: usize>(ir: &Shader, id: Id, types: [Ty; N]) -> Result<[u32; N]> {
-    let mut out = [0; N];
-    match &ir.value(id)?.data {
-        Data::Zero => {}
-        Data::Aggregate(fields) if fields.len() == N => {
-            for (i, &field) in fields.iter().enumerate() {
-                if ir.ty(field)? != types[i] {
-                    return Err(invalid("binding constant field type"));
-                }
-                out[i] = ir.uint(field)?;
-            }
-        }
-        _ => return Err(invalid("expected constant binding aggregate")),
-    }
-    Ok(out)
-}
-
-fn check_index(ir: &Shader, n: usize, index: Id, nonuniform: Id) -> Result<()> {
-    if ir.uint(nonuniform)? != 0 {
-        return Err(unsupported("nonuniform descriptor index"));
-    }
-    if matches!(ir.value(index)?.data, Data::Result) {
-        return Err(unsupported("dynamic descriptor index"));
-    }
-    if ir.uint(index)? != ir.resources[n].register {
-        return Err(invalid("descriptor index outside declared range"));
     }
     Ok(())
 }

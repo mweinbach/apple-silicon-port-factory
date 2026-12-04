@@ -138,6 +138,9 @@ impl Interface {
                 "group storage or resource write in tessellation",
             ));
         }
+        if !super::super::arrays::parameters(plan).is_empty() {
+            return Err(unsupported("direct heaps in linked hull or domain"));
+        }
         let mut writes = vec![[0u8; 32]; ir.blocks.len()];
         for (b, block) in ir.blocks.iter().enumerate() {
             for i in &block.code {
@@ -150,7 +153,7 @@ impl Interface {
                     writes[b][reg as usize] |= 1 << l.column;
                 } else if !handles(op)
                     && math::signature(op).is_none()
-                    && !matches!(op, 57 | 59 | 62 | 63 | 66 | 68 | 72 | 139 | 216 | 217)
+                    && !matches!(op, 57 | 59 | 62 | 63 | 66 | 68 | 72 | 73 | 139 | 216..=218)
                 {
                     return Err(unsupported(format!("opcode {op} in tessellation")).at(i.loc));
                 }

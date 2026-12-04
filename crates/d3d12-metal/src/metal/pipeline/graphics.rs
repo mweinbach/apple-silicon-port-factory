@@ -608,25 +608,6 @@ impl GraphicsAccess {
     }
 }
 
-/// Reference groups rely on MSC-generated helper functions and payload layouts.
-/// Strict native groups must select their own complete linker before reaching here.
-pub(crate) fn compile_msc_link_stage(
-    stage: ShaderStage,
-    bytes: &[u8],
-    rs: &RootSignature,
-    opts: &CompileOptions,
-) -> Result<Arc<CompiledShader>, String> {
-    let pipeline = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-    if pipeline.policy() == dxil_metal::CompilerPolicy::Native {
-        return Err(format!("native mesh/geometry/tessellation link unsupported for {stage:?}"));
-    }
-    // The compiler routes ungrouped non-compute requests to MSC in mixed mode.
-    let shader = pipeline.compile_stage(stage, bytes, Some(rs), opts)
-        .map_err(|e| format!("{stage:?} shader: {e}"))?;
-    require_msc_link_stage(&shader, stage)?;
-    Ok(shader)
-}
-
 fn require_msc_link_stage(shader: &CompiledShader, expected: ShaderStage) -> Result<(), String> {
     if shader.stage != expected || !dxil_metal::CompilerPolicy::Msc.accepts(shader.producer) {
         return Err(format!(

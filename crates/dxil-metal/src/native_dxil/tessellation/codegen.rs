@@ -46,6 +46,11 @@ pub(in crate::native_dxil) fn adapter(
     if ir.globals.values().any(|g| g.initial.is_none()) {
         return Err(unsupported("group storage in tessellation"));
     }
+    if !super::super::arrays::parameters(&plan).is_empty() {
+        return Err(unsupported(
+            "direct heaps in linked tessellation vertex or geometry",
+        ));
+    }
     let mut t = geometry::translate(req, ir, stage, name, Some(stage), plan, optimizations)?;
     t.reflection.function_name = name.into();
     if stage == ShaderStage::Geometry {
