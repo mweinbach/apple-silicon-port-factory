@@ -1,10 +1,12 @@
-//! Typed buffer operations use the renderer's 24-byte descriptor. A native
-//! texture includes an alignment prefix. A software view starts at the first
-//! visible byte and carries its storage format and component mapping instead.
+//! Typed buffer operations use the renderer's 24-byte descriptor. Native
+//! textures now start at the exact byte, though legacy identity views may
+//! include an alignment prefix. Software views carry a format and mapping.
 //! Never specialize a pipeline on the descriptors present when it is built.
 use super::{emit, invalid, ir::*, unsupported, ResourceAccess, ResourceKind, Result};
 use crate::{runtime::*, DescriptorRangeType as Class};
 use std::{fmt::Write, sync::OnceLock};
+
+pub(super) mod atomic;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Channels {
@@ -107,9 +109,6 @@ const FORMATS: &[(Channels, &[SwTypedFormat])] = &[
             R10G10B10A2Unorm,
             B8G8R8A8Unorm,
             B8G8R8X8Unorm,
-            A8Unorm,
-            R8G8B8A8UnormSrgb,
-            B8G8R8A8UnormSrgb,
         ],
     ),
 ];
@@ -166,13 +165,17 @@ pub(super) fn check_descriptor(
     if slot == &DescriptorTableEntry::NULL {
         return Ok(());
     }
+    if class == Class::Uav && atomic::word_slot(component, slot) {
+        return Ok(());
+    }
     let meta = slot.metadata;
     let size = meta & BUF_SIZE_MASK;
     let tag = (meta >> SW_FORMAT_OFFSET) & SW_FORMAT_MASK;
     if slot.gpu_va == 0 || size == 0 {
         return Err(unsupported("empty non-null typed buffer descriptor"));
     }
-    if tag == 0 {
+    let mapping = ((meta >> SWIZZLE_OFFSET) & SWIZZLE_MASK) as u32;
+    if tag == 0 && mapping == 0 {
         // The pixel format and actual texture width are opaque here. The
         // caller must validate view compatibility and residency separately.
         let prefix = (meta >> TEX_VIEW_OFFSET) & TEX_VIEW_MASK;
@@ -181,30 +184,46 @@ pub(super) fn check_descriptor(
         }
         return Ok(());
     }
+    // A mapped native texture already applies the swizzle. The renderer
+    // uses that field to identify which channels the view actually stores.
+    let code = if tag == 0 { u64::from(mapping) } else { tag };
     let (fmt, storage) = formats()
-        .find(|(f, _)| *f as u64 == tag)
-        .ok_or_else(|| unsupported(format!("unknown software typed buffer format {tag}")))?;
-    // The renderer saturates the byte count. Only single-byte elements can
-    // reach this exact count without losing part of the requested u32 range.
-    if size == BUF_SIZE_MASK && fmt.bpe() > 1 {
-        return Err(unsupported(
-            "ambiguous saturated software typed buffer size",
-        ));
-    }
+        .find(|(f, _)| *f as u64 == code)
+        .ok_or_else(|| unsupported(format!("unsupported typed buffer format tag {code}")))?;
     if storage != channels && !(channels == Channels::Float && storage.msl() == "float") {
         return Err(unsupported(format!(
             "typed buffer component {component} with {fmt:?}"
         )));
     }
-    let mapping = ((meta >> SWIZZLE_OFFSET) & SWIZZLE_MASK) as u32;
+    if tag == 0 {
+        if class != Class::Srv
+            || slot.texture_view_id == 0
+            || meta != buffer_metadata_mapped(size, fmt)
+        {
+            return Err(unsupported(
+                "mapped native typed buffer descriptor encoding",
+            ));
+        }
+        return Ok(());
+    }
     if class == Class::Uav
-        && (mapping != DEFAULT_SWIZZLE || matches!(fmt, R8G8B8A8UnormSrgb | B8G8R8A8UnormSrgb))
+        && (mapping != DEFAULT_SWIZZLE
+            || matches!(
+                fmt,
+                R32G32B32Float | R32G32B32Sint | R32G32B32Uint | B8G8R8X8Unorm
+            ))
     {
-        return Err(unsupported("swizzled or sRGB typed buffer UAV"));
+        return Err(unsupported("swizzled or read-only typed buffer UAV"));
+    }
+    if size == BUF_SIZE_MASK && fmt.bpe() > 1 {
+        return Err(unsupported(
+            "ambiguous saturated software typed buffer size",
+        ));
     }
     if slot.texture_view_id != 0
         || meta != buffer_metadata_sw(size, fmt, mapping)
         || (0..4).any(|i| (mapping >> (3 * i)) & 7 > 5)
+        || size % fmt.bpe() != 0
         || slot.gpu_va % fmt.bpe().min(4) != 0
         || slot.gpu_va.checked_add(size).is_none()
     {
@@ -244,10 +263,25 @@ pub(super) fn emit(
     i: &Inst,
     op: u32,
     r: &ResourceAccess,
+    may_alias_word: bool,
 ) -> Result<()> {
     let ResourceKind::TypedBuffer { component } = r.kind else {
         return Err(invalid("expected typed buffer"));
     };
+    if may_alias_word && r.class == Class::Uav && matches!(component, 4 | 5) {
+        return atomic::ordinary(s, ir, i, op, r, component);
+    }
+    emit_view(s, ir, i, op, r, component)
+}
+
+fn emit_view(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    op: u32,
+    r: &ResourceAccess,
+    component: u32,
+) -> Result<()> {
     let t = Channels::from_dxil(component)?.msl();
     let vector = if t == "float" { "float4" } else { "uint4" };
     let access = if r.write { "read_write" } else { "read" };

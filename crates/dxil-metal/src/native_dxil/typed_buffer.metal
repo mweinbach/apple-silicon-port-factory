@@ -20,7 +20,7 @@ template<typename T, access A> inline uint width(constant Slot<T, A>& v) {
 
 // Use scalar alignment, including for packed three-channel elements. A null
 // pointer here denotes an out-of-range element of a *bound* view. Zero the
-// stored channels before supplying defaults and applying the SRV mapping.
+// stored channels and supply defaults without applying the SRV mapping.
 template<typename S> inline S channel(const device uchar* p, uint i) {
     return p ? reinterpret_cast<const device S*>(p)[i] : S(0);
 }
@@ -76,18 +76,10 @@ inline float4 decode(uint f, const device uchar* p, uint bytes, float) {
         return normalized<ushort>(p, bytes, 65535.0f);
     case R16Snorm: case R16G16Snorm: case R16G16B16A16Snorm:
         return normalized<short>(p, bytes, 32767.0f);
-    case A8Unorm:
-        return float4(0, 0, 0, float(channel<uchar>(p, 0)) / 255.0f);
     case B8G8R8A8Unorm: case B8G8R8X8Unorm: {
         float4 v = normalized<uchar>(p, bytes, 255.0f).bgra;
         if (f == B8G8R8X8Unorm) v.w = 1.0f;
         return v;
-    }
-    case R8G8B8A8UnormSrgb: case B8G8R8A8UnormSrgb: {
-        float4 v = normalized<uchar>(p, bytes, 255.0f);
-        v.xyz = select(precise::pow((v.xyz + 0.055f) / 1.055f, float3(2.4f)),
-                       v.xyz / 12.92f, v.xyz <= 0.04045f);
-        return f == R8G8B8A8UnormSrgb ? v : v.bgra;
     }
     case R10G10B10A2Unorm:
         return float4(decode(R10G10B10A2Uint, p, bytes, 0u)) / float4(1023, 1023, 1023, 3);
@@ -117,15 +109,18 @@ inline vec<T, 4> load(constant Slot<T, A>& v, uint index) {
     uint f = format(v.meta);
     if (f == 0u) {
         if (is_null_texture(v.tex)) return vec<T, 4>(0);
-        // Route misses to a known out-of-view texel for format defaults and
-        // hardware swizzle. Adding the prefix first could wrap into real data.
         uint n = v.tex.get_width(), offset = prefix(v.meta);
-        return v.tex.read(offset < n && index < n - offset ? index + offset : n);
+        if (offset < n && index < n - offset) return v.tex.read(index + offset);
+        // D3D supplies format defaults on a miss, even with an SRV mapping.
+        // A mapped Metal texture would apply its mapping to the defaults too.
+        uint storage = mapping(v.meta) & 63u;
+        if (storage != 0u) return decode(storage, nullptr, stride(storage), T(0));
+        return v.tex.read(n);
     }
     uint bytes = stride(f);
     if (!v.data || !bytes) return vec<T, 4>(0);
-    const device uchar* p = index < uint(v.meta) / bytes ? v.data + ulong(index) * bytes : nullptr;
-    return swizzle(decode(f, p, bytes, T(0)), mapping(v.meta));
+    if (index >= uint(v.meta) / bytes) return decode(f, nullptr, bytes, T(0));
+    return swizzle(decode(f, v.data + ulong(index) * bytes, bytes, T(0)), mapping(v.meta));
 }
 
 // D3D float format conversion truncates toward zero. Map finite overflow
@@ -154,7 +149,7 @@ inline void pack(device uchar* p, uint bytes, vec<T, 4> v) {
 }
 inline void encode(uint f, device uchar* p, uint bytes, uint4 v) {
     switch (f) {
-    case R32Uint: case R32G32Uint: case R32G32B32Uint: case R32G32B32A32Uint:
+    case R32Uint: case R32G32Uint: case R32G32B32A32Uint:
         return pack<uint>(p, bytes, v);
     case R16Uint: case R16G16Uint: case R16G16B16A16Uint:
         return pack<ushort>(p, bytes, min(v, 65535u));
@@ -168,7 +163,7 @@ inline void encode(uint f, device uchar* p, uint bytes, uint4 v) {
 }
 inline void encode(uint f, device uchar* p, uint bytes, int4 v) {
     switch (f) {
-    case R32Sint: case R32G32Sint: case R32G32B32Sint: case R32G32B32A32Sint:
+    case R32Sint: case R32G32Sint: case R32G32B32A32Sint:
         return pack<int>(p, bytes, v);
     case R16Sint: case R16G16Sint: case R16G16B16A16Sint:
         return pack<short>(p, bytes, clamp(v, -32768, 32767));
@@ -178,7 +173,7 @@ inline void encode(uint f, device uchar* p, uint bytes, int4 v) {
 }
 inline void encode(uint f, device uchar* p, uint bytes, float4 v) {
     switch (f) {
-    case R32Float: case R32G32Float: case R32G32B32Float: case R32G32B32A32Float:
+    case R32Float: case R32G32Float: case R32G32B32A32Float:
         return pack<float>(p, bytes, v);
     case R16Float: case R16G16Float: case R16G16B16A16Float:
         for (uint i = 0; i < bytes / 2u; ++i) {
@@ -194,10 +189,7 @@ inline void encode(uint f, device uchar* p, uint bytes, float4 v) {
         return pack<ushort>(p, bytes, quantize(v, 0, 65535));
     case R16Snorm: case R16G16Snorm: case R16G16B16A16Snorm:
         return pack<short>(p, bytes, quantize(v, -1, 32767));
-    case A8Unorm:
-        *p = uchar(quantize(v, 0, 255).w);
-        return;
-    case B8G8R8A8Unorm: case B8G8R8X8Unorm:
+    case B8G8R8A8Unorm:
         return pack<uchar>(p, bytes, quantize(v.bgra, 0, 255));
     case R10G10B10A2Unorm:
         return encode(R10G10B10A2Uint, p, bytes, uint4(quantize(v, 0, float4(1023, 1023, 1023, 3))));

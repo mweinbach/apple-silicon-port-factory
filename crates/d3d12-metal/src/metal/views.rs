@@ -441,13 +441,16 @@ fn buffer_entry(
                 .ok_or_else(|| {
                     format!("native typed buffer {kind} {} first={first} elements={elements} creation failed", fi.name)
                 })?;
-            DescriptorTableEntry::buffer_view(&BufferView {
-                gpu_va: base + offset,
-                size: metadata_size,
-                texture_buffer_view_id: id,
-                texture_view_offset_in_elements: 0,
-                typed_buffer: true,
-            })
+            let metadata = if writable && matches!(dxgi, 42 | 43) {
+                dxil_metal::runtime::buffer_metadata_word_uav(metadata_size, dxgi == 43)
+            } else if !writable && mapping & 0xfff != dxil_metal::runtime::DEFAULT_SWIZZLE {
+                let (storage, _) = SwTypedFormat::from_dxgi(dxgi)
+                    .ok_or_else(|| format!("no mapped typed buffer encoding for {}", fi.name))?;
+                dxil_metal::runtime::buffer_metadata_mapped(metadata_size, storage)
+            } else {
+                dxil_metal::runtime::buffer_metadata(metadata_size, 0, true)
+            };
+            DescriptorTableEntry { gpu_va: base + offset, texture_view_id: id, metadata }
         }
         TypedBufferPlan::Software { offset, size } => {
             let (sw_fmt, _) = SwTypedFormat::from_dxgi(dxgi)

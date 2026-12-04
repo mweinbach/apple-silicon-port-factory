@@ -20,11 +20,25 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
         metadata: buffer_metadata(64, 3, true),
     };
     srv.check_descriptor(&d).unwrap();
+    d.metadata = buffer_metadata_mapped(64, R8Uint);
+    assert_eq!(
+        d.metadata,
+        buffer_metadata(64, 0, true) | ((R8Uint as u64) << 48)
+    );
+    assert_eq!((d.metadata >> SW_FORMAT_OFFSET) & SW_FORMAT_MASK, 0);
+    srv.check_descriptor(&d).unwrap();
+    assert!(uav.check_descriptor(&d).is_err());
+    d.metadata |= 1 << 54;
+    assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_mapped(64, R8Sint);
+    assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata(64, 0, false);
     assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_sw(36, R32G32B32Uint, DEFAULT_SWIZZLE);
     assert!(srv.check_descriptor(&d).is_err());
     d.texture_view_id = 0;
+    assert!(uav.check_descriptor(&d).is_err()); // RGB32 is read-only.
+    d.metadata = buffer_metadata_sw(36, R32Uint, DEFAULT_SWIZZLE);
     uav.check_descriptor(&d).unwrap();
     d.metadata = buffer_metadata_sw(36, R32G32B32Uint, 0);
     srv.check_descriptor(&d).unwrap(); // All R is a real swizzle.
@@ -48,12 +62,14 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
 }
 
 #[test]
-fn tags_match_every_software_view() {
+fn tags_match_the_buffer_formats() {
     let mut tags = vec![];
     for dxgi in 0..=255 {
         if let Some((f, bytes)) = SwTypedFormat::from_dxgi(dxgi) {
             assert_eq!(bytes, f.bpe());
-            tags.push(f as u8);
+            if !matches!(f, A8Unorm | R8G8B8A8UnormSrgb | B8G8R8A8UnormSrgb) {
+                tags.push(f as u8);
+            }
         }
     }
     tags.sort();
@@ -69,6 +85,97 @@ const TRANSFERS: &[(&[u8], u32)] = &[
     (include_bytes!("../fixtures/typed_snorm.dxil"), 13),
     (include_bytes!("../fixtures/typed_unorm.dxil"), 14),
 ];
+
+const ATOMICS: &[(&[u8], u32)] = &[
+    (include_bytes!("../fixtures/typed_atomic_uint.dxil"), 5),
+    (include_bytes!("../fixtures/typed_atomic_sint.dxil"), 4),
+    (include_bytes!("../fixtures/typed_compact.dxil"), 5),
+];
+
+#[test]
+fn interlocked_requires_proven_word_views() {
+    for &(bytes, component) in ATOMICS {
+        let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+        let opts = CompileOptions::default();
+        let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap();
+        let a = t.access.iter().find(|a| a.space == 1).unwrap();
+        assert_eq!(a.kind, ResourceKind::TypedBuffer { component });
+        assert!(a.atomic && a.read && a.write);
+        assert!(t.msl.contains("atomic_fetch_add_explicit(cell"));
+        assert!(!t.msl.contains("pf_tb::store("));
+        a.check_descriptor(&DescriptorTableEntry::NULL).unwrap();
+        let signed = component == 4;
+        let fmt = if signed { R32Sint } else { R32Uint };
+        let other = if signed { R32Uint } else { R32Sint };
+        let mut d = DescriptorTableEntry {
+            gpu_va: 0x1004,
+            texture_view_id: 7,
+            metadata: buffer_metadata_word_uav(64, signed),
+        };
+        assert_eq!(d.metadata, buffer_metadata_mapped(64, fmt) | (1 << 54));
+        a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        assert!(!a.uses_atomic_buffer_words(&t.access, Some(&DescriptorTableEntry::NULL)));
+        let mut alias = a.clone();
+        alias.atomic = false;
+        assert!(alias.uses_atomic_buffer_words(&t.access, Some(&d)));
+        assert!(!alias.uses_atomic_buffer_words(std::slice::from_ref(&alias), Some(&d)));
+        alias.class = Class::Srv;
+        assert!(!alias.uses_atomic_buffer_words(&t.access, Some(&d)));
+        alias.kind = ResourceKind::Raw;
+        assert!(alias.uses_atomic_buffer_words(&t.access, None));
+        alias.kind = ResourceKind::Structured { stride: 4 };
+        assert!(alias.uses_atomic_buffer_words(&t.access, None));
+        d.gpu_va += 1;
+        assert!(a.check_descriptor(&d).is_err());
+        d.gpu_va -= 1;
+        for meta in [
+            buffer_metadata(64, 0, true),    // Legacy opaque native format.
+            buffer_metadata_mapped(64, fmt), // SRV.
+            buffer_metadata_word_uav(64, !signed),
+            buffer_metadata_word_uav(63, signed),
+            buffer_metadata_word_uav(64, signed) | (1 << 32),
+            buffer_metadata_sw(64, fmt, DEFAULT_SWIZZLE),
+        ] {
+            d.metadata = meta;
+            assert!(a.check_descriptor(&d).unwrap_err().is_unsupported());
+        }
+        d.texture_view_id = 0;
+        a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        for meta in [
+            buffer_metadata_sw(64, other, DEFAULT_SWIZZLE),
+            buffer_metadata_sw(64, R8G8B8A8Uint, DEFAULT_SWIZZLE),
+            buffer_metadata_sw(64, fmt, 0),
+            buffer_metadata_word_uav(64, signed),
+        ] {
+            d.metadata = meta;
+            assert!(a.check_descriptor(&d).is_err());
+            assert!(!a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        }
+    }
+}
+
+#[test]
+fn interlocked_rejects_extra_coordinates() {
+    let bytes = ATOMICS[0].0;
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let mut ir = import(bytes);
+    let op = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 78, .. }))
+        .unwrap();
+    op.args[3] = op.args[2];
+    let Err(native_dxil::Error::Invalid(msg)) = native_dxil::verify::check(&ir, Some(&rs)) else {
+        panic!("expected invalid atomic coordinate");
+    };
+    assert!(
+        msg.contains("atomic coordinates") && msg.contains("block "),
+        "{msg}"
+    );
+}
 
 fn import(bytes: &[u8]) -> Shader {
     use crate::{
@@ -148,7 +255,7 @@ fn reject_inconsistent_signedness_and_view_mapping() {
         0x2000,
         buffer_metadata_sw(32, R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE),
     );
-    check_descriptor(Class::Srv, 9, &d).unwrap();
+    assert!(check_descriptor(Class::Srv, 9, &d).is_err());
     assert!(check_descriptor(Class::Uav, 9, &d).is_err());
     d.metadata = buffer_metadata_sw(32, R16Snorm, DEFAULT_SWIZZLE);
     check_descriptor(Class::Uav, 13, &d).unwrap();
@@ -221,7 +328,15 @@ fn compile_typed_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in std::iter::once(WIDTH).chain(TRANSFERS.iter().map(|&(bytes, _)| bytes)) {
+        let stores: &[&[u8]] = &[
+            include_bytes!("../fixtures/typed_store_uint.dxil"),
+            include_bytes!("../fixtures/typed_store_sint.dxil"),
+            include_bytes!("../fixtures/typed_store_float.dxil"),
+        ];
+        for bytes in std::iter::once(WIDTH)
+            .chain(TRANSFERS.iter().chain(ATOMICS).map(|&(bytes, _)| bytes))
+            .chain(stores.iter().copied())
+        {
             let root =
                 RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
             let t =
