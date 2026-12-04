@@ -3,34 +3,17 @@
 //! all its forward predecessors. A lane leaving a loop carries its exact
 //! destination through the remaining guards and rejoins outside the loop.
 use super::{cfg, indented, transfer, Result, Shader};
-use crate::native_dxil::{unsupported, wave};
+use crate::native_dxil::unsupported;
 
-/// Keep the repeated-selector restriction through the first common join
-/// outside each loop. In particular, a side exit can contain a wave call
-/// *before* a source break. Deferring that block until after the loop could
-/// combine lanes which took the exit on different iterations.
 pub(super) fn check_loop_masks(
     ir: &Shader,
     loops: &cfg::Loops,
     joins: &[Option<usize>],
 ) -> Result<()> {
-    let mut seen = vec![None; ir.blocks.len()];
-    for (&header, members) in loops {
-        let mut stop = joins[header];
-        while let Some(b) = stop.filter(|b| members.contains(b)) {
-            stop = joins[b];
-        }
-        let mut pending = vec![header];
-        while let Some(b) = pending.pop() {
-            if Some(b) == stop || seen[b] == Some(header) {
-                continue;
-            }
-            seen[b] = Some(header);
-            wave::reject_repeated_selector(&ir.blocks[b])?;
-            pending.extend(ir.blocks[b].exit.targets());
-        }
-    }
-    Ok(())
+    let regions = loops
+        .iter()
+        .map(|(&h, members)| (h, move |b| members.contains(&b)));
+    super::check_exit_masks(ir, joins, regions)
 }
 
 /// Group each loop at its header, keeping siblings in reverse postorder.
