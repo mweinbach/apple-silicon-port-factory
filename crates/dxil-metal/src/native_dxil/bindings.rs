@@ -28,9 +28,35 @@ pub enum ResourceKind {
     Texture2d {
         component: u32,
     },
+    Texture2dArray {
+        component: u32,
+    },
+    Texture3d {
+        component: u32,
+    },
+    TextureCube {
+        component: u32,
+    },
+    TextureCubeArray {
+        component: u32,
+    },
 }
 
 impl ResourceKind {
+    /// DXIL component type for ordinary color textures. The view must match
+    /// both the dimension and numeric category. Signed = 4, unsigned = 5,
+    /// float = 9, signed normalized = 13, unsigned normalized = 14.
+    pub fn texture_component(self) -> Option<u32> {
+        match self {
+            Self::Texture2d { component }
+            | Self::Texture2dArray { component }
+            | Self::Texture3d { component }
+            | Self::TextureCube { component }
+            | Self::TextureCubeArray { component } => Some(component),
+            _ => None,
+        }
+    }
+
     pub(super) fn dxil(self) -> u32 {
         match self {
             Self::Raw => 11,
@@ -40,6 +66,10 @@ impl ResourceKind {
             Self::Sampler => 14,
             Self::Texture2d { .. } => 2,
             Self::TypedBuffer { .. } => 10,
+            Self::Texture3d { .. } => 4,
+            Self::TextureCube { .. } => 5,
+            Self::Texture2dArray { .. } => 7,
+            Self::TextureCubeArray { .. } => 9,
         }
     }
 }
@@ -105,7 +135,7 @@ impl ResourceAccess {
             }
             // ResourceMinLODClamp is relative to the resource, but this slot
             // carries no MostDetailedMip. Never silently clamp view-relative LOD.
-            ResourceKind::Texture2d { .. } => {
+            kind if kind.texture_component().is_some() => {
                 if slot == &DescriptorTableEntry::NULL {
                     return Ok(());
                 }
@@ -153,6 +183,9 @@ pub(super) struct Plan {
     /// SSA handle to logical resource index.
     pub handles: BTreeMap<usize, usize>,
     pub unannotated: BTreeMap<usize, usize>,
+    /// Ordinary buffer lanes to issue. Root SRVs and UAVs have no bound,
+    /// so a legacy load must never invent reads of unused adjacent words.
+    pub load_lanes: BTreeMap<usize, u32>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -170,6 +203,7 @@ impl Plan {
             access: vec![],
             handles: BTreeMap::new(),
             unannotated: BTreeMap::new(),
+            load_lanes: BTreeMap::new(),
             locations: BTreeMap::new(),
         };
         for r in resources {
@@ -273,7 +307,7 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
                     RootDescriptorKind::Uav => Class::Uav,
                 };
                 if class == r.class {
-                    if matches!(r.kind, ResourceKind::Texture2d { .. }) {
+                    if r.kind.texture_component().is_some() {
                         return Err(invalid("texture requires a table"));
                     }
                     if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {

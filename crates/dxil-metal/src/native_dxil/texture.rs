@@ -1,6 +1,6 @@
-//! Ordinary color textures and size queries. Keep sampler identity dynamic
-//! even for static samplers. The runtime creates their states and stores bias
-//! separately in the descriptor. See ResourceAccess::check_descriptor.
+//! Color textures and size queries. Keep sampler identity dynamic even for
+//! static samplers. The runtime stores bias separately from the sampler state.
+//! See ResourceAccess::check_descriptor for required dispatch checks.
 use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     emit::{buffer, table, value},
@@ -13,45 +13,143 @@ use super::{
 use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
 
+/// Coordinate arity, offset arity and the array axis are independent. For
+/// example a 2D array takes three coordinates but only two address offsets.
+#[derive(Clone, Copy)]
+pub(super) struct Shape {
+    metal: &'static str,
+    axes: usize,
+    array: bool,
+    cube: bool,
+}
+
+pub(super) fn shape(kind: Kind) -> Result<Shape> {
+    let (metal, axes, array, cube) = match kind {
+        Kind::Texture2d { .. } => ("texture2d", 2, false, false),
+        Kind::Texture2dArray { .. } => ("texture2d_array", 2, true, false),
+        Kind::Texture3d { .. } => ("texture3d", 3, false, false),
+        Kind::TextureCube { .. } => ("texturecube", 3, false, true),
+        Kind::TextureCubeArray { .. } => ("texturecube_array", 3, true, true),
+        _ => return Err(invalid("expected a color texture")),
+    };
+    Ok(Shape {
+        metal,
+        axes,
+        array,
+        cube,
+    })
+}
+
 fn component(kind: Kind) -> Result<(Scalar, &'static str)> {
-    Ok(match kind {
-        Kind::Texture2d { component: 4 } => (Scalar::U32, "int"),
-        Kind::Texture2d { component: 5 } => (Scalar::U32, "uint"),
-        Kind::Texture2d {
-            component: 9 | 13 | 14,
-        } => (Scalar::F32, "float"),
+    Ok(match kind.texture_component() {
+        Some(4) => (Scalar::U32, "int"),
+        Some(5) => (Scalar::U32, "uint"),
+        Some(9 | 13 | 14) => (Scalar::F32, "float"),
         _ => return Err(invalid("expected a color texture")),
     })
 }
 
 pub(super) fn dimension_mask(r: &ResourceAccess) -> u32 {
-    match r.kind {
-        Kind::Texture2d { .. } if r.class == Class::Srv => 0b1011,
-        Kind::Texture2d { .. } => 0b0011,
-        _ => 1,
+    let Ok(s) = shape(r.kind) else { return 1 };
+    let z = s.array || (s.axes == 3 && !s.cube);
+    0b11 | ((z as u32) << 2) | (u32::from(r.class == Class::Srv) << 3)
+}
+
+fn absent(ir: &Shader, id: Id) -> Result<()> {
+    if ir.undef(id) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "unexpected coordinate, offset or mip %{id}"
+        )))
     }
 }
 
-pub(super) fn offset(ir: &Shader, ids: &[Id]) -> Result<[i32; 2]> {
-    if !ir.undef(ids[2]) || ir.undef(ids[0]) != ir.undef(ids[1]) {
-        return Err(invalid("expected zero or two offset components"));
-    }
-    if ir.undef(ids[0]) {
-        return Ok([0, 0]);
-    }
-    let get = |id| {
-        if matches!(ir.value(id)?.data, Data::Result) {
-            return Err(unsupported("dynamic texture offset"));
+impl Shape {
+    pub(super) fn coordinates(self, ir: &Shader, ids: &[Id]) -> Result<()> {
+        let count = self.axes + usize::from(self.array);
+        if count > ids.len() {
+            return Err(invalid("missing texture coordinate"));
         }
-        let n = ir.uint(id)? as i32;
-        if !(-8..=7).contains(&n) {
-            return Err(unsupported(format!(
-                "texture offset {n} outside Metal range"
-            )));
+        for &id in &ids[..count] {
+            ir.defined(id)?;
         }
-        Ok(n)
-    };
-    Ok([get(ids[0])?, get(ids[1])?])
+        for &id in &ids[count..] {
+            absent(ir, id)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn offsets(self, ir: &Shader, ids: &[Id]) -> Result<Vec<i32>> {
+        let count = if self.cube { 0 } else { self.axes };
+        if count > ids.len() {
+            return Err(invalid("missing texture offset"));
+        }
+        for &id in &ids[count..] {
+            absent(ir, id)?;
+        }
+        if ids[..count].iter().all(|&id| ir.undef(id)) {
+            return Ok(vec![0; count]);
+        }
+        ids[..count]
+            .iter()
+            .map(|&id| {
+                if matches!(ir.value(id)?.data, Data::Result) {
+                    return Err(unsupported("dynamic texture offset"));
+                }
+                let n = ir.uint(id)? as i32;
+                if !(-8..=7).contains(&n) {
+                    return Err(unsupported(format!(
+                        "texture offset {n} outside Metal range"
+                    )));
+                }
+                Ok(n)
+            })
+            .collect()
+    }
+
+    /// MSL argument list for verified sample coordinates. Array expressions
+    /// refer to the non-null descriptor as `t.tex` in the enclosing scope.
+    pub(super) fn sample_coords(self, ir: &Shader, ids: &[Id]) -> Result<String> {
+        let coords = ids[..self.axes]
+            .iter()
+            .map(|&id| value(ir, id))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let mut args = format!("float{}({coords})", self.axes);
+        if self.array {
+            // D3D rounds a floating array index to nearest-even and clamps
+            // to the view. Texel loads use integer indices without this clamp.
+            let layer = value(ir, ids[self.axes])?;
+            write!(
+                args,
+                ", uint(min(pf_max(0.0f, rint({layer})), float(t.tex.get_array_size() - 1u)))"
+            )
+            .unwrap();
+        }
+        Ok(args)
+    }
+
+    fn texel_coords(self, ir: &Shader, ids: &[Id], offsets: &[i32]) -> Result<String> {
+        let coords = ids[..self.axes]
+            .iter()
+            .map(|&id| value(ir, id))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let mut args = format!("uint{}({coords})", self.axes);
+        if offsets.iter().any(|&x| x != 0) {
+            let delta = offsets
+                .iter()
+                .map(|&x| format!("{}u", x as u32))
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(args, " + uint{}({delta})", self.axes).unwrap();
+        }
+        if self.array {
+            write!(args, ", {}", value(ir, ids[self.axes])?).unwrap();
+        }
+        Ok(args)
+    }
 }
 
 pub(super) fn verify(
@@ -72,78 +170,80 @@ pub(super) fn verify(
     let n = handle(*a.first().ok_or_else(|| invalid("missing handle"))?)?;
     let r = &ir.resources[n];
     let srv = r.class == Class::Srv;
-    let absent = |id| {
-        if ir.undef(id) {
-            Ok(())
-        } else {
-            Err(invalid(format!(
-                "unexpected coordinate, offset or mip %{id}"
-            )))
-        }
-    };
     match op {
-        62 => {
-            signature(
-                "sampleLevel.f32",
-                Ty::Resource(Scalar::F32),
-                &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT],
-            )?;
+        62 | 73 => {
+            let s = shape(r.kind)?;
+            let scalar = component(r.kind)?.0;
+            if op == 62 {
+                if scalar != Scalar::F32 {
+                    return Err(unsupported("integer SampleLevel"));
+                }
+                signature(
+                    "sampleLevel.f32",
+                    Ty::Resource(scalar),
+                    &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT, FLOAT],
+                )?;
+                ir.defined(a[9])?;
+                s.offsets(ir, &a[6..9])?;
+            } else {
+                if s.axes == 3 && !s.cube {
+                    return Err(invalid("gather on a volume"));
+                }
+                signature(
+                    &format!("textureGather.{}", overload(Ty::Scalar(scalar))?.1),
+                    Ty::Resource(scalar),
+                    &[H, H, FLOAT, FLOAT, FLOAT, FLOAT, UINT, UINT, UINT],
+                )?;
+                if ir.uint(a[8])? > 3 {
+                    return Err(invalid("gather channel"));
+                }
+                s.offsets(ir, &a[6..8])?;
+            }
             let sampler = handle(a[1])?;
-            if !srv
-                || component(r.kind)?.0 != Scalar::F32
-                || ir.resources[sampler].kind != Kind::Sampler
-            {
-                return Err(unsupported(
-                    "sampleLevel requires a float SRV and ordinary sampler",
-                ));
+            if !srv || ir.resources[sampler].kind != Kind::Sampler {
+                return Err(invalid("sampling requires an SRV and sampler"));
             }
-            for j in [2, 3, 9] {
-                ir.defined(a[j])?;
-            }
-            absent(a[4])?;
-            absent(a[5])?;
-            offset(ir, &a[6..9])?;
+            s.coordinates(ir, &a[2..6])?;
             plan.access[n].read = true;
             plan.access[n].sampled = true;
             plan.access[sampler].read = true;
         }
         66 => {
-            let (scalar, _) = component(r.kind)?;
-            let suffix = overload(Ty::Scalar(scalar))?.1;
+            let s = shape(r.kind)?;
+            if s.cube {
+                return Err(invalid("texel load from cube"));
+            }
+            let scalar = component(r.kind)?.0;
             signature(
-                &format!("textureLoad.{suffix}"),
+                &format!("textureLoad.{}", overload(Ty::Scalar(scalar))?.1),
                 Ty::Resource(scalar),
                 &[H, UINT, UINT, UINT, UINT, UINT, UINT, UINT],
             )?;
-            ir.defined(a[2])?;
-            ir.defined(a[3])?;
-            absent(a[4])?;
+            s.coordinates(ir, &a[2..5])?;
             if srv {
                 ir.defined(a[1])?;
-                offset(ir, &a[5..8])?;
+                s.offsets(ir, &a[5..8])?;
             } else {
-                absent(a[1])?;
+                absent(ir, a[1])?;
                 for &id in &a[5..8] {
-                    absent(id)?;
+                    absent(ir, id)?;
                 }
             }
             plan.access[n].read = true;
             plan.access[n].texel_load = true;
         }
         67 => {
-            let (scalar, _) = component(r.kind)?;
-            let t = Ty::Scalar(scalar);
+            let s = shape(r.kind)?;
+            let t = Ty::Scalar(component(r.kind)?.0);
             signature(
                 &format!("textureStore.{}", overload(t)?.1),
                 Ty::Void,
                 &[H, UINT, UINT, UINT, t, t, t, t, BYTE],
             )?;
-            if r.class != Class::Uav {
+            if r.class != Class::Uav || s.cube {
                 return Err(invalid("texture store requires UAV"));
             }
-            ir.defined(a[1])?;
-            ir.defined(a[2])?;
-            absent(a[3])?;
+            s.coordinates(ir, &a[1..4])?;
             if ir.uint(a[8])? != 15 {
                 return Err(unsupported("partial texture store"));
             }
@@ -154,20 +254,21 @@ pub(super) fn verify(
         }
         72 => {
             signature("getDimensions", Ty::Dimensions, &[H, UINT])?;
-            match r.kind {
-                Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. } => {
-                    absent(a[1])?;
-                    if !matches!(plan.access[n].binding, Binding::Table { .. }) {
-                        return Err(unsupported("GetDimensions on an unsized root address"));
-                    }
+            if matches!(
+                r.kind,
+                Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. }
+            ) {
+                absent(ir, a[1])?;
+                if !matches!(plan.access[n].binding, Binding::Table { .. }) {
+                    return Err(unsupported("GetDimensions on an unsized root address"));
                 }
-                Kind::Texture2d { .. } if srv => ir.defined(a[1])?,
-                Kind::Texture2d { .. } => {
-                    if !ir.undef(a[1]) && ir.uint(a[1])? != 0 {
-                        return Err(invalid("mip on UAV dimensions"));
-                    }
+            } else {
+                shape(r.kind)?;
+                if srv {
+                    ir.defined(a[1])?;
+                } else if !ir.undef(a[1]) && ir.uint(a[1])? != 0 {
+                    return Err(invalid("mip on UAV dimensions"));
                 }
-                _ => return Err(invalid("GetDimensions resource type")),
             }
             plan.access[n].read = true;
         }
@@ -189,7 +290,10 @@ pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
     };
     table(
         r,
-        &format!("PFTexture<texture2d<{component}, access::{access}>>"),
+        &format!(
+            "PFTexture<{}<{component}, access::{access}>>",
+            shape(r.kind)?.metal
+        ),
     )
 }
 
@@ -214,6 +318,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         .unwrap();
         return Ok(());
     }
+    let dim = shape(r.kind)?;
     let (scalar, elem) = component(r.kind)?;
     let vector = if scalar == Scalar::U32 {
         "uint4"
@@ -222,7 +327,6 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     };
     writeln!(s, "    constant auto& t = {};", descriptor(r)?).unwrap();
     if let Some(id) = i.result {
-        // A genuinely null descriptor has no format defaults or dimensions.
         writeln!(
             s,
             "    v{id} = {}(0);",
@@ -232,31 +336,50 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     }
     writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
     match op {
-        62 => {
-            let [x, y] = offset(ir, &a[6..9])?;
+        62 | 73 => {
             writeln!(
                 s,
                 "      constant auto& smp = {};",
                 table(resource(1), "PFSampler")?
             )
             .unwrap();
+            let mut args = dim.sample_coords(ir, &a[2..6])?;
+            let end = if op == 62 { 9 } else { 8 };
+            let offset = dim.offsets(ir, &a[6..end])?;
+            if op == 62 {
+                writeln!(
+                    s,
+                    "      float lod = {} + as_type<float>(uint(smp.meta));",
+                    v(9)?
+                )
+                .unwrap();
+                args.push_str(", level(lod)");
+            }
+            if !dim.cube {
+                let delta = offset
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(args, ", int{}({delta})", dim.axes).unwrap();
+            }
+            let method = if op == 73 {
+                let channel = ["x", "y", "z", "w"][ir.uint(a[8])? as usize];
+                write!(args, ", component::{channel}").unwrap();
+                "gather"
+            } else {
+                "sample"
+            };
             writeln!(
                 s,
-                "      float lod = {} + as_type<float>(uint(smp.meta));",
-                v(9)?
-            )
-            .unwrap();
-            writeln!(
-                s,
-                "      v{} = t.tex.sample(smp.state, float2({}, {}), level(lod), int2({x}, {y}));",
-                i.result.unwrap(),
-                v(2)?,
-                v(3)?
+                "      v{} = as_type<{vector}>(t.tex.{method}(smp.state, {args}));",
+                i.result.unwrap()
             )
             .unwrap();
         }
         66 => {
-            let [x, y] = offset(ir, &a[5..8])?;
+            let offsets = dim.offsets(ir, &a[5..8])?;
+            let coords = dim.texel_coords(ir, &a[2..5], &offsets)?;
             let mip = if srv {
                 format!(", {}", v(1)?)
             } else {
@@ -266,27 +389,17 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
             // (notably alpha) and the view's component mapping.
             writeln!(
                 s,
-                "      uint2 xy = uint2({}, {}) + uint2({}u, {}u);",
-                v(2)?,
-                v(3)?,
-                x as u32,
-                y as u32
-            )
-            .unwrap();
-            writeln!(
-                s,
-                "      v{} = as_type<{vector}>(t.tex.read(xy{mip}));",
+                "      v{} = as_type<{vector}>(t.tex.read({coords}{mip}));",
                 i.result.unwrap()
             )
             .unwrap();
         }
         67 => {
+            let coords = dim.texel_coords(ir, &a[1..4], &[])?;
             let data = (4..8).map(v).collect::<Result<Vec<_>>>()?.join(", ");
             writeln!(
                 s,
-                "      t.tex.write(as_type<{elem}4>({vector}({data})), uint2({}, {}));",
-                v(1)?,
-                v(2)?
+                "      t.tex.write(as_type<{elem}4>({vector}({data})), {coords});"
             )
             .unwrap();
             if r.texel_load {
@@ -295,14 +408,24 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         }
         72 => {
             let id = i.result.unwrap();
-            if srv {
-                writeln!(s,"      uint mip = {};\n      v{id}.w = t.tex.get_num_mip_levels();\n      if (mip < v{id}.w) v{id}.xy = uint2(t.tex.get_width(mip), t.tex.get_height(mip));",v(1)?).unwrap();
+            let level = if srv {
+                writeln!(s,"      uint mip = {};\n      v{id}.w = t.tex.get_num_mip_levels();\n      if (mip < v{id}.w) {{",v(1)?).unwrap();
+                "mip"
             } else {
-                writeln!(
-                    s,
-                    "      v{id}.xy = uint2(t.tex.get_width(), t.tex.get_height());"
-                )
-                .unwrap();
+                ""
+            };
+            writeln!(
+                s,
+                "      v{id}.xy = uint2(t.tex.get_width({level}), t.tex.get_height({level}));"
+            )
+            .unwrap();
+            if dim.array {
+                writeln!(s, "      v{id}.z = t.tex.get_array_size();").unwrap();
+            } else if dim.axes == 3 && !dim.cube {
+                writeln!(s, "      v{id}.z = t.tex.get_depth({level});").unwrap();
+            }
+            if srv {
+                writeln!(s, "      }}").unwrap();
             }
         }
         _ => return Err(invalid("unknown texture emission")),

@@ -42,6 +42,17 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     if let Some(g) = &ir.graphics {
         g.check_writes(ir)?;
     }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if let Op::Dx {
+            opcode: 59 | 68 | 139,
+            ..
+        } = i.op
+        {
+            let id = i.result.unwrap();
+            plan.load_lanes.insert(id, lanes[id]);
+        }
+    }
+    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new());
     Ok(plan)
 }
 
@@ -216,7 +227,12 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             // use individual dwords. Never infer counter/coherence semantics.
             let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
             let matches = match r.kind {
-                Kind::Texture2d { component } | Kind::TypedBuffer { component } => {
+                Kind::Texture2d { component }
+                | Kind::Texture2dArray { component }
+                | Kind::Texture3d { component }
+                | Kind::TextureCube { component }
+                | Kind::TextureCubeArray { component }
+                | Kind::TypedBuffer { component } => {
                     detail & 255 == component && (1..=4).contains(&(detail >> 8))
                 }
                 Kind::ConstantBuffer { bytes } => detail == bytes,
@@ -330,7 +346,7 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 | 66 | 67 | 72 => return super::texture::verify(ir, plan, i, op, signature),
+        62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
         _ => return Err(unsupported("DXIL intrinsic")),
     }
     Ok(())

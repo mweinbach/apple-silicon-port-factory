@@ -185,7 +185,7 @@ pub(in crate::native_dxil) fn check(
             if ![4, 5, 8].iter().all(|&j| ir.undef(a[j])) {
                 return Err(unsupported("extra 2D sample coordinate or offset"));
             }
-            texture::offset(ir, &a[6..9])?;
+            texture::shape(r.kind)?.offsets(ir, &a[6..9])?;
             if op == 61 {
                 ir.defined(a[9])?;
             }
@@ -256,7 +256,10 @@ pub(in crate::native_dxil) fn instruction(
             } else {
                 format!(", min_lod_clamp({})", v(a.len() - 1)?)
             };
-            let [x, y] = texture::offset(ir, &a[6..9])?;
+            let [x, y]: [i32; 2] = texture::shape(resource(0).kind)?
+                .offsets(ir, &a[6..9])?
+                .try_into()
+                .map_err(|_| invalid("expected a 2D sample offset"))?;
             writeln!(
                 s,
                 "{{\n  constant auto& t = {tex};\n  constant auto& smp = {sampler};"

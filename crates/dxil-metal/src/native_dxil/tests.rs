@@ -5,6 +5,8 @@ use crate::{
     RootSignatureDesc, RootSignatureVersion, StaticSampler,
 };
 
+mod corpus;
+
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -293,4 +295,69 @@ fn texture_access_and_descriptor_contract() {
     assert!(smp.check_descriptor(&Slot::NULL).is_err());
     smp.check_descriptor(&Slot::sampler(17, -0.5)).unwrap();
     assert!(t.access[1].check_descriptor(&Slot::NULL).is_err());
+}
+
+#[test]
+fn inspect_and_compare_baseline() {
+    let rs = control_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(CONTROL, Some(&rs), &opts);
+    let base = translate_unoptimized(&req).unwrap();
+    assert!(base.optimizations.is_empty());
+    let report = inspect(&req, Passes::default()).unwrap();
+    assert!(report.input_ir.contains("Phi(") && report.output_ir.contains("Phi("));
+    let t = report.translation;
+    assert_eq!(t, translate(&req).unwrap());
+    assert_eq!(t.reflection, base.reflection);
+    assert_eq!(t.access, base.access);
+    assert!(t.optimizations.iter().any(|c| c.pass == "narrow_reads"));
+    assert!(t.msl.matches("pf_load(").count() < base.msl.matches("pf_load(").count());
+    let only = translate_with_passes(
+        &req,
+        Passes {
+            narrow_reads: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(only.optimizations.iter().all(|c| c.pass == "narrow_reads"));
+    assert_eq!(
+        only.msl.matches("pf_load(").count(),
+        t.msl.matches("pf_load(").count()
+    );
+}
+
+const LAYERS: &[u8] = include_bytes!("fixtures/layers.dxil");
+const CUBES: &[u8] = include_bytes!("fixtures/cubes.dxil");
+
+fn image_root(outputs: u32) -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![
+            range(Class::Srv, 0, 2, 0),
+            range(Class::Uav, 0, outputs, 2),
+        ]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+    ])
+}
+
+#[test]
+fn layer_axes_and_gather_channels() {
+    let opts = CompileOptions::default();
+    let layers = image_root(3);
+    let t = translate(&CompileRequest::new(LAYERS, Some(&layers), &opts)).unwrap();
+    assert_eq!(
+        t.access[0].kind,
+        ResourceKind::Texture2dArray { component: 9 }
+    );
+    assert_eq!(t.access[1].kind, ResourceKind::Texture3d { component: 9 });
+    assert!(t.access[0].sampled && t.access[0].texel_load);
+    assert!(t.msl.contains("component::y") && t.msl.contains("get_depth(mip)"));
+    let cubes = image_root(1);
+    let t = translate(&CompileRequest::new(CUBES, Some(&cubes), &opts)).unwrap();
+    assert_eq!(t.access[0].kind, ResourceKind::TextureCube { component: 9 });
+    assert_eq!(
+        t.access[1].kind,
+        ResourceKind::TextureCubeArray { component: 9 }
+    );
+    assert!(t.msl.contains("component::z") && t.msl.contains("component::w"));
 }

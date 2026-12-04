@@ -61,6 +61,9 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
         let mut text = format!("// block {n}\n");
         for i in &b.code {
             if let Some(id) = i.result {
+                if plan.load_lanes.get(&id) == Some(&0) {
+                    continue;
+                }
                 let ty = ir.ty(id)?;
                 if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
@@ -240,7 +243,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             return super::typed_buffer::emit(s, ir, i, op, resource(0));
         }
         Op::Dx {
-            opcode: op @ (59 | 68 | 69 | 139 | 140),
+            opcode: 59 | 68 | 69 | 139 | 140,
             ..
         } => {
             let r = resource(0);
@@ -256,7 +259,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             };
             writeln!(s, "    ulong base = {base};").unwrap();
             if let Some(id) = i.result {
-                let mask = if op == 139 { ir.uint(a[3])? } else { 15 };
+                let mask = *plan
+                    .load_lanes
+                    .get(&id)
+                    .ok_or_else(|| invalid("missing verified load lanes"))?;
                 for j in 0..4 {
                     if mask & (1 << j) != 0 {
                         let component =
@@ -291,7 +297,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             return Ok(());
         }
         Op::Dx {
-            opcode: op @ (62 | 66 | 67 | 72),
+            opcode: op @ (62 | 66 | 67 | 72 | 73),
             ..
         } => return super::texture::emit(s, ir, plan, i, op),
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),
