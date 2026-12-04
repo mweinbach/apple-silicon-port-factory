@@ -22,6 +22,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     check_with(
         ir,
         Plan::new(&ir.resources, root, visibility)?,
+        root,
         &[],
         |_, _| Ok(false),
     )
@@ -32,6 +33,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
 pub(super) fn check_with(
     ir: &Shader,
     mut plan: Plan,
+    root: Option<&RootSignature>,
     inputs: &[(Id, u32)],
     mut stage: impl FnMut(&Inst, &mut Plan) -> Result<bool>,
 ) -> Result<Plan> {
@@ -49,6 +51,7 @@ pub(super) fn check_with(
     super::ray_query::verify_queries(ir, &reachable)?;
     super::guards::verify(ir, &order)?;
     super::wave::check_layout(ir)?;
+    super::texture::check_sampling(ir, &plan, root)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
@@ -131,6 +134,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
             if !(t == FLOAT && predicate <= 15 && flags & !31 == 0
                 || t == UINT && (32..=41).contains(&predicate) && flags == 0
+                || t == ULONG && (32..=37).contains(&predicate) && flags == 0
                 || t == BOOL && matches!(predicate, 32 | 33) && flags == 0)
             {
                 return Err(unsupported(format!(
@@ -139,7 +143,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | FLOAT | Ty::Pointer { .. }) {
+            if !matches!(ty, BOOL | UINT | ULONG | FLOAT | Ty::Pointer { .. }) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
@@ -161,6 +165,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                 return Err(invalid("binary operand type mismatch"));
             }
             let ok = match ty {
+                ULONG => super::unsigned64::binary(code, flags),
                 UINT => code <= 12 && flags & !3 == 0,
                 FLOAT => matches!(code, 0..=2 | 4 | 6) && flags & !31 == 0,
                 BOOL => matches!(code, 10..=12) && flags == 0,
@@ -177,6 +182,8 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             if !matches!(
                 (code, src, ty),
                 (0, UINT, BOOL)
+                    | (0, ULONG, UINT | BOOL)
+                    | (1, UINT | BOOL, ULONG)
                     | (1 | 2, BOOL, UINT)
                     | (3 | 4 | 11, FLOAT, UINT)
                     | (5 | 6 | 11, UINT, FLOAT)
@@ -267,7 +274,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
     }
     match op {
         168..=173 => {
-            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            let mesh = ir
+                .mesh
+                .as_ref()
+                .ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
             mesh.check(ir, i, op, name, signature)?;
         }
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
@@ -391,12 +401,16 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
                 plan.access[n].write = true;
             }
         }
-        62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
+        62 | 63 | 65 | 66 | 67 | 72 | 73 => {
+            return super::texture::verify(ir, plan, i, op, signature)
+        }
         op if super::ray_query::is_opcode(op) => {
             return super::ray_query::verify(ir, plan, i, op, signature)
         }
         _ if name.starts_with("dx.op.rayQuery_") || name.starts_with("dx.op.allocateRayQuery") => {
-            return Err(unsupported("RayQuery operation outside the DXR 1.1 inline set"))
+            return Err(unsupported(
+                "RayQuery operation outside the DXR 1.1 inline set",
+            ))
         }
         _ => return Err(unsupported("DXIL intrinsic")),
     }

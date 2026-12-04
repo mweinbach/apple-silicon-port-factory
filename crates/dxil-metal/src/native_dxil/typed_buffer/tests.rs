@@ -86,6 +86,98 @@ const TRANSFERS: &[(&[u8], u32)] = &[
     (include_bytes!("../fixtures/typed_unorm.dxil"), 14),
 ];
 
+const ATOMICS: &[(&[u8], u32)] = &[
+    (include_bytes!("../fixtures/typed_atomic_uint.dxil"), 5),
+    (include_bytes!("../fixtures/typed_atomic_sint.dxil"), 4),
+    (include_bytes!("../fixtures/typed_compact.dxil"), 5),
+];
+
+#[test]
+fn interlocked_requires_proven_word_views() {
+    for &(bytes, component) in ATOMICS {
+        let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+        let opts = CompileOptions::default();
+        let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap();
+        let a = t.access.iter().find(|a| a.space == 1).unwrap();
+        assert_eq!(a.kind, ResourceKind::TypedBuffer { component });
+        assert!(a.atomic && a.read && a.write);
+        assert!(!a.needs_texture_read_write(&t.access));
+        assert!(t.msl.contains("atomic_fetch_add_explicit(cell"));
+        assert!(!t.msl.contains("pf_tb::store("));
+        a.check_descriptor(&DescriptorTableEntry::NULL).unwrap();
+        let signed = component == 4;
+        let fmt = if signed { R32Sint } else { R32Uint };
+        let other = if signed { R32Uint } else { R32Sint };
+        let mut d = DescriptorTableEntry {
+            gpu_va: 0x1004,
+            texture_view_id: 7,
+            metadata: buffer_metadata_word_uav(64, signed),
+        };
+        assert_eq!(d.metadata, buffer_metadata_mapped(64, fmt) | (1 << 54));
+        a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        assert!(!a.uses_atomic_buffer_words(&t.access, Some(&DescriptorTableEntry::NULL)));
+        let mut alias = a.clone();
+        alias.atomic = false;
+        assert!(alias.uses_atomic_buffer_words(&t.access, Some(&d)));
+        assert!(!alias.uses_atomic_buffer_words(std::slice::from_ref(&alias), Some(&d)));
+        alias.class = Class::Srv;
+        assert!(!alias.uses_atomic_buffer_words(&t.access, Some(&d)));
+        alias.kind = ResourceKind::Raw;
+        assert!(alias.uses_atomic_buffer_words(&t.access, None));
+        alias.kind = ResourceKind::Structured { stride: 4 };
+        assert!(alias.uses_atomic_buffer_words(&t.access, None));
+        d.gpu_va += 1;
+        assert!(a.check_descriptor(&d).is_err());
+        d.gpu_va -= 1;
+        for meta in [
+            buffer_metadata(64, 0, true),    // Legacy opaque native format.
+            buffer_metadata_mapped(64, fmt), // SRV.
+            buffer_metadata_word_uav(64, !signed),
+            buffer_metadata_word_uav(63, signed),
+            buffer_metadata_word_uav(64, signed) | (1 << 32),
+            buffer_metadata_sw(64, fmt, DEFAULT_SWIZZLE),
+        ] {
+            d.metadata = meta;
+            assert!(a.check_descriptor(&d).unwrap_err().is_unsupported());
+        }
+        d.texture_view_id = 0;
+        a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        for meta in [
+            buffer_metadata_sw(64, other, DEFAULT_SWIZZLE),
+            buffer_metadata_sw(64, R8G8B8A8Uint, DEFAULT_SWIZZLE),
+            buffer_metadata_sw(64, fmt, 0),
+            buffer_metadata_word_uav(64, signed),
+        ] {
+            d.metadata = meta;
+            assert!(a.check_descriptor(&d).is_err());
+            assert!(!a.uses_atomic_buffer_words(&t.access, Some(&d)));
+        }
+    }
+}
+
+#[test]
+fn interlocked_rejects_extra_coordinates() {
+    let bytes = ATOMICS[0].0;
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let mut ir = import(bytes);
+    let op = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 78, .. }))
+        .unwrap();
+    op.args[3] = op.args[2];
+    let Err(native_dxil::Error::Invalid(msg)) = native_dxil::verify::check(&ir, Some(&rs)) else {
+        panic!("expected invalid atomic coordinate");
+    };
+    assert!(
+        msg.contains("atomic coordinates") && msg.contains("block "),
+        "{msg}"
+    );
+}
+
 fn import(bytes: &[u8]) -> Shader {
     use crate::{
         bitcode, dxbc,
@@ -110,9 +202,38 @@ fn both_handle_encodings_record_distinct_read_and_write_effects() {
         let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
         assert_eq!(t.msl.matches("pf_tb::load(").count(), 2);
         assert_eq!(t.msl.matches("pf_tb::store(").count(), 1);
-        assert!(t.msl.contains("access::read_write"));
+        assert!(dst.needs_texture_read_write(&plan.access));
+        assert!(t
+            .msl
+            .lines()
+            .any(|l| l.contains("pf_tb::store(") && l.contains("access::read_write")));
         assert!(!t.reflection.needs_function_constants);
     }
+}
+
+#[test]
+fn store_only_needs_no_typed_load_even_with_dimensions() {
+    let bytes = include_bytes!("../fixtures/typed_store_uint.dxil");
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let opts = CompileOptions::default();
+    let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+    let writer = t.access.iter().find(|a| a.space == 1 && a.write).unwrap();
+    assert!(writer.read && !writer.texel_load);
+    assert!(!writer.needs_texture_read_write(&t.access));
+    assert!(t
+        .msl
+        .lines()
+        .any(|l| l.contains("pf_tb::store(") && l.contains("access::write>")));
+
+    let mut alias = writer.clone();
+    alias.write = false;
+    alias.texel_load = true;
+    let stage = [writer.clone(), alias.clone()];
+    assert!(writer.needs_texture_read_write(&stage));
+    assert!(alias.needs_texture_read_write(&stage));
+    alias.atomic = true;
+    alias.write = true;
+    assert!(!writer.needs_texture_read_write(&[writer.clone(), alias]));
 }
 
 #[test]
@@ -237,7 +358,15 @@ fn compile_typed_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in std::iter::once(WIDTH).chain(TRANSFERS.iter().map(|&(bytes, _)| bytes)) {
+        let stores: &[&[u8]] = &[
+            include_bytes!("../fixtures/typed_store_uint.dxil"),
+            include_bytes!("../fixtures/typed_store_sint.dxil"),
+            include_bytes!("../fixtures/typed_store_float.dxil"),
+        ];
+        for bytes in std::iter::once(WIDTH)
+            .chain(TRANSFERS.iter().chain(ATOMICS).map(|&(bytes, _)| bytes))
+            .chain(stores.iter().copied())
+        {
             let root =
                 RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
             let t =

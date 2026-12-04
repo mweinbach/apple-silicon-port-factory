@@ -31,7 +31,14 @@ pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Resu
 pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
     // Bits 8..11 may specify stronger base alignment. We never use it to
     // widen accesses. All other bits (including coherency and counters) matter.
-    let expected = r.kind.dxil() | if r.class == Class::Uav { 1 << 12 } else { 0 };
+    let expected = r.kind.dxil()
+        | if r.class == Class::Uav {
+            1 << 12
+        } else if r.kind == Kind::Sampler && r.comparison {
+            1 << 15
+        } else {
+            0
+        };
     let mask = if matches!(
         r.kind,
         Kind::AccelerationStructure | Kind::Sampler | Kind::ConstantBuffer { .. }
@@ -63,6 +70,10 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
 pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
     if basic & !0x1ffff != 0 {
         return Err(invalid("reserved direct heap annotation bits"));
+    }
+    // Bit 15 on a sampler denotes comparison. On a UAV the same bit has a different meaning.
+    if basic == (14 | 1 << 15) && detail == 0 {
+        return Ok((Class::Sampler, Kind::Sampler));
     }
     if basic & 0x1e000 != 0 {
         return Err(unsupported(format!(

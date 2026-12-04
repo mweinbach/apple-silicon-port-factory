@@ -655,6 +655,7 @@ pub(super) fn check_profile(
     profile: dxbc::ProgramInfo,
     flags: u64,
 ) -> Result<()> {
+    super::unsigned64::check_profile(ir, c, flags)?;
     super::arrays::check_profile(ir, profile, c, flags)?;
     super::wave::check_module(ir, c, module)?;
     super::ray_query::check_profile(ir, profile, c)?;

@@ -69,6 +69,8 @@ zero. Word one holds the Metal texture ID. Word two holds metadata with bit
   The ID is nonzero. Use the texture width for bounds and dimensions. The
   auxiliary byte count saturates at `u32::MAX` for a 4 GiB native view.
   A small aligned window can start above the width limit in a larger buffer.
+  See the [metadata compatibility checks](TYPED_BUFFER_METADATA.md) for
+  carrying the original format in bits 48–53 of a mapped native descriptor.
 * **Software** has ID zero and a nonzero `SwTypedFormat` in bits 40–45.
   Divide the exact byte count by the format size. Reject lengths that cannot
   fit in 32 bits. Bits 48–59 encode the [component mapping](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_shader_component_mapping).
@@ -91,7 +93,7 @@ bit for SRVs. The [pipeline](../../crates/d3d12-metal/src/metal/pipeline.rs)
 keeps all formats available for volatile ranges that can change after
 recording. This change needs no new cache schema or runtime switch.
 
-## Shared reference and remaining difference
+## Shared reference and remaining MSC difference
 
 The [SM 6.0 kernel](../../crates/d3d12-metal/tests/fixtures/buffer_views.hlsl)
 uses root signature 1.1 `DESCRIPTORS_VOLATILE` table ranges so the
@@ -122,17 +124,17 @@ both sRGB formats 29 and 91, `03fcd3f3/000002c0` for linear BGRA (87) and
 `00f4d3f3/00000200` for linear BGRX (88). WARP offers BGRA typed loads in
 addition to the stores exercised here.
 
-**Open shader issue.** Word 15 is W of the first invalid R8 SRV load.
-WARP returned `(0,0,0,1)` for all three mappings. Metal returned
-`(0,0,0,0)` with both representations. Microsoft's [load rules](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-)
-distinguish stored channels from missing-channel defaults. The current
+**Open MSC issue.** Word 15 is W of the first invalid R8 SRV load.
+WARP returned `(0,0,0,1)` for all three mappings. The MSC 4.0.1 dispatches
+returned `(0,0,0,0)` with both representations. Microsoft's [load rules](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/ld--sm4---asm-)
+distinguish stored channels from missing-channel defaults. The AIR
 software helper returns a zero vector before mapping, and the native read
 also loses W in this probe. A descriptor cannot supply a different value
 only for invalid indices. Keep shaders that depend on that component out
 of any parity claim until both lowering paths are checked. The ordinary
 view test reports this specific difference with `--nocapture`. The strict
 test compares the complete readbacks to the recorded Windows output and
-fails on it. The [helper tests](../../crates/dxil-metal/tests/gpu_typed_buffer_fallback.rs)
+fails on it with MSC. The [helper tests](../../crates/dxil-metal/tests/gpu_typed_buffer_fallback.rs)
 exercise internal encodings independently.
 
 ## Reproduction
@@ -148,7 +150,7 @@ cargo test --locked -p dxil-metal --target aarch64-apple-darwin --test gpu_typed
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib -- metal::views:: format::tests:: --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_buffer_views -- --test-threads=1 --nocapture
 PORT_SHADER_BACKEND=cache-only cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_buffer_views -- dxil_typed_views --test-threads=1 --nocapture
-# Full WARP comparison, currently exits nonzero on word 15.
+# Full WARP comparison, exits nonzero on word 15 with MSC 4.0.1.
 PORT_TEST_STRICT_WARP=1 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_buffer_views -- dxil_typed_views --test-threads=1 --nocapture
 ```
 

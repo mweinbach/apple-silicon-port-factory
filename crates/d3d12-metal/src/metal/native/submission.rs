@@ -2,8 +2,8 @@
 //! Raw submissions and deferred batches can both outlive the CommandList.
 //! Metal 4 permits a single commit per recording. Rejected batches may retry.
 use super::{
-    record::Check,
     registry::{registry, Pins},
+    Plan,
 };
 use crate::metal::{binding::UploadRing, queue::MtlCommandBuffer};
 use objc2::{
@@ -17,8 +17,9 @@ use std::sync::{
 
 struct Recorded {
     claimed: AtomicBool,
-    checks: Vec<Check>,
+    plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
+    scratch: Option<Arc<Mutex<UploadRing>>>,
 }
 
 static RECORDINGS: AtomicUsize = AtomicUsize::new(0);
@@ -74,13 +75,15 @@ pub(in crate::metal) fn begin(cb: &mut Retained<MtlCommandBuffer>) -> Result<(),
 
 pub(in crate::metal) fn attach(
     cb: &MtlCommandBuffer,
-    checks: Vec<Check>,
+    plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
+    scratch: Option<Arc<Mutex<UploadRing>>>,
 ) {
     let obj = Recording::alloc().set_ivars(Recorded {
         claimed: AtomicBool::new(false),
-        checks,
+        plan,
         ring,
+        scratch,
     });
     let obj: Retained<Recording> = unsafe { msg_send![super(obj), init] };
     RECORDINGS.fetch_add(1, Ordering::Release);
@@ -131,8 +134,13 @@ pub(in crate::metal) fn admit<'a>(
         claims.recordings.push(recording);
         let recorded = claims.recordings.last().unwrap().ivars();
         hold.rings.push(recorded.ring.clone());
+        hold.rings.extend(recorded.scratch.iter().cloned());
         let live = registry().read().unwrap();
-        for check in &recorded.checks {
+        for &(name, va, bytes) in &recorded.plan.indirect {
+            live.buffer(va, bytes, &mut hold.pins)
+                .map_err(|e| format!("command buffer {i}, native indirect {name}: {e}"))?;
+        }
+        for check in &recorded.plan.checks {
             check
                 .admit(&live, &mut hold.pins)
                 .map_err(|e| format!("command buffer {i}, {}", check.diagnostic(e)))?;

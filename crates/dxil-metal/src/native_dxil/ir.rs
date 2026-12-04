@@ -43,6 +43,7 @@ pub(super) enum Ty {
 pub(super) const BOOL: Ty = Ty::Scalar(Scalar::Bool);
 pub(super) const BYTE: Ty = Ty::Scalar(Scalar::U8);
 pub(super) const UINT: Ty = Ty::Scalar(Scalar::U32);
+pub(super) const ULONG: Ty = Ty::Scalar(Scalar::U64);
 pub(super) const FLOAT: Ty = Ty::Scalar(Scalar::F32);
 
 #[derive(Debug)]

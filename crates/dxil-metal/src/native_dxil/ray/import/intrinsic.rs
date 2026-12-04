@@ -4,13 +4,14 @@ use super::*;
 
 struct Call<'a> {
     reader: &'a Import,
+    ir: &'a Shader,
     i: &'a Inst,
     name: &'a str,
     kind: ProgramKind,
 }
 impl Call<'_> {
     fn signature(&self, name: &str, ty: Ty, params: &[Ty]) -> Result<()> {
-        let ir = &self.reader.ir;
+        let ir = self.ir;
         let ret = self
             .i
             .result
@@ -50,7 +51,7 @@ impl Call<'_> {
             .ok_or_else(|| invalid("missing record argument"))?;
         let (record, size) = structure(self.reader, id)?;
         let mut types = params.to_vec();
-        types.push(self.reader.ir.ty(id)?);
+        types.push(self.ir.ty(id)?);
         self.signature(&format!("{name}.{record}"), ty, &types)?;
         Ok(size)
     }
@@ -94,7 +95,7 @@ impl Call<'_> {
             },
         )?;
         let component = |j: usize, max: u32| {
-            let c = self.reader.ir.uint(self.i.args[j])?;
+            let c = self.ir.uint(self.i.args[j])?;
             if c >= max {
                 Err(invalid("system value component"))
             } else {
@@ -116,6 +117,7 @@ impl Call<'_> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check(
     reader: &Import,
+    ir: &Shader,
     plan: &mut Plan,
     loaded: &BTreeMap<Id, usize>,
     i: &Inst,
@@ -127,6 +129,7 @@ pub(super) fn check(
 ) -> Result<RayOp> {
     let call = Call {
         reader,
+        ir,
         i,
         name,
         kind,
@@ -143,10 +146,6 @@ pub(super) fn check(
                 Ty::Void,
                 &[],
             )?;
-            let b = &reader.ir.blocks[i.loc.block];
-            if i.loc.instruction + 1 != b.code.len() || !matches!(b.exit, Exit::Return) {
-                return Err(invalid("nonterminal any-hit termination"));
-            }
             if op == 155 {
                 RayOp::Ignore
             } else {
@@ -227,11 +226,11 @@ pub(super) fn check(
                 Ty::Handle,
                 &[if minor >= 6 { Ty::Handle } else { Ty::Other }],
             )?;
-            let id = i.result.unwrap();
+            let result = i.result.ok_or_else(|| invalid("void library handle"))?;
             if minor >= 6 {
-                plan.selections.pending_library_handle(id, index);
+                plan.selections.library(result, index);
             } else {
-                plan.handles.insert(id, index);
+                plan.handles.insert(result, index);
             }
             RayOp::Handle
         }

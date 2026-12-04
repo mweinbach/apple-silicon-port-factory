@@ -14,6 +14,8 @@ use crate::{
 const DXIL_V1: u8 = 1;
 const DXBC_V1: u8 = 2;
 const DXIL_V2: u8 = 3;
+// Readers that cannot enforce depth/sampler constraints must reject these entries.
+const DXIL_V3: u8 = 4;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -66,7 +68,7 @@ fn decode_location(tag: u8, offset: u32, index: u32) -> Result<L, Error> {
 pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
     match bindings {
         NativeBindings::Dxil(entries) => {
-            w.u8(DXIL_V2).u64(entries.len() as u64);
+            w.u8(DXIL_V3).u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.kind {
                     K::Texture2d { component } => (2, component),
@@ -106,7 +108,8 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     | (e.atomic as u8) << 6)
                     .u32(e.count.unwrap_or(0))
                     .u32(e.index_value.unwrap_or(0))
-                    .u32(e.flags);
+                    .u32(e.flags)
+                    .u8(e.comparison as u8 | (e.zero_bias as u8) << 1);
             }
         }
         NativeBindings::Dxbc(entries) => {
@@ -150,7 +153,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         _ => return Err(bad("DXIL binding kind")),
     };
     let (tag, offset, index) = (r.u8()?, r.u32()?, r.u32()?);
-    let binding = if version == DXIL_V2 && tag == 5 && offset == 0 {
+    let binding = if version != DXIL_V1 && tag == 5 && offset == 0 {
         B::Heap { index }
     } else {
         match decode_location(tag, offset, index)? {
@@ -204,7 +207,24 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         }
         (count, index_value, flags)
     };
+    let requirements = if version == DXIL_V3 { r.u8()? } else { 0 };
+    let comparison = requirements & 1 != 0;
+    let zero_bias = requirements & 2 != 0;
+    let sampler = class == DescriptorRangeType::Sampler && kind == K::Sampler;
+    let depth = class == DescriptorRangeType::Srv
+        && matches!(
+            kind,
+            K::Texture2d { component: 9 } | K::Texture2dArray { component: 9 }
+        );
+    if requirements & !3 != 0
+        || comparison && !(sampler || depth)
+        || zero_bias && (!sampler || comparison)
+    {
+        return Err(bad("DXIL sampling requirements"));
+    }
     Ok(il::ResourceAccess {
+        comparison,
+        zero_bias,
         class,
         space,
         register,
@@ -255,6 +275,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
     let size = match (tag, producer) {
         (DXIL_V1, ShaderProducer::NativeDxil) => 27,
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
+        (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
@@ -295,6 +316,8 @@ mod tests {
             write: false,
             sampled: false,
             texel_load: false,
+            comparison: false,
+            zero_bias: false,
             atomic: false,
         };
         let heap = il::ResourceAccess {
@@ -312,10 +335,38 @@ mod tests {
         assert!(table.descriptor_range(8).is_err());
         assert_eq!(heap.descriptor_range(7).unwrap(), 0..7);
         assert!(heap.descriptor_range(0).is_err());
+        let sampler = il::ResourceAccess {
+            kind: K::Sampler,
+            class: DescriptorRangeType::Sampler,
+            comparison: true,
+            ..table.clone()
+        };
+        let depth = il::ResourceAccess {
+            kind: K::Texture2dArray { component: 9 },
+            comparison: true,
+            sampled: true,
+            ..table.clone()
+        };
+        let gradient = il::ResourceAccess {
+            comparison: false,
+            zero_bias: true,
+            ..sampler.clone()
+        };
+        let sampling = NativeBindings::Dxil(vec![depth, sampler, gradient]);
+        let mut samples = Writer::default();
+        put(&mut samples, &sampling);
+        assert_eq!(decode(&samples.buf).unwrap(), sampling);
+
         let bindings = NativeBindings::Dxil(vec![table, heap]);
         let mut w = Writer::default();
         put(&mut w, &bindings);
-        assert_eq!(w.buf[0], DXIL_V2);
+        assert_eq!(w.buf[0], DXIL_V3);
+        // v2 has the same spans and effects but no sampling requirements.
+        let mut old = w.buf.clone();
+        old[0] = DXIL_V2;
+        old.remove(88);
+        old.remove(48);
+        assert_eq!(decode(&old).unwrap(), bindings);
         assert_eq!(decode(&w.buf).unwrap(), bindings);
         for n in 0..w.buf.len() {
             assert!(decode(&w.buf[..n]).is_err());
@@ -326,11 +377,14 @@ mod tests {
             (0, &[DXIL_V1][..]),
             (35, &[128]),
             (35, &[115]), // SRV cannot be atomic
-            (74, &[113]), // atomic requires write access
+            (75, &[113]), // atomic requires write access
             (35, &[1]),
             (36, &[255; 4]),
-            (66, &[1]),
-            (83, &[0]),
+            (48, &[1]), // a raw buffer cannot be a comparison view
+            (48, &[2]), // zero bias requires a sampler
+            (48, &[4]), // reserved bit
+            (67, &[1]),
+            (84, &[0]),
         ] {
             let mut bad = w.buf.clone();
             bad[i..i + bytes.len()].copy_from_slice(bytes);
