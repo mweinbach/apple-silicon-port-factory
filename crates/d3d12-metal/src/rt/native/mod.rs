@@ -5,7 +5,7 @@ mod link;
 mod status;
 
 use super::pipeline::*;
-use dxil_metal::{dxbc::ProgramKind, native_dxil::ray, RootSignature};
+use dxil_metal::{dxbc::ProgramKind, native_dxil::ray, Error, RootSignature};
 pub(crate) use link::{Link, Runtime};
 pub(crate) use status::{Pending, Status};
 use std::collections::HashMap;
@@ -67,14 +67,18 @@ fn group_root<'a>(
 
 /// Deterministic view of a resolved D3D state. Recreate the same shader
 /// identifiers on cache hits with Pipeline::layout, without a compiler.
-pub fn pipeline(desc: &StateObjectDesc) -> Result<ray::Pipeline<'_>, String> {
-    use ProgramKind::*;
+pub fn pipeline(desc: &StateObjectDesc) -> Result<ray::Pipeline<'_>, Error> {
     if desc.ty != STATE_OBJECT_TYPE_RAYTRACING_PIPELINE || desc.flags != 0 || desc.node_mask > 1 {
-        return Err(format!(
+        return Err(Error::Unsupported(format!(
             "unsupported native ray state type {}, flags {:#x}, node mask {:#x}",
             desc.ty, desc.flags, desc.node_mask
-        ));
+        )));
     }
+    records(desc).map_err(Error::InvalidInput)
+}
+
+fn records(desc: &StateObjectDesc) -> Result<ray::Pipeline<'_>, String> {
+    use ProgramKind::*;
     let shader = desc
         .shader_config
         .ok_or("native ray state requires a shader configuration")?;

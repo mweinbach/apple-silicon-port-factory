@@ -75,10 +75,18 @@ impl Link {
             } else {
                 ShaderPipeline::global().map_err(|e| e.to_string())?
             };
-        if pipe.policy() == dxil_metal::CompilerPolicy::Native {
-            return super::native::Link::resolve(pipe, desc, recipe_key).map(Self::Native);
+        let base =
+            CompileOptions { ray_tracing: Some(desc.ray_tracing_config()), ..CompileOptions::default() };
+        let dispatch = pipe.compile_ray_dispatch(recipe_key, &base, || super::native::pipeline(desc))
+            .map_err(|e| format!("DXR recipe {recipe_key:032x} failed. {e}"))?;
+        match dispatch {
+            ray::Dispatch::Native { shader, layout } => {
+                Ok(Self::Native(super::native::Link::new(pipe, recipe_key, shader, layout)))
+            }
+            ray::Dispatch::Reference(shader) => {
+                ReferenceLink::resolve(pipe, desc, recipe_key, base, shader).map(Self::Reference)
+            }
         }
-        ReferenceLink::resolve(pipe, desc, recipe_key).map(Self::Reference)
     }
 
     fn key(&self) -> u128 {
@@ -145,16 +153,20 @@ impl ReferenceLink {
         Ok(self.visible.len() as u64)
     }
 
-    fn resolve(pipe: &ShaderPipeline, desc: &StateObjectDesc, recipe_key: u128) -> Result<Self, String> {
+    fn resolve(
+        pipe: &ShaderPipeline,
+        desc: &StateObjectDesc,
+        recipe_key: u128,
+        base: CompileOptions,
+        dispatch: Arc<CompiledShader>,
+    ) -> Result<Self, String> {
         let compiler = ReferenceCompiler::new(pipe).map_err(|e| e.to_string())?;
-        let base =
-            CompileOptions { ray_tracing: Some(desc.ray_tracing_config()), ..CompileOptions::default() };
         let helper = |kind| compiler.helper(kind, &base).map_err(|e| format!("DXR {kind:?}: {e}"));
         let mut link = Self {
             recipe_key,
             fingerprint: pipe.converter_fingerprint().to_owned(),
             helpers: [
-                helper(RayHelper::Dispatch)?,
+                dispatch,
                 helper(RayHelper::Triangle)?,
                 helper(RayHelper::Procedural)?,
             ],

@@ -1,15 +1,18 @@
-//! A native ray state has exactly one portable artifact. It is reconstructed
-//! by the complete PSO recipe, never by an individual library export request.
+//! One canonical recipe chooses one producer for the entire linked state.
+//! In a mixed namespace the actual dispatch library occupies the same key
+//! for either route. A player reads its checked provenance even if no build
+//! selection or compiler is installed. Missing entries never imply fallback.
 use super::{Backend, ShaderPipeline};
 use crate::{
     cache,
     hash::KeyHasher,
     native::{DirectCompiler, NativeBindings},
     native_dxil::{self, ray},
-    CompiledShader, CompilerPolicy, Error, ShaderProducer, ShaderReflection, ShaderStage,
-    StageInfo,
+    ray::{Dispatch, RayHelper, ReferenceCompiler},
+    CompileOptions, CompiledShader, CompilerPolicy, Error, ShaderProducer, ShaderReflection,
+    ShaderStage, StageInfo,
 };
-use std::sync::Arc;
+use std::cell::LazyCell;
 
 fn import(e: native_dxil::Error) -> Error {
     if e.is_unsupported() {
@@ -19,92 +22,129 @@ fn import(e: native_dxil::Error) -> Error {
     }
 }
 
+fn validate_native(shader: &CompiledShader, key: u128) -> Result<(), Error> {
+    if shader.key != key
+        || shader.producer != ShaderProducer::NativeDxil
+        || shader.stage != ShaderStage::Compute
+        || shader.function_name != ray::ENTRY
+        || !shader.metallib.starts_with(b"MTLB")
+        || shader.reflection.function_name != ray::ENTRY
+        || shader.reflection.stage != ShaderStage::Compute
+        || shader.reflection.needs_function_constants
+        || !shader.reflection.function_constants.is_empty()
+        || !matches!(shader.native_bindings, Some(NativeBindings::Dxil(_)))
+    {
+        return Err(Error::Io(format!(
+            "invalid native DXR linked artifact {key:032x}"
+        )));
+    }
+    Ok(())
+}
+
 impl ShaderPipeline {
-    /// Resolve the whole state in the selected native namespace. On a hit
-    /// only the deterministic identifier layout is needed. Cache-only misses
-    /// never run a compiler or create negative cache entries.
-    pub fn compile_native_ray(
-        &self,
-        recipe_key: u128,
-        p: &ray::Pipeline<'_>,
-    ) -> Result<(Arc<CompiledShader>, ray::Layout), Error> {
-        if self.policy() != CompilerPolicy::Native {
-            return Err(Error::Unsupported(
-                "native DXR requires the native compiler policy".into(),
+    fn build_native_ray(&self, key: u128, t: ray::Translation) -> Result<CompiledShader, Error> {
+        let local;
+        let compiler = match &self.backend {
+            Backend::InProcess(c) => c.as_ref(),
+            Backend::Helper(_) => {
+                // The standalone worker protocol carries individual requests.
+                // Match the selected worker's exact build for whole-state MSL.
+                local = DirectCompiler::open(self.policy())?;
+                log::info!(target:"shaders","building linked native DXR {key:032x} on the matching local toolchain");
+                &local
+            }
+            Backend::CacheOnly => {
+                return Err(Error::Load("missing cached native DXR library".into()))
+            }
+        };
+        if compiler.fingerprint() != self.converter_fingerprint() {
+            return Err(Error::Load(
+                "native DXR build host differs from the selected compiler namespace".into(),
             ));
         }
-        let layout = p.layout().map_err(import)?;
-        let mut key = KeyHasher::new("port-factory/native-dxr/library/v1");
-        key.u128(recipe_key)
-            .u128(layout.key)
-            .bytes(self.converter_fingerprint().as_bytes())
-            .bytes(ray::ENTRY.as_bytes());
-        let key = key.finish();
-        let build = || {
-            let local;
-            let compiler = match &self.backend {
-                Backend::InProcess(c) => c.as_ref(),
-                Backend::Helper(_) => {
-                    // The standalone worker protocol cannot carry a linked
-                    // state. Use the identical native build on this host.
-                    local = DirectCompiler::open(self.policy())?;
-                    log::info!(target:"shaders","building linked native DXR {key:032x} on the matching local toolchain");
-                    &local
-                }
-                Backend::CacheOnly => {
-                    return Err(Error::Load(
-                        "native DXR requires a cached linked library".into(),
-                    ))
-                }
-            };
-            if compiler.fingerprint() != self.converter_fingerprint() {
-                return Err(Error::Load(
-                    "native DXR build host differs from the selected compiler namespace".into(),
-                ));
-            }
-            let t = ray::translate(p).map_err(import)?;
-            let globals = t.stages.into_iter().flat_map(|s| s.global).collect();
-            let reflection = ShaderReflection {
+        let globals = t.stages.into_iter().flat_map(|s| s.global).collect();
+        let shader = CompiledShader {
+            producer: ShaderProducer::NativeDxil,
+            native_bindings: Some(NativeBindings::Dxil(globals)),
+            metallib: compiler.compile_linked_msl(&t.msl)?,
+            function_name: ray::ENTRY.into(),
+            stage: ShaderStage::Compute,
+            reflection: ShaderReflection {
                 stage: ShaderStage::Compute,
                 function_name: ray::ENTRY.into(),
                 resources: vec![],
                 needs_function_constants: false,
                 function_constants: vec![],
-                // The grid and threadgroup shape are set by DispatchRays.
+                // DispatchRays supplies both grid and threadgroup shape.
                 info: StageInfo::None,
                 json: String::new(),
-            };
-            Ok(CompiledShader {
-                producer: ShaderProducer::NativeDxil,
-                native_bindings: Some(NativeBindings::Dxil(globals)),
-                metallib: compiler.compile_linked_msl(&t.msl)?,
-                function_name: ray::ENTRY.into(),
-                stage: ShaderStage::Compute,
-                reflection,
-                key,
-            })
+            },
+            key,
+        };
+        validate_native(&shader, key)?;
+        Ok(shader)
+    }
+
+    /// Resolve the dispatch library for one complete portable ray recipe.
+    /// Supply its canonical key, its ray configuration and a lazy projection
+    /// of that same state into native records. Reference-only links need no
+    /// projection. On native hits it reconstructs identifiers without imports.
+    pub fn compile_ray_dispatch<'a>(
+        &self,
+        recipe_key: u128,
+        base: &CompileOptions,
+        native: impl FnOnce() -> Result<ray::Pipeline<'a>, Error>,
+    ) -> Result<Dispatch, Error> {
+        if base.ray_tracing.is_none() || base.hit_group_type.is_some() {
+            return Err(Error::InvalidInput(
+                "expected a whole ray state configuration".into(),
+            ));
+        }
+        if self.policy() == CompilerPolicy::Msc {
+            // Preserve the historical helper, export and device keys.
+            return ReferenceCompiler::new(self)?
+                .helper(RayHelper::Dispatch, base)
+                .map(Dispatch::Reference);
+        }
+        let mut k = KeyHasher::new("port-factory/ray-dispatch/v1");
+        k.u128(recipe_key)
+            .bytes(self.converter_fingerprint().as_bytes())
+            .bytes(ray::ENTRY.as_bytes());
+        base.hash_into(&mut k);
+        let key = k.finish();
+        let approved = self.approved(recipe_key);
+        let input = LazyCell::new(native);
+        let pipeline = || input.as_ref().map_err(Clone::clone);
+        let build = || {
+            if approved != Some(false) {
+                let translated = pipeline().and_then(|p| ray::translate(p).map_err(import));
+                match translated {
+                    Ok(t) => return self.build_native_ray(key, t),
+                    Err(Error::Unsupported(reason))
+                        if self.policy() == CompilerPolicy::PreferNative && approved.is_none() =>
+                    {
+                        log::info!(target:"shaders","ray recipe {recipe_key:032x} uses MSC: {reason}");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            ReferenceCompiler::new(self)?.build_dispatch(base, key)
         };
         let load = || self.cache().get_or_compile(key, build);
         let shader = if matches!(self.backend, Backend::CacheOnly) || cache::build_disabled() {
-            cache::run_cache_only(load).map_err(|e|Error::Load(format!("native DXR library {key:032x} missing or invalid, rebuild the ray recipe {recipe_key:032x}. {e}")))?
+            cache::run_cache_only(load).map_err(|e|Error::Load(format!(
+                "DXR dispatch library {key:032x} missing or invalid for recipe {recipe_key:032x}. Rebuild that recipe. {e}"
+            )))?
         } else {
             load()?
         };
-        if shader.key != key
-            || shader.producer != ShaderProducer::NativeDxil
-            || shader.stage != ShaderStage::Compute
-            || shader.function_name != ray::ENTRY
-            || !shader.metallib.starts_with(b"MTLB")
-            || shader.reflection.function_name != ray::ENTRY
-            || shader.reflection.stage != ShaderStage::Compute
-            || shader.reflection.needs_function_constants
-            || !shader.reflection.function_constants.is_empty()
-            || !matches!(shader.native_bindings, Some(NativeBindings::Dxil(_)))
-        {
-            return Err(Error::Io(format!(
-                "invalid native DXR linked artifact {key:032x}"
-            )));
+        self.check_approval(recipe_key, &shader)?;
+        if shader.producer == ShaderProducer::Msc && self.policy() == CompilerPolicy::PreferNative {
+            ReferenceCompiler::new(self)?.check_dispatch(&shader, key)?;
+            return Ok(Dispatch::Reference(shader));
         }
-        Ok((shader, layout))
+        validate_native(&shader, key)?;
+        let layout = pipeline()?.layout().map_err(import)?;
+        Ok(Dispatch::Native { shader, layout })
     }
 }

@@ -7,11 +7,11 @@ use d3d12_metal::metal::{pipeline::pso_cache, pso_manifest as pso};
 use dxil_metal::precompiled;
 use dxil_metal::pso_manifest::{export_portable_manifests, PortablePsoManifest};
 use dxil_metal::ray::{self, RayHelper};
-use dxil_metal::{CompileOptions, ShaderPipeline};
+use dxil_metal::{CompileOptions, CompilerPolicy, ShaderPipeline};
 use std::path::Path;
 use std::{env, fs, process::Command};
 
-fn assert_no_converter() {
+pub(super) fn assert_no_converter() {
     extern "C" {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_name(i: u32) -> *const std::ffi::c_char;
@@ -173,6 +173,7 @@ fn phase(root: &Path, phase: &str) {
     let recipes = root.join("portable/pso/pso_manifest");
     let dirs = [recipes.clone()];
     let destination = root.join("device");
+    let linked = CompilerPolicy::from_env().unwrap() != CompilerPolicy::Msc;
     match phase {
         "capture" => {
             fs::write(root.join("keys"), run_procedural(false)).unwrap();
@@ -196,7 +197,13 @@ fn phase(root: &Path, phase: &str) {
             assert!(r.archive_written.is_some());
             // Three generated helpers, miss, raygen, closest and two
             // fused functions with identical slots and different imports.
-            assert_eq!(r.tier1_new_compiles, if phase == "rebuild" { 8 } else { 0 });
+            // Native uses one linked library per recipe.
+            let expected = match (phase, linked) {
+                ("rebuild", true) => 2,
+                ("rebuild", false) => 8,
+                _ => 0,
+            };
+            assert_eq!(r.tier1_new_compiles, expected);
             if phase == "cold" {
                 fs::write(root.join("archive"), r.archive_written.unwrap().as_os_str().as_encoded_bytes())
                     .unwrap();
@@ -219,7 +226,9 @@ fn phase(root: &Path, phase: &str) {
             // This affects the state identity without changing the libraries.
             changed.shader_config.as_mut().unwrap().MaxPayloadSizeInBytes += 4;
             let err = dxil_metal::pso_cache::run_archive_only(|| state_error(changed));
-            assert!(err.contains("archive-only cache miss"), "{err}");
+            // Native and mixed dispatch artifacts are themselves recipe-keyed.
+            let reason = if linked { "missing or invalid" } else { "archive-only cache miss" };
+            assert!(err.contains(reason), "{err}");
             let pipe = ShaderPipeline::global().unwrap();
             assert_eq!(pipe.stats().compiles, 0);
             assert_no_converter();
@@ -253,7 +262,7 @@ fn phase(root: &Path, phase: &str) {
         }
         "stale" => {
             let err = state_error(procedural_state("Accept"));
-            assert!(err.contains("producer mismatch") || err.contains("missing or invalid"), "{err}");
+            assert!(err.contains("producer mismatch") || err.contains("missing or invalid") || err.contains("namespace"), "{err}");
             assert_no_converter();
         }
         "native-cache" => {
@@ -268,22 +277,29 @@ fn phase(root: &Path, phase: &str) {
             let cache = pso_cache().unwrap();
             let desc = procedural_state("Accept");
             let opts = CompileOptions { ray_tracing: Some(desc.ray_tracing_config()), ..Default::default() };
-            let fp = pipe.converter_fingerprint();
-            let helper = RayHelper::Procedural.cache_key(&opts, fp);
-            let lib = signed(PROCEDURAL);
-            let fused = ray::combined_key(
-                Some((&lib, "Intersect")),
-                Some((&lib, "Accept")),
-                desc.global_rs.as_deref(),
-                desc.export_local_rs.get("Group").map(Arc::as_ref),
-                &CompileOptions {
-                    hit_group_type: Some(1),
-                    metal_function_name: Some("aw2_rt_fn_4".into()),
-                    ..opts.clone()
-                },
-                fp,
-            );
-            for (key, corrupt, misses) in [(helper, false, 2), (fused, true, 1)] {
+            let cases = if linked {
+                let so = StateObject::new(desc.clone()).unwrap();
+                let key = so.pipeline.as_ref().unwrap().shader_keys[0];
+                [(key, false, 1), (key, true, 1)]
+            } else {
+                let fp = pipe.converter_fingerprint();
+                let helper = RayHelper::Procedural.cache_key(&opts, fp);
+                let lib = signed(PROCEDURAL);
+                let fused = ray::combined_key(
+                    Some((&lib, "Intersect")),
+                    Some((&lib, "Accept")),
+                    desc.global_rs.as_deref(),
+                    desc.export_local_rs.get("Group").map(Arc::as_ref),
+                    &CompileOptions {
+                        hit_group_type: Some(1),
+                        metal_function_name: Some("aw2_rt_fn_4".into()),
+                        ..opts.clone()
+                    },
+                    fp,
+                );
+                [(helper, false, 2), (fused, true, 1)]
+            };
+            for (key, corrupt, misses) in cases {
                 let file = pipe.cache().entry_path(key).unwrap();
                 let bytes = fs::read(&file).unwrap();
                 if corrupt {
@@ -296,7 +312,8 @@ fn phase(root: &Path, phase: &str) {
                 // cover a missing helper or a corrupt fused function.
                 assert!(pso::warm_launch_prewarm_needed_in_cache(cache, &dirs, true, 1));
                 let err = state_error(procedural_state("Accept"));
-                assert!(err.contains(&format!("{key:032x}")) && err.contains("msc-reference"), "{err}");
+                let artifact = if linked { "DXR dispatch library" } else { "msc-reference" };
+                assert!(err.contains(&format!("{key:032x}")) && err.contains(artifact), "{err}");
                 assert!(!file.with_extension("aw2e").exists());
                 let r = pso::verify_cache_hits_in_dir(&destination, &dirs, 1).unwrap();
                 assert!(!r.passed());
@@ -350,7 +367,12 @@ fn portable_state_roundtrip() {
         "damaged",
         "unindexed",
     ];
-    if Command::new("xcrun")
+    let policy = CompilerPolicy::from_env().unwrap();
+    if policy != CompilerPolicy::Msc {
+        phases.retain(|&p| p != "native-cache");
+        // The v1 sealed profile requires an MSC namespace and a nonempty
+        // standalone request manifest. Whole native links have neither.
+    } else if Command::new("xcrun")
         .args(["--sdk", "macosx", "--find", "metal"])
         .output()
         .is_ok_and(|r| r.status.success())
@@ -369,7 +391,8 @@ fn portable_state_roundtrip() {
         ])
         .env("PORT_TEST_DXR_PHASE", phase)
         .env("PORT_TEST_DXR_ROOT", &root)
-        .env("PORT_SHADER_COMPILER", "msc")
+        .env("PORT_SHADER_COMPILER", policy.as_str())
+        .env_remove("PORT_SHADER_SELECTION")
         .env("PORT_SHADER_BACKEND", "inprocess")
         .env("PORT_SHADER_CACHE_FALLBACK", "0")
         .env_remove("PORT_PSO_MANIFEST_FALLBACK")

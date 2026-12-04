@@ -1,6 +1,6 @@
 //! Materialize the cached native link on Metal 4. No reference function
 //! tables, function constants or synthesized converter libraries participate.
-use super::{identifiers, pipeline, RaytracingPipeline, ShaderIdentifier, StateObjectDesc, Status};
+use super::{identifiers, RaytracingPipeline, ShaderIdentifier, Status};
 use dxil_metal::{
     hash::{hash128, KeyHasher},
     native_dxil::ray,
@@ -18,21 +18,18 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    pub(crate) fn resolve(
+    pub(crate) fn new(
         pipe: &ShaderPipeline,
-        desc: &StateObjectDesc,
         recipe_key: u128,
-    ) -> Result<Self, String> {
-        let p = pipeline(desc)?;
-        let (shader, layout) = pipe
-            .compile_native_ray(recipe_key, &p)
-            .map_err(|e| format!("native DXR recipe {recipe_key:032x} failed. {e}"))?;
-        Ok(Self {
+        shader: Arc<CompiledShader>,
+        layout: ray::Layout,
+    ) -> Self {
+        Self {
             recipe_key,
             fingerprint: pipe.converter_fingerprint().into(),
             shader,
             layout,
-        })
+        }
     }
 
     pub(crate) fn key(&self) -> u128 {
