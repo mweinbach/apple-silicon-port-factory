@@ -263,15 +263,30 @@ pub struct Translation {
     pub uses_derivatives: bool,
     /// Executable instructions before optimization, excluding declarations and comments.
     pub instructions: usize,
-    /// Original word offsets of dead writes removed before binding analysis.
+    /// Original word offsets removed by static flow and dead-write elimination.
     pub eliminated: Vec<usize>,
+}
+
+impl Translation {
+    /// Shared stage identity for Metal 4 with safe math and precise functions.
+    /// Pass the exact function bytes supplied to `translate_with_options`.
+    /// Different lowering options share a key only if the MSL is identical.
+    /// An offline artifact cache must also key its target and toolchain. A PSO
+    /// cache must include the paired stage, vertex layout and pipeline state.
+    pub fn stage_key(&self, original_bytes: &[u8]) -> u128 {
+        crate::hash::KeyHasher::new("native-sm13-msl4-safe-precise")
+            .u32(ABI_VERSION)
+            .bytes(original_bytes)
+            .bytes(self.msl.as_bytes())
+            .finish()
+    }
 }
 
 pub fn translate(bytes: &[u8]) -> Result<Translation> {
     translate_with_options(bytes, true)
 }
 
-/// Disable dead-write elimination to obtain a reference lowering.
+/// Disable static flow and dead-write elimination to obtain a reference lowering.
 pub fn translate_with_options(bytes: &[u8], optimize: bool) -> Result<Translation> {
     if !bytes.len().is_multiple_of(4) || bytes.len() / 4 > decode::MAX_WORDS {
         return Err(Error::invalid(
