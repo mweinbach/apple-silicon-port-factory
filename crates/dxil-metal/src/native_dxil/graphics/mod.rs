@@ -97,7 +97,29 @@ fn uses(ir: &Shader, opcode: u32) -> bool {
         .any(|i| matches!(i.op, Op::Dx { opcode: op, .. } if op == opcode))
 }
 
+pub(super) fn derivative(i: &Inst) -> bool {
+    matches!(
+        i.op,
+        Op::Dx {
+            opcode: 60 | 61 | 83..=86,
+            ..
+        }
+    )
+}
+
+pub(super) fn uses_derivatives(ir: &Shader) -> bool {
+    ir.graphics.is_some() && ir.blocks.iter().flat_map(|b| &b.code).any(derivative)
+}
+
 impl Interface {
+    pub(super) fn flat_input(&self, ir: &Shader, i: &Inst) -> bool {
+        !self.vertex
+            && ir.geometry.is_none()
+            && self
+                .field(ir, &i.args, true)
+                .is_ok_and(|(_, f, _)| f.semantic == Semantic::Varying && f.interpolation == "flat")
+    }
+
     pub(in crate::native_dxil) fn visibility(&self) -> u32 {
         if self.vertex {
             1

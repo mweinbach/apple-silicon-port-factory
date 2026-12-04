@@ -3,6 +3,7 @@
 mod arrays;
 mod bindings;
 mod cfg;
+mod convergence;
 mod decode;
 mod emit;
 pub mod geometry;

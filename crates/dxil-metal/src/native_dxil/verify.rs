@@ -92,6 +92,8 @@ pub(super) fn check_with(
     } else {
         super::memory::layout_with_inputs(ir, inputs)?
     };
+    plan.memory.group_sync = super::memory::barrier::check_convergence(ir, &plan)?;
+    super::convergence::check_derivatives(ir, &plan, false)?;
     if let Some(m) = &ir.mesh {
         m.check_flow(ir, &plan.memory)?;
     }
