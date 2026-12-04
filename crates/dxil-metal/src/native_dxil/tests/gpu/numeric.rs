@@ -1,0 +1,174 @@
+//! The half oracle uses exact powers of two and a search over representable
+//! magnitudes. It shares no bit conversion algorithm with the MSL emitter.
+use super::*;
+
+fn unpack(h: u32) -> f32 {
+    let e = (h >> 10) & 31;
+    let m = (h & 1023) as f32;
+    let x = match e {
+        0 => m * 2f32.powi(-24),
+        31 if m == 0. => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1. + m / 1024.) * 2f32.powi(e as i32 - 15),
+    };
+    if h & 0x8000 != 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn pack(x: f32) -> u32 {
+    let sign = u32::from(x.is_sign_negative()) << 15;
+    if x.is_nan() {
+        return 0x7e00;
+    }
+    if x.is_infinite() {
+        return sign | 0x7c00;
+    }
+    let (mut lo, mut hi) = (0, 0x7c00);
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if unpack(mid) <= x.abs() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sign | lo
+}
+
+fn expected(x: f32, y: u32) -> [u32; 12] {
+    let a = x.to_bits();
+    let z = unpack(y);
+    let flags = u32::from(x.is_nan())
+        | u32::from(x.is_infinite()) << 1
+        | u32::from(x.is_finite()) << 2
+        | u32::from(x != 0.) << 3
+        | u32::from(x >= 0.) << 4;
+    let n = match y & 7 {
+        0 => a.reverse_bits(),
+        1 => {
+            let bits = if (a as i32) < 0 { !a } else { a };
+            31u32.wrapping_sub(bits.leading_zeros())
+        }
+        2 => {
+            if a == 0 {
+                u32::MAX
+            } else {
+                a.trailing_zeros()
+            }
+        }
+        3 => a.count_ones(),
+        _ => a.wrapping_mul(341).wrapping_add(y) ^ 0x8cfc2af1,
+    };
+    let sat = if x > 0. { x.min(1.) } else { 0. };
+    [
+        pack(x),
+        z.to_bits(),
+        pack(z),
+        unpack(pack(x)).to_bits(),
+        flags,
+        x.min(2.).to_bits(),
+        x.max(-3.).to_bits(),
+        sat.to_bits(),
+        n,
+        x.round_ties_even().to_bits(),
+        x as u32,
+        x as i32 as u32,
+    ]
+}
+
+fn compare(lane: usize, word: usize, want: u32, got: u32) {
+    let same = match word {
+        // NaN payloads are implementation-defined. Packed high bits must
+        // still be zero. The other cases require every bit, including -0.
+        0 | 2 if unpack(want).is_nan() => got <= 65535 && unpack(got).is_nan(),
+        1 | 3 | 9 if f32::from_bits(want).is_nan() => f32::from_bits(got).is_nan(),
+        _ => want == got,
+    };
+    assert!(
+        same,
+        "numeric lane {lane} word {word}: expected {want:#010x}, got {got:#010x}"
+    );
+}
+
+pub(super) fn run(g: &Gpu, reference: bool) {
+    let cases = [
+        0.,
+        -0.,
+        1.,
+        -1.,
+        -1.5,
+        2.5,
+        3.5,
+        65504.,
+        70000.,
+        -70000.,
+        f32::from_bits(0x3f801fff),
+        1.9 * 2f32.powi(-24),
+        -2f32.powi(-25),
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        4294967296.,
+        -2147483648.,
+        2147483648.,
+        -0.25,
+        f32::MAX,
+        -f32::MAX,
+    ];
+    for addresses in [false, true] {
+        let rs = numeric_root(addresses);
+        let l = rs.layout();
+        for k in g.kernels(NUMERIC, &rs, reference) {
+            // The independent full-domain native oracle covers non-exact
+            // conversions and exceptional values. Compare the reference on
+            // exact finite, nonnegative conversions defined by LLVM as well.
+            let count = if k.reference { 1024 } else { 65536 };
+            let inputs: Vec<_> = (0..count)
+                .map(|i| {
+                    let x = if k.reference {
+                        (i % 256) as f32
+                    } else {
+                        cases[i % cases.len()]
+                    };
+                    [x.to_bits(), 0xa5a50000 | i as u32]
+                })
+                .collect();
+            let src = g.buffer(&bytes(inputs.as_flattened()));
+            let mut params = [0u32; 64];
+            params[..2].copy_from_slice(&[count as u32, 64]);
+            let cb = g.buffer(&bytes(&params));
+            let out = g.buffer(&vec![0xcd; count * 64 + 16]);
+            let table = g.table(&[
+                Slot::buffer(cb.gpuAddress(), 256),
+                Slot::buffer(src.gpuAddress(), src.length() as u64),
+                Slot::buffer(out.gpuAddress(), (count * 64) as u64),
+            ]);
+            let mut root = l.new_argument_buffer();
+            if addresses {
+                for (i, b) in [&cb, &src, &out].into_iter().enumerate() {
+                    root.set_root_descriptor(l, i, b.gpuAddress());
+                }
+            } else {
+                root.set_descriptor_table(l, 0, table.gpuAddress());
+            }
+            g.dispatch(
+                &k,
+                &root.bytes,
+                &[&cb, &src, &out, &table],
+                &[],
+                [(count / 64) as u32, 1, 1],
+            );
+            let actual = read(&out);
+            for (lane, &[x, y]) in inputs.iter().enumerate() {
+                for (j, want) in expected(f32::from_bits(x), y).into_iter().enumerate() {
+                    compare(lane, j, want, actual[16 * lane + j]);
+                }
+                assert_eq!(&actual[16 * lane + 12..16 * lane + 16], &[0xcdcdcdcd; 4]);
+            }
+            assert_eq!(&actual[16 * count..], &[0xcdcdcdcd; 4]);
+        }
+    }
+}

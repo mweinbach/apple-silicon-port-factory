@@ -11,17 +11,25 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+mod graphics;
+mod guards;
 mod ir;
 mod math;
 mod memory;
 mod metadata;
 mod optimize;
+pub mod ray;
+mod ray_query;
 mod stream;
 mod texture;
+mod typed_buffer;
 mod verify;
+mod wave;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use optimize::{Optimization, Passes};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
@@ -81,6 +89,8 @@ pub struct Translation {
 
 /// Translate a single original shader. An omitted stage or entry is derived
 /// from the container and its entry metadata. No external compiler is loaded.
+/// Before compute dispatch, check the final pipeline width against
+/// [`ComputeWaveRequirement::from_dxil`] for this same input.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     translate_with_passes(req, Passes::default())
 }
@@ -143,17 +153,14 @@ fn compile(
         .ok_or_else(|| invalid("missing DXIL part"))?;
     let profile =
         dxbc::ProgramInfo::parse(part).ok_or_else(|| invalid("bad DXIL program header"))?;
-    if profile.kind != dxbc::ProgramKind::Compute {
-        return Err(unsupported(format!("shader stage {:?}", profile.kind)));
-    }
-    if req
-        .expected_stage
-        .is_some_and(|s| s != ShaderStage::Compute)
-    {
-        return Err(invalid(format!(
-            "expected {:?}, got compute",
-            req.expected_stage.unwrap()
-        )));
+    let (stage, default_name) = match profile.kind {
+        dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
+        dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
+        other => return Err(unsupported(format!("shader stage {other:?}"))),
+    };
+    if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
+        return Err(invalid(format!("expected {expected:?}, got {stage:?}")));
     }
     if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
         return Err(unsupported(format!(
@@ -200,10 +207,7 @@ fn compile(
     if !opts.ignore_embedded_root_signature && c.part(dxbc::FOURCC_RTS0).is_some() {
         return Err(unsupported("embedded root signature selection"));
     }
-    let function_name = opts
-        .metal_function_name
-        .as_deref()
-        .unwrap_or("port_compute");
+    let function_name = opts.metal_function_name.as_deref().unwrap_or(default_name);
     if function_name.is_empty()
         || !function_name
             .bytes()
@@ -212,6 +216,12 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
+    let info = match &ir.graphics {
+        Some(graphics) => graphics.reflection(&ir, opts)?,
+        None => StageInfo::Compute {
+            threadgroup_size: ir.threads,
+        },
+    };
     let mut plan = verify::check(&ir, req.root_signature)?;
     let before = dumps.as_ref().map(|_| ir.dump());
     let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
@@ -222,14 +232,12 @@ fn compile(
     Ok(Translation {
         msl,
         reflection: ShaderReflection {
-            stage: ShaderStage::Compute,
+            stage,
             function_name: function_name.to_owned(),
             resources: plan.locations(),
             needs_function_constants: false,
             function_constants: Vec::new(),
-            info: StageInfo::Compute {
-                threadgroup_size: ir.threads,
-            },
+            info,
             json: String::new(),
         },
         access: plan.access,

@@ -32,6 +32,8 @@ pub(super) enum Ty {
     Resource(Scalar),
     CBuffer(Scalar),
     Dimensions,
+    /// DXIL's four-word wave mask. Never a resource result or a residency mask.
+    Mask,
     /// LLVM cmpxchg returns the old bits and a success predicate.
     CompareExchange,
     /// An opaque declaration or metadata-only type. Cannot be executed.
@@ -157,6 +159,8 @@ pub(super) struct Block {
 #[derive(Debug, Default)]
 pub(super) struct Shader {
     pub entry: String,
+    pub wave: super::wave::Context,
+    pub graphics: Option<super::graphics::Interface>,
     /// DXIL's DisableOptimizations flag also gates optional middle-end passes.
     pub disable_optimizations: bool,
     pub threads: [u32; 3],

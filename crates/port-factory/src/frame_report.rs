@@ -7,13 +7,23 @@
 //! - `frame-report`: parses any `port-runner --frame-breakdown` JSON report and renders a unified
 //!   correlated report across CPU mapped guest sites, alignment traps, honest multi-shader GPU
 //!   encoders (`encoder_boundary` vs `per_operation_split`), pipeline variants & critical-vs-worker
-//!   lifecycle events, and per-frame timeline joins.
+//!   lifecycle events, and per-frame timeline joins. An optional verified portable PSO manifest
+//!   adds original shader identities and replay priorities. See `docs/FRAME_RECIPE_REPORT.md`.
 
 use anyhow::{bail, Context, Result};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::json_output::{parse_json, JsonValue};
+
+mod attribution;
+mod join;
+#[cfg(test)]
+mod join_tests;
+mod recipes;
+mod render;
+
+pub use join::join_frame_recipes;
 
 /// High-bit flag marking cold-section native byte offsets (matching `x86-runtime`).
 pub const COLD_OFF_BIT: u32 = 0x8000_0000;
@@ -388,6 +398,22 @@ pub fn parse_breakdown_json(raw: &str, label: &str) -> Result<JsonValue> {
     Ok(v)
 }
 
+fn field<'a>(v: &'a JsonValue, key: &str) -> &'a JsonValue {
+    v.get(key).unwrap_or(&JsonValue::Null)
+}
+
+fn array<'a>(v: &'a JsonValue, key: &str) -> &'a [JsonValue] {
+    field(v, key).as_array().unwrap_or(&[])
+}
+
+fn number(v: &JsonValue, key: &str) -> Option<f64> {
+    field(v, key).as_f64().filter(|n| n.is_finite() && *n >= 0.)
+}
+
+fn optional(n: Option<f64>) -> JsonValue {
+    n.map_or(JsonValue::Null, JsonValue::Float)
+}
+
 fn s_or<'a>(v: Option<&'a JsonValue>, d: &'a str) -> &'a str {
     v.and_then(JsonValue::as_str).unwrap_or(d)
 }
@@ -407,6 +433,15 @@ fn b_or(v: Option<&JsonValue>, d: bool) -> bool {
 /// Render an actionable human-readable correlated CPU/GPU/pipeline report from a
 /// `--frame-breakdown` JSON document.
 pub fn format_frame_report(doc: &JsonValue, opts: &FrameReportOptions) -> String {
+    format_frame_report_with_join(doc, opts, None)
+}
+
+/// Render the correlated report with an optional [join_frame_recipes] result for the same scope.
+pub fn format_frame_report_with_join(
+    doc: &JsonValue,
+    opts: &FrameReportOptions,
+    join: Option<&JsonValue>,
+) -> String {
     let mut out = String::with_capacity(4096);
     let target = doc.get("target");
     let win = doc.get("window");
@@ -535,7 +570,9 @@ pub fn format_frame_report(doc: &JsonValue, opts: &FrameReportOptions) -> String
     }
 
     // 2. GPU multi-shader encoder groups + per-contributor rollup
-    if let Some(gp) = doc.get("gpu_passes").filter(|v| !v.is_null()) {
+    if let Some(join) = join {
+        render::write_join(&mut out, doc, join, opts.top);
+    } else if let Some(gp) = doc.get("gpu_passes").filter(|v| !v.is_null()) {
         let _ = writeln!(
             out,
             "\n[GPU Passes] resolution={} busy={:.3} ms/f mixed_encoders={:.1}/f ({:.3} ms/f)",

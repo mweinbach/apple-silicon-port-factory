@@ -42,7 +42,9 @@ pub mod rfx;
 pub mod root_signature;
 pub mod runtime;
 mod selection;
+pub mod signature;
 pub mod spirv_metal;
+pub mod vulkan_shader;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, ShaderCache, ShaderPipeline};

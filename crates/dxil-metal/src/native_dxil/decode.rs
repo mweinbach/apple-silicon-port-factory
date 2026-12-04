@@ -108,6 +108,7 @@ fn shape(types: &[Type], id: usize) -> Result<Ty> {
         ("dx.types.CBufRet.i32", [UINT, UINT, UINT, UINT]) => Ty::CBuffer(Scalar::U32),
         ("dx.types.CBufRet.f32", [FLOAT, FLOAT, FLOAT, FLOAT]) => Ty::CBuffer(Scalar::F32),
         ("dx.types.Dimensions", [UINT, UINT, UINT, UINT]) => Ty::Dimensions,
+        ("dx.types.fouri32", [UINT, UINT, UINT, UINT]) => Ty::Mask,
         _ => Ty::Other,
     };
     Ok(t)
@@ -596,6 +597,8 @@ pub(super) fn import(
     metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let ir = reader.read_void(module, function)?;
+    super::wave::check_module(&ir, c, module)?;
+    super::ray_query::check_profile(&ir, profile, c)?;
     if profile.minor < 8 {
         if let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
             matches!(

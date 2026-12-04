@@ -96,6 +96,7 @@ pub(super) fn decode(words: &[u32]) -> Result<Program> {
     };
     let mut at = 1;
     let mut phase = false;
+    let mut previous = None;
     while let Some(&token) = words.get(at) {
         if token == END {
             if at + 1 != words.len() {
@@ -116,13 +117,17 @@ pub(super) fn decode(words: &[u32]) -> Result<Program> {
             )
         })?;
         if token as u16 != COMMENT {
-            if token & 0x5000_0000 != 0 {
+            if token & 0x1000_0000 != 0 {
+                return Err(Error::unsupported(at, "predicated instruction"));
+            }
+            let coissued = token & 0x4000_0000 != 0;
+            if coissued && !version.early_pixel() {
                 return Err(Error::unsupported(
                     at,
-                    "predication and SM1 co-issue are not implemented",
+                    "co-issue outside ps_1_0 through ps_1_3",
                 ));
             }
-            if token & 0x2000_0000 != 0 || version.major == 1 && token >> 24 != 0 {
+            if token & 0x2000_0000 != 0 || version.major == 1 && token & 0x0f00_0000 != 0 {
                 return Err(Error::invalid(at, "reserved instruction bits set"));
             }
             let mut reader = Reader {
@@ -131,7 +136,22 @@ pub(super) fn decode(words: &[u32]) -> Result<Program> {
                 args,
                 used: 0,
             };
+            let index = p.code.len();
             reader.instruction(&mut p, token as u16, (token >> 16) as u8, &mut phase)?;
+            if coissued {
+                if previous != index.checked_sub(1)
+                    || index == 0
+                    || index == p.code.len()
+                    || !p.code[index - 1].can_pair(&p.code[index])
+                {
+                    return Err(Error::unsupported(
+                        at,
+                        "expected a co-issued RGB and alpha arithmetic pair",
+                    ));
+                }
+                p.code[index].coissued = true;
+            }
+            previous = (p.code.len() > index).then_some(index);
             if reader.used != n {
                 return Err(Error::invalid(
                     at,
@@ -182,7 +202,8 @@ impl Reader<'_> {
         let vs = self.v.vertex();
         let m = self.v.major;
         let temps = match (vs, m) {
-            (true, 1 | 2) => 12,
+            (true, 1) => 12,
+            (true, 2) if self.v.minor == 0 => 12,
             (false, 1) if self.v.early_pixel() => 2,
             (false, 1) => 6,
             _ => 32,
@@ -259,8 +280,9 @@ impl Reader<'_> {
                 format!("destination modifiers {mods:#x} (including centroid)"),
             ));
         }
+        let scales = if self.v.early_pixel() { -1..=2 } else { -3..=3 };
         if shift != 0
-            && (declaration || self.v.vertex() || self.v.major != 1 || !(-3..=3).contains(&shift))
+            && (declaration || self.v.vertex() || self.v.major != 1 || !scales.contains(&shift))
         {
             return Err(Error::invalid(at, "invalid destination scale"));
         }
@@ -283,7 +305,8 @@ impl Reader<'_> {
         if !match modifier {
             0 => true,
             1 => !matches!(reg, Sampler(_) | Int(_) | Bool(_)),
-            2..=10 => !self.v.vertex() && self.v.major == 1,
+            2..=8 => !self.v.vertex() && self.v.major == 1,
+            9 | 10 => !self.v.vertex() && self.v.major == 1 && self.v.minor == 4,
             11 | 12 => self.v.major >= 2 && !matches!(reg, Sampler(_) | Int(_) | Bool(_)),
             13 => matches!(reg, Bool(_)),
             _ => false,
@@ -451,15 +474,13 @@ impl Reader<'_> {
             47 | 48 | 81 => return self.definition(p, op),
             0xfffd if !vs && m == 1 && self.v.minor == 4 && !*phase => {
                 *phase = true;
-                p.code.push(Instruction {
-                    at,
-                    op: Op::Phase,
-                    dst: None,
-                    src: vec![],
-                });
+                p.code.push(Instruction::new(at, Op::Phase, None, vec![]));
                 return Ok(());
             }
-            64..=66 | 93 | 95 => return self.texture(p, op, ctrl),
+            64..=66 | 93 | 95 => return self.texture(p, op, ctrl, *phase),
+            69 | 70 | 85 if self.v.early_pixel() && (op == 69 || self.v.minor >= 2) => {
+                return self.dependent(p, op);
+            }
             _ => {}
         }
         let (kind, n) = match op {
@@ -490,7 +511,7 @@ impl Reader<'_> {
             33 if m >= 2 => (Op::Crs, 2),
             35 if m >= 2 => (Op::Abs, 1),
             36 if m >= 2 => (Op::Nrm, 1),
-            37 if m == 3 => (Op::SinCos, 1),
+            37 if m >= 2 => (Op::SinCos, if m == 2 { 3 } else { 1 }),
             38 if m >= 2 => (Op::Rep, 1),
             39 if m >= 2 => (Op::EndRep, 0),
             40 if m >= 2 => (Op::If, 1),
@@ -498,7 +519,7 @@ impl Reader<'_> {
             42 if m >= 2 => (Op::Else, 0),
             43 if m >= 2 => (Op::EndIf, 0),
             46 if vs && m >= 2 => (Op::Mov, 1),
-            78 if vs && m >= 2 => (Op::Exp, 1),
+            78 if vs => (if m == 1 { Op::ExpParts } else { Op::Exp }, 1),
             79 if vs && m >= 2 => (Op::Log, 1),
             80 if !vs && m == 1 => (Op::Cnd, 3),
             88 if !vs && (m >= 2 || self.v.minor >= 2) => (Op::Cmp, 3),
@@ -530,6 +551,42 @@ impl Reader<'_> {
             Some(d)
         };
         let mut src = (0..n).map(|_| self.source()).collect::<Result<Vec<_>>>()?;
+        if src.iter().any(|s| matches!(s.modifier, 9 | 10)) {
+            return Err(Error::invalid(
+                at,
+                "projective divide requires ps_1_4 TEXLD or TEXCRD",
+            ));
+        }
+        if kind == Op::SinCos {
+            if !matches!(dst.unwrap().reg, Temp(_)) {
+                return Err(Error::invalid(
+                    at,
+                    "SINCOS requires a temporary destination",
+                ));
+            }
+            if m == 2 {
+                // D3DSINCOSCONST1/2 are fixed by the SM2 contract. A native
+                // sin/cos replaces the approximation only for verified values.
+                let coeffs: [[f32; 4]; 2] = [
+                    [-1.5500992e-6, -2.170139e-5, 0.0026041667, 0.00026041668],
+                    [-0.020833334, -0.125, 1.0, 0.5],
+                ];
+                for (s, c) in src[1..].iter().zip(coeffs) {
+                    if !matches!(s.reg, Float(_))
+                        || s.relative.is_some()
+                        || s.modifier != 0
+                        || s.swizzle != 0xe4
+                        || p.definitions.get(&s.reg) != Some(&c.map(f32::to_bits))
+                    {
+                        return Err(Error::unsupported(
+                            at,
+                            "SM2 SINCOS needs local D3DSINCOSCONST1/2 definitions",
+                        ));
+                    }
+                }
+                src.truncate(1);
+            }
+        }
         if kind == Op::Cnd
             && self.v.early_pixel()
             && (src[0].reg != Temp(0) || src[0].swizzle != 255)
@@ -558,16 +615,48 @@ impl Reader<'_> {
                 });
             }
         }
-        p.code.push(Instruction {
-            at,
-            op: kind,
-            dst,
-            src,
-        });
+        p.code.push(Instruction::new(at, kind, dst, src));
         Ok(())
     }
 
-    fn texture(&mut self, p: &mut Program, op: u16, ctrl: u8) -> Result<()> {
+    fn dependent(&mut self, p: &mut Program, op: u16) -> Result<()> {
+        let d = self.dest(false)?;
+        let mut s = self.source()?;
+        let (Texture(stage), Texture(input)) = (d.reg, s.reg) else {
+            return Err(Error::invalid(
+                self.at,
+                "dependent texture operation expects tM, tN",
+            ));
+        };
+        if input >= stage || d.mask != 15 || d.shift != 0 || d.saturate || s.swizzle != 0xe4 {
+            return Err(Error::invalid(
+                self.at,
+                "expected tM, tN with M > N and no masks or swizzles",
+            ));
+        }
+        let (op, src) = match (op, s.modifier) {
+            (85, 0 | 4) => (Op::Dp3, vec![Source::plain(Coord(stage)), s]),
+            (69 | 70, 0) => {
+                // TEXREG2AR selects (w,x), TEXREG2GB selects (y,z).
+                s.swizzle = if op == 69 { 0x03 } else { 0x09 };
+                p.samplers.insert(stage, Dimension::D2);
+                (
+                    Op::Sample(Sampling::Implicit),
+                    vec![s, Source::plain(Sampler(stage))],
+                )
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    self.at,
+                    "dependent texture source modifier",
+                ))
+            }
+        };
+        p.code.push(Instruction::new(self.at, op, Some(d), src));
+        Ok(())
+    }
+
+    fn texture(&mut self, p: &mut Program, op: u16, ctrl: u8, phase: bool) -> Result<()> {
         let at = self.at;
         let m = self.v.major;
         if self.v.vertex() && op != 95
@@ -590,12 +679,12 @@ impl Reader<'_> {
             if d.shift != 0 || d.saturate || d.mask != 15 {
                 return Err(Error::invalid(at, "modified TEXKILL operand"));
             }
-            p.code.push(Instruction {
+            p.code.push(Instruction::new(
                 at,
-                op: Op::Kill,
-                dst: None,
-                src: vec![Source::plain(reg)],
-            });
+                Op::Kill,
+                None,
+                vec![Source::plain(reg)],
+            ));
             return Ok(());
         }
         let coord = if self.v.early_pixel() {
@@ -616,6 +705,9 @@ impl Reader<'_> {
             if !matches!(coord.reg, Texture(_) | Temp(_)) || !matches!(coord.modifier, 0 | 9 | 10) {
                 return Err(Error::invalid(at, "expected ps_1_4 texture coordinate"));
             }
+            if matches!(coord.reg, Temp(_)) && !phase {
+                return Err(Error::invalid(at, "ps_1_4 dependent read requires PHASE"));
+            }
             if op == 64 {
                 if !matches!(coord.reg, Texture(_)) {
                     return Err(Error::invalid(at, "TEXCRD requires tN"));
@@ -628,12 +720,8 @@ impl Reader<'_> {
             }
         }
         if op == 64 {
-            p.code.push(Instruction {
-                at,
-                op: Op::TexCoord,
-                dst: Some(d),
-                src: vec![coord],
-            });
+            p.code
+                .push(Instruction::new(at, Op::TexCoord, Some(d), vec![coord]));
             return Ok(());
         }
         let mode = match (op, ctrl) {
@@ -674,12 +762,8 @@ impl Reader<'_> {
             src.push(self.source()?);
             src.push(self.source()?);
         }
-        p.code.push(Instruction {
-            at,
-            op: Op::Sample(mode),
-            dst: Some(d),
-            src,
-        });
+        p.code
+            .push(Instruction::new(at, Op::Sample(mode), Some(d), src));
         Ok(())
     }
 }

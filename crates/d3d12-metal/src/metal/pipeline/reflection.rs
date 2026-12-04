@@ -2,16 +2,14 @@
 //! and `"ResourceUsages"` JSON parsing, `ShaderStageSummary`, `ComputeAccess`,
 //! and per-stage SRV/UAV/CBV resource-class queries.
 
-use dxil_metal::dxbc::PsvResource;
+use dxil_metal::dxbc::{Container, ProgramKind, PsvResource};
 use dxil_metal::root_signature::{
     DescriptorRangeType, ResourceType as T, RootDescriptorKind, RootParameterLayoutKind,
     RootSignature,
 };
 use dxil_metal::CompiledShader;
 
-use super::dxil_hk::{
-    register_shader_hk_profile, resolve_shader_hk_profile_from_summary, HandleKindProfile,
-};
+use super::dxil_hk::{resolve_shader_hk_profile_from_summary, HandleKindProfile};
 use super::opts::{
     air_no_res_heap, cs_mid_qb_exact_v2, msc_compute_access, msc_stage_usage, sm66_cs_stage_exact,
 };
@@ -120,6 +118,9 @@ pub fn metallib_res_desc_heap_unused(metallib: &[u8]) -> bool {
 /// (skipping when `key == 0`, e.g. synthetic test shaders).
 #[inline]
 pub(crate) fn cached_metallib_res_desc_heap_unused(sh: &CompiledShader) -> bool {
+    if sh.producer.is_native() {
+        return false;
+    }
     if sh.key == 0 {
         return metallib_res_desc_heap_unused(&sh.metallib);
     }
@@ -201,6 +202,9 @@ pub fn metallib_uses_rov_uniform(metallib: &[u8]) -> bool {
 /// Process-wide cache of [`metallib_uses_rov_uniform`] keyed by `CompiledShader::key`.
 #[inline]
 pub(crate) fn cached_metallib_uses_rov_uniform(sh: &CompiledShader) -> bool {
+    if sh.producer.is_native() {
+        return false;
+    }
     if sh.key == 0 {
         return metallib_uses_rov_uniform(&sh.metallib);
     }
@@ -319,6 +323,9 @@ pub fn msc_used_resources(json: &str) -> Option<Vec<MscUsedResource>> {
 /// - `1 << 4` (`16`): Texture write (`UAV` `RWTexture*`)
 /// - `1 << 5` (`32`): AccelerationStructure (`RaytracingAccelerationStructure`)
 pub fn msc_resource_usages(sh: &CompiledShader) -> Option<u32> {
+    if sh.producer.is_native() {
+        return None;
+    }
     const NEEDLE: &str = "\"ResourceUsages\"";
     let json = sh.reflection.json.as_str();
     let pos = json.find(NEEDLE)?;
@@ -331,17 +338,84 @@ pub fn msc_resource_usages(sh: &CompiledShader) -> Option<u32> {
     rest[..digits_len].parse::<u32>().ok()
 }
 
-/// Shared implementation of PSV0 -> `ComputeAccess` extraction.
-fn compute_access_from_parts(
-    dxil_parsed: bool,
-    dxil_feature_flags: u64,
-    psv_opt: Option<&[PsvResource]>,
-    rs: &RootSignature,
-) -> ComputeAccess {
-    if !dxil_parsed || (dxil_feature_flags & RESOURCE_HEAP_INDEXING) != 0 {
-        return ComputeAccess::opaque();
+/// Source declarations survive cache-only playback and do not depend on
+/// MSC reflection. Unknown input must never turn into a known empty set.
+pub(super) struct StageDeclarations {
+    pub(super) heap_indexed_or_unknown: bool,
+    pub(super) bindings: Option<Vec<PsvResource>>,
+    pub(super) legacy: bool,
+    visibility: u32,
+}
+
+impl StageDeclarations {
+    fn parse(bytes: &[u8]) -> Self {
+        let Ok(c) = Container::parse(bytes) else {
+            return Self {
+                heap_indexed_or_unknown: true,
+                bindings: None,
+                legacy: false,
+                visibility: 0,
+            };
+        };
+        // D3D12_SHADER_VISIBILITY. Compute can only see ALL.
+        let visibility = match c.program().map(|p| p.kind) {
+            Some(ProgramKind::Vertex) => 1,
+            Some(ProgramKind::Hull) => 2,
+            Some(ProgramKind::Domain) => 3,
+            Some(ProgramKind::Geometry) => 4,
+            Some(ProgramKind::Pixel) => 5,
+            Some(ProgramKind::Amplification) => 6,
+            Some(ProgramKind::Mesh) => 7,
+            _ => 0,
+        };
+        let legacy = c.is_sm4_bytecode();
+        let bindings = c.declared_resources();
+        Self {
+            heap_indexed_or_unknown: c.part(*b"SFI0").is_some_and(|flags| flags.len() < 8)
+                || c.feature_flags() & RESOURCE_HEAP_INDEXING != 0
+                || (legacy && bindings.is_none()),
+            bindings,
+            legacy,
+            visibility,
+        }
     }
-    let Some(psv) = psv_opt else {
+
+    fn register_bindings(&self) -> Option<&[PsvResource]> {
+        if self.heap_indexed_or_unknown { None } else { self.bindings.as_deref() }
+    }
+
+    fn writes_uav(&self) -> bool {
+        self.register_bindings().is_none_or(|res| res.iter().any(|r| (6..=9).contains(&r.res_type)))
+    }
+
+    fn reads_resources(&self, sh: &CompiledShader, ru: Option<u32>) -> u8 {
+        const BOTH: u8 = READS_TEX | READS_BUF;
+        if let Some(ru) = ru.filter(|ru| ru & !0x3e == 0) {
+            let buf = if ru & (2 | 4 | 32) != 0 { READS_BUF } else { 0 };
+            let tex = if ru & (8 | 16) != 0 { READS_TEX } else { 0 };
+            return buf | tex;
+        }
+        let Some(res) = self.register_bindings() else { return BOTH };
+        let reflected = |f: fn(&T) -> bool| sh.reflection.resources.iter().any(|r| f(&r.resource_type));
+        // Only the reference producer can prune unused declarations with MSC
+        // reflection. Native stages need not provide any MSC resource locations.
+        if !sh.producer.is_native() && !sh.reflection.json.is_empty()
+            && !reflected(|t| matches!(t, T::Srv | T::Uav | T::Table | T::Invalid))
+        {
+            return 0;
+        }
+        let classes = res.iter().filter(|r| r.is_srv_uav()).fold(0, |mask, r| {
+            mask | if r.is_texture() { READS_TEX } else if r.is_buffer() { READS_BUF } else { BOTH }
+        });
+        if classes == 0 && reflected(|t| matches!(t, T::Srv | T::Uav | T::Invalid)) {
+            return BOTH;
+        }
+        classes
+    }
+}
+
+fn compute_access_from_parts(source: &StageDeclarations, rs: &RootSignature) -> ComputeAccess {
+    let Some(psv) = source.register_bindings() else {
         return ComputeAccess::opaque();
     };
 
@@ -368,7 +442,8 @@ fn compute_access_from_parts(
         let (is_uav, range_ty, root_kind, allow_constants) = match r.res_type {
             2 => (false, DescriptorRangeType::Cbv, RootDescriptorKind::Cbv, true),
             3..=5 => (false, DescriptorRangeType::Srv, RootDescriptorKind::Srv, false),
-            6..=9 => (true, DescriptorRangeType::Uav, RootDescriptorKind::Uav, false),
+            6..=8 => (true, DescriptorRangeType::Uav, RootDescriptorKind::Uav, false),
+            // A counter may live in a second allocation not described by the slot.
             _ => return ComputeAccess::opaque(),
         };
 
@@ -414,10 +489,15 @@ fn compute_access_from_parts(
         for reg in r.lower_bound..=r.upper_bound {
             let mut matched = false;
             for (pi, p) in layout.parameters.iter().enumerate() {
+                // The canonical D3D11 graphics root repeats b0/t0 for each
+                // stage. Picking the first matching register tracks the wrong table.
+                if p.visibility != 0 && p.visibility != source.visibility {
+                    continue;
+                }
                 if pi > u16::MAX as usize {
                     return ComputeAccess::opaque();
                 }
-                match &p.kind {
+                let bind = match &p.kind {
                     RootParameterLayoutKind::Constants {
                         shader_register,
                         register_space,
@@ -427,8 +507,7 @@ fn compute_access_from_parts(
                         && *shader_register == reg =>
                     {
                         // Inline root 32-bit constants live in the uploaded TLAB, not a Resource.
-                        matched = true;
-                        break;
+                        None
                     }
                     RootParameterLayoutKind::Descriptor {
                         kind,
@@ -438,37 +517,30 @@ fn compute_access_from_parts(
                         && *register_space == r.space
                         && *shader_register == reg =>
                     {
-                        let bind = ComputeBind::RootVa { param: pi as u16 };
-                        if is_uav {
-                            push_unique(&mut uav_slots, bind);
-                        } else {
-                            push_unique(&mut bounded_read_slots, bind);
-                        }
-                        matched = true;
-                        break;
+                        Some(ComputeBind::RootVa { param: pi as u16 })
                     }
                     RootParameterLayoutKind::DescriptorTable { ranges, .. } => {
-                        if let Some(rg) = ranges.iter().find(|rg| {
+                        let mut matches = ranges.iter().filter(|rg| {
                             rg.range_type == range_ty
                                 && rg.register_space == r.space
                                 && reg >= rg.base_shader_register
-                                && rg
-                                    .num_descriptors
-                                    .is_none_or(|n| reg - rg.base_shader_register < n)
-                        }) {
-                            let byte_offset =
-                                rg.byte_offset + (reg - rg.base_shader_register) as u64 * 24;
-                            let bind = ComputeBind::TableEntry { param: pi as u16, byte_offset };
-                            if is_uav {
-                                push_unique(&mut uav_slots, bind);
-                            } else {
-                                push_unique(&mut bounded_read_slots, bind);
-                            }
-                            matched = true;
-                            break;
+                                && rg.num_descriptors.is_none_or(|n| reg - rg.base_shader_register < n)
+                        });
+                        let Some(rg) = matches.next() else { continue };
+                        if matches.next().is_some() {
+                            return ComputeAccess::opaque();
                         }
+                        let byte_offset = rg.byte_offset + (reg - rg.base_shader_register) as u64 * 24;
+                        Some(ComputeBind::TableEntry { param: pi as u16, byte_offset })
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if matched {
+                    return ComputeAccess::opaque();
+                }
+                matched = true;
+                if let Some(bind) = bind {
+                    push_unique(if is_uav { &mut uav_slots } else { &mut bounded_read_slots }, bind);
                 }
             }
             if !matched {
@@ -893,7 +965,7 @@ fn shader_uses_uav_from_used(used: &[MscUsedResource], rs: &RootSignature) -> bo
     false
 }
 
-fn psv_may_read_cbv_buffer(psv: &[PsvResource], rs: &RootSignature) -> bool {
+fn psv_may_read_cbv_buffer(psv: &[PsvResource], rs: &RootSignature, visibility: u32) -> bool {
     let layout = rs.layout();
     psv.iter().any(|r| {
         if r.res_type != 2 {
@@ -904,7 +976,8 @@ fn psv_may_read_cbv_buffer(psv: &[PsvResource], rs: &RootSignature) -> bool {
         }
         let reg = r.lower_bound;
         let space = r.space;
-        let has_inline_const = layout.parameters.iter().any(|p| {
+        let mut visible = layout.parameters.iter().filter(|p| p.visibility == 0 || p.visibility == visibility);
+        let has_inline_const = visible.clone().any(|p| {
             matches!(
                 p.kind,
                 RootParameterLayoutKind::Constants {
@@ -917,7 +990,7 @@ fn psv_may_read_cbv_buffer(psv: &[PsvResource], rs: &RootSignature) -> bool {
         if !has_inline_const {
             return true;
         }
-        layout.parameters.iter().any(|p| match &p.kind {
+        visible.any(|p| match &p.kind {
             RootParameterLayoutKind::Descriptor {
                 kind: RootDescriptorKind::Cbv,
                 shader_register,
@@ -937,19 +1010,11 @@ fn psv_may_read_cbv_buffer(psv: &[PsvResource], rs: &RootSignature) -> bool {
     })
 }
 
-/// Pre-parsed DXBC/DXIL, `.metallib`, and MSC reflection metadata for one shader stage.
-///
-/// Computed once per shader blob during PSO creation so stage resource/CBV/UAV/handle-kind
-/// queries never re-parse DXBC containers, re-run `dxilconv::convert_signed`, re-scan
-/// `.metallib` FlatBuffers, or re-parse MSC reflection JSON.
+/// Per-PSO source declarations plus optional reference compiler evidence.
+/// The latter must never refine a native shader's possible accesses.
 pub(crate) struct ShaderStageSummary {
-    raw_parsed: bool,
-    raw_is_sm4: bool,
-    raw_feature_flags: u64,
-    raw_psv: Option<Vec<PsvResource>>,
-    converted_dxil: Option<Vec<u8>>,
-    converted_feature_flags: u64,
-    converted_psv: Option<Vec<PsvResource>>,
+    pub(super) source: StageDeclarations,
+    pub(super) native: bool,
     pub(crate) ru_opt: Option<u32>,
     pub(super) used_resources: Option<Vec<MscUsedResource>>,
     pub(crate) res_desc_heap_unused: bool,
@@ -958,32 +1023,10 @@ pub(crate) struct ShaderStageSummary {
 
 impl ShaderStageSummary {
     pub(crate) fn new(bytecode: &[u8], sh: &CompiledShader, rs: &RootSignature) -> Self {
-        let mut raw_parsed = false;
-        let mut raw_is_sm4 = false;
-        let mut raw_feature_flags = 0u64;
-        let mut raw_psv = None;
-        let mut converted_dxil = None;
-        let mut converted_feature_flags = 0u64;
-        let mut converted_psv = None;
-
-        if let Ok(c) = dxil_metal::dxbc::Container::parse(bytecode) {
-            raw_parsed = true;
-            raw_is_sm4 = c.is_sm4_bytecode();
-            raw_feature_flags = c.feature_flags();
-            raw_psv = c.psv_resources();
-            if raw_is_sm4 {
-                if let Ok(cv) = dxil_metal::dxilconv::convert_signed(bytecode) {
-                    if let Ok(cp) = dxil_metal::dxbc::Container::parse(&cv) {
-                        converted_feature_flags = cp.feature_flags();
-                        converted_psv = cp.psv_resources();
-                        converted_dxil = Some(cv);
-                    }
-                }
-            }
-        }
-
+        let source = StageDeclarations::parse(bytecode);
+        let native = sh.producer.is_native();
         let ru_opt = msc_resource_usages(sh);
-        let used_resources = msc_used_resources(sh.reflection.json.as_str());
+        let used_resources = if native { None } else { msc_used_resources(&sh.reflection.json) };
         let res_desc_heap_unused = cached_metallib_res_desc_heap_unused(sh);
         let msc_cbv_opt = msc_stage_may_read_cbv_from_parts(
             res_desc_heap_unused,
@@ -992,43 +1035,12 @@ impl ShaderStageSummary {
         );
 
         Self {
-            raw_parsed,
-            raw_is_sm4,
-            raw_feature_flags,
-            raw_psv,
-            converted_dxil,
-            converted_feature_flags,
-            converted_psv,
+            source,
+            native,
             ru_opt,
             used_resources,
             res_desc_heap_unused,
             msc_cbv_opt,
-        }
-    }
-
-    #[inline]
-    pub(super) fn dxil_parsed(&self) -> bool {
-        if self.raw_is_sm4 { self.converted_dxil.is_some() } else { self.raw_parsed }
-    }
-
-    #[inline]
-    pub(super) fn dxil_feature_flags(&self) -> u64 {
-        if self.raw_is_sm4 { self.converted_feature_flags } else { self.raw_feature_flags }
-    }
-
-    #[inline]
-    pub(super) fn dxil_psv(&self) -> Option<&[PsvResource]> {
-        if self.raw_is_sm4 { self.converted_psv.as_deref() } else { self.raw_psv.as_deref() }
-    }
-
-    #[inline]
-    pub(super) fn dxil_bytes<'a>(&'a self, orig: &'a [u8]) -> Option<&'a [u8]> {
-        if self.raw_is_sm4 {
-            self.converted_dxil.as_deref()
-        } else if self.raw_parsed {
-            Some(orig)
-        } else {
-            None
         }
     }
 
@@ -1038,41 +1050,7 @@ impl ShaderStageSummary {
     }
 
     pub(crate) fn stage_reads_resources(&self, sh: &CompiledShader, opt_v2: bool) -> u8 {
-        const BOTH: u8 = READS_TEX | READS_BUF;
-        if opt_v2 {
-            if let Some(ru) = self.ru_opt {
-                let mut m = 0u8;
-                if (ru & (2 | 4 | 32)) != 0 {
-                    m |= READS_BUF;
-                }
-                if (ru & (8 | 16)) != 0 {
-                    m |= READS_TEX;
-                }
-                return m;
-            }
-        }
-        if !self.raw_parsed || (self.raw_feature_flags & RESOURCE_HEAP_INDEXING) != 0 {
-            return BOTH;
-        }
-        let reflected =
-            |f: fn(&T) -> bool| sh.reflection.resources.iter().any(|r| f(&r.resource_type));
-        if !reflected(|t| matches!(t, T::Srv | T::Uav | T::Table | T::Invalid)) {
-            return 0;
-        }
-        let Some(res) = self.raw_psv.as_deref() else { return BOTH };
-        let m = res.iter().filter(|r| r.is_srv_uav()).fold(0, |m, r| {
-            m | if r.is_texture() {
-                READS_TEX
-            } else if r.is_buffer() {
-                READS_BUF
-            } else {
-                BOTH
-            }
-        });
-        if m == 0 && reflected(|t| matches!(t, T::Srv | T::Uav)) {
-            return BOTH;
-        }
-        m
+        self.source.reads_resources(sh, if opt_v2 { self.ru_opt } else { None })
     }
 
     pub(crate) fn stage_srv_uav_classes(
@@ -1096,26 +1074,10 @@ impl ShaderStageSummary {
         if msc_cbv == Some(false) {
             return false;
         }
-        if !self.dxil_parsed() {
-            return true;
-        }
-        if (self.dxil_feature_flags() & RESOURCE_HEAP_INDEXING) != 0 {
+        let Some(bindings) = self.source.register_bindings() else {
             return msc_cbv.unwrap_or(true);
-        }
-        let Some(psv) = self.dxil_psv() else {
-            return true;
         };
-        psv_may_read_cbv_buffer(psv, rs)
-    }
-
-    #[inline]
-    fn raw_writes_uav(&self) -> bool {
-        if !self.raw_parsed || (self.raw_feature_flags & RESOURCE_HEAP_INDEXING) != 0 {
-            return true;
-        }
-        self.raw_psv
-            .as_deref()
-            .is_none_or(|res| res.iter().any(|r| (6..=9).contains(&r.res_type)))
+        psv_may_read_cbv_buffer(bindings, rs, self.source.visibility)
     }
 
     #[inline]
@@ -1125,7 +1087,7 @@ impl ShaderStageSummary {
                 return (ru & (4 | 16)) != 0;
             }
         }
-        self.raw_writes_uav()
+        self.source.writes_uav()
     }
 
     #[inline]
@@ -1133,14 +1095,12 @@ impl ShaderStageSummary {
         if let Some(ru) = self.ru_opt {
             return (ru & 4) != 0;
         }
-        self.raw_writes_uav()
+        self.source.writes_uav()
     }
 
     pub(crate) fn shader_uses_uav(&self, rs: &RootSignature) -> bool {
-        if self.raw_parsed && (self.raw_feature_flags & RESOURCE_HEAP_INDEXING) == 0 {
-            if let Some(psv) = self.raw_psv.as_deref() {
-                return psv.iter().any(|r| (6..=9).contains(&r.res_type));
-            }
+        if self.source.register_bindings().is_some() {
+            return self.source.writes_uav();
         }
         if !self.res_desc_heap_unused {
             return true;
@@ -1171,15 +1131,6 @@ impl ShaderStageSummary {
         ec
     }
 
-    fn compute_access_from_dxil(&self, rs: &RootSignature) -> ComputeAccess {
-        compute_access_from_parts(
-            self.dxil_parsed(),
-            self.dxil_feature_flags(),
-            self.dxil_psv(),
-            rs,
-        )
-    }
-
     fn refine_compute_access(
         &self,
         acc: ComputeAccess,
@@ -1187,12 +1138,13 @@ impl ShaderStageSummary {
         enable_used_resources: bool,
         ignore_heap_flag: bool,
     ) -> ComputeAccess {
-        let heap_indexed =
-            !self.dxil_parsed() || (self.dxil_feature_flags() & RESOURCE_HEAP_INDEXING) != 0;
+        if self.native {
+            return acc;
+        }
         refine_compute_access_from_parts(
             acc,
-            heap_indexed,
-            self.dxil_psv(),
+            self.source.heap_indexed_or_unknown,
+            self.source.bindings.as_deref(),
             self.used_resources.as_deref(),
             self.ru_opt,
             rs,
@@ -1208,7 +1160,7 @@ impl ShaderStageSummary {
         shader: &CompiledShader,
         allow_ia_buf_ru: bool,
     ) -> (ComputeAccess, HandleKindProfile) {
-        let mut acc = self.compute_access_from_dxil(rs);
+        let mut acc = compute_access_from_parts(&self.source, rs);
         if let Some(ru) = self.ru_opt {
             if (ru & !0x3e) == 0 {
                 if (ru & (8 | 16)) == 0 {
@@ -1236,14 +1188,29 @@ impl ShaderStageSummary {
         rs: &RootSignature,
         shader: &CompiledShader,
     ) -> (ComputeAccess, HandleKindProfile) {
-        const BOTH: u8 = READS_TEX | READS_BUF;
         let mid_v2 = cs_mid_qb_exact_v2();
         let sm66_cs = sm66_cs_stage_exact();
-        let opt_msc_access = msc_compute_access() || sm66_cs;
-        let opt_stage_usage = msc_stage_usage() || mid_v2 || sm66_cs;
-        let opt_air_no_res_heap = air_no_res_heap() || mid_v2 || sm66_cs;
+        self.for_compute_with_opts(
+            bytecode,
+            rs,
+            shader,
+            msc_compute_access() || sm66_cs,
+            msc_stage_usage() || mid_v2 || sm66_cs,
+            air_no_res_heap() || mid_v2 || sm66_cs,
+        )
+    }
 
-        let mut acc = self.compute_access_from_dxil(rs);
+    fn for_compute_with_opts(
+        &self,
+        bytecode: &[u8],
+        rs: &RootSignature,
+        shader: &CompiledShader,
+        opt_msc_access: bool,
+        opt_stage_usage: bool,
+        opt_air_no_res_heap: bool,
+    ) -> (ComputeAccess, HandleKindProfile) {
+        const BOTH: u8 = READS_TEX | READS_BUF;
+        let mut acc = compute_access_from_parts(&self.source, rs);
         if let Some(ru) = self.ru_opt {
             if (ru & !0x3e) == 0 {
                 if (ru & (8 | 16)) == 0 {
@@ -1292,7 +1259,7 @@ pub enum ComputeBind {
     TableEntry { param: u16, byte_offset: u64 },
 }
 
-/// Statically reflected resource access profile of a compute shader (`PSV0` + `RootSignatureLayout`
+/// Statically reflected resource access profile of a compute shader (declarations + `RootSignatureLayout`
 /// + optional MSC `"UsedResources"` / `"ResourceUsages"` refinement under `AW2_MSC_COMPUTE_ACCESS=1`).
 #[derive(Clone, Debug)]
 pub struct ComputeAccess {
@@ -1308,7 +1275,7 @@ pub struct ComputeAccess {
     /// Resource classes (`READS_TEX` / `READS_BUF`) referenced by unbounded or large SRV ranges
     /// (`0` when `read_slots` is `Some`, `READS_TEX | READS_BUF` when opaque).
     pub unbounded_srv_classes: u8,
-    /// True when `RESOURCE_HEAP_INDEXING` (`SFI0` bit `1 << 25`) or missing `PSV0` makes
+    /// True when `RESOURCE_HEAP_INDEXING` (`SFI0` bit `1 << 25`) or unknown declarations make
     /// even `bounded_read_slots` incomplete for non-bindless-table shaders.
     pub heap_indexed_or_unknown: bool,
     /// Whether the compute shader may read or write any texture (`SRV` `Texture*` or `UAV` `RWTexture*`).
@@ -1350,16 +1317,7 @@ impl ComputeAccess {
     }
 
     pub fn from_dxil_and_shader(dxil: &[u8], rs: &RootSignature, shader: &CompiledShader) -> Self {
-        let mid_v2 = cs_mid_qb_exact_v2();
-        let sm66_cs = sm66_cs_stage_exact();
-        Self::from_dxil_and_shader_with_opts(
-            dxil,
-            rs,
-            shader,
-            msc_compute_access() || sm66_cs,
-            msc_stage_usage() || mid_v2 || sm66_cs,
-            air_no_res_heap() || mid_v2 || sm66_cs,
-        )
+        ShaderStageSummary::new(dxil, shader, rs).for_compute(dxil, rs, shader).0
     }
 
     /// Zero-salt stage binding profile (`VS`/`MS`/`AS`/`PS`) for `AW2_GFX_DESC_TABLE_EXACT=1`.
@@ -1371,39 +1329,7 @@ impl ComputeAccess {
         shader: &CompiledShader,
         allow_ia_buf_ru: bool,
     ) -> Self {
-        let mut acc = Self::from_dxil(dxil, rs);
-        let ru_opt = msc_resource_usages(shader);
-        if let Some(ru) = ru_opt {
-            if (ru & !0x3e) == 0 {
-                if (ru & (8 | 16)) == 0 {
-                    acc.touches_textures = false;
-                    acc.unbounded_srv_classes &= !READS_TEX;
-                }
-                acc.msc_exact_classes = Self::exact_classes_from_shader(
-                    shader,
-                    ru,
-                    stage_may_read_cbv_buffer_with(shader, dxil, rs, false),
-                    rs,
-                );
-            }
-        }
-        let air_unused = cached_metallib_res_desc_heap_unused(shader)
-            && msc_used_resources(shader.reflection.json.as_str()).is_some_and(|u| {
-                !u.is_empty()
-                    || ru_opt == Some(0)
-                    || (allow_ia_buf_ru && ru_opt.is_some_and(|ru| (ru & !2) == 0))
-            });
-        let out = Self::refine_with_msc_full(
-            acc,
-            dxil,
-            rs,
-            shader.reflection.json.as_str(),
-            ru_opt,
-            true,
-            air_unused,
-        );
-        register_shader_hk_profile(dxil, rs, shader, ru_opt);
-        out
+        ShaderStageSummary::new(dxil, shader, rs).for_stage(dxil, rs, shader, allow_ia_buf_ru).0
     }
 
     pub fn from_dxil_and_shader_with(
@@ -1441,27 +1367,6 @@ impl ComputeAccess {
         ec
     }
 
-    fn exact_classes_from_shader(
-        shader: &CompiledShader,
-        ru: u32,
-        fallback_has_cbv: bool,
-        rs: &RootSignature,
-    ) -> u8 {
-        if (ru & !0x3e) != 0 {
-            return READS_TEX | READS_BUF;
-        }
-        let has_cbv =
-            msc_stage_may_read_cbv_from_shader(shader, rs).unwrap_or(fallback_has_cbv);
-        let mut ec = 0u8;
-        if (ru & (2 | 32)) != 0 || has_cbv {
-            ec |= READS_BUF;
-        }
-        if (ru & 8) != 0 {
-            ec |= READS_TEX;
-        }
-        ec
-    }
-
     pub fn from_dxil_and_shader_with_opts(
         dxil: &[u8],
         rs: &RootSignature,
@@ -1470,53 +1375,9 @@ impl ComputeAccess {
         opt_stage_usage: bool,
         opt_air_no_res_heap: bool,
     ) -> Self {
-        const BOTH: u8 = READS_TEX | READS_BUF;
-        let mut acc = Self::from_dxil(dxil, rs);
-        let ru_opt = msc_resource_usages(shader);
-        if let Some(ru) = ru_opt {
-            if (ru & !0x3e) == 0 {
-                if (ru & (8 | 16)) == 0 {
-                    acc.touches_textures = false;
-                    acc.unbounded_srv_classes &= !READS_TEX;
-                }
-                acc.msc_exact_classes = Self::exact_classes_from_shader(
-                    shader,
-                    ru,
-                    stage_may_read_cbv_buffer_with(shader, dxil, rs, false),
-                    rs,
-                );
-            }
-        }
-        let air_unused = opt_air_no_res_heap
-            && cached_metallib_res_desc_heap_unused(shader)
-            && msc_used_resources(shader.reflection.json.as_str())
-                .is_some_and(|u| !u.is_empty() || ru_opt == Some(0));
-        if air_unused {
-            crate::metal::encstats::inc(&crate::metal::encstats::c::air_no_res_heap_pso);
-        }
-        if !opt_msc_access && !opt_stage_usage && !air_unused {
-            register_shader_hk_profile(dxil, rs, shader, ru_opt);
-            return acc;
-        }
-        let enable_used_resources = opt_msc_access || air_unused;
-        let out = Self::refine_with_msc_full(
-            acc,
-            dxil,
-            rs,
-            shader.reflection.json.as_str(),
-            ru_opt,
-            enable_used_resources,
-            air_unused,
-        );
-        if opt_stage_usage
-            && (out.uav_classes != BOTH
-                || out.read_classes != BOTH
-                || out.uav_srv_classes != BOTH)
-        {
-            crate::metal::encstats::inc(&crate::metal::encstats::c::msc_stage_usage_hit);
-        }
-        register_shader_hk_profile(dxil, rs, shader, ru_opt);
-        out
+        ShaderStageSummary::new(dxil, shader, rs)
+            .for_compute_with_opts(dxil, rs, shader, opt_msc_access, opt_stage_usage, opt_air_no_res_heap)
+            .0
     }
 
     /// Refines `acc` using MSC's `"UsedResources"` and `"ResourceUsages"` reflection JSON.
@@ -1541,21 +1402,8 @@ impl ComputeAccess {
         enable_used_resources: bool,
         ignore_heap_flag: bool,
     ) -> Self {
-        let converted;
-        let container_opt = match dxil_metal::dxbc::Container::parse(dxil).ok() {
-            Some(parsed) if parsed.is_sm4_bytecode() => match dxil_metal::dxilconv::convert_signed(dxil) {
-                Ok(cv) => {
-                    converted = cv;
-                    dxil_metal::dxbc::Container::parse(&converted).ok()
-                }
-                Err(_) => None,
-            },
-            other => other,
-        };
-        let heap_indexed = container_opt
-            .as_ref()
-            .is_none_or(|c| (c.feature_flags() & RESOURCE_HEAP_INDEXING) != 0);
-        let psv_opt = container_opt.as_ref().and_then(|c| c.psv_resources());
+        let source = StageDeclarations::parse(dxil);
+        let heap_indexed = source.heap_indexed_or_unknown;
         let used_opt = if enable_used_resources && !(heap_indexed && !ignore_heap_flag) {
             msc_used_resources(msc_json)
         } else {
@@ -1564,7 +1412,7 @@ impl ComputeAccess {
         refine_compute_access_from_parts(
             acc,
             heap_indexed,
-            psv_opt.as_deref(),
+            source.bindings.as_deref(),
             used_opt.as_deref(),
             ru_opt,
             rs,
@@ -1574,24 +1422,7 @@ impl ComputeAccess {
     }
 
     pub fn from_dxil(dxil: &[u8], rs: &RootSignature) -> Self {
-        let Ok(parsed) = dxil_metal::dxbc::Container::parse(dxil) else {
-            return Self::opaque();
-        };
-        let converted;
-        let c = if parsed.is_sm4_bytecode() {
-            let Ok(cv) = dxil_metal::dxilconv::convert_signed(dxil) else {
-                return Self::opaque();
-            };
-            converted = cv;
-            let Ok(cp) = dxil_metal::dxbc::Container::parse(&converted) else {
-                return Self::opaque();
-            };
-            cp
-        } else {
-            parsed
-        };
-        let psv = c.psv_resources();
-        compute_access_from_parts(true, c.feature_flags(), psv.as_deref(), rs)
+        compute_access_from_parts(&StageDeclarations::parse(dxil), rs)
     }
 }
 
@@ -1705,29 +1536,11 @@ pub fn stage_may_read_cbv_buffer_with(
     if msc_cbv == Some(false) {
         return false;
     }
-    let Ok(parsed) = dxil_metal::dxbc::Container::parse(bytecode) else {
-        return true;
-    };
-    let converted;
-    let c = if parsed.is_sm4_bytecode() {
-        let Ok(cv) = dxil_metal::dxilconv::convert_signed(bytecode) else {
-            return true;
-        };
-        converted = cv;
-        let Ok(cp) = dxil_metal::dxbc::Container::parse(&converted) else {
-            return true;
-        };
-        cp
-    } else {
-        parsed
-    };
-    if c.feature_flags() & RESOURCE_HEAP_INDEXING != 0 {
+    let source = StageDeclarations::parse(bytecode);
+    let Some(bindings) = source.register_bindings() else {
         return msc_cbv.unwrap_or(true);
-    }
-    let Some(psv) = c.psv_resources() else {
-        return true;
     };
-    psv_may_read_cbv_buffer(&psv, rs)
+    psv_may_read_cbv_buffer(bindings, rs, source.visibility)
 }
 
 /// Whether a vertex shader may read any GPU buffer via a root CBV descriptor,
@@ -1742,11 +1555,7 @@ pub fn vs_may_read_cbv_buffer(sh: &CompiledShader, bytecode: &[u8], rs: &RootSig
 /// Whether a shader stage may write through UAVs (unparsable bytecode and
 /// heap indexing count as writing).
 pub fn stage_writes_uav(bytecode: &[u8]) -> bool {
-    let Ok(c) = dxil_metal::dxbc::Container::parse(bytecode) else { return true };
-    if c.feature_flags() & RESOURCE_HEAP_INDEXING != 0 {
-        return true;
-    }
-    c.psv_resources().is_none_or(|res| res.iter().any(|r| (6..=9).contains(&r.res_type)))
+    StageDeclarations::parse(bytecode).writes_uav()
 }
 
 /// Like [`stage_writes_uav`], consulting MSC's `"ResourceUsages"` reflection bitmask
@@ -1773,12 +1582,9 @@ pub fn shader_writes_buf_uav(sh: &CompiledShader, bytecode: &[u8]) -> bool {
 /// Whether a shader stage may read or write any UAV (`u*` root descriptor, UAV table
 /// range, or UAV heap index).
 pub fn shader_uses_uav(sh: &CompiledShader, bytecode: &[u8], rs: &RootSignature) -> bool {
-    if let Ok(c) = dxil_metal::dxbc::Container::parse(bytecode) {
-        if c.feature_flags() & RESOURCE_HEAP_INDEXING == 0 {
-            if let Some(psv) = c.psv_resources() {
-                return psv.iter().any(|r| (6..=9).contains(&r.res_type));
-            }
-        }
+    let source = StageDeclarations::parse(bytecode);
+    if source.register_bindings().is_some() {
+        return source.writes_uav();
     }
     if !cached_metallib_res_desc_heap_unused(sh) {
         return true;
@@ -1807,42 +1613,8 @@ pub fn stage_reads_resources(sh: &CompiledShader, bytecode: &[u8]) -> u8 {
 /// when `opt_v2` is active so SM 6.6 `RESOURCE_HEAP_INDEXING` vertex/mesh/object
 /// stages that never access textures omit `READS_TEX`.
 pub fn stage_reads_resources_with(sh: &CompiledShader, bytecode: &[u8], opt_v2: bool) -> u8 {
-    const BOTH: u8 = READS_TEX | READS_BUF;
-    if opt_v2 {
-        if let Some(ru) = msc_resource_usages(sh) {
-            let mut m = 0u8;
-            if (ru & (2 | 4 | 32)) != 0 {
-                m |= READS_BUF;
-            }
-            if (ru & (8 | 16)) != 0 {
-                m |= READS_TEX;
-            }
-            return m;
-        }
-    }
-    let Ok(c) = dxil_metal::dxbc::Container::parse(bytecode) else { return BOTH };
-    if c.feature_flags() & RESOURCE_HEAP_INDEXING != 0 {
-        return BOTH;
-    }
-    let reflected = |f: fn(&T) -> bool| sh.reflection.resources.iter().any(|r| f(&r.resource_type));
-    if !reflected(|t| matches!(t, T::Srv | T::Uav | T::Table | T::Invalid)) {
-        return 0;
-    }
-    let Some(res) = c.psv_resources() else { return BOTH };
-    let m = res.iter().filter(|r| r.is_srv_uav()).fold(0, |m, r| {
-        m | if r.is_texture() {
-            READS_TEX
-        } else if r.is_buffer() {
-            READS_BUF
-        } else {
-            BOTH
-        }
-    });
-    // PSV0 and the reflection disagree: stay conservative.
-    if m == 0 && reflected(|t| matches!(t, T::Srv | T::Uav)) {
-        return BOTH;
-    }
-    m
+    let ru = if opt_v2 { msc_resource_usages(sh) } else { None };
+    StageDeclarations::parse(bytecode).reads_resources(sh, ru)
 }
 
 /// Like [`stage_reads_resources_with`], excluding CBV-only and inline-constant /
@@ -1864,3 +1636,6 @@ pub fn stage_srv_uav_classes(
     };
     stage_srv_uav_classes_from_used(base, &used, rs)
 }
+
+#[cfg(test)]
+mod native_tests;

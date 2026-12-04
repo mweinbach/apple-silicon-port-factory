@@ -217,7 +217,9 @@ fn identity(values: &[Value], id: Id, i: &Inst) -> Option<Id> {
     match i.op {
         Op::Select if a[1] == a[2] => Some(a[1]),
         Op::Select => Some(if bits(values, a[0])? != 0 { a[1] } else { a[2] }),
-        Op::Phi(_) if a.iter().all(|v| *v == a[0]) => Some(a[0]),
+        Op::Phi(_) if !matches!(values[a[0]].data, Data::Undef) && a.iter().all(|v| *v == a[0]) => {
+            Some(a[0])
+        }
         Op::Binary { code, flags: 0 } if values[id].ty == UINT => {
             match (code, bits(values, a[0]), bits(values, a[1])) {
                 (0 | 1 | 7..=9 | 11 | 12, _, Some(0))

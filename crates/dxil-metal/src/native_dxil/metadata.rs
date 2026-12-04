@@ -51,6 +51,19 @@ impl<'a> Metadata<'a> {
             .ok_or_else(|| invalid(format!("bad metadata reference {id}")))
     }
 
+    /// Libraries and multi-entry stages can have several operands on a named node.
+    pub fn named_nodes(&self, name: &str) -> Result<Vec<u64>> {
+        self.names
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing !{name}")))?
+            .iter()
+            .map(|id| {
+                id.checked_add(1)
+                    .ok_or_else(|| invalid("metadata id overflow"))
+            })
+            .collect()
+    }
+
     pub fn named(&self, name: &str) -> Result<u64> {
         let &[id] = *self
             .names
@@ -146,7 +159,25 @@ impl<'a> Metadata<'a> {
             Class::Sampler if shape == 0 => Kind::Sampler,
             Class::Sampler => return Err(unsupported(format!("sampler kind {shape}"))),
             _ => match shape {
+                10 => {
+                    let component = u(&props
+                        .remove(&0)
+                        .ok_or_else(|| invalid("missing typed buffer component type"))?)?;
+                    super::typed_buffer::kind(component)?
+                }
                 11 => Kind::Raw,
+                16 => {
+                    if class != Class::Srv {
+                        return Err(invalid("acceleration structure must be an SRV"));
+                    }
+                    // DXC describes the opaque resource with an i32 component.
+                    if let Some(component) = props.remove(&0) {
+                        if u(&component)? != 4 {
+                            return Err(invalid("acceleration structure component must be i32"));
+                        }
+                    }
+                    Kind::AccelerationStructure
+                }
                 12 => {
                     let stride = u(&props
                         .remove(&1)
@@ -156,14 +187,21 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::Structured { stride }
                 }
-                2 => {
+                2 | 4 | 5 | 7 | 9 => {
                     let component = u(&props
                         .remove(&0)
                         .ok_or_else(|| invalid("missing texture component type"))?)?;
                     if !matches!(component, 4 | 5 | 9 | 13 | 14) {
                         return Err(unsupported(format!("texture component {component}")));
                     }
-                    Kind::Texture2d { component }
+                    match shape {
+                        2 => Kind::Texture2d { component },
+                        4 => Kind::Texture3d { component },
+                        7 => Kind::Texture2dArray { component },
+                        5 if class == Class::Srv => Kind::TextureCube { component },
+                        9 if class == Class::Srv => Kind::TextureCubeArray { component },
+                        _ => return Err(invalid("cube UAV")),
+                    }
                 }
                 _ => return Err(unsupported(format!("resource kind {shape}"))),
             },
@@ -237,21 +275,55 @@ impl<'a> Metadata<'a> {
         {
             return Err(invalid("entry does not name the defined function"));
         }
-        if signatures != 0 {
-            return Err(unsupported("compute entry with signatures"));
-        }
         ir.resources = self.resources(ir, resources)?;
         let mut props = self.properties(ir, props)?;
+        ir.wave = super::wave::entry(self, ir, profile, &mut props)?;
+        let mut flags = 0;
         if let Some(id) = props.remove(&0) {
-            let flags = ir.bits(self.value(id)?)?;
+            flags = ir.bits(self.value(id)?)?;
             ir.disable_optimizations = flags & 1 != 0;
             // Disable optimizations/refactoring, raw buffers, all bound, additional
             // typed UAV formats, 64 UAVs, native layout and no-alias permission.
-            let known = 3 | 16 | 256 | (1 << 13) | (1 << 15) | (1 << 23) | (1 << 33);
+            let mut known = 3
+                | 16
+                | 256
+                | (1 << 13)
+                | (1 << 15)
+                | (1 << 23)
+                | (1 << 33)
+                | super::wave::SHADER_FLAG
+                | super::graphics::shader_flags(profile.kind);
+            if profile.minor >= 5 && super::ray_query::has_scene(ir) {
+                known |= 1 << 25; // RaytracingTier1_1
+            }
             if flags & !known != 0 {
                 return Err(unsupported(format!("shader flags {:#x}", flags & !known)));
             }
         }
+        if profile.kind == dxbc::ProgramKind::Compute {
+            if signatures != 0 {
+                return Err(unsupported("compute entry with signatures"));
+            }
+            self.numthreads(ir, &mut props)?;
+        } else {
+            ir.graphics = Some(super::graphics::Interface::parse(
+                self,
+                ir,
+                profile.kind,
+                signatures,
+                flags,
+            )?);
+        }
+        if !props.is_empty() {
+            return Err(unsupported(format!(
+                "entry properties {:?}",
+                props.keys()
+            )));
+        }
+        Ok(())
+    }
+
+    fn numthreads(&self, ir: &mut Shader, props: &mut BTreeMap<u32, u64>) -> Result<()> {
         let size = props
             .remove(&4)
             .ok_or_else(|| invalid("missing numthreads"))?;
@@ -263,12 +335,6 @@ impl<'a> Metadata<'a> {
         if x == 0 || y == 0 || z == 0 || z > 64 || x.saturating_mul(y).saturating_mul(z) > 1024 {
             return Err(invalid("invalid compute group dimensions"));
         }
-        if !props.is_empty() {
-            return Err(unsupported(format!(
-                "entry properties {:?} (including any wave constraint)",
-                props.keys()
-            )));
-        }
         Ok(())
     }
 }
@@ -279,7 +345,15 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if c.part(dxbc::FOURCC_SFI0).is_some_and(|d| d.len() != 8) {
         return Err(invalid("bad SFI0"));
     }
-    let extra = c.feature_flags() & !0x808;
+    let (stage, features) = match &ir.graphics {
+        Some(g) => g.check_container(c)?,
+        None => (5, 0),
+    };
+    let mut known = 0x808 | features | super::wave::FEATURE;
+    if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
+        known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
+    }
+    let extra = c.feature_flags() & !known;
     if extra != 0 {
         return Err(unsupported(format!(
             "feature flags {:?}",
@@ -301,13 +375,10 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if size < 24 || size as usize + 4 > p.len() {
         return Err(invalid("bad PSV0 runtime size"));
     }
-    if c.expected_wave_lane_count() != Some((0, u32::MAX)) {
-        return Err(unsupported("PSV0 wave size constraint"));
-    }
-    if size >= 36 && p[28] != 5 {
+    if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));
     }
-    if size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
+    if ir.graphics.is_none() && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
         return Err(invalid("PSV0 group size disagreement"));
     }
     let mut psv = c
@@ -320,7 +391,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         let ty = match (r.class, r.kind) {
             (Class::Sampler, _) => 1,
             (Class::Cbv, _) => 2,
-            (Class::Srv, Kind::Raw) => 4,
+            (Class::Srv, Kind::Raw | Kind::AccelerationStructure) => 4,
             (Class::Srv, Kind::Structured { .. }) => 5,
             (Class::Srv, _) => 3,
             (Class::Uav, Kind::Raw) => 7,
