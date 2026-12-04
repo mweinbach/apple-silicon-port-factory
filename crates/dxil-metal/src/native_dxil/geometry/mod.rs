@@ -35,6 +35,9 @@ pub const PAYLOAD_BYTES: u32 = 6 * 512 + 16;
 /// keep these requests distinct from historical MSC stage requests.
 pub const OBJECT_ENTRY: &str = "pf_geometry_object_v3";
 pub const MESH_ENTRY: &str = "pf_geometry_mesh";
+/// A DXIL pixel shader reading the original GS array indices needs flat
+/// copies, since the rasterizer can select a different layer or viewport.
+pub const ROUTED_FRAGMENT_ENTRY: &str = "pf_geometry_fragment_indices";
 
 /// The optional assembly pass scans this many indices at a time in object.metal.
 /// Ordinary groups have a single thread, including the actual raster draws.
@@ -44,6 +47,7 @@ pub const ASSEMBLY_THREADS: usize = 64;
 /// instanceID, baseVertex, firstInstance) returning PFRegisters. Both IDs
 /// exclude draw bases. The result is MSL for composition, with no entry point.
 /// The reflection function name identifies the inline helper in this mode.
+/// This fixed signature rejects direct heaps. Object entries can use them.
 pub fn vertex_helper(req: &CompileRequest<'_>) -> Result<Translation> {
     super::translate_as(req, Some(ShaderStage::Vertex))
 }
@@ -52,8 +56,38 @@ pub fn vertex_helper(req: &CompileRequest<'_>) -> Result<Translation> {
 /// Pass a pointer to PFRegisters (thread or object_data) and a PFGeometryMesh.
 /// Invoke once in a one-thread mesh group. It finalizes the primitive count.
 /// The returned MSL can follow vertex_helper's MSL in the same translation unit.
+/// This fixed signature rejects direct heaps. Mesh entries can use them.
+/// Array routing also needs the draw's layer and viewport limits.
 pub fn geometry_helper(req: &CompileRequest<'_>) -> Result<Translation> {
     super::translate_as(req, Some(ShaderStage::Geometry))
+}
+
+/// The input signatures have already been verified as system values. Keep
+/// their original names and columns, changing only the Metal transport.
+pub(super) fn route_fragment(
+    ir: &mut Shader,
+    opts: &crate::CompileOptions,
+) -> Result<crate::CompileOptions> {
+    let interface = ir
+        .graphics
+        .as_mut()
+        .ok_or_else(|| invalid("missing pixel signature"))?;
+    let mut routed = false;
+    for field in &mut interface.inputs {
+        if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+            field.semantic = Semantic::Varying;
+            field.interpolation = "flat";
+            routed = true;
+        }
+    }
+    if !routed {
+        return Err(invalid(
+            "geometry index fragment entry requires an array index input",
+        ));
+    }
+    let mut ordinary = opts.clone();
+    ordinary.geometry_tessellation_emulation = false;
+    Ok(ordinary)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -272,19 +306,14 @@ pub(super) fn translate(
             "group synchronization or atomic in a geometry pre-raster stage",
         ));
     }
-    if plan
-        .access
-        .iter()
-        .any(|a| matches!(a.binding, super::Binding::Heap { .. }))
-    {
-        return Err(unsupported(
-            "direct descriptor heap in a geometry pre-raster stage",
-        ));
-    }
     if ir
         .resources
         .iter()
         .any(|r| r.class == crate::DescriptorRangeType::Uav)
+        || plan
+            .access
+            .iter()
+            .any(|a| a.class == crate::DescriptorRangeType::Uav)
     {
         return Err(unsupported("UAV in a geometry pre-raster stage"));
     }
@@ -297,8 +326,11 @@ pub(super) fn translate(
             .at(i.loc));
         }
     }
-    if !super::arrays::parameters(&plan).is_empty() {
-        return Err(unsupported("direct heaps in a geometry pre-raster stage"));
+    let heaps = codegen::HeapArgs::new(&plan);
+    if helper.is_some() && !heaps.is_empty() {
+        return Err(unsupported(
+            "direct heaps in a standalone geometry pipeline helper",
+        ));
     }
     if super::ray_query::has_scene(ir) {
         return Err(unsupported(
@@ -310,12 +342,22 @@ pub(super) fn translate(
         emit::preamble()
     );
     let (info, inline_name) = match stage {
-        ShaderStage::Vertex => (codegen::vertex(&mut msl, ir, &plan)?, "pf_run_vertex"),
-        ShaderStage::Geometry => (codegen::geometry(&mut msl, ir, &plan)?, "pf_run_geometry"),
+        ShaderStage::Vertex => (
+            codegen::vertex(&mut msl, ir, &plan, &heaps)?,
+            "pf_run_vertex",
+        ),
+        ShaderStage::Geometry => (
+            codegen::geometry(&mut msl, ir, &plan, &heaps)?,
+            "pf_run_geometry",
+        ),
         _ => return Err(invalid("geometry adapter stage")),
     };
     if helper.is_none() {
-        codegen::entry(&mut msl, stage, name);
+        codegen::entry(&mut msl, stage, name, &heaps, &info);
+    } else if stream::routed(&info) {
+        return Err(unsupported(
+            "geometry array routing needs draw-time layer and viewport limits",
+        ));
     }
     Ok(Translation {
         msl,

@@ -16,6 +16,7 @@ fn main() {
     let bundled_dxilconv = frameworks_dir.join("libdxilconv.dylib");
     let bundled_moltenvk = frameworks_dir.join("libMoltenVK.dylib");
     let shader_namespace: &str = __SHADER_NAMESPACE_DEBUG__;
+    let shader_compiler: &str = __SHADER_COMPILER_DEBUG__;
     let precompiled = !shader_namespace.is_empty();
 
     fn dir_is_writable(dir: &std::path::Path) -> bool {
@@ -66,6 +67,7 @@ fn main() {
         println!("  Shader Mode            : {}", if precompiled { "precompiled" } else { "runtime" });
         if precompiled {
             println!("  Shader Namespace       : {shader_namespace}");
+            println!("  Shader Compiler        : {shader_compiler}");
         }
         return;
     }
@@ -238,7 +240,18 @@ fn main() {
     if precompiled {
         // The runner validates the signed inventory and pins all cache paths after
         // applying manifest knobs. Requiring the namespace also catches a lost index.
-        cmd.env("PORT_REQUIRED_SHADER_NAMESPACE", shader_namespace);
+        if std::env::var_os("PORT_SHADER_COMPILER").is_some_and(|v| {
+            v.to_str().map(str::trim) != Some(shader_compiler)
+        }) {
+            eprintln!("This app requires PORT_SHADER_COMPILER={shader_compiler}. Unset the override or rebuild the app.");
+            std::process::exit(1);
+        }
+        cmd.env("PORT_REQUIRED_SHADER_NAMESPACE", shader_namespace)
+            .env("PORT_SHADER_COMPILER", shader_compiler)
+            .env("PORT_SHADER_BACKEND", "cache-only")
+            .env("PORT_SHADER_FINGERPRINT", shader_namespace)
+            .env_remove("PORT_SHADER_SELECTION")
+            .env_remove("PORT_SHADER_TARGET");
     }
 
     use std::os::unix::process::CommandExt;

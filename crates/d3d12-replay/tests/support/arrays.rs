@@ -2,6 +2,7 @@
 //! Build the pipeline before creating that nonvolatile SRV to exercise lazy
 //! respecialization on devices using the software RGB32 path.
 use super::*;
+use d3d12_metal::metal::dispatch_snapshot::slots;
 
 pub fn shader() -> Vec<u8> {
     let mut bytes = include_bytes!("../fixtures/arrays.cs.dxil").to_vec();
@@ -52,9 +53,11 @@ pub fn expected(rebound: bool) -> Vec<u8> {
     bytes
 }
 
-pub fn record(rebind: bool) -> Result<(), String> {
+pub fn record(case: &str) -> Result<(), String> {
+    let rebind = case == "late-array";
+    let relabel = case == "late-origin";
     let mut signature = root();
-    if rebind {
+    if rebind || relabel {
         let Param::DescriptorTable(ranges) = &mut signature.parameters[1].kind else { unreachable!() };
         ranges[0].flags = 1; // DESCRIPTORS_VOLATILE
     }
@@ -99,10 +102,26 @@ pub fn record(rebind: bool) -> Result<(), String> {
         )
         .unwrap();
     }
-    for slice in [1, 2] {
-        let d = words(&[42, 5, 0x1688, 0, 0, 1, slice, 1]);
-        write(&heap, 2 + slice as usize, views::srv_entry(Some(&texture), Some(&d))?);
+    // Both one mip and all remaining mips produce the same Metal entry
+    // here. Only following the CPU descriptor copy identifies the D3D view.
+    let cpu = DescriptorHeap::new(0, 3, false, "array source descriptions")?;
+    let mut entries = vec![];
+    for (i, (slice, mips)) in [(1, 1), (2, 1), (2, u32::MAX)].into_iter().enumerate() {
+        let d = words(&[42, 5, 0x1688, 0, 0, mips, slice, 1]);
+        let e = views::srv_entry(Some(&texture), Some(&d))?;
+        write(&cpu, i, e);
+        slots::view(cpu.cpu_base + i * 24, Some(&texture), false, Some(&d), Some(&e));
+        entries.push(e);
     }
+    assert_eq!(entries[1], entries[2]);
+    let copy = |dst: usize, src: usize, count: usize| {
+        let dst = heap.cpu_base + 24 * dst;
+        let src = cpu.cpu_base + 24 * src;
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, 24 * count) };
+        slots::copy(dst, src, count);
+        descriptor::bump_desc_heap_range(dst, 24 * count);
+    };
+    copy(3, 0, 2);
     let mut input = vec![0; 768];
     for i in 0..4 {
         let off = 12 * i + 4;
@@ -130,8 +149,10 @@ pub fn record(rebind: bool) -> Result<(), String> {
     if rebind {
         // Change only the last array element. The GPU must see the new slice,
         // and evidence for the earlier binding must prevent publication.
-        let d = words(&[42, 5, 0x1688, 0, 0, 1, 1, 1]);
-        write(&heap, 4, views::srv_entry(Some(&texture), Some(&d))?);
+        copy(4, 0, 1);
+    } else if relabel {
+        // No GPU byte changes. The recorded D3D description is stale.
+        copy(4, 2, 1);
     }
     assert_eq!(q.try_execute_command_lists(&mut [&mut l])?.submitted_cbs, 1);
     q.wait_idle();

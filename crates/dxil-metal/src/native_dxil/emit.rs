@@ -9,7 +9,6 @@ use super::{
 use std::fmt::Write;
 
 mod flow;
-pub(super) use flow::joins;
 
 const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
@@ -87,6 +86,8 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ControlFlow {
     Structured,
+    /// One guarded visit per source iteration, including crossing transfers.
+    Scoped,
     BlockSelector,
 }
 
@@ -141,7 +142,8 @@ pub(super) fn body_with(
         }
         blocks.push(text);
     }
-    let flow = flow::write(s, ir, &blocks, exit)?;
+    let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
+    let flow = flow::write(s, ir, &blocks, exit, convergent)?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported(
             "group synchronization requires structured control flow",
@@ -185,6 +187,20 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
 }
 
 pub(super) use super::arrays::table;
+
+/// The linked ray emitter checks GPU-supplied local root addresses against
+/// resident ranges using the very same offset as the memory operation.
+pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String> {
+    let v = |n: usize| value(ir, i.args[n]);
+    Ok(match kind {
+        Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
+        Kind::Raw => format!("ulong({})", v(1)?),
+        Kind::Structured { stride } => {
+            format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
+        }
+        _ => return Err(invalid("non-buffer binding")),
+    })
+}
 
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
@@ -363,14 +379,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else {
                 "pf"
             };
-            let base = match r.kind {
-                Kind::ConstantBuffer { .. } => format!("ulong({}) * 16ul", v(1)?),
-                Kind::Raw => format!("ulong({})", v(1)?),
-                Kind::Structured { stride } => {
-                    format!("ulong({}) * {stride}ul + ulong({})", v(1)?, v(2)?)
-                }
-                _ => return Err(invalid("non-buffer binding")),
-            };
+            let base = buffer_offset(ir, i, r.kind)?;
             writeln!(s, "    ulong base = {base};").unwrap();
             if let Some(id) = i.result {
                 let mask = *plan

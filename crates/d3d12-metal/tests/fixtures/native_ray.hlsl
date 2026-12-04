@@ -9,6 +9,7 @@ cbuffer Globals : register(b0) {
 cbuffer Local : register(b1, space2) { uint tag; };
 cbuffer Extra : register(b3, space2) { uint bias; };
 StructuredBuffer<uint> weights : register(t4, space2);
+RWStructuredBuffer<uint> logWords : register(u5, space2);
 struct Payload { uint result; uint count; float t; uint aux; };
 struct Args { uint x; uint y; };
 struct Attr { uint key; float value; };
@@ -23,10 +24,11 @@ void Launch() {
     p.t = -1.0;
     p.aux = 0;
     RayDesc r;
-    r.Origin = float3(float(i.x) + 0.25, 0.25, -1.0);
-    r.Direction = float3(0.0, 0.0, 1.0);
-    r.TMin = 0.25;
-    r.TMax = 10.0;
+    bool stationary = mode == 5;
+    r.Origin = float3(float(i.x) + 0.25, 0.25, stationary ? 1.0 : -1.0);
+    r.Direction = float3(0.0, 0.0, stationary ? 0.0 : 1.0);
+    r.TMin = stationary ? 0.0 : (mode == 4 ? 2.0 : 0.25);
+    r.TMax = stationary ? 0.0 : (mode == 4 ? 2.0 : 10.0);
     TraceRay(scene, flags, mask, firstRecord, multiplier, missRecord, r, p);
     Args a;
     a.x = p.result;
@@ -46,6 +48,9 @@ void Mix(inout Args a) {
     a.x = a.x * weights[0] + tag;
     a.y ^= DispatchRaysDimensions().y << 20;
 }
+
+[shader("callable")]
+void Store(inout Args a) { logWords[a.y] = a.x; }
 
 [shader("miss")]
 void Sky(inout Payload p) {
@@ -75,7 +80,8 @@ void Triangle(inout Payload p, in BuiltInTriangleIntersectionAttributes a) {
 void Bounds() {
     // The intersection is inside the box in object space. Exercise out-of-range
     // reports, nearest accepted attributes and ReportHit's Boolean result.
-    float t = (0.0 - ObjectRayOrigin().z) / ObjectRayDirection().z;
+    float t = ObjectRayDirection().z == 0.0 ? RayTMin()
+        : (0.0 - ObjectRayOrigin().z) / ObjectRayDirection().z;
     Attr a;
     a.key = 99;
     a.value = 0.0;

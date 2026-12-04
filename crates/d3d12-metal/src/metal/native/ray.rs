@@ -4,7 +4,8 @@
 //! mutable SBT or descriptor bytes on the CPU.
 use super::{heap_kind, Class, Pins, Registry, View};
 use crate::{metal::binding::UploadRing, rt::native::DispatchCheck};
-use dxil_metal::native_dxil::ray::abi::{view_tag, Admission};
+use crate::types::resource_flags;
+use dxil_metal::native_dxil::ray::abi::{buffer_permission, view_tag, Admission};
 use std::sync::Mutex;
 
 /// The common queue already holds the registry read lock. Exclude ambiguous
@@ -21,7 +22,14 @@ fn directory(
             continue;
         };
         if owner.pin(keep).is_ok() {
-            rows.push([base, *len, 0]);
+            let mut permissions = 0;
+            if owner.flags & resource_flags::DENY_SHADER_RESOURCE == 0 {
+                permissions |= buffer_permission(Class::Srv);
+            }
+            if owner.flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0 {
+                permissions |= buffer_permission(Class::Uav);
+            }
+            rows.push([base, *len, permissions]);
         }
     }
     let n = rows.len();
@@ -110,11 +118,12 @@ pub(in crate::metal::native) fn admit_rays(
             a.permits = permits;
             a.buffers = buffers;
             a.views = views;
-            if let Some(h) = live.heaps.get(&check.heap) {
-                if h.kind == heap_kind::CBV_SRV_UAV {
-                    h.owner.pin(keep)?;
-                    a.heap_slots = h.count.into();
-                }
+        }
+        // Unbounded global ranges also need the physical end on the GPU.
+        if let Some(h) = live.heaps.get(&check.heap) {
+            if h.kind == heap_kind::CBV_SRV_UAV {
+                h.owner.pin(keep)?;
+                a.heap_slots = h.count.into();
             }
         }
         check.publish(a)?;

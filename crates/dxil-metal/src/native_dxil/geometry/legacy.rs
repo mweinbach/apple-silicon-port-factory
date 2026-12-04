@@ -158,7 +158,7 @@ pub(crate) fn legacy(p: &Program, entry: &str) -> Result<(String, StageInfo), Er
         let code = p.emit(&init, stream::FINISH, &pack, "pf_stream.strip = 0u;")?;
         s.push_str(&code.prelude);
         let info = stream::declare(&mut s, state, &outputs).map_err(convert)?;
-        s.push_str(stream::BEGIN);
+        stream::begin(&mut s, "", &info);
         s.push_str(&code.body);
         info
     } else {
@@ -183,6 +183,6 @@ inline PFRegisters pf_run_vertex(constant uint* root, constant PFVertexInputs& i
         }
     };
     s.push_str("}\n");
-    codegen::entry(&mut s, p.stage(), entry);
+    codegen::entry(&mut s, p.stage(), entry, &Default::default(), &info);
     Ok((s, info))
 }

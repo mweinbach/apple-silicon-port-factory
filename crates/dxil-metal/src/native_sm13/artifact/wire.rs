@@ -67,7 +67,11 @@ fn get_io(r: &mut Reader<'_>, v: Version, output: bool) -> Result<Vec<Io>, Error
             (true, true, 5) if v.major < 3 && n < 2 => Color(n),
             (true, true, 6) if n < if v.major == 3 { 12 } else { 8 } => Output(n),
             (false, false, 1) if n < if v.major == 3 { 10 } else { 2 } => Input(n),
-            (false, false, 2) if !v.early_pixel() && v.major < 3 && n < 8 => Texture(n),
+            (false, false, 2)
+                if (v.major == 2 && n < 8) || (v.major == 1 && !v.early_pixel() && n < 6) =>
+            {
+                Texture(n)
+            }
             (false, false, 3) if v.early_pixel() && n < 4 => Coord(n),
             (false, false, 9) if v.major == 3 && n == 0 => VPos,
             (false, false, 10) if v.major == 3 && n == 0 => VFace,
@@ -91,23 +95,29 @@ fn get_io(r: &mut Reader<'_>, v: Version, output: bool) -> Result<Vec<Io>, Error
         };
         let valid = match register {
             Input(_) if v.vertex() => v.major == 1 || semantic.is_some(),
-            Input(_) if v.major == 3 => semantic.is_some(),
+            Input(_) if v.major == 3 => semantic.is_some() && semantic != Some(Semantic::POSITION),
             Input(n) | Color(n) | Target(n) | Temp(n) => semantic == Some(Semantic::color(n as u8)),
-            Output(_) if v.major == 3 => semantic.is_some(),
+            Output(_) if v.major == 3 => {
+                semantic.is_some_and(|s| !matches!(s.usage, 4 | 9 | 11 | 12 | 13))
+            }
             Coord(n) | Texture(n) | Output(n) => semantic == Some(Semantic::texcoord(n as u8)),
             Position => semantic == Some(Semantic::POSITION),
             Depth => {
-                semantic
-                    == Some(Semantic {
-                        usage: 12,
-                        index: 0,
-                    })
+                mask == 1
+                    && semantic
+                        == Some(Semantic {
+                            usage: 12,
+                            index: 0,
+                        })
             }
-            VPos | VFace => semantic.is_none(),
+            VPos => semantic.is_none() && mask & !3 == 0,
+            VFace => semantic.is_none(),
             _ => false,
         };
         if !valid
             || !(1..=15).contains(&mask)
+            || output && !v.vertex() && register != Depth && mask != 15
+            || semantic.is_some() && items.iter().any(|i: &Io| i.semantic == semantic)
             || items.last().is_some_and(|i: &Io| i.register >= register)
         {
             return Err(bad("I/O mask, semantic or order"));
@@ -219,6 +229,9 @@ pub(crate) fn decode_metadata(r: &mut Reader<'_>) -> Result<StageMetadata, Error
         bools: slots(r, if version.major >= 2 { 16 } else { 0 })?,
         samplers: vec![],
     };
+    if bindings.relative_floats && !version.vertex() {
+        return Err(bad("relative pixel constants"));
+    }
     let limit = if version.vertex() {
         if version.major == 3 {
             4

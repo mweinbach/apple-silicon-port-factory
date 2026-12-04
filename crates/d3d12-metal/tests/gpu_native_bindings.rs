@@ -35,6 +35,8 @@ mod capture;
 mod comparison;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
+#[path = "gpu_native_bindings/texture1d.rs"]
+mod texture1d;
 // The shared fixture also has helpers gated by the sibling crate metal feature.
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../dxil-metal/tests/native_dxbc/fixtures.rs"]
@@ -60,6 +62,7 @@ fn native_descriptor_submission() {
         atomics::run(&q);
         comparison::run(&q, false);
         comparison::run(&q, true);
+        texture1d::run(&q);
         if env::var_os("PORT_TEST_UAV_MANIFEST").is_some() {
             capture::run(&q, true);
         }
@@ -129,6 +132,10 @@ fn native_descriptor_submission() {
 }
 
 fn buffer(words: &[u32]) -> Resource {
+    buffer_with_flags(words, resource_flags::ALLOW_UNORDERED_ACCESS)
+}
+
+fn buffer_with_flags(words: &[u32], flags: u32) -> Resource {
     let desc = ResourceDesc {
         Dimension: dim::BUFFER,
         Width: std::mem::size_of_val(words) as u64,
@@ -137,7 +144,7 @@ fn buffer(words: &[u32]) -> Resource {
         MipLevels: 1,
         SampleCount: 1,
         Layout: 1,
-        Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+        Flags: flags,
         ..Default::default()
     };
     let hp = HeapProperties {
@@ -326,6 +333,20 @@ fn control(q: &Queue, indirect: bool) {
     assert!(q.take_submission_error().unwrap().contains("slot 3"));
     assert!(q.take_submission_error().is_none());
     q.wait_idle();
+    assert_eq!(read::<12>(&out), expected(11, 22));
+
+    // A valid structured input can still overlap the final raw output.
+    // Reject the operation even though both accesses use ordinary pointers.
+    put(&heap, 4, srv(&out, 8, 1));
+    rejected(q, &list, "incompatible overlapping buffer");
+    let remapped = buffer(&[0; 4]);
+    let slot = views::srv_entry(
+        Some(&remapped),
+        Some(&desc(&[0, 1, 0x1000, 0, 1, 0, 1, 8])),
+    )
+    .unwrap();
+    put(&heap, 4, slot);
+    rejected(q, &list, "unrepresented raw or structured component mapping");
     assert_eq!(read::<12>(&out), expected(11, 22));
 
     put(&heap, 4, slot_b);
@@ -588,6 +609,13 @@ fn dxbc(q: &Queue) {
         |fmt, first, n| views::uav_entry(Some(&out), Some(&desc(&[fmt, 1, first, 0, n]))).unwrap();
     put(&heap, 142, typed(3, 0, 64));
     rejected(q, &list, "numeric format");
+    let read_only = buffer_with_flags(&[GUARD; 264], 0);
+    for first in [0, 1] {
+        let denied =
+            views::uav_entry(Some(&read_only), Some(&desc(&[2, 1, first, 0, 63]))).unwrap();
+        put(&heap, 142, denied);
+        rejected(q, &list, "ALLOW_UNORDERED_ACCESS");
+    }
     for first in [0, 1] {
         if first != 0 {
             record(&mut list);

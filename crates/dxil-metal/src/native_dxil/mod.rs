@@ -3,6 +3,7 @@
 mod arrays;
 mod bindings;
 mod cfg;
+mod convergence;
 mod decode;
 mod emit;
 pub mod geometry;
@@ -25,6 +26,7 @@ mod unsigned64;
 mod verify;
 mod wave;
 
+pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
@@ -32,6 +34,11 @@ pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
+
+// Portable mesh groups validate the exact requested exports on cache hits.
+pub(crate) const OBJECT_ENTRY: &str = "port_object";
+pub(crate) const MESH_ENTRY: &str = "port_mesh";
+pub(crate) const FRAGMENT_ENTRY: &str = "port_fragment";
 
 /// Only an explicit capability decline is eligible for a compatibility producer.
 /// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
@@ -159,9 +166,9 @@ fn compile(
         dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
         dxbc::ProgramKind::Hull => (ShaderStage::Hull, tessellation::OBJECT_ENTRY),
         dxbc::ProgramKind::Domain => (ShaderStage::Domain, tessellation::DOMAIN_ENTRY),
-        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
-        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
-        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, FRAGMENT_ENTRY),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, MESH_ENTRY),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, OBJECT_ENTRY),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
     if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
@@ -236,6 +243,12 @@ fn compile(
     {
         return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
     }
+    let routed = (stage == ShaderStage::Fragment
+        && opts.geometry_tessellation_emulation
+        && function_name == geometry::ROUTED_FRAGMENT_ENTRY)
+        .then(|| geometry::route_fragment(&mut ir, opts))
+        .transpose()?;
+    let opts = routed.as_ref().unwrap_or(opts);
     let info = match (&ir.graphics, &ir.mesh) {
         (Some(graphics), None) => graphics.reflection(&ir, opts)?,
         (None, Some(mesh)) => mesh.reflection(opts)?,

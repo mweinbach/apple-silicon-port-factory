@@ -5,7 +5,7 @@ use crate::json_output::{JsonObj, JsonValue as J};
 use anyhow::{ensure, Result};
 use dxil_metal::{
     dxbc::{self, Container, ProgramKind},
-    pso_manifest::{PortablePsoManifest, PsoRecipe, RECORDS_FILE},
+    pso_manifest::{OpenGlRecipe, PortablePsoManifest, PsoRecipe, RECORDS_FILE},
     root_signature::flags,
     RootSignatureDesc,
 };
@@ -104,6 +104,13 @@ impl Recipes {
 fn stage_hashes(recipe: &PsoRecipe) -> J {
     use PsoRecipe::*;
     let stages = match *recipe {
+        OpenGl { ref state } => match state.as_ref() {
+            OpenGlRecipe::Compute { compute } => vec![("compute", Some(compute.source_hash))],
+            OpenGlRecipe::Graphics { vertex, fragment } => vec![
+                ("vertex", Some(vertex.source_hash)),
+                ("fragment", Some(fragment.source_hash)),
+            ],
+        },
         Raytracing { ref state } => {
             return J::Object(state.exports.iter().map(|(alias, export)| {
                 (alias.clone(), J::Str(hex(export.dxil_hash)))
@@ -134,6 +141,7 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
     let mut excluded = BTreeSet::new();
     let mut unknown = Vec::new();
     let global = match recipe {
+        PsoRecipe::OpenGl { .. } => None,
         PsoRecipe::Raytracing { state } => state.global_rs,
         PsoRecipe::Sm13 { .. } => None,
         _ => Some(recipe.root_sig_hash()),
@@ -160,6 +168,21 @@ fn original(manifest: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<J> {
             compute_evidence(&read(*cs_hash)?, &mut excluded, &mut unknown),
             JsonObj::new().bool("pin_tg", *pin_tg).bool("immut_opt", *immut_opt).build(),
         )
+    } else if let PsoRecipe::OpenGl { state } = recipe {
+        match state.as_ref() {
+            OpenGlRecipe::Compute { compute } => {
+                // Dispatch capture and the DXIL shortlist require a Direct3D root signature.
+                excluded.insert("opengl_compute".into());
+                (
+                    JsonObj::new().str("format", "glsl").str("entry_point", "main").build(),
+                    JsonObj::new().bool("optimize", compute.optimize).build(),
+                )
+            }
+            OpenGlRecipe::Graphics { .. } => {
+                excluded.insert("non_compute_pipeline".into());
+                (J::Null, J::Null)
+            }
+        }
     } else {
         excluded.insert("non_compute_pipeline".into());
         (J::Null, J::Null)

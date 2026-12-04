@@ -2,20 +2,40 @@
 //! resets only the current strip. A short strip consumes vertices but produces
 //! no primitives. The first emitted vertex of each window is always leading.
 use super::super::{
-    graphics::{Field, Semantic},
+    graphics::{varying, Field, Semantic},
     invalid, unsupported, Result,
 };
 use super::{codegen::lanes, State, PAYLOAD_BYTES};
 use crate::{StageInfo, VertexAttribute};
 use std::fmt::Write;
 
-pub(crate) const BEGIN: &str = r#"
+pub(super) fn routed(info: &StageInfo) -> bool {
+    matches!(info, StageInfo::Geometry {
+        rt_array_index_record_id: layer, viewport_array_index_record_id: viewport, ..
+    } if *layer >= 0 || *viewport >= 0)
+}
+
+pub(super) fn begin(s: &mut String, heaps: &str, info: &StageInfo) {
+    let bounds = if routed(info) {
+        ", uint2 pf_limits"
+    } else {
+        ""
+    };
+    writeln!(
+        s,
+        r#"
 template<typename Inputs>
-inline void pf_run_geometry(constant uint* root, Inputs pf_input, uint primitiveID,
-                            uint gsInstanceID, PFGeometryMesh output) {
-  PFStream pf_stream = {};
-  PFRegisters pf_out;
-"#;
+inline void pf_run_geometry(constant uint* root{heaps}, Inputs pf_input, uint primitiveID,
+                            uint gsInstanceID, PFGeometryMesh output{bounds}) {{
+  PFStream pf_stream = {{}};
+  PFRegisters pf_out;"#
+    )
+    .unwrap();
+    if routed(info) {
+        s.push_str("  pf_stream.limits = pf_limits;\n");
+    }
+}
+
 pub(crate) const FINISH: &str = "output.set_primitive_count(pf_stream.primitives); return;";
 pub(crate) const APPEND: &str = "pf_append(output, pf_stream, pf_out);\n";
 
@@ -37,6 +57,7 @@ pub(in crate::native_dxil) fn declare(
     }
     let mut vertex = String::new();
     let mut primitive = String::new();
+    let mut routing = String::new();
     let mut rt = -1;
     let mut viewport = -1;
     let mut outputs = vec![];
@@ -59,6 +80,29 @@ pub(in crate::native_dxil) fn declare(
         } else {
             dst.push_str(&f.declaration(false)?);
         }
+        if matches!(f.semantic, Semantic::Layer | Semantic::Viewport) {
+            // Rasterization uses the selected index, but the pixel shader
+            // sees the original leading value even when it was out of range.
+            let m = f.member();
+            writeln!(
+                vertex,
+                "  uint raw_{m} [[user({})]];",
+                varying(&f.name, f.index)?
+            )
+            .unwrap();
+            if f.semantic == Semantic::Layer {
+                writeln!(
+                    routing,
+                    "    if (prim.{m} >= stream.limits.x) prim.{m} = 0u;"
+                )
+                .unwrap();
+            } else {
+                // D3D has 16 viewport slots. An unbound slot is disabled.
+                // Drop this primitive without restarting the output strip.
+                writeln!(routing, "    if (prim.{m} >= 16u) prim.{m} = 0u;").unwrap();
+                writeln!(routing, "    if (prim.{m} >= stream.limits.y) return;").unwrap();
+            }
+        }
         outputs.push(VertexAttribute {
             name: format!("{}{}", f.name, f.index),
             attribute_index: f.register as u8,
@@ -74,8 +118,13 @@ pub(in crate::native_dxil) fn declare(
         writeln!(s, "struct PFGeometryPrimitive {{\n{primitive}}};").unwrap();
         ("PFGeometryPrimitive", "PFGeometryPrimitive history[3];")
     };
+    let limits = if routing.is_empty() {
+        ""
+    } else {
+        "uint2 limits;"
+    };
     writeln!(s, r#"using PFGeometryMesh = metal::mesh<PFGeometryVertex, {prim_ty}, {max}, {max_primitives}, topology::{topology}>;
-struct PFStream {{ uint vertices, strip, primitives; {history} }};
+struct PFStream {{ uint vertices, strip, primitives; {history} {limits} }};
 inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread const PFRegisters& regs) {{
     if (stream.vertices >= {max}u) return;
     uint index = stream.vertices++;
@@ -100,16 +149,23 @@ inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread con
             lanes(f.mask)
         )
         .unwrap();
+        if matches!(f.semantic, Semantic::Layer | Semantic::Viewport) {
+            writeln!(s, "    v.raw_{member} = {dst}.{member};").unwrap();
+        }
     }
     writeln!(
         s,
         r#"    output.set_vertex(index, v);
     if (++stream.strip < {width}u) return;
-    uint first = index + 1u - {width}u;
-    uint p = stream.primitives++;
-    output.set_index(p * {width}u, uchar(first));"#
+    uint first = index + 1u - {width}u;"#
     )
     .unwrap();
+    if !primitive.is_empty() {
+        s.push_str("    PFGeometryPrimitive prim = stream.history[first % 3u];\n");
+        s.push_str(&routing);
+    }
+    s.push_str("    uint p = stream.primitives++;\n");
+    writeln!(s, "    output.set_index(p * {width}u, uchar(first));").unwrap();
     if width == 2 {
         s.push_str("    output.set_index(p * 2u + 1u, uchar(index));\n");
     } else if width == 3 {
@@ -121,7 +177,7 @@ inline void pf_append(PFGeometryMesh output, thread PFStream& stream, thread con
         );
     }
     if !primitive.is_empty() {
-        s.push_str("    output.set_primitive(p, stream.history[first % 3u]);\n");
+        s.push_str("    output.set_primitive(p, prim);\n");
     }
     s.push_str("}\n");
     Ok(StageInfo::Geometry {

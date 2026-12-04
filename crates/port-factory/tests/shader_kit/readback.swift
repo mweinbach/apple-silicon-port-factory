@@ -1,6 +1,6 @@
 // Load the exported library in a separate process. The test passes its reported
 // function name, the requested buffer slot (or "-"), group dimensions, and
-// either one expected word or the DXIL or SPIR-V fixture to check.
+// either one expected word or the DXIL, SPIR-V or OpenGL fixture to check.
 import Foundation
 import Metal
 
@@ -20,6 +20,7 @@ if args[3] != "-" && args[6] != "guard" {
     encoder.setBuffer(buffer, offset: 0, index: Int(args[3])!)
 }
 var expected = [UInt32](repeating: 0, count: 64)
+var firstAllocation = 8
 if args[6] == "guard" {
     // guard.hlsl reads a key, then conditionally dereferences the input again.
     let input: [UInt32] = [0, 3, 4, 2, 0, 5, 1, 0]
@@ -47,10 +48,19 @@ if args[6] == "guard" {
         let x = input[i]
         expected[i] = (x / 8) ^ (x % 16) ^ UInt32(i * 4) ^ (salt + UInt32(args[7])!)
     }
+} else if args[6] == "opengl" {
+    // Advertise three writable words. Four lanes exchange values through
+    // threadgroup memory. The fourth write must be skipped.
+    var addend: UInt32 = 17
+    var bytes: UInt32 = 3 * 4
+    encoder.setBytes(&addend, length: 4, index: Int(args[7])!)
+    encoder.setBytes(&bytes, length: 4, index: Int(args[8])!)
+    firstAllocation = 9
+    for i in 0..<3 { expected[i] = addend + UInt32((3 - i) * 3) }
 } else {
     expected[Int(args[6])!] = UInt32(args[7])!
 }
-for i in stride(from: 8, to: args.count, by: 2) {
+for i in stride(from: firstAllocation, to: args.count, by: 2) {
     encoder.setThreadgroupMemoryLength(Int(args[i + 1])!, index: Int(args[i])!)
 }
 encoder.dispatchThreadgroups(

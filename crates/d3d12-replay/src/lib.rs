@@ -12,12 +12,14 @@
 //! * [`golden`]: GPU texture readback, PNG encode/decode, and pixel-hash verification.
 //! * [`synthetic`]: self-contained synthetic D3D12 trace generators.
 //! * [`dispatch`]: isolated direct compute replay and bitwise variant comparison.
+//! * [`measure`]: paired, correctness-checked GPU timings for a dispatch snapshot.
 
 #![cfg(target_os = "macos")]
 
 pub mod bench;
 pub mod dispatch;
 pub mod golden;
+pub mod measure;
 pub mod metal_backend;
 pub mod pod;
 pub mod replay;

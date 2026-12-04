@@ -2064,6 +2064,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "d3d12-replay"],
     },
     KnobSpec {
+        name: "PORT_D3D12_DISPATCH_TRIGGER",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Start counting matching direct dispatches when this regular file appears (macOS).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "d3d12-replay"],
+    },
+    KnobSpec {
         name: "PORT_D3D12_TRACE",
         aliases: &["AW2_D3D12_TRACE"],
         kind: KnobType::Path,
@@ -2278,6 +2287,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Override path to libdxilconv.dylib for FXC SM 4/5 -> DXIL conversion.",
         affects_aot_key: false,
         crates: &["dxil-metal", "port-factory", "port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_DXR_CHILD",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Internal child-test selector for DXR cache and compiler subprocess tests.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
     },
     KnobSpec {
         name: "PORT_EH_CHILD",
@@ -3690,7 +3708,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Build-only directory for Metal 4 pipeline descriptors and their input libraries.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_METAL_UTILITY_EXPORT",
@@ -4149,7 +4167,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Shader namespace required by a precompiled app launcher.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_RETINA",
@@ -4302,7 +4320,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 .metallib shader disk cache directory (0 disables).",
         affects_aot_key: false,
-        crates: &["d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_FALLBACK",
@@ -4329,7 +4347,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "msc",
         description: "Shader producer policy. When unset, a cache-only player can inherit its sealed namespace.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_FINGERPRINT",
@@ -4374,7 +4392,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback Tier-1 shader manifest directory/file.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_PSO_OPT_V2",
@@ -4411,6 +4429,24 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Skip invoking registered SetUnhandledExceptionFilter callbacks.",
         affects_aot_key: false,
         crates: &["win32-rt"],
+    },
+    KnobSpec {
+        name: "PORT_SM13_ANGLE_DIR",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional directory of compiled ANGLE Direct3D 9 blit headers for the SM1–3 guest tests.",
+        affects_aot_key: false,
+        crates: &["port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_SM13_SDL_SOURCE",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional SDL2 SDL_shaders_d3d.c input for the SM1–3 YUV guest test.",
+        affects_aot_key: false,
+        crates: &["port-loader"],
     },
     KnobSpec {
         name: "PORT_SM66_CS_STAGE_EXACT",

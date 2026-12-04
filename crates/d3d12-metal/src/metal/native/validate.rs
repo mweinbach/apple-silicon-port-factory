@@ -60,13 +60,14 @@ impl Check {
             .is_some_and(|stage| self.access.uses_atomic_buffer_words(stage, slot))
     }
 
-    fn mode(&self, words: bool) -> Result<Mode, String> {
+    fn buffer_mode(&self, words: bool, texture: u64) -> Result<Mode, String> {
         if self.access.atomic && !words {
             return Err("unproved device word access for buffer atomic".into());
         }
         Ok(match (self.access.class == Class::Uav, words) {
             (false, false) => Mode::Read,
             (false, true) => Mode::AtomicRead,
+            (true, false) if texture != 0 => Mode::TextureUav(texture, self.stage),
             (true, false) => Mode::Uav,
             (true, true) => Mode::AtomicUav,
         })
@@ -93,15 +94,13 @@ impl Check {
         if va == 0 || va % 4 != 0 {
             return Err(format!("null or misaligned root address {va:#x}"));
         }
-        let allocation_end = live.buffer_end(va, bytes.into(), keep)?;
-
+        let allocation_end = live.buffer_end(va, bytes.into(), Some(self.access.class), keep)?;
         let end = if self.access.class == Class::Cbv {
             va + u64::from(bytes)
         } else {
             allocation_end
         };
-        aliases.buffer(va, end, self.mode(self.words(None))?);
-
+        aliases.buffer(va, end, self.buffer_mode(self.words(None), 0)?);
         Ok(())
     }
 
@@ -139,9 +138,7 @@ impl Check {
                     return Err("CBV exceeds 64 KiB".into());
                 }
                 live.buffer(slot.gpu_va, slot.metadata, keep)?;
-
                 aliases.buffer(slot.gpu_va, slot.gpu_va + slot.metadata, Mode::Read);
-
                 return Ok(());
             }
             _ => {}
@@ -153,17 +150,9 @@ impl Check {
             (Kind::Structured { stride }, View::Structured(s)) if stride == *s => {
                 u64::from(slot.metadata as u32)
             }
-            (
-                Kind::TypedBuffer { component },
-                View::Typed {
-                    dxgi,
-                    bytes,
-                    allow_uav,
-                },
-            ) => {
+            (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes }) => {
                 if words
-                    && (!*allow_uav
-                        || !matches!((component, *dxgi), (5, 42) | (4, 43))
+                    && (!matches!((component, *dxgi), (5, 42) | (4, 43))
                         || *bytes != u64::from(slot.metadata as u32)
                         || slot.gpu_va % 4 != 0)
                 {
@@ -191,7 +180,9 @@ impl Check {
                 },
             ) if matches!(
                 (kind, *ty),
-                (Kind::Texture2d { .. }, Texture::Type2D)
+                (Kind::Texture1d { .. }, Texture::Type1D)
+                    | (Kind::Texture1dArray { .. }, Texture::Type1DArray)
+                    | (Kind::Texture2d { .. }, Texture::Type2D)
                     | (Kind::Texture2dArray { .. }, Texture::Type2DArray)
                     | (Kind::Texture3d { .. }, Texture::Type3D)
                     | (Kind::TextureCube { .. }, Texture::TypeCube)
@@ -227,23 +218,18 @@ impl Check {
             }
             _ => return Err(format!("incompatible live view {view:?}")),
         };
-        live.buffer(slot.gpu_va, bytes, keep)?;
-
-        let mode = if !words && a.class == Class::Uav && slot.texture_view_id != 0 {
-            Mode::TextureUav(slot.texture_view_id, self.stage)
-        } else {
-            self.mode(words)?
-        };
+        live.buffer_end(slot.gpu_va, bytes, Some(a.class), keep)?;
+        let mode = self.buffer_mode(words, slot.texture_view_id)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
-
         Ok(())
     }
 }
 
 fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
+    // A null AS is a defined miss.
     if va == 0 {
         return Ok(());
-    } // Null AS is a defined miss.
+    }
     let Some((true, instances, _)) = accel::entry_info(va) else {
         return Err(format!(
             "no live top-level acceleration structure at {va:#x}"
@@ -257,9 +243,7 @@ fn tlas(va: u64, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Res
     // and per-instance contributions resident on this timeline too.
     let bytes = accel::result_size(instances);
     live.buffer(va, bytes, keep)?;
-
     aliases.buffer(va, va + bytes, Mode::Read);
-
     Ok(())
 }
 

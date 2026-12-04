@@ -1,7 +1,7 @@
 //! SM1–3 never passes through a DXBC/MSC request or its fallback aliases.
 use super::{
-    build_disabled, decode_entry, run_cache_only, Backend, BackendKind, CacheConfig, ShaderCache,
-    ShaderPipeline, GLOBAL_PIPELINE,
+    decode_entry, run_cache_only, Backend, BackendKind, CacheConfig, ShaderCache, ShaderPipeline,
+    GLOBAL_PIPELINE,
 };
 use crate::{
     hash::hash128, native_sm13 as sm, precompiled, pso_manifest::read_regular_file_nofollow,
@@ -13,19 +13,11 @@ use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
 };
 
-fn read_only() -> bool {
-    #[cfg(feature = "metal")]
-    if crate::pso_cache::is_archive_only_mode() {
-        return true;
-    }
-    build_disabled()
-}
-
 impl ShaderPipeline {
     /// Query without initializing the global compiler, even inside a scoped
     /// verification on a development host.
     pub fn sm13_requires_cache() -> bool {
-        read_only() || Self::backend_if_initialized() == Some(BackendKind::CacheOnly)
+        Self::requires_precompiled()
     }
 
     /// Only resolve prebuilt stages. A scoped check before the global pipeline
@@ -63,7 +55,8 @@ impl ShaderPipeline {
         }
         let original = hash128(bytes);
         let key = sm::request_key(ns, original, expected, optimize);
-        let shader = if Self::sm13_requires_cache() || self.backend() == BackendKind::CacheOnly {
+        let read_only = Self::requires_precompiled() || self.backend() == BackendKind::CacheOnly;
+        let shader = if read_only {
             self.cache.lookup_exact(key, self.backend() == BackendKind::CacheOnly).map_err(|e| Error::Io(format!(
                 "SM1–3 cache-only {expected:?} {original:032x}, optimize={optimize}, key {key:032x} in {ns}: {e}. Record this stage and rebuild the shader bundle"
             )))?
@@ -81,7 +74,16 @@ impl ShaderPipeline {
             })?
         };
         shader.check_sm13_request(ns, bytes, expected, optimize, key)?;
-        if !Self::sm13_requires_cache() && self.backend() != BackendKind::CacheOnly {
+        if read_only && std::env::var_os("PORT_SHADER_TARGET").is_some() {
+            let requested = crate::native::native_target()?;
+            let target = shader.sm13_build()?.target;
+            if target != requested {
+                return Err(Error::Io(format!(
+                    "SM1–3 deployment {target:?} differs from requested {requested:?}"
+                )));
+            }
+        }
+        if !read_only {
             if let Some(writer) = self.manifest() {
                 if let Err(e) = writer.record_sm13(bytes, expected, optimize) {
                     log::warn!(target: "shaders", "SM1–3 shader manifest: {e}");
@@ -95,7 +97,7 @@ impl ShaderPipeline {
 impl ShaderCache {
     /// A strict read must never delete a corrupt file, repair it from another
     /// directory or let a writable cache override an activated package.
-    fn lookup_exact(&self, key: u128, player: bool) -> Result<Arc<CompiledShader>, Error> {
+    pub(super) fn lookup_exact(&self, key: u128, player: bool) -> Result<Arc<CompiledShader>, Error> {
         let ns = self.namespace();
         let active = precompiled::active();
         if active.is_some_and(|b| b.namespace != ns) {

@@ -374,10 +374,13 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     }
     let s = Obj::get(this);
     if flags & DXGI_PRESENT_TEST != 0 {
-        return S_OK;
+        return if s.device.is_removed() { DXGI_ERROR_DEVICE_REMOVED } else { S_OK };
     }
     // Flush all pending D3D11 immediate context commands onto the shared queue first.
     s.device.flush_immediate();
+    if s.device.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let fstats = s.device.take_frame_stats();
     let mut st = s.st.lock().unwrap();
     let present_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Present, sync as u64);
@@ -673,6 +676,9 @@ unsafe extern "win64" fn get_desc(this: PS, out: *mut SwapChainDesc) -> HRESULT 
 unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) -> HRESULT {
     let s = Obj::get(this);
     s.device.flush_immediate();
+    if s.device.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let mut st = s.st.lock().unwrap();
     if (flags ^ st.desc.flags) & IMMUTABLE_RESIZE_FLAGS != 0 {
         return d11_failed!(

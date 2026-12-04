@@ -1,16 +1,5 @@
 use super::*;
 
-// These independent CPU oracles exercise inputs that crash the reference
-// converter's linker on the test machine. Keep the original four-quad tests
-// above available on both compilers.
-fn native_ready() -> bool {
-    if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Msc {
-        eprintln!("skipping native-only mesh test on MSC");
-        return false;
-    }
-    ready()
-}
-
 const SCATTER: &[u8] = include_bytes!("../fixtures/mesh_scatter.as.dxil");
 const GATHER: &[u8] = include_bytes!("../fixtures/mesh_gather.ms.dxil");
 const SHADE: &[u8] = include_bytes!("../fixtures/mesh_shade.ps.dxil");
@@ -21,7 +10,10 @@ pub(super) fn child_grid_and_primitive_interpolation() {
         return;
     }
     check_tiles(SCATTER, [1, 1, 2]);
-    check_tiles(include_bytes!("../fixtures/mesh_private.as.dxil"), [8, 4, 1]);
+    check_tiles(
+        include_bytes!("../fixtures/mesh_private.as.dxil"),
+        [8, 4, 1],
+    );
 }
 
 fn check_tiles(amplification: &[u8], threads: [u32; 3]) {
@@ -156,7 +148,8 @@ pub(super) fn authored_primitive_ids_reach_the_pixel_stage() {
     }
     let m = signed(include_bytes!("../fixtures/mesh_id.ms.dxil"));
     let p = signed(include_bytes!("../fixtures/mesh_id.ps.dxil"));
-    let pipeline = MeshPipeline::new(root_signature(), &desc(None, &m, &p), "primitive IDs").unwrap();
+    let pipeline =
+        MeshPipeline::new(root_signature(), &desc(None, &m, &p), "primitive IDs").unwrap();
     check_producers(&pipeline);
     // The shared diagonal is the upper triangle's left edge. Each output
     // byte comes from the original 32-bit ID written by that primitive.

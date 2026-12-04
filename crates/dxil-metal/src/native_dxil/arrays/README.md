@@ -35,17 +35,33 @@ reads return zero and stores do nothing. A sampler needs a real state.
 
 Use `Translation.access`, also persisted as `NativeBindings::Dxil`. The
 internal handle map indexes these records. Several selections can share a
-declaration, and root reflection alone cannot enumerate accesses.
+declaration, and root reflection alone cannot enumerate accesses. The
+binding codec reads the original singleton records conservatively. Tag 3
+adds selections and tag 4 also carries comparison and gradient requirements.
+Tag 5 carries UAV counters and device coherence. Tag 6 includes those fields
+and an optional `root_index` on each access. Only stages with at least one
+such proof need tag 6. Older records keep their conservative intervals.
 
 * A constant selection names exactly one slot. For a dynamic selection,
   `register` and the binding index identify the first possible register and
-  slot. `count` covers a conservative interval. Unknown upper bounds extend
-  to the end of the live heap. Unsigned arithmetic narrows that interval only
-  when proved, including through masks and remainders. Possible wrap or a
-  cyclic dependency can widen it. Holes remain candidates.
+  slot. The importer retains the original declaration bound separately.
+  `count` covers the conservative interval for this selection. Masks and
+  remainders can prove a finite span even in an unbounded declaration.
+  Possible wrap or a cyclic dependency can widen it. Holes remain candidates.
 * `index_value` is a local SSA number for diagnostics. `nonuniform` retains
   the DXIL permission for lanes to differ. Even a wave-uniform selection can
   change across waves, iterations and dispatches.
+* `root_index` is independent of uniformity. The verifier can follow an
+  integer extract from a constant row of an inline CBV through logical right
+  shifts, masks and a final wrapping add or subtract. The CLI reports the byte
+  offset as `root_offset_bytes`. The result of
+  `((word >> shift) & mask).wrapping_add(add)` is the absolute DXIL register
+  or direct heap index. Only call `select_root_word(offset, word)` with the
+  initialized, immutable word from this command's visible global root.
+  It checks the original interval and rebases the table slot exactly once.
+  Keep the full stage for alias decisions. The shader still executes its own
+  index expression. GPU addresses, table CBVs, mutable words and local ray
+  records cannot supply this proof.
 * `flags` preserves the original range or root descriptor flags, expanding
   [version 1.0 defaults](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
   Apply class-specific defaults to omitted data flags in later versions.
@@ -54,11 +70,23 @@ declaration, and root reflection alone cannot enumerate accesses.
   permitted updates, with lifetime and ordering through GPU completion.
 * At the final table pointer, pass the **remaining** slot count to
   `ResourceAccess::descriptor_range`. For a direct heap pass the heap length.
-  Check every candidate using `check_descriptor` plus actual heap identity,
+  It rejects `count == None` and any finite interval that does not fit in
+  full. Scanning every live slot cannot prove that a shader index read from
+  mutable GPU data stays inside that heap. The `descriptor_bounds.hlsl`
+  fixture exercises an unrestricted word, a large masked interval and a
+  two-slot interval ending at the highest register. A standalone test can
+  supply independently checked inputs. Ordinary submission has no such proof.
+* For each admitted interval, establish the actual heap identity,
   view dimensions, numeric format, stride, size, sampling and device
-  capabilities. Root addresses have no slot and require separate checks.
+  capabilities in addition to checking the slot encoding with `check_descriptor`.
+  Root addresses have no slot and require separate checks.
   A stale or mixed heap whose possible views cannot all be established must
   block use of the native result. Never infer an index from a prior frame.
+* A `comparison` sampler requires a live comparison filter and matching
+  predicate. Its texture requires an identity-mapped Depth32Float view.
+  Check those properties for every candidate, including table and direct
+  samplers in the same heap. Explicit gradients set `zero_bias` on their
+  sampler. Its final slot must contain zero bias.
 * Union read, write, atomic, sampling and texel access across overlapping
   selections and actual resource aliases. Retain residency and barriers.
   For ordinary UAV textures and hardware typed buffer views, `needs_texture_read_write(&stage_access)`
@@ -71,10 +99,11 @@ declaration, and root reflection alone cannot enumerate accesses.
   to cross-class or incompatible views.
 
 Array selection inherits the supported operations for the selected kind.
-The importer declines split declarations, arrays of inline arguments or
-static samplers, opaque handle phi/select, unsupported annotation flags and
-direct acceleration structures. Select the integer index before creating a
-handle when authoring a shader. Nonuniform fragment sampling that needs
+Scene handles require separate ray-query support and live acceleration
+structure checks. The importer declines split declarations, arrays of inline
+arguments or static samplers, opaque handle phi/select and unsupported
+annotation flags. Select the integer index before creating a handle when
+authoring a shader. Nonuniform fragment sampling that needs
 implicit derivatives is declined because the null test can split a quad.
 Translation and library creation alone give no dispatch admission.
 
@@ -85,8 +114,10 @@ and serial tests. The fixture HLSL headers give the DXC commands. The GPU
 comparison also needs the compatibility converter. It compares full buffers
 and textures against CPU values, including untouched guards. The native runs
 add null and short views and both runs change volatile slots after encoding.
-The cache-only dispatch loads the persisted metallib and its descriptor records
-from a new pipeline and checks the same CPU results with zero player compiles.
+The cache-only test uses fresh pipelines to load the persisted libraries
+and descriptor records for color and depth sampling. It checks the same
+CPU results and requires zero shader compiles during playback. The depth
+case changes a mip view and both table and heap samplers before submission.
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1

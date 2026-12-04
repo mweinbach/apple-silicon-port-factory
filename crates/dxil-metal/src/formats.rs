@@ -226,7 +226,7 @@ pub const SHADER_FORMAT_CATALOG: &[ShaderFormatSpec] = &[
         magic_signature: "UTF-8 text ('#version 450', 'layout(set =', 'layout(binding =', 'gl_Position')",
         header_layout: "UTF-8 GLSL source file",
         inner_chunks_or_sections: "#version directive, layout(set, binding) uniforms/buffers, void main()",
-        native_metal_pipeline: "Vulkan-style GLSL vertex, fragment or compute -> Naga -> MSL and direct bindings -> Metal tools",
+        native_metal_pipeline: "Vulkan-style GLSL (default) or desktop GL stage (--compiler opengl) -> Naga -> MSL and explicit bindings -> Metal tools",
         status: "naga_subset",
     },
     ShaderFormatSpec {
@@ -469,6 +469,11 @@ impl ShaderInspection {
             let _ = writeln!(out, "  Recorded Producer      : {}", c.producer.as_str());
             let _ = writeln!(
                 out,
+                "  Recorded Entry         : {} ({:?})",
+                c.reflection.function_name, c.reflection.stage
+            );
+            let _ = writeln!(
+                out,
                 "  Library                : {} bytes (hash {:032x})",
                 c.metallib_len, c.metallib_hash
             );
@@ -690,16 +695,16 @@ pub fn inspect_shader_bytes(
         }
         ShaderFormatId::MetalMetallib => {
             shader_model_or_version = "Apple Compiled Metal Library (MTLB)".to_string();
-            for e in artifact::metal_entries(bytes)? {
-                let stage = e.description();
-                entry_points.push((e.name, stage));
-            }
+            let exports = artifact::metal_entries(bytes)?;
+            entry_points.extend(exports.into_iter().map(artifact::MetalEntry::into_summary));
         }
         ShaderFormatId::TranslatorAw2sCache => {
-            let info = CachedShaderInfo::inspect(bytes)?;
+            let (info, exports) = CachedShaderInfo::inspect(bytes)?;
             shader_model_or_version = format!("Translator Cached Metal Shader (v{})", info.version);
             let r = &info.reflection;
-            entry_points.push((r.function_name.clone(), format!("{:?}", r.stage)));
+            // A linked library can expose more functions and different Metal
+            // function types than the one recorded Direct3D stage.
+            entry_points.extend(exports.into_iter().map(artifact::MetalEntry::into_summary));
             resource_count = r.resources.len();
             resource_count_known = !matches!(
                 info.producer,

@@ -370,6 +370,31 @@ fn linked_stage_identity_survives_an_icb_recipe_and_never_enters_compute_ranking
 }
 
 #[test]
+fn gl_compute_keeps_source_identity_outside_the_direct3d_capture_list() {
+    use dxil_metal::pso_manifest::{OpenGlRecipe, OpenGlStage};
+    let f = Fixture::new();
+    let source_hash = blob(f.dir.path(), b"#version 430\nlayout(local_size_x=1) in; void main() {}");
+    let payload = encode_recipe(&PsoRecipe::OpenGl {
+        state: Box::new(OpenGlRecipe::Compute {
+            compute: OpenGlStage { source_hash, optimize: true },
+        }),
+    });
+    fs::write(f.dir.path().join(RECORDS_FILE), encode_framed_payload(&payload)).unwrap();
+    let k = format!(r#"{{"pso_kind":"opengl","portable_recipe_key":"{:032x}"}}"#, hash128(&payload));
+    let gp = format!(r#"{{"top_shaders":[{}]}}"#, group(&c(1, &k, 1), 1, 1., 1.));
+    let j = f.report(&gp, "", None);
+    check(&j, "rows.0.match_status", r#""matched""#);
+    let original = at(&j, "rows.0.original");
+    assert_eq!(at(original, "stage_hashes.compute").as_str().unwrap(), format!("{source_hash:032x}"));
+    check(original, "compute.format", r#""glsl""#);
+    check(original, "compute_options.optimize", "true");
+    check(original, "root_signature_hash", "null");
+    check(original, "unsupported_features", r#"["opengl_compute"]"#);
+    check(&j, "capture_row_ids", "[]");
+    check(&j, "pilot_row_ids", "[]");
+}
+
+#[test]
 fn unknown_metadata_remains_unknown_and_legacy_has_a_reason() {
     let f = Fixture::new();
     let legacy = dxbc::build_container(&[(dxbc::FOURCC_SHEX, &0x0005_0050u32.to_le_bytes())]);

@@ -16,6 +16,7 @@ fn rewrite(heap: &Buffer, slots: &[Slot]) {
 }
 
 mod capture;
+mod sampling;
 
 fn check_slots(r: &ResourceAccess, slots: &[Slot]) {
     for i in r.descriptor_range(slots.len() as u32).unwrap() {
@@ -241,15 +242,23 @@ fn dispatch_direct(g: &Gpu, access: &[ResourceAccess], kernels: impl IntoIterato
     }
 }
 
+fn cached_access(shader: &crate::CompiledShader) -> &[ResourceAccess] {
+    let Some(crate::native::NativeBindings::Dxil(access)) = &shader.native_bindings else {
+        panic!("missing cached descriptor requirements");
+    };
+    access
+}
+
 #[test]
 #[ignore = "requires a physical Metal 4 device and Xcode Metal tools"]
 fn dispatch_descriptor_cache_only() {
     let g = Gpu::new();
     replay_cache(&[(DIRECT, direct_root())], |shader| {
-        let Some(crate::native::NativeBindings::Dxil(access)) = &shader.native_bindings else {
-            panic!("missing cached descriptor requirements");
-        };
-        dispatch_direct(&g, access, [g.metallib(shader)]);
+        dispatch_direct(&g, cached_access(shader), [g.metallib(shader)]);
+    });
+    let rs = depth_root();
+    replay_cache(&[(DEPTH_HEAP, rs.clone())], |shader| {
+        sampling::dispatch_depth(&g, &rs, cached_access(shader), [g.metallib(shader)]);
     });
 }
 
@@ -382,6 +391,7 @@ fn dispatch_descriptor_selections() {
     tables(&g, false);
     direct(&g, false);
     interlocked(&g, false);
+    sampling::depth(&g, false);
     alias(&g, false);
 }
 
@@ -392,6 +402,7 @@ fn compare_descriptor_selections() {
     tables(&g, true);
     direct(&g, true);
     interlocked(&g, true);
+    sampling::depth(&g, true);
     alias(&g, true);
 }
 

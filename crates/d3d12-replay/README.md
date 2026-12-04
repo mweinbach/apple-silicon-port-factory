@@ -15,7 +15,7 @@ Only load trusted files and candidate libraries.
 
 ```sh
 export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
-unset PORT_D3D12_DISPATCH_RECIPE PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
+unset PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_TRIGGER PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 mkdir -p "$CARGO_TARGET_DIR/dispatch"
 file="$CARGO_TARGET_DIR/dispatch/one.pfd"
 
@@ -34,6 +34,12 @@ environment works with a built runner. Set these options **before startup**.
 | `PORT_D3D12_DISPATCH_CAPTURE` | New output path. Unset or empty disables all recording. |
 | `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
 | `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
+| `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
+
+To skip loading screens, set the trigger to an unused absolute path before launch.
+Create the file with `touch` when the scene is ready. The recorder remembers resources
+and descriptor copies from startup. It leaves the trigger in place and keeps counting
+if you remove it. Use a fresh trigger for each run.
 
 The index counts nonempty direct calls to the runtime's
 `CommandList::dispatch` on either direct or compute lists. It follows encoding
@@ -147,8 +153,10 @@ fn check(file: &std::path::Path, library: Vec<u8>, entry: &str) -> Result<(), St
   and root signature. Preserve `NativeBindings::Dxil` through this call.
   The check covers every possible slot of bounded selections, including
   nonuniform indices. It requires coverage of all captured declarations.
-  It rejects direct heaps, unknown extents, typed atomics, comparison and
-  reduction samplers, and unsupported numeric classes. Root buffers still
+  Integer typed buffer atomics require an exact R32_UINT or R32_SINT UAV
+  and compatible access through every alias. It rejects direct heaps,
+  unknown extents, texture atomics, reduction samplers and unsupported
+  numeric classes. Root buffers still
   depend on the original shader respecting its allocation bounds.
 * For a compatible converted stage, `Kernel::from_compiled(&shader, s.kernel.tbuf_masks)`
   carries reflection and the runtime's zero defaults for ordinary constants.
@@ -188,10 +196,24 @@ the original D3D view description, with unused union fields cleared. This
 preserves facts such as structured stride that Metal entry bytes can lose.
 Native execution requires an unambiguous description for each SRV and UAV.
 Older records without these fields still support exact reference replay.
-The original descriptor and root bytes are checked against
-GPU copies on both sides of the dispatch. A late descriptor update, a
-released resource, an unknown address, or ambiguous ownership invalidates
-the capture.
+
+The D3D12 bridge records each CPU descriptor write and follows simple,
+inline and scatter/gather copies, including copies from CPU-only heaps.
+For example, a raw view and a four-byte structured view can produce the
+same 24 bytes. The recorder keeps the description that actually reached
+the slot. It verifies the allocation identity, checks the description
+again at submission and compares the original descriptor and root bytes
+with GPU copies on both sides of the dispatch. A changed slot, released
+resource, unknown address or ambiguous ownership invalidates the capture.
+
+Other Rust bridges writing heaps directly can mirror writes with
+[`d3d12_metal::metal::dispatch_snapshot::slots`](../d3d12-metal/src/metal/dispatch_snapshot/capture/slots.rs).
+Use `cbv`, `view` and `sampler` with CPU handles, and `copy(dst, src, count)`
+with a count in entries. These calls only record metadata. Without these
+hooks, direct writers must keep the original descriptions stable. The
+recorder can recover a view from its allocation and bytes only when its
+description is unique. An ambiguous SRV or UAV can still replay the actual
+Metal entry in reference mode, but checked native replay declines it.
 
 Buffers contain their full logical byte range. Multiple views and interior
 pointers into the same allocation share one ID. Separate UAV counter
@@ -204,8 +226,8 @@ Uncompressed 3D textures contain successive Z planes within each mip.
 Rows contain logical texels or compressed blocks without staging padding.
 The contract preserves the actual Metal view format, ranges, swizzle,
 descriptor metadata, and dynamic or static sampler state. If Metal interns
-samplers, the recorder accepts an actual source description only when the
-bias and all active fields agree. A volume UAV uses
+samplers and no CPU write was recorded, all matching descriptions must
+agree on bias and active fields. A volume UAV uses
 the runtime's whole-mip Metal view. Replay cannot recover a narrower guest
 W range from that view. The native submission checks reject partial W ranges.
 
@@ -246,12 +268,12 @@ Xcode Metal tools. Use fresh output paths on each invocation.
 
 ```sh
 export MTL_DEBUG_LAYER=1
-unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX
+unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX PORT_D3D12_DISPATCH_TRIGGER
 unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"
 export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
-for case in table static views views-offset arrays volume; do
+for case in table static views views-offset arrays volume words; do
   f="$CARGO_TARGET_DIR/dispatch/$case.pfd"
   cargo run -p d3d12-replay --example capture_dispatch --target aarch64-apple-darwin -- "$f" "$case" || exit 1
   "$replay" --dispatch "$f" --linear-msc || exit 1
@@ -276,7 +298,8 @@ xcrun -sdk macosx metallib "$out/samplers.air" -o "$out/samplers.metallib"
 "$replay" --dispatch "$out/table.pfd" --metallib "$out/samplers.metallib" --entry static_order
 ```
 
-`views` covers an interior raw and typed SRV, root constants, a private mip
+`views` distinguishes a raw SRV from a byte-identical structured SRV.
+It covers an interior typed SRV, root constants, a private mip
 UAV, placed output and counter buffers, and bytes outside the write region.
 `views-offset` starts the typed SRV at element 1 and checks the actual byte
 offset and seven-element extent. The test also runs the same CPU check with
@@ -288,7 +311,10 @@ Reproducing a Metal result preserves any such differences.
 root and table CBVs, and RGB32 typed reads on a compute queue. A separate
 negative case changes just the final element of the volatile array before
 submission. The runtime must see the update and the recorder must reject
-the stale mapping. `volume` reads a swizzled BC1 mip smaller than a block,
+the stale mapping. Another case replaces an explicit one-mip SRV with an
+all-remaining-mips SRV between recording and submission. Even though their
+Metal bytes and output agree, capture rejects the changed description.
+`volume` reads a swizzled BC1 mip smaller than a block,
 samples cube and cube-array views of twelve faces, and updates the middle
 mip of a 3D UAV. The checks include untouched mips and every Z plane.
 The native tests cover both sampler cases, indexed arrays and the volume.
@@ -296,6 +322,12 @@ Changing only the D3D plane of the last indexed SRV leaves its Metal entry
 unchanged. The checked queue must reject that submission. The view fixtures
 with UAV counters work as reference and linear controls. Native replay
 currently rejects counter UAVs.
+
+`words` performs a signed minimum and unsigned addition through two
+interior typed UAVs. Every lane owns its element. The test checks the
+complete buffers after both passes against CPU values, including untouched
+prefixes and suffixes. Changing just the unsigned view to a consistent
+signed view must fail native submission.
 
 The small HLSL sources next to the DXIL fixtures include DXC rebuild commands.
 The harness signs those containers in memory before creating pipelines.

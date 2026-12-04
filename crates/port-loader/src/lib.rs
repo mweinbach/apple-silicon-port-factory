@@ -1704,10 +1704,26 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     if !embedded_host {
         dxil_metal::precompiled::activate_for_executable(&std::env::current_exe()?)
             .map_err(|e| anyhow::anyhow!("precompiled shader bundle: {e}"))?;
+        if (args.prewarm_shaders || args.verify_pso_cache)
+            && dxil_metal::precompiled::active().is_none()
+        {
+            if let Some(root) = std::env::var_os("PORT_PRECOMPILED_REPLAY_ROOT") {
+                let cache =
+                    std::env::var_os("PORT_PRECOMPILED_REPLAY_CACHE").map(std::path::PathBuf::from);
+                dxil_metal::precompiled::activate_for_replay(
+                    std::path::Path::new(&root),
+                    cache.as_deref(),
+                )
+                .map_err(|e| anyhow::anyhow!("precompiled shader replay: {e}"))?;
+            }
+        }
         if dxil_metal::precompiled::active().is_some() && !args.pso_manifest_dirs.is_empty() {
             bail!("a precompiled app uses its bundled pipeline manifest");
         }
     }
+    #[cfg(target_os = "ios")]
+    dxil_metal::precompiled::activate_for_ios_executable(&std::env::current_exe()?)
+        .map_err(|e| anyhow::anyhow!("precompiled iOS shaders: {e}"))?;
     let is_bringup_run = !embedded_host && target::bundled_game_dir().is_none();
     let fail_on_unimpl = resolve_fail_on_unimpl_op(
         args.fail_on_unimpl_op,
@@ -1717,6 +1733,10 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     x86_runtime::emu::set_fail_on_unimpl_op(fail_on_unimpl);
 
     if args.prewarm_shaders || args.verify_pso_cache {
+        // This path returns before the gameplay logger is installed. Preserve
+        // stage, key and unsupported-feature diagnostics on stderr for builders.
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
+            .try_init();
         #[cfg(feature = "cli")]
         let utility_pipelines = shader_prewarm::prepare_bundled_utilities(!args.prewarm_shaders)?;
         let explicit_dirs = (!args.pso_manifest_dirs.is_empty())
@@ -1755,8 +1775,28 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             #[cfg(feature = "cli")]
             {
                 use port_factory::json_output::{JsonEnvelope, JsonObj};
+                // Report the pipeline actually used, including the exact namespace
+                // that a fresh, tool-free cache-only verifier must reopen.
+                let (namespace, compiler, backend) = if rep.device_identity.is_empty() {
+                    ("", "", "")
+                } else {
+                    let pipe = dxil_metal::ShaderPipeline::global()?;
+                    let backend = match pipe.backend() {
+                        dxil_metal::BackendKind::InProcess => "inprocess",
+                        dxil_metal::BackendKind::Helper => "helper",
+                        dxil_metal::BackendKind::CacheOnly => "cache-only",
+                    };
+                    (
+                        pipe.converter_fingerprint(),
+                        pipe.policy().as_str(),
+                        backend,
+                    )
+                };
                 let mut obj = JsonObj::new()
                     .str("device_identity", rep.device_identity.clone())
+                    .str("shader_namespace", namespace)
+                    .str("shader_compiler", compiler)
+                    .str("shader_backend", backend)
                     .bool("was_cold_device", rep.was_cold_device)
                     .usize("manifests_processed", rep.manifests_processed)
                     .usize("tier1_compiled", rep.tier1_compiled)

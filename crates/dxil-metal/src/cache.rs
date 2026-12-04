@@ -19,7 +19,8 @@ use crate::Error;
 
 mod groups;
 mod sm13;
-mod provenance;
+mod opengl;
+pub(crate) mod provenance;
 pub use groups::{ray_dispatch_key, graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
@@ -146,6 +147,16 @@ pub(crate) fn build_disabled() -> bool {
         || is_cache_only_mode()
         || BackendKind::from_env() == Some(BackendKind::CacheOnly)
         || crate::precompiled::active().is_some()
+}
+
+/// Check policy before discovering tools or compiling auxiliary Metal source.
+/// Observing a resolved cache-only backend must not initialize a converter.
+pub fn source_compilation_disabled() -> bool {
+    #[cfg(feature = "metal")]
+    if crate::pso_cache::is_archive_only_mode() {
+        return true;
+    }
+    build_disabled() || ShaderPipeline::backend_if_initialized() == Some(BackendKind::CacheOnly)
 }
 
 /// Memory + disk cache keyed by a 128-bit content key.
@@ -841,13 +852,23 @@ pub struct ShaderPipeline {
 }
 
 impl ShaderPipeline {
+    /// Check player policy without initializing a compiler or probing its tools.
+    /// Includes thread-local library and device-archive verification scopes.
+    pub fn requires_precompiled() -> bool {
+        #[cfg(feature = "metal")]
+        if crate::pso_cache::is_archive_only_mode() {
+            return true;
+        }
+        build_disabled() || Self::backend_if_initialized() == Some(BackendKind::CacheOnly)
+    }
+
     /// Open the in-process native compiler for PORT_SHADER_TARGET and an
     /// isolated output root. Do not consult user or app caches, discover a
     /// helper, or record new requests while replaying a portable capture.
     /// Exporters should read back every required entry before publication,
     /// since normal cache writes are best effort.
     pub fn for_native_export(root: &Path) -> Result<Self, Error> {
-        if Self::sm13_requires_cache() {
+        if Self::requires_precompiled() {
             return Err(Error::Load("native export requires an enabled build host".into()));
         }
         let policy = CompilerPolicy::Native;

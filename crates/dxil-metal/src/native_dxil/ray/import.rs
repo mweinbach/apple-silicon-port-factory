@@ -19,6 +19,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod indices;
 mod intrinsic;
 type Position = (usize, usize);
 
@@ -54,10 +55,10 @@ fn entry(
 ) -> Result<(Id, u64, u64)> {
     let ir = &reader.ir;
     md.profile(ir, profile)?;
-    // These versions can require payload access qualifiers. Copying every
-    // dword back would be wrong for a write that must remain stage-private.
-    if profile.minor >= 7 {
-        return Err(unsupported("ray library SM 6.7+ payload access qualifiers"));
+    // PAQs can be enabled as early as SM 6.6. Copying every dword back
+    // would be wrong for a write that must remain stage-private.
+    if md.contains("dx.dxrPayloadAnnotations") {
+        return Err(unsupported("ray payload access qualifiers"));
     }
     if f.features & !0x10080c != 0 {
         return Err(unsupported(format!(
@@ -167,11 +168,13 @@ struct Bindings {
 
 fn resources(
     md: &Metadata<'_>,
-    ir: &mut Shader,
+    reader: &mut Import,
     root: u64,
     global: Option<&RootSignature>,
     local: Option<&RootSignature>,
 ) -> Result<Bindings> {
+    let ir = &mut reader.ir;
+    let elements = indices::Elements::collect(ir);
     let mut plan = Plan::new(&[], None, 0)?;
     for rs in [global, local].into_iter().flatten() {
         for p in &rs.desc().parameters {
@@ -187,7 +190,7 @@ fn resources(
         .iter()
         .flat_map(|b| &b.code)
         .filter(|i| matches!(i.op, Op::Memory(Access::Load)))
-        .map(|i| i.args[0])
+        .map(|i| elements.declaration(i.args[0]))
         .collect();
     if root != 0 {
         if md.named("dx.resources")? != root {
@@ -198,7 +201,7 @@ fn resources(
             return Err(invalid("expected four library resource classes"));
         }
         let mut ids = BTreeSet::new();
-        let mut slots = BTreeSet::new();
+        let mut slots = BTreeMap::new();
         for (n, &list) in lists.iter().enumerate() {
             if list == 0 {
                 continue;
@@ -225,11 +228,10 @@ fn resources(
                 if r.register == u32::MAX || r.space == u32::MAX {
                     return Err(unsupported("unassigned library resource binding"));
                 }
-                if r.upper != Some(r.register) {
-                    return Err(unsupported("indexed library resource declaration"));
-                }
                 if !ids.insert((n, r.id))
-                    || !slots.insert((n, r.space, r.register))
+                    || slots
+                        .insert((n, r.space, r.register), r.upper.unwrap_or(u32::MAX))
+                        .is_some()
                     || symbols.insert(symbol, ir.resources.len()).is_some()
                 {
                     return Err(invalid("duplicate library resource declaration"));
@@ -244,7 +246,7 @@ fn resources(
                         );
                     }
                 }
-                let [(scope, (binding, flags, Some(1)))] = found[..] else {
+                let [(scope, (binding, flags, count))] = found[..] else {
                     return Err(invalid(format!(
                         "{} global/local bindings for {class:?} register {} space {}",
                         found.len(),
@@ -269,11 +271,19 @@ fn resources(
                     ));
                 }
                 plan.access
-                    .push(ResourceAccess::declared(&r, binding, flags, Some(1)));
+                    .push(ResourceAccess::declared(&r, binding, flags, count));
                 ir.resources.push(r);
             }
         }
+        let mut previous = None;
+        for ((class, space, register), upper) in slots {
+            if previous.is_some_and(|(c, s, end)| class == c && space == s && register <= end) {
+                return Err(invalid("overlapping library descriptor ranges"));
+            }
+            previous = Some((class, space, upper));
+        }
     }
+    elements.lower(reader, &symbols)?;
     Ok(Bindings {
         plan,
         local: scopes,
@@ -317,7 +327,11 @@ fn check_storage(
             }
             _ => continue,
         };
-        let base = plan.memory.origins[&ptr];
+        let base = *plan
+            .memory
+            .origins
+            .get(&ptr)
+            .ok_or_else(|| invalid("ray memory access without allocation").at(i.loc))?;
         if write && (params.get(1) == Some(&base) || ir.globals.contains_key(&base)) {
             return Err(
                 invalid("writable ray argument or store aliases read-only storage").at(i.loc),
@@ -387,12 +401,18 @@ pub(super) fn read(
     reader.ir.disable_optimizations = flags & 1 != 0;
     reader.body(body)?;
     super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
+    // The library-wide tier flag can come from a different export (or from
+    // ordinary DXR 1.1). Check its query requirements only on query users.
+    if super::super::ray_query::uses_queries(&reader.ir) {
+        super::super::ray_query::check_profile(&reader.ir, profile, container, flags)?;
+    }
     arrays::check_profile(&reader.ir, profile, container, flags)?;
     let Bindings {
         plan,
-        local,
+        local: scopes,
         symbols,
-    } = resources(&md, &mut reader.ir, root, global, local)?;
+    } = resources(&md, &mut reader, root, global, local)?;
+    let mut local = vec![];
     let mut ir = std::mem::take(&mut reader.ir);
     let declared = plan.access;
     let mut bounds = BTreeMap::new();
@@ -422,17 +442,32 @@ pub(super) fn read(
         }
         let mut plan = Plan::new(&[], None, 0)?;
         plan.access.clone_from(&declared);
+        local.clone_from(&scopes);
         let mut loaded = BTreeMap::new();
         ops.clear();
         report_sizes.clear();
         let plan = verify::check_with(ir, plan, global, &inputs, |i, plan| {
             let op = match i.op {
-                Op::Memory(Access::Load)
-                    if matches!(ir.value(i.args[0])?.data, Data::External(_)) =>
-                {
-                    let index = symbols
+                Op::Memory(Access::DescriptorLoad) => {
+                    let &declaration = symbols
                         .get(&i.args[0])
                         .ok_or_else(|| invalid("resource load without metadata"))?;
+                    let index = match &i.args[..] {
+                        [_] => declaration,
+                        [_, register] if ir.ty(*register)? == UINT => {
+                            let n = plan.selections.library_index(
+                                ir,
+                                &mut plan.access,
+                                declaration,
+                                *register,
+                            )?;
+                            if n == local.len() {
+                                local.push(scopes[declaration]);
+                            }
+                            n
+                        }
+                        _ => return Err(invalid("library descriptor index type")),
+                    };
                     let id = i.result.ok_or_else(|| invalid("void resource load"))?;
                     if ir.ty(id)?
                         != (if profile.minor >= 6 {
@@ -443,7 +478,7 @@ pub(super) fn read(
                     {
                         return Err(invalid("expected opaque resource object"));
                     }
-                    loaded.insert(id, *index);
+                    loaded.insert(id, index);
                     RayOp::Handle
                 }
                 Op::Memory(Access::Load) => {
@@ -470,9 +505,13 @@ pub(super) fn read(
                         return Err(invalid("defined intrinsic"));
                     }
                     if super::super::math::signature(opcode).is_some()
-                        || matches!(opcode, 59 | 62 | 66..=69 | 72 | 78 | 79 | 139 | 140 | 216)
+                        || super::super::ray_query::is_opcode(opcode)
+                        || matches!(
+                            opcode,
+                            59 | 62 | 63 | 65..=69 | 72 | 78 | 79 | 139 | 140 | 216
+                        )
                     {
-                        if opcode == 62 && i.args.len() >= 2 {
+                        if matches!(opcode, 62 | 63 | 65) && i.args.len() >= 2 {
                             if let (Some(&tex), Some(&sampler)) =
                                 (plan.handles.get(&i.args[0]), plan.handles.get(&i.args[1]))
                             {
@@ -508,6 +547,9 @@ pub(super) fn read(
             ops.insert((i.loc.block, i.loc.instruction), op);
             Ok(true)
         })?;
+        if plan.access.len() != local.len() {
+            return Err(invalid("unresolved global or local ray binding scope"));
+        }
         bounds = check_storage(ir, &plan, &params, &ops)?;
         Ok(plan)
     };

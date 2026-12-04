@@ -183,6 +183,11 @@ impl Sm13Recipe {
         };
         let vs = load(self.vs, ShaderStage::Vertex)?;
         let ps = load(self.ps, ShaderStage::Fragment)?;
+        if vs.sm13_build().map_err(|e| e.to_string())?.profile_key()
+            != ps.sm13_build().map_err(|e| e.to_string())?.profile_key()
+        {
+            return Err("SM1–3 stages have different compiler or deployment profiles".into());
+        }
         self.validate(
             vs.sm13().map_err(|e| e.to_string())?,
             ps.sm13().map_err(|e| e.to_string())?,

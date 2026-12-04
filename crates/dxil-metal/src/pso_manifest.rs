@@ -9,8 +9,8 @@
 //! Directory layout:
 //! - `records.p2m`: append-only framed records (`u32 len | payload | u64 xxh64(payload)`).
 //!   A torn or corrupt tail is ignored cleanly on load.
-//! - `blobs/<xx>/<hash128>.bin`: content-addressed shader bytecode and canonical
-//!   RTS0 root-signature blobs, keyed by `dxil_metal::hash::hash128`.
+//! - `blobs/<xx>/<hash128>.bin`: content-addressed original shader inputs and any
+//!   root-signature blobs, keyed by `dxil_metal::hash::hash128`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::compiler::InputElement;
 use crate::hash::{hash128, xxh64, KeyHasher};
 
+mod opengl;
+pub use opengl::{OpenGlRecipe, OpenGlStage};
 pub mod ray;
 pub use ray::RayStateRecipe;
 pub mod sm13;
@@ -36,6 +38,7 @@ pub const KIND_GEOMETRY: u8 = 6;
 pub const KIND_TESSELLATION: u8 = 7;
 pub const KIND_RAYTRACING: u8 = 8;
 pub const KIND_SM13: u8 = 9;
+pub const KIND_OPENGL: u8 = 10;
 
 /// Portable mirror of `D3D12_RENDER_TARGET_BLEND_DESC`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -60,11 +63,14 @@ pub struct PortableBlendDesc {
     pub render_target: [PortableRtBlendDesc; 8],
 }
 
-/// One portable, GPU- and OS-independent D3D12/D3D11 pipeline state recipe.
+/// One portable, GPU- and OS-independent pipeline state recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PsoRecipe {
     Sm13 {
         state: Box<Sm13Recipe>,
+    },
+    OpenGl {
+        state: Box<OpenGlRecipe>,
     },
     Raytracing {
         state: Box<RayStateRecipe>,
@@ -154,6 +160,7 @@ impl PsoRecipe {
             Self::Geometry { .. } => "geometry",
             Self::Tessellation { .. } => "tessellation",
             Self::Raytracing { .. } => "raytracing",
+            Self::OpenGl { .. } => "opengl",
             Self::Sm13 { .. } => "sm13",
         }
     }
@@ -164,6 +171,7 @@ impl PsoRecipe {
         match self {
             Self::Raytracing { state } => state.global_rs.unwrap_or(0),
             Self::Sm13 { .. } => 0,
+            Self::OpenGl { .. } => 0,
             Self::Compute { rs_hash, .. }
             | Self::Graphics { rs_hash, .. }
             | Self::Mesh { rs_hash, .. }
@@ -180,6 +188,11 @@ impl PsoRecipe {
             Self::Sm13 { state } => {
                 f(state.vs.hash);
                 f(state.ps.hash);
+            }
+            Self::OpenGl { state } => {
+                for e in state.entries() {
+                    f(e.dxil_hash);
+                }
             }
             Self::Compute { rs_hash, cs_hash, .. } => {
                 f(*rs_hash);
@@ -425,6 +438,10 @@ pub fn encode_recipe(recipe: &PsoRecipe) -> Vec<u8> {
     w.u8(RECORD_VERSION);
     match recipe {
         PsoRecipe::Sm13 { state } => return state.payload(),
+        PsoRecipe::OpenGl { state } => {
+            w.u8(KIND_OPENGL);
+            state.encode(&mut w);
+        }
         PsoRecipe::Raytracing { state } => {
             w.u8(KIND_RAYTRACING);
             state.encode(&mut w);
@@ -586,6 +603,7 @@ pub fn decode_recipe(payload: &[u8]) -> Result<PsoManifestEntry, String> {
     }
     let kind = r.u8()?;
     let recipe = match kind {
+        KIND_OPENGL => PsoRecipe::OpenGl { state: Box::new(OpenGlRecipe::decode(&mut r)?) },
         KIND_RAYTRACING => PsoRecipe::Raytracing { state: Box::new(RayStateRecipe::decode(&mut r)?) },
         KIND_SM13 => PsoRecipe::Sm13 { state: Box::new(Sm13Recipe::decode(&mut r)?) },
         KIND_COMPUTE => PsoRecipe::Compute {
@@ -861,6 +879,7 @@ pub struct PsoManifestSummary {
     pub tessellation: usize,
     pub raytracing: usize,
     pub sm13: usize,
+    pub opengl: usize,
     pub unique_blobs: usize,
     pub present_blobs: usize,
     pub missing_blobs: usize,
@@ -908,10 +927,15 @@ impl PortablePsoManifest {
     /// Reads and hash-verifies one content-addressed blob referenced by a recipe, refusing
     /// symlinked directories or non-regular files.
     pub fn read_blob(&self, hash: u128) -> Result<Vec<u8>, String> {
+        Self::read_blob_in(&self.dir, hash)
+    }
+
+    /// Same checked read for replayers that already hold the decoded records.
+    pub fn read_blob_in(dir: &Path, hash: u128) -> Result<Vec<u8>, String> {
         let hex = format!("{hash:032x}");
         let rel = PathBuf::from("blobs").join(&hex[..2]).join(format!("{hex}.bin"));
-        let p = self.dir.join(&rel);
-        let b = read_regular_file_nofollow(&self.dir, &rel)
+        let p = dir.join(&rel);
+        let b = read_regular_file_nofollow(dir, &rel)
             .map_err(|e| format!("{}: {e}", p.display()))?;
         if hash128(&b) != hash {
             return Err(format!("{}: blob hash mismatch", p.display()));
@@ -951,6 +975,7 @@ impl PortablePsoManifest {
                 PsoRecipe::Tessellation { .. } => s.tessellation += 1,
                 PsoRecipe::Raytracing { .. } => s.raytracing += 1,
                 PsoRecipe::Sm13 { .. } => s.sm13 += 1,
+                PsoRecipe::OpenGl { .. } => s.opengl += 1,
             }
             e.recipe.visit_blob_hashes(|h| {
                 unique_blobs.insert(h);

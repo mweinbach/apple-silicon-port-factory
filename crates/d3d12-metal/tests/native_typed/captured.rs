@@ -265,7 +265,7 @@ pub(super) fn dispatch_case(dir: &Path, producer: ShaderProducer) -> Vec<u8> {
     descriptor::bump_desc_heap_gen();
     list.dispatch(x, y, z).unwrap();
     list.close().unwrap();
-    q.submit(&[&list.cb]);
+    q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     alloc.reset();
     let mut result = vec![];

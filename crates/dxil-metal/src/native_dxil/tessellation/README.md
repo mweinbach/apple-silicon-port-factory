@@ -1,5 +1,108 @@
 # Direct3D tessellation on Metal 4
 
+## Linked execution
+
+A native group starts with the original VS, HS and DS containers, and optionally
+a GS and PS. The compiler reads the hull entry and patch function by LLVM
+definition ID. Each gets its own value table, CFG checks, resource plan,
+optimization and MSL body. Both use the same declarations and hull visibility.
+A failure in either rejects the group. Diagnostics from the second body identify
+the patch function. Its reads survive in hull reflection and submission checks,
+including ranges selected by a dynamic index.
+
+The importer cross-checks DXIL metadata, the packed input, output and patch
+signatures, and PSV state. It tracks which output components are defined at
+each return. A row index and a control point index are distinct. Dynamic reads
+can select either, including an HS output read by the patch function. Constants
+keep their original register, column and 32-bit representation across stages.
+Only the fixed-function step receives clamped, rounded factors. DS can read
+the original factors and arbitrary supported patch data alongside them.
+
+* An object group handles one patch and instance. It calls a statically linked
+  VS using the shared geometry vertex fetcher, including indexed draws, signed
+  base vertex and instanced step rates. After synchronizing the input points,
+  the lanes run one HS invocation per output point. A second barrier makes the
+  results available to the single patch invocation. It writes the constants
+  and the tessellation pattern into the payload and schedules the mesh grid.
+* Without geometry, each mesh group evaluates at most eight primitives. The
+  hull topology chooses the domain library's point, line or triangle entry.
+  A pixel input of `SV_PrimitiveID` gets the original patch ID through the mesh
+  primitive's `[[primitive_id]]`. Ordinary varyings use the shared semantic
+  names and PS interpolation. The leading vertex supplies array and viewport
+  indices. The Direct3D specification (§11.7.9) allows a repeatable choice of
+  leading vertex. This implementation follows the CPU reference order.
+* With geometry, the DS visible function supplies ordered packed rows to
+  `pf_run_geometry`. The GS gets the original patch ID and its instance ID.
+  If PS consumes a primitive ID, the GS must explicitly write it. There is one
+  mesh group per GS invocation. Object groups partition these invocations
+  into contiguous ranges of at most 1024. This also handles 8192 triangles
+  per quad and multiple GS instances without dropping a tail.
+* An adjacent primitive can reevaluate a DS point. A later GS batch can repeat
+  VS, HS and patch work. The supported pre-raster operations must be independent
+  of these repetitions. This costs extra work at high factors. No performance
+  benefit for any application has been measured here.
+
+### Entry points and bindings
+
+Use `dxil_metal::native_dxil::tessellation::check_link` for original signature
+and topology checks and `Link::validate` for the linked pre-raster artifacts.
+The checks used for replay only need container tables and compiled reflection.
+`stage_options` selects the explicit native pre-raster names.
+`reference_options` retains the historical requests. `mesh_entry` selects
+the non-GS raster entry by hull output topology. The visible domain function
+can be linked from a separate geometry library.
+
+In `d3d12_metal::metal::pipeline`, use `preflight_native_tessellation` to include
+the actual layout and render state. Its result checks the complete artifact
+group via `NativeTessellation::validate`. Use `TessellationRequests::new` with
+the resolved blend state for each producer. `reference.variants(&native)`
+provides the requests for mixed selection and `.mixed_key(recipe, fingerprint)`
+on the normalized recipe. Original pixel options follow the shared fragment
+path. There is no patch-specific PS entry. Live construction, PSO prewarm
+and exact archive lookup use the same preparation code. A mixed group keeps
+one producer family for every stage, including stage-in synthesis on the
+reference path. A failed native link is an error. Cache-only replay checks the
+original interfaces and artifacts without compiling missing stages.
+
+| Metal buffer | Native linked contents |
+| --- | --- |
+| 0, 1 | Resource and sampler heaps |
+| 2 | Shared root image with stage visibility applied during translation |
+| 4 | Draw parameters, including index or vertex start and instance base |
+| 5 | 24-byte runtime draw info, index buffer length in bytes, padding to 32 bytes |
+| 6 | 31 runtime vertex buffer records and the shared `VertexFetch` layout |
+
+For native GS draws the grid axes are batch, patch and instance. For indirect
+draws the fixed batch count precedes the GPU-generated patch and instance
+counts in the grid record. This preserves predication and zero-count draws
+without a different indirect utility library. Both direct and indirect paths
+record resource contracts for VS, both hull functions, DS, optional GS and PS.
+The queue checks reachable descriptor ranges before submission. Successfully
+linking a group does not prove that its descriptors or draw arguments are valid.
+
+### Limits
+
+* The native pre-raster inputs must be DXIL. The vertex fetch, geometry output,
+  fragment and binding checks of the shared compiler also apply. A missing IA
+  source, incompatible packed producer, mismatched patch size or incompatible
+  GS primitive is an error. Native draws decline per-command indirect VB or IB
+  changes when the renderer cannot validate those views.
+* Control point counts can differ and range from 1 to 32. The object payload
+  reserves 960 rows for HS output points and 32 rows for patch constants.
+  The output register span times the output point count must fit. The original
+  packed signatures must link without silently shifting registers or lanes.
+* The stage interface supports float32, sint32 and uint32, stream zero, checked
+  factor shapes and the system semantics exercised here. Minimum precision
+  signatures, dynamic output rows, additional functions and outputs that the
+  verifier cannot prove complete on every return are declined. This includes
+  some legal source programs.
+* HS, patch and DS use the shared scalar, control flow and supported read
+  operations. Group storage, execution barriers, writes, wave-dependent
+  evaluation and unrecognized stage operations are declined. Direct heaps
+  work for the checked HS, patch and DS accesses. Other stages still have
+  their own restrictions. Compilation alone cannot establish that all
+  possible descriptor selections will be valid at submission.
+
 ## Fixed-function patterns
 
 `pattern.metal` evaluates one ordered primitive at a time. The hull factors
@@ -54,3 +157,103 @@ The files used to establish the digest had these SHA-256 hashes.
 The oracle is a standalone test executable. The compiler, cache and player
 have no dependency on the reference sources or executable. This check covers
 the tessellator independently of shader translation and rasterization.
+
+## Linked tests
+
+The original fixtures in `tests/fixtures/tessellation` have HLSL sources and a
+rebuild script using `DXC_COMPILE` and `DXCOMPILER`. Tests read the original
+containers and sign the renderer inputs. They cover separate hull and patch
+definitions, packed constants, cross-stage mismatches, descriptor admission,
+layer and viewport routing, interpolation, indices, base offsets, indirect
+draws and the complete 8192-triangle quad. A GS control transforms the
+original patch ID, emits two instances and crosses a mesh batch boundary.
+
+From the workspace root, use private directories on a machine with Metal 4.
+
+```sh
+export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1
+export PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess
+export PORT_SHADER_CACHE="$(mktemp -d)" PORT_PSO_CACHE="$(mktemp -d)"
+export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
+cargo test -p dxil-metal --test native_dxil_tessellation --target aarch64-apple-darwin -- \
+  --include-ignored --skip captured_tessellation --test-threads=1
+cargo test -p d3d12-metal --test gpu_tessellation --target aarch64-apple-darwin -- \
+  --include-ignored --test-threads=1
+PORT_SHADER_BACKEND=cache-only cargo test -p d3d12-metal --test gpu_tessellation \
+  --target aarch64-apple-darwin -- --include-ignored --test-threads=1
+```
+
+Repeat with fresh directories and `PORT_SHADER_COMPILER=prefer-native` on a
+machine with the reference compiler. The packed input test deliberately needs
+MSC and verifies the entire selected group, rendered pixels and exact archive
+reopen alongside native groups. With multiple compiler namespaces, pin the
+exact `PORT_SHADER_FINGERPRINT` for replay. The default MSC controls run without
+`--include-ignored`. Set `PORT_TEST_TESS_IOS=1` for offline iOS stage libraries
+in `original_stage_libraries`. This does not exercise an iOS GPU.
+
+### Optional private inputs
+
+Set `PORT_TEST_TESS_MANIFEST` to an existing portable PSO manifest directory.
+The following checks only read that input. Use strict native mode and private
+output caches as above.
+
+```sh
+PORT_TEST_TESS_LIBRARIES=1 cargo test -p dxil-metal --test native_dxil_tessellation \
+  --target aarch64-apple-darwin -- captured_tessellation --ignored --test-threads=1 --nocapture
+cargo test -p d3d12-metal --test gpu_tessellation_capture --target aarch64-apple-darwin -- \
+  --ignored --test-threads=1 --nocapture
+```
+
+The first counts signature matches and compiled stage/root pairs. The second
+prewarms unchanged accepted recipes, reopens the device archive and checks
+exact hits. It also runs a separate diagnostic with only original pre-raster
+stages and D32 output. Neither link count establishes draw correctness.
+
+For physical readback supply a **trusted external fixture** with legal synthetic
+inputs for the selected shaders. Choose a mode by setting one directory variable.
+
+* `PORT_TEST_TESS_DEPTH` uses the original VS, HS including its patch function,
+  DS, optional GS and root. This diagnostic omits the original PS and uses D32.
+* `PORT_TEST_TESS_ORIGINAL` retains every stage, blend state, sample mask, format
+  and archive option in each original recipe. The probe accepts one sample,
+  contiguous color targets and D32, D32S8 or D16. It compares **every byte** of
+  every color target, including channels that must retain their clear values.
+  Some captures mask out all color writes. For those recipes only the depth
+  image demonstrates shader output.
+
+Both modes use a synthetic 32×32 draw with no culling, depth clear 1, less
+test with writes, stencil disabled, one indexed instance and no IA attributes.
+The directory contains the following files.
+
+| File | Contents |
+| --- | --- |
+| `recipes` | Whitespace-separated hexadecimal original recipe keys sharing this input and expected images |
+| `indices.u16` | Little-endian control point indices for whole patches |
+| `tables/P.constants` | Little-endian 32-bit root words starting at word zero of root parameter P |
+| `tables/P.N.cbv` | Constant buffer bytes, a multiple of 256, at descriptor N of root table P |
+| `tables/P.N.buffer` | 40-byte D3D12 buffer SRV description followed by buffer bytes |
+| `tables/P.N.rgba` | Four little-endian float32 values for a single-texel texture |
+| `tables/P.N.array`, `.cube`, `.volume` | One RGBA32F texel repeated across a 32×32 two-layer array, six single-texel cube faces or a 1×1×2 volume |
+| `tables/P.N.sampler` | Empty file for a nearest clamp sampler |
+| `depth.f32` | Independent expected depth, row-major little-endian float32 |
+| `tolerance` | Nonnegative finite absolute depth tolerance in decimal |
+| `colorN.raw` | Original mode only. Tightly packed expected bytes for color attachment N after a clear to four ones and the draw |
+
+Use `heap` in place of P for directly indexed descriptors. These occupy the
+prefix of each heap, followed by tables in parameter order. All referenced
+resources and sampler objects must use valid slots and views. The test uses
+normal submission checks.
+
+Depth comparison requires exact coverage, nonempty output and finite depths
+in range, independently of tolerance. Set `PORT_TEST_TESS_DEPTH_DUMP` to a
+**new** file for float32 depth readbacks in recipe order. Run once per mode
+and producer with separate output files to compare directly.
+
+```sh
+# Set PORT_TEST_TESS_DEPTH or PORT_TEST_TESS_ORIGINAL first.
+cargo test -p d3d12-metal --test gpu_tessellation --target aarch64-apple-darwin -- \
+  tessellation_depth_only --test-threads=1 --nocapture
+```
+
+With neither directory set the test only exercises the repository's own
+depth control. Private inputs, capture data and readbacks stay outside Git.

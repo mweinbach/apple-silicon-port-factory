@@ -76,6 +76,29 @@ impl MetalTarget {
         }
     }
 
+    /// Check the explicit SDK, AIR triple and requested deployment in the
+    /// path-independent identity written by `MetalToolchain::resolve`. This
+    /// also works on a player with no SDK installed.
+    pub(crate) fn matches_offline_identity(self, identity: &str) -> bool {
+        let Some((description, flags)) = identity.rsplit_once(" flags=") else {
+            return false;
+        };
+        let Some(os) = description
+            .split_once(" target=")
+            .and_then(|(_, tail)| tail.split_once(" compiler="))
+            .and_then(|(triple, _)| triple.split_once("-apple-"))
+            .map(|(_, os)| os)
+        else {
+            return false;
+        };
+        let target = format!("-mtargetos={}", self.os(""));
+        let standard = format!("-std={}", self.msl.std_version);
+        description.starts_with(&format!("metal-offline/v1 sdk={} ", self.platform.sdk()))
+            && (os == self.os(".0") || os == self.os(""))
+            && flags.split_whitespace().any(|f| f == target)
+            && flags.split_whitespace().any(|f| f == standard)
+    }
+
     /// Verify a complete offline library's platform and minimum deployment
     /// version against this target without invoking a compiler or a GPU.
     pub fn check_deployment(self, header: &[u8]) -> Result<(), Error> {
@@ -482,6 +505,12 @@ mod tests {
         ] {
             let tools = MetalToolchain::discover(target).unwrap();
             eprintln!("{}", tools.identity());
+            assert!(target.matches_offline_identity(tools.identity()));
+            assert!(!MetalTarget {
+                min_os: (26, 1),
+                ..target
+            }
+            .matches_offline_identity(tools.identity()));
             assert!(keys.insert(tools.key(source)));
             assert_ne!(tools.key(source), tools.key("other"));
             assert_eq!(

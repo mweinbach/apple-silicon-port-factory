@@ -534,6 +534,24 @@ impl PsoManifestWriter {
         self.append_encoded_record(key, payload)
     }
 
+    /// Record a successfully linked GL program with its original source bytes.
+    pub fn record_opengl(
+        &self,
+        stages: &[(&dxil_metal::CompiledShader, &str)],
+    ) -> Result<bool, String> {
+        let state = dxil_metal::pso_manifest::OpenGlRecipe::from_compiled(stages)?;
+        let payload = encode_recipe(&PsoRecipe::OpenGl { state: Box::new(state) });
+        let key = hash128(&payload);
+        if self.seen.read().unwrap().contains(&key) {
+            return Ok(false);
+        }
+        for (_, source) in stages {
+            let bytes = source.as_bytes();
+            self.ensure_blob_with_hash(hash128(bytes), bytes)?;
+        }
+        self.append_encoded_record(key, &payload)
+    }
+
     /// Record a resolved executable state, including all local roots and linked libraries.
     pub fn record_raytracing(&self, desc: &StateObjectDesc) -> Result<bool, String> {
         self.record_ray_capture(&RayCapture::new(desc)?)
@@ -844,6 +862,42 @@ pub fn global_writer() -> Option<&'static PsoManifestWriter> {
     GLOBAL_WRITER.get_or_init(PsoManifestWriter::from_env).as_ref()
 }
 
+// A portable recipe digest deliberately excludes compiler choices. In a shared
+// development PSO cache a warm marker must also name the exact pf2 tool set.
+// Keep MSC's existing ledger and the portable capture digest byte-compatible.
+fn ledger_key(digest: u128, namespace: &str) -> u128 {
+    if digest == 0 || dxil_metal::CompilerPolicy::from_namespace(namespace).is_none() {
+        return digest;
+    }
+    let mut h = dxil_metal::hash::KeyHasher::new("port-factory/prewarmed/v2");
+    h.bytes(namespace.as_bytes()).u128(digest);
+    h.finish()
+}
+
+fn active_ledger_key(digest: u128) -> Result<u128, dxil_metal::Error> {
+    let namespace = match dxil_metal::precompiled::active() {
+        Some(bundle) => bundle.namespace.as_str(),
+        // The default MSC ledger predates namespaces. Preserve its warm
+        // fast path without starting a compiler just to read the marker.
+        None if dxil_metal::CompilerPolicy::from_env()? == dxil_metal::CompilerPolicy::Msc
+            && std::env::var_os("PORT_SHADER_FINGERPRINT").is_none()
+            && std::env::var_os("AW2_SHADER_FINGERPRINT").is_none() =>
+        {
+            return Ok(digest)
+        }
+        None => ShaderPipeline::global()?.converter_fingerprint(),
+    };
+    Ok(ledger_key(digest, namespace))
+}
+
+fn is_prewarmed(cache: &PipelineCache, digest: u128) -> bool {
+    active_ledger_key(digest).is_ok_and(|key| cache.is_manifest_prewarmed(key))
+}
+
+fn mark_prewarmed(cache: &PipelineCache, digest: u128) -> Result<(), dxil_metal::Error> {
+    cache.mark_manifest_prewarmed(active_ledger_key(digest)?)
+}
+
 /// Called after a clean final [`PipelineCache::flush`] at process exit: if the writable manifest
 /// started either empty or already prewarmed on this device, appended new recipes whose Metal
 /// pipelines were built and just durably flushed (with default `(0, 0)` typed-buffer masks), and
@@ -858,18 +912,18 @@ pub(crate) fn note_session_flushed(cache: &PipelineCache) {
     {
         return;
     }
-    if w.initial_own_digest != 0 && !cache.is_manifest_prewarmed(w.initial_own_digest) {
+    if w.initial_own_digest != 0 && !is_prewarmed(cache, w.initial_own_digest) {
         return;
     }
     let expected_digest = {
         let keys = w.own_keys.lock().unwrap();
         compute_keys_digest(keys.iter().copied())
     };
-    if expected_digest == 0 || cache.is_manifest_prewarmed(expected_digest) {
+    if expected_digest == 0 || is_prewarmed(cache, expected_digest) {
         return;
     }
     if manifest_dir_digest(w.dir()).ok() == Some(expected_digest) {
-        if let Err(e) = cache.mark_manifest_prewarmed(expected_digest) {
+        if let Err(e) = mark_prewarmed(cache, expected_digest) {
             log::warn!(target: "d3d", "pso manifest: advance prewarmed ledger on exit failed: {e}");
         }
     }
@@ -1019,6 +1073,9 @@ impl PsoManifest {
     /// `<pso cache>/pso_manifests/<id>`) plus any read-only bundled fallback directories.
     pub fn discover_dirs() -> Vec<PathBuf> {
         if let Some(bundle) = dxil_metal::precompiled::active() {
+            if bundle.recipes == 0 {
+                return Vec::new(); // Flat iOS inventories contain only Tier-1 libraries.
+            }
             return vec![bundle.root.join(dxil_metal::precompiled::RECIPES)];
         }
         let mut out = Vec::new();
@@ -1063,8 +1120,13 @@ impl PsoManifest {
 
     fn load_records(dir: PathBuf, strict: bool) -> Result<Self, String> {
         let path = dir.join(RECORDS_FILE);
-        let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (entries, clean) = parse_records(&b);
+        let (entries, clean) = if strict {
+            let m = dxil_metal::pso_manifest::PortablePsoManifest::load(&dir)?;
+            (m.entries, m.clean_tail)
+        } else {
+            let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            parse_records(&b)
+        };
         if !clean {
             if strict {
                 return Err(format!(
@@ -1091,6 +1153,9 @@ impl PsoManifest {
     }
 
     pub fn read_blob(&self, hash: u128) -> Result<Vec<u8>, String> {
+        if ShaderPipeline::requires_precompiled() {
+            return dxil_metal::pso_manifest::PortablePsoManifest::read_blob_in(&self.dir, hash);
+        }
         let p = blob_path(&self.dir, hash);
         let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if hash128(&b) != hash {
@@ -1151,10 +1216,17 @@ pub(crate) fn discover_warm_launch_pso_dirs() -> Vec<PathBuf> {
 fn unseen_pso_dirs_with_digests(
     cache: &PipelineCache,
     candidate_dirs: &[PathBuf],
-) -> Vec<(PathBuf, u128)> {
+) -> Result<Vec<(PathBuf, u128)>, String> {
     let mut unseen = Vec::new();
     for dir in candidate_dirs {
-        let Ok(m) = dxil_metal::pso_manifest::PortablePsoManifest::load(dir) else { continue };
+        let m = match dxil_metal::pso_manifest::PortablePsoManifest::load(dir) {
+            Ok(m) => m,
+            Err(e) if ShaderPipeline::requires_precompiled() => return Err(e),
+            Err(_) => continue,
+        };
+        if !m.clean_tail && ShaderPipeline::requires_precompiled() {
+            return Err(format!("{}: torn or corrupt PSO manifest", dir.display()));
+        }
         let d = m.content_digest();
         // The same input manifest can produce different specialized ray links
         // or SM1–3 libraries. A live draw's archive cannot cover a portable pair.
@@ -1164,13 +1236,18 @@ fn unseen_pso_dirs_with_digests(
             }
             PsoRecipe::Sm13 { state } => super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))
                 .is_ok_and(|key| cache.has_indexed_render_key(key)),
+            PsoRecipe::OpenGl { state } => expected_opengl_key(state, |h| m.read_blob(h))
+                .is_ok_and(|key| match key {
+                    ExpectedCacheKey::Compute(k) => cache.has_indexed_compute_key(k),
+                    ExpectedCacheKey::Render(k) => cache.has_indexed_render_key(k),
+                }),
             _ => true,
         });
-        if d != 0 && (!cache.is_manifest_prewarmed(d) || !links_covered()) {
+        if d != 0 && (!is_prewarmed(cache, d) || !links_covered()) {
             unseen.push((dir.clone(), d));
         }
     }
-    unseen
+    Ok(unseen)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1196,6 +1273,22 @@ struct CachedRepairPlan {
 
 static CACHED_REPAIR_PLAN: Mutex<Option<CachedRepairPlan>> = Mutex::new(None);
 
+fn expected_opengl_key(
+    state: &dxil_metal::pso_manifest::OpenGlRecipe,
+    read: impl FnMut(u128) -> Result<Vec<u8>, String>,
+) -> Result<ExpectedCacheKey, String> {
+    let shaders = dxil_metal::cache::run_cache_only(|| {
+        let pipe = ShaderPipeline::opengl_global().map_err(|e| e.to_string())?;
+        state.compile(pipe, read)
+    })?;
+    let key = super::opengl::pipeline_key(&shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>());
+    Ok(if state.is_compute() {
+        ExpectedCacheKey::Compute(key)
+    } else {
+        ExpectedCacheKey::Render(key)
+    })
+}
+
 fn expected_keys_for_recipe(
     m: &PsoManifest,
     entry: &PsoManifestEntry,
@@ -1206,6 +1299,7 @@ fn expected_keys_for_recipe(
             let key = super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
+        PsoRecipe::OpenGl { state } => Ok(vec![expected_opengl_key(state, |h| m.read_blob(h))?]),
         PsoRecipe::Raytracing { state } => {
             let key = ray_link::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Compute(key)])
@@ -1403,7 +1497,7 @@ fn inspect_manifest_coverage(
     manifest_dirs: &[PathBuf],
     jobs: usize,
 ) -> Result<SelectiveRepairPlan, String> {
-    let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
+    let (manifests, items) = load_prewarm_manifests(manifest_dirs)?;
     let total_items = items.len();
     if items.is_empty() || cache.indexed_key_count() == 0 {
         return Ok(SelectiveRepairPlan {
@@ -1472,7 +1566,7 @@ fn mark_manifests_prewarmed(cache: &PipelineCache, manifests: &[PsoManifest]) {
     for m in manifests {
         let digest = m.content_digest();
         if digest != 0 {
-            if let Err(e) = cache.mark_manifest_prewarmed(digest) {
+            if let Err(e) = mark_prewarmed(cache, digest) {
                 log::warn!(target: "d3d", "pso prewarm: mark ledger failed: {e}");
             }
         }
@@ -1484,6 +1578,7 @@ fn mark_manifests_prewarmed(cache: &PipelineCache, manifests: &[PsoManifest]) {
 /// - On a cold device (`cache.is_cold_device()`), returns `true` whenever `manifest_dirs` is
 ///   non-empty.
 /// - On an already populated device:
+///   - Unsealed pf2 builds first resolve the actual compiler namespace.
 ///   - Known manifest digests can skip ordinary recipes. Ray links still check their exact
 ///     shader dependencies and archive index, probing an unindexed archive without compilation.
 ///   - Otherwise inspects recipe coverage via pure-Rust key derivation against `cache`'s
@@ -1502,7 +1597,10 @@ pub fn warm_launch_prewarm_needed_in_cache(
     if !only_if_cold || cache.is_cold_device() {
         return true;
     }
-    let unseen = unseen_pso_dirs_with_digests(cache, manifest_dirs);
+    // Surface failures in the fallible prewarm pass instead of reporting warm.
+    let Ok(unseen) = unseen_pso_dirs_with_digests(cache, manifest_dirs) else {
+        return true;
+    };
     if unseen.is_empty() {
         return false;
     }
@@ -1644,6 +1742,12 @@ fn replay_one_recipe(
 ) -> Result<(), String> {
     match &entry.recipe {
         PsoRecipe::Sm13 { state } => super::sm13::replay(cache, state, entry.key, |h| m.read_blob(h)),
+        PsoRecipe::OpenGl { state } => {
+            let pipe = ShaderPipeline::opengl_global().map_err(|e| e.to_string())?;
+            let shaders = state.compile(pipe, |h| m.read_blob(h))?;
+            let stages = shaders.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+            super::opengl::Program::link_prepared(cache, state, &stages).map(|_| ())
+        }
         PsoRecipe::Raytracing { state } => ray_link::replay(cache, state, entry.key, |h| m.read_blob(h)),
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             load_rs(m, *rs_hash)
@@ -1854,6 +1958,18 @@ fn load_and_dedup_manifests(
     dedup_loaded_manifests(manifests)
 }
 
+// Development logs may be actively appended to. A player must never accept a
+// valid prefix of a damaged capture as evidence of complete preparation.
+fn load_prewarm_manifests(
+    dirs: &[PathBuf],
+) -> Result<(Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>), String> {
+    if !dirs.is_empty() && ShaderPipeline::requires_precompiled() {
+        load_and_dedup_manifests_strict(dirs)
+    } else {
+        Ok(load_and_dedup_manifests(dirs))
+    }
+}
+
 fn load_and_dedup_manifests_strict(
     manifest_dirs: &[PathBuf],
 ) -> Result<(Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>), String> {
@@ -2029,7 +2145,7 @@ fn execute_prewarm_plan(
             }
             let manifest_failures = m.entries.iter().filter(|e| failed.contains(&e.key)).count();
             if manifest_failures == 0 {
-                if let Err(e) = cache.mark_manifest_prewarmed(digest) {
+                if let Err(e) = mark_prewarmed(cache, digest) {
                     log::warn!(target: "d3d", "pso prewarm: mark ledger failed: {e}");
                 }
             } else {
@@ -2064,7 +2180,7 @@ pub fn prewarm_into_cache_with_progress(
     let plan = if !cache.is_compacting() && cache.indexed_key_count() > 0 {
         inspect_manifest_coverage(cache, manifest_dirs, jobs)?
     } else {
-        let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
+        let (manifests, items) = load_prewarm_manifests(manifest_dirs)?;
         let total_items = items.len();
         SelectiveRepairPlan {
             manifests,
@@ -2096,7 +2212,7 @@ pub fn prewarm_selective_into_cache_with_progress(
         });
     }
     if only_if_cold && !cache.is_cold_device() {
-        let unseen = unseen_pso_dirs_with_digests(cache, manifest_dirs);
+        let unseen = unseen_pso_dirs_with_digests(cache, manifest_dirs)?;
         if unseen.is_empty() {
             return Ok(PrewarmReport {
                 device_identity: cache.device_identity_str().to_string(),
@@ -2392,9 +2508,8 @@ pub fn verify_cache_hits_for_current_device(
 /// Tier-2 Metal 4 `MTL4Archive` PSOs (from recorded `pso_manifest` recipes) for the current
 /// `(MTLDevice, macOS build)`.
 ///
-/// When `only_if_cold` is `true`, returns immediately in <1 ms if no manifests exist OR if the
-/// current GPU+OS build already has cached `.mtl4a` archives AND every bundled fallback
-/// `PsoManifest` digest is already recorded in `prewarmed_manifests.txt`.
+/// When `only_if_cold` is `true`, skip recipe replay if no manifests exist or
+/// all inputs are already warm for this device and compiler.
 pub fn prewarm_for_current_device(
     jobs: Option<usize>,
     only_if_cold: bool,
@@ -2509,7 +2624,11 @@ fn prewarm_for_current_device_dirs_with_progress(
     if !run_shader_dirs.is_empty() {
         let mut manifests = Vec::new();
         for d in &run_shader_dirs {
-            if let Ok(m) = dxil_metal::manifest::Manifest::load(d) {
+            if ShaderPipeline::requires_precompiled() {
+                manifests.push(
+                    dxil_metal::manifest::Manifest::load_strict(d).map_err(|e| e.to_string())?,
+                );
+            } else if let Ok(m) = dxil_metal::manifest::Manifest::load(d) {
                 manifests.push(m);
             }
         }
@@ -2750,6 +2869,20 @@ mod tests {
         RootParameter, RootParameterKind, RootSignatureDesc, RootSignatureVersion,
     };
     use dxil_metal::InputElement;
+
+    #[test]
+    fn prewarmed_ledger_separates_tool_sets_without_changing_msc_digests() {
+        let native = format!("pf2-native-{:032x}", 1);
+        let mixed = format!("pf2-mixed-{:032x}", 1);
+        let other = format!("pf2-native-{:032x}", 2);
+        assert_eq!(ledger_key(0, &mixed), 0);
+        assert_eq!(ledger_key(23, "ir4-test"), 23);
+        let key = ledger_key(23, &native);
+        assert_ne!(key, 23);
+        assert_ne!(key, ledger_key(23, &mixed));
+        assert_ne!(key, ledger_key(23, &other));
+        assert_ne!(key, ledger_key(24, &native));
+    }
 
     const CS_FIXTURE: &[u8] = include_bytes!("../../../dxil-metal/tests/fixtures/static_samplers.cs.dxil");
 

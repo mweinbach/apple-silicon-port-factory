@@ -51,6 +51,10 @@ impl<'a> Metadata<'a> {
             .ok_or_else(|| invalid(format!("bad metadata reference {id}")))
     }
 
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains_key(name)
+    }
+
     /// Libraries and multi-entry stages can have several operands on a named node.
     pub fn named_nodes(&self, name: &str) -> Result<Vec<u64>> {
         self.names
@@ -139,6 +143,7 @@ impl<'a> Metadata<'a> {
         let register = u(register)?;
         let upper = super::arrays::upper(register, u(count)?)?;
         let shape = u(shape)?;
+        let (mut globally_coherent, mut counter) = (false, false);
         let extra = match (class, rest) {
             (Class::Cbv | Class::Sampler, [props]) => props,
             (Class::Srv, [samples, props]) => {
@@ -147,9 +152,15 @@ impl<'a> Metadata<'a> {
                 }
                 props
             }
-            (Class::Uav, [coherent, counter, rov, props]) => {
-                if u(coherent)? != 0 || u(counter)? != 0 || u(rov)? != 0 {
-                    return Err(unsupported("coherent, counter or raster-ordered UAV"));
+            (Class::Uav, [coherent, has_counter, rov, props]) => {
+                let flag = |id: &u64| match (ir.ty(self.value(*id)?)?, u(id)?) {
+                    (BOOL, bit @ 0..=1) => Ok(bit != 0),
+                    _ => Err(invalid("UAV metadata flag must be a constant i1")),
+                };
+                globally_coherent = flag(coherent)?;
+                counter = flag(has_counter)?;
+                if flag(rov)? {
+                    return Err(unsupported("rasterizer-ordered UAV requires raster ordering"));
                 }
                 props
             }
@@ -175,7 +186,7 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::AccelerationStructure
                 }
-                2 | 4 | 5 | 7 | 9 | 10 | 12 => {
+                1 | 2 | 4 | 5 | 6 | 7 | 9 | 10 | 12 => {
                     let property = if shape == 12 { 1 } else { 0 };
                     let detail = props
                         .remove(&property)
@@ -191,6 +202,7 @@ impl<'a> Metadata<'a> {
                 props.keys()
             )));
         }
+        super::memory::uav::check(class, kind, globally_coherent, counter)?;
         Ok(Resource {
             class,
             id: u(id)?,
@@ -200,6 +212,8 @@ impl<'a> Metadata<'a> {
             name: self.string(*name)?,
             kind,
             comparison_sampler: class == Class::Sampler && shape == 1,
+            globally_coherent,
+            counter,
         })
     }
 
@@ -430,6 +444,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
             (Class::Srv, Kind::Structured { .. }) => 5,
             (Class::Srv, _) => 3,
             (Class::Uav, Kind::Raw) => 7,
+            (Class::Uav, Kind::Structured { .. }) if r.counter => 9,
             (Class::Uav, Kind::Structured { .. }) => 8,
             (Class::Uav, _) => 6,
         };

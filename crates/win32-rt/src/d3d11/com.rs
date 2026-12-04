@@ -17,6 +17,9 @@ use std::sync::Arc;
 
 use super::device::{D3d11Device, DeviceCore};
 
+pub(super) const DXGI_ERROR_DEVICE_REMOVED: crate::types::HRESULT = 0x887A_0005u32 as i32;
+pub(super) const DXGI_ERROR_DRIVER_INTERNAL_ERROR: crate::types::HRESULT = 0x887A_0020u32 as i32;
+
 /// Build the 7 `ID3D11DeviceChild` prefix slots in exact Windows x64 order:
 /// `[0] QueryInterface`, `[1] AddRef`, `[2] Release`, `[3] GetDevice`,
 /// `[4] GetPrivateData`, `[5] SetPrivateData`, `[6] SetPrivateDataInterface`.

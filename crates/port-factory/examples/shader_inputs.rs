@@ -23,6 +23,9 @@ fn main() -> Result<()> {
     fs::write(dir.join("store.spv"), words(VULKAN_COMPUTE))?;
     fs::write(dir.join("store.wgsl"), WGSL)?;
     fs::write(dir.join("store.comp"), GLSL)?;
+    fs::write(dir.join("desktop-cs.glsl"), GL_COMPUTE)?;
+    fs::write(dir.join("desktop-vs.glsl"), GL_VERTEX)?;
+    fs::write(dir.join("desktop-fs.glsl"), GL_FRAGMENT)?;
     fs::write(dir.join("functions.metal"), MSL)?;
     Ok(())
 }

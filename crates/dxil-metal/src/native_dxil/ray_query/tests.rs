@@ -69,6 +69,22 @@ fn original_query_uses_read_only_root_and_table_headers() {
     scenes[0].check_descriptor(&slot).unwrap();
     scenes[0].check_descriptor(&Slot::NULL).unwrap();
     for bad in [
+        ResourceAccess {
+            comparison: true,
+            ..scenes[0].clone()
+        },
+        ResourceAccess {
+            zero_bias: true,
+            ..scenes[0].clone()
+        },
+        ResourceAccess {
+            atomic: true,
+            ..scenes[0].clone()
+        },
+    ] {
+        assert!(bad.check_descriptor(&slot).is_err());
+    }
+    for bad in [
         Slot::buffer(0x1204, 0),
         Slot::buffer(0x1200, 256),
         Slot {

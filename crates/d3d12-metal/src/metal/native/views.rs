@@ -46,7 +46,6 @@ pub(super) enum View {
     Typed {
         dxgi: u32,
         bytes: u64,
-        allow_uav: bool,
     },
     Texture {
         ty: Texture,
@@ -71,6 +70,8 @@ fn class(writable: bool) -> Class {
     }
 }
 
+const IDENTITY_MAPPING: u32 = 0x1688;
+
 fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|i| (mapping >> (3 * i)) & 7 <= 5)
 }
@@ -92,6 +93,12 @@ pub(in crate::metal) fn note_buffer(
         if !writable && mapping != 0 && !valid_mapping(mapping) {
             return Err("unsupported buffer component mapping");
         }
+        // Raw and structured views carry just an address and byte extent.
+        // Neither the slot nor its pointer loads apply a component remap.
+        // As in the buffer producer, zero is the legacy identity spelling.
+        if !writable && (raw || stride != 0) && !matches!(mapping, 0 | IDENTITY_MAPPING) {
+            return Err("unrepresented raw or structured component mapping");
+        }
         let (kind, unit) = if raw {
             (View::Raw, 4)
         } else if stride != 0 {
@@ -105,7 +112,6 @@ pub(in crate::metal) fn note_buffer(
                 View::Typed {
                     dxgi,
                     bytes: u64::from(count) * unit,
-                    allow_uav: r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0,
                 },
                 unit,
             )
@@ -148,6 +154,22 @@ pub(in crate::metal) fn note_texture(
     let Some(reg) = &r.native else { return };
     let fact = (|| {
         let t = r.texture().ok_or("missing texture backing")?;
+        // A D3D 1D view and a one-row D3D 2D view have identical Metal
+        // signatures. Retain the distinction for late heap validation and
+        // decode the original descriptor with its own layout (no plane).
+        let metal_type = ty;
+        let ty = if r.desc.Dimension == crate::types::dim::TEXTURE1D {
+            if t.height() != 1 || !matches!(t.textureType(), Texture::Type2D | Texture::Type2DArray) {
+                return Err("native 1D texture requires height-one Metal 2D storage");
+            }
+            match ty {
+                Texture::Type2D => Texture::Type1D,
+                Texture::Type2DArray => Texture::Type1DArray,
+                _ => return Err("incompatible Metal view for a 1D texture"),
+            }
+        } else {
+            ty
+        };
         let mut dxgi = r.desc.Format;
         if let Some(d) = desc {
             let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
@@ -186,7 +208,7 @@ pub(in crate::metal) fn note_texture(
             if writable
                 || dxgi != 41
                 || t.pixelFormat() != MTLPixelFormat::Depth32Float
-                || desc.is_none_or(|d| d[8..12] != 0x1688u32.to_le_bytes())
+                || desc.is_none_or(|d| d[8..12] != IDENTITY_MAPPING.to_le_bytes())
             {
                 return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
             }
@@ -226,7 +248,7 @@ pub(in crate::metal) fn note_texture(
         let atomic = if writable && reg.atomic_texture() {
             Some(Box::new(AtomicView {
                 view: r
-                    .texture_view(fmt, ty, mips, slices)
+                    .texture_view(fmt, metal_type, mips, slices)
                     .ok_or("missing Metal atomic view")?,
                 usage: reg.creation_usage,
             }))

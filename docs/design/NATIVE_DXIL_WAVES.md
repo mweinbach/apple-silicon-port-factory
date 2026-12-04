@@ -157,8 +157,9 @@ The last command builds real native compute pipelines and a fragment library
 in a temporary cache. A fresh cache-only process has an empty tool search
 path and must report disk hits and zero conversions. Both processes dispatch
 two groups through the D3D12 command list and check all 64 output words.
-The library tests separately compile Metal libraries for macOS 26 and iOS
-26. The hardware results below are from an Apple M3 Ultra running macOS.
+The library tests separately compile 13 entries for each of macOS 26,
+iOS 26 and iOS Simulator 26. The hardware results below are from an Apple
+M3 Ultra running macOS.
 
 ## Local captures
 
@@ -283,6 +284,10 @@ Each case dispatches four groups of 64 threads. The counter starts at three.
 The expected append counts are 0, 143, 62, 17 and 1. Only the reservation
 order may vary. The driver checks the exact records, counter, untouched
 prefix, suffix and guard bytes in native, cache-only and reference runs.
+The same command runs separate typed format and compare-exchange fixtures.
+On the test Mac the reference converter differed on nine out-of-range loads
+and software compare-exchange for DXGI formats 42 and 43. Those fixtures
+report the differences. Every original append case requires an exact match.
 
 ## References
 
