@@ -133,6 +133,15 @@ impl ResourceAccess {
             ResourceKind::TypedBuffer { component } => {
                 return super::typed_buffer::check_descriptor(self.class, component, slot);
             }
+            // The D3D result VA is 256-byte aligned. Zero is a null TLAS
+            // (defined miss). Only the runtime can establish live AS residency.
+            ResourceKind::AccelerationStructure => {
+                self.class == Class::Srv
+                    && !self.write
+                    && slot.gpu_va % 256 == 0
+                    && slot.texture_view_id == 0
+                    && slot.metadata == 0
+            }
             // ResourceMinLODClamp is relative to the resource, but this slot
             // carries no MostDetailedMip. Never silently clamp view-relative LOD.
             kind if kind.texture_component().is_some() => {

@@ -1,4 +1,4 @@
-//! GPU test: inline ray queries (DXR 1.1 `RayQuery`, cs_6_5) through the Metal Shader Converter
+//! GPU test: inline ray queries (DXR 1.1 `RayQuery`) through the selected shader compiler
 //! against Metal 4 acceleration structures, following docs/design/DXR.md:
 //! a 64-byte `IRRaytracingAccelerationStructureGPUHeader` at the D3D VA, reached through an SRV
 //! descriptor-table entry (`gpuVA` = header VA) and through a root SRV (the header VA itself).
@@ -7,15 +7,14 @@
 //! InstanceID 10 at the origin (mask 0x01, contribution 3) and InstanceID 20 translated by (2, 0, 1)
 //! (mask 0x02, contribution 7). Rays go along +z from z = -1.
 //!
-//! Fixture: tests/fixtures/rayquery.hlsl (our own shader). Native arm64 only; skips without a
-//! Metal 4 device with ray tracing, or without the converter.
+//! Use PORT_SHADER_COMPILER=native for required native dispatch. This mode
+//! checks the producer and fails if the requested Metal hardware is missing.
 
 use std::ptr::NonNull;
 use std::sync::Arc;
 
 use d3d12_metal::metal::pipeline::ComputePipeline;
-use dxil_metal::dxbc;
-use dxil_metal::root_signature::RootSignature;
+use dxil_metal::{dxbc, CompilerPolicy, ShaderPipeline, ShaderProducer};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
@@ -40,19 +39,33 @@ fn signed(b: &[u8]) -> Vec<u8> {
 }
 
 fn ready() -> bool {
-    if !dxil_metal::converter_available() {
+    let native = CompilerPolicy::from_env().unwrap() == CompilerPolicy::Native;
+    if !native && !dxil_metal::converter_available() {
         eprintln!("skipping: metal shader converter not available");
         return false;
     }
     let Some(d) = d3d12_metal::metal::device() else {
+        assert!(!native, "native RayQuery test requires Metal 4");
         eprintln!("skipping: no Metal 4 device");
         return false;
     };
     if !d.dev.supportsRaytracing() {
+        assert!(!native, "native RayQuery test requires ray tracing");
         eprintln!("skipping: device has no ray tracing support");
         return false;
     }
     true
+}
+
+fn pipeline(bytes: &[u8], label: &str) -> ComputePipeline {
+    let compiler = ShaderPipeline::global().expect("shader pipeline");
+    let rs = compiler.root_signature(bytes).expect("embedded root signature");
+    let p = ComputePipeline::new(rs, &signed(bytes), label).expect("compute pipeline");
+    if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Native {
+        assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    }
+    eprintln!("{label} on {} via {}", d3d12_metal::metal::device().unwrap().dev.name(), p.shader.producer.as_str());
+    p
 }
 
 fn shared(bytes: &[u8]) -> Buffer {
@@ -315,8 +328,7 @@ fn rayquery_direct_tlas() {
     if !ready() {
         return;
     }
-    let rs = RootSignature::from_blob(&signed(CS)).expect("embedded root signature");
-    let p = ComputePipeline::new(Arc::clone(&rs), &signed(CS), "gpu_rayquery").expect("compute pipeline");
+    let p = pipeline(CS, "gpu_rayquery");
     assert_eq!(p.threadgroup, [8, 1, 1]);
     let gpu = Gpu::new();
     let scene = build_scene_direct(&gpu);
@@ -338,8 +350,7 @@ fn rayquery_via_rt_accel() {
     use d3d12_metal::rt::accel::{encode_build, encode_copy, encode_postbuild, entry_info, evict_range, prebuild_info, result_size, stats, BuildArgs, Ctx};
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc};
 
-    let rs = RootSignature::from_blob(&signed(CS)).expect("embedded root signature");
-    let p = ComputePipeline::new(Arc::clone(&rs), &signed(CS), "gpu_rayquery_accel").expect("compute pipeline");
+    let p = pipeline(CS, "gpu_rayquery_accel");
     let gpu = Gpu::new();
     let dev_res = &d3d12_metal::metal::device().unwrap().residency;
     gpu.queue.addResidencySet(dev_res);
@@ -537,8 +548,8 @@ fn rayquery_via_command_list() {
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, BuildInputs, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc, TYPE_BOTTOM_LEVEL};
     use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 
-    let rs = RootSignature::from_blob(&signed(CS)).expect("embedded root signature");
-    let p = Arc::new(ComputePipeline::new(Arc::clone(&rs), &signed(CS), "gpu_rayquery_cmdlist").expect("compute pipeline"));
+    let p = Arc::new(pipeline(CS, "gpu_rayquery_cmdlist"));
+    let rs = Arc::clone(&p.rs);
 
     let q = Queue::new(ListType::Direct, "rt test queue").expect("queue");
     let alloc = CommandAllocator::new(ListType::Direct).expect("allocator");

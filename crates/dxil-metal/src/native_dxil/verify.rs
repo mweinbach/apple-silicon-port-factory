@@ -21,6 +21,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
     }
+    super::ray_query::verify_queries(ir, &reachable)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {
@@ -353,6 +354,12 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
             }
         }
         62 | 66 | 67 | 72 | 73 => return super::texture::verify(ir, plan, i, op, signature),
+        op if super::ray_query::is_opcode(op) => {
+            return super::ray_query::verify(ir, plan, i, op, signature)
+        }
+        _ if name.starts_with("dx.op.rayQuery_") || name.starts_with("dx.op.allocateRayQuery") => {
+            return Err(unsupported("RayQuery operation outside the DXR 1.1 inline set"))
+        }
         _ => return Err(unsupported("DXIL intrinsic")),
     }
     Ok(())

@@ -593,6 +593,7 @@ pub(super) fn import(
     metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let ir = reader.read_void(module, function)?;
+    super::ray_query::check_profile(&ir, profile, c)?;
     if profile.minor < 8 {
         if let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
             matches!(i.op, Op::Dx { opcode: 244..=246, .. })

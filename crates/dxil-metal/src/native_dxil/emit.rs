@@ -38,6 +38,7 @@ pub(super) fn preamble() -> String {
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble();
+    super::ray_query::preamble(&mut s, ir);
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
@@ -67,7 +68,10 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
                     continue;
                 }
                 let ty = ir.ty(id)?;
-                if ty != Ty::Handle {
+                if matches!(i.op, Op::Dx { opcode: super::ray_query::ALLOCATE, .. }) {
+                    writeln!(s, "  PFIntersectionQuery q{id};").unwrap();
+                    writeln!(s, "  PFRayQuery<{}u> v{id};", ir.uint(i.args[0])?).unwrap();
+                } else if ty != Ty::Handle {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
             }
@@ -315,6 +319,9 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             opcode: op @ (62 | 66 | 67 | 72 | 73),
             ..
         } => return super::texture::emit(s, ir, plan, i, op),
+        Op::Dx { opcode, .. } if super::ray_query::is_opcode(opcode) => {
+            return super::ray_query::emit(s, ir, plan, i, opcode)
+        }
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),
     };
     writeln!(
