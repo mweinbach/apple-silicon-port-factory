@@ -101,9 +101,9 @@ General D3D closed-list replay would require re-encoding the whole command strea
   resources retain the actual creation flags. A view can omit the atomic bit
   when queried. These allocations use ordinary retained Metal view objects
   for subviews so the compiler can check the exact ID, type, format, swizzle,
-  device and usage at submission. The compiler still gates automatic texture
-  atomic translation on this revision. Array and volume views must describe
-  the represented slices and the full selected mip depth. Overlap checks compare
+  device and usage at submission. Translation and coverage can therefore
+  include texture atomics before the live views exist. Array and volume views
+  must describe the represented slices and the full selected mip depth. Overlap checks compare
   the actual mip and slice ranges within one operation, across all its stages.
 * Unproved view encodings, overlaps of placed resources, counter descriptors,
   nonzero resource LOD clamps, unsupported sampler modes,
@@ -131,8 +131,8 @@ a failed batch followed by repair, root snapshots, indirect constants and count,
 SM5 typed UAV guard words, a sampled mip, static and mutable samplers, VS/PS
 visibility, null reads and writes, indexed ranges, and release of a texture and
 both heaps behind a real queue wait. Additional cases exercise comparison and
-gradient reads, word atomics through overlapping roots and views, and typed
-atomics with protected suffixes.
+gradient reads, word atomics through overlapping roots and views, typed
+atomics with protected suffixes, placed texture mips and array and volume atomics.
 For independent Windows typed-buffer
 comparisons see [the buffer view tests](TYPED_BUFFER_VIEWS.md).
 
