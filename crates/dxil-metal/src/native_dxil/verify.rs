@@ -16,7 +16,8 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let visibility = ir.graphics.as_ref().map_or(0, |g| g.visibility());
+    let visibility = ir.mesh.as_ref().map(|m| m.visibility())
+        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0);
     let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
@@ -41,6 +42,9 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     }
     if let Some(g) = &ir.graphics {
         g.check_writes(ir)?;
+    }
+    if let Some(m) = &ir.mesh {
+        m.check_flow(ir)?;
     }
     Ok(plan)
 }
@@ -174,6 +178,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        168..=173 => {
+            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            mesh.check(ir, i, op, name, signature)?;
+        }
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
             super::graphics::check(ir, i, op, plan, signature)?;
         }

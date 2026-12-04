@@ -36,6 +36,10 @@ pub(super) fn preamble() -> String {
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble();
+    if let Some(m) = &ir.mesh {
+        m.emit(&mut s, ir, plan, entry)?;
+        return Ok(s);
+    }
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
@@ -212,6 +216,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx { opcode: op @ 168..=173, .. } => {
+            return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
+                .instruction(s, ir, i, op);
+        }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
             super::math::expression(opcode, &args)?

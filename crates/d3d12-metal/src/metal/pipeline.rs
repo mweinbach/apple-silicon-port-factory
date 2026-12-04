@@ -41,7 +41,7 @@ pub use graphics::{
     TessellationEmulation, MAX_VERTEX_SLOTS,
 };
 pub(crate) use graphics::{
-    apply_color_attachments, compile_msc_link_stage, pixel_options, resolve_render_targets_and_blend,
+    apply_color_attachments, pixel_options, resolve_render_targets_and_blend,
 };
 #[cfg(test)]
 pub(crate) use graphics::can_elide_null_fragment;

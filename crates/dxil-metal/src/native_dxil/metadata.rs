@@ -251,7 +251,8 @@ impl<'a> Metadata<'a> {
                 | (1 << 15)
                 | (1 << 23)
                 | (1 << 33)
-                | super::graphics::shader_flags(profile.kind);
+                | super::graphics::shader_flags(profile.kind)
+                | super::mesh::shader_flags(profile.kind);
             if flags & !known != 0 {
                 return Err(unsupported(format!("shader flags {:#x}", flags & !known)));
             }
@@ -261,6 +262,8 @@ impl<'a> Metadata<'a> {
                 return Err(unsupported("compute entry with signatures"));
             }
             self.numthreads(ir, &mut props)?;
+        } else if matches!(profile.kind, dxbc::ProgramKind::Mesh | dxbc::ProgramKind::Amplification) {
+            ir.mesh = Some(super::mesh::Interface::parse(self, ir, profile, signatures, &mut props)?);
         } else {
             ir.graphics = Some(super::graphics::Interface::parse(
                 self,
@@ -301,9 +304,11 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if c.part(dxbc::FOURCC_SFI0).is_some_and(|d| d.len() != 8) {
         return Err(invalid("bad SFI0"));
     }
-    let (stage, features) = match &ir.graphics {
-        Some(g) => g.check_container(c)?,
-        None => (5, 0),
+    let (stage, features) = match (&ir.graphics, &ir.mesh) {
+        (Some(g), None) => g.check_container(c)?,
+        (None, Some(m)) => m.check_container(c)?,
+        (None, None) => (5, 0),
+        _ => return Err(invalid("multiple stage interfaces")),
     };
     let extra = c.feature_flags() & !(0x808 | features);
     if extra != 0 {

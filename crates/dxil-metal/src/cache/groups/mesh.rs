@@ -43,14 +43,13 @@ impl ShaderPipeline {
             }
         }
         let link = LazyCell::new(|| {
-            let info = check_link(
+            check_link(
                 a.as_ref().map(|r| r.dxil),
                 m.dxil,
                 p.as_ref().map(|r| r.dxil),
-            )?;
-            preflight()?;
-            Ok::<_, Error>(info)
+            )
         });
+        let state = LazyCell::new(preflight);
         let group = (self.policy == CompilerPolicy::PreferNative).then(|| {
             let mut key = KeyHasher::new("port-factory/linked-mesh/v1");
             key.u128(recipe_key);
@@ -70,12 +69,12 @@ impl ShaderPipeline {
             // Inspect every member before compiling the first. An unsupported
             // partner must not hide malformed input or a bad renderer request.
             let mut decline = None;
-            for check in std::iter::once(link.as_ref().map(|_| ()).map_err(Clone::clone)).chain(
-                requests
-                    .into_iter()
-                    .flatten()
-                    .map(|r| translate_native(r).map(|_| ())),
-            ) {
+            let stages = requests
+                .into_iter()
+                .flatten()
+                .map(|r| translate_native(r).map(|_| ()));
+            let abi = link.as_ref().map(|_| ()).map_err(Clone::clone);
+            for check in [abi, (*state).clone()].into_iter().chain(stages) {
                 match check {
                     Ok(()) => {}
                     Err(Error::Unsupported(reason)) if approved.is_none() => {
@@ -93,6 +92,7 @@ impl ShaderPipeline {
         });
         if self.policy == CompilerPolicy::Native {
             link.as_ref().map_err(Clone::clone)?;
+            (*state).clone()?;
         }
         let build = |r: &CompileRequest<'_>| {
             self.compile_routed(r, group, || {
@@ -137,6 +137,7 @@ impl ShaderPipeline {
         }
         if native {
             let (a, m) = link.as_ref().map_err(Clone::clone)?;
+            (*state).clone()?;
             if stages.amplification.as_ref().map(|s| &s.reflection.info) != a.as_ref()
                 || &stages.mesh.reflection.info != m
                 || stages.pixel.as_ref().is_some_and(|s| {

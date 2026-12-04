@@ -97,7 +97,7 @@ fn check_pixel(mesh: &Container<'_>, pixel: &Container<'_>) -> Result<(), Error>
     outputs.extend(primitives(mesh)?);
     for input in read_signature(pixel, Sig::Input)? {
         match input.system_value_type {
-            0 | 1 => {}
+            0 | 1 | 4 | 5 | 7 => {}
             9 | 10 => continue, // rasterizer supplies front-face and sample index
             other => {
                 return Err(Error::Unsupported(format!(
@@ -125,8 +125,8 @@ fn check_pixel(mesh: &Container<'_>, pixel: &Container<'_>) -> Result<(), Error>
                 "mesh pixel type or width mismatch for {name}"
             )));
         }
-        if output.mask == 0 || input.mask == 0 {
-            return Err(invalid("empty mesh varying mask"));
+        if [output.mask, input.mask].iter().any(|&m| m == 0 || m > 15) {
+            return Err(invalid("bad mesh varying mask"));
         }
         let written = (output.mask & !output.read_write_mask) >> output.mask.trailing_zeros();
         let read = (input.mask & input.read_write_mask) >> input.mask.trailing_zeros();

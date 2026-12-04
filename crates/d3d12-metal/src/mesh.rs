@@ -1,6 +1,6 @@
 //! D3D12 mesh-shader pipelines (amplification + mesh + pixel) on Metal 4 mesh render pipelines.
 //!
-//! * The Metal Shader Converter turns an amplification shader (`as_6_5`) into a Metal **object**
+//! * The selected compiler turns an amplification shader (`as_6_5`) into a Metal **object**
 //!   function, and a mesh shader (`ms_6_5`) into a **mesh** function. The payload size and the
 //!   threadgroup sizes come from their reflection.
 //! * `ID3D12GraphicsCommandList6::DispatchMesh(x, y, z)` maps to
@@ -16,7 +16,7 @@
 //!
 //! * An amplification shader may launch at most [`MAX_MESH_GRID_THREADGROUPS`] mesh
 //!   threadgroups per object threadgroup. D3D12 allows 2^22, Metal 1024; larger grids are
-//!   clamped by Metal.
+//!   clamped by Metal. The native compiler requires a proven bound.
 //! * The payload is capped at 16 KB on both APIs.
 
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::{CompileOptions, CompiledShader, ShaderStage, StageInfo};
+use dxil_metal::{CompiledShader, MeshStages, StageInfo};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -37,7 +37,7 @@ use crate::metal::passtiming::{
 };
 use crate::metal::pipeline::lifecycle::{self, PipelineBuildReason};
 use crate::metal::pipeline::{
-    compile_msc_link_stage, depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
+    depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
     mix_tbuf_cache_key, needs_tbuf_spec_tracker, next_pso_uid, pso_cache,
     shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
@@ -195,31 +195,7 @@ fn mtl_size(t: [u32; 3]) -> MTLSize {
     MTLSize { width: t[0] as usize, height: t[1] as usize, depth: t[2] as usize }
 }
 
-struct MeshStages {
-    amplification: Option<Arc<CompiledShader>>,
-    mesh: Arc<CompiledShader>,
-    pixel: Option<Arc<CompiledShader>>,
-}
-
-impl MeshStages {
-    // Shared by expected keys and construction. A future native group must validate
-    // object payload layout, threadgroup sizes and mesh-to-fragment linkage here.
-    fn compile(rs: &RootSignature, d: &MeshDesc<'_>, blend: &BlendState) -> Result<Self, String> {
-        let opts = CompileOptions::default();
-        let ps_opts = crate::metal::pipeline::pixel_options(
-            blend, &d.rtv_formats, d.sample_count, d.sample_mask,
-        );
-        Ok(Self {
-            amplification: d.amplification
-                .map(|b| compile_msc_link_stage(ShaderStage::Amplification, b, rs, &opts))
-                .transpose()?,
-            mesh: compile_msc_link_stage(ShaderStage::Mesh, d.mesh, rs, &opts)?,
-            pixel: d.pixel
-                .map(|b| compile_msc_link_stage(ShaderStage::Fragment, b, rs, &ps_opts))
-                .transpose()?,
-        })
-    }
-}
+mod stages;
 
 impl MeshPipeline {
     #[inline(always)]
@@ -306,7 +282,8 @@ impl MeshPipeline {
     ) -> Result<Vec<u128>, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let MeshStages { amplification, mesh, pixel } = MeshStages::compile(rs, d, &blend)?;
+        let MeshStages { amplification, mesh, pixel } =
+            stages::compile(rs, d, &blend, immut_opt, pso_opt_v2)?;
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => {
                 (threadgroup_size, max_payload_size_in_bytes)
@@ -386,7 +363,8 @@ impl MeshPipeline {
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(target: "d3d", "mesh PSO: unsupported logic ops {:?} (blending off)", blend.unsupported_logic_ops.as_slice());
         }
-        let MeshStages { amplification, mesh, pixel } = MeshStages::compile(&rs, d, &blend)?;
+        let MeshStages { amplification, mesh, pixel } =
+            stages::compile(&rs, d, &blend, immut_opt, pso_opt_v2)?;
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => (threadgroup_size, max_payload_size_in_bytes),
             ref other => return Err(format!("mesh shader without mesh reflection: {other:?}")),

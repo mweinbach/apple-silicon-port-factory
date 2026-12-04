@@ -13,8 +13,8 @@ mod decode;
 mod emit;
 mod graphics;
 mod ir;
-pub(crate) mod mesh;
 mod math;
+pub(crate) mod mesh;
 mod metadata;
 mod stream;
 mod texture;
@@ -105,6 +105,8 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
+        dxbc::ProgramKind::Mesh => (ShaderStage::Mesh, "port_mesh"),
+        dxbc::ProgramKind::Amplification => (ShaderStage::Amplification, "port_object"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
     if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
@@ -164,11 +166,13 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
-    let info = match &ir.graphics {
-        Some(graphics) => graphics.reflection(&ir, opts)?,
-        None => StageInfo::Compute {
+    let info = match (&ir.graphics, &ir.mesh) {
+        (Some(graphics), None) => graphics.reflection(&ir, opts)?,
+        (None, Some(mesh)) => mesh.reflection(opts)?,
+        (None, None) => StageInfo::Compute {
             threadgroup_size: ir.threads,
         },
+        _ => return Err(invalid("multiple stage interfaces")),
     };
     let plan = verify::check(&ir, req.root_signature)?;
     let msl = emit::source(&ir, &plan, function_name)?;
