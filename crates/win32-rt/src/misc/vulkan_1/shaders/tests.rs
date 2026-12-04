@@ -39,6 +39,24 @@ fn modes_are_explicit_and_cache_only_cannot_request_live_compilation() {
 }
 
 #[test]
+fn verification_scopes_suspend_processing_without_losing_module_tracking() {
+    let off = Mode::parse("off", false);
+    for value in ["spirv", "mixed-msl-required"] {
+        let mode = Mode::parse(value, false);
+        let before = mode.live_target();
+        let check = || {
+            assert!(matches!(mode.live_target(), Err(Failure::Unsupported(_))));
+            assert!(mode.tracks(Object::Module));
+            assert_eq!(off.live_target(), Ok(None));
+        };
+        dxil_metal::cache::run_cache_only(check);
+        assert_eq!(mode.live_target(), before);
+        dxil_metal::pso_cache::run_archive_only(check);
+        assert_eq!(mode.live_target(), before);
+    }
+}
+
+#[test]
 fn specialization_reads_unaligned_bits_and_rejects_bad_ranges() {
     let data = [0, 0xef, 0xcd, 0xab, 0x89];
     let mut entries = [SpecEntry {

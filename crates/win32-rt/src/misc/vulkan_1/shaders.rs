@@ -82,6 +82,19 @@ impl Mode {
             (Ok(Some(Target::MixedMsl)), _) | (Ok(Some(Target::Spirv)), Object::Module)
         )
     }
+
+    fn live_target(&self) -> Result<Option<Target>, Failure> {
+        // Check each call. Sealing or automatic cache-only selection can happen
+        // after the first module. A thread-local verification scope must not
+        // permanently change tracking for other calls or other threads.
+        let target = self.target.clone()?;
+        if target.is_some() && dxil_metal::cache::source_compilation_disabled() {
+            return Err(unsupported(
+                "live Vulkan processing disabled in cache-only, archive-only or sealed execution",
+            ));
+        }
+        Ok(target)
+    }
 }
 
 fn mode() -> &'static Mode {
@@ -528,18 +541,11 @@ impl Call<'_> {
         infos: *const c_void,
     ) -> i32 {
         let policy = mode();
-        let target = match &policy.target {
+        let target = match policy.live_target() {
             Ok(None) => return self.forward(infos),
-            Ok(Some(target)) => *target,
-            Err(reason) => return self.decline(policy.required, infos, reason),
+            Ok(Some(target)) => target,
+            Err(reason) => return self.decline(policy.required, infos, &reason),
         };
-        if dxil_metal::cache::is_cache_only_mode() || dxil_metal::precompiled::active().is_some() {
-            return self.decline(
-                policy.required,
-                infos,
-                &unsupported("live Vulkan processing disabled in cache-only or sealed execution"),
-            );
-        }
         let (Some(create), Some(destroy)) = (
             vk.device_proc_ptr(self.device, c"vkCreateShaderModule"),
             vk.device_proc_ptr(self.device, c"vkDestroyShaderModule"),
