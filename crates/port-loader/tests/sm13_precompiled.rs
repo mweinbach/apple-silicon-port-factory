@@ -10,7 +10,7 @@ use dxil_metal::{
     pso_cache::rtz_fp_conversion_enabled,
     CompileOptions,
 };
-use guest_corpus_common::{compile_c_guest, find_zig, TempDir};
+use guest_corpus_common::{compile_c_guest, find_zig, wait_with_timeout, RunResult, TempDir};
 use port_factory::{
     pso_prewarm::{parse_runner_prewarm_json, sm13::export},
     steam_library::compile_utility_library,
@@ -19,12 +19,31 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Stdio},
+    time::Duration,
 };
 
-fn success(out: Output) -> String {
-    assert!(out.status.success(), "{out:?}");
-    String::from_utf8(out.stdout).unwrap()
+fn run(cmd: &mut Command) -> RunResult {
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let result = wait_with_timeout(child, Duration::from_secs(180));
+    assert!(
+        result.exit_code.is_some(),
+        "{:?} timed out or was signalled\n{}",
+        cmd.get_program(),
+        result.log
+    );
+    result
+}
+
+fn success(cmd: &mut Command) -> String {
+    let out = run(cmd);
+    assert_eq!(out.exit_code, Some(0), "{}", out.log);
+    out.stdout
 }
 
 fn runner(exe: &Path, home: &Path) -> Command {
@@ -50,13 +69,14 @@ fn runner(exe: &Path, home: &Path) -> Command {
 
 fn draw(home: &Path, guests: &[(PathBuf, [&str; 2])], command: impl Fn() -> Command) {
     for (guest, markers) in guests {
-        let out = command().arg("--pe").arg(guest).output().unwrap();
+        let out = run(command().arg("--pe").arg(guest));
         let log = fs::read_to_string(home.join("logs/port-runner.log")).unwrap_or_default();
         assert!(
-            out.status.success()
+            out.exit_code == Some(0)
                 && markers.iter().all(|marker| log.contains(*marker))
                 && log.contains("Stub Registry Summary: 0 stubs hit"),
-            "{out:?}\n{log}"
+            "{}\n{log}",
+            out.log
         );
     }
 }
@@ -154,13 +174,7 @@ fn signed_pairs_only_guests() {
     .seal()
     .unwrap();
     let sign = |flags: &[&str]| {
-        success(
-            Command::new("/usr/bin/codesign")
-                .args(flags)
-                .arg(&app)
-                .output()
-                .unwrap(),
-        );
+        success(Command::new("/usr/bin/codesign").args(flags).arg(&app));
     };
     sign(&["--force", "--sign", "-"]);
     sign(&["--verify", "--deep", "--strict"]);
@@ -187,18 +201,13 @@ fn signed_pairs_only_guests() {
     let cold = base.join("cold");
     draw(&cold, &guests, || play(&cold));
     let player = base.join("player");
-    let json = success(
-        play(&player)
-            .args([
-                "--prewarm-shaders",
-                "--verify-pso-cache",
-                "--prewarm-jobs",
-                "1",
-                "--json",
-            ])
-            .output()
-            .unwrap(),
-    );
+    let json = success(play(&player).args([
+        "--prewarm-shaders",
+        "--verify-pso-cache",
+        "--prewarm-jobs",
+        "1",
+        "--json",
+    ]));
     let stats = parse_runner_prewarm_json(&json).unwrap();
     assert_eq!(stats.shader_namespace, report.namespace);
     assert_eq!(stats.shader_compiler, "native");
@@ -216,21 +225,13 @@ fn signed_pairs_only_guests() {
     sign(&["--verify", "--deep", "--strict"]);
     // A warm device archive must never hide damaged inputs at activation.
     let reject = |expected: &str| {
-        let out = play(&player)
-            .args(["--verify-pso-cache", "--json"])
-            .output()
-            .unwrap();
-        let diagnostic = format!(
-            "{}{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-            fs::read_to_string(player.join("logs/port-runner.log")).unwrap_or_default(),
-        );
+        let out = run(play(&player).args(["--verify-pso-cache", "--json"]));
         assert!(
-            !out.status.success()
-                && diagnostic.contains("precompiled shader bundle")
-                && diagnostic.contains(expected),
-            "{diagnostic}"
+            out.exit_code == Some(1)
+                && out.log.contains("precompiled shader bundle")
+                && out.log.contains(expected),
+            "{}",
+            out.log
         );
     };
     let index = fs::read_to_string(root.join(INDEX)).unwrap();
