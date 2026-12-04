@@ -13,9 +13,8 @@
 //! - Window resize (`SetWindowPos`) + `IDXGISwapChain::ResizeBuffers` (both explicit
 //!   `320x200` and auto `0x0` -> `192x160`), re-fetching backbuffer + pixel readback
 //! - SM 4.0 SHDR vertex and SM 5.0 SHEX pixel stages with different b0 buffers
-//! - SM 5.0 compute shader `Dispatch` + staging readback
+//! - SM 5.0 compute shader `Dispatch` and `DispatchIndirect` + staging readback
 //! - Both `PORT_HEADLESS=1` offscreen mode and real `NSWindow` + `CAMetalLayer` mode.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use dxil_metal::CompilerPolicy;
 use std::path::{Path, PathBuf};
@@ -122,7 +121,15 @@ fn guest_policy() -> CompilerPolicy {
 }
 
 fn check_prerequisites() -> Option<PathBuf> {
-    if guest_policy() != CompilerPolicy::Msc {
+    let required = guest_policy() != CompilerPolicy::Msc;
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        // Keep the guest tests registered everywhere. Compiling them out
+        // would let a required run report success with zero tests.
+        assert!(!required, "required D3D11 guest needs Apple Silicon macOS");
+        eprintln!("skipping d3d11_e2e: requires Apple Silicon macOS");
+        return None;
+    }
+    if required {
         // The explicit native and mixed lanes are required. Neither needs a
         // reference compiler to be present before attempting the guest.
         return Some(find_zig().expect("required D3D11 guest needs zig (install zig or set ZIG)"));
@@ -289,6 +296,7 @@ fn sparse_compute_dxbc(cb: u32) -> Vec<u8> {
     ])
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn sparse_translation_matches_the_runtime_root_and_access_plan() {
     use d3d12_metal::metal::pipeline::{ComputeAccess, ComputeBind};
@@ -333,20 +341,36 @@ fn d3d11_e2e_sparse_compute() {
     );
     let strict = guest_policy() == CompilerPolicy::Native;
     if strict {
-        // Same instructions, but b14 has no entry in the D3D11 root. Both
-        // validation and object creation must surface the compiler/cache error.
+        // b14 cannot fit in the D3D11 root. A separate program fits the
+        // root and reaches the compiler (or the cache miss on replay).
         src = with_shader(
             "kOutsideRoot",
             &sparse_compute_dxbc(14),
             &format!("#define REQUIRE_NATIVE\n{src}"),
         );
+        let bad_program = words(&[
+            0x50050, 8, 0x0400009b, 4, 1, 1, 0x010007ff, // reserved opcode
+            0x0100003e,
+        ]);
+        let bad = dxil_metal::dxbc::build_container(&[(*b"SHEX", &bad_program)]);
+        src = with_shader("kBadBody", &bad, &src);
     }
     let tmp = TempDir::new("sparse");
     let exe = compile_c_source(&zig, tmp.path(), "d3d11_sparse", &src);
     run_guest(tmp.path(), &exe, true, &["cs"], |log, _| {
         if strict {
             assert!(
-                log.contains("D3D11_SPARSE: rejected b14 during validation and creation"),
+                log.contains("D3D11_SPARSE: rejected b14 and invalid body during validation and creation"),
+                "{log}"
+            );
+            assert!(
+                log.contains(
+                    "D3D11_SPARSE: rejected structured t3 at submit, no stale readback or query"
+                ) && log.lines().any(|line| {
+                    line.contains("D3D11 rejected recording: command buffer 0, native descriptor admission")
+                        && line.contains("Srv3 space 0 Raw")
+                        && line.contains("incompatible live view Structured(4)")
+                }),
                 "{log}"
             );
         }
@@ -423,9 +447,23 @@ fn d3d11_e2e_stress_4096_draws_map_discard() {
         return;
     };
     let tmp = TempDir::new("stress4096");
-    let exe = compile_c_source(&zig, tmp.path(), "d3d11_stress_4096", STRESS_GUEST_C_SOURCE);
+    let strict = guest_policy() == CompilerPolicy::Native;
+    let define = if strict { "#define REQUIRE_NATIVE\n" } else { "" };
+    let src = format!("{define}{STRESS_GUEST_C_SOURCE}");
+    let exe = compile_c_source(&zig, tmp.path(), "d3d11_stress_4096", &src);
     run_guest(tmp.path(), &exe, true, &["vs", "ps"], |log, _| {
-        assert_stress(log)
+        assert_stress(log);
+        if strict {
+            assert!(
+                log.contains("D3D11_STRESS: rejected array t0 on indirect draw at Present")
+                    && log.lines().any(|line| {
+                        line.contains("D3D11 rejected recording: command buffer 0, native descriptor admission")
+                            && line.contains("Srv0 space 0 Texture2d")
+                            && line.contains("incompatible live view Texture")
+                    }),
+                "{log}"
+            );
+        }
     });
 }
 
@@ -737,6 +775,34 @@ int main(void) {
         }
     }
 
+#ifdef REQUIRE_NATIVE
+    // Same 24-byte slot encoding, incompatible texture dimension. The
+    // indirect draw must carry the same pixel-stage checks as a direct draw.
+    ID3D11Texture2D *array;
+    ID3D11ShaderResourceView *array_srv;
+    tex_desc.Usage = D3D11_USAGE_DEFAULT;
+    tex_desc.ArraySize = 2;
+    CHECK_HR(ID3D11Device_CreateTexture2D(dev, &tex_desc, NULL, &array), "CreateTexture2D(array)");
+    CHECK_HR(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)array, NULL, &array_srv), "CreateSRV(array)");
+    UINT args[4] = {6, 1, 0, 0};
+    D3D11_BUFFER_DESC arg_desc = {0};
+    arg_desc.ByteWidth = sizeof(args);
+    arg_desc.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    D3D11_SUBRESOURCE_DATA init = {args, 0, 0};
+    ID3D11Buffer *arg_buf;
+    CHECK_HR(ID3D11Device_CreateBuffer(dev, &arg_desc, &init, &arg_buf), "CreateBuffer(args)");
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &array_srv);
+    ID3D11DeviceContext_DrawInstancedIndirect(ctx, arg_buf, 0);
+    CHECK_COND(ID3D11Device_GetDeviceRemovedReason(dev) == S_OK, "before Present");
+    CHECK_COND(IDXGISwapChain_Present(sc, 0, 0) == DXGI_ERROR_DEVICE_REMOVED, "reject array t0");
+    CHECK_COND(ID3D11Device_GetDeviceRemovedReason(dev) == DXGI_ERROR_INVALID_CALL, "invalid draw reason");
+    CHECK_COND(IDXGISwapChain_Present(sc, 0, DXGI_PRESENT_TEST) == DXGI_ERROR_DEVICE_REMOVED, "Present(TEST)");
+    ID3D11Buffer_Release(arg_buf);
+    ID3D11ShaderResourceView_Release(array_srv);
+    ID3D11Texture2D_Release(array);
+    puts("D3D11_STRESS: rejected array t0 on indirect draw at Present");
+#endif
     ID3D11DeviceContext_ClearState(ctx);
     ID3D11DeviceContext_Flush(ctx);
     ID3D11Buffer_Release(dyn_cb);
