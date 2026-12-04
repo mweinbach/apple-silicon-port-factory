@@ -281,7 +281,8 @@ checks that no device work received credit. The two device tests need a
 physical Metal 4 GPU. They link
 project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
 depth-only pipeline, direct and amplified mesh pipelines, geometry,
-tessellation with and without geometry, a procedural ray state, an
-original SM2 token pair and OpenGL draw and compute programs. They check both variants of lazy graphics and mesh
+tessellation with and without geometry (including array and viewport
+indices read by the pixel shader), a procedural ray state, an original
+SM2 token pair and OpenGL draw and compute programs. They check both variants of lazy graphics and mesh
 ICB recipes, including reuse of an earlier build in the same process and
 restricted validation of one exact record.

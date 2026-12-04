@@ -87,24 +87,66 @@ fn geometry(c: &Capture) -> PsoRecipe {
 }
 
 fn tessellation(c: &Capture, geometry: bool) -> PsoRecipe {
-    let vs = include_bytes!("../../../tests/fixtures/tess_tri.vs.dxil");
-    PsoRecipe::Tessellation {
-        rs_hash: c.put(&RootSignatureDesc::from_blob(vs).unwrap().to_rts0()),
-        vs_hash: c.signed(vs),
-        hs_hash: c.signed(include_bytes!("../../../tests/fixtures/tess_tri.hs.dxil")),
-        ds_hash: c.signed(include_bytes!("../../../tests/fixtures/tess_tri.ds.dxil")),
-        gs_hash: geometry.then(|| {
-            c.signed(include_bytes!(
-                "../../../tests/fixtures/tess_swizzle.gs.dxil"
-            ))
-        }),
-        ps_hash: Some(c.signed(include_bytes!("../../../tests/fixtures/tess_color.ps.dxil"))),
-        blend: blend(),
-        sample_mask: u32::MAX,
-        input_layout: vec![
+    tessellation_recipe(
+        c,
+        include_bytes!("../../../tests/fixtures/tess_tri.vs.dxil"),
+        include_bytes!("../../../tests/fixtures/tess_tri.hs.dxil"),
+        include_bytes!("../../../tests/fixtures/tess_tri.ds.dxil"),
+        geometry
+            .then_some(include_bytes!("../../../tests/fixtures/tess_swizzle.gs.dxil").as_slice()),
+        include_bytes!("../../../tests/fixtures/tess_color.ps.dxil"),
+        vec![
             element("POSITION", 2, 0, 0, 0),
             element("COLOR", 2, 0, 16, 0),
         ],
+    )
+}
+
+// Both paths deliver the original array and viewport indices to the fragment
+// shader. Only the native request carries the corresponding entry override.
+fn routed(c: &Capture, geometry: bool) -> PsoRecipe {
+    let ds: &[u8] = if geometry {
+        include_bytes!("../../../../dxil-metal/tests/fixtures/tessellation/transit.ds.dxil")
+    } else {
+        include_bytes!("../../../../dxil-metal/tests/fixtures/tessellation/routing.ds.dxil")
+    };
+    let gs = include_bytes!("../../../../dxil-metal/tests/fixtures/tessellation/routing.gs.dxil");
+    tessellation_recipe(
+        c,
+        include_bytes!("../../../../dxil-metal/tests/fixtures/tessellation/layer.vs.dxil"),
+        include_bytes!("../../../../dxil-metal/tests/fixtures/tessellation/layer.hs.dxil"),
+        ds,
+        geometry.then_some(gs.as_slice()),
+        include_bytes!("../../../../dxil-metal/tests/fixtures/tessellation/routing.ps.dxil"),
+        vec![
+            element("POSITION", 2, 0, 0, 0),
+            InputElement {
+                instance_data_step_rate: 2,
+                ..element("TAG", 42, 23, 0, 1)
+            },
+        ],
+    )
+}
+
+fn tessellation_recipe(
+    c: &Capture,
+    vs: &[u8],
+    hs: &[u8],
+    ds: &[u8],
+    gs: Option<&[u8]>,
+    ps: &[u8],
+    input_layout: Vec<InputElement>,
+) -> PsoRecipe {
+    PsoRecipe::Tessellation {
+        rs_hash: c.put(&RootSignatureDesc::from_blob(vs).unwrap().to_rts0()),
+        vs_hash: c.signed(vs),
+        hs_hash: c.signed(hs),
+        ds_hash: c.signed(ds),
+        gs_hash: gs.map(|s| c.signed(s)),
+        ps_hash: Some(c.signed(ps)),
+        blend: blend(),
+        sample_mask: u32::MAX,
+        input_layout,
         strip_cut: 0,
         topology_type: topology_type::PATCH,
         rtv_formats: vec![28],
@@ -122,6 +164,8 @@ pub fn recipes(c: &Capture) -> Vec<PsoRecipe> {
         geometry(c),
         tessellation(c, false),
         tessellation(c, true),
+        routed(c, false),
+        routed(c, true),
     ]
 }
 
@@ -338,11 +382,15 @@ fn specialized_targets_split_native_and_mixed_pixels_but_preserve_msc_requests()
 
 #[test]
 fn tessellation_keeps_the_unspecialized_pixel_as_mixed_lookup_anchor() {
-    use dxil_metal::cache::group_stage_key;
+    use dxil_metal::{cache::group_stage_key, native_dxil::geometry::ROUTED_FRAGMENT_ENTRY};
     let c = Capture::new();
+    let routed = [routed(&c, true), routed(&c, false)];
+    let routed_keys = routed.each_ref().map(|r| Key(hash128(&encode_recipe(r))));
     c.write(&[
         frame(&tessellation(&c, true)),
         frame(&tessellation(&c, false)),
+        frame(&routed[0]),
+        frame(&routed[1]),
     ]);
     let input = Input::load(&c.0).unwrap();
     let fp = format!("pf2-mixed-{:032x}", 8);
@@ -363,8 +411,22 @@ fn tessellation_keeps_the_unspecialized_pixel_as_mixed_lookup_anchor() {
         let bytes = crate::requests::blob(&input.blobs, pixel.shader_hash.0).unwrap();
         let native = g.options(&rs, ShaderStage::Fragment).unwrap();
         assert!(native.native_fragment.is_some());
+        let needs_indices = routed_keys.contains(&row.portable_recipe_key);
+        assert_eq!(native.geometry_tessellation_emulation, needs_indices);
+        assert_eq!(
+            native.metal_function_name.as_deref(),
+            needs_indices.then_some(ROUTED_FRAGMENT_ENTRY)
+        );
+        assert_eq!(
+            pixel.metal_entry.as_deref() == Some(ROUTED_FRAGMENT_ENTRY),
+            needs_indices
+        );
+        let request = CompileRequest::new(bytes, Some(&rs), &native).stage(ShaderStage::Fragment);
+        assert_eq!(pixel.request_key, Some(Key(request.cache_key(""))));
         let mut legacy = native.clone();
         legacy.native_fragment = None;
+        legacy.geometry_tessellation_emulation = false;
+        legacy.metal_function_name = None;
         let reference = CompileRequest::new(bytes, Some(&rs), &legacy).stage(ShaderStage::Fragment);
         assert_ne!(pixel.request_key, pixel.reference_request_key);
         assert_eq!(
