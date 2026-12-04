@@ -4,12 +4,13 @@
 use super::super::{dxbc, invalid, ir::*, metadata::Metadata, stream, unsupported, Result};
 use std::collections::BTreeMap;
 
-const WIDTH: u32 = 32;
+pub(super) const WIDTH: u32 = 32;
 const UNRESTRICTED: (u32, u32) = (0, u32::MAX);
 pub(in super::super) const SHADER_FLAG: u64 = 1 << 19;
 pub(in super::super) const FEATURE: u64 = 1 << 14;
 
-/// Device check for a successfully translated native DXIL compute shader.
+/// Device check for a successfully translated native DXIL compute, mesh
+/// or amplification shader. Check each original stage separately.
 /// Reconstruct it from the original container on cache hits, without DXC,
 /// converter discovery, IR import or a change to the serialized shader ABI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +27,9 @@ impl ComputeWaveRequirement {
         ))
     }
 
-    /// Pass the final MTLComputePipelineState.threadExecutionWidth before
-    /// publishing or dispatching the pipeline, including re-specializations.
+    /// Pass the final pipeline's threadExecutionWidth (compute),
+    /// meshThreadExecutionWidth (mesh) or objectThreadExecutionWidth
+    /// (amplification) before use, including re-specializations.
     pub fn check(self, width: usize) -> Result<()> {
         if self.0 && width != WIDTH as usize {
             return Err(unsupported(format!(
@@ -116,7 +118,8 @@ pub(in super::super) fn check_module(
             )));
         }
     }
-    if let Some(i) = super::first(ir) {
+    // IsHelperLane is a pixel query and does not require SFI0 WaveOps.
+    if let Some((i, _)) = super::calls(ir).find(|(_, op)| *op != 221) {
         if c.part(dxbc::FOURCC_SFI0).is_some() && c.feature_flags() & FEATURE == 0 {
             return Err(invalid("SFI0 omits WaveOps").at(i.loc));
         }
