@@ -13,8 +13,10 @@ mod decode;
 mod emit;
 mod ir;
 pub(crate) mod mesh;
+mod math;
 mod metadata;
 mod stream;
+mod texture;
 mod verify;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
