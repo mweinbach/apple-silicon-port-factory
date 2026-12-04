@@ -1440,6 +1440,10 @@ pub fn bundle_verify_data_json(reports: &[BundleVerifyReport]) -> JsonValue {
 
 /// Structured JSON payload for `port-factory ios-verify --json`.
 pub fn ios_verify_data_json(rep: &IosBundleVerifyReport) -> JsonValue {
+    let mut producers = JsonObj::new();
+    for (&name, &count) in &rep.shader_producers {
+        producers = producers.usize(name, count);
+    }
     JsonObj::new()
         .str("bundle_path", rep.bundle_path.display().to_string())
         .bool("passed", rep.ok())
@@ -1454,6 +1458,8 @@ pub fn ios_verify_data_json(rep: &IosBundleVerifyReport) -> JsonValue {
         .bool("has_game_dir", rep.has_game_dir)
         .bool("bundled_exe_present", rep.bundled_exe_present)
         .usize("portable_shader_files", rep.portable_shader_files)
+        .opt_str("shader_namespace", rep.shader_namespace.clone())
+        .val("shader_producers", producers.build())
         .usize("host_mtl4a_files", rep.host_mtl4a_files)
         .str_array(
             "macos_framework_leaks",

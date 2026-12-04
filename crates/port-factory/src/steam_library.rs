@@ -24,7 +24,7 @@ mod verify;
 mod tests;
 
 pub use crate::bundle_common::{copy_ios_shader_cache, copy_portable_shader_cache};
-pub use precompiled::compile_utility_library;
+pub use precompiled::{compile_utility_library, export_legacy_inputs};
 pub use acquire_manifest::{
     format_game_toml_args, is_numeric_steam_app_id, is_valid_app_id, is_valid_store_name,
     load_acquire_manifest, load_acquire_manifest_in_dir, parse_acquire_manifest,
