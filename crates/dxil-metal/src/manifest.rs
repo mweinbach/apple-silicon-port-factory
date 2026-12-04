@@ -31,7 +31,7 @@ use crate::Error;
 mod portable;
 pub use portable::ManifestKind;
 
-const RECORDS: &str = "records.aw2m";
+pub(crate) const RECORDS: &str = "records.aw2m";
 const RECORD_VERSION: u8 = 1;
 
 /// One recorded compile request.
@@ -59,7 +59,7 @@ fn dxil_path(dir: &Path, hash: u128) -> PathBuf {
     dir.join("dxil").join(&hex[..2]).join(format!("{hex}.dxil"))
 }
 
-fn rs_path(dir: &Path, hash: u128) -> PathBuf {
+pub(crate) fn rs_path(dir: &Path, hash: u128) -> PathBuf {
     dir.join("rs").join(format!("{hash:032x}.rts0"))
 }
 
@@ -207,6 +207,9 @@ impl ManifestWriter {
     /// Default: `<cache root>/manifest` when the disk cache is enabled (see
     /// [`CacheConfig::from_env`](crate::CacheConfig::from_env)).
     pub fn from_env() -> Option<Self> {
+        if crate::precompiled::active().is_some() {
+            return None;
+        }
         let dir = match std::env::var_os("PORT_SHADER_MANIFEST")
             .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
         {
@@ -315,6 +318,9 @@ impl Manifest {
     /// (`PORT_SHADER_MANIFEST_FALLBACK`, `<PORT_SHADER_CACHE_FALLBACK>/manifest`, and app-bundle
     /// `Resources/ShaderCache/manifest`).
     pub fn discover_fallback_dirs() -> Vec<PathBuf> {
+        if let Some(bundle) = crate::precompiled::active() {
+            return bundle.standalone_manifest().into_iter().collect();
+        }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS).is_file() && !out.contains(&d) {
@@ -348,6 +354,11 @@ impl Manifest {
     /// per-game `<shader cache>/manifests/<id>`) plus any read-only bundled fallback
     /// (`PORT_SHADER_MANIFEST_FALLBACK` / `Contents/Resources/ShaderCache/manifest`).
     pub fn discover_dirs() -> Vec<PathBuf> {
+        // Sealed activation disables recording. Its read-only capture remains
+        // authoritative even if a caller changes the development overrides.
+        if let Some(bundle) = crate::precompiled::active() {
+            return bundle.standalone_manifest().into_iter().collect();
+        }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS).is_file() && !out.contains(&d) {
@@ -557,7 +568,7 @@ impl Manifest {
     /// Canonical RTS0 bytes of a recorded root signature (refusing symlinks/non-regular files and
     /// verifying that the decoded RTS0 canonical hash matches `hash`).
     pub fn root_signature_blob(&self, hash: u128) -> Result<Vec<u8>, Error> {
-        let rel = PathBuf::from("rs").join(format!("{hash:032x}.rts0"));
+        let rel = rs_path(Path::new(""), hash);
         let p = self.dir.join(&rel);
         let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
             .map_err(|err| io(&p, err))?;

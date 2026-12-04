@@ -412,6 +412,7 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut extra_aot_objs: Vec<PathBuf> = Vec::new();
     let mut precompile_shaders = true;
     let mut shader_manifest = None;
+    let mut pso_manifest = None;
     let mut bundle_shader_cache_from: Option<PathBuf> = None;
     let mut codesign_identity: Option<String> = None;
     let mut provisioning_profile: Option<PathBuf> = None;
@@ -454,6 +455,9 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
             "--no-precompile-shaders" => precompile_shaders = false,
             "--shader-manifest" => {
                 shader_manifest = Some(cur.next_path_or_err("--shader-manifest requires DIR")?);
+            }
+            "--pso-manifest" => {
+                pso_manifest = Some(cur.next_path_or_err("--pso-manifest requires DIR")?);
             }
             "--bundle-shader-cache" => {
                 bundle_shader_cache_from = Some(
@@ -559,6 +563,7 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     opts.extra_aot_objs = extra_aot_objs;
     opts.precompile_shaders = precompile_shaders;
     opts.shader_manifest = shader_manifest;
+    opts.pso_manifest = pso_manifest;
     opts.bundle_shader_cache_from = bundle_shader_cache_from;
     opts.codesign_identity = codesign_identity;
     opts.provisioning_profile = provisioning_profile;

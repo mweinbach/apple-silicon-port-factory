@@ -1,4 +1,4 @@
-# Packaging captured Direct3D shaders
+# Packaging captured shaders for cache-only playback
 
 A release is specific to a game manifest, compiler namespace, GPU family and
 Apple platform. It covers the requests and pipeline recipes that passed
@@ -11,20 +11,22 @@ Use a build Mac with Xcode's Metal tools and Metal 4. Set `GAME` to the
 source executable or a self-contained source app. Set `REQUESTS` to the
 directory containing `records.aw2m` and `RECIPES` to the directory containing
 `records.p2m`. Use a new destination for each build. A sealed source app has
-the recipes under `Contents/Resources/ShaderCache/pso/pso_manifest`. It omits
-the standalone request capture, which must come from the original recording.
-Rebaking a source app preserves its `game.toml`. Check the request capture
-against the original build records. A historical index contains a request
-count and the persisted libraries. It cannot reconstruct all original
-requests, and the current per-game capture can have changed since signing.
+the recipes under `Contents/Resources/ShaderCache/pso/pso_manifest`. A v2 app
+also keeps its standalone requests in `ShaderCache/manifest` when present.
+Rebaking a v2 app preserves its `game.toml` and reuses those captures unless
+overridden. A historical v1 index contains a request count and the persisted
+libraries. For a nonzero count supply the original recording explicitly.
+Check it against the build records because the current per-game capture can
+have changed since signing.
 
 For a self-contained **recipe-only** native or mixed capture, pass
 `--pso-manifest "$RECIPES"` without `--shader-manifest`. The builder records
 zero standalone requests and replays the complete recipes. An explicitly
 supplied empty, well-formed request capture also works. The builder ignores
 unrelated host request manifests in this mode. Include `--shader-manifest`
-when the game creates unattached stages. A sealed source with a nonzero
-request count requires the original request capture when rebaking.
+when the game creates unattached stages. macOS requires at least one pipeline
+recipe. MSC retains historical per-game request discovery. An explicitly
+empty capture selects just the recipes there too.
 
 | `PORT_SHADER_COMPILER` | Build inputs | Signed inventory |
 | --- | --- | --- |
@@ -47,19 +49,31 @@ by one `native <32 lowercase hex recipe key>` line per approval. Get that
 namespace from the matching build with selection unset
 (`dxil_metal::native::compiler_fingerprint(CompilerPolicy::PreferNative)`).
 Use recipe keys from the portable PSO manifest, including the full pipeline
-options. A list without approvals keeps the reference routes. Omitting
-the file enables exploratory routing. Build the selection and the app with
-the same sources, SDK, target and converter binaries.
+options. A list without approvals keeps selectable Direct3D recipes on MSC.
+Omitting the file enables exploratory routing. SM1–3 and OpenGL have their
+own typed producers. Build the selection and the app with the same sources,
+SDK, target and converter binaries.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4
 export MTL_DEBUG_LAYER=1 PORT_PREWARM_SHADER_THREADS=1 PORT_SHADERD_WORKERS=1
+mkdir -p "$OUT"
 cargo runner-build
 cargo build --target aarch64-apple-darwin -p port-factory --bin port-factory
 factory="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-factory"
 export PORT_RUNNER="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/port-runner"
 
-# For an explicit selection, export PORT_SHADER_SELECTION before this command.
+# Optional explicit selection. Set REVIEWED_ID to a reviewed Direct3D recipe
+# from the list. Supply more IDs as separate arguments, or none for MSC routes.
+unset PORT_SHADER_SELECTION
+export PORT_SHADER_TARGET=macos-27.0
+cargo build --target aarch64-apple-darwin -p port-factory --example portable_selection
+select_tool="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/examples/portable_selection"
+"$select_tool" "$RECIPES" --list
+"$select_tool" "$RECIPES" --emit "$REVIEWED_ID" > "$OUT/selection" || exit 1
+export PORT_SHADER_SELECTION="$OUT/selection"
+
+# For a full capture, use both input directories and the original app or PE.
 PORT_SHADER_COMPILER=prefer-native PORT_SHADER_TARGET=macos-27.0 \
   "$factory" steam-convert "$GAME" --format app --out "$OUT/Mixed.app" \
   --precompiled-shaders --shader-manifest "$REQUESTS" --pso-manifest "$RECIPES"
@@ -109,10 +123,10 @@ device_cache=$(mktemp -d)
 
 The workspace path also validates and activates the inventory. Its optional
 `--pso-cache` is a writable base outside the app. Each inventory gets a
-separate subdirectory. To export just the recipes from a sealed app, use
-`--inspect --export-bundle DIR`. To change compiler or selection, rebuild with
-the original request capture. Existing v1 apps can replay with the workspace
-runner even if their older launchers only report a namespace.
+separate subdirectory. To export the recorded recipes and any retained
+standalone capture, use `--inspect --export-bundle DIR`. Rebuild to change
+compiler or selection. Existing v1 apps can replay with the workspace runner
+even if their older launchers only report a namespace.
 
 Inspection reports `sealed_namespace` and `shader_producers` after checking
 the inventory. Use `bundle-verify --full` separately for code signing.
@@ -120,8 +134,9 @@ Check the actual `shader_namespace`, `shader_compiler`, `shader_backend`,
 recipe counts, misses and compile counters. During signed replay the backend
 must be `cache-only` and shader conversions must stay at zero. The strict
 pass also requires zero device compiles. Repeated recipes can share a pipeline
-and count as memory hits. The signed app normally reports zero standalone
-requests during replay because those were checked separately before sealing.
+and count as memory hits. A v2 replay must hit the declared standalone count.
+A v1 replay reports zero standalone requests because v1 checked them before
+sealing and omitted the capture.
 For delivery, repeat with converter and offline tool access blocked and a
 read-only source. Exercise uncaptured content and compare rendering on the
 actual destination before making gameplay or performance claims.
@@ -144,7 +159,17 @@ recipe references and archive framing, and compares the regenerated index
 byte for byte. The producer histogram counts persisted libraries. Generated
 helpers and recipe-specific keys need no standalone capture row. Several
 requests may share one library. Release preparation proves request coverage
-by replay, independently of that histogram.
+by replay, independently of that histogram. New builds reject unrecorded
+producers even when writing v1.
+
+For each v2 standalone request the reader checks the original bytes, any
+canonical roots and the exact artifact key using the compiler's request APIs.
+It applies the runtime Direct3D provenance check to ordinary hits. SM1–3 and
+OpenGL require typed metadata, the recorded namespace, deployment and library
+digest. Only the checked OpenGL variant can report `naga` here. Arbitrary
+SPIR-V, WGSL and MSL libraries cannot satisfy those requests. The reader
+also checks both stages and the fetch layout for SM1–3 pairs, and links the
+recorded interfaces for OpenGL graphics and compute programs.
 
 Recipe implementations own their input format, stage keys and lowering.
 Expose all referenced blobs through the portable recipe visitor. A recipe
@@ -167,12 +192,19 @@ manifest and shader writes, clears tool and selection overrides, and separates
 device caches by the complete inventory hash. Loose pf2 development caches
 also distinguish compiler namespaces in the warm ledger. A different build
 cannot inherit a successful recipe marker solely because the recipes match.
+With a sealed profile active, discovery returns only the retained manifests
+even with recording disabled. Explicit private reads stay local to their
+supplied directory. Missing entries fail closed.
 
 ## iOS and Simulator
 
-Build one native package per target. The host runner replays a private copy of
-the standalone request capture, reopens those entries cache-only, and compiles
-the runtime kernels for the selected SDK. This currently uses a Metal 4 build
+Build one native package per target. Supply `--shader-manifest` for standalone
+stages, `--pso-manifest` for SM1–3 pairs and OpenGL programs, or both. The
+host replays all required stages and reopens them cache-only. When recipes
+are present it derives a private list of dependencies for cross-compilation.
+The app retains the original neutral recipes for exact draw or link checks.
+Only actual standalone rows count towards the inventory's request total.
+The builder also compiles the runtime kernels for the selected SDK on a Metal 4
 Mac. Install the corresponding Rust targets and Xcode SDKs. Pass
 `--deployment-target 26.0` or newer for Metal 4. The legacy CLI default of
 17.0 cannot load these libraries. The packager
@@ -180,9 +212,11 @@ derives `PORT_SHADER_TARGET` from `--target` and `--deployment-target` and
 rejects an incompatible explicit target.
 
 ```sh
+unset PORT_SHADER_SELECTION PORT_SHADER_TARGET
 for target in device sim; do
   PORT_SHADER_COMPILER=native "$factory" ios-bundle "$PE" \
     --target "$target" --deployment-target 26.0 --shader-manifest "$REQUESTS" \
+    --pso-manifest "$MOBILE_RECIPES" \
     --out "$OUT/$target.app"
   "$factory" ios-verify "$OUT/$target.app" --json
 done
@@ -192,8 +226,11 @@ Alternatively, pass `--bundle-shader-cache "$PREVIOUS_APP/ShaderCache"` to
 import an already verified native inventory for the same platform and
 deployment version. The packager binds the copied files to the destination
 manifest. Use a fresh output outside the source. The flat app pins the
-namespace in `Info.plist`. Activation checks the destination GPU family and
-rounding mode. A device library, a Simulator library and a macOS library are
+namespace in `Info.plist`. Activation checks the rounding mode and the exact
+GPU family for Direct3D container requests. An iOS inventory with only SM1–3
+or OpenGL stages uses family zero because none of those keys depend on the
+build Mac's family. Platform and deployment checks still apply. A device
+library, a Simulator library and a macOS library are
 distinct. The historical loose MSC copy path remains available and reports
 unverified targets and coverage.
 
@@ -201,15 +238,19 @@ An `.ipa` output is also supported. Use an `.app` output for the optional
 `--xcode-project` so its generated project can reference the persistent
 resources and pinned plist. Build a fresh project for each target.
 
-The native iOS path ships standalone libraries and utility kernels. It does
-not replay macOS PSO recipes, synthesize linked stage-in or ray groups, or
-ship host archives. Destination pipeline creation, signing and provisioning
+The iOS exporter rejects other recipe kinds, including DXR, and standalone
+requests that require linked Direct3D functions. It excludes host archives.
+Standalone SM1–3 stages alone cannot authorize a draw that needs an exact
+pair and layout. Include its recipe. Host checks validate portable inputs and
+linkage without loading mobile AIR into the Mac GPU. Destination pipeline
+creation, signing and provisioning
 for installation, device execution and gameplay coverage require separate
 validation. A successful host check is limited to the packaged inputs.
 
 ## Reproducible local gates
 
-The opt-in package tests use an authored PE and compute capture. The mixed
+The opt-in package tests use an authored PE, compute requests, an SM1–3 pair
+and OpenGL graphics and compute programs. The mixed
 fixture adds a DXIL request using DXILConv and approves one DXBC recipe.
 It deletes the selection before replay. The iOS test builds and verifies
 both apps and imported archives without installing them. Unset build policy
@@ -230,23 +271,35 @@ PORT_TEST_PRECOMPILED_V1="$HISTORICAL_APP" cargo test -p port-factory \
 
 For a ray-capable build Mac with MSC, the following test exercises actual
 dispatch, capture and cache-only replay. To package the authored capture
-with the normal release builder, run its capture phase into a fresh directory.
+with the release builder, run its capture phase from a fresh directory.
 Use a disposable PE fixture as `GAME`. A successful package here exercises
-the fixture pipelines only.
+the fixture pipelines only. The native path rebuilds the complete links from
+the recipes. The mixed example additionally carries the reference capture's
+independent requests. Inspect the actual producers after each build.
 
 ```sh
-cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_dispatch_rays -- \
-  portable::roundtrip::portable_state_roundtrip --test-threads=1 --nocapture
+unset PORT_SHADER_SELECTION PORT_SHADER_TARGET PORT_SHADER_COMPILER
+ray_test=$(cargo test -p d3d12-metal --target aarch64-apple-darwin \
+  --test gpu_dispatch_rays --no-run --message-format=json | python3 -c '
+import json, sys
+print(next(m["executable"] for m in map(json.loads, sys.stdin)
+           if m.get("executable") and m["target"]["name"] == "gpu_dispatch_rays"))')
+case_name=portable::roundtrip::portable_state_roundtrip
+"$ray_test" --exact "$case_name" --test-threads=1 --nocapture
+PORT_SHADER_COMPILER=native "$ray_test" --exact "$case_name" --test-threads=1 --nocapture
 r=$(mktemp -d)
-PORT_TEST_DXR_PHASE=capture PORT_TEST_DXR_ROOT="$r" TRANSLATOR_HOME="$r/home" \
+(cd "$r" && PORT_DXR_CHILD=capture TRANSLATOR_HOME="$r/home" \
   PORT_SHADER_COMPILER=msc PORT_SHADER_BACKEND=inprocess PORT_SHADER_CACHE_FALLBACK=0 \
   PORT_SHADER_CACHE="$r/capture/cache" PORT_PSO_CACHE="$r/capture/pso" \
   PORT_SHADER_MANIFEST="$r/capture/requests" PORT_PSO_MANIFEST="$r/capture/recipes" \
-  cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_dispatch_rays -- \
-  portable::roundtrip::portable_state_roundtrip --test-threads=1 --nocapture
+  "$ray_test" --exact "$case_name" --test-threads=1 --nocapture)
+PORT_SHADER_COMPILER=native "$factory" steam-convert "$GAME" \
+  --precompiled-shaders --pso-manifest "$r/capture/recipes" --out "$OUT/RayNative.app"
 PORT_SHADER_COMPILER=prefer-native "$factory" steam-convert "$GAME" \
   --precompiled-shaders --shader-manifest "$r/capture/requests" \
   --pso-manifest "$r/capture/recipes" --out "$OUT/Ray.app"
-"$factory" bundle-verify "$OUT/Ray.app" --full
-sh scripts/check_precompiled_app.sh "$OUT/Ray.app"
+for app in "$OUT/RayNative.app" "$OUT/Ray.app"; do
+  "$factory" bundle-verify "$app" --full
+  sh scripts/check_precompiled_app.sh "$app"
+done
 ```

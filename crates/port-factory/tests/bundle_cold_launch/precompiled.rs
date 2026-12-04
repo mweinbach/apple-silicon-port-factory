@@ -10,7 +10,14 @@ use dxil_metal::{
     pso_manifest::{blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PsoRecipe},
     CompileOptions, CompileRequest, CompilerPolicy, RootSignature, RootSignatureDesc, ShaderStage,
 };
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const GL_VERTEX: &str =
+    "#version 450 core\nlayout(location=0) in vec4 p;\nvoid main() { gl_Position = p; }\n";
 
 fn capture(dir: &Path, include_dxil: bool) {
     fs::create_dir_all(dir.join("Game")).unwrap();
@@ -31,6 +38,16 @@ fn capture(dir: &Path, include_dxil: bool) {
     let root = RootSignature::new_deferred(RootSignatureDesc::covering(&[]));
     let options = CompileOptions::default();
     let manifest = ManifestWriter::open(dir.join("requests")).unwrap();
+    // Standalone vs_1_1 mov oPos, v0. This stage has no DXBC container,
+    // root signature or PSO and must never be sent to DXILConv.
+    let tokens = [0xfffe0101u32, 1, 0xc00f0000, 0x90e40000, 0x0000ffff];
+    let original: Vec<u8> = tokens.into_iter().flat_map(u32::to_le_bytes).collect();
+    manifest
+        .record_sm13(&original, ShaderStage::Vertex, true)
+        .unwrap();
+    manifest
+        .record_opengl(GL_VERTEX, ShaderStage::Vertex, true)
+        .unwrap();
     let pso = dir.join("recipes");
     let store = |bytes: &[u8]| {
         let h = hash128(bytes);
@@ -147,6 +164,17 @@ fn mac_package(policy: &str) {
         "requires PORT_SHADER_COMPILER",
     );
     assert!(profile.producers.contains_key("native-dxbc"));
+    assert_eq!(profile.producers["native-sm1-3"], 1);
+    assert_eq!(profile.producers["naga"], 1);
+    assert_eq!(
+        profile.bundle.standalone_requests(),
+        if policy == "native" { 3 } else { 4 }
+    );
+    let signed = profile.bundle.standalone_manifest().unwrap();
+    assert_eq!(
+        fs::read(signed.join("records.aw2m")).unwrap(),
+        fs::read(dir.join("requests/records.aw2m")).unwrap()
+    );
     if policy == "prefer-native" {
         assert_eq!(profile.producers["native-dxbc"], 1);
         assert!(profile.producers["msc"] >= 2);
@@ -177,6 +205,29 @@ fn mac_package(policy: &str) {
             .env("PORT_SHADER_TARGET", "no-build-tools-on-player"));
     }
     if policy == "native" {
+        // The signed capture can rebuild the same profile without any host
+        // manifest. Replay refuses even a byte-identical external overlay.
+        fails(
+            factory(dir, policy)
+                .args(["pso-prewarm", "--game-dir"])
+                .arg(&app)
+                .arg("--shader-manifest")
+                .arg(dir.join("requests"))
+                .args(["--verify-only", "--pso-cache"])
+                .arg(dir.join("device")),
+            "must replay its own manifests",
+        );
+        let rebuilt = dir.join("Rebuilt.app");
+        run(factory(dir, policy)
+            .arg("steam-convert")
+            .arg(&app)
+            .args(["--precompiled-shaders", "--out"])
+            .arg(&rebuilt));
+        let copy = Bundle::verify(&rebuilt.join("Contents/Resources/ShaderCache")).unwrap();
+        assert_eq!(
+            copy.standalone_requests(),
+            profile.bundle.standalone_requests()
+        );
         // A missing index must fail even when every device pipeline is warm.
         fs::remove_file(profile.bundle.root.join("precompiled.tsv")).unwrap();
         fails(
@@ -266,6 +317,136 @@ fn package_only_pipeline_recipes() {
     build(&app, &dir.join("Rebuilt.app"), Some(&empty));
 }
 
+fn sm13_pair(dir: &Path) -> PathBuf {
+    use dxil_metal::pso_manifest::{
+        sm13::{StageRequest, VertexFetch},
+        Sm13Recipe,
+    };
+    let recipes = dir.join("pairs");
+    let stage = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        let hash = hash128(&bytes);
+        write_atomic_once(&blob_path(&recipes, hash), &bytes).unwrap();
+        StageRequest {
+            hash,
+            optimize: true,
+        }
+    };
+    let pair = Sm13Recipe {
+        // vs_1_1 mov oPos, v0 and ps_1_1 mov r0, c0
+        vs: stage(&[0xfffe0101, 1, 0xc00f0000, 0x90e40000, 0xffff]),
+        ps: stage(&[0xffff0101, 1, 0x800f0000, 0xa0e40000, 0xffff]),
+        attributes: vec![VertexFetch {
+            register: 0,
+            stream: 0,
+            offset: 0,
+            format: 3,
+            stride: 16,
+        }],
+        target_format: 21,
+        write_mask: 15,
+        blend: None,
+    };
+    fs::write(
+        recipes.join("records.p2m"),
+        encode_framed_payload(&pair.payload()),
+    )
+    .unwrap();
+    recipes
+}
+
+fn add_gl_programs(recipes: &Path) {
+    use dxil_metal::pso_manifest::{OpenGlRecipe, OpenGlStage};
+    use std::io::Write;
+    let stage = |source: &str| {
+        let source_hash = hash128(source.as_bytes());
+        write_atomic_once(&blob_path(recipes, source_hash), source.as_bytes()).unwrap();
+        OpenGlStage {
+            source_hash,
+            optimize: true,
+        }
+    };
+    let draw = OpenGlRecipe::Graphics {
+        vertex: stage(GL_VERTEX),
+        fragment: stage("#version 450 core\nlayout(location=0) out vec4 color;\nvoid main() { color = vec4(1); }\n"),
+    };
+    let compute = OpenGlRecipe::Compute {
+        compute: stage("#version 430\nlayout(local_size_x=4) in;\nlayout(std430,binding=0) buffer Data { uint value[]; } buf;\nvoid main() { buf.value[gl_GlobalInvocationID.x] = 23u; }\n"),
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(recipes.join("records.p2m"))
+        .unwrap();
+    for state in [draw, compute] {
+        let payload = encode_recipe(&PsoRecipe::OpenGl {
+            state: Box::new(state),
+        });
+        file.write_all(&encode_framed_payload(&payload)).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a Metal 4 device"]
+fn package_opengl_links_without_standalone_capture() {
+    let tmp = make_temp_dir("gl-links");
+    let dir = &tmp.0;
+    fs::create_dir(dir.join("Game")).unwrap();
+    let pe = dir.join("Game/ColdTest.exe");
+    fs::write(&pe, build_synthetic_pe32plus()).unwrap();
+    let recipes = dir.join("programs");
+    add_gl_programs(&recipes);
+    let app = dir.join("Programs.app");
+    run(factory(dir, "native")
+        .arg("steam-convert")
+        .arg(pe)
+        .args(["--precompiled-shaders", "--pso-manifest"])
+        .arg(&recipes)
+        .arg("--out")
+        .arg(&app));
+    let root = app.join("Contents/Resources/ShaderCache");
+    let profile = Bundle::verify_for(&root, Platform::MacOS).unwrap();
+    assert_eq!((profile.bundle.requests, profile.bundle.recipes), (0, 2));
+    assert_eq!(profile.producers["naga"], 3);
+    let index = fs::read_to_string(root.join("precompiled.tsv")).unwrap();
+    let row = index.lines().find(|line| line.ends_with("\tnaga")).unwrap();
+    fs::remove_file(root.join(row.split('\t').nth(2).unwrap())).unwrap();
+    let err = profile.bundle.seal().unwrap_err();
+    assert!(err.to_string().contains("OpenGL recipe"), "{err}");
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a Metal 4 device"]
+fn package_sm13_pair_without_standalone_capture() {
+    let tmp = make_temp_dir("sm13-pair");
+    let dir = &tmp.0;
+    fs::create_dir(dir.join("Game")).unwrap();
+    let pe = dir.join("Game/ColdTest.exe");
+    fs::write(&pe, build_synthetic_pe32plus()).unwrap();
+    let recipes = sm13_pair(dir);
+    let app = dir.join("Pair.app");
+    run(factory(dir, "native")
+        .arg("steam-convert")
+        .arg(pe)
+        .args(["--precompiled-shaders", "--pso-manifest"])
+        .arg(recipes)
+        .arg("--out")
+        .arg(&app));
+    let root = app.join("Contents/Resources/ShaderCache");
+    let profile = Bundle::verify_for(&root, Platform::MacOS).unwrap();
+    assert_eq!((profile.bundle.requests, profile.bundle.recipes), (0, 1));
+    assert_eq!(profile.producers["native-sm1-3"], 2);
+    assert!(!root.join("fxc").exists());
+    let index = fs::read_to_string(root.join("precompiled.tsv")).unwrap();
+    let row = index
+        .lines()
+        .find(|line| line.ends_with("\tnative-sm1-3"))
+        .unwrap();
+    fs::remove_file(root.join(row.split('\t').nth(2).unwrap())).unwrap();
+    let err = profile.bundle.seal().unwrap_err();
+    assert!(err.to_string().contains("SM1–3 recipe"), "{err}");
+}
+
 #[test]
 #[ignore = "also requires MSC and DXILConv on the build Mac"]
 fn package_mixed_and_replay() {
@@ -278,7 +459,41 @@ fn package_ios_for_device_and_simulator() {
     let tmp = make_temp_dir("precompiled-ios");
     let dir = &tmp.0;
     capture(dir, false);
+    let pairs = sm13_pair(dir);
+    add_gl_programs(&pairs);
+    let unsupported = dir.join("unsupported.app");
+    fails(
+        factory(dir, "native")
+            .arg("ios-bundle")
+            .arg(dir.join("Game/ColdTest.exe"))
+            .args(["--deployment-target", "26.0", "--pso-manifest"])
+            .arg(dir.join("recipes"))
+            .arg("--out")
+            .arg(&unsupported),
+        "requires pipeline replay unavailable",
+    );
+    assert!(!unsupported.exists());
     for (target, platform) in [("device", Platform::Ios), ("sim", Platform::IosSimulator)] {
+        let only = dir.join(format!("pair-{target}.app"));
+        run(factory(dir, "native")
+            .arg("ios-bundle")
+            .arg(dir.join("Game/ColdTest.exe"))
+            .args([
+                "--target",
+                target,
+                "--deployment-target",
+                "26.0",
+                "--pso-manifest",
+            ])
+            .arg(&pairs)
+            .arg("--out")
+            .arg(&only));
+        let pair = Bundle::verify_for(&only.join("ShaderCache"), platform).unwrap();
+        assert_eq!((pair.bundle.requests, pair.bundle.recipes), (0, 3));
+        assert_eq!(pair.bundle.gpu_family, 0);
+        assert!(!pair.bundle.root.join("manifest").exists());
+        assert_eq!(pair.producers["native-sm1-3"], 2);
+        assert_eq!(pair.producers["naga"], 3);
         let app = dir.join(format!("{target}.app"));
         run(factory(dir, "native")
             .arg("ios-bundle")
@@ -291,12 +506,18 @@ fn package_ios_for_device_and_simulator() {
                 "--shader-manifest",
             ])
             .arg(dir.join("requests"))
+            .arg("--pso-manifest")
+            .arg(&pairs)
             .arg("--out")
             .arg(&app));
         run(factory(dir, "native").arg("ios-verify").arg(&app));
         let report = Bundle::verify_for(&app.join("ShaderCache"), platform).unwrap();
         assert_eq!(report.producers["native-dxbc"], 1);
-        assert_eq!(report.bundle.recipes, 0);
+        assert_eq!(report.producers["native-sm1-3"], 2);
+        assert_eq!(report.producers["naga"], 3);
+        assert_eq!(report.bundle.standalone_requests(), 3);
+        assert_eq!(report.bundle.recipes, 3);
+        assert_ne!(report.bundle.gpu_family, 0);
         let imported = dir.join(format!("imported-{target}.ipa"));
         run(factory(dir, "native")
             .arg("ios-bundle")
@@ -330,5 +551,14 @@ fn package_ios_for_device_and_simulator() {
             "incompatible precompiled shader index",
         );
         assert!(!wrong.exists());
+
+        // Moving the right libraries into another syntactically valid
+        // namespace must fail even during a fresh seal of the copied files.
+        let mut moved = report.bundle;
+        let other = "pf2-native-00000000000000000000000000000000";
+        fs::rename(moved.root.join(&moved.namespace), moved.root.join(other)).unwrap();
+        moved.namespace = other.into();
+        let err = moved.seal_for(platform, "26.0").unwrap_err();
+        assert!(err.to_string().contains("recipe"), "{err}");
     }
 }

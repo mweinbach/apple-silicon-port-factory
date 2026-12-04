@@ -739,7 +739,7 @@ pub fn verify_app_bundle_with_options(
                         "pso_manifest",
                         BundleCheckStatus::Pass,
                         format!(
-                            "{} portable PSO recipe(s) (cs={} gfx={} gfx_icb={} mesh={} gs={} tess={}; {} blobs, {:.2} MiB, digest={:032x})",
+                            "{} portable PSO recipe(s) (cs={} gfx={} gfx_icb={} mesh={} gs={} tess={} dxr={} sm13={} opengl={}, {} blobs, {:.2} MiB, digest={:032x})",
                             s.unique_recipes,
                             s.compute,
                             s.graphics,
@@ -747,6 +747,9 @@ pub fn verify_app_bundle_with_options(
                             s.mesh + s.mesh_icb,
                             s.geometry,
                             s.tessellation,
+                            s.raytracing,
+                            s.sm13,
+                            s.opengl,
                             s.present_blobs,
                             s.total_blob_bytes as f64 / (1024.0 * 1024.0),
                             s.content_digest
