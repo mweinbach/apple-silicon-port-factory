@@ -14,6 +14,7 @@ fn native_mesh_cache_round_trip() {
         mesh_pixel_without_amplification();
         grid::child_grid_and_primitive_interpolation();
         grid::dynamic_signature_rows_on_lines_and_uniform_early_exit();
+        grid::waves_in_both_group_stages();
         let stats = pipe.stats();
         if pipe.backend() == BackendKind::CacheOnly {
             assert_eq!(stats.compiles, 0, "{stats:?}");

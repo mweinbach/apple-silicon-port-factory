@@ -123,7 +123,10 @@ impl ShaderPipeline {
                 )));
             }
             if native
-                && (shader.reflection.stage != shader.stage
+                && (!matches!(
+                    &shader.native_bindings,
+                    Some(crate::native::NativeBindings::Dxil(_))
+                ) || shader.reflection.stage != shader.stage
                     || shader.reflection.function_name != shader.function_name
                     || shader.reflection.needs_function_constants
                     || !shader.reflection.function_constants.is_empty()
