@@ -70,6 +70,8 @@ fn class(writable: bool) -> Class {
     }
 }
 
+const IDENTITY_MAPPING: u32 = 0x1688;
+
 fn valid_mapping(mapping: u32) -> bool {
     mapping >> 12 == 1 && (0..4).all(|i| (mapping >> (3 * i)) & 7 <= 5)
 }
@@ -90,6 +92,12 @@ pub(in crate::metal) fn note_buffer(
     let fact = (|| {
         if !writable && mapping != 0 && !valid_mapping(mapping) {
             return Err("unsupported buffer component mapping");
+        }
+        // Raw and structured views carry just an address and byte extent.
+        // Neither the slot nor its pointer loads apply a component remap.
+        // As in the buffer producer, zero is the legacy identity spelling.
+        if !writable && (raw || stride != 0) && !matches!(mapping, 0 | IDENTITY_MAPPING) {
+            return Err("unrepresented raw or structured component mapping");
         }
         let (kind, unit) = if raw {
             (View::Raw, 4)
@@ -184,7 +192,7 @@ pub(in crate::metal) fn note_texture(
             if writable
                 || dxgi != 41
                 || t.pixelFormat() != MTLPixelFormat::Depth32Float
-                || desc.is_none_or(|d| d[8..12] != 0x1688u32.to_le_bytes())
+                || desc.is_none_or(|d| d[8..12] != IDENTITY_MAPPING.to_le_bytes())
             {
                 return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
             }
