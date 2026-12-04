@@ -19,7 +19,8 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     let visibility = if ir.geometry.is_some() {
         4
     } else {
-        ir.graphics.as_ref().map_or(0, |g| g.visibility())
+        ir.mesh.as_ref().map(|m| m.visibility())
+        .or_else(|| ir.graphics.as_ref().map(|g| g.visibility())).unwrap_or(0)
     };
     let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
@@ -61,6 +62,9 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     }
     super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
     plan.memory = super::memory::layout(ir)?;
+    if let Some(m) = &ir.mesh {
+        m.check_flow(ir, &plan.memory)?;
+    }
     Ok(plan)
 }
 
@@ -235,6 +239,10 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        168..=173 => {
+            let mesh = ir.mesh.as_ref().ok_or_else(|| invalid("mesh instruction outside AS/MS"))?;
+            mesh.check(ir, i, op, name, signature)?;
+        }
         op if super::wave::is_opcode(op) => super::wave::check(ir, i, op, signature)?,
         97..=100 | 108 if ir.geometry.is_some() => {
             super::geometry::check(ir, i, op, signature)?;

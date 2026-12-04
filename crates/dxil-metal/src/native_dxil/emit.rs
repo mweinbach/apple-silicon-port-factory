@@ -54,6 +54,10 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble_for(plan);
     super::ray_query::preamble(&mut s, ir);
+    if let Some(m) = &ir.mesh {
+        m.emit(&mut s, ir, plan, entry)?;
+        return Ok(s);
+    }
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
@@ -78,10 +82,16 @@ pub(super) enum ControlFlow {
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    super::memory::declarations(s, ir, &plan.memory);
+    body_in_scope(s, ir, plan, exit)
+}
+
+/// Wrappers with cooperative epilogues declare group storage outside the
+/// scope that implements per-invocation returns.
+pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
-    super::memory::declarations(s, ir, &plan.memory);
     let mut blocks = Vec::new();
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
@@ -267,6 +277,10 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             ..
         } if ir.geometry.is_some() => {
             return super::geometry::instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode: op @ 168..=173, .. } => {
+            return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
+                .instruction(s, ir, i, op);
         }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
