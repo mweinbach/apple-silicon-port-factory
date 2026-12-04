@@ -1348,7 +1348,7 @@ impl CommandList {
         if mesh
             && !mesh_rov
             && (l.needs_expansion(count.is_some()) || pred.is_some() || max_count > 1)
-            && indirect_icb::enabled()
+            && indirect_icb::use_for_expansion(l)?
         {
             return self.execute_indirect_mesh_icb(l, max_count, args, count);
         }
@@ -1357,7 +1357,7 @@ impl CommandList {
             && !gfx_rov
             && (l.needs_expansion(count.is_some()) || pred.is_some())
             && l.vb_offsets.len() <= indirect_icb::MAX_VBO
-            && indirect_icb::enabled()
+            && indirect_icb::use_for_expansion(l)?
         {
             return self.execute_indirect_icb(l, max_count, args, count);
         }
