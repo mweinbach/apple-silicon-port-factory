@@ -35,7 +35,9 @@ reads return zero and stores do nothing. A sampler needs a real state.
 
 Use `Translation.access`, also persisted as `NativeBindings::Dxil`. The
 internal handle map indexes these records. Several selections can share a
-declaration, and root reflection alone cannot enumerate accesses.
+declaration, and root reflection alone cannot enumerate accesses. The
+binding codec reads the original singleton records conservatively. Tag 3
+adds selections and tag 4 also carries comparison and gradient requirements.
 
 * A constant selection names exactly one slot. For a dynamic selection,
   `register` and the binding index identify the first possible register and
@@ -66,6 +68,11 @@ declaration, and root reflection alone cannot enumerate accesses.
   Root addresses have no slot and require separate checks.
   A stale or mixed heap whose possible views cannot all be established must
   block use of the native result. Never infer an index from a prior frame.
+* A `comparison` sampler requires a live comparison filter and matching
+  predicate. Its texture requires an identity-mapped Depth32Float view.
+  Check those properties for every candidate, including table and direct
+  samplers in the same heap. Explicit gradients set `zero_bias` on their
+  sampler. Its final slot must contain zero bias.
 * Union read, write, atomic, sampling and texel access across overlapping
   selections and actual resource aliases. Retain residency and barriers.
   For ordinary UAV textures and hardware typed buffer views, `needs_texture_read_write(&stage_access)`
@@ -93,8 +100,10 @@ and serial tests. The fixture HLSL headers give the DXC commands. The GPU
 comparison also needs the compatibility converter. It compares full buffers
 and textures against CPU values, including untouched guards. The native runs
 add null and short views and both runs change volatile slots after encoding.
-The cache-only dispatch loads the persisted metallib and its descriptor records
-from a new pipeline and checks the same CPU results with zero player compiles.
+The cache-only test uses fresh pipelines to load the persisted libraries
+and descriptor records for color and depth sampling. It checks the same
+CPU results and requires zero shader compiles during playback. The depth
+case changes a mip view and both table and heap samplers before submission.
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1

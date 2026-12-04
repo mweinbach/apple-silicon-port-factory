@@ -307,7 +307,7 @@ pub(super) fn verify(
                         atomic: false,
                         sampled: false,
                         texel_load: false,
-                        comparison: sampler && basic & (1 << 15) != 0,
+                        comparison: sampler && basic & properties::COMPARISON != 0,
                         zero_bias: false,
                     });
                     plan.access.len() - 1
