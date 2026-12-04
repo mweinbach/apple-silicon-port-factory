@@ -141,6 +141,13 @@ impl Default for ShaderOptions {
     }
 }
 
+impl ShaderOptions {
+    /// Effective allow-list after intersecting the request with the MSL backend.
+    pub fn effective_capabilities(&self) -> ShaderCapabilities {
+        self.capabilities & msl::supported_capabilities()
+    }
+}
+
 /// Enumerate validated source names and stages without resolving overrides or running Apple tools.
 pub fn entry_points(source: ShaderSource<'_>) -> Result<Vec<(String, ShaderStage)>, Error> {
     let (module, _) = source.import(&ShaderOptions::default())?;
@@ -357,13 +364,13 @@ fn translate_inner(
     source: ShaderSource<'_>,
     options: &ShaderOptions,
     msl: MslCompileOptions,
-    legacy_first: bool,
+    legacy_layout: bool,
 ) -> Result<ShaderTranslation, Error> {
     let (mut module, spirv_capabilities) = source.import(options)?;
     // Validate the whole source before compaction. Apply target capabilities to
     // the selected entry so unrelated stages need not fit the destination.
     source.validate(&module, ShaderCapabilities::all(), false)?;
-    let index = select(&module, options, legacy_first)?;
+    let index = select(&module, options, legacy_layout)?;
     let stage = map_naga_stage(module.entry_points[index].stage);
     naga_stage(stage)?;
     if options.point_size && stage != ShaderStage::Vertex {
@@ -374,9 +381,17 @@ fn translate_inner(
     check_constants(&module, &options.constants)?;
     let selected = module.entry_points.remove(index);
     module.entry_points = vec![selected];
-    compact(&mut module, KeepUnused::No);
+    // Legacy modules used one slot map and runtime-size table across entries.
+    // Unresolved overrides were never accepted by that writer. For those new
+    // inputs isolate the entry so another stage cannot require its own values.
+    let keep = if legacy_layout && module.overrides.is_empty() {
+        KeepUnused::Yes
+    } else {
+        KeepUnused::No
+    };
+    compact(&mut module, keep);
 
-    let caps = options.capabilities & msl::supported_capabilities();
+    let caps = options.effective_capabilities();
     let mut info = source.validate(&module, caps, false)?;
     if !module.overrides.is_empty() {
         // Other entries may declare required overrides. Only pass values for
@@ -399,13 +414,20 @@ fn translate_inner(
     info = source.validate(&module, caps, true)?;
     let mut report = OptimizationReport::default();
     if options.optimize {
-        (info, report) = optimize(&mut module, caps)?;
+        (info, report) = optimize(&mut module, caps, keep)?;
     }
 
     let ep = &module.entry_points[0];
     let uses = info.get_entry_point(0);
     options.limits.check(stage, ep.workgroup_size)?;
-    let bindings = BindingPlan::for_entry(&module, uses, &options.bindings, options.limits)?;
+    let legacy_bindings;
+    let layout = if keep == KeepUnused::Yes {
+        legacy_bindings = BindingOptions::legacy(&module, uses);
+        &legacy_bindings
+    } else {
+        &options.bindings
+    };
+    let bindings = BindingPlan::for_entry(&module, uses, layout, options.limits)?;
     let stage_info = stage_info(&module, uses)?;
     let bounds = options.bounds;
     let writer = msl::Options {
@@ -443,16 +465,16 @@ fn translate_inner(
         _ => return Err(fail("writer did not emit exactly one named entry".into())),
     };
 
-    let json = metadata::reflection(
+    let json = metadata::reflection(metadata::Entry {
         source,
         ep,
-        &metal_function_name,
+        metal: &metal_function_name,
         options,
-        &bindings,
-        &spirv_capabilities,
+        plan: &bindings,
+        spirv_caps: &spirv_capabilities,
         report,
         msl,
-    );
+    });
     let request_key = KeyHasher::new("dxil-metal/naga-request/v3")
         .bytes(source.kind().as_bytes())
         .bytes(source.bytes())

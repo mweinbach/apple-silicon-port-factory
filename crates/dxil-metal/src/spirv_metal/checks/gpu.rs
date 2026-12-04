@@ -151,13 +151,7 @@ fn dispatch(gpu: &Gpu, source: ShaderSource<'_>, mut opts: ShaderOptions, extra:
     let output = gpu.buffer(&[GUARD; 16]);
     let bias = gpu.buffer(&[7, 0, 0, 0]);
     let plan = t.bindings();
-    let mut sizes = vec![
-        0;
-        plan.resources
-            .iter()
-            .filter(|r| r.runtime_array.is_some())
-            .count()
-    ];
+    let mut sizes = vec![0; plan.sizes_word_count as usize];
     let bind =
         |index: u8, b: &Buffer| unsafe { table.setAddress_atIndex(b.gpuAddress(), index.into()) };
     for r in &plan.resources {
@@ -221,6 +215,7 @@ fn dispatch(gpu: &Gpu, source: ShaderSource<'_>, mut opts: ShaderOptions, extra:
 fn compute_readback() {
     let gpu = Gpu::new();
     let spv = bytes(&compute_spirv());
+    let composite = bytes(&composite_spirv());
     let cleaned = optimize_spirv(&spv).unwrap();
     assert!(cleaned.changed());
     for optimize in [false, true] {
@@ -236,13 +231,9 @@ fn compute_readback() {
             false,
         );
         opts.constants.insert("7".into(), 8.0);
-        dispatch(&gpu, ShaderSource::Spirv(&spv), opts.clone(), false);
-        dispatch(
-            &gpu,
-            ShaderSource::Spirv(&cleaned.bytes),
-            opts.clone(),
-            false,
-        );
+        for bytes in [&spv, &cleaned.bytes, &composite] {
+            dispatch(&gpu, ShaderSource::Spirv(bytes), opts.clone(), false);
+        }
         opts.constants.clear();
         opts.constants.insert("3".into(), 8.0);
         for extra in [false, true] {

@@ -98,12 +98,16 @@ fn build(source: &[u8], cache: &ShaderCache) -> Result<(), dxil_metal::Error> {
   for booleans. The compiler resolves defaults and workgroup dimensions
   before emission. The resulting library needs no late specialization.
 - The original helpers still select the first entry when unnamed, preserve
-  clip coordinates and use unchecked indexing. To keep their compiler
-  settings use `MetalToolchain::discover_legacy(MslCompileOptions::from_env())`.
+  clip coordinates and use unchecked indexing. For the modules these helpers
+  previously handled (no unresolved overrides), slots and length words retain
+  module declaration order, including gaps from other entries. Reflection
+  lists active bindings. For their compiler settings use
+  `MetalToolchain::discover_legacy(MslCompileOptions::from_env())`.
   The explicit API defaults to Naga's read-zero/skip-write bounds policy.
   Set `flip_spirv_y` if the Vulkan viewport convention requires a Y flip.
   Supply GLSL with the intended clip coordinates. Set `point_size` for a
-  vertex entry used with point primitives.
+  vertex entry used with point primitives. Non-point pipelines omit the
+  Metal point-size output, including when the source declares one.
 - Import uses full Naga validation. The compiler isolates one entry, applies
   its allowed capabilities, evaluates overrides, and validates resolved IR.
   Optional passes fold known boolean branches, compact dead functions, globals
@@ -126,14 +130,17 @@ this JSON to MSC for stage-in synthesis.
   for a shared layout or reserve space for vertex fetch. Unmapped resources
   take the first free slot in their namespace. Re-read the plan after
   specialization. An inactive binding can disappear and other slots can move.
+  Access is conservative. A buffer containing atomic fields carries the
+  atomic flag even if the selected code only touches non-atomic fields.
 - If present, bind the push-constant bytes at `push_constants.buffer` (default
-  30). At `sizes_buffer` (default 29), bind a packed array of `u32` byte
-  lengths. Each runtime array's `size_index` selects its word independently
+  30). At `sizes_buffer` (default 29), bind `sizes_word_count` packed `u32`
+  byte lengths. Each runtime array's `size_index` selects its word independently
   of the Metal buffer slot. Include the whole visible binding range starting
   at its bound offset. Supply the declared minimum, including at least one
   element. Respect device alignment and buffer lifetime through completion.
 - `ShaderOptions.capabilities` limits the Naga features available to this
-  entry. `limits` can lower slot counts and the workgroup product. Check
+  entry. `effective_capabilities()` intersects the request with Naga's MSL
+  backend. `limits` can lower slot counts and the workgroup product. Check
   platform features, pipeline-specific thread limits, vertex layouts, texture
   formats, aliasing and residency in the encoder. The offline stage compiler
   does not link arbitrary graphics pipelines or infer a Vulkan pipeline layout.
@@ -151,11 +158,13 @@ change the existing bundle or worker formats.
 The [SPIR-V specification](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html)
 defines more inputs than Naga represents. Import checks framing and rejects
 known unsupported semantics such as non-Logical/GLSL450 memory models, stronger
-atomic ordering, unsupported barriers and unhandled decorations. Scalar
-`LocalSizeId` can use ordinary integer constants or scalar specialization
-defaults. Specialized composite `WorkgroupSize`, descriptor arrays, external
+atomic ordering, strong compare/exchange, unsupported barriers and unhandled
+decorations. `LocalSizeId` and three-component `WorkgroupSize` can use ordinary
+integer constants or scalar specialization. The latter builtin takes priority
+over execution modes under the [Vulkan interface rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-workgroupsize).
+General SPIR-V specialization expressions, descriptor arrays, external
 multi-plane textures and stages beyond vertex, fragment and compute are outside
-this direct layout. Inventory via `summarize_spirv` remains more permissive.
+this path. Inventory via `summarize_spirv` remains more permissive.
 Naga validates IR. Use `spirv-val` separately for Vulkan environment rules.
 
 The existing Naga dependency enables `glsl-in` with pp-rs 0.2.1 (BSD-3-Clause)
@@ -175,5 +184,5 @@ No memory or control flow operation is eligible.
 
 The standalone function has no live Vulkan hook. Validate against the intended
 Vulkan environment separately. The independent test uses
-`spirv-val --target-env vulkan1.3` before and after cleanup of both fixtures.
+`spirv-val --target-env vulkan1.3` before and after cleanup of the fixtures.
 The compute readback also dispatches the cleaned input after translation.

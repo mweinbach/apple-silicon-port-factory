@@ -588,9 +588,136 @@ fn validate_spirv(module: &[u8]) {
 #[test]
 #[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
 fn independent_spirv_validation() {
-    for original in [bytes(&compute_spirv()), bytes(&graphics_spirv())] {
+    for original in [
+        bytes(&compute_spirv()),
+        bytes(&composite_spirv()),
+        bytes(&graphics_spirv()),
+    ] {
         let optimized = optimize_spirv(&original).unwrap();
         validate_spirv(&original);
         validate_spirv(&optimized.bytes);
     }
+}
+
+#[test]
+fn legacy_entry_keeps_module_wide_slots_and_size_words() {
+    let src = r#"
+        @group(1) @binding(7) var<storage, read_write> first: array<u32>;
+        @group(2) @binding(3) var<storage, read_write> second: array<u32>;
+        @compute @workgroup_size(1) fn a() { first[0] = arrayLength(&first); }
+        @compute @workgroup_size(1) fn b() { second[0] = arrayLength(&second); }
+    "#;
+    let old = translate_wgsl_to_msl(src, Some("b")).unwrap();
+    assert!(
+        old.msl_source.contains("[[buffer(1)]]"),
+        "{}",
+        old.msl_source
+    );
+    assert!(old.reflection.json.contains(r#""size_index":1"#));
+    assert!(old.reflection.json.contains(r#""sizes_word_count":2"#));
+    let compact = translate_test(ShaderSource::Wgsl(src), &selected("b")).unwrap();
+    let plan = compact.bindings();
+    assert_eq!(plan.sizes_word_count, 1);
+    assert_eq!(plan.resources[0].slot, MetalSlot::Buffer(0));
+    assert_eq!(plan.resources[0].runtime_array.unwrap().size_index, 0);
+}
+
+#[test]
+fn atomic_buffer_access_and_effective_capabilities_are_reflected() {
+    let src = ShaderSource::Wgsl(
+        r#"
+        struct Counters { count: array<atomic<u32>,4> }
+        @group(0) @binding(0) var<storage,read_write> counters: Counters;
+        fn increment() { atomicAdd(&counters.count[1], 1u); }
+        @compute @workgroup_size(1) fn main() { increment(); }
+    "#,
+    );
+    let mut options = ShaderOptions::default();
+    let t = translate_test(src, &options).unwrap();
+    assert!(t.bindings().resources[0]
+        .access
+        .contains(ResourceAccess::ATOMIC | ResourceAccess::READ | ResourceAccess::WRITE));
+    assert!(t.translation().reflection.json.contains(r#""atomic":true"#));
+    options.capabilities = ShaderCapabilities::all();
+    assert_eq!(
+        t.request_key(),
+        translate_test(src, &options).unwrap().request_key()
+    );
+}
+
+#[test]
+fn point_topology_controls_the_vertex_interface() {
+    let source = ShaderSource::Glsl {
+        stage: ShaderStage::Vertex,
+        source: "#version 450\nvoid main() { gl_Position = vec4(0,0,0,1); gl_PointSize = 5.; }",
+    };
+    let mut opts = ShaderOptions::default();
+    let triangles = translate_test(source, &opts).unwrap();
+    assert!(!triangles
+        .translation()
+        .msl_source
+        .contains("[[point_size]]"));
+    opts.point_size = true;
+    let points = translate_test(source, &opts).unwrap();
+    assert!(points.translation().msl_source.contains("[[point_size]]"));
+    assert_ne!(triangles.request_key(), points.request_key());
+}
+
+#[test]
+fn composite_workgroup_size_controls_dispatch_and_supports_specialization() {
+    let mut words = composite_spirv();
+    for with_mode in [true, false] {
+        if !with_mode {
+            let at = spv::instructions(&words)
+                .find(|(_, op, _)| *op == Some(spirv::Op::ExecutionMode))
+                .unwrap()
+                .0;
+            words.drain(at..at + 6);
+        }
+        let bytes = bytes(&words);
+        assert_eq!(
+            summarize_spirv(&bytes).unwrap().entry_points[0].workgroup_size,
+            [4, 1, 1]
+        );
+        let mut options = ShaderOptions::default();
+        options.constants.insert("7".into(), 8.);
+        let t = translate_test(ShaderSource::Spirv(&bytes), &options).unwrap();
+        assert_eq!(
+            t.translation().reflection.threadgroup_size(),
+            Some([8, 1, 1])
+        );
+        options.constants.insert("7".into(), 0.);
+        assert!(translate_test(ShaderSource::Spirv(&bytes), &options).is_err());
+    }
+}
+
+#[test]
+fn memory_operations_are_preserved_or_rejected_before_emission() {
+    use spirv::Op;
+    let common = "@group(0) @binding(0) var<storage,read_write> v: atomic<u32>; @compute @workgroup_size(4) fn main()";
+    let cas = wgsl_spirv(&format!(
+        "{common} {{ _ = atomicCompareExchangeWeak(&v, 1u, 2u); }}"
+    ));
+    assert!(spv::instructions(&cas).any(|(_, op, _)| op == Some(Op::AtomicCompareExchange)));
+    let source = bytes(&cas);
+    let err = translate_test(ShaderSource::Spirv(&source), &ShaderOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("strong compare/exchange"), "{err}");
+
+    let mut add = wgsl_spirv(&format!(
+        "{common} {{ workgroupBarrier(); atomicAdd(&v, 2u); }}"
+    ));
+    let input = bytes(&add);
+    let t = translate_test(ShaderSource::Spirv(&input), &ShaderOptions::default()).unwrap();
+    assert!(t.translation().msl_source.contains("threadgroup_barrier"));
+    assert!(t.bindings().resources[0]
+        .access
+        .contains(ResourceAccess::ATOMIC));
+    let i = spv::instructions(&add)
+        .find(|(_, op, _)| *op == Some(Op::AtomicIAdd))
+        .unwrap()
+        .0;
+    add[i + 5] = add[i + 6]; // Reuse the constant 2 as Acquire semantics.
+    let err =
+        translate_test(ShaderSource::Spirv(&bytes(&add)), &ShaderOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("ordering"), "{err}");
 }

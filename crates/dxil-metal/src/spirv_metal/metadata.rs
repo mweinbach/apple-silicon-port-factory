@@ -40,16 +40,28 @@ pub(super) fn add_producer(json: &mut String, toolchain: &str, request_key: u128
     .unwrap();
 }
 
-pub(super) fn reflection(
-    source: ShaderSource<'_>,
-    ep: &naga::EntryPoint,
-    metal: &str,
-    options: &ShaderOptions,
-    plan: &BindingPlan,
-    spirv_caps: &[u32],
-    report: OptimizationReport,
-    msl: MslCompileOptions,
-) -> String {
+pub(super) struct Entry<'a> {
+    pub source: ShaderSource<'a>,
+    pub ep: &'a naga::EntryPoint,
+    pub metal: &'a str,
+    pub options: &'a ShaderOptions,
+    pub plan: &'a BindingPlan,
+    pub spirv_caps: &'a [u32],
+    pub report: OptimizationReport,
+    pub msl: MslCompileOptions,
+}
+
+pub(super) fn reflection(entry: Entry<'_>) -> String {
+    let Entry {
+        source,
+        ep,
+        metal,
+        options,
+        plan,
+        spirv_caps,
+        report,
+        msl,
+    } = entry;
     let push = plan.push_constants;
     let limits = options.limits;
     let mut json = format!(
@@ -62,8 +74,8 @@ pub(super) fn reflection(
         plan.resources.len(),
     );
     write!(json,
-        r#","has_push_constants":{},"push_constant_size":{},"push_constant_alignment":{},"push_constant_buffer":{},"sizes_buffer":{},"bindings":["#,
-        push.is_some(), push.map_or(0, |p| p.size), push.map_or(0, |p| p.alignment), slot(push.map(|p| p.buffer)), slot(plan.sizes_buffer),
+        r#","has_push_constants":{},"push_constant_size":{},"push_constant_alignment":{},"push_constant_buffer":{},"sizes_buffer":{},"sizes_word_count":{},"bindings":["#,
+        push.is_some(), push.map_or(0, |p| p.size), push.map_or(0, |p| p.alignment), slot(push.map(|p| p.buffer)), slot(plan.sizes_buffer), plan.sizes_word_count,
     ).unwrap();
     for (i, r) in plan.resources.iter().enumerate() {
         if i != 0 {
@@ -88,7 +100,7 @@ pub(super) fn reflection(
     }
     write!(json,
         r#"],"spirv_capabilities":{spirv_caps:?},"allowed_capabilities":{},"limits":{{"buffers":{},"textures":{},"samplers":{},"threads_per_group":{}}}"#,
-        options.capabilities.bits(), limits.buffers, limits.textures, limits.samplers, limits.threads_per_group,
+        options.effective_capabilities().bits(), limits.buffers, limits.textures, limits.samplers, limits.threads_per_group,
     ).unwrap();
     write!(json,
         r#","bounds":"{:?}","flip_spirv_y":{},"point_size":{},"naga_msl":[{},{}],"standard":{},"rtz":{},"optimize":{}"#,

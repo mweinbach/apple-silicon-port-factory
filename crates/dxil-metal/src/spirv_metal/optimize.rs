@@ -98,6 +98,7 @@ fn revalidate(module: &Module, caps: Capabilities, pass: &str) -> Result<ModuleI
 pub(super) fn optimize(
     module: &mut Module,
     caps: Capabilities,
+    keep: KeepUnused,
 ) -> Result<(ModuleInfo, OptimizationReport), Error> {
     let mut report = OptimizationReport::default();
     let before = (
@@ -127,7 +128,7 @@ pub(super) fn optimize(
         f.named_expressions
             .retain(|h, _| matches!(f.expressions[*h], Expression::GlobalVariable(_)));
     }
-    compact(module, KeepUnused::No);
+    compact(module, keep);
     let mut info = revalidate(module, caps, "branch folding and dead code removal")?;
     report.functions_removed = before.0 - module.functions.len();
     report.globals_removed = before.1 - module.global_variables.len();
