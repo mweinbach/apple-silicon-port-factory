@@ -7,11 +7,22 @@ use crate::{
     CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderProducer, ShaderReflection,
 };
 
+/// Per-register accesses from the frontend. Several can share one reflected
+/// root-table pointer. Preserve them separately from the runtime reflection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeBindings {
+    Dxil(Vec<crate::native_dxil::ResourceAccess>),
+    Dxbc(Vec<crate::native_dxbc::Binding>),
+}
+
 /// Inspectable output before invoking the Apple device toolchain. Native entries
 /// use the runtime's root image, descriptor heaps and Metal vertex layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeTranslation {
     pub producer: ShaderProducer,
+    /// Original export, before Metal naming. SM4/5 has one implicit entry.
+    pub source_entry: String,
+    pub bindings: NativeBindings,
     pub msl: String,
     pub reflection: ShaderReflection,
 }
@@ -43,6 +54,8 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             crate::native_dxbc::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
         NativeTranslation {
             producer: ShaderProducer::NativeDxbc,
+            source_entry: "main".into(),
+            bindings: NativeBindings::Dxbc(out.bindings),
             msl: out.msl,
             reflection: out.reflection,
         }
@@ -51,6 +64,8 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             crate::native_dxil::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
         NativeTranslation {
             producer: ShaderProducer::NativeDxil,
+            source_entry: out.source_entry,
+            bindings: NativeBindings::Dxil(out.access),
             msl: out.msl,
             reflection: out.reflection,
         }
@@ -109,7 +124,8 @@ pub fn compiler_fingerprint(policy: CompilerPolicy) -> Result<String, Error> {
     Ok(DirectCompiler::open(policy)?.fingerprint)
 }
 
-fn parse_target(raw: &str) -> Result<MetalTarget, Error> {
+/// Parse a `PORT_SHADER_TARGET` value without changing the environment or probing tools.
+pub fn parse_target(raw: &str) -> Result<MetalTarget, Error> {
     let bad = || {
         Error::InvalidInput(format!("unknown PORT_SHADER_TARGET {raw:?}, expected macos-27.0, ios-26.0 or ios-simulator-26.0"))
     };
@@ -230,6 +246,24 @@ impl DirectCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_entry_and_access_survive_shared_translation() {
+        let bytes = include_bytes!("../tests/fixtures/static_samplers.cs.dxil");
+        let root = crate::RootSignature::new_deferred(
+            crate::RootSignatureDesc::covering_dxil(bytes).unwrap(),
+        );
+        let opts = crate::CompileOptions::default();
+        let req = CompileRequest::new(bytes, Some(&root), &opts);
+        let t = translate_native(&req).unwrap();
+        assert_eq!(t.source_entry, "main");
+        let NativeBindings::Dxil(access) = t.bindings else {
+            panic!("expected DXIL accesses")
+        };
+        assert_eq!(access.len(), 4);
+        assert!(access.iter().any(|a| a.read));
+        assert!(access.iter().any(|a| a.write));
+    }
 
     #[test]
     fn explicit_destination_parsing() {
