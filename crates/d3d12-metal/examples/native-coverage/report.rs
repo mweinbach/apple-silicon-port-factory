@@ -1,0 +1,499 @@
+use crate::input::{Input, Wire};
+use dxil_metal::{pso_manifest::compute_keys_digest, Error};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(into = "String")]
+pub struct Key(pub u128);
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+impl From<Key> for String {
+    fn from(k: Key) -> Self {
+        k.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Input,
+    Preflight,
+    Translate,
+    Metallib,
+    Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Unsupported,
+    Invalid,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Blocker {
+    pub category: Category,
+    pub phase: Phase,
+    pub stage: Option<&'static str>,
+    pub reason: String,
+    pub detail: String,
+}
+
+impl Blocker {
+    pub fn new(category: Category, phase: Phase, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            category,
+            phase,
+            stage: None,
+            reason: reason(&detail),
+            detail,
+        }
+    }
+
+    pub fn compiler(phase: Phase, error: Error) -> Self {
+        let category = match error {
+            Error::Unsupported(_) => Category::Unsupported,
+            Error::InvalidInput(_) | Error::StageMismatch { .. } => Category::Invalid,
+            _ => Category::Error,
+        };
+        Self::new(category, phase, error.to_string())
+    }
+
+    pub fn at(mut self, stage: &'static str) -> Self {
+        self.stage = Some(stage);
+        self
+    }
+}
+
+// Group equal declines across instruction locations. Never infer the error
+// category from wording. The original diagnostic stays on the stage and recipe.
+fn reason(detail: &str) -> String {
+    let mut s = detail.lines().next().unwrap_or_default();
+    for prefix in [
+        "unsupported shader: ",
+        "invalid input: ",
+        "unsupported native DXIL: ",
+        "unsupported native DXBC: ",
+        "invalid DXIL request: ",
+        "invalid DXBC: ",
+    ] {
+        s = s.strip_prefix(prefix).unwrap_or(s);
+    }
+    if let Some((location, rest)) = s.split_once(": ") {
+        if location.starts_with("block ") && location.contains(" instruction ") {
+            s = rest;
+        } else if let Some((_, opcode)) = location
+            .strip_prefix("word ")
+            .and_then(|v| v.split_once(" (opcode "))
+        {
+            return format!("opcode {} {rest}", opcode.trim_end_matches(')'));
+        }
+    }
+    // Register allocation and masks split otherwise identical layout gaps
+    // across many recipes. Keep the semantic, and the full signature in detail.
+    if let Some((what, sig)) = s.split_once("SignatureParameter { semantic_name: \"") {
+        if let Some((name, _)) = sig.split_once("\", semantic_index: ") {
+            return format!("{what}{name}");
+        }
+    }
+    s.into()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Check {
+    #[default]
+    NotRun,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Stage {
+    pub stage: &'static str,
+    pub shader_hash: Key,
+    pub profile: Option<String>,
+    pub source_entry: Option<String>,
+    pub request_key: Option<Key>,
+    pub producer: Option<&'static str>,
+    pub metal_entry: Option<String>,
+    pub msl_hash: Option<Key>,
+    pub artifact_key: Option<Key>,
+    pub metallib_hash: Option<Key>,
+    pub blocker: Option<Blocker>,
+}
+
+impl Stage {
+    pub fn new(stage: &'static str, shader_hash: Key) -> Self {
+        Self {
+            stage,
+            shader_hash,
+            profile: None,
+            source_entry: None,
+            request_key: None,
+            producer: None,
+            metal_entry: None,
+            msl_hash: None,
+            artifact_key: None,
+            metallib_hash: None,
+            blocker: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Recipe {
+    pub portable_recipe_key: Key,
+    pub wire: Wire,
+    pub kind: &'static str,
+    pub policy_key: Option<Key>,
+    pub group_key: Option<Key>,
+    pub group_recipes: usize,
+    pub required_icb_states: Vec<bool>,
+    pub device_keys: Vec<Key>,
+    pub root_hash: Option<Key>,
+    pub blob_hashes: Vec<Key>,
+    pub inputs_verified: bool,
+    pub stages: Vec<Stage>,
+    pub translation: Check,
+    pub metallib: Check,
+    pub linked_pso: Check,
+    pub dispatch: Check,
+    pub blocker: Option<Blocker>,
+}
+
+impl Recipe {
+    pub fn new(portable_recipe_key: Key, wire: Wire) -> Self {
+        Self {
+            portable_recipe_key,
+            wire,
+            kind: "unknown",
+            policy_key: None,
+            group_key: None,
+            group_recipes: 0,
+            required_icb_states: vec![],
+            device_keys: vec![],
+            root_hash: None,
+            blob_hashes: vec![],
+            inputs_verified: false,
+            stages: vec![],
+            translation: Check::NotRun,
+            metallib: Check::NotRun,
+            linked_pso: Check::NotRun,
+            dispatch: Check::NotRun,
+            blocker: None,
+        }
+    }
+
+    pub fn first_failure(&self) -> Option<Blocker> {
+        self.stages
+            .iter()
+            .filter_map(|s| s.blocker.as_ref())
+            // An invalid partner must survive another stage's capability decline.
+            .min_by_key(|b| (b.phase, b.category == Category::Unsupported))
+            .cloned()
+    }
+}
+
+#[derive(Default, Serialize)]
+pub struct Counts {
+    pub recipes: usize,
+    pub translated: usize,
+    pub metallibs: usize,
+    pub linked_psos: usize,
+    pub dispatched: usize,
+    pub unsupported: usize,
+    pub invalid: usize,
+    pub errors: usize,
+}
+
+impl Counts {
+    fn add(&mut self, r: &Recipe) {
+        self.recipes += 1;
+        self.translated += usize::from(r.translation == Check::Passed);
+        self.metallibs += usize::from(r.metallib == Check::Passed);
+        self.linked_psos += usize::from(r.linked_pso == Check::Passed);
+        self.dispatched += usize::from(r.dispatch == Check::Passed);
+        match r.blocker.as_ref().map(|b| b.category) {
+            Some(Category::Unsupported) => self.unsupported += 1,
+            Some(Category::Invalid) => self.invalid += 1,
+            Some(Category::Error) => self.errors += 1,
+            None => (),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Affected {
+    recipes: usize,
+    requests: BTreeSet<Key>,
+    shaders: BTreeSet<Key>,
+    example: Option<Key>,
+}
+
+#[derive(Serialize)]
+pub struct Reason {
+    pub category: Category,
+    pub phase: Phase,
+    pub stage: Option<&'static str>,
+    pub reason: String,
+    pub recipes: usize,
+    pub distinct_requests: usize,
+    pub distinct_shaders: usize,
+    pub example_recipe: Key,
+}
+
+#[derive(Default, Serialize)]
+pub struct Summary {
+    pub frames: usize,
+    pub verified_blobs: usize,
+    pub compile_attempts: u64,
+    pub compile_failures: u64,
+    pub distinct_policy_keys: usize,
+    pub distinct_groups: usize,
+    pub distinct_requests: usize,
+    pub totals: Counts,
+    pub by_kind: BTreeMap<&'static str, Counts>,
+    pub distinct_shaders_by_profile: BTreeMap<String, usize>,
+    pub first_blockers: Vec<Reason>,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    pub schema_version: u32,
+    pub requested: Phase,
+    pub target: String,
+    pub gpu_family: String,
+    pub native_compiler: Option<String>,
+    pub mixed_compiler: Option<String>,
+    pub device: Option<String>,
+    pub records_hash: Key,
+    pub manifest_digest: Key,
+    pub inventory_complete: bool,
+    pub coverage_complete: bool,
+    pub frame_error: Option<String>,
+    pub blob_errors: BTreeMap<Key, String>,
+    pub setup_errors: Vec<String>,
+    pub summary: Summary,
+    pub recipes: Vec<Recipe>,
+    pub device_variants: Vec<crate::validate::DeviceVariant>,
+}
+
+impl Report {
+    pub fn new(input: &Input, requested: Phase) -> Self {
+        let blob_errors: BTreeMap<_, _> = input
+            .blobs
+            .iter()
+            .filter_map(|(&key, result)| result.as_ref().err().map(|e| (key, e.clone())))
+            .collect();
+        let verified_blobs = input.blobs.len() - blob_errors.len();
+        Self {
+            schema_version: 1,
+            requested,
+            target: std::env::var("PORT_SHADER_TARGET")
+                .unwrap_or_else(|_| format!("macos-{}", dxil_metal::compiler::DEFAULT_MIN_MACOS)),
+            gpu_family: format!("{:?}", dxil_metal::CompileOptions::default().min_gpu_family),
+            native_compiler: None,
+            mixed_compiler: None,
+            device: None,
+            records_hash: input.records_hash,
+            manifest_digest: Key(compute_keys_digest(input.frames.keys().map(|k| k.0))),
+            inventory_complete: input.frame_error.is_none() && blob_errors.is_empty(),
+            coverage_complete: false,
+            frame_error: input.frame_error.clone(),
+            blob_errors,
+            setup_errors: vec![],
+            summary: Summary {
+                verified_blobs,
+                ..Default::default()
+            },
+            recipes: vec![],
+            device_variants: vec![],
+        }
+    }
+
+    pub fn summarize(&mut self) {
+        let mut groups = BTreeMap::new();
+        let mut policies = BTreeSet::new();
+        let mut requests = BTreeSet::new();
+        let mut profiles: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        let mut blockers = BTreeMap::new();
+        let s = &mut self.summary;
+        for r in &self.recipes {
+            self.inventory_complete &= r.inputs_verified;
+            s.frames += r.wire.occurrences;
+            s.totals.add(r);
+            s.by_kind.entry(r.kind).or_default().add(r);
+            if let Some(k) = r.group_key {
+                *groups.entry(k).or_insert(0) += 1;
+            }
+            policies.extend(r.policy_key);
+            for stage in &r.stages {
+                requests.extend(stage.request_key);
+                if let Some(p) = &stage.profile {
+                    profiles
+                        .entry(p.clone())
+                        .or_default()
+                        .insert(stage.shader_hash);
+                }
+            }
+            if let Some(b) = &r.blocker {
+                let a = blockers
+                    .entry((b.category, b.phase, b.stage, b.reason.clone()))
+                    .or_insert_with(Affected::default);
+                a.example.get_or_insert(r.portable_recipe_key);
+                a.recipes += 1;
+                for stage in &r.stages {
+                    if b.stage.is_none_or(|name| name == stage.stage) {
+                        a.requests.extend(stage.request_key);
+                        a.shaders.insert(stage.shader_hash);
+                    }
+                }
+            }
+        }
+        for r in &mut self.recipes {
+            r.group_recipes = r.group_key.map_or(0, |k| groups[&k]);
+        }
+        s.distinct_policy_keys = policies.len();
+        s.distinct_groups = groups.len();
+        s.distinct_requests = requests.len();
+        s.distinct_shaders_by_profile = profiles
+            .into_iter()
+            .map(|(p, set)| (p, set.len()))
+            .collect();
+        s.first_blockers = blockers
+            .into_iter()
+            .map(|((category, phase, stage, reason), a)| Reason {
+                category,
+                phase,
+                stage,
+                reason,
+                recipes: a.recipes,
+                distinct_requests: a.requests.len(),
+                distinct_shaders: a.shaders.len(),
+                example_recipe: a.example.unwrap(),
+            })
+            .collect();
+        s.first_blockers
+            .sort_by_key(|b| std::cmp::Reverse(b.recipes));
+        self.coverage_complete = self.inventory_complete
+            && self.setup_errors.is_empty()
+            && !self.recipes.is_empty()
+            && self.recipes.iter().all(|r| {
+                r.blocker.is_none()
+                    && match self.requested {
+                        Phase::Translate => r.translation == Check::Passed,
+                        Phase::Metallib => r.metallib == Check::Passed,
+                        Phase::Link => r.linked_pso == Check::Passed,
+                        Phase::Input | Phase::Preflight => false,
+                    }
+            });
+    }
+
+    fn first_error(&self) -> Option<(Key, &Blocker)> {
+        // Also catch invalid inputs or tool errors hidden behind a different
+        // stage's first unsupported diagnostic.
+        self.recipes.iter().find_map(|r| {
+            r.blocker
+                .iter()
+                .chain(r.stages.iter().filter_map(|s| s.blocker.as_ref()))
+                .find(|b| b.category != Category::Unsupported)
+                .map(|b| (r.portable_recipe_key, b))
+        })
+    }
+
+    pub fn exit_code(&self, require_all: bool) -> u8 {
+        if !self.inventory_complete
+            || !self.setup_errors.is_empty()
+            || self.first_error().is_some()
+            || (require_all && !self.coverage_complete)
+        {
+            4
+        } else {
+            0
+        }
+    }
+
+    pub fn print(&self) {
+        let s = &self.summary;
+        eprintln!(
+            "Manifest {}   {} verified frames   {} verified blobs   {} stage requests",
+            self.manifest_digest, s.frames, s.verified_blobs, s.distinct_requests
+        );
+        eprintln!(
+            "Requested {:?}   inventory complete={}   requested coverage complete={}",
+            self.requested, self.inventory_complete, self.coverage_complete
+        );
+        if let Some(fp) = &self.native_compiler {
+            eprintln!("Strict compiler {fp}");
+            eprintln!(
+                "{} stage builds attempted, {} failed",
+                s.compile_attempts, s.compile_failures
+            );
+        }
+        if let Some(fp) = &self.mixed_compiler {
+            eprintln!("Unfiltered mixed identity {fp}");
+        }
+        if let Some(d) = &self.device {
+            eprintln!("Device {d}");
+        }
+        eprintln!(
+            "{:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>11} {:>7} {:>7}",
+            "Kind", "Recipes", "MSL", "Library", "PSO", "Run", "Unsupported", "Invalid", "Error"
+        );
+        for (kind, c) in s
+            .by_kind
+            .iter()
+            .map(|(k, v)| (*k, v))
+            .chain([("Total", &s.totals)])
+        {
+            eprintln!(
+                "{kind:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>11} {:>7} {:>7}",
+                c.recipes,
+                c.translated,
+                c.metallibs,
+                c.linked_psos,
+                c.dispatched,
+                c.unsupported,
+                c.invalid,
+                c.errors
+            );
+        }
+        eprintln!("Counts require every recorded stage. No captured work was dispatched.");
+        for e in self
+            .frame_error
+            .iter()
+            .chain(self.blob_errors.values())
+            .chain(&self.setup_errors)
+        {
+            eprintln!("  {e}");
+        }
+        if let Some((key, b)) = self.first_error() {
+            eprintln!(
+                "First invalid input or error   {key}   {:?}   {}",
+                b.phase, b.detail
+            );
+        }
+        for b in s.first_blockers.iter().take(15) {
+            eprintln!(
+                "{:>6} recipes  {:?} {:?} {}  {}  (e.g. {})",
+                b.recipes,
+                b.category,
+                b.phase,
+                b.stage.unwrap_or("-"),
+                b.reason,
+                b.example_recipe
+            );
+        }
+    }
+}
