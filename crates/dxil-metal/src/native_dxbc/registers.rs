@@ -58,6 +58,7 @@ pub(super) fn translate(p: ir::Program, bindings: Vec<Binding>, entry: &str) -> 
             function_constants: vec![],
             json: String::new(),
         },
+        optimizations: program.p.optimizations,
         bindings: program.bindings,
         inputs: program.p.inputs,
         outputs: program.p.outputs,
