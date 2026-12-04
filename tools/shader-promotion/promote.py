@@ -2,6 +2,7 @@
 """Review one measured Direct3D recipe group. See README.md for the v1 protocol."""
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -221,7 +222,8 @@ class Study:
                 f"draw, dispatch or ICB counts changed for {key}",
             )
             for stage, cache_key in row["stages"].items():
-                entry = (arm, run["namespace"], stage)
+                group = ",".join(map(str, row["threadgroup"])) if stage == "cs" else "-"
+                entry = (arm, run["namespace"], stage, group)
                 require(
                     self.entries.setdefault(cache_key, entry) == entry,
                     f"ambiguous stage cache identity {cache_key}",
@@ -317,19 +319,23 @@ def check_plan(args):
     require(
         args.trial.read_bytes() == payload, "trial must be the exact canonical selection for the whole group"
     )
+    manifest = inventory(args.pso_manifest)
+    require(manifest["manifest"] == plan["manifest"], "portable manifest digest mismatch")
+    print(f"Manifest {manifest['manifest']}  {manifest['verified_blobs']} blobs verified")
+    if manifest["excluded"]:
+        print("Outside selection scope " + canonical(Counter(manifest["excluded"].values())))
+    keys = sorted(plan["recipes"])
+    for key in keys:
+        if key in manifest["excluded"]:
+            raise Refusal(f"{manifest['excluded'][key]} recipe {key} is outside measured selection")
+        require(key in manifest["recipes"], f"missing, unsupported or non-normalized policy key {key}")
+        print(f"Joint group member {key} {canonical(manifest['recipes'][key])}")
     build = compilers(args.trial)
     require(
         build == plan["build"] and sha(payload) == build["selection_sha256"],
         "deployment, compiler, reference or tested namespace mismatch",
     )
     print("Build " + canonical(build))
-    manifest = inventory(args.pso_manifest)
-    require(manifest["manifest"] == plan["manifest"], "portable manifest digest mismatch")
-    print(f"Manifest {manifest['manifest']}  {manifest['verified_blobs']} blobs verified")
-    keys = sorted(plan["recipes"])
-    for key in keys:
-        require(key in manifest["recipes"], f"missing, unsupported or non-normalized policy key {key}")
-        print(f"Joint group member {key} {canonical(manifest['recipes'][key])}")
     validate_scenes(plan["scenes"], keys, args.plan.parent)
     return plan, plan_hash, manifest, payload
 
@@ -444,7 +450,9 @@ def main(argv=None):
                 manifest = inventory(args.pso_manifest)
                 result["manifest"] = manifest["manifest"]
                 for row in result["contributors"]:
-                    row["policy_key"] = manifest["aliases"].get(row["key"]["portable_recipe_key"])
+                    raw_key = row["key"]["portable_recipe_key"]
+                    row["policy_key"] = manifest["aliases"].get(raw_key)
+                    row["excluded_kind"] = manifest["excluded"].get(raw_key)
             result["scope"] = "Single report only. A manifest match does not prove native execution."
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         return 0
