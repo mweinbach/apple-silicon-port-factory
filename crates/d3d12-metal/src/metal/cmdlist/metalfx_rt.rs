@@ -2303,6 +2303,21 @@ impl CommandList {
             .pipeline
             .as_ref()
             .ok_or("bound state object is not an executable raytracing pipeline")?;
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let fault = if let Some(native) = &rt.native {
+            crate::rt::native::validate_dispatch(desc)?;
+            if let Some(expected) = &so.desc.global_rs {
+                if self.compute_root.rs.as_ref().map(|rs| rs.hash()) != Some(expected.hash()) {
+                    return Err("native DispatchRays global root signature mismatch".into());
+                }
+            }
+            let mut ring = ring.lock().unwrap();
+            let (address, pending) = native.status.begin(&mut ring, so.clone())?;
+            ring.rt_dispatches.push(pending);
+            address
+        } else {
+            0
+        };
         let grs = self.flush_root(true)?;
         let arg = crate::rt::pipeline::DispatchRaysArgument {
             dispatch_rays_desc: *desc,
@@ -2311,9 +2326,9 @@ impl CommandList {
             smp_desc_heap: self.heaps[1],
             visible_function_table: rt.vft_gpu_id,
             intersection_function_table: rt.ift_gpu_id,
-            intersection_function_tables: 0,
+            // This reserved reference ABI slot points at the native fault word.
+            intersection_function_tables: fault,
         };
-        let ring = self.ring.clone().ok_or("command list is not open")?;
         let arg_va = ring.lock().unwrap().upload(arg.as_bytes(), 256)?;
         let e = self.compute().ok_or("compute encoder")?;
         self.pt_note_util(pt::synth::RT_RAYS, 1);

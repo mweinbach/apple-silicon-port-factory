@@ -1,9 +1,26 @@
 //! Draw shape differs between MSC's batched payload and the native payload.
-//! The latter receives exactly one assembled primitive per object group.
+//! Native groups process a single candidate input primitive.
+use super::CommandList;
 use crate::metal::binding::UploadRing;
 use crate::metal::pipeline::GeometryEmulation;
 use crate::topology::{d3d, ir_primitive_type, primitive_count};
 use dxil_metal::{runtime::RuntimeDrawInfo, StageInfo};
+
+mod indirect;
+
+pub(super) enum Dispatch {
+    Direct { instances: u32 },
+    Indirect { grid_va: u64 },
+}
+
+pub(super) struct Draw {
+    pub root: u64,
+    pub params_va: u64,
+    pub info_va: u64,
+    pub prepare_va: Option<u64>,
+    pub vbs_va: u64,
+    pub dispatch: Dispatch,
+}
 
 pub(super) struct Grid {
     info: RuntimeDrawInfo,
@@ -70,10 +87,15 @@ pub(super) fn grid(
             }
         };
         info.gs_instance_count = emu.instance_count as u16;
+        let complete = primitive_count(topology, count) as u32;
         return Ok(Grid {
             info,
             native_cut: Some(cut),
-            groups: primitive_count(topology, count) as u32,
+            groups: if cut != 0 && complete != 0 {
+                count
+            } else {
+                complete
+            },
             object_threads: 1,
             mesh_threads: 1,
         });
@@ -100,19 +122,37 @@ pub(super) fn grid(
 }
 
 impl Grid {
-    /// Return draw and optional assembly uniforms. The assembly map is GPU
-    /// scratch kept alive until the same command buffer retires. Each complete
-    /// primitive has a start index and a winding parity, shared by all instances.
-    pub fn upload(&self, ring: &mut UploadRing) -> Result<(u64, Option<u64>), String> {
+    /// The GPU grid expander rounds up. The object entry drops incomplete
+    /// primitives, including those straddling a restart.
+    fn indirect_stride(&self) -> u32 {
+        if self.native_cut != Some(0) || matches!(self.info.primitive_topology, 2 | 4 | 7) {
+            1
+        } else {
+            self.info.threads_per_patch.into()
+        }
+    }
+
+    /// With restart, reserve one prefix per 64 indices plus a sentinel. For
+    /// indirect draws the view bounds the scratch even with GPU-only arguments.
+    pub fn upload(
+        &self,
+        ring: &mut UploadRing,
+        index_bytes: u32,
+        max_indices: u32,
+    ) -> Result<(u64, Option<u64>), String> {
         let Some(cut) = self.native_cut else {
             return Ok((ring.upload(&self.info.to_bytes(), 16)?, None));
         };
         let mut bytes = [0u8; 40];
         bytes[..24].copy_from_slice(&self.info.to_bytes());
+        bytes[4..8].copy_from_slice(&index_bytes.to_le_bytes());
         let prepare = if cut == 0 {
             None
         } else {
-            let (map, _) = ring.alloc(self.groups as usize * 8, 16)?;
+            let width = if self.info.index_type == 1 { 2 } else { 4 };
+            let limit = max_indices.min(index_bytes / width);
+            let tiles = limit.div_ceil(dxil_metal::native_dxil::geometry::ASSEMBLY_THREADS as u32);
+            let (map, _) = ring.alloc((tiles as usize + 1) * 16, 16)?;
             bytes[24..32].copy_from_slice(&map.to_le_bytes());
             bytes[32..36].copy_from_slice(&cut.to_le_bytes());
             bytes[36..40].copy_from_slice(&1u32.to_le_bytes());
@@ -121,5 +161,31 @@ impl Grid {
             Some(va)
         };
         Ok((ring.upload(&bytes, 16)?, prepare))
+    }
+}
+
+impl CommandList {
+    pub(super) fn geometry_vertices(
+        &self,
+        emu: &GeometryEmulation,
+        ring: &mut UploadRing,
+    ) -> Result<u64, String> {
+        let mut bytes = [0u8; 31 * 16 + 32 * 16];
+        for (dst, &(addr, length, stride)) in
+            bytes[..31 * 16].chunks_exact_mut(16).zip(&self.gfx.vbs)
+        {
+            let view = dxil_metal::runtime::RuntimeVertexBuffer {
+                addr,
+                length,
+                stride,
+            };
+            dst.copy_from_slice(&view.to_bytes());
+        }
+        if let Some(fetch) = &emu.native_fetch {
+            bytes[31 * 16..].copy_from_slice(fetch.bytes());
+            ring.upload(&bytes, 16)
+        } else {
+            ring.upload(&bytes[..31 * 16], 16)
+        }
     }
 }

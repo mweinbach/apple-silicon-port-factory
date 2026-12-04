@@ -1,6 +1,6 @@
 // Project-owned fixtures. For each entry below run
 // dxc -T <stage>_6_6 -E <entry> -Qstrip_debug -Qstrip_reflect -Fo <entry>.dxil geometry.hlsl
-// VS uses vs, Color uses ps, all other entries use gs.
+// VS uses vs. Color and PrimitiveColor use ps. All other entries use gs.
 struct Link {
     float4 p : SV_Position;
     nointerpolation uint tag : TAG;
@@ -77,4 +77,33 @@ void Multiple(point Link v[1], inout PointStream<Link> a, inout PointStream<Link
 
 float4 Color(Raster i) : SV_Target {
     return float4(i.data) / 255.0;
+}
+
+struct PrimitiveRaster {
+    float4 p : SV_Position;
+    nointerpolation uint id : SV_PrimitiveID;
+};
+
+[maxvertexcount(3)]
+void Forward(triangle Link v[3], uint primitive : SV_PrimitiveID,
+             inout TriangleStream<PrimitiveRaster> s) {
+    [unroll] for (uint i = 0; i < 3; ++i) {
+        PrimitiveRaster o;
+        o.p = v[i].p;
+        o.id = 50 + primitive + 10 * i;
+        s.Append(o);
+    }
+}
+
+[maxvertexcount(1)]
+void Neighbors(lineadj Link v[4], uint primitive : SV_PrimitiveID,
+               inout PointStream<PrimitiveRaster> s) {
+    PrimitiveRaster o;
+    o.p = v[1].p;
+    o.id = v[0].tag + v[3].tag + primitive;
+    s.Append(o);
+}
+
+float4 PrimitiveColor(PrimitiveRaster i) : SV_Target {
+    return float4(i.id, 3, 4, 255) / 255.0;
 }

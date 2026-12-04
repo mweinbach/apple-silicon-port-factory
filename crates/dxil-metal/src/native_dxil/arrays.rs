@@ -112,6 +112,12 @@ impl Selections {
         }
     }
 
+    /// A library resource global already identifies its checked declaration.
+    /// SM 6.6 still requires annotateHandle before using the handle.
+    pub(super) fn library(&mut self, id: Id, declaration: usize) {
+        self.pending.insert(id, Pending::Declared(declaration));
+    }
+
     fn selection(&self, ir: &Shader, index: Id, nonuniform: Id) -> Result<Selection> {
         ir.defined(index)?;
         let (value, bounds) = match ir.value(index)?.data {

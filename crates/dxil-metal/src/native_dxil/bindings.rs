@@ -178,6 +178,25 @@ impl ResourceAccess {
             })
     }
 
+    pub(super) fn declared(r: &Resource, binding: Binding, flags: u32, count: Option<u32>) -> Self {
+        Self {
+            class: r.class,
+            space: r.space,
+            register: r.register,
+            kind: r.kind,
+            binding,
+            count,
+            index_value: None,
+            nonuniform: false,
+            flags,
+            read: false,
+            write: false,
+            atomic: false,
+            sampled: false,
+            texel_load: false,
+        }
+    }
+
     /// Resolve candidate slots relative to the final table pointer (or heap
     /// base for direct access). The caller supplies the remaining physical
     /// extent, validates every possible view and keeps it resident. This does
@@ -215,6 +234,15 @@ impl ResourceAccess {
     /// establish matching view type, format/stride, sampler support, lifetime
     /// and residency. Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        if self.atomic && self.kind.texture_component().is_some()
+            && *slot != crate::runtime::DescriptorTableEntry::NULL
+        {
+            return Err(unsupported("atomic texture requires a live view, format and ShaderAtomic usage check"));
+        }
+        self.check_slot(slot)
+    }
+
+    pub(super) fn check_slot(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
         use crate::runtime::DescriptorTableEntry;
         if !matches!(
             self.binding,
@@ -236,6 +264,9 @@ impl ResourceAccess {
             ResourceKind::AccelerationStructure => {
                 self.class == Class::Srv
                     && !self.write
+                    && !self.atomic
+                    && !self.sampled
+                    && !self.texel_load
                     && slot.gpu_va % 256 == 0
                     && slot.texture_view_id == 0
                     && slot.metadata == 0
@@ -360,22 +391,7 @@ impl Plan {
                     size_bytes,
                     name: if table { String::new() } else { r.name.clone() },
                 });
-            plan.access.push(ResourceAccess {
-                class: r.class,
-                space: r.space,
-                register: r.register,
-                kind: r.kind,
-                binding,
-                count,
-                index_value: None,
-                nonuniform: false,
-                flags,
-                read: false,
-                write: false,
-                atomic: false,
-                sampled: false,
-                texel_load: false,
-            });
+            plan.access.push(ResourceAccess::declared(r, binding, flags, count));
         }
         Ok(plan)
     }
@@ -389,6 +405,25 @@ fn resolve(
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid("local signature as global root"));
     }
+    let found = candidates(r, rs, visibility)?;
+    match found[..] {
+        [b] => Ok(b),
+        _ => Err(invalid(format!(
+            "{} visible bindings for {:?} register {} space {}",
+            found.len(),
+            r.class,
+            r.register,
+            r.space
+        ))),
+    }
+}
+
+/// Ray exports resolve against both the global root and the record's local root.
+pub(super) fn candidates(
+    r: &Resource,
+    rs: &RootSignature,
+    visibility: u32,
+) -> Result<Vec<(Binding, u32, Option<u32>)>> {
     // D3D12 reserves bits 6 and 7 for stream output and local signatures.
     // Compute sees only ALL (0), which has no deny bit.
     let deny = match visibility {
@@ -514,14 +549,5 @@ fn resolve(
             }
         }
     }
-    match found[..] {
-        [b] => Ok(b),
-        _ => Err(invalid(format!(
-            "{} visible bindings for {:?} register {} space {}",
-            found.len(),
-            r.class,
-            r.register,
-            r.space
-        ))),
-    }
+    Ok(found)
 }

@@ -12,10 +12,13 @@ use std::ptr::NonNull;
 mod images;
 mod numeric;
 
+mod tessellation;
 mod atomics;
 mod descriptors;
 mod memory_cases;
 mod storage;
+mod subgroup_captures;
+mod unsigned64;
 mod waves;
 
 type Buffer = Retained<Obj<dyn MTLBuffer>>;
@@ -117,22 +120,26 @@ impl Gpu {
             ..*req
         })
         .unwrap();
+        Kernel {
+            reference: true,
+            ..self.metallib(&shader)
+        }
+    }
+
+    fn metallib(&self, shader: &crate::CompiledShader) -> Kernel {
         let dir = std::env::temp_dir().join(format!(
-            "native-dxil-reference-{}-{:032x}",
+            "native-dxil-library-{}-{:032x}",
             std::process::id(),
             shader.key
         ));
         std::fs::create_dir(&dir).unwrap();
-        let file = dir.join("reference.metallib");
+        let file = dir.join("shader.metallib");
         std::fs::write(&file, &shader.metallib).unwrap();
         let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
         let lib = self.device.newLibraryWithURL_error(&url);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
-        Kernel {
-            reference: true,
-            ..self.pipeline(&lib.unwrap(), &shader.reflection)
-        }
+        self.pipeline(&lib.unwrap(), &shader.reflection)
     }
 
     fn kernels(&self, dxil: &[u8], rs: &RootSignature, reference: bool) -> Vec<Kernel> {
@@ -265,15 +272,24 @@ fn region(w: usize, h: usize) -> MTLRegion {
     }
 }
 
+fn row_words(t: &Texture) -> usize {
+    let channels = match t.pixelFormat() {
+        MTLPixelFormat::R32Sint | MTLPixelFormat::R32Uint => 1,
+        MTLPixelFormat::RGBA32Float | MTLPixelFormat::RGBA32Uint | MTLPixelFormat::RGBA32Sint => 4,
+        format => panic!("unexpected fixture format {format:?}"),
+    };
+    t.width() * channels
+}
+
 fn upload(texture: &Texture, data: &[u32]) {
-    assert_eq!(texture.width() * texture.height() * 4, data.len());
-    // All fixture textures are tightly packed RGBA32 in shared storage.
+    assert_eq!(row_words(texture) * texture.height(), data.len());
+    // Tightly packed 32-bit channels in shared storage.
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region(texture.width(), texture.height()),
             0,
             NonNull::new(data.as_ptr().cast_mut().cast()).unwrap(),
-            texture.width() * 16,
+            row_words(texture) * 4,
         );
     }
 }
@@ -422,12 +438,12 @@ fn dispatch_against_reference() {
 }
 
 fn read_texture(t: &Texture) -> Vec<u32> {
-    let mut data = vec![0; t.width() * t.height() * 4];
-    // Shared RGBA32 storage, after the completion event.
+    let mut data = vec![0; row_words(t) * t.height()];
+    // Shared storage, after the completion event.
     unsafe {
         t.getBytes_bytesPerRow_fromRegion_mipmapLevel(
             NonNull::new(data.as_mut_ptr().cast()).unwrap(),
-            t.width() * 16,
+            row_words(t) * 4,
             region(t.width(), t.height()),
             0,
         );

@@ -100,6 +100,17 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
 /// Wrappers with cooperative epilogues declare group storage outside the
 /// scope that implements per-invocation returns.
 pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
+    body_with(s, ir, plan, exit, |_, _, _| Ok(false))
+}
+
+/// Keep CFG emission and simultaneous phi copies common to all stages.
+pub(super) fn body_with(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+    mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
+) -> Result<ControlFlow> {
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     let leader_only = super::guards::verify(ir, &super::cfg::order(&ir.blocks)?)?;
@@ -107,6 +118,9 @@ pub(super) fn body_in_scope(s: &mut String, ir: &Shader, plan: &Plan, exit: &str
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut text = format!("// block {n}\n");
         for i in &b.code {
+            if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
+                continue;
+            }
             if let Some(id) = i.result {
                 if plan.load_lanes.get(&id) == Some(&0) {
                     continue;
@@ -142,6 +156,7 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
         Ty::Pointer { .. } => "uint",
         Ty::CompareExchange => "uint2",
         UINT => "uint",
+        ULONG => "ulong",
         FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
         Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
@@ -156,6 +171,9 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     }
     if matches!(v.data, Data::Result) {
         return Ok(format!("v{id}"));
+    }
+    if v.ty == ULONG {
+        return Ok(format!("0x{:016x}ul", ir.bits(id)?));
     }
     let bits = ir.uint(id)?;
     Ok(match v.ty {
@@ -219,7 +237,9 @@ fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
 
 fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
     Ok(match code {
+        0 if ty == UINT => format!("uint({x})"),
         0 => format!("(({x} & 1u) != 0u)"),
+        1 if ty == ULONG => format!("ulong({x})"),
         1 => format!("uint({x})"),
         2 => format!("(0u - uint({x}))"),
         3 => format!("pf_ftou({x})"),
@@ -256,7 +276,7 @@ fn compare(pred: u32, x: &str, y: &str) -> String {
     }
 }
 
-fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
+pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
@@ -278,6 +298,15 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             ..
         } if ir.geometry.is_some() => {
             return super::geometry::instruction(s, ir, i, op);
+        }
+        Op::Dx { opcode, .. }
+            if super::tessellation::handles(opcode) && ir.tessellation.is_some() =>
+        {
+            return ir
+                .tessellation
+                .as_ref()
+                .unwrap()
+                .instruction(s, ir, i, opcode);
         }
         Op::Dx { opcode: op @ 168..=173, .. } => {
             return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
