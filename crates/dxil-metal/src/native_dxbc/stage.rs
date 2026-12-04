@@ -170,9 +170,16 @@ impl Stage {
                     0 if local != Local::Depth => format!("user({})", s.varying()),
                     _ => return Err(bad()),
                 }
-            } else if local == Local::Depth && semantic == "sv_depth" && s.scalar == Scalar::Float && s.mask == 1 {
+            } else if local == Local::Depth
+                && semantic == "sv_depth"
+                && matches!(s.system_value, 0 | 65)
+                && s.semantic_index == 0
+                && s.scalar == Scalar::Float
+                && s.mask == 1
+            {
                 "depth(any)".into()
             } else if semantic == "sv_target"
+                && matches!(s.system_value, 0 | 64)
                 && s.semantic_index == s.register
                 && s.register < 8
                 && matches!(s.mask, 1 | 3 | 7 | 15)

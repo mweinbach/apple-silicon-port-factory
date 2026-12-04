@@ -262,6 +262,31 @@ fn rejects_duplicate_specialization_and_conflicting_workgroup_metadata() {
     assert!(err.to_string().contains("WorkgroupSize"), "{err}");
 }
 
+#[test]
+fn threadgroup_storage_stays_on_the_spirv_path() {
+    let base = COMPUTE[3];
+    let storage = spirv::StorageClass::Workgroup as u32;
+    let words = edit_kernel(|i, out| {
+        if i.op == Some(Op::Function) {
+            out[3] = base + 3;
+            out.extend([opcode(Op::TypePointer, 4), base, storage, 6]);
+            out.extend([opcode(Op::Variable, 4), base, base + 1, storage]);
+        }
+        out.extend(i.words);
+        if i.op == Some(Op::Label) {
+            out.extend([opcode(Op::Load, 4), 6, base + 2, base + 1]);
+        }
+    });
+    validate(&words);
+    let optimized = optimize_spirv(&words, ShaderStage::Compute, "main").unwrap();
+    assert!(optimized.rewrites > 0);
+    validate(&optimized.words);
+    let err =
+        compile_moltenvk_msl(&words, ShaderStage::Compute, "main", &layout(), &[]).unwrap_err();
+    assert!(matches!(err, Failure::Unsupported(_)), "{err}");
+    assert!(err.to_string().contains("threadgroup memory"), "{err}");
+}
+
 /// Optional external corpus. Count validator exclusions explicitly. A changed
 /// module must still validate for the same Vulkan environment.
 #[test]

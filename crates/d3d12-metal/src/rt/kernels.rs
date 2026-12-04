@@ -1,4 +1,5 @@
-//! Utility compute kernels for DXR acceleration structures (MSL, compiled once at first use).
+//! Authored MSL for DXR acceleration structures. New portable exports include
+//! these functions alongside the other engine utility kernels.
 //!
 //! * `aw2_rt_instances`: D3D12 instance descs → `MTLIndirectAccelerationStructureInstanceDescriptor`,
 //!   plus the TLAS header and its instance-contributions array (docs/design/DXR.md §3.3).
@@ -18,7 +19,8 @@ use crate::metal::binding::UploadRing;
 
 pub type MtlComputePso = ProtocolObject<dyn MTLComputePipelineState>;
 
-const SOURCE: &str = r#"
+/// Also compiled into the portable utility library by the build runner.
+pub(crate) const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -122,28 +124,68 @@ const _: () = {
     assert!(std::mem::size_of::<CopyParams>() == 24);
 };
 
-struct Kernels(Result<HashMap<&'static str, Retained<MtlComputePso>>, String>);
+struct Kernels(HashMap<&'static str, Retained<MtlComputePso>>);
 unsafe impl Send for Kernels {}
 unsafe impl Sync for Kernels {}
 
+fn build(lib: &ProtocolObject<dyn MTLLibrary>) -> Result<Kernels, String> {
+    let mut kernels = HashMap::new();
+    for name in NAMES {
+        let pso = crate::metal::pipeline::compute_pipeline_from_function(lib, name)?;
+        kernels.insert(name, pso);
+    }
+    Ok(Kernels(kernels))
+}
+
+// Old utility libraries predate the three AS kernels. Recognize that case
+// separately from an incomplete export or a failure to load a present kernel.
+fn bundled() -> Result<Option<&'static Kernels>, String> {
+    static BUNDLED: OnceLock<Option<Kernels>> = OnceLock::new();
+    if let Some(kernels) = BUNDLED.get() {
+        return Ok(kernels.as_ref());
+    }
+    let Some(file) = dxil_metal::pso_cache::utility_library_path() else {
+        return Ok(None);
+    };
+    let device = crate::metal::device().ok_or("no Metal device")?;
+    let lib = dxil_metal::pso_cache::library_from_file(&device.dev, &file)
+        .map_err(|e| format!("DXR utility library: {e}"))?;
+    let names = lib.functionNames();
+    let count = NAMES.iter()
+        .filter(|n| names.containsObject(&objc2_foundation::NSString::from_str(n)))
+        .count();
+    let kernels = if count == 0 {
+        None
+    } else if count == NAMES.len() {
+        Some(build(&lib)?)
+    } else {
+        return Err(format!("incomplete DXR utility library ({count}/{} kernels)", NAMES.len()));
+    };
+    // Never memoize an archive-only miss as a permanent failure.
+    Ok(BUNDLED.get_or_init(|| kernels).as_ref())
+}
+
+pub(crate) fn prewarm_bundled() -> Result<usize, String> {
+    Ok(bundled()?.map_or(0, |k| k.0.len()))
+}
+
 /// A kernel by name (`aw2_rt_instances`, `aw2_rt_write`, `aw2_rt_copy`).
 pub fn kernel(name: &str) -> Result<&'static MtlComputePso, String> {
-    static K: OnceLock<Kernels> = OnceLock::new();
-    let k = K.get_or_init(|| {
-        Kernels((|| {
-            let lib = crate::metal::pipeline::library_from_source("rt kernels", SOURCE)?;
-            let mut m = HashMap::new();
-            for n in NAMES {
-                let p = crate::metal::pipeline::compute_pipeline_from_function(&lib, n)?;
-                m.insert(n, p);
+    static LOCAL: OnceLock<Result<Kernels, String>> = OnceLock::new();
+    let kernels = if let Some(kernels) = bundled()? {
+        kernels
+    } else if dxil_metal::pso_cache::is_archive_only_mode() {
+        return Err("archive-only DXR dispatch requires bundled acceleration-structure kernels".into());
+    } else {
+        LOCAL.get_or_init(|| {
+            if dxil_metal::precompiled::active().is_some() || dxil_metal::pso_cache::utility_library_path().is_some() {
+                log::warn!(target: "d3d", "legacy bundle lacks DXR acceleration-structure kernels, compiling the runtime MSL source locally");
             }
-            Ok(m)
-        })())
-    });
-    match &k.0 {
-        Ok(m) => m.get(name).map(|p| &**p).ok_or_else(|| format!("no rt kernel {name}")),
-        Err(e) => Err(e.clone()),
-    }
+            let lib = crate::metal::pipeline::library_from_source("rt kernels", SOURCE)?;
+            build(&lib)
+        }).as_ref().map_err(Clone::clone)?
+    };
+    kernels.0.get(name).map(|p| &**p).ok_or_else(|| format!("no rt kernel {name}"))
 }
 
 fn bytes_of<T: Copy>(t: &T) -> &[u8] {

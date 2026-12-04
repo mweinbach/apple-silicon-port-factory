@@ -9,7 +9,21 @@ pub(in crate::native_dxil) fn handles(op: u32) -> bool {
 }
 
 impl Interface {
-    fn field(&self, ir: &Shader, args: &[Id], load: bool) -> Result<(usize, &Field, u32)> {
+    pub(in crate::native_dxil) fn check_stage(&self, ir: &Shader) -> Result<()> {
+        // The shared importer also accepts compute storage. A vertex or
+        // fragment invocation has no threadgroup in which to allocate or sync.
+        if ir.globals.values().any(|g| g.initial.is_none()) || super::uses(ir, 80) {
+            return Err(unsupported("threadgroup storage or barrier in graphics"));
+        }
+        self.check_writes(ir)
+    }
+
+    pub(in crate::native_dxil) fn field(
+        &self,
+        ir: &Shader,
+        args: &[Id],
+        load: bool,
+    ) -> Result<(usize, &Field, u32)> {
         let [id, row, column, _] = *args else {
             return Err(invalid(
                 "expected signature id, row, column and value or vertex axis",
@@ -43,7 +57,7 @@ impl Interface {
     /// A DXIL return exposes the whole output struct. Intersect definitely
     /// written lanes on incoming edges, including loop back edges. Decline
     /// partial output paths instead of manufacturing their missing values.
-    pub(in crate::native_dxil) fn check_writes(&self, ir: &Shader) -> Result<()> {
+    fn check_writes(&self, ir: &Shader) -> Result<()> {
         if self.outputs.is_empty() {
             return Ok(());
         }
@@ -52,21 +66,37 @@ impl Interface {
         let mut todo = VecDeque::from([0]);
         while let Some(b) = todo.pop_front() {
             let mut set = incoming[b].as_ref().unwrap().clone();
+            let complete = |set: &[u8], what: &str| -> Result<()> {
+                for (f, &mask) in self.outputs.iter().zip(set) {
+                    if mask != (1 << f.width) - 1 {
+                        return Err(unsupported(format!(
+                            "block {b} may {what} incomplete {}{} (mask {mask:#x})",
+                            f.name, f.index
+                        )));
+                    }
+                }
+                Ok(())
+            };
             for i in &ir.blocks[b].code {
                 if matches!(i.op, Op::Dx { opcode: 5, .. }) {
                     let (n, _, col) = self.field(ir, &i.args, false)?;
                     set[n] |= 1 << col;
                 }
-            }
-            if matches!(ir.blocks[b].exit, Exit::Return) {
-                for (f, &mask) in self.outputs.iter().zip(&set) {
-                    if mask != (1 << f.width) - 1 {
-                        return Err(unsupported(format!(
-                            "block {b} may return incomplete {}{} (mask {mask:#x})",
-                            f.name, f.index
-                        )));
-                    }
+                if ir.geometry.is_some()
+                    && matches!(
+                        i.op,
+                        Op::Dx {
+                            opcode: 97 | 99,
+                            ..
+                        }
+                    )
+                {
+                    complete(&set, "emit").map_err(|e| e.at(i.loc))?;
+                    set.fill(0);
                 }
+            }
+            if ir.geometry.is_none() && matches!(ir.blocks[b].exit, Exit::Return) {
+                complete(&set, "return")?;
             }
             for next in ir.blocks[b].exit.targets() {
                 if let Some(prev) = &mut incoming[next] {
@@ -116,7 +146,12 @@ pub(in crate::native_dxil) fn check(
                     ty,
                     &[UINT, UINT, BYTE, UINT],
                 )?;
-                if !ir.undef(a[3]) {
+                if let Some(gs) = &ir.geometry {
+                    if f.semantic == Semantic::PrimitiveId {
+                        return Err(invalid("SV_PrimitiveID requires dx.op.primitiveID"));
+                    }
+                    gs.check_vertex(ir, a[3])?;
+                } else if !ir.undef(a[3]) {
                     return Err(invalid("unexpected vertex axis"));
                 }
             } else {
@@ -137,7 +172,12 @@ pub(in crate::native_dxil) fn check(
             signature("unary.f32", FLOAT, &[FLOAT])?;
             ir.defined(a[0])?;
         }
-        90 => signature("sampleIndex.i32", UINT, &[])?,
+        90 => {
+            signature("sampleIndex.i32", UINT, &[])?;
+            if !g.inputs.iter().any(|f| f.semantic == Semantic::SampleIndex) {
+                return Err(invalid("sampleIndex without SV_SampleIndex"));
+            }
+        }
         91 => signature("coverage.i32", UINT, &[])?,
         256 => signature("startVertexLocation.i32", UINT, &[])?,
         257 => signature("startInstanceLocation.i32", UINT, &[])?,

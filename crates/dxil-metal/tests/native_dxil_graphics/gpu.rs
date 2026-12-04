@@ -112,17 +112,13 @@ fn read(t: &Texture) -> [[u32; 4]; N * N] {
 fn pipeline(
     d: &Device,
     dir: &Path,
-    vs: &CompiledShader,
-    ps: &CompiledShader,
+    vs: (&ShaderReflection, &[u8]),
+    ps: (&ShaderReflection, &[u8]),
 ) -> Retained<Obj<dyn MTLRenderPipelineState>> {
-    let function = |s: &CompiledShader| {
-        assert_eq!(s.producer, ShaderProducer::NativeDxil);
-        assert_eq!(s.function_name, s.reflection.function_name);
-        assert!(
-            !s.reflection.needs_function_constants && s.reflection.function_constants.is_empty()
-        );
-        let file = dir.join(format!("{:032x}.metallib", s.key));
-        std::fs::write(&file, &s.metallib).unwrap();
+    let function = |(s, bytes): (&ShaderReflection, &[u8])| {
+        assert!(!s.needs_function_constants && s.function_constants.is_empty());
+        let file = dir.join(format!("{}.metallib", s.function_name));
+        std::fs::write(&file, bytes).unwrap();
         let lib = pso_cache::library_from_file(d, &file).unwrap();
         let f = MTL4LibraryFunctionDescriptor::new();
         f.setLibrary(Some(&lib));
@@ -136,7 +132,7 @@ fn pipeline(
         inputs,
         needs_draw_params: false,
         ..
-    } = &vs.reflection.info
+    } = &vs.0.info
     else {
         panic!("wrong VS ABI")
     };
@@ -397,21 +393,25 @@ fn exercise(dir: &Path, kind: BackendKind) {
         min_macos: Some("26.0.0".into()),
         ..Default::default()
     };
-    let vs = p
-        .compile_stage(ShaderStage::Vertex, VS, Some(&root), &opts)
-        .unwrap();
-    let ps = p
-        .compile_stage(
-            ShaderStage::Fragment,
-            PS,
-            Some(&root),
-            &CompileOptions {
-                int_rt_mask: 2,
-                metal_function_name: Some("custom_pixel".into()),
-                ..opts
-            },
-        )
-        .unwrap();
+    let ps_opts = CompileOptions {
+        int_rt_mask: 2,
+        metal_function_name: Some("custom_pixel".into()),
+        ..opts.clone()
+    };
+    let v = CompileRequest::new(VS, Some(&root), &opts).stage(ShaderStage::Vertex);
+    let f = CompileRequest::new(PS, Some(&root), &ps_opts).stage(ShaderStage::Fragment);
+    // This test supplies a single fixed layout. Even a warm cache has to
+    // respect a rejection from the caller's layout/state validation.
+    let (vs, ps) = p.compile_graphics(1, &v, Some(&f), || Ok(())).unwrap();
+    let ps = ps.unwrap();
+    assert!(
+        matches!(p.compile_graphics(1, &v, Some(&f), || Err(Error::Unsupported("layout".into()))),
+        Err(Error::Unsupported(reason)) if reason == "layout")
+    );
+    for shader in [&vs, &ps] {
+        assert_eq!(shader.producer, ShaderProducer::NativeDxil);
+        assert_eq!(shader.function_name, shader.reflection.function_name);
+    }
     assert_eq!(vs.function_name, "port_vertex");
     assert_eq!(ps.function_name, "custom_pixel");
     if kind == BackendKind::CacheOnly {
@@ -422,10 +422,32 @@ fn exercise(dir: &Path, kind: BackendKind) {
     }
     let d = MTLCreateSystemDefaultDevice().unwrap();
     eprintln!("{kind:?} on {}", d.name());
-    let pso = pipeline(&d, dir, &vs, &ps);
-    draw(&d, &pso, &root, false, false);
-    draw(&d, &pso, &root, true, false);
-    draw(&d, &pso, &root, false, true);
+    let run = |pso: Retained<Obj<dyn MTLRenderPipelineState>>| {
+        draw(&d, &pso, &root, false, false);
+        draw(&d, &pso, &root, true, false);
+        draw(&d, &pso, &root, false, true);
+    };
+    run(pipeline(
+        &d,
+        dir,
+        (&vs.reflection, &vs.metallib),
+        (&ps.reflection, &ps.metallib),
+    ));
+    if kind == BackendKind::InProcess {
+        eprintln!("repeating with optional passes disabled");
+        let base = dir.join("baseline");
+        std::fs::create_dir(&base).unwrap();
+        let tools =
+            spirv_metal::MetalToolchain::discover(spirv_metal::MetalTarget::macos(26, 0)).unwrap();
+        let v = native_dxil::translate_unoptimized(&v).unwrap();
+        let f = native_dxil::translate_unoptimized(&f).unwrap();
+        run(pipeline(
+            &d,
+            &base,
+            (&v.reflection, &tools.compile(&v.msl).unwrap()),
+            (&f.reflection, &tools.compile(&f.msl).unwrap()),
+        ));
+    }
 }
 
 #[test]

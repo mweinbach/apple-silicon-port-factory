@@ -41,6 +41,13 @@ impl Capture {
         fs::write(file, data).unwrap();
         key
     }
+    // Some project-owned fixtures are unsigned. Seal them when authoring a
+    // synthetic capture. The reader never edits captured bytes.
+    fn signed(&self, data: &[u8]) -> u128 {
+        let mut shader = data.to_vec();
+        sign_container(&mut shader).unwrap();
+        self.put(&shader)
+    }
     fn write(&self, frames: &[Vec<u8>]) {
         fs::write(self.0.join(RECORDS_FILE), frames.concat()).unwrap();
     }
@@ -53,6 +60,40 @@ impl Capture {
             cs_hash: self.put(&empty_compute()),
             pin_tg,
             immut_opt: false,
+        }
+    }
+    fn render(&self, with_icb: bool, depth_only: bool) -> PsoRecipe {
+        let mut blend = PortableBlendDesc::default();
+        blend.render_target[0].render_target_write_mask = 15;
+        let (vs_hash, ps_hash) = if depth_only {
+            (
+                self.signed(include_bytes!(
+                    "../../../dxil-metal/tests/fixtures/entry_v2.vs.dxil"
+                )),
+                None,
+            )
+        } else {
+            (
+                self.signed(include_bytes!("../../tests/fixtures/rov.vs.dxil")),
+                Some(self.signed(include_bytes!("../../tests/fixtures/rov_plain.ps.dxil"))),
+            )
+        };
+        PsoRecipe::Graphics {
+            rs_hash: self.put(&RootSignatureDesc::covering(&[]).to_rts0()),
+            vs_hash,
+            ps_hash,
+            blend,
+            sample_mask: u32::MAX,
+            input_layout: vec![],
+            strip_cut: 0,
+            topology_type: 3,
+            rtv_formats: if depth_only { vec![] } else { vec![28] },
+            dsv_format: 40,
+            sample_count: 1,
+            lazy_icb: true,
+            with_icb,
+            immut_opt: false,
+            pso_opt_v2: false,
         }
     }
 }
@@ -168,6 +209,30 @@ fn graphics_policy_normalizes_only_icb_and_includes_real_pixel_options() {
 }
 
 #[test]
+fn shared_stages_still_require_per_recipe_graphics_preflight() {
+    let c = Capture::new();
+    let valid = c.render(false, false);
+    let mut invalid = valid.clone();
+    let PsoRecipe::Graphics { dsv_format, .. } = &mut invalid else {
+        unreachable!()
+    };
+    *dsv_format = u32::MAX;
+    c.write(&[frame(&valid), frame(&invalid)]);
+    let r = c.report();
+    r.print();
+    assert_eq!(r.summary.distinct_groups, 1);
+    assert_eq!(r.summary.distinct_policy_keys, 2);
+    assert_eq!(r.summary.totals.translated, 1);
+    assert_eq!(r.summary.totals.invalid, 1);
+    assert_eq!(r.summary.first_blockers[0].phase, Phase::Preflight);
+    assert!(r
+        .recipes
+        .iter()
+        .flat_map(|v| &v.stages)
+        .all(|s| s.msl_hash.is_some()));
+}
+
+#[test]
 fn unknown_frames_are_addressable_and_do_not_hide_later_recipes() {
     let c = Capture::new();
     let opaque = [RECORD_VERSION, 254, 4, 5];
@@ -268,16 +333,6 @@ fn validates_every_blob_even_after_an_earlier_blocker() {
         .stages
         .iter()
         .all(|s| s.profile.is_some() && s.request_key.is_some()));
-    // This pair exports a float to an integer attachment. Preserve the shared
-    // renderer's group rejection even when the importers decline both stages.
-    let rejection = report.recipes[0].blocker.as_ref().unwrap();
-    assert_eq!(
-        (rejection.phase, rejection.category),
-        (Phase::Preflight, Category::Invalid)
-    );
-    assert_eq!(report.exit_code(false), 4);
-    assert_eq!(report.recipes[0].translation, Check::Failed);
-    assert_eq!(report.recipes[0].metallib, Check::NotRun);
     let file = blob_path(&c.0, ps_key);
     fs::write(&file, &vs).unwrap();
     let corrupt = c.report();
@@ -290,6 +345,38 @@ fn validates_every_blob_even_after_an_earlier_blocker() {
     fs::write(&elsewhere, &ps).unwrap();
     std::os::unix::fs::symlink(elsewhere, &file).unwrap();
     assert_eq!(c.report().exit_code(false), 4);
+}
+
+#[test]
+fn compiler_setup_failure_retains_translation_without_library_credit() {
+    // The renderer and shader pipeline cache configuration process-wide.
+    // Force discovery to fail deterministically without depending on Xcode.
+    if std::env::var_os("PORT_COVERAGE_SETUP_CHILD").is_none() {
+        let status = isolated_command(&std::env::current_exe().unwrap())
+            .env("PORT_COVERAGE_SETUP_CHILD", "1")
+            .env("PORT_SHADER_TARGET", "unknown")
+            .args([
+                "--exact",
+                "tests::compiler_setup_failure_retains_translation_without_library_credit",
+                "--test-threads=1",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let c = Capture::new();
+    c.write(&[frame(&c.compute(false))]);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Metallib);
+    assert_eq!(r.exit_code(false), 4);
+    assert!(r.inventory_complete && !r.coverage_complete && !r.setup_errors.is_empty());
+    assert_eq!(r.summary.compile_attempts, 0);
+    let row = &r.recipes[0];
+    assert_eq!(row.translation, Check::Passed);
+    assert_eq!(row.metallib, Check::NotRun);
+    assert_eq!(row.linked_pso, Check::NotRun);
+    assert_eq!(row.blocker.as_ref().unwrap().category, Category::Error);
+    assert!(row.stages[0].artifact_key.is_none());
 }
 
 #[test]
@@ -424,8 +511,6 @@ fn strict_native_device_link() {
     let c = Capture::new();
     let mut dxil =
         include_bytes!("../../../dxil-metal/tests/fixtures/static_samplers.cs.dxil").to_vec();
-    // The project-owned fixture is unsigned. Seal it while authoring the
-    // synthetic capture. The coverage reader never edits a captured blob.
     sign_container(&mut dxil).unwrap();
     let root = RootSignatureDesc::covering_dxil(&dxil).unwrap();
     let dxil_recipe = PsoRecipe::Compute {
@@ -438,6 +523,9 @@ fn strict_native_device_link() {
         frame(&dxil_recipe),
         frame(&c.compute(false)),
         frame(&c.compute(true)),
+        frame(&c.render(false, false)),
+        frame(&c.render(true, false)),
+        frame(&c.render(false, true)),
     ]);
     let r = inspect(Input::load(&c.0).unwrap(), Phase::Link);
     r.print();
@@ -448,13 +536,26 @@ fn strict_native_device_link() {
             r.summary.totals.linked_psos,
             r.summary.totals.dispatched
         ),
-        (3, 3, 0)
+        (6, 6, 0)
     );
-    assert_eq!(r.device_variants.len(), 3);
-    assert_eq!(r.summary.compile_attempts, 2);
-    assert!(r.recipes.iter().all(|row| row.device_keys.len() == 1));
+    assert_eq!(r.device_variants.len(), 7);
+    assert_eq!(r.summary.compile_attempts, 5);
+    assert_eq!(r.summary.distinct_policy_keys, 5);
+    let lazy = r
+        .recipes
+        .iter()
+        .find(|row| row.device_keys.len() == 2)
+        .unwrap();
+    let primary = r
+        .recipes
+        .iter()
+        .find(|row| Some(row.portable_recipe_key) == lazy.policy_key)
+        .unwrap();
+    assert_ne!(primary.portable_recipe_key, lazy.portable_recipe_key);
+    assert_eq!(primary.device_keys, lazy.device_keys[..1]);
+    assert_ne!(lazy.device_keys[0], lazy.device_keys[1]);
     let pipeline = ShaderPipeline::global().unwrap();
-    assert_eq!(pipeline.stats().compiles, 2);
+    assert_eq!(pipeline.stats().compiles, 5);
     assert_eq!(pipeline.stats().disk_hits, 0);
     assert!(!dxil_metal::converter_available());
     let rs = RootSignature::new_deferred(root);

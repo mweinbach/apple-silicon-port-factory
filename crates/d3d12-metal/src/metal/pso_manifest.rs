@@ -37,6 +37,7 @@ use dxil_metal::{CompileRequest, ShaderPipeline};
 
 use crate::mesh::{MeshDesc, MeshPipeline};
 use crate::metal::pipeline::{ComputePipeline, GraphicsDesc, GraphicsPipeline};
+use crate::rt::{link as ray_link, pipeline::StateObjectDesc, recipe::RayCapture};
 use crate::state::{BlendDesc, DepthStencilState, RasterState, RenderTargetBlendDesc};
 
 std::thread_local! {
@@ -492,6 +493,21 @@ impl PsoManifestWriter {
         self.own_keys.lock().unwrap().insert(key);
         self.appended_in_session.fetch_add(1, Ordering::AcqRel);
         Ok(true)
+    }
+
+    /// Record a resolved executable state, including all local roots and linked libraries.
+    pub fn record_raytracing(&self, desc: &StateObjectDesc) -> Result<bool, String> {
+        self.record_ray_capture(&RayCapture::new(desc)?)
+    }
+
+    pub(crate) fn record_ray_capture(&self, capture: &RayCapture) -> Result<bool, String> {
+        if self.seen.read().unwrap().contains(&capture.key) {
+            return Ok(false);
+        }
+        for (&hash, bytes) in &capture.blobs {
+            self.ensure_blob_with_hash(hash, bytes)?;
+        }
+        self.append_encoded_record(capture.key, &capture.payload)
     }
 
     pub fn record_compute(
@@ -1003,11 +1019,20 @@ impl PsoManifest {
     }
 
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, String> {
-        let dir = dir.into();
+        Self::load_records(dir.into(), false)
+    }
+
+    fn load_records(dir: PathBuf, strict: bool) -> Result<Self, String> {
         let path = dir.join(RECORDS_FILE);
         let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (entries, clean) = parse_records(&b);
         if !clean {
+            if strict {
+                return Err(format!(
+                    "{}: invalid or incomplete recipe after {} record(s)",
+                    path.display(), entries.len()
+                ));
+            }
             log::warn!(
                 target: "d3d",
                 "pso manifest {}: ignoring torn tail after {} record(s)",
@@ -1090,9 +1115,18 @@ fn unseen_pso_dirs_with_digests(
 ) -> Vec<(PathBuf, u128)> {
     let mut unseen = Vec::new();
     for dir in candidate_dirs {
-        match manifest_dir_digest(dir) {
-            Ok(d) if d != 0 && !cache.is_manifest_prewarmed(d) => unseen.push((dir.clone(), d)),
-            _ => {}
+        let Ok(m) = dxil_metal::pso_manifest::PortablePsoManifest::load(dir) else { continue };
+        let d = m.content_digest();
+        // A logical digest alone cannot certify the current ray producer or
+        // its specialized link. Only recheck ray entries on the warm fast path.
+        let ray_links_covered = || m.entries.iter().all(|entry| match &entry.recipe {
+            PsoRecipe::Raytracing { state } => {
+                ray_link::warm_link_covered(cache, state, entry.key, |h| m.read_blob(h))
+            }
+            _ => true,
+        });
+        if d != 0 && (!cache.is_manifest_prewarmed(d) || !ray_links_covered()) {
+            unseen.push((dir.clone(), d));
         }
     }
     unseen
@@ -1127,6 +1161,10 @@ fn expected_keys_for_recipe(
     load_rs: &impl Fn(&PsoManifest, u128) -> Result<Arc<RootSignature>, String>,
 ) -> Result<Vec<ExpectedCacheKey>, String> {
     match &entry.recipe {
+        PsoRecipe::Raytracing { state } => {
+            let key = ray_link::expected_key(state, entry.key, |h| m.read_blob(h))?;
+            Ok(vec![ExpectedCacheKey::Compute(key)])
+        }
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             let rs = load_rs(m, *rs_hash)?;
             let dxil = m.read_blob(*cs_hash)?;
@@ -1321,6 +1359,7 @@ fn inspect_manifest_coverage(
     jobs: usize,
 ) -> Result<SelectiveRepairPlan, String> {
     let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
+    check_ray_policy(&manifests)?;
     let total_items = items.len();
     if items.is_empty() || cache.indexed_key_count() == 0 {
         return Ok(SelectiveRepairPlan {
@@ -1401,8 +1440,8 @@ fn mark_manifests_prewarmed(cache: &PipelineCache, manifests: &[PsoManifest]) {
 /// - On a cold device (`cache.is_cold_device()`), returns `true` whenever `manifest_dirs` is
 ///   non-empty.
 /// - On an already populated device:
-///   - If every manifest's digest is already in `prewarmed_manifests.txt`, returns `false` in
-///     <1 ms with zero shader reads or Metal calls.
+///   - Known manifest digests can skip ordinary recipes. Ray links still check their exact
+///     shader dependencies and archive index, probing an unindexed archive without compilation.
 ///   - Otherwise inspects recipe coverage via pure-Rust key derivation against `cache`'s
 ///     verified archive indexes:
 ///     - If 0 recipes are missing, marks those manifest digests prewarmed and returns `false`.
@@ -1456,8 +1495,8 @@ pub fn warm_launch_prewarm_needed_in_cache(
 }
 
 /// Returns `Some(device_identity)` if manifests exist and prewarming or selective coverage repair
-/// should run for `(only_if_cold)`. Fast (<1 ms) for fully warm titles whose manifest digests are
-/// already recorded in `prewarmed_manifests.txt`, while inspecting unseen or changed writable and
+/// should run for `(only_if_cold)`. Uses recorded manifest digests and exact ray coverage for
+/// fully warm titles, while inspecting unseen or changed writable and
 /// bundled manifests on already populated devices so missing recipes are selectively repaired
 /// before gameplay without popping up a progress window when 0 recipes are missing.
 pub fn prewarm_needed(only_if_cold: bool) -> Option<String> {
@@ -1547,6 +1586,7 @@ fn replay_one_recipe(
     load_rs: &impl Fn(&PsoManifest, u128) -> Result<Arc<RootSignature>, String>,
 ) -> Result<(), String> {
     match &entry.recipe {
+        PsoRecipe::Raytracing { state } => ray_link::replay(cache, state, entry.key, |h| m.read_blob(h)),
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             load_rs(m, *rs_hash)
                 .and_then(|rs| m.read_blob(*cs_hash).map(|b| (rs, b)))
@@ -1764,11 +1804,24 @@ fn load_and_dedup_manifests_strict(
     }
     let mut manifests = Vec::with_capacity(manifest_dirs.len());
     for dir in manifest_dirs {
-        let m = PsoManifest::load(dir)
+        let m = PsoManifest::load_records(dir.clone(), true)
             .map_err(|e| format!("pso verify: failed to load manifest {}: {e}", dir.display()))?;
         manifests.push(m);
     }
     Ok(dedup_loaded_manifests(manifests))
+}
+
+// Opening a general shader pipeline can load the converter or start a worker.
+// Reject an unsupported ray link before doing either, including on warm hits.
+fn check_ray_policy(manifests: &[PsoManifest]) -> Result<(), String> {
+    if let Err(e) = dxil_metal::ray::require_reference() {
+        if manifests.iter().flat_map(|m| &m.entries)
+            .any(|entry| matches!(entry.recipe, PsoRecipe::Raytracing { .. }))
+        {
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn dedup_loaded_manifests(
@@ -1809,6 +1862,7 @@ fn execute_prewarm_plan(
     jobs: usize,
     on_progress: impl Fn(PrewarmProgress) + Send + Sync,
 ) -> Result<PrewarmReport, String> {
+    check_ray_policy(&plan.manifests)?;
     let t0 = Instant::now();
     let mut report = PrewarmReport {
         device_identity: cache.device_identity_str().to_string(),
@@ -2045,7 +2099,7 @@ pub fn verify_cache_hits_in_dir(
 
 /// Validates that every PSO recipe in `manifest_dirs` hits `MTL4Archive` + persisted Tier-1
 /// `.aw2s` cache AND every standalone Tier-1 shader entry in `shader_manifest_dirs` (such as
-/// ray-tracing export visible functions not represented in `PsoRecipe`) hits persisted `.aw2s`
+/// individually captured exports) hits persisted `.aw2s`
 /// cache on disk, with zero `MTL4Compiler` and zero Metal Shader Converter compiles.
 pub fn verify_cache_hits_in_dir_with_shaders(
     pso_cache_dir: &Path,
@@ -2074,6 +2128,7 @@ pub fn verify_cache_hits_in_dir_with_shaders(
         load_and_dedup_manifests_strict(manifest_dirs)?
     };
     report.pso_total = items.len();
+    check_ray_policy(&manifests)?;
 
     let mut shader_manifests = Vec::with_capacity(shader_manifest_dirs.len());
     for d in shader_manifest_dirs {
@@ -2388,6 +2443,11 @@ fn prewarm_for_current_device_dirs_with_progress(
         return Ok(report);
     }
     let (pso_dirs, run_shader_dirs) = (all_pso_dirs, shader_dirs);
+    if dxil_metal::ray::require_reference().is_err() {
+        // Cold prewarm normally opens the compiler for standalone shaders
+        // before it loads the PSO manifests.
+        check_ray_policy(&load_and_dedup_manifests(&pso_dirs).0)?;
+    }
 
     log::info!(
         target: "d3d",
@@ -2573,6 +2633,10 @@ pub fn hydrate_warm_cache_background() {
             let t0 = Instant::now();
             let (manifests, items) = load_and_dedup_manifests(&pso_dirs);
             if items.is_empty() {
+                return;
+            }
+            if let Err(e) = check_ray_policy(&manifests) {
+                log::warn!(target: "d3d", "pso hydration: {e}");
                 return;
             }
             let Ok(shader_pipe) = ShaderPipeline::global() else {

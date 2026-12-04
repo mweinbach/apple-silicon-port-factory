@@ -597,9 +597,10 @@ pub(super) fn import(
     let &[function] = reader.definitions.as_slice() else {
         return Err(unsupported("multiple function bodies"));
     };
-    metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
+    let flags = metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let ir = reader.read_void(module, function)?;
+    super::arrays::check_profile(&ir, profile, c, flags)?;
     super::wave::check_module(&ir, c, module)?;
     super::ray_query::check_profile(&ir, profile, c)?;
     if profile.minor < 8 {

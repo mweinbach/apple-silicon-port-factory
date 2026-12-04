@@ -20,11 +20,25 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
         metadata: buffer_metadata(64, 3, true),
     };
     srv.check_descriptor(&d).unwrap();
+    d.metadata = buffer_metadata_mapped(64, R8Uint);
+    assert_eq!(
+        d.metadata,
+        buffer_metadata(64, 0, true) | ((R8Uint as u64) << 48)
+    );
+    assert_eq!((d.metadata >> SW_FORMAT_OFFSET) & SW_FORMAT_MASK, 0);
+    srv.check_descriptor(&d).unwrap();
+    assert!(uav.check_descriptor(&d).is_err());
+    d.metadata |= 1 << 54;
+    assert!(srv.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_mapped(64, R8Sint);
+    assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata(64, 0, false);
     assert!(srv.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_sw(36, R32G32B32Uint, DEFAULT_SWIZZLE);
     assert!(srv.check_descriptor(&d).is_err());
     d.texture_view_id = 0;
+    assert!(uav.check_descriptor(&d).is_err()); // RGB32 is read-only.
+    d.metadata = buffer_metadata_sw(36, R32Uint, DEFAULT_SWIZZLE);
     uav.check_descriptor(&d).unwrap();
     d.metadata = buffer_metadata_sw(36, R32G32B32Uint, 0);
     srv.check_descriptor(&d).unwrap(); // All R is a real swizzle.
@@ -48,12 +62,14 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
 }
 
 #[test]
-fn tags_match_every_software_view() {
+fn tags_match_the_buffer_formats() {
     let mut tags = vec![];
     for dxgi in 0..=255 {
         if let Some((f, bytes)) = SwTypedFormat::from_dxgi(dxgi) {
             assert_eq!(bytes, f.bpe());
-            tags.push(f as u8);
+            if !matches!(f, A8Unorm | R8G8B8A8UnormSrgb | B8G8R8A8UnormSrgb) {
+                tags.push(f as u8);
+            }
         }
     }
     tags.sort();
@@ -148,7 +164,7 @@ fn reject_inconsistent_signedness_and_view_mapping() {
         0x2000,
         buffer_metadata_sw(32, R8G8B8A8UnormSrgb, DEFAULT_SWIZZLE),
     );
-    check_descriptor(Class::Srv, 9, &d).unwrap();
+    assert!(check_descriptor(Class::Srv, 9, &d).is_err());
     assert!(check_descriptor(Class::Uav, 9, &d).is_err());
     d.metadata = buffer_metadata_sw(32, R16Snorm, DEFAULT_SWIZZLE);
     check_descriptor(Class::Uav, 13, &d).unwrap();

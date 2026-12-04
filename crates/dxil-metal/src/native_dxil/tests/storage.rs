@@ -21,7 +21,7 @@ fn original_storage_through_production_translation() {
     let opts = CompileOptions::default();
     let req = CompileRequest::new(STORAGE, Some(&rs), &opts);
     let t = crate::translate_native(&req).unwrap();
-    assert_eq!(t.source_entry, "Storage");
+    assert_eq!(translate(&req).unwrap().source_entry, "Storage");
     assert!(t.msl.contains("threadgroup uint pf_mem"));
     assert!(t.msl.contains("0x80000000u")); // The original negative zero in LLVM DATA.
     assert_eq!(
@@ -179,7 +179,7 @@ fn a_block_selector_cannot_lower_group_sync() {
         .iter()
         .position(|b| b.exit.targets().len() == 2)
         .unwrap();
-    let ir::Exit::Branch { yes, no, .. } = ir.blocks[branch].exit else {
+    let ir::Exit::Branch { cond, yes, no } = ir.blocks[branch].exit else {
         panic!()
     };
     let lane = ir.blocks[0]
@@ -191,8 +191,29 @@ fn a_block_selector_cannot_lower_group_sync() {
         .unwrap();
     ir.blocks[branch].exit = ir::Exit::Switch {
         selector: lane,
-        default: no,
-        cases: vec![(0, yes)],
+        default: yes,
+        cases: vec![(0, no)],
+    };
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let mut text = String::new();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return;").unwrap(),
+        emit::ControlFlow::Structured
+    );
+    assert!(text.contains("switch (") && text.contains("threadgroup_barrier("));
+
+    // The default arm now branches into the middle of the other arm for
+    // some lanes. Both arms still reach the group sync at the join. The
+    // source converges, but the selector fallback cannot guarantee that.
+    let crossing = ir.blocks.len();
+    ir.blocks.push(ir::Block {
+        code: vec![],
+        exit: ir::Exit::Branch { cond, yes, no },
+    });
+    ir.blocks[branch].exit = ir::Exit::Switch {
+        selector: lane,
+        default: crossing,
+        cases: vec![(0, no)],
     };
     let plan = verify::check(&ir, Some(&rs)).unwrap();
     assert!(

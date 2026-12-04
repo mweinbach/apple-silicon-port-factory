@@ -36,6 +36,7 @@ pub use dxil_hk::{
     DxilHkDetail, DxilSrvRangeHk, HandleKindProfile,
 };
 pub use graphics::{
+    preflight_native_geometry, GeometryRequests, NativeGeometry,
     depth_stencil_state, infer_vertex_input_format, preflight_native_fragment, preflight_native_graphics,
     vertex_buffer_index, GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeFragment, NativeGraphicsError,
     TessellationEmulation, MAX_VERTEX_SLOTS,
@@ -60,6 +61,7 @@ pub(crate) use slot_plan::{
     StageSlotPlans, TableRunSnap, MAX_STAGE_TRACKED_PARAMS,
 };
 pub use reflection::{
+    declarations_cover_native_bindings,
     metallib_res_desc_heap_unused, metallib_uses_rov_uniform, msc_resource_usages,
     msc_stage_may_read_cbv_from_reflection,
     msc_used_resources, shader_uses_uav, shader_writes_buf_uav, shader_writes_uav,

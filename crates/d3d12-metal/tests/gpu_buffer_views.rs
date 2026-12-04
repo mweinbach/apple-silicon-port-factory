@@ -367,7 +367,10 @@ fn dispatch_dxil_view(q: &Queue, pso: &Arc<ComputePipeline>, first: u32, count: 
         let [va, id, meta] = entry_words(entry);
         assert_eq!(va, start, "first byte for slot {i}");
         assert_eq!(id != 0, format == SwTypedFormat::Native, "texture ID for slot {i}");
-        let expected_meta = if format == SwTypedFormat::Native {
+        let expected_meta = if format == SwTypedFormat::Native && mapping != DEFAULT_MAPPING {
+            let storage = [SwTypedFormat::R8Uint, SwTypedFormat::B8G8R8X8Unorm][i];
+            dxil_metal::runtime::buffer_metadata_mapped(size.into(), storage)
+        } else if format == SwTypedFormat::Native {
             buffer_metadata(size.into(), 0, true)
         } else {
             buffer_metadata_sw(size.into(), format, mapping & 0xfff)

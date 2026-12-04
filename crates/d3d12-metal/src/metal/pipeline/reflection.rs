@@ -21,6 +21,33 @@ const MAX_BOUNDED_ARRAY: u32 = 128;
 pub const READS_TEX: u8 = 1;
 pub const READS_BUF: u8 = 2;
 
+/// Vertex reflection appends the numeric semantic index. An omitted suffix
+/// means zero. A different name with the same prefix must never bind this slot.
+pub(super) fn semantic_matches(reflected: &str, name: &str, index: u32) -> bool {
+    let Some((base, suffix)) = reflected.split_at_checked(name.len()) else { return false };
+    base.eq_ignore_ascii_case(name)
+        && if suffix.is_empty() {
+            index == 0
+        } else {
+            suffix.bytes().all(|b| b.is_ascii_digit()) && suffix.parse::<u32>() == Ok(index)
+        }
+}
+
+/// Infer the four-component DXGI format for a missing IA element. Preserve the
+/// reference float default if the original signature cannot identify its type.
+pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
+    use dxil_metal::signature::{read_signature, SignatureKind};
+    let input = Container::parse(vs_dxil).and_then(|c| read_signature(&c, SignatureKind::Input));
+    let param = input.ok().and_then(|params| {
+        params.into_iter().find(|p| semantic_matches(reflected_name, p.semantic_name, p.semantic_index))
+    });
+    match param.map(|p| p.component_type) {
+        Some(1) => 3, // DXGI_FORMAT_R32G32B32A32_UINT
+        Some(2) => 4, // DXGI_FORMAT_R32G32B32A32_SINT
+        _ => 2,       // DXGI_FORMAT_R32G32B32A32_FLOAT
+    }
+}
+
 /// Fast Horspool substring search for a fixed non-empty needle (avoids byte-by-byte
 /// `slice::windows(24)` scanning over tens/hundreds of KiB `.metallib` blobs).
 #[inline]
@@ -338,6 +365,54 @@ pub fn msc_resource_usages(sh: &CompiledShader) -> Option<u32> {
     rest[..digits_len].parse::<u32>().ok()
 }
 
+/// A cached access may be more specific than the original declaration, but
+/// cannot disappear from the hazard set. Keep unused declarations. Do not
+/// treat a missing typed report (older payloads) as a report of zero accesses.
+/// This checks coverage for tracking. View compatibility is checked separately.
+pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &CompiledShader) -> bool {
+    use dxil_metal::{
+        native::NativeBindings, native_dxbc::Resource as Dxbc, native_dxil::ResourceKind as Dxil,
+        ShaderProducer,
+    };
+    if resources.is_empty() && !sh.reflection.resources.is_empty() {
+        return false;
+    }
+    let covers = |r: &PsvResource, class, space, register| {
+        let file = match r.res_type {
+            1 => DescriptorRangeType::Sampler,
+            2 => DescriptorRangeType::Cbv,
+            3..=5 => DescriptorRangeType::Srv,
+            6..=9 => DescriptorRangeType::Uav,
+            _ => return false,
+        };
+        file == class && r.space == space && (r.lower_bound..=r.upper_bound).contains(&register)
+    };
+    // Compare the PSV ResourceKind as well as the register file. A buffer and a
+    // texture can both occupy t0 but require different hazard classes. A new or
+    // unknown kind widens tracking until its correspondence is established.
+    match (&sh.native_bindings, sh.producer) {
+        (None, _) => true,
+        (Some(NativeBindings::Dxbc(bindings)), ShaderProducer::NativeDxbc) => bindings.iter().all(|b| {
+            resources.iter().any(|r| covers(r, b.class, 0, b.register) && matches!(
+                (r.kind, b.resource),
+                (2, Dxbc::Texture2D(_)) | (7, Dxbc::Texture2DArray(_))
+                    | (10, Dxbc::TypedBuffer(_)) | (11, Dxbc::RawBuffer)
+                    | (12, Dxbc::StructuredBuffer { .. })
+                    | (13, Dxbc::ConstantBuffer { .. }) | (14, Dxbc::Sampler)
+            ))
+        }),
+        (Some(NativeBindings::Dxil(bindings)), ShaderProducer::NativeDxil) => bindings.iter().all(|b| {
+            resources.iter().any(|r| covers(r, b.class, b.space, b.register) && matches!(
+                (r.kind, b.kind),
+                (2, Dxil::Texture2d { .. }) | (10, Dxil::TypedBuffer { .. }) | (11, Dxil::Raw)
+                    | (12, Dxil::Structured { .. }) | (13, Dxil::ConstantBuffer { .. })
+                    | (14, Dxil::Sampler) | (16, Dxil::AccelerationStructure)
+            ))
+        }),
+        _ => false,
+    }
+}
+
 /// Source declarations survive cache-only playback and do not depend on
 /// MSC reflection. Unknown input must never turn into a known empty set.
 pub(super) struct StageDeclarations {
@@ -348,7 +423,7 @@ pub(super) struct StageDeclarations {
 }
 
 impl StageDeclarations {
-    fn parse(bytes: &[u8]) -> Self {
+    fn parse(bytes: &[u8], shader: Option<&CompiledShader>) -> Self {
         let Ok(c) = Container::parse(bytes) else {
             return Self {
                 heap_indexed_or_unknown: true,
@@ -369,7 +444,9 @@ impl StageDeclarations {
             _ => 0,
         };
         let legacy = c.is_sm4_bytecode();
-        let bindings = c.declared_resources();
+        let bindings = c.declared_resources().filter(|r| {
+            shader.is_none_or(|sh| !sh.producer.is_native() || declarations_cover_native_bindings(r, sh))
+        });
         Self {
             heap_indexed_or_unknown: c.part(*b"SFI0").is_some_and(|flags| flags.len() < 8)
                 || c.feature_flags() & RESOURCE_HEAP_INDEXING != 0
@@ -1022,8 +1099,15 @@ pub(crate) struct ShaderStageSummary {
 }
 
 impl ShaderStageSummary {
+    /// Linked graphics can use the original DXBC slot plan only if the stored
+    /// access report was checked against a complete set of declarations.
+    pub(super) fn tracked_native_dxbc(&self, sh: &CompiledShader) -> bool {
+        self.native && self.source.legacy && sh.native_bindings.is_some()
+            && self.source.register_bindings().is_some()
+    }
+
     pub(crate) fn new(bytecode: &[u8], sh: &CompiledShader, rs: &RootSignature) -> Self {
-        let source = StageDeclarations::parse(bytecode);
+        let source = StageDeclarations::parse(bytecode, Some(sh));
         let native = sh.producer.is_native();
         let ru_opt = msc_resource_usages(sh);
         let used_resources = if native { None } else { msc_used_resources(&sh.reflection.json) };
@@ -1402,7 +1486,7 @@ impl ComputeAccess {
         enable_used_resources: bool,
         ignore_heap_flag: bool,
     ) -> Self {
-        let source = StageDeclarations::parse(dxil);
+        let source = StageDeclarations::parse(dxil, None);
         let heap_indexed = source.heap_indexed_or_unknown;
         let used_opt = if enable_used_resources && !(heap_indexed && !ignore_heap_flag) {
             msc_used_resources(msc_json)
@@ -1422,7 +1506,7 @@ impl ComputeAccess {
     }
 
     pub fn from_dxil(dxil: &[u8], rs: &RootSignature) -> Self {
-        compute_access_from_parts(&StageDeclarations::parse(dxil), rs)
+        compute_access_from_parts(&StageDeclarations::parse(dxil, None), rs)
     }
 }
 
@@ -1536,7 +1620,7 @@ pub fn stage_may_read_cbv_buffer_with(
     if msc_cbv == Some(false) {
         return false;
     }
-    let source = StageDeclarations::parse(bytecode);
+    let source = StageDeclarations::parse(bytecode, Some(sh));
     let Some(bindings) = source.register_bindings() else {
         return msc_cbv.unwrap_or(true);
     };
@@ -1555,7 +1639,7 @@ pub fn vs_may_read_cbv_buffer(sh: &CompiledShader, bytecode: &[u8], rs: &RootSig
 /// Whether a shader stage may write through UAVs (unparsable bytecode and
 /// heap indexing count as writing).
 pub fn stage_writes_uav(bytecode: &[u8]) -> bool {
-    StageDeclarations::parse(bytecode).writes_uav()
+    StageDeclarations::parse(bytecode, None).writes_uav()
 }
 
 /// Like [`stage_writes_uav`], consulting MSC's `"ResourceUsages"` reflection bitmask
@@ -1567,7 +1651,7 @@ pub fn shader_writes_uav(sh: &CompiledShader, bytecode: &[u8], opt_v2: bool) -> 
             return (ru & (4 | 16)) != 0;
         }
     }
-    stage_writes_uav(bytecode)
+    StageDeclarations::parse(bytecode, Some(sh)).writes_uav()
 }
 
 /// Whether a shader stage may write to a **buffer** UAV (`BufferWrite = 4` in MSC
@@ -1576,13 +1660,13 @@ pub fn shader_writes_buf_uav(sh: &CompiledShader, bytecode: &[u8]) -> bool {
     if let Some(ru) = msc_resource_usages(sh) {
         return (ru & 4) != 0;
     }
-    stage_writes_uav(bytecode)
+    StageDeclarations::parse(bytecode, Some(sh)).writes_uav()
 }
 
 /// Whether a shader stage may read or write any UAV (`u*` root descriptor, UAV table
 /// range, or UAV heap index).
 pub fn shader_uses_uav(sh: &CompiledShader, bytecode: &[u8], rs: &RootSignature) -> bool {
-    let source = StageDeclarations::parse(bytecode);
+    let source = StageDeclarations::parse(bytecode, Some(sh));
     if source.register_bindings().is_some() {
         return source.writes_uav();
     }
@@ -1614,7 +1698,7 @@ pub fn stage_reads_resources(sh: &CompiledShader, bytecode: &[u8]) -> u8 {
 /// stages that never access textures omit `READS_TEX`.
 pub fn stage_reads_resources_with(sh: &CompiledShader, bytecode: &[u8], opt_v2: bool) -> u8 {
     let ru = if opt_v2 { msc_resource_usages(sh) } else { None };
-    StageDeclarations::parse(bytecode).reads_resources(sh, ru)
+    StageDeclarations::parse(bytecode, Some(sh)).reads_resources(sh, ru)
 }
 
 /// Like [`stage_reads_resources_with`], excluding CBV-only and inline-constant /

@@ -62,8 +62,22 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s, "kernel void {entry}(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
-        crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::compute_parameters(ir), wave::parameters(ir)).unwrap();
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    let mut args = super::arrays::parameters(plan);
+    args.push(format!(
+        "constant uint* root [[buffer({})]]",
+        crate::runtime::ARGUMENT_BUFFER_BIND_POINT
+    ));
+    writeln!(
+        s,
+        "kernel void pf_compute_impl({}, uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+        args.join(", "),
+        wave::compute_parameters(ir),
+        wave::parameters(ir)
+    )
+    .unwrap();
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
@@ -151,18 +165,7 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     })
 }
 
-pub(super) fn table(r: &ResourceAccess, ty: &str) -> Result<String> {
-    let (offset, index) = match r.binding {
-        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
-            (offset, index)
-        }
-        _ => return Err(invalid("expected descriptor table")),
-    };
-    Ok(format!(
-        "reinterpret_cast<constant PFTable<{ty}>*>(root + {})->slots[{index}u]",
-        offset / 4
-    ))
-}
+pub(super) use super::arrays::table;
 
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
     match r.binding {
@@ -269,6 +272,12 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx {
+            opcode: op @ (4 | 5 | 97..=100 | 108),
+            ..
+        } if ir.geometry.is_some() => {
+            return super::geometry::instruction(s, ir, i, op);
+        }
         Op::Dx { opcode: op @ 168..=173, .. } => {
             return ir.mesh.as_ref().ok_or_else(|| invalid("missing mesh stage"))?
                 .instruction(s, ir, i, op);
