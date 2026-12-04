@@ -1,9 +1,15 @@
 //! Graphics and geometry-emulated pipelines, depth-stencil state cache, and
 //! input-layout vertex format helpers.
 
+mod geometry;
 mod native;
 mod prepare;
+mod tessellation;
 
+pub use tessellation::{preflight_native_tessellation, NativeTessellation, TessellationRequests};
+
+pub use geometry::GeometryRequests;
+pub use native::geometry::{preflight_native_geometry, NativeGeometry};
 pub use native::{preflight_native_fragment, preflight_native_graphics, NativeFragment, NativeGraphicsError};
 use prepare::PreparedGraphics;
 pub(crate) use prepare::pixel_options;
@@ -288,6 +294,7 @@ pub struct GraphicsDesc<'a> {
 /// Metal 4 object+mesh geometry shader emulation metadata attached to a [`GraphicsPipeline`]
 /// built via [`GraphicsPipeline::new_with_geometry`].
 pub struct GeometryEmulation {
+    pub(crate) native_fetch: Option<Box<dxil_metal::native_dxil::geometry::VertexFetch>>,
     pub gs: Arc<CompiledShader>,
     pub stage_in: Option<Arc<CompiledShader>>,
     pub vertex_output_size_in_bytes: u32,
@@ -299,6 +306,8 @@ pub struct GeometryEmulation {
 /// built via [`GraphicsPipeline::new_with_tessellation`] (VS+HS in object stage,
 /// tessellator+DS+(optional GS or passthrough) in mesh stage, optional PS in fragment stage).
 pub struct TessellationEmulation {
+    /// Native object input table. Reference pipelines synthesize stage-in instead.
+    pub native_fetch: Option<Box<dxil_metal::native_dxil::geometry::VertexFetch>>,
     pub hs: Arc<CompiledShader>,
     pub ds: Arc<CompiledShader>,
     pub gs: Option<Arc<CompiledShader>>,
@@ -439,34 +448,11 @@ pub fn depth_stencil_state(s: &DepthStencilState) -> Result<Retained<MtlDepthSte
     Ok(m.entry(*s).or_insert(st).clone())
 }
 
-fn semantic_matches(reflected: &str, name: &str, index: u32) -> bool {
-    // The converter reports e.g. "TEXCOORD3" (index appended).
-    let n = name.len();
-    reflected.get(..n).is_some_and(|s| s.eq_ignore_ascii_case(name))
-        && reflected[n..].parse::<u32>().unwrap_or(0) == index
-        && (reflected.len() > n || index == 0)
-}
+pub use super::reflection::infer_vertex_input_format;
+use super::reflection::semantic_matches;
 
-/// Infers a 4-component DXGI format (`R32G32B32A32_FLOAT` = 2, `_UINT` = 3, `_SINT` = 4)
-/// for a vertex shader input from the DXBC `ISG1` / `ISGN` input signature chunk when the
-/// PSO's `input_layout` omits that attribute.
-pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
-    use dxil_metal::signature::{read_signature, SignatureKind};
-
-    let inputs = dxil_metal::dxbc::Container::parse(vs_dxil)
-        .and_then(|c| read_signature(&c, SignatureKind::Input));
-    let component = inputs.as_deref().unwrap_or_default().iter()
-        .find(|p| semantic_matches(reflected_name, p.semantic_name, p.semantic_index))
-        .map(|p| p.component_type);
-    match component {
-        Some(1) => 3, // DXGI_FORMAT_R32G32B32A32_UINT
-        Some(2) => 4, // DXGI_FORMAT_R32G32B32A32_SINT
-        _ => 2,       // DXGI_FORMAT_R32G32B32A32_FLOAT
-    }
-}
-
-/// Facts used for residency and hazard tracking. Native stages do not have MSC resource
-/// proofs. Keep all access classes possible and bypass the reference DXBC conversion path.
+/// Facts used for residency and hazard tracking. Linked native DXBC uses
+/// original declarations when they cover both installed stages.
 struct GraphicsAccess {
     pre_raster_reads: u8,
     vs_reads_cbv_or_ia: bool,
@@ -496,7 +482,11 @@ impl GraphicsAccess {
         vertex_slots: u32,
         pso_opt_v2: bool,
     ) -> Self {
-        if vs.producer.is_native() {
+        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
+        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
+        let tracked_dxbc = vs_sum.tracked_native_dxbc(vs)
+            && (ps.is_none() || ps_sum.as_ref().is_some_and(|(p, _, s)| s.tracked_native_dxbc(p)));
+        if vs.producer.is_native() && !tracked_dxbc {
             let both = READS_BUF | READS_TEX;
             let fragment = if ps.is_some() { both } else { 0 };
             if ps.is_some() {
@@ -522,8 +512,6 @@ impl GraphicsAccess {
                 ps_hk_profile: ps.map(|_| HandleKindProfile::OPAQUE),
             };
         }
-        let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
-        let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
         let msc_usage = msc_stage_usage();
         let sm66_gfx = sm66_gfx_stage_exact();
         let base_use_msc = pso_opt_v2 || msc_usage;
@@ -578,7 +566,7 @@ impl GraphicsAccess {
                     || !sm66_writes_uav
                     || ps_read_classes != both_classes
                     || !uses_uav));
-        if msc_usage
+        if !vs.producer.is_native() && msc_usage
             && !pso_opt_v2
             && (pre_raster_reads != both_classes || !writes_uav)
         {
@@ -618,25 +606,6 @@ impl GraphicsAccess {
             ps_hk_profile,
         }
     }
-}
-
-/// Geometry and tessellation use MSC-generated helper functions. Mesh uses a separate
-/// payload ABI. Keep those groups on the reference ABI until each has its own linker.
-pub(crate) fn compile_msc_link_stage(
-    stage: ShaderStage,
-    bytes: &[u8],
-    rs: &RootSignature,
-    opts: &CompileOptions,
-) -> Result<Arc<CompiledShader>, String> {
-    let pipeline = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-    if pipeline.policy() == dxil_metal::CompilerPolicy::Native {
-        return Err(format!("native mesh/geometry/tessellation link unsupported for {stage:?}"));
-    }
-    // The compiler routes ungrouped non-compute requests to MSC in mixed mode.
-    let shader = pipeline.compile_stage(stage, bytes, Some(rs), opts)
-        .map_err(|e| format!("{stage:?} shader: {e}"))?;
-    require_msc_link_stage(&shader, stage)?;
-    Ok(shader)
 }
 
 fn require_msc_link_stage(shader: &CompiledShader, expected: ShaderStage) -> Result<(), String> {
@@ -695,10 +664,7 @@ impl GraphicsPipeline {
         )
     }
 
-    /// Build a graphics pipeline that includes a D3D11/D3D12 Geometry Shader (`gs`) using
-    /// Apple Metal Shader Converter geometry emulation on a Metal 4 mesh render pipeline:
-    /// VS (`<name>.dxil_irconverter_object_shader`) + linked stage-in function in the object
-    /// stage, GS in the mesh stage, and optional PS in the fragment stage.
+    /// Link the original VS, GS and optional PS into a Metal 4 object/mesh pipeline.
     pub fn new_with_geometry(
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -767,83 +733,14 @@ impl GraphicsPipeline {
     ) -> Result<u128, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(crate::topology::input_topology(d.topology_type));
-        let vs = compile_msc_link_stage(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
-        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
-        else {
-            return Err(format!(
-                "geometry PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
-        );
-        for inp in inputs {
-            if layout
-                .iter()
-                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-            }
-        }
-        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            match sp.stage_in(&vs, &[], &vs_opts) {
-                Ok(si) => Some(si),
-                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
-                Err(_) => None,
-            }
-        };
-        validate_stage_in(stage_in.as_deref())?;
-        let mut gs_opts = CompileOptions::default();
-        gs_opts.geometry_tessellation_emulation = true;
-        let gs = compile_msc_link_stage(ShaderStage::Geometry, gs_dxil, rs, &gs_opts)?;
-        if !matches!(gs.reflection.info, StageInfo::Geometry { .. }) {
-            return Err(format!(
-                "geometry PSO: geometry shader without geometry reflection: {:?}",
-                gs.reflection.info
-            ));
-        }
-        let ps_opts = pixel_options(&blend, &d.rtv_formats, d.sample_count, d.sample_mask);
-        let ps = match d.ps {
-            Some(b) => Some(compile_msc_link_stage(ShaderStage::Fragment, b, rs, &ps_opts)?),
-            None => None,
-        };
-        Ok(Self::geometry_pso_cache_key(
-            vs.key,
-            gs.key,
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        ))
+        let recipe = crate::metal::pso_manifest::geometry_recipe_key(rs, d, gs_dxil, immut_opt, pso_opt_v2);
+        Ok(geometry::Stages::load(rs, d, gs_dxil, &blend, recipe, true)?
+            .key(d, blend, immut_opt, pso_opt_v2))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_geometry_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_geometry_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -861,129 +758,19 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(crate::topology::input_topology(d.topology_type));
-        let vs = compile_msc_link_stage(ShaderStage::Vertex, d.vs, &rs, &vs_opts)?;
-        let StageInfo::Vertex { needs_draw_params, vertex_output_size_in_bytes, inputs, .. } =
-            &vs.reflection.info
-        else {
-            return Err(format!(
-                "geometry PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
-        );
-        let mut vertex_slots = 0u32;
-        for inp in inputs {
-            if let Some(e) = layout
-                .iter()
-                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                if e.input_slot < MAX_VERTEX_SLOTS {
-                    vertex_slots |= 1 << e.input_slot;
-                }
-            } else {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-                vertex_slots |= 1 << (MAX_VERTEX_SLOTS - 1);
-            }
-        }
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            // Even for input-less VS, synthesize stage-in if MSC succeeds (mirrors IRRuntimeNewGeometryEmulationPipeline).
-            ShaderPipeline::global().ok().and_then(|sp| sp.stage_in(&vs, &[], &vs_opts).ok())
-        };
-
-        validate_stage_in(stage_in.as_deref())?;
-        let mut gs_opts = CompileOptions::default();
-        gs_opts.geometry_tessellation_emulation = true;
-        let gs = compile_msc_link_stage(ShaderStage::Geometry, gs_dxil, &rs, &gs_opts)?;
-        let (max_input_prims, gs_instance_count) = match &gs.reflection.info {
-            StageInfo::Geometry {
-                max_input_primitives_per_mesh_threadgroup,
-                instance_count,
-                ..
-            } => ((*max_input_primitives_per_mesh_threadgroup).max(1), (*instance_count).max(1)),
-            other => {
-                return Err(format!(
-                    "geometry PSO: geometry shader without geometry reflection: {other:?}"
-                ));
-            }
-        };
-
-        let ps_opts = pixel_options(&blend, &d.rtv_formats, d.sample_count, d.sample_mask);
-        let ps = match d.ps {
-            Some(b) => Some(compile_msc_link_stage(ShaderStage::Fragment, b, &rs, &ps_opts)?),
-            None => None,
-        };
-
+        let recipe = crate::metal::pso_manifest::geometry_recipe_key(&rs, d, gs_dxil, immut_opt, pso_opt_v2);
+        let stages = geometry::Stages::load(&rs, d, gs_dxil, &blend, recipe, false)?;
+        let pso_key = stages.key(d, blend, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
-        let vlib = library(&vs)?;
-        let obj_name = format!("{}.dxil_irconverter_object_shader", vs.function_name);
-        let tess_off: [u8; 1] = [0];
-        let obj_fn = specialized_function_descriptor(
-            &vlib,
-            &obj_name,
-            &vs,
-            &[("tessellationEnabled", MTLDataType::Bool, &tess_off)],
-        );
-        desc.setObjectFunctionDescriptor(Some(&obj_fn));
-
-        if let Some(si) = &stage_in {
-            let silib = library(si)?;
-            let sifn: Retained<MTL4FunctionDescriptor> =
-                Retained::into_super(function_descriptor(&silib, &si.function_name));
-            let linked = NSArray::from_retained_slice(&[sifn]);
-            let linking = MTL4StaticLinkingDescriptor::new();
-            linking.setFunctionDescriptors(Some(&linked));
-            desc.setObjectStaticLinkingDescriptor(Some(&linking));
-        }
-
-        let glib = library(&gs)?;
-        let vs_out_bytes = (vertex_output_size as i32).to_ne_bytes();
-        let so_off: [u8; 1] = [0];
-        let mesh_fn = specialized_function_descriptor(
-            &glib,
-            &gs.function_name,
-            &gs,
-            &[
-                ("tessellationEnabled", MTLDataType::Bool, &tess_off),
-                ("streamOutEnabled", MTLDataType::Bool, &so_off),
-                ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-            ],
-        );
-        desc.setMeshFunctionDescriptor(Some(&mesh_fn));
-
-        if let Some(ps) = &ps {
-            let plib = library(ps)?;
-            desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor(&plib, ps)));
-        }
+        stages.functions(&desc)?;
+        let geometry::Stages {
+            vs, gs, ps, stage_in, vertex_slots, native_fetch, vertex_output_size,
+            needs_draw_params, max_input_prims, gs_instance_count,
+        } = stages;
 
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));
         }
-        desc.setPayloadMemoryLength(16384);
-        desc.setMaxTotalThreadgroupsPerMeshGrid(crate::mesh::MAX_MESH_GRID_THREADGROUPS as usize);
         if immut_opt {
             apply_immutable_pipeline_options(&desc);
             desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
@@ -1008,32 +795,13 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let pso_key = Self::geometry_pso_cache_key(
-            vs.key,
-            gs.key,
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        );
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(pso_key), &desc)
             .map_err(|e| format!("geometry render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::geometry_recipe_key(
-                    &rs,
-                    d,
-                    gs_dxil,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe);
         let shader_key = vs.key as u64
             ^ (gs.key as u64).rotate_left(2)
             ^ ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
@@ -1074,8 +842,12 @@ impl GraphicsPipeline {
         let vs_sum = ShaderStageSummary::new(d.vs, &vs, &rs);
         let gs_sum = ShaderStageSummary::new(gs_dxil, &gs, &rs);
         let ps_sum = ps.as_ref().zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, &rs)));
-        let pre_raster_reads = vs_sum.stage_reads_resources(&vs, pso_opt_v2)
-            | gs_sum.stage_reads_resources(&gs, pso_opt_v2);
+        let pre_raster_reads = if native_fetch.is_some() {
+            READS_BUF | READS_TEX
+        } else {
+            vs_sum.stage_reads_resources(&vs, pso_opt_v2)
+                | gs_sum.stage_reads_resources(&gs, pso_opt_v2)
+        };
         let vs_writes_uav = vs_sum.shader_writes_uav(true) || gs_sum.shader_writes_uav(true);
         let ps_writes_uav = ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_writes_uav(true));
         let writes_uav = vs_writes_uav || ps_writes_uav;
@@ -1094,7 +866,12 @@ impl GraphicsPipeline {
             || vs_sum.shader_uses_uav(&rs)
             || gs_sum.shader_uses_uav(&rs)
             || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_uses_uav(&rs));
-        let (vs_access, vs_hk_profile) = vs_sum.for_stage(d.vs, &rs, &vs, true);
+        // The pre-raster slot plan must cover both object and mesh reads.
+        let (vs_access, vs_hk_profile) = if native_fetch.is_some() {
+            (ComputeAccess::opaque(), HandleKindProfile::OPAQUE)
+        } else {
+            vs_sum.for_stage(d.vs, &rs, &vs, true)
+        };
         let (ps_access, ps_hk_profile) = match &ps_sum {
             Some((p, b, s)) => {
                 let (acc, hk) = s.for_stage(b, &rs, p, false);
@@ -1120,7 +897,7 @@ impl GraphicsPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
             depth_bounds: ds.depth_bounds,
-            needs_draw_params: *needs_draw_params,
+            needs_draw_params,
             topology_type: d.topology_type,
             strip_cut: d.strip_cut,
             rtv_formats: d.rtv_formats.clone(),
@@ -1149,6 +926,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             gs_emu: Some(GeometryEmulation {
+                native_fetch,
                 gs,
                 stage_in,
                 vertex_output_size_in_bytes: vertex_output_size,
@@ -1163,8 +941,7 @@ impl GraphicsPipeline {
     }
 
     /// Build a graphics pipeline that emulates D3D11/D3D12 Hull + Domain tessellation
-    /// (with an optional Geometry Shader) using Apple Metal Shader Converter's Metal 4
-    /// object+mesh tessellation emulation pipeline.
+    /// (with an optional Geometry Shader) using Metal 4 object and mesh functions.
     pub fn new_with_tessellation(
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -1251,121 +1028,15 @@ impl GraphicsPipeline {
     ) -> Result<u128, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let vs = compile_msc_link_stage(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
-        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
+        let recipe = crate::metal::pso_manifest::tessellation_recipe_key(
+            rs, d, hs_dxil, ds_dxil, gs_dxil, immut_opt, pso_opt_v2,
         );
-        for inp in inputs {
-            if layout
-                .iter()
-                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-            }
-        }
-        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            match sp.stage_in(&vs, &[], &vs_opts) {
-                Ok(si) => Some(si),
-                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
-                Err(_) => None,
-            }
-        };
-        validate_stage_in(stage_in.as_deref())?;
-        let mut hs_opts = CompileOptions::default();
-        hs_opts.geometry_tessellation_emulation = true;
-        hs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let hs = compile_msc_link_stage(ShaderStage::Hull, hs_dxil, rs, &hs_opts)?;
-        let StageInfo::Hull { tessellator_output_primitive, max_tessellation_factor, .. } =
-            &hs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: hull shader without hull reflection: {:?}",
-                hs.reflection.info
-            ));
-        };
-        let output_primitive = *tessellator_output_primitive;
-        let max_tess_factor =
-            if max_tessellation_factor.is_finite() && *max_tessellation_factor > 0.0 {
-                *max_tessellation_factor
-            } else {
-                64.0
-            };
-        let mut ds_opts = CompileOptions::default();
-        ds_opts.geometry_tessellation_emulation = true;
-        let ds = compile_msc_link_stage(ShaderStage::Domain, ds_dxil, rs, &ds_opts)?;
-        if !matches!(ds.reflection.info, StageInfo::Domain { .. }) {
-            return Err(format!(
-                "tessellation PSO: domain shader without domain reflection: {:?}",
-                ds.reflection.info
-            ));
-        }
-        let gs = match gs_dxil {
-            Some(gb) => {
-                let mut gs_opts = CompileOptions::default();
-                gs_opts.geometry_tessellation_emulation = true;
-                let g = compile_msc_link_stage(ShaderStage::Geometry, gb, rs, &gs_opts)?;
-                if !matches!(g.reflection.info, StageInfo::Geometry { .. }) {
-                    return Err(format!(
-                        "tessellation PSO: geometry shader without geometry reflection: {:?}",
-                        g.reflection.info
-                    ));
-                }
-                Some(g)
-            }
-            None => None,
-        };
-        let ps_opts = pixel_options(&blend, &d.rtv_formats, d.sample_count, d.sample_mask);
-        let ps = match d.ps {
-            Some(b) => Some(compile_msc_link_stage(ShaderStage::Fragment, b, rs, &ps_opts)?),
-            None => None,
-        };
-        Ok(Self::tessellation_pso_cache_key(
-            vs.key,
-            hs.key,
-            ds.key,
-            gs.as_ref().map_or(0, |g| g.key),
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            output_primitive,
-            max_tess_factor,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        ))
+        let prepared = tessellation::Prepared::new(rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, recipe, true)?;
+        Ok(prepared.key(blend, d, immut_opt, pso_opt_v2))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_tessellation_in_cache(
+    /// Link with the exact recorded PSO options in the supplied device cache.
+    pub fn new_tessellation_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -1385,222 +1056,19 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let mut vs_opts = CompileOptions::default();
-        vs_opts.geometry_tessellation_emulation = true;
-        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
-        vs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let vs = compile_msc_link_stage(ShaderStage::Vertex, d.vs, &rs, &vs_opts)?;
-        let StageInfo::Vertex { needs_draw_params, vertex_output_size_in_bytes, inputs, .. } =
-            &vs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: vertex shader without vertex reflection: {:?}",
-                vs.reflection.info
-            ));
-        };
-        let vertex_output_size = *vertex_output_size_in_bytes;
-
-        let mut layout = d.input_layout.clone();
-        dxil_metal::compiler::resolve_append_aligned(
-            &mut layout,
-            crate::format_ext::vertex_format_size,
+        let recipe = crate::metal::pso_manifest::tessellation_recipe_key(
+            &rs, d, hs_dxil, ds_dxil, gs_dxil, immut_opt, pso_opt_v2,
         );
-        let mut vertex_slots = 0u32;
-        for inp in inputs {
-            if let Some(e) = layout
-                .iter()
-                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
-            {
-                if e.input_slot < MAX_VERTEX_SLOTS {
-                    vertex_slots |= 1 << e.input_slot;
-                }
-            } else {
-                layout.push(InputElement {
-                    semantic_name: inp.name.clone(),
-                    semantic_index: 0,
-                    format: infer_vertex_input_format(d.vs, &inp.name),
-                    input_slot: MAX_VERTEX_SLOTS - 1,
-                    aligned_byte_offset: 0,
-                    input_slot_class: 1,
-                    instance_data_step_rate: 0,
-                });
-                vertex_slots |= 1 << (MAX_VERTEX_SLOTS - 1);
-            }
-        }
-        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
-            let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-            Some(
-                sp.stage_in(&vs, &layout, &vs_opts)
-                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
-            )
-        } else {
-            ShaderPipeline::global().ok().and_then(|sp| sp.stage_in(&vs, &[], &vs_opts).ok())
-        };
-
-        validate_stage_in(stage_in.as_deref())?;
-        let mut hs_opts = CompileOptions::default();
-        hs_opts.geometry_tessellation_emulation = true;
-        hs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
-        let hs = compile_msc_link_stage(ShaderStage::Hull, hs_dxil, &rs, &hs_opts)?;
-        let StageInfo::Hull {
-            max_patches_per_object_threadgroup,
-            max_object_threads_per_patch,
-            input_control_point_count,
-            tessellator_output_primitive,
-            max_tessellation_factor,
-            ..
-        } = &hs.reflection.info
-        else {
-            return Err(format!(
-                "tessellation PSO: hull shader without hull reflection: {:?}",
-                hs.reflection.info
-            ));
-        };
-        let hs_max_patches = (*max_patches_per_object_threadgroup).max(1);
-        let hs_threads_per_patch = (*max_object_threads_per_patch).max(1);
-        let hs_input_cps = (*input_control_point_count).max(1);
-        let output_primitive = *tessellator_output_primitive;
-        let max_tess_factor = if max_tessellation_factor.is_finite() && *max_tessellation_factor > 0.0 {
-            *max_tessellation_factor
-        } else {
-            64.0
-        };
-
-        let mut ds_opts = CompileOptions::default();
-        ds_opts.geometry_tessellation_emulation = true;
-        let ds = compile_msc_link_stage(ShaderStage::Domain, ds_dxil, &rs, &ds_opts)?;
-        let ds_max_input_prims = match &ds.reflection.info {
-            StageInfo::Domain { max_input_prims_per_mesh_threadgroup, .. } => {
-                (*max_input_prims_per_mesh_threadgroup).max(1)
-            }
-            other => {
-                return Err(format!(
-                    "tessellation PSO: domain shader without domain reflection: {other:?}"
-                ));
-            }
-        };
-
-        let (gs, gs_max_input_prims, gs_instance_count) = match gs_dxil {
-            Some(gb) => {
-                let mut gs_opts = CompileOptions::default();
-                gs_opts.geometry_tessellation_emulation = true;
-                let g = compile_msc_link_stage(ShaderStage::Geometry, gb, &rs, &gs_opts)?;
-                let (mp, ic) = match &g.reflection.info {
-                    StageInfo::Geometry {
-                        max_input_primitives_per_mesh_threadgroup,
-                        instance_count,
-                        ..
-                    } => ((*max_input_primitives_per_mesh_threadgroup).max(1), (*instance_count).max(1)),
-                    other => {
-                        return Err(format!(
-                            "tessellation PSO: geometry shader without geometry reflection: {other:?}"
-                        ));
-                    }
-                };
-                (Some(g), mp, ic)
-            }
-            None => (None, ds_max_input_prims, 1),
-        };
-
-        let ps_opts = pixel_options(&blend, &d.rtv_formats, d.sample_count, d.sample_mask);
-        let ps = match d.ps {
-            Some(b) => Some(compile_msc_link_stage(ShaderStage::Fragment, b, &rs, &ps_opts)?),
-            None => None,
-        };
-
+        let prepared = tessellation::Prepared::new(&rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, recipe, false)?;
+        let pso_key = prepared.key(blend, d, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
-        let vlib = library(&vs)?;
-        let hlib = library(&hs)?;
-        let dlib = library(&ds)?;
-
-        // Object stage: VS wrapper specialized with tessellationEnabled = true,
-        // statically linked with stage-in function + irconverter_hull_shader.
-        let tess_on: [u8; 1] = [1];
-        let obj_name = format!("{}.dxil_irconverter_object_shader", vs.function_name);
-        let obj_fn = specialized_function_descriptor(
-            &vlib,
-            &obj_name,
-            &vs,
-            &[("tessellationEnabled", MTLDataType::Bool, &tess_on)],
-        );
-        desc.setObjectFunctionDescriptor(Some(&obj_fn));
-
-        let vs_out_bytes = (vertex_output_size as i32).to_ne_bytes();
-        let max_tess_bytes = max_tess_factor.to_ne_bytes();
-        let hull_fn = specialized_function_descriptor(
-            &hlib,
-            "irconverter_hull_shader",
-            &hs,
-            &[
-                ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-                ("max_tessellation_factor_fc", MTLDataType::Float, &max_tess_bytes),
-            ],
-        );
-        let mut obj_linked: Vec<Retained<MTL4FunctionDescriptor>> = Vec::with_capacity(2);
-        if let Some(si) = &stage_in {
-            let silib = library(si)?;
-            obj_linked.push(Retained::into_super(function_descriptor(&silib, &si.function_name)));
-        }
-        obj_linked.push(hull_fn);
-        let obj_linking = MTL4StaticLinkingDescriptor::new();
-        obj_linking.setFunctionDescriptors(Some(&NSArray::from_retained_slice(&obj_linked)));
-        desc.setObjectStaticLinkingDescriptor(Some(&obj_linking));
-
-        // Mesh stage: either real GS (tessellationEnabled = true) or MSC's passthrough
-        // geometry shader inside domainLibrary, statically linked with irconverter_tessellator
-        // + irconverter_dxil_domain_shader.
-        let mesh_fn = if let Some(g) = &gs {
-            let glib = library(g)?;
-            let so_off: [u8; 1] = [0];
-            specialized_function_descriptor(
-                &glib,
-                &g.function_name,
-                g,
-                &[
-                    ("tessellationEnabled", MTLDataType::Bool, &tess_on),
-                    ("streamOutEnabled", MTLDataType::Bool, &so_off),
-                    ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-                ],
-            )
-        } else {
-            let passthrough_name = match output_primitive {
-                1 => dxil_metal::runtime::POINT_PASSTHROUGH_GEOMETRY_SHADER,
-                2 => dxil_metal::runtime::LINE_PASSTHROUGH_GEOMETRY_SHADER,
-                _ => dxil_metal::runtime::TRIANGLE_PASSTHROUGH_GEOMETRY_SHADER,
-            };
-            Retained::into_super(function_descriptor(&dlib, passthrough_name))
-        };
-        desc.setMeshFunctionDescriptor(Some(&mesh_fn));
-
-        let tess_fn = specialized_function_descriptor(
-            &hlib,
-            "irconverter_tessellator",
-            &hs,
-            &[
-                ("vertex_shader_output_size_fc", MTLDataType::Int, &vs_out_bytes),
-                ("max_tessellation_factor_fc", MTLDataType::Float, &max_tess_bytes),
-            ],
-        );
-        let domain_fn = specialized_function_descriptor(
-            &dlib,
-            "irconverter_dxil_domain_shader",
-            &ds,
-            &[],
-        );
-        let mesh_linked = NSArray::from_retained_slice(&[tess_fn, domain_fn]);
-        let mesh_linking = MTL4StaticLinkingDescriptor::new();
-        mesh_linking.setFunctionDescriptors(Some(&mesh_linked));
-        desc.setMeshStaticLinkingDescriptor(Some(&mesh_linking));
-
-        if let Some(ps) = &ps {
-            let plib = library(ps)?;
-            desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor(&plib, ps)));
-        }
+        prepared.configure(&desc)?;
+        let tessellation::Prepared { vs, ps, emulation, vertex_slots, needs_draw_params } = prepared;
+        let (hs, ds, gs) = (&emulation.hs, &emulation.ds, &emulation.gs);
 
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));
         }
-        desc.setPayloadMemoryLength(16384);
         desc.setMaxTotalThreadgroupsPerMeshGrid(crate::mesh::MAX_MESH_GRID_THREADGROUPS as usize);
         if immut_opt {
             apply_immutable_pipeline_options(&desc);
@@ -1626,38 +1094,13 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let pso_key = Self::tessellation_pso_cache_key(
-            vs.key,
-            hs.key,
-            ds.key,
-            gs.as_ref().map_or(0, |g| g.key),
-            stage_in.as_ref().map_or(0, |s| s.key),
-            ps.as_ref().map_or(0, |p| p.key),
-            vertex_output_size,
-            output_primitive,
-            max_tess_factor,
-            blend,
-            d,
-            immut_opt,
-            pso_opt_v2,
-        );
         let build_tok = lifecycle::begin_build();
         let (pso, build_meta) = cache
             .render_pipeline_with_meta(Some(pso_key), &desc)
             .map_err(|e| format!("tessellation render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::tessellation_recipe_key(
-                    &rs,
-                    d,
-                    hs_dxil,
-                    ds_dxil,
-                    gs_dxil,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe);
         let shader_key = vs.key as u64
             ^ (hs.key as u64).rotate_left(2)
             ^ (ds.key as u64).rotate_left(3)
@@ -1701,14 +1144,20 @@ impl GraphicsPipeline {
             d.depth_stencil
         };
         let vs_sum = ShaderStageSummary::new(d.vs, &vs, &rs);
-        let hs_sum = ShaderStageSummary::new(hs_dxil, &hs, &rs);
-        let ds_sum = ShaderStageSummary::new(ds_dxil, &ds, &rs);
+        let hs_sum = ShaderStageSummary::new(hs_dxil, hs, &rs);
+        let ds_sum = ShaderStageSummary::new(ds_dxil, ds, &rs);
         let gs_sum = gs.as_ref().zip(gs_dxil).map(|(g, b)| (g, ShaderStageSummary::new(b, g, &rs)));
         let ps_sum = ps.as_ref().zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, &rs)));
-        let pre_raster_reads = vs_sum.stage_reads_resources(&vs, pso_opt_v2)
-            | hs_sum.stage_reads_resources(&hs, pso_opt_v2)
-            | ds_sum.stage_reads_resources(&ds, pso_opt_v2)
-            | gs_sum.as_ref().map_or(0, |(g, s)| s.stage_reads_resources(g, pso_opt_v2));
+        // The VS alone cannot describe HS, patch, DS and optional GS reads.
+        // Keep visibility conservative even when per-stage narrowing is on.
+        let pre_raster_reads = if emulation.native_fetch.is_some() {
+            READS_BUF | READS_TEX
+        } else {
+            vs_sum.stage_reads_resources(&vs, pso_opt_v2)
+                | hs_sum.stage_reads_resources(hs, pso_opt_v2)
+                | ds_sum.stage_reads_resources(ds, pso_opt_v2)
+                | gs_sum.as_ref().map_or(0, |(g, s)| s.stage_reads_resources(g, pso_opt_v2))
+        };
         let vs_writes_uav = vs_sum.shader_writes_uav(true)
             || hs_sum.shader_writes_uav(true)
             || ds_sum.shader_writes_uav(true)
@@ -1732,7 +1181,11 @@ impl GraphicsPipeline {
             || ds_sum.shader_uses_uav(&rs)
             || gs_sum.as_ref().is_some_and(|(_, s)| s.shader_uses_uav(&rs))
             || ps_sum.as_ref().is_some_and(|(_, _, s)| s.shader_uses_uav(&rs));
-        let (vs_access, vs_hk_profile) = vs_sum.for_stage(d.vs, &rs, &vs, true);
+        let (vs_access, vs_hk_profile) = if emulation.native_fetch.is_some() {
+            (ComputeAccess::opaque(), HandleKindProfile::OPAQUE)
+        } else {
+            vs_sum.for_stage(d.vs, &rs, &vs, true)
+        };
         let (ps_access, ps_hk_profile) = match &ps_sum {
             Some((p, b, s)) => {
                 let (acc, hk) = s.for_stage(b, &rs, p, false);
@@ -1758,7 +1211,7 @@ impl GraphicsPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds_state)?,
             depth_bounds: ds_state.depth_bounds,
-            needs_draw_params: *needs_draw_params,
+            needs_draw_params,
             topology_type: d.topology_type,
             strip_cut: d.strip_cut,
             rtv_formats: d.rtv_formats.clone(),
@@ -1787,20 +1240,7 @@ impl GraphicsPipeline {
             vs,
             ps,
             gs_emu: None,
-            tess_emu: Some(TessellationEmulation {
-                hs,
-                ds,
-                gs,
-                stage_in,
-                output_primitive,
-                vs_output_size_in_bytes: vertex_output_size,
-                gs_max_input_primitives_per_mesh_threadgroup: gs_max_input_prims,
-                hs_max_patches_per_object_threadgroup: hs_max_patches,
-                hs_input_control_point_count: hs_input_cps,
-                hs_max_object_threads_per_patch: hs_threads_per_patch,
-                hs_max_tessellation_factor: max_tess_factor,
-                gs_instance_count,
-            }),
+            tess_emu: Some(emulation),
             icb_desc: None,
             icb_pso: OnceLock::new(),
             tbuf_spec: None,

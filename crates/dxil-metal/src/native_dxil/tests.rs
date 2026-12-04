@@ -7,12 +7,14 @@ use crate::{
 
 mod atomics;
 mod corpus;
+mod selections;
 
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod gpu;
 mod storage;
+mod unsigned64;
 mod waves;
 
 fn range(class: Class, reg: u32, count: u32, offset: u32) -> DescriptorRange {
@@ -334,12 +336,16 @@ const LAYERS: &[u8] = include_bytes!("fixtures/layers.dxil");
 const CUBES: &[u8] = include_bytes!("fixtures/cubes.dxil");
 
 fn image_root(outputs: u32) -> std::sync::Arc<RootSignature> {
+    image_root_with_samplers(outputs, 1)
+}
+
+fn image_root_with_samplers(outputs: u32, samplers: u32) -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::DescriptorTable(vec![
             range(Class::Srv, 0, 2, 0),
             range(Class::Uav, 0, outputs, 2),
         ]),
-        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, samplers, 0)]),
     ])
 }
 
@@ -487,4 +493,168 @@ fn nested_transfers_keep_the_convergence_gate() {
         emit::ControlFlow::Structured
     );
     assert!(text.contains("switch (") && !text.contains("block_id"));
+}
+
+#[test]
+fn malformed_requests_cannot_be_hidden_by_stage_or_option_declines() {
+    let opts = CompileOptions::default();
+    let rs = control_root();
+    let err = |bytes: &[u8]| {
+        translate(&CompileRequest::new(bytes, Some(&rs), &opts).stage(ShaderStage::Compute))
+            .unwrap_err()
+    };
+    let mut bad = CONTROL.to_vec();
+    let part = *dxbc::Container::parse(CONTROL)
+        .unwrap()
+        .parts
+        .iter()
+        .find(|p| p.fourcc == dxbc::FOURCC_DXIL)
+        .unwrap();
+    let off = part.data.as_ptr() as usize - CONTROL.as_ptr() as usize;
+    bad[off + 2..off + 4].copy_from_slice(&1u16.to_le_bytes());
+    assert!(matches!(err(&bad),Error::Invalid(s) if s.contains("expected Compute")));
+    let mut bad = CONTROL.to_vec();
+    bad.copy_within(32..36, 36);
+    assert!(matches!(err(&bad),Error::Invalid(s) if s.contains("overlapping")));
+    let mut desc = rs.desc().clone();
+    let Param::Constants {
+        num_32bit_values, ..
+    } = &mut desc.parameters[0].kind
+    else {
+        unreachable!()
+    };
+    *num_32bit_values = 2;
+    let short = RootSignature::new_deferred(desc);
+    assert!(
+        matches!(translate(&CompileRequest::new(CONTROL,Some(&short),&opts)),
+        Err(Error::Invalid(s)) if s.contains("inline CBV needs 3 words"))
+    );
+    let opts = CompileOptions {
+        metal_function_name: Some("bad\") {".into()),
+        ..Default::default()
+    };
+    assert!(translate(&CompileRequest::new(CONTROL, Some(&rs), &opts))
+        .unwrap_err()
+        .is_unsupported());
+}
+
+#[test]
+fn invalid_arity_and_result_type_are_diagnostics() {
+    let rs = control_root();
+    let mut ir = imported(CONTROL);
+    let i = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, ir::Op::Extract(_)))
+        .unwrap();
+    i.args.clear();
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("operand count"))
+    );
+    let mut ir = imported(CONTROL);
+    let i = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, ir::Op::Extract(_)))
+        .unwrap();
+    ir.values[i.result.unwrap()].ty = ir::FLOAT;
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("extraction result type"))
+    );
+}
+
+const COMPARE: &[u8] = include_bytes!("fixtures/compare.dxil");
+const GRADIENTS: &[u8] = include_bytes!("fixtures/gradients.dxil");
+
+#[test]
+fn explicit_sampling_contracts() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    let opts = CompileOptions::default();
+    let rs = image_root_with_samplers(1, 2);
+    let t = translate(&CompileRequest::new(COMPARE, Some(&rs), &opts)).unwrap();
+    for r in &t.access {
+        assert_eq!(
+            r.comparison,
+            r.class == Class::Srv || (r.class == Class::Sampler && r.register == 0)
+        );
+        assert_eq!(r.zero_bias, r.class == Class::Sampler && r.register == 1);
+    }
+    assert!(t.msl.contains("depth2d_array<float") && t.msl.contains(".sample_compare("));
+    let t = translate(&CompileRequest::new(GRADIENTS, Some(&rs), &opts)).unwrap();
+    assert!(t.msl.contains("gradient2d("));
+    for r in &t.access {
+        assert!(!r.comparison);
+        assert_eq!(r.zero_bias, r.class == Class::Sampler);
+        if r.zero_bias {
+            r.check_descriptor(&Slot::sampler(1, -0.0)).unwrap();
+            assert!(r
+                .check_descriptor(&Slot::sampler(1, -0.25))
+                .unwrap_err()
+                .is_unsupported());
+        }
+    }
+    let mut desc = rs.desc().clone();
+    desc.parameters.pop();
+    desc.static_samplers.push(StaticSampler {
+        filter: 0,
+        mip_lod_bias: 1.,
+        ..Default::default()
+    });
+    desc.static_samplers.push(StaticSampler {
+        shader_register: 1,
+        filter: 0,
+        mip_lod_bias: 0.,
+        ..Default::default()
+    });
+    let static_rs = RootSignature::new_deferred(desc.clone());
+    assert!(
+        translate(&CompileRequest::new(GRADIENTS, Some(&static_rs), &opts))
+            .unwrap_err()
+            .is_unsupported()
+    );
+    assert!(
+        matches!(translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)), Err(Error::Invalid(s)) if s.contains("comparison filter"))
+    );
+    desc.static_samplers[0].filter = 0x94;
+    desc.static_samplers[0].comparison_func = 4;
+    let static_rs = RootSignature::new_deferred(desc);
+    translate(&CompileRequest::new(COMPARE, Some(&static_rs), &opts)).unwrap();
+
+    let mut ir = imported(GRADIENTS);
+    let grad = ir.blocks[0]
+        .code
+        .iter_mut()
+        .find(|i| matches!(i.op, ir::Op::Dx { opcode: 63, .. }))
+        .unwrap();
+    grad.args[15] = grad.args[9];
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("per-sample LOD clamp"))
+    );
+    let mut ir = imported(COMPARE);
+    ir.resources
+        .iter_mut()
+        .find(|r| r.comparison_sampler)
+        .unwrap()
+        .comparison_sampler = false;
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Invalid(s)) if s.contains("annotation"))
+    );
+    let mut ir = imported(COMPARE);
+    let code = &mut ir.blocks[0].code;
+    let sample = code
+        .iter()
+        .find(|i| matches!(i.op, ir::Op::Dx { opcode: 62, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let extract = code
+        .iter_mut()
+        .find(|i| matches!(i.op, ir::Op::Extract(0)) && i.args == [sample])
+        .unwrap();
+    extract.op = ir::Op::Extract(1);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(s)) if s.contains("red component"))
+    );
 }

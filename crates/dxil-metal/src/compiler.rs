@@ -175,8 +175,15 @@ fn default_min_gpu_family() -> GpuFamily {
 
 impl Default for CompileOptions {
     fn default() -> Self {
+        Self::for_family(default_min_gpu_family())
+    }
+}
+
+impl CompileOptions {
+    /// Construct defaults without opening a Metal device (portable manifests).
+    pub(crate) fn for_family(min_gpu_family: GpuFamily) -> Self {
         Self {
-            min_gpu_family: default_min_gpu_family(),
+            min_gpu_family,
             min_macos: Some(DEFAULT_MIN_MACOS.to_string()),
             compatibility_flags: 0,
             validation_flags: validation::NONE,
@@ -376,7 +383,7 @@ impl Drop for RtConfig {
 /// A configured compiler plus the objects it borrows (must outlive compilation).
 type ConfiguredCompiler = (Compiler, Option<RtConfig>, Option<CString>, Option<CString>, Option<std::sync::Arc<RootSignature>>);
 
-fn root_sig_covers(desc: &RootSignatureDesc, ty: DescriptorRangeType, space: u32, reg: u32) -> bool {
+pub(crate) fn root_sig_covers(desc: &RootSignatureDesc, ty: DescriptorRangeType, space: u32, reg: u32) -> bool {
     if ty == DescriptorRangeType::Sampler && desc.static_samplers.iter().any(|s| s.register_space == space && s.shader_register == reg) {
         return true;
     }

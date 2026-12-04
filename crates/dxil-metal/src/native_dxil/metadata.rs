@@ -124,17 +124,20 @@ impl<'a> Metadata<'a> {
         Ok(props)
     }
 
-    fn resource(&self, ir: &Shader, class: Class, node: u64) -> Result<Resource> {
+    pub fn resource(&self, ir: &Shader, class: Class, node: u64) -> Result<Resource> {
         let [id, _, name, space, register, count, shape, rest @ ..] = self.node(node)? else {
             return Err(invalid("short dx.resources record"));
         };
         let u = |x: &u64| self.uint(ir, *x);
-        if u(count)? != 1 {
-            return Err(unsupported(format!(
-                "{class:?} descriptor array of length {}",
-                u(count)?
-            )));
+        for field in [id, space, register, count] {
+            if ir.ty(self.value(*field)?)? != UINT {
+                return Err(invalid(
+                    "resource id, space, register and count must be i32",
+                ));
+            }
         }
+        let register = u(register)?;
+        let upper = super::arrays::upper(register, u(count)?)?;
         let shape = u(shape)?;
         let extra = match (class, rest) {
             (Class::Cbv | Class::Sampler, [props]) => props,
@@ -156,15 +159,9 @@ impl<'a> Metadata<'a> {
         let kind = match class {
             Class::Cbv if (1..=65536).contains(&shape) => Kind::ConstantBuffer { bytes: shape },
             Class::Cbv => return Err(unsupported(format!("cbuffer size {shape}"))),
-            Class::Sampler if shape == 0 => Kind::Sampler,
+            Class::Sampler if shape <= 1 => Kind::Sampler,
             Class::Sampler => return Err(unsupported(format!("sampler kind {shape}"))),
             _ => match shape {
-                10 => {
-                    let component = u(&props
-                        .remove(&0)
-                        .ok_or_else(|| invalid("missing typed buffer component type"))?)?;
-                    super::typed_buffer::kind(component)?
-                }
                 11 => Kind::Raw,
                 16 => {
                     if class != Class::Srv {
@@ -178,30 +175,12 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::AccelerationStructure
                 }
-                12 => {
-                    let stride = u(&props
-                        .remove(&1)
-                        .ok_or_else(|| invalid("missing structure stride"))?)?;
-                    if !(4..=2048).contains(&stride) || stride % 4 != 0 {
-                        return Err(unsupported(format!("structure stride {stride}")));
-                    }
-                    Kind::Structured { stride }
-                }
-                2 | 4 | 5 | 7 | 9 => {
-                    let component = u(&props
-                        .remove(&0)
-                        .ok_or_else(|| invalid("missing texture component type"))?)?;
-                    if !matches!(component, 4 | 5 | 9 | 13 | 14) {
-                        return Err(unsupported(format!("texture component {component}")));
-                    }
-                    match shape {
-                        2 => Kind::Texture2d { component },
-                        4 => Kind::Texture3d { component },
-                        7 => Kind::Texture2dArray { component },
-                        5 if class == Class::Srv => Kind::TextureCube { component },
-                        9 if class == Class::Srv => Kind::TextureCubeArray { component },
-                        _ => return Err(invalid("cube UAV")),
-                    }
+                2 | 4 | 5 | 7 | 9 | 10 | 12 => {
+                    let property = if shape == 12 { 1 } else { 0 };
+                    let detail = props
+                        .remove(&property)
+                        .ok_or_else(|| invalid("missing component type or structure stride"))?;
+                    super::arrays::view_kind(class, shape, u(&detail)?)?
                 }
                 _ => return Err(unsupported(format!("resource kind {shape}"))),
             },
@@ -216,9 +195,11 @@ impl<'a> Metadata<'a> {
             class,
             id: u(id)?,
             space: u(space)?,
-            register: u(register)?,
+            register,
+            upper,
             name: self.string(*name)?,
             kind,
+            comparison_sampler: class == Class::Sampler && shape == 1,
         })
     }
 
@@ -234,22 +215,33 @@ impl<'a> Metadata<'a> {
             return Err(invalid("expected four resource classes"));
         }
         let mut ids = BTreeSet::new();
-        let mut slots = BTreeSet::new();
+        let mut slots = BTreeMap::new();
         let mut result = Vec::new();
         for (n, &list) in classes.iter().enumerate().filter(|(_, id)| **id != 0) {
             let class = Class::from_raw(n as u32).unwrap();
             for &node in self.node(list)? {
                 let r = self.resource(ir, class, node)?;
-                if !ids.insert((n, r.id)) || !slots.insert((n, r.space, r.register)) {
+                if !ids.insert((n, r.id))
+                    || slots
+                        .insert((n, r.space, r.register), r.upper.unwrap_or(u32::MAX))
+                        .is_some()
+                {
                     return Err(invalid("duplicate resource id or register"));
                 }
                 result.push(r);
             }
         }
+        let mut previous = None;
+        for ((class, space, register), upper) in slots {
+            if previous.is_some_and(|(c, s, end)| class == c && space == s && register <= end) {
+                return Err(invalid("overlapping descriptor register ranges"));
+            }
+            previous = Some((class, space, upper));
+        }
         Ok(result)
     }
 
-    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<()> {
+    pub fn profile(&self, ir: &Shader, profile: dxbc::ProgramInfo) -> Result<()> {
         let &[model, major, minor] = self.node(self.named("dx.shaderModel")?)? else {
             return Err(invalid("bad !dx.shaderModel"));
         };
@@ -264,6 +256,11 @@ impl<'a> Metadata<'a> {
         {
             return Err(invalid("program header disagrees with DXIL metadata"));
         }
+        Ok(())
+    }
+
+    pub fn entry(&self, ir: &mut Shader, profile: dxbc::ProgramInfo, function: Id) -> Result<u64> {
+        self.profile(ir, profile)?;
         let &[f, name, signatures, resources, props] = self.node(self.named("dx.entryPoints")?)?
         else {
             return Err(invalid("bad !dx.entryPoints"));
@@ -271,6 +268,7 @@ impl<'a> Metadata<'a> {
         ir.entry = self.string(name)?;
         if self.value(f)? != function
             || ir.entry.is_empty()
+            || ir.entry.contains('\0')
             || !matches!(&ir.value(function)?.data, Data::Function(n) if *n==ir.entry)
         {
             return Err(invalid("entry does not name the defined function"));
@@ -291,9 +289,16 @@ impl<'a> Metadata<'a> {
                 | (1 << 15)
                 | (1 << 23)
                 | (1 << 33)
+                | super::arrays::SHADER_FLAGS
+                | super::unsigned64::SHADER_FLAG
                 | super::wave::SHADER_FLAG
-                | super::graphics::shader_flags(profile.kind);
-            if profile.minor >= 5 && super::ray_query::has_scene(ir) {
+                | super::graphics::shader_flags(profile.kind)
+                | super::tessellation::shader_flags(profile.kind)
+                | super::mesh::shader_flags(profile.kind);
+            // A direct heap scene has no metadata declaration. Its actual
+            // TraceRayInline and checked annotation are required after decode.
+            let resource_heap = profile.minor >= 6 && flags & (1 << 30) != 0;
+            if profile.minor >= 5 && (super::ray_query::has_scene(ir) || resource_heap) {
                 known |= 1 << 25; // RaytracingTier1_1
             }
             if flags & !known != 0 {
@@ -305,7 +310,23 @@ impl<'a> Metadata<'a> {
                 return Err(unsupported("compute entry with signatures"));
             }
             self.numthreads(ir, &mut props)?;
+        } else if matches!(
+            profile.kind,
+            dxbc::ProgramKind::Hull | dxbc::ProgramKind::Domain
+        ) {
+            ir.tessellation = Some(super::tessellation::Interface::parse(
+                self,
+                ir,
+                profile.kind,
+                signatures,
+                &mut props,
+            )?);
+        } else if matches!(profile.kind, dxbc::ProgramKind::Mesh | dxbc::ProgramKind::Amplification) {
+            ir.mesh = Some(super::mesh::Interface::parse(self, ir, profile, signatures, &mut props)?);
         } else {
+            if profile.kind == dxbc::ProgramKind::Geometry {
+                ir.geometry = Some(super::geometry::State::parse(self, ir, props.remove(&1))?);
+            }
             ir.graphics = Some(super::graphics::Interface::parse(
                 self,
                 ir,
@@ -320,7 +341,7 @@ impl<'a> Metadata<'a> {
                 props.keys()
             )));
         }
-        Ok(())
+        Ok(flags)
     }
 
     fn numthreads(&self, ir: &mut Shader, props: &mut BTreeMap<u32, u64>) -> Result<()> {
@@ -345,12 +366,23 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if c.part(dxbc::FOURCC_SFI0).is_some_and(|d| d.len() != 8) {
         return Err(invalid("bad SFI0"));
     }
-    let (stage, features) = match &ir.graphics {
-        Some(g) => g.check_container(c)?,
-        None => (5, 0),
+    let (stage, features) = match (&ir.graphics, &ir.mesh, &ir.tessellation) {
+        (Some(g), None, None) if ir.geometry.is_some() => {
+            g.check_signatures(c)?;
+            (2, 0)
+        }
+        (Some(g), None, None) => g.check_container(c)?,
+        (None, Some(m), None) => m.check_container(c)?,
+        (None, None, Some(t)) => t.check_container(c)?,
+        (None, None, None) => (5, 0),
+        _ => return Err(invalid("multiple stage interfaces")),
     };
-    let mut known = 0x808 | features | super::wave::FEATURE;
-    if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
+    let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES
+        | super::unsigned64::FEATURE;
+    if c.program().is_some_and(|p| {
+        let resource_heap = p.minor >= 6 && c.feature_flags() & (1 << 25) != 0;
+        p.minor >= 5 && (super::ray_query::has_scene(ir) || resource_heap)
+    }) {
         known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
     }
     let extra = c.feature_flags() & !known;
@@ -375,10 +407,13 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     if size < 24 || size as usize + 4 > p.len() {
         return Err(invalid("bad PSV0 runtime size"));
     }
+    if let Some(gs) = &ir.geometry {
+        gs.check_psv(p, size)?;
+    }
     if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));
     }
-    if ir.graphics.is_none() && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
+    if stage == 5 && size >= 48 && [word(40)?, word(44)?, word(48)?] != ir.threads {
         return Err(invalid("PSV0 group size disagreement"));
     }
     let mut psv = c
@@ -404,7 +439,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
                 p.res_type == ty
                     && p.space == r.space
                     && p.lower_bound == r.register
-                    && p.upper_bound == r.register
+                    && p.upper_bound == r.upper.unwrap_or(u32::MAX)
                     && (p.kind == 0 || p.kind == r.kind.dxil())
             })
             .ok_or_else(|| invalid(format!("PSV0 disagrees with {r:?}")))?;

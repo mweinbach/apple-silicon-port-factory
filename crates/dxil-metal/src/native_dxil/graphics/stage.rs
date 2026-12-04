@@ -84,6 +84,7 @@ impl Interface {
             writeln!(s, "struct PFInput {{\n{input}}};").unwrap();
             args.push("PFInput pf_in [[stage_in]]".to_string());
         }
+        args.extend(super::super::arrays::parameters(plan));
         if !ir.resources.is_empty() {
             args.push(format!(
                 "constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]]"
@@ -105,12 +106,17 @@ impl Interface {
             (has(PrimitiveId), "uint pf_primitive [[primitive_id]]"),
             (has(Layer), "uint pf_layer [[render_target_array_index]]"),
             (has(Viewport), "uint pf_viewport [[viewport_array_index]]"),
-            (uses(ir, 90), "uint pf_sample [[sample_id]]"),
+            // DXC marks sample-frequency shading even when the declared
+            // SV_SampleIndex is never read by an instruction.
+            (has(SampleIndex), "uint pf_sample [[sample_id]]"),
             (uses(ir, 91), "uint pf_coverage [[sample_mask]]"),
         ] {
             if needed {
                 args.push(declaration.into());
             }
+        }
+        if let Some(params) = super::super::wave::parameters(ir).strip_prefix(", ") {
+            args.push(params.into());
         }
         let result = if self.outputs.is_empty() {
             "void"

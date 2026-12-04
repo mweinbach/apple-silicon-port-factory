@@ -320,8 +320,8 @@ pub fn export_legacy_inputs(root: &Path) -> Result<()> {
     if root.join("manifest/records.aw2m").try_exists()? {
         let shaders = Manifest::load_strict(root.join("manifest"))?;
         for entry in &shaders.entries {
-            if seen.insert(entry.dxil_hash) {
-                save(shaders.dxil(entry)?)?;
+            if entry.kind == dxil_metal::manifest::ManifestKind::Direct3D && seen.insert(entry.dxil_hash) {
+                save(shaders.input(entry)?)?;
             }
         }
     }

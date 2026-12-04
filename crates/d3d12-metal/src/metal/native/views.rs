@@ -1,0 +1,282 @@
+//! Facts that cannot be recovered from the 24-byte ABI. Record only after
+//! successful view creation, including views backed by a Metal view pool.
+use super::registry;
+use crate::{
+    format::{self, Num},
+    metal::{
+        resource::{MtlTexture, Resource},
+        views::{Entry, SamplerDesc},
+    },
+    types::resource_flags,
+};
+use dxil_metal::{runtime::DescriptorTableEntry as Slot, DescriptorRangeType as Class};
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{
+    MTLPixelFormat, MTLResourceID, MTLSamplerState, MTLTexture, MTLTextureType as Texture,
+    MTLTextureUsage as Usage,
+};
+
+// Retained immutable Metal view. Its reported usage can omit ShaderAtomic,
+// so preserve the allocation descriptor as well. This is needed only for the
+// small subset of writable views whose allocation requested atomics.
+pub(super) struct AtomicView {
+    pub view: Retained<MtlTexture>,
+    pub usage: Usage,
+}
+
+unsafe impl Send for AtomicView {}
+unsafe impl Sync for AtomicView {}
+
+impl PartialEq for AtomicView {
+    fn eq(&self, other: &Self) -> bool {
+        self.usage == other.usage && std::ptr::eq(&*self.view, &*other.view)
+    }
+}
+
+impl std::fmt::Debug for AtomicView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AtomicView").field(&self.usage).finish()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum View {
+    Raw,
+    Structured(u32),
+    Typed {
+        dxgi: u32,
+        bytes: u64,
+        allow_uav: bool,
+    },
+    Texture {
+        ty: Texture,
+        dxgi: u32,
+        depth: bool,
+        mips: (u32, u32),
+        slices: (u32, u32),
+        atomic: Option<Box<AtomicView>>,
+    },
+}
+
+fn slot(bytes: Entry) -> Slot {
+    // repr(C), three u64 fields, no padding or invalid bit patterns.
+    unsafe { std::mem::transmute::<Entry, Slot>(bytes) }
+}
+
+fn class(writable: bool) -> Class {
+    if writable {
+        Class::Uav
+    } else {
+        Class::Srv
+    }
+}
+
+fn valid_mapping(mapping: u32) -> bool {
+    mapping >> 12 == 1 && (0..4).all(|i| (mapping >> (3 * i)) & 7 <= 5)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::metal) fn note_buffer(
+    r: &Resource,
+    writable: bool,
+    slot: Slot,
+    dxgi: u32,
+    first: u64,
+    count: u32,
+    stride: u32,
+    raw: bool,
+    mapping: u32,
+) {
+    let Some(reg) = &r.native else { return };
+    let fact = (|| {
+        if !writable && mapping != 0 && !valid_mapping(mapping) {
+            return Err("unsupported buffer component mapping");
+        }
+        let (kind, unit) = if raw {
+            (View::Raw, 4)
+        } else if stride != 0 {
+            if stride % 4 != 0 || stride > 2048 {
+                return Err("invalid structured buffer format or stride");
+            }
+            (View::Structured(stride), u64::from(stride))
+        } else {
+            let unit = u64::from(format::info(dxgi).bytes);
+            (
+                View::Typed {
+                    dxgi,
+                    bytes: u64::from(count) * unit,
+                    allow_uav: r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0,
+                },
+                unit,
+            )
+        };
+        // Hardware typed accesses use the exact texture width. Its auxiliary
+        // byte count may saturate at 4 GiB. Software, raw and structured
+        // accesses rely on the encoded length itself, which must fit exactly.
+        let start = first.checked_mul(unit);
+        let len = u64::from(count) * unit;
+        let encoded = if slot.texture_view_id != 0 {
+            len.min(u32::MAX.into())
+        } else {
+            len
+        };
+        if unit == 0
+            || encoded != u64::from(slot.metadata as u32)
+            || start.and_then(|n| r.gpu_va.checked_add(n)) != Some(slot.gpu_va)
+            || start
+                .and_then(|n| n.checked_add(len))
+                .is_none_or(|end| end > r.desc.Width)
+        {
+            return Err("buffer view was truncated or its address or byte count is inconsistent");
+        }
+        Ok(kind)
+    })();
+    reg.view(class(writable), slot, fact);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::metal) fn note_texture(
+    r: &Resource,
+    desc: Option<&[u8; 40]>,
+    writable: bool,
+    bytes: Entry,
+    ty: Texture,
+    fmt: MTLPixelFormat,
+    mips: (u32, u32),
+    slices: (u32, u32),
+) {
+    let Some(reg) = &r.native else { return };
+    let fact = (|| {
+        let t = r.texture().ok_or("missing texture backing")?;
+        let mut dxgi = r.desc.Format;
+        if let Some(d) = desc {
+            let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
+            if word(0) != 0 {
+                dxgi = word(0);
+            }
+            if writable {
+                if matches!(ty, Texture::Type2D | Texture::Type2DArray)
+                    && word(if ty == Texture::Type2D { 3 } else { 5 }) != 0
+                {
+                    return Err("unsupported UAV plane");
+                }
+                if ty == Texture::Type3D {
+                    let depth = r.desc.depth().checked_shr(mips.0).unwrap_or(0).max(1);
+                    if word(3) != 0 || ![depth, u32::MAX].contains(&word(4)) {
+                        return Err("partial 3D UAV W range is not represented by the Metal view");
+                    }
+                }
+            } else {
+                if !valid_mapping(word(2)) {
+                    return Err("invalid texture component mapping");
+                }
+                if word(4) != mips.0 || ![u32::MAX, mips.1].contains(&word(5)) {
+                    return Err("texture SRV mip range was clamped");
+                }
+                if matches!(ty, Texture::Type2D | Texture::Type2DArray)
+                    && word(if ty == Texture::Type2D { 6 } else { 8 }) != 0
+                {
+                    return Err("unsupported SRV plane");
+                }
+            }
+        }
+        let info = format::info(dxgi);
+        let depth = fmt == MTLPixelFormat::Depth32Float;
+        if depth {
+            if writable
+                || dxgi != 41
+                || t.pixelFormat() != MTLPixelFormat::Depth32Float
+                || desc.is_none_or(|d| d[8..12] != 0x1688u32.to_le_bytes())
+            {
+                return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
+            }
+        } else if fmt == MTLPixelFormat::Invalid
+            || info.mtl != fmt
+            || info.is_depth_stencil()
+            || matches!(info.num, Num::Typeless | Num::Video)
+        {
+            return Err("unsupported or inexact Metal color view format");
+        }
+        if t.sampleCount() != 1
+            || mips.1 == 0
+            || slices.1 == 0
+            || mips
+                .0
+                .checked_add(mips.1)
+                .is_none_or(|n| n > r.desc.mip_levels())
+            || slices
+                .0
+                .checked_add(slices.1)
+                .is_none_or(|n| n > r.desc.array_size())
+        {
+            return Err("multisample or invalid texture subresource range");
+        }
+        if writable {
+            if mips.1 != 1
+                || !t.usage().contains(Usage::ShaderWrite)
+                || r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS == 0
+            {
+                return Err("texture is not a writable single-mip UAV");
+            }
+        } else if !t.usage().contains(Usage::ShaderRead)
+            || r.desc.Flags & resource_flags::DENY_SHADER_RESOURCE != 0
+        {
+            return Err("texture cannot be read as an SRV");
+        }
+        let atomic = if writable && reg.atomic_texture() {
+            Some(Box::new(AtomicView {
+                view: r
+                    .texture_view(fmt, ty, mips, slices)
+                    .ok_or("missing Metal atomic view")?,
+                usage: reg.creation_usage,
+            }))
+        } else {
+            None
+        };
+        Ok(View::Texture {
+            ty,
+            dxgi,
+            depth,
+            mips,
+            slices,
+            atomic,
+        })
+    })();
+    reg.view(class(writable), slot(bytes), fact);
+}
+
+/// A successfully represented sampler returns its D3D comparison mode.
+pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<bool, &'static str> {
+    let comparison = d.filter & 0x80 != 0;
+    if d.filter & !0x95 != 0 {
+        Err("only point/linear and comparison point/linear filters are admitted")
+    } else if comparison && !(1..=8).contains(&d.comparison) {
+        Err("invalid sampler comparison function")
+    } else if d.address.iter().any(|a| !(1..=5).contains(a)) {
+        Err("unsupported sampler address mode")
+    } else if d.address.contains(&4) && ![[0.; 4], [0., 0., 0., 1.], [1.; 4]].contains(&d.border) {
+        Err("Metal cannot represent the sampler border color")
+    } else if d.mip_lod_bias != 0.0 {
+        Err("nonzero sampler MipLODBias needs independent parity")
+    } else if !d.min_lod.is_finite() || !d.max_lod.is_finite() || d.min_lod > d.max_lod {
+        Err("invalid sampler LOD interval")
+    } else {
+        Ok(comparison)
+    }
+}
+
+pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn MTLSamplerState>) {
+    if !registry::enabled() {
+        return;
+    }
+    let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
+    let slot = Slot::sampler(id, d.mip_lod_bias);
+    let fact = sampler_fact(d);
+    // Metal may intern distinct D3D descriptions to the same sampler ID.
+    // An approximated description must never be admitted via that collision.
+    let mut live = registry::registry().write().unwrap();
+    let old = live.samplers.entry(slot).or_insert(fact);
+    if *old != fact {
+        *old = Err("ambiguous Metal sampler encoding");
+    }
+}

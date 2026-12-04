@@ -18,7 +18,7 @@ pub(super) enum Sample {
     Level(Operand),
     Grad(Operand, Operand),
     Bias(Operand),
-    Gather(u8),
+    Gather(u8, Option<Operand>),
 }
 
 #[derive(Debug)]
@@ -45,6 +45,7 @@ impl Resource {
         match self {
             Self::TypedBuffer(_) => (1, 0),
             Self::Texture2D(_) => (3, 0),
+            Self::TextureCube(_) => (6, 0),
             Self::Texture2DArray(_) => (8, 0),
             Self::RawBuffer => (11, 0),
             Self::StructuredBuffer { stride } => (12, stride),
@@ -53,13 +54,13 @@ impl Resource {
     }
 
     pub(super) fn texture(self) -> bool {
-        matches!(self, Self::Texture2D(_) | Self::Texture2DArray(_))
+        matches!(self, Self::Texture2D(_) | Self::Texture2DArray(_) | Self::TextureCube(_))
     }
 
     pub(super) fn coord_mask(self) -> u8 {
         match self {
             Self::Texture2D(_) => 3,
-            Self::Texture2DArray(_) => 7,
+            Self::Texture2DArray(_) | Self::TextureCube(_) => 7,
             _ => 1,
         }
     }
@@ -82,6 +83,7 @@ impl Memory {
             Some(first)
         };
         let member = if matches!(op, 167 | 168) { Some(p.source(r, 1)?) } else { None };
+        let programmable = if op == 127 { Some(p.source(r, 3)?) } else { None };
         let handle = if write || op == 121 { first } else { r.operand()? };
         handle.plain()?;
         let (target, resource, returns, uav) = match handle.reg {
@@ -113,6 +115,10 @@ impl Memory {
             }
         }
         let [x, y, z] = ext.offset.unwrap_or_default();
+        let cube = matches!(resource, Resource::TextureCube(_));
+        if cube && (ext.offset.is_some() || matches!(op, 45 | 127)) {
+            return Err(Invalid("cube SRVs cannot use ld or texel offsets".into()));
+        }
         if ext.offset.is_some() && (!resource.texture() || !matches!(op, 45 | 69 | 72..=74 | 109) || z != 0) {
             return Err(Unsupported(format!("texel offset {:?} on {resource:?}", ext.offset)));
         }
@@ -152,11 +158,16 @@ impl Memory {
                     value: p.source(r, mask)?,
                 }
             }
-            69 | 72..=74 | 109 => {
+            69 | 72..=74 | 109 | 127 => {
                 if uav || !resource.texture() {
                     return Err(bad());
                 }
-                if !matches!(resource, Resource::Texture2D(Scalar::Float) | Resource::Texture2DArray(Scalar::Float)) {
+                if !matches!(
+                    resource,
+                    Resource::Texture2D(Scalar::Float)
+                        | Resource::Texture2DArray(Scalar::Float)
+                        | Resource::TextureCube(Scalar::Float)
+                ) {
                     return Err(Unsupported(format!("sampling {resource:?}")));
                 }
                 if matches!(op, 69 | 74) && p.stage != ShaderStage::Fragment {
@@ -168,13 +179,16 @@ impl Memory {
                 let mode = match op {
                     69 => Sample::Implicit,
                     72 => Sample::Level(p.source(r, 1)?),
-                    73 => Sample::Grad(p.source(r, 3)?, p.source(r, 3)?),
+                    73 => {
+                        let mask = if cube { 7 } else { 3 };
+                        Sample::Grad(p.source(r, mask)?, p.source(r, mask)?)
+                    }
                     74 => Sample::Bias(p.source(r, 1)?),
-                    109 => {
+                    109 | 127 => {
                         let Select::One(channel) = s.select else {
                             return Err(Invalid("gather4 requires a sampler channel".into()));
                         };
-                        Sample::Gather(channel)
+                        Sample::Gather(channel, programmable)
                     }
                     _ => unreachable!(),
                 };

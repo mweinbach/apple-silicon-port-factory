@@ -80,6 +80,7 @@ enum Block {
 #[derive(Debug)]
 pub(super) struct Program {
     pub stage: ShaderStage,
+    pub optimizations: super::Optimizations,
     pub geometry: super::registers::Declarations,
     pub group: Option<[u32; 3]>,
     pub inputs: Vec<SignatureElement>,
@@ -113,6 +114,7 @@ impl Program {
         let mut p = Self {
             stage,
             geometry: Default::default(),
+            optimizations: Default::default(),
             group: None,
             inputs: signature::parse(c, stage, true)?,
             outputs: signature::parse(c, stage, false)?,
@@ -136,6 +138,14 @@ impl Program {
         }
         if stage == ShaderStage::Geometry {
             p.geometry.validate()?;
+            if (words[0] & 0xffff) < 0x50
+                && (p.geometry.has_instances() || p.locals.contains_key(&Local::GsInstanceId))
+            {
+                return Err(Invalid("geometry instancing requires SM5".into()));
+            }
+            if p.locals.contains_key(&Local::GsInstanceId) && !p.geometry.has_instances() {
+                return Err(Invalid("vGSInstanceID requires dcl_gsinstances".into()));
+            }
         }
         if stage == ShaderStage::Compute {
             if p.group.is_none() {
@@ -190,7 +200,7 @@ impl Program {
                 0 | 1 => Ok(()), // comments and debug metadata
                 3 if self.code.is_empty() && self.immediate.is_empty() => {
                     let data = &i.words[2..];
-                    if data.is_empty() || data.len() % 4 != 0 || data.len() > 4096 * 4 {
+                    if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > 4096 * 4 {
                         return Err(Invalid("invalid immediate constant buffer length".into()));
                     }
                     self.immediate = data.chunks_exact(4).map(|v| v.try_into().unwrap()).collect();
@@ -214,13 +224,11 @@ impl Program {
         if matches!(blocks.last(),Some(Block::Switch(labels)) if labels.is_empty()) && !matches!(opcode, 6 | 10 | 23) {
             return Err(Invalid("instruction before first switch label".into()));
         }
-        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 163..=171 | 173) {
+        let op = if matches!(opcode,45 | 61 | 69 | 72..=74 | 109 | 121 | 127 | 163..=171 | 173) {
             let ext = Extensions::read(token, &mut r)?;
             Op::Memory(Memory::decode(self, opcode, flags, ext, &mut r)?)
-        } else if matches!(opcode, 127 | 128) {
-            return Err(Unsupported(
-                "gather4 with programmable texel offsets (D3D range exceeds Metal gather offsets)".into(),
-            ));
+        } else if matches!(opcode, 70 | 71 | 126 | 128) {
+            return Err(Unsupported("comparison sample or comparison gather".into()));
         } else if token >> 31 != 0 {
             return Err(Unsupported("extended non-resource instruction".into()));
         } else if let Some(alu) = Alu::decode(opcode) {
@@ -347,7 +355,6 @@ impl Program {
                 190 if self.stage == ShaderStage::Compute && flags == 0x1800 => Op::GroupBarrier,
                 190 => return Err(Unsupported(format!("sync scope {flags:#x}"))),
                 123 | 125 => return Err(Unsupported("fine derivatives".into())),
-                70 | 71 | 126..=128 => return Err(Unsupported("comparison sample or extended gather".into())),
                 105 => return Err(Unsupported("indexable temporary arrays".into())),
                 178 | 179 => return Err(Unsupported("UAV append/consume counter".into())),
                 191..=202 => return Err(Unsupported("double precision".into())),
@@ -383,6 +390,21 @@ impl Program {
                 let a = r.operand()?;
                 let mask = a.mask()?;
                 let Reg::Local(local) = a.reg else { return Err(Invalid("invalid stage register".into())) };
+                if self.stage == ShaderStage::Geometry
+                    && matches!(local, Local::PrimitiveId | Local::GsInstanceId)
+                {
+                    if op != 95 || a.select != Select::Scalar || self.locals.insert(local, mask).is_some() {
+                        return Err(Invalid(format!("invalid or duplicate geometry system input {local:?}")));
+                    }
+                    // These registers stand outside the per-vertex array.
+                    // Some containers also list vPrim in the input signature.
+                    if local == Local::PrimitiveId {
+                        if let Some(row) = self.inputs.iter_mut().find(|s| s.register == u32::MAX) {
+                            row.declared_mask = 1;
+                        }
+                    }
+                    return Ok(());
+                }
                 let local = if self.stage == ShaderStage::Geometry && input {
                     let Local::Vertex(n, reg) = local else {
                         return Err(Invalid("geometry input requires a primitive vertex count".into()));
@@ -459,7 +481,7 @@ impl Program {
                 let used: u32 = self.shared.values().map(|g| g.bytes).sum();
                 if self.stage != ShaderStage::Compute
                     || bytes == 0
-                    || bytes % 4 != 0
+                    || !bytes.is_multiple_of(4)
                     || bytes > 32768 - used
                     || self.shared.insert(id, Shared { stride, bytes, atomic: false }).is_some()
                 {
@@ -496,6 +518,8 @@ impl Program {
                         let resource = match flags >> 11 {
                             1 => Resource::TypedBuffer(t),
                             3 => Resource::Texture2D(t),
+                            6 if op == 88 => Resource::TextureCube(t),
+                            6 => return Err(Invalid("a cube cannot be bound as a UAV".into())),
                             8 => Resource::Texture2DArray(t),
                             n => return Err(Unsupported(format!("typed resource dimension {n}"))),
                         };
@@ -522,6 +546,10 @@ impl Program {
 
     fn local(&mut self, local: Local, mask: u8) -> Result<(), Error> {
         let local = match (self.stage, local) {
+            // dcl_gsinstances itself makes this scalar available. Some
+            // producers additionally declare it with dcl_input.
+            (ShaderStage::Geometry, Local::GsInstanceId)
+                if self.geometry.has_instances() && mask == 1 => return Ok(()),
             (ShaderStage::Geometry, Local::Vertex(i, reg)) if i < self.geometry.info.input_vertices => {
                 Local::Input(reg)
             }
@@ -602,7 +630,7 @@ impl Program {
 }
 
 fn stride(n: u32) -> Result<u32, Error> {
-    if n == 0 || n % 4 != 0 || n > 2048 {
+    if n == 0 || !n.is_multiple_of(4) || n > 2048 {
         return Err(Invalid(format!("structured stride {n}")));
     }
     Ok(n)

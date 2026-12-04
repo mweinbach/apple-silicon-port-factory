@@ -27,6 +27,8 @@ fn original_graphics() {
     let opts = CompileOptions::default();
     let mut results = BTreeMap::new();
     let mut reasons = BTreeMap::new();
+    let mut optimized = 0;
+    let mut passes = BTreeMap::new();
     let mut invalid = 0;
     let mut pairs = BTreeSet::new();
     for e in &m.entries {
@@ -58,6 +60,12 @@ fn original_graphics() {
                 let req = CompileRequest::new(&bytes, Some(&root), &opts).stage(stage);
                 match native_dxil::translate(&req) {
                     Ok(t) => {
+                        if !t.optimizations.is_empty() {
+                            optimized += 1;
+                            for change in &t.optimizations {
+                                *passes.entry(change.pass).or_insert(0usize) += 1;
+                            }
+                        }
                         if let Some(p) = &compile {
                             let shader = p
                                 .compile(&req)
@@ -112,6 +120,9 @@ fn original_graphics() {
     eprintln!(
         "{both}/{} unique VS, PS and root triples translated, no link or draw attempted",
         pairs.len()
+    );
+    eprintln!(
+        "{optimized} translated stage and root combinations changed by optional passes {passes:?}"
     );
     let mut reasons = reasons.into_iter().collect::<Vec<_>>();
     reasons.sort_by_key(|(_, n)| std::cmp::Reverse(*n));

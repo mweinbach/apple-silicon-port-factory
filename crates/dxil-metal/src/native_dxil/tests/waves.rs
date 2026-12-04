@@ -41,6 +41,22 @@ fn original_waves_and_pipeline_width() {
         .unwrap()
         .check(16)
         .unwrap();
+    // A cache hit must require the target width if either independent
+    // source of evidence is missing, even for this otherwise unrestricted
+    // shader. There is no need to decode bitcode to reconstruct admission.
+    let c = dxbc::Container::parse(CONTROL).unwrap();
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0] {
+        let parts: Vec<_> = c
+            .parts
+            .iter()
+            .filter(|p| p.fourcc != tag)
+            .map(|p| (p.fourcc, p.data))
+            .collect();
+        let bytes = dxbc::build_container(&parts);
+        let requirement = ComputeWaveRequirement::from_dxil(&bytes).unwrap();
+        requirement.check(32).unwrap();
+        assert!(requirement.check(16).unwrap_err().is_unsupported());
+    }
 }
 
 #[test]
@@ -122,19 +138,66 @@ fn verifier_checks_wave_signature_immediates_undef_and_mask_type() {
 fn selector_cannot_split_or_rejoin_a_wave() {
     let rs = wave_root();
     let mut ir = imported(WAVES);
-    // A single-destination switch still forces the generic block selector.
-    let dest = ir.blocks.len();
-    let key = ir
+    // Put the final ballot inside a cycle with two entry edges. A plain
+    // switch can be structured and is not evidence of lost convergence.
+    let a = ir.blocks.len();
+    let b = a + 1;
+    let cond = ir
         .values
         .iter()
-        .position(|v| v.ty == ir::UINT && matches!(v.data, Data::Bits(_)))
+        .position(|v| v.ty == ir::BOOL && matches!(v.data, Data::Bits(_) | Data::Zero))
         .unwrap();
-    ir.blocks.last_mut().unwrap().exit = ir::Exit::Switch {
-        selector: key,
-        default: dest,
-        cases: vec![],
+    let tail = ir.blocks.last_mut().unwrap();
+    let ballot = tail
+        .code
+        .iter()
+        .rposition(|i| matches!(i.op, Op::Dx { opcode: 116, .. }))
+        .unwrap();
+    let code = tail.code.split_off(ballot);
+    tail.exit = ir::Exit::Branch {
+        cond,
+        yes: a,
+        no: b,
     };
+    ir.blocks.push(ir::Block {
+        code: vec![],
+        exit: ir::Exit::Jump(b),
+    });
+    ir.blocks.push(ir::Block {
+        code,
+        exit: ir::Exit::Branch {
+            cond,
+            yes: a,
+            no: b + 1,
+        },
+    });
     ir.blocks.push(ir::Block::default());
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let e = emit::source(&ir, &plan, "selector").unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("structured control flow"),
+        "{e}"
+    );
+
+    // Move the same calls back before that interval. Their guards now run
+    // once, even though the later loop still needs a selector.
+    let code = std::mem::take(&mut ir.blocks[b].code);
+    ir.blocks[a - 1].code.extend(code);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let text = emit::source(&ir, &plan, "selector").unwrap();
+    assert!(text.contains("while (block_id"));
+
+    // Enough additional intervals force the whole-function sweep. Now
+    // even those earlier calls would be emitted inside a repeated guard.
+    for _ in 0..64 {
+        let last = ir.blocks.len() - 1;
+        ir.blocks[last].exit = ir::Exit::Branch {
+            cond,
+            yes: last,
+            no: last + 1,
+        };
+        ir.blocks.push(ir::Block::default());
+    }
     let plan = verify::check(&ir, Some(&rs)).unwrap();
     let e = emit::source(&ir, &plan, "selector").unwrap_err();
     assert!(
@@ -216,4 +279,329 @@ fn check_quad_and_partition_immediates() {
             .expect("bad operand accepted");
         assert!(!e.is_unsupported() && e.to_string().contains(why), "{e}");
     }
+}
+
+#[test]
+fn pixel_waves_and_helper_contracts() {
+    let opts = CompileOptions::default();
+    let pixel = include_bytes!("../fixtures/pixel_waves.dxil");
+    let t = translate(&CompileRequest::new(pixel, None, &opts)).unwrap();
+    assert!(t.msl.contains("if (!simd_is_helper_thread())"));
+    assert!(t.msl.contains("quad_shuffle"));
+    let helper = include_bytes!("../fixtures/helper.dxil");
+    let t = translate(&CompileRequest::new(helper, None, &opts)).unwrap();
+    assert!(t.msl.contains("simd_is_helper_thread()"));
+    let include = include_bytes!("../fixtures/include_helpers.dxil");
+    let e = translate(&CompileRequest::new(include, None, &opts)).unwrap_err();
+    assert!(
+        e.is_unsupported() && e.to_string().contains("WaveOpsIncludeHelperLanes"),
+        "{e}"
+    );
+}
+
+#[test]
+fn decline_unproven_float_equality_and_vertex_waves() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for (bytes, why) in [
+        (
+            &include_bytes!("../fixtures/equal.dxil")[..],
+            "floating wave equality",
+        ),
+        (
+            include_bytes!("../fixtures/match.dxil"),
+            "floating WaveMatch",
+        ),
+        (
+            include_bytes!("../fixtures/vertex_wave.dxil"),
+            "wave semantics for Vertex",
+        ),
+    ] {
+        let e = translate(&CompileRequest::new(bytes, Some(&rs), &opts)).unwrap_err();
+        assert!(e.is_unsupported() && e.to_string().contains(why), "{e}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
+fn compile_waves_for_both_platforms() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for dxil in [
+            WAVES,
+            SPATIAL,
+            LINEAR,
+            PARTIAL,
+            PARTITIONS,
+            LEADER,
+            CONDITIONAL,
+            FALLTHROUGH,
+            AFTER_LOOP,
+            SINGLE_SYNC,
+            WIDTH_SYNC,
+            include_bytes!("../fixtures/pixel_waves.dxil"),
+            include_bytes!("../fixtures/helper.dxil"),
+        ] {
+            let t = translate(&CompileRequest::new(dxil, Some(&rs), &opts)).unwrap();
+            let lib = tools
+                .compile(&t.msl)
+                .unwrap_or_else(|e| panic!("{target:?} {}: {e}", t.source_entry));
+            assert!(lib.starts_with(b"MTLB"));
+        }
+    }
+}
+
+pub(super) const LEADER: &[u8] = include_bytes!("../fixtures/leader.dxil");
+pub(super) const CONDITIONAL: &[u8] = include_bytes!("../fixtures/conditional.dxil");
+pub(super) const FALLTHROUGH: &[u8] = include_bytes!("../fixtures/fallthrough.dxil");
+pub(super) const AFTER_LOOP: &[u8] = include_bytes!("../fixtures/after_loop.dxil");
+
+#[test]
+fn an_empty_election_requires_guarded_uses() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(CONDITIONAL, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert_eq!(t.msl.matches("leader-only phi").count(), 1);
+    }
+    for change in 0..3 {
+        let mut ir = imported(CONDITIONAL);
+        let join = ir
+            .blocks
+            .iter()
+            .position(|b| {
+                b.code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+            })
+            .unwrap();
+        let ir::Exit::Branch { yes, .. } = ir.blocks[join].exit else {
+            unreachable!()
+        };
+        // Some compilers put the wrapping index addition before the keep
+        // branch. Its result must obey the same restriction as the broadcast.
+        let add = ir.blocks[yes].code.remove(0);
+        assert!(matches!(add.op, Op::Binary { code: 0, .. }));
+        ir.blocks[join].code.push(add);
+        verify::check(&ir, Some(&rs)).unwrap();
+
+        match change {
+            0 => {
+                // The store would execute when no reservation was made.
+                let ir::Exit::Branch { yes, no, .. } = &mut ir.blocks[join].exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+            1 => {
+                // A count of a different predicate cannot protect this use.
+                let ir::Exit::Branch { cond, .. } = ir.blocks[0].exit else {
+                    unreachable!()
+                };
+                let count = ir
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.code)
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 135, .. }))
+                    .unwrap();
+                count.args[0] = cond;
+            }
+            _ => {
+                // The derived index now escapes to another operation in
+                // the unguarded join. Only wrapping addition is proven.
+                let shift = ir.blocks[yes].code.remove(0);
+                assert!(matches!(shift.op, Op::Binary { code: 7, .. }));
+                ir.blocks[join].code.push(shift);
+            }
+        }
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("unguarded broadcast");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("possibly live undef"),
+            "{change}: {e}"
+        );
+    }
+}
+
+#[test]
+fn prove_only_immediate_first_lane_broadcasts() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(LEADER, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert_eq!(t.msl.matches("leader-only phi").count(), 2);
+    }
+    for change in 0..4 {
+        let mut ir = imported(LEADER);
+        let ids: Vec<_> = ir
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(b, block)| {
+                let phi = block.code.first()?;
+                matches!(phi.op, Op::Phi(_)).then_some((b, phi.result.unwrap()))
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let (join, id) = ids[0];
+        let from = ir
+            .blocks
+            .iter()
+            .position(|b| {
+                b.code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Dx { opcode: 110, .. }))
+            })
+            .unwrap();
+        match change {
+            0 => {
+                // Only the other lanes execute the atomic.
+                let ir::Exit::Branch { yes, no, .. } = &mut ir.blocks[from].exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+            1 => {
+                // A later broadcast can have a different first active lane.
+                let later = ir.blocks[ids[1].0]
+                    .code
+                    .iter_mut()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+                    .unwrap();
+                later.args[0] = id;
+            }
+            2 => {
+                // An ordinary same-lane use also makes the undef observable.
+                let broadcast = ir.blocks[join]
+                    .code
+                    .iter()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+                    .unwrap()
+                    .result
+                    .unwrap();
+                let arg = ir
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.code)
+                    .flat_map(|i| &mut i.args)
+                    .find(|v| **v == broadcast)
+                    .unwrap();
+                *arg = id;
+            }
+            _ => {
+                // A nonzero prefix excludes the first active lane.
+                let b = ir
+                    .blocks
+                    .iter_mut()
+                    .find(|b| matches!(b.exit,ir::Exit::Branch{no,..} if no==ids[1].0))
+                    .unwrap();
+                let ir::Exit::Branch { yes, no, .. } = &mut b.exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+        }
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("unproven leader accepted");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("possibly live undef"),
+            "{change}: {e}"
+        );
+    }
+}
+
+#[test]
+fn crossing_forward_edges_have_no_selector_iterations() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(FALLTHROUGH, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert!(t.msl.contains("block_id"));
+        assert!(!t.msl.contains("while (block_id"));
+    }
+}
+
+#[test]
+fn waves_can_surround_a_repeated_selector() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(AFTER_LOOP, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        let first = t.msl.find("simd_ballot(").unwrap();
+        let start = t.msl.find("do {").unwrap();
+        let end = t.msl.rfind("while (block_id").unwrap();
+        let last = t.msl.rfind("simd_ballot(").unwrap();
+        assert!(first < start && start < end && end < last);
+    }
+}
+
+pub(super) const SINGLE_SYNC: &[u8] = include_bytes!("../fixtures/single_sync.dxil");
+pub(super) const WIDTH_SYNC: &[u8] = include_bytes!("../fixtures/width_sync.dxil");
+
+#[test]
+fn group_convergence_needs_the_right_width_and_active_set() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    for bytes in [SINGLE_SYNC, WIDTH_SYNC] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for t in [
+            translate(&req).unwrap(),
+            translate_unoptimized(&req).unwrap(),
+        ] {
+            assert!(t.msl.contains("threadgroup_barrier("));
+            assert!(t.msl.contains("threads_per_simdgroup"));
+        }
+        assert!(ComputeWaveRequirement::from_dxil(bytes)
+            .unwrap()
+            .check(16)
+            .is_err());
+    }
+    let decline = |ir: &ir::Shader| {
+        let e = verify::check(ir, Some(&rs))
+            .err()
+            .expect("unproved group synchronization accepted");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("nonuniform"),
+            "{e}"
+        );
+    };
+    let mut two = imported(SINGLE_SYNC);
+    two.threads = [8, 8, 1];
+    decline(&two);
+    decline(&imported(include_bytes!("../fixtures/split_sync.dxil")));
+
+    // A lane query has the same DXIL result and argument types as a width
+    // query, but it can split even a single group.
+    let mut lane = imported(WIDTH_SYNC);
+    lane.threads = [32, 1, 1];
+    let i = lane
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 112, .. }))
+        .unwrap();
+    let Op::Dx { opcode, callee } = &mut i.op else {
+        unreachable!()
+    };
+    *opcode = 111;
+    lane.values[*callee].data = Data::Function("dx.op.waveGetLaneIndex".into());
+    decline(&lane);
 }

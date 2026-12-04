@@ -1,29 +1,68 @@
 //! Wave calls observe the lanes active at this instruction, including loop
 //! iteration and branch participation. Keep them in place in SSA. Hoisting,
-//! commoning across masks or dispatching blocks through a selector is unsound.
+//! commoning across masks or mixing iterations in a selector is unsound.
 use super::{dxbc::ProgramKind, emit::value, invalid, ir::*, unsupported, Result};
 use std::fmt::Write;
 
 mod admission;
+mod leader;
 mod partition;
 mod quad;
 pub use admission::ComputeWaveRequirement;
 pub(super) use admission::{check_module, entry, Context, FEATURE, SHADER_FLAG};
+pub(super) use leader::leader_input;
 pub(super) use quad::{check_layout, compute_ids, compute_parameters};
 
 pub(super) fn is_opcode(op: u32) -> bool {
     matches!(op, 110..=123 | 135..=136 | 165..=167 | 221..=222)
 }
 
-fn first(ir: &Shader) -> Option<&Inst> {
+fn group_stage(kind: ProgramKind) -> bool {
+    matches!(
+        kind,
+        ProgramKind::Compute | ProgramKind::Mesh | ProgramKind::Amplification
+    )
+}
+
+/// Uniform across one *converged* group invocation, independently of the
+/// input value. The barrier fixed point still taints results in divergent
+/// blocks and phis reached through varying edges. The final PSO admission
+/// check fixes the hardware width. Neither the logical coordinate mapping
+/// nor partial occupancy changes ceil(group_threads / width).
+pub(super) fn group_uniform(ir: &Shader, i: &Inst) -> bool {
+    let Op::Dx { opcode, .. } = i.op else {
+        return false;
+    };
+    if !ir.wave.profile.is_some_and(|p| group_stage(p.kind)) {
+        return false;
+    }
+    match opcode {
+        112 => true, // Width is the same in every wave, even the tail.
+        113..=116 | 118..=120 | 135 => ir
+            .threads
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .is_some_and(|n| (1..=admission::WIDTH).contains(&n)),
+        _ => false,
+    }
+}
+
+fn calls(ir: &Shader) -> impl Iterator<Item = (&Inst, u32)> {
     ir.blocks
         .iter()
         .flat_map(|b| &b.code)
-        .find(|i| matches!(i.op, Op::Dx { opcode, .. } if is_opcode(opcode)))
+        .filter_map(|i| match i.op {
+            Op::Dx { opcode, .. } if is_opcode(opcode) => Some((i, opcode)),
+            _ => None,
+        })
 }
 
-pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
-    if let Some(i) = first(ir) {
+pub(super) fn reject_repeated_selector(block: &Block) -> Result<()> {
+    if let Some(i) = block
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode, .. } if is_opcode(opcode)))
+    {
         return Err(unsupported("wave or quad operation needs structured control flow").at(i.loc));
     }
     Ok(())
@@ -34,7 +73,7 @@ pub(super) fn reject_selector(ir: &Shader) -> Result<()> {
 pub(super) fn parameters(ir: &Shader) -> &'static str {
     if quad::uses_native(ir) && quad::remap(ir) {
         ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]], uint pf_q_lane [[thread_index_in_quadgroup]]"
-    } else if first(ir).is_some() {
+    } else if calls(ir).any(|(_, op)| op != 221) {
         ", uint pf_lane [[thread_index_in_simdgroup]], uint pf_width [[threads_per_simdgroup]]"
     } else {
         ""
@@ -75,7 +114,10 @@ pub(super) fn check(
         .wave
         .profile
         .ok_or_else(|| unsupported("missing wave stage context"))?;
-    if profile.kind != ProgramKind::Compute {
+    if matches!(profile.kind, ProgramKind::Mesh | ProgramKind::Amplification) && profile.minor < 5 {
+        return Err(invalid("mesh and amplification waves require SM 6.5"));
+    }
+    if !group_stage(profile.kind) && profile.kind != ProgramKind::Pixel {
         return Err(unsupported(format!(
             "wave semantics for {:?}",
             profile.kind
@@ -132,6 +174,14 @@ pub(super) fn check(
             }
             signature("waveActiveBit.i32", UINT, &[UINT, BYTE])?;
             immediate(ir, a[1], 2, "wave bit kind")?;
+        }
+        221 => {
+            if profile.kind != ProgramKind::Pixel || profile.minor < 6 {
+                return Err(invalid(
+                    "IsHelperLane needs a pixel shader of SM 6.6 or newer",
+                ));
+            }
+            signature("isHelperLane.i1", BOOL, &[])?;
         }
         122 | 123 | 222 => quad::check(ir, i, op, profile, signature)?,
         165..=167 => {
@@ -202,7 +252,22 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
     let t = ir.ty(id)?;
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
-    writeln!(s, "  {{ // {} wave", i.loc).unwrap();
+    // Default DXIL excludes helper lanes at each wave site, including
+    // those demoted by an earlier discard. The first-lane query is false
+    // on helpers. Other collective results there are undefined. Keep lane
+    // queries and quad operations available to all participating helpers.
+    let masked = ir
+        .wave
+        .profile
+        .is_some_and(|p| p.kind == ProgramKind::Pixel)
+        && !matches!(op, 111 | 112 | 122 | 123 | 221 | 222);
+    let guard = if masked {
+        writeln!(s, "  v{id} = {}(0);", super::emit::msl_type(t)?).unwrap();
+        "if (!simd_is_helper_thread()) "
+    } else {
+        ""
+    };
+    writeln!(s, "  {guard}{{ // {} wave", i.loc).unwrap();
     let expr = match op {
         110 => "simd_is_first()".into(),
         111 => "pf_lane".into(),
@@ -261,10 +326,63 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
         }
         135 => format!("simd_sum(uint({}))", v(0)?),
         136 => format!("simd_prefix_exclusive_sum(uint({}))", v(0)?),
+        221 => "simd_is_helper_thread()".into(),
         122 | 123 | 222 => quad::expression(s, ir, i, op)?,
         165..=167 => partition::expression(s, ir, i, op)?,
         _ => return Err(unsupported("wave emission")),
     };
     writeln!(s, "    v{id} = {expr};\n  }}").unwrap();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The stage owners provide the entry metadata, group dimensions, wrapper
+    // and final PSO check. Exercise the shared contract in isolation, including
+    // a lane-index-only shader that can observe the SM 6.6 quad ordering.
+    #[test]
+    fn mesh_and_amplification_wave_hooks() {
+        for kind in [ProgramKind::Mesh, ProgramKind::Amplification] {
+            let mut ir = Shader::default();
+            ir.wave.profile = Some(super::super::dxbc::ProgramInfo {
+                kind,
+                major: 6,
+                minor: 6,
+                dxil_version: 0x106,
+            });
+            ir.threads = [8, 4, 1];
+            ir.blocks.push(Block::default());
+            ir.blocks[0].code.push(Inst {
+                loc: Location {
+                    block: 0,
+                    instruction: 0,
+                },
+                result: Some(0),
+                op: Op::Dx {
+                    opcode: 111,
+                    callee: 1,
+                },
+                args: vec![],
+            });
+            let i = &ir.blocks[0].code[0];
+            check(&ir, i, 111, |name, ret, args| {
+                assert_eq!(name, "waveGetLaneIndex");
+                assert_eq!(ret, UINT);
+                assert!(args.is_empty());
+                Ok(())
+            })
+            .unwrap();
+            assert!(check(&ir, i, 221, |_, _, _| Ok(())).is_err());
+            check_layout(&ir).unwrap();
+            assert!(parameters(&ir).contains("thread_index_in_simdgroup"));
+            assert!(compute_parameters(&ir).contains("simdgroup_index_in_threadgroup"));
+            let mut ids = String::new();
+            compute_ids(&mut ids, &ir).unwrap();
+            assert!(ids.contains("pf_q_lane") && ids.contains("uint local_index"));
+            ir.threads = [6, 2, 1];
+            assert!(check_layout(&ir).unwrap_err().is_unsupported());
+        }
+    }
 }

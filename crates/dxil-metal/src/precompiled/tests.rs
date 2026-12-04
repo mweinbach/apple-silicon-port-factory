@@ -302,7 +302,7 @@ fn recipes_without_standalone_requests_still_require_generated_libraries() {
     let mut f = Fixture::new(NATIVE, Platform::MacOS);
     f.1.requests = 0;
     assert!(f.1.seal().is_err());
-    f.shader(1, ShaderProducer::NativeSm13, Platform::MacOS);
+    f.shader(1, ShaderProducer::NativeDxbc, Platform::MacOS);
     f.1.seal().unwrap();
     let verified = Bundle::verify(&f.1.root).unwrap();
     assert_eq!((verified.requests, verified.recipes), (0, 1));

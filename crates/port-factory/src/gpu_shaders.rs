@@ -17,21 +17,20 @@
 //!    - `OpenCL` (`opencl.dll` -> Metal Compute)
 //!    - `CUDA` (`nvcuda.dll` / `cudart64_*.dll` -> clean device query fallback or kernel translation)
 //! 3. **Standardized Shader File Format Catalog (`db/shader_formats.tsv`)**:
-//!    - Auto-detects and documents 14 binary/container/source shader formats (`DXBC_DXIL_SM6`,
-//!      `DXIL_RAW_BITCODE`, `DXBC_FXC_SM4_5`, `DXBC_ROOT_SIGNATURE`, `VULKAN_SPIRV_BINARY`,
-//!      `NORTHLIGHT_BINRFX`, `WGSL_SOURCE`, `HLSL_SOURCE`, `GLSL_SOURCE`, `METAL_MSL_SOURCE`,
-//!      `METAL_AIR_BITCODE`, `METAL_METALLIB`, `TRANSLATOR_AW2S_CACHE`, `PE_EMBEDDED_CONTAINER`).
-//! 4. **Native DirectX 12 + DirectX 11 + Vulkan `SPIR-V` -> Metal Conversion Pipeline**:
-//!    - Converts raw `.dxil`, `.dxbc`, `.cso`, `.fxo`, `.spv`, `.spirv`, `.wgsl`, `.metal`, and
-//!      embedded PE shader blobs into native Apple `.metallib` binaries cached in `~/Translator/ShaderCache`.
+//!    - Inspects raw shaders, embedded containers and portable cache records.
+//! 4. **Offline translation and export**:
+//!    - See `dxil_metal::formats` for supported frontends, signatures and target options.
+
+mod offline;
+pub use offline::{convert_shader_file, read_shader_input, write_shader_outputs, ShaderInput};
 
 use crate::vfs::WinFs;
 use crate::win32_db::canonical_dll;
 use anyhow::{Context, Result};
 use pe_image::{ImportName, Pe};
 use dxil_metal::formats::{
-    convert_raw_shader_to_metal, detect_shader_format, format_shader_catalog_table,
-    inspect_shader_bytes, sync_shader_formats_tsv, RawShaderConversion, ShaderFormatId,
+    detect_shader_format, format_shader_catalog_table,
+    inspect_shader_bytes, sync_shader_formats_tsv, ShaderFormatId,
     ShaderInspection,
 };
 use dxil_metal::pe::{extract_pe_shaders, PeEmbeddedShader};
@@ -998,66 +997,6 @@ pub fn inspect_shader_file(path: &Path) -> Result<ShaderInspection> {
         .unwrap_or_else(|| path.display().to_string());
     inspect_shader_bytes(&name, Some(path), &bytes)
         .map_err(|e| anyhow::anyhow!("inspect {}: {e}", path.display()))
-}
-
-/// Converts a raw shader file (`.dxil`, `.dxbc`, `.cso`, `.fxo`, `.spv`, `.spirv`, `.wgsl`,
-/// `.metal`) — or extracts the first embedded shader from a `.exe`/`.dll` if passed a PE binary —
-/// into a native Apple `.metallib` (and optional `.metal` MSL source).
-pub fn convert_shader_file(
-    input_path: &Path,
-    entry_point: Option<&str>,
-    out_metallib: Option<&Path>,
-    out_msl: Option<&Path>,
-) -> Result<RawShaderConversion> {
-    let bytes =
-        std::fs::read(input_path).with_context(|| format!("read {}", input_path.display()))?;
-    let fmt = detect_shader_format(Some(input_path), &bytes);
-
-    let conv = if fmt == ShaderFormatId::PeEmbeddedContainer {
-        // Extract first embedded DXBC/DXIL or SPIR-V shader from the PE binary and convert it
-        let name = input_path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let dxbc = extract_pe_shaders(&name, &bytes);
-        if let Some(first) = dxbc.iter().find(|s| !s.is_wave64).or_else(|| dxbc.first()) {
-            convert_raw_shader_to_metal(None, &first.dxbc_bytes, entry_point, None)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-        } else {
-            let spirv = extract_pe_spirv_shaders(&name, &bytes);
-            let first = spirv.first().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "PE binary {} contains no embedded DXBC/DXIL or SPIR-V shaders",
-                    input_path.display()
-                )
-            })?;
-            convert_raw_shader_to_metal(None, &first.spirv_bytes, entry_point, None)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-        }
-    } else {
-        convert_raw_shader_to_metal(Some(input_path), &bytes, entry_point, None)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-    };
-
-    if let Some(out_path) = out_metallib {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(out_path, &conv.compiled.metallib)
-            .with_context(|| format!("write {}", out_path.display()))?;
-    }
-
-    if let Some(msl_path) = out_msl {
-        if let Some(ref msl) = conv.msl_source {
-            if let Some(parent) = msl_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(msl_path, msl)
-                .with_context(|| format!("write {}", msl_path.display()))?;
-        }
-    }
-
-    Ok(conv)
 }
 
 /// Syncs `db/shader_formats.tsv` if `tsv_path` is provided and returns the formatted shader catalog table.

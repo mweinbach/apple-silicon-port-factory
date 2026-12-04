@@ -1,0 +1,507 @@
+//! The same reflection and provenance fields are used for freshly built
+//! libraries and verified cache entries. Unknown facts remain null.
+
+use super::{parse_json, JsonObj as Obj, JsonValue as Value};
+use dxil_metal::{
+    formats::{
+        library_target, CachedShaderInfo, DirectDetails, LibraryTarget, OfflineAction,
+        OfflineShader, ShaderFormatId,
+    },
+    hash::hash128,
+    native::NativeBindings,
+    native_dxbc, native_dxil, RootParameterKind, RootParameterLayoutKind as Param,
+    RootSignatureDesc, ShaderProducer, ShaderReflection, StageInfo,
+};
+
+fn array(values: impl IntoIterator<Item = Value>) -> Value {
+    Value::Array(values.into_iter().collect())
+}
+
+fn optional(n: Option<u32>) -> Value {
+    n.map_or(Value::Null, |n| Value::UInt(n.into()))
+}
+
+fn hash(n: u128) -> String {
+    format!("{n:032x}")
+}
+
+pub fn target(t: Option<LibraryTarget>) -> Value {
+    t.map_or(Value::Null, |t| {
+        Obj::new()
+            .str("sdk", t.platform.sdk())
+            .str("deployment", format!("{}.{}", t.min_os.0, t.min_os.1))
+            .build()
+    })
+}
+
+pub(super) fn declared_ranges(ranges: Option<&[dxil_metal::dxbc::ResourceBinding]>) -> Value {
+    ranges.map_or(Value::Null, |rows| {
+        array(rows.iter().map(|r| {
+            Obj::new()
+                .opt_str(
+                    "class",
+                    dxil_metal::DescriptorRangeType::from_raw(r.range_type)
+                        .map(|c| format!("{c:?}")),
+                )
+                .u64("space", r.space.into())
+                .u64("first_register", r.lower_bound.into())
+                .val(
+                    "last_register",
+                    optional((r.upper_bound != u32::MAX).then_some(r.upper_bound)),
+                )
+                .build()
+        }))
+    })
+}
+
+pub(super) fn library_exports(exports: &[dxil_metal::dxbc::LibraryFunction]) -> Value {
+    array(exports.iter().map(|f| {
+        Obj::new()
+            .str("name", &f.unmangled_name)
+            .str("symbol", &f.name)
+            .str("stage", f.kind.short_name())
+            .u64("payload_bytes", f.payload_size.into())
+            .u64("attribute_bytes", f.attribute_size.into())
+            .u64("features", f.features)
+            .u64("min_shader_target", f.min_shader_target.into())
+            .build()
+    }))
+}
+
+fn reflection(r: &ShaderReflection, producer: ShaderProducer) -> Value {
+    let entry = Obj::new()
+        .str("stage", format!("{:?}", r.stage))
+        .str("metal_entry", &r.function_name);
+    if matches!(producer, ShaderProducer::Msl | ShaderProducer::Metallib) {
+        return entry
+            .str("scope", "public_function_only")
+            .val("resources", Value::Null)
+            .val("function_constants", Value::Null)
+            .build();
+    }
+    let resources = array(r.resources.iter().map(|v| {
+        Obj::new()
+            .str("class", format!("{:?}", v.resource_type))
+            .str("name", &v.name)
+            .val("space", optional((v.space != u32::MAX).then_some(v.space)))
+            .val("slot", optional((v.slot != u32::MAX).then_some(v.slot)))
+            .val(
+                "root_offset_bytes",
+                optional((v.top_level_offset != u32::MAX).then_some(v.top_level_offset)),
+            )
+            .u64("size_bytes", v.size_bytes)
+            .build()
+    }));
+    let constants = array(r.function_constants.iter().map(|v| {
+        Obj::new()
+            .str("name", &v.name)
+            .u64("type", v.ty.into())
+            .build()
+    }));
+    let group = r.threadgroup_size().map_or(Value::Null, |size| {
+        array(size.map(|v| Value::UInt(v.into())))
+    });
+    let metadata = if r.json.is_empty() {
+        Value::Null
+    } else {
+        parse_json(&r.json).unwrap_or_else(|_| Value::Str(r.json.clone()))
+    };
+    let mut result = entry
+        .str("scope", "recorded")
+        .val("resources", resources)
+        .bool("needs_function_constants", r.needs_function_constants)
+        .val("function_constants", constants)
+        .val("threadgroup_size", group)
+        .val("producer_metadata", metadata);
+    match &r.info {
+        StageInfo::Vertex { inputs, .. } => {
+            result = result.val(
+                "vertex_inputs",
+                array(inputs.iter().map(|i| {
+                    Obj::new()
+                        .str("name", &i.name)
+                        .u64("attribute", i.attribute_index.into())
+                        .build()
+                })),
+            );
+        }
+        StageInfo::Fragment {
+            num_render_targets,
+            rt_index_int,
+            discards,
+        } => {
+            result = result
+                .i64("render_targets", (*num_render_targets).into())
+                .u64("integer_target_mask", (*rt_index_int).into())
+                .bool("discards", *discards);
+        }
+        _ => {}
+    }
+    result
+        .opt_str(
+            "stage_info",
+            (!matches!(r.info, StageInfo::None)).then(|| format!("{:?}", r.info)),
+        )
+        .build()
+}
+
+pub fn cache(c: &CachedShaderInfo) -> Value {
+    Obj::new()
+        .u64("version", c.version.into())
+        .str("key", hash(c.key))
+        .str("producer", c.producer.as_str())
+        .usize("metallib_bytes", c.metallib_len)
+        .str("metallib_hash", hash(c.metallib_hash))
+        .val("reflection", reflection(&c.reflection, c.producer))
+        .val(
+            "native_bindings",
+            c.native_bindings.as_ref().map_or(Value::Null, bindings),
+        )
+        .build()
+}
+
+pub(super) fn root_signature(d: &RootSignatureDesc) -> Value {
+    let layout = d.layout();
+    let params = array(
+        layout
+            .parameters
+            .iter()
+            .zip(&d.parameters)
+            .map(|(p, declared)| {
+                let obj = Obj::new()
+                    .u64("offset_bytes", p.offset.into())
+                    .u64("size_bytes", p.size.into())
+                    .u64("visibility", p.visibility.into());
+                match (&p.kind, &declared.kind) {
+                    (
+                        Param::DescriptorTable { ranges, .. },
+                        RootParameterKind::DescriptorTable(raw),
+                    ) => obj.str("kind", "table").val(
+                        "ranges",
+                        array(ranges.iter().zip(raw).map(|(r, raw)| {
+                            Obj::new()
+                                .str("class", format!("{:?}", r.range_type))
+                                .u64("space", r.register_space.into())
+                                .u64("base_register", r.base_shader_register.into())
+                                .val("count", optional(r.num_descriptors))
+                                .u64("flags", raw.flags.into())
+                                .u64(
+                                    "declared_offset",
+                                    raw.offset_in_descriptors_from_table_start.into(),
+                                )
+                                .u64("descriptor_index", r.descriptor_offset.into())
+                                .u64("offset_bytes", r.byte_offset)
+                                .build()
+                        })),
+                    ),
+                    (
+                        Param::Constants {
+                            shader_register,
+                            register_space,
+                            num_32bit_values,
+                        },
+                        _,
+                    ) => obj
+                        .str("kind", "constants")
+                        .u64("space", (*register_space).into())
+                        .u64("register", (*shader_register).into())
+                        .u64("words", (*num_32bit_values).into()),
+                    (
+                        Param::Descriptor {
+                            kind,
+                            shader_register,
+                            register_space,
+                        },
+                        RootParameterKind::Descriptor(_, raw),
+                    ) => obj
+                        .str("kind", format!("{kind:?}"))
+                        .u64("flags", raw.flags.into())
+                        .u64("space", (*register_space).into())
+                        .u64("register", (*shader_register).into()),
+                    _ => unreachable!("layout is derived from this signature"),
+                }
+                .build()
+            }),
+    );
+    Obj::new()
+        .str("canonical_hash", hash(d.canonical_hash()))
+        .str("version", format!("{:?}", d.version))
+        .u64("flags", d.flags.into())
+        .u64("size_bytes", layout.size.into())
+        .val("parameters", params)
+        .val(
+            "static_sampler_offset_bytes",
+            optional(layout.static_samplers.map(|s| s.offset)),
+        )
+        .val(
+            "static_samplers",
+            array(d.static_samplers.iter().enumerate().map(|(index, s)| {
+                Obj::new()
+                    .usize("descriptor_index", index)
+                    .u64("space", s.register_space.into())
+                    .u64("register", s.shader_register.into())
+                    .u64("visibility", s.visibility.into())
+                    .u64("filter", s.filter.into())
+                    .u64("address_u", s.address_u.into())
+                    .u64("address_v", s.address_v.into())
+                    .u64("address_w", s.address_w.into())
+                    .u64("comparison_func", s.comparison_func.into())
+                    .u64("max_anisotropy", s.max_anisotropy.into())
+                    .u64("border_color", s.border_color.into())
+                    .u64("mip_lod_bias_bits", s.mip_lod_bias.to_bits().into())
+                    .u64("min_lod_bits", s.min_lod.to_bits().into())
+                    .u64("max_lod_bits", s.max_lod.to_bits().into())
+                    .u64("flags", s.flags.into())
+                    .build()
+            })),
+        )
+        .build()
+}
+
+fn location(kind: &str, offset: u32, index: Option<u32>, words: Option<u32>) -> Value {
+    Obj::new()
+        .str("kind", kind)
+        .u64(
+            "metal_buffer",
+            dxil_metal::runtime::ARGUMENT_BUFFER_BIND_POINT,
+        )
+        .u64("root_offset_bytes", offset.into())
+        .val("descriptor_index", optional(index))
+        .val("words", optional(words))
+        .build()
+}
+
+fn bindings(plan: &NativeBindings) -> Value {
+    match plan {
+        NativeBindings::OpenGl(m) => {
+            let build = m.build.as_ref().map_or(Value::Null, |b| {
+                Obj::new()
+                    .str("namespace", &b.namespace)
+                    .str("compiler", &b.compiler)
+                    .str("tools_hash", hash(b.tools_hash))
+                    .str("target", &b.target)
+                    .str("library_hash", hash(b.library_hash))
+                    .build()
+            });
+            Obj::new()
+                .str("kind", "opengl")
+                .str("original_hash", hash(m.original_hash))
+                .bool("optimize", m.optimize)
+                .val("build", build)
+                .build()
+        }
+        // SM1–3 has a register image instead of D3D12 descriptor ranges.
+        // The common StageMetadata reflection already spells out that layout
+        // in reflection.producer_metadata. Preserve the associated identities.
+        NativeBindings::Sm13(m) => {
+            let build = m.build.as_ref().map_or(Value::Null, |b| {
+                Obj::new()
+                    .str("namespace", &b.namespace)
+                    .str("compiler", &b.compiler)
+                    .str("toolchain", &b.toolchain)
+                    .val(
+                        "target",
+                        target(Some(LibraryTarget {
+                            platform: b.target.platform,
+                            min_os: b.target.min_os,
+                        })),
+                    )
+                    .str("library_hash", hash(b.library_hash))
+                    .build()
+            });
+            Obj::new()
+                .str("kind", "sm1-3")
+                .str("original_hash", hash(m.original_hash))
+                .str("stage_key", hash(m.stage_key))
+                .bool("optimize", m.optimize)
+                .val("build", build)
+                .build()
+        }
+        NativeBindings::Dxil(rows) => array(rows.iter().map(|a| {
+            use native_dxil::Binding::*;
+            use native_dxil::ResourceKind as Kind;
+            let loc = match a.binding {
+                Root { offset } => location("descriptor", offset, None, None),
+                Constants { offset, words } => location("constants", offset, None, Some(words)),
+                Table { offset, index } => location("table", offset, Some(index), None),
+                StaticSampler { offset, index } => {
+                    location("static_sampler", offset, Some(index), None)
+                }
+                Heap { index } => Obj::new()
+                    .str("kind", "heap")
+                    .val("root_offset_bytes", Value::Null)
+                    .u64("descriptor_index", index.into())
+                    .u64(
+                        "metal_buffer",
+                        if a.class == dxil_metal::DescriptorRangeType::Sampler {
+                            dxil_metal::runtime::SAMPLER_HEAP_BIND_POINT
+                        } else {
+                            dxil_metal::runtime::DESCRIPTOR_HEAP_BIND_POINT
+                        },
+                    )
+                    .build(),
+            };
+            let obj = match a.kind {
+                Kind::Structured { stride } => Obj::new().u64("stride_bytes", stride.into()),
+                Kind::ConstantBuffer { bytes } => Obj::new().u64("constant_bytes", bytes.into()),
+                Kind::TypedBuffer { component } => {
+                    Obj::new().u64("component_type", component.into())
+                }
+                other => Obj::new().val("component_type", optional(other.texture_component())),
+            };
+            obj.str("class", format!("{:?}", a.class))
+                .val("space", optional((a.space != u32::MAX).then_some(a.space)))
+                .val(
+                    "register",
+                    optional((a.register != u32::MAX).then_some(a.register)),
+                )
+                .str("resource", format!("{:?}", a.kind))
+                .val("count", optional(a.count))
+                .val("index_value", optional(a.index_value))
+                .bool("nonuniform", a.nonuniform)
+                .u64("flags", a.flags.into())
+                .bool("read", a.read)
+                .bool("write", a.write)
+                .bool("atomic", a.atomic)
+                .bool("sampled", a.sampled)
+                .bool("texel_load", a.texel_load)
+                .bool("comparison", a.comparison)
+                .bool("zero_bias", a.zero_bias)
+                .val("location", loc)
+                .build()
+        })),
+        NativeBindings::Dxbc(rows) => array(rows.iter().map(|a| {
+            use native_dxbc::Location::*;
+            use native_dxbc::Resource as Kind;
+            let loc = match a.location {
+                Linear { offset } => location("linear", offset, None, None),
+                RootDescriptor { offset } => location("descriptor", offset, None, None),
+                Constants { offset, words } => location("constants", offset, None, Some(words)),
+                Table { offset, index } => location("table", offset, Some(index), None),
+                StaticSampler { offset, index } => {
+                    location("static_sampler", offset, Some(index), None)
+                }
+            };
+            let obj = match a.resource {
+                Kind::StructuredBuffer { stride } => Obj::new().u64("stride_bytes", stride.into()),
+                Kind::ConstantBuffer { vectors } => {
+                    Obj::new().u64("constant_bytes", u64::from(vectors) * 16)
+                }
+                Kind::Texture2D(t) | Kind::Texture2DArray(t) | Kind::TextureCube(t) | Kind::TypedBuffer(t) => {
+                    Obj::new().str("scalar", format!("{t:?}"))
+                }
+                _ => Obj::new(),
+            };
+            obj.str("class", format!("{:?}", a.class))
+                .u64("space", 0)
+                .u64("register", a.register.into())
+                .str("resource", format!("{:?}", a.resource))
+                .bool("read", a.read)
+                .bool("write", a.write)
+                .val("location", loc)
+                .build()
+        })),
+    }
+}
+
+fn direct(d: &DirectDetails) -> Value {
+    Obj::new()
+        .str("policy", d.policy.as_str())
+        .opt_str("backend", d.backend.map(|k| format!("{k:?}")))
+        .opt_str("namespace", d.namespace.clone())
+        .opt_str(
+            "min_gpu_family_option",
+            d.min_gpu_family.map(|family| format!("{family:?}")),
+        )
+        .str("root_origin", d.root_origin)
+        .bool("overrides_embedded", d.overrides_embedded)
+        .val("root", d.root.as_ref().map_or(Value::Null, root_signature))
+        .opt_str("fallback", d.fallback.clone())
+        .build()
+}
+
+/// Add input paths and written outputs in the command, outside compiler identity.
+pub fn report(s: &OfflineShader) -> Obj {
+    let lib = s.compiled();
+    let converted = match s.action {
+        OfflineAction::Pipeline => Value::Null,
+        action => Value::Bool(matches!(
+            action,
+            OfflineAction::Translate | OfflineAction::Compile
+        )),
+    };
+    Obj::new()
+        .str("format_code", s.source_format.code())
+        .str("action", s.action.as_str())
+        .val("converted", converted)
+        .str("producer", s.producer().as_str())
+        .opt_str("source_entry", s.source_entry.clone())
+        .val("reflection", reflection(s.reflection(), s.producer()))
+        .val(
+            "native_bindings",
+            s.native_bindings().map_or(Value::Null, bindings),
+        )
+        .val("direct3d", s.direct.as_ref().map_or(Value::Null, direct))
+        .val(
+            "requested_target",
+            target(s.requested_target.map(|t| LibraryTarget {
+                platform: t.platform,
+                min_os: t.min_os,
+            })),
+        )
+        .val(
+            "library_target",
+            target(lib.and_then(|l| library_target(&l.metallib))),
+        )
+        .opt_str("toolchain", s.toolchain.clone())
+        .opt_str(
+            "key",
+            lib.filter(|_| s.source_format != ShaderFormatId::MetalMetallib)
+                .map(|l| hash(l.key)),
+        )
+        .opt_str(
+            "msl_hash",
+            s.msl_source
+                .as_ref()
+                .map(|src| hash(hash128(src.as_bytes()))),
+        )
+        .opt_str("metallib_hash", lib.map(|l| hash(hash128(&l.metallib))))
+        .usize("metallib_bytes", lib.map_or(0, |l| l.metallib.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_heap_preserves_unknown_extent_dynamic_index_and_atomic_access() {
+        let plan = NativeBindings::Dxil(vec![native_dxil::ResourceAccess {
+            class: dxil_metal::DescriptorRangeType::Uav,
+            register: u32::MAX,
+            space: u32::MAX,
+            kind: native_dxil::ResourceKind::Raw,
+            binding: native_dxil::Binding::Heap { index: 7 },
+            count: None,
+            index_value: Some(42),
+            nonuniform: true,
+            flags: 3,
+            read: true,
+            write: true,
+            atomic: true,
+            sampled: false,
+            texel_load: false,
+            comparison: false,
+            zero_bias: false,
+        }]);
+        let report = bindings(&plan);
+        let access = &report.as_array().unwrap()[0];
+        for key in ["count", "register", "space"] {
+            assert_eq!(access.get(key), Some(&Value::Null));
+        }
+        assert_eq!(access.get("index_value").unwrap().as_u64(), Some(42));
+        assert_eq!(access.get("atomic").unwrap().as_bool(), Some(true));
+        let loc = access.get("location").unwrap();
+        assert_eq!(loc.get("metal_buffer").unwrap().as_u64(), Some(0));
+        assert_eq!(loc.get("descriptor_index").unwrap().as_u64(), Some(7));
+    }
+}

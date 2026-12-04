@@ -1,0 +1,172 @@
+//! Keep the submission and diagnostic record in the command allocator. The
+//! queue fills it once before commit. Completion or allocator recycling retires
+//! the ticket. A recycled address cannot authorize an older closed recording.
+use super::{DispatchRaysDesc, StateObject};
+use crate::metal::binding::UploadRing;
+use dxil_metal::native_dxil::ray::abi::Admission;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// Bit assignments match PFFault in the native dispatch kernel.
+fn describe(bits: u32) -> Result<(), String> {
+    if bits == 0 {
+        return Ok(());
+    }
+    let labels = [
+        "shader table bounds",
+        "shader identifier or table kind",
+        "short local root",
+        "short payload",
+        "trace recursion limit",
+        "ray flags",
+        "hit attributes",
+        "descriptor encoding or backing",
+        "private storage bounds",
+        "missing queue admission",
+    ];
+    let faults = labels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| (bits & (1 << i) != 0).then_some(*s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "native DispatchRays GPU fault {bits:#x} ({faults})"
+    ))
+}
+
+#[derive(Default)]
+struct Reports {
+    completed: u32,
+    next: u64,
+    live: BTreeMap<u64, *mut Admission>,
+}
+// Access is serialized by Status. Only the owning allocator or a completed
+// queue timeline retires a pointer. Both outlive its mapped storage use.
+unsafe impl Send for Reports {}
+
+#[derive(Default)]
+pub(crate) struct Status(Mutex<Reports>);
+
+#[derive(Clone)]
+struct Ticket {
+    status: Arc<Status>,
+    id: u64,
+}
+
+pub(crate) struct Pending {
+    _state: Arc<StateObject>,
+    ticket: Ticket,
+}
+
+pub(crate) struct DispatchCheck {
+    pub(crate) desc: DispatchRaysDesc,
+    pub(crate) local_addresses: bool,
+    pub(crate) heap: u64,
+    ticket: Ticket,
+}
+
+/// Drop only with the native queue's timeline hold after accepting the batch.
+pub(crate) struct Completion(Ticket);
+
+impl Status {
+    pub(crate) fn begin(
+        self: &Arc<Self>,
+        ring: &mut UploadRing,
+        state: Arc<StateObject>,
+        desc: DispatchRaysDesc,
+        local_addresses: bool,
+        heap: u64,
+    ) -> Result<(u64, DispatchCheck), String> {
+        let mut reports = self.0.lock().unwrap();
+        describe(reports.completed)?;
+        let id = reports.next;
+        reports.next = id.checked_add(1).ok_or("ray ticket overflow")?;
+        let (address, ptr) = ring.alloc(size_of::<Admission>(), align_of::<Admission>())?;
+        if ptr.is_null() {
+            return Err("native DispatchRays requires a mapped argument ring".into());
+        }
+        let ptr = ptr.cast::<Admission>();
+        // SAFETY: fresh aligned storage retained by this allocator.
+        unsafe { ptr.write(Admission::default()) };
+        reports.live.insert(id, ptr);
+        let ticket = Ticket {
+            status: self.clone(),
+            id,
+        };
+        ring.rt_dispatches.push(Pending {
+            _state: state,
+            ticket: ticket.clone(),
+        });
+        Ok((
+            address,
+            DispatchCheck {
+                desc,
+                local_addresses,
+                heap,
+                ticket,
+            },
+        ))
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let reports = self.0.lock().unwrap();
+        describe(reports.completed)?;
+        if !reports.live.is_empty() {
+            return Err(format!(
+                "{} native DispatchRays records still pending queue collection or allocator reset",
+                reports.live.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl DispatchCheck {
+    pub(crate) fn publish(&self, record: Admission) -> Result<(), String> {
+        let reports = self.ticket.status.0.lock().unwrap();
+        describe(reports.completed)?;
+        let &ptr = reports
+            .live
+            .get(&self.ticket.id)
+            .ok_or("native ray allocator already reset")?;
+        // SAFETY: the queue has claimed this recording for its only commit.
+        // A rejected batch may republish before retrying. The allocator
+        // removes its registration under this lock before recycling storage.
+        unsafe { ptr.write(record) };
+        Ok(())
+    }
+
+    pub(crate) fn completion(&self) -> Completion {
+        Completion(self.ticket.clone())
+    }
+}
+
+impl Ticket {
+    fn retire(&self) {
+        let mut reports = self.status.0.lock().unwrap();
+        let Some(ptr) = reports.live.remove(&self.id) else {
+            return;
+        };
+        // SAFETY: either the queue timeline passed, or the allocator is
+        // resetting/dropping, which requires GPU completion. A failed or
+        // abandoned recording has no GPU writer.
+        let bits = unsafe { ptr.cast::<u32>().read_volatile() };
+        reports.completed |= bits;
+        if let Err(e) = describe(bits) {
+            log::error!(target:"d3d","{e}");
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.ticket.retire();
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}

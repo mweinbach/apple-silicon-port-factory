@@ -1,0 +1,321 @@
+//! Portable linkage checks also run when replaying a sealed cache. Only
+//! public container tables are needed there, never bitcode import or DXC.
+use super::*;
+use crate::signature::{read_signature, SignatureKind as Kind, SignatureParameter as Param};
+use crate::{CompiledShader, ShaderProducer, StageInfo};
+use dxbc::{Container, ProgramKind as Stage};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub inputs: u32,
+    pub outputs: u32,
+    pub domain: u32,
+    pub topology: u32,
+    stride: u32,
+    patch_bytes: u32,
+    geometry: bool,
+    attributes: Vec<String>,
+}
+
+fn stage(bytes: &[u8], expected: Stage) -> Result<Container<'_>> {
+    let c = Container::parse(bytes).map_err(|e| invalid(e.to_string()))?;
+    if c.program().is_none_or(|p| p.kind != expected) {
+        return Err(invalid(format!("expected {expected:?} container")));
+    }
+    if c.is_sm4_bytecode() && expected != Stage::Pixel {
+        return Err(unsupported(format!("legacy {expected:?} in tessellation")));
+    }
+    Ok(c)
+}
+
+fn state(c: &Container<'_>) -> Result<[u32; 4]> {
+    let p = c
+        .part(dxbc::FOURCC_PSV0)
+        .ok_or_else(|| unsupported("linked tessellation needs PSV0"))?;
+    let size = u32::from_le_bytes(
+        p.get(..4)
+            .ok_or_else(|| invalid("short PSV0"))?
+            .try_into()
+            .unwrap(),
+    );
+    if size < 24 || size as usize + 4 > p.len() {
+        return Err(invalid("bad PSV0 runtime size"));
+    }
+    Ok(std::array::from_fn(|i| {
+        u32::from_le_bytes(p[4 + i * 4..8 + i * 4].try_into().unwrap())
+    }))
+}
+
+fn signature<'a>(c: &Container<'a>, kind: Kind) -> Result<Vec<Param<'a>>> {
+    read_signature(c, kind).map_err(|e| invalid(e.to_string()))
+}
+
+fn size(fields: &[Param<'_>]) -> Result<u32> {
+    let rows = fields
+        .iter()
+        .map(|p| p.register)
+        .max()
+        .map_or(0, |n| n.saturating_add(1));
+    if rows > 32 {
+        return Err(unsupported("unallocated or large tessellation register"));
+    }
+    Ok(rows * 16)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Packed,
+    Geometry,
+    Fragment { geometry: bool },
+}
+
+fn connect(outputs: &[Param<'_>], inputs: &[Param<'_>], target: Target) -> Result<()> {
+    let fragment = matches!(target, Target::Fragment { .. });
+    let mut seen_id = false;
+    for p in inputs {
+        if target != Target::Packed
+            && (p.system_value_type == 7 || p.semantic_name.eq_ignore_ascii_case("SV_PrimitiveID"))
+        {
+            let valid_location = if target == Target::Geometry {
+                p.register == u32::MAX && p.mask == 1
+            } else {
+                p.register < 32 && matches!(p.mask, 1 | 2 | 4 | 8)
+            };
+            if seen_id
+                || !p.matches("SV_PrimitiveID", 0)
+                || p.system_value_type != 7
+                || p.component_type != 1
+                || !valid_location
+                || p.stream != 0
+                || p.min_precision != 0
+            {
+                return Err(invalid("invalid tessellation SV_PrimitiveID signature"));
+            }
+            seen_id = true;
+            // The tessellator supplies the patch ID to GS or directly to PS.
+            // After GS, only an explicit, matching GS output can supply it.
+            if !matches!(target, Target::Fragment { geometry: true }) {
+                continue;
+            }
+            if !outputs.iter().any(|q| q.matches("SV_PrimitiveID", 0)) {
+                return Err(invalid(
+                    "pixel SV_PrimitiveID after GS requires an explicit GS output",
+                ));
+            }
+        }
+        if fragment
+            && ((p.matches("SV_IsFrontFace", 0) && p.system_value_type == 9)
+                || (p.matches("SV_SampleIndex", 0) && p.system_value_type == 10))
+        {
+            continue;
+        }
+        let q = outputs
+            .iter()
+            .find(|q| q.matches(p.semantic_name, p.semantic_index))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "missing tessellation producer for {}{}",
+                    p.semantic_name, p.semantic_index
+                ))
+            })?;
+        if q.component_type != p.component_type
+            || q.system_value_type != p.system_value_type
+            || q.register != p.register
+            || p.mask & !q.mask != 0
+            || q.read_write_mask & p.read_write_mask & p.mask != 0
+        {
+            return Err(invalid(format!(
+                "tessellation signature mismatch {q:?} -> {p:?}"
+            )));
+        }
+        if fragment && q.mask != p.mask {
+            return Err(unsupported(format!(
+                "different raster varying widths for {}{}",
+                p.semantic_name, p.semantic_index
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check original packed VS → HS → DS (including constants) → optional GS →
+/// raster interfaces. The renderer separately validates IA and output state.
+pub fn check_link(
+    vs: &[u8],
+    hs: &[u8],
+    ds: &[u8],
+    gs: Option<&[u8]>,
+    ps: Option<&[u8]>,
+) -> Result<Link> {
+    let vs = stage(vs, Stage::Vertex)?;
+    let hs = stage(hs, Stage::Hull)?;
+    let ds = stage(ds, Stage::Domain)?;
+    let [inputs, outputs, domain, topology] = state(&hs)?;
+    let [count, _, ds_domain, _] = state(&ds)?;
+    if outputs != count
+        || domain != ds_domain
+        || !(1..=3).contains(&domain)
+        || !(1..=32).contains(&inputs)
+        || !(1..=32).contains(&outputs)
+    {
+        return Err(invalid(format!("incompatible tessellation domains or control point counts (HS {inputs}->{outputs} domain {domain}, DS {count} domain {ds_domain})")));
+    }
+    mesh_entry(topology)?;
+    if (domain == 1 && topology > 2) || (domain != 1 && topology == 2) {
+        return Err(invalid("incompatible tessellation domain and topology"));
+    }
+    let points = signature(&hs, Kind::Output)?;
+    let patch = signature(&hs, Kind::PatchConstant)?;
+    connect(
+        &signature(&vs, Kind::Output)?,
+        &signature(&hs, Kind::Input)?,
+        Target::Packed,
+    )?;
+    connect(&points, &signature(&ds, Kind::Input)?, Target::Packed)?;
+    connect(
+        &patch,
+        &signature(&ds, Kind::PatchConstant)?,
+        Target::Packed,
+    )?;
+    let mut raster = signature(&ds, Kind::Output)?;
+    if let Some(bytes) = gs {
+        let gs = stage(bytes, Stage::Geometry)?;
+        if state(&gs)?[0] != topology.min(3) {
+            return Err(invalid("GS input disagrees with hull topology"));
+        }
+        connect(&raster, &signature(&gs, Kind::Input)?, Target::Geometry)?;
+        raster = signature(&gs, Kind::Output)?;
+    }
+    if !raster.iter().any(|p| {
+        p.matches("SV_Position", 0)
+            && p.system_value_type == 1
+            && p.component_type == 3
+            && p.mask == 15
+            && p.read_write_mask & 15 == 0
+    }) {
+        return Err(unsupported(
+            "tessellation raster output requires float4 SV_Position",
+        ));
+    }
+    if let Some(bytes) = ps {
+        let ps = stage(bytes, Stage::Pixel)?;
+        connect(
+            &raster,
+            &signature(&ps, Kind::Input)?,
+            Target::Fragment {
+                geometry: gs.is_some(),
+            },
+        )?;
+    }
+    Ok(Link {
+        inputs,
+        outputs,
+        domain,
+        topology,
+        stride: size(&points)?,
+        patch_bytes: size(&patch)?,
+        geometry: gs.is_some(),
+        attributes: signature(&vs, Kind::Input)?
+            .iter()
+            .filter(|p| p.system_value_type == 0)
+            .map(|p| format!("{}{}", p.semantic_name, p.semantic_index))
+            .collect(),
+    })
+}
+
+impl Link {
+    /// Verify cached artifacts before the renderer trusts loop bounds, payload
+    /// sizes, thread counts or the names used by Metal static linking.
+    pub fn validate(
+        &self,
+        vs: &CompiledShader,
+        hs: &CompiledShader,
+        ds: &CompiledShader,
+        gs: Option<&CompiledShader>,
+    ) -> Result<()> {
+        let check = |s: &CompiledShader, stage, name: &str| {
+            let r = &s.reflection;
+            if s.producer != ShaderProducer::NativeDxil
+                || !matches!(
+                    s.native_bindings,
+                    Some(crate::native::NativeBindings::Dxil(_))
+                )
+                || s.stage != stage
+                || r.stage != stage
+                || s.function_name != name
+                || r.function_name != name
+                || !r.json.is_empty()
+                || r.needs_function_constants
+                || !r.function_constants.is_empty()
+            {
+                return Err(invalid(format!("incompatible linked {stage:?} artifact")));
+            }
+            Ok(())
+        };
+        check(vs, ShaderStage::Vertex, VERTEX_ENTRY)?;
+        check(hs, ShaderStage::Hull, OBJECT_ENTRY)?;
+        check(ds, ShaderStage::Domain, DOMAIN_ENTRY)?;
+        if gs.is_some() != self.geometry {
+            return Err(invalid("missing or unexpected linked geometry stage"));
+        }
+        let StageInfo::Vertex {
+            vertex_output_size_in_bytes: 512,
+            needs_draw_params: true,
+            inputs,
+            ..
+        } = &vs.reflection.info
+        else {
+            return Err(invalid("linked vertex register ABI"));
+        };
+        if inputs.len() != self.attributes.len()
+            || inputs.iter().enumerate().any(|(i, a)| {
+                usize::from(a.attribute_index) != i
+                    || inputs[..i]
+                        .iter()
+                        .any(|b| b.name.eq_ignore_ascii_case(&a.name))
+                    || !self
+                        .attributes
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&a.name))
+            })
+        {
+            return Err(invalid("linked vertex input reflection"));
+        }
+        if !matches!(hs.reflection.info, StageInfo::Hull {
+            input_control_point_count, output_control_point_count, tessellator_domain, tessellator_output_primitive,
+            tessellator_partitioning:1..=4, tessellation_type_half:false, max_tessellation_factor,
+            max_patches_per_object_threadgroup:1, max_object_threads_per_patch, static_payload_size:0,
+            payload_size_per_patch:PAYLOAD_BYTES,output_control_point_size,patch_constants_size,..
+        } if input_control_point_count==self.inputs && output_control_point_count==self.outputs
+            && tessellator_domain==self.domain && tessellator_output_primitive==self.topology
+            && max_object_threads_per_patch==self.inputs.max(self.outputs)
+            && (1.0..=64.0).contains(&max_tessellation_factor) && output_control_point_size==self.stride
+            && patch_constants_size==self.patch_bytes && self.stride*self.outputs<=CONTROL_ROWS*16)
+        {
+            return Err(invalid(
+                "linked hull reflection disagrees with tessellation ABI",
+            ));
+        }
+        if !matches!(ds.reflection.info, StageInfo::Domain {
+            input_control_point_count, tessellator_domain, max_input_prims_per_mesh_threadgroup:PRIMITIVES_PER_GROUP,
+            input_control_point_size,patch_constants_size,tessellation_type_half:false,
+        } if input_control_point_count==self.outputs && tessellator_domain==self.domain
+            && input_control_point_size<=self.stride && patch_constants_size<=self.patch_bytes)
+        {
+            return Err(invalid(
+                "linked domain reflection disagrees with tessellation ABI",
+            ));
+        }
+        if let Some(g) = gs {
+            check(g, ShaderStage::Geometry, GEOMETRY_ENTRY)?;
+            if !matches!(g.reflection.info,StageInfo::Geometry {input_primitive,instance_count:1..=32,max_input_primitives_per_mesh_threadgroup:1,..}
+                if input_primitive==self.topology.min(3))
+            {
+                return Err(invalid(
+                    "linked geometry reflection disagrees with tessellation ABI",
+                ));
+            }
+        }
+        Ok(())
+    }
+}

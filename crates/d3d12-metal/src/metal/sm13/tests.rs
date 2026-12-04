@@ -271,3 +271,156 @@ fn vertex_lod_discard_blend_and_static_branch_match_cpu() {
         }
     }
 }
+
+fn triangle() -> (Geometry, Raster) {
+    let geometry = Geometry {
+        strip: false,
+        vertex_count: 3,
+        indices: None,
+        attributes: vec![Attribute {
+            register: 0,
+            stream: 0,
+            offset: 0,
+            format: 1,
+        }],
+        streams: vec![Stream {
+            slot: 0,
+            stride: 8,
+            bytes: [-1f32, 1., 3., 1., -1., -3.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        }],
+    };
+    let raster = Raster {
+        viewport: [0, 0, 4, 4],
+        depth_range: [0., 1.],
+        scissor: None,
+        cull: 1,
+        write_mask: 15,
+        blend: None,
+    };
+    (geometry, raster)
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn overlapping_triangles_observe_destination_alpha_only_on_a8() {
+    let v = Shader::compile(
+        &bytes(&[
+            0xfffe0200, 0x0200001f, 0x80000000, 0x900f0000, 0x02000001, 0xc00f0000, 0x90e40000,
+            0xffff,
+        ]),
+        ShaderStage::Vertex,
+        true,
+    )
+    .unwrap();
+    let p = Shader::compile(
+        &bytes(&[
+            0xffff0200, 0x05000051, 0xa00f0000, 0, 0, 0x3f800000, 0x3e800000, 0x02000001,
+            0x800f0800, 0xa0e40000, 0xffff,
+        ]),
+        ShaderStage::Fragment,
+        true,
+    )
+    .unwrap();
+    let stage = |shader| Stage {
+        shader,
+        constants: vec![],
+        textures: vec![],
+    };
+    let (mut geometry, mut raster) = triangle();
+    geometry.indices = Some(vec![0, 1, 2, 0, 1, 2]);
+    raster.blend = Some(Blend {
+        rgb: [7, 1, 1],   // blue * destination alpha
+        alpha: [2, 1, 1], // store source alpha
+    });
+    // Same stage pair and draw state. The cached PSO must account for
+    // whether the first triangle can change the second one's blend factor.
+    for (format, initial, expected) in [(21, 255, [64, 0, 0, 64]), (22, 0, [255, 0, 0, 255])] {
+        let mut pixels = [0, 0, 0, initial].repeat(16);
+        draw(
+            &stage(&v),
+            &stage(&p),
+            &geometry,
+            &raster,
+            Target {
+                width: 4,
+                height: 4,
+                format,
+                pixels: &mut pixels,
+            },
+        )
+        .unwrap();
+        assert_eq!(pixels, expected.repeat(16), "D3DFORMAT {format}");
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn relative_address_local_override_and_runtime_repeat_match_cpu() {
+    let vs = bytes(&[
+        0xfffe0300, 0x0200001f, 0x80000000, 0x900f0000, // dcl_position v0
+        0x0200001f, 0x80000000, 0xe00f0000, // dcl_position o0
+        0x0200001f, 0x80000005, 0xe00f0001, // dcl_texcoord o1
+        0x05000051, 0xa00f0006, 0x3e800000, 0x3f000000, 0x3f400000, 0x3f800000, 0x0200002e,
+        0xb0020000, 0xa0000001, // mova a0.y, c1.x
+        0x02000001, 0xe00f0000, 0x90e40000, 0x03000001, 0xe00f0001, 0xa0e42004,
+        0xb0550000, // mov o1, c4[a0.y]
+        0xffff,
+    ]);
+    let ps = bytes(&[
+        0xffff0300, 0x0200001f, 0x80000005, 0x900f0000, 0x02000001, 0x800f0000, 0x90e40000,
+        0x01000026, 0xf0e40001, // rep i1
+        0x03000002, 0x800f0000, 0x80e40000, 0xa0e40000, 39, 0x02000001, 0x800f0800, 0x80e40000,
+        0xffff,
+    ]);
+    let (geometry, raster) = triangle();
+    for opt in [false, true] {
+        let v = Shader::compile(&vs, ShaderStage::Vertex, opt).unwrap();
+        let p = Shader::compile(&ps, ShaderStage::Fragment, opt).unwrap();
+        for (offset, repeats, bgra) in [
+            (-2.2, 0, [96, 64, 32, 128]),  // c2, no iterations
+            (1.8, 2, [223, 159, 96, 255]), // c6 from DEF overrides uploaded data
+            (-5.0, 1, [16; 4]),            // below c0
+            (252.0, 3, [48; 4]),           // above c255
+        ] {
+            let mut c = [[1.; 4]; 256];
+            c[1][0] = offset;
+            c[2] = [0.125, 0.25, 0.375, 0.5];
+            let vertex = Stage {
+                shader: &v,
+                constants: v.translation.bindings.pack_constants(&c, &[], &[]).unwrap(),
+                textures: vec![],
+            };
+            let pixel = Stage {
+                shader: &p,
+                constants: p
+                    .translation
+                    .bindings
+                    .pack_constants(&[[0.0625; 4]], &[[0; 4], [repeats, 0, 0, 0]], &[])
+                    .unwrap(),
+                textures: vec![],
+            };
+            let mut pixels = vec![0; 64];
+            draw(
+                &vertex,
+                &pixel,
+                &geometry,
+                &raster,
+                Target {
+                    width: 4,
+                    height: 4,
+                    format: 21,
+                    pixels: &mut pixels,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                pixels,
+                bgra.repeat(16),
+                "optimize={opt}, offset={offset}, repeats={repeats}"
+            );
+        }
+    }
+}

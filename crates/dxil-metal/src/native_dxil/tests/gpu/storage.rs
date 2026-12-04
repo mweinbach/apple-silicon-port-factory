@@ -34,7 +34,7 @@ fn dispatch_storage_reference() {
     storage(&Gpu::new(), true);
 }
 
-fn checked_output(g: &Gpu, dxil: &[u8], reference: bool, groups: [u32; 3], expected: &[u32]) {
+pub(super) fn checked_output(g: &Gpu, dxil: &[u8], reference: bool, groups: [u32; 3], expected: &[u32]) {
     let rs = root(vec![uav(0)]);
     let l = rs.layout();
     for k in g.kernels(dxil, &rs, reference) {

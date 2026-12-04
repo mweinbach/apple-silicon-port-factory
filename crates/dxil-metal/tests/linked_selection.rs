@@ -1,0 +1,140 @@
+//! Geometry has different object entry names on the two compilers. Verify
+//! the complete group decision independently of device archive creation.
+#![cfg(target_os = "macos")]
+
+use dxil_metal::*;
+
+fn signed(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    dxbc::sign_container(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn group_key_includes_both_abis_and_the_recipe() {
+    let opts = CompileOptions::default();
+    let named = CompileOptions {
+        metal_function_name: Some("object".into()),
+        ..Default::default()
+    };
+    let key = |a: &CompileOptions, b: &CompileOptions, recipe| {
+        let stage = StageVariants {
+            reference: CompileRequest::new(b"program", None, a),
+            native_options: b,
+        };
+        LinkedStages {
+            vertex: stage,
+            geometry: Some(stage),
+            tessellation: None,
+            pixel: None,
+        }
+        .mixed_key(recipe, "compiler")
+        .unwrap()
+    };
+    let k = key(&opts, &opts, 1);
+    assert_ne!(k, key(&named, &opts, 1));
+    assert_ne!(k, key(&opts, &named, 1));
+    assert_ne!(k, key(&opts, &opts, 2));
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and the reference converter"]
+fn geometry_selects_both_stages_and_recovers_the_route_without_conversion() {
+    use native_dxil::geometry::{MESH_ENTRY, OBJECT_ENTRY};
+    let pipe = ShaderPipeline::with_policy(
+        CacheConfig {
+            disk_dir: None,
+            memory_limit_bytes: 1 << 25,
+        },
+        BackendKind::InProcess,
+        CompilerPolicy::PreferNative,
+    )
+    .unwrap();
+    let vs = signed(include_bytes!("fixtures/geometry/VS.dxil"));
+    let gs = signed(include_bytes!("fixtures/geometry/Triangles.dxil"));
+    let root = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameter {
+            visibility: 4,
+            kind: RootParameterKind::Constants {
+                shader_register: 1,
+                register_space: 0,
+                num_32bit_values: 1,
+            },
+        }],
+        static_samplers: vec![],
+        flags: 1,
+    });
+    let g = CompileOptions {
+        geometry_tessellation_emulation: true,
+        ..Default::default()
+    };
+    let v = CompileOptions {
+        stage_in_mode: StageInMode::SeparateFunction,
+        input_topology: Some(InputTopology::Triangle),
+        ..g.clone()
+    };
+    let nv = CompileOptions {
+        metal_function_name: Some(OBJECT_ENTRY.into()),
+        ..v.clone()
+    };
+    let ng = CompileOptions {
+        metal_function_name: Some(MESH_ENTRY.into()),
+        ..g.clone()
+    };
+    let stages = LinkedStages {
+        vertex: StageVariants {
+            reference: CompileRequest::new(&vs, Some(&root), &v),
+            native_options: &nv,
+        },
+        geometry: Some(StageVariants {
+            reference: CompileRequest::new(&gs, Some(&root), &g),
+            native_options: &ng,
+        }),
+        tessellation: None,
+        pixel: None,
+    };
+    let (a, layout) = pipe
+        .compile_emulated_graphics(1, &stages, || Ok(7))
+        .unwrap();
+    assert_eq!(layout, Some(7));
+    assert!(a.iter().all(|s| s.producer == ShaderProducer::NativeDxil));
+    assert_eq!(a.vertex.function_name, OBJECT_ENTRY);
+    assert_eq!(a.geometry.as_ref().unwrap().function_name, MESH_ENTRY);
+    let (b, layout) = pipe
+        .compile_emulated_graphics::<()>(2, &stages, || Err(Error::Unsupported("state".into())))
+        .unwrap();
+    assert!(layout.is_none());
+    assert!(b.iter().all(|s| s.producer == ShaderProducer::Msc));
+    assert_ne!(a.vertex.key, b.vertex.key);
+    assert!(matches!(
+        pipe.compile_emulated_graphics::<()>(3, &stages, || Err(Error::InvalidInput(
+            "bad link".into()
+        ))),
+        Err(Error::InvalidInput(_))
+    ));
+    cache::run_cache_only(|| {
+        let (aa, layout) = pipe
+            .compile_emulated_graphics(1, &stages, || Ok(8))
+            .unwrap();
+        assert_eq!(layout, Some(8));
+        assert_eq!(aa.vertex.key, a.vertex.key);
+        let (bb, layout) = pipe
+            .compile_emulated_graphics::<()>(2, &stages, || {
+                panic!("reference replay must skip native preflight")
+            })
+            .unwrap();
+        assert!(layout.is_none());
+        assert_eq!(bb.vertex.key, b.vertex.key);
+        assert!(pipe
+            .compile_emulated_graphics::<()>(4, &stages, || panic!(
+                "cache miss must skip preflight"
+            ))
+            .is_err());
+        assert!(pipe
+            .compile_emulated_graphics::<()>(1, &stages, || Err(Error::InvalidInput(
+                "bad layout".into()
+            )))
+            .is_err());
+    });
+}

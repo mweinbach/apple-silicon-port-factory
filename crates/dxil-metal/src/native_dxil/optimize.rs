@@ -77,6 +77,17 @@ pub(super) fn run(
     plan: &mut Plan,
     passes: Passes,
 ) -> Result<Vec<Optimization>> {
+    run_with(ir, plan, passes, |ir| verify::check(ir, root))
+}
+
+/// Rebuild stage-specific bindings and verify the transformed graph after
+/// every changed pass. The caller has already checked the original input.
+pub(super) fn run_with(
+    ir: &mut Shader,
+    plan: &mut Plan,
+    passes: Passes,
+    mut check: impl FnMut(&Shader) -> Result<Plan>,
+) -> Result<Vec<Optimization>> {
     let mut changes = vec![];
     if ir.disable_optimizations || passes == Passes::NONE {
         return Ok(changes);
@@ -91,7 +102,7 @@ pub(super) fn run(
             if checked != changes.len() {
                 // A failed postcondition is a compiler error. Never make it
                 // eligible for a compatibility fallback.
-                *plan = verify::check(ir, root)
+                *plan = check(ir)
                     .map_err(|e| invalid(format!("verification after {name}: {e}")))?;
                 checked = changes.len();
             }
@@ -118,7 +129,7 @@ pub(super) fn run(
         }
     }
     if passes.narrow_reads {
-        select_lanes(ir, plan, true, &mut changes);
+        select_lanes(ir, plan, true, &mut changes)?;
     }
     Ok(changes)
 }
@@ -246,13 +257,13 @@ enum Expression {
 fn key(values: &[Value], id: Id, i: &Inst) -> Option<(Expression, Vec<Id>)> {
     Some((
         match i.op {
-            Op::Binary { code, flags } if matches!(values[id].ty, UINT | BOOL) => {
+            Op::Binary { code, flags } if matches!(values[id].ty, UINT | ULONG | BOOL) => {
                 Expression::Binary(code, flags)
             }
             Op::Compare {
                 predicate,
                 flags: 0,
-            } if matches!(values[i.args[0]].ty, UINT | BOOL) => Expression::Compare(predicate),
+            } if matches!(values[i.args[0]].ty, UINT | ULONG | BOOL) => Expression::Compare(predicate),
             Op::Extract(n) => Expression::Extract(n),
             Op::Dx {
                 opcode: op @ 93..=96,
@@ -292,13 +303,16 @@ fn rewrite(ir: &mut Shader, cse: bool, changes: &mut Vec<Optimization>) -> Resul
                 };
                 ("common_expressions", *expressions.entry(key).or_insert(id))
             } else {
-                if let Some(x) = fold(&ir.values, id, i) {
+                if let Some(x) = fold(&ir.values, id, i)
+                    .map(u64::from)
+                    .or_else(|| super::unsigned64::fold(&ir.values, id, i))
+                {
                     changes.push(Optimization::inst(
                         "simplify",
                         i,
                         format!("exact constant {x:#010x}"),
                     ));
-                    ir.values[id].data = Data::Bits(x.into());
+                    ir.values[id].data = Data::Bits(x);
                     return false;
                 }
                 let Some(other) = identity(&ir.values, id, i) else {
@@ -500,7 +514,7 @@ pub(super) fn select_lanes(
     plan: &mut Plan,
     optional: bool,
     changes: &mut Vec<Optimization>,
-) {
+) -> Result<()> {
     use super::bindings::{Binding, ResourceKind};
     use crate::DescriptorRangeType as Class;
     let mut used = vec![0u32; ir.values.len()];
@@ -530,11 +544,25 @@ pub(super) fn select_lanes(
         ) {
             continue;
         }
+        let id = i.result.unwrap();
+        if let Binding::Constants { words, .. } = r.binding {
+            if used[id] != 0 {
+                let row = ir.uint(i.args[1]).map_err(|_| {
+                    super::unsupported("dynamic row in inline root constants").at(i.loc)
+                })?;
+                let end = u64::from(row) * 4 + u64::from(32 - used[id].leading_zeros());
+                if end > u64::from(words) {
+                    return Err(invalid(format!(
+                        "inline CBV needs {end} words, root supplies {words}"
+                    ))
+                    .at(i.loc));
+                }
+            }
+        }
         let required = op != 139 && matches!(r.binding, Binding::Root { .. });
         if !required && (!optional || r.class == Class::Uav) {
             continue;
         }
-        let id = i.result.unwrap();
         let Some(mask) = plan.load_lanes.get_mut(&id) else {
             continue;
         };
@@ -553,6 +581,7 @@ pub(super) fn select_lanes(
             *mask = next;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -574,8 +603,7 @@ mod tests {
         // A switch has two edges to block 1 and a default through block 2.
         // A wrapping add selects 0. Pruning must drop one repeated edge and
         // the incoming edge from the removed block before simplifying phis.
-        let mut ir = Shader::default();
-        ir.values = (0..10)
+        let values = (0..10)
             .map(|id| Value {
                 ty: UINT,
                 data: match id {
@@ -585,7 +613,7 @@ mod tests {
                 },
             })
             .collect();
-        ir.blocks = vec![
+        let blocks = vec![
             Block {
                 code: vec![inst(2, Op::Binary { code: 0, flags: 0 }, &[0, 1])],
                 exit: Exit::Switch {
@@ -612,7 +640,11 @@ mod tests {
                 exit: Exit::Return,
             },
         ];
-        ir
+        Shader {
+            values,
+            blocks,
+            ..Default::default()
+        }
     }
 
     #[test]

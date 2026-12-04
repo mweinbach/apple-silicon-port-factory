@@ -1,6 +1,8 @@
 //! Register-file bodies for linked vertex and geometry lowering. The caller
 //! owns the Metal entry, stage interfaces, primitive assembly and reflection.
 //! A decoded GS body alone is insufficient for a standalone Metal pipeline.
+mod writes;
+
 use super::Error::{Invalid, Unsupported};
 use super::{
     emit, ir,
@@ -9,8 +11,8 @@ use super::{
 };
 use crate::{CompileRequest, ShaderStage};
 
-/// D3D primitive and topology numbers from the declarations. Only stream
-/// zero, one GS instance and statically indexed primitive inputs are accepted.
+/// D3D primitive and topology numbers from the declarations. Stream zero
+/// and statically indexed primitive inputs are accepted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Geometry {
     pub input_primitive: u32,
@@ -41,6 +43,28 @@ pub fn decode(req: &CompileRequest<'_>) -> Result<Program, Error> {
     Ok(Program { p, bindings })
 }
 
+pub(super) fn translate(p: ir::Program, bindings: Vec<Binding>, entry: &str) -> Result<super::Translation, Error> {
+    let program = Program { p, bindings };
+    writes::check(&program.p)?;
+    let (msl, info) = crate::native_dxil::geometry::legacy(&program, entry)?;
+    Ok(super::Translation {
+        msl,
+        reflection: crate::ShaderReflection {
+            stage: program.stage(),
+            function_name: entry.into(),
+            info,
+            resources: program.bindings.iter().map(Binding::reflect).collect(),
+            needs_function_constants: false,
+            function_constants: vec![],
+            json: String::new(),
+        },
+        optimizations: program.p.optimizations,
+        bindings: program.bindings,
+        inputs: program.p.inputs,
+        outputs: program.p.outputs,
+    })
+}
+
 impl Program {
     pub fn stage(&self) -> ShaderStage {
         self.p.stage
@@ -51,6 +75,9 @@ impl Program {
     pub fn outputs(&self) -> &[SignatureElement] {
         &self.p.outputs
     }
+    pub fn optimizations(&self) -> super::Optimizations {
+        self.p.optimizations
+    }
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
     }
@@ -58,10 +85,17 @@ impl Program {
         (self.p.stage == ShaderStage::Geometry).then_some(self.p.geometry.info)
     }
 
+    /// Mesh groups per input primitive, including the implicit single instance.
+    pub fn geometry_instance_count(&self) -> Option<u32> {
+        self.geometry().map(|_| self.p.geometry.instances.unwrap_or(1))
+    }
+
     /// Emit statements inside a caller-owned function. Provide
     /// `constant uint *root` if there are bindings. `init` runs after register
     /// declarations. Fill the declared lanes in `uint4 vN` (VS) or
-    /// `uint4 vN[vertex]` (GS). Values are raw register bits. `on_return`
+    /// `uint4 vN[vertex]` (GS). A GS using the dedicated system registers
+    /// reads `uint primitiveID` and `uint gsInstanceID` from the containing
+    /// function. Values are raw register bits. `on_return`
     /// must transfer control and may read `uint4 oN`. `on_emit` snapshots
     /// those outputs and `on_cut` ends a strip. Each event is scoped in
     /// braces, including conditional returns. Hooks are trusted MSL supplied
@@ -75,7 +109,7 @@ impl Program {
 pub(super) struct Declarations {
     pub info: Geometry,
     stream: bool,
-    instances: bool,
+    instances: Option<u32>,
 }
 
 fn stream_zero(r: &mut Reader<'_>) -> Result<(), Error> {
@@ -89,6 +123,10 @@ fn stream_zero(r: &mut Reader<'_>) -> Result<(), Error> {
 }
 
 impl Declarations {
+    pub fn has_instances(&self) -> bool {
+        self.instances.is_some()
+    }
+
     pub fn declare(&mut self, op: u32, flags: u32, r: &mut Reader<'_>) -> Result<(), Error> {
         ir::controls(flags, if matches!(op, 92 | 93) { 0x1f800 } else { 0 })?;
         let n = flags >> 11;
@@ -122,12 +160,12 @@ impl Declarations {
                 stream_zero(r)?;
                 self.stream = true;
             }
-            206 if !self.instances => {
+            206 if self.instances.is_none() => {
                 let count = r.word()?;
-                if count != 1 {
-                    return Err(Unsupported(format!("geometry instance count {count}")));
+                if !(1..=32).contains(&count) {
+                    return Err(Invalid(format!("geometry instance count {count}")));
                 }
-                self.instances = true;
+                self.instances = Some(count);
             }
             _ => return Err(Invalid("duplicate geometry declaration".into())),
         }
@@ -145,6 +183,9 @@ impl Declarations {
     pub fn validate(&self) -> Result<(), Error> {
         if self.info.input_primitive == 0 || self.info.output_topology == 0 || self.info.max_output_vertices == 0 {
             return Err(Invalid("missing geometry primitive, topology or output count".into()));
+        }
+        if self.instances.unwrap_or(1) * self.info.max_output_vertices > 1024 {
+            return Err(Invalid("geometry instances exceed 1024 output vertices per input primitive".into()));
         }
         Ok(())
     }

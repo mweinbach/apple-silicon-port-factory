@@ -7,6 +7,7 @@
 //! - `records.aw2m`: append-only records, each `u32 len | payload | u64 xxh64(payload)`;
 //!   a torn or corrupt tail is ignored on load.
 //! - `dxil/<xx>/<hash128>.dxil`: DXIL containers, content-addressed.
+//! - `inputs/<xx>/<hash128>.bin`: original non-DXBC stage inputs (v2 records).
 //! - `rs/<hash128>.rts0`: root signatures (canonical RTS0), keyed by
 //!   [`RootSignature::hash`].
 //!
@@ -18,7 +19,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::compiler::{CompileOptions, CompileRequest};
 use crate::hash::{hash128, xxh64};
@@ -27,14 +28,20 @@ use crate::root_signature::RootSignature;
 use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
+mod portable;
+pub use portable::ManifestKind;
+
 const RECORDS: &str = "records.aw2m";
 const RECORD_VERSION: u8 = 1;
 
 /// One recorded compile request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestEntry {
+    pub kind: ManifestKind,
     /// Converter-independent request key (cache key without the converter fingerprint).
     pub key: u128,
+    /// Hash of the original input. The historical field name also covers
+    /// non-DXBC requests. Use `Manifest::input` to resolve the correct store.
     pub dxil_hash: u128,
     pub root_signature: Option<u128>,
     pub local_root_signature: Option<u128>,
@@ -64,6 +71,9 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 }
 
 fn encode_entry(e: &ManifestEntry) -> Vec<u8> {
+    if e.kind != ManifestKind::Direct3D {
+        return portable::encode(e);
+    }
     let mut w = Writer::default();
     w.u8(RECORD_VERSION).u128(e.key).u128(e.dxil_hash);
     for h in [e.root_signature, e.local_root_signature] {
@@ -79,8 +89,10 @@ fn encode_entry(e: &ManifestEntry) -> Vec<u8> {
 
 fn decode_entry(b: &[u8]) -> Result<ManifestEntry, Error> {
     let mut r = Reader::new(b);
-    if r.u8()? != RECORD_VERSION {
-        return Err(Error::Io("manifest record: unknown version".into()));
+    match r.u8()? {
+        RECORD_VERSION => (),
+        portable::VERSION => return portable::decode(&mut r),
+        _ => return Err(Error::Io("manifest record: unknown version".into())),
     }
     let key = r.u128()?;
     let dxil_hash = r.u128()?;
@@ -88,6 +100,7 @@ fn decode_entry(b: &[u8]) -> Result<ManifestEntry, Error> {
     let root_signature = opt_hash(&mut r)?;
     let local_root_signature = opt_hash(&mut r)?;
     Ok(ManifestEntry {
+        kind: ManifestKind::Direct3D,
         key,
         dxil_hash,
         root_signature,
@@ -160,7 +173,9 @@ impl ManifestWriter {
         let mut stored_rs = HashSet::new();
         for e in &entries {
             seen.insert(e.key);
-            stored_dxil.insert(e.dxil_hash);
+            if e.kind == ManifestKind::Direct3D {
+                stored_dxil.insert(e.dxil_hash);
+            }
             if let Some(h) = e.root_signature {
                 stored_rs.insert(h);
             }
@@ -212,6 +227,13 @@ impl ManifestWriter {
         &self.dir
     }
 
+    /// Share the live writer with APIs that can record without opening any
+    /// converter, offline compiler or helper.
+    pub fn global() -> Option<Arc<Self>> {
+        static WRITER: OnceLock<Option<Arc<ManifestWriter>>> = OnceLock::new();
+        WRITER.get_or_init(|| Self::from_env().map(Arc::new)).clone()
+    }
+
     /// Number of distinct requests recorded (including earlier runs).
     pub fn len(&self) -> usize {
         self.seen.read().unwrap().len()
@@ -253,6 +275,7 @@ impl ManifestWriter {
             Ok(Some(h))
         };
         let entry = ManifestEntry {
+            kind: ManifestKind::Direct3D,
             key,
             dxil_hash,
             root_signature: store_rs(req.root_signature)?,
@@ -261,17 +284,22 @@ impl ManifestWriter {
             expected_stage: req.expected_stage,
             options: req.options.clone(),
         };
-        let payload = encode_entry(&entry);
+        self.append_entry(&entry)
+    }
+
+    fn append_entry(&self, entry: &ManifestEntry) -> Result<bool, Error> {
+        let payload = encode_entry(entry);
         let mut rec = Vec::with_capacity(payload.len() + 12);
         rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         rec.extend_from_slice(&payload);
         rec.extend_from_slice(&xxh64(&payload, 0).to_le_bytes());
         let mut seen = self.seen.write().unwrap();
-        if !seen.insert(key) {
+        if seen.contains(&entry.key) {
             return Ok(false);
         }
         // One write per record on an O_APPEND file, so concurrent writers don't interleave.
         self.file.lock().unwrap().write_all(&rec).map_err(|e| io(&self.dir.join(RECORDS), e))?;
+        seen.insert(entry.key);
         Ok(true)
     }
 }
@@ -369,7 +397,7 @@ impl Manifest {
         }
         std::fs::create_dir_all(dst_dir).map_err(|e| io(dst_dir, e))?;
         let mut seen_keys = HashSet::new();
-        let mut copied_dxil = HashSet::new();
+        let mut copied_inputs = HashSet::new();
         let mut copied_rs = HashSet::new();
         let mut records_buf = Vec::new();
         let mut entries_written = 0usize;
@@ -380,21 +408,23 @@ impl Manifest {
                 if seen_keys.contains(&e.key) {
                     continue;
                 }
-                let dxil_bytes = if copied_dxil.contains(&e.dxil_hash) {
+                let rel = e.input_path();
+                let input_bytes = if copied_inputs.contains(&rel) {
                     None
                 } else {
-                    let resolved = m.dxil(e).ok().or_else(|| {
+                    let resolved = m.input(e).ok().or_else(|| {
                         manifests.iter().find_map(|other| {
                             (!std::ptr::eq(other, m))
-                                .then(|| other.dxil(e).ok())
+                                .then(|| other.input(e).ok())
                                 .flatten()
                         })
                     });
                     let Some(bytes) = resolved else {
                         return Err(Error::Io(format!(
-                            "{}: Tier-1 shader entry {:032x} references missing or corrupt DXIL blob {:032x}",
+                            "{}: Tier-1 shader entry {:032x} references missing or corrupt {} blob {:032x}",
                             m.dir.display(),
                             e.key,
+                            if e.kind == ManifestKind::Direct3D { "DXIL" } else { "input" },
                             e.dxil_hash
                         )));
                     };
@@ -432,16 +462,16 @@ impl Manifest {
                     }
                     _ => None,
                 };
-                if let Some(dxil_bytes) = dxil_bytes {
-                    let dst_p = dxil_path(dst_dir, e.dxil_hash);
+                if let Some(input_bytes) = input_bytes {
+                    let dst_p = dst_dir.join(&rel);
                     let valid_existing = std::fs::read(&dst_p)
                         .ok()
                         .is_some_and(|b| hash128(&b) == e.dxil_hash);
                     if !valid_existing {
-                        crate::cache::write_atomic(&dst_p, &dxil_bytes)
+                        crate::cache::write_atomic(&dst_p, &input_bytes)
                             .map_err(|err| io(&dst_p, err))?;
                     }
-                    copied_dxil.insert(e.dxil_hash);
+                    copied_inputs.insert(rel);
                     blobs_copied += 1;
                 }
                 if let Some((h, b)) = rs_bytes {
@@ -506,8 +536,15 @@ impl Manifest {
 
     /// The DXIL container of `e` (refusing symlinks/non-regular files and verified against its hash).
     pub fn dxil(&self, e: &ManifestEntry) -> Result<Vec<u8>, Error> {
-        let hex = format!("{:032x}", e.dxil_hash);
-        let rel = PathBuf::from("dxil").join(&hex[..2]).join(format!("{hex}.dxil"));
+        if e.kind != ManifestKind::Direct3D {
+            return Err(Error::InvalidInput("expected a DXBC/DXIL manifest entry".into()));
+        }
+        self.input(e)
+    }
+
+    /// Verified original input for any supported request type.
+    pub fn input(&self, e: &ManifestEntry) -> Result<Vec<u8>, Error> {
+        let rel = e.input_path();
         let p = self.dir.join(&rel);
         let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
             .map_err(|err| io(&p, err))?;

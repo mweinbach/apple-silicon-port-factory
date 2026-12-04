@@ -46,9 +46,9 @@ alu! {
     11 => Ddx(F) -> F = "dfdx(a)";
     12 => Ddy(F) -> F = "dfdy(a)";
     14 => Div(F,F) -> F = "a / b";
-    15 => Dp2(F,F) -> F = "float4(dot(a.xy, b.xy))";
-    16 => Dp3(F,F) -> F = "float4(dot(a.xyz, b.xyz))";
-    17 => Dp4(F,F) -> F = "float4(dot(a, b))";
+    15 => Dp2(F,F) -> F = "pf_dot(a, b, 2)";
+    16 => Dp3(F,F) -> F = "pf_dot(a, b, 3)";
+    17 => Dp4(F,F) -> F = "pf_dot(a, b, 4)";
     24 => Eq(F,F) -> U = "pf_mask(a == b)";
     25 => Exp(F) -> F = "exp2(a)";
     26 => Frc(F) -> F = "fract(a)";
@@ -99,9 +99,12 @@ alu! {
     122 => CoarseX(F) -> F = "quad_broadcast_first(dfdx(a))";
     124 => CoarseY(F) -> F = "quad_broadcast_first(dfdy(a))";
     129 => Rcp(F) -> F = "1.0f / a";
+    130 => F32to16(F) -> U = "pf_pack_half(a)";
+    131 => F16to32(U) -> F = "pf_unpack_half(a)";
     134 => CountBits(U) -> U = "popcount(a)";
-    135 => FirstHi(U) -> U = "select(clz(a), uint4(~0u), a == 0u)";
+    135 => FirstHi(U) -> U = "pf_first_hi(a)";
     136 => FirstLo(U) -> U = "select(ctz(a), uint4(~0u), a == 0u)";
+    137 => FirstSignedHi(U) -> U = "pf_first_hi(select(a, ~a, a >= 0x80000000u))";
     138 => Ubfe(U,U,U) -> U = "pf_ubfe(a, b, c)";
     139 => Ibfe(U,U,U) -> U = "pf_ibfe(a, b, c)";
     140 => Bfi(U,U,U,U) -> U = "pf_bfi(a, b, c, d)";
