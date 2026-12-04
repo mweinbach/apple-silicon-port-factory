@@ -10,6 +10,33 @@ fn fragment() -> Shader {
 }
 
 #[test]
+fn no_threadgroup_storage_in_raster_stages() {
+    use super::super::memory::{Global, SHARED};
+    let mut ir = fragment();
+    let base = ir.values.len();
+    ir.values.push(Value {
+        ty: Ty::Pointer {
+            space: SHARED,
+            scalar: Some(Scalar::U32),
+        },
+        data: Data::Address { base, bytes: 0 },
+    });
+    ir.globals.insert(
+        base,
+        Global {
+            name: "scratch".into(),
+            words: 1,
+            initial: None,
+        },
+    );
+    let err = verify::check(&ir, None).err().unwrap();
+    assert!(
+        matches!(err, Error::Unsupported(ref s) if s.contains("threadgroup")),
+        "{err}"
+    );
+}
+
+#[test]
 fn every_return_path_must_write_all_output_lanes() {
     let mut ir = fragment();
     verify::check(&ir, None).unwrap();

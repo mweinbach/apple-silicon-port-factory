@@ -105,7 +105,9 @@ impl Interface {
             (has(PrimitiveId), "uint pf_primitive [[primitive_id]]"),
             (has(Layer), "uint pf_layer [[render_target_array_index]]"),
             (has(Viewport), "uint pf_viewport [[viewport_array_index]]"),
-            (uses(ir, 90), "uint pf_sample [[sample_id]]"),
+            // DXC marks sample-frequency shading even when the declared
+            // SV_SampleIndex is never read by an instruction.
+            (has(SampleIndex), "uint pf_sample [[sample_id]]"),
             (uses(ir, 91), "uint pf_coverage [[sample_mask]]"),
         ] {
             if needed {

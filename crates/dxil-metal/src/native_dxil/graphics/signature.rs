@@ -4,7 +4,7 @@
 use super::super::{invalid, ir::Shader, metadata::Metadata, unsupported, Result};
 use super::{Component, Field, Interface, Semantic, EARLY_DEPTH};
 use crate::{
-    dxbc::{Container, ProgramKind},
+    dxbc::{Container, ProgramKind, FOURCC_PSV0},
     signature::{read_signature, SignatureKind},
 };
 use std::collections::BTreeSet;
@@ -57,6 +57,35 @@ impl Interface {
     pub(in crate::native_dxil) fn check_container(&self, c: &Container<'_>) -> Result<(u8, u64)> {
         check_packed(c, &self.inputs, SignatureKind::Input)?;
         check_packed(c, &self.outputs, SignatureKind::Output)?;
+        if let Some(psv) = c.part(FOURCC_PSV0) {
+            // PSVRuntimeInfo0 starts after its byte length. VS records the
+            // presence of position. PS records depth output and sample rate.
+            let flags = psv
+                .get(4..6)
+                .ok_or_else(|| invalid("truncated graphics PSV0"))?;
+            if self.vertex {
+                if flags[0] != 1 {
+                    return Err(invalid("PSV0 disagrees with vertex position output"));
+                }
+            } else {
+                let depth = self
+                    .outputs
+                    .iter()
+                    .any(|f| matches!(f.semantic, Semantic::Depth(_)));
+                let sample = self.inputs.iter().any(|f| {
+                    f.semantic == Semantic::SampleIndex
+                        || matches!(
+                            f.interpolation,
+                            "sample_perspective" | "sample_no_perspective"
+                        )
+                });
+                if flags != [u8::from(depth), u8::from(sample)] {
+                    return Err(invalid(
+                        "PSV0 disagrees with fragment depth or sample frequency",
+                    ));
+                }
+            }
+        }
         // PSV stage and extra SFI0 capabilities. Viewport/layer, UAVs at every
         // stage, and (VS only) extended draw information have native mappings.
         Ok(if self.vertex {
