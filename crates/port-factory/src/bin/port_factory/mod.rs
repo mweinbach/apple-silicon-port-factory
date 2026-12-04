@@ -89,6 +89,7 @@ pub fn usage() -> ! {
            frame-report <BREAKDOWN.json> [--pso-manifest DIR [--scene NAME] [--cs-shortlist FILE]] [--frame N] [--top N] [--json]\n\
                                                 Inspect correlated CPU/GPU/pipeline timings and optionally join verified portable recipes to rank replay captures\n\
            pso-prewarm [GAME_DIR_OR_APP] [--manifest FILE] [--pso-manifest DIR] [--shader-manifest DIR] [--shader-cache DIR] [--pso-cache DIR] [--jobs N] [--verify | --verify-only] [--inspect [--verify-blobs]] [--export-bundle DIR_OR_APP] [--json]\n\
+           pso-prewarm --sm13-libraries-only [--pso-manifest DIR] [--shader-manifest DIR] --export-bundle DIR [--json] (uses PORT_SHADER_TARGET)\n\
                                                 Inspect, export, offline-prewarm portable PsoManifest recipes into MTL4Archive, and verify 100% archive hits\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\
                                                 Compile PE or v5 .aot into Apple-signed ARM64 Mach-O .aot.o object(s) (zero MAP_JIT)\n\

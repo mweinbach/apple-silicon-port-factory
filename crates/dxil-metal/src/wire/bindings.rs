@@ -18,6 +18,8 @@ const DXIL_V2: u8 = 3;
 const DXIL_V3: u8 = 4;
 // Counter lifetimes and device coherence require additional live checks.
 const DXIL_V4: u8 = 5;
+// A root selector always accompanies the original conservative interval.
+const DXIL_V5: u8 = 6;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -77,9 +79,14 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
-            let uav = entries.iter().any(|e| e.counter || e.globally_coherent);
-            w.u8(if uav { DXIL_V4 } else { DXIL_V3 })
-                .u64(entries.len() as u64);
+            let tag = if entries.iter().any(|e| e.root_index.is_some()) {
+                DXIL_V5
+            } else if entries.iter().any(|e| e.counter || e.globally_coherent) {
+                DXIL_V4
+            } else {
+                DXIL_V3
+            };
+            w.u8(tag).u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.kind {
                     K::Texture1d { component } => (1, component),
@@ -123,8 +130,16 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.index_value.unwrap_or(0))
                     .u32(e.flags)
                     .u8(e.comparison as u8 | (e.zero_bias as u8) << 1);
-                if uav {
+                if tag >= DXIL_V4 {
                     w.u8(e.counter as u8 | (e.globally_coherent as u8) << 1);
+                }
+                if tag == DXIL_V5 {
+                    if let Some(p) = e.root_index {
+                        w.u32(p.offset).u8(p.shift).u32(p.mask).u32(p.add);
+                    } else {
+                        // A real root word is aligned.
+                        w.u32(u32::MAX).u8(0).u32(0).u32(0);
+                    }
                 }
             }
         }
@@ -157,11 +172,11 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind = match (r.u8()?, r.u32()?) {
         // Previously unassigned tags. Old readers reject them as unknown.
-        (1, component) if matches!(version, DXIL_V3 | DXIL_V4) => K::Texture1d { component },
+        (1, component) if version >= DXIL_V3 => K::Texture1d { component },
         (2, component) => K::Texture2d { component },
         (4, component) => K::Texture3d { component },
         (5, component) => K::TextureCube { component },
-        (6, component) if matches!(version, DXIL_V3 | DXIL_V4) => K::Texture1dArray { component },
+        (6, component) if version >= DXIL_V3 => K::Texture1dArray { component },
         (7, component) => K::Texture2dArray { component },
         (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
@@ -227,7 +242,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         }
         (count, index_value, flags)
     };
-    let requirements = if matches!(version, DXIL_V3 | DXIL_V4) {
+    let requirements = if version >= DXIL_V3 {
         r.u8()?
     } else {
         0
@@ -259,11 +274,34 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     {
         return Err(bad("DXIL sampling requirements"));
     }
-    let uav = if version == DXIL_V4 { r.u8()? } else { 0 };
+    let uav = if version >= DXIL_V4 { r.u8()? } else { 0 };
     if uav & !3 != 0 {
         return Err(bad("DXIL UAV flags"));
     }
+    let root_index = if version == DXIL_V5 {
+        match (r.u32()?, r.u8()?, r.u32()?, r.u32()?) {
+            (u32::MAX, 0, 0, 0) => None,
+            (offset, shift, mask, add) => {
+                let p = il::RootIndex {
+                    offset,
+                    shift,
+                    mask,
+                    add,
+                };
+                if !p.valid()
+                    || index_value.is_none()
+                    || !matches!(binding, B::Table { .. } | B::Heap { .. })
+                {
+                    return Err(bad("DXIL root index"));
+                }
+                Some(p)
+            }
+        }
+    } else {
+        None
+    };
     let record = il::ResourceAccess {
+        root_index,
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
         comparison,
@@ -334,6 +372,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
+        (DXIL_V5, ShaderProducer::NativeDxil) => 54,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
@@ -346,6 +385,12 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
             .collect::<Result<Vec<_>, _>>()?;
         if tag == DXIL_V4 && !entries.iter().any(|e| e.counter || e.globally_coherent) {
             return Err(bad("empty DXIL UAV requirements"));
+        }
+        if tag == DXIL_V5 {
+            let mut proofs = entries.iter().filter_map(|e| e.root_index).peekable();
+            if proofs.peek().is_none() || !proofs.all(|p| p.has_source(&entries)) {
+                return Err(bad("missing DXIL inline root index source"));
+            }
         }
         NativeBindings::Dxil(entries)
     } else {
@@ -374,6 +419,7 @@ mod tests {
             },
             count: Some(4),
             index_value: Some(12),
+            root_index: None,
             nonuniform: true,
             flags: 0x10000,
             read: true,
@@ -428,6 +474,7 @@ mod tests {
             counter: true,
             ..heap.clone()
         };
+        root_selectors(&table, &counter);
         let extended = NativeBindings::Dxil(vec![table.clone(), counter]);
         let mut v4 = Writer::default();
         put(&mut v4, &extended);
@@ -482,6 +529,63 @@ mod tests {
         }
         w.buf.push(0);
         assert!(decode(&w.buf).is_err());
+    }
+
+    fn root_selectors(table: &il::ResourceAccess, counter: &il::ResourceAccess) {
+        let source = il::ResourceAccess {
+            class: DescriptorRangeType::Cbv,
+            kind: K::ConstantBuffer { bytes: 12 },
+            binding: B::Constants {
+                offset: 32,
+                words: 3,
+            },
+            count: Some(1),
+            index_value: None,
+            nonuniform: false,
+            flags: 0,
+            ..table.clone()
+        };
+        let proof = il::RootIndex {
+            offset: 40,
+            shift: 16,
+            mask: 0xffff,
+            add: u32::MAX,
+        };
+        for kind in [
+            K::Texture1d { component: 9 },
+            K::Texture1dArray { component: 9 },
+        ] {
+            let selected = il::ResourceAccess {
+                kind,
+                root_index: Some(proof),
+                ..table.clone()
+            };
+            let bindings = NativeBindings::Dxil(vec![selected, source.clone(), counter.clone()]);
+            let mut w = Writer::default();
+            put(&mut w, &bindings);
+            assert_eq!(w.buf[0], DXIL_V5);
+            assert_eq!(decode(&w.buf).unwrap(), bindings);
+            // Downgrade, unaligned or missing source, invalid shift/mask,
+            // invalid absent-proof payload, missing CBV read, bad UAV flags.
+            for (at, byte) in [
+                (0, DXIL_V4),
+                (50, 41),
+                (50, 44),
+                (54, 32),
+                (57, 1),
+                (104 + 4, 1),
+                (35 + 54, 0),
+                (49 + 108, 4),
+            ] {
+                let mut bad = w.buf.clone();
+                bad[at] = byte;
+                assert!(decode(&bad).is_err(), "byte {at}");
+            }
+            assert!(decode(&w.buf[..w.buf.len() - 1]).is_err());
+            // Replace the sole proof with the canonical absent encoding.
+            w.buf.copy_within(104..117, 50);
+            assert!(decode(&w.buf).is_err());
+        }
     }
 
     #[test]

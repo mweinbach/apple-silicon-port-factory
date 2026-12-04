@@ -4,7 +4,7 @@ struct PFDrawInfo {
     ushort indexType;
     uchar topology, vertices;
     uint indexBytes;
-    ushort meshStride, gsInstances, patches, controlPoints;
+    ushort meshStride, gsInstances, layers, viewports;
     const device uchar* indices;
     device uint4* tiles;
     uint cut, prepare;

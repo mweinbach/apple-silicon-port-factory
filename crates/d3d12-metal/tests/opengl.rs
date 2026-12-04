@@ -1,7 +1,7 @@
 //! Compare optimized and reference GLSL on Metal, including device readback.
 //! The Windows guest path is exercised separately by port-loader's opengl_e2e.
 #![cfg(target_os = "macos")]
-use d3d12_metal::metal::opengl::{Cull, Draw, Program, Resources};
+use d3d12_metal::metal::opengl::{pipeline_key, Cull, Draw, Program, Resources};
 use dxil_metal::pso_manifest::OpenGlRecipe;
 use dxil_metal::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderStage::*};
 
@@ -84,9 +84,11 @@ fn optimized_and_reference_gl_agree_on_pixels_and_shared_memory() {
         let cache = d3d12_metal::metal::pipeline::pso_cache().unwrap();
         let recipe = OpenGlRecipe::from_compiled(&[(&vs, VS), (&fs, FS)]).unwrap();
         assert!(OpenGlRecipe::from_compiled(&[(&vs, FS), (&fs, VS)]).is_err());
+        assert!(Program::link_guest(&[(&vs, FS), (&fs, VS)]).is_err());
         assert!(Program::link_prepared(cache, &recipe, &[&fs, &vs]).is_err());
         let mut damaged = (*fs).clone();
         damaged.metallib[0] ^= 1;
+        assert_ne!(pipeline_key(&[&vs, &fs]), pipeline_key(&[&vs, &damaged]));
         assert!(Program::link_prepared(cache, &recipe, &[&vs, &damaged]).is_err());
         let graphics = Program::link_prepared(cache, &recipe, &[&vs, &fs]).unwrap();
         let pixels = render(&graphics, -0.5);
@@ -118,9 +120,49 @@ fn optimized_and_reference_gl_agree_on_pixels_and_shared_memory() {
             .flat_map(u32::to_le_bytes)
             .collect();
         assert_eq!(output, vec![(4, expected)]);
+        check_interpolation(&pipe, optimize);
         let result = (pixels, output);
         if let Some(prev) = reference.replace(result.clone()) {
             assert_eq!(prev, result);
+        }
+    }
+}
+
+// Unequal clip W distinguishes affine interpolation from perspective
+// correction. GLSL 330 links these varyings by name without layout qualifiers.
+fn check_interpolation(pipe: &ShaderPipeline, optimize: bool) {
+    const VS: &str = r#"#version 330 core
+out float smoothU;
+noperspective out float affineU;
+void main() {
+    vec2 ndc=vec2(-1);
+    float w=1.0;
+    smoothU=0.0;
+    if(gl_VertexID==1) { ndc.x=3.0; w=2.0; smoothU=1.0; }
+    if(gl_VertexID==2) { ndc.y=3.0; w=4.0; }
+    affineU=smoothU;
+    gl_Position=w*vec4(ndc,-0.5,1.0);
+}"#;
+    const FS: &str = r#"#version 330 core
+in float smoothU;
+noperspective in float affineU;
+out vec4 rgba;
+void main() { rgba=vec4(smoothU,affineU,gl_FragCoord.w,1.0); }"#;
+    let vs = pipe.compile_opengl(VS, Vertex, optimize).unwrap();
+    let fs = pipe.compile_opengl(FS, Fragment, optimize).unwrap();
+    let p = Program::link(&[&vs, &fs]).unwrap();
+    let pix = render(&p, 0.0);
+    for y in 0..8 {
+        for x in 0..8 {
+            let u = (x as f32 + 0.5) / 16.0;
+            let v = (y as f32 + 0.5) / 16.0;
+            let inv_w = 1.0 - 0.5 * u - 0.75 * v;
+            let want = [0.5 * u / inv_w, u, inv_w, 1.0].map(|f| (255.0 * f).round() as u8);
+            let got = &pix[(y * 8 + x) * 4..(y * 8 + x + 1) * 4];
+            assert!(
+                want.iter().zip(got).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "({x},{y}) want={want:?} got={got:?}"
+            );
         }
     }
 }

@@ -75,8 +75,15 @@ fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block, Container<'_>)> {
             profile.profile()
         )));
     }
-    if profile.major != 6 || !(3..=8).contains(&profile.minor) || profile.dxil_version >> 8 != 1 {
+    if profile.major != 6 || !(3..=9).contains(&profile.minor) || profile.dxil_version >> 8 != 1 {
         return Err(unsupported(format!("ray profile {}", profile.profile())));
+    }
+    if profile.dxil_version != 0x100 + u32::from(profile.minor) {
+        return Err(unsupported(format!(
+            "ray profile {} with DXIL version {:#x}",
+            profile.profile(),
+            profile.dxil_version
+        )));
     }
     if part.len() < 24
         || rdat::word(part, 4)? as usize * 4 != part.len()

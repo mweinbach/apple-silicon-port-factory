@@ -114,6 +114,7 @@ fn measured_dispatch() {
             .env_remove("PORT_SHADER_SELECTION")
             .env_remove("PORT_SHADER_TARGET")
             .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
+            .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
             .env_remove("PORT_D3D12_DISPATCH_RECIPE")
             .env_remove("PORT_D3D12_DISPATCH_INDEX");
         if action == "record" {

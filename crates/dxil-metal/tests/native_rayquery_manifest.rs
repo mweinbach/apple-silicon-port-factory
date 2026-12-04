@@ -82,6 +82,7 @@ fn replay_recorded_inline_compute_requests() {
     let mut linked = 0;
     let mut fixtures = 0;
     let mut traced = 0;
+    let mut unbounded = 0;
     let mut invalid = 0;
 
     for e in &manifest.entries {
@@ -132,6 +133,12 @@ fn replay_recorded_inline_compute_requests() {
                 {
                     traced += 1;
                     linked_external.insert(e.dxil_hash);
+                    if t.access
+                        .iter()
+                        .any(|r| (r.read || r.write) && r.count.is_none())
+                    {
+                        unbounded += 1;
+                    }
                 }
             }
             Err(Error::Unsupported(s)) => *declines.entry(s).or_insert(0usize) += 1,
@@ -146,6 +153,7 @@ fn replay_recorded_inline_compute_requests() {
         "{traced}/{} external requests linked with a scene read, {}/{} distinct external DXIL blobs",
         selected - fixtures, linked_external.len(), external.len()
     );
+    eprintln!("{unbounded} of the {traced} linked external query requests still have an unbounded descriptor access");
     for (why, n) in declines {
         eprintln!("{n} declined: {why}");
     }

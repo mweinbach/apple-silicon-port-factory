@@ -1590,7 +1590,7 @@ impl CommandList {
             let index_bytes = self.gfx.ib.map_or(0, |(_, size, _)| size);
             (
                 r.upload(draw_params, 16)?,
-                grid.upload(&mut r, index_bytes, count)?,
+                grid.upload(self, &mut r, index_bytes, count)?,
                 self.geometry_vertices(emu, &mut r)?,
             )
         };

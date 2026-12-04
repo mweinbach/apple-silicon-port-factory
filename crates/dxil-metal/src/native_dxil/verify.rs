@@ -19,13 +19,15 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     } else {
         ir.graphics.as_ref().map_or(0, |g| g.visibility())
     };
-    check_with(
+    let mut plan = check_with(
         ir,
         Plan::new(&ir.resources, root, visibility)?,
         root,
         &[],
         |_, _| Ok(false),
-    )
+    )?;
+    super::arrays::derive(ir, &mut plan);
+    Ok(plan)
 }
 
 /// Stage-specific operations and bindings still pass through the common

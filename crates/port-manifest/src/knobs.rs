@@ -2064,6 +2064,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal", "d3d12-replay"],
     },
     KnobSpec {
+        name: "PORT_D3D12_DISPATCH_TRIGGER",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Start counting matching direct dispatches when this regular file appears (macOS).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "d3d12-replay"],
+    },
+    KnobSpec {
         name: "PORT_D3D12_TRACE",
         aliases: &["AW2_D3D12_TRACE"],
         kind: KnobType::Path,

@@ -48,7 +48,9 @@ impl ShaderPipeline {
             } else {
                 let backend = BackendKind::from_env().unwrap_or(BackendKind::InProcess);
                 let p = Self::with_policy(config, backend, gl_policy(policy))?;
-                p.set_manifest(crate::manifest::ManifestWriter::from_env().map(Arc::new));
+                // Direct3D and OpenGL can append to the same standalone log
+                // in one process even when their compiler policies differ.
+                p.set_manifest(crate::manifest::ManifestWriter::global());
                 p
             };
             Ok(pipeline)
