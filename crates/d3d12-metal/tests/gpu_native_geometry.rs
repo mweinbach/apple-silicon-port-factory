@@ -7,7 +7,9 @@ use std::{path::PathBuf, process::Command, sync::Arc};
 
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
-use d3d12_metal::metal::pipeline::{GraphicsDesc, GraphicsPipeline};
+use d3d12_metal::metal::pipeline::{
+    preflight_native_geometry, GraphicsDesc, GraphicsPipeline, NativeGraphicsError,
+};
 use d3d12_metal::metal::pso_manifest;
 use d3d12_metal::metal::queue::{ListType, Queue};
 use d3d12_metal::metal::resource::Resource;
@@ -149,6 +151,13 @@ fn render(
     let pso = Arc::new(GraphicsPipeline::new_with_geometry(rs.clone(), d, gs, label).unwrap());
     assert!(pso.vs.producer.is_native() && pso.gs_emu.as_ref().unwrap().gs.producer.is_native());
     assert!(pso.gs_emu.as_ref().unwrap().stage_in.is_none());
+    let contract = preflight_native_geometry(d, gs).unwrap();
+    let mesh = &pso.gs_emu.as_ref().unwrap().gs;
+    contract.validate(&pso.vs, mesh, pso.ps.as_deref()).unwrap();
+    assert!(contract
+        .validate(&pso.vs, &pso.vs, pso.ps.as_deref())
+        .is_err());
+    assert!(contract.validate(&pso.vs, mesh, None).is_err());
     let rt = resource(
         ResourceDesc {
             Dimension: dim::TEXTURE2D,
@@ -299,6 +308,65 @@ fn triangles() {
     );
 }
 
+fn index_restarts() {
+    let vertices = [
+        (99., 99., 244),
+        (2., 2., 10),
+        (2., 8., 20),
+        (10., 2., 30),
+        (10., 8., 40),
+        (2., 14., 55),
+        (2., 20., 66),
+        (10., 14., 77),
+    ];
+    for (format, mode, cut, topology) in [
+        (57, 1, 0xffff, topo::TRIANGLESTRIP),
+        (42, 2, u32::MAX, topo::TRIANGLELIST),
+    ] {
+        let mut d = desc(3);
+        d.strip_cut = mode;
+        // Cross a scan tile, include adjacent cuts and abandon two vertices.
+        // Raw indices are compared before applying the negative base.
+        let mut ids = vec![cut; 64];
+        if topology == topo::TRIANGLESTRIP {
+            ids.extend([5, 6, 7, 8, cut, 8, 6, cut, 9, 10, 11, cut]);
+        } else {
+            ids.extend([5, 6, 7, 8, 5, cut, 6, 8, 7, 9, 10, 11, cut]);
+        }
+        ids.extend([cut; 70]);
+        let bytes: Vec<_> = ids
+            .iter()
+            .flat_map(|i| i.to_le_bytes()[..if mode == 1 { 2 } else { 4 }].to_vec())
+            .collect();
+        let ib = upload(&bytes);
+        render(
+            "indexed primitive restart",
+            &d,
+            shader!("Triangles"),
+            &vertices,
+            |l| {
+                l.gfx.topology = topology;
+                l.gfx.ib = Some((ib.gpu_va, bytes.len() as u32, format));
+                l.draw_indexed(ids.len() as u32 - 1, 1, 1, -4, 1).unwrap();
+            },
+            |x, y| {
+                let copy = (x / 16) as u8;
+                let x = x % 16;
+                if !(2..10).contains(&x) || !(2..8).contains(&(y % 12)) || y >= 20 {
+                    return CLEAR;
+                }
+                let first = (2 * x - 3) * 6 + (2 * (y % 12) - 3) * 8 < 96;
+                match (y < 12, first) {
+                    (true, true) => [15, 26, 1, 91 + copy],
+                    (true, false) => [26, 48, 2, 91 + copy],
+                    (false, true) => [64, 76, 3, 91 + copy],
+                    _ => CLEAR,
+                }
+            },
+        );
+    }
+}
+
 fn streams() {
     render(
         "two restarted strips",
@@ -379,6 +447,73 @@ fn rejects() {
 }
 
 #[test]
+fn original_links_are_checked_without_a_device_or_compiler() {
+    let mut d = desc(3);
+    let c = preflight_native_geometry(&d, shader!("Triangles")).unwrap();
+    assert_eq!(c.vertex_fetch().slots, (1 << 2) | (1 << 5));
+    d.sample_mask = 0;
+    assert!(matches!(
+        preflight_native_geometry(&d, shader!("Triangles")),
+        Err(NativeGraphicsError::Unsupported(_))
+    ));
+    d.input_layout.pop();
+    assert!(matches!(
+        preflight_native_geometry(&d, shader!("Triangles")),
+        Err(NativeGraphicsError::Invalid(_))
+    ));
+    d.ps = None;
+    d.sample_mask = u32::MAX;
+    d.input_layout = desc(3).input_layout;
+    preflight_native_geometry(&d, shader!("Triangles")).unwrap();
+    let mut broken = shader!("Triangles").to_vec();
+    for s in broken
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"TAG\0").then_some(i))
+        .collect::<Vec<_>>()
+    {
+        broken[s] = b'X';
+    }
+    assert!(
+        matches!(preflight_native_geometry(&d, &broken), Err(NativeGraphicsError::Invalid(reason)) if reason.contains("VS to GS"))
+    );
+}
+
+// Optional private corpus. Only verified geometry recipes and their original
+// blobs are copied, under this test's temporary directory. The input tree is
+// never opened for writing or used as a cache fallback.
+fn captured(dir: &std::path::Path) {
+    use dxil_metal::pso_manifest::{
+        blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PortablePsoManifest,
+        PsoRecipe, RECORDS_FILE,
+    };
+    let Some(source) = std::env::var_os("PORT_GEOMETRY_MANIFEST") else {
+        return;
+    };
+    let m = PortablePsoManifest::load(PathBuf::from(source)).unwrap();
+    assert!(m.clean_tail);
+    let mut records = vec![];
+    let mut count = 0;
+    for e in &m.entries {
+        if !matches!(e.recipe, PsoRecipe::Geometry { .. }) {
+            continue;
+        }
+        for hash in e.recipe.blob_hashes() {
+            write_atomic_once(&blob_path(dir, hash), &m.read_blob(hash).unwrap()).unwrap();
+        }
+        records.extend(encode_framed_payload(&encode_recipe(&e.recipe)));
+        count += 1;
+    }
+    assert!(count > 0, "no geometry recipes in PORT_GEOMETRY_MANIFEST");
+    write_atomic_once(&dir.join(RECORDS_FILE), &records).unwrap();
+    let p = pso_manifest::prewarm_for_current_device_dirs(Some(&[dir.to_owned()]), Some(1), false)
+        .unwrap();
+    assert_eq!(p.pso_total, count, "{p:?}");
+    assert_eq!(p.pso_failed, 0, "{p:?}");
+    eprintln!("Built {count} original geometry recipes");
+}
+
+#[test]
 #[ignore = "requires a physical Metal 4 GPU and the Xcode Metal toolchain"]
 fn native_geometry() {
     if let Ok(dir) = std::env::var("PF_GEOMETRY_TEST_CHILD") {
@@ -391,8 +526,11 @@ fn native_geometry() {
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
             eprintln!("Geometry cache verification {v:?}");
+        } else {
+            captured(std::path::Path::new(&dir));
         }
         triangles();
+        index_restarts();
         streams();
         rejects();
         return;

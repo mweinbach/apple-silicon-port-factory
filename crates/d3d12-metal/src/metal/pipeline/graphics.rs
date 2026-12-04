@@ -5,6 +5,8 @@ mod geometry;
 mod native;
 mod prepare;
 
+pub use geometry::GeometryRequests;
+pub use native::geometry::{preflight_native_geometry, NativeGeometry};
 pub use native::{preflight_native_fragment, preflight_native_graphics, NativeFragment, NativeGraphicsError};
 use prepare::PreparedGraphics;
 pub(crate) use prepare::pixel_options;

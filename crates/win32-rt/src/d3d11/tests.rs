@@ -3576,9 +3576,9 @@ fn timestamp_query_pool_supports_256_concurrent_queries_on_metal() {
 
 #[test]
 fn sm5_geometry_shader_emulation_draw_on_metal() {
+    let native = dxil_metal::CompilerPolicy::from_env().unwrap() == dxil_metal::CompilerPolicy::Native;
     if d3d12_metal::metal::device().is_none()
-        || !dxil_metal::converter_available()
-        || !dxil_metal::dxilconv::available()
+        || (!native && (!dxil_metal::converter_available() || !dxil_metal::dxilconv::available()))
     {
         return;
     }
@@ -3626,7 +3626,7 @@ fn sm5_geometry_shader_emulation_draw_on_metal() {
         0x0100_0013, // emit
         0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x4040_0000, 0xbf80_0000, 0, 0x3f80_0000,
         0x0100_0013, // emit
-        0x0100_0014, // cut
+        0x0100_0009, // cut (0x14 is emitThenCut)
         0x0100_003e, // ret
     ]);
     let gs_dxbc = dxil_metal::dxbc::build_container(&[

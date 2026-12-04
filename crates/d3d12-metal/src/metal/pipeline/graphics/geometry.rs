@@ -2,7 +2,64 @@
 //! creation take this path, including original signature checks on cache hits.
 use super::*;
 use dxil_metal::native_dxil::geometry::{VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES};
-use dxil_metal::CompilerPolicy;
+use dxil_metal::{CompileRequest, CompilerPolicy};
+
+/// Own the exact stage options used by live rendering, coverage and prewarm.
+/// Reference groups additionally synthesize stage-in after obtaining the VS.
+pub struct GeometryRequests<'a> {
+    rs: &'a RootSignature,
+    vs: &'a [u8],
+    gs: &'a [u8],
+    ps: Option<&'a [u8]>,
+    vs_opts: CompileOptions,
+    gs_opts: CompileOptions,
+    ps_opts: CompileOptions,
+}
+
+impl<'a> GeometryRequests<'a> {
+    /// Pass the resolved blend state and select a single ABI for the whole group.
+    pub fn new(
+        d: &GraphicsDesc<'a>,
+        gs_bytes: &'a [u8],
+        rs: &'a RootSignature,
+        blend: &BlendState,
+        native: bool,
+    ) -> Self {
+        Self {
+            rs,
+            vs: d.vs,
+            gs: gs_bytes,
+            ps: d.ps,
+            vs_opts: CompileOptions {
+                geometry_tessellation_emulation: true,
+                stage_in_mode: StageInMode::SeparateFunction,
+                input_topology: Some(crate::topology::input_topology(d.topology_type)),
+                metal_function_name: native.then(|| OBJECT_ENTRY.into()),
+                ..Default::default()
+            },
+            gs_opts: CompileOptions {
+                geometry_tessellation_emulation: true,
+                metal_function_name: native.then(|| MESH_ENTRY.into()),
+                ..Default::default()
+            },
+            ps_opts: pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask),
+        }
+    }
+
+    pub fn vertex(&self) -> CompileRequest<'_> {
+        CompileRequest::new(self.vs, Some(self.rs), &self.vs_opts).stage(ShaderStage::Vertex)
+    }
+
+    pub fn geometry(&self) -> CompileRequest<'_> {
+        CompileRequest::new(self.gs, Some(self.rs), &self.gs_opts).stage(ShaderStage::Geometry)
+    }
+
+    pub fn fragment(&self) -> Option<CompileRequest<'_>> {
+        self.ps.map(|bytes| {
+            CompileRequest::new(bytes, Some(self.rs), &self.ps_opts).stage(ShaderStage::Fragment)
+        })
+    }
+}
 
 pub(super) struct Stages {
     pub vs: Arc<CompiledShader>,
@@ -28,28 +85,23 @@ impl Stages {
         let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
         // Keep ungrouped mixed-policy stages together on the reference ABI.
         let contract = (sp.policy() == CompilerPolicy::Native)
-            .then(|| native::geometry::inspect(d, gs_bytes))
+            .then(|| preflight_native_geometry(d, gs_bytes))
             .transpose()
             .map_err(|e| e.to_string())?;
-        let vs_opts = CompileOptions {
-            geometry_tessellation_emulation: true,
-            stage_in_mode: StageInMode::SeparateFunction,
-            input_topology: Some(crate::topology::input_topology(d.topology_type)),
-            metal_function_name: contract.as_ref().map(|_| OBJECT_ENTRY.into()),
-            ..Default::default()
+        let requests = GeometryRequests::new(d, gs_bytes, rs, blend, contract.is_some());
+        let compile = |req: CompileRequest<'_>| {
+            let stage = req
+                .expected_stage
+                .expect("geometry requests always specify their stage");
+            let shader = sp
+                .compile(&req)
+                .map_err(|e| format!("{stage:?} shader: {e}"))?;
+            if contract.is_none() {
+                require_msc_link_stage(&shader, stage)?;
+            }
+            Ok::<_, String>(shader)
         };
-        let gs_opts = CompileOptions {
-            geometry_tessellation_emulation: true,
-            metal_function_name: contract.as_ref().map(|_| MESH_ENTRY.into()),
-            ..Default::default()
-        };
-        let ps_opts = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
-        let compile = if contract.is_some() {
-            super::super::compile
-        } else {
-            compile_msc_link_stage
-        };
-        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
+        let vs = compile(requests.vertex())?;
         let StageInfo::Vertex {
             needs_draw_params,
             vertex_output_size_in_bytes,
@@ -65,9 +117,9 @@ impl Stages {
         let (stage_in, vertex_slots) = if let Some(c) = &contract {
             (None, c.fetch.slots)
         } else {
-            reference_layout(sp, d, &vs, inputs, &vs_opts, coverage)?
+            reference_layout(sp, d, &vs, inputs, requests.vertex().options, coverage)?
         };
-        let gs = compile(ShaderStage::Geometry, gs_bytes, rs, &gs_opts)?;
+        let gs = compile(requests.geometry())?;
         let StageInfo::Geometry {
             max_input_primitives_per_mesh_threadgroup,
             instance_count,
@@ -79,11 +131,9 @@ impl Stages {
                 gs.reflection.info
             ));
         };
-        let ps =
-            d.ps.map(|b| compile(ShaderStage::Fragment, b, rs, &ps_opts))
-                .transpose()?;
+        let ps = requests.fragment().map(compile).transpose()?;
         if let Some(c) = &contract {
-            c.validate(d.topology_type, &vs, &gs, ps.as_deref())?;
+            c.validate(&vs, &gs, ps.as_deref())?;
         }
         Ok(Self {
             vertex_output_size: *vertex_output_size_in_bytes,
@@ -126,7 +176,9 @@ impl Stages {
             desc.setObjectFunctionDescriptor(Some(&shader_function_descriptor(&vlib, &self.vs)));
             desc.setMeshFunctionDescriptor(Some(&shader_function_descriptor(&glib, &self.gs)));
             desc.setPayloadMemoryLength(PAYLOAD_BYTES as usize);
-            desc.setMaxTotalThreadsPerObjectThreadgroup(1);
+            desc.setMaxTotalThreadsPerObjectThreadgroup(
+                dxil_metal::native_dxil::geometry::ASSEMBLY_THREADS,
+            );
             desc.setMaxTotalThreadsPerMeshThreadgroup(1);
             desc.setMaxTotalThreadgroupsPerMeshGrid(self.gs_instance_count as usize);
         } else {

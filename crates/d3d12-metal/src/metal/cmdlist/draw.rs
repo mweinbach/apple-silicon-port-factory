@@ -28,7 +28,8 @@ use crate::types::Rect;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder,
+    MTL4ArgumentTable, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder,
+    MTL4VisibilityOptions,
     MTL4RenderPassDescriptor, MTLClearColor, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderStages, MTLSamplePosition, MTLScissorRect, MTLSize, MTLStages, MTLStoreAction,
     MTLTexture, MTLTextureType, MTLViewport,
@@ -1572,17 +1573,16 @@ impl CommandList {
         }
         let p = self.gfx.pso.clone().ok_or("geometry draw without a graphics PSO")?;
         let emu = p.gs_emu.as_ref().ok_or("not a geometry-emulation PSO")?;
-        let geometry::Grid {
-            info: draw_info, groups: obj_tg_count_x,
-            object_threads: obj_tg_size, mesh_threads: mesh_tg_size,
-        } = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
+        let grid = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
+        let (obj_tg_count_x, obj_tg_size, mesh_tg_size) =
+            (grid.groups, grid.object_threads, grid.mesh_threads);
         if obj_tg_count_x == 0 {
             return Ok(());
         }
 
         self.pt_split();
         let ring = self.ring.clone().ok_or("command list is not open")?;
-        let (root, params_va, info_va, vbs_va) = {
+        let (root, params_va, (info_va, prepare_va), vbs_va) = {
             let mut r = ring.lock().unwrap();
             let root = if self.gfx_root.rs.is_some() {
                 if self.gfx_root.is_dirty() {
@@ -1594,7 +1594,7 @@ impl CommandList {
                 0
             };
             let pa = r.upload(draw_params, 16)?;
-            let ia = r.upload(&draw_info.to_bytes(), 16)?;
+            let ia = grid.upload(&mut r)?;
             let mut vb_bytes = [0u8; 31 * 16 + 32 * 16];
             for s in 0..31usize {
                 let (addr, size, stride) =
@@ -1650,8 +1650,25 @@ impl CommandList {
         }
         self.bind_table(root);
         self.set_table_addr(params_va, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
-        self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.set_table_addr(vbs_va, VERTEX_BUFFER_BIND_POINT as usize);
+        if let Some(prepare) = prepare_va {
+            // The same object entry builds a restart map and spawns no mesh
+            // groups in this pass. Keep the map private to this draw and
+            // order its writes before the rasterizing groups read it.
+            self.set_table_addr(prepare, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
+            let one = MTLSize { width: 1, height: 1, depth: 1 };
+            e.drawMeshThreadgroups_threadsPerObjectThreadgroup_threadsPerMeshThreadgroup(
+                one,
+                MTLSize { width: dxil_metal::native_dxil::geometry::ASSEMBLY_THREADS, ..one },
+                one,
+            );
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Object,
+                MTLStages::Object,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+        self.set_table_addr(info_va, ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize);
         self.sync_fragment_rov_table(&e, root, p.ps_uses_rov)?;
 
         let mut ran = MTLStages::Object | MTLStages::Mesh;

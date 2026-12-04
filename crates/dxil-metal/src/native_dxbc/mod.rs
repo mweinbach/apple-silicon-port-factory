@@ -137,6 +137,12 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation, Error> {
     {
         return Err(Error::Invalid(format!("invalid Metal entry identifier {entry:?}")));
     }
+    if p.stage == crate::ShaderStage::Geometry || opts.geometry_tessellation_emulation {
+        if opts.sample_mask.is_some() {
+            return Err(Error::Unsupported("sample mask on linked pre-raster stage".into()));
+        }
+        return registers::translate(p, bindings, entry);
+    }
     emit::generate(p, bindings, entry, opts)
 }
 
@@ -147,6 +153,9 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     if !matches!(req.entry_point, None | Some("main")) {
         return Err(Error::Invalid("legacy bytecode has one implicit entry (main)".into()));
     }
+    let register_body = register_body || stage == ShaderStage::Geometry
+        || (stage == ShaderStage::Vertex && req.options.geometry_tessellation_emulation
+            && req.options.metal_function_name.as_deref() == Some(crate::native_dxil::geometry::OBJECT_ENTRY));
     if (register_body && !matches!(stage, ShaderStage::Vertex | ShaderStage::Geometry))
         || (!register_body && !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment))
     {
