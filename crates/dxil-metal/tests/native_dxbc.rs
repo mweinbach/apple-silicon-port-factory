@@ -215,3 +215,69 @@ fn switch_scope_and_exit_validation() {
         assert!(!cs(malformed).unwrap_err().is_unsupported());
     }
 }
+
+#[test]
+fn shared_signature_tables_retain_high_bits_and_check_precision() {
+    let vs = guest_vs();
+    let c = dxbc::Container::parse(&vs).unwrap();
+    let mut input = words(&[1, 8, 0, 40, 0, 0, 3, 0, 0xf00f, 0]);
+    input.extend_from_slice(b"POSITION\0\0\0\0");
+    // Output signature with a stream word but no precision word.
+    let mut output = words(&[1, 8, 0, 36, 0, 1, 3, 0, 0xf00f]);
+    output.extend_from_slice(b"SV_Position\0");
+    let build =
+        |i: &[u8]| dxbc::build_container(&[(*b"ISG1", i), (*b"OSG5", &output), (*b"SHEX", c.part(*b"SHEX").unwrap())]);
+    let t = run(&build(&input), None).unwrap();
+    assert_eq!(t.inputs[0].read_write_mask, 0xf0);
+    assert_eq!(t.outputs[0].read_write_mask, 0xf0);
+    input[36] = 1;
+    assert!(run(&build(&input), None).unwrap_err().is_unsupported());
+    input[12] = 255;
+    assert!(!run(&build(&input), None).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn grouped_access_facts_come_from_instructions() {
+    let t = run(&grouped(), Some(&compute_root())).unwrap();
+    assert_eq!(t.reflection.threadgroup_size(), Some([8, 1, 1]));
+    assert_eq!(t.bindings.len(), 3);
+    for b in &t.bindings {
+        match b.class {
+            Class::Cbv => assert_eq!(b.resource, Resource::ConstantBuffer { vectors: 8 }),
+            Class::Srv => assert_eq!(b.resource, Resource::StructuredBuffer { stride: 8 }),
+            Class::Uav => assert_eq!(b.resource, Resource::RawBuffer),
+            Class::Sampler => panic!("unexpected sampler"),
+        }
+        assert_eq!((b.read, b.write), (b.class != Class::Uav, b.class == Class::Uav));
+    }
+    assert_eq!(t.msl.matches("threadgroup_barrier(").count(), 2);
+}
+
+#[test]
+fn geometry_is_a_body_only_and_requires_all_events() {
+    use native_dxbc::registers::{decode, Geometry};
+    let rs = geometry_root();
+    let opts = CompileOptions { geometry_tessellation_emulation: true, ..Default::default() };
+    let body = |b: &[u8]| decode(&CompileRequest::new(b, Some(&rs), &opts));
+    let bytes = geometry(0, 0);
+    assert!(run(&bytes, Some(&rs)).unwrap_err().is_unsupported());
+    let gs = body(&bytes).unwrap();
+    assert_eq!(gs.stage(), ShaderStage::Geometry);
+    assert_eq!(
+        gs.geometry(),
+        Some(Geometry { input_primitive: 3, input_vertices: 3, output_topology: 5, max_output_vertices: 3 })
+    );
+    assert_eq!(gs.inputs().len(), 1);
+    assert_eq!(gs.outputs().len(), 2);
+    assert_eq!(gs.bindings()[0].location, Location::Constants { offset: 0, words: 1 });
+    assert!(gs.emit("", "return;", "", "").unwrap_err().is_unsupported());
+    assert!(gs.emit("", "return;", "snapshot();", "").unwrap_err().is_unsupported());
+    let s = gs.emit("setup();", "return;", "snapshot();", "cut();").unwrap();
+    assert_eq!(s.body.matches("snapshot();").count(), 3);
+    assert_eq!(s.body.matches("cut();").count(), 1);
+    assert!(!body(&geometry(3, 0)).unwrap_err().is_unsupported());
+    assert!(body(&geometry(0, 1)).unwrap_err().is_unsupported());
+    let vs = body(&guest_vs()).unwrap();
+    assert!(vs.geometry().is_none());
+    assert!(vs.emit("v0=position;", "return o0;", "", "").unwrap().body.contains("return o0;"));
+}
