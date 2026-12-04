@@ -145,3 +145,128 @@ fn indexed_sampler_draw_matches_cpu_with_and_without_dead_writes() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+#[ignore = "requires a physical Metal 4 GPU"]
+fn vertex_lod_discard_blend_and_static_branch_match_cpu() {
+    // VS3 fetches mip 1 from s2 and exports it as TEXCOORD1. Position and
+    // sample coordinates come from different streams and noncontiguous vN.
+    let vs = bytes(&[
+        0xfffe0300, 0x0200001f, 0x80000000, 0x900f000b, 0x0200001f, 0x80000005, 0x900f000e,
+        0x0200001f, 0x80000000, 0xe00f0002, 0x0200001f, 0x80010005, 0xe00f0003, 0x0200001f,
+        0x90000000, 0xa00f0802, 0x02000001, 0xe00f0002, 0x90e4000b, 0x0300005f, 0x800f0000,
+        0x90e4000e, 0xa0e40802, 0x02000001, 0xe00f0003, 0x80e40000, 0xffff,
+    ]);
+    // DEFB selects the arm that discards columns x < 3. Only the reference
+    // lowering needs a constant buffer for the unreachable c9 read.
+    let ps = bytes(&[
+        0xffff0300, 0x0200001f, 0x80010005, 0x900f0002, 0x0200001f, 0x80000000, 0x90031000,
+        0x05000051, 0xa00f0004, 0x40400000, 0, 0, 0, 0x0200002f, 0xe00f0800, 1, 0x01000028,
+        0xe0e40800, 0x03000003, 0x800f0001, 0x90001000, 0xa0000004, 0x01000041, 0x800f0001,
+        0x02000001, 0x800f0000, 0x90e40002, 42, 0x02000001, 0x800f0000, 0xa0e40009, 43, 0x02000001,
+        0x800f0800, 0x80e40000, 0xffff,
+    ]);
+    let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let geometry = Geometry {
+        strip: false,
+        vertex_count: 3,
+        indices: None,
+        attributes: vec![
+            Attribute {
+                register: 11,
+                stream: 7,
+                offset: 0,
+                format: 1,
+            },
+            Attribute {
+                register: 14,
+                stream: 10,
+                offset: 0,
+                format: 3,
+            },
+        ],
+        streams: vec![
+            Stream {
+                slot: 7,
+                stride: 8,
+                bytes: floats(&[-1., 1., 3., 1., -1., -3.]),
+            },
+            Stream {
+                slot: 10,
+                stride: 16,
+                bytes: floats(&[0.5, 0.5, 0., 1.].repeat(3)),
+            },
+        ],
+    };
+    let raster = Raster {
+        viewport: [0, 0, 8, 6],
+        depth_range: [0., 1.],
+        scissor: None,
+        cull: 3,
+        write_mask: 5, // red and blue
+        blend: Some(Blend {
+            rgb: [2, 2, 1],
+            alpha: [2, 1, 1],
+        }),
+    };
+    for opt in [false, true] {
+        let v = Shader::compile(&vs, ShaderStage::Vertex, opt).unwrap();
+        let p = Shader::compile(&ps, ShaderStage::Fragment, opt).unwrap();
+        assert_eq!(
+            p.translation.bindings.constant_bytes(),
+            if opt { 0 } else { 160 }
+        );
+        let vertex = Stage {
+            shader: &v,
+            constants: vec![],
+            textures: vec![Texture {
+                register: 2,
+                width: 2,
+                height: 2,
+                format: 32,
+                levels: vec![[255, 0, 0, 255].repeat(4), vec![64, 128, 192, 255]],
+                sampler: Sampler {
+                    mip: 1,
+                    ..Default::default()
+                },
+            }],
+        };
+        let pixel = Stage {
+            shader: &p,
+            constants: p
+                .translation
+                .bindings
+                .pack_constants(&[[0.; 4]; 10], &[], &[])
+                .unwrap(),
+            textures: vec![],
+        };
+        let mut pixels = [4, 8, 12, 255].repeat(8 * 6);
+        let render = |pixels: &mut [u8]| {
+            draw(
+                &vertex,
+                &pixel,
+                &geometry,
+                &raster,
+                Target {
+                    width: 8,
+                    height: 6,
+                    format: 21,
+                    pixels,
+                },
+            )
+        };
+        assert!(dxil_metal::cache::run_cache_only(|| render(&mut pixels))
+            .unwrap_err()
+            .contains("cache-only"));
+        assert_eq!(pixels, [4, 8, 12, 255].repeat(8 * 6));
+        render(&mut pixels).unwrap();
+        for (i, got) in pixels.chunks_exact(4).enumerate() {
+            let want = if i % 8 < 3 {
+                [4, 8, 12, 255]
+            } else {
+                [196, 8, 76, 255]
+            };
+            assert_eq!(got, want, "pixel {i}, optimize={opt}");
+        }
+    }
+}
