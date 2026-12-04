@@ -186,7 +186,7 @@ impl<'a> Metadata<'a> {
                     }
                     Kind::AccelerationStructure
                 }
-                2 | 4 | 5 | 7 | 9 | 10 | 12 => {
+                1 | 2 | 4 | 5 | 6 | 7 | 9 | 10 | 12 => {
                     let property = if shape == 12 { 1 } else { 0 };
                     let detail = props
                         .remove(&property)

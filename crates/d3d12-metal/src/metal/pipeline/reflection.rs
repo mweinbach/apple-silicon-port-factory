@@ -427,9 +427,11 @@ pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &Compil
                     && last <= r.upper_bound
                     && matches!(
                         (r.kind, b.kind),
-                        (2, Dxil::Texture2d { .. })
+                        (1, Dxil::Texture1d { .. })
+                            | (2, Dxil::Texture2d { .. })
                             | (4, Dxil::Texture3d { .. })
                             | (5, Dxil::TextureCube { .. })
+                            | (6, Dxil::Texture1dArray { .. })
                             | (7, Dxil::Texture2dArray { .. })
                             | (9, Dxil::TextureCubeArray { .. })
                             | (10, Dxil::TypedBuffer { .. })

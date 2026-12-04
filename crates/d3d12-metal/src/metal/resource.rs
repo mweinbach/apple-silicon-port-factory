@@ -997,8 +997,24 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     let samples = desc.SampleCount.max(1) as usize;
     let arr = desc.array_size() as usize;
     let ty = match (desc.Dimension, arr > 1, samples > 1) {
-        (dim::TEXTURE1D, false, _) => MTLTextureType::Type1D,
-        (dim::TEXTURE1D, true, _) => MTLTextureType::Type1DArray,
+        (dim::TEXTURE1D, array, ms) => {
+            if desc.Height != 1 || !(1..=16384).contains(&desc.Width)
+                || !(1..=2048).contains(&desc.DepthOrArraySize) || ms || desc.SampleQuality != 0
+                || desc.mip_levels() > 64 - desc.Width.leading_zeros()
+            {
+                return Err(CreateError::InvalidArg(format!("invalid 1D texture extent or samples {desc:?}")));
+            }
+            // Metal 1D has no mip chain, depth sampling or explicit LOD.
+            // Native and mixed players share the height-one representation
+            // used by MSC shaders. Keep existing single-level color allocations
+            // for MSC-only players. Placed size queries use this same descriptor.
+            match (desc.mip_levels() > 1 || allow_depth || super::native::enabled(), array) {
+                (true, false) => MTLTextureType::Type2D,
+                (true, true) => MTLTextureType::Type2DArray,
+                (false, false) => MTLTextureType::Type1D,
+                (false, true) => MTLTextureType::Type1DArray,
+            }
+        }
         (dim::TEXTURE2D, false, false) => MTLTextureType::Type2D,
         (dim::TEXTURE2D, true, false) => MTLTextureType::Type2DArray,
         (dim::TEXTURE2D, false, true) => MTLTextureType::Type2DMultisample,
