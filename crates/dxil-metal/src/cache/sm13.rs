@@ -100,6 +100,13 @@ impl ShaderPipeline {
                 "SM1–3 request and artifact {key:032x} disagree"
             )));
         }
+        if !Self::sm13_requires_cache() && self.backend() != BackendKind::CacheOnly {
+            if let Some(writer) = self.manifest() {
+                if let Err(e) = writer.record_sm13(bytes, expected, optimize) {
+                    log::warn!(target: "shaders", "SM1–3 shader manifest: {e}");
+                }
+            }
+        }
         Ok(shader)
     }
 }

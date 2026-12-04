@@ -955,7 +955,9 @@ impl ShaderPipeline {
         GLOBAL_PIPELINE
             .get_or_init(|| {
                 let p = ShaderPipeline::new(CacheConfig::from_env())?;
-                p.set_manifest(crate::manifest::ManifestWriter::from_env().map(Arc::new));
+                if p.backend() != BackendKind::CacheOnly {
+                    p.set_manifest(crate::manifest::ManifestWriter::global());
+                }
                 Ok(p)
             })
             .as_ref()

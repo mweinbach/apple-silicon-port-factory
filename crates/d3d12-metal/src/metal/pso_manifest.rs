@@ -1549,6 +1549,16 @@ fn default_prewarm_jobs() -> usize {
         })
 }
 
+fn replay_portable_stage(
+    pipe: &ShaderPipeline,
+    manifest: &dxil_metal::manifest::Manifest,
+    entry: &dxil_metal::manifest::ManifestEntry,
+) -> Result<(), String> {
+    let bytes = manifest.input(entry).map_err(|e| e.to_string())?;
+    entry.compile_portable(pipe, &bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn replay_one_recipe(
     cache: &PipelineCache,
     m: &PsoManifest,
@@ -2114,7 +2124,7 @@ pub fn verify_cache_hits_in_dir_with_shaders(
 
     let mut shader_manifests = Vec::with_capacity(shader_manifest_dirs.len());
     for d in shader_manifest_dirs {
-        let m = dxil_metal::manifest::Manifest::load(d)
+        let m = dxil_metal::manifest::Manifest::load_strict(d)
             .map_err(|e| format!("shader verify: failed to load manifest {}: {e}", d.display()))?;
         shader_manifests.push(m);
     }
@@ -2223,6 +2233,9 @@ pub fn verify_cache_hits_in_dir_with_shaders(
                         };
                         let m = &shader_manifests[*mi];
                         let r = (|| -> Result<(), String> {
+                            if e.kind != dxil_metal::manifest::ManifestKind::Direct3D {
+                                return replay_portable_stage(shader_pipe, m, e);
+                            }
                             let dxil = m.dxil(e).map_err(|err| format!("{err}"))?;
                             let rs = e
                                 .root_signature
@@ -2483,6 +2496,9 @@ fn prewarm_for_current_device_dirs_with_progress(
                         let Some((mi, e)) = entries.get(i) else { break };
                         let m = &manifests[*mi];
                         let r = (|| -> Result<(), String> {
+                            if e.kind != dxil_metal::manifest::ManifestKind::Direct3D {
+                                return replay_portable_stage(pipe, m, e);
+                            }
                             let dxil = m.dxil(e).map_err(|err| format!("{err}"))?;
                             let rs = e
                                 .root_signature

@@ -175,8 +175,15 @@ fn default_min_gpu_family() -> GpuFamily {
 
 impl Default for CompileOptions {
     fn default() -> Self {
+        Self::for_family(default_min_gpu_family())
+    }
+}
+
+impl CompileOptions {
+    /// Construct defaults without opening a Metal device (portable manifests).
+    pub(crate) fn for_family(min_gpu_family: GpuFamily) -> Self {
         Self {
-            min_gpu_family: default_min_gpu_family(),
+            min_gpu_family,
             min_macos: Some(DEFAULT_MIN_MACOS.to_string()),
             compatibility_flags: 0,
             validation_flags: validation::NONE,
