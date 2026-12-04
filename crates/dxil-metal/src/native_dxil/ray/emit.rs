@@ -304,17 +304,6 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
         if matches!(op, RayOp::Handle) {
             return Ok(true);
         }
-        if let RayOp::VectorLoad { ty, count } = op {
-            let id = i.result.unwrap();
-            writeln!(decl, "  {ty} v{id};").unwrap();
-            let base = pointer(0)?;
-            let lanes = (0..*count)
-                .map(|k| format!("{base}[{k}]"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(text, "v{id} = as_type<{ty}>(uint{count}({lanes}));").unwrap();
-            return Ok(true);
-        }
         declare(decl, ir, i)?;
         match op {
             RayOp::System(expr) => writeln!(text, "v{} = {expr};", i.result.unwrap()).unwrap(),
@@ -364,7 +353,7 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
                 writeln!(text,"v{} = pf_report<D>(ctx, record, payload, r, hit, {}, {}, {});\nif (ctx.failed || hit.stop) return;",
                     i.result.unwrap(),val(0)?,val(1)?,words(2,n)?).unwrap();
             }
-            RayOp::Handle | RayOp::VectorLoad { .. } => unreachable!(),
+            RayOp::Handle => unreachable!(),
         }
         Ok(true)
     })?;

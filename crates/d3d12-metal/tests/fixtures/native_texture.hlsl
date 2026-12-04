@@ -2,6 +2,8 @@
 // Repeat with lib_6_5 for native_texture_65.dxil. For native_texture_67.dxil
 // use lib_6_7 and -disable-payload-qualifiers. The profiles encode resource
 // arrays differently. Every lane reads the UAV written before trace.
+// For native_texture_69.dxil use lib_6_9, validator 1.9 and
+// -disable-payload-qualifiers. DXC keeps the array of float2 in that profile.
 Texture2D<float> first : register(t0);
 Texture2D<float> layers[3] : register(t1);
 SamplerState pointSampler : register(s0);
