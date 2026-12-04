@@ -147,8 +147,10 @@ fn check(file: &std::path::Path, library: Vec<u8>, entry: &str) -> Result<(), St
   and root signature. Preserve `NativeBindings::Dxil` through this call.
   The check covers every possible slot of bounded selections, including
   nonuniform indices. It requires coverage of all captured declarations.
-  It rejects direct heaps, unknown extents, typed atomics, comparison and
-  reduction samplers, and unsupported numeric classes. Root buffers still
+  Integer typed buffer atomics require an exact R32_UINT or R32_SINT UAV
+  and compatible access through every alias. It rejects direct heaps,
+  unknown extents, texture atomics, reduction samplers and unsupported
+  numeric classes. Root buffers still
   depend on the original shader respecting its allocation bounds.
 * For a compatible converted stage, `Kernel::from_compiled(&shader, s.kernel.tbuf_masks)`
   carries reflection and the runtime's zero defaults for ordinary constants.
@@ -265,7 +267,7 @@ unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"
 export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
-for case in table static views views-offset arrays volume; do
+for case in table static views views-offset arrays volume words; do
   f="$CARGO_TARGET_DIR/dispatch/$case.pfd"
   cargo run -p d3d12-replay --example capture_dispatch --target aarch64-apple-darwin -- "$f" "$case" || exit 1
   "$replay" --dispatch "$f" --linear-msc || exit 1
@@ -314,6 +316,12 @@ Changing only the D3D plane of the last indexed SRV leaves its Metal entry
 unchanged. The checked queue must reject that submission. The view fixtures
 with UAV counters work as reference and linear controls. Native replay
 currently rejects counter UAVs.
+
+`words` performs a signed minimum and unsigned addition through two
+interior typed UAVs. Every lane owns its element. The test checks the
+complete buffers after both passes against CPU values, including untouched
+prefixes and suffixes. Changing just the unsigned view to a consistent
+signed view must fail native submission.
 
 The small HLSL sources next to the DXIL fixtures include DXC rebuild commands.
 The harness signs those containers in memory before creating pipelines.

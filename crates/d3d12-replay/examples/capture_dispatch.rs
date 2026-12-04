@@ -6,11 +6,11 @@ mod fixture;
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: capture_dispatch NEW_FILE [table|static|views|arrays|volume|views-offset]";
+    let usage = "usage: capture_dispatch NEW_FILE [table|static|views|arrays|volume|views-offset|words]";
     let file = args.next().ok_or(usage)?;
     let case = args.next().unwrap_or_else(|| "table".into());
     let case = case.to_str().ok_or("invalid fixture")?;
-    if !matches!(case, "table" | "static" | "views" | "arrays" | "volume" | "views-offset")
+    if !matches!(case, "table" | "static" | "views" | "arrays" | "volume" | "views-offset" | "words")
         || args.next().is_some()
     {
         return Err(usage.into());

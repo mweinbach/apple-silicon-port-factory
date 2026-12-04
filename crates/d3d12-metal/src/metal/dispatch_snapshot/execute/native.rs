@@ -54,8 +54,10 @@ pub(super) fn coverage(slots: &[Slot], access: &[ResourceAccess]) -> Result<(), 
             .count
             .filter(|&n| n > 0 && n as usize <= MAX_SLOTS)
             .ok_or_else(|| format!("unbounded or invalid native selection {a:?}"))?;
+        // For typed buffer atomics the checked queue verifies signedness,
+        // the exact R32 word range and any aliases on the relocated views.
         if matches!(a.binding, Location::Heap { .. })
-            || (a.atomic && !matches!(a.kind, Kind::Raw | Kind::Structured { .. }))
+            || (a.atomic && !matches!(a.kind, Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. }))
         {
             return Err(format!("unsupported native access {a:?}"));
         }

@@ -363,7 +363,7 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
     assert!(runner.run(&candidate, Layout::Compatible).unwrap_err().contains("mistyped"));
 
     if !stat {
-        // Metal may intern this unsupported comparison sampler with the
+        // Metal may intern this mismatched comparison sampler with the
         // original state. A rejected replay must not spoil the next run.
         let mut bad = s.clone();
         let second =
@@ -373,7 +373,7 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
         };
         words[0] |= 0x80;
         let err = Runner::new(&bad).unwrap().run_native(&native).unwrap_err();
-        assert!(err.contains("register: 1") && err.contains("sampler filters"), "{err}");
+        assert!(err.contains("register: 1") && err.contains("sampler filter or bias disagrees"), "{err}");
         assert!(runner.run_native(&native).unwrap().passed());
 
         // A second negative control changes the two actual sampler values,
@@ -390,6 +390,55 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
         assert!(!wrong.run_native(&native).unwrap().passed());
     }
     assert!(runner.reference().unwrap().passed());
+}
+
+fn check_atomic_words(s: &Snapshot, native: &dxil_metal::CompiledShader) {
+    use dxil_metal::runtime;
+    use objc2_metal::MTLPixelFormat;
+    use support::atomic_words::{expected, FIRST};
+
+    assert_eq!(s.resources.len(), 2);
+    let mut wrong_sign = s.clone();
+    for (slot, binding) in s.slots().unwrap().iter().zip(&mut wrong_sign.bindings) {
+        let Binding::Table {
+            descriptor:
+                Descriptor::Buffer {
+                    resource,
+                    offset,
+                    metadata,
+                    texture,
+                    origin: Some(ViewDesc::Explicit(words)),
+                },
+            ..
+        } = binding
+        else {
+            panic!("expected a typed UAV")
+        };
+        let i = slot.register as usize;
+        assert_eq!(*offset, 4 * u64::from(FIRST[i]));
+        assert_eq!(words[0], 42 + i as u32);
+        let image = &s.resources[*resource as usize];
+        assert_eq!(image.before, expected(i, 1));
+        assert_eq!(image.after, expected(i, 2));
+        if i == 0 {
+            // Build a consistent signed view of the same bytes. The original
+            // unsigned atomic must be rejected by the shared queue contract.
+            words[0] = 43;
+            if let Some(t) = texture {
+                assert_eq!(*metadata, runtime::buffer_metadata_word_uav(32, false));
+                t.view.format = MTLPixelFormat::R32Sint.0;
+                *metadata = runtime::buffer_metadata_word_uav(32, true);
+            } else {
+                *metadata = runtime::buffer_metadata_sw(
+                    32,
+                    runtime::SwTypedFormat::R32Sint,
+                    runtime::DEFAULT_SWIZZLE,
+                );
+            }
+        }
+    }
+    let e = Runner::new(&wrong_sign).unwrap().run_native(native).unwrap_err();
+    assert!(e.contains("command buffer 0") && e.contains("R32_UINT/SINT"), "{e}");
 }
 
 fn verify(case: &str, file: &Path) {
@@ -415,6 +464,9 @@ fn verify(case: &str, file: &Path) {
             expected.extend([0x39; 4]);
             assert_eq!(*bytes, expected);
         }
+    } else if case == "words" {
+        assert_eq!(s.dxil, support::atomic_words::shader());
+        assert_eq!(s.root_signature, support::atomic_words::root().to_rts0());
     } else if case == "arrays" {
         assert_eq!(s.dxil, support::arrays::shader());
         assert_eq!(s.root_signature, support::arrays::root().to_rts0());
@@ -445,11 +497,13 @@ fn verify(case: &str, file: &Path) {
     assert!(trivial.passed() && trivial.to_string().contains("no bytes changed"));
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
-    if matches!(case, "volume" | "arrays") {
+    if matches!(case, "volume" | "arrays" | "words") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");
-        if case == "arrays" {
+        if case == "words" {
+            check_atomic_words(&s, &native);
+        } else if case == "arrays" {
             // The final indexed SRV's plane is absent from the 24-byte
             // Metal entry. A valid first slot cannot admit this second one.
             let mut bad = s.clone();
@@ -505,7 +559,7 @@ fn verify(case: &str, file: &Path) {
         assert_eq!(slices, [(1, 1), (2, 1)]);
     } else if views {
         check_views(&s, if case == "views-offset" { 1 } else { TYPED_FIRST })
-    } else if case != "volume" {
+    } else if !matches!(case, "volume" | "words") {
         check_samplers(dir, file, &s, stat)
     }
 }
@@ -540,6 +594,7 @@ fn dispatch_round_trip() {
         "views-offset",
         "arrays",
         "volume",
+        "words",
         "mutate",
         "late-array",
         "late-origin",
@@ -565,7 +620,7 @@ fn dispatch_round_trip() {
             }
         }
         eprintln!("{case} recording\n{}", checked(&mut cmd));
-        if matches!(case, "table" | "static" | "views" | "views-offset" | "arrays" | "volume") {
+        if matches!(case, "table" | "static" | "views" | "views-offset" | "arrays" | "volume" | "words") {
             cmd.env_remove("PORT_D3D12_DISPATCH_CAPTURE")
                 .env("D3D12_REPLAY_TEST_CASE", format!("verify/{case}"));
             eprintln!("{case} replay\n{}", checked(&mut cmd));
