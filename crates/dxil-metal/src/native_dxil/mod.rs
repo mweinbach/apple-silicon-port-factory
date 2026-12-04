@@ -11,6 +11,7 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+mod graphics;
 mod ir;
 mod math;
 mod metadata;
@@ -103,17 +104,14 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
         .ok_or_else(|| invalid("missing DXIL part"))?;
     let profile =
         dxbc::ProgramInfo::parse(part).ok_or_else(|| invalid("bad DXIL program header"))?;
-    if profile.kind != dxbc::ProgramKind::Compute {
-        return Err(unsupported(format!("shader stage {:?}", profile.kind)));
-    }
-    if req
-        .expected_stage
-        .is_some_and(|s| s != ShaderStage::Compute)
-    {
-        return Err(invalid(format!(
-            "expected {:?}, got compute",
-            req.expected_stage.unwrap()
-        )));
+    let (stage, default_name) = match profile.kind {
+        dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
+        dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
+        other => return Err(unsupported(format!("shader stage {other:?}"))),
+    };
+    if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
+        return Err(invalid(format!("expected {expected:?}, got {stage:?}")));
     }
     if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
         return Err(unsupported(format!(
@@ -160,10 +158,7 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     if !opts.ignore_embedded_root_signature && c.part(dxbc::FOURCC_RTS0).is_some() {
         return Err(unsupported("embedded root signature selection"));
     }
-    let function_name = opts
-        .metal_function_name
-        .as_deref()
-        .unwrap_or("port_compute");
+    let function_name = opts.metal_function_name.as_deref().unwrap_or(default_name);
     if function_name.is_empty()
         || !function_name
             .bytes()
@@ -172,19 +167,23 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
+    let info = match &ir.graphics {
+        Some(graphics) => graphics.reflection(&ir, opts)?,
+        None => StageInfo::Compute {
+            threadgroup_size: ir.threads,
+        },
+    };
     let plan = verify::check(&ir, req.root_signature)?;
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,
         reflection: ShaderReflection {
-            stage: ShaderStage::Compute,
+            stage,
             function_name: function_name.to_owned(),
             resources: plan.locations(),
             needs_function_constants: false,
             function_constants: Vec::new(),
-            info: StageInfo::Compute {
-                threadgroup_size: ir.threads,
-            },
+            info,
             json: String::new(),
         },
         access: plan.access,

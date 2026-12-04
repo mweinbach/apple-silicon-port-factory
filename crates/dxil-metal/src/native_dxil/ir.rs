@@ -44,6 +44,8 @@ pub(super) enum Data {
     Zero,
     Undef,
     Aggregate(Vec<Id>),
+    /// Non-executable constant data, e.g. the !dx.viewIdState dependency map.
+    MetadataArray,
     Result,
 }
 
@@ -144,6 +146,7 @@ pub(super) struct Block {
 pub(super) struct Shader {
     pub entry: String,
     pub wave: super::wave::Context,
+    pub graphics: Option<super::graphics::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub values: Vec<Value>,

@@ -36,6 +36,10 @@ pub(super) fn preamble() -> String {
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble();
+    if let Some(g) = &ir.graphics {
+        g.emit(&mut s, ir, plan, entry)?;
+        return Ok(s);
+    }
     writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]{}) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::parameters(ir)).unwrap();
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
@@ -216,6 +220,9 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
             super::math::expression(opcode, &args)?
+        }
+        Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
+            return super::graphics::instruction(s, ir, plan, i, opcode);
         }
         Op::Dx {
             opcode: 93..=95, ..
