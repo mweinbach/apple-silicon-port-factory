@@ -33,6 +33,8 @@ appears first. Exit 1 covers usage and fatal I/O errors.
 | `linked_pso` | `--pso` created the recorded variants on the local Metal device through the renderer. The returned stages match the strict libraries. Every device key has evidence of a build during this invocation. |
 | `dispatch` | Always `not_run`. Recipes do not supply draw or dispatch inputs, expected pixels, execution counts or timing. |
 
+Translation uses the compiler's dispatch admission checks. A stage that can
+emit MSL only with extra live view guarantees can still be unsupported here.
 Translation needs no external converter, Apple compiler or GPU. Like the
 renderer, the tool queries the default Metal device when available to choose
 a minimum GPU family. Check `gpu_family` when comparing hosts. For library
@@ -65,12 +67,27 @@ standalone request key for an alias. A skipped export, reference library or
 missing dispatch kernel cannot pass. An unknown nested ray version leaves
 the inventory incomplete.
 
-For raster and compute, `device_variants[].evidence` identifies renderer
+SM1–3 pairs (kind 9) need only the recipe and original token blobs. The
+reader uses the recorded per-stage `optimize` switches, verifies the token
+profiles and checks linkage, the vertex declaration and fixed state. No
+root signature, DXBC wrapper or separate shader manifest is required. Each
+`request_key` is the shared portable shader manifest identity. The
+`native_stage_key` identifies the translation. With `--mixed-fingerprint`,
+`mixed_stage_key` predicts the corresponding native library lookup.
+The scanner inventories PSO recipes only. Standalone shader records in
+`records.aw2m` do not enter this denominator.
+
+For DXBC and DXIL raster and compute, `device_variants[].evidence` identifies renderer
 lifecycle events. A memory hit needs a matching earlier build in this run.
-Ray linking bypasses those events. The tool checks the returned native
-state object, all identifiers, the single library and its key. It also
-requires exactly one new pipeline build and zero cache hits or failures
-during that isolated call. The evidence field distinguishes this case.
+Two other paths bypass those events. Each requires exactly one new device
+pipeline build and zero cache hits or failures during the isolated call.
+
+* `state_object_and_device_build_counter` checks the returned native ray
+  state object, all identifiers, the single library and its key.
+* `sm13_pair_and_device_build_counter` links the two prepared libraries
+  through `metal::sm13::link_prepared` and the renderer's draw descriptor.
+  This proves a local device link. Sealed replay separately requires every
+  persisted dependency. The scanner never activates or verifies a package.
 
 ## Joining and comparing reports
 
@@ -99,7 +116,7 @@ unique recorded recipes, independent of invocation frequency.
   variant. Successful `device_keys` follow that order. `device_variants` records
   the evidence for each variant, including in-run reuse. Device and artifact keys can change
   with the compiler namespace, device, OS or runtime specialization.
-* `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
+* For DXBC and DXIL stage groups, `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
   for the original bytes, root, implicit entry and native renderer options.
   `reference_request_key` retains the historical lookup request where the
   two sets of options differ.
@@ -118,7 +135,8 @@ unique recorded recipes, independent of invocation frequency.
   compiler's `mixed_group_key` and each stage's exact `mixed_stage_key`
   for the **unfiltered** mixed namespace. Geometry and tessellation include
   both request variants in the group identity and use the reference request
-  for the stage lookup. These are predicted lookup keys. Computing them
+  for the stage lookup. For whole ray states, `ray_state.mixed_dispatch_key`
+  identifies the single dispatch library. These are predicted lookup keys. Computing them
   runs neither reference translation nor policy selection.
 
 ```sh
@@ -166,6 +184,7 @@ cargo check --locked -p d3d12-metal --lib --example native-coverage --target aar
 The ignored test requires a physical GPU and Xcode Metal tools. It links
 project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
 depth-only pipeline, direct and amplified mesh pipelines, geometry,
-tessellation with and without geometry, and a procedural ray state. It
+tessellation with and without geometry, a procedural ray state and an
+original SM2 token pair. It
 checks both variants of lazy graphics and mesh ICB recipes, including reuse
 of an earlier build in the same process.
