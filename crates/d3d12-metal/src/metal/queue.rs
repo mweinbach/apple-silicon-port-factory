@@ -1751,13 +1751,29 @@ impl Queue {
 
     /// Submit one closed runtime command list and eagerly signal its timeline value.
     pub fn submit_immediate_list(&self, list: &mut super::cmdlist::CommandList) -> u64 {
-        let mut log = list.take_pass_log();
-        if let Some(p) = &mut log {
-            let wait = self.pending_wait.swap(0, Ordering::Relaxed);
-            p.submitted(super::passtiming::mach_now(), self.kind as u8, wait);
+        self.try_submit_immediate_list(list).unwrap_or_else(|e| self.reject_submission(e))
+    }
+
+    /// Like [`Self::try_submit`] for an immediate list. Only consume its pass
+    /// log and trace first uses once the entire recording passes admission.
+    pub fn try_submit_immediate_list(&self, list: &mut super::cmdlist::CommandList) -> Result<u64, String> {
+        if !list.has_pass_log() && !super::pipeline::lifecycle::enabled() {
+            return self.try_submit(&[&list.cb]);
         }
-        self.trace_list_submission(list, log.as_ref());
-        self.submit_with_logs(&[&list.cb], log.into_iter().collect())
+        let cb = list.cb.clone();
+        self.try_submit_raw(
+            &[&cb],
+            || {
+                let mut log = list.take_pass_log();
+                if let Some(p) = &mut log {
+                    let wait = self.pending_wait.swap(0, Ordering::Relaxed);
+                    p.submitted(super::passtiming::mach_now(), self.kind as u8, wait);
+                }
+                self.trace_list_submission(list, log.as_ref());
+                log.into_iter().collect()
+            },
+            false,
+        )
     }
 
     #[inline]
@@ -1791,13 +1807,13 @@ impl Queue {
     /// Commit closed command buffers in order and eagerly signal `self.timeline`,
     /// folding in any previously deferred `unsignaled` command buffers or `PassLog`s.
     pub fn submit_with_logs(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.try_submit_raw(cbs, logs, false).unwrap_or_else(|e| self.reject_submission(e))
+        self.try_submit_raw(cbs, || logs, false).unwrap_or_else(|e| self.reject_submission(e))
     }
 
     /// Like [`Self::submit`], returning the native admission diagnostic before
     /// any command buffer in a rejected batch is committed.
     pub fn try_submit(&self, cbs: &[&MtlCommandBuffer]) -> Result<u64, String> {
-        self.try_submit_raw(cbs, Vec::new(), false)
+        self.try_submit_raw(cbs, Vec::new, false)
     }
 
     /// Most recent unconsumed rejection from a compatibility submission API.
@@ -1816,10 +1832,11 @@ impl Queue {
     fn try_submit_raw(
         &self,
         cbs: &[&MtlCommandBuffer],
-        logs: Vec<super::passtiming::PassLog>,
+        logs: impl FnOnce() -> Vec<super::passtiming::PassLog>,
         d3d: bool,
     ) -> Result<u64, String> {
         let hold = super::native::admit(cbs.iter().copied())?;
+        let logs = logs();
         let value = if d3d {
             self.submit_d3d_lists_inner(cbs, None, logs, false)
         } else {
@@ -1933,7 +1950,7 @@ impl Queue {
     /// or demand boundary (`signal`, non-elided `wait`, `flush_timeline`, `Present`,
     /// `wait_idle`, `submit`, CB reuse, `MAX_COALESCED_CBS`, or 8 pending `PassLog`s).
     pub fn submit_d3d_lists(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.try_submit_raw(cbs, logs, true).unwrap_or_else(|e| self.reject_submission(e))
+        self.try_submit_raw(cbs, || logs, true).unwrap_or_else(|e| self.reject_submission(e))
     }
 
     fn submit_d3d_lists_inner(
