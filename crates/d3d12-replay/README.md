@@ -15,7 +15,7 @@ Only load trusted files and candidate libraries.
 
 ```sh
 export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
-unset PORT_D3D12_DISPATCH_RECIPE PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
+unset PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_TRIGGER PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 mkdir -p "$CARGO_TARGET_DIR/dispatch"
 file="$CARGO_TARGET_DIR/dispatch/one.pfd"
 
@@ -34,6 +34,12 @@ environment works with a built runner. Set these options **before startup**.
 | `PORT_D3D12_DISPATCH_CAPTURE` | New output path. Unset or empty disables all recording. |
 | `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
 | `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
+| `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
+
+To skip loading screens, set the trigger to an unused absolute path before launch.
+Create the file with `touch` when the scene is ready. The recorder remembers resources
+and descriptor copies from startup. It leaves the trigger in place and keeps counting
+if you remove it. Use a fresh trigger for each run.
 
 The index counts nonempty direct calls to the runtime's
 `CommandList::dispatch` on either direct or compute lists. It follows encoding
@@ -260,7 +266,7 @@ Xcode Metal tools. Use fresh output paths on each invocation.
 
 ```sh
 export MTL_DEBUG_LAYER=1
-unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX
+unset PORT_D3D12_DISPATCH_CAPTURE PORT_D3D12_DISPATCH_RECIPE PORT_D3D12_DISPATCH_INDEX PORT_D3D12_DISPATCH_TRIGGER
 unset PORT_SHADER_COMPILER PORT_SHADER_BACKEND PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$CARGO_TARGET_DIR/dispatch/shaders"
 export PORT_PSO_CACHE="$CARGO_TARGET_DIR/dispatch/pso"

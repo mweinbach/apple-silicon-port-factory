@@ -110,6 +110,7 @@ fn isolated(exe: impl AsRef<Path>, dir: &Path) -> Command {
         .env_remove("PORT_SHADER_FINGERPRINT")
         .env("PORT_SHADER_BACKEND", "inprocess")
         .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
+        .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
         .env_remove("PORT_D3D12_DISPATCH_RECIPE")
         .env_remove("PORT_D3D12_DISPATCH_INDEX");
     cmd
@@ -397,7 +398,7 @@ fn verify(case: &str, file: &Path) {
     let s = Snapshot::load(file).unwrap();
     let views = matches!(case, "views" | "views-offset");
     let stat = case == "static";
-    assert_eq!(s.identity.dispatch_index, 1);
+    assert_eq!(s.identity.dispatch_index, if case == "views" { 0 } else { 1 });
     if case == "volume" {
         assert_eq!(s.resources.len(), 3);
         let bc = &s.resources[0];
@@ -561,6 +562,8 @@ fn dispatch_round_trip() {
                     .env("METAL_IRCONVERTER_DYLIB", dir.join("absent.dylib"));
             }
             if case == "views" {
+                cmd.env("PORT_D3D12_DISPATCH_TRIGGER", dir.join("start-views"))
+                    .env("PORT_D3D12_DISPATCH_INDEX", "0");
                 cmd.env("PORT_D3D12_DISPATCH_RECIPE", format!("{:032x}", recipe(false, true)));
             }
         }
