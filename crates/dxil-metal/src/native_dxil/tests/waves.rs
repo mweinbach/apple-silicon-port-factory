@@ -295,6 +295,8 @@ fn compile_waves_for_both_platforms() {
             LINEAR,
             PARTIAL,
             PARTITIONS,
+            LEADER,
+            FALLTHROUGH,
             include_bytes!("../fixtures/pixel_waves.dxil"),
             include_bytes!("../fixtures/helper.dxil"),
         ] {
@@ -304,5 +306,113 @@ fn compile_waves_for_both_platforms() {
                 .unwrap_or_else(|e| panic!("{target:?} {}: {e}", t.source_entry));
             assert!(lib.starts_with(b"MTLB"));
         }
+    }
+}
+
+pub(super) const LEADER: &[u8] = include_bytes!("../fixtures/leader.dxil");
+pub(super) const FALLTHROUGH: &[u8] = include_bytes!("../fixtures/fallthrough.dxil");
+
+#[test]
+fn prove_only_immediate_first_lane_broadcasts() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(LEADER, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert_eq!(t.msl.matches("leader-only phi").count(), 2);
+    }
+    for change in 0..4 {
+        let mut ir = imported(LEADER);
+        let ids: Vec<_> = ir
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(b, block)| {
+                let phi = block.code.first()?;
+                matches!(phi.op, Op::Phi(_)).then_some((b, phi.result.unwrap()))
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let (join, id) = ids[0];
+        let from = ir
+            .blocks
+            .iter()
+            .position(|b| {
+                b.code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Dx { opcode: 110, .. }))
+            })
+            .unwrap();
+        match change {
+            0 => {
+                // Only the other lanes execute the atomic.
+                let ir::Exit::Branch { yes, no, .. } = &mut ir.blocks[from].exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+            1 => {
+                // A later broadcast can have a different first active lane.
+                let later = ir.blocks[ids[1].0]
+                    .code
+                    .iter_mut()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+                    .unwrap();
+                later.args[0] = id;
+            }
+            2 => {
+                // An ordinary same-lane use also makes the undef observable.
+                let broadcast = ir.blocks[join]
+                    .code
+                    .iter()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 118, .. }))
+                    .unwrap()
+                    .result
+                    .unwrap();
+                let arg = ir
+                    .blocks
+                    .iter_mut()
+                    .flat_map(|b| &mut b.code)
+                    .flat_map(|i| &mut i.args)
+                    .find(|v| **v == broadcast)
+                    .unwrap();
+                *arg = id;
+            }
+            _ => {
+                // A nonzero prefix excludes the first active lane.
+                let b = ir
+                    .blocks
+                    .iter_mut()
+                    .find(|b| matches!(b.exit,ir::Exit::Branch{no,..} if no==ids[1].0))
+                    .unwrap();
+                let ir::Exit::Branch { yes, no, .. } = &mut b.exit else {
+                    unreachable!()
+                };
+                std::mem::swap(yes, no);
+            }
+        }
+        let e = verify::check(&ir, Some(&rs))
+            .err()
+            .expect("unproven leader accepted");
+        assert!(
+            e.is_unsupported() && e.to_string().contains("possibly live undef"),
+            "{change}: {e}"
+        );
+    }
+}
+
+#[test]
+fn crossing_forward_edges_have_no_selector_iterations() {
+    let rs = wave_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(FALLTHROUGH, Some(&rs), &opts);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        assert!(t.msl.contains("block_id"));
+        assert!(!t.msl.contains("while (block_id"));
     }
 }

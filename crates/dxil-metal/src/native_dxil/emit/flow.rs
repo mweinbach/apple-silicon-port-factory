@@ -1,7 +1,7 @@
 //! Reconstruct diamonds, switches and natural loops with a single exit. For
 //! crossing regions and multiple loop exits, use a guarded block selector.
-//! Both paths execute identical SSA edge copies. The selector is only
-//! suitable for operations independent of subgroup convergence.
+//! Both paths execute identical SSA edge copies. Only a forward-only selector
+//! preserves the wave mask proof. Group synchronization still needs structure.
 use super::super::cfg;
 use super::{invalid, value, Exit, Op, Result, Shader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,6 +114,11 @@ fn intervals(ir: &Shader, order: &[usize]) -> Vec<Option<usize>> {
 
 fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Result<String> {
     let mut end = intervals(ir, order);
+    // With only forward edges each guard runs exactly once, after all
+    // predecessors. A selector loop can split or merge dynamic wave masks.
+    if end.iter().any(Option::is_some) {
+        super::wave::reject_selector(ir)?;
+    }
     // Bound lexical nesting for the Metal parser. Very large numbers of
     // loops can always use repeated flat sweeps over the guarded blocks.
     let flat = end.iter().flatten().count() > 64;
