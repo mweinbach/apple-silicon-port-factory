@@ -43,11 +43,15 @@ pub(super) fn preamble() -> String {
 }
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
-    if plan.access.iter().any(|r| matches!(r.kind, Kind::TypedBuffer { .. })) {
+    let mut s = if plan.access.iter().any(|r| matches!(r.kind, Kind::TypedBuffer { .. })) {
         preamble()
     } else {
         common_preamble()
+    };
+    if plan.access.iter().any(|r| r.counter) {
+        s.push_str(super::memory::uav::COUNTER);
     }
+    s
 }
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
@@ -331,6 +335,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
+        }
+        Op::Dx { opcode: 70, .. } => {
+            return super::memory::uav::update(s, ir, i, resource(0));
         }
         Op::Dx {
             opcode: op @ (78 | 79),

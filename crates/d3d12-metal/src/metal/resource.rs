@@ -941,7 +941,9 @@ pub struct Resource {
     pub mtl_format: MTLPixelFormat,
     pub(super) native: Option<Box<super::native::Registration>>,
     views: Mutex<HashMap<ViewKey, Retained<MtlTexture>>>,
-    buffer_views: Mutex<HashMap<BufferViewKey, Retained<MtlTexture>>>,
+    // ShaderAtomic is a creation requirement for native counters. Keep it
+    // in the private cache key, independent of the snapshot view geometry.
+    buffer_views: Mutex<HashMap<(BufferViewKey, bool), Retained<MtlTexture>>>,
     pooled_views: Mutex<HashMap<ViewKey, super::view_pool::PooledView>>,
     pooled_buffer_views: Mutex<HashMap<BufferViewKey, super::view_pool::PooledView>>,
     cpu_mirror: Mutex<Vec<u8>>,
@@ -1786,12 +1788,32 @@ impl Resource {
         writable: bool,
         swizzle: u32,
     ) -> Option<Retained<MtlTexture>> {
+        self.buffer_texture(fmt, offset, elements, writable, swizzle, false)
+    }
+
+    pub(super) fn counter_texture(&self, offset: u64, elements: u64) -> Option<(u64, dxil_metal::native_dxil::CounterView)> {
+        // A real view supplies identity, extent and backing. Retain it in
+        // buffer_views even when ordinary views use the Metal view pool.
+        let t = self.buffer_texture(MTLPixelFormat::R32Uint, offset, elements, true, SWIZZLE_IDENTITY, true)?;
+        let fact = dxil_metal::native_dxil::CounterView::from_metal(&t, counter_usage()).ok()?;
+        Some((mtl_tex_id(&t), fact))
+    }
+
+    fn buffer_texture(
+        &self,
+        fmt: MTLPixelFormat,
+        offset: u64,
+        elements: u64,
+        writable: bool,
+        swizzle: u32,
+        counter_atomic: bool,
+    ) -> Option<Retained<MtlTexture>> {
         self.view_epoch.fetch_min(super::queue::submit_epoch(), Ordering::Relaxed);
         let dev = super::device()?;
         let b = self.buffer()?;
         let key = BufferViewKey { format: fmt.0, offset, elements, writable, swizzle };
         let mut v = self.buffer_views.lock().unwrap();
-        if let Some(x) = v.get(&key) {
+        if let Some(x) = v.get(&(key, counter_atomic)) {
             return Some(x.clone());
         }
         let bytes_per_row = match validate_buffer_texture_view_args(dev, b, fmt, offset, elements, writable, swizzle) {
@@ -1802,6 +1824,9 @@ impl Resource {
             }
         };
         let td = make_buffer_texture_descriptor(b, fmt, elements, writable, swizzle);
+        if counter_atomic {
+            td.setUsage(counter_usage());
+        }
         let t = b.newTextureWithDescriptor_offset_bytesPerRow(&td, offset as usize, bytes_per_row as usize)?;
         let rk = self.registered_key.load(Ordering::Relaxed);
         if rk != 0 {
@@ -1809,7 +1834,7 @@ impl Resource {
         }
         #[cfg(target_os = "macos")]
         super::dispatch_snapshot::record_view(self, key, || mtl_tex_id(&t));
-        v.insert(key, t.clone());
+        v.insert((key, counter_atomic), t.clone());
         Some(t)
     }
 
@@ -1919,7 +1944,7 @@ impl Resource {
         let dev = super::device()?;
         let b = self.buffer()?;
         let key = BufferViewKey { format: fmt.0, offset, elements, writable, swizzle };
-        if let Some(existing) = self.buffer_views.lock().unwrap().get(&key) {
+        if let Some(existing) = self.buffer_views.lock().unwrap().get(&(key, false)) {
             return Some(mtl_tex_id(existing));
         }
         {
@@ -2004,6 +2029,10 @@ fn validate_buffer_texture_view_args(
         ));
     }
     Ok(bytes_per_row)
+}
+
+fn counter_usage() -> MTLTextureUsage {
+    MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite | MTLTextureUsage::ShaderAtomic
 }
 
 fn make_buffer_texture_descriptor(
