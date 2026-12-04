@@ -11,6 +11,7 @@ use crate::{
 enum Type {
     Plain(Ty),
     Pointer(usize),
+    Array(u64, usize),
     Struct(String, Vec<usize>),
     Function(usize, Vec<usize>),
     Other,
@@ -33,6 +34,7 @@ fn types(block: &stream::Block) -> Result<Vec<Type>> {
             (7, [32]) => Type::Plain(UINT),
             (7, [64]) => Type::Plain(Ty::Scalar(Scalar::U64)),
             (8, [elem, 0]) => Type::Pointer(*elem as usize),
+            (11, [n, elem]) => Type::Array(*n, *elem as usize),
             (19, s) => {
                 name = Some(stream::string(s)?);
                 continue;
@@ -151,6 +153,21 @@ impl Import {
                 }),
                 (6, [v]) if t == FLOAT && *v <= u32::MAX as u64 => Data::Bits(*v),
                 (7, ids) => Data::Aggregate(ids.iter().map(|&x| x as usize).collect()),
+                // CST_CODE_DATA stores literal elements, not LLVM value IDs.
+                // DXC uses this for !dx.viewIdState dependency bitsets even
+                // without SV_ViewID. Keep the value number but forbid arithmetic.
+                (22, words) => {
+                    let Type::Array(count, elem) = self.types[ty] else {
+                        return Err(unsupported("non-array constant data"));
+                    };
+                    if self.shape(elem)? != UINT {
+                        return Err(unsupported("non-i32 constant data"));
+                    }
+                    if count != words.len() as u64 || words.iter().any(|&x| x > u32::MAX as u64) {
+                        return Err(invalid("malformed constant i32 array"));
+                    }
+                    Data::MetadataArray
+                }
                 _ => return Err(unsupported(format!("constant record {} ({t:?})", r.code))),
             };
             self.push(ty, data)?;

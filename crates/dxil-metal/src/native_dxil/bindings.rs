@@ -82,7 +82,11 @@ impl Plan {
         self.locations.values().cloned().collect()
     }
 
-    pub fn new(resources: &[Resource], rs: Option<&RootSignature>) -> Result<Self> {
+    pub fn new(
+        resources: &[Resource],
+        rs: Option<&RootSignature>,
+        visibility: u32,
+    ) -> Result<Self> {
         let mut plan = Self {
             access: vec![],
             handles: BTreeMap::new(),
@@ -95,7 +99,7 @@ impl Plan {
                     "resources require an explicit root signature (linear layout unavailable)",
                 )
             })?;
-            let binding = resolve(r, rs)?;
+            let binding = resolve(r, rs, visibility)?;
             let (offset, size_bytes, resource_type) = match binding {
                 Binding::Constants { offset, words } => {
                     (offset, u64::from(words) * 4, ResourceType::Constant)
@@ -139,15 +143,23 @@ impl Plan {
     }
 }
 
-fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
+fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding> {
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
-        return Err(invalid("local signature as compute global root"));
+        return Err(invalid("local signature as global root"));
     }
+    // D3D12 root deny bits for vertex (1) and pixel (5) match the
+    // corresponding visibility values. Compute sees only ALL (0).
+    if visibility != 0 && rs.desc().flags & (1 << visibility) != 0 {
+        return Err(invalid(format!(
+            "root denies stage visibility {visibility}"
+        )));
+    }
+    let visible = |v| v == 0 || v == visibility;
     let mut found = Vec::new();
     for p in &rs.layout().parameters {
-        if p.visibility != 0 {
+        if !visible(p.visibility) {
             continue;
-        } // Compute sees only D3D12_SHADER_VISIBILITY_ALL.
+        }
         let offset = p.offset;
         match &p.kind {
             Param::Constants {
@@ -203,7 +215,10 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
     }
     if r.class == Class::Sampler {
         for (i, s) in rs.desc().static_samplers.iter().enumerate() {
-            if s.visibility == 0 && s.register_space == r.space && s.shader_register == r.register {
+            if visible(s.visibility)
+                && s.register_space == r.space
+                && s.shader_register == r.register
+            {
                 if s.flags != 0 {
                     return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));
                 }
