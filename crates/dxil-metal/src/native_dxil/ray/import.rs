@@ -404,7 +404,11 @@ pub(super) fn read(
     reader.ir.disable_optimizations = flags & 1 != 0;
     reader.body(body)?;
     super::super::unsigned64::check_profile(&reader.ir, container, flags)?;
-    super::super::ray_query::check_profile(&reader.ir, profile, container)?;
+    // The library-wide tier flag can come from a different export (or from
+    // ordinary DXR 1.1). Check its query requirements only on query users.
+    if super::super::ray_query::uses_queries(&reader.ir) {
+        super::super::ray_query::check_profile(&reader.ir, profile, container, flags)?;
+    }
     arrays::check_profile(&reader.ir, profile, container, flags)?;
     let Bindings {
         plan,

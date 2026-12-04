@@ -123,7 +123,7 @@ pub(super) fn is_opcode(op: u32) -> bool {
     operation(op).is_some()
 }
 
-fn uses_queries(ir: &Shader) -> bool {
+pub(super) fn uses_queries(ir: &Shader) -> bool {
     ir.blocks
         .iter()
         .flat_map(|b| &b.code)
