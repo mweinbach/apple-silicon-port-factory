@@ -371,6 +371,7 @@ fn run(reference: bool) {
     images::cubes(&g, reference);
     numeric::run(&g, reference);
     guarded(&g, reference);
+    paths(&g, reference);
 }
 
 #[test]
@@ -674,5 +675,57 @@ fn guarded(g: &Gpu, reference: bool) {
                 "view words {read_count}/{write_count}"
             );
         }
+    }
+}
+
+fn paths(g: &Gpu, reference: bool) {
+    fn oracle(lane: u32, mut x: u32) -> u32 {
+        for i in 0..(lane & 7) {
+            let mut j = 0;
+            while j < (x & 7) {
+                match (x >> 8) & 3 {
+                    0 => x = x.wrapping_mul(13).wrapping_add(i),
+                    1 => x ^= j * 0x8888 + 75,
+                    2 => {
+                        x = x.wrapping_mul(29).wrapping_sub(j);
+                        j += 1;
+                        continue;
+                    }
+                    _ => return x ^ 0x5afed029,
+                }
+                if x & 64 != 0 {
+                    break;
+                }
+                j += 1;
+            }
+            if x & 16 != 0 {
+                break;
+            }
+            x = (x << 3) ^ i;
+        }
+        x
+    }
+    let rs = guard_root();
+    let l = rs.layout();
+    let data: Vec<_> = (0..4096u32)
+        .map(|i| i.wrapping_mul(0x9e3779b9) ^ (i >> 4))
+        .collect();
+    let src = g.buffer(&bytes(&data));
+    let mut expected: Vec<_> = data
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| oracle(i as u32, x))
+        .collect();
+    expected.extend([0xcdcdcdcd; 4]);
+    for k in g.kernels(PATHS, &rs, reference) {
+        let dst = g.buffer(&vec![0xcd; expected.len() * 4]);
+        let table = g.table(&[
+            Slot::buffer(src.gpuAddress(), src.length() as u64),
+            Slot::buffer(dst.gpuAddress(), dst.length() as u64),
+        ]);
+        let mut root = l.new_argument_buffer();
+        root.set_descriptor_table(l, 0, table.gpuAddress());
+        g.dispatch(&k, &root.bytes, &[&src, &dst, &table], &[], [512, 1, 1]);
+        assert_eq!(read(&dst), expected);
     }
 }
