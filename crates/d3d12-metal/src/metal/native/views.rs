@@ -21,6 +21,7 @@ pub(super) enum View {
     Raw,
     Structured(u32),
     Typed { dxgi: u32, bytes: u64 },
+    // Logical view dimension after checking the physical representation.
     Texture(Texture, u32),
 }
 
@@ -113,6 +114,21 @@ pub(in crate::metal) fn note_texture(
     let Some(reg) = &r.native else { return };
     let fact = (|| {
         let t = r.texture().ok_or("missing texture backing")?;
+        // A D3D 1D view and a one-row D3D 2D view have identical Metal
+        // signatures. Retain the distinction for late heap validation and
+        // decode the original descriptor with its own layout (no plane).
+        let ty = if r.desc.Dimension == crate::types::dim::TEXTURE1D {
+            if t.height() != 1 || !matches!(t.textureType(), Texture::Type2D | Texture::Type2DArray) {
+                return Err("native 1D texture requires height-one Metal 2D storage");
+            }
+            match ty {
+                Texture::Type2D => Texture::Type1D,
+                Texture::Type2DArray => Texture::Type1DArray,
+                _ => return Err("incompatible Metal view for a 1D texture"),
+            }
+        } else {
+            ty
+        };
         let mut dxgi = r.desc.Format;
         if let Some(d) = desc {
             let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());

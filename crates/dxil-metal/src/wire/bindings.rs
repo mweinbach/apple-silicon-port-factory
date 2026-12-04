@@ -71,9 +71,11 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
             w.u8(DXIL_V3).u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.kind {
+                    K::Texture1d { component } => (1, component),
                     K::Texture2d { component } => (2, component),
                     K::Texture3d { component } => (4, component),
                     K::TextureCube { component } => (5, component),
+                    K::Texture1dArray { component } => (6, component),
                     K::Texture2dArray { component } => (7, component),
                     K::TextureCubeArray { component } => (9, component),
                     K::TypedBuffer { component } => (10, component),
@@ -139,9 +141,12 @@ fn class(r: &mut Reader<'_>) -> Result<DescriptorRangeType, Error> {
 fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let (class, space, register) = (class(r)?, r.u32()?, r.u32()?);
     let kind = match (r.u8()?, r.u32()?) {
+        // Previously unassigned tags. Old readers reject them as unknown.
+        (1, component) if version == DXIL_V3 => K::Texture1d { component },
         (2, component) => K::Texture2d { component },
         (4, component) => K::Texture3d { component },
         (5, component) => K::TextureCube { component },
+        (6, component) if version == DXIL_V3 => K::Texture1dArray { component },
         (7, component) => K::Texture2dArray { component },
         (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
@@ -210,6 +215,19 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let requirements = if version == DXIL_V3 { r.u8()? } else { 0 };
     let comparison = requirements & 1 != 0;
     let zero_bias = requirements & 2 != 0;
+    if let K::Texture1d { component } | K::Texture1dArray { component } = kind {
+        let srv = class == DescriptorRangeType::Srv;
+        if !matches!(component, 4 | 5 | 9 | 13 | 14)
+            || !matches!(binding, B::Table { .. } | B::Heap { .. })
+            || !(srv || class == DescriptorRangeType::Uav)
+            || atomic
+            || srv && access & 2 != 0
+            || access & 4 != 0 && (!srv || !matches!(component, 9 | 13 | 14))
+            || access & (4 | 8) != 0 && access & 1 == 0
+        {
+            return Err(bad("DXIL 1D texture contract"));
+        }
+    }
     let sampler = class == DescriptorRangeType::Sampler && kind == K::Sampler;
     let depth = class == DescriptorRangeType::Srv
         && matches!(
@@ -413,5 +431,42 @@ mod tests {
         assert_eq!((r.space, r.register, r.flags), (4, 9, 3));
         assert_eq!(r.descriptor_range(6).unwrap(), 2..3);
         assert!(r.read && !r.write && !r.nonuniform && !r.atomic && r.index_value.is_none());
+    }
+
+    #[test]
+    fn texture1d_preserves_logical_kinds_and_rejects_invalid_contracts() {
+        for (tag, kind) in [
+            (1, K::Texture1d { component: 9 }),
+            (6, K::Texture1dArray { component: 9 }),
+        ] {
+            let mut w = Writer::default();
+            w.u8(DXIL_V3).u64(1).u32(0).u32(1).u32(3).u8(tag).u32(9);
+            location(
+                &mut w,
+                L::Table {
+                    offset: 8,
+                    index: 0,
+                },
+            );
+            w.u8(5).u32(1).u32(0).u32(3).u8(0);
+            let bindings = decode(&w.buf).unwrap();
+            let NativeBindings::Dxil(entries) = &bindings else {
+                unreachable!()
+            };
+            assert_eq!(entries[0].kind, kind);
+            let mut out = Writer::default();
+            put(&mut out, &bindings);
+            assert_eq!(out.buf, w.buf);
+            // CBV, unknown component, sampled integer, root address, SRV write,
+            // missing read and an older format which never carried this kind.
+            for (at, value) in [(9, 2), (22, 255), (22, 5), (26, 0), (35, 7), (35, 4)] {
+                let mut bad = w.buf.clone();
+                bad[at] = value;
+                assert!(decode(&bad).is_err(), "byte {at}");
+            }
+            w.buf[0] = DXIL_V2;
+            w.buf.pop();
+            assert!(decode(&w.buf).is_err());
+        }
     }
 }

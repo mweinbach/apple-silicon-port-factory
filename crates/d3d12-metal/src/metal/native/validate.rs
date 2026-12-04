@@ -110,7 +110,9 @@ fn descriptor(
         (kind, View::Texture(ty, dxgi))
             if matches!(
                 (kind, ty),
-                (Kind::Texture2d { .. }, Texture::Type2D)
+                (Kind::Texture1d { .. }, Texture::Type1D)
+                    | (Kind::Texture1dArray { .. }, Texture::Type1DArray)
+                    | (Kind::Texture2d { .. }, Texture::Type2D)
                     | (Kind::Texture2dArray { .. }, Texture::Type2DArray)
                     | (Kind::Texture3d { .. }, Texture::Type3D)
                     | (Kind::TextureCube { .. }, Texture::TypeCube)

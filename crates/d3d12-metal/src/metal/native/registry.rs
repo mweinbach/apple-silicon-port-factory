@@ -24,7 +24,7 @@ use std::{
 
 // Cache-only players may inherit the compiler from their sealed namespace.
 // Do not initialize ShaderPipeline (and potentially a converter) to track resources.
-pub(super) fn enabled() -> bool {
+pub(in crate::metal) fn enabled() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
     *REQUESTED.get_or_init(|| {
         CompilerPolicy::from_env().is_ok_and(|p| p != CompilerPolicy::Msc)

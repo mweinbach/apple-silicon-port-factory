@@ -8,6 +8,7 @@ use crate::{
 mod atomics;
 mod corpus;
 mod selections;
+mod texture1d;
 
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 

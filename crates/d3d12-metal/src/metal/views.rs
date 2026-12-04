@@ -242,6 +242,38 @@ fn texture_entry(id: Option<u64>, min_lod: f32) -> Result<Entry, String> {
     Ok(DescriptorTableEntry::texture(id, min_lod, 0).to_bytes())
 }
 
+/// Resolve an explicit D3D view against the allocation. A one-row D3D 2D
+/// resource is still a different dimension. Never ask Metal to reinterpret
+/// a native 1D allocation as 2D or to create an out-of-range array view.
+pub(super) fn texture_view_shape(
+    r: &Resource,
+    ty: MTLTextureType,
+    mips: (u32, u32),
+    mut slices: (u32, u32),
+) -> Result<(MTLTextureType, (u32, u32)), String> {
+    use MTLTextureType as T;
+    let line = matches!(ty, T::Type1D | T::Type1DArray);
+    if line != (r.desc.Dimension == crate::types::dim::TEXTURE1D) {
+        return Err("1D view and resource dimensions disagree".into());
+    }
+    if !line {
+        return Ok((ty, slices));
+    }
+    let count = r.desc.array_size();
+    if slices.1 == u32::MAX {
+        slices.1 = count.saturating_sub(slices.0);
+    }
+    let fits = |(first, n): (u32, u32), limit| n > 0 && first.checked_add(n).is_some_and(|end| end <= limit);
+    if !fits(mips, r.desc.mip_levels()) || !fits(slices, count) || (ty == T::Type1D && count != 1) {
+        return Err("invalid 1D mip or slice range".into());
+    }
+    match r.texture().ok_or("missing 1D backing")?.textureType() {
+        T::Type1D | T::Type1DArray => Ok((ty, slices)),
+        T::Type2D | T::Type2DArray => Ok((if ty == T::Type1D { T::Type2D } else { T::Type2DArray }, slices)),
+        _ => Err("incompatible 1D backing".into()),
+    }
+}
+
 /// Compute a validated raw or structured buffer view `(byte_offset, metadata_size)` inside
 /// `buf_len`, or `None` when the view is empty / starts past the end of the buffer.
 fn plan_raw_or_structured_buffer_view(buf_len: u64, elem: u64, first: u64, num: u32) -> Option<(u64, u64)> {
@@ -537,10 +569,16 @@ pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
         10 => (T::TypeCubeArray, mip_range(r, u32s(u, 0), u32s(u, 1)), (u32s(u, 2), u32s(u, 3) * 6), f32s(u, 4)),
         _ => return Err(format!("SRV view dimension {dimension}")),
     };
+    if matches!(ty, T::Type1D | T::Type1DArray)
+        && (u32s(u, 0) != mips.0 || ![u32::MAX, mips.1].contains(&u32s(u, 1)))
+    {
+        return Err("invalid 1D SRV mip range".into());
+    }
+    let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     // Single-slice 2D views of an array texture keep their slice.
-    let view = r.texture_view_id_swizzled_min_lod(fmt, ty, mips, slices, swz, min_lod);
-    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, ty, fmt, mips, slices))
+    let view = r.texture_view_id_swizzled_min_lod(fmt, physical, mips, slices, swz, min_lod);
+    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, physical, fmt, mips, slices))
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc)`; `desc` = the
@@ -618,9 +656,10 @@ pub fn uav_entry_with_counter(
         8 => (T::Type3D, u32s(u, 0), (0, 1)),
         _ => return Err(format!("UAV view dimension {dimension}")),
     };
+    let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
-    let view = r.texture_view_id(fmt, ty, (mip, 1), slices);
-    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, ty, fmt, (mip, 1), slices))
+    let view = r.texture_view_id(fmt, physical, (mip, 1), slices);
+    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, physical, fmt, (mip, 1), slices))
 }
 
 #[cfg(test)]

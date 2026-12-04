@@ -10,14 +10,16 @@ pub(in super::super) fn view_kind(class: Class, shape: u32, detail: u32) -> Resu
             Ok(Kind::Structured { stride: detail })
         }
         12 => Err(unsupported(format!("structure stride {detail}"))),
-        2 | 4 | 5 | 7 | 9 => {
+        1 | 2 | 4 | 5 | 6 | 7 | 9 => {
             let component = detail;
             if !matches!(component, 4 | 5 | 9 | 13 | 14) {
                 return Err(unsupported(format!("texture component {component}")));
             }
             Ok(match shape {
+                1 => Kind::Texture1d { component },
                 2 => Kind::Texture2d { component },
                 4 => Kind::Texture3d { component },
+                6 => Kind::Texture1dArray { component },
                 7 => Kind::Texture2dArray { component },
                 5 if class == Class::Srv => Kind::TextureCube { component },
                 9 if class == Class::Srv => Kind::TextureCubeArray { component },
@@ -95,7 +97,7 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         11 if detail != 0 => Err(invalid("unexpected raw buffer annotation payload")),
         16 => Err(unsupported("direct heap acceleration structure")),
         _ => {
-            let detail = if matches!(shape, 2 | 4 | 5 | 7 | 9 | 10) {
+            let detail = if matches!(shape, 1 | 2 | 4 | 5 | 6 | 7 | 9 | 10) {
                 if !(1..=4).contains(&(detail >> 8)) {
                     return Err(invalid(
                         "invalid direct typed component count or sample fields",

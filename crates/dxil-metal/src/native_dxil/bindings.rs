@@ -25,6 +25,16 @@ pub enum ResourceKind {
     TypedBuffer {
         component: u32,
     },
+    /// Logical D3D dimension. Native shaders require a height-one Metal 2D
+    /// view for mipmaps, filtering and offsets. Keep this distinct from a
+    /// D3D Texture2D even if the physical extent is identical.
+    Texture1d {
+        component: u32,
+    },
+    /// A height-one Metal 2D array view. The second DXIL coordinate is a slice.
+    Texture1dArray {
+        component: u32,
+    },
     /// Component type from DXIL metadata (signed, unsigned, float, normalized).
     Texture2d {
         component: u32,
@@ -49,7 +59,9 @@ impl ResourceKind {
     /// float = 9, signed normalized = 13, unsigned normalized = 14.
     pub fn texture_component(self) -> Option<u32> {
         match self {
-            Self::Texture2d { component }
+            Self::Texture1d { component }
+            | Self::Texture1dArray { component }
+            | Self::Texture2d { component }
             | Self::Texture2dArray { component }
             | Self::Texture3d { component }
             | Self::TextureCube { component }
@@ -65,10 +77,12 @@ impl ResourceKind {
             Self::Structured { .. } => 12,
             Self::ConstantBuffer { .. } => 13,
             Self::Sampler => 14,
+            Self::Texture1d { .. } => 1,
             Self::Texture2d { .. } => 2,
             Self::TypedBuffer { .. } => 10,
             Self::Texture3d { .. } => 4,
             Self::TextureCube { .. } => 5,
+            Self::Texture1dArray { .. } => 6,
             Self::Texture2dArray { .. } => 7,
             Self::TextureCubeArray { .. } => 9,
         }

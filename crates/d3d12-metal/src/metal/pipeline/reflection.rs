@@ -404,7 +404,8 @@ pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &Compil
         (Some(NativeBindings::Dxil(bindings)), ShaderProducer::NativeDxil) => bindings.iter().all(|b| {
             resources.iter().any(|r| covers(r, b.class, b.space, b.register) && matches!(
                 (r.kind, b.kind),
-                (2, Dxil::Texture2d { .. }) | (10, Dxil::TypedBuffer { .. }) | (11, Dxil::Raw)
+                (1, Dxil::Texture1d { .. }) | (6, Dxil::Texture1dArray { .. })
+                    | (2, Dxil::Texture2d { .. }) | (10, Dxil::TypedBuffer { .. }) | (11, Dxil::Raw)
                     | (12, Dxil::Structured { .. }) | (13, Dxil::ConstantBuffer { .. })
                     | (14, Dxil::Sampler) | (16, Dxil::AccelerationStructure)
             ))

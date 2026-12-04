@@ -37,12 +37,23 @@ pub(super) fn verify(
     if r.class != Class::Srv || smp.kind != Kind::Sampler || smp.comparison != compare {
         return Err(invalid("sample requires an SRV and matching sampler type"));
     }
-    if !matches!(
-        r.kind,
-        Kind::Texture2d { component: 9 } | Kind::Texture2dArray { component: 9 }
-    ) {
+    let line_gradient = !compare
+        && matches!(
+            r.kind,
+            Kind::Texture1d {
+                component: 9 | 13 | 14
+            } | Kind::Texture1dArray {
+                component: 9 | 13 | 14
+            }
+        );
+    if !line_gradient
+        && !matches!(
+            r.kind,
+            Kind::Texture2d { component: 9 } | Kind::Texture2dArray { component: 9 }
+        )
+    {
         return Err(unsupported(
-            "explicit gradients and depth comparisons require 2D or 2D array float views",
+            "explicit gradients require supported 1D or 2D float views, depth comparisons require 2D float views",
         ));
     }
     let dim = shape(r.kind)?;
@@ -56,9 +67,12 @@ pub(super) fn verify(
         // make the permitted mip interval empty in D3D, which requires an
         // out-of-bounds result. The sampler's clamps are absent from the ABI.
         for d in [&a[9..12], &a[12..15]] {
-            ir.defined(d[0])?;
-            ir.defined(d[1])?;
-            absent(ir, d[2])?;
+            for &id in &d[..dim.axes] {
+                ir.defined(id)?;
+            }
+            for &id in &d[dim.axes..] {
+                absent(ir, id)?;
+            }
         }
         if !ir.undef(a[15]) {
             return Err(unsupported("SampleGrad with per-sample LOD clamp"));
@@ -157,7 +171,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let dim = shape(r.kind)?;
     let coords = dim.sample_coords(ir, &a[2..6])?;
     let offsets = dim.offsets(ir, &a[6..9])?;
-    let offset = format!("int2({}, {})", offsets[0], offsets[1]);
+    let offset = dim.sample_offset(&offsets);
     let id = i.result.unwrap();
     if op == 65 {
         // D3D sample_c_lz starts at level zero, then applies sampler bias
@@ -170,13 +184,14 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
         )
         .unwrap();
     } else {
-        let grad = format!(
-            "gradient2d(float2({}, {}), float2({}, {}))",
-            v(9)?,
-            v(10)?,
-            v(12)?,
-            v(13)?
-        );
+        let gradient = |j| -> Result<String> {
+            let values = (j..j + dim.axes)
+                .map(v)
+                .collect::<Result<Vec<_>>>()?
+                .join(", ");
+            Ok(dim.spatial("float", &values, "0.0f"))
+        };
+        let grad = format!("gradient2d({}, {})", gradient(9)?, gradient(12)?);
         let field = if r.comparison { ".x" } else { "" };
         writeln!(
             s,
