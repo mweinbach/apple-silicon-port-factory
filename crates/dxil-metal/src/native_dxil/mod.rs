@@ -12,8 +12,10 @@ mod cfg;
 mod decode;
 mod emit;
 mod ir;
+mod math;
 mod metadata;
 mod stream;
+mod texture;
 mod verify;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
