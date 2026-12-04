@@ -87,6 +87,8 @@ pub struct Pipeline<'a> {
 /// Slot zero is the D3D null shader. The last word distinguishes linked states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
+    /// Identity of the complete ordered input and record ABI.
+    pub key: u128,
     pub identifiers: BTreeMap<String, [u64; 4]>,
 }
 
@@ -190,11 +192,15 @@ impl Pipeline<'_> {
                 return Err(invalid(format!("duplicate state export {:?}", r.name)));
             }
         }
-        let stamp = key.finish() as u64 | 1;
+        let key = key.finish();
+        let stamp = key as u64 | 1;
         for id in ids.values_mut() {
             id[3] = stamp;
         }
-        Ok(Layout { identifiers: ids })
+        Ok(Layout {
+            key,
+            identifiers: ids,
+        })
     }
 }
 
@@ -228,10 +234,10 @@ pub fn translate(p: &Pipeline<'_>) -> Result<Translation> {
                 let library = parse(e.dxil).map_err(|err| err.at(r.name))?;
                 if let Some(desc) = &library.0.global_root {
                     let rs = embedded_root(desc)?;
-                    if p.global_root
-                        .or(embedded.as_deref())
-                        .is_some_and(|other| other.layout() != rs.layout())
-                    {
+                    if p.global_root.or(embedded.as_deref()).is_some_and(|other| {
+                        other.layout() != rs.layout()
+                            || other.desc().static_samplers != rs.desc().static_samplers
+                    }) {
                         return Err(unsupported(format!(
                             "{} conflicts with embedded global root",
                             r.name

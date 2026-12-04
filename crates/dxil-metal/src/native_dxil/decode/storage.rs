@@ -269,6 +269,9 @@ impl Import {
             {
                 return Err(invalid("constant pointer bitcast type or address space"));
             }
+            if self.library && matches!(self.ir.value(id as usize)?.data, Data::External(_)) {
+                return Ok(Data::ExternalCast(id as usize));
+            }
             (id as usize, 0)
         } else {
             let mut words = &r.data[..];
@@ -323,6 +326,15 @@ fn chain(
     let (&(ptr, t), indices) = pairs
         .split_first()
         .ok_or_else(|| invalid("GEP missing base"))?;
+    if ir
+        .values
+        .get(ptr)
+        .is_some_and(|v| matches!(v.data, Data::External(_) | Data::ExternalCast(_)))
+    {
+        return Err(unsupported(
+            "indexed library resource requires descriptor array lowering",
+        ));
+    }
     let (mut elem, space) = pointer(types, t)?;
     if explicit.is_some_and(|e| e != elem) {
         return Err(invalid("GEP source element type"));

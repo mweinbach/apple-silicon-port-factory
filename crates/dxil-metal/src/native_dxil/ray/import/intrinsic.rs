@@ -84,7 +84,15 @@ impl Call<'_> {
             _ => return Err(unsupported("intrinsic in native ray stage")),
         };
         self.require(allowed)?;
-        self.signature(name, ty, &[BYTE, BYTE][..arity])?;
+        self.signature(
+            name,
+            ty,
+            match arity {
+                0 => &[],
+                1 => &[BYTE],
+                _ => &[UINT, BYTE],
+            },
+        )?;
         let component = |j: usize, max: u32| {
             let c = self.reader.ir.uint(self.i.args[j])?;
             if c >= max {
@@ -217,7 +225,7 @@ pub(super) fn check(
             call.signature(
                 &format!("createHandleForLib.{name}"),
                 Ty::Handle,
-                &[Ty::Other],
+                &[if minor >= 6 { Ty::Handle } else { Ty::Other }],
             )?;
             let handles = if minor >= 6 {
                 &mut plan.unannotated

@@ -129,6 +129,8 @@ fn global() -> Arc<RootSignature> {
         (Srv, 1, 2, 1),
         (Uav, 0, 3, 1),
         (Cbv, 0, 0, 1),
+        (Cbv, 2, 3, 1),
+        (Srv, 2, 4, 1),
     ]))
 }
 fn advanced<'a>(global: &'a RootSignature, local: &'a RootSignature) -> Pipeline<'a> {
@@ -317,4 +319,53 @@ fn original_library_inventory() {
         "original libraries {total}, indexed {indexed}, linked {linked}, Metal compiled {compiled}"
     );
     assert!(total > 0);
+}
+
+const DISTANCE: &[u8] =
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/native_distance.dxil");
+
+#[test]
+fn annotated_library_handles_and_unselected_callable() {
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(DISTANCE).unwrap());
+    let e = |entry| Export {
+        dxil: DISTANCE,
+        entry,
+    };
+    let mut p = Pipeline {
+        global_root: Some(&rs),
+        max_payload_bytes: 4,
+        max_attribute_bytes: 8,
+        max_trace_depth: 1,
+        flags: 0,
+        records: vec![
+            Record {
+                name: "launch alias",
+                program: Program::RayGeneration(e("Distance")),
+                local_root: None,
+            },
+            Record {
+                name: "hit",
+                program: Program::HitGroup {
+                    closest: Some(e("DistanceHit")),
+                    any: None,
+                    intersection: None,
+                },
+                local_root: None,
+            },
+            Record {
+                name: "miss",
+                program: Program::Miss(e("DistanceMiss")),
+                local_root: None,
+            },
+        ],
+    };
+    let t = translate(&p).unwrap();
+    assert_eq!(t.stages[0].global.len(), 3);
+    assert_eq!(t.stages[0].global.iter().filter(|a| a.write).count(), 1);
+    p.records.push(Record {
+        name: "nested",
+        program: Program::Callable(e("Nested")),
+        local_root: None,
+    });
+    assert!(matches!(translate(&p),Err(Error::Unsupported(e)) if e.contains("nested CallShader")));
 }

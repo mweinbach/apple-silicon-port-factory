@@ -116,6 +116,55 @@ fn declare(s: &mut String, ir: &Shader, i: &Inst) -> Result<()> {
     Ok(())
 }
 
+/// Validate at the operation, so untaken paths never read an unbound slot.
+/// Local records can contain GPU-authored descriptor table addresses.
+fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Result<()> {
+    use super::super::ResourceKind as Kind;
+    let r = &stage.plan.access[n];
+    let root = if stage.local[n] {
+        "record.local"
+    } else {
+        "ctx.args->root"
+    };
+    let check = match r.binding {
+        Binding::Constants { .. } => format!("!{root}"),
+        Binding::Root { offset } => {
+            let align = if r.kind == Kind::AccelerationStructure {
+                256
+            } else {
+                4
+            };
+            format!(
+                "!{root} || (*reinterpret_cast<constant ulong*>({root} + {}) & {}ul)",
+                offset / 4,
+                align - 1
+            )
+        }
+        Binding::Table { offset, index } | Binding::StaticSampler { offset, index } => {
+            let unit = match r.kind {
+                Kind::Structured { stride } => stride,
+                Kind::Raw | Kind::ConstantBuffer { .. } => 4,
+                Kind::AccelerationStructure | Kind::Sampler | Kind::Texture2d { .. } => 1,
+            };
+            let address = format!(
+                "*reinterpret_cast<constant ulong*>({root} + {})",
+                offset / 4
+            );
+            let slots = format!(
+                "reinterpret_cast<constant PFTable<PFSlot>*>({root} + {})->slots",
+                offset / 4
+            );
+            format!("!{root} || !({address}) || (({address}) & 7ul) || !pf_slot({slots}[{index}u], {}u, {unit}u)",r.kind.dxil())
+        }
+    };
+    writeln!(
+        s,
+        "  if ({check}) {{ pf_fault(ctx, PFDescriptor); {done} }}"
+    )
+    .unwrap();
+    Ok(())
+}
+
 pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checked) -> Result<()> {
     let ir = &stage.ir;
     let done = exit(kind);
@@ -139,6 +188,19 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
         writeln!(s, "  thread uint* pf_mem{id} = {base};").unwrap();
     }
     common::body_with(s, ir, &stage.plan, done, |decl, text, i| {
+        if let Some(&(ptr, last)) = stage.bounds.get(&(i.loc.block, i.loc.instruction)) {
+            writeln!(
+                text,
+                "  if ({} > {last}u) {{ pf_fault(ctx, PFStorage); {done} }}",
+                common::value(ir, ptr)?
+            )
+            .unwrap();
+        }
+        if matches!(i.op, Op::Dx { .. }) {
+            for &n in i.args.iter().filter_map(|id| stage.plan.handles.get(id)) {
+                check_binding(text, stage, n, done)?;
+            }
+        }
         let Some(op) = stage.ops.get(&(i.loc.block, i.loc.instruction)) else {
             // Common resource emission takes its root from the surrounding
             // scope. Only rebind that name for operations on this local record.

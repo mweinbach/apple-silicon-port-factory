@@ -31,10 +31,24 @@ struct PFHit {
 };
 enum PFTableKind : uint { PFLaunch, PFMiss, PFTriangle, PFProcedural, PFCallable };
 enum PFFault : uint { PFRange=1, PFIdentifier=2, PFLocal=4, PFPayload=8,
-                      PFDepth=16, PFFlags=32, PFAttributes=64 };
+                      PFDepth=16, PFFlags=32, PFAttributes=64, PFDescriptor=128, PFStorage=256 };
 inline void pf_fault(thread PFContext& ctx, uint reason) {
     ctx.failed = true;
     atomic_fetch_or_explicit(ctx.args->faults, reason, memory_order_relaxed);
+}
+
+// Inspect the live descriptor bytes before forming a typed Metal object.
+// D3D still requires valid, resident GPU addresses and compatible views.
+struct PFSlot { ulong address, view, meta; };
+inline bool pf_slot(constant PFSlot& d, uint kind, uint unit) {
+    bool empty = !(d.address | d.view | d.meta);
+    switch (kind) {
+    case 16: return !(d.address & 255ul) && !d.view && !d.meta; // TLAS
+    case 2: return empty || (!d.address && d.view && (d.meta == 0ul || d.meta == 0x80000000ul));
+    case 14: return d.address && !d.view && !(d.meta >> 32) && isfinite(as_type<float>(uint(d.meta)));
+    default: return empty || (d.address && !(d.address & 3ul) && !d.view &&
+                              !(d.meta >> 32) && uint(d.meta) % unit == 0u);
+    }
 }
 
 // Emitted alongside the state-specific identifier map.

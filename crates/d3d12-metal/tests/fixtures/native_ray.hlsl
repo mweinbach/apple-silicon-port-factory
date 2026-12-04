@@ -7,6 +7,8 @@ cbuffer Globals : register(b0) {
     uint multiplier, missRecord, callableRecord, mode;
 };
 cbuffer Local : register(b1, space2) { uint tag; };
+cbuffer Extra : register(b3, space2) { uint bias; };
+StructuredBuffer<uint> weights : register(t4, space2);
 struct Payload { uint result; uint count; float t; uint aux; };
 struct Args { uint x; uint y; };
 struct Attr { uint key; float value; };
@@ -35,13 +37,13 @@ void Launch() {
 
 [shader("callable")]
 void Add(inout Args a) {
-    a.x += tag;
+    a.x += tag + bias;
     a.y ^= DispatchRaysIndex().z << 16;
 }
 
 [shader("callable")]
 void Mix(inout Args a) {
-    a.x = a.x * 3 + tag;
+    a.x = a.x * weights[0] + tag;
     a.y ^= DispatchRaysDimensions().y << 20;
 }
 
@@ -100,4 +102,7 @@ void Procedural(inout Payload p, in Attr a) {
     p.count += 2;
     p.t = RayTCurrent();
     p.aux = (HitKind() << 8) | uint(a.value);
+    p.aux ^= (InstanceID() << 12) | (InstanceIndex() << 20) | (GeometryIndex() << 24);
+    p.aux ^= uint(ObjectToWorld3x4()[2][3] - WorldToObject3x4()[0][3]) << 28;
+    p.aux ^= RayFlags();
 }

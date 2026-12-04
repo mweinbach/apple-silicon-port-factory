@@ -36,6 +36,8 @@ pub(super) struct Checked {
     pub plan: Plan,
     pub local: Vec<bool>,
     pub params: Vec<Id>,
+    /// Pointer SSA and last legal byte offset, checked before dereferencing.
+    pub bounds: BTreeMap<Position, (Id, u32)>,
     pub payload_words: u32,
     pub report_sizes: Vec<u32>,
     pub ops: BTreeMap<Position, RayOp>,
@@ -94,12 +96,12 @@ fn entry(
             }
         }
         if let Some(id) = props.remove(&5) {
-            let &[size] = md.node(id)? else {
-                return Err(invalid("ray node state"));
+            // This is the space DXC can use when assigning unbound resources.
+            // Only explicit final register assignments are executable here.
+            let &[space] = md.node(id)? else {
+                return Err(invalid("library auto-binding space"));
             };
-            if md.uint(ir, size)? != 0 {
-                return Err(unsupported("nonempty ray node state"));
-            }
+            md.uint(ir, space)?;
         }
         if fun == 0 {
             resources = res;
@@ -196,6 +198,10 @@ fn resources(
                         .get(1)
                         .ok_or_else(|| invalid("short library resource"))?,
                 )?;
+                let symbol = match ir.value(symbol)?.data {
+                    Data::ExternalCast(id) => id,
+                    _ => symbol,
+                };
                 if !used.contains(&symbol) {
                     continue;
                 }
@@ -203,6 +209,9 @@ fn resources(
                     return Err(invalid("library binding must identify an external global"));
                 }
                 let r = md.resource(ir, class, node)?;
+                if r.register == u32::MAX || r.space == u32::MAX {
+                    return Err(unsupported("unassigned library resource binding"));
+                }
                 if !ids.insert((n, r.id))
                     || !slots.insert((n, r.space, r.register))
                     || symbols.insert(symbol, ir.resources.len()).is_some()
@@ -264,43 +273,59 @@ fn vector(reader: &Import, id: Id) -> Result<Option<(&'static str, u32)>> {
     Ok(Some((ty, *count as u32)))
 }
 
-/// Calls borrow the complete declared allocation. Reject slices and
-/// reinterpretations until we can prove a byte extent for every incoming path.
+/// Offset SSA can flow through branches and loops. Check a slice at its
+/// actual use so even a pointer that temporarily leaves the allocation is
+/// legal when a later GEP brings it back. The common layout proves provenance.
 fn check_storage(
     reader: &Import,
     plan: &Plan,
     params: &[Id],
     ops: &BTreeMap<Position, RayOp>,
-) -> Result<()> {
+) -> Result<BTreeMap<Position, (Id, u32)>> {
     let ir = &reader.ir;
     let mut sizes = BTreeMap::new();
     for &id in params {
         sizes.insert(id, structure(reader, id)?.1);
+    }
+    for (&id, g) in &ir.globals {
+        sizes.insert(id, g.words * 4);
     }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         if let Op::Memory(Access::Alloca { words }) = i.op {
             sizes.insert(i.result.unwrap(), words * 4);
         }
     }
+    let mut bounds = BTreeMap::new();
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        let op = ops.get(&(i.loc.block, i.loc.instruction));
-        if let Some(RayOp::Trace(words) | RayOp::Call(words) | RayOp::Report(words)) = op {
-            let id = *i.args.last().unwrap();
-            if sizes.get(&id) != Some(&(words * 4)) || params.get(1) == Some(&id) {
-                return Err(
-                    unsupported("ray argument must be a complete private allocation").at(i.loc),
-                );
+        let pos = (i.loc.block, i.loc.instruction);
+        let (ptr, bytes, write) = match ops.get(&pos) {
+            Some(RayOp::Trace(words) | RayOp::Call(words) | RayOp::Report(words)) => {
+                (*i.args.last().unwrap(), words * 4, true)
             }
+            Some(RayOp::VectorLoad { count, .. }) => (i.args[0], count * 4, false),
+            None if matches!(i.op, Op::Memory(Access::Load | Access::Store)) => {
+                (i.args[0], 4, matches!(i.op, Op::Memory(Access::Store)))
+            }
+            _ => continue,
+        };
+        let base = plan.memory.origins[&ptr];
+        if write && (params.get(1) == Some(&base) || ir.globals.contains_key(&base)) {
+            return Err(
+                invalid("writable ray argument or store aliases read-only storage").at(i.loc),
+            );
         }
-        if matches!(i.op, Op::Memory(Access::Store))
-            && params
-                .get(1)
-                .is_some_and(|id| plan.memory.origins.get(&i.args[0]) == Some(id))
-        {
-            return Err(invalid("store to read-only hit attributes").at(i.loc));
+        let last = sizes[&base]
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid("ray access exceeds allocation").at(i.loc))?;
+        if let Data::Address { bytes: offset, .. } = ir.value(ptr)?.data {
+            if offset > last {
+                return Err(invalid("ray address outside allocation").at(i.loc));
+            }
+        } else {
+            bounds.insert(pos, (ptr, last));
         }
     }
-    Ok(())
+    Ok(bounds)
 }
 
 pub(super) fn read(
@@ -364,7 +389,13 @@ pub(super) fn read(
                     .get(&i.args[0])
                     .ok_or_else(|| invalid("resource load without metadata"))?;
                 let id = i.result.ok_or_else(|| invalid("void resource load"))?;
-                if ir.ty(id)? != Ty::Other {
+                if ir.ty(id)?
+                    != (if profile.minor >= 6 {
+                        Ty::Handle
+                    } else {
+                        Ty::Other
+                    })
+                {
                     return Err(invalid("expected opaque resource object"));
                 }
                 loaded.insert(id, *index);
@@ -429,12 +460,13 @@ pub(super) fn read(
         ops.insert((i.loc.block, i.loc.instruction), op);
         Ok(true)
     })?;
-    check_storage(&reader, &plan, &params, &ops)?;
+    let bounds = check_storage(&reader, &plan, &params, &ops)?;
     Ok(Checked {
         ir: reader.ir,
         plan,
         local,
         params,
+        bounds,
         payload_words: f.payload_size / 4,
         report_sizes,
         ops,
