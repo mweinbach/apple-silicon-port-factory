@@ -349,7 +349,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             opcode: op @ (68 | 69 | 72),
             ..
         } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
-            return super::typed_buffer::emit(s, ir, i, op, resource(0));
+            return super::typed_buffer::emit(s, ir, i, op, resource(0), &plan.access);
         }
         Op::Dx {
             opcode: 59 | 68 | 69 | 139 | 140,

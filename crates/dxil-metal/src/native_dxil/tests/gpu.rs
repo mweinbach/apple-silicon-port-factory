@@ -14,6 +14,7 @@ mod numeric;
 
 mod tessellation;
 mod atomics;
+mod descriptors;
 mod memory_cases;
 mod storage;
 mod subgroup_captures;
@@ -191,12 +192,27 @@ impl Gpu {
         textures: &[&Texture],
         groups: [u32; 3],
     ) {
+        self.dispatch_bound(k, root, (buffers, textures), groups, [None; 2], || {});
+    }
+
+    fn dispatch_bound(
+        &self,
+        k: &Kernel,
+        root: &[u8],
+        (buffers, textures): (&[&Buffer], &[&Texture]),
+        groups: [u32; 3],
+        heaps: [Option<&Buffer>; 2],
+        before_commit: impl FnOnce(),
+    ) {
         let d = &self.device;
         let root = self.buffer(root);
         let set = d
             .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
             .unwrap();
-        for b in std::iter::once(&root).chain(buffers.iter().copied()) {
+        for b in std::iter::once(&root)
+            .chain(buffers.iter().copied())
+            .chain(heaps.into_iter().flatten())
+        {
             set.addAllocation(Obj::from_ref(&**b));
         }
         for t in textures {
@@ -211,9 +227,14 @@ impl Gpu {
         let desc = MTL4ArgumentTableDescriptor::new();
         desc.setMaxBufferBindCount(3);
         let args = d.newArgumentTableWithDescriptor_error(&desc).unwrap();
-        // Slot 2 is in range. The root and all indirect allocations stay
+        // Slots 0..=2 are in range. The root and all indirect allocations stay
         // resident and alive until the shared event signals completion.
         unsafe {
+            for (i, heap) in heaps.into_iter().enumerate() {
+                if let Some(heap) = heap {
+                    args.setAddress_atIndex(heap.gpuAddress(), i);
+                }
+            }
             args.setAddress_atIndex(root.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
         }
         let enc = cb.computeCommandEncoder().unwrap();
@@ -222,6 +243,7 @@ impl Gpu {
         enc.dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(k.threads));
         enc.endEncoding();
         cb.endCommandBuffer();
+        before_commit();
         let done = d.newSharedEvent().unwrap();
         let mut pointer = NonNull::from(&*cb);
         unsafe {
@@ -525,19 +547,10 @@ fn compile_manifest() {
     });
 }
 
-/// The caller supplies a trusted original kernel whose documented contract
-/// copies one color texel per XY invocation. No lookup by shader identity
-/// occurs in the compiler. Use the actual recipe root and original bytecode.
-fn captured_copy(reference: bool) {
+fn original_compute(hash: u128) -> (Vec<u8>, std::sync::Arc<RootSignature>) {
     use crate::pso_manifest::{PortablePsoManifest, PsoRecipe};
-    use std::collections::BTreeMap;
     let manifest = PortablePsoManifest::load(
         std::env::var_os("PORT_NATIVE_DXIL_MANIFEST").expect("portable recipe directory"),
-    )
-    .unwrap();
-    let hash = u128::from_str_radix(
-        &std::env::var("PORT_NATIVE_DXIL_COPY").expect("original copy shader blob hash"),
-        16,
     )
     .unwrap();
     let roots = manifest
@@ -558,6 +571,20 @@ fn captured_copy(reference: bool) {
     let bytes = manifest.read_blob(hash).unwrap();
     let blob = manifest.read_blob(*roots.first().unwrap()).unwrap();
     let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&blob).unwrap());
+    (bytes, rs)
+}
+
+/// The caller supplies a trusted original kernel whose documented contract
+/// copies one color texel per XY invocation. No lookup by shader identity
+/// occurs in the compiler. Use the actual recipe root and original bytecode.
+fn captured_copy(reference: bool) {
+    use std::collections::BTreeMap;
+    let hash = u128::from_str_radix(
+        &std::env::var("PORT_NATIVE_DXIL_COPY").expect("original copy shader blob hash"),
+        16,
+    )
+    .unwrap();
+    let (bytes, rs) = original_compute(hash);
     let opts = CompileOptions::default();
     let t = translate(&CompileRequest::new(&bytes, Some(&rs), &opts)).unwrap();
     let [src, dst] = t.access.as_slice() else {

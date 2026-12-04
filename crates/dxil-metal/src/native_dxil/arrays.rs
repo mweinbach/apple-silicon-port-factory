@@ -15,7 +15,7 @@ mod index;
 mod layout;
 mod properties;
 
-pub(super) use layout::{check_table, table_span, upper};
+pub(super) use layout::{check_table, descriptor_flags, table_span, upper};
 pub(super) use properties::view_kind;
 
 pub(super) const SHADER_FLAGS: u64 = 3 << 30;
@@ -75,8 +75,8 @@ struct Selection {
 }
 
 impl Selection {
-    fn count(self) -> Option<u32> {
-        if self.last == u32::MAX && self.value.is_some() {
+    fn count(self, bounded: bool) -> Option<u32> {
+        if !bounded && self.last == u32::MAX && self.value.is_some() {
             None
         } else {
             Some(self.last - self.first + 1)
@@ -187,12 +187,13 @@ impl Selections {
         if let Some(&slot) = declaration.selections.get(&selection) {
             return Ok(slot);
         }
+        let count = selection.count(r.count.is_some());
         match &mut r.binding {
             Binding::Table { index, .. } => {
                 *index = index
                     .checked_add(selection.first - r.register)
                     .ok_or_else(|| invalid("descriptor selection offset overflow"))?;
-                if let Some(count) = selection.count() {
+                if let Some(count) = count {
                     index
                         .checked_add(count - 1)
                         .ok_or_else(|| invalid("descriptor selection span overflow"))?;
@@ -204,7 +205,7 @@ impl Selections {
             _ => {}
         }
         r.register = selection.first;
-        r.count = selection.count();
+        r.count = count;
         r.index_value = selection.value;
         r.nonuniform = selection.nonuniform;
         let index = if declaration.selections.is_empty() {
@@ -252,7 +253,10 @@ pub(super) fn verify(
                 .resources
                 .iter()
                 .position(|r| {
-                    r.class == class && r.space == space && r.register == lo && r.upper == hi
+                    r.class == class
+                        && r.space == space
+                        && r.register == lo
+                        && r.upper.unwrap_or(u32::MAX) == hi
                 })
                 .ok_or_else(|| {
                     invalid(format!(
@@ -293,7 +297,7 @@ pub(super) fn verify(
                         binding: Binding::Heap {
                             index: selection.first,
                         },
-                        count: selection.count(),
+                        count: selection.count(false),
                         index_value: selection.value,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,

@@ -81,8 +81,9 @@ pub(super) struct Resource {
     pub id: u32,
     pub space: u32,
     pub register: u32,
-    /// Inclusive DXIL upper bound, with u32::MAX for unbounded declarations.
-    pub upper: u32,
+    /// Inclusive logical upper bound. Only the metadata count distinguishes
+    /// an unbounded range from a finite range ending at UINT_MAX.
+    pub upper: Option<u32>,
     pub kind: ResourceKind,
     pub name: String,
 }
@@ -151,13 +152,24 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
-    /// Metal access mode for an ordinary UAV texture. Two handles (including
+    /// Metal access mode for UAV textures and hardware typed buffers. Two handles (including
     /// different registers) can address the same texture. Keep per-selection
     /// effects exact while requiring a read/write-capable view and fencing
     /// stores if any UAV texel read in this stage could observe them.
     pub fn needs_texture_read_write(&self, stage: &[Self]) -> bool {
-        self.class == Class::Uav
-            && self.kind.texture_component().is_some()
+        if self.class != Class::Uav {
+            return false;
+        }
+        if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
+            // The hardware store helper always uses read_write and fences
+            // the converted value. An aliased load needs the same mode.
+            return self.write
+                || self.texel_load
+                    && stage.iter().any(|other| {
+                        other.write && matches!(other.kind, ResourceKind::TypedBuffer { .. })
+                    });
+        }
+        self.kind.texture_component().is_some()
             && stage.iter().any(|other| {
                 other.class == Class::Uav
                     && other.kind.texture_component().is_some()
@@ -199,6 +211,12 @@ impl ResourceAccess {
             Some(n) => first
                 .checked_add(n)
                 .ok_or_else(|| invalid("descriptor span overflow"))?,
+            None if matches!(self.binding, Binding::Table { .. }) => {
+                // A table near the top of register space may run out of
+                // logical registers before it runs out of physical slots.
+                let last = first.saturating_add(u32::MAX - self.register);
+                slots.min(last.saturating_add(1))
+            }
             None => slots,
         };
         if first >= end || end > slots {
@@ -407,9 +425,9 @@ pub(super) fn candidates(
         )));
     }
     let visible = |v| v == 0 || v == visibility;
-    let contains = |reg| (r.register..=r.upper).contains(&reg);
+    let contains = |reg| (r.register..=r.upper.unwrap_or(u32::MAX)).contains(&reg);
     let singleton = || {
-        if r.register == r.upper {
+        if r.upper == Some(r.register) {
             Ok(())
         } else {
             Err(unsupported(
@@ -467,7 +485,7 @@ pub(super) fn candidates(
                     let flags = if v10 {
                         flags::ROOT_DESCRIPTOR_V1_0_DEFAULT
                     } else {
-                        d.flags
+                        arrays::descriptor_flags(d.flags, None)?
                     };
                     found.push((Binding::Root { offset }, flags, Some(1)));
                 }
@@ -481,7 +499,7 @@ pub(super) fn candidates(
                         continue;
                     };
                     let flags = if !v10 {
-                        d.flags
+                        arrays::descriptor_flags(d.flags, Some(r.class))?
                     } else if r.class == Class::Sampler {
                         flags::RANGE_V1_0_DEFAULT_SAMPLER
                     } else {
