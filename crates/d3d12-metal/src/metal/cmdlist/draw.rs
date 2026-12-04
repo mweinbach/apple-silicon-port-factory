@@ -1,6 +1,8 @@
 //! Graphics & mesh state setters, lazy `OMSetRenderTargets` render-pass open,
 //! direct draws, geometry-shader emulation, and `DispatchMesh`.
 
+mod geometry;
+
 use super::opts::rp_discard;
 use super::state::{
     available_slices, layered, view_flags, ClearKind, DirectBind, DrawOp, DrawSeg, DrawSegExact,
@@ -1491,8 +1493,7 @@ impl CommandList {
         Ok(Some(args_out))
     }
 
-    /// Encodes a draw through an MSC geometry-emulation pipeline (Metal 4 object + mesh +
-    /// fragment), mirroring Apple's `IRRuntime4Draw[Indexed]PrimitivesGeometryEmulation`.
+    /// Encode a geometry draw through the linked object and mesh functions.
     fn draw_geometry_emulated(
         &mut self,
         indexed: Option<(u16, u64)>,
@@ -1505,63 +1506,13 @@ impl CommandList {
         }
         let p = self.gfx.pso.clone().ok_or("geometry draw without a graphics PSO")?;
         let emu = p.gs_emu.as_ref().ok_or("not a geometry-emulation PSO")?;
-        let ir_prim = crate::topology::ir_primitive_type(self.gfx.topology)
-            .ok_or_else(|| format!("unsupported geometry-shader topology {}", self.gfx.topology))?;
-        let prim_verts: u32 = match ir_prim {
-            0 => 1,     // Point
-            1 | 2 => 2, // Line, LineStrip
-            3 | 4 => 3, // Triangle, TriangleStrip
-            5 | 7 => 4, // LineWithAdj, LineStripWithAdj
-            6 => 6,     // TriangleWithAdj
-            _ => return Err(format!("invalid IRRuntimePrimitiveType {ir_prim}")),
-        };
-        let overlap: u32 = match ir_prim {
-            2 => 1, // LineStrip
-            4 => 2, // TriangleStrip
-            7 => 3, // LineStripWithAdj
-            _ => 0,
-        };
-        if count <= overlap {
-            return Ok(());
-        }
-
-        const TOTAL_PAYLOAD_BYTES: u32 = 16384;
-        const PAYLOAD_METADATA_BYTES: u32 = 32;
-        const MAX_THREADS_PER_TG: u32 = 256;
-        let payload_vtx_bytes = TOTAL_PAYLOAD_BYTES - PAYLOAD_METADATA_BYTES;
-        let vtx_bytes = emu.vertex_output_size_in_bytes.max(16);
-        let max_vtx_by_payload = ((payload_vtx_bytes / vtx_bytes) / prim_verts) * prim_verts;
-        let max_input_prims = emu.max_input_primitives_per_mesh_threadgroup.max(1);
-        let max_prim_by_amp =
-            crate::mesh::MAX_MESH_GRID_THREADGROUPS.saturating_mul(max_input_prims);
-        let max_prims_per_obj_tg = (max_vtx_by_payload / prim_verts)
-            .min(max_prim_by_amp)
-            .min(MAX_THREADS_PER_TG / prim_verts)
-            .max(1);
-        let obj_tg_vtx_stride = max_prims_per_obj_tg * prim_verts;
-        let obj_tg_count_x = (count - overlap).div_ceil(obj_tg_vtx_stride);
+        let geometry::Grid {
+            info: draw_info, groups: obj_tg_count_x,
+            object_threads: obj_tg_size, mesh_threads: mesh_tg_size,
+        } = geometry::grid(emu, self.gfx.topology, p.strip_cut, count, instances, indexed)?;
         if obj_tg_count_x == 0 {
             return Ok(());
         }
-        let obj_tg_size = obj_tg_vtx_stride + overlap;
-        let mesh_tg_size = max_input_prims;
-
-        let (index_type, index_buffer) = match indexed {
-            Some((ir_idx, ib_va)) => (ir_idx, ib_va),
-            None => (NON_INDEXED_DRAW, 0),
-        };
-        let draw_info = dxil_metal::runtime::RuntimeDrawInfo {
-            index_type,
-            primitive_topology: ir_prim,
-            threads_per_patch: prim_verts as u8,
-            max_input_primitives_per_mesh_threadgroup: max_input_prims as u16,
-            object_threadgroup_vertex_stride: obj_tg_vtx_stride as u16,
-            mesh_threadgroup_primitive_stride: max_input_prims as u16,
-            gs_instance_count: instances.min(u16::MAX as u32) as u16,
-            patches_per_object_threadgroup: max_prims_per_obj_tg as u16,
-            input_control_points_per_patch: prim_verts as u16,
-            index_buffer,
-        };
 
         self.pt_split();
         let ring = self.ring.clone().ok_or("command list is not open")?;
@@ -1578,14 +1529,20 @@ impl CommandList {
             };
             let pa = r.upload(draw_params, 16)?;
             let ia = r.upload(&draw_info.to_bytes(), 16)?;
-            let mut vb_bytes = [0u8; 31 * 16];
+            let mut vb_bytes = [0u8; 31 * 16 + 32 * 16];
             for s in 0..31usize {
                 let (addr, size, stride) =
                     if s < self.gfx.vbs.len() { self.gfx.vbs[s] } else { (0, 0, 0) };
                 let rv = dxil_metal::runtime::RuntimeVertexBuffer { addr, length: size, stride };
                 vb_bytes[s * 16..(s + 1) * 16].copy_from_slice(&rv.to_bytes());
             }
-            let va = r.upload(&vb_bytes, 16)?;
+            let bytes = if let Some(fetch) = &emu.native_fetch {
+                vb_bytes[31 * 16..].copy_from_slice(fetch.bytes());
+                &vb_bytes[..]
+            } else {
+                &vb_bytes[..31 * 16]
+            };
+            let va = r.upload(bytes, 16)?;
             (root, pa, ia, va)
         };
 
@@ -1834,7 +1791,14 @@ impl CommandList {
             return Ok(());
         }
         if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.is_some()) {
-            self.draw_geometry_emulated(None, vertices, instances, &args.to_bytes())?;
+            // The non-indexed arguments occupy four words of the five-word union.
+            let mut params = [0u8; 20];
+            for (dst, word) in params.chunks_exact_mut(4)
+                .zip([vertices, instances, first_vertex, first_instance])
+            {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            self.draw_geometry_emulated(None, vertices, instances, &params)?;
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
