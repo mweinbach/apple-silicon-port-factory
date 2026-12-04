@@ -75,12 +75,10 @@ struct Selection {
 }
 
 impl Selection {
-    fn count(self, bounded: bool) -> Option<u32> {
-        if !bounded && self.last == u32::MAX && self.value.is_some() {
-            None
-        } else {
-            Some(self.last - self.first + 1)
-        }
+    fn count(self) -> Option<u32> {
+        // A proved interval can end at UINT_MAX. Only the full unsigned
+        // domain lacks a representable length.
+        (self.last - self.first).checked_add(1)
     }
 }
 
@@ -174,6 +172,9 @@ impl Selections {
         });
         let mut r = declaration.base.clone();
         let upper = r.count.map_or(u32::MAX, |n| r.register + (n - 1));
+        // Record whether anything bounded the selection before intersecting.
+        // A nonzero base register alone cannot bound an unrestricted index.
+        let bounded = r.count.is_some() || selection.count().is_some();
         // Defined executions must index within the declared and bound range.
         // This intersection only describes possible accesses. No shader clamp.
         selection.first = selection.first.max(r.register);
@@ -187,7 +188,7 @@ impl Selections {
         if let Some(&slot) = declaration.selections.get(&selection) {
             return Ok(slot);
         }
-        let count = selection.count(r.count.is_some());
+        let count = if bounded { selection.count() } else { None };
         match &mut r.binding {
             Binding::Table { index, .. } => {
                 *index = index
@@ -297,7 +298,7 @@ pub(super) fn verify(
                         binding: Binding::Heap {
                             index: selection.first,
                         },
-                        count: selection.count(false),
+                        count: selection.count(),
                         index_value: selection.value,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,

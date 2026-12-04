@@ -333,7 +333,7 @@ mod tests {
         };
         assert_eq!(table.descriptor_range(9).unwrap(), 5..9);
         assert!(table.descriptor_range(8).is_err());
-        assert_eq!(heap.descriptor_range(7).unwrap(), 0..7);
+        assert!(heap.descriptor_range(7).unwrap_err().is_unsupported());
         assert!(heap.descriptor_range(0).is_err());
         let sampler = il::ResourceAccess {
             kind: K::Sampler,

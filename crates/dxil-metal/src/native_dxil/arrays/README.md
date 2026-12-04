@@ -39,10 +39,10 @@ declaration, and root reflection alone cannot enumerate accesses.
 
 * A constant selection names exactly one slot. For a dynamic selection,
   `register` and the binding index identify the first possible register and
-  slot. `count` covers a conservative interval. Unknown upper bounds extend
-  to the end of the live heap. Unsigned arithmetic narrows that interval only
-  when proved, including through masks and remainders. Possible wrap or a
-  cyclic dependency can widen it. Holes remain candidates.
+  slot. The importer retains the original declaration bound separately.
+  `count` covers the conservative interval for this selection. Masks and
+  remainders can prove a finite span even in an unbounded declaration.
+  Possible wrap or a cyclic dependency can widen it. Holes remain candidates.
 * `index_value` is a local SSA number for diagnostics. `nonuniform` retains
   the DXIL permission for lanes to differ. Even a wave-uniform selection can
   change across waves, iterations and dispatches.
@@ -54,9 +54,16 @@ declaration, and root reflection alone cannot enumerate accesses.
   permitted updates, with lifetime and ordering through GPU completion.
 * At the final table pointer, pass the **remaining** slot count to
   `ResourceAccess::descriptor_range`. For a direct heap pass the heap length.
-  Check every candidate using `check_descriptor` plus actual heap identity,
+  It rejects `count == None` and any finite interval that does not fit in
+  full. Scanning every live slot cannot prove that a shader index read from
+  mutable GPU data stays inside that heap. The `descriptor_bounds.hlsl`
+  fixture exercises an unrestricted word, a large masked interval and a
+  two-slot interval ending at the highest register. A standalone test can
+  supply independently checked inputs. Ordinary submission has no such proof.
+* For each admitted interval, establish the actual heap identity,
   view dimensions, numeric format, stride, size, sampling and device
-  capabilities. Root addresses have no slot and require separate checks.
+  capabilities in addition to checking the slot encoding with `check_descriptor`.
+  Root addresses have no slot and require separate checks.
   A stale or mixed heap whose possible views cannot all be established must
   block use of the native result. Never infer an index from a prior frame.
 * Union read, write, atomic, sampling and texel access across overlapping
@@ -71,10 +78,11 @@ declaration, and root reflection alone cannot enumerate accesses.
   to cross-class or incompatible views.
 
 Array selection inherits the supported operations for the selected kind.
-The importer declines split declarations, arrays of inline arguments or
-static samplers, opaque handle phi/select, unsupported annotation flags and
-direct acceleration structures. Select the integer index before creating a
-handle when authoring a shader. Nonuniform fragment sampling that needs
+Scene handles require separate ray-query support and live acceleration
+structure checks. The importer declines split declarations, arrays of inline
+arguments or static samplers, opaque handle phi/select and unsupported
+annotation flags. Select the integer index before creating a handle when
+authoring a shader. Nonuniform fragment sampling that needs
 implicit derivatives is declined because the null test can split a quad.
 Translation and library creation alone give no dispatch admission.
 
