@@ -14,6 +14,10 @@ const GS: &[u8] = include_bytes!("../../d3d12-metal/tests/fixtures/tess_swizzle.
 const LINE_HS: &[u8] = include_bytes!("fixtures/tessellation/line.hs.dxil");
 const POINT_HS: &[u8] = include_bytes!("fixtures/tessellation/point.hs.dxil");
 const LINE_DS: &[u8] = include_bytes!("fixtures/tessellation/line.ds.dxil");
+const LAYER_VS: &[u8] = include_bytes!("fixtures/tessellation/layer.vs.dxil");
+const LAYER_HS: &[u8] = include_bytes!("fixtures/tessellation/layer.hs.dxil");
+const LAYER_DS: &[u8] = include_bytes!("fixtures/tessellation/layer.ds.dxil");
+const LAYER_PS: &[u8] = include_bytes!("fixtures/tessellation/layer.ps.dxil");
 
 fn translate(bytes: &[u8]) -> Result<native_dxil::Translation, native_dxil::Error> {
     let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(VS).unwrap());
@@ -27,6 +31,7 @@ fn translate(bytes: &[u8]) -> Result<native_dxil::Translation, native_dxil::Erro
         dxbc::ProgramKind::Hull => ShaderStage::Hull,
         dxbc::ProgramKind::Domain => ShaderStage::Domain,
         dxbc::ProgramKind::Geometry => ShaderStage::Geometry,
+        dxbc::ProgramKind::Pixel => ShaderStage::Fragment,
         _ => unreachable!(),
     };
     native_dxil::translate(
@@ -150,6 +155,7 @@ fn independent_metadata_and_visibility_are_enforced() {
         replace_word(LINE_HS, *b"PSG1", 8 + 12, 15), // density mislabeled as detail
         replace_word(DS, *b"PSG1", 8 + 20, 31),
         replace_word(DS, *b"ISG1", 8 + 16, 1),
+        replace_word(LAYER_DS, *b"SFI0", 0, 0),
     ] {
         assert!(matches!(
             translate(&bytes),
@@ -181,7 +187,10 @@ fn original_stage_libraries() {
         MetalTarget::macos(26, 0)
     };
     let tools = MetalToolchain::discover(target).unwrap();
-    for bytes in [VS, HS, DS, QUAD_HS, QUAD_DS, LINE_HS, POINT_HS, LINE_DS, GS] {
+    for bytes in [
+        VS, HS, DS, QUAD_HS, QUAD_DS, LINE_HS, POINT_HS, LINE_DS, GS, LAYER_VS, LAYER_HS, LAYER_DS,
+        LAYER_PS,
+    ] {
         let t = translate(bytes).unwrap();
         eprintln!("building {}", t.source_entry);
         tools.compile(&t.msl).unwrap();
@@ -198,6 +207,8 @@ fn original_link_contract() {
     );
     tess::check_link(VS, QUAD_HS, QUAD_DS, None, None).unwrap();
     tess::check_link(VS, LINE_HS, LINE_DS, None, Some(ps)).unwrap();
+    let layer = tess::check_link(LAYER_VS, LAYER_HS, LAYER_DS, None, Some(LAYER_PS)).unwrap();
+    assert_eq!(layer.topology, 4);
     assert!(tess::check_link(VS, QUAD_HS, DS, None, None).is_err());
     assert!(tess::check_link(VS, LINE_HS, LINE_DS, Some(GS), None).is_err());
     let wrong = replace_word(VS, *b"OSG1", 8 + 20, 3);

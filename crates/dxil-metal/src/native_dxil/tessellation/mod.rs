@@ -81,10 +81,12 @@ pub fn mesh_entry(topology: u32) -> Result<&'static str> {
 }
 
 pub(super) fn shader_flags(kind: dxbc::ProgramKind) -> u64 {
-    if matches!(kind, dxbc::ProgramKind::Hull | dxbc::ProgramKind::Domain) {
-        1 << 16 // UAVs at every stage. Reject actual uses with side effects.
-    } else {
-        0
+    const UAV_ALL_STAGES: u64 = 1 << 16;
+    const VIEWPORT_OR_LAYER: u64 = 1 << 9;
+    match kind {
+        dxbc::ProgramKind::Hull => UAV_ALL_STAGES,
+        dxbc::ProgramKind::Domain => UAV_ALL_STAGES | VIEWPORT_OR_LAYER,
+        _ => 0,
     }
 }
 

@@ -210,6 +210,8 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
         let vertex = format!("PFTessVertex{width}");
         writeln!(s, "struct {vertex} {{").unwrap();
         let mut unpack = String::new();
+        let mut primitive = String::new();
+        let mut leading = String::new();
         for f in &self.output {
             let (component, ty) = match f.component {
                 4 => (Component::Int, "int"),
@@ -221,10 +223,11 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
                 row: f.row,
                 name: f.name.clone(),
                 index: f.index,
-                semantic: if f.kind == 3 {
-                    Semantic::Position
-                } else {
-                    Semantic::Varying
+                semantic: match f.kind {
+                    3 => Semantic::Position,
+                    4 => Semantic::Layer,
+                    5 => Semantic::Viewport,
+                    _ => Semantic::Varying,
                 },
                 component,
                 width: f.width,
@@ -232,6 +235,18 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
                 register: f.register,
                 mask: ((1 << f.width) - 1) << f.column,
             };
+            if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+                primitive.push_str(&field.declaration(false)?);
+                writeln!(
+                    leading,
+                    "route.{} = result.row[{}][{}];",
+                    field.member(),
+                    f.register,
+                    f.column
+                )
+                .unwrap();
+                continue;
+            }
             s.push_str(&field.declaration(false)?);
             for col in 0..f.width {
                 let suffix = if f.width == 1 {
@@ -254,10 +269,25 @@ extern "C" [[visible]] PFRegisters pf_tess_domain(constant uint* root, object_da
             unpack.push_str("v.size = 1.0f;\n");
         }
         s.push_str("};\n");
+        // D3D takes both routing indices from the leading vertex. The
+        // tessellator preserves it when changing triangle winding.
+        let route = if primitive.is_empty() {
+            "void".to_string()
+        } else {
+            let ty = format!("PFTessRoute{width}");
+            writeln!(s, "struct {ty} {{\n{primitive}}};").unwrap();
+            writeln!(
+                unpack,
+                "if (i == 0) {{ {ty} route;\n{leading}output.set_primitive(lane, route); }}"
+            )
+            .unwrap();
+            ty
+        };
         s.push_str(
             &include_str!("mesh.metal")
                 .replace("PF_ENTRY", mesh_entry(width)?)
                 .replace("PF_VERTEX", &vertex)
+                .replace("PF_ROUTE", &route)
                 .replace("PF_WIDTH", &format!("{width}u"))
                 .replace("PF_TOPOLOGY", topology)
                 .replace("PF_UNPACK", &unpack),

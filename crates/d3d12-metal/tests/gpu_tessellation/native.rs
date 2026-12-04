@@ -301,3 +301,143 @@ fn domain_contract_is_checked_on_direct_and_indirect_submission() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn layers_viewports_and_flat_leading_vertex() {
+    assert!(ready());
+    let rs = root_signature();
+    let vs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/layer.vs.dxil"
+    ));
+    let hs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/layer.hs.dxil"
+    ));
+    let ds = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/layer.ds.dxil"
+    ));
+    let ps = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/layer.ps.dxil"
+    ));
+    let mut d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    d.input_layout[1] = InputElement {
+        semantic_name: "tag".into(),
+        semantic_index: 0,
+        format: DXGI_FORMAT_R32_UINT,
+        input_slot: 23,
+        aligned_byte_offset: 0,
+        input_slot_class: 1,
+        instance_data_step_rate: 2,
+    };
+    // With CCW winding the generated triangle uses corners 1, 0, 2.
+    d.raster.winding = MTLWinding::CounterClockwise;
+    d.raster.cull = MTLCullMode::Back;
+    let p = Arc::new(
+        GraphicsPipeline::new_with_tessellation(rs.clone(), &d, &hs, &ds, None, "layers").unwrap(),
+    );
+    // Perspective division produces the same screen triangle as the basic
+    // test. Unequal w distinguishes no-perspective from perspective UVs.
+    let vb = upload_buf(
+        &[[-1f32, -1., 0.5, 1.], [-2., 6., 1., 2.], [12., -4., 2., 4.]],
+        "positions",
+    );
+    let ib = upload_buf(&[99u16, 2, 3, 4], "indices");
+    let tags = upload_buf(&[201u32, 202, 203, 37, 89], "stepped tags");
+    let rt = Resource::new_committed(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: SIZE as u64,
+            Height: SIZE,
+            DepthOrArraySize: 2,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleCount: 1,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        },
+        MTLTextureUsage::empty(),
+        "layers",
+    )
+    .unwrap();
+    let rb = readback_buf((2 * ROW_PITCH * SIZE) as u64, "both layers");
+    // D3D 11.3 section 11.7.9 permits any repeatable leading corner.
+    // The native order agrees with the Microsoft CPU tessellator. Check
+    // repeatability and the exact draw ID range on the reference path too.
+    let mut leading = [None; 4];
+    for _ in 0..2 {
+        run(|l| {
+            setup_rt_pass(l, &rt, &p, &rs);
+            l.set_viewports(
+                (0..2)
+                    .map(|i| MTLViewport {
+                        originX: (i * SIZE / 2) as f64,
+                        originY: 0.,
+                        width: (SIZE / 2) as f64,
+                        height: SIZE as f64,
+                        znear: 0.,
+                        zfar: 1.,
+                    })
+                    .collect(),
+            );
+            l.set_scissors(vec![
+                Rect {
+                    left: 0,
+                    top: 0,
+                    right: SIZE as i32,
+                    bottom: SIZE as i32
+                };
+                2
+            ]);
+            l.gfx.vbs[0] = (vb.gpu_va, 48, 16);
+            l.gfx.vbs[23] = (tags.gpu_va, 20, 4);
+            l.gfx.ib = Some((ib.gpu_va, 8, DXGI_FORMAT_R16_UINT));
+            l.gfx.topology = topo::PATCHLIST_1 + 2;
+            l.draw_indexed(3, 4, 1, -2, 3).unwrap();
+            for layer in 0..2 {
+                let fp = PlacedFootprint {
+                    offset: (layer * ROW_PITCH * SIZE) as u64,
+                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    width: SIZE,
+                    height: SIZE,
+                    depth: 1,
+                    row_pitch: ROW_PITCH,
+                    _pad: 0,
+                };
+                l.copy_texture_region(
+                    CopyLoc::Footprint(&rb, fp),
+                    [0; 3],
+                    CopyLoc::Subresource(&rt, layer),
+                    None,
+                )
+                .unwrap();
+            }
+        });
+        for layer in 0..2 {
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    let view = x / (SIZE / 2);
+                    let instance = 2 * layer + view;
+                    let tag = [37, 89][layer as usize];
+                    let u = ((x % (SIZE / 2)) as f32 + 0.5) / (SIZE / 2) as f32;
+                    let got = read_rgba(&rb, x, layer * SIZE + y);
+                    let id = *leading[instance as usize].get_or_insert(u32::from(got[0]));
+                    assert!((2 + 8 * instance..=4 + 8 * instance).contains(&id));
+                    if p.vs.producer.is_native() {
+                        assert_eq!(id, 3 + 8 * instance);
+                    }
+                    let expected = [
+                        id as u8,
+                        (tag + 10 * layer + view) as u8,
+                        (255. * u).round() as u8,
+                        255,
+                    ];
+                    assert_eq!(got, expected, "layer {layer} pixel ({x},{y})");
+                }
+            }
+        }
+    }
+}

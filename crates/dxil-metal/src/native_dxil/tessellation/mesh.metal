@@ -2,7 +2,7 @@
 void PF_ENTRY(object_data const PFTessPayload& payload [[payload]],
               uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
               constant uint* root [[buffer(2)]],
-              metal::mesh<PF_VERTEX, void, pfPerGroup * PF_WIDTH, pfPerGroup, topology::PF_TOPOLOGY> output) {
+              metal::mesh<PF_VERTEX, PF_ROUTE, pfPerGroup * PF_WIDTH, pfPerGroup, topology::PF_TOPOLOGY> output) {
     uint first = group.x * pfPerGroup;
     uint count = min(pfPerGroup, payload.pattern.count - first);
     if (lane == 0) output.set_primitive_count(count);
