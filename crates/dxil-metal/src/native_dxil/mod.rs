@@ -11,6 +11,7 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+pub mod geometry;
 mod graphics;
 mod guards;
 mod ir;
@@ -104,7 +105,7 @@ pub fn translate_unoptimized(req: &CompileRequest<'_>) -> Result<Translation> {
 /// Select individual transformations for differential tests. A source
 /// DisableOptimizations flag suppresses all optional transformations.
 pub fn translate_with_passes(req: &CompileRequest<'_>, passes: Passes) -> Result<Translation> {
-    compile(req, passes, None)
+    compile(req, passes, None, None)
 }
 
 /// Debug output for offline inspection. The IR spelling is intentionally
@@ -119,7 +120,7 @@ pub struct Inspection {
 /// Return verified SSA dumps as well as bindings, MSL and pass explanations.
 pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
     let mut dumps = (String::new(), String::new());
-    let translation = compile(req, passes, Some(&mut dumps))?;
+    let translation = compile(req, passes, Some(&mut dumps), None)?;
     Ok(Inspection {
         input_ir: dumps.0,
         output_ir: dumps.1,
@@ -127,10 +128,15 @@ pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
     })
 }
 
+fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result<Translation> {
+    compile(req, Passes::default(), None, helper)
+}
+
 fn compile(
     req: &CompileRequest<'_>,
     passes: Passes,
     dumps: Option<&mut (String, String)>,
+    helper: Option<ShaderStage>,
 ) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
     request::container(req.dxil, &c, req.expected_stage)?;
@@ -153,6 +159,7 @@ fn compile(
     let (stage, default_name) = match profile.kind {
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
@@ -210,18 +217,24 @@ fn compile(
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
-    let info = match &ir.graphics {
-        Some(graphics) => graphics.reflection(&ir, opts)?,
-        None => StageInfo::Compute {
-            threadgroup_size: ir.threads,
-        },
-    };
     let mut plan = verify::check(&ir, req.root_signature)?;
     let before = dumps.as_ref().map(|_| ir.dump());
     let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
     if let Some(dumps) = dumps {
         *dumps = (before.unwrap(), ir.dump());
     }
+    if helper.is_some()
+        || stage == ShaderStage::Geometry
+        || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
+    {
+        return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
+    }
+    let info = match &ir.graphics {
+        Some(graphics) => graphics.reflection(&ir, opts)?,
+        None => StageInfo::Compute {
+            threadgroup_size: ir.threads,
+        },
+    };
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,

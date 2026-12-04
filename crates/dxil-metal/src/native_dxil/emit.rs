@@ -262,6 +262,12 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx {
+            opcode: op @ (4 | 5 | 97..=100 | 108),
+            ..
+        } if ir.geometry.is_some() => {
+            return super::geometry::instruction(s, ir, i, op);
+        }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);

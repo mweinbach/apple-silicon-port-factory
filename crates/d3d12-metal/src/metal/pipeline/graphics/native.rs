@@ -3,6 +3,7 @@
 //! links the actual functions, including their user attributes and interpolation.
 
 mod fragment;
+pub(super) mod geometry;
 #[cfg(test)]
 mod tests;
 

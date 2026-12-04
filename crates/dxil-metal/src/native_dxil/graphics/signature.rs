@@ -33,10 +33,12 @@ impl Interface {
             }
             (input, output)
         };
-        let inputs = fields(md, ir, input, vertex, true)?;
-        let outputs = fields(md, ir, output, vertex, false)?;
-        if vertex && !outputs.iter().any(|f| f.semantic == Semantic::Position) {
-            return Err(unsupported("raster vertex entry needs SV_Position"));
+        let inputs = fields(md, ir, input, stage, true)?;
+        let outputs = fields(md, ir, output, stage, false)?;
+        if stage == ProgramKind::Geometry
+            && !outputs.iter().any(|f| f.semantic == Semantic::Position)
+        {
+            return Err(unsupported("raster geometry entry needs SV_Position"));
         }
         let early_depth = flags & EARLY_DEPTH != 0;
         let depth_count = outputs
@@ -165,9 +167,11 @@ fn fields(
     md: &Metadata<'_>,
     ir: &Shader,
     list: u64,
-    vertex: bool,
+    stage: ProgramKind,
     input: bool,
 ) -> Result<Vec<Field>> {
+    let vertex = stage == ProgramKind::Vertex;
+    let geometry = stage == ProgramKind::Geometry;
     let mut fields = Vec::new();
     let mut names = BTreeSet::new();
     let mut occupied = [0u32; 32];
@@ -225,6 +229,12 @@ fn fields(
                 next_attribute += 1;
                 Attribute(next_attribute - 1)
             }
+            (_, _, 0, _) if geometry => Varying,
+            (_, _, 3, "SV_POSITION") if geometry => Position,
+            (_, false, 4, "SV_RENDERTARGETARRAYINDEX") if geometry => Layer,
+            (_, false, 5, "SV_VIEWPORTARRAYINDEX") if geometry => Viewport,
+            (_, true, 10, "SV_PRIMITIVEID") if geometry => PrimitiveId,
+            _ if geometry => return Err(unsupported(format!("geometry semantic {name}{index}"))),
             (true, false, 0, _) | (false, true, 0, _) => Varying,
             (true, true, 1, "SV_VERTEXID") => VertexId,
             (true, true, 2, "SV_INSTANCEID") => InstanceId,
@@ -256,7 +266,7 @@ fn fields(
                 "{name}{index} signature type or index"
             )));
         }
-        if !vertex && input {
+        if stage == ProgramKind::Pixel && input {
             match semantic {
                 Position if mode != 4 => {
                     return Err(unsupported(format!("SV_Position interpolation {mode}")))
@@ -267,7 +277,9 @@ fn fields(
                 _ => {}
             }
         }
-        let (register, mask) = if matches!(semantic, Depth(_) | Coverage | SampleIndex) {
+        let (register, mask) = if matches!(semantic, Depth(_) | Coverage | SampleIndex)
+            || geometry && semantic == PrimitiveId
+        {
             if register != u32::MAX || column != 255 {
                 return Err(invalid(format!("allocated special semantic {name}")));
             }
