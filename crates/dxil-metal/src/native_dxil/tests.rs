@@ -5,6 +5,8 @@ use crate::{
     RootSignatureDesc, RootSignatureVersion, StaticSampler,
 };
 
+mod corpus;
+
 const SAMPLERS: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -294,4 +296,34 @@ fn texture_access_and_descriptor_contract() {
     assert!(smp.check_descriptor(&Slot::NULL).is_err());
     smp.check_descriptor(&Slot::sampler(17, -0.5)).unwrap();
     assert!(t.access[1].check_descriptor(&Slot::NULL).is_err());
+}
+
+#[test]
+fn inspect_and_compare_baseline() {
+    let rs = control_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(CONTROL, Some(&rs), &opts);
+    let base = translate_unoptimized(&req).unwrap();
+    assert!(base.optimizations.is_empty());
+    let report = inspect(&req, Passes::default()).unwrap();
+    assert!(report.input_ir.contains("Phi(") && report.output_ir.contains("Phi("));
+    let t = report.translation;
+    assert_eq!(t, translate(&req).unwrap());
+    assert_eq!(t.reflection, base.reflection);
+    assert_eq!(t.access, base.access);
+    assert!(t.optimizations.iter().any(|c| c.pass == "narrow_reads"));
+    assert!(t.msl.matches("pf_load(").count() < base.msl.matches("pf_load(").count());
+    let only = translate_with_passes(
+        &req,
+        Passes {
+            narrow_reads: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(only.optimizations.iter().all(|c| c.pass == "narrow_reads"));
+    assert_eq!(
+        only.msl.matches("pf_load(").count(),
+        t.msl.matches("pf_load(").count()
+    );
 }
