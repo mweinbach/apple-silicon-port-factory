@@ -162,9 +162,17 @@ impl Interface {
         self.parameters(s, ir, plan);
         // The transfer copies whole records. Initialize padding and unused
         // elements so even a partially populated payload can be copied safely.
-        writeln!(s, "  uint3 pf_children;\n  for (uint j = local_index; j < {words}u; j += {stride}u) pf_mem{base}[j] = 0u;").unwrap();
+        let (clear, load) = if plan.memory.atomics.contains(&base) {
+            (
+                format!("atomic_store_explicit(&pf_mem{base}[j], 0u, memory_order_relaxed)"),
+                format!("atomic_load_explicit(&pf_mem{base}[j], memory_order_relaxed)"),
+            )
+        } else {
+            (format!("pf_mem{base}[j] = 0u"), format!("pf_mem{base}[j]"))
+        };
+        writeln!(s, "  uint3 pf_children;\n  for (uint j = local_index; j < {words}u; j += {stride}u) {clear};").unwrap();
         self.cooperative_body(s, ir, plan)?;
-        writeln!(s, "  for (uint j = local_index; j < {words}u; j += {stride}u) pf_payload.words[j] = pf_mem{base}[j];").unwrap();
+        writeln!(s, "  for (uint j = local_index; j < {words}u; j += {stride}u) pf_payload.words[j] = {load};").unwrap();
         s.push_str("  if (local_index == 0u) pf_grid.set_threadgroups_per_grid(pf_children);\n}\n");
         Ok(())
     }
@@ -220,7 +228,7 @@ impl Interface {
             s.push_str("  const object_data PFPayload& pf_payload [[payload]],\n");
         }
         self.parameters(s, ir, plan);
-        if let Some(id) = plan.memory.payload {
+        if let Some((id, _)) = plan.memory.payload {
             writeln!(
                 s,
                 "  const object_data uint* pf_mem{id} = pf_payload.words;"

@@ -11,7 +11,7 @@ use super::{grid, Interface};
 use crate::StageInfo;
 
 impl Interface {
-    pub(super) fn payload_words(&self) -> u32 {
+    pub(in crate::native_dxil) fn payload_words(&self) -> u32 {
         match self.info {
             StageInfo::Mesh {
                 max_payload_size_in_bytes,

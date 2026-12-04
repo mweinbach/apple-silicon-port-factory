@@ -72,6 +72,24 @@ pub type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
 pub type MtlComputePipeline = ProtocolObject<dyn MTLComputePipelineState>;
 pub type MtlRenderPipeline = ProtocolObject<dyn MTLRenderPipelineState>;
 
+/// Reconstruct a portable pixel request without opening a device. Use the same
+/// capabilities as native graphics preflight. Live creation checks the device.
+pub fn portable_pixel_options(
+    blend: &crate::state::BlendDesc,
+    formats: &[u32],
+    samples: u32,
+    mask: u32,
+) -> Result<CompileOptions, String> {
+    let (state, _, _) = graphics::resolve_render_targets_and_blend_with(
+        blend,
+        formats,
+        samples,
+        true,
+        |n| n.is_power_of_two() && n <= 32,
+    )?;
+    Ok(pixel_options(&state, formats, samples, mask))
+}
+
 struct Cache(PipelineCache);
 unsafe impl Send for Cache {}
 unsafe impl Sync for Cache {}

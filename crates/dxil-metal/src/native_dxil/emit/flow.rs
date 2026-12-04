@@ -1,6 +1,6 @@
-//! Reconstruct diamonds and natural loops with a single exit. If a graph has
-//! crossing regions, multiple loop exits or a switch, use an explicit block
-//! selector. Both paths execute identical SSA edge copies. The selector is only
+//! Reconstruct diamonds, switches and natural loops with a single exit. For
+//! crossing regions and multiple loop exits, use a guarded block selector.
+//! Both paths execute identical SSA edge copies. The selector is only
 //! suitable for operations independent of subgroup convergence.
 use super::super::cfg;
 use super::{invalid, value, Exit, Op, Result, Shader};
@@ -18,6 +18,10 @@ fn copies(out: &mut String, ir: &Shader, from: usize, to: usize) -> Result<()> {
             .position(|&b| b == from)
             .ok_or_else(|| invalid("missing phi edge"))?;
         let id = i.result.unwrap();
+        if ir.undef(i.args[index]) {
+            writeln!(out, "// v{id} is unobserved on this edge (verified undef).").unwrap();
+            continue;
+        }
         writeln!(out, "const auto next{id} = {};", value(ir, i.args[index])?).unwrap();
         ids.push(id);
     }
@@ -34,47 +38,137 @@ fn indented(out: &mut String, body: &str, depth: usize) {
     }
 }
 
-fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Result<String> {
-    let mut s = String::from("uint block_id = 0u;\nwhile (true) {\n  switch (block_id) {\n");
-    for &b in order {
-        writeln!(s, "  case {b}u: {{").unwrap();
-        indented(&mut s, &blocks[b], 2);
-        let edge = |to: usize| -> Result<String> {
-            let mut t = String::new();
-            copies(&mut t, ir, b, to)?;
-            writeln!(t, "block_id = {to}u;\ncontinue;").unwrap();
-            Ok(t)
-        };
-        match &ir.blocks[b].exit {
-            Exit::Return => indented(&mut s, exit, 2),
-            Exit::Jump(to) => indented(&mut s, &edge(*to)?, 2),
-            Exit::Branch { cond, yes, no } => {
-                writeln!(s, "    if ({}) {{", value(ir, *cond)?).unwrap();
-                indented(&mut s, &edge(*yes)?, 3);
-                s.push_str("    } else {\n");
-                indented(&mut s, &edge(*no)?, 3);
-                s.push_str("    }\n");
-            }
-            Exit::Switch {
-                selector,
-                default,
-                cases,
-            } => {
-                writeln!(s, "    switch ({}) {{", value(ir, *selector)?).unwrap();
-                for &(literal, to) in cases {
-                    writeln!(s, "    case {literal}u: {{").unwrap();
-                    indented(&mut s, &edge(to)?, 3);
-                    s.push_str("    }\n");
-                }
-                s.push_str("    default: {\n");
-                indented(&mut s, &edge(*default)?, 3);
-                s.push_str("    }\n    }\n");
+/// Group repeated switch targets. The verifier already proved their parallel
+/// copies identical, including any case that shares the default destination.
+fn cases(
+    s: &mut String,
+    ir: &Shader,
+    b: usize,
+    depth: usize,
+    mut arm: impl FnMut(&mut String, usize) -> Result<()>,
+) -> Result<()> {
+    let Exit::Switch {
+        selector,
+        default,
+        cases,
+    } = &ir.blocks[b].exit
+    else {
+        unreachable!()
+    };
+    let mut groups = BTreeMap::<usize, Vec<u32>>::new();
+    groups.entry(*default).or_default();
+    for &(literal, to) in cases {
+        groups.entry(to).or_default().push(literal);
+    }
+    indented(s, &format!("switch ({}) {{", value(ir, *selector)?), depth);
+    for (to, labels) in groups {
+        for literal in labels {
+            indented(s, &format!("case {literal}u:"), depth);
+        }
+        if to == *default {
+            indented(s, "default:", depth);
+        }
+        indented(s, "{", depth);
+        arm(s, to)?;
+        indented(s, "break;", depth + 1);
+        indented(s, "}", depth);
+    }
+    indented(s, "}", depth);
+    Ok(())
+}
+
+/// A forward transfer only needs a guard on each following block. A
+/// backward transfer needs to revisit its destination. Enclose that interval
+/// in a do/while testing its header, extending outer intervals until they
+/// contain any crossing inner interval. Enter each interval unconditionally
+/// so a forward edge into its middle works too. A jump to an outer header
+/// passes through unmatched guards and leaves all inner intervals first.
+///
+/// This avoids an artificial loop carrying every SSA value through one giant
+/// switch (particularly expensive for large acyclic graphs). Keep reporting
+/// BlockSelector because subgroup convergence still needs separate proof.
+fn intervals(ir: &Shader, order: &[usize]) -> Vec<Option<usize>> {
+    let mut pos = vec![0; ir.blocks.len()];
+    for (i, &b) in order.iter().enumerate() {
+        pos[b] = i;
+    }
+    let mut end = vec![None; order.len()];
+    for (i, &b) in order.iter().enumerate() {
+        for to in ir.blocks[b].exit.targets() {
+            if pos[to] <= i {
+                end[pos[to]] = Some(i);
             }
         }
-        s.push_str("  }\n");
     }
-    // The verified graph admits no other value of block_id.
-    s.push_str("  }\n}\n");
+    let mut nested = vec![];
+    for i in (0..order.len()).rev() {
+        let Some(mut last) = end[i] else { continue };
+        while nested.last().is_some_and(|&(start, _)| start <= last) {
+            last = last.max(nested.pop().unwrap().1);
+        }
+        end[i] = Some(last);
+        nested.push((i, last));
+    }
+    end
+}
+
+fn dispatch(ir: &Shader, blocks: &[String], exit: &str, order: &[usize]) -> Result<String> {
+    let mut end = intervals(ir, order);
+    // Bound lexical nesting for the Metal parser. Very large numbers of
+    // loops can always use repeated flat sweeps over the guarded blocks.
+    let flat = end.iter().flatten().count() > 64;
+    if flat {
+        end.fill(None);
+    }
+    let mut active = vec![];
+    let mut s = String::from("uint block_id = 0u;\n");
+    if flat {
+        s.push_str("while (true) {\n");
+    }
+    for (i, &b) in order.iter().enumerate() {
+        if let Some(last) = end[i] {
+            indented(&mut s, "do {", active.len());
+            active.push((b, last));
+        }
+        let depth = active.len();
+        indented(&mut s, &format!("if (block_id == {b}u) {{"), depth);
+        indented(&mut s, &blocks[b], depth + 1);
+        let edge = |s: &mut String, to: usize, depth: usize| -> Result<()> {
+            let mut t = String::new();
+            copies(&mut t, ir, b, to)?;
+            writeln!(t, "block_id = {to}u;").unwrap();
+            indented(s, &t, depth);
+            Ok(())
+        };
+        match ir.blocks[b].exit {
+            Exit::Return => indented(&mut s, exit, depth + 1),
+            Exit::Jump(to) => edge(&mut s, to, depth + 1)?,
+            Exit::Branch { cond, yes, no } => {
+                indented(&mut s, &format!("if ({}) {{", value(ir, cond)?), depth + 1);
+                edge(&mut s, yes, depth + 2)?;
+                indented(&mut s, "} else {", depth + 1);
+                edge(&mut s, no, depth + 2)?;
+                indented(&mut s, "}", depth + 1);
+            }
+            Exit::Switch { .. } => cases(&mut s, ir, b, depth + 1, |s, to| edge(s, to, depth + 2))?,
+        }
+        indented(&mut s, "}", depth);
+        while active.last().is_some_and(|&(_, last)| last == i) {
+            let (head, _) = active.pop().unwrap();
+            indented(
+                &mut s,
+                &format!("}} while (block_id == {head}u);"),
+                active.len(),
+            );
+        }
+    }
+    // A verified path either takes a real function exit or remains in a
+    // source loop. This also tells Metal there is no missing graphics return.
+    if flat {
+        s.push_str("}\n");
+    } else {
+        s.push_str("__builtin_unreachable();\n");
+    }
     Ok(s)
 }
 
@@ -253,6 +347,23 @@ impl Regions<'_> {
                     join
                 })
             }
+            // Within a source loop, break must refer to that loop. Use
+            // the selector there instead of intercepting break in a switch.
+            Exit::Switch { .. } if scope.is_none() => {
+                let join = self.joins[b]?;
+                let mut text = String::new();
+                cases(&mut text, self.ir, b, depth, |s, to| {
+                    let start = self.text.len();
+                    self.edge(b, to, join, None, depth + 1)
+                        .ok_or_else(|| invalid("crossing switch arms"))?;
+                    s.push_str(&self.text[start..]);
+                    self.text.truncate(start);
+                    Ok(())
+                })
+                .ok()?;
+                self.text.push_str(&text);
+                Some(join)
+            }
             Exit::Switch { .. } => None,
         }
     }
@@ -285,4 +396,59 @@ pub(super) fn write(
     }
     indented(out, &dispatch(ir, blocks, exit, &order)?, 1);
     Ok(super::ControlFlow::BlockSelector)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_dxil::ir::Block;
+
+    #[test]
+    fn crossing_intervals_and_entry_into_the_middle() {
+        // Two back edges cross in this order. Either end may be reached on
+        // the first sweep. Starting the inner interval only at its header
+        // would incorrectly lose the transfer from block 0 directly to 3.
+        let mut ir = Shader::default();
+        ir.blocks = [
+            Exit::Branch {
+                cond: 0,
+                yes: 1,
+                no: 3,
+            },
+            Exit::Jump(2),
+            Exit::Jump(3),
+            Exit::Branch {
+                cond: 0,
+                yes: 1,
+                no: 4,
+            },
+            Exit::Branch {
+                cond: 0,
+                yes: 2,
+                no: 5,
+            },
+            Exit::Return,
+        ]
+        .into_iter()
+        .map(|exit| Block {
+            exit,
+            ..Default::default()
+        })
+        .collect();
+        assert_eq!(
+            intervals(&ir, &[0, 1, 2, 3, 4, 5]),
+            [None, Some(4), Some(4), None, None, None]
+        );
+        let order = cfg::order(&ir.blocks).unwrap();
+        let end = intervals(&ir, &order);
+        for (i, &b) in order.iter().enumerate() {
+            for to in ir.blocks[b].exit.targets() {
+                let j = order.iter().position(|&n| n == to).unwrap();
+                assert!(j > i || end[j].is_some_and(|last| last >= i));
+            }
+            if let Some(last) = end[i] {
+                assert!(end[i + 1..=last].iter().flatten().all(|&n| n <= last));
+            }
+        }
+    }
 }

@@ -16,6 +16,8 @@ pub(super) fn signature(op: u32) -> Option<(&'static str, Ty, &'static [Ty])> {
         54 => ("dot2.f32", FLOAT, &[FLOAT; 4]),
         55 => ("dot3.f32", FLOAT, &[FLOAT; 6]),
         56 => ("dot4.f32", FLOAT, &[FLOAT; 8]),
+        130 => ("legacyF32ToF16", UINT, &[FLOAT]),
+        131 => ("legacyF16ToF32", FLOAT, &[UINT]),
         _ => return None,
     })
 }
@@ -24,6 +26,40 @@ pub(super) const HELPERS: &str = r#"
 // DXIL picks the non-NaN operand, and distinguishes the two zero ties.
 inline float pf_max(float a, float b) { return isnan(b) || a >= b ? a : b; }
 inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }
+// Avoid out-of-range MSL float-to-int conversions. D3D clamps infinities
+// and overflow, and converts a NaN to zero.
+inline uint pf_ftou(float x) {
+    if (!(x > 0.0f)) return 0u;
+    return x >= 4294967296.0f ? ~0u : uint(x);
+}
+inline uint pf_ftoi(float x) {
+    if (isnan(x)) return 0u;
+    if (x <= -2147483648.0f) return 0x80000000u;
+    if (x >= 2147483648.0f) return 0x7fffffffu;
+    return as_type<uint>(int(x));
+}
+// D3D legacy format conversion rounds towards zero, including finite
+// overflow. Operate on bits to preserve half subnormals and signed zero.
+inline uint pf_pack_half(float x) {
+    uint b = as_type<uint>(x);
+    uint sign = (b >> 16) & 0x8000u;
+    uint e = (b >> 23) & 255u, m = b & 0x7fffffu;
+    if (e == 255u) return sign | 0x7c00u | (m == 0u ? 0u : max(1u, m >> 13));
+    if (e >= 143u) return sign | 0x7bffu;
+    if (e >= 113u) return sign | ((e - 112u) << 10) | (m >> 13);
+    if (e < 103u) return sign;
+    return sign | ((m | 0x800000u) >> (126u - e));
+}
+inline float pf_unpack_half(uint h) {
+    uint sign = (h & 0x8000u) << 16;
+    uint e = (h >> 10) & 31u, m = h & 1023u;
+    if (e == 0u) {
+        if (m == 0u) return as_type<float>(sign);
+        uint shift = clz(m) - 21u;
+        return as_type<float>(sign | ((113u - shift) << 23) | (((m << shift) & 1023u) << 13));
+    }
+    return as_type<float>(sign | ((e == 31u ? 255u : e + 112u) << 23) | (m << 13));
+}
 inline uint pf_first_hi(uint x) { return x == 0u ? ~0u : clz(x); }
 inline uint pf_extract(uint width, uint offset, uint bits, bool sign) {
     width &= 31u;
@@ -80,6 +116,8 @@ pub(super) fn expression(op: u32, args: &[String]) -> Result<String> {
         // DXIL counts leading bits. HLSL firstbithigh's LSB-based index
         // conversion, if requested, is a separate instruction in the input.
         33 => unary("pf_first_hi"),
+        130 => unary("pf_pack_half"),
+        131 => unary("pf_unpack_half"),
         34 => format!("pf_first_hi(as_type<int>({x}) < 0 ? ~{x} : {x})"),
         35 | 36 => format!(
             "{}({x}, {})",

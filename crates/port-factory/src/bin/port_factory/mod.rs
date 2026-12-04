@@ -85,8 +85,8 @@ pub fn usage() -> ! {
                                                 Report per-module static AOT-mapped % + grouped residuals and runtime AOT-hit % + fallback/JIT residuals\n\
            pc-map --aot FILE.aot [--pe FILE.exe] [--site 0xRVA:hot+0xOFF]... [--pc-sample FILE.txt] [--module SUBSTR] [--top N] [--json]\n\
                                                 Resolve native AOT PC offsets to guest instruction RVAs/forms (opt-in .pcmap sidecar or backward-compatible verified re-translation)\n\
-           frame-report <BREAKDOWN.json> [--frame N] [--top N] [--json]\n\
-                                                Inspect a correlated CPU/GPU/pipeline port-runner --frame-breakdown report (mixed encoders, mapped guest ops, critical vs worker PSOs)\n\
+           frame-report <BREAKDOWN.json> [--pso-manifest DIR [--scene NAME] [--cs-shortlist FILE]] [--frame N] [--top N] [--json]\n\
+                                                Inspect correlated CPU/GPU/pipeline timings and optionally join verified portable recipes to rank replay captures\n\
            pso-prewarm [GAME_DIR_OR_APP] [--manifest FILE] [--pso-manifest DIR] [--shader-manifest DIR] [--shader-cache DIR] [--pso-cache DIR] [--jobs N] [--verify | --verify-only] [--inspect [--verify-blobs]] [--export-bundle DIR_OR_APP] [--json]\n\
                                                 Inspect, export, offline-prewarm portable PsoManifest recipes into MTL4Archive, and verify 100% archive hits\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\

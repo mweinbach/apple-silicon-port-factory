@@ -32,6 +32,10 @@ pub(super) enum Ty {
     Resource(Scalar),
     CBuffer(Scalar),
     Dimensions,
+    /// DXIL's four-word wave mask. Never a resource result or a residency mask.
+    Mask,
+    /// LLVM cmpxchg returns the old bits and a success predicate.
+    CompareExchange,
     /// An opaque declaration or metadata-only type. Cannot be executed.
     Other,
 }
@@ -155,8 +159,11 @@ pub(super) struct Block {
 #[derive(Debug, Default)]
 pub(super) struct Shader {
     pub entry: String,
+    pub wave: super::wave::Context,
     pub graphics: Option<super::graphics::Interface>,
     pub mesh: Option<super::mesh::Interface>,
+    /// DXIL's DisableOptimizations flag also gates optional middle-end passes.
+    pub disable_optimizations: bool,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub globals: std::collections::BTreeMap<Id, super::memory::Global>,
@@ -203,5 +210,42 @@ impl Shader {
 
     pub fn undef(&self, id: Id) -> bool {
         matches!(self.values.get(id).map(|v| &v.data), Some(Data::Undef))
+    }
+}
+
+impl Shader {
+    pub fn dump(&self) -> String {
+        use std::fmt::Write;
+        let mut s = format!(
+            "entry {:?} threads {:?} disable_optimizations={}\n",
+            self.entry, self.threads, self.disable_optimizations
+        );
+        for r in &self.resources {
+            writeln!(s, "resource {r:?}").unwrap();
+        }
+        for (id, g) in &self.globals {
+            writeln!(s, "global %{id} {g:?}").unwrap();
+        }
+        for (id, v) in self.values.iter().enumerate() {
+            if !matches!(v.data, Data::Result) {
+                writeln!(s, "%{id} {:?} = {:?}", v.ty, v.data).unwrap();
+            }
+        }
+        for (n, b) in self.blocks.iter().enumerate() {
+            writeln!(s, "block {n}").unwrap();
+            for i in &b.code {
+                s.push_str("  ");
+                if let Some(id) = i.result {
+                    write!(s, "%{id} {:?} = ", self.values[id].ty).unwrap();
+                }
+                write!(s, "{:?}", i.op).unwrap();
+                for id in &i.args {
+                    write!(s, " %{id}").unwrap();
+                }
+                writeln!(s, "  // {}", i.loc).unwrap();
+            }
+            writeln!(s, "  {:?}", b.exit).unwrap();
+        }
+        s
     }
 }

@@ -51,6 +51,10 @@ fn exercise(dir: &Path, kind: BackendKind) -> (String, u128, Vec<u8>) {
         })
         .unwrap();
     assert_eq!(s.producer, ShaderProducer::NativeDxbc);
+    assert_eq!(
+        s.native_bindings,
+        Some(dxil_metal::native::NativeBindings::Dxbc(vec![]))
+    );
     assert_eq!(s.key, req.cache_key(ns));
     assert!(s.metallib.starts_with(b"MTLB"));
     assert_eq!(
