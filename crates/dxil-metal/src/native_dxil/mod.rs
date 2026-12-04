@@ -11,6 +11,7 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+mod guards;
 mod ir;
 mod math;
 mod metadata;
