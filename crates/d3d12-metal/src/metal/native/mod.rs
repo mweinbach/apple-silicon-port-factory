@@ -10,7 +10,14 @@ mod submission;
 mod validate;
 mod views;
 
-pub(super) use record::{record, Check};
+pub(super) use record::record;
 pub(super) use registry::{register_heap, unregister_heap, Registration};
 pub(super) use submission::{admit, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
+
+/// Allocated only once a list records native work.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub(super) checks: Vec<record::Check>,
+    pub(super) indirect: Vec<(&'static str, u64, u64)>,
+}

@@ -96,7 +96,8 @@ pub(super) fn draw(q: &Queue) {
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 3, true, "PS textures").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
-    let record = |list: &mut CommandList| {
+    let args = buffer(&[3, 1, 0, 0]);
+    let record = |list: &mut CommandList, indirect| {
         list.begin(&alloc).unwrap();
         list.set_graphics_pipeline(p.clone());
         list.gfx.topology = 4;
@@ -124,7 +125,13 @@ pub(super) fn draw(q: &Queue) {
         list.gfx_root
             .set_constants(2, 0, &[1f32.to_bits(), 0, 0, 0])
             .unwrap();
-        list.draw(3, 1, 0, 0).unwrap();
+        if indirect {
+            let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+            list.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                .unwrap();
+        } else {
+            list.draw(3, 1, 0, 0).unwrap();
+        }
         list.barrier();
         list.copy_texture_region(
             CopyLoc::Footprint(&rb, footprint(4, 2)),
@@ -135,7 +142,7 @@ pub(super) fn draw(q: &Queue) {
         .unwrap();
         list.close().unwrap();
     };
-    record(&mut list);
+    record(&mut list, false);
     put(&heap, 2, views::srv_entry(Some(&targets[1]), None).unwrap());
     rejected(q, &list, "Fragment");
     assert_eq!(read::<1>(&rb), [GUARD]);
@@ -146,7 +153,7 @@ pub(super) fn draw(q: &Queue) {
     // with offset (+1,-1) reads red 22 and contributes one eighth.
     let got = read::<4>(&rb).map(f32::from_bits);
     assert_eq!(got, [13.75, 0.25, 0.5, 1.]);
-    record(&mut list);
+    record(&mut list, true);
     put(&heap, 2, NULL);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
