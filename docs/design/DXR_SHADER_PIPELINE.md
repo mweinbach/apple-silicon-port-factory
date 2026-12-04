@@ -22,7 +22,7 @@ Names have deterministic order. The only recipe blobs are original DXIL containe
 
 The linker assigns slots in sorted export and group order for each resolved state. It regenerates identifiers for that state. Capture does not add support for retaining an old shader table across a state addition that changes slot numbering.
 
-The indirect link uses full read and write masks for typed buffers and zero for other reflected specializations. A changed specialization, group mapping, producer or emitted library changes the device key. Warm coverage checks the exact ray dependencies and the current indexed link even when a logical manifest digest is already marked warm. Strict verification clears the in-memory shader cache and reopens device archives.
+The indirect link uses full read and write masks for typed buffers and zero for other reflected specializations. A changed specialization, group mapping, producer or emitted library changes the device key. Warm coverage resolves the exact ray dependencies even when a logical manifest digest is already marked warm. It uses the device key index when available. If a loaded archive lacks an index, as with an offline `metal-tt` archive, the linker can check the actual descriptor with compilation disabled. This check can load Metal libraries and the pipeline. It skips dispatch table allocation. Strict verification clears the in-memory shader cache and reopens device archives.
 
 ## Production paths and policy
 
@@ -37,7 +37,7 @@ The indirect link uses full read and write masks for typed buffers and zero for 
 
 ## Reproduce
 
-On a conversion host with Metal ray tracing, use a private directory. The tests build synthetic scenes and compare GPU output, including triangle any-hit, collection growth, inline queries and two procedural states that differ only in their any-hit import. A fresh-process test rebuilds from recipes alone, exercises cache-only cold and warm paths, and tests missing, damaged and forbidden artifacts. With the offline Metal toolchain it also seals a temporary resource inventory and runs the full procedural dispatch under archive-only lookup. That test does not sign or launch a game.
+On a conversion host with Metal ray tracing, use a private directory. The tests build synthetic scenes and compare GPU output, including triangle any-hit, collection growth, inline queries and two procedural states that differ only in their any-hit import. A fresh-process test rebuilds from recipes alone, exercises cache-only cold and warm paths, and tests missing, damaged and forbidden artifacts. With the offline Metal toolchain it also seals a temporary resource inventory and runs the full procedural dispatch under archive-only lookup. The test exercises the legacy utility fallback and rejects an incomplete set. It does not sign or launch a game.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1
@@ -54,7 +54,7 @@ cargo test -p d3d12-metal --target aarch64-apple-darwin \
 cargo opsdb -- pso-prewarm --pso-manifest "$scratch/recipes" --inspect --verify-blobs --json
 ```
 
-To rebuild from just the PSO manifest and verify in a fresh process, keep fallback disabled. The first command that uses the new device directory can compile local pipelines. The final command must report archive hits and zero new conversions or pipeline builds.
+To rebuild from just the PSO manifest and verify in a fresh process, keep fallback disabled. To exercise the worker for ordinary exports, build `dxil-metald`, set `PORT_SHADER_BACKEND=helper` and point `PORT_SHADERD` at that executable for the rebuild. The first command that uses the new device directory can compile local pipelines. The final command must report archive hits and zero new conversions or pipeline builds.
 
 ```sh
 cargo runner-build
@@ -75,6 +75,14 @@ For the optional installed-input test, first point `AW2_GAME_DIR` at an owned in
 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_dispatch_rays \
   -- shipped_game --test-threads=1 --nocapture
 ```
+
+For offline device code, the [package builder](../../crates/port-factory/src/steam_library/precompiled.rs) uses `PORT_METAL_PIPELINE_EXPORT` on the build host to capture file-backed library references and the real linked descriptors. The `steam-convert --precompiled-shaders --native-pipelines host` packaging option runs `metal-tt` for the host architecture. On a matching machine, run the packaged runner with `--verify-pso-cache --prewarm-jobs 1 --json` in a fresh home to check direct archive coverage. The portable-only path needs its initial local prewarm first.
+
+## Evidence boundaries
+
+A Metal-validated run on an M3 Ultra with MSC 4.0.1 rebuilt the two procedural states from three blobs. It produced eight libraries, then reused them in fresh processes. The sealed test exercised 71 runtime utility descriptors and both ray pipelines with zero new builds on the warm pass. Separate host-only `metal-tt` archives covered the five fixture states plus one inline query pipeline, and the 19 installed sample states plus 28 compute pipelines. Both also covered the 71 utility descriptors. Both procedural variants dispatched correctly from the host archive with converter access blocked. These tests used temporary resource inventories on one GPU and OS. A device archive compiled from these libraries still contains reference code.
+
+Two captures of the installed sample produced byte-identical request and recipe trees, and all 113 Metal libraries matched byte for byte. Twelve ordinary compute cache entries differed in the converter's JSON `ResourceCount` and the consequent checksum. Portable graph determinism does not imply identical complete bundle bytes.
 
 ## Independent lowering still required
 

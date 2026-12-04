@@ -1090,8 +1090,9 @@ fn unseen_pso_dirs_with_digests(
         // A logical digest alone cannot certify the current ray producer or
         // its specialized link. Only recheck ray entries on the warm fast path.
         let ray_links_covered = || m.entries.iter().all(|entry| match &entry.recipe {
-            PsoRecipe::Raytracing { state } => ray_link::expected_key(state, entry.key, |h| m.read_blob(h))
-                .is_ok_and(|key| cache.has_indexed_compute_key(key)),
+            PsoRecipe::Raytracing { state } => {
+                ray_link::warm_link_covered(cache, state, entry.key, |h| m.read_blob(h))
+            }
             _ => true,
         });
         if d != 0 && (!cache.is_manifest_prewarmed(d) || !ray_links_covered()) {
@@ -1409,8 +1410,8 @@ fn mark_manifests_prewarmed(cache: &PipelineCache, manifests: &[PsoManifest]) {
 /// - On a cold device (`cache.is_cold_device()`), returns `true` whenever `manifest_dirs` is
 ///   non-empty.
 /// - On an already populated device:
-///   - If every manifest's digest is already in `prewarmed_manifests.txt`, returns `false` in
-///     <1 ms with zero shader reads or Metal calls.
+///   - Known manifest digests can skip ordinary recipes. Ray links still check their exact
+///     shader dependencies and archive index, probing an unindexed archive without compilation.
 ///   - Otherwise inspects recipe coverage via pure-Rust key derivation against `cache`'s
 ///     verified archive indexes:
 ///     - If 0 recipes are missing, marks those manifest digests prewarmed and returns `false`.
@@ -1464,8 +1465,8 @@ pub fn warm_launch_prewarm_needed_in_cache(
 }
 
 /// Returns `Some(device_identity)` if manifests exist and prewarming or selective coverage repair
-/// should run for `(only_if_cold)`. Fast (<1 ms) for fully warm titles whose manifest digests are
-/// already recorded in `prewarmed_manifests.txt`, while inspecting unseen or changed writable and
+/// should run for `(only_if_cold)`. Uses recorded manifest digests and exact ray coverage for
+/// fully warm titles, while inspecting unseen or changed writable and
 /// bundled manifests on already populated devices so missing recipes are selectively repaired
 /// before gameplay without popping up a progress window when 0 recipes are missing.
 pub fn prewarm_needed(only_if_cold: bool) -> Option<String> {
