@@ -63,11 +63,7 @@ impl Shader {
             .dev
             .newLibraryWithSource_options_error(&NSString::from_str(&t.msl), Some(&opts))
             .map_err(|e| format!("{} MSL compilation: {e}", t.version))?;
-        let key = KeyHasher::new("native-sm13-msl4-safe-precise")
-            .u32(sm::ABI_VERSION)
-            .bytes(bytes)
-            .bytes(t.msl.as_bytes())
-            .finish();
+        let key = t.stage_key(bytes);
         Ok(Self {
             translation: t,
             library,

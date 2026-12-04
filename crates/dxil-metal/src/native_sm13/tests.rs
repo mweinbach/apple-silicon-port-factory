@@ -151,6 +151,16 @@ fn dead_write_removal_tracks_masks_and_preserves_discard() {
     assert_eq!(t.bindings.floats, [0, 1, 2]);
     assert!(t.discards && t.msl.contains("discard_fragment()"));
     assert_eq!(t, translate_words(&w).unwrap());
+    assert_ne!(t.stage_key(&bytes(&w)), original.stage_key(&bytes(&w)));
+    let mut commented = w.to_vec();
+    commented.splice(1..1, [0x0001fffe, 42]);
+    let with_comment = translate_words(&commented).unwrap();
+    commented[2] = 43;
+    let other = translate_words(&commented).unwrap();
+    assert_eq!(with_comment.msl, other.msl);
+    let key = other.stage_key(&bytes(&commented));
+    commented[2] = 42;
+    assert_ne!(key, with_comment.stage_key(&bytes(&commented)));
     let mut bad = w;
     bad[3] = 0x80e40009; // even dead instructions are checked
     assert_eq!(translate_words(&bad).unwrap_err().word, 1);
