@@ -79,6 +79,10 @@ pub struct Translation {
 /// Translate a single original shader. An omitted stage or entry is derived
 /// from the container and its entry metadata. No external compiler is loaded.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_as(req, None)
+}
+
+fn translate_as(req: &CompileRequest<'_>, helper: Option<ShaderStage>) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
@@ -104,6 +108,7 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     let (stage, default_name) = match profile.kind {
         dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
         dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Geometry => (ShaderStage::Geometry, "port_geometry"),
         dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
         other => return Err(unsupported(format!("shader stage {other:?}"))),
     };
@@ -163,6 +168,12 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
+    }
+    if helper.is_some()
+        || stage == ShaderStage::Geometry
+        || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
+    {
+        return geometry::translate(req, &ir, stage, function_name, helper);
     }
     let info = match &ir.graphics {
         Some(graphics) => graphics.reflection(&ir, opts)?,

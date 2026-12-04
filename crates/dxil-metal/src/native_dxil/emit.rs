@@ -216,6 +216,12 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
             super::math::expression(opcode, &args)?
         }
+        Op::Dx {
+            opcode: op @ (4 | 5 | 97..=100 | 108),
+            ..
+        } if ir.geometry.is_some() => {
+            return super::geometry::instruction(s, ir, i, op);
+        }
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
         }

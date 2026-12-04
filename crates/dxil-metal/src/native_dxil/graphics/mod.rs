@@ -72,7 +72,7 @@ pub(super) struct Field {
 }
 
 impl Field {
-    fn member(&self) -> String {
+    pub(super) fn member(&self) -> String {
         format!("s{}_{}", self.id, self.row)
     }
 
@@ -116,6 +116,13 @@ impl Interface {
             return Err(unsupported(format!("graphics compile options {opts:?}")));
         }
         if self.vertex {
+            if !self
+                .outputs
+                .iter()
+                .any(|f| f.semantic == Semantic::Position)
+            {
+                return Err(unsupported("raster vertex entry needs SV_Position"));
+            }
             let inputs = self
                 .inputs
                 .iter()

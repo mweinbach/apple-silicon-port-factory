@@ -16,7 +16,11 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         reachable[b] = true;
     }
     order.extend((0..ir.blocks.len()).filter(|&b| !reachable[b]));
-    let visibility = ir.graphics.as_ref().map_or(0, |g| g.visibility());
+    let visibility = if ir.geometry.is_some() {
+        4
+    } else {
+        ir.graphics.as_ref().map_or(0, |g| g.visibility())
+    };
     let mut plan = Plan::new(&ir.resources, root, visibility)?;
     for inst in order.iter().flat_map(|&b| &ir.blocks[b].code) {
         instruction(ir, inst, &mut plan).map_err(|e| e.at(inst.loc))?;
@@ -174,7 +178,13 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        97..=100 | 108 if ir.geometry.is_some() => {
+            super::geometry::check(ir, i, op, signature)?;
+        }
         op if super::graphics::handles(op) && ir.graphics.is_some() => {
+            if ir.geometry.is_some() && !matches!(op, 4 | 5) {
+                return Err(unsupported("non-geometry graphics intrinsic"));
+            }
             super::graphics::check(ir, i, op, plan, signature)?;
         }
         57 => {
