@@ -352,7 +352,9 @@ The native tests cover both sampler cases, indexed arrays and the volume.
 Changing only the D3D plane of the last indexed SRV leaves its Metal entry
 unchanged. The checked queue must reject that submission. The view fixtures
 with UAV counters work as reference and linear controls. Native replay
-currently rejects counter UAVs.
+also checks the aligned view case with separately placed data and counter
+buffers. See [structured counter replay](../dxil-metal/src/native_dxil/memory/UAV.md#single-dispatch-replay)
+for the required view facts and a standalone capture and cache-only test.
 
 `words` performs a signed minimum and unsigned addition through two
 interior typed UAVs. Every lane owns its element. The test checks the
