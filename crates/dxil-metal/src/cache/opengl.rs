@@ -3,6 +3,24 @@ use super::*;
 use crate::spirv_metal::opengl as gl;
 
 impl ShaderPipeline {
+    /// Standalone native stages can infer a sole matching cache when no exact
+    /// profile was supplied. A sealed or explicit namespace can also name a
+    /// mixed build. In that case let the normal reader check its policy.
+    pub(crate) fn native_stage_reader(
+        config: CacheConfig,
+        policy: CompilerPolicy,
+    ) -> Result<Self, Error> {
+        if crate::precompiled::active().is_some()
+            || ["PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT"]
+                .iter()
+                .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+        {
+            Self::with_backend(config, BackendKind::CacheOnly)
+        } else {
+            Self::with_policy(config, BackendKind::CacheOnly, policy)
+        }
+    }
+
     /// GL always needs a native producer. Keep the default Direct3D policy and
     /// its converter discovery independent of opening a WGL context. Use a
     /// separate reader if a scoped replay starts after a compiler has warmed.
@@ -26,15 +44,7 @@ impl ShaderPipeline {
         slot.get_or_init(|| {
             let config = CacheConfig::from_env();
             let pipeline = if sealed {
-                if crate::precompiled::active().is_some()
-                    || ["PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT"]
-                        .iter()
-                        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-                {
-                    Self::with_backend(config, BackendKind::CacheOnly)?
-                } else {
-                    Self::with_policy(config, BackendKind::CacheOnly, gl_policy(policy))?
-                }
+                Self::native_stage_reader(config, gl_policy(policy))?
             } else {
                 let backend = BackendKind::from_env().unwrap_or(BackendKind::InProcess);
                 let p = Self::with_policy(config, backend, gl_policy(policy))?;

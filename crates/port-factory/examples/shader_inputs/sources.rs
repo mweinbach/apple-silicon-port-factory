@@ -48,6 +48,26 @@ pub const GLSL: &str = "#version 450
     layout(local_size_x=4) in;
     layout(set=0,binding=1) buffer Output { uint x; } result;
     void main() { if (gl_GlobalInvocationID.x == 0u) result.x = 7u; }";
+pub const GL_COMPUTE: &str = "#version 430 core
+    layout(local_size_x=4) in;
+    layout(std430, binding=5) buffer Output { uint words[]; } result;
+    layout(location=3) uniform uint addend;
+    shared uint scratch[4];
+    void main() {
+        uint i = gl_LocalInvocationID.x;
+        scratch[i] = addend + i * 3u;
+        barrier();
+        if (i < uint(result.words.length())) result.words[i] = scratch[3u-i];
+    }";
+pub const GL_VERTEX: &str = "#version 330 core
+    layout(location=2) in vec2 position;
+    out vec2 uv;
+    void main() { uv = position; gl_Position = vec4(position, -0.5, 1.0); }";
+pub const GL_FRAGMENT: &str = "#version 430 core
+    in vec2 uv;
+    layout(binding=2) uniform sampler2D image;
+    out vec4 rgba;
+    void main() { rgba = texture(image, uv); }";
 pub const MSL: &str = "#include <metal_stdlib>
     using namespace metal;
     kernel void increment(device uint *x [[buffer(0)]]) { ++x[0]; }

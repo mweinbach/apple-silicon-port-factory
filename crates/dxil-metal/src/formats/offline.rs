@@ -19,18 +19,33 @@ use std::path::Path;
 
 #[path = "direct.rs"]
 mod direct;
+#[path = "opengl.rs"]
+mod opengl;
 #[path = "sm13.rs"]
 mod sm13;
+#[path = "stage.rs"]
+mod stage;
 pub use direct::{DirectDetails, RootSelection};
 
+/// The two GLSL frontends use different coordinate and resource conventions.
+/// Never retry one dialect through the other.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GlslProfile {
+    #[default]
+    Vulkan,
+    OpenGl,
+}
+
 /// `shader.entry_point` and `shader.stage` select a single entry across formats.
-/// Naga accepts the full options. SM1–3 also accepts `shader.optimize`.
+/// Ordinary Naga inputs accept the full options. SM1–3 and OpenGL also accept
+/// `shader.optimize` and use the stage cache shared with the runtime.
 /// For Direct3D containers, pass a pipeline or select one with the normal
 /// environment settings. Native pipelines use the target in PORT_SHADER_TARGET.
 #[derive(Debug, Clone, Default)]
 pub struct OfflineOptions<'a> {
     pub shader: ShaderOptions,
     pub root: RootSelection<'a>,
+    pub glsl: GlslProfile,
     /// Stop at actual generated MSL, without opening a compiler, helper or GPU library.
     pub msl_only: bool,
     /// None retains legacy macOS tool defaults for MSL and Naga unless
@@ -94,6 +109,9 @@ pub struct OfflineShader {
     pub product: ShaderProduct,
     /// Absent for MSC, cache-only reads and precompiled inputs.
     pub msl_source: Option<String>,
+    /// Additional source facts recovered by the importer. Use
+    /// [Self::native_bindings] to include stored cache contracts.
+    pub translated_bindings: Option<native::NativeBindings>,
     pub direct: Option<DirectDetails>,
     /// Identity returned by the Apple tools when invoked directly.
     /// For Direct3D pipelines use the exact namespace in `direct`.
@@ -124,9 +142,8 @@ impl OfflineShader {
     }
 
     pub fn native_bindings(&self) -> Option<&native::NativeBindings> {
-        self.direct
+        self.translated_bindings
             .as_ref()
-            .and_then(|d| d.bindings.as_ref())
             .or_else(|| self.compiled()?.native_bindings.as_ref())
     }
 
@@ -149,7 +166,8 @@ fn invalid(s: impl Into<String>) -> Error {
 
 /// Whether an offline request must avoid translation, tool discovery and compilation.
 pub fn cache_only(pipeline: Option<&ShaderPipeline>) -> bool {
-    cache::build_disabled() || pipeline.is_some_and(|p| p.backend() == BackendKind::CacheOnly)
+    cache::source_compilation_disabled()
+        || pipeline.is_some_and(|p| p.backend() == BackendKind::CacheOnly)
 }
 
 fn pipeline_action(pipe: &ShaderPipeline, shared: bool, read_only: bool) -> OfflineAction {
@@ -219,7 +237,16 @@ fn check_options(format: Format, opts: &OfflineOptions<'_>) -> Result<(), Error>
         || s.bounds != defaults.bounds
         || s.limits != defaults.limits
         || s.capabilities != defaults.capabilities;
-    if matches!(
+    if opts.glsl == GlslProfile::OpenGl {
+        if format != Format::GlslSource {
+            return Err(invalid("the OpenGL profile requires GLSL source"));
+        }
+        if custom || opts.legacy_naga {
+            return Err(invalid(
+                "OpenGL uses its own bindings and coordinates. Only stage, entry and optimization are selectable",
+            ));
+        }
+    } else if matches!(
         format,
         Format::VulkanSpirvBinary | Format::WgslSource | Format::GlslSource
     ) {
@@ -283,22 +310,23 @@ pub fn process_shader(
             action,
             product: ShaderProduct::Library(lib),
             msl_source: None,
+            translated_bindings: None,
             direct: None,
             toolchain: None,
             requested_target: None,
         });
     }
 
-    let direct = matches!(
-        format,
-        Format::DxbcDxilSm6
-            | Format::DxbcFxcSm4_5
-            | Format::DxilRawBitcode
-            | Format::D3dTokensSm1_3
-    );
-    let read_only = cache_only(pipeline)
-        || (format == Format::D3dTokensSm1_3 && ShaderPipeline::sm13_requires_cache());
-    if read_only && (!direct || opts.msl_only) {
+    let supports_lookup = opts.glsl == GlslProfile::OpenGl
+        || matches!(
+            format,
+            Format::DxbcDxilSm6
+                | Format::DxbcFxcSm4_5
+                | Format::DxilRawBitcode
+                | Format::D3dTokensSm1_3
+        );
+    let read_only = cache_only(pipeline);
+    if read_only && (!supports_lookup || opts.msl_only) {
         return Err(Error::Load("cache-only mode forbids offline translation and compilation. Supply an existing .aw2s or .metallib".into()));
     }
     let target = match opts.target {
@@ -315,6 +343,10 @@ pub fn process_shader(
             direct::process(format, bytes, opts, pipeline, target)?
         }
         Format::D3dTokensSm1_3 => sm13::process(bytes, opts, pipeline, target, read_only)?,
+        Format::GlslSource if opts.glsl == GlslProfile::OpenGl => {
+            let stage = glsl_input_stage(path, &opts.shader)?;
+            opengl::process(text(bytes)?, stage, opts, pipeline, target, read_only)?
+        }
         Format::VulkanSpirvBinary | Format::WgslSource | Format::GlslSource => {
             naga_shader(format, path, bytes, opts, pipeline, target)?
         }
@@ -342,6 +374,7 @@ pub fn process_shader(
                     key,
                 )),
                 msl_source: Some(source.to_owned()),
+                translated_bindings: None,
                 direct: None,
                 toolchain: Some(tools.identity().to_owned()),
                 requested_target: target,
@@ -421,6 +454,12 @@ fn metal_entry(bytes: &[u8], opts: &ShaderOptions) -> Result<ShaderReflection, E
     })
 }
 
+fn glsl_input_stage(path: Option<&Path>, options: &ShaderOptions) -> Result<ShaderStage, Error> {
+    options.stage.or_else(|| glsl_stage(path)).ok_or_else(|| {
+        invalid("GLSL requires --stage vertex, fragment or compute (or .vert, .frag, .comp)")
+    })
+}
+
 fn naga_shader(
     format: Format,
     path: Option<&Path>,
@@ -433,17 +472,10 @@ fn naga_shader(
     let source = match format {
         Format::VulkanSpirvBinary => ShaderSource::Spirv(bytes),
         Format::WgslSource => ShaderSource::Wgsl(text(bytes)?),
-        Format::GlslSource => {
-            let stage = options.stage.or_else(|| glsl_stage(path)).ok_or_else(|| {
-                invalid(
-                    "GLSL requires --stage vertex, fragment or compute (or .vert, .frag, .comp)",
-                )
-            })?;
-            ShaderSource::Glsl {
-                source: text(bytes)?,
-                stage,
-            }
-        }
+        Format::GlslSource => ShaderSource::Glsl {
+            source: text(bytes)?,
+            stage: glsl_input_stage(path, options)?,
+        },
         _ => unreachable!(),
     };
     let tools = (!opts.msl_only).then(|| tools(target)).transpose()?;
@@ -481,6 +513,7 @@ fn naga_shader(
         action,
         product,
         msl_source: Some(tr.msl_source.clone()),
+        translated_bindings: None,
         direct: None,
         toolchain: tools.map(|t| t.identity().to_owned()),
         requested_target: target,
