@@ -369,12 +369,16 @@ impl ShaderCache {
             .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
             .unwrap_or(raw_ns);
         let fallback_dir = find_bundled_cache_dir(&resolved_ns, config.disk_dir.as_deref());
+        Self::with_dirs(config, resolved_ns, fallback_dir)
+    }
+
+    fn with_dirs(config: CacheConfig, namespace: String, fallback_dir: Option<PathBuf>) -> Self {
         let fallback_namespace = fallback_dir
             .as_ref()
             .and_then(|d| d.file_name().and_then(|n| n.to_str()).map(String::from));
         Self {
             config,
-            namespace: resolved_ns,
+            namespace,
             fallback_dir,
             fallback_namespace,
             fallback_keys: RwLock::default(),
@@ -835,6 +839,22 @@ pub struct ShaderPipeline {
 }
 
 impl ShaderPipeline {
+    /// Open the in-process native compiler for PORT_SHADER_TARGET and an
+    /// isolated output root. Do not consult user or app caches, discover a
+    /// helper, or record new requests while replaying a portable capture.
+    /// Exporters should read back every required entry before publication,
+    /// since normal cache writes are best effort.
+    pub fn for_native_export(root: &Path) -> Result<Self, Error> {
+        if Self::sm13_requires_cache() {
+            return Err(Error::Load("native export requires an enabled build host".into()));
+        }
+        let policy = CompilerPolicy::Native;
+        let compiler = DirectCompiler::open(policy)?;
+        let config = CacheConfig { disk_dir: Some(root.to_owned()), memory_limit_bytes: 0 };
+        let cache = ShaderCache::with_dirs(config, compiler.fingerprint().to_owned(), None);
+        Ok(Self::from_parts(cache, policy, Backend::InProcess(Box::new(compiler))))
+    }
+
     /// Opens the cache with the backend chosen by [`BackendKind::from_env`] (or `auto`).
     pub fn new(config: CacheConfig) -> Result<Self, Error> {
         match BackendKind::from_env() {
