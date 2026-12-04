@@ -18,7 +18,7 @@ use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
 mod groups;
-pub use groups::{LinkedStages, MeshStages, StageVariants};
+pub use groups::{graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 
@@ -1073,7 +1073,7 @@ impl ShaderPipeline {
         let mut key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, &self.fingerprint);
         if let Some(group) = group {
             debug_assert_eq!(self.policy, CompilerPolicy::PreferNative);
-            key = KeyHasher::new("port-factory/recipe-stage/v1").u128(group).u128(key).finish();
+            key = group_stage_key(group, key);
         }
         let fb_ns = self
             .cache

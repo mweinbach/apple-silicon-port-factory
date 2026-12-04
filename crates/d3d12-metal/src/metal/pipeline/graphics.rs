@@ -1027,7 +1027,10 @@ impl GraphicsPipeline {
     ) -> Result<u128, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let prepared = tessellation::Prepared::new(rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, true)?;
+        let recipe = crate::metal::pso_manifest::tessellation_recipe_key(
+            rs, d, hs_dxil, ds_dxil, gs_dxil, immut_opt, pso_opt_v2,
+        );
+        let prepared = tessellation::Prepared::new(rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, recipe, true)?;
         Ok(prepared.key(blend, d, immut_opt, pso_opt_v2))
     }
 
@@ -1051,7 +1054,10 @@ impl GraphicsPipeline {
                 blend.unsupported_logic_ops.as_slice()
             );
         }
-        let prepared = tessellation::Prepared::new(&rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, false)?;
+        let recipe = crate::metal::pso_manifest::tessellation_recipe_key(
+            &rs, d, hs_dxil, ds_dxil, gs_dxil, immut_opt, pso_opt_v2,
+        );
+        let prepared = tessellation::Prepared::new(&rs, d, hs_dxil, ds_dxil, gs_dxil, &blend, recipe, false)?;
         let pso_key = prepared.key(blend, d, immut_opt, pso_opt_v2);
         let desc = MTL4MeshRenderPipelineDescriptor::new();
         prepared.configure(&desc)?;
@@ -1092,17 +1098,7 @@ impl GraphicsPipeline {
             .map_err(|e| format!("tessellation render pipeline: {e}"))?;
         let uid = super::next_pso_uid();
         let portable_recipe_key =
-            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then(|| {
-                crate::metal::pso_manifest::tessellation_recipe_key(
-                    &rs,
-                    d,
-                    hs_dxil,
-                    ds_dxil,
-                    gs_dxil,
-                    immut_opt,
-                    pso_opt_v2,
-                )
-            });
+            (passtiming::enabled() || lifecycle::enabled() || cfg!(test)).then_some(recipe);
         let shader_key = vs.key as u64
             ^ (hs.key as u64).rotate_left(2)
             ^ (ds.key as u64).rotate_left(3)
