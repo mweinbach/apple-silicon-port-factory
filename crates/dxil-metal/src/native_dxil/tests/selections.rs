@@ -8,6 +8,7 @@ pub(super) const TABLES: [&[u8]; 2] = [
     include_bytes!("../fixtures/tables66.dxil"),
 ];
 pub(super) const DIRECT: &[u8] = include_bytes!("../fixtures/direct66.dxil");
+pub(super) const TICKETS: &[u8] = include_bytes!("../fixtures/tickets66.dxil");
 pub(super) const ALIAS: &[u8] = include_bytes!("../fixtures/alias66.dxil");
 pub(super) const EDGE: &[u8] = include_bytes!("../fixtures/edge66.dxil");
 const PIXEL: &[u8] = include_bytes!("../fixtures/direct_pixel66.dxil");
@@ -126,6 +127,25 @@ fn both_handle_encodings_rebase_registers_and_keep_effects_separate() {
             assert_eq!(access, translate(&req).unwrap().access);
         }
     }
+}
+
+#[test]
+fn interlocked_heap_slots_require_read_write_without_a_separate_load() {
+    let t = translated(TICKETS, &direct_root()).unwrap();
+    let r = t.access.iter().find(|r| r.atomic).unwrap();
+    assert!(r.read && r.write && !r.texel_load && r.nonuniform);
+    assert_eq!(r.descriptor_range(6).unwrap(), 2..6);
+    assert!(r.descriptor_range(5).is_err());
+    assert!(r.needs_texture_read_write(&t.access));
+    assert!(t.msl.contains("texture2d<uint, access::read_write>"));
+    assert!(t.msl.contains("atomic_fetch_add"));
+
+    // An ordinary writer in the same stage cannot assume disjoint slots.
+    let mut writer = r.clone();
+    writer.read = false;
+    writer.atomic = false;
+    assert!(!writer.needs_texture_read_write(std::slice::from_ref(&writer)));
+    assert!(writer.needs_texture_read_write(&[writer.clone(), r.clone()]));
 }
 
 #[test]
@@ -390,6 +410,7 @@ fn compile_descriptor_libraries() {
             (TABLES[0], tables_root(9)),
             (TABLES[1], tables_root(u32::MAX)),
             (DIRECT, direct_root()),
+            (TICKETS, direct_root()),
             (PIXEL, direct_root()),
             (ALIAS, alias_root(u32::MAX)),
             (EDGE, edge_root(2)),

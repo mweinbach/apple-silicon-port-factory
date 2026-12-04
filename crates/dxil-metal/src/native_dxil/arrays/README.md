@@ -63,8 +63,12 @@ declaration, and root reflection alone cannot enumerate accesses.
   selections and actual resource aliases. Retain residency and barriers.
   For ordinary UAV textures and hardware typed buffer views, `needs_texture_read_write(&stage_access)`
   indicates where Metal requires read/write support. The emitter fences
-  stores that another UAV handle may read. Cross-class or incompatible
-  view aliases need an independent proof before admission.
+  ordinary stores that another UAV handle may read. Interlocked R32 textures
+  require read/write mode even without a separate load. For every non-null
+  atomic texture candidate, use `check_atomic_texture` with actual creation
+  usage. Exclude overlapping atomic and ordinary texture accesses through
+  distinct selections unless independently proven safe. The same applies
+  to cross-class or incompatible views.
 
 Array selection inherits the supported operations for the selected kind.
 The importer declines split declarations, arrays of inline arguments or
