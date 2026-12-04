@@ -87,7 +87,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
 /// Apply the same dispatch admission in linked preflight and single-stage
 /// builds, before mixed policy picks a producer. Direct translation exposes
 /// the contract to callers that validate every possible live texture view.
-pub(crate) fn translate_for_dispatch(req: &CompileRequest<'_>) -> Result<NativeTranslation, Error> {
+pub fn translate_for_dispatch(req: &CompileRequest<'_>) -> Result<NativeTranslation, Error> {
     let t = translate_native(req)?;
     if matches!(&t.bindings, NativeBindings::Dxil(views)
         if views.iter().any(|r| r.atomic && r.kind.texture_component().is_some()))

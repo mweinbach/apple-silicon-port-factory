@@ -63,8 +63,12 @@ declaration, and root reflection alone cannot enumerate accesses.
   selections and actual resource aliases. Retain residency and barriers.
   For ordinary UAV textures and hardware typed buffer views, `needs_texture_read_write(&stage_access)`
   indicates where Metal requires read/write support. The emitter fences
-  stores that another UAV handle may read. Cross-class or incompatible
-  view aliases need an independent proof before admission.
+  ordinary stores that another UAV handle may read. Interlocked R32 textures
+  require read/write mode even without a separate load. For every non-null
+  atomic texture candidate, use `check_atomic_texture` with actual creation
+  usage. Exclude overlapping atomic and ordinary texture accesses through
+  distinct selections unless independently proven safe. The same applies
+  to cross-class or incompatible views.
 
 Array selection inherits the supported operations for the selected kind.
 The importer declines split declarations, arrays of inline arguments or
@@ -81,6 +85,8 @@ and serial tests. The fixture HLSL headers give the DXC commands. The GPU
 comparison also needs the compatibility converter. It compares full buffers
 and textures against CPU values, including untouched guards. The native runs
 add null and short views and both runs change volatile slots after encoding.
+The cache-only dispatch loads the persisted metallib and its descriptor records
+from a new pipeline and checks the same CPU results with zero player compiles.
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
@@ -90,7 +96,8 @@ cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   native_dxil::arrays native_dxil::tests::selections wire::bindings --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   compile_descriptor_libraries descriptor_requirements_survive_cache_only \
-  dispatch_descriptor_selections dispatch_descriptor_edge compare_descriptor_selections --ignored --test-threads=1
+  dispatch_descriptor_selections dispatch_descriptor_edge dispatch_descriptor_cache_only \
+  compare_descriptor_selections --ignored --test-threads=1
 ```
 
 For a read-only portable recipe collection, set `PORT_NATIVE_DXIL_MANIFEST`

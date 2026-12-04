@@ -316,6 +316,8 @@ impl ComputePipeline {
         variant_key.variant.tbuf_read_mask = eff_r;
         variant_key.variant.tbuf_write_mask = eff_w;
         variant_key.variant.tbuf_spec_gen = next_gen;
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::record_variant(&variant_key);
         let new_cid = intern_pipeline_contributor(&variant_key);
         self.contrib_id.store(new_cid, Ordering::Release);
         lifecycle::finish_build(
@@ -535,6 +537,8 @@ impl ComputePipeline {
                 sched_salt,
             },
         };
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::record_pipeline(&contrib_key, &rs, dxil, sched);
         let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,

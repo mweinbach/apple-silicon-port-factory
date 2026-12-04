@@ -21,6 +21,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 
+#[path = "gpu_rayquery/recorded.rs"]
+mod recorded;
 #[path = "gpu_rayquery/render.rs"]
 mod render;
 #[path = "gpu_rayquery/state.rs"]
@@ -66,7 +68,7 @@ fn ready() -> bool {
     true
 }
 
-fn pipeline(bytes: &[u8], label: &str) -> ComputePipeline {
+fn pipeline(bytes: &[u8], label: &str, scene_count: usize) -> ComputePipeline {
     let compiler = ShaderPipeline::global().expect("shader pipeline");
     let rs = compiler.root_signature(bytes).expect("embedded root signature");
     let p = ComputePipeline::new(rs, &signed(bytes), label).expect("compute pipeline");
@@ -76,7 +78,7 @@ fn pipeline(bytes: &[u8], label: &str) -> ComputePipeline {
             panic!("missing native binding plan for {label}");
         };
         let mut scenes = access.iter().filter(|r| r.kind == dxil_metal::native_dxil::ResourceKind::AccelerationStructure);
-        assert_eq!(scenes.clone().count(), 2);
+        assert_eq!(scenes.clone().count(), scene_count);
         assert!(scenes.all(|r| r.read && !r.write && !r.atomic && !r.sampled && !r.texel_load));
     }
     eprintln!("{label} on {} via {}", d3d12_metal::metal::device().unwrap().dev.name(), p.shader.producer.as_str());
@@ -343,7 +345,7 @@ fn rayquery_direct_tlas() {
     if !ready() {
         return;
     }
-    let p = pipeline(CS, "gpu_rayquery");
+    let p = pipeline(CS, "gpu_rayquery", 2);
     assert_eq!(p.threadgroup, [8, 1, 1]);
     let gpu = Gpu::new();
     let scene = build_scene_direct(&gpu);
@@ -365,7 +367,7 @@ fn rayquery_via_rt_accel() {
     use d3d12_metal::rt::accel::{encode_build, encode_copy, encode_postbuild, entry_info, evict_range, prebuild_info, result_size, stats, BuildArgs, Ctx};
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc};
 
-    let p = pipeline(CS, "gpu_rayquery_accel");
+    let p = pipeline(CS, "gpu_rayquery_accel", 2);
     let gpu = Gpu::new();
     let dev_res = &d3d12_metal::metal::device().unwrap().residency;
     gpu.queue.addResidencySet(dev_res);
@@ -572,7 +574,7 @@ fn rayquery_via_command_list() {
     use d3d12_metal::rt::accel::{entry_info, prebuild_info, result_size, BuildArgs};
     use d3d12_metal::rt::d3d::{build_flags, copy_mode, postbuild, BuildInputs, Geometry, Inputs, InstanceDesc, PostbuildInfoDesc, TrianglesDesc, TYPE_BOTTOM_LEVEL};
 
-    let p = Arc::new(pipeline(CS, "gpu_rayquery_cmdlist"));
+    let p = Arc::new(pipeline(CS, "gpu_rayquery_cmdlist", 2));
     let rs = Arc::clone(&p.rs);
 
     let q = Queue::new(ListType::Direct, "rt test queue").expect("queue");
@@ -635,7 +637,7 @@ fn rayquery_via_command_list() {
     list.barrier();
 
     list.set_descriptor_heaps(heap.gpu_base, 0);
-    list.set_compute_pipeline(p);
+    list.set_compute_pipeline(p.clone());
     list.compute_root.set_root_signature(rs).unwrap();
     list.compute_root.set_table(0, heap.gpu_base).unwrap();
     list.compute_root.set_descriptor(1, clone_res.gpu_va).unwrap();
@@ -645,7 +647,7 @@ fn rayquery_via_command_list() {
     list.dispatch(1, 1, 1).unwrap();
     list.close().unwrap();
 
-    q.submit(&[&list.cb]);
+    q.try_submit(&[&list.cb]).expect("submit inline query");
     q.wait_idle();
     alloc.reset();
 
@@ -653,6 +655,9 @@ fn rayquery_via_command_list() {
     assert_eq!(pb_val, result_size(2));
     let out = unsafe { std::slice::from_raw_parts(out_res.cpu_ptr().unwrap() as *const [u32; 4], 16) };
     check(out, 0xFF, false, "CommandList AS build + clone + SRV dispatch");
+    if p.shader.producer == ShaderProducer::NativeDxil {
+        state::reject_blas(&q, &p, blas_res.gpu_va, clone_res.gpu_va, rays_res.gpu_va);
+    }
 
     // Dropping the buffer resources evicts their registry entries automatically.
     let clone_va = clone_res.gpu_va;

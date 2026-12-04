@@ -35,6 +35,8 @@ FIXTURES=(
     "../d3d12-metal/tests/fixtures/rayquery_state.hlsl ../d3d12-metal/tests/fixtures/rayquery_state.cs.dxil cs_6_6 main -Qstrip_debug -Qstrip_reflect"
     "../d3d12-metal/tests/fixtures/rayquery_render.hlsl ../d3d12-metal/tests/fixtures/rayquery_render.vs.dxil vs_6_5 vs -Qstrip_debug -Qstrip_reflect"
     "../d3d12-metal/tests/fixtures/rayquery_render.hlsl ../d3d12-metal/tests/fixtures/rayquery_render.ps.dxil ps_6_5 ps -Qstrip_debug -Qstrip_reflect"
+    "../d3d12-metal/tests/fixtures/rayquery_indexed.hlsl ../d3d12-metal/tests/fixtures/rayquery_table.cs.dxil cs_6_6 table_main -Qstrip_debug -Qstrip_reflect"
+    "../d3d12-metal/tests/fixtures/rayquery_indexed.hlsl ../d3d12-metal/tests/fixtures/rayquery_heap.cs.dxil cs_6_6 heap_main -Qstrip_debug -Qstrip_reflect"
     # d3d12-metal tessellation GPU test (tests/gpu_tessellation.rs), SM 6.6 with PSV0 v2.
     "../d3d12-metal/tests/fixtures/tessellation.hlsl ../d3d12-metal/tests/fixtures/tess_tri.vs.dxil vs_6_6 VS_Tri -validator-version 1.6"
     "../d3d12-metal/tests/fixtures/tessellation.hlsl ../d3d12-metal/tests/fixtures/tess_tri.hs.dxil hs_6_6 HS_Tri -validator-version 1.6"

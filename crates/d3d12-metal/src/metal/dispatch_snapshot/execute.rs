@@ -1,0 +1,484 @@
+//! Isolated single-dispatch Metal 4 execution. There is intentionally no PSO
+//! cache lookup by original shader key or entry name. A candidate with the same
+//! entry name must actually execute its own supplied library.
+
+use super::transfer::{barrier, Footprint, Shared};
+use super::*;
+use crate::metal::{
+    binding,
+    cmdlist::{CommandAllocator, CommandList},
+    descriptor::{heap_kind, DescriptorHeap},
+    device, pipeline,
+    queue::{ListType, Queue},
+    resource::Resource,
+    views,
+};
+use crate::types::{heap_type, HeapProperties};
+use dxil_metal::runtime::{
+    DescriptorTableEntry, ARGUMENT_BUFFER_BIND_POINT, DESCRIPTOR_HEAP_BIND_POINT, SAMPLER_HEAP_BIND_POINT,
+};
+use dxil_metal::{
+    native::NativeBindings,
+    native_dxil::{ComputeWaveRequirement, ResourceAccess},
+    ShaderProducer,
+};
+use dxil_metal::{DescriptorRangeType as Class, ResourceLocation, ResourceType, RootSignature};
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
+use objc2_metal::*;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+mod native;
+pub(crate) use native::registering_native_replay;
+
+/// The candidate must use exactly the captured dispatch shape and logical
+/// registers. Linear offsets are bytes at buffer(2), keyed by class/space/slot.
+#[derive(Clone, Copy, Debug)]
+pub enum Layout<'a> {
+    Compatible,
+    Linear(&'a [ResourceLocation]),
+}
+
+fn size([x, y, z]: [u32; 3]) -> MTLSize {
+    MTLSize { width: x as usize, height: y as usize, depth: z as usize }
+}
+
+fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComputePipeline>, String> {
+    let d = device().ok_or("no Metal 4 device")?;
+    let data = dispatch2::DispatchData::from_bytes(&k.metallib);
+    let lib = d.dev.newLibraryWithData_error(&data).map_err(|e| format!("loading replay metallib: {e}"))?;
+    // The Metal validation layer can abort the process on an invalid pipeline
+    // descriptor. Check the candidate against its own library first.
+    let function = lib
+        .newFunctionWithName(&NSString::from_str(&k.entry))
+        .ok_or_else(|| format!("missing Metal entry {}", k.entry))?;
+    if function.functionType() != MTLFunctionType::Kernel {
+        return Err(format!("{} is not a compute kernel", k.entry));
+    }
+    let mut constants: HashMap<_, _> = k.constants.iter().map(|c| (c.name.as_str(), c.ty)).collect();
+    for declared in function.functionConstantsDictionary().allValues().iter() {
+        let name = declared.name().to_string();
+        match constants.remove(name.as_str()) {
+            Some(ty) if ty as usize == declared.r#type().0 => {}
+            None if !declared.required() && (k.needs_constants || !k.constants.is_empty()) => {}
+            _ => return Err(format!("missing or mistyped function constant {name} for {}", k.entry)),
+        }
+    }
+    if let Some(name) = constants.keys().next() {
+        return Err(format!("unknown function constant {name} for {}", k.entry));
+    }
+    let f =
+        pipeline::specialize_constants(&lib, &k.entry, k.needs_constants, &k.constants, &[], k.tbuf_masks);
+    let desc = MTL4ComputePipelineDescriptor::new();
+    desc.setComputeFunctionDescriptor(Some(&f));
+    let total = k.threads.iter().product::<u32>() as usize;
+    if s.identity.pin_tg {
+        desc.setMaxTotalThreadsPerThreadgroup(total);
+        desc.setRequiredThreadsPerThreadgroup(size(k.threads));
+        desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
+    }
+    if s.identity.immutable {
+        pipeline::apply_immutable_pipeline_options(&desc);
+        desc.setSupportBinaryLinking(false);
+        desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+    }
+    pipeline::apply_compute_scheduling_options(&desc, &s.identity.scheduling);
+    let compiler = d
+        .dev
+        .newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new())
+        .map_err(|e| format!("creating replay Metal 4 compiler: {e}"))?;
+    let pso = compiler
+        .newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&desc, None)
+        .map_err(|e| format!("building replay pipeline for {}: {e}", k.entry))?;
+    if total > pso.maxTotalThreadsPerThreadgroup() {
+        return Err("candidate cannot run captured threadgroup size".into());
+    }
+    Ok(pso)
+}
+
+struct Image {
+    resource: Resource,
+    footprint: Footprint,
+    upload: Shared,
+    readback: Shared,
+}
+
+impl Image {
+    fn restore(image: &ResourceImage) -> Result<Self, String> {
+        let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
+        let resource =
+            Resource::new_committed(&image.desc, &hp, MTLTextureUsage::PixelFormatView, "dispatch replay")
+                .map_err(|e| format!("restoring resource: {e:?}"))?;
+        let footprint = Footprint::new(&image.desc)?;
+        let upload = footprint.upload(&image.before)?;
+        let readback = Shared::new(footprint.staging_size)?;
+        Ok(Self { resource, footprint, upload, readback })
+    }
+}
+
+fn entry(d: &Descriptor, images: &[Image]) -> Result<[u8; ENTRY], String> {
+    let get = |id: u32| &images[id as usize].resource;
+    let e = match d {
+        Descriptor::Sampler(words) => {
+            // SamplerDesc is repr(C), exactly thirteen 32-bit integer/float
+            // words, the same bit-preserving key used in views::sampler_state.
+            let desc = unsafe { std::mem::transmute::<[u32; 13], views::SamplerDesc>(*words) };
+            return views::sampler_entry(&desc);
+        }
+        Descriptor::Texture { resource, view: v, metadata, .. } => {
+            let id = get(*resource)
+                .texture_view_id_swizzled(
+                    MTLPixelFormat(v.format),
+                    MTLTextureType(v.ty),
+                    v.mips,
+                    v.slices,
+                    v.swizzle,
+                )
+                .ok_or_else(|| format!("cannot recreate texture view {v:?}"))?;
+            DescriptorTableEntry { gpu_va: 0, texture_view_id: id, metadata: *metadata }
+        }
+        Descriptor::Buffer { resource, offset, metadata, texture, .. } => {
+            let id = if let Some(t) = texture {
+                let v = t.view;
+                let d = device().ok_or("no Metal device")?;
+                let fmt = MTLPixelFormat(v.format);
+                if !crate::metal::resource::is_texture_buffer_format_supported(d, fmt, v.writable) {
+                    return Err(format!("unsupported texture-buffer format on replay device: {v:?}"));
+                }
+                let alignment = d.dev.minimumTextureBufferAlignmentForPixelFormat(fmt).max(1) as u64;
+                if !v.offset.is_multiple_of(alignment) {
+                    return Err(format!(
+                        "buffer view needs {alignment}-byte alignment on replay device: {v:?}"
+                    ));
+                }
+                get(t.resource)
+                    .buffer_texture_view_id_swizzled(
+                        MTLPixelFormat(v.format),
+                        v.offset,
+                        v.elements,
+                        v.writable,
+                        v.swizzle,
+                    )
+                    .ok_or_else(|| format!("cannot recreate buffer view {v:?}"))?
+            } else {
+                0
+            };
+            DescriptorTableEntry {
+                gpu_va: get(*resource).gpu_va + offset,
+                texture_view_id: id,
+                metadata: *metadata,
+            }
+        }
+    };
+    Ok(e.to_bytes())
+}
+
+struct Arguments {
+    heaps: [DescriptorHeap; 2],
+    root: Shared,
+    state: binding::RootState,
+    // Inline constants become resident CBVs under the linear ABI.
+    _constants: Vec<Shared>,
+}
+
+fn heaps(count: [u32; 2]) -> Result<[DescriptorHeap; 2], String> {
+    Ok([
+        DescriptorHeap::new(heap_kind::CBV_SRV_UAV, count[0].max(1), true, "replay resources")?,
+        DescriptorHeap::new(heap_kind::SAMPLER, count[1].max(1), true, "replay samplers")?,
+    ])
+}
+
+fn compatible(
+    s: &Snapshot,
+    images: &[Image],
+    slots: &[Slot],
+    rs: &Arc<RootSignature>,
+    shader: Option<&CompiledShader>,
+) -> Result<Arguments, String> {
+    let mut count = [0; 2];
+    for (slot, b) in slots.iter().zip(&s.bindings) {
+        if let Binding::Table { index, .. } = b {
+            let n = &mut count[(slot.class == Class::Sampler) as usize];
+            *n = (*n).max(index + 1);
+        }
+    }
+    let heaps = heaps(count)?;
+    let mut state = binding::RootState::default();
+    if let Some(shader) = shader {
+        let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
+            return Err("missing native replay bindings".into());
+        };
+        native::samplers(s, rs, slots, access)?;
+    }
+    state.set_root_signature(rs.clone())?;
+    for (i, p) in rs.layout().parameters.iter().enumerate() {
+        if matches!(p.kind, dxil_metal::RootParameterLayoutKind::Constants { .. }) {
+            let values = s.root[p.offset as usize..(p.offset + p.size) as usize]
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            state.set_constants(i as u32, 0, &values)?;
+        }
+    }
+    for (&slot, b) in slots.iter().zip(&s.bindings) {
+        match (slot.source, b) {
+            (Source::Root(i), Binding::Root { resource, offset }) => {
+                state.set_descriptor(i as u32, images[*resource as usize].resource.gpu_va + offset)?;
+            }
+            (Source::Table { parameter, offset }, Binding::Table { index, descriptor }) => {
+                let heap = &heaps[(slot.class == Class::Sampler) as usize];
+                let bytes = entry(descriptor, images)?;
+                if shader.is_some() {
+                    native::recreate(slot, descriptor, images, bytes)
+                        .map_err(|e| format!("{slot:?}: {e}"))?;
+                }
+                let start = *index as usize * ENTRY;
+                // Newly allocated private heap sized from exactly these indices.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        (heap.cpu_base as *mut u8).add(start),
+                        ENTRY,
+                    )
+                };
+                state
+                    .set_table(parameter as u32, heap.gpu_base + u64::from(index - offset) * ENTRY as u64)?;
+            }
+            (Source::Constants(_) | Source::StaticSampler(_), Binding::Embedded) => {}
+            _ => return Err("inconsistent relocation".into()),
+        }
+    }
+    // The exact root image seen by record_native_bindings is uploaded.
+    let root = Shared::upload(state.argument_image().ok_or("missing relocated root image")?)?;
+    Ok(Arguments { heaps, root, state, _constants: vec![] })
+}
+
+fn linear_offsets(slots: &[Slot], locations: &[ResourceLocation]) -> Result<Vec<usize>, String> {
+    let mut offsets = HashMap::new();
+    let mut occupied = HashSet::new();
+    for r in locations {
+        let class = match r.resource_type {
+            ResourceType::Srv => Class::Srv,
+            ResourceType::Uav => Class::Uav,
+            ResourceType::Cbv => Class::Cbv,
+            ResourceType::Sampler => Class::Sampler,
+            _ => return Err(format!("unsupported linear resource {r:?}")),
+        };
+        let off = r.top_level_offset as usize;
+        // MSC can reflect an entire descriptor array in one location. Expand
+        // that exact extent and also accept individually reflected elements.
+        let bytes = r.size_bytes as usize;
+        if !off.is_multiple_of(ENTRY)
+            || !(ENTRY..=MAX_SLOTS * ENTRY).contains(&bytes)
+            || !bytes.is_multiple_of(ENTRY)
+        {
+            return Err(format!("invalid linear extent {r:?}"));
+        }
+        for n in 0..bytes / ENTRY {
+            let reg = r.slot.checked_add(n as u32).ok_or("linear register overflow")?;
+            let pos = off + n * ENTRY;
+            if pos / ENTRY >= MAX_SLOTS
+                || !occupied.insert(pos)
+                || offsets.insert((class, r.space, reg), pos).is_some()
+            {
+                return Err(format!("oversized or duplicate linear mapping {r:?}"));
+            }
+        }
+    }
+    let result = slots
+        .iter()
+        .map(|s| {
+            offsets
+                .remove(&(s.class, s.space, s.register))
+                .ok_or_else(|| format!("missing linear mapping for {s:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !offsets.is_empty() {
+        return Err("linear mapping requires uncaptured resources".into());
+    }
+    for (i, s) in slots.iter().enumerate() {
+        if s.register != s.first_register && result[i] != result[i - 1] + ENTRY {
+            return Err(format!("noncontiguous linear mapping for PSV array {s:?}"));
+        }
+    }
+    Ok(result)
+}
+
+fn linear(
+    s: &Snapshot,
+    images: &[Image],
+    slots: &[Slot],
+    rs: &RootSignature,
+    locations: &[ResourceLocation],
+) -> Result<Arguments, String> {
+    let offsets = linear_offsets(slots, locations)?;
+    let mut flat = vec![0; offsets.iter().max().ok_or("empty linear layout")? + ENTRY];
+    let mut constants = Vec::new();
+    for ((slot, b), off) in slots.iter().zip(&s.bindings).zip(offsets) {
+        let bytes = match (slot.source, b) {
+            (Source::Table { .. }, Binding::Table { descriptor, .. }) => entry(descriptor, images)?,
+            (Source::Root(_), Binding::Root { resource, offset }) => {
+                let r = &images[*resource as usize].resource;
+                DescriptorTableEntry::buffer(r.gpu_va + offset, r.desc.Width - offset).to_bytes()
+            }
+            (Source::StaticSampler(i), Binding::Embedded) => {
+                views::sampler_entry(&binding::static_sampler_desc(&rs.desc().static_samplers[i]))?
+            }
+            (Source::Constants(i), Binding::Embedded) => {
+                let p = &rs.layout().parameters[i];
+                let buf = Shared::upload(&s.root[p.offset as usize..(p.offset + p.size) as usize])?;
+                let va = buf.0.gpuAddress();
+                constants.push(buf);
+                DescriptorTableEntry::buffer(va, u64::from(p.size)).to_bytes()
+            }
+            _ => return Err("inconsistent linear relocation".into()),
+        };
+        flat[off..off + ENTRY].copy_from_slice(&bytes);
+    }
+    Ok(Arguments {
+        heaps: heaps([1, 1])?,
+        state: binding::RootState::default(),
+        root: Shared::upload(&flat)?,
+        _constants: constants,
+    })
+}
+
+/// Run exactly the supplied library. Rebuild all resource IDs, GPU addresses
+/// and residency, restore the original preimages, wait for successful GPU
+/// feedback and return complete postimages in snapshot resource order.
+pub fn execute(s: &Snapshot, k: &Kernel, layout: Layout<'_>) -> Result<Vec<Vec<u8>>, String> {
+    run(s, k, layout, None)
+}
+
+/// Run a strict native DXIL candidate with its original binding requirements.
+/// Keep the requirements through the last check against the destination PSO
+/// and the actual relocated descriptors, including on cache hits.
+pub fn execute_native(s: &Snapshot, shader: &CompiledShader) -> Result<Vec<Vec<u8>>, String> {
+    let (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(access))) =
+        (shader.producer, &shader.native_bindings)
+    else {
+        return Err("expected a native DXIL candidate with persisted binding requirements".into());
+    };
+    let k = Kernel::from_shader(shader, (0, 0))?;
+    native::coverage(&s.slots()?, access)?;
+    native::registered(|| run(s, &k, Layout::Compatible, Some(shader)))
+}
+
+fn run(
+    s: &Snapshot,
+    k: &Kernel,
+    layout: Layout<'_>,
+    shader: Option<&CompiledShader>,
+) -> Result<Vec<Vec<u8>>, String> {
+    s.validate()?;
+    k.validate()?;
+    if k.threads != s.kernel.threads {
+        return Err("candidate threadgroup differs from capture".into());
+    }
+    let pso = pipeline_state(s, k)?;
+    if shader.is_some() {
+        ComputeWaveRequirement::from_dxil(&s.dxil)
+            .and_then(|req| req.check(pso.threadExecutionWidth()))
+            .map_err(|e| e.to_string())?;
+    }
+    let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
+    let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);
+    let slots = s.slots()?;
+    let args = match layout {
+        Layout::Compatible => compatible(s, &images, &slots, &rs, shader)?,
+        Layout::Linear(locations) => linear(s, &images, &slots, &rs, locations)?,
+    };
+    let table = binding::new_argument_table("dispatch replay").ok_or("creating argument table")?;
+    let kind = ListType::Compute;
+    let q = Queue::new(kind, "dispatch replay").ok_or("creating replay queue")?;
+    let alloc = CommandAllocator::new(kind).ok_or("creating command allocator")?;
+    let mut list = CommandList::new(kind).ok_or("creating replay list")?;
+    list.begin(&alloc)?;
+    list.set_descriptor_heaps(args.heaps[0].gpu_base, args.heaps[1].gpu_base);
+    list.compute_root = args.state;
+    if let Some(shader) = shader {
+        if let Err(err) = list.record_native_bindings(true, &rs, [shader], &[]) {
+            list.close()?;
+            return Err(err);
+        }
+    }
+    let Some(e) = list.cb.computeCommandEncoder() else {
+        list.close()?;
+        return Err("creating compute encoder".into());
+    };
+    for i in &images {
+        i.footprint.copy(&e, &i.resource.backing, &i.upload, true);
+    }
+    barrier(&e, MTLStages::Blit, MTLStages::Dispatch);
+    // The table covers all three indices. Arguments retain the resident
+    // allocations and every object reachable from them through completion.
+    unsafe {
+        table.setAddress_atIndex(args.heaps[0].gpu_base, DESCRIPTOR_HEAP_BIND_POINT as usize);
+        table.setAddress_atIndex(args.heaps[1].gpu_base, SAMPLER_HEAP_BIND_POINT as usize);
+        table.setAddress_atIndex(args.root.0.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
+    }
+    e.setArgumentTable(Some(&table));
+    e.setComputePipelineState(&pso);
+    e.dispatchThreadgroups_threadsPerThreadgroup(size(s.groups), size(k.threads));
+    barrier(&e, MTLStages::Dispatch, MTLStages::Blit);
+    for i in &images {
+        i.footprint.copy(&e, &i.resource.backing, &i.readback, false);
+    }
+    e.endEncoding();
+    list.close()?;
+    let rx = capture::replay_feedback(&list.cb);
+    q.try_submit(&[&list.cb])?;
+    q.wait_idle();
+    // Only the commit handler may still own a sender. A missing callback
+    // disconnects the channel instead of fabricating a successful readback.
+    capture::clear_recording(&list.cb);
+    rx.recv().map_err(|_| "Metal did not return replay feedback")??;
+    // All uploads, argument images, views and readbacks remained alive through
+    // feedback. Nothing can submit these private command buffers again.
+    Ok(images.iter().map(|i| unsafe { i.footprint.download(&i.readback) }).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_arrays_require_complete_contiguous_locations() {
+        let slots = [4, 5].map(|register| Slot {
+            class: Class::Srv,
+            space: 2,
+            register,
+            first_register: 4,
+            count: 2,
+            psv_type: 3,
+            psv_kind: 7,
+            source: Source::Table { parameter: 1, offset: register - 4 },
+        });
+        let location = |slot, top_level_offset, size_bytes| ResourceLocation {
+            resource_type: ResourceType::Srv,
+            space: 2,
+            slot,
+            top_level_offset,
+            size_bytes,
+            name: String::new(),
+        };
+        assert_eq!(linear_offsets(&slots, &[location(4, 24, 48)]).unwrap(), [24, 48]);
+        assert_eq!(linear_offsets(&slots, &[location(5, 48, 24), location(4, 24, 24)]).unwrap(), [24, 48]);
+        for invalid in [
+            vec![location(4, 24, 24)],
+            vec![location(4, 24, 47)],
+            vec![location(4, 24, 72)],
+            vec![location(4, 24, 0), location(5, 48, 24)],
+            vec![location(4, 24, 8), location(5, 48, 24)],
+            vec![location(4, 24, 24), location(5, 24, 24)],
+            vec![location(4, 24, 24), location(5, 72, 24)],
+            vec![location(4, 8, 48)],
+            vec![location(u32::MAX, 0, 48)],
+        ] {
+            assert!(linear_offsets(&slots, &invalid).is_err(), "{invalid:?}");
+        }
+    }
+}
