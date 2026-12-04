@@ -324,12 +324,16 @@ fn decline_unproven_float_equality_and_vertex_waves() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires the Xcode macOS and iPhoneOS Metal toolchains"]
-fn compile_waves_for_both_platforms() {
+#[ignore = "requires the macOS, iOS and iOS Simulator Metal toolchains"]
+fn compile_waves_for_apple_targets() {
     use crate::spirv_metal::{MetalTarget, MetalToolchain};
     let rs = wave_root();
     let opts = CompileOptions::default();
-    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
         let tools = MetalToolchain::discover(target).unwrap();
         for dxil in [
             WAVES,

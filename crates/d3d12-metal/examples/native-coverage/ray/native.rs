@@ -12,7 +12,7 @@ use d3d12_metal::{
     },
 };
 use dxil_metal::{
-    cache::run_cache_only,
+    cache::{ray_dispatch_key, run_cache_only},
     dxbc::ProgramKind,
     hash::hash128,
     native_dxil::{self, ray},
@@ -98,6 +98,15 @@ pub(super) fn validate(
     validator: &mut Validator,
 ) -> Result<(), Blocker> {
     row.translation = Check::Failed;
+    let key = row.portable_recipe_key;
+    let base = CompileOptions {
+        ray_tracing: Some(desc.ray_tracing_config()),
+        ..Default::default()
+    };
+    row.ray_state.as_mut().unwrap().mixed_dispatch_key = validator
+        .mixed
+        .as_ref()
+        .map(|fp| Key(ray_dispatch_key(key.0, fp, &base)));
     let pipeline = native::pipeline(&desc).map_err(|e| Blocker::compiler(Phase::Preflight, e))?;
     let t = ray::translate(&pipeline).map_err(|e: native_dxil::Error| {
         let category = if e.is_unsupported() {
@@ -120,11 +129,6 @@ pub(super) fn validate(
     let Some(p) = validator.begin_build(row)? else {
         return Ok(());
     };
-    let key = row.portable_recipe_key;
-    let base = CompileOptions {
-        ray_tracing: Some(desc.ray_tracing_config()),
-        ..Default::default()
-    };
     let Dispatch::Native { shader, layout } = p
         .compile_ray_dispatch(key.0, &base, || Ok(pipeline))
         .map_err(|e| Blocker::compiler(Phase::Metallib, e))?
@@ -136,6 +140,7 @@ pub(super) fn validate(
         ));
     };
     if layout != t.layout
+        || shader.key != ray_dispatch_key(key.0, p.converter_fingerprint(), &base)
         || shader.producer != ShaderProducer::NativeDxil
         || shader.stage != ShaderStage::Compute
         || shader.function_name != ray::ENTRY
@@ -187,5 +192,11 @@ pub(super) fn validate(
         }
         Ok(Key(linked.cache_key))
     })?;
-    validator.record_state_build(row, device_key, before, cache.stats())
+    validator.record_direct_build(
+        row,
+        device_key,
+        before,
+        cache.stats(),
+        "state_object_and_device_build_counter",
+    )
 }

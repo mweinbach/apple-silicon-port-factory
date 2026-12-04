@@ -86,6 +86,8 @@ pub(super) struct Resource {
     pub upper: Option<u32>,
     pub kind: ResourceKind,
     pub comparison_sampler: bool,
+    pub globally_coherent: bool,
+    pub counter: bool,
     pub name: String,
 }
 
@@ -128,7 +130,7 @@ pub struct ResourceAccess {
     pub register: u32,
     pub kind: ResourceKind,
     pub binding: Binding,
-    /// Number of possible slots. None extends to the end of the bound heap.
+    /// Size of the candidate interval. None has no proved finite extent.
     /// A constant selection is rebased to its one exact slot.
     pub count: Option<u32>,
     /// Dynamic index's DXIL SSA value number for diagnostics. This is local to
@@ -145,6 +147,12 @@ pub struct ResourceAccess {
     /// Includes a read-modify-write. Check the actual format and capabilities
     /// of the backing memory path (buffer words or a Metal texture).
     pub atomic: bool,
+    /// Device-coherent UAV memory. This changes visibility independently
+    /// of the synchronization scope of each source barrier.
+    pub globally_coherent: bool,
+    /// Requires a live structured UAV counter at every possible slot.
+    /// Updates contribute to read/write/atomic even when the ticket is dead.
+    pub counter: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
     /// True for texture loads and typed buffer loads. A size query alone
@@ -204,6 +212,8 @@ impl ResourceAccess {
             read: false,
             write: false,
             atomic: false,
+            globally_coherent: r.globally_coherent,
+            counter: r.counter,
             sampled: false,
             texel_load: false,
             comparison: r.comparison_sampler,
@@ -213,8 +223,8 @@ impl ResourceAccess {
 
     /// Resolve candidate slots relative to the final table pointer (or heap
     /// base for direct access). The caller supplies the remaining physical
-    /// extent, validates every possible view and keeps it resident. This does
-    /// not prove that a shader's runtime indices are in bounds.
+    /// extent, validates every possible view and keeps it resident. Reject
+    /// unrestricted indices. A shorter heap cannot constrain shader arithmetic.
     pub fn descriptor_range(&self, slots: u32) -> Result<std::ops::Range<u32>> {
         let first = match self.binding {
             Binding::Table { index, .. }
@@ -222,24 +232,20 @@ impl ResourceAccess {
             | Binding::Heap { index } => index,
             _ => return Err(invalid("root argument has no descriptor slot")),
         };
-        let end = match self.count {
-            Some(n) => first
-                .checked_add(n)
-                .ok_or_else(|| invalid("descriptor span overflow"))?,
-            None if matches!(self.binding, Binding::Table { .. }) => {
-                // A table near the top of register space may run out of
-                // logical registers before it runs out of physical slots.
-                let last = first.saturating_add(u32::MAX - self.register);
-                slots.min(last.saturating_add(1))
-            }
-            None => slots,
-        };
-        if first >= end || end > slots {
+        let count = self
+            .count
+            .ok_or_else(|| unsupported("unbounded descriptor selection has no proved extent"))?;
+        if count == 0 {
+            return Err(invalid("empty descriptor selection"));
+        }
+        // The exclusive end can be one past the final u32 register.
+        let end = u64::from(first) + u64::from(count);
+        if end > u64::from(slots) {
             return Err(unsupported(format!(
                 "descriptor span {first}..{end} exceeds {slots} slots"
             )));
         }
-        Ok(first..end)
+        Ok(first..end as u32)
     }
 
     /// Check what the runtime slot actually encodes, including the resource
@@ -248,6 +254,11 @@ impl ResourceAccess {
     /// establish matching view type, format/stride, sampler support, lifetime
     /// and residency. Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        if self.counter {
+            return Err(unsupported(
+                "structured UAV counter requires a live atomic counter view",
+            ));
+        }
         if self.atomic
             && self.kind.texture_component().is_some()
             && *slot != crate::runtime::DescriptorTableEntry::NULL
@@ -271,6 +282,15 @@ impl ResourceAccess {
         let high = slot.metadata >> 32;
         let ok = match self.kind {
             ResourceKind::TypedBuffer { component } => {
+                if !matches!(self.binding, Binding::Table { .. } | Binding::Heap { .. })
+                    || self.sampled
+                    || self.comparison
+                    || self.zero_bias
+                    || (self.write && self.class != Class::Uav)
+                    || (self.texel_load && !self.read)
+                {
+                    return Err(invalid("inconsistent typed buffer access"));
+                }
                 if self.atomic {
                     return super::typed_buffer::atomic::check(self, component, slot);
                 }
@@ -284,6 +304,8 @@ impl ResourceAccess {
                     && !self.atomic
                     && !self.sampled
                     && !self.texel_load
+                    && !self.comparison
+                    && !self.zero_bias
                     && slot.gpu_va % 256 == 0
                     && slot.texture_view_id == 0
                     && slot.metadata == 0
@@ -507,6 +529,9 @@ pub(super) fn candidates(
                 };
                 if class == r.class {
                     singleton()?;
+                    if r.counter {
+                        return Err(invalid("a UAV counter cannot use a root address"));
+                    }
                     if r.kind.texture_component().is_some() {
                         return Err(invalid("texture requires a table"));
                     }

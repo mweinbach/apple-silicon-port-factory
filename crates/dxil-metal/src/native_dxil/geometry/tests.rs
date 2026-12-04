@@ -40,6 +40,51 @@ fn output_vertex_budget_includes_every_instance() {
 }
 
 #[test]
+fn direct_heaps_require_root_flags_and_an_entry_that_forwards_them() {
+    use crate::root_signature::flags;
+    let vs = include_bytes!("../../../tests/fixtures/geometry/HeapValues.dxil");
+    let gs = include_bytes!("../../../tests/fixtures/geometry/HeapAdjacent.dxil");
+    let write = include_bytes!("../../../tests/fixtures/geometry/HeapWrite.dxil");
+    let signature = |flags| {
+        RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags,
+        })
+    };
+    let resource = flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    let both = signature(resource | flags::SAMPLER_HEAP_DIRECTLY_INDEXED);
+    let object = CompileOptions {
+        geometry_tessellation_emulation: true,
+        metal_function_name: Some(OBJECT_ENTRY.into()),
+        ..Default::default()
+    };
+    let mesh = CompileOptions::default();
+    let v = CompileRequest::new(vs, Some(&both), &object);
+    let g = CompileRequest::new(gs, Some(&both), &mesh);
+    let vmsl = translate(&v).unwrap().msl;
+    assert!(vmsl.contains("pf_resources [[buffer(0)]]"));
+    assert!(!vmsl.contains("pf_samplers [[buffer(1)]]"));
+    let gmsl = translate(&g).unwrap().msl;
+    assert!(gmsl.contains("pf_resources [[buffer(0)]]"));
+    assert!(gmsl.contains("pf_samplers [[buffer(1)]]"));
+    for e in [
+        vertex_helper(&v).unwrap_err(),
+        geometry_helper(&g).unwrap_err(),
+    ] {
+        assert!(
+            e.is_unsupported() && e.to_string().contains("direct heaps"),
+            "{e}"
+        );
+    }
+    assert!(translate(&CompileRequest::new(vs, Some(&signature(0)), &object)).is_err());
+    assert!(translate(&CompileRequest::new(gs, Some(&signature(resource)), &mesh)).is_err());
+    let e = translate(&CompileRequest::new(write, Some(&both), &object)).unwrap_err();
+    assert!(e.is_unsupported() && e.to_string().contains("UAV"), "{e}");
+}
+
+#[test]
 fn original_stages_and_helper_contracts() {
     let root = root(4);
     let opts = CompileOptions::default();

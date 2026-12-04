@@ -152,6 +152,8 @@ pub unsafe extern "win64" fn create_depth_stencil_view(_dev: *mut c_void, res: *
 // ---------------------------------------------------------------------------
 
 use d3d12_metal::metal::views;
+#[cfg(target_os = "macos")]
+use d3d12_metal::metal::dispatch_snapshot::slots;
 
 unsafe fn write_entry(handle: usize, e: views::Entry) {
     std::ptr::copy_nonoverlapping(e.as_ptr(), handle as *mut u8, e.len());
@@ -182,6 +184,8 @@ pub unsafe extern "win64" fn create_constant_buffer_view(_dev: *mut c_void, desc
         views::cbv_entry(va, size)
     };
     write_entry(handle, e);
+    #[cfg(target_os = "macos")]
+    slots::cbv(handle, &e);
     bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
@@ -195,7 +199,11 @@ pub unsafe extern "win64" fn create_shader_resource_view(_dev: *mut c_void, res:
         log::error!(target: "d3d", "CreateShaderResourceView: foreign resource {res:?}");
     }
     let d = if desc.is_null() { None } else { Some(std::ptr::read_unaligned(desc)) };
-    write_or_null("CreateShaderResourceView", handle, views::srv_entry(r.map(|r| &*r.r), d.as_ref()));
+    let res_ref = r.map(|r| &*r.r);
+    let entry = views::srv_entry(res_ref, d.as_ref());
+    #[cfg(target_os = "macos")]
+    slots::view(handle, res_ref, false, d.as_ref(), entry.as_ref().ok());
+    write_or_null("CreateShaderResourceView", handle, entry);
     bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
@@ -207,6 +215,8 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
     let r = resource::from_ptr(res);
     if r.is_none() && !res.is_null() {
         log::error!(target: "d3d", "CreateUnorderedAccessView: foreign resource {res:?}");
+        #[cfg(target_os = "macos")]
+        slots::view(handle, None, true, None, None);
         d3d12_metal::metal::descriptor::record_uav(handle, None, None);
         write_entry(handle, [0; 24]);
         bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
@@ -215,6 +225,8 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
     let c = resource::from_ptr(counter);
     if c.is_none() && !counter.is_null() {
         log::error!(target: "d3d", "CreateUnorderedAccessView: foreign counter resource {counter:?}");
+        #[cfg(target_os = "macos")]
+        slots::view(handle, None, true, None, None);
         d3d12_metal::metal::descriptor::record_uav(handle, None, None);
         write_entry(handle, [0; 24]);
         bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
@@ -223,7 +235,10 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
     let d = if desc.is_null() { None } else { Some(std::ptr::read_unaligned(desc)) };
     let res_ref = r.map(|r| &*r.r);
     let ctr_ref = c.map(|c| (&*c.r, 0u64));
-    match views::uav_entry_with_counter(res_ref, ctr_ref, d.as_ref()) {
+    let entry = views::uav_entry_with_counter(res_ref, ctr_ref, d.as_ref());
+    #[cfg(target_os = "macos")]
+    slots::view(handle, res_ref, true, d.as_ref(), entry.as_ref().ok());
+    match entry {
         Ok(e) => {
             d3d12_metal::metal::descriptor::record_uav(handle, res_ref, d.as_ref());
             write_entry(handle, e);
@@ -242,7 +257,11 @@ pub unsafe extern "win64" fn create_sampler(_dev: *mut c_void, desc: *const view
     if handle == 0 || desc.is_null() {
         return;
     }
-    write_or_null("CreateSampler", handle, views::sampler_entry(&std::ptr::read_unaligned(desc)));
+    let desc = std::ptr::read_unaligned(desc);
+    let entry = views::sampler_entry(&desc);
+    #[cfg(target_os = "macos")]
+    slots::sampler(handle, &desc, entry.as_ref().ok());
+    write_or_null("CreateSampler", handle, entry);
 }
 
 #[inline(always)]
@@ -266,6 +285,10 @@ pub unsafe extern "win64" fn copy_descriptors_simple(_dev: *mut c_void, n: u32, 
     } else {
         std::ptr::copy(src as *const u8, dst as *mut u8, n as usize * sz);
     }
+    #[cfg(target_os = "macos")]
+    if matches!(ty, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
+        slots::copy(dst, src, n as usize);
+    }
     if ty == heap_kind::CBV_SRV_UAV {
         bump_desc_heap_range(dst, n as usize * sz);
     }
@@ -283,6 +306,8 @@ unsafe fn copy_one_entry(dst: usize, src: usize) {
 #[inline(always)]
 pub unsafe fn copy_one_resource_descriptor(dst: usize, src: usize) {
     copy_one_entry(dst, src);
+    #[cfg(target_os = "macos")]
+    slots::copy(dst, src, 1);
     bump_desc_heap_range(dst, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
@@ -354,6 +379,10 @@ pub unsafe extern "win64" fn copy_descriptors(
                 copy_one_entry(d_addr, s_addr);
             } else {
                 std::ptr::copy(s_addr as *const u8, d_addr as *mut u8, chunk * sz);
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(ty, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
+                slots::copy(d_addr, s_addr, chunk);
             }
             if ty == heap_kind::CBV_SRV_UAV {
                 bump_desc_heap_range(d_addr, chunk * sz);

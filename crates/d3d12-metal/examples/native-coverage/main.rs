@@ -13,6 +13,8 @@ mod ray;
 mod report;
 #[cfg(target_os = "macos")]
 mod requests;
+#[cfg(target_os = "macos")]
+mod sm13;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 #[cfg(target_os = "macos")]

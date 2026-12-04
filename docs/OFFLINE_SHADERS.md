@@ -115,6 +115,7 @@ cmp "$d/sample.metallib" "$d/cached.metallib"
 ```
 
 * Existing compiled inputs require an explicit copy or extraction destination. They cannot be retargeted or decompiled. A raw library has no stored producer or cache identity. Its `metallib` label describes the input. The command refuses to invent an `.aw2s` for it.
+* For a library or record, `shader-inspect` lists every public Metal function in `entry_points`. A record selects a single function in `cache.reflection.metal_entry`. Its recorded Direct3D stage can differ from the Metal function type. Extraction honors that selection and preserves the whole library.
 * The reader checks the runtime checksum, recorded entry and MTLB structure. Device compatibility still requires loading the library. AW2SHC02 has no producer tag and reports `unrecorded`. AW2SHC03 adds the producer. AW2SHC04 adds typed native bindings. Copying preserves the original wire bytes, including legacy records.
 * In cache-only mode a Direct3D source lookup needs the same root and options. Repeat an explicit deployment with `--target`. Cache reads ignore the host's `PORT_SHADER_TARGET`. Set `PORT_SHADER_FINGERPRINT` when several namespaces are present. Use the exported root for a legacy covering layout that would otherwise need DXILConv. A miss fails without compilation. For other languages use the existing artifact. No cache-only request can generate MSL. A standalone library or record is only one ingredient of a runnable pipeline package.
 
@@ -129,3 +130,17 @@ cargo test --locked --target aarch64-apple-darwin -p port-factory --test shader_
 MTL_DEBUG_LAYER=1 cargo test --locked --target aarch64-apple-darwin -p port-factory \
   --test shader_kit -- --include-ignored --test-threads=1 --nocapture
 ```
+
+### Check a local capture
+
+Set `capture` to a read-only `ShaderCache` directory and keep `PORT_SHADER_CACHE` pointed at scratch space. The first command checks the old or new records without a compiler. The second exercises captured SM4/5 pipelines on Metal when the capture contains suitable recipes. The test accepts a colon-separated list of manifest directories.
+
+```bash
+PORT_SHADER_BACKEND=cache-only find "$capture" -type f -name '*.aw2s' \
+  -exec "$pf" shader-inspect {} +
+PORT_DXBC_PSO_MANIFEST="$capture/pso/pso_manifest" MTL_DEBUG_LAYER=1 \
+  cargo test --locked --target aarch64-apple-darwin -p dxil-metal --test native_dxbc \
+  -- captured_shader_pipelines --ignored --test-threads=1 --nocapture
+```
+
+For an original DXIL or DXBC stage, use `dxil_metal::pso_manifest::PortablePsoManifest::load` on the manifest directory. Select a compute or graphics recipe. Its stage hash and `rs_hash` must come from the same recipe. `read_blob(hash)` checks the bytes of each nonzero hash. Pass the stage file as the command input and the root file to `--root-signature`. Use `--linear` for an absent root. Compare the chosen producer, root hash and Metal entry before using the exported library. A successful single-stage build cannot establish compatibility with all the other stages in that recipe.

@@ -1360,6 +1360,9 @@ unsafe extern "win64" fn surf_map(this: *mut Obj<DxgiSurface>, rect: *mut DXGI_M
     }
 
     let surf = Obj::get(this);
+    if surf.device.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let core = &surf.core;
     let sub = surf.subresource;
 
@@ -1439,6 +1442,10 @@ unsafe extern "win64" fn surf_map(this: *mut Obj<DxgiSurface>, rect: *mut DXGI_M
         surf.device.flush_and_wait_idle();
     }
 
+    if surf.device.is_removed() {
+        unreserve();
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let Some(base_ptr) = staging_buf.cpu_ptr() else {
         unreserve();
         return d11_failed!(E_FAIL, "IDXGISurface::Map: staging buffer has no cpu_ptr");
@@ -1491,7 +1498,7 @@ unsafe extern "win64" fn surf_unmap(this: *mut Obj<DxgiSurface>) -> HRESULT {
         core.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
         surf.device.flush_and_wait_idle();
     }
-    S_OK
+    if surf.device.is_removed() { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
 }
 unsafe extern "win64" fn surf_get_dc(
     this: *mut Obj<DxgiSurface>,
@@ -1505,6 +1512,9 @@ unsafe extern "win64" fn surf_get_dc(
         return E_INVALIDARG;
     }
     let surf = Obj::get(this);
+    if surf.device.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let core = &surf.core;
     let sub = surf.subresource;
 
@@ -1603,6 +1613,10 @@ unsafe extern "win64" fn surf_get_dc(
         surf.device.flush_and_wait_idle();
     }
 
+    if surf.device.is_removed() {
+        unreserve();
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     let Some(base_ptr) = staging_buf.cpu_ptr() else {
         unreserve();
         return d11_failed!(E_FAIL, "IDXGISurface1::GetDC: staging buffer has no cpu_ptr");
@@ -1693,7 +1707,7 @@ unsafe extern "win64" fn surf_release_dc(
     }
     core.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
     surf.device.flush_and_wait_idle();
-    S_OK
+    if surf.device.is_removed() { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
 }
 unsafe extern "win64" fn surf_get_resource(
     this: *mut Obj<DxgiSurface>,

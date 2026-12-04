@@ -308,6 +308,36 @@ pub(super) fn draw_pipeline(
     }
 }
 
+/// Link two prepared native libraries through the real draw descriptor and
+/// return the device key. This offline check does not establish that a package
+/// contains these artifacts. Sealed replay still loads every dependency.
+pub fn link_prepared(
+    cache: &PipelineCache,
+    state: &Sm13Recipe,
+    vs: &CompiledShader,
+    ps: &CompiledShader,
+) -> Result<u128> {
+    let (_, v, _) = identity(vs)?;
+    let (_, p, _) = identity(ps)?;
+    if v.namespace != p.namespace
+        || v.target != p.target
+        || v.library_hash != hash128(&vs.metallib)
+        || p.library_hash != hash128(&ps.metallib)
+        || vs.stage != ShaderStage::Vertex
+        || ps.stage != ShaderStage::Fragment
+    {
+        return Err("incompatible prepared SM1–3 libraries".into());
+    }
+    let vs = Shader::from_artifact(vs)?;
+    let ps = Shader::from_artifact(ps)?;
+    if vs.request != state.vs || ps.request != state.ps {
+        return Err("prepared SM1–3 stage requests differ from the recipe".into());
+    }
+    let key = hash128(&state.payload());
+    create(cache, state, key, &vs, &ps)?;
+    Ok(render_key(key, vs.key, ps.key))
+}
+
 pub(crate) fn expected_key(
     state: &Sm13Recipe,
     recipe: u128,

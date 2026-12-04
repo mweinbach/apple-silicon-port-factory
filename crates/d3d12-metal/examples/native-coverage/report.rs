@@ -1,6 +1,7 @@
 use crate::input::{Input, Wire};
 use dxil_metal::{
-    pso_manifest::{compute_keys_digest, KIND_RAYTRACING, RECORD_VERSION},
+    hash::KeyHasher,
+    pso_manifest::{compute_keys_digest, KIND_RAYTRACING, KIND_SM13, RECORD_VERSION},
     Error,
 };
 use serde::Serialize;
@@ -102,6 +103,21 @@ fn reason(detail: &str) -> String {
             return format!("opcode {} {rest}", opcode.trim_end_matches(')'));
         }
     }
+    // A phi value number and its predecessor block are local to one module.
+    // Keep semantic numbers such as output slots, resource kinds and masks.
+    if let Some((value, block)) = s
+        .strip_prefix("possibly live undef for phi %")
+        .and_then(|v| v.split_once(" from block "))
+    {
+        if value.parse::<u32>().is_ok() && block.parse::<u32>().is_ok() {
+            return "possibly live undef for phi".into();
+        }
+    }
+    if let Some((block, rest)) = s.strip_prefix("block ").and_then(|v| v.split_once(' ')) {
+        if block.parse::<u32>().is_ok() && rest.starts_with("may return incomplete ") {
+            return rest.into();
+        }
+    }
     // Register allocation and masks split otherwise identical layout gaps
     // across many recipes. Keep the semantic, and the full signature in detail.
     if let Some((what, sig)) = s.split_once("SignatureParameter { semantic_name: \"") {
@@ -128,6 +144,10 @@ pub struct Stage {
     pub expected_stage: Option<dxil_metal::ShaderStage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub export_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optimize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_stage_key: Option<Key>,
     pub shader_hash: Key,
     pub profile: Option<String>,
     pub source_entry: Option<String>,
@@ -149,6 +169,8 @@ impl Stage {
             expected_stage: None,
             export_name: None,
             shader_hash,
+            optimize: None,
+            native_stage_key: None,
             profile: None,
             source_entry: None,
             request_key: None,
@@ -191,12 +213,12 @@ pub struct Recipe {
 
 impl Recipe {
     pub fn new(portable_recipe_key: Key, wire: Wire) -> Self {
-        // Ray state has an independently versioned inner graph. Retain its
-        // known outer kind when this reader cannot decode the inner version.
-        let kind = if wire.version == Some(RECORD_VERSION) && wire.kind == Some(KIND_RAYTRACING) {
-            "raytracing"
-        } else {
-            "unknown"
+        // Independently versioned graphs retain their known outer kind
+        // even when the current reader cannot decode the nested payload.
+        let kind = match (wire.version, wire.kind) {
+            (Some(RECORD_VERSION), Some(KIND_RAYTRACING)) => "raytracing",
+            (Some(RECORD_VERSION), Some(KIND_SM13)) => "sm13",
+            _ => "unknown",
         };
         Self {
             portable_recipe_key,
@@ -220,6 +242,14 @@ impl Recipe {
             dispatch: Check::NotRun,
             blocker: None,
         }
+    }
+
+    pub fn stage_group_key(&self) -> Option<Key> {
+        let mut group = KeyHasher::new("native-coverage/stage-requests/v1");
+        for s in &self.stages {
+            group.bytes(s.stage.as_bytes()).u128(s.request_key?.0);
+        }
+        Some(Key(group.finish()))
     }
 
     pub fn first_failure(&self) -> Option<Blocker> {

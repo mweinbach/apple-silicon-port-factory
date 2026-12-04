@@ -194,12 +194,28 @@ fn complete_native_ray_state_is_one_request_including_fused_imports() {
     );
     assert!(graph["native"]["msl_hash"].is_string());
     assert!(graph["native"]["artifact_key"].is_null());
+    assert!(graph["mixed_dispatch_key"].is_null());
 
-    // A separately named, unused hit export is recorded but cannot earn
-    // coverage from an existing record using the same original function.
     let PsoRecipe::Raytracing { state } = &mut r else {
         unreachable!()
     };
+    let manifest = dxil_metal::pso_manifest::PortablePsoManifest::load(&c.0).unwrap();
+    let desc = d3d12_metal::metal::pso_manifest::restore_ray_state_inputs(state, |h| {
+        manifest.read_blob(h)
+    })
+    .unwrap();
+    let opts = CompileOptions {
+        ray_tracing: Some(desc.ray_tracing_config()),
+        ..Default::default()
+    };
+    let fp = format!("pf2-mixed-{:032x}", 1);
+    let expected = dxil_metal::cache::ray_dispatch_key(row.portable_recipe_key.0, &fp, &opts);
+    let mixed = inspect(Input::load(&c.0).unwrap(), Phase::Translate, Ok(Some(fp)));
+    let graph = serde_json::to_value(&mixed.recipes[0].ray_state).unwrap();
+    assert_eq!(graph["mixed_dispatch_key"], format!("{expected:032x}"));
+
+    // A separately named, unused hit export is recorded but cannot earn
+    // coverage from an existing record using the same original function.
     state
         .exports
         .insert("Unused".into(), state.exports["Color"].clone());
@@ -256,7 +272,7 @@ fn state_build_needs_exclusive_evidence_and_missing_configuration_is_invalid() {
         },
     ] {
         assert!(validator
-            .record_state_build(row, Key(1), before, after)
+            .record_direct_build(row, Key(1), before, after, "test")
             .is_err());
         assert_ne!(row.linked_pso, Check::Passed);
     }

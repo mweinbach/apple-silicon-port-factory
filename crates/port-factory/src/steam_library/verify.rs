@@ -248,11 +248,16 @@ pub fn verify_app_bundle_with_options(
 
     let shaderd_path = macos_dir.join("dxil-metald");
     let cache_root = resources_dir.join("ShaderCache");
-    let precompiled = cache_root.join(dxil_metal::precompiled::INDEX).exists();
+    let precompiled = dxil_metal::precompiled::macos_inventory_required(&cache_root)?;
     let mut profile = None;
     if precompiled {
-        match dxil_metal::precompiled::Bundle::verify(&cache_root) {
-            Ok(bundle) => {
+        use dxil_metal::precompiled::{Bundle, Platform};
+        if let Err(e) = crate::bundle_common::check_sealed_extras(app_path, &cache_root) {
+            push(&mut checks, "precompiled_payload", BundleCheckStatus::Fail, e.to_string());
+        }
+        match Bundle::verify_for(&cache_root, Platform::MacOS) {
+            Ok(verified) => {
+                let bundle = verified.bundle;
                 let min_os = extract_plist_string(
                     &fs::read_to_string(&plist_path).unwrap_or_default(),
                     "LSMinimumSystemVersion",
@@ -264,8 +269,9 @@ pub fn verify_app_bundle_with_options(
                     BundleCheckStatus::Fail
                 };
                 push(&mut checks, "precompiled_shaders", status, format!(
-                    "{} verified, {} recorded shader requests, {} recipes, GPU family {}, requires port-runner and macOS {target} (plist {min_os:?})",
-                    bundle.namespace, bundle.requests, bundle.recipes, bundle.gpu_family));
+                    "{} verified, compiler {}, libraries by producer {:?}, {} recorded shader requests, {} recipes, GPU family {}, requires port-runner and macOS {target} (plist {min_os:?})",
+                    bundle.namespace, bundle.policy().as_str(), verified.producers,
+                    bundle.requests, bundle.recipes, bundle.gpu_family));
                 profile = Some(bundle);
             }
             Err(e) => push(
@@ -881,7 +887,13 @@ pub fn verify_app_bundle_with_options(
                             && !helper_ok
                             && stdout.contains("Shader Mode            : precompiled")
                             && profile.as_ref().is_some_and(|b| {
-                                stdout
+                                // Original v1 launchers only printed the namespace.
+                                let policy = stdout.lines().find_map(|l| l.trim().strip_prefix("Shader Compiler        : "));
+                                let matches_policy = policy.map_or(
+                                    b.policy() == dxil_metal::CompilerPolicy::Msc,
+                                    |s| s == b.policy().as_str(),
+                                );
+                                matches_policy && stdout
                                     .lines()
                                     .any(|l| l.trim() == format!("Shader Namespace       : {}", b.namespace))
                             });

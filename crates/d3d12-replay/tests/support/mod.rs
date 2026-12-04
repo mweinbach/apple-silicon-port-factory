@@ -188,8 +188,8 @@ fn copy_texture(l: &mut CommandList, t: &Resource, fill: impl FnOnce(&mut [u8], 
 /// The input texture and guard bytes arrive via earlier GPU copies. A later
 /// copy overwrites the selected output, ruling out end-of-list snapshots.
 pub fn record(case: &str) -> Result<(), String> {
-    if matches!(case, "arrays" | "late-array") {
-        return arrays::record(case == "late-array");
+    if matches!(case, "arrays" | "late-array" | "late-origin") {
+        return arrays::record(case);
     }
     if case == "volume" {
         return volume::record();
@@ -260,10 +260,17 @@ pub fn record(case: &str) -> Result<(), String> {
         l.copy_buffer(&counter, 0, &zero, 0, 4096).unwrap();
         // Two views of one allocation. A typed view starting at byte four
         // must preserve that exact start even on a device requiring alignment.
-        write(
-            &heap,
-            3,
-            views::srv_entry(Some(&src), Some(&words(&[39, 1, 0x1688, 0, 4, 0, 7, 0, 1]))).unwrap(),
+        let raw = words(&[39, 1, 0x1688, 0, 4, 0, 7, 0, 1]);
+        let structured = words(&[0, 1, 0x1688, 0, 4, 0, 7, 4]);
+        let entry = views::srv_entry(Some(&src), Some(&raw))?;
+        assert_eq!(entry, views::srv_entry(Some(&src), Some(&structured))?);
+        write(&heap, 3, entry);
+        d3d12_metal::metal::dispatch_snapshot::slots::view(
+            heap.cpu_base + 3 * 24,
+            Some(&src),
+            false,
+            Some(&raw),
+            Some(&entry),
         );
         write(
             &heap,

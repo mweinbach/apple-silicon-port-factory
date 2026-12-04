@@ -371,7 +371,9 @@ pub fn msc_resource_usages(sh: &CompiledShader) -> Option<u32> {
 /// This checks coverage for tracking. View compatibility is checked separately.
 pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &CompiledShader) -> bool {
     use dxil_metal::{
-        native::NativeBindings, native_dxbc::Resource as Dxbc, native_dxil::ResourceKind as Dxil,
+        native::NativeBindings,
+        native_dxbc::Resource as Dxbc,
+        native_dxil::{Binding, ResourceKind as Dxil},
         ShaderProducer,
     };
     if resources.is_empty() && !sh.reflection.resources.is_empty() {
@@ -391,23 +393,53 @@ pub fn declarations_cover_native_bindings(resources: &[PsvResource], sh: &Compil
     // texture can both occupy t0 but require different hazard classes. A new or
     // unknown kind widens tracking until its correspondence is established.
     match (&sh.native_bindings, sh.producer) {
-        (None, _) => true,
         (Some(NativeBindings::Dxbc(bindings)), ShaderProducer::NativeDxbc) => bindings.iter().all(|b| {
-            resources.iter().any(|r| covers(r, b.class, 0, b.register) && matches!(
-                (r.kind, b.resource),
-                (2, Dxbc::Texture2D(_)) | (7, Dxbc::Texture2DArray(_))
-                    | (10, Dxbc::TypedBuffer(_)) | (11, Dxbc::RawBuffer)
-                    | (12, Dxbc::StructuredBuffer { .. })
-                    | (13, Dxbc::ConstantBuffer { .. }) | (14, Dxbc::Sampler)
-            ))
+            (!b.write || b.class == DescriptorRangeType::Uav)
+                && resources.iter().any(|r| {
+                    covers(r, b.class, 0, b.register)
+                        && matches!(
+                            (r.kind, b.resource),
+                            (2, Dxbc::Texture2D(_))
+                                | (7, Dxbc::Texture2DArray(_))
+                                | (10, Dxbc::TypedBuffer(_))
+                                | (11, Dxbc::RawBuffer)
+                                | (12, Dxbc::StructuredBuffer { .. })
+                                | (13, Dxbc::ConstantBuffer { .. })
+                                | (14, Dxbc::Sampler)
+                        )
+                })
         }),
         (Some(NativeBindings::Dxil(bindings)), ShaderProducer::NativeDxil) => bindings.iter().all(|b| {
-            resources.iter().any(|r| covers(r, b.class, b.space, b.register) && matches!(
-                (r.kind, b.kind),
-                (2, Dxil::Texture2d { .. }) | (10, Dxil::TypedBuffer { .. }) | (11, Dxil::Raw)
-                    | (12, Dxil::Structured { .. }) | (13, Dxil::ConstantBuffer { .. })
-                    | (14, Dxil::Sampler) | (16, Dxil::AccelerationStructure)
-            ))
+            // A dynamic selection can touch every candidate. Checking just
+            // the first register can drop dependencies on the rest of a table.
+            if matches!(b.binding, Binding::Heap { .. }) || (b.write && b.class != DescriptorRangeType::Uav) {
+                return false;
+            }
+            let Some(last) = b
+                .count
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| b.register.checked_add(n))
+            else {
+                return false;
+            };
+            resources.iter().any(|r| {
+                covers(r, b.class, b.space, b.register)
+                    && last <= r.upper_bound
+                    && matches!(
+                        (r.kind, b.kind),
+                        (2, Dxil::Texture2d { .. })
+                            | (4, Dxil::Texture3d { .. })
+                            | (5, Dxil::TextureCube { .. })
+                            | (7, Dxil::Texture2dArray { .. })
+                            | (9, Dxil::TextureCubeArray { .. })
+                            | (10, Dxil::TypedBuffer { .. })
+                            | (11, Dxil::Raw)
+                            | (12, Dxil::Structured { .. })
+                            | (13, Dxil::ConstantBuffer { .. })
+                            | (14, Dxil::Sampler)
+                            | (16, Dxil::AccelerationStructure)
+                    )
+            })
         }),
         _ => false,
     }

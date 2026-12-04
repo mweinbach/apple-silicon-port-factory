@@ -533,20 +533,22 @@ fn index_restarts() {
     }
 }
 
-// Every stage reads t0 under a different visibility. After closing the list,
-// replace each view in turn. The queue must reject the complete submission
-// and be able to retry that very command buffer with the repaired descriptor.
-fn stage_bindings() {
+// Exercise three visibility scopes, then replace the object and mesh tables
+// with direct heap accesses. Change each view after close and submit the same
+// command buffer again after repairing it.
+fn stage_bindings(direct: bool) {
     use d3d12_metal::metal::{
         descriptor::{self, heap_kind, DescriptorHeap},
         views::{self, Entry},
     };
     use dxil_metal::{root_signature::flags, DescriptorRange, DescriptorRangeType};
+    let tables = if direct { 2..3 } else { 0..3 };
     let rs = RootSignature::new_deferred(RootSignatureDesc {
         version: RootSignatureVersion::V1_1,
-        parameters: [1, 4, 5]
-            .map(|visibility| RootParameter {
-                visibility,
+        parameters: tables
+            .clone()
+            .map(|slot| RootParameter {
+                visibility: [1, 4, 5][slot],
                 kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
                     range_type: DescriptorRangeType::Srv,
                     num_descriptors: 1,
@@ -556,19 +558,31 @@ fn stage_bindings() {
                     offset_in_descriptors_from_table_start: 0,
                 }]),
             })
-            .to_vec(),
+            .collect(),
         static_samplers: vec![],
-        flags: 0,
+        flags: if direct {
+            flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | flags::SAMPLER_HEAP_DIRECTLY_INDEXED
+        } else {
+            0
+        },
     });
     let mut d = desc(3);
-    d.vs = shader!("Values");
+    d.vs = if direct {
+        shader!("HeapValues")
+    } else {
+        shader!("Values")
+    };
     d.ps = Some(shader!("Readback"));
     d.input_layout.clear();
     let p = Arc::new(
         GraphicsPipeline::new_with_geometry(
             rs.clone(),
             &d,
-            shader!("Adjacent"),
+            if direct {
+                shader!("HeapAdjacent")
+            } else {
+                shader!("Adjacent")
+            },
             "triangle adjacency",
         )
         .unwrap(),
@@ -588,31 +602,69 @@ fn stage_bindings() {
         }
         views::srv_entry(Some(r), Some(&bytes)).unwrap()
     };
-    let slots = views.each_ref().map(|r| srv(r, 4));
+    assert!(p.gs_emu.as_ref().unwrap().gs.producer.is_native());
+    let mut slots = views.each_ref().map(|r| srv(r, 4));
     let wrong_slot = srv(&wrong, 8);
-    let set = |i: usize, slot: Entry| {
+    let set = |heap: &DescriptorHeap, i: usize, slot: Entry| {
         assert!(i < heap.count as usize);
         unsafe { (heap.cpu_base as *mut Entry).add(i).write_unaligned(slot) };
         descriptor::bump_desc_heap_gen();
     };
+    let sampled = direct.then(|| {
+        let texture = resource(
+            ResourceDesc {
+                Dimension: dim::TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Format: 2,
+                Flags: resource_flags::ALLOW_RENDER_TARGET,
+                ..Default::default()
+            },
+            heap_type::DEFAULT,
+        );
+        slots[1] = views::srv_entry(Some(&texture), None).unwrap();
+        let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 1, true, "mesh sampler").unwrap();
+        let sampler = views::sampler_entry(&views::SamplerDesc {
+            address: [3; 3],
+            max_anisotropy: 1,
+            comparison: 1,
+            max_lod: f32::MAX,
+            ..Default::default()
+        })
+        .unwrap();
+        set(&samplers, 0, sampler);
+        (texture, samplers, sampler)
+    });
     let args = words(&[6, 1, 0, 0]);
     let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
     for indirect in [false, true] {
         for (i, &slot) in slots.iter().enumerate() {
-            set(i, slot);
+            set(&heap, i, slot);
         }
         frame(
             "geometry descriptor admission",
             |l| {
+                let sampler_heap = if let Some((texture, samplers, _)) = &sampled {
+                    let rt = TargetView::rtv(texture, None).unwrap();
+                    unsafe { l.clear_rtv(&rt, [73.0; 4], &[]).unwrap() };
+                    l.barrier();
+                    samplers.gpu_base
+                } else {
+                    0
+                };
                 l.set_graphics_pipeline(p.clone());
                 l.gfx.topology = topo::TRIANGLELIST_ADJ;
-                l.set_descriptor_heaps(heap.gpu_base, 0);
+                l.set_descriptor_heaps(heap.gpu_base, sampler_heap);
                 l.gfx_root.set_root_signature(rs.clone()).unwrap();
-                for i in 0..3 {
+                for (i, slot) in tables.clone().enumerate() {
                     l.gfx_root
                         .set_table(
-                            i,
-                            heap.gpu_base + u64::from(i * descriptor::RESOURCE_DESCRIPTOR_SIZE),
+                            i as u32,
+                            heap.gpu_base
+                                + u64::from(slot as u32 * descriptor::RESOURCE_DESCRIPTOR_SIZE),
                         )
                         .unwrap();
                 }
@@ -625,13 +677,19 @@ fn stage_bindings() {
             },
             |q, l| {
                 for (i, stage) in ["Vertex", "Geometry", "Fragment"].into_iter().enumerate() {
-                    set(i, wrong_slot);
+                    set(&heap, i, wrong_slot);
                     let e = q.try_submit(&[&l.cb]).unwrap_err();
                     assert!(
                         e.contains("native descriptor admission") && e.contains(stage),
                         "{e}"
                     );
-                    set(i, slots[i]);
+                    set(&heap, i, slots[i]);
+                }
+                if let Some((_, samplers, sampler)) = &sampled {
+                    set(samplers, 0, [0; 24]);
+                    let e = q.try_submit(&[&l.cb]).unwrap_err();
+                    assert!(e.contains("Geometry") && e.contains("Sampler"), "{e}");
+                    set(samplers, 0, *sampler);
                 }
             },
             |x, y| {
@@ -974,6 +1032,15 @@ fn native_geometry() {
             let v =
                 pso_manifest::verify_cache_hits_for_current_device(Some(&dirs), Some(1)).unwrap();
             assert!(v.passed() && v.pso_hits == p.pso_total, "{v:?}");
+            assert_eq!(v.archive_hits + v.memory_hits, v.pso_total as u64, "{v:?}");
+            assert!(v.archive_hits > 0, "{v:?}");
+            if policy == "prefer-native" {
+                // A linked selection is replayed only under the recipe's
+                // group key. A standalone stage row would use a different key.
+                assert_eq!(v.tier1_total, 0, "{v:?}");
+            } else {
+                assert!(v.tier1_total > 0 && v.tier1_hits == v.tier1_total, "{v:?}");
+            }
             eprintln!("Geometry cache verification {v:?}");
         } else {
             captured(std::path::Path::new(&dir));
@@ -985,6 +1052,11 @@ fn native_geometry() {
         if policy != "msc" || std::env::var_os("PORT_GEOMETRY_TEST_MSC_COMBINED").is_some() {
             legacy_instances(policy != "msc", true, 2);
         }
+        if policy == "prefer-native" {
+            // R10G10B10A2_UNORM needs a reference stage-in. The original
+            // shader bytes are identical to the native group above.
+            legacy_instances(false, false, 24);
+        }
         if policy == "msc" {
             return;
         }
@@ -993,7 +1065,8 @@ fn native_geometry() {
         indirect();
         primitive_semantics();
         adjacent_strips();
-        stage_bindings();
+        stage_bindings(false);
+        stage_bindings(true);
         streams();
         if policy == "native" {
             rejects();
@@ -1001,6 +1074,12 @@ fn native_geometry() {
         return;
     }
     replay("native");
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and the reference converter for mixed selection"]
+fn mixed_geometry() {
+    replay("prefer-native");
 }
 
 #[test]

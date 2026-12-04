@@ -15,6 +15,7 @@ pub enum NativeBindings {
     Dxil(Vec<crate::native_dxil::ResourceAccess>),
     Dxbc(Vec<crate::native_dxbc::Binding>),
     Sm13(Box<crate::native_sm13::StageMetadata>),
+    OpenGl(Box<crate::spirv_metal::opengl::StageMetadata>),
 }
 
 /// Inspectable output before invoking the Apple device toolchain. Native entries
