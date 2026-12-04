@@ -1,24 +1,31 @@
 // Ported from Wine 11.23 dlls/d3d10core/ (LGPL-2.1-or-later)
-//! d3d10core.dll: Core Direct3D 10 / 10.1 COM runtime (`D3D10CoreCreateDevice`,
-//! `D3D10CoreGetSupportedVersions`, `D3D10CoreRegisterLayers`) plus full
-//! `ID3D10Device` / `ID3D10Device1`, `IDXGIDevice1` / `ID3D10Multithread`
-//! tear-offs, resources, views, state objects, shaders, queries, and
-//! `IDXGISwapChain` integration.
+//! Direct3D 10 / 10.1 guest COM objects over the shared D3D11 Metal renderer.
+//! Guest identity, getters and state blocks stay here. Resource operations,
+//! programmable draws and swap-chain presentation use the same private device.
+//! See `docs/D3D10.md` for the supported subset, tests and limitations.
+
+mod bindings;
+mod renderer;
+mod shaders;
 
 use crate::com::{
     com_add_ref, com_call_add_ref, com_call_qi, com_call_release, com_release, guid, name_iid,
-    qi_helper, read_guid, register_vtable_once, write_null_out, ComObj, Guid, PrivateData,
-    IID_IUnknown,
+    qi_helper, read_guid, register_vtable_once, write_null_out, ComObj, Guid, IID_IUnknown,
+    PrivateData,
+};
+use crate::d3d11::{
+    com::Obj, context as ctx11, context::ComRef, device as dev11, resources as res11,
+    swapchain as sc11, types as t11,
 };
 use crate::dxgi::adapter::{
     IID_IDXGIAdapter, IID_IDXGIDevice, IID_IDXGIDevice1, UMD_DRIVER_VERSION,
 };
-use crate::dxgi::swapchain::{
-    IID_IDXGIDeviceSubObject, IID_IDXGISwapChain, SwapChainDesc,
-};
+use crate::dxgi::swapchain::{IID_IDXGIDeviceSubObject, IID_IDXGISwapChain, SwapChainDesc};
 use crate::dxgi::{CreateDXGIFactory, IID_IDXGIFactory, IID_IDXGIObject};
 use crate::types::*;
 use crate::user32::RECT;
+use bindings::write_bound;
+use dxil_metal::dxbc::ProgramKind;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -49,6 +56,10 @@ pub const D3D10_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT: usize = 14;
 pub const D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT: usize = 128;
 pub const D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT: usize = 16;
 pub const D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT: usize = 16;
+// The legacy D3D10_STATE_BLOCK_MASK retains its 16-bit vertex-buffer field.
+// The 10.1 device itself can track 32 slots. Layout validation also checks
+// the number of slots the shared renderer can consume.
+const D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT: usize = 32;
 pub const D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT: usize = 8;
 pub const D3D10_SO_BUFFER_SLOT_COUNT: usize = 4;
 pub const D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE: usize = 16;
@@ -389,77 +400,125 @@ pub struct D3D10_COUNTER_INFO {
 const _: () = assert!(std::mem::size_of::<D3D10_COUNTER_INFO>() == 12);
 
 // ---------------------------------------------------------------------------
-// Helper: DXGI bytes per pixel estimate for CPU backing buffers
+// Guest pipeline bindings
 // ---------------------------------------------------------------------------
 
-fn dxgi_format_bpp(fmt: u32) -> usize {
-    match fmt {
-        // 128-bit formats (R32G32B32A32_*)
-        1..=4 => 16,
-        // 96-bit formats (R32G32B32_*)
-        5..=8 => 12,
-        // 64-bit formats (R16G16B16A16_*, R32G32_*, R32G8X24_*)
-        9..=22 => 8,
-        // 32-bit formats (R10G10B10A2_*, R11G11B10_*, R8G8B8A8_*, R16G16_*, R32_*, D24S8, B8G8R8A8, etc.)
-        23..=47 | 87..=93 => 4,
-        // 16-bit formats (R8G8_*, R16_*, D16_*, B5G6R5, B5G5R5A1)
-        48..=59 | 85..=86 => 2,
-        // 8-bit formats (R8_*, A8_*)
-        60..=65 => 1,
-        _ => 4,
+fn ia_slot_count(level: u32) -> usize {
+    if level >= D3D_FEATURE_LEVEL_10_1 {
+        D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
+    } else {
+        D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT
     }
 }
 
-// ---------------------------------------------------------------------------
-// Safe COM pointer slot helpers (NEVER call AddRef/Release while holding lock!)
-// ---------------------------------------------------------------------------
+// Never pass a guest pointer to the private context. Null explicitly unbinds.
+// A foreign device or the wrong class invalidates the whole setter.
+#[derive(Clone, Copy, Debug)]
+enum Binding {
+    Buffer(u32),
+    Srv,
+    Rtv,
+    Dsv,
+    Vertex,
+    Geometry,
+    Pixel,
+    Layout,
+    Blend,
+    DepthStencil,
+    Rasterizer,
+    Sampler,
+}
 
-unsafe fn release_ptrs(ptrs: Vec<*mut c_void>) {
-    for p in ptrs {
-        if !p.is_null() {
-            com_call_release(p);
+impl Binding {
+    unsafe fn native(self, dev: PDevice, p: *mut c_void) -> Option<*mut c_void> {
+        if p.is_null() {
+            return Some(p);
         }
+        let vtbl = match self {
+            Self::Buffer(_) => buffer_vtbl(),
+            Self::Srv => srv_vtbl(),
+            Self::Rtv => rtv_vtbl(),
+            Self::Dsv => dsv_vtbl(),
+            Self::Vertex | Self::Geometry | Self::Pixel | Self::Layout => plain_child_vtbl(),
+            Self::Blend => blend_state_vtbl(),
+            Self::DepthStencil | Self::Rasterizer | Self::Sampler => state_child_vtbl(),
+        };
+        let native = match self {
+            Self::Buffer(flag) => ComObj::<D3d10Resource>::from_iface(p, vtbl)
+                .filter(|r| {
+                    r.inner.device == dev
+                        && matches!(r.inner.kind, ResourceKind::Buffer(d) if d.bind_flags & flag != 0)
+                })
+                .map(|r| r.inner.native.as_ptr()),
+            Self::Srv | Self::Rtv | Self::Dsv => ComObj::<D3d10View>::from_iface(p, vtbl)
+                .filter(|v| v.inner.device == dev)
+                .map(|v| v.inner.native.as_ptr()),
+            _ => ComObj::<D3d10Child>::from_iface(p, vtbl)
+                .filter(|c| {
+                    c.inner.device == dev
+                        && matches!(
+                            (self, &c.inner.kind),
+                            (Self::Vertex, ChildKind::VertexShader(_))
+                                | (Self::Geometry, ChildKind::GeometryShader)
+                                | (Self::Pixel, ChildKind::PixelShader)
+                                | (Self::Layout, ChildKind::InputLayout)
+                                | (Self::Blend, ChildKind::BlendState(..))
+                                | (Self::DepthStencil, ChildKind::DepthStencilState(_))
+                                | (Self::Rasterizer, ChildKind::RasterizerState(_))
+                                | (Self::Sampler, ChildKind::SamplerState(_))
+                        )
+                })
+                .map(|c| c.inner.native.as_ptr()),
+        };
+        if native.is_none() {
+            log::warn!(target: "d3d", "D3D10 rejected foreign or incompatible {self:?} binding {p:?}");
+        }
+        native
     }
 }
 
-unsafe fn set_slot_range(
-    lock: &Mutex<DevicePipelineState>,
-    start: usize,
-    count: usize,
+// Update both sets of bindings under the same lock. Only private renderer
+// objects reach the context here. The guest bindings are weak (see bindings.rs).
+unsafe fn set_slot_range<const N: usize>(
+    this: PDevice,
+    binding: Binding,
+    start: u32,
+    count: u32,
     src: *const *mut c_void,
-    select: fn(&mut DevicePipelineState) -> &mut [*mut c_void],
+    select: fn(&mut DevicePipelineState) -> &mut [*mut c_void; N],
+    bind: impl FnOnce(&mut DevicePipelineState, ctx11::PCtx, *const *mut c_void),
 ) {
-    if count == 0 {
+    let range = start as usize..start as usize + count as usize;
+    if this.is_null() || count == 0 || range.end > N {
         return;
     }
-    let mut incoming = Vec::with_capacity(count);
-    for i in 0..count {
-        let p = if src.is_null() {
-            std::ptr::null_mut()
-        } else {
-            std::ptr::read_unaligned(src.add(i))
-        };
-        if !p.is_null() {
-            com_call_add_ref(p);
+    let mut guest = [std::ptr::null_mut(); N];
+    let mut native = [std::ptr::null_mut(); N];
+    for i in 0..count as usize {
+        if !src.is_null() {
+            guest[i] = std::ptr::read_unaligned(src.add(i));
         }
-        incoming.push(p);
+        let Some(p) = binding.native(this, guest[i]) else {
+            return;
+        };
+        native[i] = p;
     }
-    let mut to_release = Vec::new();
-    {
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let slots = select(&mut st);
-        for (i, p) in incoming.into_iter().enumerate() {
-            if let Some(slot) = slots.get_mut(start + i) {
-                let old = std::mem::replace(slot, p);
-                if !old.is_null() {
-                    to_release.push(old);
-                }
-            } else if !p.is_null() {
-                to_release.push(p);
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(binding, Binding::Srv | Binding::Buffer(_)) {
+        for i in 0..count as usize {
+            let conflict = match binding {
+                Binding::Srv => st.conflicts(guest[i]),
+                _ => !guest[i].is_null() && st.so_targets.contains(&guest[i]),
+            };
+            if conflict {
+                guest[i] = std::ptr::null_mut();
+                native[i] = std::ptr::null_mut();
             }
         }
     }
-    release_ptrs(to_release);
+    select(&mut st)[range].copy_from_slice(&guest[..count as usize]);
+    bind(&mut st, dev.renderer.ctx, native.as_ptr());
 }
 
 unsafe fn get_slot_range(
@@ -472,36 +531,40 @@ unsafe fn get_slot_range(
     if dst.is_null() || count == 0 {
         return;
     }
-    let mut out = Vec::with_capacity(count);
-    {
-        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let slots = select(&st);
-        for i in 0..count {
-            out.push(slots.get(start + i).copied().unwrap_or(std::ptr::null_mut()));
-        }
-    }
-    for (i, p) in out.into_iter().enumerate() {
-        if !p.is_null() {
-            com_call_add_ref(p);
-        }
-        std::ptr::write_unaligned(dst.add(i), p);
+    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = select(&st);
+    for i in 0..count {
+        write_bound(
+            dst.add(i),
+            slots
+                .get(start + i)
+                .copied()
+                .unwrap_or(std::ptr::null_mut()),
+        );
     }
 }
 
 unsafe fn set_single_slot(
-    lock: &Mutex<DevicePipelineState>,
+    this: PDevice,
+    binding: Binding,
     p: *mut c_void,
     select: fn(&mut DevicePipelineState) -> &mut *mut c_void,
+    bind: impl FnOnce(&mut DevicePipelineState, ctx11::PCtx, *mut c_void),
 ) {
-    if !p.is_null() {
-        com_call_add_ref(p);
+    if this.is_null() {
+        return;
     }
-    let old = {
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(select(&mut st), p)
+    let Some(native) = binding.native(this, p) else {
+        return;
     };
-    if !old.is_null() {
-        com_call_release(old);
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(binding, Binding::Buffer(_)) && !p.is_null() && st.so_targets.contains(&p) {
+        *select(&mut st) = std::ptr::null_mut();
+        bind(&mut st, dev.renderer.ctx, std::ptr::null_mut());
+    } else {
+        *select(&mut st) = p;
+        bind(&mut st, dev.renderer.ctx, native);
     }
 }
 
@@ -513,14 +576,8 @@ unsafe fn get_single_slot(
     if dst.is_null() {
         return;
     }
-    let p = {
-        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        select(&st)
-    };
-    if !p.is_null() {
-        com_call_add_ref(p);
-    }
-    std::ptr::write_unaligned(dst, p);
+    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    write_bound(dst, select(&st));
 }
 
 // ---------------------------------------------------------------------------
@@ -544,9 +601,10 @@ struct DevicePipelineState {
     ps_samplers: [*mut c_void; D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT],
 
     ia_il: *mut c_void,
-    ia_vbs: [*mut c_void; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
-    ia_vb_strides: [u32; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
-    ia_vb_offsets: [u32; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
+    layout_checked: bool,
+    ia_vbs: [*mut c_void; D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
+    ia_vb_strides: [u32; D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
+    ia_vb_offsets: [u32; D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
     ia_ib: *mut c_void,
     ia_ib_format: u32,
     ia_ib_offset: u32,
@@ -572,7 +630,6 @@ struct DevicePipelineState {
 
     text_filter_w: u32,
     text_filter_h: u32,
-    draw_calls: u64,
 }
 
 unsafe impl Send for DevicePipelineState {}
@@ -594,9 +651,10 @@ impl Default for DevicePipelineState {
             ps_srvs: [std::ptr::null_mut(); D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT],
             ps_samplers: [std::ptr::null_mut(); D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT],
             ia_il: std::ptr::null_mut(),
-            ia_vbs: [std::ptr::null_mut(); D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
-            ia_vb_strides: [0; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
-            ia_vb_offsets: [0; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
+            layout_checked: false,
+            ia_vbs: [std::ptr::null_mut(); D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
+            ia_vb_strides: [0; D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
+            ia_vb_offsets: [0; D3D10_1_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT],
             ia_ib: std::ptr::null_mut(),
             ia_ib_format: 0,
             ia_ib_offset: 0,
@@ -617,68 +675,12 @@ impl Default for DevicePipelineState {
             predicate_value: FALSE,
             text_filter_w: 1,
             text_filter_h: 1,
-            draw_calls: 0,
         }
-    }
-}
-
-impl DevicePipelineState {
-    fn take_all_bound_ptrs(&mut self) -> Vec<*mut c_void> {
-        let mut out = Vec::new();
-        fn take_one(out: &mut Vec<*mut c_void>, p: &mut *mut c_void) {
-            let old = std::mem::replace(p, std::ptr::null_mut());
-            if !old.is_null() {
-                out.push(old);
-            }
-        }
-        fn take_slice(out: &mut Vec<*mut c_void>, s: &mut [*mut c_void]) {
-            for p in s.iter_mut() {
-                let old = std::mem::replace(p, std::ptr::null_mut());
-                if !old.is_null() {
-                    out.push(old);
-                }
-            }
-        }
-        take_one(&mut out, &mut self.vs);
-        take_slice(&mut out, &mut self.vs_cbs);
-        take_slice(&mut out, &mut self.vs_srvs);
-        take_slice(&mut out, &mut self.vs_samplers);
-        take_one(&mut out, &mut self.gs);
-        take_slice(&mut out, &mut self.gs_cbs);
-        take_slice(&mut out, &mut self.gs_srvs);
-        take_slice(&mut out, &mut self.gs_samplers);
-        take_one(&mut out, &mut self.ps);
-        take_slice(&mut out, &mut self.ps_cbs);
-        take_slice(&mut out, &mut self.ps_srvs);
-        take_slice(&mut out, &mut self.ps_samplers);
-        take_one(&mut out, &mut self.ia_il);
-        take_slice(&mut out, &mut self.ia_vbs);
-        take_one(&mut out, &mut self.ia_ib);
-        take_slice(&mut out, &mut self.om_rtvs);
-        take_one(&mut out, &mut self.om_dsv);
-        take_one(&mut out, &mut self.om_blend_state);
-        take_one(&mut out, &mut self.om_dss);
-        take_slice(&mut out, &mut self.so_targets);
-        take_one(&mut out, &mut self.rs_state);
-        take_one(&mut out, &mut self.predicate);
-
-        self.ia_vb_strides = [0; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-        self.ia_vb_offsets = [0; D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
-        self.ia_ib_format = 0;
-        self.ia_ib_offset = 0;
-        self.ia_topology = 0;
-        self.om_blend_factor = [1.0; 4];
-        self.om_sample_mask = 0xFFFF_FFFF;
-        self.om_stencil_ref = 0;
-        self.so_offsets = [0; D3D10_SO_BUFFER_SLOT_COUNT];
-        self.rs_viewports.clear();
-        self.rs_scissors.clear();
-        self.predicate_value = FALSE;
-        out
     }
 }
 
 pub(crate) struct D3d10DeviceInner {
+    renderer: renderer::Renderer,
     pub(crate) feature_level: u32,
     pub(crate) creation_flags: u32,
     exception_mode: AtomicU32,
@@ -697,16 +699,11 @@ unsafe impl Sync for D3d10DeviceInner {}
 
 impl Drop for D3d10DeviceInner {
     fn drop(&mut self) {
-        let ptrs = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.take_all_bound_ptrs()
-        };
         let adapter = {
             let mut ad = self.adapter.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *ad, std::ptr::null_mut())
         };
         unsafe {
-            release_ptrs(ptrs);
             if !adapter.is_null() {
                 com_call_release(adapter);
             }
@@ -1046,19 +1043,12 @@ enum ResourceKind {
     Tex3D(D3D10_TEXTURE3D_DESC),
 }
 
-struct ResourceData {
-    bytes: Vec<u8>,
-    row_pitch: u32,
-    depth_pitch: u32,
-    mapped: bool,
-}
-
 struct D3d10Resource {
     device: PDevice,
     kind: ResourceKind,
     eviction_priority: AtomicU32,
     private: Mutex<PrivateData>,
-    data: Mutex<ResourceData>,
+    native: ComRef,
 }
 
 unsafe impl Send for D3d10Resource {}
@@ -1195,31 +1185,25 @@ unsafe extern "win64" fn res_get_eviction_priority(this: PRes) -> u32 {
 // ID3D10Buffer slots 10..12
 unsafe extern "win64" fn buf_map(
     this: PRes,
-    _map_type: u32,
-    _map_flags: u32,
+    map_type: u32,
+    map_flags: u32,
     out_data: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_data);
-    if this.is_null() || out_data.is_null() {
+    if out_data.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = ComObj::inner(this)
-        .data
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    d.mapped = true;
-    std::ptr::write_unaligned(out_data, d.bytes.as_mut_ptr() as *mut c_void);
-    S_OK
+    write_null_out(out_data);
+    match renderer::map(this, 0, map_type, map_flags) {
+        Ok(m) => {
+            std::ptr::write_unaligned(out_data, m.pData);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
 }
 
 unsafe extern "win64" fn buf_unmap(this: PRes) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mapped = false;
-    }
+    renderer::unmap(this, 0);
 }
 
 unsafe extern "win64" fn buf_get_desc(this: PRes, out: *mut D3D10_BUFFER_DESC) {
@@ -1237,7 +1221,7 @@ fn buffer_vtbl() -> *const usize {
         [
             res_qi as *const () as usize,
             com_add_ref::<D3d10Resource> as *const () as usize,
-            com_release::<D3d10Resource> as *const () as usize,
+            bindings::release_resource as *const () as usize,
             res_get_device as *const () as usize,
             res_get_private_data as *const () as usize,
             res_set_private_data as *const () as usize,
@@ -1255,32 +1239,26 @@ fn buffer_vtbl() -> *const usize {
 // ID3D10Texture1D slots 10..12
 unsafe extern "win64" fn tex1d_map(
     this: PRes,
-    _subresource: u32,
-    _map_type: u32,
-    _map_flags: u32,
+    subresource: u32,
+    map_type: u32,
+    map_flags: u32,
     out_data: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_data);
-    if this.is_null() || out_data.is_null() {
+    if out_data.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = ComObj::inner(this)
-        .data
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    d.mapped = true;
-    std::ptr::write_unaligned(out_data, d.bytes.as_mut_ptr() as *mut c_void);
-    S_OK
+    write_null_out(out_data);
+    match renderer::map(this, subresource, map_type, map_flags) {
+        Ok(m) => {
+            std::ptr::write_unaligned(out_data, m.pData);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
 }
 
-unsafe extern "win64" fn tex_unmap(this: PRes, _subresource: u32) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .data
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mapped = false;
-    }
+unsafe extern "win64" fn tex_unmap(this: PRes, subresource: u32) {
+    renderer::unmap(this, subresource);
 }
 
 unsafe extern "win64" fn tex1d_get_desc(this: PRes, out: *mut D3D10_TEXTURE1D_DESC) {
@@ -1298,7 +1276,7 @@ fn tex1d_vtbl() -> *const usize {
         [
             res_qi as *const () as usize,
             com_add_ref::<D3d10Resource> as *const () as usize,
-            com_release::<D3d10Resource> as *const () as usize,
+            bindings::release_resource as *const () as usize,
             res_get_device as *const () as usize,
             res_get_private_data as *const () as usize,
             res_set_private_data as *const () as usize,
@@ -1316,24 +1294,30 @@ fn tex1d_vtbl() -> *const usize {
 // ID3D10Texture2D slots 10..12
 unsafe extern "win64" fn tex2d_map(
     this: PRes,
-    _subresource: u32,
-    _map_type: u32,
-    _map_flags: u32,
+    subresource: u32,
+    map_type: u32,
+    map_flags: u32,
     out_mapped: *mut D3D10_MAPPED_TEXTURE2D,
 ) -> HRESULT {
-    if this.is_null() || out_mapped.is_null() {
+    if out_mapped.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = ComObj::inner(this)
-        .data
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    d.mapped = true;
+    let m = match renderer::map(this, subresource, map_type, map_flags) {
+        Ok(m) => m,
+        Err(hr) => {
+            std::ptr::write_bytes(
+                out_mapped.cast::<u8>(),
+                0,
+                std::mem::size_of::<D3D10_MAPPED_TEXTURE2D>(),
+            );
+            return hr;
+        }
+    };
     std::ptr::write_unaligned(
         out_mapped,
         D3D10_MAPPED_TEXTURE2D {
-            data: d.bytes.as_mut_ptr() as *mut c_void,
-            row_pitch: d.row_pitch,
+            data: m.pData,
+            row_pitch: m.RowPitch,
         },
     );
     S_OK
@@ -1354,7 +1338,7 @@ fn tex2d_vtbl() -> *const usize {
         [
             res_qi as *const () as usize,
             com_add_ref::<D3d10Resource> as *const () as usize,
-            com_release::<D3d10Resource> as *const () as usize,
+            bindings::release_resource as *const () as usize,
             res_get_device as *const () as usize,
             res_get_private_data as *const () as usize,
             res_set_private_data as *const () as usize,
@@ -1372,25 +1356,31 @@ fn tex2d_vtbl() -> *const usize {
 // ID3D10Texture3D slots 10..12
 unsafe extern "win64" fn tex3d_map(
     this: PRes,
-    _subresource: u32,
-    _map_type: u32,
-    _map_flags: u32,
+    subresource: u32,
+    map_type: u32,
+    map_flags: u32,
     out_mapped: *mut D3D10_MAPPED_TEXTURE3D,
 ) -> HRESULT {
-    if this.is_null() || out_mapped.is_null() {
+    if out_mapped.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = ComObj::inner(this)
-        .data
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    d.mapped = true;
+    let m = match renderer::map(this, subresource, map_type, map_flags) {
+        Ok(m) => m,
+        Err(hr) => {
+            std::ptr::write_bytes(
+                out_mapped.cast::<u8>(),
+                0,
+                std::mem::size_of::<D3D10_MAPPED_TEXTURE3D>(),
+            );
+            return hr;
+        }
+    };
     std::ptr::write_unaligned(
         out_mapped,
         D3D10_MAPPED_TEXTURE3D {
-            data: d.bytes.as_mut_ptr() as *mut c_void,
-            row_pitch: d.row_pitch,
-            depth_pitch: d.depth_pitch,
+            data: m.pData,
+            row_pitch: m.RowPitch,
+            depth_pitch: m.DepthPitch,
         },
     );
     S_OK
@@ -1411,7 +1401,7 @@ fn tex3d_vtbl() -> *const usize {
         [
             res_qi as *const () as usize,
             com_add_ref::<D3d10Resource> as *const () as usize,
-            com_release::<D3d10Resource> as *const () as usize,
+            bindings::release_resource as *const () as usize,
             res_get_device as *const () as usize,
             res_get_private_data as *const () as usize,
             res_set_private_data as *const () as usize,
@@ -1447,6 +1437,7 @@ struct D3d10View {
     device: PDevice,
     resource: *mut c_void,
     kind: ViewKind,
+    native: ComRef,
     private: Mutex<PrivateData>,
 }
 unsafe impl Send for D3d10View {}
@@ -1613,7 +1604,7 @@ fn srv_vtbl() -> *const usize {
         [
             view_qi as *const () as usize,
             com_add_ref::<D3d10View> as *const () as usize,
-            com_release::<D3d10View> as *const () as usize,
+            bindings::release_view as *const () as usize,
             view_get_device as *const () as usize,
             view_get_private_data as *const () as usize,
             view_set_private_data as *const () as usize,
@@ -1631,7 +1622,7 @@ fn rtv_vtbl() -> *const usize {
         [
             view_qi as *const () as usize,
             com_add_ref::<D3d10View> as *const () as usize,
-            com_release::<D3d10View> as *const () as usize,
+            bindings::release_view as *const () as usize,
             view_get_device as *const () as usize,
             view_get_private_data as *const () as usize,
             view_set_private_data as *const () as usize,
@@ -1648,7 +1639,7 @@ fn dsv_vtbl() -> *const usize {
         [
             view_qi as *const () as usize,
             com_add_ref::<D3d10View> as *const () as usize,
-            com_release::<D3d10View> as *const () as usize,
+            bindings::release_view as *const () as usize,
             view_get_device as *const () as usize,
             view_get_private_data as *const () as usize,
             view_set_private_data as *const () as usize,
@@ -1665,9 +1656,9 @@ fn dsv_vtbl() -> *const usize {
 
 enum ChildKind {
     InputLayout,
-    VertexShader(#[allow(dead_code)] Vec<u8>),
-    GeometryShader(#[allow(dead_code)] Vec<u8>),
-    PixelShader(#[allow(dead_code)] Vec<u8>),
+    VertexShader(Vec<crate::d3d11::sm5::SigElement>),
+    GeometryShader,
+    PixelShader,
     BlendState(D3D10_BLEND_DESC, D3D10_BLEND_DESC1),
     DepthStencilState(D3D10_DEPTH_STENCIL_DESC),
     RasterizerState(D3D10_RASTERIZER_DESC),
@@ -1677,6 +1668,7 @@ enum ChildKind {
 struct D3d10Child {
     device: PDevice,
     kind: ChildKind,
+    native: ComRef,
     private: Mutex<PrivateData>,
 }
 unsafe impl Send for D3d10Child {}
@@ -1704,21 +1696,30 @@ unsafe extern "win64" fn child_qi(
         return E_INVALIDARG;
     }
     match ComObj::inner(this).kind {
-        ChildKind::InputLayout => {
-            qi_helper(this, riid, ppv, &[IID_ID3D10DeviceChild, IID_ID3D10InputLayout])
-        }
-        ChildKind::VertexShader(_) => {
-            qi_helper(this, riid, ppv, &[IID_ID3D10DeviceChild, IID_ID3D10VertexShader])
-        }
-        ChildKind::GeometryShader(_) => qi_helper(
+        ChildKind::InputLayout => qi_helper(
+            this,
+            riid,
+            ppv,
+            &[IID_ID3D10DeviceChild, IID_ID3D10InputLayout],
+        ),
+        ChildKind::VertexShader(_) => qi_helper(
+            this,
+            riid,
+            ppv,
+            &[IID_ID3D10DeviceChild, IID_ID3D10VertexShader],
+        ),
+        ChildKind::GeometryShader => qi_helper(
             this,
             riid,
             ppv,
             &[IID_ID3D10DeviceChild, IID_ID3D10GeometryShader],
         ),
-        ChildKind::PixelShader(_) => {
-            qi_helper(this, riid, ppv, &[IID_ID3D10DeviceChild, IID_ID3D10PixelShader])
-        }
+        ChildKind::PixelShader => qi_helper(
+            this,
+            riid,
+            ppv,
+            &[IID_ID3D10DeviceChild, IID_ID3D10PixelShader],
+        ),
         ChildKind::BlendState(_, _) => qi_helper(
             this,
             riid,
@@ -1844,7 +1845,7 @@ fn plain_child_vtbl() -> *const usize {
         [
             child_qi as *const () as usize,
             com_add_ref::<D3d10Child> as *const () as usize,
-            com_release::<D3d10Child> as *const () as usize,
+            bindings::release_child as *const () as usize,
             child_get_device as *const () as usize,
             child_get_private_data as *const () as usize,
             child_set_private_data as *const () as usize,
@@ -1859,7 +1860,7 @@ fn state_child_vtbl() -> *const usize {
         [
             child_qi as *const () as usize,
             com_add_ref::<D3d10Child> as *const () as usize,
-            com_release::<D3d10Child> as *const () as usize,
+            bindings::release_child as *const () as usize,
             child_get_device as *const () as usize,
             child_get_private_data as *const () as usize,
             child_set_private_data as *const () as usize,
@@ -1875,7 +1876,7 @@ fn blend_state_vtbl() -> *const usize {
         [
             child_qi as *const () as usize,
             com_add_ref::<D3d10Child> as *const () as usize,
-            com_release::<D3d10Child> as *const () as usize,
+            bindings::release_child as *const () as usize,
             child_get_device as *const () as usize,
             child_get_private_data as *const () as usize,
             child_set_private_data as *const () as usize,
@@ -2100,7 +2101,7 @@ fn async_vtbl() -> *const usize {
         [
             async_qi as *const () as usize,
             com_add_ref::<D3d10Async> as *const () as usize,
-            com_release::<D3d10Async> as *const () as usize,
+            bindings::release_async as *const () as usize,
             async_get_device as *const () as usize,
             async_get_private_data as *const () as usize,
             async_set_private_data as *const () as usize,
@@ -2121,10 +2122,8 @@ fn async_vtbl() -> *const usize {
 struct D3d10SwapChain {
     device: PDevice,
     factory: *mut c_void,
-    desc: Mutex<SwapChainDesc>,
+    native: ComRef,
     backbuffer: Mutex<PRes>,
-    fullscreen: AtomicBool,
-    present_count: AtomicU32,
     private: Mutex<PrivateData>,
 }
 unsafe impl Send for D3d10SwapChain {}
@@ -2138,7 +2137,7 @@ impl Drop for D3d10SwapChain {
         };
         unsafe {
             if !bb.is_null() {
-                ComObj::release(bb);
+                bindings::release_resource(bb);
             }
             if !self.factory.is_null() {
                 com_call_release(self.factory);
@@ -2151,45 +2150,6 @@ impl Drop for D3d10SwapChain {
 }
 
 type PSwapChain = *mut ComObj<D3d10SwapChain>;
-
-unsafe fn make_backbuffer(device: PDevice, d: &SwapChainDesc) -> PRes {
-    let w = d.width.max(1);
-    let h = d.height.max(1);
-    let fmt = if d.format == 0 { 28 } else { d.format }; // R8G8B8A8_UNORM
-    let bpp = dxgi_format_bpp(fmt);
-    let row_pitch = (w as usize).saturating_mul(bpp);
-    let total = row_pitch.saturating_mul(h as usize).min(64 * 1024 * 1024);
-    ComObj::add_ref(device);
-    ComObj::new(
-        tex2d_vtbl(),
-        D3d10Resource {
-            device,
-            kind: ResourceKind::Tex2D(D3D10_TEXTURE2D_DESC {
-                width: w,
-                height: h,
-                mip_levels: 1,
-                array_size: 1,
-                format: fmt,
-                sample_desc: DXGI_SAMPLE_DESC {
-                    count: d.sample_count.max(1),
-                    quality: d.sample_quality,
-                },
-                usage: 0,
-                bind_flags: 0x20, // D3D10_BIND_RENDER_TARGET
-                cpu_access_flags: 0,
-                misc_flags: 0,
-            }),
-            eviction_priority: AtomicU32::new(0x7800_0000),
-            private: Mutex::new(PrivateData::default()),
-            data: Mutex::new(ResourceData {
-                bytes: vec![0u8; total],
-                row_pitch: row_pitch as u32,
-                depth_pitch: total as u32,
-                mapped: false,
-            }),
-        },
-    )
-}
 
 unsafe extern "win64" fn sc_qi(
     this: PSwapChain,
@@ -2279,14 +2239,15 @@ unsafe extern "win64" fn sc_get_device(
     dev_qi(ComObj::inner(this).device, riid, ppv)
 }
 
-unsafe extern "win64" fn sc_present(this: PSwapChain, _sync_interval: u32, _flags: u32) -> HRESULT {
+unsafe extern "win64" fn sc_present(this: PSwapChain, sync_interval: u32, flags: u32) -> HRESULT {
     if this.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    ComObj::inner(this)
-        .present_count
-        .fetch_add(1, Ordering::AcqRel);
-    S_OK
+    sc11::present(
+        ComObj::inner(this).native.as_ptr().cast(),
+        sync_interval,
+        flags,
+    )
 }
 
 unsafe extern "win64" fn sc_get_buffer(
@@ -2296,37 +2257,36 @@ unsafe extern "win64" fn sc_get_buffer(
     out_surface: *mut *mut c_void,
 ) -> HRESULT {
     write_null_out(out_surface);
-    if this.is_null() || out_surface.is_null() {
+    if this.is_null() || out_surface.is_null() || buffer != 0 {
         return DXGI_ERROR_INVALID_CALL;
     }
-    if buffer != 0 {
-        return DXGI_ERROR_INVALID_CALL;
-    }
-    let bb = {
-        let g = ComObj::inner(this)
-            .backbuffer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *g
-    };
+    let sc = ComObj::inner(this);
+    let mut bb = sc.backbuffer.lock().unwrap_or_else(|e| e.into_inner());
     if bb.is_null() {
-        return E_FAIL;
+        let native = renderer::create(false, |out| {
+            sc11::get_buffer(sc.native.as_ptr().cast(), 0, &t11::IID_ID3D11Texture2D, out)
+        });
+        *bb = match native.and_then(|p| renderer::wrap_resource(sc.device, p)) {
+            Ok(p) => p,
+            Err(hr) => return hr,
+        };
     }
-    res_qi(bb, riid, out_surface)
+    res_qi(*bb, riid, out_surface)
 }
 
 unsafe extern "win64" fn sc_set_fullscreen_state(
     this: PSwapChain,
     fullscreen: BOOL,
-    _target: *mut c_void,
+    target: *mut c_void,
 ) -> HRESULT {
     if this.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    ComObj::inner(this)
-        .fullscreen
-        .store(fullscreen != 0, Ordering::Release);
-    S_OK
+    sc11::set_fullscreen_state(
+        ComObj::inner(this).native.as_ptr().cast(),
+        fullscreen,
+        target,
+    )
 }
 
 unsafe extern "win64" fn sc_get_fullscreen_state(
@@ -2338,23 +2298,18 @@ unsafe extern "win64" fn sc_get_fullscreen_state(
     if this.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    if !out_fullscreen.is_null() {
-        let fs = ComObj::inner(this).fullscreen.load(Ordering::Acquire);
-        std::ptr::write_unaligned(out_fullscreen, if fs { TRUE } else { FALSE });
-    }
-    S_OK
+    sc11::get_fullscreen_state(
+        ComObj::inner(this).native.as_ptr().cast(),
+        out_fullscreen,
+        out_target,
+    )
 }
 
 unsafe extern "win64" fn sc_get_desc(this: PSwapChain, out_desc: *mut SwapChainDesc) -> HRESULT {
-    if this.is_null() || out_desc.is_null() {
+    if this.is_null() {
         return E_INVALIDARG;
     }
-    let d = *ComObj::inner(this)
-        .desc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    std::ptr::write_unaligned(out_desc, d);
-    S_OK
+    sc11::get_desc(ComObj::inner(this).native.as_ptr().cast(), out_desc)
 }
 
 unsafe extern "win64" fn sc_resize_buffers(
@@ -2368,78 +2323,44 @@ unsafe extern "win64" fn sc_resize_buffers(
     if this.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let new_desc = {
-        let mut d = ComObj::inner(this)
-            .desc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if buffer_count != 0 {
-            d.buffer_count = buffer_count;
-        }
-        if width != 0 {
-            d.width = width;
-        }
-        if height != 0 {
-            d.height = height;
-        }
-        if new_format != 0 {
-            d.format = new_format;
-        }
-        d.flags = flags;
-        *d
-    };
-    let new_bb = make_backbuffer(ComObj::inner(this).device, &new_desc);
-    let old_bb = {
-        let mut g = ComObj::inner(this)
-            .backbuffer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *g, new_bb)
-    };
-    if !old_bb.is_null() {
-        ComObj::release(old_bb);
+    let sc = ComObj::inner(this);
+    let mut bb = sc.backbuffer.lock().unwrap_or_else(|e| e.into_inner());
+    if ComObj::ref_count(*bb) > 1 {
+        return DXGI_ERROR_INVALID_CALL;
     }
-    S_OK
+    // Release our only reference before D3D11 checks outstanding buffer refs.
+    // The next GetBuffer wraps the current texture, even if resize fails.
+    let old = std::mem::replace(&mut *bb, std::ptr::null_mut());
+    // Private data on the released wrapper can call guest code. A concurrent
+    // GetBuffer takes its own reference and makes the native resize fail.
+    drop(bb);
+    bindings::release_resource(old);
+    sc11::resize_buffers(
+        sc.native.as_ptr().cast(),
+        buffer_count,
+        width,
+        height,
+        new_format,
+        flags,
+    )
 }
 
-unsafe extern "win64" fn sc_resize_target(
-    this: PSwapChain,
-    new_mode: *const u32,
-) -> HRESULT {
+unsafe extern "win64" fn sc_resize_target(this: PSwapChain, new_mode: *const c_void) -> HRESULT {
     if this.is_null() || new_mode.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let w = std::ptr::read_unaligned(new_mode);
-    let h = std::ptr::read_unaligned(new_mode.add(1));
-    let mut d = ComObj::inner(this)
-        .desc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if w != 0 {
-        d.width = w;
-    }
-    if h != 0 {
-        d.height = h;
-    }
-    S_OK
+    sc11::resize_target(ComObj::inner(this).native.as_ptr().cast(), new_mode)
 }
 
 unsafe extern "win64" fn sc_get_containing_output(
-    _this: PSwapChain,
+    this: PSwapChain,
     out_output: *mut *mut c_void,
 ) -> HRESULT {
     write_null_out(out_output);
-    if out_output.is_null() {
+    if this.is_null() || out_output.is_null() {
         return E_INVALIDARG;
     }
-    let mut fac: *mut c_void = std::ptr::null_mut();
-    let hr = CreateDXGIFactory(&IID_IDXGIFactory, &mut fac);
-    if hr != S_OK || fac.is_null() {
-        return hr;
-    }
-    let hr = crate::dxgi::adapter::primary_output(fac as *mut _, out_output);
-    com_call_release(fac);
-    hr
+    sc11::get_containing_output(ComObj::inner(this).native.as_ptr().cast(), out_output)
 }
 
 unsafe extern "win64" fn sc_get_frame_statistics(
@@ -2449,11 +2370,7 @@ unsafe extern "win64" fn sc_get_frame_statistics(
     if this.is_null() || out_stats.is_null() {
         return E_INVALIDARG;
     }
-    // DXGI_FRAME_STATISTICS is 32 bytes
-    std::ptr::write_bytes(out_stats as *mut u8, 0, 32);
-    let n = ComObj::inner(this).present_count.load(Ordering::Acquire);
-    std::ptr::write_unaligned(out_stats as *mut u32, n);
-    S_OK
+    sc11::get_frame_statistics(ComObj::inner(this).native.as_ptr().cast(), out_stats.cast())
 }
 
 unsafe extern "win64" fn sc_get_last_present_count(
@@ -2463,9 +2380,7 @@ unsafe extern "win64" fn sc_get_last_present_count(
     if this.is_null() || out_count.is_null() {
         return E_INVALIDARG;
     }
-    let n = ComObj::inner(this).present_count.load(Ordering::Acquire);
-    std::ptr::write_unaligned(out_count, n);
-    S_OK
+    sc11::get_last_present_count(ComObj::inner(this).native.as_ptr().cast(), out_count)
 }
 
 fn swapchain_vtbl() -> *const usize {
@@ -2541,9 +2456,15 @@ unsafe extern "win64" fn dev_vs_set_cbs(
     num: u32,
     bufs: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, bufs, |s| &mut s.vs_cbs);
-    }
+    set_slot_range(
+        this,
+        Binding::Buffer(t11::bind_flag::CONSTANT_BUFFER),
+        start,
+        num,
+        bufs,
+        |s| &mut s.vs_cbs,
+        |_, ctx, p| ctx11::vs_set_constant_buffers(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_ps_set_srvs(
@@ -2552,15 +2473,25 @@ unsafe extern "win64" fn dev_ps_set_srvs(
     num: u32,
     srvs: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, srvs, |s| &mut s.ps_srvs);
-    }
+    set_slot_range(
+        this,
+        Binding::Srv,
+        start,
+        num,
+        srvs,
+        |s| &mut s.ps_srvs,
+        |_, ctx, p| ctx11::ps_set_shader_resources(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_ps_set_shader(this: PDevice, ps: *mut c_void) {
-    if !this.is_null() {
-        set_single_slot(&ComObj::inner(this).state, ps, |s| &mut s.ps);
-    }
+    set_single_slot(
+        this,
+        Binding::Pixel,
+        ps,
+        |s| &mut s.ps,
+        |_, ctx, p| ctx11::ps_set_shader(ctx, p, std::ptr::null(), 0),
+    );
 }
 
 unsafe extern "win64" fn dev_ps_set_samplers(
@@ -2569,40 +2500,49 @@ unsafe extern "win64" fn dev_ps_set_samplers(
     num: u32,
     samplers: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, samplers, |s| &mut s.ps_samplers);
-    }
+    set_slot_range(
+        this,
+        Binding::Sampler,
+        start,
+        num,
+        samplers,
+        |s| &mut s.ps_samplers,
+        |_, ctx, p| ctx11::ps_set_samplers(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_vs_set_shader(this: PDevice, vs: *mut c_void) {
-    if !this.is_null() {
-        set_single_slot(&ComObj::inner(this).state, vs, |s| &mut s.vs);
-    }
+    set_single_slot(
+        this,
+        Binding::Vertex,
+        vs,
+        |s| &mut s.vs,
+        |st, ctx, p| {
+            st.layout_checked = false;
+            ctx11::vs_set_shader(ctx, p, std::ptr::null(), 0);
+        },
+    );
 }
 
 unsafe extern "win64" fn dev_draw_indexed(
     this: PDevice,
-    _index_count: u32,
-    _start_index: u32,
-    _base_vertex: i32,
+    index_count: u32,
+    start_index: u32,
+    base_vertex: i32,
 ) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draw_calls += 1;
-    }
+    renderer::draw(
+        this,
+        true,
+        Some(index_count),
+        1,
+        start_index,
+        base_vertex,
+        0,
+    );
 }
 
-unsafe extern "win64" fn dev_draw(this: PDevice, _vertex_count: u32, _start_vertex: u32) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draw_calls += 1;
-    }
+unsafe extern "win64" fn dev_draw(this: PDevice, vertex_count: u32, start_vertex: u32) {
+    renderer::draw(this, false, Some(vertex_count), 1, start_vertex, 0, 0);
 }
 
 unsafe extern "win64" fn dev_ps_set_cbs(
@@ -2611,15 +2551,28 @@ unsafe extern "win64" fn dev_ps_set_cbs(
     num: u32,
     bufs: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, bufs, |s| &mut s.ps_cbs);
-    }
+    set_slot_range(
+        this,
+        Binding::Buffer(t11::bind_flag::CONSTANT_BUFFER),
+        start,
+        num,
+        bufs,
+        |s| &mut s.ps_cbs,
+        |_, ctx, p| ctx11::ps_set_constant_buffers(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_ia_set_input_layout(this: PDevice, il: *mut c_void) {
-    if !this.is_null() {
-        set_single_slot(&ComObj::inner(this).state, il, |s| &mut s.ia_il);
-    }
+    set_single_slot(
+        this,
+        Binding::Layout,
+        il,
+        |s| &mut s.ia_il,
+        |st, ctx, p| {
+            st.layout_checked = false;
+            ctx11::ia_set_input_layout(ctx, p);
+        },
+    );
 }
 
 unsafe extern "win64" fn dev_ia_set_vertex_buffers(
@@ -2630,46 +2583,35 @@ unsafe extern "win64" fn dev_ia_set_vertex_buffers(
     strides: *const u32,
     offsets: *const u32,
 ) {
-    if this.is_null() || num == 0 {
+    if this.is_null()
+        || start as usize + num as usize > ia_slot_count(ComObj::inner(this).feature_level)
+    {
         return;
     }
-    let start = start as usize;
-    let count = num as usize;
-    let mut incoming = Vec::with_capacity(count);
-    for i in 0..count {
-        let p = if vbs.is_null() {
-            std::ptr::null_mut()
-        } else {
-            std::ptr::read_unaligned(vbs.add(i))
-        };
-        if !p.is_null() {
-            com_call_add_ref(p);
-        }
-        let st_v = if strides.is_null() { 0 } else { std::ptr::read_unaligned(strides.add(i)) };
-        let off_v = if offsets.is_null() { 0 } else { std::ptr::read_unaligned(offsets.add(i)) };
-        incoming.push((p, st_v, off_v));
-    }
-    let mut to_release = Vec::new();
-    {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (i, (p, stride, offset)) in incoming.into_iter().enumerate() {
-            let idx = start + i;
-            if idx < D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT {
-                let old = std::mem::replace(&mut st.ia_vbs[idx], p);
-                if !old.is_null() {
-                    to_release.push(old);
-                }
-                st.ia_vb_strides[idx] = stride;
-                st.ia_vb_offsets[idx] = offset;
-            } else if !p.is_null() {
-                to_release.push(p);
+    set_slot_range(
+        this,
+        Binding::Buffer(t11::bind_flag::VERTEX_BUFFER),
+        start,
+        num,
+        vbs,
+        |s| &mut s.ia_vbs,
+        |s, ctx, p| {
+            for i in 0..num as usize {
+                let slot = start as usize + i;
+                s.ia_vb_strides[slot] = if strides.is_null() {
+                    0
+                } else {
+                    std::ptr::read_unaligned(strides.add(i))
+                };
+                s.ia_vb_offsets[slot] = if offsets.is_null() {
+                    0
+                } else {
+                    std::ptr::read_unaligned(offsets.add(i))
+                };
             }
-        }
-    }
-    release_ptrs(to_release);
+            ctx11::ia_set_vertex_buffers(ctx, start, num, p, strides, offsets);
+        },
+    );
 }
 
 unsafe extern "win64" fn dev_ia_set_index_buffer(
@@ -2678,57 +2620,54 @@ unsafe extern "win64" fn dev_ia_set_index_buffer(
     format: u32,
     offset: u32,
 ) {
-    if this.is_null() {
-        return;
-    }
-    if !ib.is_null() {
-        com_call_add_ref(ib);
-    }
-    let old = {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.ia_ib_format = format;
-        st.ia_ib_offset = offset;
-        std::mem::replace(&mut st.ia_ib, ib)
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
+    set_single_slot(
+        this,
+        Binding::Buffer(t11::bind_flag::INDEX_BUFFER),
+        ib,
+        |s| &mut s.ia_ib,
+        |s, ctx, p| {
+            s.ia_ib_format = format;
+            s.ia_ib_offset = offset;
+            ctx11::ia_set_index_buffer(ctx, p, format, offset);
+        },
+    );
 }
 
 unsafe extern "win64" fn dev_draw_indexed_instanced(
     this: PDevice,
-    _index_count: u32,
-    _inst_count: u32,
-    _start_index: u32,
-    _base_vertex: i32,
-    _start_inst: u32,
+    index_count: u32,
+    inst_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+    start_inst: u32,
 ) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draw_calls += 1;
-    }
+    renderer::draw(
+        this,
+        true,
+        Some(index_count),
+        inst_count,
+        start_index,
+        base_vertex,
+        start_inst,
+    );
 }
 
 unsafe extern "win64" fn dev_draw_instanced(
     this: PDevice,
-    _vertex_count: u32,
-    _inst_count: u32,
-    _start_vertex: u32,
-    _start_inst: u32,
+    vertex_count: u32,
+    inst_count: u32,
+    start_vertex: u32,
+    start_inst: u32,
 ) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draw_calls += 1;
-    }
+    renderer::draw(
+        this,
+        false,
+        Some(vertex_count),
+        inst_count,
+        start_vertex,
+        0,
+        start_inst,
+    );
 }
 
 unsafe extern "win64" fn dev_gs_set_cbs(
@@ -2737,24 +2676,33 @@ unsafe extern "win64" fn dev_gs_set_cbs(
     num: u32,
     bufs: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, bufs, |s| &mut s.gs_cbs);
-    }
+    set_slot_range(
+        this,
+        Binding::Buffer(t11::bind_flag::CONSTANT_BUFFER),
+        start,
+        num,
+        bufs,
+        |s| &mut s.gs_cbs,
+        |_, ctx, p| ctx11::gs_set_constant_buffers(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_gs_set_shader(this: PDevice, gs: *mut c_void) {
-    if !this.is_null() {
-        set_single_slot(&ComObj::inner(this).state, gs, |s| &mut s.gs);
-    }
+    set_single_slot(
+        this,
+        Binding::Geometry,
+        gs,
+        |s| &mut s.gs,
+        |_, ctx, p| ctx11::gs_set_shader(ctx, p, std::ptr::null(), 0),
+    );
 }
 
 unsafe extern "win64" fn dev_ia_set_primitive_topology(this: PDevice, topo: u32) {
     if !this.is_null() {
-        ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ia_topology = topo;
+        let dev = ComObj::inner(this);
+        let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ia_topology = topo;
+        ctx11::ia_set_primitive_topology(dev.renderer.ctx, topo);
     }
 }
 
@@ -2764,9 +2712,15 @@ unsafe extern "win64" fn dev_vs_set_srvs(
     num: u32,
     srvs: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, srvs, |s| &mut s.vs_srvs);
-    }
+    set_slot_range(
+        this,
+        Binding::Srv,
+        start,
+        num,
+        srvs,
+        |s| &mut s.vs_srvs,
+        |_, ctx, p| ctx11::vs_set_shader_resources(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_vs_set_samplers(
@@ -2775,33 +2729,35 @@ unsafe extern "win64" fn dev_vs_set_samplers(
     num: u32,
     samplers: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, samplers, |s| &mut s.vs_samplers);
-    }
+    set_slot_range(
+        this,
+        Binding::Sampler,
+        start,
+        num,
+        samplers,
+        |s| &mut s.vs_samplers,
+        |_, ctx, p| ctx11::vs_set_samplers(ctx, start, num, p),
+    );
 }
 
-unsafe extern "win64" fn dev_set_predication(
-    this: PDevice,
-    pred: *mut c_void,
-    pred_val: BOOL,
-) {
+unsafe extern "win64" fn dev_set_predication(this: PDevice, pred: *mut c_void, pred_val: BOOL) {
     if this.is_null() {
         return;
     }
-    if !pred.is_null() {
-        com_call_add_ref(pred);
+    if !pred.is_null()
+        && !ComObj::<D3d10Async>::from_iface(pred, async_vtbl()).is_some_and(|q| {
+            q.inner.device == this && matches!(q.inner.kind, AsyncKind::Query(_, true))
+        })
+    {
+        log::warn!(target: "d3d", "D3D10 rejected foreign or invalid predicate");
+        return;
     }
-    let old = {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.predicate_value = pred_val;
-        std::mem::replace(&mut st.predicate, pred)
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
+    let mut st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    st.predicate_value = pred_val;
+    st.predicate = pred;
 }
 
 unsafe extern "win64" fn dev_gs_set_srvs(
@@ -2810,9 +2766,15 @@ unsafe extern "win64" fn dev_gs_set_srvs(
     num: u32,
     srvs: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, srvs, |s| &mut s.gs_srvs);
-    }
+    set_slot_range(
+        this,
+        Binding::Srv,
+        start,
+        num,
+        srvs,
+        |s| &mut s.gs_srvs,
+        |_, ctx, p| ctx11::gs_set_shader_resources(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_gs_set_samplers(
@@ -2821,9 +2783,15 @@ unsafe extern "win64" fn dev_gs_set_samplers(
     num: u32,
     samplers: *const *mut c_void,
 ) {
-    if !this.is_null() {
-        set_slot_range(&ComObj::inner(this).state, start as usize, num as usize, samplers, |s| &mut s.gs_samplers);
-    }
+    set_slot_range(
+        this,
+        Binding::Sampler,
+        start,
+        num,
+        samplers,
+        |s| &mut s.gs_samplers,
+        |_, ctx, p| ctx11::gs_set_samplers(ctx, start, num, p),
+    );
 }
 
 unsafe extern "win64" fn dev_om_set_render_targets(
@@ -2832,41 +2800,26 @@ unsafe extern "win64" fn dev_om_set_render_targets(
     rtvs: *const *mut c_void,
     dsv: *mut c_void,
 ) {
-    if this.is_null() {
+    if this.is_null() || num_views as usize > D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT {
         return;
     }
-    let n = (num_views as usize).min(D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT);
-    let mut new_rtvs = [std::ptr::null_mut(); D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    if Binding::Dsv.native(this, dsv).is_none() {
+        return;
+    }
+    let mut guest = [std::ptr::null_mut(); D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT];
     if !rtvs.is_null() {
-        for (i, slot) in new_rtvs.iter_mut().take(n).enumerate() {
-            let p = std::ptr::read_unaligned(rtvs.add(i));
-            if !p.is_null() {
-                com_call_add_ref(p);
-            }
-            *slot = p;
-        }
-    }
-    if !dsv.is_null() {
-        com_call_add_ref(dsv);
-    }
-    let mut to_release = Vec::new();
-    {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for i in 0..D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT {
-            let old = std::mem::replace(&mut st.om_rtvs[i], new_rtvs[i]);
-            if !old.is_null() {
-                to_release.push(old);
+        for (i, slot) in guest.iter_mut().take(num_views as usize).enumerate() {
+            *slot = std::ptr::read_unaligned(rtvs.add(i));
+            if Binding::Rtv.native(this, *slot).is_none() {
+                return;
             }
         }
-        let old_dsv = std::mem::replace(&mut st.om_dsv, dsv);
-        if !old_dsv.is_null() {
-            to_release.push(old_dsv);
-        }
     }
-    release_ptrs(to_release);
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.om_rtvs = guest;
+    st.om_dsv = dsv;
+    st.bind_outputs(dev.renderer.ctx);
 }
 
 unsafe extern "win64" fn dev_om_set_blend_state(
@@ -2875,29 +2828,21 @@ unsafe extern "win64" fn dev_om_set_blend_state(
     blend_factor: *const [f32; 4],
     sample_mask: u32,
 ) {
-    if this.is_null() {
-        return;
-    }
-    if !bs.is_null() {
-        com_call_add_ref(bs);
-    }
-    let factor = if blend_factor.is_null() {
-        [1.0, 1.0, 1.0, 1.0]
-    } else {
-        std::ptr::read_unaligned(blend_factor)
-    };
-    let old = {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.om_blend_factor = factor;
-        st.om_sample_mask = sample_mask;
-        std::mem::replace(&mut st.om_blend_state, bs)
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
+    set_single_slot(
+        this,
+        Binding::Blend,
+        bs,
+        |s| &mut s.om_blend_state,
+        |s, ctx, p| {
+            s.om_blend_factor = if blend_factor.is_null() {
+                [1.0; 4]
+            } else {
+                std::ptr::read_unaligned(blend_factor)
+            };
+            s.om_sample_mask = sample_mask;
+            ctx11::om_set_blend_state(ctx, p, &s.om_blend_factor, sample_mask);
+        },
+    );
 }
 
 unsafe extern "win64" fn dev_om_set_depth_stencil_state(
@@ -2905,23 +2850,16 @@ unsafe extern "win64" fn dev_om_set_depth_stencil_state(
     dss: *mut c_void,
     stencil_ref: u32,
 ) {
-    if this.is_null() {
-        return;
-    }
-    if !dss.is_null() {
-        com_call_add_ref(dss);
-    }
-    let old = {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.om_stencil_ref = stencil_ref;
-        std::mem::replace(&mut st.om_dss, dss)
-    };
-    if !old.is_null() {
-        com_call_release(old);
-    }
+    set_single_slot(
+        this,
+        Binding::DepthStencil,
+        dss,
+        |s| &mut s.om_dss,
+        |s, ctx, p| {
+            s.om_stencil_ref = stencil_ref;
+            ctx11::om_set_depth_stencil_state(ctx, p, stencil_ref);
+        },
+    );
 }
 
 unsafe extern "win64" fn dev_so_set_targets(
@@ -2930,10 +2868,10 @@ unsafe extern "win64" fn dev_so_set_targets(
     targets: *const *mut c_void,
     offsets: *const u32,
 ) {
-    if this.is_null() {
+    if this.is_null() || num as usize > D3D10_SO_BUFFER_SLOT_COUNT {
         return;
     }
-    let n = (num as usize).min(D3D10_SO_BUFFER_SLOT_COUNT);
+    let n = num as usize;
     let mut new_t = [std::ptr::null_mut(); D3D10_SO_BUFFER_SLOT_COUNT];
     let mut new_o = [0u32; D3D10_SO_BUFFER_SLOT_COUNT];
     for i in 0..n {
@@ -2942,50 +2880,43 @@ unsafe extern "win64" fn dev_so_set_targets(
         } else {
             std::ptr::read_unaligned(targets.add(i))
         };
-        if !p.is_null() {
-            com_call_add_ref(p);
+        if Binding::Buffer(t11::bind_flag::STREAM_OUTPUT)
+            .native(this, p)
+            .is_none()
+            || (!p.is_null() && new_t[..i].contains(&p))
+        {
+            return;
         }
         new_t[i] = p;
-        new_o[i] = if offsets.is_null() { 0 } else { std::ptr::read_unaligned(offsets.add(i)) };
-    }
-    let mut to_release = Vec::new();
-    {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for i in 0..D3D10_SO_BUFFER_SLOT_COUNT {
-            let old = std::mem::replace(&mut st.so_targets[i], new_t[i]);
-            if !old.is_null() {
-                to_release.push(old);
-            }
-            st.so_offsets[i] = new_o[i];
+        new_o[i] = if p.is_null() || offsets.is_null() {
+            0
+        } else {
+            std::ptr::read_unaligned(offsets.add(i))
+        };
+        if new_o[i] != u32::MAX && new_o[i] % 4 != 0 {
+            return;
         }
     }
-    release_ptrs(to_release);
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.set_output_buffers(dev.renderer.ctx, new_t, new_o);
 }
 
 unsafe extern "win64" fn dev_draw_auto(this: PDevice) {
-    if !this.is_null() {
-        ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .draw_calls += 1;
-    }
+    renderer::draw(this, false, None, 1, 0, 0, 0);
 }
 
 unsafe extern "win64" fn dev_rs_set_state(this: PDevice, rs: *mut c_void) {
-    if !this.is_null() {
-        set_single_slot(&ComObj::inner(this).state, rs, |s| &mut s.rs_state);
-    }
+    set_single_slot(
+        this,
+        Binding::Rasterizer,
+        rs,
+        |s| &mut s.rs_state,
+        |_, ctx, p| ctx11::rs_set_state(ctx, p),
+    );
 }
 
-unsafe extern "win64" fn dev_rs_set_viewports(
-    this: PDevice,
-    num: u32,
-    vps: *const D3D10_VIEWPORT,
-) {
+unsafe extern "win64" fn dev_rs_set_viewports(this: PDevice, num: u32, vps: *const D3D10_VIEWPORT) {
     if this.is_null() {
         return;
     }
@@ -2996,18 +2927,26 @@ unsafe extern "win64" fn dev_rs_set_viewports(
             list.push(std::ptr::read_unaligned(vps.add(i)));
         }
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .rs_viewports = list;
+    // Unlike D3D11 the first four D3D10 fields are integers.
+    let mut native =
+        [t11::D3D11_VIEWPORT::default(); D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    for (dst, src) in native.iter_mut().zip(&list) {
+        *dst = t11::D3D11_VIEWPORT {
+            TopLeftX: src.top_left_x as f32,
+            TopLeftY: src.top_left_y as f32,
+            Width: src.width as f32,
+            Height: src.height as f32,
+            MinDepth: src.min_depth,
+            MaxDepth: src.max_depth,
+        };
+    }
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    ctx11::rs_set_viewports(dev.renderer.ctx, list.len() as u32, native.as_ptr());
+    st.rs_viewports = list;
 }
 
-unsafe extern "win64" fn dev_rs_set_scissor_rects(
-    this: PDevice,
-    num: u32,
-    rects: *const RECT,
-) {
+unsafe extern "win64" fn dev_rs_set_scissor_rects(this: PDevice, num: u32, rects: *const RECT) {
     if this.is_null() {
         return;
     }
@@ -3018,171 +2957,137 @@ unsafe extern "win64" fn dev_rs_set_scissor_rects(
             list.push(std::ptr::read_unaligned(rects.add(i)));
         }
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .rs_scissors = list;
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    ctx11::rs_set_scissor_rects(dev.renderer.ctx, list.len() as u32, list.as_ptr().cast());
+    st.rs_scissors = list;
 }
 
 unsafe extern "win64" fn dev_copy_subresource_region(
-    _this: PDevice,
+    this: PDevice,
     dst: *mut c_void,
-    _dst_sub: u32,
+    dst_sub: u32,
     dst_x: u32,
-    _dst_y: u32,
-    _dst_z: u32,
+    dst_y: u32,
+    dst_z: u32,
     src: *mut c_void,
-    _src_sub: u32,
+    src_sub: u32,
     src_box: *const D3D10_BOX,
 ) {
-    if dst.is_null() || src.is_null() || dst == src {
-        return;
-    }
-    let (Some(dst_r), Some(src_r)) = (resource_from_ptr(dst), resource_from_ptr(src)) else {
+    let (Some(dst), Some(src)) = (renderer::resource(this, dst), renderer::resource(this, src))
+    else {
         return;
     };
-    let src_bytes = {
-        let g = src_r.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-        let (start, end) = if src_box.is_null() {
-            (0, g.bytes.len())
-        } else {
-            let b = std::ptr::read_unaligned(src_box);
-            let s = (b.left as usize).min(g.bytes.len());
-            let e = (b.right as usize).min(g.bytes.len()).max(s);
-            (s, e)
-        };
-        g.bytes[start..end].to_vec()
-    };
-    let mut dg = dst_r.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-    let off = (dst_x as usize).min(dg.bytes.len());
-    let copy_len = src_bytes.len().min(dg.bytes.len() - off);
-    dg.bytes[off..off + copy_len].copy_from_slice(&src_bytes[..copy_len]);
+    ctx11::copy_subresource_region(
+        ComObj::inner(this).renderer.ctx,
+        dst,
+        dst_sub,
+        dst_x,
+        dst_y,
+        dst_z,
+        src,
+        src_sub,
+        src_box.cast(),
+    );
 }
 
-unsafe extern "win64" fn dev_copy_resource(
-    _this: PDevice,
-    dst: *mut c_void,
-    src: *mut c_void,
-) {
-    if dst.is_null() || src.is_null() || dst == src {
+unsafe extern "win64" fn dev_copy_resource(this: PDevice, dst: *mut c_void, src: *mut c_void) {
+    if dst == src {
         return;
     }
-    let (Some(dst_r), Some(src_r)) = (resource_from_ptr(dst), resource_from_ptr(src)) else {
+    let (Some(dst), Some(src)) = (renderer::resource(this, dst), renderer::resource(this, src))
+    else {
         return;
     };
-    let src_bytes = src_r
-        .inner
-        .data
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .bytes
-        .clone();
-    let mut dg = dst_r.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-    let n = src_bytes.len().min(dg.bytes.len());
-    dg.bytes[..n].copy_from_slice(&src_bytes[..n]);
+    ctx11::copy_resource(ComObj::inner(this).renderer.ctx, dst, src);
 }
 
 unsafe extern "win64" fn dev_update_subresource(
-    _this: PDevice,
+    this: PDevice,
     dst: *mut c_void,
-    _dst_sub: u32,
+    dst_sub: u32,
     dst_box: *const D3D10_BOX,
     src_data: *const c_void,
     src_row_pitch: u32,
-    _src_depth_pitch: u32,
+    src_depth_pitch: u32,
 ) {
-    if dst.is_null() || src_data.is_null() {
-        return;
-    }
-    let Some(dst_r) = resource_from_ptr(dst) else {
+    let Some(dst) = renderer::resource(this, dst) else {
         return;
     };
-    let mut dg = dst_r.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-    let (off, max_len) = if dst_box.is_null() {
-        (0, dg.bytes.len())
-    } else {
-        let b = std::ptr::read_unaligned(dst_box);
-        let s = (b.left as usize).min(dg.bytes.len());
-        let e = (b.right as usize).min(dg.bytes.len()).max(s);
-        (s, e - s)
-    };
-    let copy_len = if src_row_pitch != 0 && matches!(dst_r.inner.kind, ResourceKind::Buffer(_)) {
-        (src_row_pitch as usize).min(max_len)
-    } else {
-        max_len
-    };
-    if copy_len > 0 {
-        std::ptr::copy_nonoverlapping(
-            src_data as *const u8,
-            dg.bytes.as_mut_ptr().add(off),
-            copy_len,
-        );
-    }
+    ctx11::update_subresource(
+        ComObj::inner(this).renderer.ctx,
+        dst,
+        dst_sub,
+        dst_box.cast(),
+        src_data,
+        src_row_pitch,
+        src_depth_pitch,
+    );
 }
 
 unsafe extern "win64" fn dev_clear_rtv(
-    _this: PDevice,
+    this: PDevice,
     rtv: *mut c_void,
     color_rgba: *const [f32; 4],
 ) {
     if rtv.is_null() || color_rgba.is_null() {
         return;
     }
-    let Some(view) = ComObj::<D3d10View>::from_iface(rtv, rtv_vtbl()) else {
-        return;
-    };
-    let Some(res) = resource_from_ptr(view.inner.resource) else {
-        return;
-    };
-    let c = std::ptr::read_unaligned(color_rgba);
-    let px = [
-        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-    ];
-    let mut dg = res.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-    for chunk in dg.bytes.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&px);
+    if let Some(view) = Binding::Rtv.native(this, rtv) {
+        ctx11::clear_render_target_view(ComObj::inner(this).renderer.ctx, view, color_rgba);
     }
 }
 
 unsafe extern "win64" fn dev_clear_dsv_impl(
-    _this: PDevice,
+    this: PDevice,
     dsv: *mut c_void,
-    _clear_flags: u32,
+    clear_flags: u32,
     depth: f32,
-    _stencil: u8,
+    stencil: u8,
 ) {
     if dsv.is_null() {
         return;
     }
-    let Some(view) = ComObj::<D3d10View>::from_iface(dsv, dsv_vtbl()) else {
-        return;
-    };
-    let Some(res) = resource_from_ptr(view.inner.resource) else {
-        return;
-    };
-    let dbits = depth.to_le_bytes();
-    let mut dg = res.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-    for chunk in dg.bytes.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&dbits);
+    if let Some(view) = Binding::Dsv.native(this, dsv) {
+        ctx11::clear_depth_stencil_view(
+            ComObj::inner(this).renderer.ctx,
+            view,
+            clear_flags,
+            depth,
+            stencil,
+        );
     }
 }
 crate::win64_bridge!(fn dev_clear_dsv_impl(PDevice, *mut c_void, u32, f32, u8) -> ());
 
-unsafe extern "win64" fn dev_generate_mips(_this: PDevice, _srv: *mut c_void) {}
+unsafe extern "win64" fn dev_generate_mips(this: PDevice, srv: *mut c_void) {
+    if !srv.is_null() {
+        if let Some(view) = Binding::Srv.native(this, srv) {
+            ctx11::generate_mips(ComObj::inner(this).renderer.ctx, view);
+        }
+    }
+}
 
 unsafe extern "win64" fn dev_resolve_subresource(
     this: PDevice,
     dst: *mut c_void,
-    _dst_sub: u32,
+    dst_sub: u32,
     src: *mut c_void,
-    _src_sub: u32,
-    _fmt: u32,
+    src_sub: u32,
+    fmt: u32,
 ) {
-    dev_copy_resource(this, dst, src);
+    let (Some(dst), Some(src)) = (renderer::resource(this, dst), renderer::resource(this, src))
+    else {
+        return;
+    };
+    ctx11::resolve_subresource(
+        ComObj::inner(this).renderer.ctx,
+        dst,
+        dst_sub,
+        src,
+        src_sub,
+        fmt,
+    );
 }
 
 // Slots 39..62: Pipeline getters
@@ -3261,33 +3166,29 @@ unsafe extern "win64" fn dev_ia_get_vertex_buffers(
     }
     let start = start as usize;
     let count = num as usize;
-    let mut items = Vec::with_capacity(count);
-    {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for i in 0..count {
-            let idx = start + i;
-            if idx < D3D10_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT {
-                items.push((st.ia_vbs[idx], st.ia_vb_strides[idx], st.ia_vb_offsets[idx]));
-            } else {
-                items.push((std::ptr::null_mut(), 0, 0));
-            }
-        }
-    }
-    for (i, (p, stride, offset)) in items.into_iter().enumerate() {
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for i in 0..count {
+        let idx = start + i;
         if !out_vbs.is_null() {
-            if !p.is_null() {
-                com_call_add_ref(p);
-            }
-            std::ptr::write_unaligned(out_vbs.add(i), p);
+            write_bound(
+                out_vbs.add(i),
+                st.ia_vbs.get(idx).copied().unwrap_or(std::ptr::null_mut()),
+            );
         }
         if !out_strides.is_null() {
-            std::ptr::write_unaligned(out_strides.add(i), stride);
+            std::ptr::write_unaligned(
+                out_strides.add(i),
+                st.ia_vb_strides.get(idx).copied().unwrap_or(0),
+            );
         }
         if !out_offsets.is_null() {
-            std::ptr::write_unaligned(out_offsets.add(i), offset);
+            std::ptr::write_unaligned(
+                out_offsets.add(i),
+                st.ia_vb_offsets.get(idx).copied().unwrap_or(0),
+            );
         }
     }
 }
@@ -3301,24 +3202,16 @@ unsafe extern "win64" fn dev_ia_get_index_buffer(
     if this.is_null() {
         return;
     }
-    let (ib, fmt, off) = {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (st.ia_ib, st.ia_ib_format, st.ia_ib_offset)
-    };
-    if !out_ib.is_null() {
-        if !ib.is_null() {
-            com_call_add_ref(ib);
-        }
-        std::ptr::write_unaligned(out_ib, ib);
-    }
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_bound(out_ib, st.ia_ib);
     if !out_format.is_null() {
-        std::ptr::write_unaligned(out_format, fmt);
+        std::ptr::write_unaligned(out_format, st.ia_ib_format);
     }
     if !out_offset.is_null() {
-        std::ptr::write_unaligned(out_offset, off);
+        std::ptr::write_unaligned(out_offset, st.ia_ib_offset);
     }
 }
 
@@ -3381,21 +3274,13 @@ unsafe extern "win64" fn dev_get_predication(
     if this.is_null() {
         return;
     }
-    let (p, v) = {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (st.predicate, st.predicate_value)
-    };
-    if !out_pred.is_null() {
-        if !p.is_null() {
-            com_call_add_ref(p);
-        }
-        std::ptr::write_unaligned(out_pred, p);
-    }
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_bound(out_pred, st.predicate);
     if !out_val.is_null() {
-        std::ptr::write_unaligned(out_val, v);
+        std::ptr::write_unaligned(out_val, st.predicate_value);
     }
 }
 
@@ -3430,28 +3315,16 @@ unsafe extern "win64" fn dev_om_get_render_targets(
     if this.is_null() {
         return;
     }
-    let (rtvs, dsv) = {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (st.om_rtvs, st.om_dsv)
-    };
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if !out_rtvs.is_null() {
-        let n = (num_views as usize).min(D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT);
-        for (i, &p) in rtvs.iter().take(n).enumerate() {
-            if !p.is_null() {
-                com_call_add_ref(p);
-            }
-            std::ptr::write_unaligned(out_rtvs.add(i), p);
+        for (i, &p) in st.om_rtvs.iter().take(num_views as usize).enumerate() {
+            write_bound(out_rtvs.add(i), p);
         }
     }
-    if !out_dsv.is_null() {
-        if !dsv.is_null() {
-            com_call_add_ref(dsv);
-        }
-        std::ptr::write_unaligned(out_dsv, dsv);
-    }
+    write_bound(out_dsv, st.om_dsv);
 }
 
 unsafe extern "win64" fn dev_om_get_blend_state(
@@ -3463,24 +3336,16 @@ unsafe extern "win64" fn dev_om_get_blend_state(
     if this.is_null() {
         return;
     }
-    let (bs, factor, mask) = {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (st.om_blend_state, st.om_blend_factor, st.om_sample_mask)
-    };
-    if !out_bs.is_null() {
-        if !bs.is_null() {
-            com_call_add_ref(bs);
-        }
-        std::ptr::write_unaligned(out_bs, bs);
-    }
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_bound(out_bs, st.om_blend_state);
     if !out_factor.is_null() {
-        std::ptr::write_unaligned(out_factor, factor);
+        std::ptr::write_unaligned(out_factor, st.om_blend_factor);
     }
     if !out_mask.is_null() {
-        std::ptr::write_unaligned(out_mask, mask);
+        std::ptr::write_unaligned(out_mask, st.om_sample_mask);
     }
 }
 
@@ -3492,21 +3357,13 @@ unsafe extern "win64" fn dev_om_get_depth_stencil_state(
     if this.is_null() {
         return;
     }
-    let (dss, sref) = {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (st.om_dss, st.om_stencil_ref)
-    };
-    if !out_dss.is_null() {
-        if !dss.is_null() {
-            com_call_add_ref(dss);
-        }
-        std::ptr::write_unaligned(out_dss, dss);
-    }
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_bound(out_dss, st.om_dss);
     if !out_ref.is_null() {
-        std::ptr::write_unaligned(out_ref, sref);
+        std::ptr::write_unaligned(out_ref, st.om_stencil_ref);
     }
 }
 
@@ -3519,23 +3376,16 @@ unsafe extern "win64" fn dev_so_get_targets(
     if this.is_null() {
         return;
     }
-    let (targets, offsets) = {
-        let st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        (st.so_targets, st.so_offsets)
-    };
-    let n = (num as usize).min(D3D10_SO_BUFFER_SLOT_COUNT);
-    for i in 0..n {
+    let st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for i in 0..(num as usize).min(D3D10_SO_BUFFER_SLOT_COUNT) {
         if !out_targets.is_null() {
-            if !targets[i].is_null() {
-                com_call_add_ref(targets[i]);
-            }
-            std::ptr::write_unaligned(out_targets.add(i), targets[i]);
+            write_bound(out_targets.add(i), st.so_targets[i]);
         }
         if !out_offsets.is_null() {
-            std::ptr::write_unaligned(out_offsets.add(i), offsets[i]);
+            std::ptr::write_unaligned(out_offsets.add(i), st.so_offsets[i]);
         }
     }
 }
@@ -3680,17 +3530,21 @@ unsafe extern "win64" fn dev_clear_state(this: PDevice) {
     if this.is_null() {
         return;
     }
-    let ptrs = {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        st.take_all_bound_ptrs()
+    let dev = ComObj::inner(this);
+    let mut st = dev.state.lock().unwrap_or_else(|e| e.into_inner());
+    ctx11::clear_state(dev.renderer.ctx);
+    *st = DevicePipelineState {
+        text_filter_w: st.text_filter_w,
+        text_filter_h: st.text_filter_h,
+        ..Default::default()
     };
-    release_ptrs(ptrs);
 }
 
-unsafe extern "win64" fn dev_flush(_this: PDevice) {}
+unsafe extern "win64" fn dev_flush(this: PDevice) {
+    if !this.is_null() {
+        ctx11::flush(ComObj::inner(this).renderer.ctx);
+    }
+}
 
 // Slots 71..97: Object creation & capability queries
 unsafe extern "win64" fn dev_create_buffer(
@@ -3703,39 +3557,12 @@ unsafe extern "win64" fn dev_create_buffer(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let d = std::ptr::read_unaligned(desc);
-    if d.byte_width == 0 {
-        return E_INVALIDARG;
-    }
-    if out_buf.is_null() {
-        return S_FALSE;
-    }
-    let len = (d.byte_width as usize).min(256 * 1024 * 1024);
-    let mut bytes = vec![0u8; len];
-    if !initial_data.is_null() {
-        let init = std::ptr::read_unaligned(initial_data);
-        if !init.sys_mem.is_null() {
-            std::ptr::copy_nonoverlapping(init.sys_mem as *const u8, bytes.as_mut_ptr(), len);
-        }
-    }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        buffer_vtbl(),
-        D3d10Resource {
-            device: this,
-            kind: ResourceKind::Buffer(d),
-            eviction_priority: AtomicU32::new(0x7800_0000),
-            private: Mutex::new(PrivateData::default()),
-            data: Mutex::new(ResourceData {
-                bytes,
-                row_pitch: len as u32,
-                depth_pitch: len as u32,
-                mapped: false,
-            }),
-        },
-    );
-    std::ptr::write_unaligned(out_buf, obj as *mut c_void);
-    S_OK
+    renderer::create_resource(
+        this,
+        ResourceKind::Buffer(std::ptr::read_unaligned(desc)),
+        initial_data,
+        out_buf,
+    )
 }
 
 unsafe extern "win64" fn dev_create_tex1d(
@@ -3748,47 +3575,12 @@ unsafe extern "win64" fn dev_create_tex1d(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = std::ptr::read_unaligned(desc);
-    if d.width == 0 || d.array_size == 0 {
-        return E_INVALIDARG;
-    }
-    if d.mip_levels == 0 {
-        d.mip_levels = 32 - d.width.leading_zeros();
-    }
-    if out_tex.is_null() {
-        return S_FALSE;
-    }
-    let bpp = dxgi_format_bpp(d.format);
-    let row_pitch = (d.width as usize).saturating_mul(bpp);
-    let total = row_pitch
-        .saturating_mul(d.array_size as usize)
-        .min(64 * 1024 * 1024);
-    let mut bytes = vec![0u8; total];
-    if !initial_data.is_null() {
-        let init = std::ptr::read_unaligned(initial_data);
-        if !init.sys_mem.is_null() {
-            let n = row_pitch.min(total);
-            std::ptr::copy_nonoverlapping(init.sys_mem as *const u8, bytes.as_mut_ptr(), n);
-        }
-    }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        tex1d_vtbl(),
-        D3d10Resource {
-            device: this,
-            kind: ResourceKind::Tex1D(d),
-            eviction_priority: AtomicU32::new(0x7800_0000),
-            private: Mutex::new(PrivateData::default()),
-            data: Mutex::new(ResourceData {
-                bytes,
-                row_pitch: row_pitch as u32,
-                depth_pitch: total as u32,
-                mapped: false,
-            }),
-        },
-    );
-    std::ptr::write_unaligned(out_tex, obj as *mut c_void);
-    S_OK
+    renderer::create_resource(
+        this,
+        ResourceKind::Tex1D(std::ptr::read_unaligned(desc)),
+        initial_data,
+        out_tex,
+    )
 }
 
 unsafe extern "win64" fn dev_create_tex2d(
@@ -3801,58 +3593,12 @@ unsafe extern "win64" fn dev_create_tex2d(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = std::ptr::read_unaligned(desc);
-    if d.width == 0 || d.height == 0 || d.array_size == 0 {
-        return E_INVALIDARG;
-    }
-    if d.mip_levels == 0 {
-        d.mip_levels = 32 - d.width.max(d.height).leading_zeros();
-    }
-    if out_tex.is_null() {
-        return S_FALSE;
-    }
-    let bpp = dxgi_format_bpp(d.format);
-    let row_pitch = (d.width as usize).saturating_mul(bpp);
-    let slice = row_pitch.saturating_mul(d.height as usize);
-    let total = slice.min(64 * 1024 * 1024);
-    let mut bytes = vec![0u8; total];
-    if !initial_data.is_null() {
-        let init = std::ptr::read_unaligned(initial_data);
-        if !init.sys_mem.is_null() && row_pitch > 0 {
-            let src_pitch = if init.sys_mem_pitch == 0 {
-                row_pitch
-            } else {
-                init.sys_mem_pitch as usize
-            };
-            let rows = (total / row_pitch).min(d.height as usize);
-            for y in 0..rows {
-                let copy_w = row_pitch.min(src_pitch);
-                std::ptr::copy_nonoverlapping(
-                    (init.sys_mem as *const u8).add(y * src_pitch),
-                    bytes.as_mut_ptr().add(y * row_pitch),
-                    copy_w,
-                );
-            }
-        }
-    }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        tex2d_vtbl(),
-        D3d10Resource {
-            device: this,
-            kind: ResourceKind::Tex2D(d),
-            eviction_priority: AtomicU32::new(0x7800_0000),
-            private: Mutex::new(PrivateData::default()),
-            data: Mutex::new(ResourceData {
-                bytes,
-                row_pitch: row_pitch as u32,
-                depth_pitch: total as u32,
-                mapped: false,
-            }),
-        },
-    );
-    std::ptr::write_unaligned(out_tex, obj as *mut c_void);
-    S_OK
+    renderer::create_resource(
+        this,
+        ResourceKind::Tex2D(std::ptr::read_unaligned(desc)),
+        initial_data,
+        out_tex,
+    )
 }
 
 unsafe extern "win64" fn dev_create_tex3d(
@@ -3865,47 +3611,12 @@ unsafe extern "win64" fn dev_create_tex3d(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let mut d = std::ptr::read_unaligned(desc);
-    if d.width == 0 || d.height == 0 || d.depth == 0 {
-        return E_INVALIDARG;
-    }
-    if d.mip_levels == 0 {
-        d.mip_levels = 32 - d.width.max(d.height).max(d.depth).leading_zeros();
-    }
-    if out_tex.is_null() {
-        return S_FALSE;
-    }
-    let bpp = dxgi_format_bpp(d.format);
-    let row_pitch = (d.width as usize).saturating_mul(bpp);
-    let depth_pitch = row_pitch.saturating_mul(d.height as usize);
-    let total = depth_pitch
-        .saturating_mul(d.depth as usize)
-        .min(64 * 1024 * 1024);
-    let mut bytes = vec![0u8; total];
-    if !initial_data.is_null() {
-        let init = std::ptr::read_unaligned(initial_data);
-        if !init.sys_mem.is_null() {
-            std::ptr::copy_nonoverlapping(init.sys_mem as *const u8, bytes.as_mut_ptr(), total);
-        }
-    }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        tex3d_vtbl(),
-        D3d10Resource {
-            device: this,
-            kind: ResourceKind::Tex3D(d),
-            eviction_priority: AtomicU32::new(0x7800_0000),
-            private: Mutex::new(PrivateData::default()),
-            data: Mutex::new(ResourceData {
-                bytes,
-                row_pitch: row_pitch as u32,
-                depth_pitch: depth_pitch as u32,
-                mapped: false,
-            }),
-        },
-    );
-    std::ptr::write_unaligned(out_tex, obj as *mut c_void);
-    S_OK
+    renderer::create_resource(
+        this,
+        ResourceKind::Tex3D(std::ptr::read_unaligned(desc)),
+        initial_data,
+        out_tex,
+    )
 }
 
 unsafe extern "win64" fn dev_create_srv(
@@ -3914,31 +3625,13 @@ unsafe extern "win64" fn dev_create_srv(
     desc: *const D3D10_SHADER_RESOURCE_VIEW_DESC,
     out_srv: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_srv);
-    if this.is_null() || resource.is_null() {
-        return E_INVALIDARG;
-    }
-    if out_srv.is_null() {
-        return S_FALSE;
-    }
-    let d = if desc.is_null() {
-        D3D10_SHADER_RESOURCE_VIEW_DESC::default()
-    } else {
-        std::ptr::read_unaligned(desc)
-    };
-    com_call_add_ref(resource);
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        srv_vtbl(),
-        D3d10View {
-            device: this,
-            resource,
-            kind: ViewKind::Srv(d),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out_srv, obj as *mut c_void);
-    S_OK
+    renderer::create_view(
+        this,
+        resource,
+        t11::bind_flag::SHADER_RESOURCE,
+        out_srv,
+        |res, out| res11::create_srv(res, desc.cast(), out),
+    )
 }
 
 unsafe extern "win64" fn dev_create_rtv(
@@ -3947,31 +3640,13 @@ unsafe extern "win64" fn dev_create_rtv(
     desc: *const D3D10_RENDER_TARGET_VIEW_DESC,
     out_rtv: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_rtv);
-    if this.is_null() || resource.is_null() {
-        return E_INVALIDARG;
-    }
-    if out_rtv.is_null() {
-        return S_FALSE;
-    }
-    let d = if desc.is_null() {
-        D3D10_RENDER_TARGET_VIEW_DESC::default()
-    } else {
-        std::ptr::read_unaligned(desc)
-    };
-    com_call_add_ref(resource);
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        rtv_vtbl(),
-        D3d10View {
-            device: this,
-            resource,
-            kind: ViewKind::Rtv(d),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out_rtv, obj as *mut c_void);
-    S_OK
+    renderer::create_view(
+        this,
+        resource,
+        t11::bind_flag::RENDER_TARGET,
+        out_rtv,
+        |res, out| res11::create_rtv(res, desc.cast(), out),
+    )
 }
 
 unsafe extern "win64" fn dev_create_dsv(
@@ -3980,31 +3655,28 @@ unsafe extern "win64" fn dev_create_dsv(
     desc: *const D3D10_DEPTH_STENCIL_VIEW_DESC,
     out_dsv: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(out_dsv);
-    if this.is_null() || resource.is_null() {
-        return E_INVALIDARG;
-    }
-    if out_dsv.is_null() {
-        return S_FALSE;
-    }
-    let d = if desc.is_null() {
-        D3D10_DEPTH_STENCIL_VIEW_DESC::default()
-    } else {
-        std::ptr::read_unaligned(desc)
-    };
-    com_call_add_ref(resource);
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        dsv_vtbl(),
-        D3d10View {
-            device: this,
-            resource,
-            kind: ViewKind::Dsv(d),
-            private: Mutex::new(PrivateData::default()),
+    let native = (!desc.is_null()).then(|| {
+        let d = std::ptr::read_unaligned(desc);
+        t11::D3D11_DEPTH_STENCIL_VIEW_DESC {
+            Format: d.format,
+            ViewDimension: d.view_dimension,
+            Flags: 0,
+            u: d.union_words,
+        }
+    });
+    renderer::create_view(
+        this,
+        resource,
+        t11::bind_flag::DEPTH_STENCIL,
+        out_dsv,
+        |res, out| {
+            res11::create_dsv(
+                res,
+                native.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                out,
+            )
         },
-    );
-    std::ptr::write_unaligned(out_dsv, obj as *mut c_void);
-    S_OK
+    )
 }
 
 unsafe extern "win64" fn dev_create_input_layout(
@@ -4016,51 +3688,71 @@ unsafe extern "win64" fn dev_create_input_layout(
     out_il: *mut *mut c_void,
 ) -> HRESULT {
     write_null_out(out_il);
-    if this.is_null() || (num_elements > 0 && input_elements.is_null()) || bytecode.is_null() || bytecode_len == 0 {
+    if this.is_null() || bytecode.is_null() || bytecode_len > u32::MAX as usize {
         return E_INVALIDARG;
     }
-    if out_il.is_null() {
-        return S_FALSE;
+    let dev = ComObj::inner(this);
+    let bytes = std::slice::from_raw_parts(bytecode.cast::<u8>(), bytecode_len);
+    if let Err(e) = shaders::validate_layout(
+        bytes,
+        input_elements.cast(),
+        num_elements,
+        dev.feature_level,
+    ) {
+        log::warn!(target: "d3d", "D3D10 CreateInputLayout: {e}");
+        return E_INVALIDARG;
     }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        plain_child_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: ChildKind::InputLayout,
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out_il, obj as *mut c_void);
-    S_OK
+    renderer::create_child(this, ChildKind::InputLayout, out_il, |out| {
+        dev11::create_input_layout(
+            dev.renderer.dev(),
+            input_elements.cast(),
+            num_elements,
+            bytecode,
+            bytecode_len,
+            out,
+        )
+    })
 }
 
 unsafe fn create_shader_obj(
     this: PDevice,
     bytecode: *const c_void,
-    bytecode_len: usize,
+    len: usize,
     out: *mut *mut c_void,
-    make: fn(Vec<u8>) -> ChildKind,
+    stage: ProgramKind,
 ) -> HRESULT {
     write_null_out(out);
-    if this.is_null() || bytecode.is_null() || bytecode_len == 0 {
+    if this.is_null() || bytecode.is_null() || len > u32::MAX as usize {
         return E_INVALIDARG;
     }
-    if out.is_null() {
-        return S_FALSE;
+    let dev = ComObj::inner(this);
+    let bytes = std::slice::from_raw_parts(bytecode.cast::<u8>(), len);
+    let inputs = match shaders::validate(bytes, stage, dev.feature_level) {
+        Ok(inputs) => inputs,
+        Err(e) => {
+            log::warn!(target: "d3d", "D3D10 Create{stage:?}Shader: {e}");
+            return E_INVALIDARG;
+        }
+    };
+    // D3D11's ShaderBlob owns the original bytes and hash. Delay translation
+    // until GraphicsPipeline knows the linked stages, root and input layout.
+    let device = dev.renderer.dev();
+    match stage {
+        ProgramKind::Vertex => {
+            renderer::create_child(this, ChildKind::VertexShader(inputs), out, |p| {
+                dev11::create_vertex_shader(device, bytecode, len, std::ptr::null_mut(), p)
+            })
+        }
+        ProgramKind::Pixel => renderer::create_child(this, ChildKind::PixelShader, out, |p| {
+            dev11::create_pixel_shader(device, bytecode, len, std::ptr::null_mut(), p)
+        }),
+        ProgramKind::Geometry => {
+            renderer::create_child(this, ChildKind::GeometryShader, out, |p| {
+                dev11::create_geometry_shader(device, bytecode, len, std::ptr::null_mut(), p)
+            })
+        }
+        _ => E_INVALIDARG,
     }
-    let bytes = std::slice::from_raw_parts(bytecode as *const u8, bytecode_len).to_vec();
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        plain_child_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: make(bytes),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
-    S_OK
 }
 
 unsafe extern "win64" fn dev_create_vs(
@@ -4069,7 +3761,7 @@ unsafe extern "win64" fn dev_create_vs(
     len: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    create_shader_obj(this, bytecode, len, out, ChildKind::VertexShader)
+    create_shader_obj(this, bytecode, len, out, ProgramKind::Vertex)
 }
 
 unsafe extern "win64" fn dev_create_gs(
@@ -4078,19 +3770,56 @@ unsafe extern "win64" fn dev_create_gs(
     len: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    create_shader_obj(this, bytecode, len, out, ChildKind::GeometryShader)
+    create_shader_obj(this, bytecode, len, out, ProgramKind::Geometry)
 }
 
 unsafe extern "win64" fn dev_create_gs_with_so(
     this: PDevice,
     bytecode: *const c_void,
     len: usize,
-    _so_decl: *const c_void,
-    _num_entries: u32,
-    _output_stride: u32,
+    so_decl: *const c_void,
+    num_entries: u32,
+    output_stride: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    create_shader_obj(this, bytecode, len, out, ChildKind::GeometryShader)
+    write_null_out(out);
+    if this.is_null() || bytecode.is_null() || len > u32::MAX as usize {
+        return E_INVALIDARG;
+    }
+    let dev = ComObj::inner(this);
+    let bytes = std::slice::from_raw_parts(bytecode.cast::<u8>(), len);
+    let so = match shaders::stream_output(bytes, dev.feature_level, so_decl, num_entries) {
+        Ok(info) => info,
+        Err(e) => {
+            log::warn!(target: "d3d", "D3D10 CreateGeometryShaderWithStreamOutput: {e}");
+            return E_INVALIDARG;
+        }
+    };
+    // D3D10 supplies an explicit stride only for a single buffer at slot 0.
+    // Otherwise the shared implementation derives strides from the declaration.
+    let stride = output_stride != 0 && so.entries.iter().all(|e| e.OutputSlot == 0);
+    renderer::create_child(this, ChildKind::GeometryShader, out, |p| {
+        dev11::create_stream_output_shader(
+            dev.renderer.dev(),
+            bytes.to_vec(),
+            so.passthrough,
+            if so.entries.is_empty() {
+                std::ptr::null()
+            } else {
+                so.entries.as_ptr()
+            },
+            num_entries,
+            if stride {
+                &output_stride
+            } else {
+                std::ptr::null()
+            },
+            u32::from(stride),
+            so.rasterized,
+            std::ptr::null_mut(),
+            p,
+        )
+    })
 }
 
 unsafe extern "win64" fn dev_create_ps(
@@ -4099,7 +3828,7 @@ unsafe extern "win64" fn dev_create_ps(
     len: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    create_shader_obj(this, bytecode, len, out, ChildKind::PixelShader)
+    create_shader_obj(this, bytecode, len, out, ProgramKind::Pixel)
 }
 
 unsafe extern "win64" fn dev_create_blend_state(
@@ -4132,17 +3861,14 @@ unsafe extern "win64" fn dev_create_blend_state(
             render_target_write_mask: d.render_target_write_mask[i],
         };
     }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        blend_state_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: ChildKind::BlendState(d, d1),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
-    S_OK
+    renderer::create_child(this, ChildKind::BlendState(d, d1), out, |p| {
+        // D3D10_BLEND_DESC1 has the D3D11_BLEND_DESC layout (no logic op).
+        dev11::create_blend_state(
+            ComObj::inner(this).renderer.dev(),
+            std::ptr::from_ref(&d1).cast(),
+            p,
+        )
+    })
 }
 
 unsafe extern "win64" fn dev_create_blend_state1(
@@ -4173,17 +3899,14 @@ unsafe extern "win64" fn dev_create_blend_state1(
         d.blend_enable[i] = d1.render_target[i].blend_enable;
         d.render_target_write_mask[i] = d1.render_target[i].render_target_write_mask;
     }
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        blend_state_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: ChildKind::BlendState(d, d1),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
-    S_OK
+    renderer::create_child(this, ChildKind::BlendState(d, d1), out, |p| {
+        // D3D10_BLEND_DESC1 has the D3D11_BLEND_DESC layout (no logic op).
+        dev11::create_blend_state(
+            ComObj::inner(this).renderer.dev(),
+            std::ptr::from_ref(&d1).cast(),
+            p,
+        )
+    })
 }
 
 unsafe extern "win64" fn dev_create_dss(
@@ -4195,21 +3918,10 @@ unsafe extern "win64" fn dev_create_dss(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    if out.is_null() {
-        return S_FALSE;
-    }
     let d = std::ptr::read_unaligned(desc);
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        state_child_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: ChildKind::DepthStencilState(d),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
-    S_OK
+    renderer::create_child(this, ChildKind::DepthStencilState(d), out, |p| {
+        dev11::create_depth_stencil_state(ComObj::inner(this).renderer.dev(), desc.cast(), p)
+    })
 }
 
 unsafe extern "win64" fn dev_create_rs(
@@ -4221,21 +3933,10 @@ unsafe extern "win64" fn dev_create_rs(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    if out.is_null() {
-        return S_FALSE;
-    }
     let d = std::ptr::read_unaligned(desc);
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        state_child_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: ChildKind::RasterizerState(d),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
-    S_OK
+    renderer::create_child(this, ChildKind::RasterizerState(d), out, |p| {
+        dev11::create_rasterizer_state(ComObj::inner(this).renderer.dev(), desc.cast(), p)
+    })
 }
 
 unsafe extern "win64" fn dev_create_sampler(
@@ -4247,21 +3948,10 @@ unsafe extern "win64" fn dev_create_sampler(
     if this.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    if out.is_null() {
-        return S_FALSE;
-    }
     let d = std::ptr::read_unaligned(desc);
-    ComObj::add_ref(this);
-    let obj = ComObj::new(
-        state_child_vtbl(),
-        D3d10Child {
-            device: this,
-            kind: ChildKind::SamplerState(d),
-            private: Mutex::new(PrivateData::default()),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
-    S_OK
+    renderer::create_child(this, ChildKind::SamplerState(d), out, |p| {
+        dev11::create_sampler_state(ComObj::inner(this).renderer.dev(), desc.cast(), p)
+    })
 }
 
 unsafe extern "win64" fn dev_create_query(
@@ -4346,7 +4036,7 @@ unsafe extern "win64" fn dev_create_counter(
 }
 
 unsafe extern "win64" fn dev_check_format_support(
-    _this: PDevice,
+    this: PDevice,
     format: u32,
     out_support: *mut u32,
 ) -> HRESULT {
@@ -4357,29 +4047,25 @@ unsafe extern "win64" fn dev_check_format_support(
         std::ptr::write_unaligned(out_support, 0);
         return E_FAIL;
     }
-    // Report standard D3D10_FORMAT_SUPPORT_* flags for common color/depth/buffer formats.
-    let flags: u32 = match format {
-        // Depth-stencil formats (D32_FLOAT, D24_UNORM_S8_UINT, D16_UNORM, D32_FLOAT_S8X24_UINT)
-        20 | 40 | 45 | 55 => 0x0000_0001 | 0x0000_0020 | 0x0000_0080 | 0x0001_0000,
-        _ => {
-            0x0000_0001 // BUFFER
-                | 0x0000_0002 // IA_VERTEX_BUFFER
-                | 0x0000_0004 // IA_INDEX_BUFFER
-                | 0x0000_0010 // TEXTURE1D
-                | 0x0000_0020 // TEXTURE2D
-                | 0x0000_0040 // TEXTURE3D
-                | 0x0000_0080 // TEXTURECUBE
-                | 0x0000_0100 // SHADER_LOAD
-                | 0x0000_0200 // SHADER_SAMPLE
-                | 0x0000_1000 // MIP
-                | 0x0000_2000 // MIP_AUTOGEN
-                | 0x0000_4000 // RENDER_TARGET
-                | 0x0000_8000 // BLENDABLE
-                | 0x0008_0000 // DISPLAY
-                | 0x0040_0000 // MULTISAMPLE_RENDERTARGET
-                | 0x0080_0000 // MULTISAMPLE_LOAD
-        }
-    };
+    // Format support through BACK_BUFFER_CAST uses the same bits in D3D10.
+    // Exclude newer UAV/gather-comparison flags. Stream output writes
+    // complete 32-bit float, unsigned or signed components.
+    let (support, _) = d3d12_metal::format::support(format);
+    let mut flags = support & 0x01ff_fff7;
+    if flags == 0 {
+        std::ptr::write_unaligned(out_support, 0);
+        return E_FAIL;
+    }
+    flags |= 0x20000; // CPU_LOCKABLE via staging Map
+    if !this.is_null()
+        && ComObj::inner(this).feature_level >= D3D_FEATURE_LEVEL_10_0
+        && matches!(format, 2..=4 | 6..=8 | 16..=18 | 41..=43)
+    {
+        flags |= 0x8; // SO_BUFFER
+    }
+    if d3d12_metal::format_ext::vertex_format_size(format) == 0 {
+        flags &= !d3d12_metal::format::support1::IA_VERTEX_BUFFER;
+    }
     std::ptr::write_unaligned(out_support, flags);
     S_OK
 }
@@ -4393,13 +4079,7 @@ unsafe extern "win64" fn dev_check_msaa_quality(
     if out_levels.is_null() {
         return E_INVALIDARG;
     }
-    let levels = if format == 0 {
-        0
-    } else if matches!(sample_count, 1 | 2 | 4 | 8) {
-        1
-    } else {
-        0
-    };
+    let levels = d3d12_metal::format::msaa_quality_levels(format, sample_count);
     std::ptr::write_unaligned(out_levels, levels);
     S_OK
 }
@@ -4491,9 +4171,10 @@ unsafe extern "win64" fn dev_get_feature_level(this: PDevice) -> u32 {
     ComObj::inner(this).feature_level
 }
 
+static DEVICE_VTBL: OnceLock<[usize; 101]> = OnceLock::new();
+
 fn d3d10_device_vtbl() -> *const usize {
-    static VTBL: OnceLock<[usize; 101]> = OnceLock::new();
-    register_vtable_once(&VTBL, || {
+    register_vtable_once(&DEVICE_VTBL, || {
         [
             // IUnknown (0..3)
             dev_qi as *const () as usize,
@@ -4638,6 +4319,11 @@ pub(crate) unsafe fn create_d3d10_device_core(
         return E_INVALIDARG;
     };
 
+    let renderer = match renderer::Renderer::new(fl, flags) {
+        Ok(r) => r,
+        Err(hr) => return hr,
+    };
+
     let retained_adapter = if !adapter.is_null() {
         com_call_add_ref(adapter);
         adapter
@@ -4654,13 +4340,8 @@ pub(crate) unsafe fn create_d3d10_device_core(
         let mut ad: *mut c_void = std::ptr::null_mut();
         if !owned_fac.is_null() {
             // IDXGIFactory::EnumAdapters is slot 7
-            let _ = crate::com::com_call_slot(
-                owned_fac,
-                7,
-                0,
-                &mut ad as *mut *mut c_void as u64,
-                0,
-            );
+            let _ =
+                crate::com::com_call_slot(owned_fac, 7, 0, &mut ad as *mut *mut c_void as u64, 0);
             if release_fac {
                 com_call_release(owned_fac);
             }
@@ -4671,6 +4352,7 @@ pub(crate) unsafe fn create_d3d10_device_core(
     let dev = ComObj::new(
         d3d10_device_vtbl(),
         D3d10DeviceInner {
+            renderer,
             feature_level: fl,
             creation_flags: flags,
             exception_mode: AtomicU32::new(0),
@@ -4685,6 +4367,45 @@ pub(crate) unsafe fn create_d3d10_device_core(
         },
     );
     std::ptr::write_unaligned(out_device, dev as *mut c_void);
+    S_OK
+}
+
+/// Legacy IDXGIFactory::CreateSwapChain must hand back D3D10 textures for
+/// our devices, including when the guest creates the factory independently.
+pub(crate) unsafe fn create_swapchain_if_d3d10(
+    factory: *mut c_void,
+    device: *mut c_void,
+    desc: SwapChainDesc,
+    out: *mut *mut c_void,
+) -> Option<HRESULT> {
+    ComObj::<D3d10DeviceInner>::from_iface(device, DEVICE_VTBL.get()?.as_ptr())?;
+    Some(create_swapchain(factory, device.cast(), desc, out))
+}
+
+unsafe fn create_swapchain(
+    factory: *mut c_void,
+    device: PDevice,
+    desc: SwapChainDesc,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(out);
+    let native = match renderer::swapchain(device, desc) {
+        Ok(sc) => sc,
+        Err(hr) => return hr,
+    };
+    ComObj::add_ref(device);
+    com_call_add_ref(factory);
+    let sc = ComObj::new(
+        swapchain_vtbl(),
+        D3d10SwapChain {
+            device,
+            factory,
+            native,
+            backbuffer: Mutex::new(std::ptr::null_mut()),
+            private: Mutex::new(PrivateData::default()),
+        },
+    );
+    std::ptr::write_unaligned(out, sc.cast());
     S_OK
 }
 
@@ -4714,6 +4435,10 @@ pub(crate) unsafe fn create_d3d10_device_and_swapchain(
     ) {
         return E_INVALIDARG;
     }
+    if driver_type != D3D10_DRIVER_TYPE_HARDWARE {
+        log::warn!(target: "d3d", "D3D10 driver type {driver_type} is unavailable on the Metal renderer");
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     if !out_swapchain.is_null() && swapchain_desc.is_null() {
         return E_INVALIDARG;
     }
@@ -4735,25 +4460,12 @@ pub(crate) unsafe fn create_d3d10_device_and_swapchain(
 
     if !out_swapchain.is_null() {
         let d = std::ptr::read_unaligned(swapchain_desc);
-        let dev = dev_ptr as PDevice;
-        let bb = make_backbuffer(dev, &d);
-        ComObj::add_ref(dev);
-        if !fac.is_null() {
-            com_call_add_ref(fac);
+        let hr = create_swapchain(fac, dev_ptr.cast(), d, out_swapchain);
+        if hr != S_OK {
+            com_call_release(dev_ptr);
+            com_call_release(fac);
+            return hr;
         }
-        let sc = ComObj::new(
-            swapchain_vtbl(),
-            D3d10SwapChain {
-                device: dev,
-                factory: fac,
-                desc: Mutex::new(d),
-                backbuffer: Mutex::new(bb),
-                fullscreen: AtomicBool::new(d.windowed == FALSE),
-                present_count: AtomicU32::new(0),
-                private: Mutex::new(PrivateData::default()),
-            },
-        );
-        std::ptr::write_unaligned(out_swapchain, sc as *mut c_void);
     }
 
     if !fac.is_null() {
@@ -4810,130 +4522,4 @@ pub unsafe extern "win64" fn D3D10CoreGetSupportedVersions(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn d3d10core_exports_registered() {
-        let dlls = crate::misc::dlls();
-        let dll = dlls
-            .iter()
-            .find(|d| d.name.eq_ignore_ascii_case("d3d10core.dll"))
-            .expect("d3d10core.dll missing from misc::dlls()");
-        for name in [
-            "D3D10CoreCreateDevice",
-            "D3D10CoreGetSupportedVersions",
-            "D3D10CoreRegisterLayers",
-        ] {
-            assert!(
-                dll.exports.iter().any(|e| e.name == name),
-                "d3d10core.dll missing export {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn core_device_resources_state_and_qi() {
-        unsafe {
-            let mut dev: *mut c_void = std::ptr::null_mut();
-            assert_eq!(
-                D3D10CoreCreateDevice(
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0x20,
-                    D3D_FEATURE_LEVEL_10_1,
-                    &mut dev,
-                ),
-                S_OK
-            );
-            assert!(!dev.is_null());
-
-            let vt = *(dev as *const *const usize);
-            // GetFeatureLevel (slot 100) & GetCreationFlags (slot 94)
-            let get_fl: unsafe extern "win64" fn(*mut c_void) -> u32 =
-                std::mem::transmute(*vt.add(100));
-            let get_flags: unsafe extern "win64" fn(*mut c_void) -> u32 =
-                std::mem::transmute(*vt.add(94));
-            assert_eq!(get_fl(dev), D3D_FEATURE_LEVEL_10_1);
-            assert_eq!(get_flags(dev), 0x20);
-
-            // QI IDXGIDevice1 & ID3D10Multithread
-            let mut dxgi_dev: *mut c_void = std::ptr::null_mut();
-            assert_eq!(com_call_qi(dev, &IID_IDXGIDevice1, &mut dxgi_dev), S_OK);
-            assert!(!dxgi_dev.is_null());
-            let mut mt: *mut c_void = std::ptr::null_mut();
-            assert_eq!(com_call_qi(dev, &IID_ID3D10Multithread, &mut mt), S_OK);
-            assert!(!mt.is_null());
-            assert_eq!(com_call_release(mt), 0);
-            assert_eq!(com_call_release(dxgi_dev), 0);
-
-            // CreateBuffer (slot 71), Map/Unmap, VSSetConstantBuffers / VSGetConstantBuffers
-            let create_buf: unsafe extern "win64" fn(
-                *mut c_void,
-                *const D3D10_BUFFER_DESC,
-                *const D3D10_SUBRESOURCE_DATA,
-                *mut *mut c_void,
-            ) -> HRESULT = std::mem::transmute(*vt.add(71));
-            let init_bytes = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-            let bdesc = D3D10_BUFFER_DESC {
-                byte_width: 8,
-                usage: 0,
-                bind_flags: 4,
-                cpu_access_flags: 0x30000,
-                misc_flags: 0,
-            };
-            let sdata = D3D10_SUBRESOURCE_DATA {
-                sys_mem: init_bytes.as_ptr() as *const c_void,
-                sys_mem_pitch: 8,
-                sys_mem_slice_pitch: 0,
-            };
-            let mut buf: *mut c_void = std::ptr::null_mut();
-            assert_eq!(create_buf(dev, &bdesc, &sdata, &mut buf), S_OK);
-            assert!(!buf.is_null());
-
-            let bvt = *(buf as *const *const usize);
-            let bmap: unsafe extern "win64" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HRESULT =
-                std::mem::transmute(*bvt.add(10));
-            let bunmap: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(*bvt.add(11));
-            let mut mapped: *mut c_void = std::ptr::null_mut();
-            assert_eq!(bmap(buf, 1, 0, &mut mapped), S_OK);
-            assert_eq!(std::slice::from_raw_parts(mapped as *const u8, 8), &init_bytes);
-            bunmap(buf);
-
-            let vs_set_cb: unsafe extern "win64" fn(*mut c_void, u32, u32, *const *mut c_void) =
-                std::mem::transmute(*vt.add(3));
-            let vs_get_cb: unsafe extern "win64" fn(*mut c_void, u32, u32, *mut *mut c_void) =
-                std::mem::transmute(*vt.add(39));
-            vs_set_cb(dev, 0, 1, &buf);
-            let mut got: *mut c_void = std::ptr::null_mut();
-            vs_get_cb(dev, 0, 1, &mut got);
-            assert_eq!(got, buf);
-            com_call_release(got);
-            com_call_release(buf);
-
-            // ClearState (slot 69)
-            let clear_state: unsafe extern "win64" fn(*mut c_void) =
-                std::mem::transmute(*vt.add(69));
-            clear_state(dev);
-            vs_get_cb(dev, 0, 1, &mut got);
-            assert!(got.is_null());
-
-            assert_eq!(com_call_release(dev), 0);
-
-            // Supported versions & register layers
-            let mut n = 0u32;
-            assert_eq!(
-                D3D10CoreGetSupportedVersions(std::ptr::null_mut(), &mut n, std::ptr::null_mut()),
-                S_OK
-            );
-            assert_eq!(n, 1);
-            let mut ver = 0u64;
-            assert_eq!(
-                D3D10CoreGetSupportedVersions(std::ptr::null_mut(), &mut n, &mut ver),
-                S_OK
-            );
-            assert_eq!(ver, UMD_DRIVER_VERSION);
-            assert_eq!(D3D10CoreRegisterLayers(), E_NOTIMPL);
-        }
-    }
-}
+mod tests;

@@ -256,6 +256,9 @@ mod tests {
             );
 
             // Create FL 10_1 device + swapchain
+            if d3d12_metal::metal::device().is_none() {
+                return;
+            }
             let sc_desc = SwapChainDesc {
                 width: 800,
                 height: 600,

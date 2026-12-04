@@ -1501,6 +1501,7 @@ fn invalid_cb_ptr() -> *mut c_void {
 #[repr(C)]
 struct TypeObj {
     vtbl: *const usize,
+    d3d10: bool,
     desc: D3dShaderTypeDesc,
     name_str: Option<String>,
     member_names: Vec<(String, CString)>,
@@ -1598,7 +1599,14 @@ unsafe extern "win64" fn type_get_desc(
         return E_INVALIDARG;
     }
     let me = &*this;
-    p_desc.write_unaligned(me.desc);
+    if me.d3d10 {
+        // D3D10_SHADER_TYPE_DESC ends at Offset, before the padding and Name.
+        const LEN: usize = std::mem::offset_of!(D3dShaderTypeDesc, offset) + 4;
+        const _: () = assert!(LEN == 28);
+        std::ptr::copy_nonoverlapping(std::ptr::addr_of!(me.desc).cast::<u8>(), p_desc.cast(), LEN);
+    } else {
+        p_desc.write_unaligned(me.desc);
+    }
     S_OK
 }
 
@@ -1739,6 +1747,7 @@ unsafe extern "win64" fn type_implements_interface(
 #[repr(C)]
 struct VarObj {
     vtbl: *const usize,
+    d3d10: bool,
     desc: D3dShaderVariableDesc,
     name_str: String,
     ty: *mut TypeObj,
@@ -1773,7 +1782,14 @@ unsafe extern "win64" fn var_get_desc(
         return E_INVALIDARG;
     }
     let me = &*this;
-    p_desc.write_unaligned(me.desc);
+    if me.d3d10 {
+        // D3D10_SHADER_VARIABLE_DESC ends at DefaultValue.
+        const LEN: usize = std::mem::offset_of!(D3dShaderVariableDesc, start_texture);
+        const _: () = assert!(LEN == 32);
+        std::ptr::copy_nonoverlapping(std::ptr::addr_of!(me.desc).cast::<u8>(), p_desc.cast(), LEN);
+    } else {
+        p_desc.write_unaligned(me.desc);
+    }
     S_OK
 }
 
@@ -1914,8 +1930,20 @@ pub(super) struct ShaderReflection {
 unsafe impl Send for ShaderReflection {}
 unsafe impl Sync for ShaderReflection {}
 
+/// The D3D10 wrapper adapts the top-level D3D11 descriptors itself. Its
+/// borrowed constant-buffer children are returned directly to the guest.
+pub(crate) fn reflect_for_d3d10(bytes: &[u8]) -> Option<*mut c_void> {
+    let parsed = parse_shader_reflection(bytes)?;
+    let obj = ShaderReflection::build(parsed, ReflectionApi::D3D11_47, true);
+    Some(Obj::new(obj).cast())
+}
+
 impl ShaderReflection {
     pub(super) fn from_parsed(p: ParsedReflection, api: ReflectionApi) -> Self {
+        Self::build(p, api, false)
+    }
+
+    fn build(p: ParsedReflection, api: ReflectionApi, d3d10: bool) -> Self {
         let mut strings: Vec<CString> = Vec::new();
         let mut intern = |s: &str| -> LPCSTR {
             let cs = make_cstring(s);
@@ -2006,29 +2034,30 @@ impl ShaderReflection {
             pt: &ParsedType,
             strings: &mut Vec<CString>,
             owned_types: &mut Vec<Box<TypeObj>>,
+            d3d10: bool,
         ) -> *mut TypeObj {
             let mut member_names = Vec::with_capacity(pt.members.len());
             let mut member_ptrs = Vec::with_capacity(pt.members.len());
             for (mname, mty) in &pt.members {
                 member_names.push((mname.clone(), make_cstring(mname)));
-                member_ptrs.push(build_type(mty, strings, owned_types));
+                member_ptrs.push(build_type(mty, strings, owned_types, d3d10));
             }
             let sub_type = pt
                 .sub_type
                 .as_deref()
                 .map_or(std::ptr::null_mut(), |st| {
-                    build_type(st, strings, owned_types)
+                    build_type(st, strings, owned_types, d3d10)
                 });
             let base_class = pt
                 .base_class
                 .as_deref()
                 .map_or(std::ptr::null_mut(), |bc| {
-                    build_type(bc, strings, owned_types)
+                    build_type(bc, strings, owned_types, d3d10)
                 });
             let interfaces = pt
                 .interfaces
                 .iter()
-                .map(|it| build_type(it, strings, owned_types))
+                .map(|it| build_type(it, strings, owned_types, d3d10))
                 .collect();
             let name_ptr = match &pt.name {
                 Some(n) => {
@@ -2041,6 +2070,7 @@ impl ShaderReflection {
             };
             let mut boxed = Box::new(TypeObj {
                 vtbl: type_vtbl(),
+                d3d10,
                 desc: D3dShaderTypeDesc {
                     class: pt.class,
                     var_type: pt.var_type,
@@ -2100,9 +2130,10 @@ impl ShaderReflection {
                     }
                     _ => std::ptr::null_mut(),
                 };
-                let ty_ptr = build_type(&v.ty, &mut strings, &mut owned_types);
+                let ty_ptr = build_type(&v.ty, &mut strings, &mut owned_types, d3d10);
                 let mut var_box = Box::new(VarObj {
                     vtbl: var_vtbl(),
+                    d3d10,
                     desc: D3dShaderVariableDesc {
                         name: vname_ptr,
                         start_offset: v.start_offset,

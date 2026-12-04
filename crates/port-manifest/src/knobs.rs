@@ -2064,7 +2064,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Enable universal D3D11-on-Metal 4 runtime (0 disables).",
         affects_aot_key: false,
-        crates: &["win32-rt"],
+        crates: &["port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_D3D12_DISPATCH_CAPTURE",

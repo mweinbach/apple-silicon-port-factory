@@ -191,7 +191,7 @@ pub struct RunResult {
     pub stderr: String,
 }
 
-fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> RunResult {
+pub fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> RunResult {
     use std::io::Read;
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();

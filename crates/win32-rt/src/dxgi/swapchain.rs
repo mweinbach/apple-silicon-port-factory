@@ -242,6 +242,9 @@ pub(super) unsafe extern "win64" fn factory_create_swap_chain(
         return DXGI_ERROR_INVALID_CALL;
     }
     let d = std::ptr::read_unaligned(desc);
+    if let Some(hr) = crate::misc::d3d10core::create_swapchain_if_d3d10(this.cast(), device, d, out) {
+        return hr;
+    }
     let d1 = SwapChainDesc1 {
         width: d.width,
         height: d.height,

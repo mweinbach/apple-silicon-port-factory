@@ -580,7 +580,7 @@ pub unsafe fn device_core_from_ptr(p: *mut c_void) -> Option<Arc<DeviceCore>> {
 // ID3D11Device / ID3D11Device1 method implementations
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn create_buffer(
+pub(crate) unsafe extern "win64" fn create_buffer(
     this: PDev,
     desc: *const D3D11_BUFFER_DESC,
     initial: *const D3D11_SUBRESOURCE_DATA,
@@ -618,7 +618,7 @@ unsafe extern "win64" fn create_buffer(
     S_OK
 }
 
-unsafe extern "win64" fn create_texture1d(
+pub(crate) unsafe extern "win64" fn create_texture1d(
     this: PDev,
     desc: *const D3D11_TEXTURE1D_DESC,
     initial: *const D3D11_SUBRESOURCE_DATA,
@@ -650,7 +650,7 @@ unsafe extern "win64" fn create_texture1d(
     S_OK
 }
 
-unsafe extern "win64" fn create_texture2d(
+pub(crate) unsafe extern "win64" fn create_texture2d(
     this: PDev,
     desc: *const D3D11_TEXTURE2D_DESC,
     initial: *const D3D11_SUBRESOURCE_DATA,
@@ -682,7 +682,7 @@ unsafe extern "win64" fn create_texture2d(
     S_OK
 }
 
-unsafe extern "win64" fn create_texture3d(
+pub(crate) unsafe extern "win64" fn create_texture3d(
     this: PDev,
     desc: *const D3D11_TEXTURE3D_DESC,
     initial: *const D3D11_SUBRESOURCE_DATA,
@@ -750,7 +750,7 @@ unsafe extern "win64" fn dev_create_dsv(
     create_dsv(res, desc, out)
 }
 
-unsafe extern "win64" fn create_input_layout(
+pub(crate) unsafe extern "win64" fn create_input_layout(
     this: PDev,
     descs: *const D3D11_INPUT_ELEMENT_DESC,
     num_elements: u32,
@@ -937,7 +937,7 @@ fn parse_and_link_ifce(
     Ok(ifce)
 }
 
-unsafe extern "win64" fn create_vertex_shader(
+pub(crate) unsafe extern "win64" fn create_vertex_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
@@ -975,7 +975,7 @@ unsafe extern "win64" fn create_vertex_shader(
     S_OK
 }
 
-unsafe extern "win64" fn create_pixel_shader(
+pub(crate) unsafe extern "win64" fn create_pixel_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
@@ -1059,7 +1059,7 @@ unsafe extern "win64" fn create_compute_shader(
     S_OK
 }
 
-unsafe extern "win64" fn create_geometry_shader(
+pub(crate) unsafe extern "win64" fn create_geometry_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
@@ -1125,6 +1125,27 @@ unsafe extern "win64" fn create_geometry_shader_so(
             "CreateGeometryShaderWithStreamOutput: unsupported shader stage {other:?}"
         ),
     };
+    create_stream_output_shader(
+        this, bytes, is_passthrough, so_decl, num_entries, buffer_strides, num_strides,
+        rasterized_stream, linkage, out,
+    )
+}
+
+/// Each API validates its input container and clears the output first. D3D10
+/// also accepts an output signature alone for pass-through capture. Share the
+/// declaration validation, original byte storage and executable layout here.
+pub(crate) unsafe fn create_stream_output_shader(
+    this: PDev,
+    bytes: Vec<u8>,
+    is_passthrough: bool,
+    so_decl: *const D3D11_SO_DECLARATION_ENTRY,
+    num_entries: u32,
+    buffer_strides: *const u32,
+    num_strides: u32,
+    rasterized_stream: u32,
+    linkage: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
     let class_linkage = match resolve_optional_linkage(linkage) {
         Ok(l) => l,
         Err(hr) => return hr,
@@ -1513,7 +1534,7 @@ unsafe extern "win64" fn create_class_linkage(this: PDev, out: *mut *mut c_void)
     S_OK
 }
 
-unsafe extern "win64" fn create_blend_state(
+pub(crate) unsafe extern "win64" fn create_blend_state(
     this: PDev,
     desc: *const D3D11_BLEND_DESC,
     out: *mut *mut c_void,
@@ -1563,7 +1584,7 @@ unsafe extern "win64" fn create_blend_state1(
     S_OK
 }
 
-unsafe extern "win64" fn create_depth_stencil_state(
+pub(crate) unsafe extern "win64" fn create_depth_stencil_state(
     this: PDev,
     desc: *const D3D11_DEPTH_STENCIL_DESC,
     out: *mut *mut c_void,
@@ -1582,7 +1603,7 @@ unsafe extern "win64" fn create_depth_stencil_state(
     S_OK
 }
 
-unsafe extern "win64" fn create_rasterizer_state(
+pub(crate) unsafe extern "win64" fn create_rasterizer_state(
     this: PDev,
     desc: *const D3D11_RASTERIZER_DESC,
     out: *mut *mut c_void,
@@ -1637,7 +1658,7 @@ unsafe extern "win64" fn create_rasterizer_state1(
     S_OK
 }
 
-unsafe extern "win64" fn create_sampler_state(
+pub(crate) unsafe extern "win64" fn create_sampler_state(
     this: PDev,
     desc: *const D3D11_SAMPLER_DESC,
     out: *mut *mut c_void,
