@@ -13,6 +13,7 @@ mod images;
 mod numeric;
 
 mod atomics;
+mod memory_cases;
 mod storage;
 mod waves;
 
