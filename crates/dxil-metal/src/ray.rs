@@ -19,6 +19,9 @@ use crate::{
 };
 use std::sync::Arc;
 
+mod plan;
+pub use plan::{configuration, hit_local, ReferenceExport, ReferencePlan};
+
 /// The dispatch artifact fixes the ABI of the complete state. Only reference
 /// links need additional visible functions and intersection helpers.
 pub enum Dispatch {
@@ -316,16 +319,8 @@ impl<'a> ReferenceCompiler<'a> {
     pub(crate) fn build_dispatch(&self, base: &CompileOptions, key: u128) -> Result<CompiledShader, Error> {
         self.check_local_converter()?;
         let shader = RayHelper::Dispatch.generate(base, key)?;
-        self.check_dispatch(&shader, key)?;
+        check_reference_dispatch(&shader, key)?;
         Ok(shader)
-    }
-
-    pub(crate) fn check_dispatch(&self, shader: &CompiledShader, key: u128) -> Result<(), Error> {
-        validate_artifact(shader, RayHelper::Dispatch.name(), false, key, false)?;
-        if shader.key != key || shader.stage != ShaderStage::Compute {
-            return Err(Error::InvalidInput(format!("invalid DXR dispatch key or stage {key:032x}")));
-        }
-        Ok(())
     }
 
     pub fn helper(
@@ -473,16 +468,45 @@ fn metal_name(options: &CompileOptions) -> Result<&str, Error> {
         })
 }
 
+pub(crate) fn check_native_dispatch(shader: &CompiledShader, key: u128) -> Result<(), Error> {
+    if shader.key != key
+        || shader.producer != ShaderProducer::NativeDxil
+        || shader.stage != ShaderStage::Compute
+        || shader.function_name != crate::native_dxil::ray::ENTRY
+        || !shader.metallib.starts_with(b"MTLB")
+        || shader.reflection.function_name != crate::native_dxil::ray::ENTRY
+        || shader.reflection.stage != ShaderStage::Compute
+        || shader.reflection.needs_function_constants
+        || !shader.reflection.function_constants.is_empty()
+        || !matches!(shader.native_bindings, Some(crate::native::NativeBindings::Dxil(_)))
+    {
+        return Err(Error::Io(format!(
+            "invalid native DXR linked artifact {key:032x}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_reference_dispatch(shader: &CompiledShader, key: u128) -> Result<(), Error> {
+    validate_artifact(shader, RayHelper::Dispatch.name(), false, key, false)?;
+    if shader.key != key {
+        return Err(Error::InvalidInput(format!("invalid DXR dispatch key {key:032x}")));
+    }
+    check_stage(shader, ShaderStage::Compute)
+}
+
+fn check_stage(shader: &CompiledShader, expected: ShaderStage) -> Result<(), Error> {
+    if shader.stage != expected {
+        return Err(Error::StageMismatch { expected, actual: shader.stage });
+    }
+    Ok(())
+}
+
 fn expect_stage(
     shader: Arc<CompiledShader>,
     expected: ShaderStage,
 ) -> Result<Arc<CompiledShader>, Error> {
-    if shader.stage != expected {
-        return Err(Error::StageMismatch {
-            expected,
-            actual: shader.stage,
-        });
-    }
+    check_stage(&shader, expected)?;
     Ok(shader)
 }
 

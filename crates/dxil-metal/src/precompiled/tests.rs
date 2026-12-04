@@ -205,16 +205,29 @@ fn ray_inventory_covers_local_roots_and_generated_libraries() {
         encode_framed_payload(&encode_recipe(&recipe)),
     )
     .unwrap();
-    f.shader(10, ShaderProducer::Msc, Platform::MacOS);
-    let generated = f.shader(11, ShaderProducer::Msc, Platform::MacOS);
+    // The recipe, namespace and ray configuration together select the
+    // generated dispatch. A valid generic compute entry at that key fails.
+    let manifest = PortablePsoManifest::load(&dir).unwrap();
+    let options = CompileOptions {
+        ray_tracing: Some(crate::ray::configuration(None, None)),
+        ..Default::default()
+    };
+    let key = crate::cache::ray_dispatch_key(manifest.entries[0].key, MIXED, &options);
+    let generated = f.shader(key, ShaderProducer::NativeDxil, Platform::MacOS);
+    let err = f.1.seal().unwrap_err().to_string();
+    assert!(err.contains("invalid native DXR linked artifact"), "{err}");
+    let mut shader = decode_entry(&fs::read(&generated).unwrap(), key).unwrap();
+    shader.function_name = crate::native_dxil::ray::ENTRY.into();
+    shader.reflection.function_name = shader.function_name.clone();
+    write_atomic(&generated, &crate::cache::encode_entry(&shader)).unwrap();
     assert!(f.1.seal().is_err());
     write_atomic(&blob_path(&dir, local), b"local").unwrap();
     f.1.seal().unwrap();
     assert_eq!(
         Bundle::verify_for(&f.1.root, Platform::MacOS)
             .unwrap()
-            .producers["msc"],
-        2
+            .producers["native-dxil"],
+        1
     );
     fs::remove_file(generated).unwrap();
     assert!(Bundle::verify(&f.1.root).is_err());
