@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-enum Type {
+pub(super) enum Type {
     Plain(Ty),
     Pointer(usize),
     Struct(String, Vec<usize>),
@@ -105,21 +105,26 @@ fn signed(x: u64) -> u64 {
     }
 }
 
-struct Import {
-    types: Vec<Type>,
+/// One function's value namespace. Build a fresh reader from the same parsed
+/// module for each definition. Local constants, forward references and SSA IDs
+/// belong only to that definition, even when the declarations are shared.
+pub(super) struct Import {
+    pub definitions: Vec<Id>,
+    pub types: Vec<Type>,
     shapes: Vec<Ty>,
-    value_types: Vec<usize>,
-    ir: Shader,
+    pub value_types: Vec<usize>,
+    expected: Vec<(Id, usize, Location)>,
+    pub ir: Shader,
 }
 
 impl Import {
-    fn shape(&self, ty: usize) -> Result<Ty> {
+    pub fn shape(&self, ty: usize) -> Result<Ty> {
         self.shapes
             .get(ty)
             .copied()
             .ok_or_else(|| invalid(format!("unknown type {ty}")))
     }
-    fn push(&mut self, ty: usize, data: Data) -> Result<Id> {
+    pub fn push(&mut self, ty: usize, data: Data) -> Result<Id> {
         let id = self.value_types.len();
         self.ir.values.push(Value {
             ty: self.shape(ty)?,
@@ -150,6 +155,7 @@ impl Import {
                 }),
                 (6, [v]) if t == FLOAT && *v <= u32::MAX as u64 => Data::Bits(*v),
                 (7, ids) => Data::Aggregate(ids.iter().map(|&x| x as usize).collect()),
+                (22, elements) if t == Ty::Other => Data::Packed(elements.to_vec()),
                 _ => return Err(unsupported(format!("constant record {} ({t:?})", r.code))),
             };
             self.push(ty, data)?;
@@ -157,8 +163,7 @@ impl Import {
         Ok(())
     }
 
-    fn functions(&mut self, module: &stream::Block) -> Result<Id> {
-        let mut defined = None;
+    fn functions(&mut self, module: &stream::Block) -> Result<()> {
         let mut version = None;
         for r in &module.records {
             match (r.code, &r.data[..]) {
@@ -169,8 +174,8 @@ impl Import {
                         return Err(invalid("bad function type"));
                     }
                     let id = self.push(ty, Data::Function(String::new()))?;
-                    if *decl == 0 && defined.replace(id).is_some() {
-                        return Err(unsupported("multiple function bodies"));
+                    if *decl == 0 {
+                        self.definitions.push(id);
                     }
                 }
                 (7, _) => return Err(unsupported("module global storage")),
@@ -200,99 +205,160 @@ impl Import {
             }
             *name = stream::string(bytes)?;
         }
-        let id = defined.ok_or_else(|| invalid("no defined function"))?;
+        if self.definitions.is_empty() {
+            return Err(invalid("no defined function"));
+        }
+        if module.children(FUNCTION_BLOCK).count() != self.definitions.len() {
+            return Err(invalid("function declaration/body count mismatch"));
+        }
+        Ok(())
+    }
+
+    /// LLVM serializes bodies in declaration order, skipping prototypes.
+    pub fn definition<'a>(&self, module: &'a stream::Block, id: Id) -> Result<&'a stream::Block> {
+        self.definitions
+            .iter()
+            .position(|&f| f == id)
+            .and_then(|n| module.children(FUNCTION_BLOCK).nth(n))
+            .ok_or_else(|| invalid(format!("no definition for function %{id}")))
+    }
+
+    pub fn read_void(mut self, module: &stream::Block, id: Id) -> Result<Shader> {
+        let body = self.definition(module, id)?;
         let Type::Function(ret, args) = &self.types[self.value_types[id]] else {
-            unreachable!()
+            return Err(invalid("bad definition type"));
         };
         if self.shape(*ret)? != Ty::Void || !args.is_empty() {
             return Err(unsupported("non-void() entry signature"));
         }
-        Ok(id)
+        self.body(body)?;
+        Ok(self.ir)
+    }
+
+    fn boolean(&self) -> Result<usize> {
+        self.shapes
+            .iter()
+            .position(|&t| t == BOOL)
+            .ok_or_else(|| invalid("missing i1 type"))
     }
 
     fn instruction(&mut self, r: &stream::Record, loc: Location) -> Result<Inst> {
-        let next = self.value_types.len();
-        let value = |v: u64| -> Result<usize> {
-            let offset = u32::try_from(v).map_err(|_| invalid("bad relative value id"))?;
-            let id = (next as u32).wrapping_sub(offset) as usize;
-            if id >= next {
-                return Err(unsupported(format!("forward reference %{id}")));
-            }
-            Ok(id)
+        let mut args = vec![];
+        let mut p = Operands {
+            words: &r.data,
+            types: &self.value_types,
+            expected: &mut self.expected,
+            loc,
         };
-        let u = |v: u64| u32::try_from(v).map_err(|_| invalid("operand exceeds u32"));
-        let (ty, op, args) = match (r.code, &r.data[..]) {
-            (2, [a, b, code, flags @ ..]) if flags.len() <= 1 => {
-                let a = value(*a)?;
-                let b = value(*b)?;
-                if self.value_types[a] != self.value_types[b] {
-                    return Err(invalid("binary operand type mismatch"));
+        let (ty, op) = match r.code {
+            2 | 9 | 28 => {
+                let (a, t) = p.pair()?;
+                let b = p.typed(t)?;
+                args.extend([a, b]);
+                let code = p.u32()?;
+                let flags = if p.words.is_empty() { 0 } else { p.u32()? };
+                if r.code == 2 {
+                    (t, Op::Binary { code, flags })
+                } else {
+                    let b = self
+                        .shapes
+                        .iter()
+                        .position(|&t| t == BOOL)
+                        .ok_or_else(|| invalid("missing comparison i1"))?;
+                    (
+                        b,
+                        Op::Compare {
+                            predicate: code,
+                            flags,
+                        },
+                    )
                 }
-                (
-                    self.value_types[a],
-                    Op::Binary {
-                        code: u(*code)?,
-                        flags: u(flags.first().copied().unwrap_or(0))?,
-                    },
-                    vec![a, b],
-                )
             }
-            (3, [a, t, code]) => (*t as usize, Op::Cast(u(*code)?), vec![value(*a)?]),
-            (26, [a, index]) => {
-                let id = value(*a)?;
-                let Type::Struct(_, fields) = &self.types[self.value_types[id]] else {
+            3 => {
+                args.push(p.pair()?.0);
+                let dest = p.word()? as usize;
+                (dest, Op::Cast(p.u32()?))
+            }
+            5 | 29 => {
+                let (yes, t) = p.pair()?;
+                let no = p.typed(t)?;
+                let cond = if r.code == 29 {
+                    p.pair()?.0
+                } else {
+                    p.relative()?
+                };
+                args.extend([cond, yes, no]);
+                (t, Op::Select)
+            }
+            16 => {
+                let t = p.word()? as usize;
+                let mut incoming = vec![];
+                while !p.words.is_empty() {
+                    // PHI alone encodes signed relative IDs with sign rotation.
+                    let delta = signed(p.word()?) as i64;
+                    let id = (p.types.len() as i64)
+                        .checked_sub(delta)
+                        .and_then(|x| usize::try_from(x).ok())
+                        .ok_or_else(|| invalid("phi value id"))?;
+                    p.expect(id, t)?;
+                    args.push(id);
+                    incoming.push(p.word()? as usize);
+                }
+                (t, Op::Phi(incoming))
+            }
+            26 => {
+                let (a, t) = p.pair()?;
+                args.push(a);
+                let index = p.u32()?;
+                let Some(Type::Struct(_, fields)) = self.types.get(t) else {
                     return Err(invalid("extract from non-struct"));
                 };
                 let ty = *fields
-                    .get(*index as usize)
+                    .get(index as usize)
                     .ok_or_else(|| invalid("extract index"))?;
-                (ty, Op::Extract(u(*index)?), vec![id])
+                (ty, Op::Extract(index))
             }
-            (34, [_, cc, tail @ ..]) => {
+            34 => {
+                let _attributes = p.word()?;
+                let cc = p.u32()?;
                 if cc & !0x8001 != 0 {
                     return Err(unsupported(format!("calling convention {cc:#x}")));
                 }
-                let (explicit, tail) = if cc & 0x8000 != 0 {
-                    let (t, rest) = tail
-                        .split_first()
-                        .ok_or_else(|| invalid("missing call type"))?;
-                    (Some(*t as usize), rest)
+                let explicit = if cc & 0x8000 != 0 {
+                    Some(p.word()? as usize)
                 } else {
-                    (None, tail)
+                    None
                 };
-                let (f, ids) = tail
-                    .split_first()
-                    .ok_or_else(|| invalid("missing callee"))?;
-                let callee = value(*f)?;
-                let signature = self.value_types[callee];
+                let (callee, signature) = p.pair()?;
                 if explicit.is_some_and(|t| t != signature) {
                     return Err(invalid("call type mismatch"));
                 }
-                let Type::Function(ret, params) = &self.types[signature] else {
+                let Some(Type::Function(ret, params)) = self.types.get(signature) else {
                     return Err(unsupported("indirect call"));
                 };
-                let Data::Function(name) = &self.ir.values[callee].data else {
+                let Data::Function(name) = &self.ir.value(callee)?.data else {
                     return Err(invalid("non-function callee"));
                 };
                 if !name.starts_with("dx.op.") {
                     return Err(unsupported(format!("call {name}")));
                 }
-                let mut args = ids.iter().copied().map(value).collect::<Result<Vec<_>>>()?;
-                if args.len() != params.len()
-                    || args
-                        .iter()
-                        .zip(params)
-                        .any(|(&id, &t)| self.value_types[id] != t)
-                    || args.is_empty()
-                    || self.ir.ty(args[0])? != UINT
+                if params.len() != p.words.len()
+                    || params.is_empty()
+                    || self.shapes.get(params[0]) != Some(&UINT)
                 {
                     return Err(invalid(format!("incorrect call signature for {name}")));
                 }
-                let opcode = self.ir.uint(args.remove(0))?;
-                (*ret, Op::Dx { opcode, callee }, args)
+                let opcode = self.ir.uint(p.typed(params[0])?)?;
+                for &ty in &params[1..] {
+                    args.push(p.typed(ty)?);
+                }
+                (*ret, Op::Dx { opcode, callee })
             }
             _ => return Err(unsupported(format!("LLVM instruction record {}", r.code))),
         };
+        if !p.words.is_empty() {
+            return Err(invalid(format!("trailing operands in record {}", r.code)));
+        }
         let result = if self.shape(ty)? == Ty::Void {
             None
         } else {
@@ -306,7 +372,51 @@ impl Import {
         })
     }
 
-    fn body(&mut self, body: &stream::Block) -> Result<()> {
+    fn exit(&mut self, r: &stream::Record, loc: Location) -> Result<Exit> {
+        let next = self.value_types.len();
+        let relative = |delta: u64| -> Result<Id> {
+            Ok((next as u32)
+                .wrapping_sub(u32::try_from(delta).map_err(|_| invalid("bad value id"))?)
+                as usize)
+        };
+        match (r.code, &r.data[..]) {
+            (10, []) => Ok(Exit::Return),
+            (11, [to]) => Ok(Exit::Jump(*to as usize)),
+            (11, [yes, no, cond]) => {
+                let cond = relative(*cond)?;
+                self.expected.push((cond, self.boolean()?, loc));
+                Ok(Exit::Branch {
+                    cond,
+                    yes: *yes as usize,
+                    no: *no as usize,
+                })
+            }
+            (12, [ty, cond, default, pairs @ ..]) if pairs.len() % 2 == 0 => {
+                if *ty >> 16 == 0x4b5 {
+                    return Err(unsupported("legacy switch ranges"));
+                }
+                let selector = relative(*cond)?;
+                self.expected.push((selector, *ty as usize, loc));
+                let mut cases = Vec::new();
+                for pair in pairs.chunks_exact(2) {
+                    // Case constants are absolute, even in relative-ID modules.
+                    let id = pair[0] as usize;
+                    if self.value_types.get(id) != Some(&(*ty as usize)) {
+                        return Err(invalid("switch case type"));
+                    }
+                    cases.push((self.ir.uint(id)?, pair[1] as usize));
+                }
+                Ok(Exit::Switch {
+                    selector,
+                    default: *default as usize,
+                    cases,
+                })
+            }
+            _ => Err(invalid("malformed terminator")),
+        }
+    }
+
+    pub fn body(&mut self, body: &stream::Block) -> Result<()> {
         for b in body.children(CONSTANTS_BLOCK) {
             self.constants(b)?;
         }
@@ -316,35 +426,123 @@ impl Import {
         if count.code != 1 || count.data.len() != 1 || count.data[0] == 0 {
             return Err(invalid("bad DECLAREBLOCKS"));
         }
-        if count.data[0] != 1 {
-            return Err(unsupported("multiple basic blocks"));
-        }
         let mut block = Block::default();
-        let mut returned = false;
         for r in records {
             if matches!(r.code, 33 | 35) {
                 continue;
-            } // debug location records
-            if returned {
-                return Err(invalid("instruction after terminator"));
-            }
-            if r.code == 10 && r.data.is_empty() {
-                returned = true;
-                continue;
-            }
+            } // debug locations
             let loc = Location {
-                block: 0,
+                block: self.ir.blocks.len(),
                 instruction: block.code.len(),
             };
-            block
-                .code
-                .push(self.instruction(r, loc).map_err(|e| e.at(loc))?);
+            if matches!(r.code, 10..=12) {
+                block.exit = self.exit(r, loc).map_err(|e| e.at(loc))?;
+                self.ir.blocks.push(std::mem::take(&mut block));
+            } else {
+                block
+                    .code
+                    .push(self.instruction(r, loc).map_err(|e| e.at(loc))?);
+            }
         }
-        if !returned {
-            return Err(invalid("missing return"));
+        if !block.code.is_empty() || self.ir.blocks.len() != count.data[0] as usize {
+            return Err(invalid("block count or terminator mismatch"));
         }
-        self.ir.blocks.push(block);
+        for &(id, ty, loc) in &self.expected {
+            if self.value_types.get(id) != Some(&ty) {
+                return Err(invalid(format!("missing or mistyped reference %{id}")).at(loc));
+            }
+        }
         Ok(())
+    }
+}
+
+/// LLVM omits the leading type for backwards references. Forward references
+/// carry a type, or inherit one from a call parameter, binary LHS or phi.
+struct Operands<'a> {
+    words: &'a [u64],
+    types: &'a [usize],
+    expected: &'a mut Vec<(Id, usize, Location)>,
+    loc: Location,
+}
+
+impl Operands<'_> {
+    fn word(&mut self) -> Result<u64> {
+        let (&v, tail) = self
+            .words
+            .split_first()
+            .ok_or_else(|| invalid("missing instruction operand"))?;
+        self.words = tail;
+        Ok(v)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        self.word()?
+            .try_into()
+            .map_err(|_| invalid("operand exceeds u32"))
+    }
+    fn relative(&mut self) -> Result<Id> {
+        Ok((self.types.len() as u32).wrapping_sub(self.u32()?) as usize)
+    }
+    fn expect(&mut self, id: Id, ty: usize) -> Result<()> {
+        match self.types.get(id) {
+            Some(&actual) if actual != ty => Err(invalid(format!("operand %{id} type mismatch"))),
+            Some(_) => Ok(()),
+            None => {
+                self.expected.push((id, ty, self.loc));
+                Ok(())
+            }
+        }
+    }
+    fn typed(&mut self, ty: usize) -> Result<Id> {
+        let id = self.relative()?;
+        self.expect(id, ty)?;
+        Ok(id)
+    }
+    fn pair(&mut self) -> Result<(Id, usize)> {
+        let id = self.relative()?;
+        let ty = match self.types.get(id) {
+            Some(&t) => t,
+            None => self.word()? as usize,
+        };
+        self.expect(id, ty)?;
+        Ok((id, ty))
+    }
+}
+
+impl Import {
+    pub fn module(module: &stream::Block) -> Result<Self> {
+        // PARAMATTR_GROUP strings are nul-terminated byte operands. The default
+        // mode allows either treatment. No producer contract for forced FTZ or
+        // preservation exists yet, even when only one function specifies it.
+        const DENORM: &[u8] = b"fp32-denorm-mode\0";
+        for record in module.children(10).flat_map(|b| &b.records) {
+            for (i, key) in record.data.windows(DENORM.len()).enumerate() {
+                if key
+                    .iter()
+                    .copied()
+                    .eq(DENORM.iter().copied().map(u64::from))
+                    && !record.data[i + DENORM.len()..].starts_with(&[97, 110, 121, 0])
+                {
+                    return Err(unsupported("explicit fp32-denorm-mode"));
+                }
+            }
+        }
+        let types = types(module.one(TYPE_BLOCK_NEW)?)?;
+        let shapes = (0..types.len())
+            .map(|i| shape(&types, i))
+            .collect::<Result<_>>()?;
+        let mut reader = Import {
+            definitions: vec![],
+            types,
+            shapes,
+            value_types: vec![],
+            expected: vec![],
+            ir: Shader::default(),
+        };
+        reader.functions(module)?;
+        for b in module.children(CONSTANTS_BLOCK) {
+            reader.constants(b)?;
+        }
+        Ok(reader)
     }
 }
 
@@ -353,38 +551,57 @@ pub(super) fn import(
     c: &dxbc::Container<'_>,
     profile: dxbc::ProgramInfo,
 ) -> Result<Shader> {
-    // PARAMATTR_GROUP strings are nul-terminated byte operands. The default
-    // mode allows either treatment. No producer contract for forced FTZ or
-    // preservation exists yet, even when only one function specifies it.
-    const DENORM: &[u8] = b"fp32-denorm-mode\0";
-    for record in module.children(10).flat_map(|b| &b.records) {
-        for (i, key) in record.data.windows(DENORM.len()).enumerate() {
-            if key
-                .iter()
-                .copied()
-                .eq(DENORM.iter().copied().map(u64::from))
-                && !record.data[i + DENORM.len()..].starts_with(&[97, 110, 121, 0])
-            {
-                return Err(unsupported("explicit fp32-denorm-mode"));
-            }
-        }
-    }
-    let types = types(module.one(TYPE_BLOCK_NEW)?)?;
-    let shapes = (0..types.len())
-        .map(|i| shape(&types, i))
-        .collect::<Result<_>>()?;
-    let mut reader = Import {
-        types,
-        shapes,
-        value_types: vec![],
-        ir: Shader::default(),
+    let mut reader = Import::module(module)?;
+    let &[function] = reader.definitions.as_slice() else {
+        return Err(unsupported("multiple function bodies"));
     };
-    let function = reader.functions(module)?;
-    for b in module.children(CONSTANTS_BLOCK) {
-        reader.constants(b)?;
-    }
     metadata::Metadata::parse(module)?.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
-    reader.body(module.one(FUNCTION_BLOCK)?)?;
-    Ok(reader.ir)
+    reader.read_void(module, function)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_hull_namespaces_and_definition_order() {
+        let bytes = include_bytes!("../../tests/fixtures/entry_hull_v2.hs.dxil");
+        let c = dxbc::Container::parse(bytes).unwrap();
+        let bits = crate::bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
+        let m = stream::module(bits).unwrap();
+        let md = metadata::Metadata::parse(&m).unwrap();
+        let r = Import::module(&m).unwrap();
+        let entry = md.node(md.named("dx.entryPoints").unwrap()).unwrap();
+        let hull = md.value(entry[0]).unwrap();
+        let props = md.properties(&r.ir, entry[4]).unwrap();
+        let patch = md.value(md.node(props[&3]).unwrap()[0]).unwrap();
+        assert_eq!(r.definitions, [patch, hull]);
+        assert!(r.definition(&m, usize::MAX).is_err());
+        assert!(import(&m, &c, c.program().unwrap())
+            .unwrap_err()
+            .is_unsupported());
+        for (id, write_op, count) in [(hull, 5, 6), (patch, 106, 4)] {
+            let ir = Import::module(&m).unwrap().read_void(&m, id).unwrap();
+            super::super::cfg::verify(&ir).unwrap();
+            let stores = ir
+                .blocks
+                .iter()
+                .flat_map(|b| &b.code)
+                .filter(|i| matches!(i.op, Op::Dx {opcode, ..} if opcode == write_op));
+            assert_eq!(stores.count(), count);
+        }
+
+        let mut broken = m;
+        let r = broken
+            .records
+            .iter_mut()
+            .find(|r| r.code == 8 && r.data[2] == 0)
+            .unwrap();
+        r.data[2] = 1;
+        assert!(matches!(
+            Import::module(&broken),
+            Err(super::super::Error::Invalid(_))
+        ));
+    }
 }

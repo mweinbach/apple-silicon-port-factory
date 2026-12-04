@@ -67,6 +67,73 @@ pub struct ResourceAccess {
     pub binding: Binding,
     pub read: bool,
     pub write: bool,
+    /// True if a texture is sampled (as opposed to integer texel reads).
+    pub sampled: bool,
+    /// True if texels are read with TextureLoad. Querying size alone does
+    /// not require a read/write Metal texture.
+    pub texel_load: bool,
+}
+
+impl ResourceAccess {
+    /// Check what the runtime slot actually encodes, including the resource
+    /// LOD clamp and byte bounds. Call on the final, stable descriptor at
+    /// submission, also for static sampler slots. The caller must separately
+    /// establish matching view type, format/stride, sampler support, lifetime
+    /// and residency. Root addresses and inline constants have no slot.
+    pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        use crate::runtime::DescriptorTableEntry;
+        if !matches!(
+            self.binding,
+            Binding::Table { .. } | Binding::StaticSampler { .. }
+        ) {
+            return Err(invalid("root argument has no descriptor slot"));
+        }
+        let low = slot.metadata as u32;
+        let high = slot.metadata >> 32;
+        let ok = match self.kind {
+            // ResourceMinLODClamp is relative to the resource, but this slot
+            // carries no MostDetailedMip. Never silently clamp view-relative LOD.
+            ResourceKind::Texture2d { .. } => {
+                if slot == &DescriptorTableEntry::NULL {
+                    return Ok(());
+                }
+                if f32::from_bits(low) != 0.0 {
+                    return Err(unsupported("nonzero texture ResourceMinLODClamp"));
+                }
+                slot.gpu_va == 0 && slot.texture_view_id != 0 && high == 0
+            }
+            ResourceKind::Sampler => {
+                slot.gpu_va != 0
+                    && slot.texture_view_id == 0
+                    && high == 0
+                    && f32::from_bits(low).is_finite()
+            }
+            kind => {
+                let unit = match kind {
+                    ResourceKind::Structured { stride } => stride,
+                    ResourceKind::Raw | ResourceKind::ConstantBuffer { .. } => 4,
+                    _ => return Err(unsupported(format!("unchecked descriptor kind {kind:?}"))),
+                };
+                if slot == &DescriptorTableEntry::NULL {
+                    return Ok(());
+                }
+                slot.gpu_va != 0
+                    && slot.gpu_va % 4 == 0
+                    && slot.texture_view_id == 0
+                    && high == 0
+                    && unit != 0
+                    && low % unit == 0
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(unsupported(format!(
+                "descriptor encoding for {:?}",
+                self.kind
+            )))
+        }
+    }
 }
 
 pub(super) struct Plan {
@@ -82,7 +149,11 @@ impl Plan {
         self.locations.values().cloned().collect()
     }
 
-    pub fn new(resources: &[Resource], rs: Option<&RootSignature>) -> Result<Self> {
+    pub fn new(
+        resources: &[Resource],
+        rs: Option<&RootSignature>,
+        visibility: u32,
+    ) -> Result<Self> {
         let mut plan = Self {
             access: vec![],
             handles: BTreeMap::new(),
@@ -95,7 +166,7 @@ impl Plan {
                     "resources require an explicit root signature (linear layout unavailable)",
                 )
             })?;
-            let binding = resolve(r, rs)?;
+            let binding = resolve(r, rs, visibility)?;
             let (offset, size_bytes, resource_type) = match binding {
                 Binding::Constants { offset, words } => {
                     (offset, u64::from(words) * 4, ResourceType::Constant)
@@ -133,21 +204,31 @@ impl Plan {
                 binding,
                 read: false,
                 write: false,
+                sampled: false,
+                texel_load: false,
             });
         }
         Ok(plan)
     }
 }
 
-fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
+fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding> {
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
-        return Err(invalid("local signature as compute global root"));
+        return Err(invalid("local signature as global root"));
     }
+    // D3D12 root deny bits for vertex (1) and pixel (5) match the
+    // corresponding visibility values. Compute sees only ALL (0).
+    if visibility != 0 && rs.desc().flags & (1 << visibility) != 0 {
+        return Err(invalid(format!(
+            "root denies stage visibility {visibility}"
+        )));
+    }
+    let visible = |v| v == 0 || v == visibility;
     let mut found = Vec::new();
     for p in &rs.layout().parameters {
-        if p.visibility != 0 {
+        if !visible(p.visibility) {
             continue;
-        } // Compute sees only D3D12_SHADER_VISIBILITY_ALL.
+        }
         let offset = p.offset;
         match &p.kind {
             Param::Constants {
@@ -203,7 +284,10 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
     }
     if r.class == Class::Sampler {
         for (i, s) in rs.desc().static_samplers.iter().enumerate() {
-            if s.visibility == 0 && s.register_space == r.space && s.shader_register == r.register {
+            if visible(s.visibility)
+                && s.register_space == r.space
+                && s.shader_register == r.register
+            {
                 if s.flags != 0 {
                     return Err(unsupported(format!("static sampler flags {:#x}", s.flags)));
                 }

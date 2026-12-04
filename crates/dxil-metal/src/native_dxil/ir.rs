@@ -42,6 +42,9 @@ pub(super) enum Data {
     Zero,
     Undef,
     Aggregate(Vec<Id>),
+    /// LLVM CST_CODE_DATA (for example !dx.viewIdState). These are inline
+    /// elements, never value IDs. Stage metadata can reference this constant.
+    Packed(Vec<u64>),
     Result,
 }
 
@@ -71,6 +74,14 @@ pub(super) enum Op {
     },
     Cast(u32),
     Extract(u32),
+    Compare {
+        predicate: u32,
+        flags: u32,
+    },
+    /// Operands in condition, true, false order.
+    Select,
+    /// One predecessor per operand. All copies on an edge are parallel.
+    Phi(Vec<usize>),
     /// Opcode and declaration checked together against the intrinsic signature.
     Dx {
         opcode: u32,
@@ -86,14 +97,54 @@ pub(super) struct Inst {
     pub args: Vec<Id>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) enum Exit {
+    #[default]
+    Return,
+    Jump(usize),
+    Branch {
+        cond: Id,
+        yes: usize,
+        no: usize,
+    },
+    Switch {
+        selector: Id,
+        default: usize,
+        cases: Vec<(u32, usize)>,
+    },
+}
+
+impl Exit {
+    pub fn targets(&self) -> Vec<usize> {
+        match self {
+            Self::Return => vec![],
+            Self::Jump(to) => vec![*to],
+            Self::Branch { yes, no, .. } => vec![*yes, *no],
+            Self::Switch { default, cases, .. } => std::iter::once(*default)
+                .chain(cases.iter().map(|c| c.1))
+                .collect(),
+        }
+    }
+
+    pub fn operand(&self) -> Option<Id> {
+        match self {
+            Self::Branch { cond, .. } => Some(*cond),
+            Self::Switch { selector, .. } => Some(*selector),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Block {
     pub code: Vec<Inst>,
+    pub exit: Exit,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Shader {
     pub entry: String,
+    pub graphics: Option<super::graphics::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub values: Vec<Value>,
@@ -128,6 +179,10 @@ impl Shader {
     pub fn defined(&self, id: Id) -> Result<()> {
         match self.value(id)?.data {
             Data::Undef => Err(unsupported(format!("live undef %{id}"))),
+            Data::Packed(ref items) => Err(unsupported(format!(
+                "live packed constant %{id} ({} elements)",
+                items.len()
+            ))),
             Data::Result | Data::Bits(_) | Data::Zero => Ok(()),
             _ => Err(invalid(format!("expected executable operand %{id}"))),
         }
