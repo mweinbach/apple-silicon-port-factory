@@ -247,17 +247,34 @@ The directory contains the following files.
 | `tables/P.constants` | Little-endian 32-bit root words starting at word zero of root parameter P |
 | `tables/P.N.cbv` | Constant buffer bytes, a multiple of 256, at descriptor N of root table P |
 | `tables/P.N.buffer` | 40-byte D3D12 buffer SRV description followed by buffer bytes |
-| `tables/P.N.rgba` | Four little-endian float32 values for a single-texel texture |
+| `tables/P.N.rgba`, `.line`, `.image` | Four little-endian float32 values for a 1×1 texture, a one-texel 1D texture or a constant 32×32 image |
 | `tables/P.N.array`, `.cube`, `.volume` | One RGBA32F texel repeated across a 32×32 two-layer array, six single-texel cube faces or a 1×1×2 volume |
+| `tables/P.N.uint`, `.uarray` | Four little-endian uint32 values repeated across a 32×32 image or two-layer array |
+| `tables/P.N.depth` | One float32 clear value in [0,1] for a 32×32 D32 attachment read through an R32_FLOAT SRV |
 | `tables/P.N.sampler` | Empty file for a nearest clamp sampler |
+| `tables/P.N.compare` | Empty file for a nearest clamp LESS_EQUAL comparison sampler |
 | `depth.f32` | Independent expected depth, row-major little-endian float32 |
 | `tolerance` | Nonnegative finite absolute depth tolerance in decimal |
-| `colorN.raw` | Original mode only. Tightly packed expected bytes for color attachment N after a clear to four ones and the draw |
+| `colorN.raw` | Default original mode. Tightly packed expected bytes for color attachment N after a clear to four ones and the draw |
 
 Use `heap` in place of P for directly indexed descriptors. These occupy the
 prefix of each heap, followed by tables in parameter order. All referenced
-resources and sampler objects must use valid slots and views. The test uses
-normal submission checks.
+resources and sampler objects must use valid slots and views. For `.array` and
+`.uarray`, optionally prefix the texel with a little-endian 16-bit layer count
+between 2 and 2048. The test uses normal submission checks.
+
+When several original recipes share inputs but produce different colors, set
+`PORT_TEST_TESS_COLOR_EXPECT` to the parent of per-recipe directories. Each
+directory is the 32-digit lowercase hexadecimal recipe key and contains its
+own `colorN.raw` files. Use independent expected images or record from MSC.
+To record, supply `PORT_TEST_TESS_COLOR_RECORD` alone with an existing output
+directory. Recording requires MSC provenance on every stage, at least one
+color target and a fresh subdirectory name per recipe. It checks depth, writes
+the packed color images and explicitly reports that color was left unchecked.
+Then unset the recording variable and use the same parent as the expectation
+directory to compare a separate run. Keep an independent check on the inputs
+and coverage. Agreement between two renderers alone cannot establish that a
+shader had defined inputs or that the original application used this state.
 
 Depth comparison requires exact coverage, nonempty output and finite depths
 in range, independently of tolerance. Set `PORT_TEST_TESS_DEPTH_DUMP` to a

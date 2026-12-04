@@ -5,18 +5,68 @@ use d3d12_metal::metal::{
 };
 use std::{collections::BTreeMap, fs, path::Path};
 
-// Repeat one RGBA32F texel throughout the resource, including pitch padding.
+fn srv_desc(words: [u32; 6]) -> [u8; 40] {
+    let mut bytes = [0u8; 40];
+    for (word, value) in bytes.chunks_exact_mut(4).zip(words) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+// A typeless resource, depth attachment and R32_FLOAT SRV exercise the same
+// view validation as a comparison sample in a captured fragment program.
+fn depth_texture(data: &[u8]) -> (Resource, Entry) {
+    let value = f32::from_le_bytes(data.try_into().unwrap());
+    assert!((0.0..=1.).contains(&value));
+    let tex = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: SIZE.into(),
+            Height: SIZE,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: 39, // R32_TYPELESS
+            SampleCount: 1,
+            Flags: resource_flags::ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        },
+        "probe sampled depth",
+    )
+    .unwrap();
+    let dsv = TargetView::dsv(&tex, None).unwrap();
+    run(|l| unsafe { l.clear_dsv(&dsv, true, value, false, 0, &[]).unwrap() });
+    let view = views::srv_entry(Some(&tex), Some(&srv_desc([41, 4, 0x1688, 0, 0, 1]))).unwrap();
+    (tex, view)
+}
+
+// Repeat one four-component texel throughout the resource, including pitch padding.
 // Use the same footprint math and view creation as a runtime upload.
 fn texture(kind: &str, data: &[u8]) -> (Resource, Entry) {
+    let (array_layers, data) = if matches!(kind, "array" | "uarray") && data.len() == 18 {
+        let n = u16::from_le_bytes(data[..2].try_into().unwrap());
+        assert!((2..=2048).contains(&n));
+        (n, &data[2..])
+    } else {
+        (2, data)
+    };
     assert_eq!(data.len(), 16);
     let (dimension, width, layers) = match kind {
+        "line" => (dim::TEXTURE1D, 1, 1),
         "rgba" => (dim::TEXTURE2D, 1, 1),
-        "array" => (dim::TEXTURE2D, SIZE, 2),
+        "image" | "uint" => (dim::TEXTURE2D, SIZE, 1),
+        "array" | "uarray" => (dim::TEXTURE2D, SIZE, array_layers),
         "cube" => (dim::TEXTURE2D, 1, 6),
         "volume" => (dim::TEXTURE3D, 1, 2),
         _ => unreachable!(),
     };
-    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let format = match kind {
+        "uint" | "uarray" => 3, // R32G32B32A32_UINT
+        _ => DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
     let tex = Resource::new_committed(
         &ResourceDesc {
             Dimension: dimension,
@@ -53,15 +103,12 @@ fn texture(kind: &str, data: &[u8]) -> (Resource, Entry) {
             .unwrap();
         }
     });
-    let cube = (kind == "cube").then(|| {
-        // D3D12_SRV_DIMENSION_TEXTURECUBE, default component mapping, one mip.
-        let mut bytes = [0u8; 40];
-        for (word, value) in bytes.chunks_exact_mut(4).zip([format, 9, 0x1688, 0, 0, 1]) {
-            word.copy_from_slice(&value.to_le_bytes());
-        }
-        bytes
-    });
-    let view = views::srv_entry(Some(&tex), cube.as_ref()).unwrap();
+    let desc = match kind {
+        "cube" => Some(srv_desc([format, 9, 0x1688, 0, 0, 1])),
+        "line" => Some(srv_desc([format, 2, 0x1688, 0, 0, 1])),
+        _ => None,
+    };
+    let view = views::srv_entry(Some(&tex), desc.as_ref()).unwrap();
     (tex, view)
 }
 
@@ -76,10 +123,15 @@ pub(crate) fn sampled_texel(rgba: [f32; 4]) -> (Resource, Entry) {
 }
 
 pub(crate) fn sampler() -> Entry {
+    point_sampler(false)
+}
+
+fn point_sampler(compare: bool) -> Entry {
     views::sampler_entry(&views::SamplerDesc {
+        filter: if compare { 0x80 } else { 0 },
         address: [3; 3],
         max_anisotropy: 1,
-        comparison: 1,
+        comparison: if compare { 4 } else { 1 }, // LESS_EQUAL for comparison
         max_lod: f32::MAX,
         ..Default::default()
     })
@@ -137,15 +189,21 @@ impl Tables {
                     resources.push(r);
                     view
                 }
-                "rgba" | "array" | "cube" | "volume" => {
-                    let (r, view) = texture(kind, &data);
+                "line" | "rgba" | "image" | "array" | "cube" | "volume" | "uint" | "uarray"
+                | "depth" => {
+                    let (r, view) = if kind == "depth" {
+                        depth_texture(&data)
+                    } else {
+                        texture(kind, &data)
+                    };
                     resources.push(r);
                     view
                 }
                 "sampler" if data.is_empty() => sampler(),
+                "compare" if data.is_empty() => point_sampler(true),
                 _ => panic!("unknown probe descriptor {name:?}"),
             };
-            let heap = usize::from(kind == "sampler");
+            let heap = usize::from(matches!(kind, "sampler" | "compare"));
             let param = (param != "heap").then(|| param.parse().unwrap());
             let entries = tables.entry((param, heap)).or_default();
             assert!(entries.insert(slot.parse().unwrap(), entry).is_none());

@@ -47,12 +47,10 @@ impl Target {
 }
 
 pub(super) fn read(
-    dir: &Path,
-    key: &str,
     formats: &[u32],
     depth: u32,
     draw: impl FnOnce(&mut CommandList),
-) -> Vec<f32> {
+) -> (Vec<f32>, Vec<Vec<u8>>) {
     assert!(
         matches!(depth, 20 | DXGI_FORMAT_D32_FLOAT | 55),
         "probe requires D32S8, D32 or D16"
@@ -80,23 +78,8 @@ pub(super) fn read(
             target.copy(l);
         }
     });
-    for (index, t) in targets.iter().enumerate() {
-        let want = fs::read(dir.join(format!("color{index}.raw"))).unwrap();
-        let got = t.packed();
-        assert_eq!(got.len(), want.len());
-        if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
-            let pitch = t.layout.row_size as usize;
-            panic!(
-                "{key} color{index} row {}, byte {}: got {:#04x}, expected {:#04x}",
-                i / pitch,
-                i % pitch,
-                got[i],
-                want[i]
-            );
-        }
-    }
     let bytes = z.packed();
-    if depth == 55 {
+    let z = if depth == 55 {
         bytes
             .chunks_exact(2)
             .map(|v| u16::from_le_bytes(v.try_into().unwrap()) as f32 / 65535.)
@@ -106,5 +89,60 @@ pub(super) fn read(
             .chunks_exact(4)
             .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
             .collect()
+    };
+    (z, targets.iter().map(Target::packed).collect())
+}
+
+// When many original pipelines use the same draw inputs, a separate
+// reference image per recipe avoids duplicating all their resources.
+pub(super) fn colors(dir: &Path, id: u128, p: &GraphicsPipeline, actual: &[Vec<u8>]) {
+    let key = format!("{id:032x}");
+    let reference = std::env::var_os("PORT_TEST_TESS_COLOR_EXPECT");
+    if let Some(out) = std::env::var_os("PORT_TEST_TESS_COLOR_RECORD") {
+        use std::io::Write;
+        assert!(reference.is_none(), "choose either record or compare");
+        assert!(!actual.is_empty(), "record requires color attachments");
+        let emu = p.tess_emu.as_ref().unwrap();
+        for stage in [&p.vs, &emu.hs, &emu.ds]
+            .into_iter()
+            .chain(emu.gs.iter())
+            .chain(p.ps.iter())
+        {
+            assert_eq!(
+                stage.producer,
+                dxil_metal::ShaderProducer::Msc,
+                "reference recording requires MSC"
+            );
+        }
+        let dest = Path::new(&out).join(&key);
+        fs::create_dir(&dest).unwrap();
+        for (index, data) in actual.iter().enumerate() {
+            fs::File::create_new(dest.join(format!("color{index}.raw")))
+                .unwrap()
+                .write_all(data)
+                .unwrap();
+        }
+        eprintln!(
+            "{key} recorded {} MSC color target(s) without comparing color",
+            actual.len()
+        );
+        return;
     }
+    let specific = reference.map(|base| Path::new(&base).join(&key));
+    let dir = specific.as_deref().unwrap_or(dir);
+    for (index, got) in actual.iter().enumerate() {
+        let want = fs::read(dir.join(format!("color{index}.raw"))).unwrap();
+        assert_eq!(got.len(), want.len());
+        if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
+            let pitch = got.len() / SIZE as usize;
+            panic!(
+                "{key} color{index} row {}, byte {}: got {:#04x}, expected {:#04x}",
+                i / pitch,
+                i % pitch,
+                got[i],
+                want[i]
+            );
+        }
+    }
+    eprintln!("{key} compared {} color target(s)", actual.len());
 }
