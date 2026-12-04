@@ -7,17 +7,57 @@ use super::vtables::*;
 use crate::types::*;
 use d3d12_metal::metal::fence::Fence as MtlFence;
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub struct Fence {
-    pub f: MtlFence,
+    pub f: Arc<MtlFence>,
     pub flags: u32,
     pub id: u64,
+    pub(super) health: Arc<super::device::Health>,
+    last_wait: AtomicU64,
+}
+
+impl Fence {
+    pub(super) fn new(f: MtlFence, flags: u32, health: Arc<super::device::Health>) -> Result<Self, HRESULT> {
+        let id = crate::wait_trace::next_object_id();
+        let f = Arc::new(f);
+        health.register(id, f.clone())?;
+        Ok(Self { f, flags, id, health, last_wait: AtomicU64::new(0) })
+    }
+
+    pub(super) fn note_wait(&self, value: u64) {
+        self.last_wait.fetch_max(value, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        let target = *self.last_wait.get_mut();
+        if target == 0 || self.f.completed() >= target {
+            self.health.unregister(self.id);
+            return;
+        }
+        // A queued GPU wait or armed event can outlive the last COM reference.
+        // Keep it reachable for removal until its final target passes. A weak
+        // backreference avoids retaining an otherwise dead device forever.
+        let health = Arc::downgrade(&self.health);
+        let id = self.id;
+        self.f.on_completion(target, Box::new(move || {
+            if let Some(health) = health.upgrade() {
+                health.unregister(id);
+            }
+        }));
+    }
 }
 
 static CLASS: OnceLock<Class> = OnceLock::new();
 
 impl ComClass for Fence {
+    fn belongs_to(&self, device: &super::device::Device) -> bool {
+        device.owns(&self.health)
+    }
+
     fn class() -> &'static Class {
         class_once(&CLASS, || Class {
             name: "ID3D12Fence1",
@@ -293,6 +333,9 @@ fn pause_tight_poll(this: usize, fence_id: u64, f: &MtlFence, val: u64) -> u64 {
 
 unsafe extern "win64" fn get_completed_value(this: PF) -> u64 {
     let fence = Obj::get(this);
+    if fence.health.removed() {
+        return u64::MAX;
+    }
     let f = &fence.f;
     let val = f.completed();
     let (action, pending) = FENCE_POLL_STATE.with(|c| {
@@ -441,6 +484,7 @@ unsafe extern "win64" fn set_event_on_completion(this: PF, value: u64, event: HA
     }
     // Event::set_with_context touches no TEB state, so it may run on the
     // listener's dispatch thread.
+    fence.note_wait(value);
     f.on_completion(
         value,
         Box::new(move || {
@@ -454,6 +498,9 @@ unsafe extern "win64" fn signal(this: PF, value: u64) -> HRESULT {
     reset_poll_backoff();
     tr!(Call::FenceSignal { fence: this as u64, value });
     let fence = Obj::get(this);
+    if fence.health.removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     if crate::wait_trace::enabled() {
         crate::wait_trace::record_fence_event(
             crate::wait_trace::FenceSubKind::CpuSignal,
@@ -484,6 +531,13 @@ pub(crate) fn plain_fns() -> &'static [usize] {
 }
 
 #[cfg(test)]
+impl Fence {
+    pub(crate) fn standalone(f: MtlFence, flags: u32) -> Self {
+        Self::new(f, flags, Arc::default()).expect("fresh fence device")
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -498,9 +552,9 @@ mod tests {
         const ADVANCED: u64 = 0x2_0000_0022;
         const OTHER: u64 = 0x3_0000_0033;
         let make_fence = |val| {
-            let id = wait_trace::next_object_id();
-            let obj = Obj::new(Fence { f: MtlFence::new(val).unwrap(), flags: 0, id });
-            (obj, id)
+            let fence = Fence::standalone(MtlFence::new(val).unwrap(), 0);
+            let id = fence.id;
+            (Obj::new(fence), id)
         };
         let (a, a_id) = make_fence(ADVANCED);
         let (b, _) = make_fence(OTHER);
@@ -624,7 +678,7 @@ mod tests {
         use crate::kernel32::threads::{CloseHandle, CreateEventW, WaitForSingleObject};
 
         let f = MtlFence::new(0).expect("create metal fence");
-        let obj = Obj::new(Fence { f, flags: 0, id: crate::wait_trace::next_object_id() });
+        let obj = Obj::new(Fence::standalone(f, 0));
         let ptr_usize = obj as usize;
 
         // Spin in tight GetCompletedValue loop on a worker thread well past POLL_PAUSE_STREAK,

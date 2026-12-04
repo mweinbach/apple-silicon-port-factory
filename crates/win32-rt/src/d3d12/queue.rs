@@ -3,6 +3,7 @@
 use super::cmdlist;
 use super::com::*;
 use super::cs;
+use super::device::{current_health, Health};
 use super::tr::tr;
 use super::failed;
 use super::fence;
@@ -12,7 +13,7 @@ use d3d12_metal::metal::cmdlist::CommandAllocator as MtlAllocator;
 use d3d12_metal::metal::queue::{ListType, Queue};
 use d3d12_metal::types::CommandQueueDesc;
 use std::ffi::c_void;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
 // Queue
@@ -21,11 +22,16 @@ use std::sync::{Arc, OnceLock};
 pub struct CommandQueue {
     pub q: Arc<Queue>,
     pub desc: CommandQueueDesc,
+    pub(super) health: Arc<Health>,
 }
 
 static QCLASS: OnceLock<Class> = OnceLock::new();
 
 impl ComClass for CommandQueue {
+    fn belongs_to(&self, device: &super::device::Device) -> bool {
+        device.owns(&self.health)
+    }
+
     fn class() -> &'static Class {
         class_once(&QCLASS, || Class {
             name: "ID3D12CommandQueue1",
@@ -76,7 +82,7 @@ pub unsafe fn create(desc: *const CommandQueueDesc, riid: *const Guid, out: *mut
     let Some(q) = Queue::new(kind, &format!("D3D12 {kind:?} queue")) else {
         return failed!(E_OUTOFMEMORY, "CreateCommandQueue({d:?}): MTL4CommandQueue creation failed");
     };
-    let o = Obj::new(CommandQueue { q: Arc::new(q), desc: d });
+    let o = Obj::new(CommandQueue { q: Arc::new(q), desc: d, health: current_health() });
     let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     log::info!(target: "d3d", "CreateCommandQueue({d:?}) -> {hr:#x} ({:?})", std::ptr::read_unaligned(out));
@@ -89,7 +95,7 @@ static SUBMIT_CBS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static LAST_SUBMIT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Monotonic D3D12 command-queue submission counters:
-/// `(execute_command_lists_calls, submitted_lists, committed_metal_cbs, last_caller_tid)`.
+/// `(execute_command_lists_calls, submitted_lists, admitted_metal_cbs, last_caller_tid)`.
 pub fn submit_counters() -> (u64, u64, u64, u32) {
     (
         ECL_CALLS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
@@ -99,110 +105,133 @@ pub fn submit_counters() -> (u64, u64, u64, u32) {
     )
 }
 
+// Keep the common small array inline, including across the CS handoff.
+// Validate the complete call before preparing a single Metal command buffer.
+type ListPtr = cs::SendPtr<Obj<cmdlist::CommandList>>;
+
 unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *mut c_void) {
-    const INLINE_CAP: usize = 8;
     crate::shadow::guard_host("d3d12 ExecuteCommandLists");
     ECL_CALLS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ECL_LISTS_TOTAL.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     LAST_SUBMIT_TID.store(crate::teb::current_tid() as u32, std::sync::atomic::Ordering::Relaxed);
+    let queue = Obj::get(this);
+    if queue.health.removed() || n == 0 {
+        return;
+    }
+    if lists.is_null() {
+        log::error!(target: "d3d", "ExecuteCommandLists dropped entire batch: null array");
+        return;
+    }
     super::tr::sync_uploads();
     tr!(
         let ids: Vec<u64> = (0..n as usize).map(|i| std::ptr::read_unaligned(lists.add(i)) as u64).collect();
         Call::ExecuteCommandLists { queue: this as u64, lists: U64s::from_slice(&ids) }
     );
-    let q = Obj::get(this).q.clone();
     let t_ecl = d3d12_metal::metal::queue::capture_submit_timestamp();
-    if (n as usize) <= INLINE_CAP {
-        let mut inline: [cmdlist::PL; INLINE_CAP] = [std::ptr::null_mut(); INLINE_CAP];
-        let mut len = 0usize;
-        for i in 0..n as usize {
-            let p = std::ptr::read_unaligned(lists.add(i));
-            let Some(l) = Obj::<cmdlist::CommandList>::from_iface(p) else {
-                log::error!(target: "d3d", "ExecuteCommandLists: list {i} ({p:?}) is not one of ours; skipped");
-                continue;
-            };
-            inline[len] = l;
-            len += 1;
-        }
-        crate::hitch::queue_op(crate::hitch::QOP_ECL_CALL, q.kind as u32, len as u64, 0);
-        if crate::wait_trace::enabled() {
-            crate::wait_trace::record_queue_op(
-                crate::wait_trace::QueueSubKind::EclCall,
-                q.kind as u32,
-                0,
-                len as u64,
-            );
-        }
-        if !cs::enabled() {
-            submit_lists(&q, &inline[..len], t_ecl);
-            return;
-        }
-        // The lists' recorded commands were handed to the CS thread at Close;
-        // submission follows them in order. Lists stay alive until submitted.
-        let mut lp = [cs::SendPtr(std::ptr::null::<Obj<cmdlist::CommandList>>()); INLINE_CAP];
-        for i in 0..len {
-            Obj::add_ref(inline[i]);
-            lp[i] = cs::SendPtr(inline[i] as *const _);
-        }
-        cs::submit_queue_op(move || {
-            let mut ls: [cmdlist::PL; INLINE_CAP] = [std::ptr::null_mut(); INLINE_CAP];
-            for i in 0..len {
-                ls[i] = lp[i].get() as cmdlist::PL;
-            }
-            submit_lists(&q, &ls[..len], t_ecl);
-            for &l in &ls[..len] {
-                Obj::release(l);
-            }
-        });
-        return;
-    }
-    let mut ls: Vec<cmdlist::PL> = Vec::with_capacity(n as usize);
-    for i in 0..n as usize {
+    let n = n as usize;
+    let empty: ListPtr = cs::SendPtr(std::ptr::null());
+    let mut inline = [empty; 8];
+    let mut overflow = Vec::new();
+    let ls = if n <= inline.len() {
+        &mut inline[..n]
+    } else {
+        overflow.resize(n, empty);
+        &mut overflow[..]
+    };
+    let mut native = false;
+    for (i, slot) in ls.iter_mut().enumerate() {
         let p = std::ptr::read_unaligned(lists.add(i));
         let Some(l) = Obj::<cmdlist::CommandList>::from_iface(p) else {
-            log::error!(target: "d3d", "ExecuteCommandLists: list {i} ({p:?}) is not one of ours; skipped");
-            continue;
+            log::error!(target: "d3d", "ExecuteCommandLists dropped entire batch: foreign list {i}");
+            return;
         };
-        ls.push(l);
+        let Some(observe) = Obj::get(l).can_submit(&queue.health, i) else { return };
+        native |= observe;
+        *slot = cs::SendPtr(l);
     }
-    crate::hitch::queue_op(crate::hitch::QOP_ECL_CALL, q.kind as u32, ls.len() as u64, 0);
+    // The backend claims native recordings. A reference-only member of a
+    // mixed batch needs the same protection, even across separate calls.
+    for (i, l) in ls.iter().enumerate() {
+        if !Obj::get(l.get().cast_mut()).claim_submission(native) {
+            queue.health.remove(
+                DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+                format!("ExecuteCommandLists rejected batch: list {i} already submitted or repeated. Metal requires a fresh recording"),
+            );
+            return;
+        }
+    }
+    let kind = queue.q.kind as u32;
+    crate::hitch::queue_op(crate::hitch::QOP_ECL_CALL, kind, n as u64, 0);
     if crate::wait_trace::enabled() {
-        crate::wait_trace::record_queue_op(
-            crate::wait_trace::QueueSubKind::EclCall,
-            q.kind as u32,
-            0,
-            ls.len() as u64,
-        );
+        crate::wait_trace::record_queue_op(crate::wait_trace::QueueSubKind::EclCall, kind, 0, n as u64);
     }
     if !cs::enabled() {
-        submit_lists(&q, &ls, t_ecl);
+        submit_lists(&queue.q, &queue.health, ls, native, t_ecl);
         return;
     }
-    // The lists' recorded commands were handed to the CS thread at Close;
-    // submission follows them in order. Lists stay alive until submitted.
-    for &l in &ls {
-        Obj::add_ref(l);
+    for l in ls {
+        Obj::add_ref(l.get().cast_mut());
     }
-    let lp: Vec<cs::SendPtr<Obj<cmdlist::CommandList>>> = ls.iter().map(|&l| cs::SendPtr(l as *const _)).collect();
-    cs::submit_queue_op(move || {
-        let ls: Vec<cmdlist::PL> = lp.iter().map(|p| p.get() as cmdlist::PL).collect();
-        submit_lists(&q, &ls, t_ecl);
+    let q = queue.q.clone();
+    let health = queue.health.clone();
+    let target = cs::push_job(move || {
+        let ls = if overflow.is_empty() { &inline[..n] } else { &overflow[..] };
+        submit_lists(&q, &health, ls, native, t_ecl);
         for l in ls {
-            Obj::release(l);
+            Obj::release(l.get().cast_mut());
         }
-    });
+    }, true);
+    if native {
+        // A following Signal or GetDeviceRemovedReason must observe rejection.
+        // Admission also consumes volatile descriptors at the Execute boundary.
+        cs::wait_for_replay(target);
+    }
 }
 
-unsafe fn submit_lists(q: &Queue, ls: &[cmdlist::PL], t_ecl: u64) {
+unsafe fn submit_lists(q: &Queue, health: &Arc<Health>, ls: &[ListPtr], native: bool, t_ecl: u64) {
+    if health.removed() {
+        return;
+    }
     let n = ls.len();
     let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::CmdSubmit, n as u64);
     let mut batch = q.begin_prepare(t_ecl);
-    for (i, &l) in ls.iter().enumerate() {
-        let mut g = Obj::get(l).state.lock().unwrap();
+    for (i, l) in ls.iter().enumerate() {
+        let mut g = Obj::get(l.get().cast_mut()).state.lock().unwrap();
+        if g.l.is_open() || g.close_hr != S_OK {
+            drop(g);
+            health.remove(DXGI_ERROR_INVALID_CALL, format!("ExecuteCommandLists rejected batch: list {i} did not close"));
+            return;
+        }
+        if native {
+            // A reference-only list may have closed under the compatibility
+            // policy. Do not silently omit its failed commands in a mixed call.
+            if let Some((_, e)) = &g.error {
+                let detail = format!("ExecuteCommandLists rejected mixed batch: list {i}: {e}");
+                drop(g);
+                health.remove(DXGI_ERROR_DRIVER_INTERNAL_ERROR, detail);
+                return;
+            }
+            if g.l.kind != q.kind {
+                let detail = format!("ExecuteCommandLists rejected batch: {:?} list {i} on {:?} queue", g.l.kind, q.kind);
+                drop(g);
+                health.remove(DXGI_ERROR_INVALID_CALL, detail);
+                return;
+            }
+        }
         q.prepare_list(&mut batch, &mut g.l, i);
-        // Release each `CommandList` lock immediately before committing to Metal.
     }
-    let res = q.submit_prepared(batch);
+    let device = health.clone();
+    let res = match q.try_submit_prepared_with_ray_fault(batch, move |e| {
+        device.remove(DXGI_ERROR_DRIVER_INTERNAL_ERROR, format!("DispatchRays completion: {e}"));
+    }) {
+        Ok(res) => res,
+        Err(e) => {
+            // Admission can reject a legal D3D binding the renderer cannot
+            // prove. Preserve its exact diagnostic without claiming a GPU hang.
+            health.remove(DXGI_ERROR_DRIVER_INTERNAL_ERROR, format!("ExecuteCommandLists rejected batch ({n} lists): {e}"));
+            return;
+        }
+    };
+    ECL_LISTS_TOTAL.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
     let elapsed_ns = scope.elapsed_ns();
     drop(scope);
     if crate::wait_trace::enabled() {
@@ -232,7 +261,10 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     tr!(Call::QueueSignal { queue: this as u64, fence: f as u64, value: v });
     let fp = f;
     let Some(f) = fence::from_ptr(f) else { return failed!(E_INVALIDARG, "ID3D12CommandQueue::Signal: foreign fence {f:?}") };
-    let kind = Obj::get(this).q.kind as u32;
+    let queue = Obj::get(this);
+    if queue.health.removed() || f.health.removed() { return DXGI_ERROR_DEVICE_REMOVED; }
+    if !Arc::ptr_eq(&queue.health, &f.health) { return E_INVALIDARG; }
+    let kind = queue.q.kind as u32;
     let fence_id = f.id;
     crate::hitch::queue_op(crate::hitch::QOP_SIGNAL_CALL, kind, fp as u64, v);
     if crate::wait_trace::enabled() {
@@ -255,8 +287,8 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
         Obj::get(this).q.signal(&f.f, v);
         return S_OK;
     }
-    let q = Obj::get(this).q.clone();
-    let mf = cs::SendPtr(&f.f as *const d3d12_metal::metal::fence::Fence);
+    let q = queue.q.clone();
+    let health = queue.health.clone();
     let fp = cs::SendPtr(fp as *const c_void);
     com_add_ref(fp.0 as *mut c_void);
     cs::submit_queue_op(move || {
@@ -269,7 +301,9 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
                 v,
             );
         }
-        q.signal(&*mf.get(), v);
+        if !health.removed() {
+            q.signal(&Obj::get(fp.get() as fence::PF).f, v);
+        }
         com_release(fp.get() as *mut c_void);
     });
     S_OK
@@ -279,7 +313,11 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     tr!(Call::QueueWait { queue: this as u64, fence: f as u64, value: v });
     let fp = f;
     let Some(f) = fence::from_ptr(f) else { return failed!(E_INVALIDARG, "ID3D12CommandQueue::Wait: foreign fence {f:?}") };
-    let kind = Obj::get(this).q.kind as u32;
+    let queue = Obj::get(this);
+    if queue.health.removed() || f.health.removed() { return DXGI_ERROR_DEVICE_REMOVED; }
+    if !Arc::ptr_eq(&queue.health, &f.health) { return E_INVALIDARG; }
+    f.note_wait(v);
+    let kind = queue.q.kind as u32;
     let fence_id = f.id;
     crate::hitch::queue_op(crate::hitch::QOP_WAIT_CALL, kind, fp as u64, v);
     if crate::wait_trace::enabled() {
@@ -302,8 +340,8 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
         Obj::get(this).q.wait(&f.f, v);
         return S_OK;
     }
-    let q = Obj::get(this).q.clone();
-    let mf = cs::SendPtr(&f.f as *const d3d12_metal::metal::fence::Fence);
+    let q = queue.q.clone();
+    let health = queue.health.clone();
     let fp = cs::SendPtr(fp as *const c_void);
     com_add_ref(fp.0 as *mut c_void);
     cs::submit_queue_op(move || {
@@ -316,7 +354,9 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
                 v,
             );
         }
-        q.wait(&*mf.get(), v);
+        if !health.removed() {
+            q.wait(&Obj::get(fp.get() as fence::PF).f, v);
+        }
         com_release(fp.get() as *mut c_void);
     });
     S_OK
@@ -341,11 +381,64 @@ unsafe extern "win64" fn get_desc(this: PQ, ret: *mut CommandQueueDesc) -> *mut 
 
 pub struct CommandAllocator {
     pub a: Arc<MtlAllocator>,
+    pub(super) health: Arc<Health>,
+    usage: Arc<Mutex<AllocatorState>>,
+}
+
+#[derive(Default)]
+struct AllocatorState {
+    generation: u64,
+    recording: bool,
+}
+
+/// Capture on the calling thread. A later Reset can already be enqueued
+/// when the CS thread executes an earlier (valid) batch.
+pub(super) struct AllocatorUse {
+    usage: Arc<Mutex<AllocatorState>>,
+    generation: u64,
+    pub(super) open: bool,
+}
+
+impl CommandAllocator {
+    pub(super) fn begin(&self, kind: ListType) -> Result<AllocatorUse, HRESULT> {
+        let mut usage = self.usage.lock().unwrap();
+        if self.health.removed() {
+            return Err(DXGI_ERROR_DEVICE_REMOVED);
+        }
+        if self.a.kind != kind || usage.recording {
+            return Err(failed!(E_INVALIDARG, "command allocator has the wrong type or is already recording"));
+        }
+        usage.recording = true;
+        Ok(AllocatorUse { usage: self.usage.clone(), generation: usage.generation, open: true })
+    }
+}
+
+impl AllocatorUse {
+    pub(super) fn close(&mut self) {
+        if self.open {
+            self.usage.lock().unwrap().recording = false;
+            self.open = false;
+        }
+    }
+
+    pub(super) fn stale(&self) -> bool {
+        self.usage.lock().unwrap().generation != self.generation
+    }
+}
+
+impl Drop for AllocatorUse {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 static ACLASS: OnceLock<Class> = OnceLock::new();
 
 impl ComClass for CommandAllocator {
+    fn belongs_to(&self, device: &super::device::Device) -> bool {
+        device.owns(&self.health)
+    }
+
     fn class() -> &'static Class {
         class_once(&ACLASS, || Class {
             name: "ID3D12CommandAllocator",
@@ -370,7 +463,7 @@ pub unsafe fn create_allocator(ty: u32, riid: *const Guid, out: *mut *mut c_void
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(a) = MtlAllocator::new(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandAllocator({kind:?}): newCommandAllocator failed") };
-    let o = Obj::new(CommandAllocator { a: Arc::new(a) });
+    let o = Obj::new(CommandAllocator { a: Arc::new(a), health: current_health(), usage: Arc::default() });
     let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
@@ -378,15 +471,27 @@ pub unsafe fn create_allocator(ty: u32, riid: *const Guid, out: *mut *mut c_void
 
 /// Ordered on the CS thread after the commands recorded with the allocator.
 unsafe extern "win64" fn allocator_reset(this: *mut Obj<CommandAllocator>) -> HRESULT {
+    let allocator = Obj::get(this);
+    let mut usage = allocator.usage.lock().unwrap();
+    if allocator.health.removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if usage.recording {
+        return failed!(E_FAIL, "CommandAllocator::Reset while recording");
+    }
+    usage.generation += 1;
     if !cs::enabled() {
-        Obj::get(this).a.reset();
+        allocator.a.reset();
         return S_OK;
     }
     Obj::add_ref(this);
     let a = cs::SendPtr(this as *const Obj<CommandAllocator>);
     cs::submit(move || {
         let this = a.get() as *mut Obj<CommandAllocator>;
-        Obj::get(this).a.reset();
+        let allocator = Obj::get(this);
+        if !allocator.health.removed() {
+            allocator.a.reset();
+        }
         Obj::release(this);
     });
     S_OK

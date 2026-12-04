@@ -5,13 +5,71 @@ use super::tr::{self, tr};
 use super::vtables::*;
 use super::{failed, register_names};
 use crate::types::*;
+use d3d12_metal::metal::fence::Fence as MtlFence;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub struct Device {
     pub mtl: &'static d3d12_metal::metal::Device,
-    removed_reason: AtomicI32,
+    health: Arc<Health>,
+}
+
+/// Shared by children and in-flight callbacks of exactly one device lifetime.
+/// A late callback must never look up the current COM singleton.
+#[derive(Default)]
+pub(super) struct Health {
+    failure: OnceLock<(HRESULT, String)>,
+    fences: Mutex<HashMap<u64, Arc<MtlFence>>>,
+}
+
+impl Health {
+    pub(super) fn removed(&self) -> bool {
+        self.failure.get().is_some()
+    }
+
+    pub(super) fn register(&self, id: u64, f: Arc<MtlFence>) -> Result<(), HRESULT> {
+        let mut fences = self.fences.lock().unwrap();
+        if self.removed() {
+            return Err(DXGI_ERROR_DEVICE_REMOVED);
+        }
+        fences.insert(id, f);
+        Ok(())
+    }
+
+    pub(super) fn unregister(&self, id: u64) {
+        // Dropping the last Metal fence can detach a deferred queue signal.
+        // Release the registry lock first, including on the ordinary listener.
+        let fence = self.fences.lock().unwrap().remove(&id);
+        drop(fence);
+    }
+
+    pub(super) fn remove(&self, reason: HRESULT, diagnostic: String) {
+        // Publish the reason before waking *any* waiter. Registration and
+        // unregister share this lock. The registry owns each fence throughout
+        // the walk. Never take queue locks or signal internal timelines here.
+        let fences = self.fences.lock().unwrap();
+        if self.failure.set((reason, diagnostic)).is_err() {
+            return;
+        }
+        for f in fences.values() {
+            f.signal_device_removed();
+        }
+        drop(fences);
+        log::error!(target: "d3d", "D3D12 device removed ({reason:#010x}): {}", self.failure.get().unwrap().1);
+    }
+}
+
+impl Device {
+    pub(super) fn owns(&self, health: &Arc<Health>) -> bool {
+        Arc::ptr_eq(&self.health, health)
+    }
+
+    /// Stable first failure for host diagnostics, paired with GetDeviceRemovedReason.
+    pub fn removal_diagnostic(&self) -> Option<&str> {
+        self.health.failure.get().map(|(_, detail)| detail.as_str())
+    }
 }
 
 static CLASS: OnceLock<Class> = OnceLock::new();
@@ -91,13 +149,65 @@ impl ComClass for Device {
     fn final_release(&self) {
         // The singleton dies with its last reference; a later
         // D3D12CreateDevice makes a new one.
-        DEVICE.store(std::ptr::null_mut(), Ordering::Release);
+        let _g = CREATE_LOCK.lock().unwrap();
+        let d = DEVICE.load(Ordering::Acquire) as PD;
+        if !d.is_null() && std::ptr::eq(unsafe { std::ptr::addr_of!((*d).inner) }, self) {
+            DEVICE.store(std::ptr::null_mut(), Ordering::Release);
+        }
     }
 }
 
 pub type PD = *mut Obj<Device>;
 
-static CREATE_LOCK: Mutex<()> = Mutex::new(());
+// Serializes singleton publication, acquisition and final release. Also
+// protects the weak fallback for direct Rust callers without a COM device.
+static CREATE_LOCK: Mutex<Weak<Health>> = Mutex::new(Weak::new());
+
+/// The final Release decrements before entering final_release. While holding
+/// CREATE_LOCK the object is still allocated, but a zero count cannot be revived.
+unsafe fn acquire_locked() -> PD {
+    let d = DEVICE.load(Ordering::Acquire) as PD;
+    if d.is_null() {
+        return d;
+    }
+    let acquired = (*d).refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n != 0).then(|| n + 1)
+    });
+    if acquired.is_ok() { d } else { std::ptr::null_mut() }
+}
+
+pub(super) unsafe fn acquire_device() -> PD {
+    let _g = CREATE_LOCK.lock().unwrap();
+    acquire_locked()
+}
+
+// Direct Rust creation helpers are also used without a COM device. Share
+// health among such live children, but don't keep their failure or pending
+// fence registrations alive after the last one goes away.
+pub(super) fn current_health() -> Arc<Health> {
+    let mut standalone = CREATE_LOCK.lock().unwrap();
+    let d = DEVICE.load(Ordering::Acquire) as PD;
+    if d.is_null() {
+        standalone.upgrade().unwrap_or_else(|| {
+            let health = Arc::new(Health::default());
+            *standalone = Arc::downgrade(&health);
+            health
+        })
+    } else {
+        unsafe { Obj::get(d).health.clone() }
+    }
+}
+
+/// Object creation on a removed device must leave no usable output pointer.
+unsafe fn removed(this: PD, out: *mut *mut c_void) -> bool {
+    if !Obj::get(this).health.removed() {
+        return false;
+    }
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
+    }
+    true
+}
 
 const MAX_FEATURE_LEVEL: u32 = d3d12_metal::caps::FL_12_1;
 
@@ -118,23 +228,30 @@ pub unsafe fn create_device(adapter: *mut c_void, min_level: u32, riid: *const G
         }
         return failed!(DXGI_ERROR_UNSUPPORTED, "D3D12CreateDevice: no Metal 4 device");
     };
-    // NULL ppDevice: "would it succeed?"
-    if out.is_null() {
+    let g = CREATE_LOCK.lock().unwrap();
+    let existing = acquire_locked();
+    let d = if !existing.is_null() {
+        existing
+    } else if out.is_null() {
         return S_FALSE;
-    }
-    let _g = CREATE_LOCK.lock().unwrap();
-    let existing = DEVICE.load(Ordering::Acquire);
-    let hr = if !existing.is_null() {
-        query_out_obj(existing as *mut Obj<Device>, riid, out)
     } else {
-        let d = Obj::new(Device { mtl, removed_reason: AtomicI32::new(S_OK) });
+        let d = Obj::new(Device { mtl, health: Arc::default() });
         DEVICE.store(d as *mut c_void, Ordering::Release);
         crate::process::register_exit_hook(d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized);
         crate::process::register_exit_hook(crate::present::drain_captures_on_exit);
-        let hr = query_out_obj(d, riid, out);
-        Obj::release(d);
-        hr
+        d
     };
+    drop(g);
+    if removed(d, out) {
+        Obj::release(d);
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if out.is_null() {
+        Obj::release(d);
+        return S_FALSE;
+    }
+    let hr = query_out_obj(d, riid, out);
+    Obj::release(d);
     log::info!(target: "d3d", "D3D12CreateDevice(min level {min_level:#x}, {iid:?}) -> {hr:#x} ({:?})", std::ptr::read_unaligned(out));
     if let Some(id) = tr::created(hr, out) {
         tr::set_device(id);
@@ -180,7 +297,7 @@ unsafe extern "win64" fn get_descriptor_handle_increment_size(_this: PD, ty: u32
 }
 
 unsafe extern "win64" fn get_device_removed_reason(this: PD) -> HRESULT {
-    (*this).inner.removed_reason.load(Ordering::Acquire)
+    Obj::get(this).health.failure.get().map_or(S_OK, |f| f.0)
 }
 
 unsafe extern "win64" fn set_stable_power_state(_this: PD, enable: BOOL) -> HRESULT {
@@ -200,31 +317,36 @@ unsafe extern "win64" fn get_adapter_luid(_this: PD, ret: *mut u64) -> *mut u64 
 // Object creation
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn create_command_queue(_this: PD, desc: *const d3d12_metal::types::CommandQueueDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_command_queue(this: PD, desc: *const d3d12_metal::types::CommandQueueDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::queue::create(desc, riid, out);
     tr!(Call::CreateCommandQueue { device: tr::device(), queue: tr::created(hr, out).unwrap_or(0), desc: tr::raw(desc) });
     hr
 }
 
-unsafe extern "win64" fn create_command_allocator(_this: PD, ty: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_command_allocator(this: PD, ty: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::queue::create_allocator(ty, riid, out);
     tr!(Call::CreateCommandAllocator { device: tr::device(), allocator: tr::created(hr, out).unwrap_or(0), list_type: ty });
     hr
 }
 
-unsafe extern "win64" fn create_command_list(_this: PD, _node: u32, ty: u32, alloc: *mut c_void, pso: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_command_list(this: PD, _node: u32, ty: u32, alloc: *mut c_void, pso: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::cmdlist::create(ty, alloc, pso, riid, out);
     tr!(Call::CreateCommandList { device: tr::device(), list: tr::created(hr, out).unwrap_or(0), list_type: ty, allocator: alloc as u64, initial_pso: pso as u64 });
     hr
 }
 
-unsafe extern "win64" fn create_command_list1(_this: PD, _node: u32, ty: u32, _flags: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_command_list1(this: PD, _node: u32, ty: u32, _flags: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::cmdlist::create1(ty, riid, out);
     tr!(Call::CreateCommandList { device: tr::device(), list: tr::created(hr, out).unwrap_or(0), list_type: ty, allocator: 0, initial_pso: 0 });
     hr
 }
 
-unsafe extern "win64" fn create_fence(_this: PD, initial: u64, flags: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_fence(this: PD, initial: u64, flags: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     if out.is_null() {
         return S_FALSE;
     }
@@ -234,14 +356,18 @@ unsafe extern "win64" fn create_fence(_this: PD, initial: u64, flags: u32, riid:
         log::warn!(target: "d3d", "CreateFence: flags {flags:#x} (sharing) ignored");
     }
     let Some(f) = d3d12_metal::metal::fence::Fence::new(initial) else { return failed!(E_OUTOFMEMORY, "CreateFence: newSharedEvent failed") };
-    let o = Obj::new(super::fence::Fence { f, flags, id: crate::wait_trace::next_object_id() });
+    let o = match super::fence::Fence::new(f, flags, Obj::get(this).health.clone()) {
+        Ok(f) => Obj::new(f),
+        Err(hr) => return hr,
+    };
     let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     tr!(Call::CreateFence { device: tr::device(), fence: tr::created(hr, out).unwrap_or(0), initial_value: initial, flags });
     hr
 }
 
-unsafe extern "win64" fn create_descriptor_heap(_this: PD, desc: *const d3d12_metal::types::DescriptorHeapDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_descriptor_heap(this: PD, desc: *const d3d12_metal::types::DescriptorHeapDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::descheap::create(desc, riid, out);
     tr!(
         let id = tr::created(hr, out).unwrap_or(0);
@@ -252,7 +378,7 @@ unsafe extern "win64" fn create_descriptor_heap(_this: PD, desc: *const d3d12_me
 }
 
 unsafe extern "win64" fn create_committed_resource(
-    _this: PD,
+    this: PD,
     props: *const d3d12_metal::types::HeapProperties,
     heap_flags: u32,
     desc: *const d3d12_metal::types::ResourceDesc,
@@ -261,6 +387,7 @@ unsafe extern "win64" fn create_committed_resource(
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::resource::create_committed(props, heap_flags, desc, state, clear, riid, out);
     trace_committed(hr, props, heap_flags, desc, state, clear, out);
     hr
@@ -274,7 +401,7 @@ unsafe fn trace_committed(hr: HRESULT, props: *const d3d12_metal::types::HeapPro
 }
 
 unsafe extern "win64" fn create_committed_resource1(
-    _this: PD,
+    this: PD,
     props: *const d3d12_metal::types::HeapProperties,
     heap_flags: u32,
     desc: *const d3d12_metal::types::ResourceDesc,
@@ -284,6 +411,7 @@ unsafe extern "win64" fn create_committed_resource1(
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     if !session.is_null() {
         return failed!(E_INVALIDARG, "CreateCommittedResource1: protected sessions are not supported");
     }
@@ -422,20 +550,22 @@ unsafe extern "win64" fn get_resource_allocation_info1(
     ret
 }
 
-unsafe extern "win64" fn create_root_signature(_this: PD, _node: u32, blob: *const u8, size: usize, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_root_signature(this: PD, _node: u32, blob: *const u8, size: usize, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::pso::create_root_signature(blob, size, riid, out);
     tr!(Call::CreateRootSignature { device: tr::device(), root_signature: tr::created(hr, out).unwrap_or(0), blob: tr::raw_n(blob, size) });
     hr
 }
 
-unsafe extern "win64" fn create_heap(_this: PD, desc: *const d3d12_metal::types::HeapDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_heap(this: PD, desc: *const d3d12_metal::types::HeapDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::heap::create_heap(desc, riid, out);
     tr!(Call::CreateHeap { device: tr::device(), heap: tr::created(hr, out).unwrap_or(0), desc: tr::raw(desc) });
     hr
 }
 
 unsafe extern "win64" fn create_placed_resource(
-    _this: PD,
+    this: PD,
     heap: *mut c_void,
     offset: u64,
     desc: *const d3d12_metal::types::ResourceDesc,
@@ -444,6 +574,7 @@ unsafe extern "win64" fn create_placed_resource(
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::heap::create_placed_resource(heap, offset, desc, state, clear, riid, out);
     tr!(
         let id = tr::created(hr, out).unwrap_or(0);
@@ -452,13 +583,15 @@ unsafe extern "win64" fn create_placed_resource(
     hr
 }
 
-unsafe extern "win64" fn create_query_heap(_this: PD, desc: *const super::heap::QueryHeapDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_query_heap(this: PD, desc: *const super::heap::QueryHeapDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::heap::create_query_heap(desc, riid, out);
     tr!(Call::CreateQueryHeap { device: tr::device(), heap: tr::created(hr, out).unwrap_or(0), desc: tr::raw(desc) });
     hr
 }
 
-unsafe extern "win64" fn create_command_signature(_this: PD, desc: *const super::pso::CommandSignatureDesc, rs: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_command_signature(this: PD, desc: *const super::pso::CommandSignatureDesc, rs: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::pso::create_command_signature(desc, rs, riid, out);
     tr!(
         let (stride, args) = if desc.is_null() {
@@ -472,7 +605,8 @@ unsafe extern "win64" fn create_command_signature(_this: PD, desc: *const super:
     hr
 }
 
-unsafe extern "win64" fn create_compute_pipeline_state(_this: PD, desc: *const super::pso::ComputePipelineDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_compute_pipeline_state(this: PD, desc: *const super::pso::ComputePipelineDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     let hr = super::pso::create_compute_pipeline(desc, riid, out);
     tr!(
         let (rs, cs, flags) = if desc.is_null() { (0, &[][..], 0) } else { ((*desc).root_signature as u64, (*desc).cs.bytes().unwrap_or(&[]), (*desc).flags) };
@@ -481,30 +615,34 @@ unsafe extern "win64" fn create_compute_pipeline_state(_this: PD, desc: *const s
     hr
 }
 
-unsafe extern "win64" fn create_graphics_pipeline_state(_this: PD, desc: *const u8, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_graphics_pipeline_state(this: PD, desc: *const u8, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     super::pso::create_graphics_pipeline(desc, riid, out)
 }
 
-unsafe extern "win64" fn create_pipeline_state(_this: PD, desc: *const super::pso::StreamDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_pipeline_state(this: PD, desc: *const super::pso::StreamDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     super::pso::create_pipeline_state(desc, riid, out)
 }
 
 unsafe extern "win64" fn create_state_object(
-    _this: PD,
+    this: PD,
     desc: *const d3d12_metal::rt::pipeline::RawStateObjectDesc,
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     super::pso::create_state_object(desc, riid, out)
 }
 
 unsafe extern "win64" fn add_to_state_object(
-    _this: PD,
+    this: PD,
     addition: *const d3d12_metal::rt::pipeline::RawStateObjectDesc,
     base: *mut c_void,
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if removed(this, out) { return DXGI_ERROR_DEVICE_REMOVED; }
     super::pso::add_to_state_object(addition, base, riid, out)
 }
 
@@ -541,11 +679,13 @@ unsafe extern "win64" fn evict(_this: PD, _n: u32, _objects: *const *mut c_void)
     S_OK
 }
 
-unsafe extern "win64" fn enqueue_make_resident(_this: PD, _flags: u32, _n: u32, _objects: *const *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+unsafe extern "win64" fn enqueue_make_resident(this: PD, _flags: u32, _n: u32, _objects: *const *mut c_void, fence: *mut c_void, value: u64) -> HRESULT {
+    if Obj::get(this).health.removed() { return DXGI_ERROR_DEVICE_REMOVED; }
     if !fence.is_null() {
         let Some(f) = super::fence::from_ptr(fence) else {
             return failed!(E_INVALIDARG, "EnqueueMakeResident: foreign fence {fence:?}");
         };
+        if !Obj::get(this).owns(&f.health) { return E_INVALIDARG; }
         f.f.signal_cpu(value);
     }
     S_OK

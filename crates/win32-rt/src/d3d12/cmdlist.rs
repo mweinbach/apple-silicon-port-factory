@@ -10,6 +10,7 @@
 use super::com::*;
 use super::cs;
 use super::descheap::read_target;
+use super::device::{current_health, Health};
 use super::failed;
 use super::queue;
 use super::resource;
@@ -20,6 +21,7 @@ use d3d12_metal::metal::cmdlist::CommandList as MtlList;
 use d3d12_metal::metal::queue::ListType;
 use d3d12_metal::types::{Rect, ResourceBarrier};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use d3d12_metal::types::Viewport;
@@ -34,19 +36,119 @@ pub struct GfxState {
 pub struct ListState {
     pub l: MtlList,
     pub gfx: GfxState,
+    // A bad root setter can precede the first native PSO. Retain the first
+    // error through CS batch boundaries and decide at Close which policy applies.
+    pub(super) error: Option<(HRESULT, String)>,
+    pub(super) close_hr: HRESULT,
+}
+
+impl ListState {
+    fn error(&mut self, hr: HRESULT, detail: std::fmt::Arguments<'_>) {
+        log::warn!(target: "d3d", "{detail}");
+        self.error.get_or_insert_with(|| (hr, detail.to_string()));
+    }
+
+    fn finish(&mut self, native: bool) {
+        // Always end any open Metal encoders, even on a poisoned recording.
+        self.close_hr = match self.l.close() {
+            Ok(()) => S_OK,
+            Err(e) => {
+                self.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::Close: {e}"));
+                E_FAIL
+            }
+        };
+        if native {
+            if let Some((hr, detail)) = &self.error {
+                self.close_hr = failed!(*hr, "Close rejected native recording: {detail}");
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Recording {
+    allocator: Option<queue::AllocatorUse>,
+    // Also set after participation in a mixed submission. The reference
+    // members have the same one-commit restriction as the native members.
+    native: bool,
+    submitted: bool,
+    failed: HRESULT,
 }
 
 pub struct CommandList {
     pub kind: ListType,
+    health: Arc<Health>,
+    // Guard the hot recording path without taking a second mutex per command.
+    open: AtomicBool,
+    /// Calling-thread state. Reset may precede CS replay of a previous list.
+    recording: Mutex<Recording>,
     /// Metal-side state, touched only by replayed commands (CS thread).
     pub state: Mutex<ListState>,
     /// Commands recorded since the last batch handed to the CS thread.
     pending: Mutex<cs::CmdBuf<ListState>>,
 }
 
+impl CommandList {
+    /// None drops the whole call. An unclosed list is a dropped call under
+    /// D3D12, whereas stale allocator storage requires device removal.
+    pub(super) fn can_submit(&self, health: &Arc<Health>, i: usize) -> Option<bool> {
+        let r = self.recording.lock().unwrap();
+        if !Arc::ptr_eq(health, &self.health) {
+            log::error!(target: "d3d", "ExecuteCommandLists dropped entire batch: list {i} belongs to another device");
+            return None;
+        }
+        if r.failed != S_OK {
+            let detail = self.state.lock().unwrap().error.as_ref()
+                .map(|(_, e)| format!(": {e}")).unwrap_or_default();
+            let hr = r.failed;
+            drop(r);
+            health.remove(
+                DXGI_ERROR_INVALID_CALL,
+                format!("ExecuteCommandLists rejected batch: list {i} failed Close ({hr:#010x}){detail}"),
+            );
+            return None;
+        }
+        if let Some(a) = &r.allocator {
+            if a.open {
+                log::error!(target: "d3d", "ExecuteCommandLists dropped entire batch: list {i} is still open");
+                return None;
+            }
+            if a.stale() {
+                drop(r);
+                health.remove(
+                    DXGI_ERROR_INVALID_CALL,
+                    format!("ExecuteCommandLists rejected batch: allocator reset after Close on list {i}"),
+                );
+                return None;
+            }
+        }
+        Some(r.native)
+    }
+
+    /// Called only after validating the whole array. A dropped open-list
+    /// call must leave every other member executable. After this point any
+    /// rejection removes the device, so there is no guest retry to roll back.
+    pub(super) fn claim_submission(&self, native: bool) -> bool {
+        let mut r = self.recording.lock().unwrap();
+        if r.allocator.is_none() {
+            return true; // CreateCommandList1 before its first recording
+        }
+        if r.submitted && (r.native || native) {
+            return false;
+        }
+        r.native |= native;
+        r.submitted = true;
+        true
+    }
+}
+
 static CLASS: OnceLock<Class> = OnceLock::new();
 
 impl ComClass for CommandList {
+    fn belongs_to(&self, device: &super::device::Device) -> bool {
+        device.owns(&self.health)
+    }
+
     fn class() -> &'static Class {
         class_once(&CLASS, || Class {
             name: "ID3D12GraphicsCommandList10",
@@ -151,24 +253,20 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
         return failed!(E_NOTIMPL, "CreateCommandList: bundles are not implemented");
     }
     let Some(l) = MtlList::new_for_queue(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandList({kind:?}): newCommandBuffer failed") };
-    let alloc = match alloc {
-        Some(a) => match queue::allocator_from_ptr(a) {
-            Some(a) => Some(cs::SendPtr(Arc::as_ptr(&a.a))),
-            None => return failed!(E_INVALIDARG, "CreateCommandList: foreign allocator {a:?}"),
-        },
-        None => None,
-    };
-    let ls = ListState { l, gfx: GfxState::default() };
-    let o = Obj::new(CommandList { kind, state: Mutex::new(ls), pending: Mutex::new(cs::CmdBuf::default()) });
+    let o = Obj::new(CommandList {
+        kind,
+        health: current_health(),
+        open: AtomicBool::new(false),
+        recording: Mutex::default(),
+        state: Mutex::new(ListState { l, gfx: GfxState::default(), error: None, close_hr: S_OK }),
+        pending: Mutex::default(),
+    });
     if let Some(a) = alloc {
-        // Ordered after any pending allocator Reset on the CS thread.
-        let p = pso_cmd(pso);
-        rec(o, move |s| {
-            if let Err(e) = s.l.begin(&*a.0) {
-                log::warn!(target: "d3d", "CreateCommandList: {e}");
-            }
-            apply_pso(s, p);
-        });
+        let hr = begin_list(o, a, pso);
+        if hr != S_OK {
+            Obj::release(o);
+            return hr;
+        }
     }
     let hr = query_out_obj(o, riid, out);
     Obj::release(o);
@@ -193,6 +291,19 @@ unsafe fn st<'a>(this: PL) -> std::sync::MutexGuard<'a, ListState> {
 /// with `AW2_D3D_CS=0`.
 #[inline]
 unsafe fn rec<F: FnOnce(&mut ListState) + 'static>(this: PL, f: F) {
+    let list = Obj::get(this);
+    if !list.open.load(Ordering::Relaxed) {
+        let mut r = list.recording.lock().unwrap();
+        if r.failed == S_OK {
+            r.failed = failed!(E_FAIL, "command recorded outside Begin/Close");
+        }
+        return;
+    }
+    enqueue(this, f);
+}
+
+#[inline]
+unsafe fn enqueue<F: FnOnce(&mut ListState) + 'static>(this: PL, f: F) {
     if !cs::enabled() {
         f(&mut st(this));
         return;
@@ -211,20 +322,18 @@ fn buf_pool() -> &'static Mutex<Vec<cs::CmdBuf<ListState>>> {
 
 /// Hand the recorded commands to the CS thread (the list stays alive until
 /// they have been replayed).
-unsafe fn send(this: PL, p: &mut cs::CmdBuf<ListState>) {
-    if p.is_empty() {
-        return;
-    }
+unsafe fn send(this: PL, p: &mut cs::CmdBuf<ListState>) -> u64 {
+    debug_assert!(!p.is_empty());
     let fresh = buf_pool().lock().unwrap().pop().unwrap_or_default();
     let mut batch = std::mem::replace(p, fresh);
     Obj::add_ref(this);
     let lp = cs::SendPtr(this as *const Obj<CommandList>);
-    cs::submit(move || {
+    cs::push_job(move || {
         let this = lp.get() as PL;
         batch.run(&mut st(this));
         buf_pool().lock().unwrap().push(batch);
         Obj::release(this);
-    });
+    }, false)
 }
 
 /// A pipeline state to bind (resolved at call time).
@@ -232,6 +341,30 @@ enum PsoCmd {
     Compute(Arc<d3d12_metal::metal::pipeline::ComputePipeline>),
     Graphics(Arc<d3d12_metal::metal::pipeline::GraphicsPipeline>),
     Mesh(Arc<d3d12_metal::mesh::MeshPipeline>),
+}
+
+impl PsoCmd {
+    // Inspect actual compiled stages. A selected or cache-only process can
+    // mix producers, and a later PSO switch must not hide earlier failures.
+    fn native(&self) -> bool {
+        match self {
+            Self::Compute(p) => p.shader.producer.is_native(),
+            Self::Graphics(p) => p.vs.producer.is_native()
+                || p.ps.as_ref().is_some_and(|s| s.producer.is_native())
+                || p.gs_emu.as_ref().is_some_and(|g| g.gs.producer.is_native())
+                || p.tess_emu.as_ref().is_some_and(|t| t.hs.producer.is_native()
+                    || t.ds.producer.is_native()
+                    || t.gs.as_ref().is_some_and(|s| s.producer.is_native())),
+            Self::Mesh(p) => p.mesh.producer.is_native()
+                || p.amplification.as_ref().is_some_and(|s| s.producer.is_native())
+                || p.pixel.as_ref().is_some_and(|s| s.producer.is_native()),
+        }
+    }
+}
+
+unsafe fn invalid(this: PL, detail: impl Into<String>) {
+    let detail = detail.into();
+    rec(this, move |s| s.error(E_INVALIDARG, format_args!("{detail}")));
 }
 
 unsafe fn pso_cmd(pso: *mut c_void) -> Option<PsoCmd> {
@@ -275,7 +408,9 @@ unsafe fn res_arc(p: *mut c_void) -> Option<Arc<Res>> {
 
 unsafe extern "win64" fn set_name_list(this: PL, name: *const u16) -> HRESULT {
     let label = read_wstr(name);
-    rec(this, move |s| s.l.label = label);
+    // Object metadata is legal even on a closed list. Preserve CS ordering
+    // so the next begin sees the label.
+    enqueue(this, move |s| s.l.label = label);
     set_name::<CommandList>(this, name)
 }
 
@@ -285,30 +420,75 @@ unsafe extern "win64" fn get_type(this: PL) -> u32 {
 
 unsafe extern "win64" fn close(this: PL) -> HRESULT {
     tr!(Call::Close { list: this as u64 });
-    if !cs::enabled() {
-        return match st(this).l.close() {
-            Ok(()) => S_OK,
-            Err(e) => failed!(E_FAIL, "ID3D12GraphicsCommandList::Close: {e}"),
-        };
-    }
-    rec(this, |s| {
-        if let Err(e) = s.l.close() {
-            log::warn!(target: "d3d", "ID3D12GraphicsCommandList::Close: {e}");
+    let list = Obj::get(this);
+    let native = {
+        let mut r = list.recording.lock().unwrap();
+        if r.failed != S_OK { return r.failed; }
+        if !list.open.swap(false, Ordering::Relaxed) {
+            r.failed = failed!(E_FAIL, "Close: command list is not open");
+            return r.failed;
         }
-    });
-    send(this, &mut Obj::get(this).pending.lock().unwrap());
-    S_OK
+        r.native
+    };
+    if cs::enabled() {
+        let target = {
+            let mut pending = list.pending.lock().unwrap();
+            pending.push(move |s| s.finish(native));
+            send(this, &mut pending)
+        };
+        if native {
+            cs::wait_for_replay(target);
+        }
+    } else {
+        st(this).finish(native);
+    }
+    let mut r = list.recording.lock().unwrap();
+    r.allocator.as_mut().unwrap().close();
+    if native || !cs::enabled() {
+        r.failed = st(this).close_hr;
+    }
+    if r.failed == S_OK && list.health.removed() {
+        r.failed = DXGI_ERROR_DEVICE_REMOVED;
+    }
+    r.failed
 }
 
 unsafe extern "win64" fn reset(this: PL, alloc: *mut c_void, pso: *mut c_void) -> HRESULT {
     tr!(Call::Reset { list: this as u64, allocator: alloc as u64, pso: pso as u64 });
-    let Some(a) = queue::allocator_from_ptr(alloc) else { return failed!(E_INVALIDARG, "ID3D12GraphicsCommandList::Reset: foreign allocator {alloc:?}") };
-    let a = cs::SendPtr(Arc::as_ptr(&a.a));
+    begin_list(this, alloc, pso)
+}
+
+unsafe fn begin_list(this: PL, alloc: *mut c_void, pso: *mut c_void) -> HRESULT {
+    let list = Obj::get(this);
+    let mut r = list.recording.lock().unwrap();
+    // Microsoft specifies that Reset repeats a failed Close forever.
+    if r.failed != S_OK { return r.failed; }
+    if list.health.removed() { return DXGI_ERROR_DEVICE_REMOVED; }
+    if r.allocator.as_ref().is_some_and(|a| a.open) {
+        return failed!(E_FAIL, "Reset: command list is still open");
+    }
+    let Some(a) = queue::allocator_from_ptr(alloc) else { return failed!(E_INVALIDARG, "foreign command allocator {alloc:?}") };
+    if !Arc::ptr_eq(&list.health, &a.health) {
+        return failed!(E_INVALIDARG, "command allocator belongs to another device");
+    }
     let p = pso_cmd(pso);
+    if !pso.is_null() && p.is_none() { return E_INVALIDARG; }
+    r.allocator = match a.begin(list.kind) {
+        Ok(usage) => Some(usage),
+        Err(hr) => return hr,
+    };
+    r.native = p.as_ref().is_some_and(PsoCmd::native);
+    r.submitted = false;
+    list.open.store(true, Ordering::Relaxed);
+    drop(r);
+    // Ordered after any pending allocator Reset on the CS thread.
+    let a = a.a.clone();
     rec(this, move |s| {
+        s.error = None;
+        s.close_hr = S_OK;
         s.gfx.heaps.clear();
-        if let Err(e) = s.l.begin(&*a.0) {
-            log::warn!(target: "d3d", "ID3D12GraphicsCommandList::Reset: {e}");
+        if let Err(e) = s.l.begin(&a) {
+            s.error(E_FAIL, format_args!("begin command list: {e}"));
             return;
         }
         apply_pso(s, p);
@@ -319,6 +499,11 @@ unsafe extern "win64" fn reset(this: PL, alloc: *mut c_void, pso: *mut c_void) -
 unsafe extern "win64" fn clear_state(this: PL, pso: *mut c_void) {
     tr!(Call::ClearState { list: this as u64, pso: pso as u64 });
     let p = pso_cmd(pso);
+    if p.as_ref().is_some_and(PsoCmd::native) {
+        Obj::get(this).recording.lock().unwrap().native = true;
+    } else if !pso.is_null() && p.is_none() {
+        invalid(this, "ClearState: foreign pipeline");
+    }
     rec(this, move |s| {
         s.gfx.heaps.clear();
         s.l.clear_state();
@@ -400,13 +585,13 @@ unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *
     tr!(Call::ClearRenderTargetView { list: this as u64, rtv: rtv as u64, color: c, rects: tr::raw_n(rects, n as usize) });
     let v = read_target(rtv);
     if v.resource == 0 {
-        log::warn!(target: "d3d", "ClearRenderTargetView: null RTV {rtv:#x}");
+        invalid(this, format!("ClearRenderTargetView: null RTV {rtv:#x}"));
         return;
     }
     if n == 0 || rects.is_null() {
         rec(this, move |s| {
             if let Err(e) = s.l.clear_rtv(&v, c, &[]) {
-                log::warn!(target: "d3d", "ClearRenderTargetView: {e}");
+                s.error(E_FAIL, format_args!("ClearRenderTargetView: {e}"));
             }
         });
     } else if n <= 4 {
@@ -417,7 +602,7 @@ unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *
         }
         rec(this, move |s| {
             if let Err(e) = s.l.clear_rtv(&v, c, &inline[..len as usize]) {
-                log::warn!(target: "d3d", "ClearRenderTargetView: {e}");
+                s.error(E_FAIL, format_args!("ClearRenderTargetView: {e}"));
             }
         });
     } else {
@@ -427,7 +612,7 @@ unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *
         }
         rec(this, move |s| {
             if let Err(e) = s.l.clear_rtv(&v, c, &rs) {
-                log::warn!(target: "d3d", "ClearRenderTargetView: {e}");
+                s.error(E_FAIL, format_args!("ClearRenderTargetView: {e}"));
             }
         });
     }
@@ -437,7 +622,7 @@ unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u
     tr!(Call::ClearDepthStencilView { list: this as u64, dsv: dsv as u64, flags, depth, stencil, rects: tr::raw_n(rects, n as usize) });
     let v = read_target(dsv);
     if v.resource == 0 {
-        log::warn!(target: "d3d", "ClearDepthStencilView: null DSV {dsv:#x}");
+        invalid(this, format!("ClearDepthStencilView: null DSV {dsv:#x}"));
         return;
     }
     let clear_depth = flags & 1 != 0;
@@ -445,7 +630,7 @@ unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u
     if n == 0 || rects.is_null() {
         rec(this, move |s| {
             if let Err(e) = s.l.clear_dsv(&v, clear_depth, depth, clear_stencil, stencil, &[]) {
-                log::warn!(target: "d3d", "ClearDepthStencilView: {e}");
+                s.error(E_FAIL, format_args!("ClearDepthStencilView: {e}"));
             }
         });
     } else if n <= 4 {
@@ -456,7 +641,7 @@ unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u
         }
         rec(this, move |s| {
             if let Err(e) = s.l.clear_dsv(&v, clear_depth, depth, clear_stencil, stencil, &inline[..len as usize]) {
-                log::warn!(target: "d3d", "ClearDepthStencilView: {e}");
+                s.error(E_FAIL, format_args!("ClearDepthStencilView: {e}"));
             }
         });
     } else {
@@ -466,7 +651,7 @@ unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u
         }
         rec(this, move |s| {
             if let Err(e) = s.l.clear_dsv(&v, clear_depth, depth, clear_stencil, stencil, &rs) {
-                log::warn!(target: "d3d", "ClearDepthStencilView: {e}");
+                s.error(E_FAIL, format_args!("ClearDepthStencilView: {e}"));
             }
         });
     }
@@ -512,12 +697,12 @@ unsafe extern "win64" fn om_set_render_targets(this: PL, n: u32, rtvs: *const us
 unsafe extern "win64" fn copy_buffer_region(this: PL, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, bytes: u64) {
     tr!(Call::CopyBufferRegion { list: this as u64, dst: dst as u64, dst_offset: dst_off, src: src as u64, src_offset: src_off, size: bytes });
     let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
-        log::error!(target: "d3d", "CopyBufferRegion: foreign resource ({dst:?}, {src:?})");
+        invalid(this, format!("CopyBufferRegion: foreign resource ({dst:?}, {src:?})"));
         return;
     };
     rec(this, move |l| {
         if let Err(e) = l.l.copy_buffer(&*d.0, dst_off, &*s.0, src_off, bytes) {
-            log::warn!(target: "d3d", "CopyBufferRegion: {e}");
+            l.error(E_FAIL, format_args!("CopyBufferRegion: {e}"));
         }
     });
 }
@@ -587,22 +772,34 @@ unsafe extern "win64" fn set_predication(this: PL, buffer: *mut c_void, aligned_
         return;
     }
     let Some(r) = resource::from_ptr(buffer) else {
-        log::error!(target: "d3d", "SetPredication: foreign resource {buffer:?}");
+        invalid(this, format!("SetPredication: foreign resource {buffer:?}"));
         return;
     };
-    let va = r.r.gpu_va + aligned_offset;
+    let Some(va) = r.r.gpu_va.checked_add(aligned_offset) else {
+        invalid(this, "SetPredication: address overflow");
+        return;
+    };
     rec(this, move |s| s.l.set_predication(Some((va, op))));
 }
 
 unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *mut c_void) {
+    if heaps.is_null() && n != 0 {
+        invalid(this, "SetDescriptorHeaps: null heap array");
+    }
     let n = if heaps.is_null() { 0 } else { n as usize };
     let resolve = |hs: &[usize]| -> [u64; 2] {
         let mut addr = [0u64; 2];
         for &h in hs {
             match super::descheap::from_ptr(h as *mut c_void) {
-                Some(d) if d.h.shader_visible && (d.h.kind as usize) < 2 => addr[d.h.kind as usize] = d.h.gpu_base,
-                Some(d) => log::warn!(target: "d3d", "SetDescriptorHeaps: heap {h:#x} (type {}, visible {}) is not a shader-visible CBV/SRV/UAV or sampler heap", d.h.kind, d.h.shader_visible),
-                None => log::error!(target: "d3d", "SetDescriptorHeaps: foreign heap {h:#x}"),
+                Some(d) if d.h.shader_visible && (d.h.kind as usize) < 2 => {
+                    let slot = &mut addr[d.h.kind as usize];
+                    if *slot != 0 {
+                        invalid(this, format!("SetDescriptorHeaps: duplicate heap type {}", d.h.kind));
+                    }
+                    *slot = d.h.gpu_base;
+                }
+                Some(d) => invalid(this, format!("SetDescriptorHeaps: heap {h:#x} (type {}, visible {}) is not a shader-visible CBV/SRV/UAV or sampler heap", d.h.kind, d.h.shader_visible)),
+                None => invalid(this, format!("SetDescriptorHeaps: foreign heap {h:#x}")),
             }
         }
         addr
@@ -644,31 +841,45 @@ unsafe extern "win64" fn set_descriptor_heaps(this: PL, n: u32, heaps: *const *m
 unsafe extern "win64" fn set_pipeline_state(this: PL, pso: *mut c_void) {
     tr!(Call::SetPipelineState { list: this as u64, pso: pso as u64 });
     let p = pso_cmd(pso);
+    if p.as_ref().is_some_and(PsoCmd::native) {
+        Obj::get(this).recording.lock().unwrap().native = true;
+    } else if p.is_none() {
+        invalid(this, "SetPipelineState: missing or foreign pipeline");
+    }
     rec(this, move |s| apply_pso(s, p));
 }
 
-fn root_state(s: &mut ListState, compute: bool) -> &mut d3d12_metal::metal::binding::RootState {
-    if compute {
-        &mut s.l.compute_root
-    } else {
-        &mut s.l.gfx_root
-    }
-}
-
-fn root_result(what: &str, compute: bool, r: Result<(), String>) {
-    if let Err(e) = r {
-        log::warn!(target: "d3d", "Set{}{what}: {e}", if compute { "ComputeRoot" } else { "GraphicsRoot" });
+fn set_root(
+    s: &mut ListState,
+    what: &str,
+    compute: bool,
+    apply: impl FnOnce(&mut d3d12_metal::metal::binding::RootState) -> Result<(), String>,
+) {
+    let root = if compute { &mut s.l.compute_root } else { &mut s.l.gfx_root };
+    if let Err(e) = apply(root) {
+        s.error(E_INVALIDARG, format_args!("Set{}{what}: {e}", if compute { "ComputeRoot" } else { "GraphicsRoot" }));
     }
 }
 
 unsafe fn set_root_signature(this: PL, rs: *mut c_void, compute: bool) {
     tr!(if compute { Call::SetComputeRootSignature { list: this as u64, root_signature: rs as u64 } } else { Call::SetGraphicsRootSignature { list: this as u64, root_signature: rs as u64 } });
+    if rs.is_null() {
+        // Both D3D setters accept NULL. Invalidate cached bindings as well
+        // as the root image so a subsequent draw cannot reuse stale state.
+        rec(this, move |s| {
+            let root = if compute { &mut s.l.compute_root } else { &mut s.l.gfx_root };
+            let next = root.bind_gen.wrapping_add(1);
+            *root = Default::default();
+            root.bind_gen = next;
+        });
+        return;
+    }
     let Some(r) = super::pso::root_signature_from_ptr(rs) else {
-        log::error!(target: "d3d", "Set{}RootSignature: foreign/null root signature {rs:?}", if compute { "Compute" } else { "Graphics" });
+        invalid(this, format!("Set{}RootSignature: foreign root signature {rs:?}", if compute { "Compute" } else { "Graphics" }));
         return;
     };
     let rs = r.rs.clone();
-    rec(this, move |s| root_result("Signature", compute, root_state(s, compute).set_root_signature(rs)));
+    rec(this, move |s| set_root(s, "Signature", compute, |root| root.set_root_signature(rs)));
 }
 
 unsafe extern "win64" fn set_compute_root_signature(this: PL, rs: *mut c_void) {
@@ -680,7 +891,7 @@ unsafe extern "win64" fn set_graphics_root_signature(this: PL, rs: *mut c_void) 
 
 unsafe fn set_table(this: PL, i: u32, h: u64, compute: bool) {
     tr!(Call::SetRootDescriptorTable { list: this as u64, compute, param: i, gpu_handle: h });
-    rec(this, move |s| root_result("DescriptorTable", compute, root_state(s, compute).set_table(i, h)));
+    rec(this, move |s| set_root(s, "DescriptorTable", compute, |root| root.set_table(i, h)));
 }
 unsafe extern "win64" fn set_compute_root_descriptor_table(this: PL, i: u32, h: u64) {
     set_table(this, i, h, true);
@@ -695,16 +906,12 @@ unsafe fn set_constants_slice(this: PL, i: u32, values: &[u32], dest: u32, compu
     let n = values.len().min(64);
     match n {
         0 => rec(this, move |s| {
-            root_result("32BitConstants", compute, root_state(s, compute).set_constants(i, dest, &[]));
+            set_root(s, "32BitConstants", compute, |root| root.set_constants(i, dest, &[]));
         }),
         1 => {
             let v0 = values[0];
             rec(this, move |s| {
-                root_result(
-                    "32BitConstants",
-                    compute,
-                    root_state(s, compute).set_constants(i, dest, std::slice::from_ref(&v0)),
-                );
+                set_root(s, "32BitConstants", compute, |root| root.set_constants(i, dest, std::slice::from_ref(&v0)));
             });
         }
         2..=4 => {
@@ -712,7 +919,7 @@ unsafe fn set_constants_slice(this: PL, i: u32, values: &[u32], dest: u32, compu
             buf[..n].copy_from_slice(&values[..n]);
             let len = n as u8;
             rec(this, move |s| {
-                root_result("32BitConstants", compute, root_state(s, compute).set_constants(i, dest, &buf[..len as usize]));
+                set_root(s, "32BitConstants", compute, |root| root.set_constants(i, dest, &buf[..len as usize]));
             });
         }
         5..=16 => {
@@ -720,7 +927,7 @@ unsafe fn set_constants_slice(this: PL, i: u32, values: &[u32], dest: u32, compu
             buf[..n].copy_from_slice(&values[..n]);
             let len = n as u8;
             rec(this, move |s| {
-                root_result("32BitConstants", compute, root_state(s, compute).set_constants(i, dest, &buf[..len as usize]));
+                set_root(s, "32BitConstants", compute, |root| root.set_constants(i, dest, &buf[..len as usize]));
             });
         }
         _ => {
@@ -728,13 +935,14 @@ unsafe fn set_constants_slice(this: PL, i: u32, values: &[u32], dest: u32, compu
             buf[..n].copy_from_slice(&values[..n]);
             let len = n as u8;
             rec(this, move |s| {
-                root_result("32BitConstants", compute, root_state(s, compute).set_constants(i, dest, &buf[..len as usize]));
+                set_root(s, "32BitConstants", compute, |root| root.set_constants(i, dest, &buf[..len as usize]));
             });
         }
     }
 }
 unsafe fn set_constants_ptr(this: PL, i: u32, n: u32, data: *const u32, dest: u32, compute: bool) {
     if n == 0 || data.is_null() {
+        if n != 0 { invalid(this, "SetRoot32BitConstants: null data"); }
         tr!(Call::SetRoot32BitConstants { list: this as u64, compute, param: i, dest_offset: dest, values: U32s::from_slice(&[]) });
         set_constants_slice(this, i, &[], dest, compute);
         return;
@@ -770,7 +978,7 @@ unsafe fn set_constants_ptr(this: PL, i: u32, n: u32, data: *const u32, dest: u3
             Call::SetRoot32BitConstants { list: this as u64, compute, param: i, dest_offset: dest, values: U32s::from_slice(slice) }
         );
         if total > 64 {
-            log::warn!(target: "d3d", "SetRoot32BitConstants: {total} values (max 64)");
+            invalid(this, format!("SetRoot32BitConstants: {total} values (max 64)"));
         }
         set_constants_slice(this, i, &buf[..clamped], dest, compute);
     }
@@ -790,11 +998,28 @@ unsafe extern "win64" fn set_graphics_root_constants(this: PL, i: u32, n: u32, d
     set_constants_ptr(this, i, n, data, dest, false);
 }
 
-/// `kind`: 0 = CBV, 1 = SRV, 2 = UAV (trace only; the root signature
-/// already knows the parameter type).
+/// `kind`: 0 = CBV, 1 = SRV, 2 = UAV.
 unsafe fn set_root_descriptor(this: PL, i: u32, va: u64, compute: bool, kind: u8) {
     tr!(Call::SetRootView { list: this as u64, compute, param: i, kind, gpu_va: va });
-    rec(this, move |s| root_result("Descriptor", compute, root_state(s, compute).set_descriptor(i, va)));
+    use dxil_metal::{RootDescriptorKind as Kind, RootParameterKind};
+    let (what, expected) = match kind {
+        0 => ("ConstantBufferView", Kind::Cbv),
+        1 => ("ShaderResourceView", Kind::Srv),
+        _ => ("UnorderedAccessView", Kind::Uav),
+    };
+    rec(this, move |s| set_root(s, what, compute, |root| {
+        // The Metal setter accepts any root VA. Preserve its legacy binding
+        // but retain an incompatible D3D setter as a recording error.
+        root.set_descriptor(i, va)?;
+        let param = root.rs.as_ref().and_then(|rs| rs.desc().parameters.get(i as usize));
+        let Some(RootParameterKind::Descriptor(actual, _)) = param.map(|p| &p.kind) else {
+            return Err(format!("missing root descriptor {i}"));
+        };
+        if *actual != expected {
+            return Err(format!("root parameter {i} is {actual:?}, setter expects {expected:?}"));
+        }
+        Ok(())
+    }));
 }
 unsafe extern "win64" fn set_compute_root_cbv(this: PL, i: u32, va: u64) {
     set_root_descriptor(this, i, va, true, 0);
@@ -819,7 +1044,7 @@ unsafe extern "win64" fn dispatch(this: PL, x: u32, y: u32, z: u32) {
     tr!(Call::Dispatch { list: this as u64, x, y, z });
     rec(this, move |s| {
         if let Err(e) = s.l.dispatch(x, y, z) {
-            log::warn!(target: "d3d", "Dispatch({x}, {y}, {z}): {e}");
+            s.error(E_FAIL, format_args!("Dispatch({x}, {y}, {z}): {e}"));
         }
     });
 }
@@ -884,7 +1109,7 @@ unsafe extern "win64" fn copy_texture_region(this: PL, dst: *const CopyLocation,
             l.l.copy_texture_region(d, [x, y, z], s, b)
         })();
         if let Err(e) = r {
-            log::warn!(target: "d3d", "CopyTextureRegion: {e}");
+            l.error(E_FAIL, format_args!("CopyTextureRegion: {e}"));
         }
     });
 }
@@ -892,12 +1117,12 @@ unsafe extern "win64" fn copy_texture_region(this: PL, dst: *const CopyLocation,
 unsafe extern "win64" fn copy_resource(this: PL, dst: *mut c_void, src: *mut c_void) {
     tr!(Call::CopyResource { list: this as u64, dst: dst as u64, src: src as u64 });
     let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
-        log::error!(target: "d3d", "CopyResource: foreign resource ({dst:?}, {src:?})");
+        invalid(this, format!("CopyResource: foreign resource ({dst:?}, {src:?})"));
         return;
     };
     rec(this, move |l| {
         if let Err(e) = l.l.copy_resource(&*d.0, &*s.0) {
-            log::warn!(target: "d3d", "CopyResource: {e}");
+            l.error(E_FAIL, format_args!("CopyResource: {e}"));
         }
     });
 }
@@ -1256,7 +1481,7 @@ use d3d12_metal::metal::query::query_type;
 unsafe extern "win64" fn begin_query(this: PL, heap: *mut c_void, ty: u32, index: u32) {
     tr!(Call::BeginQuery { list: this as u64, heap: heap as u64, query_type: ty, index });
     let Some(h) = super::heap::query_heap_from_ptr(heap) else {
-        log::error!(target: "d3d", "BeginQuery: foreign query heap {heap:?}");
+        invalid(this, format!("BeginQuery: foreign query heap {heap:?}"));
         return;
     };
     if !matches!(
@@ -1279,7 +1504,7 @@ unsafe extern "win64" fn begin_query(this: PL, heap: *mut c_void, ty: u32, index
             _ => Ok(()),
         };
         if let Err(e) = r {
-            log::warn!(target: "d3d", "BeginQuery({ty}, {index}): {e}");
+            s.error(E_FAIL, format_args!("BeginQuery({ty}, {index}): {e}"));
         }
     });
 }
@@ -1287,7 +1512,7 @@ unsafe extern "win64" fn begin_query(this: PL, heap: *mut c_void, ty: u32, index
 unsafe extern "win64" fn end_query(this: PL, heap: *mut c_void, ty: u32, index: u32) {
     tr!(Call::EndQuery { list: this as u64, heap: heap as u64, query_type: ty, index });
     let Some(h) = super::heap::query_heap_from_ptr(heap) else {
-        log::error!(target: "d3d", "EndQuery: foreign query heap {heap:?}");
+        invalid(this, format!("EndQuery: foreign query heap {heap:?}"));
         return;
     };
     if !matches!(
@@ -1309,7 +1534,7 @@ unsafe extern "win64" fn end_query(this: PL, heap: *mut c_void, ty: u32, index: 
             _ => s.l.end_occlusion(&*q.0, index),
         };
         if let Err(e) = r {
-            log::warn!(target: "d3d", "EndQuery({ty}, {index}): {e}");
+            s.error(E_FAIL, format_args!("EndQuery({ty}, {index}): {e}"));
         }
     });
 }
@@ -1317,7 +1542,7 @@ unsafe extern "win64" fn end_query(this: PL, heap: *mut c_void, ty: u32, index: 
 unsafe extern "win64" fn resolve_query_data(this: PL, heap: *mut c_void, ty: u32, start: u32, n: u32, dst: *mut c_void, offset: u64) {
     tr!(Call::ResolveQueryData { list: this as u64, heap: heap as u64, query_type: ty, start, count: n, dst: dst as u64, dst_offset: offset });
     let (Some(h), Some(d)) = (super::heap::query_heap_from_ptr(heap), res_ptr(dst)) else {
-        log::error!(target: "d3d", "ResolveQueryData: foreign heap/resource ({heap:?}, {dst:?})");
+        invalid(this, format!("ResolveQueryData: foreign heap/resource ({heap:?}, {dst:?})"));
         return;
     };
     if !matches!(
@@ -1340,7 +1565,7 @@ unsafe extern "win64" fn resolve_query_data(this: PL, heap: *mut c_void, ty: u32
             _ => s.l.resolve_occlusion(&*q.0, start, n, &*d.0, offset),
         };
         if let Err(e) = r {
-            log::warn!(target: "d3d", "ResolveQueryData({ty}, {start}+{n}): {e}");
+            s.error(E_FAIL, format_args!("ResolveQueryData({ty}, {start}+{n}): {e}"));
         }
     });
 }
@@ -1389,13 +1614,12 @@ unsafe extern "win64" fn ia_set_vertex_buffers(this: PL, start: u32, n: u32, vie
         };
         if slot as usize >= MAX {
             if is_unsupported_nonnull_vb_slot(slot, MAX, view) {
-                log::warn!(
-                    target: "d3d",
+                invalid(this, format!(
                     "IASetVertexBuffers: non-null vertex buffer bound to slot {slot} beyond the {MAX} supported slots (va={:#x}, size={}, stride={})",
                     view.0,
                     view.1,
                     view.2
-                );
+                ));
             }
             continue;
         }
@@ -1443,7 +1667,7 @@ unsafe extern "win64" fn draw_instanced(this: PL, vertices: u32, instances: u32,
     tr!(Call::DrawInstanced { list: this as u64, vertex_count: vertices, instance_count: instances, start_vertex: first_vertex, start_instance: first_instance });
     rec(this, move |s| {
         if let Err(e) = s.l.draw(vertices, instances, first_vertex, first_instance) {
-            log::warn!(target: "d3d", "DrawInstanced({vertices}, {instances}, {first_vertex}, {first_instance}): {e}");
+            s.error(E_FAIL, format_args!("DrawInstanced({vertices}, {instances}, {first_vertex}, {first_instance}): {e}"));
         }
     });
 }
@@ -1452,7 +1676,7 @@ unsafe extern "win64" fn draw_indexed_instanced(this: PL, indices: u32, instance
     tr!(Call::DrawIndexedInstanced { list: this as u64, index_count: indices, instance_count: instances, start_index: first_index, base_vertex, start_instance: first_instance });
     rec(this, move |s| {
         if let Err(e) = s.l.draw_indexed(indices, instances, first_index, base_vertex, first_instance) {
-            log::warn!(target: "d3d", "DrawIndexedInstanced({indices}, {instances}, {first_index}, {base_vertex}, {first_instance}): {e}");
+            s.error(E_FAIL, format_args!("DrawIndexedInstanced({indices}, {instances}, {first_index}, {base_vertex}, {first_instance}): {e}"));
         }
     });
 }
@@ -1460,24 +1684,34 @@ unsafe extern "win64" fn draw_indexed_instanced(this: PL, indices: u32, instance
 unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count: u32, args: *mut c_void, args_off: u64, count: *mut c_void, count_off: u64) {
     tr!(Call::ExecuteIndirect { list: this as u64, signature: sig as u64, max_count, args: args as u64, args_offset: args_off, count: count as u64, count_offset: count_off });
     let Some(s) = super::pso::command_signature_from_ptr(sig) else {
-        log::error!(target: "d3d", "ExecuteIndirect: foreign command signature {sig:?}");
+        invalid(this, format!("ExecuteIndirect: foreign command signature {sig:?}"));
         return;
     };
     let l = match &s.layout {
         Ok(l) => l,
+        Err(e) if Obj::get(this).recording.lock().unwrap().native => {
+            invalid(this, format!("ExecuteIndirect({:?}): {e}", s.args));
+            return;
+        }
         Err(e) => trap(format!("ID3D12GraphicsCommandList::ExecuteIndirect({:?}): {e}", s.args)),
     };
     let Some(a) = res_ptr(args) else {
-        log::error!(target: "d3d", "ExecuteIndirect: foreign argument buffer {args:?}");
+        invalid(this, format!("ExecuteIndirect: foreign argument buffer {args:?}"));
         return;
     };
     let c = if count.is_null() {
         None
     } else {
         match resource::from_ptr(count) {
-            Some(c) => Some(c.r.gpu_va + count_off),
+            Some(c) => {
+                let Some(va) = c.r.gpu_va.checked_add(count_off) else {
+                    invalid(this, "ExecuteIndirect: count address overflow");
+                    return;
+                };
+                Some(va)
+            }
             None => {
-                log::error!(target: "d3d", "ExecuteIndirect: foreign count buffer {count:?}");
+                invalid(this, format!("ExecuteIndirect: foreign count buffer {count:?}"));
                 return;
             }
         }
@@ -1485,6 +1719,10 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
     let lp = cs::SendPtr(l as *const d3d12_metal::metal::indirect::IndirectLayout);
     rec(this, move |s| {
         let (l, a) = (&*lp.0, &*a.0);
+        let Some(args_va) = a.gpu_va.checked_add(args_off) else {
+            s.error(E_INVALIDARG, format_args!("ExecuteIndirect: argument address overflow"));
+            return;
+        };
         let args_owned;
         let args_cpu = if l.ib_offset.is_some() || !l.vb_offsets.is_empty() {
             let byte_len = (max_count as usize).saturating_mul(l.stride as usize);
@@ -1497,15 +1735,15 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
         } else {
             None
         };
-        if let Err(e) = s.l.execute_indirect(l, max_count, a.gpu_va + args_off, args_cpu, c) {
-            log::warn!(target: "d3d", "ExecuteIndirect({:?} x{max_count}): {e}", l.work);
+        if let Err(e) = s.l.execute_indirect(l, max_count, args_va, args_cpu, c) {
+            s.error(E_FAIL, format_args!("ExecuteIndirect({:?} x{max_count}): {e}", l.work));
         }
     });
 }
 
 unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, v: d3d12_metal::metal::clear::ClearValue, n: u32, rects: *const Rect) {
     let Some(r) = resource::from_ptr(res) else {
-        log::error!(target: "d3d", "{what}: foreign resource {res:?}");
+        invalid(this, format!("{what}: foreign resource {res:?}"));
         return;
     };
     let desc = match d3d12_metal::metal::descriptor::resolve_uav_for_clear(cpu, &r.r, what) {
@@ -1519,7 +1757,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
         rec(this, move |s| {
             let r = &*rp.0;
             if let Err(e) = s.l.clear_uav(r, desc.as_ref(), v, &[]) {
-                log::warn!(target: "d3d", "ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc);
+                s.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc));
             }
         });
     } else if n <= 4 {
@@ -1531,7 +1769,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
         rec(this, move |s| {
             let r = &*rp.0;
             if let Err(e) = s.l.clear_uav(r, desc.as_ref(), v, &inline[..len as usize]) {
-                log::warn!(target: "d3d", "ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc);
+                s.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc));
             }
         });
     } else {
@@ -1542,7 +1780,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
         rec(this, move |s| {
             let r = &*rp.0;
             if let Err(e) = s.l.clear_uav(r, desc.as_ref(), v, &rs) {
-                log::warn!(target: "d3d", "ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc);
+                s.error(E_FAIL, format_args!("ID3D12GraphicsCommandList::{what}({:?}): {e}", r.desc));
             }
         });
     }
@@ -1585,7 +1823,7 @@ unsafe extern "win64" fn discard_resource(this: PL, res: *mut c_void, region: *c
 unsafe extern "win64" fn resolve_subresource(this: PL, dst: *mut c_void, dst_sub: u32, src: *mut c_void, src_sub: u32, format: u32) {
     tr!(Call::ResolveSubresource { list: this as u64, dst: dst as u64, dst_sub, src: src as u64, src_sub, format });
     let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
-        log::error!(target: "d3d", "ResolveSubresource: foreign resource ({dst:?}, {src:?})");
+        invalid(this, format!("ResolveSubresource: foreign resource ({dst:?}, {src:?})"));
         return;
     };
     rec(this, move |l| {
@@ -1599,7 +1837,7 @@ unsafe extern "win64" fn dispatch_mesh(this: PL, x: u32, y: u32, z: u32) {
     tr!(Call::DispatchMesh { list: this as u64, x, y, z });
     rec(this, move |s| {
         if let Err(e) = s.l.dispatch_mesh(x, y, z) {
-            log::warn!(target: "d3d", "DispatchMesh({x}, {y}, {z}): {e}");
+            s.error(E_FAIL, format_args!("DispatchMesh({x}, {y}, {z}): {e}"));
         }
     });
 }
@@ -1611,7 +1849,7 @@ unsafe extern "win64" fn build_raytracing_acceleration_structure(
     postbuild: *const d3d12_metal::rt::d3d::PostbuildInfoDesc,
 ) {
     if desc.is_null() {
-        log::warn!(target: "d3d", "BuildRaytracingAccelerationStructure: null desc");
+        invalid(this, "BuildRaytracingAccelerationStructure: null desc");
         return;
     }
     let d = std::ptr::read_unaligned(desc);
@@ -1619,7 +1857,7 @@ unsafe extern "win64" fn build_raytracing_acceleration_structure(
     let inputs = match d3d12_metal::rt::d3d::Inputs::from_raw(&d.Inputs) {
         Ok(i) => i,
         Err(e) => {
-            log::warn!(target: "d3d", "BuildRaytracingAccelerationStructure({:?}): {e}", d.Inputs);
+            invalid(this, format!("BuildRaytracingAccelerationStructure({:?}): {e}", d.Inputs));
             return;
         }
     };
@@ -1654,7 +1892,7 @@ unsafe extern "win64" fn build_raytracing_acceleration_structure(
     if post_n == 0 {
         rec(this, move |s| {
             if let Err(e) = s.l.build_accel(&args, &[]) {
-                log::warn!(target: "d3d", "BuildRaytracingAccelerationStructure(dest {dest:#x}): {e}");
+                s.error(E_FAIL, format_args!("BuildRaytracingAccelerationStructure(dest {dest:#x}): {e}"));
             }
         });
     } else if post_n <= 2 {
@@ -1665,7 +1903,7 @@ unsafe extern "win64" fn build_raytracing_acceleration_structure(
         let len = post_n as u8;
         rec(this, move |s| {
             if let Err(e) = s.l.build_accel(&args, &inline[..len as usize]) {
-                log::warn!(target: "d3d", "BuildRaytracingAccelerationStructure(dest {dest:#x}): {e}");
+                s.error(E_FAIL, format_args!("BuildRaytracingAccelerationStructure(dest {dest:#x}): {e}"));
             }
         });
     } else {
@@ -1675,7 +1913,7 @@ unsafe extern "win64" fn build_raytracing_acceleration_structure(
         }
         rec(this, move |s| {
             if let Err(e) = s.l.build_accel(&args, &post) {
-                log::warn!(target: "d3d", "BuildRaytracingAccelerationStructure(dest {dest:#x}): {e}");
+                s.error(E_FAIL, format_args!("BuildRaytracingAccelerationStructure(dest {dest:#x}): {e}"));
             }
         });
     }
@@ -1688,7 +1926,7 @@ unsafe extern "win64" fn emit_raytracing_acceleration_structure_postbuild_info(
     sources: *const u64,
 ) {
     if desc.is_null() {
-        log::warn!(target: "d3d", "EmitRaytracingAccelerationStructurePostbuildInfo: null desc");
+        invalid(this, "EmitRaytracingAccelerationStructurePostbuildInfo: null desc");
         return;
     }
     let d = std::ptr::read_unaligned(desc);
@@ -1702,7 +1940,7 @@ unsafe extern "win64" fn emit_raytracing_acceleration_structure_postbuild_info(
         });
         rec(this, move |s| {
             if let Err(e) = s.l.emit_accel_postbuild(&d, &[]) {
-                log::warn!(target: "d3d", "EmitRaytracingAccelerationStructurePostbuildInfo(type {}, n={num_sources}): {e}", d.InfoType);
+                s.error(E_FAIL, format_args!("EmitRaytracingAccelerationStructurePostbuildInfo(type {}, n={num_sources}): {e}", d.InfoType));
             }
         });
     } else if n <= 4 {
@@ -1719,7 +1957,7 @@ unsafe extern "win64" fn emit_raytracing_acceleration_structure_postbuild_info(
         let len = n as u8;
         rec(this, move |s| {
             if let Err(e) = s.l.emit_accel_postbuild(&d, &inline[..len as usize]) {
-                log::warn!(target: "d3d", "EmitRaytracingAccelerationStructurePostbuildInfo(type {}, n={num_sources}): {e}", d.InfoType);
+                s.error(E_FAIL, format_args!("EmitRaytracingAccelerationStructurePostbuildInfo(type {}, n={num_sources}): {e}", d.InfoType));
             }
         });
     } else {
@@ -1735,7 +1973,7 @@ unsafe extern "win64" fn emit_raytracing_acceleration_structure_postbuild_info(
         });
         rec(this, move |s| {
             if let Err(e) = s.l.emit_accel_postbuild(&d, &srcs) {
-                log::warn!(target: "d3d", "EmitRaytracingAccelerationStructurePostbuildInfo(type {}, n={num_sources}): {e}", d.InfoType);
+                s.error(E_FAIL, format_args!("EmitRaytracingAccelerationStructurePostbuildInfo(type {}, n={num_sources}): {e}", d.InfoType));
             }
         });
     }
@@ -1745,7 +1983,7 @@ unsafe extern "win64" fn copy_raytracing_acceleration_structure(this: PL, dest: 
     tr!(Call::CopyRaytracingAccelerationStructure { list: this as u64, dest, source, mode });
     rec(this, move |s| {
         if let Err(e) = s.l.copy_accel(dest, source, mode, 0) {
-            log::warn!(target: "d3d", "CopyRaytracingAccelerationStructure({dest:#x} <- {source:#x}, mode {mode}): {e}");
+            s.error(E_FAIL, format_args!("CopyRaytracingAccelerationStructure({dest:#x} <- {source:#x}, mode {mode}): {e}"));
         }
     });
 }
@@ -1753,19 +1991,23 @@ unsafe extern "win64" fn copy_raytracing_acceleration_structure(this: PL, dest: 
 unsafe extern "win64" fn set_pipeline_state1(this: PL, state_object: *mut c_void) {
     tr!(Call::SetPipelineState1 { list: this as u64, state_object: state_object as u64 });
     if state_object.is_null() {
+        invalid(this, "SetPipelineState1: null state object");
         return;
     }
     let Some(so) = super::pso::state_object_from_ptr(state_object) else {
-        log::error!(target: "d3d", "SetPipelineState1: foreign state object {state_object:?}");
+        invalid(this, format!("SetPipelineState1: foreign state object {state_object:?}"));
         return;
     };
     let so = so.clone();
+    if so.pipeline.as_ref().is_some_and(|p| p.native_shader().is_some()) {
+        Obj::get(this).recording.lock().unwrap().native = true;
+    }
     rec(this, move |s| s.l.set_raytracing_pipeline(so));
 }
 
 unsafe extern "win64" fn dispatch_rays(this: PL, desc: *const d3d12_metal::rt::pipeline::DispatchRaysDesc) {
     if desc.is_null() {
-        log::warn!(target: "d3d", "DispatchRays: null desc");
+        invalid(this, "DispatchRays: null desc");
         return;
     }
     let d = std::ptr::read_unaligned(desc);
@@ -1778,7 +2020,7 @@ unsafe extern "win64" fn dispatch_rays(this: PL, desc: *const d3d12_metal::rt::p
     });
     rec(this, move |s| {
         if let Err(e) = s.l.dispatch_rays(&d) {
-            log::warn!(target: "d3d", "DispatchRays({}x{}x{}): {e}", d.Width, d.Height, d.Depth);
+            s.error(E_FAIL, format_args!("DispatchRays({}x{}x{}): {e}", d.Width, d.Height, d.Depth));
         }
     });
 }
