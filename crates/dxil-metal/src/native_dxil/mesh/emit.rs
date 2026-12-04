@@ -2,7 +2,7 @@
 //! complete vertex or primitive per call. Stage scalar words separately so
 //! different lanes can populate one record without vector read-modify-write
 //! races. The original CFG returns to a single cooperative export.
-use super::super::{bindings::Plan, emit, invalid, ir::*, memory, unsupported, Result};
+use super::super::{bindings::Plan, emit, invalid, ir::*, memory, unsupported, wave, Result};
 use super::{Interface, Outputs};
 use crate::{runtime::ARGUMENT_BUFFER_BIND_POINT, StageInfo};
 use std::fmt::Write;
@@ -132,7 +132,7 @@ impl Interface {
         Ok(())
     }
 
-    fn parameters(&self, s: &mut String, ir: &Shader, plan: &Plan) {
+    fn parameters(&self, s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
         for parameter in super::super::arrays::parameters(plan) {
             writeln!(s, "  {parameter},").unwrap();
         }
@@ -143,8 +143,16 @@ impl Interface {
             )
             .unwrap();
         }
-        s.push_str("  uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]],\n  uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {\n");
+        writeln!(
+            s,
+            "  uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+            wave::compute_parameters(ir),
+            wave::parameters(ir)
+        )
+        .unwrap();
+        wave::compute_ids(s, ir)?;
         memory::declarations(s, ir, &plan.memory);
+        Ok(())
     }
 
     fn cooperative_body(&self, s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
@@ -162,7 +170,7 @@ impl Interface {
         let base = dispatch.args[3];
         let stride = ir.threads.iter().product::<u32>();
         writeln!(s, "[[object]] void {entry}(object_data PFPayload& pf_payload [[payload]], metal::mesh_grid_properties pf_grid,").unwrap();
-        self.parameters(s, ir, plan);
+        self.parameters(s, ir, plan)?;
         // The transfer copies whole records. Initialize padding and unused
         // elements so even a partially populated payload can be copied safely.
         let (clear, load) = if plan.memory.atomics.contains(&base) {
@@ -230,7 +238,7 @@ impl Interface {
         if words != 0 {
             s.push_str("  const object_data PFPayload& pf_payload [[payload]],\n");
         }
-        self.parameters(s, ir, plan);
+        self.parameters(s, ir, plan)?;
         if let Some((id, _)) = plan.memory.payload {
             writeln!(
                 s,
