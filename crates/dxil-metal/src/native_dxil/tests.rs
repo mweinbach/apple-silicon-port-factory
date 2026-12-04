@@ -460,3 +460,28 @@ fn only_omit_a_proven_unobserved_phi_input() {
         matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
     );
 }
+
+const PATHS: &[u8] = include_bytes!("fixtures/paths.dxil");
+
+#[test]
+fn nested_transfers_keep_the_convergence_gate() {
+    let rs = guard_root();
+    let ir = imported(PATHS);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let mut text = String::new();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return output;").unwrap(),
+        emit::ControlFlow::BlockSelector
+    );
+    assert!(text.matches("while (block_id ==").count() >= 2);
+    assert!(text.contains("return output;"));
+    let rs = numeric_root(false);
+    let ir = imported(NUMERIC);
+    let plan = verify::check(&ir, Some(&rs)).unwrap();
+    let mut text = String::new();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return;").unwrap(),
+        emit::ControlFlow::Structured
+    );
+    assert!(text.contains("switch (") && !text.contains("block_id"));
+}
