@@ -20,11 +20,16 @@ pub(super) fn child_grid_and_primitive_interpolation() {
     if !native_ready() {
         return;
     }
-    let (a, m, p) = (signed(SCATTER), signed(GATHER), signed(SHADE));
+    check_tiles(SCATTER, [1, 1, 2]);
+    check_tiles(include_bytes!("../fixtures/mesh_private.as.dxil"), [8, 4, 1]);
+}
+
+fn check_tiles(amplification: &[u8], threads: [u32; 3]) {
+    let (a, m, p) = (signed(amplification), signed(GATHER), signed(SHADE));
     let pso = MeshPipeline::new(root_signature(), &desc(Some(&a), &m, &p), "mesh grid")
         .expect("mesh grid pipeline");
     check_producers(&pso);
-    assert_eq!(pso.object_threads, Some([1, 1, 2]));
+    assert_eq!(pso.object_threads, Some(threads));
     assert_eq!(pso.mesh_threads, [2, 1, 2]);
     // The source payload is two {uint, float} records and a mask. Only
     // the descriptor allocation is rounded to Metal's alignment.

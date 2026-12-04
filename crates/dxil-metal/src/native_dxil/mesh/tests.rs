@@ -279,3 +279,31 @@ fn guarded_skipped_records_require_a_proven_zero_unsigned_count() {
         matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("possibly live undef"))
     );
 }
+
+#[test]
+fn private_dispatch_accepts_trailing_lifetime_markers_only() {
+    const PRIVATE: &[u8] =
+        include_bytes!("../../../../d3d12-metal/tests/fixtures/mesh_private.as.dxil");
+    let rs = RootSignature::new_deferred(root());
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(PRIVATE, Some(&rs), &opts)).unwrap();
+    assert_eq!(
+        t.reflection.info,
+        StageInfo::Amplification {
+            threadgroup_size: [8, 4, 1],
+            max_payload_size_in_bytes: 20,
+        }
+    );
+    let mut ir = imported_bytes(PRIVATE);
+    let block = &mut ir.blocks[0];
+    let store = block
+        .code
+        .iter()
+        .position(|i| matches!(i.op, Op::Memory(super::super::memory::Access::Store)))
+        .unwrap();
+    let moved = block.code.remove(store);
+    block.code.push(moved);
+    assert!(
+        matches!(verify::check(&ir,Some(&rs)),Err(Error::Unsupported(e)) if e.contains("must terminate"))
+    );
+}
