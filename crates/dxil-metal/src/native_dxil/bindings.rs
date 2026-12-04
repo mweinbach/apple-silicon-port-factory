@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Raw,
+    /// SRV of a top-level acceleration structure. The root address or table
+    /// entry points to the header declared by `ACCELERATION_STRUCTURE_MSL`.
+    AccelerationStructure,
     Structured {
         stride: u32,
     },
@@ -17,6 +20,10 @@ pub enum ResourceKind {
         bytes: u32,
     },
     Sampler,
+    /// DXIL component type. The descriptor selects storage width and conversion.
+    TypedBuffer {
+        component: u32,
+    },
     /// Component type from DXIL metadata (signed, unsigned, float, normalized).
     Texture2d {
         component: u32,
@@ -27,10 +34,12 @@ impl ResourceKind {
     pub(super) fn dxil(self) -> u32 {
         match self {
             Self::Raw => 11,
+            Self::AccelerationStructure => 16,
             Self::Structured { .. } => 12,
             Self::ConstantBuffer { .. } => 13,
             Self::Sampler => 14,
             Self::Texture2d { .. } => 2,
+            Self::TypedBuffer { .. } => 10,
         }
     }
 }
@@ -67,6 +76,76 @@ pub struct ResourceAccess {
     pub binding: Binding,
     pub read: bool,
     pub write: bool,
+    /// True if a texture is sampled (as opposed to integer texel reads).
+    pub sampled: bool,
+    /// True for texture loads and typed buffer loads. A size query alone
+    /// does not require a read/write Metal texture.
+    pub texel_load: bool,
+}
+
+impl ResourceAccess {
+    /// Check what the runtime slot actually encodes, including the resource
+    /// LOD clamp and byte bounds. Call on the final, stable descriptor at
+    /// submission, also for static sampler slots. The caller must separately
+    /// establish matching view type, format/stride, sampler support, lifetime
+    /// and residency. Root addresses and inline constants have no slot.
+    pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        use crate::runtime::DescriptorTableEntry;
+        if !matches!(
+            self.binding,
+            Binding::Table { .. } | Binding::StaticSampler { .. }
+        ) {
+            return Err(invalid("root argument has no descriptor slot"));
+        }
+        let low = slot.metadata as u32;
+        let high = slot.metadata >> 32;
+        let ok = match self.kind {
+            ResourceKind::TypedBuffer { component } => {
+                return super::typed_buffer::check_descriptor(self.class, component, slot);
+            }
+            // ResourceMinLODClamp is relative to the resource, but this slot
+            // carries no MostDetailedMip. Never silently clamp view-relative LOD.
+            ResourceKind::Texture2d { .. } => {
+                if slot == &DescriptorTableEntry::NULL {
+                    return Ok(());
+                }
+                if f32::from_bits(low) != 0.0 {
+                    return Err(unsupported("nonzero texture ResourceMinLODClamp"));
+                }
+                slot.gpu_va == 0 && slot.texture_view_id != 0 && high == 0
+            }
+            ResourceKind::Sampler => {
+                slot.gpu_va != 0
+                    && slot.texture_view_id == 0
+                    && high == 0
+                    && f32::from_bits(low).is_finite()
+            }
+            kind => {
+                let unit = match kind {
+                    ResourceKind::Structured { stride } => stride,
+                    ResourceKind::Raw | ResourceKind::ConstantBuffer { .. } => 4,
+                    _ => return Err(unsupported(format!("unchecked descriptor kind {kind:?}"))),
+                };
+                if slot == &DescriptorTableEntry::NULL {
+                    return Ok(());
+                }
+                slot.gpu_va != 0
+                    && slot.gpu_va % 4 == 0
+                    && slot.texture_view_id == 0
+                    && high == 0
+                    && unit != 0
+                    && low % unit == 0
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(unsupported(format!(
+                "descriptor encoding for {:?}",
+                self.kind
+            )))
+        }
+    }
 }
 
 pub(super) struct Plan {
@@ -133,6 +212,8 @@ impl Plan {
                 binding,
                 read: false,
                 write: false,
+                sampled: false,
+                texel_load: false,
             });
         }
         Ok(plan)
@@ -176,6 +257,9 @@ fn resolve(r: &Resource, rs: &RootSignature) -> Result<Binding> {
                 if class == r.class {
                     if matches!(r.kind, ResourceKind::Texture2d { .. }) {
                         return Err(invalid("texture requires a table"));
+                    }
+                    if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
+                        return Err(invalid("typed buffer requires a descriptor table"));
                     }
                     found.push(Binding::Root { offset });
                 }

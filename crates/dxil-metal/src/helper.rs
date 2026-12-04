@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 
 use crate::compiler::{stage_in_shader, CompileOptions, CompileRequest, CompiledShader};
 use crate::native::DirectCompiler;
+use crate::selection::{Route, Selection};
 use crate::reflection::{ShaderReflection, ShaderStage, StageInfo};
 use crate::root_signature::{RootSignature, RootSignatureDesc};
 use crate::wire::{self, Reader, Writer};
 use crate::{CompilerPolicy, Error};
 
 /// Bumped on any incompatible protocol change.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 5;
 const MAGIC: u32 = u32::from_le_bytes(*b"AW2D");
 const OP_HELLO: u8 = 1;
 const OP_COMPILE: u8 = 2;
@@ -153,11 +154,14 @@ fn handle(
                 return Err(Error::Helper("native compiler build mismatch, rebuild dxil-metald".into()));
             }
             let selected = DirectCompiler::open(requested)?;
-            w.u32(PROTOCOL_VERSION).str(selected.policy().as_str()).str(selected.fingerprint()).u32(std::process::id());
+            let decisions = selected.selection.as_ref().map(Selection::encode);
+            w.u32(PROTOCOL_VERSION).str(selected.policy().as_str()).str(selected.fingerprint())
+                .opt_str(decisions.as_deref()).u32(std::process::id());
             *compiler = Some(selected);
         }
         OP_COMPILE => {
             let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            let route = Route::decode(r.u8()?)?;
             let dxil = r.bytes()?;
             let entry = r.opt_string()?;
             let stage = r.opt_u32()?.map(ShaderStage::from_raw);
@@ -172,7 +176,7 @@ fn handle(
                 local_root_signature: lrs.as_deref(),
                 options: &options,
             };
-            let s = compiler.compile(&req)?;
+            let s = compiler.compile(&req, route)?;
             wire::put_shader(&mut w, &s);
         }
         OP_STAGE_IN => {
@@ -186,6 +190,7 @@ fn handle(
             let options = wire::get_options(&mut r)?;
             let vertex = CompiledShader {
                 producer: crate::ShaderProducer::Msc,
+                native_bindings: None,
                 metallib: Vec::new(),
                 function_name: String::new(),
                 stage,
@@ -590,7 +595,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(exe: &Path, timeout: Option<Duration>, policy: CompilerPolicy) -> Result<(Self, String), Error> {
+    fn spawn(exe: &Path, timeout: Option<Duration>, policy: CompilerPolicy) -> Result<(Self, String, Option<Selection>), Error> {
+        if crate::cache::build_disabled() {
+            return Err(Error::Load("cannot launch a shader helper during cache-only execution".into()));
+        }
+        if policy != CompilerPolicy::Native {
+            crate::producer::require_reference_allowed("reference shader helper")?;
+        }
         let mut child = Command::new(exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -620,11 +631,15 @@ impl Worker {
             return Err(Error::Helper("worker protocol or compiler policy mismatch".into()));
         }
         let fingerprint = r.string()?;
+        let selection = r.opt_string()?.as_deref().map(Selection::parse).transpose()?;
+        if selection.as_ref().is_some_and(|s| s.fingerprint() != fingerprint) {
+            return Err(Error::Helper("worker selection does not match its namespace".into()));
+        }
         if r.u32()? != pid || r.remaining() != 0 || fingerprint.is_empty()
             || CompilerPolicy::from_namespace(&fingerprint).unwrap_or_default() != policy {
             return Err(Error::Helper("invalid worker identity".into()));
         }
-        Ok((w, fingerprint))
+        Ok((w, fingerprint, selection))
     }
 
     fn close_stdin(&self) {
@@ -736,6 +751,7 @@ pub struct HelperClient {
     exe: PathBuf,
     policy: CompilerPolicy,
     fingerprint: String,
+    pub(crate) selection: Option<Selection>,
     max_workers: usize,
     /// Per-request timeout in ms (0 = none).
     timeout_ms: AtomicU64,
@@ -761,11 +777,12 @@ impl HelperClient {
             Some(_) => None,
             None => Some(DEFAULT_TIMEOUT),
         };
-        let (w, fingerprint) = Worker::spawn(exe, timeout, policy)?;
+        let (w, fingerprint, selection) = Worker::spawn(exe, timeout, policy)?;
         Ok(Self {
             exe: exe.to_path_buf(),
             policy,
             fingerprint,
+            selection,
             max_workers: max_workers.max(1),
             timeout_ms: AtomicU64::new(timeout.map_or(0, |t| t.as_millis().max(1) as u64)),
             state: Mutex::new(PoolState { idle: vec![w], live: 1 }),
@@ -818,8 +835,8 @@ impl HelperClient {
             if st.live < self.max_workers {
                 st.live += 1;
                 drop(st);
-                let spawned = Worker::spawn(&self.exe, self.timeout(), self.policy).and_then(|(w, fingerprint)| {
-                    if fingerprint != self.fingerprint {
+                let spawned = Worker::spawn(&self.exe, self.timeout(), self.policy).and_then(|(w, fingerprint, selection)| {
+                    if fingerprint != self.fingerprint || selection != self.selection {
                         return Err(Error::Helper("replacement worker has a different compiler fingerprint".into()));
                     }
                     Ok(w)
@@ -848,6 +865,9 @@ impl HelperClient {
     }
 
     fn request(&self, payload: &[u8], key: u128) -> Result<CompiledShader, Error> {
+        if crate::cache::build_disabled() {
+            return Err(Error::Load("cannot invoke a shader helper during cache-only execution".into()));
+        }
         let mut w = self.acquire()?;
         match w.call(payload, self.timeout()) {
             Ok(frame) => {
@@ -875,8 +895,12 @@ impl HelperClient {
 
     /// Run the negotiated compiler remotely. The result carries `key`.
     pub fn compile(&self, req: &CompileRequest, key: u128) -> Result<CompiledShader, Error> {
+        self.compile_routed(req, key, Route::Default)
+    }
+
+    pub(crate) fn compile_routed(&self, req: &CompileRequest, key: u128, route: Route) -> Result<CompiledShader, Error> {
         let mut w = Writer::with_capacity(req.dxil.len() + 1024);
-        w.u8(OP_COMPILE).bytes(req.dxil).opt_str(req.entry_point).opt_u32(req.expected_stage.map(|s| s.to_raw()));
+        w.u8(OP_COMPILE).u8(route as u8).bytes(req.dxil).opt_str(req.entry_point).opt_u32(req.expected_stage.map(|s| s.to_raw()));
         let rs = req.root_signature.map(|r| r.desc().to_rts0());
         let lrs = req.local_root_signature.map(|r| r.desc().to_rts0());
         w.opt_bytes(rs.as_deref()).opt_bytes(lrs.as_deref());

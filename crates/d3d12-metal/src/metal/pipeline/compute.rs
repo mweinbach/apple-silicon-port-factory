@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::root_signature::RootSignature;
-use dxil_metal::{CompileOptions, CompiledShader, ShaderStage, StageInfo};
+use dxil_metal::{CompileOptions, CompileRequest, CompiledShader, CompilerPolicy, ShaderPipeline, ShaderStage, StageInfo};
 use objc2::rc::Retained;
 use objc2_foundation::NSString;
 use objc2_metal::*;
@@ -15,7 +15,7 @@ use super::lifecycle::{self, PipelineBuildReason};
 use super::opts::{cs_pso_tg, shader_immutable_opt, IMMUTABLE_OPT_KEY_SALT};
 use super::reflection::{ComputeAccess, ShaderStageSummary};
 use super::{
-    apply_immutable_pipeline_options, compile, effective_tbuf_masks, function_descriptor,
+    apply_immutable_pipeline_options, effective_tbuf_masks, function_descriptor,
     initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
     shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
@@ -369,6 +369,23 @@ impl ComputePipeline {
         base_cache_key
     }
 
+    fn compile_recipe(
+        rs: &RootSignature,
+        dxil: &[u8],
+        pin_tg: bool,
+        immut_opt: bool,
+    ) -> Result<Arc<CompiledShader>, String> {
+        let pipe = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(dxil, Some(rs), &opts).stage(ShaderStage::Compute);
+        if pipe.policy() == CompilerPolicy::PreferNative {
+            let key = crate::metal::pso_manifest::compute_recipe_key(rs, dxil, pin_tg, immut_opt);
+            pipe.compile_compute(key, &req)
+        } else {
+            pipe.compile(&req)
+        }.map_err(|e| format!("compute shader: {e}"))
+    }
+
     /// Computes the exact `PipelineCache` compute key for a portable compute recipe without
     /// creating any `MTLLibrary` or `MTLComputePipelineState`. Call inside `run_cache_only` to
     /// inspect coverage without invoking the shader converter.
@@ -378,7 +395,7 @@ impl ComputePipeline {
         pin_tg: bool,
         immut_opt: bool,
     ) -> Result<u128, String> {
-        let shader = compile(ShaderStage::Compute, dxil, rs, &CompileOptions::default())?;
+        let shader = Self::compile_recipe(rs, dxil, pin_tg, immut_opt)?;
         let threadgroup = match shader.reflection.info {
             StageInfo::Compute { threadgroup_size } => threadgroup_size,
             ref other => {
@@ -401,7 +418,7 @@ impl ComputePipeline {
         pin_tg: bool,
         immut_opt: bool,
     ) -> Result<ComputePipeline, String> {
-        let shader = compile(ShaderStage::Compute, dxil, &rs, &CompileOptions::default())?;
+        let shader = Self::compile_recipe(&rs, dxil, pin_tg, immut_opt)?;
         let threadgroup = match shader.reflection.info {
             StageInfo::Compute { threadgroup_size } => threadgroup_size,
             ref other => {
@@ -565,6 +582,7 @@ impl ComputePipeline {
         );
         let shader = Arc::new(CompiledShader {
             producer: dxil_metal::ShaderProducer::Msc,
+            native_bindings: None,
             metallib: Vec::new(),
             function_name: fn_name.to_string(),
             stage: ShaderStage::Compute,

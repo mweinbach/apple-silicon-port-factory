@@ -36,10 +36,13 @@ pub use dxil_hk::{
     DxilHkDetail, DxilSrvRangeHk, HandleKindProfile,
 };
 pub use graphics::{
-    depth_stencil_state, infer_vertex_input_format, vertex_buffer_index, GeometryEmulation,
-    GraphicsDesc, GraphicsPipeline, MtlDepthStencil, TessellationEmulation, MAX_VERTEX_SLOTS,
+    depth_stencil_state, infer_vertex_input_format, preflight_native_graphics, vertex_buffer_index,
+    GeometryEmulation, GraphicsDesc, GraphicsPipeline, MtlDepthStencil, NativeGraphicsError,
+    TessellationEmulation, MAX_VERTEX_SLOTS,
 };
-pub(crate) use graphics::{apply_color_attachments, resolve_render_targets_and_blend};
+pub(crate) use graphics::{
+    apply_color_attachments, compile_msc_link_stage, pixel_options, resolve_render_targets_and_blend,
+};
 #[cfg(test)]
 pub(crate) use graphics::can_elide_null_fragment;
 #[cfg(test)]

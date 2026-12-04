@@ -1573,6 +1573,7 @@ kernel void test_lazy_respec(constant Args& a [[buffer(0)]], uint gid [[thread_p
     rw.apply_reflection(&mut refl);
     let shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: rw.metallib,
         function_name: "test_lazy_respec".to_string(),
         stage: ShaderStage::Compute,
@@ -1801,6 +1802,7 @@ kernel void test_shared_respec(constant RootArgs& a [[buffer(2)]], uint gid [[th
     rw.apply_reflection(&mut refl);
     let shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: rw.metallib,
         function_name: "test_shared_respec".to_string(),
         stage: ShaderStage::Compute,
@@ -2060,6 +2062,7 @@ fragment int4 tbuf_ps(constant RootArgs& a [[buffer(2)]]) {
 
     let vs_shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: vs_mlib,
         function_name: "tbuf_vs".to_string(),
         stage: ShaderStage::Vertex,
@@ -2092,6 +2095,7 @@ fragment int4 tbuf_ps(constant RootArgs& a [[buffer(2)]]) {
     ps_rw.apply_reflection(&mut ps_refl);
     let ps_shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: ps_rw.metallib,
         function_name: "tbuf_ps".to_string(),
         stage: ShaderStage::Fragment,
@@ -2567,6 +2571,7 @@ fragment int4 tbuf_vol_ps(constant TopAB& ab [[buffer(2)]]) {
     cs_rw.apply_reflection(&mut cs_refl);
     let cs_shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: cs_rw.metallib,
         function_name: "tbuf_volatile_cs".to_string(),
         stage: ShaderStage::Compute,
@@ -2577,6 +2582,7 @@ fragment int4 tbuf_vol_ps(constant TopAB& ab [[buffer(2)]]) {
     let gfx_mlib = compile_msl("gfx", gfx_msl);
     let vs_shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: gfx_mlib.clone(),
         function_name: "tbuf_vol_vs".to_string(),
         stage: ShaderStage::Vertex,
@@ -2612,6 +2618,7 @@ fragment int4 tbuf_vol_ps(constant TopAB& ab [[buffer(2)]]) {
     ps_rw.apply_reflection(&mut ps_refl);
     let ps_shader = Arc::new(CompiledShader {
         producer: dxil_metal::ShaderProducer::Msl,
+        native_bindings: None,
         metallib: ps_rw.metallib,
         function_name: "tbuf_vol_ps".to_string(),
         stage: ShaderStage::Fragment,
@@ -3000,6 +3007,7 @@ fn can_elide_null_fragment_guardrails_fail_closed_on_depth_discard_uav_and_masks
 
     let make_sh = |discards: bool, json: &str| CompiledShader {
         producer: dxil_metal::ShaderProducer::Msc,
+        native_bindings: None,
         metallib: Vec::new(),
         function_name: "ps_main".into(),
         stage: ShaderStage::Fragment,

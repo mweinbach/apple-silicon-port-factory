@@ -8,14 +8,21 @@
 //! happens here.
 
 mod bindings;
+mod cfg;
 mod decode;
 mod emit;
 mod ir;
+mod math;
 mod metadata;
+mod ray_query;
+pub mod ray;
 mod stream;
+mod texture;
+mod typed_buffer;
 mod verify;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;

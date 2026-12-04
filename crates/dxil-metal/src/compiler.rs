@@ -311,6 +311,9 @@ impl<'a> CompileRequest<'a> {
 pub struct CompiledShader {
     /// Actual producer, including on a cache hit or compatibility fallback.
     pub producer: crate::ShaderProducer,
+    /// Exact native resource requirements. Portable players consume this
+    /// without loading a converter or inferring accesses from MSC reflection.
+    pub native_bindings: Option<crate::native::NativeBindings>,
     /// `MTLB` metallib bytes (load with `newLibraryWithData:`).
     pub metallib: Vec<u8>,
     /// Metal function name inside the metallib.
@@ -622,6 +625,7 @@ unsafe fn finish(api: &Api, out: &Object, req: &CompileRequest) -> Result<Compil
     };
     Ok(CompiledShader {
         producer: crate::ShaderProducer::Msc,
+        native_bindings: None,
         metallib,
         function_name: reflection.function_name.clone(),
         stage,
@@ -787,6 +791,7 @@ pub fn stage_in_shader(vertex: &CompiledShader, layout: &[InputElement], options
     let metallib = synthesize_stage_in(vertex, layout, options)?;
     Ok(CompiledShader {
         producer: crate::ShaderProducer::Msc,
+        native_bindings: None,
         function_name: STAGE_IN_FUNCTION_NAME.to_string(),
         stage: ShaderStage::StageIn,
         reflection: ShaderReflection {
