@@ -225,7 +225,12 @@ impl Arguments {
     ) -> Result<(), String> {
         list.set_descriptor_heaps(self.heaps[0].gpu_base, self.heaps[1].gpu_base);
         std::mem::swap(&mut list.compute_root, &mut self.state);
-        let result = list.record_native_bindings(true, rs, [shader], &[]);
+        let result = list.record_native_bindings(
+            crate::metal::native::GroupKind::DirectCompute,
+            rs,
+            [shader],
+            &[],
+        );
         std::mem::swap(&mut list.compute_root, &mut self.state);
         result
     }

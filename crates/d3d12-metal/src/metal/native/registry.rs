@@ -5,13 +5,13 @@
 #[path = "ray.rs"]
 mod ray;
 mod counters;
+mod placement;
 pub(in crate::metal) use counters::note_counter;
 pub(super) use ray::admit_rays;
 use super::views::View;
 use crate::metal::{
     descriptor::heap_kind,
     device,
-    heap::Heap,
     resource::{MtlBuffer, MtlTexture, Resource},
     view_pool::{self, PoolSlot},
 };
@@ -24,7 +24,7 @@ use objc2_metal::{MTLAllocation, MTLBuffer, MTLTextureUsage};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         Arc, Mutex, OnceLock, RwLock,
     },
 };
@@ -57,8 +57,7 @@ pub(in crate::metal) struct Resident {
     allocation: Retained<ProtocolObject<dyn MTLAllocation>>,
     explicit: bool,
     flags: u32,
-    _parent: Option<Arc<Heap>>,
-    alias: Option<Arc<AtomicBool>>,
+    placement: Option<placement::Placement>,
     published: Mutex<HashMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
 }
@@ -97,15 +96,14 @@ impl Drop for Resident {
 
 impl Resident {
     fn pin(self: &Arc<Self>, keep: &mut Pins) -> Result<(), String> {
-        if self
-            .alias
-            .as_ref()
-            .is_some_and(|a| a.load(Ordering::Acquire))
-        {
-            return Err("overlapping placed allocation".into());
+        let id = Arc::as_ptr(self) as usize;
+        // Repeat the placement check even for a lease acquired by an earlier
+        // group. Each operation has its own set of potentially accessed slots.
+        if let Some(placement) = &self.placement {
+            placement.check(id, keep.dispatch.as_mut())?;
         }
         keep.allocations
-            .entry(Arc::as_ptr(self) as usize)
+            .entry(id)
             .or_insert_with(|| self.clone());
         Ok(())
     }
@@ -137,6 +135,7 @@ impl Resident {
 
 #[derive(Default)]
 pub(super) struct Pins {
+    dispatch: Option<placement::Spans>,
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
 }
@@ -178,8 +177,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: true,
         flags: 0,
-        _parent: None,
-        alias: None,
+        placement: None,
         published: Mutex::default(),
         retired: OnceLock::new(),
     });
@@ -225,8 +223,12 @@ impl Registration {
             allocation: r.allocation().retain(),
             explicit,
             flags: r.desc.Flags,
-            _parent: r.placed_in.clone(),
-            alias,
+            placement: r.placed_in.as_ref().map(|heap| placement::Placement {
+                heap: heap.clone(),
+                span: r.placed_span,
+                alias: alias.expect("placed resource has an overlap flag"),
+                texture: !r.desc.is_buffer(),
+            }),
             published: Mutex::default(),
             retired: OnceLock::new(),
         });

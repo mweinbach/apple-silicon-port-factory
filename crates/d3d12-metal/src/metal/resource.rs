@@ -965,7 +965,7 @@ pub struct Resource {
     base_handle_kinds: u32,
     extra_view_kinds: std::sync::atomic::AtomicU32,
     placed_uid: u64,
-    placed_span: (u64, u64),
+    pub(super) placed_span: (u64, u64),
     placed_alias: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Allocated GPU bytes for committed resources (`0` for placed resources, which are tracked by `Heap`).
     committed_bytes: u64,

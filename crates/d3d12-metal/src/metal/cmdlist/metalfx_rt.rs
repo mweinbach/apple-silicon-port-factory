@@ -2313,7 +2313,12 @@ impl CommandList {
                 if self.compute_root.rs.as_ref().map(|rs| rs.hash()) != Some(expected.hash()) {
                     return Err("native DispatchRays global root signature mismatch".into());
                 }
-                self.record_native_bindings(true, expected, [native.shader.as_ref()], &[])?;
+                self.record_native_bindings(
+                    crate::metal::native::GroupKind::OtherCompute,
+                    expected,
+                    [native.shader.as_ref()],
+                    &[],
+                )?;
             } else if !matches!(&native.shader.native_bindings,
                 Some(dxil_metal::native::NativeBindings::Dxil(access)) if access.is_empty())
             {

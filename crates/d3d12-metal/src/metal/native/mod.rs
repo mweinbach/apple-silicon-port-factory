@@ -21,11 +21,26 @@ pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap,
 pub(super) use submission::{admit, admit_observed, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
+/// Direct compute has no input assembler, attachments or indirect argument
+/// buffers outside its shader bindings. Only that path can prove that two
+/// overlapping texture placements are never used by the same operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GroupKind {
+    Graphics,
+    DirectCompute,
+    OtherCompute,
+}
+
+pub(super) struct Group {
+    pub(super) end: usize,
+    pub(super) kind: GroupKind,
+}
+
 /// Allocated only once a list records native work.
 #[derive(Default)]
 pub(super) struct Plan {
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
     pub(super) checks: Vec<record::Check>,
-    pub(super) group_ends: Vec<usize>,
+    pub(super) groups: Vec<Group>,
     pub(super) indirect: Vec<(&'static str, u64, u64)>,
 }

@@ -4,7 +4,7 @@ use super::{
     record::{Check, Source},
     registry::{Pins, Registry},
     views::View,
-    Plan,
+    Group, GroupKind, Plan,
 };
 use crate::{
     format::{self, Num},
@@ -20,15 +20,21 @@ use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier, MTLTextureType as 
 impl Plan {
     pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
         let mut start = 0;
-        for &end in &self.group_ends {
+        for &Group { end, kind } in &self.groups {
             let group = &self.checks[start..end];
-            let mut aliases = Aliases::for_group(group);
-            for check in group {
-                check
-                    .admit(live, keep, &mut aliases)
-                    .map_err(|e| check.diagnostic(e))?;
-            }
-            aliases.finish().map_err(|e| group[0].diagnostic(e))?;
+            // Acceleration structures can reach additional allocations. Keep
+            // the conservative rule for those, including inline ray queries.
+            let complete = kind == GroupKind::DirectCompute
+                && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
+            keep.with_placements(complete, |keep| {
+                let mut aliases = Aliases::for_group(group);
+                for check in group {
+                    check
+                        .admit(live, keep, &mut aliases)
+                        .map_err(|e| check.diagnostic(e))?;
+                }
+                aliases.finish().map_err(|e| group[0].diagnostic(e))
+            })?;
             start = end;
         }
         if start != self.checks.len() {

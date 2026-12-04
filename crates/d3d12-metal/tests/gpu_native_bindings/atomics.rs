@@ -5,6 +5,9 @@ use d3d12_metal::{
 };
 use objc2_metal::MTLTextureUsage as Usage;
 
+#[path = "atomics/placed.rs"]
+mod placed;
+
 const TEXTURE: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/texture_atomic.dxil");
 const LAYERS: &[u8] =
@@ -21,6 +24,7 @@ pub(super) fn run(q: &Queue) {
     typed(q, SINT, 43, 1);
     alias(q);
     textures(q);
+    placed::dispatches(q);
     layers(q);
 }
 

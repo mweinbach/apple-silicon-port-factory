@@ -112,7 +112,12 @@ impl CommandList {
         }
         let native = pso.shader.producer.is_native();
         if native {
-            self.record_native_bindings(true, &pso.rs, [pso.shader.as_ref()], &[])?;
+            self.record_native_bindings(
+                crate::metal::native::GroupKind::DirectCompute,
+                &pso.rs,
+                [pso.shader.as_ref()],
+                &[],
+            )?;
         }
         self.flush_icb_prepass_if_pending();
         self.pt_split();

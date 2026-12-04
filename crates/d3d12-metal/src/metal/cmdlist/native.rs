@@ -32,7 +32,7 @@ impl CommandList {
             .chain(tess.and_then(|t| t.gs.as_deref()))
             .chain(p.gs_emu.as_ref().map(|g| g.gs.as_ref()))
             .chain(p.ps.as_deref());
-        self.record_native_bindings(false, &p.rs, stages, patches)
+        self.record_native_bindings(native::GroupKind::Graphics, &p.rs, stages, patches)
     }
 
     /// The expander can read all max_count records even when the GPU count
@@ -98,7 +98,12 @@ impl CommandList {
         }
         if compute {
             let p = self.compute_pso.clone().unwrap();
-            self.record_native_bindings(true, &p.rs, [p.shader.as_ref()], &l.patches)?;
+            self.record_native_bindings(
+                native::GroupKind::OtherCompute,
+                &p.rs,
+                [p.shader.as_ref()],
+                &l.patches,
+            )?;
         } else if l.work == Work::DispatchMesh {
             self.record_native_mesh(&l.patches)?;
         } else {
@@ -126,9 +131,9 @@ impl CommandList {
     /// Call once for the entire native stage group before encoding its work.
     /// Snapshot immutable root arguments only. A closed list may see new
     /// table contents each time the caller attempts submission.
-    pub(crate) fn record_native_bindings<'a>(
+    pub(in crate::metal) fn record_native_bindings<'a>(
         &mut self,
-        compute: bool,
+        kind: native::GroupKind,
         rs: &RootSignature,
         shaders: impl IntoIterator<Item = &'a CompiledShader>,
         patches: &[RootPatch],
@@ -136,10 +141,9 @@ impl CommandList {
         if !self.open {
             return Err("native work requires an open command list".into());
         }
-        let root = if compute {
-            &self.compute_root
-        } else {
-            &self.gfx_root
+        let root = match kind {
+            native::GroupKind::Graphics => &self.gfx_root,
+            native::GroupKind::DirectCompute | native::GroupKind::OtherCompute => &self.compute_root,
         };
         let plan = self.native_checks.get_or_insert_with(Default::default);
         let checks = &mut plan.checks;
@@ -149,7 +153,10 @@ impl CommandList {
             return Err(e);
         }
         if checks.len() != start {
-            plan.group_ends.push(checks.len());
+            plan.groups.push(native::Group {
+                end: checks.len(),
+                kind,
+            });
             // A deferred clear or a dependency must not be elided by inspecting
             // an early descriptor that can still be replaced before submission.
             self.barrier();

@@ -185,11 +185,36 @@ Reference-only processes keep the existing optional view pool behavior.
   one operation.
 * Compute structured UAV counters require exact data bounds and stride, a
   live atomic R32_UINT counter view and the correct word address. Both
-  allocations are pinned. Unproved view encodings, overlaps of placed
-  resources, device-coherent accesses, nonzero resource LOD clamps,
-  unsupported sampler modes,
-  partial 3D UAV depth ranges and unsupported typed access are declined. The
-  checks do not establish parity for arbitrary shader math or texture operations.
+  allocations are pinned. See the [UAV ordering rules](../../crates/dxil-metal/src/native_dxil/memory/UAV.md)
+  for the admitted device-coherent operations. Unproved view encodings,
+  nonzero resource LOD clamps, unsupported sampler modes, partial 3D UAV
+  depth ranges and unsupported typed access are declined.
+
+## Reusing a placed texture
+
+A game can allocate multiple [D3D placed resources](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createplacedresource)
+over the same bytes in a [Metal placement heap](https://developer.apple.com/documentation/metal/mtlheaptype/placement).
+An ordinary direct dispatch identifies its textures by object ID. If the
+shader cannot reach an acceleration structure, submission can check all
+reachable placements together. It compares whole backing intervals per heap,
+including every candidate in dynamic ranges and the actual descriptors at
+submission. Distinct reachable allocations must be disjoint, even for two
+reads. Multiple views of one allocation still undergo the view and access
+checks above. The queue repeats this test for each dispatch, including objects
+already held by the submission.
+
+A dormant texture can therefore share space with a live one. The caller must
+still synchronize alias transitions and initialize data as D3D requires.
+The check cannot establish this across submissions or queues. Buffer addresses
+can be ambiguous, so a buffer flagged for aliasing still fails. Graphics,
+indirect or predicated work and ray operations can reach other resources and
+keep the conservative rejection of flagged placements.
+
+The [placement test](../../crates/d3d12-metal/tests/gpu_native_bindings/atomics/placed.rs)
+switches two regions between direct dispatches with a full barrier. A late
+edit makes the second dispatch collide. Neither output changes until the
+descriptor is repaired and the same list is submitted successfully. The
+indirect control rejects the same flagged allocations.
 
 ## Packed R11G11B10_FLOAT read and write
 

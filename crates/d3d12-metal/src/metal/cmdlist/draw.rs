@@ -2138,7 +2138,7 @@ impl CommandList {
         let stages = p.amplification.as_deref().into_iter()
             .chain([p.mesh.as_ref()])
             .chain(p.pixel.as_deref());
-        self.record_native_bindings(false, &p.rs, stages, patches)
+        self.record_native_bindings(crate::metal::native::GroupKind::Graphics, &p.rs, stages, patches)
     }
 
     /// Mesh draw setup: render pass, table at the mesh stages, pipeline and
