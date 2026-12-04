@@ -4,6 +4,7 @@
 mod bindings;
 mod frontend;
 mod metadata;
+pub mod opengl;
 mod optimize;
 mod spv;
 mod spv_opt;

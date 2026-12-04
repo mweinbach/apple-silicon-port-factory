@@ -11,6 +11,7 @@ use std::{path::PathBuf, sync::Arc};
 
 pub(super) const VERSION: u8 = 2;
 const SM13: u8 = 13;
+const OPENGL: u8 = 14;
 
 /// Direct3D denotes the original DXIL/DXBC request (including its roots and
 /// CompileOptions). Portable variants carry their own options here instead.
@@ -18,6 +19,7 @@ const SM13: u8 = 13;
 pub enum ManifestKind {
     Direct3D,
     Sm13 { optimize: bool },
+    OpenGl { optimize: bool },
 }
 
 impl ManifestEntry {
@@ -49,6 +51,16 @@ impl ManifestEntry {
             {
                 return Err(Error::InvalidInput(
                     "expected an SM1–3 vertex or pixel stage".into(),
+                ))
+            }
+            ManifestKind::OpenGl { .. }
+                if !matches!(
+                    stage,
+                    ShaderStage::Vertex | ShaderStage::Fragment | ShaderStage::Compute
+                ) =>
+            {
+                return Err(Error::InvalidInput(
+                    "expected OpenGL vertex, fragment or compute".into(),
                 ))
             }
             _ => (),
@@ -88,6 +100,12 @@ impl ManifestEntry {
         let stage = self.check_input(bytes)?;
         match self.kind {
             ManifestKind::Sm13 { optimize } => pipe.compile_sm13(bytes, stage, optimize),
+            ManifestKind::OpenGl { optimize } => pipe.compile_opengl(
+                std::str::from_utf8(bytes)
+                    .map_err(|e| Error::InvalidInput(format!("GLSL: {e}")))?,
+                stage,
+                optimize,
+            ),
             ManifestKind::Direct3D => Err(Error::InvalidInput(
                 "expected a portable stage request".into(),
             )),
@@ -107,6 +125,9 @@ pub(super) fn encode(entry: &ManifestEntry) -> Vec<u8> {
         ManifestKind::Sm13 { optimize } => {
             w.u8(SM13).bool(optimize);
         }
+        ManifestKind::OpenGl { optimize } => {
+            w.u8(OPENGL).bool(optimize);
+        }
         ManifestKind::Direct3D => unreachable!("DXBC/DXIL uses the v1 codec"),
     }
     w.buf
@@ -123,6 +144,13 @@ pub(super) fn decode(r: &mut Reader<'_>) -> Result<ManifestEntry, Error> {
                 _ => return Err(Error::Io("bad SM1–3 optimization flag".into())),
             },
         },
+        OPENGL => ManifestKind::OpenGl {
+            optimize: match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::Io("bad OpenGL optimization flag".into())),
+            },
+        },
         tag => return Err(Error::Io(format!("unknown portable stage kind {tag}"))),
     };
     if r.remaining() != 0 {
@@ -132,6 +160,19 @@ pub(super) fn decode(r: &mut Reader<'_>) -> Result<ManifestEntry, Error> {
 }
 
 impl ManifestWriter {
+    /// Capture exact guest text, including shaders never attached to a program.
+    pub fn record_opengl(
+        &self,
+        source: &str,
+        stage: ShaderStage,
+        optimize: bool,
+    ) -> Result<bool, Error> {
+        let bytes = source.as_bytes();
+        let entry =
+            ManifestEntry::portable(ManifestKind::OpenGl { optimize }, hash128(bytes), stage)?;
+        self.record_portable(&entry, bytes)
+    }
+
     pub fn record_portable(&self, entry: &ManifestEntry, bytes: &[u8]) -> Result<bool, Error> {
         entry.check_input(bytes)?;
         if self.seen.read().unwrap().contains(&entry.key) {
