@@ -13,6 +13,7 @@ mod decode;
 mod emit;
 mod ir;
 mod math;
+mod memory;
 mod metadata;
 mod stream;
 mod texture;
