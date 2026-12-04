@@ -50,6 +50,17 @@ fn ready() -> bool {
     true
 }
 
+// The grid and line fixtures crash MSC in its linker on the test host.
+// Keep the original quadrant checks available on both producers. Announce
+// every native-only case skipped when running that reference suite.
+fn native_ready() -> bool {
+    if CompilerPolicy::from_env().unwrap() == CompilerPolicy::Msc {
+        eprintln!("skipping native-only mesh test on MSC");
+        return false;
+    }
+    ready()
+}
+
 fn root_signature() -> Arc<RootSignature> {
     RootSignature::new_deferred(RootSignatureDesc::from_blob(&signed(AS)).expect("embedded root signature"))
 }
