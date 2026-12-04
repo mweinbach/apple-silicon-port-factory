@@ -47,7 +47,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
         }
     }
     if let Some(g) = &ir.graphics {
-        g.check_writes(ir)?;
+        g.check_stage(ir)?;
     }
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         if let Op::Dx {

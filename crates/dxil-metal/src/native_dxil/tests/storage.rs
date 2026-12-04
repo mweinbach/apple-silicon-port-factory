@@ -21,7 +21,7 @@ fn original_storage_through_production_translation() {
     let opts = CompileOptions::default();
     let req = CompileRequest::new(STORAGE, Some(&rs), &opts);
     let t = crate::translate_native(&req).unwrap();
-    assert_eq!(t.source_entry, "Storage");
+    assert_eq!(translate(&req).unwrap().source_entry, "Storage");
     assert!(t.msl.contains("threadgroup uint pf_mem"));
     assert!(t.msl.contains("0x80000000u")); // The original negative zero in LLVM DATA.
     assert_eq!(

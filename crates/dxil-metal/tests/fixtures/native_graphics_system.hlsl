@@ -33,6 +33,6 @@ Fragment PS(float4 pos : SV_Position, centroid float2 uv[2] : COORD2,
 }
 
 [earlydepthstencil]
-void NoColor(float4 pos : SV_Position) {
+void NoColor(float4 pos : SV_Position, uint unused : SV_SampleIndex) {
     clip(pos.x - 1);
 }
