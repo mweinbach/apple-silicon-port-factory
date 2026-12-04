@@ -1508,6 +1508,9 @@ mod cache_only_tests {
         let miss_key = miss_req.cache_key(pipe.converter_fingerprint());
         let err = pipe.compile(&miss_req).expect_err("miss must fail honestly");
         assert!(matches!(err, Error::Load(_)), "unexpected error variant: {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("precompiled shader cache miss") && msg.contains(&format!("{miss_key:032x}")), "{msg}");
+        assert!(!msg.contains("converter unavailable"), "{msg}");
         let fail_path = pipe.cache().entry_path(miss_key).unwrap().with_extension("aw2e");
         assert!(!fail_path.exists(), "cache-only miss must not poison disk failure cache");
 

@@ -79,7 +79,7 @@ pub fn preflight_native_mesh(
 /// Errors from this crate. Cloneable so cached failures can be handed to every requester.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    /// The converter library could not be loaded.
+    /// A required compiler, tool or precompiled shader could not be loaded.
     Load(String),
     /// Malformed DXIL / root signature / arguments.
     InvalidInput(String),
@@ -101,7 +101,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Load(m) => write!(f, "metal shader converter unavailable: {m}"),
+            Error::Load(m) => write!(f, "shader load failed: {m}"),
             Error::InvalidInput(m) => write!(f, "invalid input: {m}"),
             Error::Unsupported(m) => write!(f, "unsupported shader: {m}"),
             Error::Convert { message, .. } => write!(f, "conversion failed: {message}"),

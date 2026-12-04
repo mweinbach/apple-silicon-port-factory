@@ -912,7 +912,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to Apple Metal Shader Converter (libmetalirconverter.dylib).",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_A64_ENCODINGS",
@@ -1254,7 +1254,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Opt-in offload of Direct-queue MTL4CommandQueue commits and fused events to an in-order worker thread.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay"],
+        crates: &["d3d12-metal", "d3d12-replay", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_ASYNC_ML_COMMIT",
@@ -2568,7 +2568,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Coalesce mid-frame Direct queue ID3D12CommandQueue::Signal calls.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_FFMPEG_LIB_DIR",
@@ -4035,7 +4035,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-2 MTL4Archive PSO cache directory (0/off disables).",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_PSO_HYDRATE",
@@ -4053,7 +4053,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable directory for portable pipeline recipes (records.p2m and blobs). Set 0 or off to disable recording.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_PSO_MANIFEST_FALLBACK",
@@ -4143,7 +4143,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Expose DXR 1.1 ray tracing tier support on Metal 4.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_REFRESH_HZ",
@@ -4413,7 +4413,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 request directory containing records.aw2m and input blobs. Set 0 or off to disable recording.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_MANIFEST_FALLBACK",
@@ -4440,7 +4440,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Optional port-shader-selection-v1 file for the exact prefer-native build. Listed recipes require native. Unlisted recipes use MSC. Unset allows all eligible recipes.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_TARGET",
@@ -4629,7 +4629,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Elide 0-work command-buffer commits and redundant ExecuteCommandLists events.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay"],
+        crates: &["d3d12-metal", "d3d12-replay", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SUBRANGE_UAV_BARRIER",
@@ -4961,7 +4961,7 @@ mod tests {
         ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal"]),
         ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
         ("MTL_SHADER_COMPILER_CACHE_DIR", Host, &["port-loader"]),
-        ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay"]),
+        ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay", "port-loader"]),
         // pso-prewarm passes a verified inventory root, an optional writable
         // cache base, or a destination for legacy reflection to its runner.
         ("PORT_PRECOMPILED_IOS_STAGE_REPLAY", Internal, &["d3d12-metal", "port-factory"]),
@@ -4987,7 +4987,7 @@ mod tests {
         ("PORT_NATIVE_RAY_MISS", TestInput, &["d3d12-metal"]),
         ("PORT_NATIVE_RAY_TEXTURE_CASE", TestInput, &["d3d12-metal"]),
         ("PORT_RAY_QUERY_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
-        ("PORT_REQUIRE_NATIVE_TESTS", TestInput, &["d3d12-metal", "dxil-metal", "port-loader"]),
+        ("PORT_REQUIRE_NATIVE_TESTS", TestInput, &["d3d12-metal", "dxil-metal", "port-loader", "win32-rt"]),
         // External ANGLE blit headers and SDL2 shader source for the SM1–3 guest tests.
         ("PORT_SM13_ANGLE_DIR", TestInput, &["port-loader"]),
         ("PORT_SM13_SDL_SOURCE", TestInput, &["port-loader"]),
@@ -5029,9 +5029,9 @@ mod tests {
         ("PORT_TEST_TESS_LIBRARIES", TestInput, &["dxil-metal"]),
         ("PORT_TEST_TESS_MANIFEST", TestInput, &["d3d12-metal", "dxil-metal"]),
         ("PORT_TEST_TESS_ORIGINAL", TestInput, &["d3d12-metal"]),
-        ("PORT_TEST_UAV_KEY", TestInput, &["d3d12-metal"]),
-        ("PORT_TEST_UAV_MANIFEST", TestInput, &["d3d12-metal"]),
-        ("PORT_TEST_UAV_WORDS", TestInput, &["d3d12-metal"]),
+        ("PORT_TEST_UAV_KEY", TestInput, &["d3d12-metal", "win32-rt"]),
+        ("PORT_TEST_UAV_MANIFEST", TestInput, &["d3d12-metal", "win32-rt"]),
+        ("PORT_TEST_UAV_WORDS", TestInput, &["d3d12-metal", "win32-rt"]),
         ("PORT_TEST_VULKAN_SAMPLES", TestInput, &["dxil-metal", "port-loader"]),
         ("PORT_TEST_WAVE_TEXTURE_CASES", TestInput, &["dxil-metal"]),
         ("PORT_TYPED_BUFFER_CASES", TestInput, &["d3d12-metal"]),
@@ -5054,7 +5054,7 @@ mod tests {
         ("PORT_TEST_GL_CONTEXT_CHILD", TestChild, &["win32-rt"]),
         ("PORT_TEST_GRAPHICS_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_MESH_CACHE_CHILD", TestChild, &["d3d12-metal"]),
-        ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "dxil-metal"]),
+        ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "dxil-metal", "win32-rt"]),
         ("PORT_TEST_OPENGL_TOOLS_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_RAY_SELECTION_PHASE", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_RAY_SELECTION_ROOT", TestChild, &["d3d12-metal"]),
