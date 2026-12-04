@@ -127,6 +127,12 @@ impl<'a> Runner<'a> {
     /// An explicit backend, including cache-only, still applies. This private
     /// policy does not change the process-global pipeline.
     pub fn compile_native(&self) -> Result<Arc<CompiledShader>, String> {
+        self.compile_native_identified().map(|(shader, _, _)| shader)
+    }
+
+    pub(crate) fn compile_native_identified(
+        &self,
+    ) -> Result<(Arc<CompiledShader>, String, BackendKind), String> {
         let backend =
             if dxil_metal::cache::is_cache_only_mode() || dxil_metal::precompiled::active().is_some() {
                 BackendKind::CacheOnly
@@ -136,20 +142,16 @@ impl<'a> Runner<'a> {
         let rs = RootSignature::new_deferred(
             RootSignatureDesc::from_rts0(&self.snapshot.root_signature).map_err(|e| e.to_string())?,
         );
-        let shader = ShaderPipeline::with_policy(CacheConfig::from_env(), backend, CompilerPolicy::Native)
-            .and_then(|p| {
-                p.compile_stage(
-                    ShaderStage::Compute,
-                    &self.snapshot.dxil,
-                    Some(&rs),
-                    &CompileOptions::default(),
-                )
-            })
-            .map_err(|e| format!("compiling strict native candidate: {e}"))?;
+        let context = |e| format!("compiling strict native candidate: {e}");
+        let pipe = ShaderPipeline::with_policy(CacheConfig::from_env(), backend, CompilerPolicy::Native)
+            .map_err(context)?;
+        let shader = pipe
+            .compile_stage(ShaderStage::Compute, &self.snapshot.dxil, Some(&rs), &CompileOptions::default())
+            .map_err(context)?;
         if shader.producer != ShaderProducer::NativeDxil {
             return Err(format!("unexpected native candidate producer {:?}", shader.producer));
         }
-        Ok(shader)
+        Ok((shader, pipe.converter_fingerprint().to_owned(), pipe.backend()))
     }
 
     /// Check the native requirements against the restored bindings and actual

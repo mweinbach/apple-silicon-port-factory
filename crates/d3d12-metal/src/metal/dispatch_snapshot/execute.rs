@@ -32,7 +32,9 @@ use std::{
 };
 
 mod native;
+mod timing;
 pub(crate) use native::registering_native_replay;
+pub use timing::{GpuInterval, TimedReplay};
 
 /// The candidate must use exactly the captured dispatch shape and logical
 /// registers. Linear offsets are bytes at buffer(2), keyed by class/space/slot.
@@ -182,6 +184,33 @@ struct Arguments {
     state: binding::RootState,
     // Inline constants become resident CBVs under the linear ABI.
     _constants: Vec<Shared>,
+}
+
+impl Arguments {
+    fn table(&self) -> Result<Retained<binding::MtlArgumentTable>, String> {
+        let table = binding::new_argument_table("dispatch replay").ok_or("creating argument table")?;
+        // All three indices exist. Keep these arguments, allocations and
+        // everything reachable through the table alive through GPU feedback.
+        unsafe {
+            table.setAddress_atIndex(self.heaps[0].gpu_base, DESCRIPTOR_HEAP_BIND_POINT as usize);
+            table.setAddress_atIndex(self.heaps[1].gpu_base, SAMPLER_HEAP_BIND_POINT as usize);
+            table.setAddress_atIndex(self.root.0.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
+        }
+        Ok(table)
+    }
+
+    fn record_native(
+        &mut self,
+        list: &mut CommandList,
+        rs: &RootSignature,
+        shader: &CompiledShader,
+    ) -> Result<(), String> {
+        list.set_descriptor_heaps(self.heaps[0].gpu_base, self.heaps[1].gpu_base);
+        std::mem::swap(&mut list.compute_root, &mut self.state);
+        let result = list.record_native_bindings(true, rs, [shader], &[]);
+        std::mem::swap(&mut list.compute_root, &mut self.state);
+        result
+    }
 }
 
 fn heaps(count: [u32; 2]) -> Result<[DescriptorHeap; 2], String> {
@@ -357,6 +386,11 @@ pub fn execute(s: &Snapshot, k: &Kernel, layout: Layout<'_>) -> Result<Vec<Vec<u
 /// Keep the requirements through the last check against the destination PSO
 /// and the actual relocated descriptors, including on cache hits.
 pub fn execute_native(s: &Snapshot, shader: &CompiledShader) -> Result<Vec<Vec<u8>>, String> {
+    let k = native_kernel(s, shader)?;
+    native::registered(|| run(s, &k, Layout::Compatible, Some(shader)))
+}
+
+fn native_kernel(s: &Snapshot, shader: &CompiledShader) -> Result<Kernel, String> {
     let (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(access))) =
         (shader.producer, &shader.native_bindings)
     else {
@@ -364,7 +398,25 @@ pub fn execute_native(s: &Snapshot, shader: &CompiledShader) -> Result<Vec<Vec<u
     };
     let k = Kernel::from_shader(shader, (0, 0))?;
     native::coverage(&s.slots()?, access)?;
-    native::registered(|| run(s, &k, Layout::Compatible, Some(shader)))
+    Ok(k)
+}
+
+fn checked_pipeline(
+    s: &Snapshot,
+    k: &Kernel,
+    native: bool,
+) -> Result<Retained<pipeline::MtlComputePipeline>, String> {
+    k.validate()?;
+    if k.threads != s.kernel.threads {
+        return Err("candidate threadgroup differs from capture".into());
+    }
+    let pso = pipeline_state(s, k)?;
+    if native {
+        ComputeWaveRequirement::from_dxil(&s.dxil)
+            .and_then(|req| req.check(pso.threadExecutionWidth()))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(pso)
 }
 
 fn run(
@@ -374,33 +426,22 @@ fn run(
     shader: Option<&CompiledShader>,
 ) -> Result<Vec<Vec<u8>>, String> {
     s.validate()?;
-    k.validate()?;
-    if k.threads != s.kernel.threads {
-        return Err("candidate threadgroup differs from capture".into());
-    }
-    let pso = pipeline_state(s, k)?;
-    if shader.is_some() {
-        ComputeWaveRequirement::from_dxil(&s.dxil)
-            .and_then(|req| req.check(pso.threadExecutionWidth()))
-            .map_err(|e| e.to_string())?;
-    }
+    let pso = checked_pipeline(s, k, shader.is_some())?;
     let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);
     let slots = s.slots()?;
-    let args = match layout {
+    let mut args = match layout {
         Layout::Compatible => compatible(s, &images, &slots, &rs, shader)?,
         Layout::Linear(locations) => linear(s, &images, &slots, &rs, locations)?,
     };
-    let table = binding::new_argument_table("dispatch replay").ok_or("creating argument table")?;
+    let table = args.table()?;
     let kind = ListType::Compute;
     let q = Queue::new(kind, "dispatch replay").ok_or("creating replay queue")?;
     let alloc = CommandAllocator::new(kind).ok_or("creating command allocator")?;
     let mut list = CommandList::new(kind).ok_or("creating replay list")?;
     list.begin(&alloc)?;
-    list.set_descriptor_heaps(args.heaps[0].gpu_base, args.heaps[1].gpu_base);
-    list.compute_root = args.state;
     if let Some(shader) = shader {
-        if let Err(err) = list.record_native_bindings(true, &rs, [shader], &[]) {
+        if let Err(err) = args.record_native(&mut list, &rs, shader) {
             list.close()?;
             return Err(err);
         }
@@ -413,13 +454,6 @@ fn run(
         i.footprint.copy(&e, &i.resource.backing, &i.upload, true);
     }
     barrier(&e, MTLStages::Blit, MTLStages::Dispatch);
-    // The table covers all three indices. Arguments retain the resident
-    // allocations and every object reachable from them through completion.
-    unsafe {
-        table.setAddress_atIndex(args.heaps[0].gpu_base, DESCRIPTOR_HEAP_BIND_POINT as usize);
-        table.setAddress_atIndex(args.heaps[1].gpu_base, SAMPLER_HEAP_BIND_POINT as usize);
-        table.setAddress_atIndex(args.root.0.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize);
-    }
     e.setArgumentTable(Some(&table));
     e.setComputePipelineState(&pso);
     e.dispatchThreadgroups_threadsPerThreadgroup(size(s.groups), size(k.threads));
