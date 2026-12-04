@@ -266,21 +266,17 @@ impl StageUsage {
         }
     }
 
-    /// Use every declared slot, including array elements and registers the
-    /// optimizer may have removed. Unknown metadata requires the entire table.
-    fn from_declarations(sh: &CompiledShader, bytes: &[u8], max_res_len: u32, has_uavs: bool) -> Result<Self, String> {
-        let c = dxil_metal::dxbc::Container::parse(bytes).map_err(|e| e.to_string())?;
-        let Some(resources) = c.declared_resources() else {
-            return Ok(Self::full(max_res_len, has_uavs));
-        };
+    /// These limits are known before linking, unless class specialization
+    /// still has to remap the original registers.
+    pub(super) fn declared_slots(resources: &[dxil_metal::dxbc::PsvResource], has_uavs: bool) -> Result<Self, String> {
         let mut out = Self::EMPTY;
-        for r in &resources {
+        for r in resources {
             let (file, base, count) = match r.res_type {
                 1 => ('s', 0, RS_SAMPLER_COUNT),
                 2 => ('b', 0, RS_CBV_COUNT),
                 3..=5 => ('t', RS_CBV_COUNT, RS_SRV_COUNT),
                 6..=9 => ('u', VS_RES_TABLE_LEN, if has_uavs { RS_UAV_COUNT } else { 0 }),
-                _ => return Ok(Self::full(max_res_len, has_uavs)),
+                _ => return Err(format!("unknown D3D11 resource type {}", r.res_type)),
             };
             if r.space != 0 || r.upper_bound >= count {
                 return Err(format!(
@@ -290,6 +286,17 @@ impl StageUsage {
             }
             out.include_range(file == 's', base + r.lower_bound, base + r.upper_bound + 1, has_uavs);
         }
+        Ok(out)
+    }
+
+    /// Use every declared slot, including array elements and registers the
+    /// optimizer may have removed. Unknown metadata requires the entire table.
+    fn from_declarations(sh: &CompiledShader, bytes: &[u8], max_res_len: u32, has_uavs: bool) -> Result<Self, String> {
+        let c = dxil_metal::dxbc::Container::parse(bytes).map_err(|e| e.to_string())?;
+        let Some(resources) = c.declared_resources() else {
+            return Ok(Self::full(max_res_len, has_uavs));
+        };
+        let out = Self::declared_slots(&resources, has_uavs)?;
         if !d3d12_metal::metal::pipeline::declarations_cover_native_bindings(&resources, sh) {
             return Ok(Self::full(max_res_len, has_uavs));
         }
@@ -354,15 +361,26 @@ impl GfxPsoUsage {
     fn stages<'a, 'b>(&'a mut self, pso: &'b GraphicsPipeline)
         -> [(&'a mut StageUsage, Option<&'b CompiledShader>, &'static str, u32, bool); 5]
     {
+        let [vs, ps, gs, hs, ds] = Self::shaders(pso);
+        [
+            (&mut self.vs, vs, "vs", 0, false),
+            (&mut self.ps, ps, "ps", 2, true),
+            (&mut self.gs, gs, "gs", 4, false),
+            (&mut self.hs, hs, "hs", 6, false),
+            (&mut self.ds, ds, "ds", 8, false),
+        ]
+    }
+
+    pub(super) fn shaders(pso: &GraphicsPipeline) -> [Option<&CompiledShader>; 5] {
         let tess = pso.tess_emu.as_ref();
         let gs = pso.gs_emu.as_ref().map(|g| g.gs.as_ref())
             .or_else(|| tess.and_then(|t| t.gs.as_deref()));
         [
-            (&mut self.vs, Some(&pso.vs), "vs", 0, false),
-            (&mut self.ps, pso.ps.as_deref(), "ps", 2, true),
-            (&mut self.gs, gs, "gs", 4, false),
-            (&mut self.hs, tess.map(|t| t.hs.as_ref()), "hs", 6, false),
-            (&mut self.ds, tess.map(|t| t.ds.as_ref()), "ds", 8, false),
+            Some(&pso.vs),
+            pso.ps.as_deref(),
+            gs,
+            tess.map(|t| t.hs.as_ref()),
+            tess.map(|t| t.ds.as_ref()),
         ]
     }
 }
@@ -375,6 +393,22 @@ pub struct CachedGfxPso {
 pub struct CachedComputePso {
     pub pso: Arc<ComputePipeline>,
     pub usage: StageUsage,
+}
+
+/// Cache-only players may inherit the compiler policy from the namespace.
+/// Preserve the legacy MSC path's deferred errors when its tools are absent.
+pub(super) fn require_pipeline() -> Result<bool, dxil_metal::Error> {
+    use dxil_metal::{BackendKind, CompilerPolicy, ShaderPipeline};
+    match ShaderPipeline::global() {
+        Ok(p) => Ok(p.policy() != CompilerPolicy::Msc),
+        Err(_)
+            if matches!(CompilerPolicy::from_env(), Ok(CompilerPolicy::Msc))
+                && BackendKind::from_env() != Some(BackendKind::CacheOnly) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 // ---------------------------------------------------------------------------

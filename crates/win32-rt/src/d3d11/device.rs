@@ -175,9 +175,9 @@ impl DeviceCore {
         creation_flags: u32,
     ) -> Result<Arc<Self>, HRESULT> {
         let dynamic_pool = Arc::new(Mutex::new(DynamicBufPool::default()));
-        let imm_exec = ImmediateExec::new(queue.clone(), dynamic_pool.clone())
+        let mut imm_exec = ImmediateExec::new(queue.clone(), dynamic_pool.clone())
             .map_err(|e| d11_failed!(E_OUTOFMEMORY, "D3D11 immediate exec init: {e}"))?;
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|device| Self {
             mtl,
             queue,
             feature_level,
@@ -188,7 +188,10 @@ impl DeviceCore {
             compute_rs: build_compute_root_signature(),
             gfx_psos: Mutex::new(HashMap::new()),
             timestamp_pool: Mutex::new(TimestampPool::default()),
-            imm_exec: Mutex::new(imm_exec),
+            imm_exec: {
+                imm_exec.device = device.clone();
+                Mutex::new(imm_exec)
+            },
             dynamic_pool,
             next_state_id: AtomicU32::new(1),
             blend_ids: Mutex::new(HashMap::new()),
@@ -245,6 +248,10 @@ impl DeviceCore {
     #[inline]
     pub fn desc_resource_version(&self) -> u64 {
         self.desc_resource_version.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_removed(&self) -> bool {
+        *self.removed_reason.lock().unwrap() != S_OK
     }
 
     /// Submit all recorded immediate commands to the Metal 4 queue.
@@ -754,7 +761,7 @@ unsafe extern "win64" fn create_input_layout(
     if !out.is_null() {
         std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    if (num_elements > 0 && descs.is_null()) || bytecode.is_null() || bytecode_len == 0 {
+    if num_elements > 32 || (num_elements > 0 && descs.is_null()) || bytecode.is_null() || bytecode_len == 0 {
         return d11_failed!(E_INVALIDARG, "CreateInputLayout: invalid args (n={num_elements}, bc={bytecode_len})");
     }
     let mut elements = Vec::with_capacity(num_elements as usize);
@@ -766,6 +773,9 @@ unsafe extern "win64" fn create_input_layout(
         } else {
             String::from_utf8_lossy(crate::strings::cstr_slice(e.SemanticName)).into_owned()
         };
+        if sem.is_empty() || e.InputSlot as usize >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT {
+            return d11_failed!(E_INVALIDARG, "CreateInputLayout: invalid semantic or slot for element {i}");
+        }
         kh.bytes(sem.as_bytes())
             .u32(e.SemanticIndex)
             .u32(e.Format)
@@ -808,13 +818,31 @@ unsafe extern "win64" fn create_input_layout(
 fn validate_input_signature(bytes: &[u8], elements: &[InputElement]) -> Result<(), String> {
     let c = Container::parse(bytes).map_err(|e| e.to_string())?;
     let signature = read_signature(&c, SignatureKind::Input).map_err(|e| e.to_string())?;
+    // D3D11 vertex inputs have 32 four-component registers. Preserve raw
+    // signature bytes for D3DReflect, but validate their IA interpretation.
+    let mut occupied = [0u8; 32];
     for input in signature {
-        // VertexID and InstanceID are supplied by the system.
-        if input.read_write_mask & input.mask & 0xf == 0 || matches!(input.system_value_type, 6 | 8) {
+        let mask = input.mask & 0xf;
+        if input.read_write_mask & mask == 0 {
             continue;
         }
-        if !elements.iter().any(|e| input.matches(&e.semantic_name, e.semantic_index)) {
-            return Err(format!("missing input {}{}", input.semantic_name, input.semantic_index));
+        let Some(used) = occupied.get_mut(input.register as usize) else {
+            return Err(format!("invalid vertex input register {}", input.register));
+        };
+        if input.stream != 0 || !matches!(input.component_type, 1..=3) || *used & mask != 0 {
+            return Err(format!("invalid or overlapping vertex input {}{}", input.semantic_name, input.semantic_index));
+        }
+        *used |= mask;
+        // VertexID and InstanceID are scalar integers supplied by the system.
+        if matches!(input.system_value_type, 6 | 8) {
+            if input.component_type == 3 || mask.count_ones() != 1 {
+                return Err(format!("invalid vertex system input {}", input.semantic_name));
+            }
+            continue;
+        }
+        let mut matches = elements.iter().filter(|e| input.matches(&e.semantic_name, e.semantic_index));
+        if matches.next().is_none() || matches.next().is_some() {
+            return Err(format!("missing or duplicate input {}{}", input.semantic_name, input.semantic_index));
         }
     }
     Ok(())
@@ -844,6 +872,20 @@ unsafe fn read_shader(
             || u32::from_le_bytes(tokens[4..8].try_into().unwrap()) as usize != tokens.len() / 4
         {
             return Err(d11_failed!(E_INVALIDARG, "{method}: invalid token stream length"));
+        }
+    }
+    // A known range outside the canonical tables cannot become valid at
+    // graphics link time. Class-linked code is checked after specialization.
+    // Only consult the pipeline on an actual range error, preserving legacy
+    // validation-only calls that do not need a compiler.
+    if c.part(*b"IFCE").is_none() {
+        if let Some(resources) = c.declared_resources() {
+            let uavs = matches!(program.kind, ProgramKind::Pixel | ProgramKind::Compute);
+            if let Err(e) = StageUsage::declared_slots(&resources, uavs) {
+                if require_pipeline().unwrap_or(true) {
+                    return Err(d11_failed!(E_INVALIDARG, "{method}: {e}"));
+                }
+            }
         }
     }
     Ok((bytes.to_vec(), program.kind))
@@ -991,15 +1033,10 @@ unsafe extern "win64" fn create_compute_shader(
         Ok(i) => i,
         Err(hr) => return hr,
     };
-    // Cache-only packages can inherit their policy from the sealed namespace.
-    // Use the installed pipeline even for validation. Only the original MSC
-    // path defers compiler errors until dispatch. Linked code needs instances.
-    use dxil_metal::{BackendKind, CompilerPolicy, ShaderPipeline};
+    // Validate through the installed pipeline. Linked code needs instances.
     let linked = ifce.as_ref().is_some_and(|i| i.interface_slot_count > 0);
-    let require_pipeline = !linked && match ShaderPipeline::global() {
-        Ok(p) => p.policy() != CompilerPolicy::Msc,
-        Err(_) if matches!(CompilerPolicy::from_env(), Ok(CompilerPolicy::Msc))
-            && BackendKind::from_env() != Some(BackendKind::CacheOnly) => false,
+    let require_pipeline = !linked && match require_pipeline() {
+        Ok(required) => required,
         Err(e) => return d11_failed!(E_FAIL, "CreateComputeShader: {e}"),
     };
     if out.is_null() && !require_pipeline { return S_FALSE; }
@@ -2334,6 +2371,9 @@ unsafe extern "win64" fn dxgi_dev_enqueue_set_event(this: PGD, event: HANDLE) ->
     };
     let core = &Obj::get(this).core;
     let val = core.flush_immediate();
+    if core.is_removed() {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
     core.queue.timeline.on_completion(val, Box::new(move || ev.set()));
     S_OK
 }
