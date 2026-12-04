@@ -1,0 +1,404 @@
+//! Serial Metal 4 execution. No disk cache or game installation. Only the
+//! explicitly selected differential test opens either reference converter.
+#[path = "capture.rs"]
+mod capture;
+
+use super::*;
+use dxil_metal::runtime::{self, BufferView, DescriptorTableEntry as Entry};
+use objc2::{rc::Retained, runtime::ProtocolObject as Obj};
+use objc2_foundation::{NSString, NSURL};
+use objc2_metal::*;
+use std::{ffi::c_void, ptr::NonNull};
+
+type Buffer = Retained<Obj<dyn MTLBuffer>>;
+type Texture = Retained<Obj<dyn MTLTexture>>;
+type Allocation = Obj<dyn MTLAllocation>;
+type Function = Retained<MTL4FunctionDescriptor>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scene {
+    Guest,
+    GuestSample,
+    Textured,
+    Coarse,
+    Ids,
+}
+
+struct Gpu {
+    dev: Retained<Obj<dyn MTLDevice>>,
+    compiler: Retained<Obj<dyn MTL4Compiler>>,
+}
+
+fn id(v: MTLResourceID) -> u64 {
+    // Metal defines MTLResourceID as an opaque 64-bit payload.
+    unsafe { std::mem::transmute::<MTLResourceID, u64>(v) }
+}
+fn size(w: usize, h: usize) -> MTLSize {
+    MTLSize { width: w, height: h, depth: 1 }
+}
+fn region(w: usize, h: usize) -> MTLRegion {
+    MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: size(w, h) }
+}
+fn rgba(v: &[[f32; 4]]) -> Vec<u8> {
+    v.iter().flatten().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+impl Gpu {
+    fn new() -> Option<Self> {
+        let Some(dev) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("SKIP native DXBC execution (no Metal device)");
+            return None;
+        };
+        eprintln!("native DXBC Metal 4 on {}", dev.name());
+        let compiler = dev.newCompilerWithDescriptor_error(&MTL4CompilerDescriptor::new()).unwrap();
+        Some(Self { dev, compiler })
+    }
+
+    fn native(&self, t: &native_dxbc::Translation) -> Function {
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
+        opts.setMathMode(MTLMathMode::Safe);
+        opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        let desc = MTL4LibraryDescriptor::new();
+        desc.setSource(Some(&NSString::from_str(&t.msl)));
+        desc.setOptions(Some(&opts));
+        let lib = self.compiler.newLibraryWithDescriptor_error(&desc).expect("native MSL");
+        let name = NSString::from_str(&t.reflection.function_name);
+        lib.newFunctionWithName(&name).expect("reflected Metal entry");
+        let f = MTL4LibraryFunctionDescriptor::new();
+        f.setLibrary(Some(&lib));
+        f.setName(Some(&name));
+        Retained::into_super(f)
+    }
+
+    fn reference(&self, bytes: &[u8], rs: &RootSignature) -> Function {
+        let sh = compile_uncached(&CompileRequest::new(bytes, Some(rs), &CompileOptions::default()))
+            .expect("DXILConv + MSC reference");
+        let file = std::env::temp_dir().join(format!("port-dxbc-ref-{}-{:032x}.metallib", std::process::id(), sh.key));
+        std::fs::write(&file, &sh.metallib).unwrap();
+        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
+        let lib = self.dev.newLibraryWithURL_error(&url).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let f = MTL4LibraryFunctionDescriptor::new();
+        f.setLibrary(Some(&lib));
+        f.setName(Some(&NSString::from_str(&sh.function_name)));
+        if !sh.reflection.needs_function_constants && sh.reflection.function_constants.is_empty() {
+            return Retained::into_super(f);
+        }
+        let values = MTLFunctionConstantValues::new();
+        let all = u64::MAX;
+        let zero = [0u64; 8];
+        for fc in &sh.reflection.function_constants {
+            let (ptr, ty) =
+                if matches!(fc.name.as_str(), air_tbuf::TBUF_READ_MASK_FC_NAME | air_tbuf::TBUF_WRITE_MASK_FC_NAME) {
+                    (NonNull::from(&all).cast(), MTLDataType::ULong)
+                } else {
+                    (NonNull::from(&zero).cast(), MTLDataType(fc.ty as usize))
+                };
+            unsafe {
+                values.setConstantValue_type_withName(ptr, ty, &NSString::from_str(&fc.name));
+            }
+        }
+        let spec = MTL4SpecializedFunctionDescriptor::new();
+        spec.setFunctionDescriptor(Some(&f));
+        spec.setConstantValues(Some(&values));
+        Retained::into_super(spec)
+    }
+
+    fn buffer(&self, data: &[u8]) -> Buffer {
+        let b = self.dev.newBufferWithLength_options(data.len(), MTLResourceOptions::StorageModeShared).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), b.contents().as_ptr().cast(), data.len());
+        }
+        b
+    }
+    fn table(&self, entries: &[Entry]) -> Buffer {
+        self.buffer(&entries.iter().flat_map(Entry::to_bytes).collect::<Vec<_>>())
+    }
+    fn texture(&self, w: usize, h: usize, usage: MTLTextureUsage) -> Texture {
+        let d = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::RGBA32Float,
+                w,
+                h,
+                false,
+            )
+        };
+        d.setUsage(usage);
+        d.setStorageMode(MTLStorageMode::Shared);
+        self.dev.newTextureWithDescriptor(&d).unwrap()
+    }
+
+    fn submit(
+        &self,
+        root: &Buffer,
+        resident: &[&Allocation],
+        encode: impl FnOnce(&Obj<dyn MTL4CommandBuffer>, &Obj<dyn MTL4ArgumentTable>),
+    ) {
+        let res = self.dev.newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new()).unwrap();
+        res.addAllocation(Obj::from_ref(&**root));
+        for a in resident {
+            res.addAllocation(a);
+        }
+        res.commit();
+        let queue = self.dev.newMTL4CommandQueue().unwrap();
+        let alloc = self.dev.newCommandAllocator().unwrap();
+        let cb = self.dev.newCommandBuffer().unwrap();
+        cb.beginCommandBufferWithAllocator(&alloc);
+        cb.useResidencySet(&res);
+        let d = MTL4ArgumentTableDescriptor::new();
+        d.setMaxBufferBindCount(7);
+        d.setInitializeBindings(true);
+        d.setSupportAttributeStrides(true);
+        let args = self.dev.newArgumentTableWithDescriptor_error(&d).unwrap();
+        unsafe {
+            args.setAddress_atIndex(root.gpuAddress(), runtime::ARGUMENT_BUFFER_BIND_POINT as usize);
+        }
+        encode(&cb, &args);
+        cb.endCommandBuffer();
+        let done = self.dev.newSharedEvent().unwrap();
+        let mut command = NonNull::from(&*cb);
+        unsafe {
+            queue.commit_count(NonNull::from(&mut command), 1);
+        }
+        queue.signalEvent_value(Obj::from_ref(&*done), 1);
+        assert!(done.waitUntilSignaledValue_timeoutMS(1, 30000), "Metal 4 timeout");
+    }
+
+    fn compute_pso(&self, f: &Function) -> Retained<Obj<dyn MTLComputePipelineState>> {
+        let d = MTL4ComputePipelineDescriptor::new();
+        d.setComputeFunctionDescriptor(Some(f));
+        self.compiler.newComputePipelineStateWithDescriptor_compilerTaskOptions_error(&d, None).unwrap()
+    }
+    fn dispatch(&self, f: &Function, threads: MTLSize, root: &Buffer, resident: &[&Allocation]) {
+        let pso = self.compute_pso(f);
+        self.submit(root, resident, |cb, args| {
+            let enc = cb.computeCommandEncoder().unwrap();
+            enc.setComputePipelineState(&pso);
+            enc.setArgumentTable(Some(args));
+            enc.dispatchThreadgroups_threadsPerThreadgroup(size(1, 1), threads);
+            enc.endEncoding();
+        });
+    }
+
+    fn guest_compute(&self, reference: bool, software: bool, first: usize) -> Vec<u8> {
+        let rs = compute_root();
+        let bytes = guest_cs();
+        let t = run(&bytes, Some(&rs)).unwrap();
+        let f = if reference { self.reference(&bytes, &rs) } else { self.native(&t) };
+        let color = [0.25, 0.5, 0.75, 1.0];
+        let constants = self.buffer(&rgba(&[color]));
+        // Include a leading guard element so dropping the descriptor's
+        // element offset would corrupt the sentinel. Dispatch 64 lanes.
+        let width = 64 + first;
+        let output = self.buffer(&vec![0xcd; (width + 1) * 16]);
+        let d = MTLTextureDescriptor::new();
+        d.setTextureType(MTLTextureType::TypeTextureBuffer);
+        d.setPixelFormat(MTLPixelFormat::RGBA32Float);
+        unsafe {
+            d.setWidth(width);
+        }
+        d.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        d.setStorageMode(MTLStorageMode::Shared);
+        let view = output.newTextureWithDescriptor_offset_bytesPerRow(&d, 0, width * 16).unwrap();
+        let mut entries = [Entry::NULL; 150];
+        entries[0] = Entry::buffer(constants.gpuAddress(), 16);
+        entries[142] = if software {
+            Entry::buffer(
+                output.gpuAddress() + 16 * first as u64,
+                runtime::buffer_metadata_sw(
+                    64 * 16,
+                    runtime::SwTypedFormat::R32G32B32A32Float,
+                    runtime::DEFAULT_SWIZZLE,
+                ),
+            )
+        } else {
+            Entry::buffer_view(&BufferView {
+                gpu_va: output.gpuAddress(),
+                size: (width * 16) as u64,
+                texture_buffer_view_id: id(view.gpuResourceID()),
+                texture_view_offset_in_elements: first as u32,
+                typed_buffer: true,
+            })
+        };
+        let table = self.table(&entries);
+        let mut root = rs.layout().new_argument_buffer();
+        root.set_descriptor_table(rs.layout(), 0, table.gpuAddress());
+        let root = self.buffer(&root.bytes);
+        self.dispatch(
+            &f,
+            size(64, 1),
+            &root,
+            &[Obj::from_ref(&*table), Obj::from_ref(&*constants), Obj::from_ref(&*output), Obj::from_ref(&*view)],
+        );
+        let got =
+            unsafe { std::slice::from_raw_parts(output.contents().as_ptr().cast::<u8>(), (width + 1) * 16) }.to_vec();
+        let data = rgba(&[color]);
+        let guard = [0xcd; 16];
+        let written =
+            got.chunks_exact(16).enumerate().filter_map(|(i, x)| (x == data).then_some(i)).collect::<Vec<_>>();
+        for (i, x) in got.chunks_exact(16).enumerate() {
+            assert_eq!(
+                x,
+                if (first..width).contains(&i) { data.as_slice() } else { &guard },
+                "element {i}, reference={reference} software={software} first={first}, color written to {written:?}"
+            );
+        }
+        got
+    }
+
+    fn render(&self, reference: bool, scene: Scene) -> Vec<[f32; 4]> {
+        let rs = graphics_root();
+        let (v, p) = match scene {
+            Scene::Guest => (guest_vs(), guest_ps()),
+            Scene::GuestSample => (guest_vs(), guest_sample_ps()),
+            Scene::Textured => textured(),
+            Scene::Ids => system_ids(),
+            Scene::Coarse => coarse(),
+        };
+        let vs = run(&v, Some(&rs)).unwrap();
+        let ps = run(&p, Some(&rs)).unwrap();
+        validate_pair(&vs, &ps).unwrap();
+        let vertex = if reference { self.reference(&v, &rs) } else { self.native(&vs) };
+        let fragment = if reference { self.reference(&p, &rs) } else { self.native(&ps) };
+        let d = MTL4RenderPipelineDescriptor::new();
+        d.setVertexFunctionDescriptor(Some(&vertex));
+        d.setFragmentFunctionDescriptor(Some(&fragment));
+        let attachment = unsafe { d.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setPixelFormat(MTLPixelFormat::RGBA32Float);
+        let vd = MTLVertexDescriptor::new();
+        let StageInfo::Vertex { inputs, .. } = &vs.reflection.info else { panic!() };
+        for attr in inputs {
+            let pos = attr.name == "POSITION0";
+            let a = unsafe { vd.attributes().objectAtIndexedSubscript(11 + attr.attribute_index as usize) };
+            a.setFormat(if pos { MTLVertexFormat::Float4 } else { MTLVertexFormat::Float2 });
+            unsafe {
+                a.setOffset(if pos { 0 } else { 16 });
+                a.setBufferIndex(6);
+            }
+        }
+        let layout = unsafe { vd.layouts().objectAtIndexedSubscript(6) };
+        unsafe {
+            layout.setStride(usize::MAX);
+        }
+        d.setVertexDescriptor(Some(&vd));
+        let pso = self.compiler.newRenderPipelineStateWithDescriptor_compilerTaskOptions_error(&d, None).unwrap();
+        let vertices: [f32; 18] = [-1., 1., 0., 1., 0., 0., 3., 1., 0., 1., 2., 0., -1., -3., 0., 1., 0., 2.];
+        let (base_vertex, base_instance) = if scene == Scene::Ids { (4, 7) } else { (0, 0) };
+        let mut data = vec![0u8; base_vertex * 24];
+        data.extend(vertices.into_iter().flat_map(f32::to_le_bytes));
+        let vb = self.buffer(&data);
+        let target = self.texture(8, 8, MTLTextureUsage::RenderTarget);
+        let tex = self.texture(2, 2, MTLTextureUsage::ShaderRead);
+        let texels = [[1.0, 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.], [1., 1., 1., 1.]];
+        let data = rgba(&texels);
+        unsafe {
+            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region(2, 2),
+                0,
+                NonNull::new(data.as_ptr() as *mut c_void).unwrap(),
+                32,
+            );
+        }
+        let sd = MTLSamplerDescriptor::new();
+        sd.setSupportArgumentBuffers(true);
+        let sampler = self.dev.newSamplerStateWithDescriptor(&sd).unwrap();
+        let samplers = self.table(&[Entry::sampler(id(sampler.gpuResourceID()), 0.0)]);
+        let color = [0.25, 0.75, 0.5, 1.0];
+        let constants = self.buffer(&rgba(&[color]));
+        let mut entries = [Entry::NULL; 150];
+        entries[0] = Entry::buffer(constants.gpuAddress(), 16);
+        entries[14] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
+        let resources = self.table(&entries);
+        let mut root = rs.layout().new_argument_buffer();
+        root.set_descriptor_table(rs.layout(), 2, resources.gpuAddress());
+        root.set_descriptor_table(rs.layout(), 3, samplers.gpuAddress());
+        let root = self.buffer(&root.bytes);
+        let pass = MTL4RenderPassDescriptor::new();
+        let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        ca.setTexture(Some(&target));
+        ca.setLoadAction(MTLLoadAction::Clear);
+        ca.setStoreAction(MTLStoreAction::Store);
+        self.submit(
+            &root,
+            &[
+                Obj::from_ref(&*target),
+                Obj::from_ref(&*vb),
+                Obj::from_ref(&*tex),
+                Obj::from_ref(&*samplers),
+                Obj::from_ref(&*constants),
+                Obj::from_ref(&*resources),
+            ],
+            |cb, args| {
+                unsafe {
+                    args.setAddress_attributeStride_atIndex(vb.gpuAddress(), 24, 6);
+                }
+                let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+                enc.setRenderPipelineState(&pso);
+                enc.setArgumentTable_atStages(args, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+                enc.setViewport(MTLViewport { originX: 0., originY: 0., width: 8., height: 8., znear: 0., zfar: 1. });
+                unsafe {
+                    enc.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                        MTLPrimitiveType::Triangle,
+                        base_vertex,
+                        3,
+                        1,
+                        base_instance,
+                    );
+                }
+                enc.endEncoding();
+            },
+        );
+        let mut got = vec![[0.0f32; 4]; 64];
+        unsafe {
+            target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(got.as_mut_ptr().cast()).unwrap(),
+                128,
+                region(8, 8),
+                0,
+            );
+        }
+        for (i, pixel) in got.iter().enumerate() {
+            let texel = texels[(i / 32) * 2 + (i % 8) / 4];
+            let want = match scene {
+                Scene::Guest => color,
+                Scene::GuestSample => texels[2],
+                Scene::Textured => std::array::from_fn(|j| texel[j] * color[j]),
+                Scene::Ids => [0., 0., 1., 1.],
+                Scene::Coarse => [1., 0., 0., 1.],
+            };
+            assert_eq!(pixel, &want, "pixel {i}, reference={reference} scene={scene:?}");
+        }
+        got
+    }
+}
+
+#[test]
+fn native_guest_and_textured_readback() {
+    let Some(g) = Gpu::new() else { return };
+    for software in [false, true] {
+        for first in [0, 1] {
+            g.guest_compute(false, software, first);
+        }
+    }
+    for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured, Scene::Ids] {
+        g.render(false, scene);
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4, DXILConv and Metal Shader Converter"]
+fn differential_guest_and_textured_readback() {
+    let g = Gpu::new().expect("Metal device");
+    for software in [false, true] {
+        assert_eq!(g.guest_compute(false, software, 0), g.guest_compute(true, software, 0));
+    }
+    for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured] {
+        assert_eq!(g.render(false, scene), g.render(true, scene));
+    }
+    if std::env::var_os("PORT_DXBC_COMPARE_SHIFTED").is_some() {
+        for software in [true, false] {
+            assert_eq!(g.guest_compute(false, software, 1), g.guest_compute(true, software, 1));
+        }
+    }
+}
