@@ -11,7 +11,7 @@ use crate::{
     rt::accel,
 };
 use dxil_metal::{
-    native_dxil::ResourceKind as Kind,
+    native_dxil::{Binding, ResourceKind as Kind},
     runtime::DescriptorTableEntry as Slot,
     DescriptorRangeType as Class,
 };
@@ -42,16 +42,25 @@ impl Check {
     fn admit(&self, live: &Registry, keep: &mut Pins, aliases: &mut Aliases) -> Result<(), String> {
         match self.source {
             Source::Root(va) => self.root(va, live, keep, aliases),
-            Source::Static(slot) => self.descriptor(slot, live, keep, aliases),
+            Source::Static(slot) => self.descriptor(slot, self.access.binding, live, keep, aliases),
             Source::Table { heap, table } => {
-                for (index, slot) in live.slots(heap, table, &self.access, keep)? {
+                for (index, slot) in
+                    live.slots(heap, table, &self.access, self.required_slots, keep)?
+                {
                     let result = if self.access.counter {
                         let address = table
                             .checked_add(u64::from(index) * size_of::<Slot>() as u64)
                             .ok_or("counter slot address overflow")?;
                         self.counter(address, slot, live, keep, aliases)
                     } else {
-                        self.descriptor(slot, live, keep, aliases)
+                        // Two overlapping DXIL selections can reach one field.
+                        // Compare the actual argument, including its element.
+                        let binding = match self.access.binding {
+                            Binding::Table { offset, .. } => Binding::Table { offset, index },
+                            Binding::Heap { .. } => Binding::Heap { index },
+                            _ => return Err("invalid table binding".into()),
+                        };
+                        self.descriptor(slot, binding, live, keep, aliases)
                     };
                     result.map_err(|e| {
                         format!("heap {heap:#x} table {table:#x} slot {index}: {e}")
@@ -72,7 +81,7 @@ impl Check {
     ) -> Result<(), String> {
         let word = live.counter(&self.access, slot, keep)?;
         let bytes = u64::from(slot.metadata as u32);
-        let mode = self.buffer_mode(self.words(Some(&slot)), 0)?;
+        let mode = self.buffer_mode(self.words(Some(&slot)), 0, self.access.binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         aliases.buffer(word, word + 4, Mode::Counter(address));
         Ok(())
@@ -84,12 +93,18 @@ impl Check {
             .is_some_and(|stage| self.access.uses_atomic_buffer_words(stage, slot))
     }
 
-    fn buffer_mode(&self, words: bool, texture: u64) -> Result<Mode, String> {
+    fn buffer_mode(&self, words: bool, texture: u64, binding: Binding) -> Result<Mode, String> {
         if self.access.globally_coherent {
             if !words || texture != 0 {
                 return Err("unproved device-coherent buffer word access".into());
             }
             return Ok(Mode::CoherentWords);
+        }
+        if self.access.raster_ordered {
+            if words || texture != 0 {
+                return Err("ordered buffers require plain device word accesses".into());
+            }
+            return Ok(Mode::Ordered(binding));
         }
         if self.access.atomic && !words {
             return Err("unproved device word access for buffer atomic".into());
@@ -130,13 +145,18 @@ impl Check {
         } else {
             allocation_end
         };
-        aliases.buffer(va, end, self.buffer_mode(self.words(None), 0)?);
+        aliases.buffer(
+            va,
+            end,
+            self.buffer_mode(self.words(None), 0, self.access.binding)?,
+        );
         Ok(())
     }
 
     fn descriptor(
         &self,
         slot: Slot,
+        binding: Binding,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
@@ -207,7 +227,8 @@ impl Check {
                     depth,
                     plane_source,
                     ordinary_depth,
-                    whole_packed_uav,
+                    readable,
+                    whole_2d,
                     mips,
                     slices,
                     atomic,
@@ -278,6 +299,8 @@ impl Check {
                         return Err("unproved device-coherent texture access".into());
                     }
                     Mode::CoherentTexture(slot.texture_view_id)
+                } else if a.raster_ordered {
+                    Mode::Ordered(binding)
                 } else if a.atomic {
                     Mode::AtomicTexture(slot.texture_view_id)
                 } else if a.class == Class::Uav {
@@ -287,18 +310,21 @@ impl Check {
                 };
                 aliases.texture(owner, *mips, *slices, mode);
 
+                if a.raster_ordered && !readable {
+                    return Err("raster-ordered read_write texture lacks ShaderRead usage".into());
+                }
                 return format(
                     self,
                     kind.texture_component().unwrap(),
                     *dxgi,
                     self.needs_read_write,
-                    *whole_packed_uav,
+                    *whole_2d,
                 );
             }
             _ => return Err(format!("incompatible live view {view:?}")),
         };
         live.buffer_end(slot.gpu_va, bytes, Some(a.class), keep)?;
-        let mode = self.buffer_mode(words, slot.texture_view_id)?;
+        let mode = self.buffer_mode(words, slot.texture_view_id, binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         Ok(())
     }
@@ -331,7 +357,7 @@ fn format(
     component: u32,
     dxgi: u32,
     rw: bool,
-    whole_packed_uav: bool,
+    whole_2d: bool,
 ) -> Result<(), String> {
     let a = &check.access;
     let info = format::info(dxgi);
@@ -356,8 +382,10 @@ fn format(
         let tier = *TIER.get_or_init(|| {
             crate::metal::device().map_or(Tier::TierNone, |d| d.dev.readWriteTextureSupport())
         });
-        if dxgi == 26 && matches!(a.kind, Kind::Texture2d { .. }) {
-            super::packed::admit(check, whole_packed_uav, tier)?;
+        if a.raster_ordered {
+            can_load |= super::ordered::admit(check, dxgi, whole_2d, tier)?;
+        } else if dxgi == 26 && matches!(a.kind, Kind::Texture2d { .. }) {
+            super::packed::admit(check, whole_2d, tier)?;
             can_load = true;
         }
         if !can_load

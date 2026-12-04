@@ -26,6 +26,8 @@ pub(super) fn portable_blend(
 /// Validate the optional original fragment stage and portable output state without
 /// a device or compiler. The group linker must separately check the preceding
 /// stage's varyings, group producer, device capabilities and encoder-only state.
+/// Mesh and emulated groups use this entry point. Ordered views also need a
+/// primitive order check, available only in `preflight_native_graphics`.
 pub fn preflight_native_fragment(
     ps: Option<&[u8]>,
     blend_desc: &BlendDesc,
@@ -45,12 +47,16 @@ pub fn preflight_native_fragment(
     let fragment =
         NativeFragment::new(stage.as_ref(), blend_desc, &blend, rtvs, dsv, samples, &mut limits)
             .map_err(NativeGraphicsError::Invalid)?;
+    fragment.require_unordered(&mut limits);
     limits.finish(fragment)
 }
 
 /// Checked expectations derived from the original PS signature, including stage absence.
 #[derive(Debug)]
-pub struct NativeFragment(Option<(ShaderProducer, FragmentOutputs)>);
+pub struct NativeFragment {
+    stage: Option<(ShaderProducer, FragmentOutputs)>,
+    pub(super) raster_ordered: bool,
+}
 
 impl NativeFragment {
     pub(super) fn new(
@@ -62,20 +68,44 @@ impl NativeFragment {
         samples: u32,
         limits: &mut Limits,
     ) -> Result<Self, String> {
-        Ok(Self(match stage {
+        let raster_ordered = stage.is_some_and(|s| s.raster_ordered);
+        let stage = match stage {
             Some(stage) => Some((
                 stage.producer,
                 fragment_outputs(blend_desc, blend, rtvs, dsv, samples, stage, limits)?,
             )),
             None => None,
-        }))
+        };
+        if raster_ordered && samples != 1 {
+            limits.decline("raster order requires single-sample pixel coverage");
+        }
+        if raster_ordered
+            && stage.as_ref().is_some_and(|(_, o)| {
+                !matches!(o.depth, FragmentDepth::None | FragmentDepth::Any) || o.coverage
+            })
+        {
+            limits.decline("raster order with conservative depth or explicit coverage export");
+        }
+        Ok(Self {
+            stage,
+            raster_ordered,
+        })
+    }
+
+    pub(super) fn require_unordered(&self, limits: &mut Limits) {
+        if self.raster_ordered {
+            limits.decline("raster order needs an ordinary vertex/fragment primitive order proof");
+        }
     }
 
     /// Validate reflected outputs and producer even on a cache hit, before Metal linking.
     pub fn validate(&self, ps: Option<&CompiledShader>) -> Result<(), String> {
-        match (&self.0, ps) {
+        match (&self.stage, ps) {
             (Some((producer, targets)), Some(shader)) => {
                 check_stage(shader, ShaderStage::Fragment, *producer)?;
+                if super::ordered_bindings(shader) != self.raster_ordered {
+                    return Err("fragment raster order differs from the original DXIL".into());
+                }
                 let StageInfo::LinkedFragment { outputs, .. } = shader.reflection.info else {
                     return Err("native pixel shader lacks exact linked fragment reflection".into());
                 };
@@ -315,7 +345,7 @@ mod tests {
     fn require_only_lanes_observed_by_storage_or_blending() {
         let check = |d: &BlendDesc| preflight_native_fragment(Some(EXPORTS), d, &[10], 40, 1, !0);
         let mut d = additive();
-        let (_, outputs) = check(&d).unwrap().0.unwrap();
+        let (_, outputs) = check(&d).unwrap().stage.unwrap();
         assert_eq!(
             outputs.colors[0],
             Some(FragmentTarget { component: FragmentComponent::Float, mask: 7, width: 4 })
@@ -333,7 +363,7 @@ mod tests {
                 }
                 assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
                 d.RenderTarget[0].RenderTargetWriteMask = 0;
-                assert_eq!(check(&d).unwrap().0.unwrap().1.colors, [None; 8]);
+                assert_eq!(check(&d).unwrap().stage.unwrap().1.colors, [None; 8]);
                 d.RenderTarget[0].RenderTargetWriteMask = 7;
                 for op in [4, 5] {
                     // MIN/MAX ignore both factors.
@@ -361,7 +391,7 @@ mod tests {
             };
             let mut d = additive();
             d.RenderTarget[0].RenderTargetWriteMask = 15;
-            let (_, outputs) = check(&d).unwrap().0.unwrap();
+            let (_, outputs) = check(&d).unwrap().stage.unwrap();
             let export = outputs.colors[0];
             assert_eq!(
                 export,
@@ -383,7 +413,7 @@ mod tests {
             preflight_native_fragment(Some(EXPORTS), d, formats, 40, 1, !0)
         };
         let mut d = additive();
-        let (_, outputs) = check(&d, &[0, 41, 0, 42]).unwrap().0.unwrap();
+        let (_, outputs) = check(&d, &[0, 41, 0, 42]).unwrap().stage.unwrap();
         assert_eq!(outputs.colors[0], None);
         assert_eq!(
             outputs.colors[1],

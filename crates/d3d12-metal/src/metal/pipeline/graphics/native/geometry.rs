@@ -145,6 +145,7 @@ pub fn preflight_native_geometry(
         &mut limits,
     )
     .map_err(Invalid)?;
+    fragment.require_unordered(&mut limits);
     let fetch = Box::new(VertexFetch::new(d.vs, &d.input_layout).map_err(|e| {
         if e.is_unsupported() {
             Unsupported(e.to_string())

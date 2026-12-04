@@ -2,12 +2,18 @@
 //! cannot tell when different registers end up naming the same storage.
 
 use super::record::Check;
-use dxil_metal::{native_dxil::ResourceKind, DescriptorRangeType as Class, ShaderStage};
+use dxil_metal::{
+    native_dxil::{Binding, ResourceKind},
+    DescriptorRangeType as Class, ShaderStage,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
     Read,
     Uav,
+    // Even if two writable arguments name the same Metal view, only
+    // repeated accesses through the very same argument may overlap.
+    Ordered(Binding),
     AtomicRead,
     AtomicUav,
     CoherentWords,
@@ -42,11 +48,12 @@ impl Aliases {
                 return Self::default();
             }
         }
-        let (mut check_buffers, mut buffer_write, mut textures) = (false, false, false);
+        let (mut check_buffers, mut buffer_write, mut ordered_buffer, mut textures) =
+            (false, false, false, false);
         for c in group {
             let a = &c.access;
             if a.kind.texture_component().is_some() {
-                textures |= a.write || a.globally_coherent;
+                textures |= a.write || a.globally_coherent || a.raster_ordered;
             } else if a.class != Class::Sampler {
                 // Even ordinary raw and structured pointers must not alias
                 // an SRV or CBV with a write. Pure non-atomic raw/structured
@@ -57,10 +64,12 @@ impl Aliases {
                     || a.globally_coherent
                     || matches!(a.kind, ResourceKind::TypedBuffer { .. });
                 buffer_write |= a.write || a.counter || a.globally_coherent;
+                // Keep ordered members distinct even on a read-only path.
+                ordered_buffer |= a.raster_ordered;
             }
         }
         Self {
-            buffers: check_buffers && buffer_write,
+            buffers: ordered_buffer || check_buffers && buffer_write,
             textures,
             ..Self::default()
         }
@@ -150,6 +159,27 @@ mod tests {
         aliases.buffer(0, 64, Mode::AtomicUav);
         aliases.buffer(0, 48, Mode::AtomicUav);
         aliases.finish().unwrap();
+    }
+
+    #[test]
+    fn ordered_aliases_require_the_same_argument_and_array_element() {
+        let table = Mode::Ordered(Binding::Table { offset: 8, index: 3 });
+        let mut repeated = all();
+        repeated.buffer(0, 32, table);
+        repeated.buffer(0, 32, table);
+        repeated.finish().unwrap();
+        for other in [
+            Mode::Ordered(Binding::Table { offset: 8, index: 4 }),
+            Mode::Ordered(Binding::Heap { index: 3 }),
+            Mode::Ordered(Binding::Root { offset: 8 }),
+            Mode::Read,
+            Mode::Uav,
+        ] {
+            let mut conflict = all();
+            conflict.buffer(0, 32, table);
+            conflict.buffer(28, 64, other);
+            assert!(conflict.finish().is_err(), "{other:?}");
+        }
     }
 
     #[test]

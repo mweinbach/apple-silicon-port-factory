@@ -379,6 +379,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("zero_bias", a.zero_bias)
                 .bool("counter", a.counter)
                 .bool("globally_coherent", a.globally_coherent)
+                .bool("raster_ordered", a.raster_ordered)
                 .val("location", loc)
                 .build()
         })),
@@ -559,6 +560,7 @@ mod tests {
             zero_bias: false,
             counter: false,
             globally_coherent: false,
+            raster_ordered: false,
         };
         let last = native_dxil::ResourceAccess {
             binding: native_dxil::Binding::Table {
@@ -589,6 +591,7 @@ mod tests {
             assert_eq!(proof.get(key).unwrap().as_u64(), Some(value.into()));
         }
         assert_eq!(access.get("atomic").unwrap().as_bool(), Some(true));
+        assert_eq!(access.get("raster_ordered").unwrap().as_bool(), Some(false));
         let loc = access.get("location").unwrap();
         assert_eq!(loc.get("metal_buffer").unwrap().as_u64(), Some(0));
         assert_eq!(loc.get("descriptor_index").unwrap().as_u64(), Some(7));

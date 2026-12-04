@@ -227,31 +227,66 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
     })
 }
 
+pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
+    buffer_argument(s, r, plan.ordered.typed(r).then_some(&plan.ordered))
+}
+
+// Atomic paths only use ordinary arguments. Layout construction rejects
+// interlocked accesses to an ordered member or one of its typed siblings.
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
-    let (address, slot, qualifier) = if r.globally_coherent {
+    buffer_argument(s, r, None)
+}
+
+fn buffer_argument(
+    s: &mut String,
+    r: &ResourceAccess,
+    layout: Option<&super::raster_order::Layout>,
+) -> Result<()> {
+    if r.raster_ordered && layout.is_none() {
+        return Err(invalid(
+            "ordered buffer requires the typed fragment argument",
+        ));
+    }
+    let (address, buffer_type, qualifier) = if r.globally_coherent {
         ("PFCoherentAddress", "PFCoherentBuffer", "coherent(device) ")
     } else {
         ("PFAddress", "PFBuffer", "")
     };
     match r.binding {
         Binding::Constants { offset, words } => {
+            let ptr = if layout.is_some() {
+                format!("pf_ordered_root->b{offset}")
+            } else {
+                format!("root + {}", offset / 4)
+            };
             writeln!(
                 s,
-                "    constant uint* p = root + {};\n    ulong size = {}ul;",
-                offset / 4,
+                "    constant uint* p = {ptr};\n    ulong size = {}ul;",
                 u64::from(words) * 4
             )
             .unwrap();
         }
         Binding::Root { offset } => {
+            let ptr = if layout.is_some() {
+                format!("pf_ordered_root->b{offset}")
+            } else {
+                format!(
+                    "reinterpret_cast<constant {address}*>(root + {})->data",
+                    offset / 4
+                )
+            };
             let size = match r.kind {
                 Kind::ConstantBuffer { bytes } => format!("{bytes}ul"),
                 _ => "~0ul".into(), // D3D root SRV/UAV carries only a GPU address.
             };
-            writeln!(s,"    {qualifier}device uint* p = reinterpret_cast<constant {address}*>(root + {})->data;\n    ulong size = {size};",offset/4).unwrap();
+            writeln!(s, "    {qualifier}device uint* p = {ptr};\n    ulong size = {size};").unwrap();
         }
         _ => {
-            writeln!(s,"    constant {slot}& slot = {};\n    {qualifier}device uint* p = slot.data;\n    ulong size = uint(slot.meta);",table(r,slot)?).unwrap();
+            let (ty, slot) = match layout {
+                Some(layout) => ("auto", layout.slot(r)?),
+                None => (buffer_type, table(r, buffer_type)?),
+            };
+            writeln!(s, "    constant {ty}& slot = {slot};\n    {qualifier}device uint* p = slot.data;\n    ulong size = uint(slot.meta);").unwrap();
         }
     }
     Ok(())
@@ -408,7 +443,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         } => {
             let r = resource(0);
             writeln!(s, "  {{ // {} buffer", i.loc).unwrap();
-            buffer(s, r)?;
+            bound_buffer(s, plan, r)?;
             let prefix = if r.globally_coherent {
                 "pf_coherent"
             } else if super::memory::atomic::may_alias(&plan.access, r) {

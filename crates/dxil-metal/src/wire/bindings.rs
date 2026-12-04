@@ -20,6 +20,8 @@ const DXIL_V3: u8 = 4;
 const DXIL_V4: u8 = 5;
 // A root selector always accompanies the original conservative interval.
 const DXIL_V5: u8 = 6;
+// Same width as tag 6. Older readers must never lose the ordering contract.
+const DXIL_V6: u8 = 7;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -79,7 +81,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
-            let tag = if entries.iter().any(|e| e.root_index.is_some()) {
+            let tag = if entries.iter().any(|e| e.raster_ordered) {
+                DXIL_V6
+            } else if entries.iter().any(|e| e.root_index.is_some()) {
                 DXIL_V5
             } else if entries.iter().any(|e| e.counter || e.globally_coherent) {
                 DXIL_V4
@@ -131,9 +135,11 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.flags)
                     .u8(e.comparison as u8 | (e.zero_bias as u8) << 1);
                 if tag >= DXIL_V4 {
-                    w.u8(e.counter as u8 | (e.globally_coherent as u8) << 1);
+                    w.u8(e.counter as u8
+                        | (e.globally_coherent as u8) << 1
+                        | (e.raster_ordered as u8) << 2);
                 }
-                if tag == DXIL_V5 {
+                if tag >= DXIL_V5 {
                     if let Some(p) = e.root_index {
                         w.u32(p.offset).u8(p.shift).u32(p.mask).u32(p.add);
                     } else {
@@ -258,10 +264,10 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         return Err(bad("DXIL sampling requirements"));
     }
     let uav = if version >= DXIL_V4 { r.u8()? } else { 0 };
-    if uav & !3 != 0 {
+    if uav & !(if version >= DXIL_V6 { 7 } else { 3 }) != 0 {
         return Err(bad("DXIL UAV flags"));
     }
-    let root_index = if version == DXIL_V5 {
+    let root_index = if version >= DXIL_V5 {
         match (r.u32()?, r.u8()?, r.u32()?, r.u32()?) {
             (u32::MAX, 0, 0, 0) => None,
             (offset, shift, mask, add) => {
@@ -287,6 +293,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         root_index,
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
+        raster_ordered: uav & 4 != 0,
         comparison,
         zero_bias,
         class,
@@ -369,7 +376,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
-        (DXIL_V5, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V5 | DXIL_V6, ShaderProducer::NativeDxil) => 54,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
@@ -383,9 +390,18 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         if tag == DXIL_V4 && !entries.iter().any(|e| e.counter || e.globally_coherent) {
             return Err(bad("empty DXIL UAV requirements"));
         }
-        if tag == DXIL_V5 {
+        if tag == DXIL_V6 {
+            if !entries.iter().any(|e| e.raster_ordered) {
+                return Err(bad("empty DXIL raster order contract"));
+            }
+            il::validate_ordered_bindings(&entries)
+                .map_err(|_| bad("DXIL raster order contract"))?;
+        }
+        if tag >= DXIL_V5 {
             let mut proofs = entries.iter().filter_map(|e| e.root_index).peekable();
-            if proofs.peek().is_none() || !proofs.all(|p| p.has_source(&entries)) {
+            if (tag == DXIL_V5 && proofs.peek().is_none())
+                || !proofs.all(|p| p.has_source(&entries))
+            {
                 return Err(bad("missing DXIL inline root index source"));
             }
         }
@@ -401,6 +417,44 @@ mod tests {
 
     fn decode(data: &[u8]) -> Result<NativeBindings, Error> {
         get(&mut Reader::new(data), ShaderProducer::NativeDxil)
+    }
+
+    fn check_ordered_stage(bindings: NativeBindings) {
+        use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
+        let mut shader = CompiledShader {
+            key: 1,
+            stage: S::Fragment,
+            producer: ShaderProducer::NativeDxil,
+            function_name: "ps".into(),
+            metallib: vec![1],
+            native_bindings: Some(bindings),
+            reflection: ShaderReflection {
+                stage: S::Fragment,
+                function_name: "ps".into(),
+                resources: vec![],
+                needs_function_constants: false,
+                function_constants: vec![],
+                info: StageInfo::LinkedFragment {
+                    outputs: Default::default(),
+                    discards: true,
+                },
+                json: "{}".into(),
+            },
+        };
+        let round_trip = |s: &CompiledShader| {
+            let mut w = Writer::default();
+            wire::put_shader(&mut w, s);
+            wire::get_shader(&mut Reader::new(&w.buf), 1)
+        };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+        shader.stage = S::Vertex;
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Fragment;
+        shader.reflection.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.stage = S::Fragment;
+        shader.reflection.info = StageInfo::None;
+        assert!(round_trip(&shader).is_err());
     }
 
     #[test]
@@ -428,6 +482,7 @@ mod tests {
             atomic: false,
             counter: false,
             globally_coherent: false,
+            raster_ordered: false,
         };
         let heap = il::ResourceAccess {
             class: DescriptorRangeType::Uav,
@@ -583,6 +638,38 @@ mod tests {
             mask: 0xffff,
             add: u32::MAX,
         };
+        // Ordering and the optional root proof are independent. A reader
+        // that understands only tag 6 must never decode either as ordinary.
+        for root_index in [None, Some(proof)] {
+            let ordered = il::ResourceAccess {
+                class: DescriptorRangeType::Uav,
+                kind: K::Texture2d { component: 5 },
+                write: true,
+                texel_load: true,
+                raster_ordered: true,
+                root_index,
+                ..table.clone()
+            };
+            let bindings = NativeBindings::Dxil(vec![ordered, source.clone()]);
+            let mut w = Writer::default();
+            put(&mut w, &bindings);
+            assert_eq!((w.buf[0], w.buf[49]), (DXIL_V6, 4));
+            assert_eq!(decode(&w.buf).unwrap(), bindings);
+            check_ordered_stage(bindings);
+            for (at, byte) in [
+                (0, DXIL_V5), // downgrade
+                (49, 0),      // no remaining ordered member
+                (49, 6),      // ordered and globally coherent
+                (49, 12),     // reserved bit
+                (49 + 54, 4), // ordered CBV
+                (50, 41),     // malformed inline proof
+            ] {
+                let mut bad = w.buf.clone();
+                bad[at] = byte;
+                assert!(decode(&bad).is_err(), "byte {at}");
+            }
+            assert!(decode(&w.buf[..w.buf.len() - 1]).is_err());
+        }
         for kind in [
             K::Texture1d { component: 9 },
             K::Texture1dArray { component: 9 },
@@ -638,7 +725,7 @@ mod tests {
         let r = &entries[0];
         assert_eq!((r.space, r.register, r.flags), (4, 9, 3));
         assert_eq!(r.descriptor_range(6).unwrap(), 2..3);
-        assert!(!r.counter && !r.globally_coherent);
+        assert!(!r.counter && !r.globally_coherent && !r.raster_ordered);
         assert!(r.read && !r.write && !r.nonuniform && !r.atomic && r.index_value.is_none());
     }
 

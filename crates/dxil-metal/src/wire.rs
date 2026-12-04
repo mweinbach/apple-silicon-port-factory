@@ -350,6 +350,17 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
     if r.remaining() != 0 {
         shader.native_bindings = Some(bindings::get(r, producer)?);
     }
+    if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
+        if rows.iter().any(|a| a.raster_ordered))
+        && (shader.stage != ShaderStage::Fragment
+            || shader.reflection.stage != ShaderStage::Fragment
+            || !matches!(
+                shader.reflection.info,
+                StageInfo::LinkedFragment { .. } | StageInfo::Fragment { .. }
+            ))
+    {
+        return Err(bad("ordered bindings require native fragment reflection"));
+    }
     if producer == crate::ShaderProducer::NativeSm13 {
         shader.validate_sm13()?;
     }

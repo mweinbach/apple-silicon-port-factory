@@ -143,7 +143,7 @@ impl<'a> Metadata<'a> {
         let register = u(register)?;
         let upper = super::arrays::upper(register, u(count)?)?;
         let shape = u(shape)?;
-        let (mut globally_coherent, mut counter) = (false, false);
+        let (mut globally_coherent, mut counter, mut raster_ordered) = (false, false, false);
         let extra = match (class, rest) {
             (Class::Cbv | Class::Sampler, [props]) => props,
             (Class::Srv, [samples, props]) => {
@@ -159,9 +159,7 @@ impl<'a> Metadata<'a> {
                 };
                 globally_coherent = flag(coherent)?;
                 counter = flag(has_counter)?;
-                if flag(rov)? {
-                    return Err(unsupported("rasterizer-ordered UAV requires raster ordering"));
-                }
+                raster_ordered = flag(rov)?;
                 props
             }
             _ => return Err(invalid("bad resource fields")),
@@ -212,6 +210,7 @@ impl<'a> Metadata<'a> {
             name: self.string(*name)?,
             kind,
             comparison_sampler: class == Class::Sampler && shape == 1,
+            raster_ordered,
             globally_coherent,
             counter,
         })

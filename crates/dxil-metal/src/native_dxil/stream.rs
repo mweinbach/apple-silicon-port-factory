@@ -2,7 +2,7 @@
 //! allocation limits local to an import. In particular a malformed abbreviation
 //! count must never become a Vec capacity before its bytes have been read.
 use super::{invalid, unsupported, Result};
-use crate::bitcode::{Abbrev, Bits, Op, BLOCKINFO, MODULE_BLOCK};
+use crate::bitcode::{Abbrev, Bits, Op, BLOCKINFO, FUNCTION_BLOCK, MODULE_BLOCK};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -46,6 +46,7 @@ struct Reader<'a> {
     bits: Bits<'a>,
     inherited: BTreeMap<u64, Vec<Rc<Abbrev>>>,
     budget: usize,
+    constants_only: bool,
 }
 
 impl Reader<'_> {
@@ -165,6 +166,17 @@ impl Reader<'_> {
         while self.bits.pos < end {
             self.charge(4)?;
             let tag = self.read(width)?;
+            if self.constants_only
+                && id == Some(FUNCTION_BLOCK)
+                && tag >= 3
+                && !block.records.is_empty()
+            {
+                // DXC places local constants between DECLAREBLOCKS and the
+                // first instruction. The enclosing block length was checked
+                // on entry. Only use this shortcut to inspect a cache key.
+                self.bits.pos = end;
+                return Ok(block);
+            }
             let rec = match tag {
                 0 => {
                     self.bits.align32();
@@ -240,6 +252,17 @@ impl Reader<'_> {
 }
 
 pub(super) fn module(bytes: &[u8]) -> Result<Block> {
+    read_module(bytes, false)
+}
+
+/// Retain module declarations and the prefix of each function. This is
+/// insufficient to import or validate instructions. The full importer
+/// cross-checks any otherwise unflagged ordering against this same prefix.
+pub(super) fn constant_prefix(bytes: &[u8]) -> Result<Block> {
+    read_module(bytes, true)
+}
+
+fn read_module(bytes: &[u8], constants_only: bool) -> Result<Block> {
     if !bytes.starts_with(b"BC\xc0\xde") {
         return Err(invalid("missing LLVM bitcode magic"));
     }
@@ -250,6 +273,7 @@ pub(super) fn module(bytes: &[u8]) -> Result<Block> {
         },
         inherited: BTreeMap::new(),
         budget: 8 * 1024 * 1024,
+        constants_only,
     };
     let mut top = reader.block(None, 2, bytes.len() * 8, 0)?;
     top.one(MODULE_BLOCK)?;

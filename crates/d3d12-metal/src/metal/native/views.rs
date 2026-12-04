@@ -55,7 +55,8 @@ pub(super) enum View {
         // Implicit ID of the exact D32S8 view copied to the native pool.
         plane_source: Option<u64>,
         ordinary_depth: bool,
-        whole_packed_uav: bool,
+        readable: bool,
+        whole_2d: bool,
         mips: (u32, u32),
         slices: (u32, u32),
         atomic: Option<Box<AtomicView>>,
@@ -288,18 +289,17 @@ pub(in crate::metal) fn note_texture(
                 && ty == Texture::Type2D
                 && t.textureType() == Texture::Type2D
                 && swizzle == R32_DEPTH_SWIZZLE,
-            // The extra read/write evidence covers only a whole, ordinary
-            // 2D RG11B10 allocation. A reinterpreted or partial view needs
-            // separate evidence even if its final pixel format matches.
-            whole_packed_uav: writable
-                && dxgi == 26
+            readable: t.usage().contains(Usage::ShaderRead),
+            // Extra read/write evidence (packed or ordered) covers only
+            // whole, single-level 2D allocations with no reinterpretation.
+            whole_2d: writable
                 && r.desc.Format == dxgi
                 && r.desc.Dimension == crate::types::dim::TEXTURE2D
                 && r.desc.array_size() == 1
                 && mips == (0, 1)
                 && slices == (0, 1)
                 && t.textureType() == Texture::Type2D
-                && t.pixelFormat() == MTLPixelFormat::RG11B10Float
+                && t.pixelFormat() == fmt
                 && t.mipmapLevelCount() == 1
                 && t.usage().contains(Usage::ShaderRead),
             mips,

@@ -1,5 +1,6 @@
 //! DXIL 1.6 ResourceProperties. A declared handle must agree with metadata.
 //! A direct handle has no declaration, so its checked annotation is the type.
+use super::super::raster_order::ANNOTATION;
 use super::{invalid, unsupported, Class, Kind, ResourceAccess, Result};
 
 // Bit 15 denotes comparison only on sampler annotations.
@@ -41,6 +42,7 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
             // A data-only annotation may omit the counter. The update
             // verifier checks bit 15 on the specific SSA handle.
             1 << 12
+                | if r.raster_ordered { ANNOTATION } else { 0 }
                 | (r.globally_coherent as u32) << 14
                 | if r.counter { basic & (1 << 15) } else { 0 }
         } else if r.kind == Kind::Sampler && r.comparison {
@@ -86,10 +88,8 @@ pub(super) fn direct(basic: u32, detail: u32) -> Result<(Class, Kind)> {
         }
         return Ok((Class::Sampler, Kind::Sampler));
     }
-    if basic & (1 << 13) != 0 {
-        return Err(unsupported(
-            "rasterizer-ordered UAV requires raster ordering",
-        ));
+    if basic & ANNOTATION != 0 && basic & (1 << 12) == 0 {
+        return Err(invalid("raster order on a non-UAV heap handle"));
     }
     if basic & (1 << 16) != 0 {
         return Err(unsupported("reorder-coherent direct heap annotation"));

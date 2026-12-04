@@ -16,6 +16,7 @@ pub(crate) mod mesh;
 mod memory;
 mod metadata;
 mod optimize;
+mod raster_order;
 pub mod ray;
 mod ray_query;
 mod request;
@@ -32,6 +33,8 @@ pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use load_components::compute_texture_load_components;
 pub use memory::uav::CounterView;
 pub use optimize::{Optimization, Passes};
+pub use raster_order::requires_raster_order;
+pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
 pub use wave::ComputeWaveRequirement;
 
@@ -239,6 +242,12 @@ fn compile(
         return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
     let mut ir = decode::import(&module, &c, profile)?;
+    let ordered = stage == ShaderStage::Fragment && raster_order::requested(&ir)?;
+    if ordered && opts.geometry_tessellation_emulation {
+        return Err(unsupported(
+            "raster order through an emulated pre-raster stage",
+        ));
+    }
     if let Some(targets) = opts.native_fragment {
         crate::fragment::validate(&targets, opts.int_rt_mask).map_err(invalid)?;
         ir.graphics
@@ -247,6 +256,11 @@ fn compile(
             .targets = Some(targets);
     }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if ordered && !plan.access.iter().any(|a| a.raster_ordered) {
+        return Err(unsupported(
+            "no live binding for the original raster order requirement",
+        ));
+    }
     if helper.is_none() && tessellation::is_adapter(req, stage) {
         return tessellation::adapter(req, &ir, stage, plan, optimizations);
     }

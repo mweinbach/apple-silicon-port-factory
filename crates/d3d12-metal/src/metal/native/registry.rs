@@ -330,6 +330,7 @@ impl Registry {
         base: u64,
         table: u64,
         access: &dxil_metal::native_dxil::ResourceAccess,
+        required_slots: u32,
         keep: &mut Pins,
     ) -> Result<impl Iterator<Item = (u32, Slot)> + '_, String> {
         let heap = self
@@ -353,6 +354,11 @@ impl Registry {
         let remaining = u64::from(heap.count)
             .checked_sub(first)
             .ok_or("table beyond bound heap")?;
+        if remaining < u64::from(required_slots) {
+            return Err(format!(
+                "typed raster-ordered argument requires {required_slots} slots, only {remaining} remain"
+            ));
+        }
         let indices = access
             .descriptor_range(remaining as u32)
             .map_err(|e| e.to_string())?;

@@ -100,7 +100,8 @@ impl Interface {
         Ok(if self.vertex {
             (1, 0x2004 | (1 << 32))
         } else {
-            (0, 0x2004 | 0x100) // TiledResources also marks instruction LOD clamps.
+            // TiledResources also marks instruction LOD clamps.
+            (0, 0x2004 | 0x100 | super::super::raster_order::FEATURE)
         })
     }
 }

@@ -10,6 +10,7 @@ mod convergence;
 mod corpus;
 mod gather;
 mod defined;
+mod raster_order;
 mod selections;
 mod texture1d;
 mod uav;

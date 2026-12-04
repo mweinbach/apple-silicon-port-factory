@@ -84,7 +84,7 @@ pub(super) fn emit(
 ) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
-    let smp = table(&plan.access[plan.handles[&a[1]]], "PFSampler")?;
+    let smp = sampler(plan, &plan.access[plan.handles[&a[1]]])?;
     let args = if dim.cube {
         dim.sample_coords(ir, &a[2..6])?
     } else {

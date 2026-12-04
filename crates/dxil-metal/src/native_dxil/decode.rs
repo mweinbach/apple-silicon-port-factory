@@ -155,7 +155,7 @@ impl Import {
         Ok(id)
     }
 
-    fn constants(&mut self, block: &stream::Block) -> Result<()> {
+    pub(super) fn constants(&mut self, block: &stream::Block) -> Result<()> {
         let mut current = None;
         for r in &block.records {
             if let (1, [t]) = (r.code, &r.data[..]) {
@@ -649,6 +649,7 @@ pub(super) fn check_profile(
 ) -> Result<()> {
     super::unsigned64::check_profile(ir, c, flags)?;
     super::arrays::check_profile(ir, profile, c, flags)?;
+    super::raster_order::check_profile(ir, profile, c, flags)?;
     super::wave::check_module(ir, c, module)?;
     super::ray_query::check_profile(ir, profile, c, flags)?;
     if profile.minor < 8 {

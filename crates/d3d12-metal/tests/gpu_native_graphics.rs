@@ -13,6 +13,10 @@ mod exports;
 mod layered;
 #[path = "native_graphics/legacy.rs"]
 mod legacy;
+#[path = "native_graphics/ordered.rs"]
+mod ordered;
+#[path = "native_graphics/ordered_capture.rs"]
+mod ordered_capture;
 
 use converters::assert_no_converters;
 use draw::*;
@@ -378,6 +382,11 @@ fn mixed(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
 
 fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
     match mode {
+        "ordered-capture" => ordered_capture::run(dir, replay),
+        "ordered" | "ordered-instrumented" => {
+            ordered::run(dir, replay, mode == "ordered-instrumented")
+        }
+        "ordered-stale" | "ordered-miss" => ordered::reject(mode == "ordered-stale"),
         "authored" => {
             exercise(&desc(vs, ps), ShaderProducer::NativeDxil, Vertices::Linked);
             archive_round_trip(dir, &desc(vs, ps));
@@ -438,11 +447,20 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
     if replay {
         let stats = pipeline.stats();
         assert_eq!(stats.compiles, 0);
-        assert!(stats.disk_hits >= 2);
+        assert!(stats.disk_hits >= if mode == "ordered-miss" { 1 } else { 2 });
+        if mode.starts_with("ordered") {
+            eprintln!(
+                "ordered shader disk hits {}, compiles {}",
+                stats.disk_hits, stats.compiles
+            );
+        }
         assert_no_converters();
-    } else if matches!(mode, "native" | "mixed" | "selected") {
+    } else if matches!(
+        mode,
+        "native" | "ordered" | "ordered-capture" | "mixed" | "selected"
+    ) {
         std::fs::write(dir.join("namespace"), pipeline.converter_fingerprint()).unwrap();
-        if mode == "native" {
+        if matches!(mode, "native" | "ordered" | "ordered-capture") {
             assert_no_converters();
         }
     }
@@ -468,6 +486,14 @@ fn child(dir: &Path, mode: &str, policy: &str, namespace: Option<&str>) {
         .env_remove("PORT_SHADER_SELECTION")
         .env_remove("PORT_SHADER_FINGERPRINT")
         .env_remove("AW2_SHADER_FINGERPRINT");
+    if mode == "ordered-instrumented" {
+        cmd.env("MTL_SHADER_VALIDATION", "1")
+            .env("PORT_PSO_CACHE", "off");
+    }
+    if mode.starts_with("ordered") && namespace.is_some() {
+        cmd.env("PORT_SHADERD", dir.join("absent"))
+            .env("PATH", dir.join("no-tools"));
+    }
     if mode == "selected" && namespace.is_none() {
         cmd.env("PORT_SHADER_SELECTION", dir.with_file_name("mixed").join("selection"));
     }

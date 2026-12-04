@@ -1,7 +1,7 @@
 //! Generate the linked Metal stage boundary around the common SSA body.
 use super::super::{bindings::Plan, convergence, emit, ir::Shader, unsupported, Result};
 use super::{uses, Component, Field, Interface, Semantic};
-use crate::runtime::{ARGUMENT_BUFFER_BIND_POINT, STAGE_IN_ATTRIBUTE_START_INDEX};
+use crate::runtime::STAGE_IN_ATTRIBUTE_START_INDEX;
 use std::fmt::Write;
 
 impl Field {
@@ -53,7 +53,11 @@ impl Field {
             // arithmetic, including when an indexed draw has a negative base.
             VertexId => "(pf_vertex - pf_base_vertex)".into(),
             InstanceId => "(pf_instance - pf_base_instance)".into(),
-            Position => format!("pf_position[{column}]"), // already (x, y, z, 1/w)
+            // D3D11.3 functional spec, Pixel Shader Input Registers. D3D
+            // takes the reciprocal *after* interpolation. Metal supplies
+            // the linearly interpolated 1/w directly (MSL fragment inputs).
+            Position if column == 3 => "(1.0f / pf_position.w)".into(),
+            Position => format!("pf_position[{column}]"),
             FrontFace => "(pf_front ? ~0u : 0u)".into(),
             PrimitiveId => "pf_primitive".into(),
             Layer => "pf_layer".into(),
@@ -88,12 +92,8 @@ impl Interface {
             writeln!(s, "struct PFInput {{\n{input}}};").unwrap();
             args.push("PFInput pf_in [[stage_in]]".to_string());
         }
-        args.extend(super::super::arrays::parameters(plan));
-        if !ir.resources.is_empty() {
-            args.push(format!(
-                "constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]]"
-            ));
-        }
+        plan.ordered
+            .parameters(s, &mut args, plan, !ir.resources.is_empty());
         for (needed, declaration) in [
             (has(VertexId), "uint pf_vertex [[vertex_id]]"),
             (

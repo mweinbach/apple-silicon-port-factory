@@ -112,6 +112,7 @@ pub(super) struct Resource {
     pub upper: Option<u32>,
     pub kind: ResourceKind,
     pub comparison_sampler: bool,
+    pub raster_ordered: bool,
     pub globally_coherent: bool,
     pub counter: bool,
     pub name: String,
@@ -177,6 +178,9 @@ pub struct ResourceAccess {
     /// Older counter records can conservatively require this path even
     /// when only the independent counter word was updated.
     pub atomic: bool,
+    /// All such UAVs share Metal raster order group zero. Requires a supported
+    /// fragment pipeline and the typed argument-buffer path, even on cache hits.
+    pub raster_ordered: bool,
     /// Device-coherent UAV memory. This changes visibility independently
     /// of the synchronization scope of each source barrier.
     pub globally_coherent: bool,
@@ -200,6 +204,18 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
+    /// Is the containing Metal argument a statically laid out resource tree?
+    /// The layout follows ordinary siblings too. The direct sampler heap is
+    /// a separate argument. On submission the entire typed extent must fit,
+    /// even when one inline word narrows the set of slots that need inspection.
+    pub fn uses_ordered_argument(&self, stage: &[Self]) -> bool {
+        let heap = matches!(self.binding, Binding::Heap { .. });
+        !(heap && self.class == Class::Sampler)
+            && stage
+                .iter()
+                .any(|r| r.raster_ordered && matches!(r.binding, Binding::Heap { .. }) == heap)
+    }
+
     /// Metal access mode for UAV textures and hardware typed buffers. Two handles (including
     /// different registers) can address the same texture. Keep per-selection
     /// effects exact while requiring a read/write-capable view and fencing
@@ -207,6 +223,11 @@ impl ResourceAccess {
     pub fn needs_texture_read_write(&self, stage: &[Self]) -> bool {
         if self.class != Class::Uav {
             return false;
+        }
+        // Every selection of an ordered texture uses the same read_write
+        // field, even when one handle only reads and another only writes.
+        if self.raster_ordered {
+            return self.kind.texture_component().is_some();
         }
         // Metal texture fences operate on read_write textures. Keep this
         // access mode even if a particular coherent handle only writes.
@@ -250,6 +271,7 @@ impl ResourceAccess {
             read: false,
             write: false,
             atomic: false,
+            raster_ordered: r.raster_ordered,
             globally_coherent: r.globally_coherent,
             counter: r.counter,
             sampled: false,
@@ -290,7 +312,9 @@ impl ResourceAccess {
     /// LOD clamp and byte bounds. Call on the final, stable descriptor at
     /// submission, also for static sampler slots. The caller must separately
     /// establish matching view type, format/stride, sampler support, lifetime
-    /// and residency. Root addresses and inline constants have no slot.
+    /// and residency. For ordered fragments also check the execution device,
+    /// typed argument extents and aliases across every reachable binding.
+    /// Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
         if self.counter {
             return Err(unsupported(
@@ -398,6 +422,7 @@ impl ResourceAccess {
 
 pub(super) struct Plan {
     pub memory: super::memory::Layout,
+    pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
     /// SSA handle to access record. Different selections of a declaration
     /// may have distinct records. Direct heaps have no declaration.
@@ -423,6 +448,7 @@ impl Plan {
     ) -> Result<Self> {
         let mut plan = Self {
             memory: Default::default(),
+            ordered: Default::default(),
             access: vec![],
             handles: BTreeMap::new(),
             selections: arrays::Selections::new(rs),
