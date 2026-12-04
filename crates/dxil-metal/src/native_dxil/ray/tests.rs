@@ -232,6 +232,18 @@ fn rejects_wrong_roles_roots_and_limits() {
     assert!(p.layout().is_err());
 }
 
+#[test]
+fn optimized_dispatch_preserves_record_abi() {
+    let (g, l) = (global(), local(1, 2, 1));
+    let p = advanced(&g, &l);
+    let baseline = translate_with_passes(&p, crate::native_dxil::Passes::NONE).unwrap();
+    let optimized = translate(&p).unwrap();
+    assert_eq!(baseline.layout, optimized.layout);
+    assert!(baseline.stages.iter().all(|s| s.optimizations.is_empty()));
+    assert!(optimized.stages.iter().any(|s| !s.optimizations.is_empty()));
+    assert!(baseline.msl != optimized.msl);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires Xcode Metal tools for macOS and iOS"]
@@ -239,13 +251,18 @@ fn compile_linked_libraries() {
     use crate::spirv_metal::{MetalTarget, MetalToolchain};
     let (g, l, l2) = (global(), local(1, 2, 1), local(0, 1, 2));
     for p in [base(&l2), advanced(&g, &l)] {
-        let t = translate(&p).unwrap();
-        for target in [MetalTarget::macos(27, 0), MetalTarget::ios(27, 0)] {
-            let data = MetalToolchain::discover(target)
-                .unwrap()
-                .compile(&t.msl)
-                .unwrap();
-            assert!(data.starts_with(b"MTLB"));
+        for passes in [
+            crate::native_dxil::Passes::NONE,
+            crate::native_dxil::Passes::default(),
+        ] {
+            let t = translate_with_passes(&p, passes).unwrap();
+            for target in [MetalTarget::macos(27, 0), MetalTarget::ios(27, 0)] {
+                let data = MetalToolchain::discover(target)
+                    .unwrap()
+                    .compile(&t.msl)
+                    .unwrap();
+                assert!(data.starts_with(b"MTLB"));
+            }
         }
     }
 }

@@ -77,6 +77,17 @@ pub(super) fn run(
     plan: &mut Plan,
     passes: Passes,
 ) -> Result<Vec<Optimization>> {
+    run_with(ir, plan, passes, |ir| verify::check(ir, root))
+}
+
+/// Rebuild stage-specific bindings and verify the transformed graph after
+/// every changed pass. The caller has already checked the original input.
+pub(super) fn run_with(
+    ir: &mut Shader,
+    plan: &mut Plan,
+    passes: Passes,
+    mut check: impl FnMut(&Shader) -> Result<Plan>,
+) -> Result<Vec<Optimization>> {
     let mut changes = vec![];
     if ir.disable_optimizations || passes == Passes::NONE {
         return Ok(changes);
@@ -91,7 +102,7 @@ pub(super) fn run(
             if checked != changes.len() {
                 // A failed postcondition is a compiler error. Never make it
                 // eligible for a compatibility fallback.
-                *plan = verify::check(ir, root)
+                *plan = check(ir)
                     .map_err(|e| invalid(format!("verification after {name}: {e}")))?;
                 checked = changes.len();
             }
@@ -246,13 +257,13 @@ enum Expression {
 fn key(values: &[Value], id: Id, i: &Inst) -> Option<(Expression, Vec<Id>)> {
     Some((
         match i.op {
-            Op::Binary { code, flags } if matches!(values[id].ty, UINT | BOOL) => {
+            Op::Binary { code, flags } if matches!(values[id].ty, UINT | ULONG | BOOL) => {
                 Expression::Binary(code, flags)
             }
             Op::Compare {
                 predicate,
                 flags: 0,
-            } if matches!(values[i.args[0]].ty, UINT | BOOL) => Expression::Compare(predicate),
+            } if matches!(values[i.args[0]].ty, UINT | ULONG | BOOL) => Expression::Compare(predicate),
             Op::Extract(n) => Expression::Extract(n),
             Op::Dx {
                 opcode: op @ 93..=96,
@@ -292,13 +303,16 @@ fn rewrite(ir: &mut Shader, cse: bool, changes: &mut Vec<Optimization>) -> Resul
                 };
                 ("common_expressions", *expressions.entry(key).or_insert(id))
             } else {
-                if let Some(x) = fold(&ir.values, id, i) {
+                if let Some(x) = fold(&ir.values, id, i)
+                    .map(u64::from)
+                    .or_else(|| super::unsigned64::fold(&ir.values, id, i))
+                {
                     changes.push(Optimization::inst(
                         "simplify",
                         i,
                         format!("exact constant {x:#010x}"),
                     ));
-                    ir.values[id].data = Data::Bits(x.into());
+                    ir.values[id].data = Data::Bits(x);
                     return false;
                 }
                 let Some(other) = identity(&ir.values, id, i) else {

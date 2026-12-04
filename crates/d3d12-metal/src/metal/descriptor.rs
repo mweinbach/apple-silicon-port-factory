@@ -282,6 +282,7 @@ impl DescriptorHeap {
             d.add_resident(ProtocolObject::from_ref(&*b));
             let cpu = b.contents().as_ptr() as usize;
             let gpu = b.gpuAddress();
+            super::native::register_heap(&b, kind, count);
             if kind == heap_kind::CBV_SRV_UAV {
                 let mut hs = live_heaps().write().unwrap();
                 hs.push(LiveHeap { gpu_base: gpu, byte_len: bytes as u64, cpu_base: cpu });
@@ -323,7 +324,9 @@ impl Drop for DescriptorHeap {
             super::device::note_desc_free(self.gpu_bytes);
         }
         if let (Storage::Gpu(b), Some(d)) = (&self.storage, super::device()) {
-            d.remove_resident(ProtocolObject::from_ref(&**b));
+            if !super::native::unregister_heap(self.gpu_base) {
+                d.remove_resident(ProtocolObject::from_ref(&**b));
+            }
         }
     }
 }

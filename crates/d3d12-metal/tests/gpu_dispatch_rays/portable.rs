@@ -56,7 +56,14 @@ fn procedural_state(any_hit: &str) -> StateObjectDesc {
     state
 }
 
+// Both controls are eligible in exploratory mixed builds. A selected build
+// can approve just one recipe and must preserve both choices on replay.
 fn run_procedural(archive_only: bool) -> String {
+    let policy = dxil_metal::CompilerPolicy::from_env().unwrap();
+    run_with_producers(archive_only, [policy != dxil_metal::CompilerPolicy::Msc; 2])
+}
+
+fn run_with_producers(archive_only: bool, native: [bool; 2]) -> String {
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
     let bounds = shared(bytes_of(&[0f32, 0., 0., 1., 1., 1.]));
@@ -69,14 +76,15 @@ fn run_procedural(archive_only: bool) -> String {
     };
     let scene = build_scene(&alloc, &mut list, inputs, vec![bounds]);
     let mut keys = Vec::new();
-    for (entry, expected) in [("Accept", 0x8011_1141u32), ("Reject", 0xdead_beef)] {
+    let variants = [("Accept", 0x8011_1141u32), ("Reject", 0xdead_beef)];
+    for ((entry, expected), native) in variants.into_iter().zip(native) {
         let create = || StateObject::new(procedural_state(entry));
         let so =
             if archive_only { dxil_metal::pso_cache::run_archive_only(create) } else { create() }.unwrap();
         let pipeline = so.pipeline.as_ref().unwrap();
-        assert_eq!(pipeline.producer, "msc-reference");
+        assert_eq!(pipeline.producer, if native { "native-dxil" } else { "msc-reference" });
         assert!(!pipeline.compiler_fingerprint.is_empty());
-        assert_eq!(pipeline.shader_keys.len(), 7);
+        assert_eq!(pipeline.shader_keys.len(), if native { 1 } else { 7 });
         keys.push((pipeline.recipe_key, pipeline.cache_key, pipeline.shader_keys.clone()));
         let mut table = [0u8; 768];
         for (offset, name) in [(0, "Ray"), (256, "Miss"), (512, "Group")] {
@@ -106,14 +114,21 @@ fn run_procedural(archive_only: bool) -> String {
         })
         .unwrap();
         submit_and_wait(&mut list);
+        if native {
+            unsafe { so.check_dispatch_status().unwrap() };
+        }
         let words = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 64) };
         assert_eq!(words[0], expected, "{entry} procedural ray");
         assert!(words[1..].iter().all(|&w| w == 0xcccc_cccc), "guard region changed");
     }
     assert_ne!(keys[0].0, keys[1].0);
     assert_ne!(keys[0].1, keys[1].1);
-    assert_eq!(keys[0].2[..6], keys[1].2[..6]);
-    assert_ne!(keys[0].2[6], keys[1].2[6]);
+    if native.iter().any(|&n| n) {
+        assert_ne!(keys[0].2, keys[1].2);
+    } else {
+        assert_eq!(keys[0].2[..6], keys[1].2[..6]);
+        assert_ne!(keys[0].2[6], keys[1].2[6]);
+    }
     // Logical and conversion keys must also match a fresh rebuild. Device
     // keys additionally fingerprint the exact bytes emitted by that build.
     format!("{:?}", keys.iter().map(|(recipe, _, shaders)| (recipe, shaders)).collect::<Vec<_>>())
@@ -157,3 +172,7 @@ fn rejects_invalid_and_cross_library_fusion_before_conversion() {
 #[cfg(target_os = "macos")]
 #[path = "roundtrip.rs"]
 mod roundtrip;
+
+#[cfg(target_os = "macos")]
+#[path = "selection.rs"]
+mod selection;

@@ -8,6 +8,7 @@ pub mod accel;
 pub mod d3d;
 pub mod kernels;
 pub mod pipeline;
+pub mod native;
 pub(crate) mod link;
 pub(crate) mod recipe;
 

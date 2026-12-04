@@ -5,11 +5,9 @@
 //! * A `COLLECTION` state object holds parsed libraries, hit groups, root signatures, exports,
 //!   and subobject associations so it can be referenced via `EXISTING_COLLECTION` or grown via
 //!   `AddToStateObject`.
-//! * A `RAYTRACING_PIPELINE` state object compiles its DXIL exports and hit groups into Metal
-//!   visible functions, synthesizes `RaygenIndirection` + the triangle/procedural intersection
-//!   wrappers, statically links them into a single `MTLComputePipelineState`, builds the resident
-//!   `MTLVisibleFunctionTable` and `MTLIntersectionFunctionTable`, and populates the 32-byte
-//!   `IRShaderIdentifier` map for ray generation, miss, callable and hit-group exports.
+//! * An executable state links all selected exports into a Metal compute pipeline.
+//!   The reference producer uses resident function tables. Native DXIL builds a
+//!   single traversal kernel. Each producer owns its opaque 32-byte identifiers.
 #![allow(non_snake_case)]
 
 use std::collections::{BTreeMap, HashMap};
@@ -802,16 +800,15 @@ pub struct RaytracingPipeline {
     pub producer: &'static str,
     /// Exact namespace used to resolve the whole link.
     pub compiler_fingerprint: String,
-    /// Tier-1 dependencies in link order (dispatch, triangle, procedural,
-    /// then one per visible slot, starting at slot one).
+    /// Tier-1 dependencies in link order, or one whole-state native library.
     pub shader_keys: Vec<u128>,
-    /// Linked compute pipeline with `RaygenIndirection` as the entry kernel and all visible +
-    /// intersection wrapper functions statically linked.
+    /// Linked dispatch kernel.
     pub pso: Retained<MtlComputePipeline>,
     /// Resident visible function table (index 0 = null, 1..=N = compiled visible functions).
-    pub vft: Retained<MtlVisibleFunctionTable>,
+    pub vft: Option<Retained<MtlVisibleFunctionTable>>,
     /// Resident intersection function table (index 0 = triangle wrapper, index 1 = procedural wrapper).
-    pub ift: Retained<MtlIntersectionFunctionTable>,
+    pub ift: Option<Retained<MtlIntersectionFunctionTable>>,
+    pub(crate) native: Option<super::native::Runtime>,
     pub vft_gpu_id: u64,
     pub ift_gpu_id: u64,
     /// Kept alive for the lifetime of the pipeline.
@@ -820,11 +817,22 @@ pub struct RaytracingPipeline {
 unsafe impl Send for RaytracingPipeline {}
 unsafe impl Sync for RaytracingPipeline {}
 
+impl RaytracingPipeline {
+    /// Single linked artifact and the global bindings of all executable stages.
+    pub fn native_shader(&self) -> Option<&dxil_metal::CompiledShader> {
+        self.native.as_ref().map(|rt| rt.shader.as_ref())
+    }
+}
+
 impl Drop for RaytracingPipeline {
     fn drop(&mut self) {
         if let Some(d) = crate::metal::device() {
-            d.remove_resident(ProtocolObject::from_ref(&*self.vft));
-            d.remove_resident(ProtocolObject::from_ref(&*self.ift));
+            if let Some(table) = &self.vft {
+                d.remove_resident(ProtocolObject::from_ref(&**table));
+            }
+            if let Some(table) = &self.ift {
+                d.remove_resident(ProtocolObject::from_ref(&**table));
+            }
         }
     }
 }
@@ -851,7 +859,6 @@ impl StateObject {
                 stack_size: std::sync::atomic::AtomicU64::new(0),
             }));
         }
-        dxil_metal::ray::require_reference().map_err(|e| e.to_string())?;
         let capture = RayCapture::new(&desc)?;
         desc.global_rs = capture.global_rs.clone();
         let link = Link::resolve(&desc, capture.key)?;
@@ -875,7 +882,19 @@ impl StateObject {
         }))
     }
 
-    /// Look up the 32-byte `IRShaderIdentifier` for `export_name`.
+    /// Report sticky GPU validation faults for this native link. Reference
+    /// pipelines and collections have no equivalent diagnostic word.
+    ///
+    /// # Safety
+    /// Wait for all queues using this state before calling. Do not submit a
+    /// list using the state again until this returns.
+    pub unsafe fn check_dispatch_status(&self) -> Result<(), String> {
+        let native = self.pipeline.as_ref().and_then(|p| p.native.as_ref())
+            .ok_or("state has no native DispatchRays diagnostics")?;
+        unsafe { native.status.after_completion() }
+    }
+
+    /// Look up the opaque 32-byte shader identifier for `export_name`.
     pub fn shader_identifier(&self, export_name: &str) -> Option<&ShaderIdentifier> {
         self.identifiers.get(export_name)
     }
