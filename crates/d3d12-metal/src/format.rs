@@ -312,10 +312,14 @@ pub fn support(dxgi: u32) -> (u32, u32) {
     }
     let mut s1 = 0;
     let mut s2 = 0;
-    let numeric = !matches!(f.num, Num::Typeless | Num::Video);
-    // Buffers: every numeric non-block non-depth format can be a typed
-    // buffer / vertex element.
-    if numeric && !f.is_bc() && !f.is_depth_stencil() && f.block_w == 1 {
+    // Implemented typed buffer formats from the Direct3D feature-level tables.
+    // Texture loads (e.g. sRGB, A8, RGB9E5) and internal software codecs do
+    // not imply BUFFER support. We omit the optional packed 16-bit formats.
+    if matches!(
+        dxgi,
+        2..=4 | 6..=8 | 10..=14 | 16..=18 | 24..=26 | 28 | 30..=32 | 34..=38
+            | 41..=43 | 49..=52 | 54 | 56..=59 | 61..=64 | 87 | 88
+    ) {
         s1 |= BUFFER | IA_VERTEX_BUFFER | SHADER_LOAD;
         if dxgi == 42 || dxgi == 57 {
             s1 |= IA_INDEX_BUFFER;
@@ -361,9 +365,12 @@ pub fn support(dxgi: u32) -> (u32, u32) {
     if matches!(dxgi, 24 | 28 | 29 | 87 | 91 | 10) {
         s1 |= DISPLAY | BACK_BUFFER_CAST;
     }
-    // Typed UAV: Metal can write every renderable colour format from shaders;
-    // typed loads need read_write tier 2 (others are reported anyway for
-    // R11G11B10/R10G10B10A2 so the game's OPTIONS gate holds: [A] see memo).
+    // BGRX and sRGB have no typed UAV. Linear BGRA stores are optional in
+    // D3D12 and supported here (software for buffers). Keep the load query
+    // conservative because it also covers textures.
+    if f.num == Num::Srgb || dxgi == 88 {
+        return (s1, s2);
+    }
     s1 |= TYPED_UNORDERED_ACCESS_VIEW;
     s2 |= UAV_TYPED_STORE;
     if metal_rw_tier2(f) {
@@ -427,6 +434,35 @@ mod tests {
         assert_eq!(info(45).mtl, P::Depth32Float_Stencil8);
         assert_eq!(info(87).name, "B8G8R8A8_UNORM");
         assert_eq!(info(130).planes, 0);
+    }
+
+    #[test]
+    fn typed_buffer_support_is_distinct_from_texture_loads_and_uav_stores() {
+        use support1::*;
+        use support2::*;
+
+        assert_eq!(support(0), (BUFFER, 0)); // UNKNOWN for structured buffers
+        for dxgi in [29, 91, 93] {
+            let (s1, s2) = support(dxgi);
+            assert_eq!(s1 & (TEXTURE2D | SHADER_LOAD | SHADER_SAMPLE), TEXTURE2D | SHADER_LOAD | SHADER_SAMPLE);
+            assert_eq!(s1 & (BUFFER | IA_VERTEX_BUFFER | TYPED_UNORDERED_ACCESS_VIEW), 0);
+            assert_eq!(s2 & (UAV_TYPED_LOAD | UAV_TYPED_STORE), 0);
+        }
+        for dxgi in [65, 67, 85, 86] {
+            assert_eq!(support(dxgi).0 & BUFFER, 0);
+        }
+        for dxgi in [6, 7, 8, 88] {
+            let (s1, s2) = support(dxgi);
+            assert_eq!(s1 & (BUFFER | SHADER_LOAD | TYPED_UNORDERED_ACCESS_VIEW), BUFFER | SHADER_LOAD);
+            assert_eq!(s2 & (UAV_TYPED_LOAD | UAV_TYPED_STORE), 0);
+        }
+        let (s1, s2) = support(87);
+        let read_and_store = BUFFER | SHADER_LOAD | TYPED_UNORDERED_ACCESS_VIEW;
+        assert_eq!(s1 & read_and_store, read_and_store);
+        assert_eq!(s2 & (UAV_TYPED_LOAD | UAV_TYPED_STORE), UAV_TYPED_STORE);
+        let (s1, s2) = support(62);
+        assert_eq!(s1 & read_and_store, read_and_store);
+        assert_eq!(s2 & (UAV_TYPED_LOAD | UAV_TYPED_STORE), UAV_TYPED_LOAD | UAV_TYPED_STORE);
     }
 
     #[test]

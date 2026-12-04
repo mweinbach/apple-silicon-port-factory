@@ -30,7 +30,7 @@ use crate::wire::{self, Reader, Writer};
 use crate::{CompilerPolicy, Error};
 
 /// Bumped on any incompatible protocol change.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 const MAGIC: u32 = u32::from_le_bytes(*b"AW2D");
 const OP_HELLO: u8 = 1;
 const OP_COMPILE: u8 = 2;
@@ -190,6 +190,7 @@ fn handle(
             let options = wire::get_options(&mut r)?;
             let vertex = CompiledShader {
                 producer: crate::ShaderProducer::Msc,
+                native_bindings: None,
                 metallib: Vec::new(),
                 function_name: String::new(),
                 stage,

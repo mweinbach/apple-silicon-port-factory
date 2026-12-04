@@ -127,6 +127,7 @@ fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Resul
         "ctx.args->root"
     };
     let check = match r.binding {
+        Binding::Heap { .. } => return Err(super::unsupported("direct heap in ray stage")),
         Binding::Constants { .. } => format!("!{root}"),
         Binding::Root { offset } => {
             let align = if r.kind == Kind::AccelerationStructure {
@@ -144,7 +145,9 @@ fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Resul
             let unit = match r.kind {
                 Kind::Structured { stride } => stride,
                 Kind::Raw | Kind::ConstantBuffer { .. } => 4,
-                Kind::AccelerationStructure | Kind::Sampler | Kind::Texture2d { .. } => 1,
+                Kind::AccelerationStructure | Kind::Sampler => 1,
+                kind if kind.texture_component().is_some() => 1,
+                kind => return Err(super::unsupported(format!("ray descriptor kind {kind:?}"))),
             };
             let address = format!(
                 "*reinterpret_cast<constant ulong*>({root} + {})",
@@ -188,6 +191,11 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
         writeln!(s, "  thread uint* pf_mem{id} = {base};").unwrap();
     }
     common::body_with(s, ir, &stage.plan, done, |decl, text, i| {
+        if i.result
+            .is_some_and(|id| stage.plan.load_lanes.get(&id) == Some(&0))
+        {
+            return Ok(true);
+        }
         if let Some(&(ptr, last)) = stage.bounds.get(&(i.loc.block, i.loc.instruction)) {
             writeln!(
                 text,

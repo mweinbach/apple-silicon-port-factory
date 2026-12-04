@@ -267,6 +267,7 @@ impl DirectCompiler {
         let metallib = tools.compile(&translated.msl)?;
         Ok(CompiledShader {
             producer: translated.producer,
+            native_bindings: Some(translated.bindings),
             function_name: translated.reflection.function_name.clone(),
             stage: translated.reflection.stage,
             reflection: translated.reflection,

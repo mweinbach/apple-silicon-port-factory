@@ -44,7 +44,7 @@ inline bool pf_slot(constant PFSlot& d, uint kind, uint unit) {
     bool empty = !(d.address | d.view | d.meta);
     switch (kind) {
     case 16: return !(d.address & 255ul) && !d.view && !d.meta; // TLAS
-    case 2: return empty || (!d.address && d.view && (d.meta == 0ul || d.meta == 0x80000000ul));
+    case 2: case 4: case 5: case 7: case 9: return empty || (!d.address && d.view && (d.meta == 0ul || d.meta == 0x80000000ul));
     case 14: return d.address && !d.view && !(d.meta >> 32) && isfinite(as_type<float>(uint(d.meta)));
     default: return empty || (d.address && !(d.address & 3ul) && !d.view &&
                               !(d.meta >> 32) && uint(d.meta) % unit == 0u);

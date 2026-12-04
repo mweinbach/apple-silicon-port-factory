@@ -166,7 +166,7 @@ fn resources(
     global: Option<&RootSignature>,
     local: Option<&RootSignature>,
 ) -> Result<Bindings> {
-    let mut plan = Plan::new(&[], None)?;
+    let mut plan = Plan::new(&[], None, 0)?;
     let mut scopes = vec![];
     let mut symbols = BTreeMap::new();
     let used: BTreeSet<_> = ir
@@ -222,13 +222,13 @@ fn resources(
                 for (scope, rs) in [(false, global), (true, local)] {
                     if let Some(rs) = rs {
                         found.extend(
-                            bindings::candidates(&r, rs)?
+                            bindings::candidates(&r, rs, 0)?
                                 .into_iter()
                                 .map(|b| (scope, b)),
                         );
                     }
                 }
-                let [(scope, binding)] = found[..] else {
+                let [(scope, (binding, flags))] = found[..] else {
                     return Err(invalid(format!(
                         "{} global/local bindings for {class:?} register {} space {}",
                         found.len(),
@@ -237,17 +237,17 @@ fn resources(
                     )));
                 };
                 scopes.push(scope);
-                plan.access.push(ResourceAccess {
-                    class,
-                    space: r.space,
-                    register: r.register,
-                    kind: r.kind,
-                    binding,
-                    read: false,
-                    write: false,
-                    sampled: false,
-                    texel_load: false,
-                });
+                if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
+                    return Err(unsupported("typed buffer in linked ray stage"));
+                }
+                if scope
+                    && (r.kind.texture_component().is_some() || r.kind == ResourceKind::Sampler)
+                {
+                    return Err(unsupported(
+                        "local textures or samplers require a view contract for GPU shader records",
+                    ));
+                }
+                plan.access.push(ResourceAccess::single(&r, binding, flags));
                 ir.resources.push(r);
             }
         }
@@ -277,24 +277,11 @@ fn vector(reader: &Import, id: Id) -> Result<Option<(&'static str, u32)>> {
 /// actual use so even a pointer that temporarily leaves the allocation is
 /// legal when a later GEP brings it back. The common layout proves provenance.
 fn check_storage(
-    reader: &Import,
+    ir: &Shader,
     plan: &Plan,
     params: &[Id],
     ops: &BTreeMap<Position, RayOp>,
 ) -> Result<BTreeMap<Position, (Id, u32)>> {
-    let ir = &reader.ir;
-    let mut sizes = BTreeMap::new();
-    for &id in params {
-        sizes.insert(id, structure(reader, id)?.1);
-    }
-    for (&id, g) in &ir.globals {
-        sizes.insert(id, g.words * 4);
-    }
-    for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if let Op::Memory(Access::Alloca { words }) = i.op {
-            sizes.insert(i.result.unwrap(), words * 4);
-        }
-    }
     let mut bounds = BTreeMap::new();
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         let pos = (i.loc.block, i.loc.instruction);
@@ -314,7 +301,7 @@ fn check_storage(
                 invalid("writable ray argument or store aliases read-only storage").at(i.loc),
             );
         }
-        let last = sizes[&base]
+        let last = (plan.memory.words(ir, base)? * 4)
             .checked_sub(bytes)
             .ok_or_else(|| invalid("ray access exceeds allocation").at(i.loc))?;
         if let Data::Address { bytes: offset, .. } = ir.value(ptr)?.data {
@@ -382,7 +369,12 @@ pub(super) fn read(
     let mut loaded = BTreeMap::new();
     let mut ops = BTreeMap::new();
     let mut report_sizes = vec![];
-    let plan = verify::check_with(ir, plan, &params, |i, plan| {
+    let inputs: Vec<_> = params
+        .iter()
+        .copied()
+        .zip(sizes.iter().map(|b| b / 4))
+        .collect();
+    let plan = verify::check_with(ir, plan, &inputs, |i, plan| {
         let op = match i.op {
             Op::Memory(Access::Load) if matches!(ir.value(i.args[0])?.data, Data::External(_)) => {
                 let index = symbols
@@ -425,7 +417,7 @@ pub(super) fn read(
                     return Err(invalid("defined intrinsic"));
                 }
                 if super::super::math::signature(opcode).is_some()
-                    || matches!(opcode, 59 | 62 | 66..=69 | 72 | 139 | 140 | 216)
+                    || matches!(opcode, 59 | 62 | 66..=69 | 72 | 78 | 79 | 139 | 140 | 216)
                 {
                     if opcode == 62 && i.args.len() >= 2 {
                         if let (Some(&tex), Some(&sampler)) =
@@ -460,7 +452,7 @@ pub(super) fn read(
         ops.insert((i.loc.block, i.loc.instruction), op);
         Ok(true)
     })?;
-    let bounds = check_storage(&reader, &plan, &params, &ops)?;
+    let bounds = check_storage(ir, &plan, &params, &ops)?;
     Ok(Checked {
         ir: reader.ir,
         plan,
