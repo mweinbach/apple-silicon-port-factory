@@ -1,8 +1,13 @@
 //! Preserve the distinction between a per-thread fence and a rendezvous.
 //! Only the latter needs group-uniform control and structured emission.
-use super::super::{bindings::Plan, cfg, emit, invalid, ir::*, math, unsupported, Result};
+use super::super::{bindings::Plan, cfg, convergence, invalid, ir::*, unsupported, Result};
+use super::{atomic, Access};
 use crate::DescriptorRangeType as Class;
-use std::fmt::Write;
+pub(in super::super) use convergence::varying_blocks;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 struct Barrier {
     sync: bool,
@@ -120,125 +125,115 @@ pub(in super::super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> 
     Ok(())
 }
 
-// Positive list. A uniform resource index does not imply uniform mutable
-// memory, a uniform wave result need not be group-uniform, and an unknown
-// stage operation must default to varying. CBV contents are read-only.
-fn follows_operands(i: &Inst) -> bool {
-    match i.op {
-        Op::Binary { .. }
-        | Op::Compare { .. }
-        | Op::Cast(_)
-        | Op::Extract(_)
-        | Op::Select
-        | Op::Phi(_) => true,
-        Op::Dx { opcode, .. } => {
-            matches!(opcode, 57 | 59 | 94 | 216..=218) || math::signature(opcode).is_some()
-        }
+// A synchronized read of one shared atomic word broadcasts its final
+// value even when different lanes contributed to the reduction. Require
+// an initializing store and rule out *all* later writes, including via an
+// alias, on another arm, or on the next iteration. The old value returned
+// by the atomic itself is never uniform by this argument.
+fn published_word(
+    ir: &Shader,
+    plan: &Plan,
+    dom: &[Option<usize>],
+    b: usize,
+    fence: usize,
+    base: Id,
+) -> bool {
+    // The single-word candidate is addressed directly. A write through
+    // an alias is sufficient to invalidate the proof but never establishes
+    // that the word has been initialized.
+    let initializes = |i: &Inst| match &i.op {
+        Op::Memory(Access::Store) => i.args[0] == base,
+        Op::Memory(Access::Atomic(a)) => i.args[0] == base && a.op == atomic::Operation::Exchange,
         _ => false,
-    }
-}
-
-/// Mark possibly divergent blocks and SSA results to a fixed point. A varying
-/// branch controls both arms up to its immediate postdominator. At the join,
-/// different incoming edges can still select different phi values. Following
-/// back edges also marks loop headers whose trip count can vary. A uniform
-/// induction phi stays uniform unless one of its inputs or edges is tainted.
-pub(in super::super) fn varying_blocks(ir: &Shader) -> Result<Vec<bool>> {
-    let pred = cfg::predecessors(&ir.blocks)?;
-    let join = emit::joins(ir, &pred);
-    let order = cfg::order(&ir.blocks)?;
-    if order.iter().any(|&b| join[b].is_none()) {
-        return Err(unsupported(
-            "cannot prove group convergence without an exit path",
-        ));
-    }
-    let mut users = vec![Vec::new(); ir.values.len()];
-    let mut branches = vec![Vec::new(); ir.values.len()];
-    let mut work = Vec::new();
-    for &b in &order {
-        let block = &ir.blocks[b];
-        if let Some(id) = block.exit.operand() {
-            branches[id].push(b);
+    };
+    let mut n = b;
+    loop {
+        let code = &ir.blocks[n].code;
+        let before = if n == b {
+            &code[..fence]
+        } else {
+            code.as_slice()
+        };
+        if before.iter().any(initializes) {
+            break;
         }
-        for i in &block.code {
-            let Some(id) = i.result else { continue };
-            if super::super::wave::group_uniform(ir, i) {
-                // Ignore operand variation only. The fixed point below still
-                // propagates divergent control to every result in the block.
-                continue;
-            }
-            if follows_operands(i) {
-                for &arg in &i.args {
-                    users[arg].push(id);
-                }
-            } else {
-                work.push(id);
-            }
-        }
+        let Some(parent) = dom[n].filter(|&p| p != n) else {
+            return false;
+        };
+        n = parent;
     }
-    let mut varying = vec![false; ir.values.len()];
-    let mut divergent = vec![false; ir.blocks.len()];
-    let mut visited = vec![None; ir.blocks.len()];
-    while let Some(id) = work.pop() {
-        if std::mem::replace(&mut varying[id], true) {
+    let writes = |i: &Inst| {
+        matches!(i.op, Op::Memory(Access::Store | Access::Atomic(_)))
+            && plan.memory.origins.get(&i.args[0]) == Some(&base)
+    };
+    if ir.blocks[b].code[fence + 1..].iter().any(writes) {
+        return false;
+    }
+    let mut seen = vec![false; ir.blocks.len()];
+    let mut todo = ir.blocks[b].exit.targets();
+    while let Some(n) = todo.pop() {
+        if std::mem::replace(&mut seen[n], true) {
             continue;
         }
-        work.extend(&users[id]);
-        for &branch in &branches[id] {
-            let stop = join[branch].unwrap();
-            let mut stack = ir.blocks[branch].exit.targets();
-            while let Some(b) = stack.pop() {
-                if visited[b] == Some(branch) {
-                    continue;
-                }
-                visited[b] = Some(branch);
-                let block = &ir.blocks[b];
-                if b == stop {
-                    work.extend(
-                        block
-                            .code
-                            .iter()
-                            .take_while(|i| matches!(i.op, Op::Phi(_)))
-                            .filter_map(|i| i.result),
-                    );
-                } else {
-                    if !std::mem::replace(&mut divergent[b], true) {
-                        work.extend(block.code.iter().filter_map(|i| i.result));
-                    }
-                    stack.extend(block.exit.targets());
-                }
-            }
+        if ir.blocks[n].code.iter().any(writes) {
+            return false;
         }
+        todo.extend(ir.blocks[n].exit.targets());
     }
-    Ok(divergent)
+    true
 }
 
-pub(super) fn check_convergence(ir: &Shader) -> Result<bool> {
+pub(in super::super) fn check_convergence(ir: &Shader, plan: &Plan) -> Result<bool> {
     let mut sync = Vec::new();
+    let mut candidates = BTreeMap::<_, Vec<Id>>::new();
     for (b, block) in ir.blocks.iter().enumerate() {
-        for i in &block.code {
-            if let Op::Dx {
-                opcode: op @ (80 | 244 | 245),
-                ..
-            } = i.op
-            {
-                if decode(ir, i, op)?.sync {
-                    sync.push((b, i.loc));
+        let mut shared = None;
+        for (n, i) in block.code.iter().enumerate() {
+            match i.op {
+                Op::Dx {
+                    opcode: op @ (80 | 244 | 245),
+                    ..
+                } => {
+                    let barrier = decode(ir, i, op)?;
+                    if barrier.sync {
+                        sync.push((b, i.loc));
+                        if barrier.shared {
+                            shared = Some(n);
+                        }
+                    }
                 }
+                Op::Memory(Access::Load) => {
+                    if let Some(fence) = shared {
+                        let base = i.args[0];
+                        if plan.memory.atomics.contains(&base)
+                            && ir
+                                .globals
+                                .get(&base)
+                                .is_some_and(|g| g.initial.is_none() && g.words == 1)
+                        {
+                            candidates
+                                .entry((b, fence, base))
+                                .or_default()
+                                .push(i.result.unwrap());
+                        }
+                    }
+                }
+                _ => (),
             }
         }
     }
     if sync.is_empty() {
         return Ok(false);
     }
-    let varying = varying_blocks(ir)?;
-    for (b, loc) in sync {
-        if varying[b] {
-            return Err(unsupported(
-                "group synchronization in potentially nonuniform control flow",
-            )
-            .at(loc));
+    let mut published = BTreeSet::new();
+    if !candidates.is_empty() {
+        let dom = cfg::dominators(&cfg::order(&ir.blocks)?, &cfg::predecessors(&ir.blocks)?);
+        for ((b, fence, base), values) in candidates {
+            if published_word(ir, plan, &dom, b, fence, base) {
+                published.extend(values);
+            }
         }
     }
+    convergence::check_group(ir, plan, published, &sync)?;
     Ok(true)
 }

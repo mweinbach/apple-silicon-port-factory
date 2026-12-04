@@ -1,5 +1,5 @@
 //! Generate the linked Metal stage boundary around the common SSA body.
-use super::super::{bindings::Plan, emit, ir::Shader, unsupported, Result};
+use super::super::{bindings::Plan, convergence, emit, ir::Shader, unsupported, Result};
 use super::{uses, Component, Field, Interface, Semantic};
 use crate::runtime::{ARGUMENT_BUFFER_BIND_POINT, STAGE_IN_ATTRIBUTE_START_INDEX};
 use std::fmt::Write;
@@ -147,12 +147,14 @@ impl Interface {
             "return pf_out;"
         };
         let flow = emit::body(s, ir, plan, exit)?;
-        if flow == emit::ControlFlow::BlockSelector
-            && [60, 61, 83, 84, 85, 86].iter().any(|&op| uses(ir, op))
-        {
-            return Err(unsupported(
-                "fragment derivatives require structured control flow",
-            ));
+        match flow {
+            emit::ControlFlow::Scoped => convergence::check_derivatives(ir, plan, true)?,
+            emit::ControlFlow::BlockSelector if super::uses_derivatives(ir) => {
+                return Err(unsupported(
+                    "fragment derivatives require structured control flow",
+                ));
+            }
+            _ => (),
         }
         s.push_str("}\n");
         Ok(())
