@@ -174,7 +174,7 @@ pub fn coarse()->(Vec<u8>,Vec<u8>){
 
 // Assemble just the length prefix. Keep the original operand words visible
 // so the same bytes can go to the reference converter unchanged.
-fn inst(body: &mut Vec<u32>, token: u32, args: &[u32]) {
+pub(super) fn inst(body: &mut Vec<u32>, token: u32, args: &[u32]) {
     assert!(args.len() < 127);
     body.push(token | ((args.len() as u32 + 1) << 24));
     body.extend_from_slice(args);

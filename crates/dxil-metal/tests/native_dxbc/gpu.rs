@@ -2,6 +2,8 @@
 //! explicitly selected differential test opens either reference converter.
 #[path = "capture.rs"]
 mod capture;
+#[path = "views.rs"]
+mod views;
 
 use super::*;
 use dxil_metal::runtime::{self, BufferView, DescriptorTableEntry as Entry};
@@ -19,6 +21,7 @@ type Function = Retained<MTL4FunctionDescriptor>;
 enum Scene {
     Guest,
     GuestSample,
+    Static,
     Textured,
     Coarse,
     Ids,
@@ -253,10 +256,32 @@ impl Gpu {
     }
 
     fn render(&self, reference: bool, scene: Scene) -> Vec<[f32; 4]> {
-        let rs = graphics_root();
+        let rs = if scene == Scene::Static {
+            let mut srv = range(Class::Srv, 1);
+            srv.offset_in_descriptors_from_table_start = 3;
+            let mut d = desc(vec![
+                RootParameter {
+                    visibility: 5,
+                    kind: RootParameterKind::Constants { shader_register: 0, register_space: 0, num_32bit_values: 3 },
+                },
+                table(5, vec![srv]),
+            ]);
+            let state = StaticSampler {
+                filter: 0,
+                address_u: 3,
+                address_v: 3,
+                address_w: 3,
+                visibility: 5,
+                ..Default::default()
+            };
+            d.static_samplers = vec![StaticSampler { shader_register: 3, ..state }, state];
+            RootSignature::new_deferred(d)
+        } else {
+            graphics_root()
+        };
         let (v, p) = match scene {
             Scene::Guest => (guest_vs(), guest_ps()),
-            Scene::GuestSample => (guest_vs(), guest_sample_ps()),
+            Scene::GuestSample | Scene::Static => (guest_vs(), guest_sample_ps()),
             Scene::Textured => textured(),
             Scene::Ids => system_ids(),
             Scene::Coarse => coarse(),
@@ -308,16 +333,23 @@ impl Gpu {
         let sd = MTLSamplerDescriptor::new();
         sd.setSupportArgumentBuffers(true);
         let sampler = self.dev.newSamplerStateWithDescriptor(&sd).unwrap();
-        let samplers = self.table(&[Entry::sampler(id(sampler.gpuResourceID()), 0.0)]);
+        let entry = Entry::sampler(id(sampler.gpuResourceID()), 0.0);
+        let samplers = if scene == Scene::Static { self.table(&[Entry::NULL, entry]) } else { self.table(&[entry]) };
         let color = [0.25, 0.75, 0.5, 1.0];
         let constants = self.buffer(&rgba(&[color]));
         let mut entries = [Entry::NULL; 150];
         entries[0] = Entry::buffer(constants.gpuAddress(), 16);
-        entries[14] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
+        entries[if scene == Scene::Static { 3 } else { 14 }] = Entry::texture(id(tex.gpuResourceID()), 0., 0);
         let resources = self.table(&entries);
         let mut root = rs.layout().new_argument_buffer();
-        root.set_descriptor_table(rs.layout(), 2, resources.gpuAddress());
-        root.set_descriptor_table(rs.layout(), 3, samplers.gpuAddress());
+        if scene == Scene::Static {
+            root.set_constants(rs.layout(), 0, 0, &color.map(f32::to_bits)[..3]);
+            root.set_descriptor_table(rs.layout(), 1, resources.gpuAddress());
+            root.set_static_sampler_table(rs.layout(), samplers.gpuAddress());
+        } else {
+            root.set_descriptor_table(rs.layout(), 2, resources.gpuAddress());
+            root.set_descriptor_table(rs.layout(), 3, samplers.gpuAddress());
+        }
         let root = self.buffer(&root.bytes);
         let pass = MTL4RenderPassDescriptor::new();
         let ca = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -367,7 +399,7 @@ impl Gpu {
             let texel = texels[(i / 32) * 2 + (i % 8) / 4];
             let want = match scene {
                 Scene::Guest => color,
-                Scene::GuestSample => texels[2],
+                Scene::GuestSample | Scene::Static => texels[2],
                 Scene::Textured => std::array::from_fn(|j| texel[j] * color[j]),
                 Scene::Ids => [0., 0., 1., 1.],
                 Scene::Coarse => [1., 0., 0., 1.],
@@ -390,7 +422,7 @@ fn native_guest_and_textured_readback() {
             g.guest_compute(false, software, first);
         }
     }
-    for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured, Scene::Ids] {
+    for scene in [Scene::Guest, Scene::GuestSample, Scene::Coarse, Scene::Textured, Scene::Ids, Scene::Static] {
         g.render(false, scene);
     }
 }

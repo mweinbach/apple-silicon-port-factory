@@ -192,7 +192,7 @@ impl Program {
                 0 | 1 => Ok(()), // comments and debug metadata
                 3 if self.code.is_empty() && self.immediate.is_empty() => {
                     let data = &i.words[2..];
-                    if data.is_empty() || data.len() % 4 != 0 || data.len() > 4096 * 4 {
+                    if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > 4096 * 4 {
                         return Err(Invalid("invalid immediate constant buffer length".into()));
                     }
                     self.immediate = data.chunks_exact(4).map(|v| v.try_into().unwrap()).collect();
@@ -458,7 +458,7 @@ impl Program {
                 let used: u32 = self.shared.values().map(|g| g.bytes).sum();
                 if self.stage != ShaderStage::Compute
                     || bytes == 0
-                    || bytes % 4 != 0
+                    || !bytes.is_multiple_of(4)
                     || bytes > 32768 - used
                     || self.shared.insert(id, Shared { stride, bytes, atomic: false }).is_some()
                 {
@@ -601,7 +601,7 @@ impl Program {
 }
 
 fn stride(n: u32) -> Result<u32, Error> {
-    if n == 0 || n % 4 != 0 || n > 2048 {
+    if n == 0 || !n.is_multiple_of(4) || n > 2048 {
         return Err(Invalid(format!("structured stride {n}")));
     }
     Ok(n)

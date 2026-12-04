@@ -212,15 +212,17 @@ fn typed(m: &Memory, s: &mut String, ty: &str, fence: bool) {
     writeln!(s,"  }} else if ({n}->id != 0ul) {{\n    auto tex = {n}_view->tex;\n    const uint first = uint(meta >> 32) & 255u;").unwrap();
     if matches!(m.action, Action::BufferSize) {
         s.push_str("    result = uint4(tex.get_width() - min(first, tex.get_width()));\n");
+    } else if matches!(m.action, Action::Load { .. }) {
+        // The one-past-end coordinate uses Metal's defined out-of-bounds
+        // result, including alpha=1 for formats with no alpha. Avoid wrap
+        // when an invalid D3D index is added to a nonzero alignment offset.
+        s.push_str("    const uint i = uint(min(ulong(index) + first, ulong(tex.get_width())));\n");
+        s.push_str("    result = as_type<uint4>(tex.read(i));\n");
     } else {
         s.push_str("    if (ulong(index) + first < tex.get_width()) {\n");
-        if matches!(m.action, Action::Load { .. }) {
-            s.push_str("      result = as_type<uint4>(tex.read(index + first));\n");
-        } else {
-            writeln!(s, "      tex.write(as_type<{ty}4>(value), index + first);").unwrap();
-            if fence {
-                s.push_str("      tex.fence();\n");
-            }
+        writeln!(s, "      tex.write(as_type<{ty}4>(value), index + first);").unwrap();
+        if fence {
+            s.push_str("      tex.fence();\n");
         }
         s.push_str("    }\n");
     }
@@ -233,6 +235,11 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
     let [x, y] = m.offset;
     let offset = format!("int2({x}, {y})");
     writeln!(s, "if ({n} && {n}->id != 0ul) {{\n  auto tex = {n}_view->tex;").unwrap();
+    let zero_slice = if array { ", 0u" } else { "" };
+    let out_of_bounds = format!("tex.read(uint2(tex.get_width(),0u){zero_slice}, 0u)");
+    // The legacy descriptor has no base-mip field. The native binding
+    // contract requires the clamp in the view's mip number space.
+    let clamp = format!("max(as_type<float>(uint({n}->meta)), 0.0f)");
     match &m.action {
         Action::Load { coord, .. } | Action::Store { coord, .. } => {
             let Target::Binding((class, _)) = m.target else { unreachable!() };
@@ -242,7 +249,12 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
             let mip = if srv { "addr.w" } else { "0u" };
             let slice = if array { ", addr.z" } else { "" };
             let check = if array { " && addr.z < tex.get_array_size()" } else { "" };
-            let mip_check = if srv { "addr.w < tex.get_num_mip_levels() && " } else { "" };
+            let mip_check = if srv {
+                writeln!(s, "  const float min_lod = {clamp};").unwrap();
+                "addr.w < tex.get_num_mip_levels() && min_lod <= float(tex.get_num_mip_levels()-1u) && floor(min_lod) <= float(addr.w) && "
+            } else {
+                ""
+            };
             writeln!(s, "  if ({mip_check}xy.x < tex.get_width({mip}) && xy.y < tex.get_height({mip}){check}) {{")
                 .unwrap();
             if matches!(m.action, Action::Store { .. }) {
@@ -252,6 +264,7 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
                 }
             } else {
                 writeln!(s, "    result = as_type<uint4>(tex.read(xy{slice}, {mip}));").unwrap();
+                writeln!(s, "  }} else {{\n    result = as_type<uint4>({out_of_bounds});").unwrap();
             }
             s.push_str("  }\n");
         }
@@ -265,7 +278,12 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
             .unwrap();
             let slice = if array { ", min(pf_ftou(rint(uv)).z, tex.get_array_size() - 1u)" } else { "" };
             let bias = format!("as_type<float>(uint({sam}->meta))");
-            let clamp = format!("as_type<float>(uint({n}->meta))");
+            let (extra, missing) = if let Sample::Gather(ch, _) = mode {
+                (" && min_lod < 1.0f", format!("{ty}4({out_of_bounds}.{})", lane(*ch)))
+            } else {
+                ("", out_of_bounds)
+            };
+            writeln!(s, "    const float min_lod = {clamp};").unwrap();
             let method = match mode {
                 Sample::Gather(ch, programmable) => {
                     // D3D sign extends the low six bits. Analysis proved both
@@ -278,7 +296,7 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
                     format!("gather(state, uv.xy{slice}, {offset}, component::{})", lane(*ch))
                 }
                 Sample::Level(lod) => {
-                    format!("sample(state, uv.xy{slice}, level(max({}.x, {clamp})), {offset})", float(*lod))
+                    format!("sample(state, uv.xy{slice}, level(max({}.x, min_lod)), {offset})", float(*lod))
                 }
                 Sample::Implicit | Sample::Bias(_) | Sample::Grad(..) => {
                     let lod = match mode {
@@ -289,10 +307,15 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
                         }
                         _ => unreachable!(),
                     };
-                    format!("sample(state, uv.xy{slice}, {lod}, min_lod_clamp({clamp}), {offset})")
+                    format!("sample(state, uv.xy{slice}, {lod}, min_lod_clamp(min_lod), {offset})")
                 }
             };
-            writeln!(s, "    result = as_type<uint4>(tex.{method});\n  }}").unwrap();
+            writeln!(
+                s,
+                "    if (min_lod <= float(tex.get_num_mip_levels()-1u){extra}) result = as_type<uint4>(tex.{method});"
+            )
+            .unwrap();
+            writeln!(s, "    else result = as_type<uint4>({missing});\n  }}").unwrap();
         }
         Action::TextureSize { mip, mode } => {
             let count = if array { "tex.get_array_size()" } else { "0u" };

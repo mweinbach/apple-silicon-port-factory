@@ -52,7 +52,9 @@ inline uint pf_encode(uint bits, uint width, PFKind kind) {
         case PF_UINT: return min(bits, limit);
         case PF_INT: return uint(clamp(as_type<int>(bits), -hi-1, hi)) & limit;
         case PF_FLOAT:
-            if (width == 16) return uint(as_type<ushort>(half(f)));
+            // D3D narrows floating formats toward zero, saturating finite
+            // overflow. A native half cast would round to nearest here.
+            if (width == 16) return ((bits >> 16) & 0x8000u) | pf_ufloat(abs(f), 10u);
             return pf_ufloat(f, width - 5u);
         case PF_SNORM: return uint(int(round(clamp(f, -1.0f, 1.0f) * float(hi)))) & limit;
         default: return uint(round(clamp(f, 0.0f, 1.0f) * float(limit)));
@@ -68,15 +70,18 @@ inline uint pf_width(PFLayout l, uint i) {
 }
 inline uint4 pf_sw_read(device const uchar *data, ulong meta, uint index) {
     PFLayout l = pf_layout(pf_format(meta));
-    if (!l.bytes || index >= uint(meta) / l.bytes) return uint4(0);
-    device const uchar *p = data + index * l.bytes;
+    if (!l.bytes) return uint4(0);
+    // Out-of-bounds reads zero present components. Still supply defaults for
+    // missing components and apply the original view's component mapping.
+    bool valid = index < uint(meta) / l.bytes;
+    device const uchar *p = data + (valid ? index * l.bytes : 0u);
     uint one = l.kind == PF_UINT || l.kind == PF_INT ? 1u : as_type<uint>(1.0f);
     uint4 v(0u, 0u, 0u, one);
     bool packed_view = l.bits == 10 || l.bits == 11;
-    uint word = packed_view ? pf_word(p, 4) : 0u;
+    uint word = valid && packed_view ? pf_word(p, 4) : 0u;
     for (uint i = 0; i < pf_channels(l); ++i) {
         uint width = pf_width(l, i);
-        uint raw = packed_view ? (word >> (i * l.bits)) & pf_max(width)
+        uint raw = !valid ? 0u : packed_view ? (word >> (i * l.bits)) & pf_max(width)
                                : pf_word(p + i * (width / 8u), width / 8u);
         v[i] = pf_decode(raw, width, l.kind);
         if (l.kind == PF_SRGB && i != 3) v[i] = as_type<uint>(pf_linear(as_type<float>(v[i])));
