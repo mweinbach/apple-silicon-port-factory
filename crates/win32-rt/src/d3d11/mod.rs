@@ -1,5 +1,5 @@
 //! Universal Direct3D 11.0 / 11.1 COM runtime backed by `d3d12-metal`,
-//! `dxil-metal` (SM4/5 FXC DXBC -> DXIL via `libdxilconv` -> Metal 4 AIR),
+//! `dxil-metal` (original shader containers and shared compiler policy),
 //! and `win32-rt`'s DXGI layer.
 //!
 //! Set `PORT_D3D11=0` to explicitly disable D3D11 (`DXGI_ERROR_UNSUPPORTED`).

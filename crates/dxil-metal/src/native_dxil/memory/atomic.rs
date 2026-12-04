@@ -11,6 +11,8 @@ use super::super::{
 use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
 
+pub(in super::super) mod texture;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Operation {
     Add,
@@ -57,10 +59,30 @@ impl Operation {
         })
     }
 
+    fn function(self) -> &'static str {
+        match self {
+            Self::Add => "fetch_add",
+            Self::And => "fetch_and",
+            Self::Or => "fetch_or",
+            Self::Xor => "fetch_xor",
+            Self::Min | Self::UMin => "fetch_min",
+            Self::Max | Self::UMax => "fetch_max",
+            Self::Exchange => "exchange",
+            Self::CompareExchange => unreachable!("strong CAS uses a retry loop"),
+        }
+    }
+
     /// The surrounding scope supplies a checked atomic_uint* named cell.
     /// A strong compare-exchange retries only spurious failures. A real
     /// mismatch returns the observed bits, even if they later change again.
-    fn word(self, s: &mut String, id: Id, new: &str, compare: Option<&str>, pair: bool) {
+    pub(in crate::native_dxil) fn word(
+        self,
+        s: &mut String,
+        id: Id,
+        new: &str,
+        compare: Option<&str>,
+        pair: bool,
+    ) {
         match self {
             Self::CompareExchange => {
                 let expected = compare.unwrap();
@@ -87,16 +109,7 @@ impl Operation {
                 writeln!(s, "    v{id} = old;").unwrap();
             }
             op => {
-                let f = match op {
-                    Self::Add => "fetch_add",
-                    Self::And => "fetch_and",
-                    Self::Or => "fetch_or",
-                    Self::Xor => "fetch_xor",
-                    Self::UMin => "fetch_min",
-                    Self::UMax => "fetch_max",
-                    Self::Exchange => "exchange",
-                    _ => unreachable!(),
-                };
+                let f = op.function();
                 writeln!(
                     s,
                     "    v{id} = atomic_{f}_explicit(cell, {new}, memory_order_relaxed);"
@@ -220,20 +233,25 @@ inline void pf_atomic_store(device uint* p, ulong size, ulong offset, uint bits)
 }
 "#;
 
-pub(in super::super) fn may_alias(plan: &Plan, r: &ResourceAccess) -> bool {
-    let buffer = |k| matches!(k, Kind::Raw | Kind::Structured { .. });
-    buffer(r.kind) && plan.access.iter().any(|a| a.atomic && buffer(a.kind))
+pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) -> bool {
+    let buffer = |k| {
+        matches!(
+            k,
+            Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { component: 4 | 5 }
+        )
+    };
+    buffer(r.kind) && stage.iter().any(|a| a.atomic && buffer(a.kind))
 }
 
-struct Interlocked {
-    op: Operation,
-    coordinates: [Id; 3],
-    compare: Option<Id>,
-    new: Id,
+pub(in crate::native_dxil) struct Interlocked {
+    pub op: Operation,
+    pub coordinates: [Id; 3],
+    pub compare: Option<Id>,
+    pub new: Id,
 }
 
 impl Interlocked {
-    fn decode(ir: &Shader, i: &Inst, opcode: u32) -> Result<Self> {
+    pub(in crate::native_dxil) fn decode(ir: &Shader, i: &Inst, opcode: u32) -> Result<Self> {
         let a = &i.args;
         Ok(if opcode == 78 {
             Self {
@@ -281,7 +299,9 @@ pub(in super::super) fn verify(
     let a = Interlocked::decode(ir, i, opcode)?;
     let count = match r.kind {
         Kind::Raw => 1,
+        Kind::TypedBuffer { component: 4 | 5 } => 1,
         Kind::Structured { stride } if stride >= 4 && stride % 4 == 0 => 2,
+        k if k.texture_component().is_some() => texture::check(r, a.op)?,
         kind => return Err(unsupported(format!("atomic UAV view {kind:?}"))),
     };
     for &id in &a.coordinates[..count] {
@@ -295,7 +315,9 @@ pub(in super::super) fn verify(
         ir.defined(id)?;
     }
     let byte = a.coordinates[count - 1];
-    if matches!(ir.value(byte)?.data, Data::Bits(_) | Data::Zero) {
+    if matches!(r.kind, Kind::Raw | Kind::Structured { .. })
+        && matches!(ir.value(byte)?.data, Data::Bits(_) | Data::Zero)
+    {
         let offset = ir.uint(byte)?;
         if offset % 4 != 0 || matches!(r.kind, Kind::Structured { stride } if offset > stride - 4) {
             return Err(unsupported(format!(
@@ -317,6 +339,9 @@ pub(in super::super) fn emit(
     r: &ResourceAccess,
 ) -> Result<()> {
     let a = Interlocked::decode(ir, i, opcode)?;
+    if r.kind.texture_component().is_some() {
+        return texture::emit(s, ir, i, r, &a);
+    }
     let id = i.result.unwrap();
     let index = value(ir, a.coordinates[0])?;
     let compare = a.compare.map(|v| value(ir, v)).transpose()?;
@@ -325,6 +350,9 @@ pub(in super::super) fn emit(
     buffer(s, r)?;
     match r.kind {
         Kind::Raw => writeln!(s, "    ulong offset = ulong({index});").unwrap(),
+        Kind::TypedBuffer { component } => {
+            super::super::typed_buffer::atomic::offset(s, component, &index)?;
+        }
         Kind::Structured { stride } => {
             let field = value(ir, a.coordinates[1])?;
             writeln!(

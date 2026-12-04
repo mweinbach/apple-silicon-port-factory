@@ -26,6 +26,7 @@ pub mod ffi;
 pub mod formats;
 pub mod hash;
 pub mod helper;
+pub mod linear;
 pub mod manifest;
 pub mod native;
 pub mod native_dxbc;
@@ -48,7 +49,7 @@ pub mod spirv_metal;
 pub mod vulkan_shader;
 mod wire;
 
-pub use cache::{BackendKind, CacheConfig, CacheStats, ShaderCache, ShaderPipeline};
+pub use cache::{BackendKind, CacheConfig, CacheStats, LinkedStages, MeshStages, ShaderCache, ShaderPipeline, StageVariants};
 pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{
@@ -62,6 +63,16 @@ pub use root_signature::{
     RootParameter, RootParameterKind, RootParameterLayout, RootParameterLayoutKind, RootSignature, RootSignatureDesc,
     RootSignatureLayout, RootSignatureVersion, StaticSampler, StaticSamplerTableLayout, TableRangeLayout, TopLevelArgumentBuffer,
 };
+
+/// Check original mesh stage linkage without importing shader bodies or
+/// opening Metal. Callers also check each translation and renderer state.
+pub fn preflight_native_mesh(
+    amplification: Option<&[u8]>,
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> Result<(), Error> {
+    native_dxil::mesh::check_link(amplification, mesh, pixel).map(drop)
+}
 
 /// Errors from this crate. Cloneable so cached failures can be handed to every requester.
 #[derive(Debug, Clone, PartialEq)]

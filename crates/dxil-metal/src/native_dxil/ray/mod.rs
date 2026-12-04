@@ -8,7 +8,16 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod abi;
+mod emit;
+mod import;
+mod link;
 mod rdat;
+
+pub use link::{
+    translate, translate_with_passes, Export, Layout, Pipeline, Program, Record, Stage,
+    Translation, ENTRY,
+};
 
 /// Checked library index. Indexing checks container and export identities.
 /// Stage signatures, resources and instructions require a linked translation.
@@ -21,7 +30,7 @@ pub struct LibraryInfo {
 
 impl LibraryInfo {
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        parse(bytes).map(|(info, _)| info)
+        parse(bytes).map(|(info, _, _)| info)
     }
 
     /// D3D accepts either spelling. Never resolve an overloaded short name
@@ -41,7 +50,7 @@ impl LibraryInfo {
     }
 }
 
-fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block)> {
+fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block, Container<'_>)> {
     let c = Container::parse(bytes).map_err(|e| invalid(e.to_string()))?;
     for tag in [
         dxbc::FOURCC_DXIL,
@@ -109,6 +118,7 @@ fn parse(bytes: &[u8]) -> Result<(LibraryInfo, stream::Block)> {
             global_root,
         },
         module,
+        c,
     ))
 }
 

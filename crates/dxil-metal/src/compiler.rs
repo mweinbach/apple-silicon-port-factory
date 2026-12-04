@@ -383,7 +383,7 @@ impl Drop for RtConfig {
 /// A configured compiler plus the objects it borrows (must outlive compilation).
 type ConfiguredCompiler = (Compiler, Option<RtConfig>, Option<CString>, Option<CString>, Option<std::sync::Arc<RootSignature>>);
 
-fn root_sig_covers(desc: &RootSignatureDesc, ty: DescriptorRangeType, space: u32, reg: u32) -> bool {
+pub(crate) fn root_sig_covers(desc: &RootSignatureDesc, ty: DescriptorRangeType, space: u32, reg: u32) -> bool {
     if ty == DescriptorRangeType::Sampler && desc.static_samplers.iter().any(|s| s.register_space == space && s.shader_register == reg) {
         return true;
     }

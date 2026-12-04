@@ -132,7 +132,7 @@ fn follows_operands(i: &Inst) -> bool {
         | Op::Select
         | Op::Phi(_) => true,
         Op::Dx { opcode, .. } => {
-            matches!(opcode, 57 | 59 | 94 | 216 | 217) || math::signature(opcode).is_some()
+            matches!(opcode, 57 | 59 | 94 | 216..=218) || math::signature(opcode).is_some()
         }
         _ => false,
     }
@@ -162,6 +162,11 @@ pub(in super::super) fn varying_blocks(ir: &Shader) -> Result<Vec<bool>> {
         }
         for i in &block.code {
             let Some(id) = i.result else { continue };
+            if super::super::wave::group_uniform(ir, i) {
+                // Ignore operand variation only. The fixed point below still
+                // propagates divergent control to every result in the block.
+                continue;
+            }
             if follows_operands(i) {
                 for &arg in &i.args {
                     users[arg].push(id);

@@ -8,6 +8,7 @@ use crate::{
     spirv_metal::{MetalTarget, MetalToolchain},
     CompiledShader, CompilerPolicy, Error, ShaderProducer, ShaderReflection, ShaderStage,
 };
+use std::path::{Path, PathBuf};
 
 mod reflection;
 mod wire;
@@ -73,6 +74,33 @@ pub(crate) fn request_key(
 /// Exact Tier-1 key, shared by standalone CLI export, helper, prewarm and draw.
 pub fn artifact_key(namespace: &str, bytes: &[u8], expected: ShaderStage, optimize: bool) -> u128 {
     request_key(namespace, hash128(bytes), expected, optimize)
+}
+
+pub(crate) fn artifact_path(namespace: &str, key: u128) -> PathBuf {
+    let hex = format!("{key:032x}");
+    Path::new(namespace)
+        .join(&hex[..2])
+        .join(format!("{hex}.aw2s"))
+}
+
+/// Check the exact entry in one export directory. This never consults a
+/// fallback, process-global cache, compiler, GPU or environment override.
+pub fn read_artifact(
+    root: &Path,
+    namespace: &str,
+    bytes: &[u8],
+    expected: ShaderStage,
+    optimize: bool,
+) -> Result<CompiledShader, Error> {
+    CompilerPolicy::from_namespace(namespace)
+        .ok_or_else(|| Error::InvalidInput("expected native or mixed shader namespace".into()))?;
+    let key = artifact_key(namespace, bytes, expected, optimize);
+    let path = artifact_path(namespace, key);
+    let data = crate::pso_manifest::read_regular_file_nofollow(root, &path)
+        .map_err(|e| Error::Io(format!("{}: {e}", root.join(path).display())))?;
+    let shader = crate::cache::decode_entry(&data, key)?;
+    shader.check_sm13_request(namespace, bytes, expected, optimize, key)?;
+    Ok(shader)
 }
 
 /// Build a native entry with an explicit SDK. No destination GPU is needed.
@@ -144,6 +172,34 @@ pub(crate) fn compile_for_namespace(
 }
 
 impl CompiledShader {
+    pub(crate) fn check_sm13_request(
+        &self,
+        namespace: &str,
+        bytes: &[u8],
+        expected: ShaderStage,
+        optimize: bool,
+        key: u128,
+    ) -> Result<(), Error> {
+        let meta = self.sm13_metadata()?;
+        if self.key != key
+            || self.stage != expected
+            || meta.original_hash != hash128(bytes)
+            || meta.optimize != optimize
+            || Some(meta.translation.version) != super::detect(bytes)
+            || meta.build.as_ref().is_none_or(|b| b.namespace != namespace)
+            || meta
+                .translation
+                .eliminated
+                .last()
+                .is_some_and(|&at| at >= bytes.len() / 4)
+        {
+            return Err(Error::Io(format!(
+                "SM1–3 request and artifact {key:032x} disagree"
+            )));
+        }
+        Ok(())
+    }
+
     /// Typed requirements of a loaded SM1–3 library. The wire decoder and
     /// `ShaderPipeline::compile_sm13` validate these against the artifact.
     pub fn sm13_metadata(&self) -> Result<&StageMetadata, Error> {

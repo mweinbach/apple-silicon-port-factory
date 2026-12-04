@@ -20,6 +20,7 @@ use super::{
     initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
     shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
+use crate::metal::linear::LinearTrial;
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
 use crate::metal::passtiming::{
     self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
@@ -180,6 +181,8 @@ pub struct ComputePipeline {
     pub(crate) slot_plans: super::StageSlotPlans,
     pub hk_profile: HandleKindProfile,
     pub(crate) tbuf_spec: Option<Arc<ComputeTbufSpec>>,
+    // Only attached to opt-in runtime PSOs. Prewarm and expected keys stay compatible.
+    pub(crate) linear: Option<Arc<LinearTrial>>,
 }
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
@@ -206,6 +209,11 @@ pub(super) fn compute_threadgroup(shader: &CompiledShader, bytecode: &[u8]) -> R
 }
 
 impl ComputePipeline {
+    /// Optional MSC linear control, including readiness and actual dispatch counts.
+    pub fn linear_trial(&self) -> Option<&LinearTrial> {
+        self.linear.as_deref()
+    }
+
     /// Active interned GPU pass-timing / lifecycle contributor ID for this pipeline's current
     /// specialization (1 relaxed load on hot dispatch path).
     #[inline(always)]
@@ -316,6 +324,8 @@ impl ComputePipeline {
         variant_key.variant.tbuf_read_mask = eff_r;
         variant_key.variant.tbuf_write_mask = eff_w;
         variant_key.variant.tbuf_spec_gen = next_gen;
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::record_variant(&variant_key);
         let new_cid = intern_pipeline_contributor(&variant_key);
         self.contrib_id.store(new_cid, Ordering::Release);
         lifecycle::finish_build(
@@ -365,9 +375,41 @@ impl ComputePipeline {
         immut_opt: bool,
     ) -> Result<ComputePipeline, String> {
         let rs_for_manifest = rs.clone();
-        let out = Self::new_in_cache(pso_cache()?, rs, dxil, label, pin_tg, immut_opt)?;
+        let mut out = Self::new_in_cache(pso_cache()?, rs, dxil, label, pin_tg, immut_opt)?;
         crate::metal::pso_manifest::note_compute(&rs_for_manifest, dxil, pin_tg, immut_opt);
+        if crate::metal::linear::enabled() {
+            out.linear = Some(LinearTrial::start(&out, dxil, pin_tg, immut_opt));
+        }
         Ok(out)
+    }
+
+    pub(crate) fn configure_descriptor(
+        desc: &MTL4ComputePipelineDescriptor,
+        threadgroup: [u32; 3],
+        pin_tg: bool,
+        immut_opt: bool,
+        sched: &ComputeSchedulingOpts,
+    ) {
+        if pin_tg {
+            let total = (threadgroup[0] as usize)
+                .saturating_mul(threadgroup[1] as usize)
+                .saturating_mul(threadgroup[2] as usize);
+            if total > 0 && total <= 1024 {
+                desc.setMaxTotalThreadsPerThreadgroup(total);
+                desc.setRequiredThreadsPerThreadgroup(MTLSize {
+                    width: threadgroup[0] as usize,
+                    height: threadgroup[1] as usize,
+                    depth: threadgroup[2] as usize,
+                });
+                desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
+            }
+        }
+        if immut_opt {
+            apply_immutable_pipeline_options(desc);
+            desc.setSupportBinaryLinking(false);
+            desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
+        }
+        apply_compute_scheduling_options(desc, sched);
     }
 
     fn compute_base_cache_key(
@@ -460,32 +502,9 @@ impl ComputePipeline {
         {
             desc.setLabel(Some(&NSString::from_str(&l)));
         }
-        if pin_tg {
-            let total = (threadgroup[0] as usize)
-                .saturating_mul(threadgroup[1] as usize)
-                .saturating_mul(threadgroup[2] as usize);
-            if total > 0 && total <= 1024 {
-                desc.setMaxTotalThreadsPerThreadgroup(total);
-                desc.setRequiredThreadsPerThreadgroup(MTLSize {
-                    width: threadgroup[0] as usize,
-                    height: threadgroup[1] as usize,
-                    depth: threadgroup[2] as usize,
-                });
-                desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
-            }
-        }
-        if immut_opt {
-            apply_immutable_pipeline_options(&desc);
-            desc.setSupportBinaryLinking(false);
-            desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
-        }
         let sched = ComputeSchedulingOpts::from_env();
-        let sched_salt = if sched.is_active() {
-            apply_compute_scheduling_options(&desc, &sched);
-            sched.cache_key_salt()
-        } else {
-            0
-        };
+        Self::configure_descriptor(&desc, threadgroup, pin_tg, immut_opt, &sched);
+        let sched_salt = sched.cache_key_salt();
         let base_cache_key =
             Self::compute_base_cache_key(shader.key, threadgroup, pin_tg, immut_opt, &sched);
         let cache_key =
@@ -535,6 +554,8 @@ impl ComputePipeline {
                 sched_salt,
             },
         };
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::record_pipeline(&contrib_key, &rs, dxil, sched);
         let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,
@@ -576,6 +597,7 @@ impl ComputePipeline {
             slot_plans,
             hk_profile,
             tbuf_spec,
+            linear: None,
         })
     }
 
@@ -649,6 +671,7 @@ impl ComputePipeline {
             slot_plans,
             hk_profile: HandleKindProfile::OPAQUE,
             tbuf_spec: None,
+            linear: None,
         })
     }
 
@@ -764,6 +787,7 @@ impl ComputePipeline {
             slot_plans,
             hk_profile: HandleKindProfile::OPAQUE,
             tbuf_spec,
+            linear: None,
         })
     }
 }

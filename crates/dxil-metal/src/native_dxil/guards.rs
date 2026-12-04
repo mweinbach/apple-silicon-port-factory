@@ -2,8 +2,14 @@
 //! the opposite condition. Prove that the edge cannot reach a use before
 //! omitting its parallel copy. Never invent a value for a live undef.
 use super::{ir::*, unsupported, Result};
+use std::collections::BTreeSet;
 
-pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<()> {
+mod edge;
+
+/// Return the leader-only phis that need initialized Metal storage for
+/// nonparticipating source values passed by value to a broadcast.
+pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<BTreeSet<Id>> {
+    let mut leader_only = BTreeSet::new();
     let mut edges = vec![];
     for (b, block) in ir.blocks.iter().enumerate() {
         for i in &block.code {
@@ -16,7 +22,7 @@ pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<()> {
         }
     }
     if edges.is_empty() {
-        return Ok(());
+        return Ok(leader_only);
     }
     // Each edge proof scans the function a bounded number of times.
     let work = ir
@@ -39,13 +45,17 @@ pub(super) fn verify(ir: &Shader, order: &[usize]) -> Result<()> {
     }
     for (p, b, i) in edges {
         let id = i.result.unwrap();
-        if !unobserved(ir, order, &defs, p, b, id) {
+        if super::wave::leader_input(ir, &defs, p, b, i) {
+            leader_only.insert(id);
+        } else if !unobserved(ir, order, &defs, p, b, id)
+            && !edge::unobserved(ir, order, &defs, p, b, id)
+        {
             return Err(
                 unsupported(format!("possibly live undef for phi %{id} from block {p}")).at(i.loc),
             );
         }
     }
-    Ok(())
+    Ok(leader_only)
 }
 
 fn reachable(ir: &Shader, start: usize, known: &[Option<bool>]) -> Vec<bool> {

@@ -19,6 +19,8 @@ use crate::Error;
 
 mod groups;
 mod sm13;
+mod provenance;
+pub use groups::{ray_dispatch_key, graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 
@@ -379,12 +381,16 @@ impl ShaderCache {
             .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
             .unwrap_or(raw_ns);
         let fallback_dir = find_bundled_cache_dir(&resolved_ns, config.disk_dir.as_deref());
+        Self::with_dirs(config, resolved_ns, fallback_dir)
+    }
+
+    fn with_dirs(config: CacheConfig, namespace: String, fallback_dir: Option<PathBuf>) -> Self {
         let fallback_namespace = fallback_dir
             .as_ref()
             .and_then(|d| d.file_name().and_then(|n| n.to_str()).map(String::from));
         Self {
             config,
-            namespace: resolved_ns,
+            namespace,
             fallback_dir,
             fallback_namespace,
             fallback_keys: RwLock::default(),
@@ -845,6 +851,22 @@ pub struct ShaderPipeline {
 }
 
 impl ShaderPipeline {
+    /// Open the in-process native compiler for PORT_SHADER_TARGET and an
+    /// isolated output root. Do not consult user or app caches, discover a
+    /// helper, or record new requests while replaying a portable capture.
+    /// Exporters should read back every required entry before publication,
+    /// since normal cache writes are best effort.
+    pub fn for_native_export(root: &Path) -> Result<Self, Error> {
+        if Self::sm13_requires_cache() {
+            return Err(Error::Load("native export requires an enabled build host".into()));
+        }
+        let policy = CompilerPolicy::Native;
+        let compiler = DirectCompiler::open(policy)?;
+        let config = CacheConfig { disk_dir: Some(root.to_owned()), memory_limit_bytes: 0 };
+        let cache = ShaderCache::with_dirs(config, compiler.fingerprint().to_owned(), None);
+        Ok(Self::from_parts(cache, policy, Backend::InProcess(Box::new(compiler))))
+    }
+
     /// Opens the cache with the backend chosen by [`BackendKind::from_env`] (or `auto`).
     pub fn new(config: CacheConfig) -> Result<Self, Error> {
         match BackendKind::from_env() {
@@ -1056,12 +1078,30 @@ impl ShaderPipeline {
         group: Option<u128>,
         route: impl FnOnce() -> Result<Route, Error>,
     ) -> Result<Arc<CompiledShader>, Error> {
+        self.compile_variant(req, req.options, group, route)
+    }
+
+    // Geometry and tessellation need different Metal entry names on their two
+    // routes. The group key commits to BOTH requests. Use the historical
+    // request for exact lookup so a player need never
+    // predict a compiler decision. Only a build miss needs the chosen options.
+    fn compile_variant(
+        &self,
+        req: &CompileRequest,
+        native_options: &CompileOptions,
+        group: Option<u128>,
+        route: impl FnOnce() -> Result<Route, Error>,
+    ) -> Result<Arc<CompiledShader>, Error> {
         if req.entry_point == Some("") {
             return Err(Error::InvalidInput("empty entry point name".into()));
         }
         let dxil_hash = hash128(req.dxil);
         let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
-        if !is_cache_only_mode() && self.backend() != BackendKind::CacheOnly {
+        // Only a pipeline recipe can reconstruct a mixed group key. Recording a
+        // standalone request here invents an ungrouped key that nobody built.
+        // Independent calls to compile() still record their own request, even
+        // when exactly the same input also occurs in a linked group.
+        if group.is_none() && !is_cache_only_mode() && self.backend() != BackendKind::CacheOnly {
             if let Some(m) = self.manifest.read().unwrap().as_ref() {
                 if let Err(e) = m.record_with_dxil_hash(req, dxil_hash, fp64_lower) {
                     log::warn!(target: "shaders", "shader manifest: {e}");
@@ -1071,7 +1111,7 @@ impl ShaderPipeline {
         let mut key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, &self.fingerprint);
         if let Some(group) = group {
             debug_assert_eq!(self.policy, CompilerPolicy::PreferNative);
-            key = KeyHasher::new("port-factory/recipe-stage/v1").u128(group).u128(key).finish();
+            key = group_stage_key(group, key);
         }
         let fb_ns = self
             .cache
@@ -1106,10 +1146,19 @@ impl ShaderPipeline {
         if let Some(fk) = fb_key {
             self.cache.remember_fallback_key(key, fk);
         }
-        let inner = CompileRequest { expected_stage: None, ..*req };
+        let build = || {
+            let route = route()?;
+            let options = if route == Route::Native { native_options } else { req.options };
+            let inner = CompileRequest { expected_stage: None, options, ..*req };
+            match &self.backend {
+                Backend::InProcess(compiler) => compiler.compile(&inner, route),
+                Backend::Helper(c) => c.compile_routed(&inner, key, route),
+                Backend::CacheOnly => Err(Error::Load("cannot build a shader in cache-only mode".into())),
+            }
+        };
         let s = match &self.backend {
-            Backend::InProcess(compiler) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || compiler.compile(&inner, route()?)),
-            Backend::Helper(c) => self.cache.get_or_compile_with_fallback_key(key, fb_key, || c.compile_routed(&inner, key, route()?)),
+            Backend::InProcess(_) | Backend::Helper(_) =>
+                self.cache.get_or_compile_with_fallback_key(key, fb_key, build),
             Backend::CacheOnly => self.cache.lookup_only(key, fb_key).ok_or_else(|| Error::Load(format!(
                 "precompiled shader cache miss for key {key:032x} (namespace={}, stage={:?}, entry={:?}, input={dxil_hash:032x}). Record this variant and rebuild the shader bundle",
                 self.fingerprint, req.expected_stage, req.entry_point
@@ -1119,6 +1168,7 @@ impl ShaderPipeline {
             return Err(Error::Io(format!("shader {key:032x} was built by {}, incompatible with {}",
                 s.producer.as_str(), self.policy.as_str())));
         }
+        provenance::check(req.dxil, &s)?;
         match req.expected_stage {
             Some(want) if want != s.stage => Err(Error::StageMismatch { expected: want, actual: s.stage }),
             _ => Ok(s),
@@ -1202,6 +1252,26 @@ mod cache_only_tests {
                 json: "{}".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn native_stage_hits_need_the_original_family_and_contract() {
+        use crate::{native::NativeBindings as B, ShaderProducer as P};
+        let source = include_bytes!("../tests/fixtures/entry_v2.vs.dxil");
+        let mut s = dummy_compiled(7, ShaderStage::Vertex, b"MTLB_fixture");
+        s.producer = P::NativeDxil;
+        s.reflection.json.clear();
+        assert!(provenance::check(source, &s).is_err());
+        s.native_bindings = Some(B::Dxil(vec![]));
+        provenance::check(source, &s).unwrap();
+        s.reflection.function_name = "another_entry".into();
+        assert!(provenance::check(source, &s).is_err());
+        s.reflection.function_name = s.function_name.clone();
+        s.producer = P::NativeDxbc;
+        s.native_bindings = Some(B::Dxbc(vec![]));
+        assert!(provenance::check(source, &s).is_err());
+        s.producer = P::Msc;
+        assert!(provenance::check(source, &s).is_err());
     }
 
     #[test]

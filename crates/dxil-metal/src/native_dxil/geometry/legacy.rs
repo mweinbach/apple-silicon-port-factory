@@ -34,6 +34,7 @@ fn field(f: &Row, id: usize, geometry_output: bool) -> Result<Field, Error> {
     ) {
         (0, _, _, _, _) if !name.starts_with("SV_") => Semantic::Varying,
         (1, "SV_POSITION", 0, Scalar::Float, 15) => Semantic::Position,
+        (7, "SV_PRIMITIVEID", 0, Scalar::Uint, 1) if geometry_output => Semantic::PrimitiveId,
         (4, "SV_RENDERTARGETARRAYINDEX", 0, Scalar::Uint, 1) if geometry_output => Semantic::Layer,
         (5, "SV_VIEWPORTARRAYINDEX", 0, Scalar::Uint, 1) if geometry_output => Semantic::Viewport,
         _ => return Err(Unsupported(format!("linked semantic {f:?}"))),
@@ -131,13 +132,17 @@ pub(crate) fn legacy(p: &Program, entry: &str) -> Result<(String, StageInfo), Er
             g.max_output_vertices,
             1,
             g.output_topology,
-            1,
+            p.geometry_instance_count().expect("geometry stage"),
         )
         .map_err(convert)?;
         if !outputs.iter().any(|f| f.semantic == Semantic::Position) {
             return Err(Unsupported("raster geometry needs SV_Position".into()));
         }
         for (i, f) in p.inputs().iter().enumerate() {
+            // The checked vPrim declaration reads the invocation argument.
+            if f.register == u32::MAX {
+                continue;
+            }
             field(f, i, false)?;
             let r = f.register;
             if f.declared_mask != 0 {
