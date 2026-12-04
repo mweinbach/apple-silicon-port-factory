@@ -144,6 +144,7 @@ pub(super) struct Block {
 #[derive(Debug, Default)]
 pub(super) struct Shader {
     pub entry: String,
+    pub graphics: Option<super::graphics::Interface>,
     pub threads: [u32; 3],
     pub resources: Vec<Resource>,
     pub values: Vec<Value>,

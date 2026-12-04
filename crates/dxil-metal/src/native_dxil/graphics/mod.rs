@@ -1,0 +1,170 @@
+//! Graphics stages share the importer, root layout, instruction verifier and
+//! control-flow emitter with compute. Signature IDs address DXIL elements.
+//! The Metal linker sees semantic names, independent of DXIL register packing.
+mod intrinsic;
+mod signature;
+mod stage;
+
+use super::{ir::*, unsupported, Result};
+use crate::{dxbc::ProgramKind, CompileOptions, StageInMode, StageInfo, Tristate, VertexAttribute};
+pub(super) use intrinsic::{check, handles, instruction};
+pub(super) use signature::{signature_rows, varying, SignatureRow};
+
+const EARLY_DEPTH: u64 = 1 << 3;
+const VIEWPORT_OR_LAYER: u64 = 1 << 9;
+const UAV_ALL_STAGES: u64 = 1 << 16;
+const EXTENDED_DRAW: u64 = 1 << 38;
+
+pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
+    match kind {
+        ProgramKind::Vertex => VIEWPORT_OR_LAYER | UAV_ALL_STAGES | EXTENDED_DRAW,
+        ProgramKind::Pixel => EARLY_DEPTH | VIEWPORT_OR_LAYER | UAV_ALL_STAGES,
+        _ => 0,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Interface {
+    vertex: bool,
+    early_depth: bool,
+    pub inputs: Vec<Field>,
+    pub outputs: Vec<Field>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Component {
+    Float,
+    Int,
+    Uint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Semantic {
+    Attribute(u8),
+    Varying,
+    VertexId,
+    InstanceId,
+    Position,
+    Layer,
+    Viewport,
+    PrimitiveId,
+    SampleIndex,
+    FrontFace,
+    Coverage,
+    Target,
+    Depth(&'static str),
+}
+
+/// One semantic index, including one row of an array or matrix. Columns on
+/// loadInput/storeOutput are relative to this field, even in a packed register.
+#[derive(Debug)]
+pub(super) struct Field {
+    pub id: u32,
+    pub row: u32,
+    pub name: String,
+    pub index: u32,
+    pub semantic: Semantic,
+    pub component: Component,
+    pub width: u32,
+    pub interpolation: &'static str,
+    pub register: u32,
+    pub mask: u32,
+}
+
+impl Field {
+    fn member(&self) -> String {
+        format!("s{}_{}", self.id, self.row)
+    }
+
+    fn lane(&self, column: u32) -> String {
+        if self.width == 1 {
+            self.member()
+        } else {
+            format!("{}[{column}]", self.member())
+        }
+    }
+}
+
+fn uses(ir: &Shader, opcode: u32) -> bool {
+    ir.blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .any(|i| matches!(i.op, Op::Dx { opcode: op, .. } if op == opcode))
+}
+
+impl Interface {
+    pub(in crate::native_dxil) fn visibility(&self) -> u32 {
+        if self.vertex {
+            1
+        } else {
+            5
+        }
+    }
+
+    pub(in crate::native_dxil) fn reflection(
+        &self,
+        ir: &Shader,
+        opts: &CompileOptions,
+    ) -> Result<StageInfo> {
+        if opts.geometry_tessellation_emulation
+            || opts.input_topology.is_some()
+            || opts.stage_in_mode != StageInMode::MetalVertexFetch
+            || opts.dual_source_blending == Tristate::ForceEnabled
+            || opts.depth_feedback == Tristate::ForceEnabled
+            || opts.sample_mask.is_some_and(|m| m != u32::MAX)
+        {
+            return Err(unsupported(format!("graphics compile options {opts:?}")));
+        }
+        if self.vertex {
+            let inputs = self
+                .inputs
+                .iter()
+                .filter_map(|f| {
+                    let Semantic::Attribute(attribute_index) = f.semantic else {
+                        return None;
+                    };
+                    Some(VertexAttribute {
+                        name: format!("{}{}", f.name, f.index),
+                        attribute_index,
+                    })
+                })
+                .collect();
+            // Size of the MSL output struct. All supported scalar fields are
+            // dwords. Metal aligns and pads three-component vectors like four.
+            let mut size = 0u32;
+            let mut align = 1;
+            for f in &self.outputs {
+                let bytes = 4 * f.width.next_power_of_two();
+                align = align.max(bytes);
+                size = size.next_multiple_of(bytes) + bytes;
+            }
+            return Ok(StageInfo::Vertex {
+                instance_id_index: -1,
+                vertex_id_index: -1,
+                vertex_output_size_in_bytes: size.next_multiple_of(align),
+                needs_draw_params: false,
+                inputs,
+            });
+        }
+        let mut num_render_targets = 0;
+        let mut rt_index_int = 0;
+        for f in &self.outputs {
+            if f.semantic == Semantic::Target {
+                num_render_targets = num_render_targets.max(f.index as i32 + 1);
+                if f.component != Component::Float {
+                    rt_index_int |= 1 << f.index;
+                } else if opts.int_rt_mask & (1 << f.index) != 0 {
+                    return Err(unsupported(format!(
+                        "float SV_Target{} on integer attachment",
+                        f.index
+                    )));
+                }
+            }
+        }
+        Ok(StageInfo::Fragment {
+            num_render_targets,
+            rt_index_int,
+            discards: uses(ir, 82),
+        })
+    }
+}
