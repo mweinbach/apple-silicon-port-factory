@@ -379,6 +379,30 @@ mod tests {
     }
 
     #[test]
+    fn bgrx_padding_is_neither_storage_nor_a_known_destination_alpha() {
+        for format in [88, 93] {
+            let check = |d: &BlendDesc| {
+                preflight_native_fragment(Some(EXPORTS), d, &[format], 40, 1, !0)
+            };
+            let mut d = additive();
+            d.RenderTarget[0].RenderTargetWriteMask = 15;
+            let (_, outputs) = check(&d).unwrap().stage.unwrap();
+            let export = outputs.colors[0];
+            assert_eq!(
+                export,
+                Some(FragmentTarget { component: FragmentComponent::Float, mask: 7, width: 4 })
+            );
+            let a = portable_blend(&d, &[format], 1).unwrap().attachments[0];
+            let linked = NativeFragment::attachment(format, a, export);
+            assert_eq!(linked.write_mask, crate::state::write_mask(7));
+            d.RenderTarget[0].DestBlend = blend::DEST_ALPHA;
+            assert!(matches!(check(&d), Err(NativeGraphicsError::Unsupported(_))));
+            d.RenderTarget[0].BlendOp = 4; // MIN ignores the factor.
+            check(&d).unwrap();
+        }
+    }
+
+    #[test]
     fn holes_and_unused_broadcast_slots_do_not_disable_validation() {
         let check = |d: &BlendDesc, formats: &[u32]| {
             preflight_native_fragment(Some(EXPORTS), d, formats, 40, 1, !0)

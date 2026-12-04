@@ -46,27 +46,76 @@ fn compile_utilities(root: &Path, cache: &Path, msl: String) {
 
 // Exercise the real inventory and activation code with an isolated
 // Resources tree. This tests resource sealing, without app code signing.
-fn seal(root: &Path) {
+pub(super) fn seal(root: &Path, expected_requests: usize) {
     let resources = root.join("Contents/Resources");
     fs::create_dir_all(&resources).unwrap();
     fs::write(resources.join("game.toml"), "name = \"DXR fixture\"\n").unwrap();
     let cache = resources.join("ShaderCache");
     fs::rename(root.join("portable"), &cache).unwrap();
     compile_utilities(root, &cache, d3d12_metal::metal::clear::bundled_source());
-    let requests = dxil_metal::manifest::Manifest::load(root.join("capture/requests")).unwrap();
-    assert_eq!(requests.entries.len(), 3);
+    // A fully native link records just the recipes. No placeholder shader
+    // request or reference conversion should be needed to seal that capture.
+    let requests = root.join("capture/requests");
+    let count = if requests.join("records.aw2m").exists() {
+        dxil_metal::manifest::Manifest::load_strict(&requests).unwrap().entries.len()
+    } else {
+        0
+    };
+    assert_eq!(count, expected_requests);
     let bundle = precompiled::Bundle {
         root: cache,
         namespace: fs::read_to_string(root.join("namespace")).unwrap(),
         gpu_family: CompileOptions::default().min_gpu_family as u32,
         moltenvk: false,
-        requests: requests.entries.len(),
+        requests: count,
         recipes: 2,
     };
+    if let Some(dir) = bundle.standalone_manifest() {
+        let (n, _) = dxil_metal::manifest::Manifest::export_portable(&[requests], &dir).unwrap();
+        assert_eq!(n, count);
+    }
+    if bundle.policy() != CompilerPolicy::Msc {
+        check_recipe_dependencies(root, &bundle);
+    }
     bundle.seal().unwrap();
 }
 
-fn sealed_player(root: &Path, warm: bool) {
+fn check_recipe_dependencies(root: &Path, bundle: &precompiled::Bundle) {
+    // Even a mixed bundle with no standalone requests has to contain every
+    // member selected by the two recipes, including generated and fused ones.
+    let standalone = bundle.standalone_manifest();
+    if let Some(dir) = &standalone {
+        fs::rename(dir, root.join("requests")).unwrap();
+    }
+    let recipes = precompiled::Bundle { requests: 0, ..bundle.clone() };
+    recipes.seal().unwrap();
+    precompiled::Bundle::verify(&recipes.root).unwrap();
+    let mut checked = 0;
+    for shard in fs::read_dir(recipes.root.join(&recipes.namespace)).unwrap() {
+        for file in fs::read_dir(shard.unwrap().path()).unwrap() {
+            let file = file.unwrap().path();
+            if file.extension().is_none_or(|ext| ext != "aw2s") {
+                continue;
+            }
+            let missing = root.join("withheld");
+            fs::rename(&file, &missing).unwrap();
+            let result = recipes.seal();
+            fs::rename(&missing, &file).unwrap();
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("DXR recipe") && err.contains(file.file_name().unwrap().to_str().unwrap()),
+                "{err}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, if standalone.is_some() { 8 } else { 2 });
+    if let Some(dir) = standalone {
+        fs::rename(root.join("requests"), dir).unwrap();
+    }
+}
+
+pub(super) fn sealed_player(root: &Path, warm: bool, native: [bool; 2]) {
     use d3d12_metal::metal::clear;
     precompiled::activate_for_executable(&root.join("Contents/MacOS/player")).unwrap();
     let bundle = precompiled::active().unwrap();
@@ -75,7 +124,8 @@ fn sealed_player(root: &Path, warm: bool) {
         let utilities = dxil_metal::pso_cache::run_archive_only(|| {
             let count = clear::prewarm_compute_variants().unwrap();
             // Covers BLAS/TLAS conversion and writes as well as ray PSOs.
-            run_procedural(true);
+            let keys = run_with_producers(true, native);
+            assert_eq!(keys, fs::read_to_string(root.join("keys")).unwrap());
             count
         });
         let stats = cache.stats();
@@ -85,13 +135,18 @@ fn sealed_player(root: &Path, warm: bool) {
         );
         assert_eq!(stats.archive_hits, utilities as u64 + 2);
         assert_eq!(stats.compiles, 0);
+        let r = pso::verify_cache_hits_for_current_device(None, Some(1)).unwrap();
+        assert!(r.passed(), "{r:?}");
+        assert_eq!((r.pso_hits, r.tier1_hits), (2, bundle.standalone_requests()));
     } else {
         clear::prewarm_compute_variants().unwrap();
-        let r = pso::prewarm_into_cache(cache, &[bundle.root.join(precompiled::RECIPES)], 1).unwrap();
+        let r = pso::prewarm_for_current_device_dirs(None, Some(1), false).unwrap();
+        assert_eq!((r.tier1_total, r.tier1_failed), (bundle.standalone_requests(), 0));
         assert_eq!((r.pso_new_compiles, r.pso_failed, r.tier1_new_compiles), (2, 0, 0));
         assert!(r.archive_written.is_some());
     }
     assert_eq!(ShaderPipeline::global().unwrap().stats().compiles, 0);
+    precompiled::Bundle::verify(&bundle.root).unwrap();
     assert_no_converter();
 }
 
@@ -335,8 +390,8 @@ fn phase(root: &Path, phase: &str) {
             assert!(err.contains("invalid or incomplete recipe"), "{err}");
             assert_no_converter();
         }
-        "seal" => seal(root),
-        "sealed-cold" | "sealed-warm" => sealed_player(root, phase == "sealed-warm"),
+        "seal" => seal(root, if linked { 0 } else { 3 }),
+        "sealed-cold" | "sealed-warm" => sealed_player(root, phase == "sealed-warm", [linked; 2]),
         "legacy" | "partial" => check_older_utilities(root, phase == "partial"),
         _ => panic!("unknown test phase"),
     }
@@ -369,14 +424,16 @@ fn portable_state_roundtrip() {
     let policy = CompilerPolicy::from_env().unwrap();
     if policy != CompilerPolicy::Msc {
         phases.retain(|&p| p != "native-cache");
-        // The v1 sealed profile requires an MSC namespace and a nonempty
-        // standalone request manifest. Whole native links have neither.
-    } else if Command::new("xcrun")
+    }
+    if Command::new("xcrun")
         .args(["--sdk", "macosx", "--find", "metal"])
         .output()
         .is_ok_and(|r| r.status.success())
     {
-        phases.extend(["seal", "sealed-cold", "sealed-warm", "legacy", "partial"]);
+        phases.extend(["seal", "sealed-cold", "sealed-warm"]);
+        if policy == CompilerPolicy::Msc {
+            phases.extend(["legacy", "partial"]);
+        }
     } else {
         eprintln!("skipping sealed utility replay, requires the offline Metal toolchain");
     }

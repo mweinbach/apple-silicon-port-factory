@@ -11,6 +11,9 @@ use super::*;
 use crate::StageInfo;
 use std::fmt::Write;
 
+// Bytes 28..32 of the native buffer-5 record hold layer and viewport counts.
+const ROUTE_DRAW: &str = ", constant ushort* pf_draw [[buffer(5)]]";
+
 pub(in crate::native_dxil) fn is_adapter(req: &CompileRequest<'_>, stage: ShaderStage) -> bool {
     let opts = req.options;
     opts.geometry_tessellation_emulation
@@ -47,31 +50,54 @@ pub(in crate::native_dxil) fn adapter(
     if ir.globals.values().any(|g| g.initial.is_none()) {
         return Err(unsupported("group storage in tessellation"));
     }
-    if !arrays::parameters(&plan).is_empty() {
-        return Err(unsupported(
-            "direct heaps in linked tessellation vertex or geometry",
-        ));
+    let mut args = String::from("root");
+    for (heap, _) in arrays::heaps(&plan) {
+        write!(args, ", {heap}").unwrap();
     }
-    let mut t = geometry::translate(req, ir, stage, name, Some(stage), plan, optimizations)?;
+    let mut t = geometry::translate(
+        req,
+        ir,
+        stage,
+        name,
+        geometry::Mode::Linked,
+        plan,
+        optimizations,
+    )?;
     t.reflection.function_name = name.into();
     if stage == ShaderStage::Geometry {
+        let routed = geometry::routed(&t.reflection.info);
         payload(&mut t.msl);
         t.msl.push_str(
             &include_str!("geometry.metal")
                 .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_ARGS", &args)
+                .replace("PF_DRAW", if routed { ROUTE_DRAW } else { "" })
+                .replace(
+                    "PF_LIMITS",
+                    if routed {
+                        ", uint2(pf_draw[14], pf_draw[15])"
+                    } else {
+                        ""
+                    },
+                )
                 .replace("PF_DOMAIN", DOMAIN_ENTRY)
                 .replace("PF_GEOMETRY", GEOMETRY_ENTRY),
         );
         return Ok(t);
     }
-    t.msl.push_str(
+    // The HS library is cached independently. Its visible VS import
+    // always includes both heaps, even when the VS only reads one.
+    writeln!(
+        t.msl,
         r#"
-extern "C" [[visible]] PFRegisters pf_tess_vertex(constant uint* root, constant PFVertexInputs& ia,
-        uint vertexID, uint instanceID, uint base, uint first) {
-    return pf_run_vertex(root, ia, vertexID, instanceID, base, first);
-}
-"#,
-    );
+extern "C" [[visible]] PFRegisters {VERTEX_ENTRY}(constant uint* root,
+        constant ulong* pf_resources, constant ulong* pf_samplers, constant PFVertexInputs& ia,
+        uint vertexID, uint instanceID, uint base, uint first) {{
+    return pf_run_vertex({args}, ia, vertexID, instanceID, base, first);
+}}
+"#
+    )
+    .unwrap();
     Ok(t)
 }
 
@@ -153,7 +179,12 @@ impl Interface {
             h.limit.to_bits()
         )
         .unwrap();
-        s.push_str(&include_str!("object.metal").replace("PF_HEAPS", &arrays::linked_parameters()));
+        s.push_str(
+            &include_str!("object.metal")
+                .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_VERTEX_ENTRY", VERTEX_ENTRY)
+                .replace("PF_OBJECT_ENTRY", OBJECT_ENTRY),
+        );
         Ok((
             s,
             StageInfo::Hull {
@@ -218,6 +249,7 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
         // All generated primitives inherit the input patch ID. Use the same
         // Metal primitive attribute as explicit geometry shader outputs.
         let mut unpack = String::new();
+        let mut draw = "";
         let mut primitive = String::from("  uint patchID [[primitive_id]];\n");
         let mut leading = String::from("route.patchID = payload.patchID;\n");
         for f in &self.output {
@@ -244,15 +276,34 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
                 mask: ((1 << f.width) - 1) << f.column,
             };
             if matches!(field.semantic, Semantic::Layer | Semantic::Viewport) {
+                draw = ROUTE_DRAW;
                 primitive.push_str(&field.declaration(false)?);
+                let m = field.member();
+                // The PS sees the unmodified leading value via the same
+                // flat varying used by a linked GS. Only raster selection
+                // folds an out-of-range index to zero.
+                let varying = super::super::graphics::varying(&f.name, f.index)?;
+                writeln!(s, "  uint raw_{m} [[user({varying})]];").unwrap();
                 writeln!(
-                    leading,
-                    "route.{} = result.row[{}][{}];",
-                    field.member(),
-                    f.register,
-                    f.column
+                    unpack,
+                    "v.raw_{m} = result.row[{}][{}];",
+                    f.register, f.column
                 )
                 .unwrap();
+                if field.semantic == Semantic::Layer {
+                    writeln!(
+                        leading,
+                        "route.{m} = v.raw_{m} < pf_draw[14] ? v.raw_{m} : 0u;"
+                    )
+                    .unwrap();
+                } else {
+                    // An in-range but unbound D3D viewport is disabled.
+                    // Keep Metal's index valid even for the culled primitive.
+                    primitive.push_str("  bool culled [[primitive_culled]];\n");
+                    writeln!(leading, "uint viewport = v.raw_{m} < 16u ? v.raw_{m} : 0u;").unwrap();
+                    writeln!(leading, "route.culled = viewport >= pf_draw[15];").unwrap();
+                    writeln!(leading, "route.{m} = route.culled ? 0u : viewport;").unwrap();
+                }
                 continue;
             }
             s.push_str(&field.declaration(false)?);
@@ -290,6 +341,7 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
             &include_str!("mesh.metal")
                 .replace("PF_ENTRY", mesh_entry(width)?)
                 .replace("PF_HEAPS", &arrays::linked_parameters())
+                .replace("PF_DRAW", draw)
                 .replace("PF_VERTEX", &vertex)
                 .replace("PF_ROUTE", &route)
                 .replace("PF_WIDTH", &format!("{width}u"))

@@ -11,6 +11,7 @@ use std::{fs, path::Path};
 mod depth;
 #[path = "capture/tables.rs"]
 mod tables;
+pub(super) use tables::{sampled_texel, sampler};
 #[path = "capture/targets.rs"]
 mod targets;
 
@@ -123,7 +124,7 @@ pub(super) fn verify(dir: &Path, mode: Mode) {
             Mode::Depth => ("original pre-raster only", &[][..], DXGI_FORMAT_D32_FLOAT),
             Mode::Original => ("complete recipe", rtv_formats.as_slice(), dsv_format),
         };
-        let actual = targets::read(dir, key, rtvs, dsv, |l| {
+        let (actual, colors) = targets::read(rtvs, dsv, |l| {
             bind_pass(l, &p, &rs);
             tables.bind(l);
             l.gfx.ib = Some((ib.gpu_va, size, DXGI_FORMAT_R16_UINT));
@@ -131,10 +132,7 @@ pub(super) fn verify(dir: &Path, mode: Mode) {
             l.draw_indexed(size / 2, 1, 0, 0, 0).unwrap();
         });
         depth.compare(key, &actual);
-        eprintln!(
-            "{key} {:?} {kind}, compared {} color target(s)",
-            p.vs.producer,
-            rtvs.len()
-        );
+        eprintln!("{key} {:?} {kind}", p.vs.producer);
+        targets::colors(dir, id, &p, &colors);
     }
 }

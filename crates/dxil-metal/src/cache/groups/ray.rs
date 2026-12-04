@@ -34,25 +34,6 @@ fn import(e: native_dxil::Error) -> Error {
     }
 }
 
-fn validate_native(shader: &CompiledShader, key: u128) -> Result<(), Error> {
-    if shader.key != key
-        || shader.producer != ShaderProducer::NativeDxil
-        || shader.stage != ShaderStage::Compute
-        || shader.function_name != ray::ENTRY
-        || !shader.metallib.starts_with(b"MTLB")
-        || shader.reflection.function_name != ray::ENTRY
-        || shader.reflection.stage != ShaderStage::Compute
-        || shader.reflection.needs_function_constants
-        || !shader.reflection.function_constants.is_empty()
-        || !matches!(shader.native_bindings, Some(NativeBindings::Dxil(_)))
-    {
-        return Err(Error::Io(format!(
-            "invalid native DXR linked artifact {key:032x}"
-        )));
-    }
-    Ok(())
-}
-
 impl ShaderPipeline {
     fn build_native_ray(&self, key: u128, t: ray::Translation) -> Result<CompiledShader, Error> {
         let local;
@@ -93,7 +74,7 @@ impl ShaderPipeline {
             },
             key,
         };
-        validate_native(&shader, key)?;
+        crate::ray::check_native_dispatch(&shader, key)?;
         Ok(shader)
     }
 
@@ -147,10 +128,11 @@ impl ShaderPipeline {
         };
         self.check_approval(recipe_key, &shader)?;
         if shader.producer == ShaderProducer::Msc && self.policy() == CompilerPolicy::PreferNative {
-            ReferenceCompiler::new(self)?.check_dispatch(&shader, key)?;
+            ReferenceCompiler::new(self)?;
+            crate::ray::check_reference_dispatch(&shader, key)?;
             return Ok(Dispatch::Reference(shader));
         }
-        validate_native(&shader, key)?;
+        crate::ray::check_native_dispatch(&shader, key)?;
         let layout = pipeline()?.layout().map_err(import)?;
         Ok(Dispatch::Native { shader, layout })
     }

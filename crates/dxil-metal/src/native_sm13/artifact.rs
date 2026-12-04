@@ -243,7 +243,7 @@ impl CompiledShader {
     /// Check the self-contained record even when opening an individual .aw2s
     /// outside a cache. Installation additionally checks the requested namespace
     /// and the player checks the deployment against its actual OS.
-    pub(crate) fn validate_sm13(&self) -> Result<(), Error> {
+    pub fn validate_sm13(&self) -> Result<(), Error> {
         let meta = self.sm13_metadata()?;
         let bad = |field| {
             Error::Io(format!(

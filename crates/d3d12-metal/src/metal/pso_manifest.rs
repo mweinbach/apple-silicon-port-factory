@@ -386,6 +386,9 @@ impl PsoManifestWriter {
     /// `PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST` = dir or `off`/`0`/empty to disable.
     /// Default: `<pso cache root>/pso_manifest` when disk PSO caching is enabled.
     pub fn from_env() -> Option<Self> {
+        if dxil_metal::precompiled::active().is_some() {
+            return None;
+        }
         let dir = match std::env::var_os("PORT_PSO_MANIFEST")
             .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
         {
@@ -1040,6 +1043,12 @@ impl PsoManifest {
     /// Discovers read-only bundled/fallback PSO manifest directories (`PORT_PSO_MANIFEST_FALLBACK`,
     /// `<PORT_SHADER_CACHE_FALLBACK>/pso/pso_manifest`, and app-bundle `Resources/ShaderCache`).
     pub fn discover_fallback_dirs() -> Vec<PathBuf> {
+        if let Some(bundle) = dxil_metal::precompiled::active() {
+            return (bundle.recipes != 0)
+                .then(|| bundle.root.join(dxil_metal::precompiled::RECIPES))
+                .into_iter()
+                .collect();
+        }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS_FILE).is_file() && !out.contains(&d) {
@@ -1072,11 +1081,8 @@ impl PsoManifest {
     /// (`PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST`, or `<pso cache>/pso_manifest` + per-game
     /// `<pso cache>/pso_manifests/<id>`) plus any read-only bundled fallback directories.
     pub fn discover_dirs() -> Vec<PathBuf> {
-        if let Some(bundle) = dxil_metal::precompiled::active() {
-            if bundle.recipes == 0 {
-                return Vec::new(); // Flat iOS inventories contain only Tier-1 libraries.
-            }
-            return vec![bundle.root.join(dxil_metal::precompiled::RECIPES)];
+        if dxil_metal::precompiled::active().is_some() {
+            return Self::discover_fallback_dirs();
         }
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
@@ -1729,7 +1735,7 @@ fn replay_portable_stage(
     let bytes = manifest.input(entry).map_err(|e| e.to_string())?;
     let shader = entry.compile_portable(pipe, &bytes).map_err(|e| e.to_string())?;
     if matches!(entry.kind, dxil_metal::manifest::ManifestKind::Sm13 { .. }) {
-        super::sm13::Shader::from_artifact(&shader)?;
+        super::sm13::replay_stage(&shader)?;
     }
     Ok(())
 }
@@ -2474,7 +2480,9 @@ pub fn verify_cache_hits_for_current_device(
         Some(d) => d,
         None => {
             owned_dirs = PsoManifest::discover_dirs();
-            if !AUTO_SCOPED_PSO_MANIFEST.load(Ordering::Relaxed) {
+            if dxil_metal::precompiled::active().is_none()
+                && !AUTO_SCOPED_PSO_MANIFEST.load(Ordering::Relaxed)
+            {
                 if let Some(explicit_pm) = std::env::var_os("PORT_PSO_MANIFEST")
                     .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
                     .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
@@ -2489,7 +2497,9 @@ pub fn verify_cache_hits_for_current_device(
         }
     };
     let mut shader_dirs = dxil_metal::manifest::Manifest::discover_dirs();
-    if !AUTO_SCOPED_SHADER_MANIFEST.load(Ordering::Relaxed) {
+    if dxil_metal::precompiled::active().is_none()
+        && !AUTO_SCOPED_SHADER_MANIFEST.load(Ordering::Relaxed)
+    {
         if let Some(explicit_sm) = std::env::var_os("PORT_SHADER_MANIFEST")
             .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
             .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))

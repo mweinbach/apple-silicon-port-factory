@@ -39,7 +39,12 @@ pub(super) fn check(r: &ResourceAccess, basic: u32, detail: u32) -> Result<()> {
     // widen accesses. All other bits (including coherency and counters) matter.
     let expected = r.kind.dxil()
         | if r.class == Class::Uav {
-            (1 << 12) | if r.raster_ordered { ANNOTATION } else { 0 }
+            // A data-only annotation may omit the counter. The update
+            // verifier checks bit 15 on the specific SSA handle.
+            1 << 12
+                | if r.raster_ordered { ANNOTATION } else { 0 }
+                | (r.globally_coherent as u32) << 14
+                | if r.counter { basic & (1 << 15) } else { 0 }
         } else if r.kind == Kind::Sampler && r.comparison {
             COMPARISON
         } else {

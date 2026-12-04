@@ -1,9 +1,15 @@
-use crate::{input::Input, report::Phase, requests::inspect};
+use crate::{
+    input::Input,
+    report::{Key, Phase},
+    requests::inspect,
+};
 use dxil_metal::{
     native::compiler_fingerprint, pso_manifest::RECORDS_FILE, BackendKind, CompilerPolicy,
 };
 use std::{
+    collections::BTreeSet,
     env,
+    ffi::OsString,
     io::{self, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
@@ -11,11 +17,13 @@ use std::{
 };
 
 const USAGE: &str = "\
-native-coverage [--metallib | --pso] [--mixed-fingerprint] [--require-all] [--json] MANIFEST
+native-coverage [--metallib | --pso] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--json] MANIFEST
 
 Read a records.p2m file or its directory and verify every referenced blob.
 By default translate original stages to MSL. --metallib builds strict native
 libraries. --pso also links through the local Metal renderer. Neither dispatches.
+--validate-recipe limits these builds to exact portable_recipe_key values.
+All inputs are still checked and translated. Every named recipe must pass.
 --mixed-fingerprint additionally identifies the unfiltered prefer-native build
 in a separate process (requires the reference tools). No selection is written.
 --json writes the full report to stdout. The summary always goes to stderr.
@@ -74,31 +82,55 @@ fn require_build_mode() -> Result<(), String> {
     Ok(())
 }
 
+pub fn recipe_key(value: &str) -> Result<Key, String> {
+    u128::from_str_radix(value, 16)
+        .ok()
+        .map(Key)
+        .filter(|key| key.to_string() == value)
+        .ok_or_else(|| {
+            "--validate-recipe needs a full 32-digit lowercase hexadecimal portable_recipe_key"
+                .into()
+        })
+}
+
 pub fn run() -> Result<u8, String> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    run_with(env::args_os().skip(1).collect(), io::stdout())
+}
+
+pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, String> {
     if args.len() == 1 && args[0] == "--print-mixed-identity" {
         require_build_mode()?;
         if env::var_os("PORT_SHADER_SELECTION").is_some() {
             return Err("mixed identity requires no selection".into());
         }
-        println!(
+        writeln!(
+            output,
             "{}",
             compiler_fingerprint(CompilerPolicy::PreferNative).map_err(|e| e.to_string())?
-        );
+        )
+        .map_err(|e| e.to_string())?;
         return Ok(0);
     }
     let (mut requested, mut json, mut require_all, mut mixed) =
         (Phase::Translate, false, false, false);
     let mut manifest = None;
-    for arg in &args {
+    let mut build_recipes = BTreeSet::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
-                println!("{USAGE}");
+                writeln!(output, "{USAGE}").map_err(|e| e.to_string())?;
                 return Ok(0);
             }
             Some("--json") => json = true,
             Some("--require-all") => require_all = true,
             Some("--mixed-fingerprint") => mixed = true,
+            Some("--validate-recipe") => {
+                let key = recipe_key(it.next().and_then(|s| s.to_str()).unwrap_or_default())?;
+                if !build_recipes.insert(key) {
+                    return Err(format!("duplicate --validate-recipe {key}"));
+                }
+            }
             Some("--metallib") if requested == Phase::Translate => requested = Phase::Metallib,
             Some("--pso") if requested == Phase::Translate => requested = Phase::Link,
             _ if !arg.to_string_lossy().starts_with('-') && manifest.is_none() => {
@@ -108,6 +140,9 @@ pub fn run() -> Result<u8, String> {
         }
     }
     let mut dir = manifest.ok_or(USAGE)?;
+    if !build_recipes.is_empty() && requested == Phase::Translate {
+        return Err("--validate-recipe requires --metallib or --pso".into());
+    }
     if dir.file_name().is_some_and(|s| s == RECORDS_FILE) && !dir.is_dir() {
         dir.pop();
         if dir.as_os_str().is_empty() {
@@ -125,10 +160,20 @@ pub fn run() -> Result<u8, String> {
         }
     }
     let input = Input::load(&dir)?;
-    let report = inspect(input, requested, mixed.then(mixed_identity).transpose());
+    for key in &build_recipes {
+        if !input.frames.contains_key(key) {
+            return Err(format!("no verified record with portable_recipe_key {key}"));
+        }
+    }
+    let report = inspect(
+        input,
+        requested,
+        mixed.then(mixed_identity).transpose(),
+        build_recipes,
+    );
     report.print();
     if json {
-        let mut out = io::BufWriter::new(io::stdout().lock());
+        let mut out = io::BufWriter::new(output);
         serde_json::to_writer(&mut out, &report).map_err(|e| e.to_string())?;
         out.write_all(b"\n")
             .and_then(|_| out.flush())

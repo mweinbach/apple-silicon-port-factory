@@ -457,7 +457,18 @@ fn verify(case: &str, file: &Path) {
     let views = matches!(case, "views" | "views-offset");
     let stat = case == "static";
     assert_eq!(s.identity.dispatch_index, if case == "views" { 0 } else { 1 });
-    if case == "volume" {
+    if matches!(case, "planes" | "compare") {
+        let compare = case == "compare";
+        assert_eq!(s.dxil, support::depth::shader(compare));
+        assert_eq!(s.root_signature, support::depth::root(compare).to_rts0());
+        assert_eq!(s.resources.len(), 2);
+        let depth = s.resources.iter().find(|r| !r.desc.is_buffer()).unwrap();
+        let output = s.resources.iter().find(|r| r.desc.is_buffer()).unwrap();
+        assert_eq!(depth.before, support::depth::data(compare).1);
+        assert_eq!(depth.after, depth.before);
+        assert_eq!(output.before, [0x53; 96]);
+        assert_eq!(output.after, support::depth::expected(compare));
+    } else if case == "volume" {
         assert_eq!(s.resources.len(), 3);
         let bc = &s.resources[0];
         assert_eq!(bc.before, [&[0x39; 8][..], &support::volume::BLOCK].concat());
@@ -507,7 +518,14 @@ fn verify(case: &str, file: &Path) {
     assert!(trivial.passed() && trivial.to_string().contains("no bytes changed"));
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
-    if matches!(case, "volume" | "arrays" | "words") {
+    if case == "planes" {
+        // The combined storage is reproducible on MSC. Native admission
+        // still has to prove a supported view for both aspects.
+        let native = r.compile_native().unwrap();
+        let err = r.run_native(&native).unwrap_err();
+        assert!(err.contains("native descriptor admission") && err.contains("format"), "{err}");
+    }
+    if matches!(case, "volume" | "arrays" | "words" | "compare") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");
@@ -569,7 +587,7 @@ fn verify(case: &str, file: &Path) {
         assert_eq!(slices, [(1, 1), (2, 1)]);
     } else if views {
         check_views(&s, if case == "views-offset" { 1 } else { TYPED_FIRST })
-    } else if !matches!(case, "volume" | "words") {
+    } else if !matches!(case, "volume" | "words" | "planes" | "compare") {
         check_samplers(dir, file, &s, stat)
     }
 }
@@ -605,6 +623,8 @@ fn dispatch_round_trip() {
         "arrays",
         "volume",
         "words",
+        "planes",
+        "compare",
         "mutate",
         "late-array",
         "late-origin",
@@ -632,7 +652,18 @@ fn dispatch_round_trip() {
             }
         }
         eprintln!("{case} recording\n{}", checked(&mut cmd));
-        if matches!(case, "table" | "static" | "views" | "views-offset" | "arrays" | "volume" | "words") {
+        if matches!(
+            case,
+            "table"
+                | "static"
+                | "views"
+                | "views-offset"
+                | "arrays"
+                | "volume"
+                | "words"
+                | "planes"
+                | "compare"
+        ) {
             cmd.env_remove("PORT_D3D12_DISPATCH_CAPTURE")
                 .env("D3D12_REPLAY_TEST_CASE", format!("verify/{case}"));
             eprintln!("{case} replay\n{}", checked(&mut cmd));

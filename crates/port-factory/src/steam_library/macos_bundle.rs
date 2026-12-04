@@ -42,7 +42,7 @@ const BUNDLE_LAUNCHER_TEMPLATE: &str = include_str!("../../assets/bundle_launche
 #[derive(Debug, Clone, Default)]
 pub struct PrecompiledOptions {
     /// With an explicit v2 PSO manifest, omit this for a recipe-only build.
-    /// Existing sealed apps with standalone requests require the original input.
+    /// Rebuilding a historical v1 app requires its original standalone capture.
     pub shader_manifest: Option<PathBuf>,
     pub include_moltenvk: bool,
     pub native: Option<NativePipelines>,
@@ -1006,9 +1006,12 @@ pub fn convert_steam_game(
             if dxil_metal::precompiled::macos_inventory_required(&capture)? {
                 let source = dxil_metal::precompiled::Bundle::verify(&capture)
                     .context("verifying the source app shader inventory")?;
+                if profile.shader_manifest.is_none() {
+                    profile.shader_manifest = source.standalone_manifest();
+                }
                 anyhow::ensure!(
                     source.requests == 0 || profile.shader_manifest.is_some(),
-                    "sealed apps omit records.aw2m. Pass --shader-manifest DIR with the original capture"
+                    "v1 apps omit records.aw2m. Pass --shader-manifest DIR with the original capture"
                 );
                 eprintln!(
                     "source inventory records {} standalone requests and {} recipes. The rebuilt app covers the supplied captures",
@@ -1514,6 +1517,7 @@ fn package_macos_game_bundle(
         .unwrap_or(clean_title);
     // When rebaking an app, replay the exact settings that produced its capture.
     // In particular, repository defaults can change the utility rounding mode.
+    let rebaking = source_manifest.is_some();
     let manifest_toml = source_manifest
         .or_else(|| {
             find_repo_game_manifest(
@@ -1565,7 +1569,10 @@ fn package_macos_game_bundle(
                 workspace_root,
                 &loader_bin,
                 &resources_dir,
-                manifest_app_id.as_deref(),
+                // A source app already supplied its own captures, including
+                // an intentionally absent standalone manifest. Do not merge
+                // in a host recording when rebuilding with the default MSC.
+                manifest_app_id.as_deref().filter(|_| !rebaking),
                 pso_manifest_from,
                 profile,
             )

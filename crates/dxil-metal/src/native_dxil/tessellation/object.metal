@@ -1,13 +1,14 @@
 // Each object has exactly one input patch. With GS, adjacent object groups
 // process consecutive ranges of up to 1024 (primitive, GS instance) pairs.
 // RuntimeDrawInfo.gsInstances is zero for the direct domain-to-raster path.
-struct PFTessDrawInfo { PFDrawInfo draw; uint indexBytes; };
+struct PFTessDrawInfo { PFDrawInfo draw; uint indexBytes; ushort layers, viewports; };
 static_assert(sizeof(PFTessDrawInfo) == 32, "tessellation draw ABI");
-extern "C" [[visible]] PFRegisters pf_tess_vertex(constant uint*, constant PFVertexInputs&,
+extern "C" [[visible]] PFRegisters PF_VERTEX_ENTRY(constant uint*, constant ulong*, constant ulong*,
+                                                  constant PFVertexInputs&,
                                                   uint, uint, uint, uint);
 
 [[object, max_total_threads_per_threadgroup(32)]]
-void pf_tess_object(object_data PFTessPayload& payload [[payload]], mesh_grid_properties grid,
+void PF_OBJECT_ENTRY(object_data PFTessPayload& payload [[payload]], mesh_grid_properties grid,
                     uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
                     PF_HEAPS, constant uint* root [[buffer(2)]], constant uint* draw [[buffer(4)]],
                     constant PFTessDrawInfo& table [[buffer(5)]], constant PFVertexInputs& ia [[buffer(6)]]) {
@@ -31,7 +32,7 @@ void pf_tess_object(object_data PFTessPayload& payload [[payload]], mesh_grid_pr
             id = info.indices != nullptr && index < table.indexBytes / bytes
                 ? pf_index(info.indices, uint(index), info.indexType) : 0u;
         }
-        PFRegisters v = pf_tess_vertex(root, ia, id, instance,
+        PFRegisters v = PF_VERTEX_ENTRY(root, pf_resources, pf_samplers, ia, id, instance,
                                        indexed ? draw[3] : draw[2], indexed ? draw[4] : draw[3]);
         for (uint r = 0; r < pfInputRows; ++r) input[lane].row[r] = v.row[r];
     }

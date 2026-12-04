@@ -20,6 +20,12 @@ const LAYER_VS: &[u8] = include_bytes!("fixtures/tessellation/layer.vs.dxil");
 const LAYER_HS: &[u8] = include_bytes!("fixtures/tessellation/layer.hs.dxil");
 const LAYER_DS: &[u8] = include_bytes!("fixtures/tessellation/layer.ds.dxil");
 const LAYER_PS: &[u8] = include_bytes!("fixtures/tessellation/layer.ps.dxil");
+const ROUTE_DS: &[u8] = include_bytes!("fixtures/tessellation/routing.ds.dxil");
+const TRANSIT_DS: &[u8] = include_bytes!("fixtures/tessellation/transit.ds.dxil");
+const ROUTE_GS: &[u8] = include_bytes!("fixtures/tessellation/routing.gs.dxil");
+const ROUTE_PS: &[u8] = include_bytes!("fixtures/tessellation/routing.ps.dxil");
+const HEAP_VS: &[u8] = include_bytes!("fixtures/tessellation/heaps.vs.dxil");
+const HEAP_GS: &[u8] = include_bytes!("fixtures/tessellation/heaps.gs.dxil");
 const HEAP_HS: &[u8] = include_bytes!("fixtures/tessellation/heaps.hs.dxil");
 const HEAP_DS: &[u8] = include_bytes!("fixtures/tessellation/heaps.ds.dxil");
 
@@ -206,7 +212,29 @@ fn separate_heap_selections_and_profile_checks() {
     };
     assert_eq!(ranges(&h), [(0, Some(1), false), (1, Some(2), true)]);
     assert_eq!(ranges(&d), [(3, Some(1), false)]);
-    for bytes in [HEAP_HS, HEAP_DS] {
+    let pc = h.access.iter().find(|a| a.index_value.is_some()).unwrap();
+    assert!(pc.root_index.unwrap().has_source(&h.access));
+    assert_eq!(
+        pc.select_root_word(0, 5).unwrap().binding,
+        Binding::Heap { index: 2 }
+    );
+    let vs = translate_with_root(HEAP_VS, HEAP_HS).unwrap();
+    let gs = translate_with_root(HEAP_GS, HEAP_HS).unwrap();
+    assert!(vs
+        .msl
+        .contains("pf_run_vertex(root, pf_resources, pf_samplers, ia,"));
+    assert!(gs
+        .msl
+        .contains("pf_run_geometry(root, pf_resources, &input"));
+    tess::check_link(HEAP_VS, HEAP_HS, HEAP_DS, Some(HEAP_GS), None).unwrap();
+    // The public standalone helpers retain their fixed argument lists.
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(HEAP_HS).unwrap());
+    let opts = tess::stage_options(ShaderStage::Vertex);
+    let req = CompileRequest::new(HEAP_VS, Some(&root), &opts).stage(ShaderStage::Vertex);
+    assert!(native_dxil::geometry::vertex_helper(&req)
+        .unwrap_err()
+        .is_unsupported());
+    for bytes in [HEAP_VS, HEAP_HS, HEAP_DS, HEAP_GS] {
         assert!(
             matches!(translate(bytes), Err(native_dxil::Error::Invalid(e)) if e.contains("root flag"))
         );
@@ -245,6 +273,44 @@ fn original_patch_or_explicit_geometry_primitive_id() {
     assert!(tess::check_link(VS, HS, DS, Some(&wrong), Some(PATCH_PS)).is_err());
 }
 
+fn routed_pixel() -> native_dxil::Translation {
+    let opts = CompileOptions {
+        geometry_tessellation_emulation: true,
+        metal_function_name: Some(native_dxil::geometry::ROUTED_FRAGMENT_ENTRY.into()),
+        ..Default::default()
+    };
+    native_dxil::translate(&CompileRequest::new(ROUTE_PS, None, &opts).stage(ShaderStage::Fragment))
+        .unwrap()
+}
+
+#[test]
+fn routing_preserves_raw_pixel_indices_through_both_links() {
+    tess::check_link(LAYER_VS, LAYER_HS, ROUTE_DS, None, Some(ROUTE_PS)).unwrap();
+    tess::check_link(
+        LAYER_VS,
+        LAYER_HS,
+        TRANSIT_DS,
+        Some(ROUTE_GS),
+        Some(ROUTE_PS),
+    )
+    .unwrap();
+    assert!(tess::check_link(LAYER_VS, LAYER_HS, TRANSIT_DS, None, Some(ROUTE_PS)).is_err());
+    let ds = translate(ROUTE_DS).unwrap();
+    let gs = translate(ROUTE_GS).unwrap();
+    let ps = routed_pixel();
+    for semantic in ["sv_rendertargetarrayindex", "sv_viewportarrayindex"] {
+        let user = format!("[[user(pf_{semantic}_0)");
+        for code in [&ds.msl, &gs.msl, &ps.msl] {
+            assert!(code.contains(&user), "{user}");
+        }
+    }
+    let opts = CompileOptions::default();
+    let request = CompileRequest::new(ROUTE_GS, None, &opts).stage(ShaderStage::Geometry);
+    assert!(native_dxil::geometry::geometry_helper(&request)
+        .unwrap_err()
+        .is_unsupported());
+}
+
 #[test]
 #[ignore = "requires the Apple Metal compiler"]
 fn original_stage_libraries() {
@@ -257,13 +323,14 @@ fn original_stage_libraries() {
     let tools = MetalToolchain::discover(target).unwrap();
     for bytes in [
         VS, HS, DS, QUAD_HS, QUAD_DS, LINE_HS, POINT_HS, LINE_DS, GS, LAYER_VS, LAYER_HS, LAYER_DS,
-        LAYER_PS, PATCH_PS, PATCH_GS,
+        LAYER_PS, PATCH_PS, PATCH_GS, ROUTE_DS, TRANSIT_DS, ROUTE_GS,
     ] {
         let t = translate(bytes).unwrap();
         eprintln!("building {}", t.source_entry);
         tools.compile(&t.msl).unwrap();
     }
-    for bytes in [HEAP_HS, HEAP_DS] {
+    tools.compile(&routed_pixel().msl).unwrap();
+    for bytes in [HEAP_VS, HEAP_HS, HEAP_DS, HEAP_GS] {
         tools
             .compile(&translate_with_root(bytes, HEAP_HS).unwrap().msl)
             .unwrap();

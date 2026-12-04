@@ -59,6 +59,7 @@ fn decode(data: &[u8]) -> Result<PsoRecipe, Blocker> {
                     | "unknown DXR stage"
                     | "unsupported DXR pipeline flags"
                     | "unsupported SM1–3 recipe version"
+                    | "unsupported OpenGL recipe ABI"
             ) {
             Category::Unsupported
         } else {

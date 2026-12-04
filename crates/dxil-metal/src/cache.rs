@@ -855,11 +855,7 @@ impl ShaderPipeline {
     /// Check player policy without initializing a compiler or probing its tools.
     /// Includes thread-local library and device-archive verification scopes.
     pub fn requires_precompiled() -> bool {
-        #[cfg(feature = "metal")]
-        if crate::pso_cache::is_archive_only_mode() {
-            return true;
-        }
-        build_disabled() || Self::backend_if_initialized() == Some(BackendKind::CacheOnly)
+        source_compilation_disabled()
     }
 
     /// Open the in-process native compiler for PORT_SHADER_TARGET and an

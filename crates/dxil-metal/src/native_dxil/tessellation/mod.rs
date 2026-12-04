@@ -22,10 +22,10 @@ pub(super) use intrinsic::handles;
 
 /// Object calls this visible vertex function. The ordinary mesh variants
 /// call the domain body directly. A linked GS calls its visible export.
-pub const VERTEX_ENTRY: &str = "pf_tess_vertex";
-pub const OBJECT_ENTRY: &str = "pf_tess_object";
-pub const DOMAIN_ENTRY: &str = "pf_tess_domain_v2";
-pub const GEOMETRY_ENTRY: &str = "pf_tess_geometry_v2";
+pub const VERTEX_ENTRY: &str = "pf_tess_vertex_v2";
+pub const OBJECT_ENTRY: &str = "pf_tess_object_v2";
+pub const DOMAIN_ENTRY: &str = "pf_tess_domain_v3";
+pub const GEOMETRY_ENTRY: &str = "pf_tess_geometry_v3";
 /// One group covers eight primitives or one GS invocation. A maximum quad
 /// has 8192 triangles. Each object may launch up to 1024 mesh groups.
 pub const PRIMITIVES_PER_GROUP: u32 = 8;

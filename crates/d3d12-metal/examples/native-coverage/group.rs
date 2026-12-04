@@ -202,8 +202,21 @@ impl<'a> Group<'a> {
                 Ok(())
             });
         }
-        for s in &mut row.stages {
-            s.reference_request_key = s.request_key;
+        // Ordinary raster groups carry the native fragment contract in the
+        // common request. Only standalone MSC capture drops that extension.
+        // The mixed lookup below must keep the original, specialized request.
+        for (s, r) in row.stages.iter_mut().zip(requests) {
+            s.reference_request_key = if r.options.native_fragment.is_some() {
+                let mut legacy = r.options.clone();
+                legacy.native_fragment = None;
+                Some(Key(CompileRequest {
+                    options: &legacy,
+                    ..*r
+                }
+                .cache_key("")))
+            } else {
+                s.request_key
+            };
         }
         let Some(fp) = fp else { return Ok(()) };
         let group = match self {
@@ -292,10 +305,21 @@ impl<'a> Group<'a> {
             Self::Compute { .. } => Ok(vec![p
                 .compile_compute(key.0, &requests[0])
                 .map_err(|e| failure(e).at("cs"))?]),
-            Self::Graphics { .. } => {
+            Self::Graphics { d, .. } => {
                 let (vs, ps) = p
                     .compile_graphics(key.0, &requests[0], requests.get(1), || self.preflight())
                     .map_err(failure)?;
+                preflight_native_fragment(
+                    d.ps,
+                    &d.blend,
+                    &d.rtv_formats,
+                    d.dsv_format,
+                    d.sample_count,
+                    d.sample_mask,
+                )
+                .map_err(|e| failure(e.into()))?
+                .validate(ps.as_deref())
+                .map_err(error)?;
                 Ok(std::iter::once(vs).chain(ps).collect())
             }
             Self::Mesh { d, .. } => {

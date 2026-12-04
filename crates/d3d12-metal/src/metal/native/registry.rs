@@ -4,6 +4,8 @@
 // Keep access to the private registry and pins scoped to this module.
 #[path = "ray.rs"]
 mod ray;
+mod counters;
+pub(in crate::metal) use counters::note_counter;
 pub(super) use ray::admit_rays;
 use super::views::View;
 use crate::metal::{
@@ -57,6 +59,8 @@ pub(in crate::metal) struct Resident {
     flags: u32,
     _parent: Option<Arc<Heap>>,
     alias: Option<Arc<AtomicBool>>,
+    // Published ID -> (pool chunk, original retained view's implicit ID).
+    published: Mutex<HashMap<u64, (u32, u64)>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
 }
 
@@ -87,13 +91,43 @@ impl Resident {
         {
             return Err("overlapping placed allocation".into());
         }
-        keep.entry(Arc::as_ptr(self) as usize)
+        keep.allocations
+            .entry(Arc::as_ptr(self) as usize)
             .or_insert_with(|| self.clone());
         Ok(())
     }
+
+    /// The caller has already matched every byte to a live view. Recover
+    /// the implicit ID only for checking the Metal object whose default
+    /// view was copied. Shader bytes and alias comparisons use the pool ID.
+    fn source(&self, slot: Slot, keep: &Pins) -> Result<Slot, String> {
+        if slot.texture_view_id == 0 {
+            return Ok(slot);
+        }
+        let &(chunk, id) = self
+            .published
+            .lock()
+            .unwrap()
+            .get(&slot.texture_view_id)
+            .ok_or("texture ID has no live native publication")?;
+        if chunk as usize >= keep.visible_chunks {
+            return Err(format!(
+                "texture view pool {chunk} was created after recording began. \
+                 Record the list again with the new view available"
+            ));
+        }
+        Ok(Slot {
+            texture_view_id: id,
+            ..slot
+        })
+    }
 }
 
-pub(super) type Pins = HashMap<usize, Arc<Resident>>;
+#[derive(Default)]
+pub(super) struct Pins {
+    allocations: HashMap<usize, Arc<Resident>>,
+    pub(super) visible_chunks: usize,
+}
 type Key = (Class, Slot);
 
 struct HeapRecord {
@@ -108,10 +142,17 @@ pub(super) struct Registry {
     heaps: HashMap<u64, HeapRecord>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
     views: HashMap<Key, (Arc<Resident>, Result<View, &'static str>)>,
+    counters: HashMap<Slot, counters::Counter>,
     pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
 }
 
 static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();
+
+pub(super) fn recording_views() -> bool {
+    // An isolated replay can register its images and heaps in a temporary
+    // scope, then record the timed command after leaving that scope.
+    LIVE.get().is_some() || enabled()
+}
 
 pub(super) fn registry() -> &'static RwLock<Registry> {
     LIVE.get_or_init(Default::default)
@@ -127,6 +168,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         flags: 0,
         _parent: None,
         alias: None,
+        published: Mutex::default(),
         retired: OnceLock::new(),
     });
     registry().write().unwrap().heaps.insert(
@@ -153,6 +195,7 @@ pub(in crate::metal) struct Registration {
     owner: Arc<Resident>,
     base: u64,
     keys: Mutex<Vec<Key>>,
+    counter_keys: Mutex<Vec<Slot>>,
     pub(super) creation_usage: MTLTextureUsage,
 }
 
@@ -172,6 +215,7 @@ impl Registration {
             flags: r.desc.Flags,
             _parent: r.placed_in.clone(),
             alias,
+            published: Mutex::default(),
             retired: OnceLock::new(),
         });
         if let Some(b) = r.buffer() {
@@ -188,12 +232,21 @@ impl Registration {
             owner,
             base: r.gpu_va,
             keys: Mutex::new(Vec::new()),
+            counter_keys: Mutex::new(Vec::new()),
             creation_usage,
         }))
     }
 
     pub(in crate::metal) fn atomic_texture(&self) -> bool {
         self.creation_usage.contains(MTLTextureUsage::ShaderAtomic)
+    }
+
+    pub(in crate::metal) fn publish(&self, p: view_pool::PooledView, id: u64) {
+        self.owner
+            .published
+            .lock()
+            .unwrap()
+            .insert(p.id, (p.slot.chunk, id));
     }
 
     pub(super) fn view(&self, class: Class, slot: Slot, fact: Result<View, &'static str>) {
@@ -234,6 +287,11 @@ impl Registration {
             }
             for key in self.keys.into_inner().unwrap() {
                 live.views.remove(&key);
+            }
+            for key in self.counter_keys.into_inner().unwrap() {
+                if live.counters.get(&key).is_some_and(|c| c.uses(&self.owner)) {
+                    live.counters.remove(&key);
+                }
             }
         }
         // No new pins are possible after unregistering. Only copy classic
@@ -334,7 +392,7 @@ impl Registry {
         class: Class,
         slot: Slot,
         keep: &mut Pins,
-    ) -> Result<(usize, &View), String> {
+    ) -> Result<(usize, &View, Slot), String> {
         let (owner, fact) = self
             .views
             .get(&(class, slot))
@@ -343,6 +401,7 @@ impl Registry {
         Ok((
             Arc::as_ptr(owner) as usize,
             fact.as_ref().map_err(|e| e.to_string())?,
+            owner.source(slot, keep)?,
         ))
     }
 }

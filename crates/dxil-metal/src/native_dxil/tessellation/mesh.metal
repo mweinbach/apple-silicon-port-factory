@@ -1,7 +1,7 @@
 [[mesh, max_total_threads_per_threadgroup(pfPerGroup)]]
 void PF_ENTRY(object_data const PFTessPayload& payload [[payload]],
               uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
-              PF_HEAPS, constant uint* root [[buffer(2)]],
+              PF_HEAPS, constant uint* root [[buffer(2)]]PF_DRAW,
               metal::mesh<PF_VERTEX, PF_ROUTE, pfPerGroup * PF_WIDTH, pfPerGroup, topology::PF_TOPOLOGY> output) {
     uint first = group.x * pfPerGroup;
     uint count = min(pfPerGroup, payload.pattern.count - first);

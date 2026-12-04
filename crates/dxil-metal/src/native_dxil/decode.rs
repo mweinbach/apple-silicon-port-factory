@@ -8,8 +8,9 @@ use crate::{
 };
 
 pub(super) mod storage;
+mod vector;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Type {
     Plain(Ty),
     Pointer(usize, u32),
@@ -259,7 +260,7 @@ impl Import {
         if self.shape(*ret)? != Ty::Void || !args.is_empty() {
             return Err(unsupported("non-void() entry signature"));
         }
-        self.body(body)?;
+        self.body(module, body)?;
         if let Some(mesh) = &self.ir.mesh {
             mesh.check_payload_types(&self)?;
         }
@@ -291,11 +292,14 @@ impl Import {
                 if r.code == 2 {
                     (t, Op::Binary { code, flags })
                 } else {
-                    let b = self
+                    let mut b = self
                         .shapes
                         .iter()
                         .position(|&t| t == BOOL)
                         .ok_or_else(|| invalid("missing comparison i1"))?;
+                    if let Some(Type::Vector(_, width)) = self.types.get(t) {
+                        b = vector::type_id(&self.types, b, *width)?;
+                    }
                     (
                         b,
                         Op::Compare {
@@ -346,22 +350,7 @@ impl Import {
                 }
                 (t, Op::Phi(incoming))
             }
-            6 if self.library => {
-                let (vector, t) = p.pair()?;
-                let Some(Type::Vector(elem, count)) = self.types.get(t) else {
-                    return Err(invalid("extractelement from non-vector"));
-                };
-                let (index, t) = p.pair()?;
-                let lane = self
-                    .ir
-                    .uint(index)
-                    .map_err(|_| unsupported("dynamic vector index"))?;
-                if self.shapes.get(t) != Some(&UINT) || u64::from(lane) >= *count {
-                    return Err(invalid("vector extraction index or type"));
-                }
-                args.push(vector);
-                (*elem, Op::Extract(lane))
-            }
+            6..=8 => vector::instruction(&self.types, r.code, &mut p, &mut args)?,
             26 => {
                 let (a, t) = p.pair()?;
                 args.push(a);
@@ -476,7 +465,7 @@ impl Import {
         }
     }
 
-    pub fn body(&mut self, body: &stream::Block) -> Result<()> {
+    pub fn body(&mut self, module: &stream::Block, body: &stream::Block) -> Result<()> {
         for b in body.children(CONSTANTS_BLOCK) {
             self.constants(b)?;
         }
@@ -528,7 +517,7 @@ impl Import {
                 return Err(invalid(format!("missing or mistyped reference %{id}")).at(loc));
             }
         }
-        Ok(())
+        vector::lower(self, module)
     }
 }
 

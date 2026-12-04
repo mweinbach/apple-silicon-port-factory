@@ -4,8 +4,22 @@ use super::*;
 use d3d12_metal::rt::pipeline::ExportSpec;
 
 const LAUNCHER: &[u8] = include_bytes!("../fixtures/native_distance.dxil");
+const DISTANCES: [f32; 8] = [1., 1., -17., 2., 2., -17., 1., 2.];
 
 fn distance(bytes: &[u8], closest: &str, miss: &str) {
+    let mut expected = DISTANCES.map(f32::to_bits).to_vec();
+    expected.push(0xcccc_cccc);
+    dispatch(LAUNCHER, bytes, closest, miss, bytes_of(&RAYS), &expected);
+}
+
+fn dispatch(
+    launcher: &[u8],
+    bytes: &[u8],
+    closest: &str,
+    miss: &str,
+    input: &[u8],
+    expected: &[u32],
+) {
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
     let scene = build_test_scene(&alloc, &mut list);
@@ -46,7 +60,7 @@ fn distance(bytes: &[u8], closest: &str, miss: &str) {
         flags: 0,
     };
     d.add_dxil_library(&DxilLibraryDesc {
-        dxil: LAUNCHER.into(),
+        dxil: launcher.into(),
         exports: vec![name("Trace", "Distance")],
     })
     .unwrap();
@@ -71,8 +85,8 @@ fn distance(bytes: &[u8], closest: &str, miss: &str) {
     }
     let sbt = shared(&records);
     let base = sbt.gpuAddress();
-    let origins = shared(bytes_of(&RAYS));
-    let out = shared(&[0xcc; 36]);
+    let origins = shared(input);
+    let out = shared(&vec![0xcc; std::mem::size_of_val(expected)]);
     list.begin(&alloc).unwrap();
     list.set_raytracing_pipeline(state.0.clone());
     list.compute_root.set_root_signature(global).unwrap();
@@ -104,11 +118,42 @@ fn distance(bytes: &[u8], closest: &str, miss: &str) {
     submit_and_wait(&mut list);
     let actual = unsafe {
         state.0.check_dispatch_status().unwrap();
-        std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), 9)
+        std::slice::from_raw_parts(out.contents().as_ptr().cast::<u32>(), expected.len())
     };
-    let expected = [1f32, 1., -17., 2., 2., -17., 1., 2.];
-    assert_eq!(&actual[..8], expected.map(f32::to_bits));
-    assert_eq!(actual[8], 0xcccc_cccc);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+#[ignore = "requires Metal 4 ray tracing and native shader policy"]
+fn vector_calls_across_profiles() {
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    for (i, ([x, y], distance)) in RAYS.into_iter().zip(DISTANCES).enumerate() {
+        let words = (1..=25).map(|j| 32 * i as u32 + j).collect::<Vec<_>>();
+        let weights = (1..=9).chain(21..=36);
+        let sum = words.iter().zip(weights).map(|(x, w)| x * w).sum::<u32>();
+        rows.extend([x.to_bits(), y.to_bits()]);
+        rows.extend(words);
+        let dx = (x - 0.5).abs().max(0.25);
+        let dy = (y - 0.5).abs().max(0.125);
+        let bits = u32::from(x > 0.3 && y > 0.3) | (u32::from(x < 0. || y < 0.) << 1);
+        expected.extend([
+            distance.to_bits(),
+            (dy * 2. + dx * 4.).to_bits(),
+            bits | (sum << 2),
+            0xcccc_cccc,
+        ]);
+    }
+    expected.extend_from_slice(&rows[2..11]);
+    expected.extend([0xcccc_cccc; 3]);
+    dispatch(
+        include_bytes!("../fixtures/native_vector.dxil"),
+        LAUNCHER,
+        "DistanceHit",
+        "DistanceMiss",
+        bytes_of(&rows),
+        &expected,
+    );
 }
 
 #[test]

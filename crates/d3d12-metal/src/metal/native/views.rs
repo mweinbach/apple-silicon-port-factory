@@ -262,12 +262,18 @@ pub(in crate::metal) fn note_texture(
             dxgi,
             depth,
             readable: t.usage().contains(Usage::ShaderRead),
-            whole_2d: r.desc.Format == dxgi
-                && t.pixelFormat() == fmt
-                && t.textureType() == Texture::Type2D
-                && t.mipmapLevelCount() == 1
+            // Extra read/write evidence (packed or ordered) covers only
+            // whole, single-level 2D allocations with no reinterpretation.
+            whole_2d: writable
+                && r.desc.Format == dxgi
+                && r.desc.Dimension == crate::types::dim::TEXTURE2D
+                && r.desc.array_size() == 1
                 && mips == (0, 1)
-                && slices == (0, 1),
+                && slices == (0, 1)
+                && t.textureType() == Texture::Type2D
+                && t.pixelFormat() == fmt
+                && t.mipmapLevelCount() == 1
+                && t.usage().contains(Usage::ShaderRead),
             mips,
             slices,
             atomic,

@@ -1,21 +1,17 @@
 //! Resolve the entire link before touching Metal. Live creation, manifest
 //! replay, selective repair and strict verification use the same device key.
 
-use super::pipeline::{RaytracingPipeline, ShaderExport, ShaderIdentifier, StateObjectDesc};
+use super::pipeline::{RaytracingPipeline, ShaderIdentifier, StateObjectDesc};
 use super::recipe;
 use crate::metal::binding::static_sampler_table;
 use crate::metal::pipeline::{shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary};
 use dxil_metal::air_tbuf::{TBUF_READ_MASK_FC_NAME, TBUF_WRITE_MASK_FC_NAME};
-use dxil_metal::dxbc::ProgramKind;
 use dxil_metal::hash::{hash128, KeyHasher};
 use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::pso_manifest::ray::TBUF_MASKS;
 use dxil_metal::pso_manifest::RayStateRecipe;
 use dxil_metal::ray::{self, RayHelper, ReferenceCompiler};
-use dxil_metal::{
-    BackendKind, CacheConfig, CompileOptions, CompileRequest, CompiledShader, RootSignature, ShaderPipeline,
-    ShaderStage,
-};
+use dxil_metal::{BackendKind, CacheConfig, CompileOptions, CompiledShader, ShaderPipeline};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSArray, NSString};
@@ -40,18 +36,6 @@ fn hash_specialization(k: &mut KeyHasher, reflection: &dxil_metal::ShaderReflect
         };
         k.bytes(fc.name.as_bytes()).u32(ty).u64(value);
     }
-}
-
-fn visible_stage(kind: ProgramKind) -> Result<ShaderStage, String> {
-    Ok(match kind {
-        ProgramKind::RayGeneration => ShaderStage::RayGeneration,
-        ProgramKind::Miss => ShaderStage::Miss,
-        ProgramKind::Callable => ShaderStage::Callable,
-        ProgramKind::ClosestHit => ShaderStage::ClosestHit,
-        ProgramKind::AnyHit => ShaderStage::AnyHit,
-        ProgramKind::Intersection => ShaderStage::Intersection,
-        _ => return Err(format!("unsupported DXR export kind {kind:?}")),
-    })
 }
 
 type Identifiers = HashMap<String, ShaderIdentifier>;
@@ -125,34 +109,6 @@ pub(crate) struct ReferenceLink {
 }
 
 impl ReferenceLink {
-    fn next_options(&self, base: &CompileOptions, hit_group_type: Option<u32>) -> CompileOptions {
-        CompileOptions {
-            // Preserve the existing entry naming and standalone .aw2s keys.
-            metal_function_name: Some(format!("aw2_rt_fn_{}", self.visible.len() + 1)),
-            hit_group_type,
-            ..base.clone()
-        }
-    }
-
-    fn add_visible(
-        &mut self,
-        compiler: &ReferenceCompiler<'_>,
-        export: &ShaderExport,
-        global: Option<&RootSignature>,
-        local: Option<&RootSignature>,
-        options: CompileOptions,
-    ) -> Result<u64, String> {
-        let req = CompileRequest {
-            local_root_signature: local,
-            ..CompileRequest::new(&export.dxil, global, &options).entry_point(&export.target_name)
-        };
-        let shader = compiler
-            .visible(&req, visible_stage(export.kind)?)
-            .map_err(|e| format!("DXR export '{}' ({}): {e}", export.export_name, export.target_name))?;
-        self.visible.push(shader);
-        Ok(self.visible.len() as u64)
-    }
-
     fn resolve(
         pipe: &ShaderPipeline,
         desc: &StateObjectDesc,
@@ -162,78 +118,31 @@ impl ReferenceLink {
     ) -> Result<Self, String> {
         let compiler = ReferenceCompiler::new(pipe).map_err(|e| e.to_string())?;
         let helper = |kind| compiler.helper(kind, &base).map_err(|e| format!("DXR {kind:?}: {e}"));
-        let mut link = Self {
+        let helpers = [dispatch, helper(RayHelper::Triangle)?, helper(RayHelper::Procedural)?];
+        let exports = desc
+            .exports
+            .iter()
+            .map(|(name, e)| {
+                let export = ray::ReferenceExport { dxil: &e.dxil, target: &e.target_name, kind: e.kind };
+                (name.clone(), export)
+            })
+            .collect();
+        let plan = ray::ReferencePlan::new(
+            &exports,
+            &desc.hit_groups,
+            desc.global_rs.as_deref(),
+            &desc.export_local_rs,
+            desc.default_local_rs.as_ref(),
+            &base,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
             recipe_key,
             fingerprint: pipe.converter_fingerprint().to_owned(),
-            helpers: [
-                dispatch,
-                helper(RayHelper::Triangle)?,
-                helper(RayHelper::Procedural)?,
-            ],
-            visible: Vec::new(),
-            slots: BTreeMap::new(),
-        };
-        let global = desc.global_rs.as_deref();
-        for (name, export) in &desc.exports {
-            if !matches!(export.kind, ProgramKind::RayGeneration | ProgramKind::Miss | ProgramKind::Callable)
-            {
-                continue;
-            }
-            let local = desc.local_rs_for_export(name).map(Arc::as_ref);
-            let slot = link.add_visible(&compiler, export, global, local, link.next_options(&base, None))?;
-            link.slots.insert(name.clone(), (slot, 0));
-        }
-
-        // Both paths validate imports in the portable graph before resolution.
-        let mut closest_slots = HashMap::new();
-        for (name, group) in &desc.hit_groups {
-            let local = desc.local_rs_for_hit_group(group).map(Arc::as_ref);
-            let ty = Some(group.hit_group_type);
-            let import = |n: &Option<String>| -> Result<Option<&ShaderExport>, String> {
-                n.as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        desc.exports
-                            .get(s)
-                            .ok_or_else(|| format!("DXR hit group '{name}' has no import '{s}'"))
-                    })
-                    .transpose()
-            };
-            let closest = if let Some(ch) = import(&group.closest_hit)? {
-                let key = (&ch.export_name, local.map(RootSignature::hash), ty);
-                if let Some(slot) = closest_slots.get(&key) {
-                    *slot
-                } else {
-                    let slot =
-                        link.add_visible(&compiler, ch, global, local, link.next_options(&base, ty))?;
-                    closest_slots.insert(key, slot);
-                    slot
-                }
-            } else {
-                0
-            };
-            let intersection = match (import(&group.intersection)?, import(&group.any_hit)?) {
-                (Some(i), Some(a)) => {
-                    let shader = compiler
-                        .combined(
-                            (&i.dxil, &i.target_name),
-                            (&a.dxil, &a.target_name),
-                            global,
-                            local,
-                            &link.next_options(&base, ty),
-                        )
-                        .map_err(|e| format!("DXR fused hit group '{name}': {e}"))?;
-                    link.visible.push(shader);
-                    link.visible.len() as u64
-                }
-                (Some(e), None) | (None, Some(e)) => {
-                    link.add_visible(&compiler, e, global, local, link.next_options(&base, ty))?
-                }
-                (None, None) => 0,
-            };
-            link.slots.insert(name.clone(), (closest, intersection));
-        }
-        Ok(link)
+            helpers,
+            visible: plan.compile(&compiler)?,
+            slots: plan.slots,
+        })
     }
 
     pub fn key(&self) -> u128 {
@@ -420,7 +329,7 @@ pub(crate) fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dxil_metal::{FunctionConstant, ShaderReflection, StageInfo};
+    use dxil_metal::{FunctionConstant, ShaderReflection, ShaderStage, StageInfo};
 
     #[test]
     fn specialization_identity_tracks_names_types_and_both_effective_masks() {

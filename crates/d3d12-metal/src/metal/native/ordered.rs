@@ -2,46 +2,33 @@
 //! The published read_write tiers do not promise the two-channel formats.
 //! Limit those to the tested hardware and driver, whole 2D views and native
 //! ordered fragment access. This does not change the general D3D format bits.
-use dxil_metal::native_dxil::{ResourceAccess, ResourceKind};
-use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier};
+use super::record::Check;
+use dxil_metal::{ShaderProducer, ShaderStage};
+use objc2_metal::MTLReadWriteTextureTier as Tier;
 use std::sync::OnceLock;
 
 fn paired(identity: &str, tier: Tier, whole: bool) -> bool {
     whole && tier == Tier::Tier2 && identity == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)"
 }
 
-pub(super) fn texture(
-    access: &ResourceAccess,
-    dxgi: u32,
-    readable: bool,
-    whole: bool,
-) -> Result<(), String> {
-    let ResourceKind::Texture2d { component } = access.kind else {
-        return Err("raster order requires a 2D texture".into());
-    };
-    if !readable {
-        return Err("raster-ordered read_write texture lacks ShaderRead usage".into());
+// Return true only when the live device qualifies an additional typed load.
+pub(super) fn admit(check: &Check, dxgi: u32, whole: bool, tier: Tier) -> Result<bool, String> {
+    if check.producer != ShaderProducer::NativeDxil || check.stage != ShaderStage::Fragment {
+        return Err("raster order requires a native DXIL fragment".into());
     }
     match dxgi {
         // R32 float/uint/sint and RGBA32 float/uint use the standard tier check.
-        2 | 3 | 41..=43 => super::validate::format(access, component, dxgi, true),
+        2 | 3 | 41..=43 => Ok(false),
         // R32G32_FLOAT, R32G32_UINT and R16G16_FLOAT.
         16 | 17 | 34 => {
-            if component != if dxgi == 17 { 5 } else { 9 } {
-                return Err("incompatible numeric format for a two-channel ordered texture".into());
-            }
-            static DEVICE: OnceLock<(String, Tier)> = OnceLock::new();
-            let (identity, tier) = DEVICE.get_or_init(|| match crate::metal::device() {
-                Some(d) => (
-                    dxil_metal::pso_cache::device_identity(&d.dev),
-                    d.dev.readWriteTextureSupport(),
-                ),
-                None => ("no Metal device".into(), Tier::TierNone),
-            });
+            static DEVICE: OnceLock<String> = OnceLock::new();
+            let identity = DEVICE.get_or_init(|| crate::metal::device()
+                .map(|d| dxil_metal::pso_cache::device_identity(&d.dev))
+                .unwrap_or_default());
             if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                && paired(identity, *tier, whole)
+                && paired(identity, tier, whole)
             {
-                Ok(())
+                Ok(true)
             } else {
                 Err(format!("unverified two-channel raster-ordered read_write format {dxgi} on {identity} ({tier:?}, whole 2D view {whole})"))
             }

@@ -432,10 +432,65 @@ fn annotated_library_handles_and_unselected_callable() {
     assert!(matches!(translate(&p),Err(Error::Unsupported(e)) if e.contains("nested CallShader")));
 }
 
-const TEXTURES: [&[u8]; 3] = [
+#[test]
+fn vector_calls_preserve_masks_and_decline_status_and_unproved_offsets() {
+    let dxil = include_bytes!("../../../../d3d12-metal/tests/fixtures/native_vector.dxil");
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(dxil).unwrap());
+    let library = |entry| Export { dxil, entry };
+    let mut p = Pipeline {
+        global_root: Some(&rs),
+        max_payload_bytes: 4,
+        max_attribute_bytes: 8,
+        max_trace_depth: 1,
+        flags: 0,
+        records: vec![
+            Record {
+                name: "launch",
+                program: Program::RayGeneration(library("Distance")),
+                local_root: None,
+            },
+            Record {
+                name: "hit",
+                program: Program::HitGroup {
+                    closest: Some(Export {
+                        dxil: DISTANCE,
+                        entry: "DistanceHit",
+                    }),
+                    any: None,
+                    intersection: None,
+                },
+                local_root: None,
+            },
+            Record {
+                name: "miss",
+                program: Program::Miss(Export {
+                    dxil: DISTANCE,
+                    entry: "DistanceMiss",
+                }),
+                local_root: None,
+            },
+        ],
+    };
+    for passes in [
+        crate::native_dxil::Passes::NONE,
+        crate::native_dxil::Passes::default(),
+    ] {
+        let t = translate_with_passes(&p, passes).unwrap();
+        assert_eq!(t.stages[0].global.len(), 3);
+        assert_eq!(t.stages[0].global.iter().filter(|a| a.write).count(), 1);
+    }
+    for (entry, why) in [("Residency", "residency"), ("Wide", "constant byte offset")] {
+        p.records[0].program = Program::RayGeneration(library(entry));
+        let e = translate(&p).err().unwrap();
+        assert!(matches!(&e,Error::Unsupported(s) if s.contains(why)), "{e}");
+    }
+}
+
+const TEXTURES: [&[u8]; 4] = [
     include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture_65.dxil"),
     include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture.dxil"),
     include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture_67.dxil"),
+    include_bytes!("../../../../d3d12-metal/tests/fixtures/native_texture_69.dxil"),
 ];
 
 fn textures<'a>(dxil: &'a [u8], root: &'a RootSignature) -> Pipeline<'a> {

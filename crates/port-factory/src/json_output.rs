@@ -1462,6 +1462,8 @@ pub fn ios_verify_data_json(rep: &IosBundleVerifyReport) -> JsonValue {
         .usize("portable_shader_files", rep.portable_shader_files)
         .opt_str("shader_namespace", rep.shader_namespace.clone())
         .val("shader_producers", producers.build())
+        .usize("verified_shader_requests", rep.verified_shader_requests)
+        .usize("verified_pipeline_recipes", rep.verified_pipeline_recipes)
         .usize("host_mtl4a_files", rep.host_mtl4a_files)
         .str_array(
             "macos_framework_leaks",

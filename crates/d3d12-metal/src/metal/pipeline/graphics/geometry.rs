@@ -1,9 +1,7 @@
 //! A geometry group uses one ABI throughout. Both recipe coverage and live
 //! creation take this path, including original signature checks on cache hits.
 use super::*;
-use dxil_metal::native_dxil::geometry::{
-    VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES, ROUTED_FRAGMENT_ENTRY,
-};
+use dxil_metal::native_dxil::geometry::{VertexFetch, MESH_ENTRY, OBJECT_ENTRY, PAYLOAD_BYTES};
 use dxil_metal::{CompileRequest, LinkedStages, StageVariants};
 
 /// Own the exact stage options used by live rendering, coverage and prewarm.
@@ -27,11 +25,7 @@ impl<'a> GeometryRequests<'a> {
         blend: &BlendState,
         native: bool,
     ) -> Self {
-        let mut ps_opts = prepare::emulated_pixel_options(d, blend, native);
-        if native && d.ps.is_some_and(native::geometry::reads_array_index) {
-            ps_opts.geometry_tessellation_emulation = true;
-            ps_opts.metal_function_name = Some(ROUTED_FRAGMENT_ENTRY.into());
-        }
+        let ps_opts = prepare::emulated_pixel_options(d, blend, native);
         Self {
             rs,
             vs: d.vs,

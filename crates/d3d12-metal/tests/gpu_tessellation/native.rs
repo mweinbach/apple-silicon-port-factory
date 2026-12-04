@@ -49,7 +49,10 @@ fn mixed_key_includes_native_link_options_and_preserves_reference_requests() {
     old_pixel.native_fragment = None;
     let mut old = reference.variants(&native);
     old.pixel.as_mut().unwrap().native_options = &old_pixel;
-    assert_ne!(variants.mixed_key(9, fingerprint).unwrap(), old.mixed_key(9, fingerprint).unwrap());
+    assert_ne!(
+        variants.mixed_key(9, fingerprint).unwrap(),
+        old.mixed_key(9, fingerprint).unwrap()
+    );
     assert!(!ps.reference.options.geometry_tessellation_emulation);
     assert!(ps.reference.options.metal_function_name.is_none());
     let (hs, ds) = variants.tessellation.as_mut().unwrap();
@@ -60,6 +63,24 @@ fn mixed_key_includes_native_link_options_and_preserves_reference_requests() {
     );
     ds.native_options = ds.reference.options;
     assert_ne!(variants.mixed_key(9, "test").unwrap(), key);
+
+    let d = layer_desc(LAYER_VS, ROUTE_PS);
+    let requests =
+        |native| TessellationRequests::new(&d, LAYER_HS, ROUTE_DS, None, &rs, &blend, native);
+    let (reference, native) = (requests(false), requests(true));
+    let mut variants = reference.variants(&native);
+    let routed = variants.mixed_key(9, fingerprint).unwrap();
+    let pixel = variants.pixel.as_mut().unwrap();
+    assert_eq!(
+        pixel.native_options.metal_function_name.as_deref(),
+        Some(dxil_metal::native_dxil::geometry::ROUTED_FRAGMENT_ENTRY)
+    );
+    assert!(!pixel.reference.options.geometry_tessellation_emulation);
+    let mut ordinary = pixel.native_options.clone();
+    ordinary.metal_function_name = None;
+    ordinary.geometry_tessellation_emulation = false;
+    pixel.native_options = &ordinary;
+    assert_ne!(variants.mixed_key(9, fingerprint).unwrap(), routed);
 }
 
 #[test]
@@ -265,6 +286,23 @@ fn exact_prewarm_and_archive_reopen() {
             .record_tessellation(&rs, &d, &signed(LINES), &signed(ISOLINE), None, true, true)
             .unwrap());
         count += 1;
+
+        let (vs, hs, ps, gs) = (
+            signed(LAYER_VS),
+            signed(LAYER_HS),
+            signed(ROUTE_PS),
+            signed(ROUTE_GS),
+        );
+        let d = layer_desc(&vs, &ps);
+        for (ds, geometry) in [
+            (signed(ROUTE_DS), None),
+            (signed(TRANSIT_DS), Some(gs.as_slice())),
+        ] {
+            assert!(writer
+                .record_tessellation(&rs, &d, &hs, &ds, geometry, true, true)
+                .unwrap());
+            count += 1;
+        }
     }
     if policy == CompilerPolicy::PreferNative {
         // A legal packed IA format unsupported by native fetch must select
@@ -426,24 +464,21 @@ fn domain_contract_is_checked_on_direct_and_indirect_submission() {
     }
 }
 
-#[test]
-#[ignore = "requires a physical Metal 4 device"]
-fn layers_viewports_and_flat_leading_vertex() {
-    assert!(ready());
-    let rs = root_signature();
-    let vs = signed(include_bytes!(
-        "../../../dxil-metal/tests/fixtures/tessellation/layer.vs.dxil"
-    ));
-    let hs = signed(include_bytes!(
-        "../../../dxil-metal/tests/fixtures/tessellation/layer.hs.dxil"
-    ));
-    let ds = signed(include_bytes!(
-        "../../../dxil-metal/tests/fixtures/tessellation/layer.ds.dxil"
-    ));
-    let ps = signed(include_bytes!(
-        "../../../dxil-metal/tests/fixtures/tessellation/layer.ps.dxil"
-    ));
-    let mut d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+const LAYER_VS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/layer.vs.dxil");
+const LAYER_HS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/layer.hs.dxil");
+const ROUTE_DS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/routing.ds.dxil");
+const TRANSIT_DS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/transit.ds.dxil");
+const ROUTE_GS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/routing.gs.dxil");
+const ROUTE_PS: &[u8] =
+    include_bytes!("../../../dxil-metal/tests/fixtures/tessellation/routing.ps.dxil");
+
+fn layer_desc<'a>(vs: &'a [u8], ps: &'a [u8]) -> GraphicsDesc<'a> {
+    let mut d = graphics_desc(vs, Some(ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
     d.input_layout[1] = InputElement {
         semantic_name: "tag".into(),
         semantic_index: 0,
@@ -453,20 +488,9 @@ fn layers_viewports_and_flat_leading_vertex() {
         input_slot_class: 1,
         instance_data_step_rate: 2,
     };
-    // With CCW winding the generated triangle uses corners 1, 0, 2.
-    d.raster.winding = MTLWinding::CounterClockwise;
-    d.raster.cull = MTLCullMode::Back;
-    let p = Arc::new(
-        GraphicsPipeline::new_with_tessellation(rs.clone(), &d, &hs, &ds, None, "layers").unwrap(),
-    );
-    // Perspective division produces the same screen triangle as the basic
-    // test. Unequal w distinguishes no-perspective from perspective UVs.
-    let vb = upload_buf(
-        &[[-1f32, -1., 0.5, 1.], [-2., 6., 1., 2.], [12., -4., 2., 4.]],
-        "positions",
-    );
-    let ib = upload_buf(&[99u16, 2, 3, 4], "indices");
-    let tags = upload_buf(&[201u32, 202, 203, 37, 89], "stepped tags");
+    d
+}
+fn layer_targets() -> (Resource, Resource) {
     let rt = Resource::new_committed(
         &ResourceDesc {
             Dimension: dim::TEXTURE2D,
@@ -488,6 +512,162 @@ fn layers_viewports_and_flat_leading_vertex() {
     )
     .unwrap();
     let rb = readback_buf((2 * ROW_PITCH * SIZE) as u64, "both layers");
+    (rt, rb)
+}
+fn two_viewports(l: &mut CommandList) {
+    l.set_viewports(
+        (0..2)
+            .map(|i| MTLViewport {
+                originX: (i * SIZE / 2) as f64,
+                originY: 0.,
+                width: (SIZE / 2) as f64,
+                height: SIZE as f64,
+                znear: 0.,
+                zfar: 1.,
+            })
+            .collect(),
+    );
+    l.set_scissors(vec![
+        Rect {
+            left: 0,
+            top: 0,
+            right: SIZE as i32,
+            bottom: SIZE as i32
+        };
+        2
+    ]);
+}
+fn copy_layers(l: &mut CommandList, rt: &Resource, rb: &Resource) {
+    for layer in 0..2 {
+        let fp = PlacedFootprint {
+            offset: (layer * ROW_PITCH * SIZE) as u64,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            width: SIZE,
+            height: SIZE,
+            depth: 1,
+            row_pitch: ROW_PITCH,
+            _pad: 0,
+        };
+        l.copy_texture_region(
+            CopyLoc::Footprint(rb, fp),
+            [0; 3],
+            CopyLoc::Subresource(rt, layer),
+            None,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires native or prefer-native and a physical Metal 4 device"]
+fn raw_indices_routing_bounds_and_disabled_viewports() {
+    native();
+    let rs = root_signature();
+    let (vs, hs, ps, gs) = (
+        signed(LAYER_VS),
+        signed(LAYER_HS),
+        signed(ROUTE_PS),
+        signed(ROUTE_GS),
+    );
+    let d = layer_desc(&vs, &ps);
+    let (rt, rb) = layer_targets();
+    let vertices = [
+        [-1f32, -1., 0.5, 1.],
+        [-1., 3., 0.5, 1.],
+        [3., -1., 0.5, 1.],
+    ];
+    let vb = upload_buf(&vertices, "routing positions");
+    let tags = upload_buf(&[0u32; 2], "routing tags");
+    let layout = IndirectLayout::new(16, &[(arg::DRAW, [0; 3])]).unwrap();
+    let args = upload_buf(&[3u32, 4, 0, 0], "routing draw");
+    for (ds, geometry) in [
+        (signed(ROUTE_DS), None),
+        (signed(TRANSIT_DS), Some(gs.as_slice())),
+    ] {
+        let p = Arc::new(
+            GraphicsPipeline::new_with_tessellation(
+                rs.clone(),
+                &d,
+                &hs,
+                &ds,
+                geometry,
+                "routing bounds",
+            )
+            .unwrap(),
+        );
+        assert!(p.vs.producer.is_native());
+        assert_eq!(
+            p.ps.as_ref().unwrap().function_name,
+            dxil_metal::native_dxil::geometry::ROUTED_FRAGMENT_ENTRY
+        );
+        for indirect in [false, true] {
+            run(|l| {
+                setup_rt_pass(l, &rt, &p, &rs);
+                two_viewports(l);
+                l.gfx.vbs[0] = (vb.gpu_va, 48, 16);
+                l.gfx.vbs[23] = (tags.gpu_va, 8, 4);
+                l.gfx.topology = topo::PATCHLIST_1 + 2;
+                if indirect {
+                    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                        .unwrap();
+                } else {
+                    l.draw(3, 4, 0, 0).unwrap();
+                }
+                copy_layers(l, &rt, &rb);
+            });
+            for layer in 0..2 {
+                for y in 0..SIZE {
+                    for x in 0..SIZE {
+                        let expected = match (layer, x < SIZE / 2) {
+                            // View 3 is disabled. It must not overwrite the
+                            // primitive that folded its two large indices to zero.
+                            (0, true) => [1, 3, 3, 255],
+                            (0, false) => [2, 1, 0, 255],
+                            (1, false) => [1, 1, 0, 255],
+                            _ => [0, 0, 0, 255],
+                        };
+                        assert_eq!(
+                            read_rgba(&rb, x, layer * SIZE + y),
+                            expected,
+                            "GS={} indirect={indirect}, layer {layer} ({x},{y})",
+                            geometry.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn layers_viewports_and_flat_leading_vertex() {
+    assert!(ready());
+    let rs = root_signature();
+    let vs = signed(LAYER_VS);
+    let hs = signed(LAYER_HS);
+    let ds = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/layer.ds.dxil"
+    ));
+    let ps = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/layer.ps.dxil"
+    ));
+    let mut d = layer_desc(&vs, &ps);
+    // With CCW winding the generated triangle uses corners 1, 0, 2.
+    d.raster.winding = MTLWinding::CounterClockwise;
+    d.raster.cull = MTLCullMode::Back;
+    let p = Arc::new(
+        GraphicsPipeline::new_with_tessellation(rs.clone(), &d, &hs, &ds, None, "layers").unwrap(),
+    );
+    // Perspective division produces the same screen triangle as the basic
+    // test. Unequal w distinguishes no-perspective from perspective UVs.
+    let vb = upload_buf(
+        &[[-1f32, -1., 0.5, 1.], [-2., 6., 1., 2.], [12., -4., 2., 4.]],
+        "positions",
+    );
+    let ib = upload_buf(&[99u16, 2, 3, 4], "indices");
+    let tags = upload_buf(&[201u32, 202, 203, 37, 89], "stepped tags");
+    let (rt, rb) = layer_targets();
     // D3D 11.3 section 11.7.9 permits any repeatable leading corner.
     // The native order agrees with the Microsoft CPU tessellator. Check
     // repeatability and the exact draw ID range on the reference path too.
@@ -495,50 +675,13 @@ fn layers_viewports_and_flat_leading_vertex() {
     for _ in 0..2 {
         run(|l| {
             setup_rt_pass(l, &rt, &p, &rs);
-            l.set_viewports(
-                (0..2)
-                    .map(|i| MTLViewport {
-                        originX: (i * SIZE / 2) as f64,
-                        originY: 0.,
-                        width: (SIZE / 2) as f64,
-                        height: SIZE as f64,
-                        znear: 0.,
-                        zfar: 1.,
-                    })
-                    .collect(),
-            );
-            l.set_scissors(vec![
-                Rect {
-                    left: 0,
-                    top: 0,
-                    right: SIZE as i32,
-                    bottom: SIZE as i32
-                };
-                2
-            ]);
+            two_viewports(l);
             l.gfx.vbs[0] = (vb.gpu_va, 48, 16);
             l.gfx.vbs[23] = (tags.gpu_va, 20, 4);
             l.gfx.ib = Some((ib.gpu_va, 8, DXGI_FORMAT_R16_UINT));
             l.gfx.topology = topo::PATCHLIST_1 + 2;
             l.draw_indexed(3, 4, 1, -2, 3).unwrap();
-            for layer in 0..2 {
-                let fp = PlacedFootprint {
-                    offset: (layer * ROW_PITCH * SIZE) as u64,
-                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    width: SIZE,
-                    height: SIZE,
-                    depth: 1,
-                    row_pitch: ROW_PITCH,
-                    _pad: 0,
-                };
-                l.copy_texture_region(
-                    CopyLoc::Footprint(&rb, fp),
-                    [0; 3],
-                    CopyLoc::Subresource(&rt, layer),
-                    None,
-                )
-                .unwrap();
-            }
+            copy_layers(l, &rt, &rb);
         });
         for layer in 0..2 {
             for y in 0..SIZE {
@@ -580,7 +723,13 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
     let ds = signed(include_bytes!(
         "../../../dxil-metal/tests/fixtures/tessellation/heaps.ds.dxil"
     ));
-    let (vs, ps, gs) = (signed(VS_TRI), signed(PS_COLOR), signed(GS_SWIZZLE));
+    let vs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/heaps.vs.dxil"
+    ));
+    let gs = signed(include_bytes!(
+        "../../../dxil-metal/tests/fixtures/tessellation/heaps.gs.dxil"
+    ));
+    let ps = signed(PS_COLOR);
     let rs = ShaderPipeline::global()
         .unwrap()
         .root_signature(&hs)
@@ -591,9 +740,12 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
         col: [0.; 4],
     });
     let vb = upload_buf(&verts, "positions");
-    let values =
-        [[0.25f32, 0.], [1., 0.5], [2., 1.], [0.75, 0.]].map(|v| upload_buf(&v, "heap data"));
-    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "patch heap").unwrap();
+    let values = [[0.25f32, 0.], [1., 0.5], [2., 1.], [0.75, 0.], [0.5, 0.]]
+        .map(|v| upload_buf(&v, "heap data"));
+    let (_texture, texel) = capture::sampled_texel([0.5, 0., 0., 1.]);
+    let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 1, true, "vertex sampler heap").unwrap();
+    unsafe { (samplers.cpu_base as *mut views::Entry).write_unaligned(capture::sampler()) };
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 6, true, "patch heap").unwrap();
     let put = |i: usize, slot: views::Entry| {
         assert!(i < heap.count as usize);
         // No GPU work can consume this descriptor while the CPU updates it.
@@ -612,16 +764,23 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
     {
         dst.copy_from_slice(&word.to_le_bytes());
     }
-    let entries = values
+    let raw = values
         .each_ref()
         .map(|r| views::srv_entry(Some(r), Some(&desc)).unwrap());
+    let entries = [raw[0], raw[1], raw[2], raw[3], texel, raw[4]];
     for (i, entry) in entries.iter().enumerate() {
         put(i, *entry);
     }
     let rt = rt_texture("heap result");
     let rb = readback_buf((ROW_PITCH * SIZE) as u64, "heap readback");
     let q = Queue::new(ListType::Direct, "linked heap checks").unwrap();
-    for geometry in [false, true] {
+    let layout =
+        IndirectLayout::new(20, &[(arg::CONSTANT, [0, 0, 1]), (arg::DRAW, [0; 3])]).unwrap();
+    for (geometry, indirect) in [(false, false), (true, false), (false, true), (true, true)] {
+        let commands = upload_buf(
+            &[u32::from(geometry), 3, 1, 0, 0],
+            "patch selector and draw",
+        );
         let p = Arc::new(
             GraphicsPipeline::new_with_tessellation(
                 rs.clone(),
@@ -637,39 +796,69 @@ fn direct_heap_covers_patch_candidates_and_linked_domain() {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&a).unwrap();
         setup_rt_pass(&mut l, &rt, &p, &rs);
-        l.set_descriptor_heaps(heap.gpu_base, 0);
+        l.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
         l.gfx_root
-            .set_constants(0, 0, &[u32::from(geometry)])
+            .set_constants(0, 0, &[u32::from(geometry ^ indirect)])
             .unwrap();
         l.gfx.vbs[0] = (vb.gpu_va, size_of_val(&verts) as u32, 32);
         l.gfx.topology = topo::PATCHLIST_1 + 2;
-        l.draw(3, 1, 0, 0).unwrap();
+        if indirect {
+            l.execute_indirect(&layout, 1, commands.gpu_va, None, None)
+                .unwrap();
+        } else {
+            l.draw(3, 1, 0, 0).unwrap();
+        }
         copy_back_rgba(&mut l, &rb, &rt);
         l.close().unwrap();
 
-        // The changed slot is never selected for this draw. It is reachable
-        // in the patch function and must be checked at each submission.
-        let other = if geometry { 1 } else { 2 };
+        // Corrupt one selected descriptor at a time after recording. Every
+        // phase must participate, even the patch function inside the HS.
+        let selected = 1 + usize::from(geometry);
+        for (slot, stage) in [
+            (4, "Vertex"),
+            (0, "Hull"),
+            (selected, "Hull"),
+            (3, "Domain"),
+            (5, "Geometry"),
+        ] {
+            if !geometry && slot == 5 {
+                continue;
+            }
+            put(slot, [0xff; 24]);
+            let e = q.try_submit(&[&l.cb]).unwrap_err();
+            assert!(
+                e.contains(&format!("admission for {stage}"))
+                    && e.contains(&format!("slot {slot}")),
+                "{e}"
+            );
+            put(slot, entries[slot]);
+        }
+        // Only a direct draw has an immutable selector. The indirect command
+        // overwrites the recorded word and must cover both candidates.
+        let other = 3 - selected;
         put(other, [0xff; 24]);
-        let e = q.try_submit(&[&l.cb]).unwrap_err();
-        assert!(
-            e.contains("admission for Hull") && e.contains(&format!("slot {other}")),
-            "{e}"
-        );
-        put(other, entries[other]);
+        if indirect {
+            let e = q.try_submit(&[&l.cb]).unwrap_err();
+            assert!(
+                e.contains("admission for Hull") && e.contains(&format!("slot {other}")),
+                "{e}"
+            );
+            put(other, entries[other]);
+        }
         q.try_submit(&[&l.cb]).unwrap();
         q.wait_idle();
+        put(other, entries[other]);
         let expected = if geometry {
-            [191, 255, 64, 255]
+            [96, 255, 64, 128]
         } else {
-            [64, 128, 191, 255]
+            [64, 128, 191, 128]
         };
         for y in 0..SIZE {
             for x in 0..SIZE {
                 assert_eq!(
                     read_rgba(&rb, x, y),
                     expected,
-                    "geometry={geometry} ({x},{y})"
+                    "geometry={geometry}, indirect={indirect} ({x},{y})"
                 );
             }
         }

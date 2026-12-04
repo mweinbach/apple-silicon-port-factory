@@ -13,6 +13,7 @@ pub struct NativeTessellation {
     fetch: Box<VertexFetch>,
     link: tess::Link,
     fragment: NativeFragment,
+    routed_fragment: bool,
 }
 
 fn error(e: native_dxil::Error) -> NativeGraphicsError {
@@ -55,6 +56,7 @@ pub fn preflight_native_tessellation(
         link,
         fetch: Box::new(fetch),
         fragment,
+        routed_fragment: d.ps.is_some_and(native::geometry::reads_array_index),
     })
 }
 
@@ -76,7 +78,13 @@ impl NativeTessellation {
         self.link
             .validate(vs, hs, ds, gs)
             .map_err(|e| e.to_string())?;
-        self.fragment.validate(ps)
+        self.fragment.validate(ps)?;
+        if self.routed_fragment
+            != ps.is_some_and(|p| p.function_name == native_dxil::geometry::ROUTED_FRAGMENT_ENTRY)
+        {
+            return Err("incompatible tessellation fragment array indices".into());
+        }
+        Ok(())
     }
 }
 
@@ -515,21 +523,6 @@ impl TessellationEmulation {
             bytes
         } else {
             &bytes[..31 * 16]
-        }
-    }
-
-    pub(crate) fn draw_info<'a>(
-        &self,
-        info: dxil_metal::runtime::RuntimeDrawInfo,
-        index_bytes: u32,
-        bytes: &'a mut [u8; 32],
-    ) -> &'a [u8] {
-        bytes[..24].copy_from_slice(&info.to_bytes());
-        if self.native_fetch.is_some() {
-            bytes[24..28].copy_from_slice(&index_bytes.to_le_bytes());
-            bytes
-        } else {
-            &bytes[..24]
         }
     }
 }

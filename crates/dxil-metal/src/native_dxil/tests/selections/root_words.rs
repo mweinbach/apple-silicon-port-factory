@@ -117,3 +117,79 @@ fn gpu_cbvs_short_roots_and_invisible_parameters_cannot_prove_a_word() {
     desc.parameters[1].visibility = 5;
     assert!(translated(DXIL, &RootSignature::new_deferred(desc)).is_err());
 }
+
+// Replace only the texture selector of the imported fixture. This lets us
+// exercise otherwise legal operation orders DXC would canonicalize away.
+fn expression(ops: &[(u32, u32, bool)]) -> ResourceAccess {
+    use ir::{Data, Inst, Op, Value, UINT};
+    let mut shader = imported(DXIL);
+    let code = &mut shader.blocks[0].code;
+    let mut at = code
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 218, .. }))
+        .unwrap();
+    let mask = code[at].args[0];
+    let mut id = code.iter().find(|i| i.result == Some(mask)).unwrap().args[0];
+    for &(op, bits, reverse) in ops {
+        let constant = shader.values.len();
+        shader.values.push(Value {
+            ty: UINT,
+            data: Data::Bits(bits.into()),
+        });
+        let args = if reverse {
+            vec![constant, id]
+        } else {
+            vec![id, constant]
+        };
+        id = shader.values.len();
+        shader.values.push(Value {
+            ty: UINT,
+            data: Data::Result,
+        });
+        code.insert(
+            at,
+            Inst {
+                loc: code[at].loc,
+                result: Some(id),
+                op: Op::Binary { code: op, flags: 0 },
+                args,
+            },
+        );
+        at += 1;
+    }
+    code[at].args[0] = id;
+    let rs = signature(u32::MAX);
+    verify::check(&shader, Some(&rs))
+        .unwrap()
+        .access
+        .into_iter()
+        .find(|a| matches!(a.kind, ResourceKind::Texture2d { .. }))
+        .unwrap()
+}
+
+#[test]
+fn a_shifted_mask_and_wrapping_suffix_keep_dxil_operation_order() {
+    let a = expression(&[
+        (8, 5, false),
+        (10, 0x1f0f_f0f0, true),
+        (8, 3, false),
+        (1, 19, false),
+        (0, u32::MAX, true),
+    ]);
+    for word in [0, 1, 0x0800_0100, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+        let selected = a.select_root_word(28, word).unwrap();
+        let expected = (((word >> 5) & 0x1f0f_f0f0) >> 3)
+            .wrapping_sub(19)
+            .wrapping_add(u32::MAX);
+        assert_eq!(selected.binding, Binding::Heap { index: expected });
+    }
+    for ops in [
+        &[(0, 1, false), (10, 255, false)][..], // Carry into the mask.
+        &[(1, 1, false), (8, 16, false)],       // Borrow across the shift.
+        &[(1, 7, true)],                        // Constant minus word.
+        &[(9, 16, false)],                      // Arithmetic right shift.
+        &[(8, 16, false), (8, 16, false)],      // No representable shift.
+    ] {
+        assert!(expression(ops).root_index.is_none(), "{ops:?}");
+    }
+}

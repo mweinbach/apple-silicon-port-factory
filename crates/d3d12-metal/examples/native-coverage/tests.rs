@@ -3,7 +3,7 @@ use crate::{
     group::Group,
     input::Input,
     report::{Blocker, Category, Check, Key, Phase, Report},
-    requests::{inspect, policy_key},
+    requests::policy_key,
     validate::{check_linked, verify_device_keys, DeviceVariant},
 };
 use dxil_metal::{
@@ -23,8 +23,13 @@ use std::{
 };
 
 mod advanced;
+mod opengl;
 mod ray;
 mod sm13;
+
+fn inspect(input: Input, requested: Phase, mixed: Result<Option<String>, String>) -> Report {
+    crate::requests::inspect(input, requested, mixed, Default::default())
+}
 
 struct Capture(PathBuf);
 
@@ -120,6 +125,74 @@ fn empty_compute() -> Vec<u8> {
 
 fn frame(r: &PsoRecipe) -> Vec<u8> {
     encode_framed_payload(&encode_recipe(r))
+}
+
+#[test]
+fn offline_cli_checks_the_reported_target_even_for_compute() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, process::Command};
+
+    // Isolate the compiler environment from other tests. No tool discovery,
+    // device, or inherited compiler selection is needed for these scans.
+    const CHILD: &str = "PORT_COVERAGE_CLI_TEST";
+    let Some(case) = std::env::var_os(CHILD) else {
+        for (case, target) in [
+            ("valid", OsString::from("ios-26.0")),
+            ("invalid", "unknown-platform".into()),
+            ("encoding", OsString::from_vec(vec![0xff])),
+        ] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::offline_cli_checks_the_reported_target_even_for_compute",
+                ])
+                .env(CHILD, case)
+                .env("PORT_SHADER_TARGET", target)
+                .env("PORT_SHADER_BACKEND", "cache-only")
+                .env("PATH", "/nonexistent")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        return;
+    };
+    let c = Capture::new();
+    let recipe = c.compute(false);
+    c.write(&[frame(&recipe)]);
+    let valid = case == "valid";
+    let mut json = vec![];
+    let code = crate::cli::run_with(
+        vec!["--json".into(), c.0.join(RECORDS_FILE).into_os_string()],
+        &mut json,
+    )
+    .unwrap();
+    assert_eq!(code, if valid { 0 } else { 4 });
+    let report: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["inventory_complete"], true);
+    assert_eq!(report["coverage_complete"], valid);
+    assert_eq!(report["setup_errors"].as_array().unwrap().is_empty(), valid);
+    assert_eq!(
+        report["target"],
+        std::env::var_os("PORT_SHADER_TARGET")
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    let row = &report["recipes"][0];
+    assert_eq!(row["policy_key"], policy_key(&recipe).unwrap().to_string());
+    assert_eq!(row["translation"], "passed");
+    for phase in ["metallib", "linked_pso", "dispatch"] {
+        assert_eq!(row[phase], "not_run");
+    }
+    for mode in ["--metallib", "--pso", "--mixed-fingerprint"] {
+        let err = crate::cli::run_with(
+            vec![mode.into(), c.0.clone().into_os_string()],
+            std::io::sink(),
+        )
+        .unwrap_err();
+        assert!(err.contains("cache-only"));
+    }
 }
 
 fn graphics(lazy_icb: bool, with_icb: bool) -> PsoRecipe {
@@ -552,26 +625,153 @@ fn groups_locations_without_losing_diagnostic_or_changing_error_type() {
         Blocker::compiler(Phase::Metallib, Error::Metal(msg.into())).category,
         Category::Error
     );
+    for prefix in ["mesh render pipeline", "render pipeline"] {
+        let detail = format!("{prefix}: metal: render pipeline: wrong output width");
+        let b = crate::validate::link_error(&detail);
+        assert_eq!(b.reason, "render pipeline: wrong output width");
+        assert_eq!(b.detail, detail);
+    }
 }
 
 #[test]
-#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
-fn strict_native_device_link() {
+fn focused_validation_takes_only_full_record_keys_and_requires_success() {
+    let parse = crate::cli::recipe_key;
+    for bad in [
+        "",
+        "1234",
+        "A",
+        "xyz",
+        "+0000000000000000000000000000001",
+        "0000000000000000000000000000000A",
+    ] {
+        assert!(parse(bad).is_err());
+    }
+    let c = Capture::new();
+    c.write(&[frame(&c.compute(false))]);
+    let mut r = c.report();
+    let key = r.recipes[0].portable_recipe_key;
+    assert_eq!(parse(&key.to_string()).unwrap(), key);
+    r.recipes[0].blocker = Some(Blocker::new(
+        Category::Unsupported,
+        Phase::Translate,
+        "unsupported",
+    ));
+    assert_eq!(r.exit_code(false), 0);
+    r.build_recipes.insert(key);
+    assert_eq!(r.exit_code(false), 4);
+}
+
+fn isolated_build_test(name: &str, target: Option<&str>) -> bool {
     if std::env::var_os("PORT_COVERAGE_TEST_CHILD").is_none() {
-        let status = isolated_command(&std::env::current_exe().unwrap())
+        let mut child = isolated_command(&std::env::current_exe().unwrap());
+        if let Some(target) = target {
+            child.env("PORT_SHADER_TARGET", target);
+        } else {
+            child.env_remove("PORT_SHADER_TARGET");
+        }
+        let status = child
             .env("PORT_COVERAGE_TEST_CHILD", "1")
             .env("MTL_DEBUG_LAYER", "1")
-            .env_remove("PORT_SHADER_TARGET")
             .args([
                 "--ignored",
                 "--exact",
-                "tests::strict_native_device_link",
+                name,
                 "--test-threads=1",
                 "--nocapture",
             ])
             .status()
             .unwrap();
         assert!(status.success());
+        return false;
+    }
+    true
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and the iOS SDK"]
+fn portable_cross_build_does_not_claim_device_execution() {
+    if !isolated_build_test(
+        "tests::portable_cross_build_does_not_claim_device_execution",
+        Some("ios-26.0"),
+    ) {
+        return;
+    }
+    let c = Capture::new();
+    let mut records = vec![
+        frame(&c.compute(false)),
+        frame(&c.render(false, false)),
+        frame(&sm13::pair(&c)),
+    ];
+    records.extend(opengl::recipes(&c).iter().map(frame));
+    c.write(&records);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Metallib, Ok(None));
+    r.print();
+    assert_eq!(r.exit_code(true), 0);
+    assert_eq!(r.target, "ios-26.0");
+    assert!(r.device.is_none() && r.device_variants.is_empty());
+    assert_eq!(r.summary.totals.metallibs, records.len());
+    for row in &r.recipes {
+        assert_eq!(row.linked_pso, Check::NotRun);
+        assert_eq!(row.dispatch, Check::NotRun);
+        assert!(row
+            .stages
+            .iter()
+            .all(|s| s.artifact_key.is_some() && s.metallib_hash.is_some()));
+    }
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
+fn focused_link_never_credits_an_unselected_variant() {
+    if !isolated_build_test(
+        "tests::focused_link_never_credits_an_unselected_variant",
+        None,
+    ) {
+        return;
+    }
+    let c = Capture::new();
+    let icb = c.render(true, false);
+    let key = Key(hash128(&encode_recipe(&icb)));
+    c.write(&[
+        frame(&icb),
+        frame(&c.render(false, false)),
+        frame(&c.compute(false)),
+    ]);
+    let r = crate::requests::inspect(
+        Input::load(&c.0).unwrap(),
+        Phase::Link,
+        Ok(None),
+        [key].into_iter().collect(),
+    );
+    assert_eq!(r.exit_code(false), 0);
+    assert_eq!(r.exit_code(true), 4);
+    assert!(r.inventory_complete && !r.coverage_complete);
+    assert_eq!(r.summary.totals.translated, 3);
+    assert_eq!(r.summary.totals.metallibs, 1);
+    assert_eq!(r.summary.totals.linked_psos, 1);
+    assert_eq!(r.summary.compile_attempts, 2);
+    assert_eq!(
+        serde_json::to_value(&r).unwrap()["build_recipes"],
+        serde_json::json!([key])
+    );
+    for row in &r.recipes {
+        if row.portable_recipe_key == key {
+            assert_eq!(row.device_keys.len(), 2);
+        } else {
+            // Linking the requested ICB variant also required the base PSO.
+            // Only the requested record earned evidence as a complete group.
+            assert!(row.device_keys.is_empty());
+            assert!(row.stages.iter().all(|s| s.artifact_key.is_none()));
+            assert_eq!(row.metallib, Check::NotRun);
+            assert_eq!(row.linked_pso, Check::NotRun);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
+fn strict_native_device_link() {
+    if !isolated_build_test("tests::strict_native_device_link", None) {
         return;
     }
     let c = Capture::new();
@@ -596,6 +796,7 @@ fn strict_native_device_link() {
     records.extend(advanced::recipes(&c).iter().map(frame));
     records.push(frame(&ray::linked(&c)));
     records.push(frame(&sm13::pair(&c)));
+    records.extend(opengl::recipes(&c).iter().map(frame));
     c.write(&records);
     let r = inspect(Input::load(&c.0).unwrap(), Phase::Link, Ok(None));
     r.print();
@@ -614,6 +815,13 @@ fn strict_native_device_link() {
         .map(|row| row.required_icb_states.len())
         .sum();
     assert_eq!(r.device_variants.len(), required);
+    assert_eq!(
+        r.device_variants
+            .iter()
+            .filter(|v| v.evidence == "opengl_program_and_device_build_counter")
+            .count(),
+        2
+    );
     assert_eq!(
         r.summary.compile_attempts,
         r.summary.distinct_requests as u64
@@ -637,6 +845,7 @@ fn strict_native_device_link() {
     assert_eq!(pipeline.stats().disk_hits, 0);
     assert!(!dxil_metal::converter_available());
     sm13::verify_device_pair(&c, &r, pipeline);
+    opengl::verify_device_programs(&c, pipeline, &r);
     let rs = RootSignature::new_deferred(root);
     let shader = pipeline
         .compile_stage(

@@ -18,6 +18,9 @@ pub(super) enum Mode {
     AtomicUav,
     TextureUav(u64, ShaderStage),
     AtomicTexture(u64),
+    // Physical slot address. The same slot may be used many times, but
+    // two distinct UAVs cannot name the same word in a dispatch.
+    Counter(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,7 +42,7 @@ impl Aliases {
         // sampling a large texture array and writing a raw output needs neither
         // a mip walk nor a sort. A single non-indexed view cannot overlap itself.
         if let [c] = group {
-            if c.access.count == Some(1) {
+            if c.access.count == Some(1) && !c.access.counter {
                 return Self::default();
             }
         }
@@ -55,8 +58,9 @@ impl Aliases {
                 check_buffers |= a.class != Class::Uav
                     || a.atomic
                     || a.raster_ordered
+                    || a.counter
                     || matches!(a.kind, ResourceKind::TypedBuffer { .. });
-                buffer_write |= a.write;
+                buffer_write |= a.write || a.counter;
             }
         }
         Self {
@@ -100,6 +104,17 @@ impl Aliases {
                 end = 0;
             }
             if lo < end && mode != next {
+                match (mode, next) {
+                    (Mode::Counter(_), Mode::Counter(_)) => {
+                        return Err("distinct UAV slots share a counter word".into())
+                    }
+                    (Mode::Counter(_), _) | (_, Mode::Counter(_)) => {
+                        return Err(
+                            "UAV counter overlaps shader-visible data in this dispatch".into()
+                        )
+                    }
+                    _ => {}
+                }
                 let location = match space {
                     Space::Buffer => format!("buffer at {lo:#x}"),
                     Space::Texture(_, mip) => format!("texture mip {mip} slice {lo}"),

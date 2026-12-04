@@ -19,6 +19,7 @@ mod memory_cases;
 mod storage;
 mod subgroup_captures;
 mod tessellation;
+mod uav;
 mod unsigned64;
 mod waves;
 
@@ -97,10 +98,54 @@ impl Gpu {
         let StageInfo::Compute { threadgroup_size } = reflection.info else {
             panic!("expected compute")
         };
-        let pso = self
-            .compiler
-            .compute_pipeline_from_function(None, lib, &reflection.function_name)
-            .unwrap();
+        let pso =
+            if reflection.needs_function_constants || !reflection.function_constants.is_empty() {
+                // The converter can emit function constants even for an ordinary
+                // structured counter. Use the runtime's standalone defaults.
+                let values = MTLFunctionConstantValues::new();
+                for c in &reflection.function_constants {
+                    let ty = MTLDataType(c.ty as usize);
+                    let mut data = match c.name.as_str() {
+                        crate::air_tbuf::TBUF_READ_MASK_FC_NAME
+                        | crate::air_tbuf::TBUF_WRITE_MASK_FC_NAME => {
+                            assert_eq!(ty, MTLDataType::ULong);
+                            u128::MAX
+                        }
+                        _ if matches!(
+                            ty,
+                            MTLDataType::Bool
+                                | MTLDataType::Int
+                                | MTLDataType::Int4
+                                | MTLDataType::Float
+                        ) =>
+                        {
+                            0
+                        }
+                        _ => panic!("unhandled reference constant {c:?}"),
+                    };
+                    // Metal copies at most 16 bytes for the checked scalar/vector types.
+                    unsafe {
+                        values.setConstantValue_type_withName(
+                            NonNull::from(&mut data).cast(),
+                            ty,
+                            &NSString::from_str(&c.name),
+                        );
+                    }
+                }
+                let base = MTL4LibraryFunctionDescriptor::new();
+                base.setLibrary(Some(lib));
+                base.setName(Some(&NSString::from_str(&reflection.function_name)));
+                let function = MTL4SpecializedFunctionDescriptor::new();
+                function.setFunctionDescriptor(Some(&base));
+                function.setConstantValues(Some(&values));
+                let desc = MTL4ComputePipelineDescriptor::new();
+                desc.setComputeFunctionDescriptor(Some(&function));
+                self.compiler.compute_pipeline(None, &desc).unwrap()
+            } else {
+                self.compiler
+                    .compute_pipeline_from_function(None, lib, &reflection.function_name)
+                    .unwrap()
+            };
         Kernel {
             pso,
             threads: threadgroup_size,

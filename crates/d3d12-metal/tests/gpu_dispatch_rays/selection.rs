@@ -13,6 +13,28 @@ fn extensible() -> StateObjectDesc {
 }
 
 fn child(root: &Path, phase: &str) {
+    if phase == "rebuild" {
+        use d3d12_metal::metal::{pipeline::pso_cache, pso_manifest};
+        // Rebuild only the selected recipes. Neither the exploratory links
+        // nor the deliberately failed request belong to the sealed payload.
+        let recipes = root.join("portable").join(dxil_metal::precompiled::RECIPES);
+        let report = dxil_metal::pso_manifest::export_portable_manifests(
+            &[root.join("capture/recipes")],
+            &recipes,
+        )
+        .unwrap();
+        assert_eq!(report.recipes_written, 2);
+        let r = pso_manifest::prewarm_into_cache(pso_cache().unwrap(), &[recipes], 1).unwrap();
+        assert_eq!((r.pso_total, r.pso_failed, r.tier1_new_compiles), (2, 0, 8));
+        return;
+    }
+    if phase == "seal" {
+        return roundtrip::seal(root, 3);
+    }
+    if phase.starts_with("sealed-") {
+        assert!(!root.join("selection").exists());
+        return roundtrip::sealed_player(root, phase == "sealed-warm", [true, false]);
+    }
     let pipe = ShaderPipeline::global().unwrap();
     let fp = pipe.converter_fingerprint();
     match phase {
@@ -33,7 +55,7 @@ fn child(root: &Path, phase: &str) {
                 .err()
                 .expect("approved unsupported state must fail");
             assert!(err.contains("unsupported native ray state"), "{err}");
-            fs::write(root.join("fingerprint"), fp).unwrap();
+            fs::write(root.join("namespace"), fp).unwrap();
             fs::write(root.join("keys"), run_with_producers(false, [true, false])).unwrap();
         }
         "player" => {
@@ -61,7 +83,7 @@ fn mixed_ray_selection() {
         .as_nanos();
     let root = env::temp_dir().join(format!("pf-ray-selection-{}-{nonce}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    for phase in ["explore", "select", "player"] {
+    for phase in ["explore", "select", "rebuild", "player", "seal", "sealed-cold", "sealed-warm"] {
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args([
             "--exact",
@@ -81,17 +103,35 @@ fn mixed_ray_selection() {
         .env("PORT_PSO_MANIFEST", "0")
         .env("PORT_SHADER_MANIFEST", "0")
         .env_remove("PORT_SHADER_SELECTION")
+        .env_remove("PORT_REQUIRED_SHADER_NAMESPACE")
+        .env_remove("PORT_PSO_MANIFEST_FALLBACK")
+        .env_remove("PORT_SHADER_MANIFEST_FALLBACK")
         .env_remove("PORT_SHADER_FINGERPRINT")
         .env_remove("AW2_SHADER_FINGERPRINT");
         if phase == "select" {
-            cmd.env("PORT_SHADER_SELECTION", root.join("selection"));
+            cmd.env("PORT_SHADER_SELECTION", root.join("selection"))
+                .env("PORT_PSO_MANIFEST", root.join("capture/recipes"))
+                .env("PORT_SHADER_MANIFEST", root.join("capture/requests"));
+        } else if phase == "rebuild" {
+            cmd.env("PORT_SHADER_CACHE", root.join("portable"))
+                .env("PORT_SHADER_SELECTION", root.join("selection"));
         } else if phase == "player" {
             fs::remove_file(root.join("selection")).unwrap();
             cmd.env("PORT_SHADER_BACKEND", "cache-only")
+                .env("PORT_SHADER_CACHE", root.join("portable"))
                 .env(
                     "PORT_SHADER_FINGERPRINT",
-                    fs::read_to_string(root.join("fingerprint")).unwrap(),
+                    fs::read_to_string(root.join("namespace")).unwrap(),
                 )
+                .env("METAL_IRCONVERTER_DYLIB", root.join("absent"))
+                .env("PORT_SHADERD", root.join("absent"));
+        } else if phase.starts_with("sealed-") {
+            let home = root.join("sealed-home");
+            fs::create_dir_all(&home).unwrap();
+            cmd.env("HOME", &home)
+                .env("TRANSLATOR_HOME", &home)
+                .env("PORT_SHADER_CACHE", root.join("absent"))
+                .env("PORT_SHADER_BACKEND", "cache-only")
                 .env("METAL_IRCONVERTER_DYLIB", root.join("absent"))
                 .env("PORT_SHADERD", root.join("absent"));
         }

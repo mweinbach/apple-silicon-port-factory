@@ -29,6 +29,7 @@ mod wave;
 
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use memory::uav::CounterView;
 pub use optimize::{Optimization, Passes};
 pub use raster_order::requires_raster_order;
 pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;
@@ -254,7 +255,8 @@ fn compile(
         || stage == ShaderStage::Geometry
         || stage == ShaderStage::Vertex && opts.geometry_tessellation_emulation
     {
-        return geometry::translate(req, &ir, stage, function_name, helper, plan, optimizations);
+        let mode = helper.map_or(geometry::Mode::Entry, geometry::Mode::Helper);
+        return geometry::translate(req, &ir, stage, function_name, mode, plan, optimizations);
     }
     let routed = (stage == ShaderStage::Fragment
         && opts.geometry_tessellation_emulation

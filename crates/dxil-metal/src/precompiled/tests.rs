@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    manifest::{Manifest, ManifestWriter},
     pso_manifest::{encode_framed_payload, encode_recipe, PsoRecipe},
     wire, BackendKind, CacheConfig, CompileOptions, CompileRequest, ShaderPipeline,
     ShaderReflection, ShaderStage, StageInfo,
@@ -12,6 +13,7 @@ use std::{
 
 const NATIVE: &str = "pf2-native-abcdef0123456789abcdef0123456789";
 const MIXED: &str = "pf2-mixed-abcdef0123456789abcdef0123456789";
+const COMPUTE: &[u8] = include_bytes!("../../tests/fixtures/static_samplers.cs.dxil");
 
 // Only exercise the wire metadata here. No header fixture goes to Metal.
 fn header(platform: Platform) -> Vec<u8> {
@@ -90,7 +92,7 @@ impl Fixture {
                 namespace: ns.into(),
                 gpu_family: CompileOptions::default().min_gpu_family as u32,
                 moltenvk: false,
-                requests: 1,
+                requests: usize::from(ns.starts_with("ir")),
                 recipes: usize::from(platform == Platform::MacOS),
             },
         );
@@ -98,6 +100,15 @@ impl Fixture {
             f.recipe(b"compute");
         }
         f
+    }
+
+    fn standalone(&mut self, req: &CompileRequest<'_>) -> u128 {
+        ManifestWriter::open(self.1.root.join("manifest"))
+            .unwrap()
+            .record(req)
+            .unwrap();
+        self.1.requests += 1;
+        req.cache_key(&self.1.namespace)
     }
 
     fn recipe(&self, input: &[u8]) {
@@ -127,7 +138,13 @@ impl Fixture {
             .join(&self.1.namespace)
             .join(&hex[..2])
             .join(format!("{hex}.aw2s"));
-        write_atomic(&file, &entry(key, producer, platform, false)).unwrap();
+        let mut bytes = entry(key, producer, platform, false);
+        if producer == ShaderProducer::NativeDxil {
+            let mut shader = decode_entry(&bytes, key).unwrap();
+            shader.native_bindings = Some(crate::native::NativeBindings::Dxil(vec![]));
+            bytes = crate::cache::encode_entry(&shader);
+        }
+        write_atomic(&file, &bytes).unwrap();
         file
     }
 }
@@ -188,16 +205,29 @@ fn ray_inventory_covers_local_roots_and_generated_libraries() {
         encode_framed_payload(&encode_recipe(&recipe)),
     )
     .unwrap();
-    f.shader(10, ShaderProducer::Msc, Platform::MacOS);
-    let generated = f.shader(11, ShaderProducer::Msc, Platform::MacOS);
+    // The recipe, namespace and ray configuration together select the
+    // generated dispatch. A valid generic compute entry at that key fails.
+    let manifest = PortablePsoManifest::load(&dir).unwrap();
+    let options = CompileOptions {
+        ray_tracing: Some(crate::ray::configuration(None, None)),
+        ..Default::default()
+    };
+    let key = crate::cache::ray_dispatch_key(manifest.entries[0].key, MIXED, &options);
+    let generated = f.shader(key, ShaderProducer::NativeDxil, Platform::MacOS);
+    let err = f.1.seal().unwrap_err().to_string();
+    assert!(err.contains("invalid native DXR linked artifact"), "{err}");
+    let mut shader = decode_entry(&fs::read(&generated).unwrap(), key).unwrap();
+    shader.function_name = crate::native_dxil::ray::ENTRY.into();
+    shader.reflection.function_name = shader.function_name.clone();
+    write_atomic(&generated, &crate::cache::encode_entry(&shader)).unwrap();
     assert!(f.1.seal().is_err());
     write_atomic(&blob_path(&dir, local), b"local").unwrap();
     f.1.seal().unwrap();
     assert_eq!(
         Bundle::verify_for(&f.1.root, Platform::MacOS)
             .unwrap()
-            .producers["msc"],
-        2
+            .producers["native-dxil"],
+        1
     );
     fs::remove_file(generated).unwrap();
     assert!(Bundle::verify(&f.1.root).is_err());
@@ -299,28 +329,85 @@ fn unrecorded_is_legacy_only_and_pf2_never_matches_a_sibling() {
 
 #[test]
 fn recipes_without_standalone_requests_still_require_generated_libraries() {
-    let mut f = Fixture::new(NATIVE, Platform::MacOS);
-    f.1.requests = 0;
-    assert!(f.1.seal().is_err());
-    f.shader(1, ShaderProducer::NativeDxbc, Platform::MacOS);
+    for (ns, producer) in [
+        (NATIVE, ShaderProducer::NativeDxbc),
+        (MIXED, ShaderProducer::Msc),
+        ("ir4-historical", ShaderProducer::Msc),
+    ] {
+        let mut f = Fixture::new(ns, Platform::MacOS);
+        f.1.requests = 0;
+        assert!(f.1.seal().is_err());
+        f.shader(1, producer, Platform::MacOS);
+        f.1.seal().unwrap();
+        let verified = Bundle::verify(&f.1.root).unwrap();
+        assert_eq!((verified.requests, verified.recipes), (0, 1));
+        assert_eq!(verified.standalone_manifest(), None);
+    }
+}
+
+#[test]
+fn standalone_requires_checked_inputs_and_the_exact_compatible_artifact() {
+    let mut f = Fixture::new(MIXED, Platform::MacOS);
+    let opts = CompileOptions::default();
+    let key = f.standalone(&CompileRequest::new(COMPUTE, None, &opts).stage(ShaderStage::Compute));
+    f.shader(11, ShaderProducer::NativeDxil, Platform::MacOS);
+    assert!(f
+        .1
+        .seal()
+        .unwrap_err()
+        .to_string()
+        .contains("missing standalone"));
+    f.shader(key, ShaderProducer::NativeDxbc, Platform::MacOS);
+    assert!(f
+        .1
+        .seal()
+        .unwrap_err()
+        .to_string()
+        .contains("binding provenance"));
+    f.shader(key, ShaderProducer::Msc, Platform::MacOS);
     f.1.seal().unwrap();
-    let verified = Bundle::verify(&f.1.root).unwrap();
-    assert_eq!((verified.requests, verified.recipes), (0, 1));
+    let dir = f.1.standalone_manifest().unwrap();
+    let rows = dir.join("records.aw2m");
+    let row = fs::read(&rows).unwrap();
+    let input = dir.join(Manifest::load_strict(&dir).unwrap().entries[0].input_path());
+    fs::write(dir.join("unused.bin"), b"extra").unwrap();
+    assert!(f.1.seal().is_err());
+    fs::remove_file(dir.join("unused.bin")).unwrap();
+    fs::write(&rows, row.repeat(2)).unwrap();
+    f.1.requests = 2;
+    assert!(f.1.seal().unwrap_err().to_string().contains("duplicate"));
+    f.1.requests = 1;
+    fs::write(&rows, &row[..row.len() - 1]).unwrap();
+    assert!(f.1.seal().is_err());
+    fs::write(&rows, row).unwrap();
+    Bundle::verify(&f.1.root).unwrap();
+    fs::write(&input, b"stale").unwrap();
+    assert!(f.1.seal().is_err());
+    fs::remove_file(input).unwrap();
+    assert!(Bundle::verify(&f.1.root).is_err());
 }
 
 #[test]
 fn ios_profiles_require_the_exact_platform_and_deployment() {
     for platform in [Platform::Ios, Platform::IosSimulator] {
-        let f = Fixture::new(NATIVE, platform);
+        let mut f = Fixture::new(NATIVE, platform);
+        let key = f.standalone(&CompileRequest::new(
+            COMPUTE,
+            None,
+            &CompileOptions::default(),
+        ));
         let root = &f.1.root;
         let other = if platform == Platform::Ios {
             Platform::IosSimulator
         } else {
             Platform::Ios
         };
-        f.shader(1, ShaderProducer::NativeDxbc, platform);
+        f.shader(key, ShaderProducer::NativeDxil, platform);
         assert!(verify_ios_if_present(root, platform).is_err(), "lost index");
         f.1.seal_for(platform, "26.0").unwrap();
+        let mut wrong_profile = f.1.clone();
+        wrong_profile.gpu_family = 0;
+        assert!(wrong_profile.seal_for(platform, "26.0").is_err());
         assert_eq!(
             verify_ios_if_present(root, platform)
                 .unwrap()
@@ -332,13 +419,47 @@ fn ios_profiles_require_the_exact_platform_and_deployment() {
         assert!(Bundle::verify_for(root, other).is_err());
         assert!(f.1.seal_for(platform, "25.9").is_err());
         for wrong in [other, Platform::MacOS] {
-            f.shader(1, ShaderProducer::NativeDxbc, wrong);
+            f.shader(key, ShaderProducer::NativeDxil, wrong);
             assert!(f.1.seal_for(platform, "26.0").is_err());
         }
-        f.shader(1, ShaderProducer::NativeDxbc, platform);
+        f.shader(key, ShaderProducer::NativeDxil, platform);
         fs::write(root.join(utility_library(false)), header(other)).unwrap();
         assert!(f.1.seal_for(platform, "26.0").is_err());
     }
+}
+
+#[test]
+fn mobile_recipes_must_be_checkable_offline_and_have_every_stage() {
+    use crate::pso_manifest::{OpenGlRecipe, OpenGlStage};
+    let mut f = Fixture::new(NATIVE, Platform::Ios);
+    f.1.recipes = 1;
+    f.1.gpu_family = 0;
+    f.recipe(b"compute");
+    let error = f.1.seal_for(Platform::Ios, "26.0").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported iOS pipeline recipe"),
+        "{error}"
+    );
+    let recipe = PsoRecipe::OpenGl {
+        state: Box::new(OpenGlRecipe::Compute {
+            compute: OpenGlStage {
+                source_hash: hash128(b"compute"),
+                optimize: true,
+            },
+        }),
+    };
+    fs::write(
+        f.1.root.join(RECIPES).join("records.p2m"),
+        encode_framed_payload(&encode_recipe(&recipe)),
+    )
+    .unwrap();
+    let error = f.1.seal_for(Platform::Ios, "26.0").unwrap_err();
+    assert!(
+        error.to_string().contains("OpenGL recipe") && error.to_string().contains(".aw2s"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -368,7 +489,7 @@ fn legacy_reflection_is_required_for_reference_and_forbidden_for_strict() {
 fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
     const CHILD: &str = "PORT_TEST_ACTIVATE_INVENTORY";
     let opts = CompileOptions::default();
-    let req = CompileRequest::new(b"compute", None, &opts).stage(ShaderStage::Compute);
+    let req = CompileRequest::new(COMPUTE, None, &opts).stage(ShaderStage::Compute);
     if let Some(root) = env::var_os(CHILD) {
         let root = PathBuf::from(root);
         let home = PathBuf::from(env::var_os("HOME").unwrap());
@@ -404,6 +525,25 @@ fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
             assert_eq!(env::var_os(key), None);
         }
         assert!(CacheConfig::from_env().disk_dir.is_none());
+        let signed: Vec<_> = report
+            .bundle
+            .standalone_manifest()
+            .map(|p| p.canonicalize().unwrap())
+            .into_iter()
+            .collect();
+        assert_eq!(env::var("PORT_SHADER_MANIFEST").unwrap(), "0");
+        assert_eq!(Manifest::discover_dirs(), signed);
+        let private = home.join("private");
+        ManifestWriter::open(&private)
+            .unwrap()
+            .record(&req)
+            .unwrap();
+        env::set_var("PORT_SHADER_MANIFEST", &private);
+        env::set_var("PORT_SHADER_MANIFEST_FALLBACK", &private);
+        assert!(ManifestWriter::from_env().is_none());
+        assert_eq!(Manifest::discover_dirs(), signed);
+        assert_eq!(Manifest::discover_fallback_dirs(), signed);
+        assert_eq!(Manifest::load_strict(&private).unwrap().dir(), private);
         let pipe = ShaderPipeline::global().unwrap();
         assert_eq!(pipe.backend(), BackendKind::CacheOnly);
         assert_eq!(pipe.policy(), report.bundle.policy());
@@ -420,7 +560,10 @@ fn sealed_activation_is_cache_only_and_never_writes_to_the_input() {
         return;
     }
     for ns in [NATIVE, MIXED] {
-        let f = Fixture::new(ns, Platform::MacOS);
+        let mut f = Fixture::new(ns, Platform::MacOS);
+        if ns == MIXED {
+            f.standalone(&req);
+        }
         f.shader(
             req.cache_key(ns),
             ShaderProducer::NativeDxil,

@@ -24,6 +24,28 @@ inventory, invalid input, a build or setup error, or a failed requirement.
 A later invalid stage or tool error still fails the run if a different blocker
 appears first. Exit 1 covers usage and fatal I/O errors.
 
+The scanner checks `PORT_SHADER_TARGET` even for translation alone. An
+invalid target appears in `setup_errors` and fails the run. You can still
+inspect the verified inputs and any target-independent translations.
+
+### Retest specific failures
+
+Use `--validate-recipe` with `--metallib` or `--pso` to restrict expensive
+builds. Repeat the flag for more records. Supply exact `portable_recipe_key`
+values, including the desired ICB variant. This does not change compiler policy.
+
+```sh
+key=$(jq -er 'first(.summary.first_blockers[] | select(.phase == "link") | .example_recipe)' device.json)
+MTL_DEBUG_LAYER=1 "$tool" --pso --validate-recipe "$key" --json "$manifest" >retest.json
+```
+
+The report lists the requested keys in `build_recipes`. It still verifies
+and attempts translation across the full inventory. Other records keep
+`not_run` for library and device checks, even when they share a stage or
+base pipeline with a named record. Every named record must pass or the
+command fails. An absent key is a usage error. `coverage_complete` and
+`--require-all` still refer to the entire manifest.
+
 ## What a pass establishes
 
 | Field | Required evidence |
@@ -77,9 +99,24 @@ root signature, DXBC wrapper or separate shader manifest is required. Each
 The scanner inventories PSO recipes only. Standalone shader records in
 `records.aw2m` do not enter this denominator.
 
+OpenGL (kind 10) uses the original GLSL sources, including the recorded
+optimization switch on each stage. The report shows either `vs` and `fs`
+or a single `cs`. The `glsl_...` profile describes the original version
+directive. The shared translator decides support. The tool checks the
+complete program interface and fixed draw contract before crediting
+translation. These requests use the portable manifest key, the OpenGL
+stage key with an empty namespace in `native_stage_key`, and optionally
+the unfiltered mixed lookup in `mixed_stage_key`.
+
+The direct OpenGL compiler reports `naga` as its producer. Only this
+adapter accepts it. It requires the typed OpenGL binding metadata, original
+source identity, exact optimization flags and verified library provenance
+in the strict namespace. A generic Naga library cannot pass. OpenGL and
+SM1–3 records have no measured selection key.
+
 For DXBC and DXIL raster and compute, `device_variants[].evidence` identifies renderer
 lifecycle events. A memory hit needs a matching earlier build in this run.
-Two other paths bypass those events. Each requires exactly one new device
+Three other paths bypass those events. Each requires exactly one new device
 pipeline build and zero cache hits or failures during the isolated call.
 
 * `state_object_and_device_build_counter` checks the returned native ray
@@ -88,6 +125,9 @@ pipeline build and zero cache hits or failures during the isolated call.
   through `metal::sm13::link_prepared` and the renderer's draw descriptor.
   This proves a local device link. Sealed replay separately requires every
   persisted dependency. The scanner never activates or verifies a package.
+* `opengl_program_and_device_build_counter` uses `Program::link_prepared`
+  and the renderer's device key. It compares the returned layout and every
+  linked stage's metadata with the supplied libraries.
 
 ## Joining and comparing reports
 
@@ -119,7 +159,9 @@ unique recorded recipes, independent of invocation frequency.
 * For DXBC and DXIL stage groups, `stages[].request_key` is the converter-independent `CompileRequest::cache_key("")`
   for the original bytes, root, implicit entry and native renderer options.
   `reference_request_key` retains the historical lookup request where the
-  two sets of options differ.
+  two sets of options differ. In particular it omits the native fragment
+  target projection. Changes to color width or live output lanes can split
+  native requests that share one reference key.
   For ordinary stage groups, `group_key` hashes ordered stage names and request keys using
   `native-coverage/stage-requests/v1`. Equal groups can still differ in fixed
   state, layout, policy or link outcome. Compare `profile`, `source_entry`,
@@ -133,7 +175,8 @@ unique recorded recipes, independent of invocation frequency.
   those distinct counts. Read `blocker.detail` for the original diagnostic.
 * With `--mixed-fingerprint`, the raster and compute rows also give the
   compiler's `mixed_group_key` and each stage's exact `mixed_stage_key`
-  for the **unfiltered** mixed namespace. Geometry and tessellation include
+  for the **unfiltered** mixed namespace. Ordinary graphics and mesh keep
+  the specialized pixel request in both keys. Geometry and tessellation include
   both request variants in the group identity and use the reference request
   for the stage lookup. For whole ray states, `ray_state.mixed_dispatch_key`
   identifies the single dispatch library. These are predicted lookup keys. Computing them
@@ -152,10 +195,33 @@ Check the compiler identities separately. They normally change across builds.
 jq -s '
   def linked: [.recipes[] | select(.linked_pso == "passed") | .portable_recipe_key];
   if any(.[]; .requested != "link" or (.inventory_complete | not) or (.setup_errors | length) > 0)
-    or ([.[] | [.records_hash, .target, .gpu_family, .device]] | unique | length) != 1
+    or ([.[] | [.records_hash, .target, .gpu_family, .device, .build_recipes]] | unique | length) != 1
   then error("need two comparable device reports")
   else (.[0] | linked) - (.[1] | linked) end
 ' previous.json device.json
+```
+
+To annotate the rows from [frame-report](../../../../docs/FRAME_RECIPE_REPORT.md),
+use the same verified recipe set for both commands. Keep each frame row once
+and attach all matching coverage records. An empty array means the join has
+no verified match. Inspect the variant and device keys before interpreting
+link evidence. A frame's original device key can differ from a strict build.
+
+```sh
+cargo opsdb -- frame-report "$REPORT" --pso-manifest "$manifest" --json >joined.json
+jq --slurpfile scan device.json '
+  .data.pso_join as $frame | $scan[0] as $s |
+  if ($scan | length) != 1 or $s.schema_version != 1 or $frame.schema_version != 1
+     or ($s.inventory_complete | not) or $s.setup_errors != []
+     or $s.manifest_digest != $frame.manifest.content_digest
+  then error("need matching complete inventories") else . end |
+  (reduce ($s.recipes[] | select(.renderer_recipe_key != null)) as $r
+    ({}; .[$r.renderer_recipe_key] += [$r | {portable_recipe_key, policy_key,
+      required_icb_states, device_keys, translation, metallib, linked_pso, dispatch, blocker}])
+  ) as $by_key |
+  $frame.rows[] | .coverage = (if .match_status == "matched"
+    then $by_key[.portable_recipe_key | ascii_downcase] // [] else [] end)
+' joined.json
 ```
 
 Optional `--mixed-fingerprint` calls
@@ -173,6 +239,34 @@ one `native <policy_key>` line per approved key, sorted and deduplicated.
 Use UTF-8 with LF after every line and no comments. Recompute the unfiltered
 identity for the exact build and target before consuming measured approvals.
 
+## Renderer interfaces
+
+The example uses the following public functions under
+`d3d12_metal::metal`. They are also available to other offline readers.
+There is no new runtime switch, manifest format or dependency on the example.
+
+* [pso_manifest](../../src/metal/pso_manifest.rs) provides
+  `blend_from_portable(PortableBlendDesc) -> BlendDesc`.
+  `restore_ray_state_inputs(&RayStateRecipe, read_blob) -> Result<StateObjectDesc, String>`
+  checks hashes and restores deferred roots and the complete state graph.
+  `validate_ray_state_inputs` takes the same arguments and returns
+  `Result<(), String>`. Both accept `read_blob: impl Fn(u128) -> Result<Vec<u8>, String>`.
+* [pipeline](../../src/metal/pipeline.rs) provides
+  `portable_blend_state(&BlendDesc, &[u32], u32) -> Result<BlendState, String>`
+  for render target formats and sample count.
+  `portable_pixel_options` takes the same arguments plus the `u32` sample
+  mask and returns `Result<CompileOptions, String>`. Both work without a device.
+* [GraphicsPipeline](../../src/metal/pipeline/graphics.rs) exposes
+  `new_geometry_in_cache` and `new_tessellation_in_cache`. Both accept
+  `&PipelineCache`, `Arc<RootSignature>`, `&GraphicsDesc`, the extra stages,
+  `label: &str`, `immut_opt: bool` and `pso_opt_v2: bool`, in that order.
+  Geometry takes one GS slice. Tessellation takes HS and DS slices followed
+  by an optional GS slice. Each slice is `&[u8]`. Both return
+  `Result<GraphicsPipeline, String>`.
+* [sm13](../../src/metal/sm13/portable.rs) provides
+  `link_prepared(&PipelineCache, &Sm13Recipe, &CompiledShader, &CompiledShader) -> Result<u128, String>`.
+  Supply vertex then pixel. The result is the device pipeline key.
+
 ## Tests
 
 ```sh
@@ -181,10 +275,13 @@ MTL_DEBUG_LAYER=1 cargo test --locked -p d3d12-metal --example native-coverage -
 cargo check --locked -p d3d12-metal --lib --example native-coverage --target aarch64-apple-ios
 ```
 
-The ignored test requires a physical GPU and Xcode Metal tools. It links
+The ignored tests require Xcode Metal tools. The cross-build test builds
+iOS libraries from original legacy, raster, compute and OpenGL inputs and
+checks that no device work received credit. The two device tests need a
+physical Metal 4 GPU. They link
 project-owned DXBC and DXIL compute fixtures, a vertex and pixel pair, a
 depth-only pipeline, direct and amplified mesh pipelines, geometry,
-tessellation with and without geometry, a procedural ray state and an
-original SM2 token pair. It
-checks both variants of lazy graphics and mesh ICB recipes, including reuse
-of an earlier build in the same process.
+tessellation with and without geometry, a procedural ray state, an
+original SM2 token pair and OpenGL draw and compute programs. They check both variants of lazy graphics and mesh
+ICB recipes, including reuse of an earlier build in the same process and
+restricted validation of one exact record.

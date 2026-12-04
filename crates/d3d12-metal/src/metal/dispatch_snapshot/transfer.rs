@@ -62,6 +62,23 @@ pub(super) struct Footprint {
     levels: Vec<SubresourceLayout>,
 }
 
+// Preserve only depth formats with a one-to-one mapping of every logical
+// byte. D24 storage is expanded by the renderer, so a D32 blit could not
+// establish a D24 resource image. Do not include the unused X24 bits of D32S8.
+pub(super) fn depth_format(d: &ResourceDesc) -> Option<MTLPixelFormat> {
+    if d.Dimension != dim::TEXTURE2D
+        || d.Flags & resource_flags::ALLOW_DEPTH_STENCIL == 0
+        || d.Flags & (resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::DENY_SHADER_RESOURCE) != 0
+    {
+        return None;
+    }
+    match d.Format {
+        39 | 40 => Some(MTLPixelFormat::Depth32Float),
+        19 | 20 => Some(MTLPixelFormat::Depth32Float_Stencil8),
+        _ => None,
+    }
+}
+
 impl Footprint {
     pub fn new(d: &ResourceDesc) -> Result<Self, String> {
         if d.Width == 0 || d.Flags & resource_flags::RAYTRACING_ACCELERATION_STRUCTURE != 0 {
@@ -79,6 +96,8 @@ impl Footprint {
             });
         }
         let fi = crate::format::info(d.Format);
+        let color =
+            d.Flags & resource_flags::ALLOW_DEPTH_STENCIL == 0 && !fi.is_depth_stencil() && fi.planes == 1;
         let volume = d.Dimension == dim::TEXTURE3D;
         let limit = if volume { 2048 } else { 16384 };
         if !(volume || d.Dimension == dim::TEXTURE2D)
@@ -88,14 +107,12 @@ impl Footprint {
             || d.SampleCount != 1
             || d.SampleQuality != 0
             || d.mip_levels() > 64 - d.Width.max(d.Height as u64).max(d.depth() as u64).leading_zeros()
-            || d.Flags & resource_flags::ALLOW_DEPTH_STENCIL != 0
-            || fi.is_depth_stencil()
+            || (!color && depth_format(d).is_none())
             || fi.mtl == MTLPixelFormat::Invalid
-            || fi.planes > 1
             || !((fi.is_bc() && !volume) || (fi.block_w, fi.block_h) == (1, 1))
         {
             return Err(format!(
-                "unsupported texture (need single-sample, single-plane 2D or 3D color): {d:?}"
+                "unsupported texture (need single-sample 2D or 3D color, 2D D32 or 2D D32S8): {d:?}"
             ));
         }
         let (levels, size) =
@@ -163,8 +180,15 @@ impl Footprint {
             }
             Backing::Texture(t) => {
                 let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+                let per_plane = t.arrayLength() * self.mips;
                 for (i, l) in self.levels.iter().enumerate() {
-                    let (slice, mip) = (i / self.mips, i % self.mips);
+                    let (slice, mip) = ((i % per_plane) / self.mips, i % self.mips);
+                    let options = crate::metal::cmdlist::plane_option(t, (i / per_plane) as u32);
+                    if upload && i == per_plane {
+                        // Both aspects share storage. Finish the depth writes
+                        // before uploading stencil into the same subresources.
+                        barrier(e, MTLStages::Blit, MTLStages::Blit);
+                    }
                     let size = MTLSize {
                         width: (t.width() >> mip).max(1),
                         height: (t.height() >> mip).max(1),
@@ -180,10 +204,10 @@ impl Footprint {
                     unsafe {
                         if upload {
                             e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                                b, offset, pitch, plane, size, t, slice, mip, origin, MTLBlitOption::empty());
+                                b, offset, pitch, plane, size, t, slice, mip, origin, options);
                         } else {
                             e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                                t, slice, mip, origin, size, b, offset, pitch, plane, MTLBlitOption::empty());
+                                t, slice, mip, origin, size, b, offset, pitch, plane, options);
                         }
                     }
                 }
@@ -203,6 +227,32 @@ pub(super) fn barrier(e: &Encoder, after: MTLStages, before: MTLStages) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_images_pack_both_aspects_without_x24_or_pitch_padding() {
+        let mut d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 8,
+            Height: 4,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: 19,
+            SampleCount: 1,
+            Flags: resource_flags::ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let texels = (8 * 4 + 4 * 2) * 2;
+        let f = Footprint::new(&d).unwrap();
+        assert_eq!(f.levels.len(), 8);
+        assert_eq!(f.packed_size, texels * 5);
+        d.Format = 39;
+        assert_eq!(Footprint::new(&d).unwrap().packed_size, texels * 4);
+        d.Format = 44;
+        assert!(Footprint::new(&d).is_err());
+        d.Format = 19;
+        d.SampleCount = 4;
+        assert!(Footprint::new(&d).is_err());
+    }
 
     #[test]
     fn pack_only_logical_rows_including_small_compressed_mips() {

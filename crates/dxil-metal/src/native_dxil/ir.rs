@@ -1,4 +1,5 @@
-//! Stage-independent SSA. IDs are DXIL value numbers (including constants).
+//! Stage-independent SSA. IDs start as DXIL value numbers (including constants).
+//! Typed vector expansion appends new scalar IDs after the original namespace.
 //! A void instruction has a source position but consumes no value number.
 //! Integer values are bit patterns. Signed interpretation belongs to the op.
 use super::{bindings::Resource, invalid, unsupported, Result};
@@ -90,8 +91,17 @@ impl fmt::Display for Location {
     }
 }
 
+/// Only present between bitcode decoding and typed lane expansion.
+#[derive(Debug)]
+pub(super) enum Vector {
+    Extract,
+    Insert,
+    Shuffle,
+}
+
 #[derive(Debug)]
 pub(super) enum Op {
+    Vector(Vector),
     Memory(super::memory::Access),
     Binary {
         code: u32,
