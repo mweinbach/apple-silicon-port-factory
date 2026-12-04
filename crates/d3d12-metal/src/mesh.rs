@@ -37,7 +37,7 @@ use crate::metal::passtiming::{
 };
 use crate::metal::pipeline::lifecycle::{self, PipelineBuildReason};
 use crate::metal::pipeline::{
-    compile, depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
+    compile_msc_link_stage, depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
     mix_tbuf_cache_key, needs_tbuf_spec_tracker, next_pso_uid, pso_cache,
     shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
@@ -195,6 +195,32 @@ fn mtl_size(t: [u32; 3]) -> MTLSize {
     MTLSize { width: t[0] as usize, height: t[1] as usize, depth: t[2] as usize }
 }
 
+struct MeshStages {
+    amplification: Option<Arc<CompiledShader>>,
+    mesh: Arc<CompiledShader>,
+    pixel: Option<Arc<CompiledShader>>,
+}
+
+impl MeshStages {
+    // Shared by expected keys and construction. A future native group must validate
+    // object payload layout, threadgroup sizes and mesh-to-fragment linkage here.
+    fn compile(rs: &RootSignature, d: &MeshDesc<'_>, blend: &BlendState) -> Result<Self, String> {
+        let opts = CompileOptions::default();
+        let ps_opts = crate::metal::pipeline::pixel_options(
+            blend, &d.rtv_formats, d.sample_count, d.sample_mask,
+        );
+        Ok(Self {
+            amplification: d.amplification
+                .map(|b| compile_msc_link_stage(ShaderStage::Amplification, b, rs, &opts))
+                .transpose()?,
+            mesh: compile_msc_link_stage(ShaderStage::Mesh, d.mesh, rs, &opts)?,
+            pixel: d.pixel
+                .map(|b| compile_msc_link_stage(ShaderStage::Fragment, b, rs, &ps_opts))
+                .transpose()?,
+        })
+    }
+}
+
 impl MeshPipeline {
     #[inline(always)]
     pub(crate) fn active_contrib_id(&self) -> u32 {
@@ -280,17 +306,7 @@ impl MeshPipeline {
     ) -> Result<Vec<u128>, String> {
         let (blend, _mtl_rtvs, _rtv_count) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let amplification = d
-            .amplification
-            .map(|b| compile(ShaderStage::Amplification, b, rs, &CompileOptions::default()))
-            .transpose()?;
-        let mesh = compile(ShaderStage::Mesh, d.mesh, rs, &CompileOptions::default())?;
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full = if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let pixel = d.pixel.map(|b| compile(ShaderStage::Fragment, b, rs, &ps_opts)).transpose()?;
+        let MeshStages { amplification, mesh, pixel } = MeshStages::compile(rs, d, &blend)?;
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => {
                 (threadgroup_size, max_payload_size_in_bytes)
@@ -370,15 +386,7 @@ impl MeshPipeline {
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(target: "d3d", "mesh PSO: unsupported logic ops {:?} (blending off)", blend.unsupported_logic_ops.as_slice());
         }
-        let amplification = d.amplification.map(|b| compile(ShaderStage::Amplification, b, &rs, &CompileOptions::default())).transpose()?;
-        let mesh = compile(ShaderStage::Mesh, d.mesh, &rs, &CompileOptions::default())?;
-        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
-        let full = if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
-        if d.sample_mask & full != full {
-            ps_opts.sample_mask = Some(d.sample_mask);
-        }
-        let pixel = d.pixel.map(|b| compile(ShaderStage::Fragment, b, &rs, &ps_opts)).transpose()?;
-
+        let MeshStages { amplification, mesh, pixel } = MeshStages::compile(&rs, d, &blend)?;
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => (threadgroup_size, max_payload_size_in_bytes),
             ref other => return Err(format!("mesh shader without mesh reflection: {other:?}")),
