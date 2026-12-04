@@ -3666,6 +3666,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["dxil-metal", "port-factory"],
     },
     KnobSpec {
+        name: "PORT_METAL_UTILITY_EXPORT",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Build-only directory for the portable runtime utility Metal library.",
+        affects_aot_key: false,
+        crates: &["port-factory", "port-loader"],
+    },
+    KnobSpec {
         name: "PORT_MID_QB_STAGESYNC",
         aliases: &["AW2_MID_QB_STAGESYNC"],
         kind: KnobType::Bool,

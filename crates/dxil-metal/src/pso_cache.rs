@@ -901,18 +901,14 @@ pub fn export_dir() -> Option<&'static Path> {
     .as_deref()
 }
 
-/// During capture and in native releases the runtime uses the same file-backed
+/// During capture and in precompiled releases the runtime uses the same file-backed
 /// Metal library. This keeps the utility function identities stable for archive lookup.
 pub fn utility_library_path() -> Option<PathBuf> {
-    let root = export_dir().or_else(|| {
-        let bundle = crate::precompiled::active()?;
-        bundle
-            .root
-            .join(crate::precompiled::NATIVE_ARCHIVE)
-            .is_file()
-            .then_some(bundle.root.as_path())
-    })?;
-    Some(root.join(crate::precompiled::utility_library(rtz_fp_conversion_enabled())))
+    if let Some(root) = export_dir() {
+        let name = crate::precompiled::utility_library(rtz_fp_conversion_enabled());
+        return Some(root.join(name));
+    }
+    crate::precompiled::active()?.utility_path()
 }
 
 pub fn library_from_file(device: &ProtocolObject<dyn MTLDevice>, file: &Path) -> Result<Library, Error> {

@@ -765,6 +765,7 @@ pub(crate) struct IsolatedBuild {
     pub helper: PathBuf,
     pub converter: PathBuf,
     pub dxilconv: Option<PathBuf>,
+    pub utility_export: Option<PathBuf>,
 }
 
 pub(crate) fn run_pso_prewarm_with_build(
@@ -876,6 +877,12 @@ pub(crate) fn run_pso_prewarm_with_build(
                 .env("METAL_IRCONVERTER_DYLIB", &build.converter);
             if let Some(lib) = &build.dxilconv {
                 cmd.env("AW2_DXILCONV", lib);
+            }
+            if let (true, Some(dir)) = (do_prewarm, &build.utility_export) {
+                cmd.env("PORT_METAL_UTILITY_EXPORT", dir);
+                if let Some(dev) = std::env::var_os("DEVELOPER_DIR") {
+                    cmd.env("DEVELOPER_DIR", dev);
+                }
             }
         }
         if let Some(ref mp) = resolved_manifest_toml {

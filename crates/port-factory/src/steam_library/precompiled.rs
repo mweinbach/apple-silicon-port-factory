@@ -38,36 +38,48 @@ pub(super) struct Baked {
 /// should be available, with no development manifests or existing device archives.
 pub(super) fn verify_launch(launcher: &Path, recipes: usize, native: bool) -> Result<()> {
     let home = TempDirGuard::create_unique("port-precompiled-verify")?;
-    let mut cmd = Command::new(launcher);
-    if !native {
-        // Portable builds populate a fresh local archive first. A native build
-        // must pass directly from the signed app, with compilation forbidden.
-        cmd.arg("--prewarm-shaders");
-    }
-    let out = cmd
-        .args(["--verify-pso-cache", "--json"])
-        .env_clear()
-        .env("HOME", home.path())
-        .env("TMPDIR", home.path())
-        .env("PORT_LOG_DIR", home.path().join("logs"))
-        .env("PORT_HEADLESS", "1")
-        .output()
-        .context("starting signed precompiled launcher")?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    ensure!(
-        out.status.success(),
-        "signed launcher replay failed ({}): {stdout}\n{stderr}",
-        out.status
-    );
-    let stats =
-        parse_runner_prewarm_json(&stdout).context("missing signed launcher replay report")?;
+    let run = |mode: &str| -> Result<RunnerPrewarmStats> {
+        let out = Command::new(launcher)
+            .args([mode, "--json"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("PORT_LOG_DIR", home.path().join("logs"))
+            .env("PORT_HEADLESS", "1")
+            .output()
+            .context("starting signed precompiled launcher")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.success(),
+            "signed launcher {mode} failed ({}): {stdout}\n{stderr}",
+            out.status
+        );
+        parse_runner_prewarm_json(&stdout).context("missing signed launcher replay report")
+    };
+    // Portable builds specialize once on the target. A separate process must
+    // then reload everything from disk with compilation forbidden. Native
+    // builds have to pass the same test directly from the signed app.
+    let builds = if native {
+        0
+    } else {
+        let warm = run("--prewarm-shaders")?;
+        ensure!(
+            warm.pso_total == recipes
+                && warm.pso_compiled == recipes
+                && warm.pso_failed == 0
+                && warm.tier1_new_compiles == 0
+                && warm.tier1_failed == 0
+                && warm.utility_pipelines > 0,
+            "incomplete signed app device prewarm: {warm:?}"
+        );
+        warm.pso_new_compiles
+    };
+    let stats = run("--verify-pso-cache")?;
     ensure!(
         recipes > 0
-            && (native || (stats.pso_total == recipes && stats.pso_compiled == recipes))
-            && stats.tier1_new_compiles == 0
-            && stats.tier1_failed == 0
-            && stats.pso_failed == 0
+            && stats.utility_pipelines > 0
+            && stats.verify_archive_hits > 0
             && stats.verify_ran
             && stats.verify_passed
             && stats.verify_pso_total == recipes
@@ -77,12 +89,8 @@ pub(super) fn verify_launch(launcher: &Path, recipes: usize, native: bool) -> Re
             && stats.verify_tier1_compiles == 0,
         "signed app failed isolated pipeline replay: {stats:?}"
     );
-    if native {
-        ensure!(stats.utility_pipelines > 0 && stats.verify_archive_hits > 0,
-            "the signed archive did not cover the runtime utilities and recorded pipelines: {stats:?}");
-    }
-    eprintln!("signed launcher verified {recipes} recipes and {} bundled utility variants with zero shader conversions ({} recipe archive hits, {} device builds during prewarm)",
-        stats.utility_pipelines, stats.verify_archive_hits, stats.pso_new_compiles);
+    eprintln!("signed launcher verified {recipes} recipes and {} bundled utility variants with zero shader conversions ({} recipe archive hits, {builds} device builds during prewarm)",
+        stats.utility_pipelines, stats.verify_archive_hits);
     Ok(())
 }
 
@@ -98,9 +106,10 @@ fn tool(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Called only by the build runner during descriptor export. Use its actual
+/// Called only by the build runner during shader export. Use its actual
 /// generated MSL and manifest-selected rounding mode, including the Metal 4.1 paths.
 pub fn compile_utility_library(export: &Path, source: &str, rtz: bool) -> Result<()> {
+    fs::create_dir_all(export)?;
     fs::write(export.join("utilities.metal"), source)?;
     let mut cmd = Command::new("xcrun");
     cmd.current_dir(export)
@@ -166,13 +175,6 @@ fn compile_native(
             && stats.tier1_new_compiles == 0,
         "incomplete descriptor capture: {stats:?}"
     );
-    for rtz in [false, true] {
-        let name = dxil_metal::precompiled::utility_library(rtz);
-        if export.join(name).is_file() {
-            fs::copy(export.join(name), bundle.root.join(name))?;
-        }
-    }
-
     let target_args = match target {
         NativePipelines::Host => (
             "-arch",
@@ -181,7 +183,7 @@ fn compile_native(
         NativePipelines::Family => ("-gpu-family", format!("apple{}", bundle.gpu_family - 1000)),
     };
     let mut previous = None;
-    metal_scripts::build_parts(&export, |part, script| {
+    metal_scripts::build_parts(&export, target, |part, script| {
         let archive = bundle.root.join(archive_name(part));
         compile_part(&export, script, &target_args, &archive)?;
         let archs = tool(
@@ -368,6 +370,11 @@ pub(super) fn bake(
     let env = FrameworkDiscoveryEnv::from_process_env();
     let build = IsolatedBuild {
         home: work.path().to_owned(),
+        // Native capture already compiles the same library for metal-tt.
+        utility_export: options
+            .native
+            .is_none()
+            .then(|| work.path().join("descriptors")),
         helper: build_release_binary(workspace, "dxil-metald")?,
         converter: metal_irconverter_candidates(&env)
             .into_iter()
@@ -424,6 +431,17 @@ pub(super) fn bake(
     if let Some(native) = options.native {
         compile_native(runner, resources, &build, &bundle, native)?;
     }
+    let export = build.home.join("descriptors");
+    for rtz in [false, true] {
+        let name = dxil_metal::precompiled::utility_library(rtz);
+        if export.join(name).is_file() {
+            fs::copy(export.join(name), bundle.root.join(name))?;
+        }
+    }
+    ensure!(
+        bundle.utility_path().is_some(),
+        "missing exported Metal utility library"
+    );
     bundle.seal()?;
     eprintln!("verified {requests} shader requests and {} pipeline recipes, {} compiled Metal libraries ({})",
         bundle.recipes, stats.tier1_new_compiles, bundle.namespace);

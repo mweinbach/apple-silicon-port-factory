@@ -69,6 +69,8 @@ pub struct Tls {
 pub enum Kind {
     Pe {
         exports: Exports,
+        /// Native implementations for selected exports of this exact PE.
+        hooks: &'static [w::Export],
         pdata: Vec<RuntimeFunction>,
         tls: Option<Tls>,
         entry: usize,
@@ -1560,6 +1562,11 @@ impl Loader {
 
         w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, &format!("map {norm}"));
         let data = std::fs::read(host).with_context(|| format!("reading {}", host.display()))?;
+        let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+        #[cfg(all(feature = "cli", target_os = "macos"))]
+        let hooks = crate::pspc::image_hooks(norm, &host_canon, &data)?;
+        #[cfg(not(all(feature = "cli", target_os = "macos")))]
+        let hooks = &[];
         let pe = parse_pe_for_load(&data, host)?;
         let h = &pe.headers;
         let dont_resolve = (opts.flags & DONT_RESOLVE_DLL_REFERENCES) != 0;
@@ -1668,7 +1675,6 @@ impl Loader {
             })
         });
         let entry = if h.entry_rva != 0 { base + h.entry_rva as usize } else { 0 };
-        let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
         let initial_refs = if !h.is_dll() || opts.static_import { PINNED_REF } else { 1 };
         let m = Arc::new(Module {
             name: norm.to_string(),
@@ -1678,6 +1684,7 @@ impl Loader {
             size,
             kind: Kind::Pe {
                 exports,
+                hooks,
                 pdata,
                 tls,
                 entry,
@@ -1882,7 +1889,7 @@ impl Loader {
                     })
                     .or_else(|| w::lookup_ordinal(&m.name, o).map(|p| p as usize)),
             },
-            Kind::Pe { exports, .. } => {
+            Kind::Pe { exports, hooks, .. } => {
                 // Native arm64: the game's own vcruntime140.dll is x86 code that would run in
                 // the interpreter. Its pure mem* routines are the hottest guest entry points
                 // (every memcpy from game code), so serve them from host implementations.
@@ -1912,21 +1919,39 @@ impl Loader {
                         }
                     }
                 }
-                let e = match name {
-                    ProcName::Name(n) => exports.by_name(n),
-                    ProcName::Ordinal(o) => exports.by_ordinal(o as u32),
-                }?;
-                match &e.target {
-                    ExportTarget::Rva(r) => Some(m.base + *r as usize),
-                    ExportTarget::Forwarder(f) => {
-                        let (dll, sym) = f.split_once('.')?;
-                        let dep = self.load(dll, true).ok()?;
-                        if let Some(o) = sym.strip_prefix('#') {
-                            self.proc_address(&dep, ProcName::Ordinal(o.parse().ok()?), depth + 1)
-                        } else {
-                            self.proc_address(&dep, ProcName::Name(sym), depth + 1)
-                        }
-                    }
+                self.pe_proc_address(m.base, exports, hooks, name, depth)
+            }
+        }
+    }
+
+    fn pe_proc_address(
+        &self,
+        base: usize,
+        exports: &Exports,
+        hooks: &[w::Export],
+        name: ProcName<'_>,
+        depth: u32,
+    ) -> Option<usize> {
+        // Resolve the real export first. Hooks must agree for names and ordinals
+        // and must never create missing exports or shadow forwarders.
+        let e = match name {
+            ProcName::Name(n) => exports.by_name(n),
+            ProcName::Ordinal(o) => exports.by_ordinal(o as u32),
+        }?;
+        match &e.target {
+            ExportTarget::Rva(r) => {
+                if let Some(hook) = hooks.iter().find(|h| Some(h.name) == e.name.as_deref()) {
+                    return Some(hook.ptr.0 as usize);
+                }
+                Some(base + *r as usize)
+            }
+            ExportTarget::Forwarder(f) => {
+                let (dll, sym) = f.split_once('.')?;
+                let dep = self.load(dll, true).ok()?;
+                if let Some(o) = sym.strip_prefix('#') {
+                    self.proc_address(&dep, ProcName::Ordinal(o.parse().ok()?), depth + 1)
+                } else {
+                    self.proc_address(&dep, ProcName::Name(sym), depth + 1)
                 }
             }
         }
@@ -3191,6 +3216,22 @@ mod tests {
         assert_eq!(data_ptr, h_nores + 0x3008);
         assert_eq!(unsafe { std::ptr::read_unaligned(data_ptr as *const u32) }, 0x1234_5678);
         assert!(l.get_proc_address(h_nores, ProcName::Name("no_such_export")).is_none());
+
+        // Use the same real PE export table for a selectively hooked module.
+        let module = l.module_by_base(h_nores).unwrap();
+        let Kind::Pe { exports, .. } = &module.kind else { unreachable!() };
+        let ordinal = exports.by_name("compute_fn").unwrap().ordinal as u16;
+        let native = w::lookup("kernel32.dll", "SwitchToThread").unwrap();
+        let hooks = [
+            w::Export { name: "compute_fn", ptr: w::Ptr(native) },
+            w::Export { name: "no_such_export", ptr: w::Ptr(native) },
+        ];
+        let resolve = |name| l.pe_proc_address(h_nores, exports, &hooks, name, 0);
+        assert_eq!(resolve(ProcName::Name("compute_fn")), Some(native as usize));
+        assert_eq!(resolve(ProcName::Ordinal(ordinal)), Some(native as usize));
+        assert_eq!(resolve(ProcName::Name("g_magic_data")), Some(data_ptr));
+        assert_eq!(resolve(ProcName::Name("no_such_export")), None);
+        drop(module);
         assert!(l.free_library(h_nores));
 
         // 4. AddDllDirectory + LOAD_LIBRARY_SEARCH_USER_DIRS / RemoveDllDirectory.

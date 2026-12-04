@@ -23,6 +23,8 @@ mod aot_dylib;
 mod boot_report;
 pub mod frame_breakdown;
 pub mod ios_host;
+#[cfg(all(feature = "cli", target_os = "macos"))]
+mod pspc;
 pub mod run_limits;
 mod shader_prewarm;
 
@@ -610,7 +612,7 @@ fn translated() -> bool {
     unsafe { libc::sysctlbyname(name.as_ptr(), &mut v as *mut _ as *mut libc::c_void, &mut sz, std::ptr::null_mut(), 0) == 0 && v == 1 }
 }
 
-fn setup_filesystem(game_dir: &std::path::Path, game_win_dir: &str, args: &Args) -> anyhow::Result<()> {
+fn setup_filesystem(game_dir: &std::path::Path, game_win_dir: &str, args: &Args) -> anyhow::Result<std::path::PathBuf> {
     use win32_rt::path;
     let translator_root = path::init_translator_mounts(args.drive_c_dir.as_deref())?;
     path::add_mount(game_win_dir, game_dir);
@@ -628,7 +630,7 @@ fn setup_filesystem(game_dir: &std::path::Path, game_win_dir: &str, args: &Args)
     log::info!("Translator root -> {}", translator_root.display());
     log::info!("Z:\\ -> /");
     log::info!("{game_win_dir} -> {}", game_dir.display());
-    Ok(())
+    Ok(translator_root)
 }
 
 /// Exe image range for debuggers (tools/debug/lldb_aw2.py reads these).
@@ -2140,7 +2142,13 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         p.on_pre_load();
     }
     live_ctl::install();
-    setup_filesystem(&game_dir, &game_win_dir, &args)?;
+    let _translator_root = setup_filesystem(&game_dir, &game_win_dir, &args)?;
+    #[cfg(all(feature = "cli", target_os = "macos"))]
+    if live_run && !child_process_mode {
+        if let Some(m) = &manifest {
+            pspc::configure(m, &routing, &game_dir, &_translator_root);
+        }
+    }
     if let Some(child_cwd) = std::env::var("PORT_CHILD_CWD").ok().filter(|s| !s.is_empty()) {
         w::path::set_cwd(&child_cwd);
     }

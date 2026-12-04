@@ -60,6 +60,19 @@ pub struct MiddlewareFamily {
 /// Canonical multi-version catalog of Windows game middleware families.
 pub const MIDDLEWARE_CATALOG: &[MiddlewareFamily] = &[
     MiddlewareFamily {
+        id: "pspc",
+        display_name: "PlayStation PC SDK",
+        default_mode: DefaultDllMode::Guest,
+        default_version: "3.50.00.11",
+        versions: &[MiddlewareVersionSpec {
+            version: "3.50.00.11",
+            dlls: &["pspcsdk.dll"],
+            canonical_builtins: &[],
+            version_tag: None,
+            notes: "Opt in to the signed-out provider on macOS. The controller DLL always runs as guest code.",
+        }],
+    },
+    MiddlewareFamily {
         id: "physx",
         display_name: "NVIDIA PhysX",
         default_mode: DefaultDllMode::Guest,

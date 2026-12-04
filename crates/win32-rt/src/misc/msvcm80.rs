@@ -238,10 +238,10 @@ pub(crate) unsafe extern "win64" fn msvcm_sync_func() -> *const AtomicBool {
     &SYNC_VAL
 }
 pub(crate) unsafe extern "win64" fn msvcm_cout_func() -> *const StaticOstream {
-    &COUT
+    COUT.get()
 }
 pub(crate) unsafe extern "win64" fn msvcm_cerr_func() -> *const StaticOstream {
-    &CERR
+    CERR.get()
 }
 
 pub(crate) unsafe extern "win64" fn msvcm_throw_nomemory() {

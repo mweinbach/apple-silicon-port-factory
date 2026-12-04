@@ -313,6 +313,44 @@ unsafe fn get_class_devs(guid: *const u8, enumerator: Option<String>, flags: u32
     key as *mut c_void
 }
 
+// Enumerate the setup classes exposed by get_class_devs, independent of whether
+// a device is currently connected. The capacity and required size count GUIDs.
+unsafe fn class_guids_from_name(name: Option<String>, out: *mut u8, capacity: u32, required: *mut u32) -> BOOL {
+    let Some(name) = name else {
+        set_err(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    if required.is_null() || (capacity != 0 && out.is_null()) {
+        set_err(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let guid = if name.eq_ignore_ascii_case("HIDClass") {
+        Some(GUID_HIDCLASS)
+    } else if name.eq_ignore_ascii_case("Display") {
+        Some(GUID_DEVCLASS_DISPLAY)
+    } else {
+        None
+    };
+    required.write_unaligned(u32::from(guid.is_some()));
+    if let Some(guid) = guid {
+        if capacity == 0 {
+            set_err(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        out.cast::<[u8; 16]>().write_unaligned(guid);
+    }
+    set_err(0);
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetupDiClassGuidsFromNameA(name: LPCSTR, out: *mut u8, capacity: u32, required: *mut u32) -> BOOL {
+    class_guids_from_name(crate::strings::from_ansi_opt(name), out, capacity, required)
+}
+
+pub unsafe extern "win64" fn SetupDiClassGuidsFromNameW(name: LPCWSTR, out: *mut u8, capacity: u32, required: *mut u32) -> BOOL {
+    class_guids_from_name(crate::strings::from_wide_opt(name), out, capacity, required)
+}
+
 pub unsafe extern "win64" fn SetupDiGetClassDevsW(guid: *const u8, enumr: *const u16, _hwnd: HWND, flags: u32) -> *mut c_void {
     let enumerator = crate::strings::from_wide_opt(enumr);
     get_class_devs(guid, enumerator, flags)
@@ -1251,6 +1289,30 @@ mod tests {
     impl Drop for FakeDualSenseGuard {
         fn drop(&mut self) {
             hid::device_removed(self.0);
+        }
+    }
+
+    #[test]
+    fn setup_class_name_lookup_counts_guids_and_accepts_unaligned_outputs() {
+        unsafe {
+            let mut buf = [0xcc_u8; 22];
+            let required = buf.as_mut_ptr().add(1).cast::<u32>();
+            let guid = buf.as_mut_ptr().add(5);
+            let name = b"hidCLASS\0".as_ptr();
+            assert_eq!(SetupDiClassGuidsFromNameA(name, std::ptr::null_mut(), 0, required), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(required.read_unaligned(), 1);
+            assert_eq!(SetupDiClassGuidsFromNameA(name, guid, 1, required), TRUE);
+            assert_eq!(&buf[5..21], &GUID_HIDCLASS);
+            let wide = crate::strings::to_wide_z("Display");
+            assert_eq!(SetupDiClassGuidsFromNameW(wide.as_ptr(), guid, 1, required), TRUE);
+            assert_eq!(&buf[5..21], &GUID_DEVCLASS_DISPLAY);
+            assert_eq!(SetupDiClassGuidsFromNameA(b"absent\0".as_ptr(), guid, 1, required), TRUE);
+            assert_eq!(required.read_unaligned(), 0);
+            assert_eq!(&buf[5..21], &GUID_DEVCLASS_DISPLAY);
+            assert_eq!((buf[0], buf[21]), (0xcc, 0xcc));
+            assert_eq!(SetupDiClassGuidsFromNameA(name, guid, 1, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
         }
     }
 

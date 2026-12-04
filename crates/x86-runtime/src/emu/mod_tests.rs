@@ -906,7 +906,7 @@ mod lean_tests {
 
     #[test]
     fn nvapi_query_interface_and_static_vtables_dispatch_via_call_va8() {
-        let cout_vtbl_slot0 = unsafe { *win32_rt::misc::msvcp140::COUT.ios.vtable }.0 as usize;
+        let cout_vtbl_slot0 = unsafe { *(*win32_rt::misc::msvcp140::COUT.get()).ios.vtable }.0 as usize;
         let _guard = HostTextRangeGuard::enter_current_image();
 
         win32_rt::set_guest_dispatcher(crate::exe::call_va8);

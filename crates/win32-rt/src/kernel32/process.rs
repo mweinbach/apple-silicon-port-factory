@@ -1106,6 +1106,48 @@ fn resolve_guest_exe(
     )
 }
 
+// With no lpApplicationName, CreateProcess tries successively longer
+// whitespace-delimited prefixes of an unquoted command. Quote a matched
+// multi-word image for the child CRT, preserving the argument tail verbatim.
+#[cfg(not(target_os = "ios"))]
+fn resolve_process_command(
+    app: Option<&str>,
+    cmd: Option<&str>,
+    parent_exe: Option<&str>,
+) -> Result<(String, std::path::PathBuf, String), u32> {
+    if let Some(app) = app {
+        let (win, host) = resolve_guest_exe(app, true, parent_exe)?;
+        let line = cmd.map(str::to_owned).unwrap_or_else(|| format!("\"{win}\""));
+        return Ok((win, host, line));
+    }
+    let original = cmd.ok_or(err::ERROR_INVALID_PARAMETER)?;
+    let line = original.trim_start_matches([' ', '\t']);
+    let first = pr::split_cmdline(line)
+        .into_iter()
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or(err::ERROR_INVALID_PARAMETER)?;
+    match resolve_guest_exe(&first, false, parent_exe) {
+        Ok((win, host)) => return Ok((win, host, original.to_owned())),
+        Err(err::ERROR_FILE_NOT_FOUND) if !line.starts_with('"') => {}
+        Err(e) => return Err(e),
+    }
+    let ends = line.match_indices([' ', '\t']).map(|(i, _)| i).chain([line.len()]);
+    for end in ends.skip(1) {
+        let candidate = &line[..end];
+        if candidate.contains('"') || candidate.encode_utf16().count() >= 260 {
+            break;
+        }
+        if candidate.ends_with([' ', '\t']) {
+            continue;
+        }
+        if let Ok((win, host)) = resolve_guest_exe(candidate, false, parent_exe) {
+            return Ok((win, host, format!("\"{candidate}\"{}", &line[end..])));
+        }
+    }
+    Err(err::ERROR_FILE_NOT_FOUND)
+}
+
 #[cfg(not(target_os = "ios"))]
 fn is_pe_file(host: &std::path::Path) -> bool {
     use std::io::Read;
@@ -1541,20 +1583,9 @@ pub unsafe extern "win64" fn CreateProcessW(
             }
         }
 
-        let (raw_exe, from_app_name) = if let Some(ref a) = app_s {
-            (a.clone(), true)
-        } else {
-            let parts = pr::split_cmdline(cmd_s.as_deref().unwrap_or(""));
-            let Some(first) = parts.into_iter().next().filter(|s| !s.is_empty()) else {
-                set_err(err::ERROR_INVALID_PARAMETER);
-                return FALSE;
-            };
-            (first, false)
-        };
-
-        let (exe_win, exe_host) = match resolve_guest_exe(
-            &raw_exe,
-            from_app_name,
+        let (exe_win, exe_host, effective_cmdline) = match resolve_process_command(
+            app_s.as_deref(),
+            cmd_s.as_deref(),
             pr::try_config().map(|c| c.exe_path.as_str()),
         ) {
             Ok(pair) => pair,
@@ -1589,7 +1620,6 @@ pub unsafe extern "win64" fn CreateProcessW(
             return FALSE;
         };
 
-        let effective_cmdline = cmd_s.unwrap_or_else(|| format!("\"{exe_win}\""));
         let child_env_vars = if env.is_null() {
             pr::env_vars()
         } else {
@@ -4984,6 +5014,28 @@ pub(crate) mod tests {
             resolve_guest_exe_with_dirs("R:tool.exe", false, parent_bs, win_dirs).unwrap().0,
             "R:\\cwd\\tool.exe"
         );
+
+        // 5. A null application name may be followed by a full unquoted
+        // image path with spaces. Preserve the tail and respect explicit quotes.
+        let spaced = cwd_dir.join("Shared Runtime").join("Service Host.exe");
+        std::fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+        std::fs::write(&spaced, b"fixture").unwrap();
+        let image = r"R:\cwd\Shared Runtime\Service Host.exe";
+        let tail = r#"  /option "two words""#;
+        let quoted = format!("\"{image}\"{tail}");
+        for line in [format!("{image}{tail}"), quoted.clone()] {
+            let (win, host, effective) = resolve_process_command(None, Some(&line), parent_bs).unwrap();
+            assert_eq!((win.as_str(), host), (image, spaced.clone()));
+            assert_eq!(effective, quoted);
+        }
+        assert_eq!(
+            resolve_process_command(None, Some(r#""R:\cwd\Shared" Runtime\Service Host.exe"#), parent_bs),
+            Err(err::ERROR_FILE_NOT_FOUND)
+        );
+        assert_eq!(resolve_process_command(Some(image), Some("custom args"), parent_bs).unwrap().2, "custom args");
+        let shorter = cwd_dir.join("Shared Runtime").join("Service");
+        std::fs::write(&shorter, b"first match").unwrap();
+        assert_eq!(resolve_process_command(None, Some(image), parent_bs).unwrap().1, shorter);
 
         crate::path::set_cwd(&prev_cwd);
         pr::set_env("Path", prev_path.as_deref());

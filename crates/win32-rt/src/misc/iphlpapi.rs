@@ -78,11 +78,17 @@ struct HostInterface {
     mac_len: usize,
     if_type: u32,
     mtu: u32,
+    speed: u64,
+    counters: [u32; 18], // MIB_IF_ROW2 statistics from Darwin if_data
     ipv4: Vec<HostIpv4>,
     ipv6: Vec<HostIpv6>,
 }
 
 impl HostInterface {
+    fn luid(&self) -> u64 {
+        ((self.if_type as u64) << 48) | ((self.index as u64) << 24)
+    }
+
     fn is_up(&self) -> bool {
         (self.flags & (libc::IFF_UP as u32)) != 0
     }
@@ -140,6 +146,8 @@ fn enumerate_host_interfaces() -> Vec<HostInterface> {
                         mac_len: 0,
                         if_type,
                         mtu,
+                        speed: 0,
+                        counters: [0; 18],
                         ipv4: Vec::new(),
                         ipv6: Vec::new(),
                     });
@@ -172,11 +180,28 @@ fn enumerate_host_interfaces() -> Vec<HostInterface> {
                             iface.mac_len = copy_len;
                         }
                         iface.if_type = classify_if_type(iface.flags, sdl_type, iface.mac_len);
-                        iface.mtu = if iface.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
-                            16384
-                        } else {
-                            1500
-                        };
+                        if !ifa.ifa_data.is_null() {
+                            let data = ifa.ifa_data.cast::<libc::if_data>().read_unaligned();
+                            iface.mtu = data.ifi_mtu;
+                            iface.speed = data.ifi_baudrate as u64;
+                            // InOctets through OutQLen in MIB_IF_ROW2 order.
+                            // Darwin supplies packet counts but no octet breakdown.
+                            iface.counters = [
+                                data.ifi_ibytes,
+                                data.ifi_ipackets.saturating_sub(data.ifi_imcasts),
+                                data.ifi_imcasts,
+                                data.ifi_iqdrops,
+                                data.ifi_ierrors,
+                                data.ifi_noproto,
+                                0, 0, 0,
+                                data.ifi_obytes,
+                                data.ifi_opackets.saturating_sub(data.ifi_omcasts),
+                                data.ifi_omcasts,
+                                0,
+                                data.ifi_oerrors,
+                                0, 0, 0, 0,
+                            ];
+                        }
                     } else if family == libc::AF_INET && sa_len >= 8 {
                         let mut addr = [0u8; 4];
                         std::ptr::copy_nonoverlapping(sa.add(4), addr.as_mut_ptr(), 4);
@@ -590,7 +615,7 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
         (p.add(0x0C0) as *mut u64).write_unaligned(speed); // ReceiveLinkSpeed
         (p.add(0x0D8) as *mut u32).write_unaligned(if iface.is_loopback() { 75 } else { 25 }); // Ipv4Metric
         (p.add(0x0DC) as *mut u32).write_unaligned(if iface.is_loopback() { 75 } else { 25 }); // Ipv6Metric
-        let luid: u64 = ((iface.if_type as u64) << 48) | ((iface.index as u64) << 24);
+        let luid = iface.luid();
         (p.add(0x0E0) as *mut u64).write_unaligned(luid); // Luid
         (p.add(0x0F8) as *mut u32).write_unaligned(1); // CompartmentId
         (p.add(0x10C) as *mut u32).write_unaligned(1); // ConnectionType = NET_IF_CONNECTION_DEDICATED
@@ -803,6 +828,100 @@ pub unsafe extern "win64" fn GetBestInterfaceEx(dest_addr: *const u8, best_if_in
         }
         None => ERROR_NO_DATA,
     }
+}
+
+// MIB_IF_TABLE2 aligns Table to 8. Offsets below are the Win64 MIB_IF_ROW2
+// layout (netioapi.h), including both 257-WCHAR strings and the flag byte.
+// Darwin has no NDIS filter stack. Normal and Raw see the same link snapshot.
+// Leave unavailable fields (Windows GUIDs, permanent MAC and counters without
+// Darwin equivalents) zero instead of manufacturing identifiers or traffic.
+const MIB_IF_ROW2_SIZE: usize = 1352;
+
+unsafe fn write_if_row2(row: *mut u8, iface: &HostInterface, statistics: bool) {
+    row.write_bytes(0, MIB_IF_ROW2_SIZE);
+    let put32 = |offset, value| row.add(offset).cast::<u32>().write_unaligned(value);
+    let put64 = |offset, value| row.add(offset).cast::<u64>().write_unaligned(value);
+    put64(0, iface.luid());
+    put32(8, iface.index);
+    for offset in [28, 542] {
+        for (i, unit) in iface.name.encode_utf16().take(256).enumerate() {
+            row.add(offset + 2 * i).cast::<u16>().write_unaligned(unit);
+        }
+    }
+    put32(1056, iface.mac_len as u32);
+    std::ptr::copy_nonoverlapping(iface.mac.as_ptr(), row.add(1060), iface.mac_len);
+    put32(1124, iface.mtu);
+    put32(1128, iface.if_type);
+    let connected = iface.is_up() && iface.flags & libc::IFF_RUNNING as u32 != 0;
+    let (medium, access) = match iface.if_type {
+        IF_TYPE_SOFTWARE_LOOPBACK => (17, 1), // NdisMediumLoopback, loopback
+        IF_TYPE_PPP => (3, 3),               // WAN, point-to-point
+        IF_TYPE_IEEE80211 => (16, 2),         // Native802_11, broadcast
+        _ => (0, 2),                         // 802.3, broadcast
+    };
+    put32(1136, medium);
+    put32(1144, access);
+    row.add(1152).write(if connected { 0 } else { 0x10 }); // NotMediaConnected
+    put32(1156, if connected { IF_OPER_STATUS_UP } else { IF_OPER_STATUS_DOWN });
+    put32(1160, if iface.is_up() { 1 } else { 2 });
+    put32(1164, if connected { 1 } else { 2 });
+    put32(1184, 1); // NET_IF_CONNECTION_DEDICATED
+    put64(1192, iface.speed);
+    put64(1200, iface.speed);
+    if statistics {
+        for (i, value) in iface.counters.iter().enumerate() {
+            put64(1208 + i * 8, u64::from(*value));
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetIfTable2Ex(level: u32, out: *mut *mut u8) -> u32 {
+    if out.is_null() || level > 2 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    out.write_unaligned(std::ptr::null_mut());
+    let ifaces = enumerate_host_interfaces();
+    if ifaces.is_empty() {
+        return ERROR_NO_DATA;
+    }
+    let table = libc::calloc(1, 8 + ifaces.len() * MIB_IF_ROW2_SIZE).cast::<u8>();
+    if table.is_null() {
+        return 8; // ERROR_NOT_ENOUGH_MEMORY
+    }
+    table.cast::<u32>().write_unaligned(ifaces.len() as u32);
+    for (i, iface) in ifaces.iter().enumerate() {
+        write_if_row2(table.add(8 + i * MIB_IF_ROW2_SIZE), iface, level != 2);
+    }
+    out.write_unaligned(table);
+    ERROR_SUCCESS
+}
+
+pub unsafe extern "win64" fn GetIfTable2(out: *mut *mut u8) -> u32 {
+    GetIfTable2Ex(0, out)
+}
+
+pub unsafe extern "win64" fn FreeMibTable(table: *mut c_void) {
+    libc::free(table);
+}
+
+pub unsafe extern "win64" fn GetIfEntry2(row: *mut u8) -> u32 {
+    if row.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let luid = row.cast::<u64>().read_unaligned();
+    // Only one selector needs to be initialized by the caller. LUID wins.
+    let index = if luid == 0 { row.add(8).cast::<u32>().read_unaligned() } else { 0 };
+    if luid == 0 && index == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    for iface in enumerate_host_interfaces() {
+        let matches = if luid != 0 { iface.luid() == luid } else { iface.index == index };
+        if matches {
+            write_if_row2(row, &iface, true);
+            return ERROR_SUCCESS;
+        }
+    }
+    2 // ERROR_FILE_NOT_FOUND
 }
 
 pub unsafe extern "win64" fn GetIfTable(if_table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
@@ -1184,6 +1303,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn if_table2_and_entry_share_indices_and_accept_unaligned_output() {
+        unsafe {
+            let mut slot = [0u8; 10];
+            let out = slot.as_mut_ptr().add(1).cast::<*mut u8>();
+            assert_eq!(GetIfTable2Ex(3, out), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetIfTable2(std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            for level in 0..=2 {
+                assert_eq!(GetIfTable2Ex(level, out), ERROR_SUCCESS);
+                let table = out.read_unaligned();
+                let count = table.cast::<u32>().read_unaligned() as usize;
+                let lo = (0..count)
+                    .map(|i| table.add(8 + i * MIB_IF_ROW2_SIZE))
+                    .find(|r| r.add(1128).cast::<u32>().read_unaligned() == IF_TYPE_SOFTWARE_LOOPBACK)
+                    .expect("loopback row");
+                let index = lo.add(8).cast::<u32>().read_unaligned();
+                let luid = lo.cast::<u64>().read_unaligned();
+                assert_ne!(index, 0);
+                assert_ne!(luid, 0);
+                if level == 2 {
+                    assert!(std::slice::from_raw_parts(lo.add(1208), 144).iter().all(|&b| b == 0));
+                }
+                FreeMibTable(table.cast());
+                let mut bytes = [0u8; MIB_IF_ROW2_SIZE + 2];
+                let row = bytes.as_mut_ptr().add(1);
+                assert_eq!(GetIfEntry2(row), ERROR_INVALID_PARAMETER);
+                row.add(8).cast::<u32>().write_unaligned(u32::MAX);
+                assert_eq!(GetIfEntry2(row), 2); // ERROR_FILE_NOT_FOUND
+                row.add(8).cast::<u32>().write_unaligned(index);
+                assert_eq!(GetIfEntry2(row), ERROR_SUCCESS);
+                assert_eq!(row.cast::<u64>().read_unaligned(), luid);
+                row.add(8).cast::<u32>().write_unaligned(u32::MAX);
+                assert_eq!(GetIfEntry2(row), ERROR_SUCCESS);
+                assert_eq!(row.add(8).cast::<u32>().read_unaligned(), index);
+                assert_ne!(row.add(28).cast::<u16>().read_unaligned(), 0);
+                assert_eq!((bytes[0], bytes[MIB_IF_ROW2_SIZE + 1]), (0, 0));
+            }
+            assert_eq!((slot[0], slot[9]), (0, 0));
+        }
+    }
+
+    #[test]
     fn get_adapters_addresses_enumerates_live_interfaces_and_checks_overflow() {
         unsafe {
             let mut sz: u32 = 0;
@@ -1392,6 +1552,8 @@ mod tests {
                 mac_len: 6,
                 if_type: IF_TYPE_ETHERNET_CSMACD,
                 mtu: 1500,
+                speed: 0,
+                counters: [0; 18],
                 ipv4: vec![HostIpv4 { addr: [192, 168, 1, 20], mask: [255, 255, 255, 0], prefix_len: 24 }],
                 ipv6: Vec::new(),
             },
@@ -1403,6 +1565,8 @@ mod tests {
                 mac_len: 0,
                 if_type: IF_TYPE_PPP,
                 mtu: 1400,
+                speed: 0,
+                counters: [0; 18],
                 ipv4: vec![HostIpv4 { addr: [10, 8, 0, 2], mask: [255, 255, 0, 0], prefix_len: 16 }],
                 ipv6: Vec::new(),
             },

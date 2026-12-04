@@ -8474,7 +8474,14 @@ pub unsafe extern "win64" fn CreateFileMappingFromApp(
     create_mapping(h, page_protect, max_size, from_wide_opt(name))
 }
 pub unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: BOOL, name: LPCWSTR) -> HANDLE {
-    let Some(n) = from_wide_opt(name).filter(|s| !s.is_empty()) else {
+    open_mapping(from_wide_opt(name))
+}
+pub unsafe extern "win64" fn OpenFileMappingA(_access: u32, _inherit: BOOL, name: LPCSTR) -> HANDLE {
+    open_mapping(from_ansi_opt(name))
+}
+
+fn open_mapping(name: Option<String>) -> HANDLE {
+    let Some(n) = name.filter(|s| !s.is_empty()) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     };
@@ -13631,6 +13638,10 @@ mod tests {
             assert!(!n2.is_null());
             assert_eq!(teb::last_error(), err::ERROR_ALREADY_EXISTS);
             assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &handles::get(n2).unwrap()));
+            let ansi = b"Local\\PortFactory_NamedMappingLifecycleTest\0".as_ptr();
+            let narrow = OpenFileMappingA(0, FALSE, ansi);
+            assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &handles::get(narrow).unwrap()));
+            assert_eq!(crate::kernel32::threads::CloseHandle(narrow), TRUE);
             let n3 = OpenFileMappingW(0, FALSE, name.as_ptr());
             assert!(!n3.is_null());
             assert!(Arc::ptr_eq(&handles::get(n1).unwrap(), &handles::get(n3).unwrap()));
@@ -13638,6 +13649,8 @@ mod tests {
             assert_eq!(crate::kernel32::threads::CloseHandle(n2), TRUE);
             assert_eq!(crate::kernel32::threads::CloseHandle(n3), TRUE);
 
+            assert!(OpenFileMappingA(0, FALSE, ansi).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_FILE_NOT_FOUND);
             assert!(OpenFileMappingW(0, FALSE, name.as_ptr()).is_null());
             assert_eq!(teb::last_error(), err::ERROR_FILE_NOT_FOUND);
             let n4 = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0x04, 0, 4096, name.as_ptr());

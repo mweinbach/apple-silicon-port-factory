@@ -2,6 +2,7 @@
 //! descriptors. Each script needs its own transitive set of functions and libraries.
 //! Including unused descriptors makes metal-tt specialize them again in every job.
 
+use super::NativePipelines;
 use crate::json_output::{parse_json, JsonValue as Json};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -40,11 +41,13 @@ fn prepare(export: &Path) -> Result<Json> {
     Ok(script)
 }
 
-/// Compile disjoint ranges in order. If metal-tt cannot read one of its own
-/// temporary pipeline or specialization files, bisect only that job. Successful
-/// archives stay intact. Every other error, including a failed singleton, is fatal.
+/// Compile disjoint ranges in order. The Apple GPU backend sometimes reports
+/// unreadable temporary files and sometimes exits with only a driver diagnostic.
+/// Bisect the failed job and keep every successful archive. A failed singleton
+/// or an error outside the GPU backend stops the build.
 pub(super) fn build_parts(
     export: &Path,
+    target: NativePipelines,
     mut build: impl FnMut(usize, &Path) -> Result<()>,
 ) -> Result<()> {
     let script = prepare(export)?;
@@ -55,7 +58,11 @@ pub(super) fn build_parts(
     ensure!(n > 0, "Metal produced no pipeline descriptors");
     // Prefer one archive for ordinary captures. Large captures are expensive
     // to retry across all target architectures, so bound the initial jobs.
-    let batch_size = if n <= 1536 { n } else { 512 };
+    let batch_size = match (n, target) {
+        (1..=1536, _) => n,
+        (_, NativePipelines::Host) => 512,
+        (_, NativePipelines::Family) => 256,
+    };
     let mut pending: VecDeque<_> = (0..n)
         .step_by(batch_size)
         .map(|start| start..(start + batch_size).min(n))
@@ -71,15 +78,23 @@ pub(super) fn build_parts(
         fs::write(export.join(&file), json)?;
         if let Err(e) = build(part, Path::new(&file)) {
             let message = e.to_string();
-            if range.len() == 1
-                || !message.contains("cannot read")
-                || !(message.contains(".airp' file") || message.contains("/specialize-"))
-            {
+            let missing_input = message.contains("cannot read")
+                && (message.contains(".airp' file") || message.contains("/specialize-"));
+            let backend_failed = message.contains("air-tt: applegpu-nt command failed");
+            if range.len() == 1 || !(missing_input || backend_failed) {
                 return Err(e)
                     .with_context(|| format!("building Metal descriptors {range:?} of {n}"));
             }
             let mid = range.start + range.len() / 2;
-            eprintln!("metal-tt could not read a temporary input for descriptors {range:?}. Retrying in smaller batches");
+            let reason = message
+                .lines()
+                .find(|line| {
+                    line.contains("cannot read") || line.contains("applegpu-nt command failed")
+                })
+                .unwrap_or("GPU compiler failed");
+            eprintln!(
+                "metal-tt failed for descriptors {range:?}. Retrying in smaller batches. {reason}"
+            );
             pending.push_front(mid..range.end);
             pending.push_front(range.start..mid);
             continue;
@@ -268,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn only_temporary_input_failures_split_and_every_descriptor_is_required() {
+    fn backend_failures_split_and_every_descriptor_is_required() {
         let tmp = TempDirGuard::create_unique("port-metal-retry-test").unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         let lib = dir.join("local.metallib");
@@ -288,9 +303,12 @@ mod tests {
         )
         .unwrap();
         let mut seen = Vec::new();
-        build_parts(&dir, |part, file| {
+        build_parts(&dir, NativePipelines::Family, |part, file| {
             let j = parse_json(&fs::read_to_string(dir.join(file))?).unwrap();
             let entries = groups(&j, "pipeline_descriptors")?[0];
+            if entries.len() == 3 {
+                bail!("air-tt: applegpu-nt command failed\nair-tt: air-tt command failed");
+            }
             if entries.len() > 1 {
                 bail!("cannot read '/tmp/render-123.airp' file");
             }
@@ -301,13 +319,13 @@ mod tests {
         .unwrap();
         assert_eq!(seen, ["1", "2", "3"]);
         let mut calls = 0;
-        assert!(build_parts(&dir, |_, _| {
+        assert!(build_parts(&dir, NativePipelines::Family, |_, _| {
             calls += 1;
             bail!("invalid descriptor")
         })
         .is_err());
         assert_eq!(calls, 1);
-        let err = build_parts(&dir, |_, _| {
+        let err = build_parts(&dir, NativePipelines::Family, |_, _| {
             bail!("cannot read '/tmp/specialize-1.metallib' file")
         })
         .unwrap_err();

@@ -2300,6 +2300,19 @@ pub fn prewarm_for_current_device_with_progress(
     only_if_cold: bool,
     on_progress: impl Fn(PrewarmProgress) + Send + Sync,
 ) -> Result<PrewarmReport, String> {
+    // Normal first launch must populate the same dispatch variants as explicit
+    // --prewarm-shaders, even if gameplay never uses some of them.
+    if dxil_metal::precompiled::active()
+        .and_then(|b| b.utility_path())
+        .is_some()
+    {
+        let count = crate::metal::clear::prewarm_compute_variants()?;
+        // Selective recipe replay can skip every game pipeline and its flush.
+        crate::metal::pipeline::pso_cache()?
+            .flush()
+            .map_err(|e| e.to_string())?;
+        log::info!(target: "d3d", "prepared {count} bundled Metal utility pipelines");
+    }
     prewarm_for_current_device_dirs_with_progress(None, jobs, only_if_cold, on_progress)
 }
 

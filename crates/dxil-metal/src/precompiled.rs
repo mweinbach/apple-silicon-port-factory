@@ -146,6 +146,14 @@ fn archive_digest(file: &Path) -> io::Result<(u128, u64)> {
 }
 
 impl Bundle {
+    /// Older portable bundles generated the runtime's utility library on demand.
+    pub fn utility_path(&self) -> Option<PathBuf> {
+        [false, true]
+            .into_iter()
+            .map(|rtz| self.root.join(utility_library(rtz)))
+            .find(|file| file.is_file())
+    }
+
     /// The signed inventory accepts only consecutive parts, so a missing part
     /// cannot silently shorten the list loaded by the runtime.
     pub fn native_archives(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -190,9 +198,9 @@ impl Bundle {
             .iter()
             .filter(|&&rtz| payload.contains_key(utility_library(rtz)))
             .count();
-        if utility_count != usize::from(!archives.is_empty()) {
+        if utility_count > 1 || (!archives.is_empty() && utility_count == 0) {
             return Err(invalid(
-                "a native pipeline archive requires exactly one matching utility library",
+                "expected at most one utility library, required for native archives",
             ));
         }
         let manifest = PortablePsoManifest::load(self.root.join(RECIPES)).map_err(invalid)?;
@@ -332,7 +340,7 @@ pub fn activate_for_executable(exe: &Path) -> io::Result<()> {
         )));
     }
     #[cfg(feature = "metal")]
-    if root.join(NATIVE_ARCHIVE).is_file()
+    if bundle.utility_path().is_some()
         && !root
             .join(utility_library(
                 crate::pso_cache::rtz_fp_conversion_enabled(),
@@ -344,14 +352,14 @@ pub fn activate_for_executable(exe: &Path) -> io::Result<()> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    // Two builds of the same game can have identical recipes but different AIR
+    // or bundled archives. A warm marker for one cannot establish coverage for
+    // the other. The sealed inventory covers the manifest and all three inputs.
     let writable = home
         .map(|h| h.join("Library/Caches"))
         .unwrap_or_else(std::env::temp_dir)
         .join("port-factory/precompiled")
-        .join(format!(
-            "{:032x}",
-            hash128(&read(&contents.join("Resources/game.toml"))?)
-        ));
+        .join(format!("{:032x}", hash128(&read(&root.join(INDEX))?)));
     std::env::set_var("PORT_SHADER_BACKEND", "cache-only");
     std::env::set_var("PORT_SHADER_FINGERPRINT", &bundle.namespace);
     std::env::set_var("PORT_SHADER_CACHE_FALLBACK", &root);

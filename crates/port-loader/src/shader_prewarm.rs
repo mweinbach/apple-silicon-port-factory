@@ -3,22 +3,29 @@
 use win32_rt as w;
 
 /// Include the runtime's own clear, fill, upscale and presentation kernels when
-/// baking a native archive. Strict verification uses the real dispatch descriptors
+/// baking a portable library or native archive. Verification uses the dispatch descriptors
 /// with compiler fallback disabled, even for the variants first used during play.
 #[cfg(feature = "cli")]
 pub(crate) fn prepare_bundled_utilities(archive_only: bool) -> anyhow::Result<usize> {
     use d3d12_metal::metal::clear;
     use dxil_metal::pso_cache;
 
+    if !archive_only && dxil_metal::precompiled::active().is_none() {
+        let export = pso_cache::export_dir().map(ToOwned::to_owned).or_else(|| {
+            std::env::var_os("PORT_METAL_UTILITY_EXPORT")
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        if let Some(dir) = export {
+            port_factory::steam_library::compile_utility_library(
+                &dir,
+                &clear::source(),
+                pso_cache::rtz_fp_conversion_enabled(),
+            )?;
+        }
+    }
     if pso_cache::utility_library_path().is_none() {
         return Ok(0);
-    }
-    if let Some(export) = pso_cache::export_dir() {
-        port_factory::steam_library::compile_utility_library(
-            export,
-            &clear::source(),
-            pso_cache::rtz_fp_conversion_enabled(),
-        )?;
     }
     let result = if archive_only {
         pso_cache::run_archive_only(clear::prewarm_compute_variants)

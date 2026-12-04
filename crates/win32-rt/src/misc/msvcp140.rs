@@ -3776,8 +3776,23 @@ pub struct StaticOstream {
     pub vtordisp: u64,
     pub ios: BasicIos,
 }
-unsafe impl Sync for StaticOstream {}
 unsafe impl Sync for BasicStreambuf {}
+
+// MSVC inlines writes to basic_ios (including width(0) after insertion).
+// Keep the exported object in writable storage and expose only a raw pointer.
+// As for the stream buffer, the guest owns synchronization of stream mutations.
+pub struct SharedStream<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SharedStream<T> {}
+
+impl<T> SharedStream<T> {
+    pub(super) const fn new(stream: T) -> Self {
+        Self(UnsafeCell::new(stream))
+    }
+
+    pub const fn get(&self) -> *mut T {
+        self.0.get()
+    }
+}
 
 pub struct SyncStreambuf(UnsafeCell<BasicStreambuf>);
 unsafe impl Sync for SyncStreambuf {}
@@ -3799,7 +3814,7 @@ static COUT_BUF: SyncStreambuf = SyncStreambuf(UnsafeCell::new(BasicStreambuf {
     plocale: std::ptr::null_mut(),
 }));
 
-pub static COUT: StaticOstream = StaticOstream {
+pub static COUT: SharedStream<StaticOstream> = SharedStream::new(StaticOstream {
     vbtable: OSTREAM_VBTABLE.as_ptr(),
     vtordisp: 0,
     ios: BasicIos {
@@ -3819,9 +3834,9 @@ pub static COUT: StaticOstream = StaticOstream {
         fillch: b' ',
         _pad1: [0; 7],
     },
-};
+});
 
-pub static CERR: StaticOstream = StaticOstream {
+pub static CERR: SharedStream<StaticOstream> = SharedStream::new(StaticOstream {
     vbtable: OSTREAM_VBTABLE.as_ptr(),
     vtordisp: 0,
     ios: BasicIos {
@@ -3841,7 +3856,7 @@ pub static CERR: StaticOstream = StaticOstream {
         fillch: b' ',
         _pad1: [0; 7],
     },
-};
+});
 
 // ---------------------------------------------------------------------------
 // 7b. Wide Streams (`basic_streambuf<wchar_t>`, `basic_ios<wchar_t>`,
@@ -5157,10 +5172,10 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "?__ExceptionPtrToBool@@YA_NPEBX@Z", ptr: Ptr(exception_ptr_to_bool as *const ()) },
     Export { name: "?always_noconv@codecvt_base@std@@QEBA_NXZ", ptr: Ptr(codecvt_always_noconv as *const ()) },
     Export { name: "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ", ptr: Ptr(yarn_c_str as *const ()) },
-    Export { name: "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(&CERR as *const StaticOstream as *const ()) },
+    Export { name: "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(CERR.get().cast()) },
     Export { name: "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", ptr: Ptr(ios_clear as *const ()) },
     Export { name: "?copyfmt@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEBV12@@Z", ptr: Ptr(ios_copyfmt as *const ()) },
-    Export { name: "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(&COUT as *const StaticOstream as *const ()) },
+    Export { name: "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(COUT.get().cast()) },
     Export { name: "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(streambuf_eback as *const ()) },
     Export { name: "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(streambuf_w_eback as *const ()) },
     Export { name: "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(streambuf_egptr as *const ()) },
@@ -5269,6 +5284,24 @@ pub static EXTRA_EXPORTS: &[Export] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_standard_streams_have_writable_format_state() {
+        for name in ["cout", "cerr"] {
+            let symbol = format!("?{name}@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+            let stream = crate::lookup("msvcp140.dll", &symbol).unwrap();
+            let alias = crate::lookup("msvcp_win.dll", &symbol).unwrap();
+            assert_eq!(alias, stream);
+            unsafe {
+                // Follow the vbtable exactly as in an inline MSVC insertion operator.
+                let ios = stream_ios(stream.cast_mut().cast());
+                let saved = ios_base_width_set(ios, 17);
+                let via_alias = stream_ios(std::hint::black_box(alias).cast_mut().cast());
+                assert_eq!(ios_base_width_get(via_alias), 17);
+                ios_base_width_set(ios, saved);
+            }
+        }
+    }
 
     #[test]
     fn msvcp140_runtime_locale_and_streams_roundtrip() {

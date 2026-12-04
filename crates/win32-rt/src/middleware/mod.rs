@@ -4,6 +4,7 @@
 //! and resolves version tags against `port_manifest`'s shared middleware catalog.
 
 pub mod physx;
+pub mod pspc;
 
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};

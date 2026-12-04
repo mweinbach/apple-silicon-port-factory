@@ -1694,12 +1694,30 @@ pub unsafe fn notify_gamepad_removed(slot: usize) {
 // Gamepad Activation Factory (IGamepadStatics + IGamepadStatics2 + ICustomGameControllerFactory)
 // ---------------------------------------------------------------------------
 
+// Gamepad and RawGameController publish process-wide static events. Give each
+// class one stable activation factory for the lifetime of its event lists,
+// as in WinRT static_lifetime. The runtime owns the first reference. Clients
+// can release their interfaces in any order, including during COM teardown.
+fn release_pinned_factory(refs: &AtomicU32) -> u32 {
+    match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        (count > 1).then(|| count - 1)
+    }) {
+        Ok(previous) => previous - 1,
+        Err(count) => {
+            log::debug!("Windows.Gaming.Input factory Release with no outstanding client references");
+            count
+        }
+    }
+}
+
+// Each vtable slot holds the address of an immutable, registered static table.
+// Only the reference count changes after publication through OnceLock.
 #[repr(C)]
 struct GamepadFactoryObj {
-    vtbl_factory: *const usize,
-    vtbl_statics: *const usize,
-    vtbl_statics2: *const usize,
-    vtbl_custom: *const usize,
+    vtbl_factory: usize,
+    vtbl_statics: usize,
+    vtbl_statics2: usize,
+    vtbl_custom: usize,
     refs: AtomicU32,
 }
 
@@ -1756,13 +1774,7 @@ unsafe extern "win64" fn gpf_add_ref(this: *mut GamepadFactoryObj) -> u32 {
     (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 unsafe extern "win64" fn gpf_release(this: *mut GamepadFactoryObj) -> u32 {
-    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        drop(Box::from_raw(this));
-        0
-    } else {
-        prev - 1
-    }
+    release_pinned_factory(&(*this).refs)
 }
 unsafe extern "win64" fn gpf_get_iids(
     _this: *mut GamepadFactoryObj,
@@ -2027,8 +2039,8 @@ fn gp_custom_vtbl() -> *const usize {
 
 #[repr(C)]
 struct RawFactoryObj {
-    vtbl_factory: *const usize,
-    vtbl_statics: *const usize,
+    vtbl_factory: usize,
+    vtbl_statics: usize,
     refs: AtomicU32,
 }
 
@@ -2071,13 +2083,7 @@ unsafe extern "win64" fn rawf_add_ref(this: *mut RawFactoryObj) -> u32 {
     (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 unsafe extern "win64" fn rawf_release(this: *mut RawFactoryObj) -> u32 {
-    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        drop(Box::from_raw(this));
-        0
-    } else {
-        prev - 1
-    }
+    release_pinned_factory(&(*this).refs)
 }
 unsafe extern "win64" fn rawf_get_iids(
     _this: *mut RawFactoryObj,
@@ -3554,26 +3560,24 @@ pub(crate) unsafe fn try_get_activation_factory(
 ) -> Option<HRESULT> {
     match class_name {
         RC_GAMEPAD => {
-            let obj = Box::into_raw(Box::new(GamepadFactoryObj {
-                vtbl_factory: gp_factory_vtbl(),
-                vtbl_statics: gp_statics_vtbl(),
-                vtbl_statics2: gp_statics2_vtbl(),
-                vtbl_custom: gp_custom_vtbl(),
+            static FACTORY: OnceLock<GamepadFactoryObj> = OnceLock::new();
+            let obj = FACTORY.get_or_init(|| GamepadFactoryObj {
+                vtbl_factory: gp_factory_vtbl() as usize,
+                vtbl_statics: gp_statics_vtbl() as usize,
+                vtbl_statics2: gp_statics2_vtbl() as usize,
+                vtbl_custom: gp_custom_vtbl() as usize,
                 refs: AtomicU32::new(1),
-            }));
-            let hr = gpf_qi(obj, iid, out);
-            gpf_release(obj);
-            Some(hr)
+            });
+            Some(gpf_qi(std::ptr::from_ref(obj).cast_mut(), iid, out))
         }
         RC_RAW_GAME_CONTROLLER => {
-            let obj = Box::into_raw(Box::new(RawFactoryObj {
-                vtbl_factory: raw_factory_vtbl(),
-                vtbl_statics: raw_statics_vtbl(),
+            static FACTORY: OnceLock<RawFactoryObj> = OnceLock::new();
+            let obj = FACTORY.get_or_init(|| RawFactoryObj {
+                vtbl_factory: raw_factory_vtbl() as usize,
+                vtbl_statics: raw_statics_vtbl() as usize,
                 refs: AtomicU32::new(1),
-            }));
-            let hr = rawf_qi(obj, iid, out);
-            rawf_release(obj);
-            Some(hr)
+            });
+            Some(rawf_qi(std::ptr::from_ref(obj).cast_mut(), iid, out))
         }
         RC_RACING_WHEEL => {
             let obj = Box::into_raw(Box::new(WheelFactoryObj {
@@ -3649,6 +3653,33 @@ mod tests {
     use super::*;
     use crate::com::com_call_slot_raw;
     use crate::misc::combase::WindowsDeleteString;
+
+    #[test]
+    fn controller_static_events_keep_one_factory_identity_through_teardown() {
+        unsafe {
+            for (class, iid) in [
+                (RC_GAMEPAD, IID_IGamepadStatics),
+                (RC_RAW_GAME_CONTROLLER, IID_IRawGameControllerStatics),
+            ] {
+                let mut statics = std::ptr::null_mut();
+                let mut other = std::ptr::null_mut();
+                assert_eq!(try_get_activation_factory(class, &iid, &mut statics), Some(S_OK));
+                assert_eq!(try_get_activation_factory(class, &iid, &mut other), Some(S_OK));
+                assert_eq!(statics, other);
+                let mut identity = std::ptr::null_mut();
+                assert_eq!(com_call_qi(statics, &IID_IUnknown, &mut identity), S_OK);
+                assert_eq!(com_call_release(identity), 3);
+                assert_eq!(com_call_release(other), 2);
+                assert_eq!(com_call_release(statics), 1);
+                // Some clients release the statics interface again while
+                // clearing a cached smart pointer on the message thread.
+                assert_eq!(com_call_release(statics), 1);
+                assert_eq!(try_get_activation_factory(class, &iid, &mut other), Some(S_OK));
+                assert_eq!(other, statics);
+                assert_eq!(com_call_release(other), 1);
+            }
+        }
+    }
 
     #[test]
     fn gamepad_live_reading_vibration_and_raw_controller() {

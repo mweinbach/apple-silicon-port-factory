@@ -1121,9 +1121,23 @@ mod cache_only_tests {
         fs::write(&native, &container[..container.len() - 1]).unwrap();
         assert!(bundle.seal().is_err());
         fs::remove_file(&native).unwrap();
-        assert!(bundle.seal().is_err());
-        fs::remove_file(&utility).unwrap();
+        // Portable releases carry the same AIR library without a GPU slice.
         bundle.seal().unwrap();
+        assert_eq!(
+            Bundle::verify(&root).unwrap().utility_path().as_ref(),
+            Some(&utility)
+        );
+        let other_mode = root.join(crate::precompiled::utility_library(true));
+        fs::copy(&utility, &other_mode).unwrap();
+        assert!(bundle.seal().is_err(), "ambiguous utility rounding mode");
+        fs::remove_file(&other_mode).unwrap();
+        fs::remove_file(&utility).unwrap();
+        assert!(
+            Bundle::verify(&root).is_err(),
+            "declared library is missing"
+        );
+        bundle.seal().unwrap();
+        assert!(Bundle::verify(&root).unwrap().utility_path().is_none());
         fs::write(tmp.join("game.toml"), "other").unwrap();
         assert!(Bundle::verify(&root).is_err());
         fs::write(tmp.join("game.toml"), "game").unwrap();

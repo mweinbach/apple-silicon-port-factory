@@ -48,6 +48,7 @@ win64_abi::win64_mods! {
     pub mod msvcrt;
     pub mod user32;
     pub mod advapi32;
+    pub mod middleware;
     pub mod misc;
     pub mod macos;
     pub mod audio;
@@ -61,7 +62,6 @@ win64_abi::win64_mods! {
 
 pub mod config;
 pub mod det_entropy;
-pub mod middleware;
 pub mod present;
 pub mod shadow;
 pub mod stub_registry;
@@ -1774,7 +1774,7 @@ mod tests {
         assert!(audit_guest_callable(fake_unregistered, "unit_test").is_err());
 
         // Static data-exported vtable slots (msvcp140::COUT) are registered by set_native_va_registrar.
-        let cout_slot0 = unsafe { *misc::msvcp140::COUT.ios.vtable }.0 as usize;
+        let cout_slot0 = unsafe { *(*misc::msvcp140::COUT.get()).ios.vtable }.0 as usize;
         assert!(
             audit_guest_callable(cout_slot0, "msvcp140::COUT").is_ok(),
             "COUT vtable slot must be registered by set_native_va_registrar"

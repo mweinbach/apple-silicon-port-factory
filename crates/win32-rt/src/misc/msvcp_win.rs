@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 use super::msvcp140::{
     self, BasicIos, BasicIosW, BasicStreambuf, BasicStreambufW, CndInternal, Collvec, Cvtvec,
-    MtxInternal, StaticOstream, ThrdT, Xtime,
+    MtxInternal, SharedStream, StaticOstream, ThrdT, Xtime,
 };
 use crate::kernel32::file::{
     CopyFileW, CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, DeleteFileW,
@@ -637,7 +637,6 @@ struct StaticIstream {
     vtordisp: u64,
     ios: BasicIos,
 }
-unsafe impl Sync for StaticIstream {}
 
 #[repr(C, align(16))]
 struct StaticIstreamW {
@@ -646,7 +645,6 @@ struct StaticIstreamW {
     vtordisp: u64,
     ios: BasicIosW,
 }
-unsafe impl Sync for StaticIstreamW {}
 
 #[repr(C, align(16))]
 struct StaticOstreamW {
@@ -654,7 +652,6 @@ struct StaticOstreamW {
     vtordisp: u64,
     ios: BasicIosW,
 }
-unsafe impl Sync for StaticOstreamW {}
 
 const fn init_basic_ios(sb: *mut BasicStreambuf, fmtfl: i32, tie: *mut c_void) -> BasicIos {
     BasicIos {
@@ -696,43 +693,43 @@ const fn init_basic_ios_w(sb: *mut BasicStreambufW, fmtfl: i32, tie: *mut c_void
     }
 }
 
-static STD_CIN: StaticIstream = StaticIstream {
+static STD_CIN: SharedStream<StaticIstream> = SharedStream::new(StaticIstream {
     vbtable: MPW_ISTREAM_VBTABLE.as_ptr(),
     chcount: 0,
     vtordisp: 0,
-    ios: init_basic_ios(CIN_BUF.0.get(), 0x201, &msvcp140::COUT as *const StaticOstream as *mut c_void),
-};
+    ios: init_basic_ios(CIN_BUF.0.get(), 0x201, msvcp140::COUT.get().cast()),
+});
 
-static STD_CLOG: StaticOstream = StaticOstream {
+static STD_CLOG: SharedStream<StaticOstream> = SharedStream::new(StaticOstream {
     vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
     vtordisp: 0,
     ios: init_basic_ios(CLOG_BUF.0.get(), 0x201, ptr::null_mut()),
-};
+});
 
-static STD_WCOUT: StaticOstreamW = StaticOstreamW {
+static STD_WCOUT: SharedStream<StaticOstreamW> = SharedStream::new(StaticOstreamW {
     vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
     vtordisp: 0,
     ios: init_basic_ios_w(WCOUT_BUF.0.get(), 0x201, ptr::null_mut()),
-};
+});
 
-static STD_WCIN: StaticIstreamW = StaticIstreamW {
+static STD_WCIN: SharedStream<StaticIstreamW> = SharedStream::new(StaticIstreamW {
     vbtable: MPW_ISTREAM_VBTABLE.as_ptr(),
     chcount: 0,
     vtordisp: 0,
-    ios: init_basic_ios_w(WCIN_BUF.0.get(), 0x201, &STD_WCOUT as *const StaticOstreamW as *mut c_void),
-};
+    ios: init_basic_ios_w(WCIN_BUF.0.get(), 0x201, STD_WCOUT.get().cast()),
+});
 
-static STD_WCERR: StaticOstreamW = StaticOstreamW {
+static STD_WCERR: SharedStream<StaticOstreamW> = SharedStream::new(StaticOstreamW {
     vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
     vtordisp: 0,
-    ios: init_basic_ios_w(WCERR_BUF.0.get(), 0x203, &STD_WCOUT as *const StaticOstreamW as *mut c_void),
-};
+    ios: init_basic_ios_w(WCERR_BUF.0.get(), 0x203, STD_WCOUT.get().cast()),
+});
 
-static STD_WCLOG: StaticOstreamW = StaticOstreamW {
+static STD_WCLOG: SharedStream<StaticOstreamW> = SharedStream::new(StaticOstreamW {
     vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
     vtordisp: 0,
     ios: init_basic_ios_w(WCLOG_BUF.0.get(), 0x201, ptr::null_mut()),
-};
+});
 
 // ---------------------------------------------------------------------------
 // IEEE 754 floating-point constant data exports (`_Denorm` .. `_LSnan`)
@@ -1814,18 +1811,18 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     // 12 direct `msvcp140` pub static data exports + 10 standard streams
     Export { name: "?_Id_cnt@id@locale@std@@0HA", ptr: Ptr(&msvcp140::LOCALE_ID_CNT as *const _ as *const ()) },
     Export { name: "?_Raise_handler@std@@3P6AXAEBVexception@stdext@@@ZEA", ptr: Ptr(&msvcp140::RAISE_HANDLER as *const _ as *const ()) },
-    Export { name: "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(&msvcp140::CERR as *const _ as *const ()) },
-    Export { name: "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(&msvcp140::COUT as *const _ as *const ()) },
-    Export { name: "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(&STD_CIN as *const _ as *const ()) },
-    Export { name: "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(&STD_CLOG as *const _ as *const ()) },
-    Export { name: "?wcin@std@@3V?$basic_istream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(&STD_WCIN as *const _ as *const ()) },
-    Export { name: "?wcin@std@@3V?$basic_istream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(&STD_WCIN as *const _ as *const ()) },
-    Export { name: "?wcout@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(&STD_WCOUT as *const _ as *const ()) },
-    Export { name: "?wcout@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(&STD_WCOUT as *const _ as *const ()) },
-    Export { name: "?wcerr@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(&STD_WCERR as *const _ as *const ()) },
-    Export { name: "?wcerr@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(&STD_WCERR as *const _ as *const ()) },
-    Export { name: "?wclog@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(&STD_WCLOG as *const _ as *const ()) },
-    Export { name: "?wclog@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(&STD_WCLOG as *const _ as *const ()) },
+    Export { name: "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(msvcp140::CERR.get().cast()) },
+    Export { name: "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(msvcp140::COUT.get().cast()) },
+    Export { name: "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(STD_CIN.get().cast()) },
+    Export { name: "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(STD_CLOG.get().cast()) },
+    Export { name: "?wcin@std@@3V?$basic_istream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCIN.get().cast()) },
+    Export { name: "?wcin@std@@3V?$basic_istream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCIN.get().cast()) },
+    Export { name: "?wcout@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCOUT.get().cast()) },
+    Export { name: "?wcout@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCOUT.get().cast()) },
+    Export { name: "?wcerr@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCERR.get().cast()) },
+    Export { name: "?wcerr@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCERR.get().cast()) },
+    Export { name: "?wclog@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCLOG.get().cast()) },
+    Export { name: "?wclog@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCLOG.get().cast()) },
     Export { name: "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_CODECVT_D as *const _ as *const ()) },
     Export { name: "?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_CODECVT_W as *const _ as *const ()) },
     Export { name: "?id@?$collate@D@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_COLLATE_D as *const _ as *const ()) },
@@ -2218,16 +2215,16 @@ mod tests {
             assert!(x_tiny.is_finite() && x_tiny > 0.0);
 
             // Standard streams have valid non-null vbtables pointing to BasicIos / BasicIosW
-            assert!(!STD_CIN.vbtable.is_null());
-            assert_eq!(*STD_CIN.vbtable.add(1), 0x18);
-            assert!(!STD_CLOG.vbtable.is_null());
-            assert_eq!(*STD_CLOG.vbtable.add(1), 0x10);
-            assert!(!STD_WCIN.vbtable.is_null());
-            assert_eq!(*STD_WCIN.vbtable.add(1), 0x18);
-            assert!(!STD_WCOUT.vbtable.is_null());
-            assert_eq!(*STD_WCOUT.vbtable.add(1), 0x10);
-            assert!(!STD_WCERR.vbtable.is_null());
-            assert!(!STD_WCLOG.vbtable.is_null());
+            assert!(!(*STD_CIN.get()).vbtable.is_null());
+            assert_eq!(*(*STD_CIN.get()).vbtable.add(1), 0x18);
+            assert!(!(*STD_CLOG.get()).vbtable.is_null());
+            assert_eq!(*(*STD_CLOG.get()).vbtable.add(1), 0x10);
+            assert!(!(*STD_WCIN.get()).vbtable.is_null());
+            assert_eq!(*(*STD_WCIN.get()).vbtable.add(1), 0x18);
+            assert!(!(*STD_WCOUT.get()).vbtable.is_null());
+            assert_eq!(*(*STD_WCOUT.get()).vbtable.add(1), 0x10);
+            assert!(!(*STD_WCERR.get()).vbtable.is_null());
+            assert!(!(*STD_WCLOG.get()).vbtable.is_null());
 
             // Streambuf slots 10 (seekoff) & 11 (seekpos) honor 24-byte sret ABI: write [-1, 0, 0] and return `out`
             let mut pos = [0x1234i64; 3];
