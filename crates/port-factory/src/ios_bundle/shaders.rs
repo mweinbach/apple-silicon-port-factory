@@ -270,9 +270,10 @@ fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path) -> Result<Bu
     let run = |namespace: Option<&str>| {
         let mut cmd = build.runner(&runner, namespace);
         build.request_input(&mut cmd, &manifest, namespace.is_some());
-        if namespace.is_none() {
-            cmd.env("PORT_SHADER_TARGET", &target);
-        }
+        // Both passes check the same destination libraries. The Mac cannot
+        // open an iPhoneOS or simulator library on its own Metal device.
+        cmd.env("PORT_SHADER_TARGET", &target)
+            .env("PORT_PRECOMPILED_IOS_STAGE_REPLAY", "1");
         let output = cmd
             .env("PORT_SHADER_CACHE", root)
             .env("PORT_SHADER_CACHE_FALLBACK", "0")
