@@ -2,8 +2,9 @@
 //! are in descriptors, root offsets are in bytes, and static order is significant.
 use super::{invalid, unsupported, Result};
 use crate::{
-    DescriptorRangeType as Class, ResourceLocation, ResourceType, RootDescriptorKind,
-    RootParameterLayoutKind as Param, RootSignature,
+    root_signature::flags, DescriptorRangeType as Class, ResourceLocation, ResourceType,
+    RootDescriptorKind, RootParameterKind, RootParameterLayoutKind as Param, RootSignature,
+    RootSignatureVersion,
 };
 use std::collections::BTreeMap;
 
@@ -88,22 +89,53 @@ pub(super) struct Resource {
 /// Table indices count 24-byte entries, including for static samplers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Binding {
-    Root { offset: u32 },
-    Constants { offset: u32, words: u32 },
-    Table { offset: u32, index: u32 },
-    StaticSampler { offset: u32, index: u32 },
+    Root {
+        offset: u32,
+    },
+    Constants {
+        offset: u32,
+        words: u32,
+    },
+    Table {
+        offset: u32,
+        index: u32,
+    },
+    StaticSampler {
+        offset: u32,
+        index: u32,
+    },
+    /// Absolute index in the currently bound resource (0) or sampler (1)
+    /// heap, chosen by class. There is no root parameter for this binding.
+    Heap {
+        index: u32,
+    },
 }
 
-/// Possible access across all executable paths, in declaration order.
+/// Possible access through one selection. Multiple selections may overlap
+/// or alias. Union their effects and validate all applicable contracts.
 /// A texture requires a compatible, resident view at dispatch. A root address
 /// carries no bounds; D3D requires the application to keep accesses in range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceAccess {
     pub class: Class,
+    /// Direct heap accesses have no register identity. Both fields are then
+    /// u32::MAX. Otherwise register and binding.index name the first candidate.
     pub space: u32,
     pub register: u32,
     pub kind: ResourceKind,
     pub binding: Binding,
+    /// Number of possible slots. None extends to the end of the bound heap.
+    /// A constant selection is rebased to its one exact slot.
+    pub count: Option<u32>,
+    /// Dynamic index's DXIL SSA value number for diagnostics. This is local to
+    /// the translated body and cannot be used to narrow the range at runtime.
+    pub index_value: Option<u32>,
+    /// DXIL permits a lane-varying selection. A false bit is no proof of a
+    /// constant slot, even for a single dispatch.
+    pub nonuniform: bool,
+    /// D3D descriptor range or root descriptor flags, with 1.0 defaults
+    /// expanded. Direct heaps and legacy records assume volatility.
+    pub flags: u32,
     pub read: bool,
     pub write: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
@@ -114,6 +146,31 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
+    /// Resolve candidate slots relative to the final table pointer (or heap
+    /// base for direct access). The caller supplies the remaining physical
+    /// extent, validates every possible view and keeps it resident. This does
+    /// not prove that a shader's runtime indices are in bounds.
+    pub fn descriptor_range(&self, slots: u32) -> Result<std::ops::Range<u32>> {
+        let first = match self.binding {
+            Binding::Table { index, .. }
+            | Binding::StaticSampler { index, .. }
+            | Binding::Heap { index } => index,
+            _ => return Err(invalid("root argument has no descriptor slot")),
+        };
+        let end = match self.count {
+            Some(n) => first
+                .checked_add(n)
+                .ok_or_else(|| invalid("descriptor span overflow"))?,
+            None => slots,
+        };
+        if first >= end || end > slots {
+            return Err(unsupported(format!(
+                "descriptor span {first}..{end} exceeds {slots} slots"
+            )));
+        }
+        Ok(first..end)
+    }
+
     /// Check what the runtime slot actually encodes, including the resource
     /// LOD clamp and byte bounds. Call on the final, stable descriptor at
     /// submission, also for static sampler slots. The caller must separately
@@ -123,7 +180,7 @@ impl ResourceAccess {
         use crate::runtime::DescriptorTableEntry;
         if !matches!(
             self.binding,
-            Binding::Table { .. } | Binding::StaticSampler { .. }
+            Binding::Table { .. } | Binding::StaticSampler { .. } | Binding::Heap { .. }
         ) {
             return Err(invalid("root argument has no descriptor slot"));
         }
@@ -223,7 +280,7 @@ impl Plan {
                     "resources require an explicit root signature (linear layout unavailable)",
                 )
             })?;
-            let binding = resolve(r, rs, visibility)?;
+            let (binding, flags) = resolve(r, rs, visibility)?;
             let (offset, size_bytes, resource_type) = match binding {
                 Binding::Constants { offset, words } => {
                     (offset, u64::from(words) * 4, ResourceType::Constant)
@@ -241,6 +298,7 @@ impl Plan {
                 Binding::Table { offset, .. } | Binding::StaticSampler { offset, .. } => {
                     (offset, 8, ResourceType::Table)
                 }
+                Binding::Heap { .. } => return Err(invalid("direct heap in root layout")),
             };
             let table = resource_type == ResourceType::Table;
             plan.locations
@@ -259,6 +317,10 @@ impl Plan {
                 register: r.register,
                 kind: r.kind,
                 binding,
+                count: Some(1),
+                index_value: None,
+                nonuniform: false,
+                flags,
                 read: false,
                 write: false,
                 sampled: false,
@@ -269,7 +331,7 @@ impl Plan {
     }
 }
 
-fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding> {
+fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<(Binding, u32)> {
     if rs.desc().flags & crate::root_signature::flags::LOCAL_ROOT_SIGNATURE != 0 {
         return Err(invalid("local signature as global root"));
     }
@@ -288,7 +350,8 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
     }
     let visible = |v| v == 0 || v == visibility;
     let mut found = Vec::new();
-    for p in &rs.layout().parameters {
+    let v10 = rs.desc().version == RootSignatureVersion::V1_0;
+    for (p, desc) in rs.layout().parameters.iter().zip(&rs.desc().parameters) {
         if !visible(p.visibility) {
             continue;
         }
@@ -302,10 +365,13 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
                 && *shader_register == r.register
                 && *register_space == r.space =>
             {
-                found.push(Binding::Constants {
-                    offset,
-                    words: *num_32bit_values,
-                });
+                found.push((
+                    Binding::Constants {
+                        offset,
+                        words: *num_32bit_values,
+                    },
+                    0,
+                ));
             }
             Param::Descriptor {
                 kind,
@@ -324,11 +390,22 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
                     if matches!(r.kind, ResourceKind::TypedBuffer { .. }) {
                         return Err(invalid("typed buffer requires a descriptor table"));
                     }
-                    found.push(Binding::Root { offset });
+                    let RootParameterKind::Descriptor(_, d) = &desc.kind else {
+                        return Err(invalid("root descriptor layout mismatch"));
+                    };
+                    let flags = if v10 {
+                        flags::ROOT_DESCRIPTOR_V1_0_DEFAULT
+                    } else {
+                        d.flags
+                    };
+                    found.push((Binding::Root { offset }, flags));
                 }
             }
             Param::DescriptorTable { ranges, .. } => {
-                for range in ranges {
+                let RootParameterKind::DescriptorTable(declared) = &desc.kind else {
+                    return Err(invalid("descriptor table layout mismatch"));
+                };
+                for (range, d) in ranges.iter().zip(declared) {
                     if range.range_type != r.class || range.register_space != r.space {
                         continue;
                     }
@@ -342,7 +419,14 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
                         .descriptor_offset
                         .checked_add(delta)
                         .ok_or_else(|| invalid("descriptor index overflow"))?;
-                    found.push(Binding::Table { offset, index });
+                    let flags = if !v10 {
+                        d.flags
+                    } else if r.class == Class::Sampler {
+                        flags::RANGE_V1_0_DEFAULT_SAMPLER
+                    } else {
+                        flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+                    };
+                    found.push((Binding::Table { offset, index }, flags));
                 }
             }
             _ => {}
@@ -361,10 +445,13 @@ fn resolve(r: &Resource, rs: &RootSignature, visibility: u32) -> Result<Binding>
                     .layout()
                     .static_samplers
                     .ok_or_else(|| invalid("missing static sampler table"))?;
-                found.push(Binding::StaticSampler {
-                    offset: table.offset,
-                    index: i as u32,
-                });
+                found.push((
+                    Binding::StaticSampler {
+                        offset: table.offset,
+                        index: i as u32,
+                    },
+                    0,
+                ));
             }
         }
     }
