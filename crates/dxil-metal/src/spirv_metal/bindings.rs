@@ -1,0 +1,495 @@
+//! Direct Metal slots for one fully specialized entry. The same decisions feed
+//! both the MSL writer and the encoder-facing reflection.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use naga::valid::GlobalUse as ResourceAccess;
+use naga::{back::msl, valid::FunctionInfo, AddressSpace, ImageClass, StorageAccess, TypeInner};
+
+use super::unsupported;
+use crate::{Error, ResourceLocation, ResourceType, ShaderStage, StageInfo, VertexAttribute};
+
+/// These namespaces are independent, even for the same index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MetalSlot {
+    Buffer(u8),
+    Texture(u8),
+    Sampler(u8),
+}
+
+impl MetalSlot {
+    pub fn index(self) -> u8 {
+        match self {
+            Self::Buffer(i) | Self::Texture(i) | Self::Sampler(i) => i,
+        }
+    }
+
+    pub fn namespace(self) -> &'static str {
+        match self {
+            Self::Buffer(_) => "buffer",
+            Self::Texture(_) => "texture",
+            Self::Sampler(_) => "sampler",
+        }
+    }
+
+    fn at(self, index: u8) -> Self {
+        match self {
+            Self::Buffer(_) => Self::Buffer(index),
+            Self::Texture(_) => Self::Texture(index),
+            Self::Sampler(_) => Self::Sampler(index),
+        }
+    }
+
+    fn limit(self, limits: MetalLimits) -> u8 {
+        match self {
+            Self::Buffer(_) => limits.buffers,
+            Self::Texture(_) => limits.textures,
+            Self::Sampler(_) => limits.samplers,
+        }
+    }
+
+    fn target(self, mutable: bool) -> msl::BindTarget {
+        let mut target = msl::BindTarget {
+            mutable,
+            ..Default::default()
+        };
+        match self {
+            Self::Buffer(i) => target.buffer = Some(i),
+            Self::Texture(i) => target.texture = Some(i),
+            Self::Sampler(i) => target.sampler = Some(msl::BindSamplerTarget::Resource(i)),
+        }
+        target
+    }
+}
+
+/// Upper bounds on direct slot counts and the workgroup product. Lower these
+/// for the destination device. The actual pipeline can impose a smaller group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetalLimits {
+    pub buffers: u8,
+    pub textures: u8,
+    pub samplers: u8,
+    pub threads_per_group: u32,
+}
+
+impl Default for MetalLimits {
+    fn default() -> Self {
+        Self {
+            buffers: 31,
+            textures: 128,
+            samplers: 16,
+            threads_per_group: 1024,
+        }
+    }
+}
+
+impl MetalLimits {
+    pub(super) fn check(self, stage: ShaderStage, size: [u32; 3]) -> Result<(), Error> {
+        let max = Self::default();
+        if self.buffers > max.buffers
+            || self.textures > max.textures
+            || self.samplers > max.samplers
+            || self.threads_per_group > max.threads_per_group
+        {
+            return Err(Error::InvalidInput(format!(
+                "Metal limits {self:?} exceed {max:?}"
+            )));
+        }
+        if stage == ShaderStage::Compute {
+            let count = size.into_iter().try_fold(1u32, u32::checked_mul);
+            if !matches!(count, Some(n) if n > 0 && n <= self.threads_per_group) {
+                return Err(unsupported(format!(
+                    "workgroup {size:?} exceeds or violates thread limit {}",
+                    self.threads_per_group
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingOptions {
+    /// Optional overrides keyed by (descriptor set or WGSL group, binding).
+    /// Entries must refer to active resources and match the resource namespace.
+    pub slots: BTreeMap<(u32, u32), MetalSlot>,
+    pub push_constant_buffer: u8,
+    pub sizes_buffer: u8,
+}
+
+impl Default for BindingOptions {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            push_constant_buffer: 30,
+            sizes_buffer: 29,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PushConstants {
+    pub buffer: u8,
+    pub size: u32,
+    pub alignment: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeArray {
+    /// Write this binding's entire visible byte length as a u32 at this
+    /// word index in the sizes buffer. Supply at least one complete element.
+    pub size_index: u32,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetalBinding {
+    /// Logical set, binding, minimum byte size and name. Direct bindings have
+    /// no argument-buffer offset, represented by u32::MAX.
+    pub source: ResourceLocation,
+    pub slot: MetalSlot,
+    /// Transitive uses of this global by the selected entry.
+    pub access: ResourceAccess,
+    /// Alignment of the shader type in bytes. Also respect the device's offset alignment.
+    pub alignment: u32,
+    pub runtime_array: Option<RuntimeArray>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BindingPlan {
+    pub resources: Vec<MetalBinding>,
+    pub push_constants: Option<PushConstants>,
+    pub sizes_buffer: Option<u8>,
+}
+
+impl BindingPlan {
+    pub(super) fn for_entry(
+        module: &naga::Module,
+        info: &FunctionInfo,
+        options: &BindingOptions,
+        limits: MetalLimits,
+    ) -> Result<Self, Error> {
+        let mut layouts = naga::proc::Layouter::default();
+        layouts
+            .update(module.to_ctx())
+            .map_err(|e| Error::InvalidInput(format!("buffer layout: {e}")))?;
+        let mut plan = Self::default();
+        let mut used = BTreeSet::new();
+        let mut remaining = options.slots.clone();
+        let reserve = |used: &mut BTreeSet<MetalSlot>, slot: MetalSlot| -> Result<(), Error> {
+            if slot.index() >= slot.limit(limits) {
+                return Err(Error::InvalidInput(format!(
+                    "Metal slot {slot:?} exceeds limits {limits:?}"
+                )));
+            }
+            if !used.insert(slot) {
+                return Err(Error::InvalidInput(format!(
+                    "Metal slot collision at {slot:?}"
+                )));
+            }
+            Ok(())
+        };
+        // Reserve explicit slots before filling any holes. Naga lays out the
+        // size words in global declaration order, independent of Metal slots.
+        let mut next_size = 0;
+        for (handle, var) in module.global_variables.iter() {
+            let access = info[handle];
+            let inner = &module.types[var.ty].inner;
+            if access.is_empty() {
+                // The selected entry is compacted before layout. Do not silently
+                // pack a different table if that invariant changes.
+                if inner.needs_host_buffer_byte_size(&module.types) {
+                    return Err(unsupported(
+                        "inactive runtime array survived entry selection",
+                    ));
+                }
+                continue;
+            }
+            let layout = layouts[var.ty];
+            if var.space == AddressSpace::Immediate {
+                let buffer = options.push_constant_buffer;
+                reserve(&mut used, MetalSlot::Buffer(buffer))?;
+                plan.push_constants = Some(PushConstants {
+                    buffer,
+                    size: layout.size,
+                    alignment: layout.alignment * 1,
+                });
+                continue;
+            }
+            if !matches!(
+                var.space,
+                AddressSpace::Uniform | AddressSpace::Storage { .. } | AddressSpace::Handle
+            ) {
+                continue;
+            }
+            let rb = var.binding.ok_or_else(|| {
+                Error::InvalidInput(format!("missing binding for {:?}", var.name))
+            })?;
+            let (class, kind) = classify(var.space, inner).map_err(|reason| {
+                unsupported(format!("set {} binding {}: {reason}", rb.group, rb.binding))
+            })?;
+            let slot = match remaining.remove(&(rb.group, rb.binding)) {
+                Some(slot) => {
+                    if slot.namespace() != kind.namespace() {
+                        return Err(Error::InvalidInput(format!(
+                            "set {} binding {} needs a Metal {}, got {slot:?}",
+                            rb.group,
+                            rb.binding,
+                            kind.namespace()
+                        )));
+                    }
+                    reserve(&mut used, slot)?;
+                    slot
+                }
+                None => kind,
+            };
+            let runtime_array = if inner.needs_host_buffer_byte_size(&module.types) {
+                let (offset, ty) = match inner {
+                    TypeInner::Struct { members, .. } => {
+                        let m = members
+                            .last()
+                            .ok_or_else(|| unsupported("empty runtime array block"))?;
+                        (m.offset, &module.types[m.ty].inner)
+                    }
+                    ty => (0, ty),
+                };
+                let TypeInner::Array {
+                    stride,
+                    size: naga::ArraySize::Dynamic,
+                    ..
+                } = ty
+                else {
+                    return Err(unsupported("unsupported runtime array layout"));
+                };
+                let array = RuntimeArray {
+                    size_index: next_size,
+                    offset,
+                    stride: *stride,
+                };
+                next_size += 1;
+                Some(array)
+            } else {
+                None
+            };
+            let buffer = matches!(slot, MetalSlot::Buffer(_));
+            plan.resources.push(MetalBinding {
+                source: ResourceLocation {
+                    resource_type: class,
+                    space: rb.group,
+                    slot: rb.binding,
+                    top_level_offset: u32::MAX,
+                    size_bytes: if buffer { layout.size.into() } else { 0 },
+                    name: var
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("set{}_binding{}", rb.group, rb.binding)),
+                },
+                slot,
+                access,
+                alignment: if buffer { layout.alignment * 1 } else { 1 },
+                runtime_array,
+            });
+        }
+        if let Some(((group, binding), _)) = remaining.first_key_value() {
+            return Err(Error::InvalidInput(format!(
+                "no active resource at set {group} binding {binding}"
+            )));
+        }
+        if next_size != 0 {
+            reserve(&mut used, MetalSlot::Buffer(options.sizes_buffer))?;
+            plan.sizes_buffer = Some(options.sizes_buffer);
+        }
+        for resource in &mut plan.resources {
+            let src = &resource.source;
+            if options.slots.contains_key(&(src.space, src.slot)) {
+                continue;
+            }
+            let kind = resource.slot;
+            let slot = (0..kind.limit(limits))
+                .map(|i| kind.at(i))
+                .find(|s| !used.contains(s))
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "no free Metal {} slot for set {} binding {}",
+                        kind.namespace(),
+                        src.space,
+                        src.slot
+                    ))
+                })?;
+            used.insert(slot);
+            resource.slot = slot;
+        }
+        Ok(plan)
+    }
+
+    pub(super) fn naga_resources(&self) -> msl::EntryPointResources {
+        let resources = self
+            .resources
+            .iter()
+            .map(|r| {
+                let source = naga::ResourceBinding {
+                    group: r.source.space,
+                    binding: r.source.slot,
+                };
+                (
+                    source,
+                    r.slot.target(r.source.resource_type == ResourceType::Uav),
+                )
+            })
+            .collect();
+        msl::EntryPointResources {
+            resources,
+            immediates_buffer: self.push_constants.map(|p| p.buffer),
+            sizes_buffer: self.sizes_buffer,
+        }
+    }
+}
+
+pub(super) fn classify(
+    space: AddressSpace,
+    inner: &TypeInner,
+) -> Result<(ResourceType, MetalSlot), &'static str> {
+    use ResourceType::*;
+    if matches!(inner, TypeInner::BindingArray { .. }) {
+        return Err("descriptor arrays require an argument-buffer layout");
+    }
+    let storage = |a: StorageAccess| {
+        if a.intersects(StorageAccess::STORE | StorageAccess::ATOMIC) {
+            Uav
+        } else {
+            Srv
+        }
+    };
+    match (space, inner) {
+        (AddressSpace::Uniform, _) => Ok((Cbv, MetalSlot::Buffer(0))),
+        (AddressSpace::Storage { access }, _) => Ok((storage(access), MetalSlot::Buffer(0))),
+        (AddressSpace::Handle, TypeInner::Sampler { .. }) => Ok((Sampler, MetalSlot::Sampler(0))),
+        (
+            AddressSpace::Handle,
+            TypeInner::Image {
+                class: ImageClass::External,
+                ..
+            },
+        ) => Err("external textures require a multi-plane binding layout"),
+        (
+            AddressSpace::Handle,
+            TypeInner::Image {
+                class: ImageClass::Storage { access, .. },
+                ..
+            },
+        ) => Ok((storage(*access), MetalSlot::Texture(0))),
+        (AddressSpace::Handle, TypeInner::Image { .. }) => Ok((Srv, MetalSlot::Texture(0))),
+        _ => Err("unsupported direct Metal resource type"),
+    }
+}
+
+fn locations<'a>(
+    module: &'a naga::Module,
+    ty: naga::Handle<naga::Type>,
+    binding: Option<&'a naga::Binding>,
+    name: Option<&'a str>,
+    mut visit: impl FnMut(u32, &naga::TypeInner, Option<&str>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut one =
+        |ty: naga::Handle<naga::Type>, binding: Option<&naga::Binding>, name: Option<&str>| {
+            if let Some(naga::Binding::Location { location, .. }) = binding {
+                visit(*location, &module.types[ty].inner, name)?;
+            }
+            Ok(())
+        };
+    match &module.types[ty].inner {
+        TypeInner::Struct { members, .. } => {
+            for m in members {
+                one(m.ty, m.binding.as_ref(), m.name.as_deref())?;
+            }
+        }
+        _ => one(ty, binding, name)?,
+    }
+    Ok(())
+}
+
+pub(super) fn stage_info(module: &naga::Module, info: &FunctionInfo) -> Result<StageInfo, Error> {
+    let ep = &module.entry_points[0];
+    Ok(match ep.stage {
+        naga::ShaderStage::Compute => {
+            for a in &ep.function.arguments {
+                locations(
+                    module,
+                    a.ty,
+                    a.binding.as_ref(),
+                    a.name.as_deref(),
+                    |location, _, _| {
+                        Err(Error::InvalidInput(format!("compute interface validation failed for '{}': location {location} is a graphics input", ep.name)))
+                    },
+                )?;
+            }
+            StageInfo::Compute {
+                threadgroup_size: ep.workgroup_size,
+            }
+        }
+        naga::ShaderStage::Vertex => {
+            let mut inputs = Vec::new();
+            for a in &ep.function.arguments {
+                locations(
+                    module,
+                    a.ty,
+                    a.binding.as_ref(),
+                    a.name.as_deref(),
+                    |location, _, name| {
+                        if location >= 31 {
+                            return Err(unsupported(format!(
+                                "vertex attribute location {location} exceeds Metal slots"
+                            )));
+                        }
+                        inputs.push(VertexAttribute {
+                            name: name
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("ATTR{location}")),
+                            attribute_index: location as u8,
+                        });
+                        Ok(())
+                    },
+                )?;
+            }
+            StageInfo::Vertex {
+                instance_id_index: -1,
+                vertex_id_index: -1,
+                vertex_output_size_in_bytes: 0,
+                needs_draw_params: false,
+                inputs,
+            }
+        }
+        naga::ShaderStage::Fragment => {
+            let mut colors = 0u8;
+            let mut integers = 0u8;
+            if let Some(result) = &ep.function.result {
+                locations(
+                    module,
+                    result.ty,
+                    result.binding.as_ref(),
+                    None,
+                    |location, ty, _| {
+                        if location >= 8 {
+                            return Err(unsupported(format!("fragment output location {location} exceeds Metal color attachments")));
+                        }
+                        colors |= 1 << location;
+                        if matches!(
+                            ty.scalar_kind(),
+                            Some(naga::ScalarKind::Uint | naga::ScalarKind::Sint)
+                        ) {
+                            integers |= 1 << location;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            StageInfo::Fragment {
+                num_render_targets: colors.count_ones() as i32,
+                rt_index_int: integers,
+                discards: info.may_kill,
+            }
+        }
+        other => return Err(unsupported(format!("shader stage {other:?}"))),
+    })
+}

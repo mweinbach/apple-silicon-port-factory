@@ -1,0 +1,490 @@
+//! Import, select, specialize, optimize, bind and emit a single Metal entry.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use naga::{
+    back::{msl, pipeline_constants::process_overrides},
+    compact::{compact, KeepUnused},
+    proc::BoundsCheckPolicies,
+    valid::{ModuleInfo, ValidationFlags, Validator},
+};
+pub use naga::{proc::BoundsCheckPolicy, valid::Capabilities as ShaderCapabilities};
+
+use super::{
+    bindings::{stage_info, BindingOptions, BindingPlan, MetalLimits},
+    map_naga_stage, metadata,
+    optimize::{optimize, OptimizationReport},
+    spv, toolchain, unsupported, MetalToolchain, MslCompileOptions, MslTranslation,
+};
+use crate::{
+    cache, hash::KeyHasher, CompiledShader, Error, ShaderCache, ShaderReflection, ShaderStage,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub enum ShaderSource<'a> {
+    Spirv(&'a [u8]),
+    Wgsl(&'a str),
+    /// Naga's offline Vulkan-style GLSL subset. The stage is required.
+    Glsl {
+        source: &'a str,
+        stage: ShaderStage,
+    },
+}
+
+impl<'a> ShaderSource<'a> {
+    pub(super) fn kind(self) -> &'static str {
+        match self {
+            Self::Spirv(_) => "SPIR-V",
+            Self::Wgsl(_) => "WGSL",
+            Self::Glsl { .. } => "GLSL",
+        }
+    }
+
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Spirv(bytes) => bytes,
+            Self::Wgsl(s) | Self::Glsl { source: s, .. } => s.as_bytes(),
+        }
+    }
+
+    fn import(self, options: &ShaderOptions) -> Result<(naga::Module, Vec<u32>), Error> {
+        if options.flip_spirv_y && !matches!(self, Self::Spirv(_)) {
+            return Err(Error::InvalidInput("flip_spirv_y requires SPIR-V".into()));
+        }
+        let module = match self {
+            Self::Spirv(bytes) => {
+                return spv::import(bytes, options.flip_spirv_y, &options.constants)
+            }
+            Self::Wgsl(s) => naga::front::wgsl::parse_str(s)
+                .map_err(|e| Error::InvalidInput(format!("WGSL parse: {}", e.emit_to_string(s))))?,
+            Self::Glsl { source, stage } => naga::front::glsl::Frontend::default()
+                .parse(&naga_stage(stage)?.into(), source)
+                .map_err(|e| {
+                    Error::InvalidInput(format!(
+                        "GLSL {stage:?} parse: {}",
+                        e.emit_to_string(source)
+                    ))
+                })?,
+        };
+        Ok((module, Vec::new()))
+    }
+
+    fn validate(
+        self,
+        module: &naga::Module,
+        caps: ShaderCapabilities,
+        resolved: bool,
+    ) -> Result<ModuleInfo, Error> {
+        let mut validator = Validator::new(ValidationFlags::all(), caps);
+        let result = if resolved {
+            validator.validate_resolved_overrides(module)
+        } else {
+            validator.validate(module)
+        };
+        result.map_err(|e| {
+            let detail = match self {
+                Self::Spirv(_) => format!("{e:?}"),
+                Self::Wgsl(s) | Self::Glsl { source: s, .. } => e.emit_to_string(s),
+            };
+            Error::InvalidInput(format!("{} IR validation failed: {detail}", self.kind()))
+        })
+    }
+}
+
+fn naga_stage(stage: ShaderStage) -> Result<naga::ShaderStage, Error> {
+    match stage {
+        ShaderStage::Vertex => Ok(naga::ShaderStage::Vertex),
+        ShaderStage::Fragment => Ok(naga::ShaderStage::Fragment),
+        ShaderStage::Compute => Ok(naga::ShaderStage::Compute),
+        _ => Err(unsupported(format!(
+            "shader stage {stage:?}, expected vertex, fragment or compute"
+        ))),
+    }
+}
+
+/// Options for one entry. The explicit API requires an unambiguous selection.
+/// The capability mask is an allow-list for the selected IR, independent of
+/// the compiler SDK. Restrict it and the limits for the destination device.
+#[derive(Clone, Debug)]
+pub struct ShaderOptions {
+    pub entry_point: Option<String>,
+    pub stage: Option<ShaderStage>,
+    /// Decimal SpecId / WGSL @id, or the name of a WGSL override with no @id.
+    /// Booleans are 0 or 1. Integer values must be integral and in range.
+    pub constants: BTreeMap<String, f64>,
+    pub bindings: BindingOptions,
+    pub capabilities: ShaderCapabilities,
+    pub limits: MetalLimits,
+    pub bounds: BoundsCheckPolicy,
+    /// Disable optional passes for differential checks. Both paths specialize.
+    pub optimize: bool,
+    /// Flip SPIR-V vertex position Y on import. Defaults to preserving clip coordinates.
+    pub flip_spirv_y: bool,
+    /// Enable the MSL point-size output for point-list draws.
+    pub point_size: bool,
+}
+
+impl Default for ShaderOptions {
+    fn default() -> Self {
+        Self {
+            entry_point: None,
+            stage: None,
+            constants: BTreeMap::new(),
+            bindings: BindingOptions::default(),
+            capabilities: msl::supported_capabilities(),
+            limits: MetalLimits::default(),
+            bounds: BoundsCheckPolicy::ReadZeroSkipWrite,
+            optimize: true,
+            flip_spirv_y: false,
+            point_size: false,
+        }
+    }
+}
+
+/// Enumerate validated source names and stages without resolving overrides or running Apple tools.
+pub fn entry_points(source: ShaderSource<'_>) -> Result<Vec<(String, ShaderStage)>, Error> {
+    let (module, _) = source.import(&ShaderOptions::default())?;
+    source.validate(&module, ShaderCapabilities::all(), false)?;
+    Ok(module
+        .entry_points
+        .iter()
+        .map(|ep| (ep.name.clone(), map_naga_stage(ep.stage)))
+        .collect())
+}
+
+fn select(
+    module: &naga::Module,
+    options: &ShaderOptions,
+    legacy_first: bool,
+) -> Result<usize, Error> {
+    if let Some(stage) = options.stage {
+        naga_stage(stage)?;
+    }
+    let mut matches = module.entry_points.iter().enumerate().filter(|(_, ep)| {
+        options
+            .entry_point
+            .as_ref()
+            .is_none_or(|name| name == &ep.name)
+            && options
+                .stage
+                .is_none_or(|stage| stage == map_naga_stage(ep.stage))
+    });
+    let first = matches.next();
+    if let Some((i, _)) = first {
+        if (legacy_first && options.entry_point.is_none()) || matches.next().is_none() {
+            return Ok(i);
+        }
+    }
+    let available = module
+        .entry_points
+        .iter()
+        .map(|ep| format!("{} ({:?})", ep.name, ep.stage))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let problem = if first.is_some() {
+        "ambiguous"
+    } else {
+        "not found"
+    };
+    Err(Error::InvalidInput(format!(
+        "entry point {:?} stage {:?} {problem}. Select a name and stage from [{available}]",
+        options.entry_point, options.stage
+    )))
+}
+
+// Naga accepts non-canonical numeric keys but looks them up by canonical ID
+// later. Check exact spelling, destination type and conversion before evaluation.
+fn check_constants(module: &naga::Module, values: &BTreeMap<String, f64>) -> Result<(), Error> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (_, item) in module.overrides.iter() {
+        let key = item
+            .id
+            .map(|n| n.to_string())
+            .or_else(|| item.name.clone())
+            .ok_or_else(|| unsupported("unnamed specialization constant without an ID"))?;
+        let naga::TypeInner::Scalar(scalar) = module.types[item.ty].inner else {
+            return Err(unsupported(format!(
+                "non-scalar specialization constant {key}"
+            )));
+        };
+        let value = values.get(&key).copied();
+        use naga::Scalar as S;
+        let ok = match scalar {
+            S::BOOL => value.is_none_or(|v| v == 0.0 || v == 1.0),
+            S::I16 | S::U16 | S::I32 | S::U32 => value.is_none_or(|v| {
+                let (min, max) = match scalar {
+                    S::I16 => (i16::MIN as f64, i16::MAX as f64),
+                    S::U16 => (0., u16::MAX as f64),
+                    S::I32 => (i32::MIN as f64, i32::MAX as f64),
+                    _ => (0., u32::MAX as f64),
+                };
+                v.fract() == 0. && v >= min && v <= max
+            }),
+            S::F16 | S::F32 => value.is_none_or(f64::is_finite),
+            _ => {
+                return Err(unsupported(format!(
+                    "specialization constant {key} has type {scalar:?}"
+                )))
+            }
+        };
+        if !ok {
+            return Err(Error::InvalidInput(format!(
+                "invalid specialization value {value:?} for {key} ({scalar:?})"
+            )));
+        }
+        seen.insert(key);
+    }
+    if let Some(k) = values.keys().find(|k| !seen.contains(*k)) {
+        return Err(Error::InvalidInput(format!(
+            "unknown specialization constant '{k}', available {seen:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The emitted entry, its exact binding plan and the compiler-independent
+/// request key. Accessors keep the key and the source in sync.
+#[derive(Clone, Debug)]
+pub struct ShaderTranslation {
+    pub(super) output: MslTranslation,
+    bindings: BindingPlan,
+    report: OptimizationReport,
+    spirv_capabilities: Vec<u32>,
+    msl: MslCompileOptions,
+    request_key: u128,
+}
+
+impl ShaderTranslation {
+    pub fn translation(&self) -> &MslTranslation {
+        &self.output
+    }
+    pub fn bindings(&self) -> &BindingPlan {
+        &self.bindings
+    }
+    pub fn optimization(&self) -> OptimizationReport {
+        self.report
+    }
+    /// Numeric OpCapability declarations in the original module, before specialization.
+    pub fn spirv_capabilities(&self) -> &[u32] {
+        &self.spirv_capabilities
+    }
+    /// Excludes the Apple producer. Use [Self::key] for library cache lookup.
+    pub fn request_key(&self) -> u128 {
+        self.request_key
+    }
+
+    pub fn key(&self, tools: &MetalToolchain) -> Result<u128, Error> {
+        if self.msl != tools.msl_options() {
+            return Err(Error::InvalidInput(format!(
+                "translation options {:?} do not match compiler {:?}",
+                self.msl,
+                tools.msl_options()
+            )));
+        }
+        Ok(KeyHasher::new("dxil-metal/naga-library/v3")
+            .u128(self.request_key)
+            .u128(tools.key(&self.output.msl_source))
+            .finish())
+    }
+
+    pub fn compile(&self, tools: &MetalToolchain) -> Result<CompiledShader, Error> {
+        let key = self.key(tools)?;
+        let mut reflection = self.output.reflection.clone();
+        metadata::add_producer(&mut reflection.json, tools.identity(), self.request_key);
+        Ok(CompiledShader {
+            producer: crate::ShaderProducer::Naga,
+            metallib: tools.compile(&self.output.msl_source)?,
+            function_name: self.output.metal_function_name.clone(),
+            stage: self.output.stage,
+            reflection,
+            key,
+        })
+    }
+
+    pub fn compile_cached(
+        &self,
+        cache: &ShaderCache,
+        tools: &MetalToolchain,
+    ) -> Result<Arc<CompiledShader>, Error> {
+        let key = self.key(tools)?;
+        if toolchain::cache_only() {
+            return load_cached(cache, key);
+        }
+        cache.get_or_compile(key, || self.compile(tools))
+    }
+}
+
+/// Read a previously recorded artifact key in the caller's cache namespace.
+/// No source import, tool discovery or compilation occurs, including on a miss.
+pub fn load_cached(cache: &ShaderCache, key: u128) -> Result<Arc<CompiledShader>, Error> {
+    cache::run_cache_only(|| {
+        cache.get_or_compile(key, || Err(Error::Load("offline cache miss".into())))
+    })
+}
+
+/// Compile a selected entry and return both the library and the binding plan.
+pub fn compile(
+    source: ShaderSource<'_>,
+    options: &ShaderOptions,
+    tools: &MetalToolchain,
+) -> Result<(CompiledShader, ShaderTranslation), Error> {
+    let shader = translate(source, options, tools.msl_options())?;
+    Ok((shader.compile(tools)?, shader))
+}
+
+/// Pure Rust translation. Use [MetalToolchain::msl_options] when compiling the result.
+pub fn translate(
+    source: ShaderSource<'_>,
+    options: &ShaderOptions,
+    msl: MslCompileOptions,
+) -> Result<ShaderTranslation, Error> {
+    translate_inner(source, options, msl, false)
+}
+
+pub(super) fn legacy(
+    source: ShaderSource<'_>,
+    entry: Option<&str>,
+    msl: MslCompileOptions,
+) -> Result<ShaderTranslation, Error> {
+    let options = ShaderOptions {
+        entry_point: entry.map(str::to_owned),
+        bounds: BoundsCheckPolicy::Unchecked,
+        ..Default::default()
+    };
+    translate_inner(source, &options, msl, true)
+}
+
+fn translate_inner(
+    source: ShaderSource<'_>,
+    options: &ShaderOptions,
+    msl: MslCompileOptions,
+    legacy_first: bool,
+) -> Result<ShaderTranslation, Error> {
+    let (mut module, spirv_capabilities) = source.import(options)?;
+    // Validate the whole source before compaction. Apply target capabilities to
+    // the selected entry so unrelated stages need not fit the destination.
+    source.validate(&module, ShaderCapabilities::all(), false)?;
+    let index = select(&module, options, legacy_first)?;
+    let stage = map_naga_stage(module.entry_points[index].stage);
+    naga_stage(stage)?;
+    if options.point_size && stage != ShaderStage::Vertex {
+        return Err(Error::InvalidInput(
+            "point_size requires a vertex entry".into(),
+        ));
+    }
+    check_constants(&module, &options.constants)?;
+    let selected = module.entry_points.remove(index);
+    module.entry_points = vec![selected];
+    compact(&mut module, KeepUnused::No);
+
+    let caps = options.capabilities & msl::supported_capabilities();
+    let mut info = source.validate(&module, caps, false)?;
+    if !module.overrides.is_empty() {
+        // Other entries may declare required overrides. Only pass values for
+        // retained constants. Unknown names were rejected against the original.
+        let constants = module
+            .overrides
+            .iter()
+            .filter_map(|(_, o)| {
+                let k = o.id.map(|id| id.to_string()).or_else(|| o.name.clone())?;
+                options.constants.get(&k).map(|v| (k, *v))
+            })
+            .collect();
+        module = process_overrides(&module, &info, None, &constants)
+            .map_err(|e| {
+                Error::InvalidInput(format!("{} specialization failed: {e}", source.kind()))
+            })?
+            .0
+            .into_owned();
+    }
+    info = source.validate(&module, caps, true)?;
+    let mut report = OptimizationReport::default();
+    if options.optimize {
+        (info, report) = optimize(&mut module, caps)?;
+    }
+
+    let ep = &module.entry_points[0];
+    let uses = info.get_entry_point(0);
+    options.limits.check(stage, ep.workgroup_size)?;
+    let bindings = BindingPlan::for_entry(&module, uses, &options.bindings, options.limits)?;
+    let stage_info = stage_info(&module, uses)?;
+    let bounds = options.bounds;
+    let writer = msl::Options {
+        lang_version: msl.naga_lang_version,
+        per_entry_point_map: [(ep.name.clone(), bindings.naga_resources())].into(),
+        fake_missing_bindings: false,
+        bounds_check_policies: BoundsCheckPolicies {
+            index: bounds,
+            buffer: bounds,
+            image_load: bounds,
+            binding_array: bounds,
+        },
+        force_loop_bounding: false,
+        ..Default::default()
+    };
+    let pipeline = msl::PipelineOptions {
+        entry_point: Some((ep.stage, ep.name.clone())),
+        allow_and_force_point_size: options.point_size,
+        vertex_pulling_transform: false,
+        vertex_buffer_mappings: Vec::new(),
+        binding_array_length_map: Default::default(),
+    };
+    let fail = |why: String| {
+        unsupported(format!(
+            "{} {stage:?} '{}' to MSL: {why}",
+            source.kind(),
+            ep.name
+        ))
+    };
+    let (msl_source, names) =
+        msl::write_string(&module, &info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
+    let metal_function_name = match names.entry_point_names.as_slice() {
+        [Ok(name)] if !name.is_empty() => name.clone(),
+        [Err(e)] => return Err(fail(e.to_string())),
+        _ => return Err(fail("writer did not emit exactly one named entry".into())),
+    };
+
+    let json = metadata::reflection(
+        source,
+        ep,
+        &metal_function_name,
+        options,
+        &bindings,
+        &spirv_capabilities,
+        report,
+        msl,
+    );
+    let request_key = KeyHasher::new("dxil-metal/naga-request/v3")
+        .bytes(source.kind().as_bytes())
+        .bytes(source.bytes())
+        .bytes(json.as_bytes())
+        .finish();
+    let reflection = ShaderReflection {
+        stage,
+        function_name: metal_function_name.clone(),
+        resources: bindings
+            .resources
+            .iter()
+            .map(|b| b.source.clone())
+            .collect(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: stage_info,
+        json,
+    };
+    let output = MslTranslation {
+        msl_source,
+        entry_point_name: ep.name.clone(),
+        metal_function_name,
+        stage,
+        reflection,
+    };
+    Ok(ShaderTranslation {
+        output,
+        bindings,
+        report,
+        spirv_capabilities,
+        msl,
+        request_key,
+    })
+}
