@@ -126,6 +126,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         }
     }
     match i.op {
+        Op::Vector(_) => return Err(invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => super::memory::check(ir, i, ty, op)?,
         Op::Compare { predicate, flags } => {
             let t = ir.ty(a[0])?;

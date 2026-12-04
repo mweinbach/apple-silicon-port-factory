@@ -299,6 +299,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         return Ok(());
     } // Resolved symbolically in Plan.
     let expr = match i.op {
+        Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
         Op::Phi(_) => return Ok(()),
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),

@@ -31,7 +31,6 @@ pub(super) enum RayOp {
     Ignore,
     End,
     Handle,
-    VectorLoad { ty: &'static str, count: u32 },
 }
 
 pub(super) struct Checked {
@@ -291,20 +290,6 @@ fn resources(
     })
 }
 
-fn vector(reader: &Import, id: Id) -> Result<Option<(&'static str, u32)>> {
-    let Some(Type::Vector(elem, count)) = reader.types.get(reader.value_types[id]) else {
-        return Ok(None);
-    };
-    let ty = match (reader.shape(*elem)?, count) {
-        (UINT, 2) => "uint2",
-        (UINT, 4) => "uint4",
-        (FLOAT, 2) => "float2",
-        (FLOAT, 4) => "float4",
-        _ => return Err(unsupported("vector other than two or four dwords")),
-    };
-    Ok(Some((ty, *count as u32)))
-}
-
 /// Offset SSA can flow through branches and loops. Check a slice at its
 /// actual use so even a pointer that temporarily leaves the allocation is
 /// legal when a later GEP brings it back. The common layout proves provenance.
@@ -321,7 +306,6 @@ fn check_storage(
             Some(RayOp::Trace(words) | RayOp::Call(words) | RayOp::Report(words)) => {
                 (*i.args.last().unwrap(), words * 4, true)
             }
-            Some(RayOp::VectorLoad { count, .. }) => (i.args[0], count * 4, false),
             None if matches!(i.op, Op::Memory(Access::Load | Access::Store)) => {
                 (i.args[0], 4, matches!(i.op, Op::Memory(Access::Store)))
             }
@@ -480,22 +464,6 @@ pub(super) fn read(
                     }
                     loaded.insert(id, index);
                     RayOp::Handle
-                }
-                Op::Memory(Access::Load) => {
-                    let id = i.result.ok_or_else(|| invalid("void load"))?;
-                    let Some((ty, count)) = vector(&reader, id)? else {
-                        return Ok(false);
-                    };
-                    ir.defined(i.args[0])?;
-                    RayOp::VectorLoad { ty, count }
-                }
-                Op::Extract(lane) if vector(&reader, i.args[0])?.is_some() => {
-                    ir.defined(i.args[0])?;
-                    if !matches!(ir.value(i.args[0])?.data, Data::Result) {
-                        return Err(unsupported("constant vector extraction"));
-                    }
-                    // The importer checked the element type and immediate index.
-                    RayOp::System(format!("v{}[{lane}]", i.args[0]))
                 }
                 Op::Dx { opcode, callee } => {
                     let Data::Function(name) = &ir.value(callee)?.data else {
