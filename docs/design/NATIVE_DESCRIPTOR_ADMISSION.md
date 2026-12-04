@@ -3,8 +3,7 @@
 The renderer uses the binding records stored with each native DXIL or SM 4/5
 DXBC stage, including records loaded from the shader cache. The existing
 descriptor ABI stays at 24 bytes. MSC-only stages need no native admission.
-A native rejection does not select a replacement
-shader or change the compiler policy.
+A rejection leaves the requested shader and compiler policy unchanged.
 
 ## Recording and submission
 
@@ -13,7 +12,9 @@ crate-internal hook for a complete stage group. Call it before encoding work,
 with the root signature used to build the pipeline and the actual compiled
 stages. The ordinary draw and indexed draw paths include VS and PS. Emulated
 geometry includes GS. Tessellation includes HS, DS and any following GS.
-Direct and indirect dispatch share the compute checks.
+Mesh draws include amplification and pixel stages when present. Direct and
+indirect dispatch share the compute checks. Native ray dispatch also checks
+its global bindings and supplies additional submission checks for ray work.
 An indirect command may patch in-range root constants. A GPU-written root
 address cannot be proved from a CPU copy of the argument buffer and is declined.
 
@@ -27,7 +28,7 @@ asynchronous commit worker.
 
 | Queue API | Result on native rejection |
 | --- | --- |
-| `try_submit` | `Err(String)` instead of a timeline value |
+| `try_submit`, `try_submit_immediate_list` | `Err(String)` instead of a timeline value |
 | `try_submit_prepared`, `try_execute_command_lists` | `Err(String)` instead of an `ExecuteResult` |
 | Existing submission methods | Log the error and preserve timeline progress with an empty submission. The list result reports zero submitted buffers. `take_submission_error()` consumes the most recent such rejection. |
 
@@ -230,24 +231,43 @@ The measured result does not establish a family-wide capability.
 ## Reproduce
 
 Run on a physical Metal 4 Mac with the offline Metal tools installed.
+The fixture builds the utility library with Metal 4.1 when available.
+On older tools it uses Metal 4.0 unless round-toward-zero conversion
+is requested, which requires 4.1.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1
+export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
-PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
+MTL_SHADER_VALIDATION=1 PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --test-threads=1 --nocapture
+MTL_SHADER_VALIDATION=1 cargo test -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --ignored mixed_root_reset --test-threads=1 --nocapture
 ```
 
-The test uses project shaders, private temporary caches and two fresh processes.
-The second inherits the exact native namespace, disables cache fallback and
-asserts disk hits with zero shader conversions. It still creates destination
-Metal pipelines. This is separate from proving a sealed application bundle.
-The test reports a skip on hosts without a Metal 4 device.
+The test uses project shaders and private temporary caches in three processes.
+The producer compiles the shaders and utility library. A loose cache-only
+reader inherits the exact native namespace and disables fallback. The third
+process runs a copy of the test executable inside a temporary app layout
+with a sealed inventory, an empty home and an empty directory as its tool
+search path. After production activation it clears the compiler and
+fingerprint hints to exercise registration from the verified inventory alone.
+Both readers must report disk hits and zero shader conversions. They can
+still create destination Metal pipelines. Each process checks that neither
+converter remains loaded. The parent verifies the inventory again after
+execution. This tests shader packaging and activation without
+signing an application or launching a game. The test reports a skip on
+hosts without a Metal 4 device.
+
+The optional `mixed_root_reset` control requires MSC. It starts with a cold
+single-mip view and uses the same original compute program across both
+producers in both orders. Its fresh reader reuses the mixed cache.
 
 Coverage includes table edits after preparation, different valid submissions,
 a failed batch followed by repair, root snapshots, indirect constants and count,
 SM5 typed UAV guard words, a sampled mip, static and mutable samplers, VS/PS
-visibility, null reads and writes, indexed ranges, and release of a texture and
-both heaps behind a real queue wait. A draw creates thousands of ordinary
+visibility, null reads and writes, and indexed ranges. One dispatch swaps in a
+fresh mip after closing. The test releases its texture and both heaps behind
+a GPU wait, checks that the source view stays resident, then checks retirement
+and the replacement pixels after completion. A draw creates thousands of ordinary
 views after closing, publishes a mip in an existing pool, then grows the pool.
 It checks rejection of the newer ID, repair with the earlier slot and a
 different pixel from the newer view after re-recording.
@@ -279,7 +299,7 @@ a local portable PSO manifest. It must use one table UAV, raw or structured
 with a four-byte stride. Give its hexadecimal recipe key and the expected
 comma-separated decimal words. The test binds an offset view between guard
 words, replaces it with an incompatible view after recording, checks the
-rejection, restores the valid slot and checks every word. Neither process
+rejection, restores the valid slot and checks every word. No process
 modifies the manifest. The optional reference run requires MSC and uses the
 same original shader, root signature, offset and input.
 
