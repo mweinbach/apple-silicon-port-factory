@@ -247,6 +247,8 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             globally_coherent: false,
             sampled: true,
             texel_load: false,
+            comparison: false,
+            zero_bias: false,
         }]));
         let plan = ComputeAccess::from_dxil_and_shader(&bytes, &rs, &sh);
         assert_eq!(
@@ -331,6 +333,35 @@ fn ia_matches_the_complete_semantic_and_original_signature_offset() {
     assert_eq!(infer_vertex_input_format(&bytes, "TEX0"), 3);
     assert_eq!(infer_vertex_input_format(&bytes, "texcoord0"), 4);
     assert_eq!(infer_vertex_input_format(&bytes, "texcoord2"), 2);
+}
+
+#[test]
+fn cube_access_requires_the_original_cube_declaration() {
+    use dxil_metal::{
+        native::NativeBindings,
+        native_dxbc::{Binding, Location, Resource, Scalar},
+    };
+    let mut sh = native(ShaderStage::Fragment);
+    sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        class: DescriptorRangeType::Srv,
+        register: 7,
+        resource: Resource::TextureCube(Scalar::Float),
+        location: Location::Table {
+            offset: 0,
+            index: 0,
+        },
+        read: true,
+        write: false,
+    }]));
+    // Same t7, different view dimensions. Only the matching declaration
+    // supplies enough evidence for a precise slot plan.
+    for (decl, precise) in [(0x04003058, true), (0x04001858, false), (0x04004058, false)] {
+        let bytes = legacy(0x50, &[decl, 0x00107000, 7, 0x5555, 0x0100003e]);
+        let rs = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(&bytes).unwrap());
+        let summary = ShaderStageSummary::new(&bytes, &sh, &rs);
+        assert_eq!(summary.tracked_native_dxbc(&sh), precise);
+        assert_ne!(stage_reads_resources_with(&sh, &bytes, true) & READS_TEX, 0);
+    }
 }
 
 #[test]
