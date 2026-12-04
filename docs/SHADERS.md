@@ -19,7 +19,7 @@ project measures complete pipelines before changing producer selection.
 |---|---|---|
 | **DXIL (SM 6.0–6.6, plus SM 6.8/6.9 lowering)** | `DXBC(DXIL)` → Apple Metal Shader Converter (`libmetalirconverter.dylib` 4.0.1) → `.metallib` | `~/.local/opt/metal-shaderconverter` (install via `./scripts/install_metal_shader_converter.sh`, override `METAL_IRCONVERTER_DYLIB`) |
 | **Legacy FXC DXBC (SM 4.0 / 5.x)** | `DXBC(SHEX/SHDR)` → `libdxilconv.dylib` → signed DXIL 1.0 → Metal Shader Converter → `.metallib` | Optional `libdxilconv.dylib` (build via `crates/dxil-metal/tools/dxilconv/build.sh`, override `AW2_DXILCONV`). Cache keys use the original DXBC digest. |
-| **Vulkan SPIR-V (`.spv`) & WebGPU WGSL (`.wgsl`)** | `naga` (`spv-in`/`wgsl-in` → IR → `msl-out`) → `.metal` → `xcrun -sdk macosx metal` + `metallib` → `.metallib` | `naga` is built in. Offline `.metallib` emission requires Xcode's Metal Toolchain; when absent, returns honest `Error::Load` (never fake `MTLB` bytes). Live Vulkan apps forward SPIR-V directly to MoltenVK. |
+| **Vulkan SPIR-V (`.spv`) & WebGPU WGSL (`.wgsl`)** | `naga` (`spv-in`/`wgsl-in` → IR → `msl-out`) → `.metal` → `xcrun -sdk macosx metal` + `metallib` → `.metallib` | `naga` is built in. Offline `.metallib` emission requires Xcode's Metal Toolchain; when absent, returns honest `Error::Load` (never fake `MTLB` bytes). Live Vulkan defaults to forwarding SPIR-V to MoltenVK. See [live Vulkan](VULKAN_SHADERS.md) for optional processing. |
 
 ---
 

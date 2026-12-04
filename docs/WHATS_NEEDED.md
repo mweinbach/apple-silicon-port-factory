@@ -14,7 +14,9 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 ### Required for the universal factory
 - **Apple Silicon Mac** running macOS with **Metal 4** support and Xcode Command Line Tools.
 - **Rust toolchain** with `aarch64-apple-darwin` target (`rustup target add aarch64-apple-darwin`).
-- **Apple Metal Shader Converter 4.0.1** (`libmetalirconverter.dylib`):
+- For the default Direct3D compilation path, install **Apple Metal Shader Converter 4.0.1**
+  (`libmetalirconverter.dylib`). The [native compiler](SHADER_KIT.md) and verified
+  precompiled playback can run without it.
   ```sh
   ./scripts/setup.sh
   # or directly:
@@ -37,9 +39,9 @@ Related docs: [End Goal](END_GOAL.md) · [What's Next](WHATS_NEXT.md) · [ToDos]
 ### Optional host libraries (needed for specific backends)
 | Backend / Feature | What you need | How to get it |
 |---|---|---|
-| **Direct3D 11 & SM 4/5 shaders** | `libdxilconv.dylib` | `crates/dxil-metal/tools/dxilconv/build.sh` (installs to `~/.local/lib`, override `AW2_DXILCONV`) |
+| **Compatibility conversion of FXC shader model 4/5** | `libdxilconv.dylib` | `crates/dxil-metal/tools/dxilconv/build.sh` (installs to `~/.local/lib`, override `AW2_DXILCONV`) |
 | **Live Vulkan games** | `libMoltenVK.dylib` | `brew install molten-vk` (override `PORT_VULKAN_DYLIB`) |
-| **Offline SPIR-V / WGSL → `.metallib`** | Xcode Metal Toolchain (`xcrun -sdk macosx metal`) | `xcodebuild -downloadComponent MetalToolchain` |
+| **Native Direct3D, OpenGL and offline SPIR-V / WGSL → `.metallib`** | Xcode Metal Toolchain (`xcrun -sdk macosx metal`) | `xcodebuild -downloadComponent MetalToolchain` |
 | **Out-of-process shader worker** | `dxil-metald` binary | `cargo build --release -p dxil-metal --bin dxil-metald` |
 | **Alan Wake 2 reverse engineering** | Ghidra + OpenJDK 21, optional Rosetta `x86_64-apple-darwin` target | `brew install ghidra` and `rustup target add x86_64-apple-darwin` |
 

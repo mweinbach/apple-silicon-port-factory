@@ -58,6 +58,7 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
     processes Vulkan shaders and links opt-in WGL programs. Inspect inputs, replay captured
     compute work and package checked libraries for another machine. MSC remains the default
     for modern Direct3D. Each destination prepares its own Metal pipeline archives.
+    Build the host tools together with `scripts/build_shader_kit.sh out/shader-kit`.
 - **Audio (`crates/win32-rt/src/audio`, `crates/wwise-audio`)** — CoreAudio-backed WASAPI shim
   with device hotplug and real-time Mach scheduling for any game, plus an optional standalone Rust
   Wwise 2022.1 (v145) `.bnk`/`.wem` runtime.

@@ -13,6 +13,35 @@ Vulkan shaders and link a subset of desktop OpenGL programs. Coverage depends
 on the program, pipeline state, resources and device. Keep the originals and
 record failures. A successful compile alone says little about a frame.
 
+## Build the tools together
+
+On Apple Silicon, run [the build script](../scripts/build_shader_kit.sh) from
+the checkout. Give each build a new directory. The command builds the release
+tools with the workspace lockfile and writes checksums beside them.
+
+```sh
+scripts/build_shader_kit.sh out/shader-kit
+bin="$PWD/out/shader-kit"
+(cd "$bin" && shasum -a 256 -c SHA256SUMS)
+"$bin/port-factory" shader-convert --help
+```
+
+| Tool | Use |
+| --- | --- |
+| `port-factory` | Inspect and compile an original program, inspect a saved library, join frame measurements to recipes, prewarm or package. |
+| `port-runner` and `dxil-metald` | Execute guest programs and optionally run compilation in a separate process. |
+| `d3d12-replay` | Check captured dispatches and measure paired runs. |
+| `native-coverage` | Count translations, libraries and device links separately. |
+| `portable_selection` | List recipe IDs and write an explicit selection for a build. |
+| `shader_inputs` | Write project fixtures for the example below. |
+
+Keep the checkout for packaging and the measurement review scripts. The tool
+directory contains no game data, converter libraries or Apple SDKs. Install
+the [build dependencies](WHATS_NEEDED.md) for the paths you use. If several
+builds are available, set `PORT_RUNNER` and `PORT_SHADERD` to the matching
+binaries before invoking workspace tools. The signed app builder rebuilds the
+player from source. Keep that checkout on the same compiler revision.
+
 ## Choose an entry point
 
 | Input | How to use it | Current boundary |
@@ -35,6 +64,7 @@ For independent comparisons retain an explicit MSC build. The optional
 
 Run from the repository root on an Apple Silicon Mac. Use a fresh directory so
 an older cache cannot hide a missing input. This example uses project fixtures.
+With the release tools above, keep that `bin` value and start at `work=$(mktemp -d)`.
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/target"
@@ -67,7 +97,7 @@ experiment. Choose a producer, where to run it and the target platform independe
 | `PORT_SHADER_COMPILER=native` | Require project lowering. An unsupported request fails, even with a reference library available. |
 | `PORT_SHADER_COMPILER=prefer-native` | Without a selection file, try the native group and allow compatibility on an explicit capability decline. Use this for exploration. A compiler error, a failed link or an invalid live binding still matters. |
 | `PORT_SHADER_SELECTION=FILE` with `prefer-native` | Pin the exact mixed compiler and explicitly chosen Direct3D groups. Listed groups require native support. Other selectable groups and standalone Direct3D requests use the reference path. An empty approval list is meaningful. |
-| `PORT_SHADER_BACKEND` | Choose where compilation happens. Use `inprocess`, `helper` or `cache-only` to forbid conversion. |
+| `PORT_SHADER_BACKEND` | Use `inprocess` or `helper` for compilation. Choose `cache-only` to forbid conversion. |
 | `PORT_SHADER_TARGET` | Choose the Apple platform and deployment version on the build host, for example `macos-27.0`, `ios-26.0` or `ios-simulator-26.0`. Those library targets are distinct. |
 
 Build a selection using the [portable selection example](PORTABLE_SHADER_COMPILERS.md).
@@ -100,6 +130,11 @@ its producer decision with the base draw and still need a separate device key.
   An operation involving a group, wave or derivative needs the right active
   lanes. Moving it across an exit can change its result. A [missing value at
   a join](design/NATIVE_DXIL_DEFINEDNESS.md) must be provably unobservable.
+* [Depth reads](../crates/d3d12-metal/NATIVE_R32_DEPTH.md) depend on the
+  physical view, component mapping and sampling operation. The recorder keeps
+  enough information to check supported depth and stencil views on replay.
+* [Rasterizer-ordered views](design/NATIVE_RASTER_ORDER.md) require a checked
+  fragment ordering group, a supported draw shape and compatible live views.
 * [Fragment exports](../crates/d3d12-metal/NATIVE_FRAGMENT_EXPORTS.md) account
   for physical attachment width and the lanes consumed by writes and blending.
   Padding an unused lane is possible. A missing source alpha needed by the
