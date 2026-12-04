@@ -171,9 +171,15 @@ impl Reader<'_> {
         if dimensions != expected {
             return Err(Invalid(format!("register file {kind} expects {expected} indices, found {dimensions}")));
         }
+        if (token & 0x7fff_ffff) >> (22 + 3 * dimensions) != 0 {
+            return Err(Invalid("reserved index bits".into()));
+        }
         let mut indices = [Index::default(); 2];
         for i in 0..dimensions {
             let repr = (token >> (22 + 3 * i)) & 7;
+            if repr > 4 {
+                return Err(Invalid(format!("reserved index encoding {repr}")));
+            }
             if !matches!(repr, 0 | 2 | 3) {
                 return Err(Unsupported(format!("index encoding {repr}")));
             }

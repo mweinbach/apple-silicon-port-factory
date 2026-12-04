@@ -190,6 +190,30 @@ fn corrupted_containers_cannot_request_reference_fallback() {
     // A well-framed unsupported opcode must not hide truncation at the end.
     let bad = shader(0x50050, &[], &[], &[0x010040be, 0x0400009b]);
     assert!(!run(&bad, None).unwrap_err().is_unsupported());
+    let opts = CompileOptions { stage_in_mode: StageInMode::SeparateFunction, ..Default::default() };
+    assert!(!translate(&CompileRequest::new(&bad, None, &opts)).unwrap_err().is_unsupported());
+    for reserved in [107, 112, 209, 218, 235, 0x7ff] {
+        let bad = shader(0x50050, &[], &[], &[0x010040be, 0x01000000 | reserved, 0x0100003e]);
+        let error = run(&bad, None).unwrap_err();
+        assert!(!error.is_unsupported());
+        assert!(error.to_string().contains("reserved opcode"));
+    }
+}
+
+#[test]
+fn invalid_relative_index_is_never_a_reference_candidate() {
+    // cb0[thread_id.x] is malformed. SM5 requires first copying the ID
+    // into a temporary, as in the grouped workload.
+    let mut b = vec![];
+    inst(&mut b, 0x859, &[0x208e46, 0, 8]);
+    inst(&mut b, 95, &[0x22012]);
+    inst(&mut b, 104, &[1]);
+    inst(&mut b, 155, &[8, 1, 1]);
+    inst(&mut b, 54, &[0x100012, 0, 0x420801a, 0, 0x2200a]);
+    inst(&mut b, 62, &[]);
+    let error = run(&shader(0x50050, &[], &[], &b), None).unwrap_err();
+    assert!(!error.is_unsupported());
+    assert!(error.to_string().contains("relative index must use a temporary"));
 }
 
 #[test]
