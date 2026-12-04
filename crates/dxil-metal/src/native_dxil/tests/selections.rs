@@ -403,25 +403,39 @@ fn compile_descriptor_libraries() {
 #[test]
 #[ignore = "requires the Xcode Metal tools and an isolated cache namespace"]
 fn descriptor_requirements_survive_cache_only() {
+    replay_cache(
+        &[
+            (TABLES[0], tables_root(9)),
+            (ALIAS, alias_root(u32::MAX)),
+            (DIRECT, direct_root()),
+            (EDGE, edge_root(2)),
+        ],
+        |_| {},
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn replay_cache(
+    cases: &[(&[u8], Arc<RootSignature>)],
+    mut check: impl FnMut(&crate::CompiledShader),
+) {
     use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline};
-    let dir = std::env::temp_dir().join(format!("native-indexed-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "native-indexed-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     std::fs::create_dir(&dir).unwrap();
     let cfg = CacheConfig {
         disk_dir: Some(dir.clone()),
         memory_limit_bytes: 1 << 20,
     };
     let opts = CompileOptions::default();
-    let cases = [
-        (TABLES[0], tables_root(9)),
-        (ALIAS, alias_root(u32::MAX)),
-        (DIRECT, direct_root()),
-        (EDGE, edge_root(2)),
-    ];
     let host =
         ShaderPipeline::with_policy(cfg.clone(), BackendKind::InProcess, CompilerPolicy::Native)
             .unwrap();
     let mut built = vec![];
-    for (dxil, rs) in &cases {
+    for (dxil, rs) in cases {
         let req = CompileRequest::new(dxil, Some(rs), &opts);
         let shader = host.compile(&req).unwrap();
         assert_eq!(
@@ -439,8 +453,9 @@ fn descriptor_requirements_survive_cache_only() {
             .compile(&CompileRequest::new(dxil, Some(rs), &opts))
             .unwrap();
         assert_eq!(loaded, expected);
+        check(&loaded);
     }
-    assert_eq!(player.stats().disk_hits, 4);
+    assert_eq!(player.stats().disk_hits, cases.len() as u64);
     assert_eq!(player.stats().compiles, 0);
     drop(player);
     std::fs::remove_dir_all(dir).unwrap();

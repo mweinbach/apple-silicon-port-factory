@@ -81,6 +81,8 @@ and serial tests. The fixture HLSL headers give the DXC commands. The GPU
 comparison also needs the compatibility converter. It compares full buffers
 and textures against CPU values, including untouched guards. The native runs
 add null and short views and both runs change volatile slots after encoding.
+The cache-only dispatch loads the persisted metallib and its descriptor records
+from a new pipeline and checks the same CPU results with zero player compiles.
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
@@ -90,7 +92,8 @@ cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   native_dxil::arrays native_dxil::tests::selections wire::bindings --test-threads=1
 cargo test -p dxil-metal --lib --target aarch64-apple-darwin -- \
   compile_descriptor_libraries descriptor_requirements_survive_cache_only \
-  dispatch_descriptor_selections dispatch_descriptor_edge compare_descriptor_selections --ignored --test-threads=1
+  dispatch_descriptor_selections dispatch_descriptor_edge dispatch_descriptor_cache_only \
+  compare_descriptor_selections --ignored --test-threads=1
 ```
 
 For a read-only portable recipe collection, set `PORT_NATIVE_DXIL_MANIFEST`

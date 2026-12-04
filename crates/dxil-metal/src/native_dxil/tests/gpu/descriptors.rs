@@ -166,11 +166,15 @@ fn direct(g: &Gpu, reference: bool) {
         &CompileOptions::default(),
     ))
     .unwrap();
+    dispatch_direct(g, &t.access, g.kernels(DIRECT, &rs, reference));
+}
+
+fn dispatch_direct(g: &Gpu, access: &[ResourceAccess], kernels: impl IntoIterator<Item = Kernel>) {
     let tex = [0, 1, 2].map(|i| colors(g, i));
     let samplers = states(g);
     let salt = 0x6543ba98;
     let cb = g.buffer(&bytes(&[salt; 64]));
-    for k in g.kernels(DIRECT, &rs, reference) {
+    for k in kernels {
         for null in [false, true] {
             if null && k.reference {
                 continue;
@@ -188,7 +192,7 @@ fn direct(g: &Gpu, reference: bool) {
                 resources[7 + i] = Slot::buffer(out[i].gpuAddress(), LANES as u64 * 16);
                 sampler[2 + i] = Slot::sampler(rid(samplers[i].gpuResourceID()), 0.);
             }
-            for r in &t.access {
+            for r in access {
                 check_slots(
                     r,
                     if r.class == Class::Sampler {
@@ -235,6 +239,18 @@ fn direct(g: &Gpu, reference: bool) {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device and Xcode Metal tools"]
+fn dispatch_descriptor_cache_only() {
+    let g = Gpu::new();
+    replay_cache(&[(DIRECT, direct_root())], |shader| {
+        let Some(crate::native::NativeBindings::Dxil(access)) = &shader.native_bindings else {
+            panic!("missing cached descriptor requirements");
+        };
+        dispatch_direct(&g, access, [g.metallib(shader)]);
+    });
 }
 
 fn alias(g: &Gpu, reference: bool) {
