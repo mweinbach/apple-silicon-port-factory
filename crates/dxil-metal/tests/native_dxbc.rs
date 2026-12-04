@@ -1,0 +1,217 @@
+//! Portable frontend checks. GPU execution and the optional private capture
+//! check use the same public translate() API and deferred root signatures.
+#[path = "native_dxbc/fixtures.rs"]
+mod fixtures;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[path = "native_dxbc/gpu.rs"]
+mod gpu;
+
+use dxil_metal::{
+    native_dxbc::{self, translate, validate_pair, Location, Resource, Scalar},
+    DescriptorRangeType as Class, *,
+};
+use fixtures::*;
+
+fn run(bytes: &[u8], rs: Option<&RootSignature>) -> Result<native_dxbc::Translation, native_dxbc::Error> {
+    translate(&CompileRequest::new(bytes, rs, &CompileOptions::default()))
+}
+
+#[test]
+fn signed_guest_containers_and_deferred_roots() {
+    // Digests of the exact signed arrays embedded by port-loader's d3d11_e2e.
+    for (b, expected) in [
+        (guest_vs(), "9d3b28b4b7e969f40e490ae5ae5ea225"),
+        (guest_ps(), "f46860ac53580a02f32fb613d5773224"),
+        (guest_cs(), "3df70a03a5da5ca00784c97e2746e980"),
+        (guest_sample_ps(), "cded6c7fbe8e5f53d10e5fd91cd1109e"),
+    ] {
+        assert!(dxbc::verify_checksum(&b));
+        assert_eq!(b[4..20].iter().map(|x| format!("{x:02x}")).collect::<String>(), expected);
+    }
+    let rs = graphics_root();
+    let vs = run(&guest_vs(), Some(&rs)).unwrap();
+    let ps = run(&guest_ps(), Some(&rs)).unwrap();
+    validate_pair(&vs, &ps).unwrap();
+    let StageInfo::Vertex { inputs, needs_draw_params, .. } = &vs.reflection.info else { panic!() };
+    assert_eq!(inputs, &[VertexAttribute { name: "POSITION0".into(), attribute_index: 0 }]);
+    assert!(!needs_draw_params);
+    assert!(vs.msl.contains("[[attribute(11)]]"));
+    assert_eq!(ps.bindings[0].location, Location::Table { offset: 16, index: 0 });
+    assert_eq!(ps.reflection.info, StageInfo::Fragment { num_render_targets: 1, rt_index_int: 0, discards: false });
+    assert!(ps.reflection.json.is_empty());
+    let rs = compute_root();
+    let cs = run(&guest_cs(), Some(&rs)).unwrap();
+    assert_eq!(cs.reflection.threadgroup_size(), Some([64, 1, 1]));
+    let u = cs.bindings.iter().find(|b| b.class == Class::Uav).unwrap();
+    assert_eq!(u.resource, Resource::TypedBuffer(Scalar::Float));
+    assert_eq!(u.location, Location::Table { offset: 0, index: 142 });
+    assert!(u.write && !u.read);
+    assert_eq!(cs.reflection.resources.len(), 2);
+    assert!(!cs.reflection.needs_function_constants);
+}
+
+#[test]
+fn linked_sm4_and_sampler_visibility() {
+    let (v, f) = textured();
+    let rs = graphics_root();
+    let vs = run(&v, Some(&rs)).unwrap();
+    let mut ps = run(&f, Some(&rs)).unwrap();
+    assert_eq!(ps, run(&f, Some(&rs)).unwrap());
+    validate_pair(&vs, &ps).unwrap();
+    assert!(vs.msl.contains("[[user(pf_texcoord_0)]]"));
+    assert!(ps.msl.contains("[[user(pf_texcoord_0), center_perspective]]"));
+    assert_eq!(ps.inputs[0].declared_mask, 0);
+    assert_eq!(ps.inputs[1].semantic_name, "TexCoord");
+    assert_eq!(
+        ps.bindings.iter().map(|b| b.location).collect::<Vec<_>>(),
+        [
+            Location::Table { offset: 16, index: 14 },
+            Location::Table { offset: 16, index: 0 },
+            Location::Table { offset: 24, index: 0 }
+        ]
+    );
+    ps.inputs[1].mask = 15;
+    assert!(validate_pair(&vs, &ps).is_err());
+}
+
+#[test]
+fn root_padding_static_order_embedded_root_and_original_reflection() {
+    let (_, f) = textured();
+    let mut srv = range(Class::Srv, 3);
+    srv.offset_in_descriptors_from_table_start = 7;
+    let mut d = desc(vec![
+        RootParameter {
+            visibility: 5,
+            kind: RootParameterKind::Constants { shader_register: 0, register_space: 0, num_32bit_values: 3 },
+        },
+        table(5, vec![srv]),
+    ]);
+    d.static_samplers = vec![StaticSampler { shader_register: 3, ..Default::default() }, StaticSampler::default()];
+    let rts = d.to_rts0();
+    let c = dxbc::Container::parse(&f).unwrap();
+    let mut parts: Vec<_> = c.parts.iter().map(|p| (p.fourcc, p.data)).collect();
+    // Guest data is opaque to backend translation, including stripped or
+    // vendor-specific reflection. Preserve the complete original container.
+    let reflection = b"opaque reflection bytes!";
+    parts.push((*b"RDEF", reflection));
+    parts.push((*b"RTS0", &rts));
+    let original = dxbc::build_container(&parts);
+    let bytes = original.clone();
+    let opts = CompileOptions {
+        ignore_embedded_root_signature: false,
+        metal_function_name: Some("fixture_ps".into()),
+        ..Default::default()
+    };
+    let t = translate(&CompileRequest::new(&bytes, None, &opts).entry_point("main")).unwrap();
+    assert_eq!(t.reflection.function_name, "fixture_ps");
+    assert_eq!(
+        t.bindings.iter().map(|b| b.location).collect::<Vec<_>>(),
+        [
+            Location::Table { offset: 16, index: 7 },
+            Location::Constants { offset: 0, words: 3 },
+            Location::StaticSampler { offset: 24, index: 1 }
+        ]
+    );
+    assert_eq!(bytes, original);
+    assert_eq!(dxbc::Container::parse(&bytes).unwrap().part(*b"RDEF").unwrap(), reflection);
+    let linear = run(&bytes, None).unwrap();
+    for (i, b) in linear.bindings.iter().enumerate() {
+        assert_eq!(b.location, Location::Linear { offset: i as u32 * 24 });
+    }
+}
+
+#[test]
+fn invalid_bindings_and_options_are_distinct() {
+    for params in [vec![], vec![table(1, vec![range(Class::Cbv, 1)])], vec![table(5, vec![range(Class::Cbv, 1); 2])]] {
+        let e = run(&guest_ps(), Some(&RootSignature::new_deferred(desc(params)))).unwrap_err();
+        assert!(!e.is_unsupported(), "{e}");
+        assert!(e.to_string().contains("b0"));
+    }
+    let opts = CompileOptions { stage_in_mode: StageInMode::SeparateFunction, ..Default::default() };
+    assert!(translate(&CompileRequest::new(&guest_vs(), None, &opts)).unwrap_err().is_unsupported());
+    assert!(!translate(&CompileRequest::new(&guest_vs(), None, &Default::default()).entry_point("other"))
+        .unwrap_err()
+        .is_unsupported());
+}
+
+#[test]
+fn rejects_truncation_bad_flow_registers_and_unsupported_operands() {
+    let b = guest_cs();
+    for n in 0..b.len() {
+        assert!(!run(&b[..n], None).unwrap_err().is_unsupported());
+    }
+    for body in [
+        vec![0x01000015], // endif without if
+        vec![0x01000030], // unterminated loop
+        vec![0x01000002], // break without loop
+        vec![0x0400009b, 1024, 2, 1],
+        vec![0x05000036, 0x1000f2, 0, 0x4001, 1],                // undeclared r0
+        vec![0x02000068, 1, 0x05000036, 0x1000f2, 0, 0x4002, 1], // truncated vector
+        vec![0x02000068, 1, 0x06000036, 0x1000f2, 0, 0x4001, 1, 2], // extra word
+    ] {
+        let mut stream = body;
+        stream.push(0x0100003e);
+        let e = run(&shader(0x50050, &[], &[], &stream), None).unwrap_err();
+        assert!(!e.is_unsupported(), "{e}");
+    }
+    let e = run(&shader(0x50050, &[], &[], &[0x010040be, 0x0100003e]), None).unwrap_err();
+    assert!(e.is_unsupported());
+    assert!(e.to_string().contains("word 2 (opcode 0xbe)"));
+    for profile in [0x50051, 0x20050, 0x30050, 0x40050] {
+        assert!(run(&shader(profile, &[], &[], &[0x0100003e]), None).unwrap_err().is_unsupported());
+    }
+}
+
+#[test]
+fn system_values_are_builtins_and_integer_varyings_are_flat() {
+    let (v, p) = system_ids();
+    let vs = run(&v, None).unwrap();
+    let ps = run(&p, None).unwrap();
+    validate_pair(&vs, &ps).unwrap();
+    assert!(vs.msl.contains("[[base_vertex]]"));
+    assert!(vs.msl.contains("[[base_instance]]"));
+    assert!(ps.msl.contains("[[user(pf_id_3), flat]]"));
+    assert!(matches!(&vs.reflection.info,StageInfo::Vertex{inputs,needs_draw_params:false,..} if inputs.len()==1));
+}
+
+#[test]
+fn corrupted_containers_cannot_request_reference_fallback() {
+    let mut stale = guest_vs();
+    stale[4] ^= 1;
+    assert!(!run(&stale, None).unwrap_err().is_unsupported());
+    // Unsigned programmatic containers remain usable.
+    stale[4..20].fill(0);
+    run(&stale, None).unwrap();
+    stale.copy_within(32..36, 36);
+    let err = run(&stale, None).unwrap_err();
+    assert!(!err.is_unsupported());
+    assert!(err.to_string().contains("overlapping"));
+
+    // A well-framed unsupported opcode must not hide truncation at the end.
+    let bad = shader(0x50050, &[], &[], &[0x010040be, 0x0400009b]);
+    assert!(!run(&bad, None).unwrap_err().is_unsupported());
+}
+
+#[test]
+fn switch_scope_and_exit_validation() {
+    let cs = |ops: &[u32]| {
+        let mut body = vec![0x0400009b, 1, 1, 1];
+        body.extend_from_slice(ops);
+        body.push(0x0100003e);
+        run(&shader(0x50050, &[], &[], &body), None)
+    };
+    // switch 2, case 1, case 2, break, default, ret, endswitch
+    let good = [
+        0x0300004c, 0x4001, 2, 0x03000006, 0x4001, 1, 0x03000006, 0x4001, 2, 0x01000002, 0x0100000a, 0x0100003e,
+        0x01000017,
+    ];
+    let t = cs(&good).unwrap();
+    assert!(t.msl.contains("case 2u"));
+    let mut duplicate = good;
+    duplicate[8] = 1;
+    let mut bad_continue = good;
+    bad_continue[9] = 0x01000007;
+    for malformed in [&duplicate[..], &bad_continue[..], &good[..11], &good[3..], &good[11..]] {
+        assert!(!cs(malformed).unwrap_err().is_unsupported());
+    }
+}
