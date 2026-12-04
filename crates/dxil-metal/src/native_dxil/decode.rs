@@ -10,7 +10,7 @@ use crate::{
 pub(super) mod storage;
 mod vector;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Type {
     Plain(Ty),
     Pointer(usize, u32),
@@ -260,7 +260,7 @@ impl Import {
         if self.shape(*ret)? != Ty::Void || !args.is_empty() {
             return Err(unsupported("non-void() entry signature"));
         }
-        self.body(body)?;
+        self.body(module, body)?;
         if let Some(mesh) = &self.ir.mesh {
             mesh.check_payload_types(&self)?;
         }
@@ -465,7 +465,7 @@ impl Import {
         }
     }
 
-    pub fn body(&mut self, body: &stream::Block) -> Result<()> {
+    pub fn body(&mut self, module: &stream::Block, body: &stream::Block) -> Result<()> {
         for b in body.children(CONSTANTS_BLOCK) {
             self.constants(b)?;
         }
@@ -517,7 +517,7 @@ impl Import {
                 return Err(invalid(format!("missing or mistyped reference %{id}")).at(loc));
             }
         }
-        vector::lower(self)
+        vector::lower(self, module)
     }
 }
 
