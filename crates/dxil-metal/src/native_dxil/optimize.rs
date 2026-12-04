@@ -246,13 +246,13 @@ enum Expression {
 fn key(values: &[Value], id: Id, i: &Inst) -> Option<(Expression, Vec<Id>)> {
     Some((
         match i.op {
-            Op::Binary { code, flags } if matches!(values[id].ty, UINT | BOOL) => {
+            Op::Binary { code, flags } if matches!(values[id].ty, UINT | ULONG | BOOL) => {
                 Expression::Binary(code, flags)
             }
             Op::Compare {
                 predicate,
                 flags: 0,
-            } if matches!(values[i.args[0]].ty, UINT | BOOL) => Expression::Compare(predicate),
+            } if matches!(values[i.args[0]].ty, UINT | ULONG | BOOL) => Expression::Compare(predicate),
             Op::Extract(n) => Expression::Extract(n),
             Op::Dx {
                 opcode: op @ 93..=96,
@@ -292,13 +292,16 @@ fn rewrite(ir: &mut Shader, cse: bool, changes: &mut Vec<Optimization>) -> Resul
                 };
                 ("common_expressions", *expressions.entry(key).or_insert(id))
             } else {
-                if let Some(x) = fold(&ir.values, id, i) {
+                if let Some(x) = fold(&ir.values, id, i)
+                    .map(u64::from)
+                    .or_else(|| super::unsigned64::fold(&ir.values, id, i))
+                {
                     changes.push(Optimization::inst(
                         "simplify",
                         i,
                         format!("exact constant {x:#010x}"),
                     ));
-                    ir.values[id].data = Data::Bits(x.into());
+                    ir.values[id].data = Data::Bits(x);
                     return false;
                 }
                 let Some(other) = identity(&ir.values, id, i) else {
