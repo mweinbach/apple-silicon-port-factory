@@ -25,7 +25,7 @@ pub(in crate::metal) struct Check {
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
     pub(super) needs_read_write: bool,
-    // Only stages with interlocked operations need the complete list again
+    // Stages with interlocked or coherent word operations need the complete list
     // to identify the emitted access path for each final buffer view.
     pub(super) atomic_stage: Option<Arc<[ResourceAccess]>>,
     pub(super) source: Source,
@@ -219,8 +219,12 @@ impl Arguments<'_> {
         a: &ResourceAccess,
         selected: &ResourceAccess,
     ) -> Result<Option<Source>, String> {
-        if a.globally_coherent {
-            return Err("native device-coherent UAV checks unavailable".into());
+        if a.globally_coherent
+            && (stage != ShaderStage::Compute
+                || a.class != Class::Uav
+                || crate::metal::device().is_none_or(|dev| dev.apple_gpu_family < 6))
+        {
+            return Err("device-coherent UAVs require native compute on Apple silicon".into());
         }
         if a.counter
             && (stage != ShaderStage::Compute
@@ -444,7 +448,7 @@ pub(in crate::metal) fn record<'a>(
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
                 let atomic = list
                     .iter()
-                    .any(|a| a.atomic)
+                    .any(|a| a.atomic || a.globally_coherent)
                     .then(|| Arc::from(list.as_slice()));
                 for a in list {
                     add(a, list, a.needs_texture_read_write(list), atomic.clone())?;

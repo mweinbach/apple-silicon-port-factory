@@ -353,10 +353,11 @@ pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
 
 fn descriptor_mode(r: &ResourceAccess, access: &str) -> Result<String> {
     let (_, component) = component(r.kind)?;
+    let coherence = if r.globally_coherent { ", memory_coherence_device" } else { "" };
     table(
         r,
         &format!(
-            "PFTexture<{}<{component}, access::{access}>>",
+            "PFTexture<{}<{component}, access::{access}{coherence}>>",
             shape(r.kind)?.metal
         ),
     )

@@ -12,12 +12,27 @@ fn slot(data: &Resource, counter: &Resource, offset: u32, count: u32, stride: u3
 }
 
 pub(super) fn run(q: &Queue) {
+    // A bounded table still has a second, writable texture allocation per
+    // counter slot. Declaration-only buffer hazards would miss that write.
+    use d3d12_metal::metal::pipeline::{READS_BUF, READS_TEX};
+    let shader = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/counters65.dxil");
+    let rs = signature(
+        vec![Param::DescriptorTable(vec![range(Class::Uav, 0, 0, 5, 0)])],
+        vec![],
+    );
+    let p = ComputePipeline::new(rs, shader, "native table counters").unwrap();
+    assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    assert!(p.access.uav_slots.is_none() && p.access.touches_textures);
+    assert_eq!(p.access.uav_classes, READS_BUF | READS_TEX);
+
     let rs = RootSignature::new_deferred(RootSignatureDesc {
         version: RootSignatureVersion::V1_1,
         flags: dxil_metal::root_signature::flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
         parameters: vec![],
         static_samplers: vec![],
     });
+    direct_coherent(q, rs.clone());
+    publication(q);
     let shader = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/direct_counter.dxil");
     let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "native append").unwrap());
     assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
@@ -47,6 +62,11 @@ pub(super) fn run(q: &Queue) {
     let missing = "no matching live atomic UAV counter view";
     put(&heap, 2, NULL);
     rejected(q, &list, missing);
+    let denied = buffer_with_flags(&[0; 40], 0);
+    put(&heap, 2, slot(&b, &denied, 0, 32, 4));
+    rejected(q, &list, "ALLOW_UNORDERED_ACCESS");
+    put(&heap, 2, slot(&denied, &b, 12, 32, 4));
+    rejected(q, &list, "ALLOW_UNORDERED_ACCESS");
     let plain = views::uav_entry(Some(&b), Some(&desc(&[0, 1, 5, 0, 32, 4]))).unwrap();
     put(&heap, 2, plain);
     rejected(q, &list, missing);
@@ -97,5 +117,112 @@ pub(super) fn run(q: &Queue) {
                 .copied()
                 .eq((0..16).map(|i| 2 * i + parity as u32)));
         }
+    }
+}
+
+// With only a store on the direct heap there is no interlocked operation
+// from which submission could otherwise infer the atomic word access path.
+fn direct_coherent(q: &Queue, rs: Arc<RootSignature>) {
+    let shader = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/coherent66.dxil");
+    let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "native coherent store").unwrap());
+    assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 2, true, "coherent heap").unwrap();
+    let data = buffer(&[GUARD; 3]);
+    put(&heap, 1, raw(&data, 1, 1));
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    list.set_compute_pipeline(p);
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.dispatch(1, 1, 1).unwrap();
+    list.close().unwrap();
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(read::<3>(&data), [GUARD, 42, GUARD]);
+}
+
+fn raw(data: &Resource, start: u32, count: u32) -> Entry {
+    views::uav_entry(
+        Some(data),
+        Some(&desc(&[39, 1, start, 0, count, 0, 0, 0, 1])),
+    )
+    .unwrap()
+}
+
+fn publication(q: &Queue) {
+    let rs = signature(
+        vec![
+            root(RootDescriptorKind::Uav, 0),
+            Param::DescriptorTable(vec![range(Class::Uav, 1, 0, 3, 0)]),
+        ],
+        vec![],
+    );
+    let shader = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/publish66.dxil");
+    let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "native publication").unwrap());
+    assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 3, true, "publication").unwrap();
+    let data = buffer(&[GUARD; 258]);
+    let progress = buffer(&[GUARD, 0, GUARD]);
+    let output = buffer(&[GUARD; 258]);
+    let flags = resource_flags::ALLOW_UNORDERED_ACCESS;
+    let wrong = texture(42, 1, 1, flags);
+    let array = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 2,
+            MipLevels: 1,
+            SampleCount: 1,
+            Format: 42,
+            Flags: flags,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        },
+        "coherent layers",
+    )
+    .unwrap();
+
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    list.set_compute_pipeline(p);
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.compute_root
+        .set_descriptor(0, data.gpu_va + 4)
+        .unwrap();
+    list.compute_root.set_table(1, heap.gpu_base).unwrap();
+    list.dispatch(128, 1, 1).unwrap();
+    list.close().unwrap();
+
+    put(&heap, 0, views::uav_entry(Some(&wrong), None).unwrap());
+    put(&heap, 1, raw(&progress, 1, 1));
+    put(&heap, 2, raw(&output, 1, 256));
+    rejected(q, &list, "incompatible live view");
+    put(
+        &heap,
+        0,
+        views::uav_entry(Some(&array), Some(&desc(&[42, 5, 0, 0, 2, 0]))).unwrap(),
+    );
+    put(&heap, 2, raw(&data, 1, 256));
+    rejected(q, &list, "incompatible overlapping buffer");
+    assert_eq!(read::<3>(&progress), [GUARD, 0, GUARD]);
+    put(&heap, 2, raw(&output, 1, 256));
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+
+    assert_eq!(read::<3>(&progress), [GUARD, 128, GUARD]);
+    let words = read::<258>(&output);
+    assert_eq!([words[0], words[257]], [GUARD; 2]);
+    for i in 0..128 {
+        assert_eq!(
+            &words[2 * i + 1..2 * i + 3],
+            &[i as u32 ^ 0x9876, 5 * i as u32 + 9]
+        );
     }
 }

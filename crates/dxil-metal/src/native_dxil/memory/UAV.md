@@ -50,26 +50,85 @@ different slots must not share a counter word in a dispatch. No shader
 data view may cover a counter word. A disjoint word in the same allocation
 is valid. The existing element bias supports subaligned internal views.
 Applications creating D3D12 views must still follow the
-[D3D12 counter placement rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters).
+[4096-byte placement rule for CreateUnorderedAccessView](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-createunorderedaccessview).
 Counter hazards cover buffer and texture access. Reference-only processes
 keep their existing descriptor path.
 
-The native DXIL binding wire format uses tag 5 when either new property
-occurs. Each record extends tag 4 with a byte whose low two bits encode
+The native DXIL binding wire format uses tag 5 for these properties.
+Each record extends tag 4 with a byte whose low two bits encode
 `counter` and `globally_coherent`, respectively. Both default to false
-when reading older entries. Ordinary records retain tag 4. No compiler
-selection or fallback policy changes.
+when reading older entries. Tag 6 retains that byte when an inline root
+selector is present. Ordinary records retain tag 4. Compiler selection
+and fallback policies are unchanged.
 
-### Counter verification
+## Visibility and ordering
+
+Compute accepts device-coherent raw and structured words and ordinary
+2D and 2D-array UAV texels. The original handle property survives the
+root address, table or heap lookup. The emitted Metal uses
+`coherent(device)` through each buffer pointer and atomic cast, relaxed
+word operations, and `memory_coherence_device` on read/write textures.
+Submission checks each live view and rejects overlapping coherent and
+ordinary access paths. Coherent texture writes retain the same-thread
+texture fence. Cross-thread visibility requires separate synchronization.
+See [Metal sections 4.8, 6.10, 6.13 and 6.16](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+
+Execution synchronization is always local to a threadgroup. The memory
+scope comes from the [DXIL barrier flags](https://microsoft.github.io/DirectX-Specs/d3d/WorkGraphs.html).
+A device UAV fence orders device and texture memory. For a device fence
+with group synchronization in a shader using these views, explicit
+device fences bracket the group rendezvous. Group scope stays local even
+on globally coherent storage. No operation waits for all groups to arrive.
+
+[Interlocked operations](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/interlockedadd)
+do not supply a publication fence. When coherent data and UAV interlocked
+operations coexist, admission tracks pending stores and subsequent reads
+across branches and loop backedges. If the shader stores coherent data,
+every path to a signaling update needs a device UAV fence. A later store
+requires another fence. A path from an update to a coherent read needs a
+device UAV fence too. A handle-only fence cannot establish this whole-UAV
+condition. The check is conservative and can decline independent accesses.
+It does not prove race freedom, forward progress or the application's
+dispatch protocol. Coherent counters, coherent texture interlocked access
+and mixed coherent data with noncoherent interlocked updates remain declined.
+
+## Capture findings
+
+Two read-only portable sets contained 573 and 514 distinct DXIL compute
+inputs. DXC disassembly showed no rasterizer-ordered compute views.
+The second set had 19 ordinary structured counter shaders. Both translation
+modes accepted 17 and the optimized results linked as Metal pipelines.
+Two require gather offsets outside the current Metal lowering. For one
+accepted shader, the original DXIL and root signature ran on an M3 Ultra
+with constructed inputs. Each native mode and the reference producer
+appended the expected 128 words, with exact counts and untouched guards.
+Linking the other shaders provides no evidence about their live bindings.
+
+The first set had four coherent kernels and the second had one. They
+communicate through an interlocked update and use only legacy barrier
+mode 9, which synchronizes group-shared memory and group execution. All
+five remain declined. Four fail the publication check and one encounters
+unsupported storage earlier. The inline ray extension counts above are
+from a separate Tier 1 manifest. Recheck them with
+`PORT_RAY_QUERY_MANIFEST` pointing to its directory and the ignored
+`native_rayquery_manifest` integration test. In DXC disassembly inspect
+the structured UAV stride, the opcode stores and the uses of
+`bufferUpdateCounter` results before interpreting an increment as a ticket.
+
+## Verification
 
 Use a private shader and PSO cache. Run hardware tests serially with
 `MTL_DEBUG_LAYER=1`. The DXC commands in `../fixtures/counters.hlsl` rebuild
-the authored inputs.
+the counter inputs. See `../fixtures/coherence.hlsl` for the publication,
+group exchange and negative examples.
 
 ```sh
 cargo test -p dxil-metal --lib native_dxil::tests::uav -- --test-threads=1
 cargo test -p dxil-metal --lib wire::bindings -- --test-threads=1
 cargo test -p dxil-metal --lib gpu::uav::compare_counters -- --ignored --test-threads=1
+cargo test -p dxil-metal --lib gpu::uav::coherence -- --ignored --test-threads=1
+cargo test -p dxil-metal --test native_uav_targets -- --ignored --test-threads=1 --nocapture
+cargo test -p dxil-metal --test native_rayquery_manifest -- --ignored --test-threads=1 --nocapture
 cargo test -p d3d12-metal --test gpu_native_bindings -- --test-threads=1
 ```
 
@@ -79,6 +138,14 @@ increment, wrapping tickets, nonzero append/consume bases and guards.
 The tested converter updated element zero when given an internal nonzero
 element bias. Only native runs that extra layout against the CPU. Use
 `gpu::uav::dispatch_counters` to run without the converter.
+
+Publication runs 128 groups, each with 32 lanes, and checks every word
+read by the final group against the CPU. The test resets sentinels between
+dispatches. Both native modes run SM 6.5, 6.6 and 6.8. The converter
+comparison covers 6.5 and 6.6. The tested converter diagnosed its SM 6.8
+memory-type barrier lowering as unimplemented, so the 6.8 oracle is the
+CPU. A separate SM 6.8 exchange uses group scope alone. The live D3D test
+also reopens compiled bindings in a fresh cache-only process.
 
 For read-only portable inputs set `PORT_NATIVE_DXIL_MANIFEST` to the
 directory containing `records.p2m`. The ignored test

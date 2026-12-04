@@ -6,20 +6,15 @@ use super::super::{
 use crate::{runtime, DescriptorRangeType as Class};
 use std::fmt::Write;
 
+mod ordering;
+pub(in super::super) use ordering::verify_publication;
+
 pub(in super::super) fn check(
     class: Class,
     kind: Kind,
     coherent: bool,
     counter: bool,
 ) -> Result<()> {
-    check_shape(class, kind, coherent, counter)?;
-    if coherent {
-        return Err(unsupported("UAV device coherence"));
-    }
-    Ok(())
-}
-
-fn check_shape(class: Class, kind: Kind, coherent: bool, counter: bool) -> Result<()> {
     if (coherent || counter) && class != Class::Uav {
         return Err(invalid("UAV properties on a non-UAV"));
     }
@@ -57,7 +52,7 @@ fn check_shape(class: Class, kind: Kind, coherent: bool, counter: bool) -> Resul
 
 impl ResourceAccess {
     pub(crate) fn check_uav_requirements(&self) -> Result<()> {
-        check_shape(self.class, self.kind, self.globally_coherent, self.counter)?;
+        check(self.class, self.kind, self.globally_coherent, self.counter)?;
         if self.counter && !matches!(self.binding, Binding::Table { .. } | Binding::Heap { .. }) {
             return Err(invalid("a UAV counter needs a descriptor slot"));
         }
@@ -69,9 +64,38 @@ impl ResourceAccess {
         {
             return Err(invalid("device-coherent UAV needs a writable binding"));
         }
+        if self.globally_coherent && self.kind.texture_component().is_some() {
+            if matches!(self.binding, Binding::Root { .. }) {
+                return Err(invalid(
+                    "device-coherent texture requires a descriptor slot",
+                ));
+            }
+            if self.atomic {
+                return Err(unsupported(
+                    "device-coherent texture interlocked operations",
+                ));
+            }
+        }
         Ok(())
     }
 }
+
+// Keep the address-space qualifier on the ABI field, local, parameter
+// and atomic cast. Merely changing a fence scope leaves the default
+// threadgroup coherence of the device pointer unchanged.
+pub(in super::super) const COHERENT: &str = r#"
+struct PFCoherentAddress { coherent(device) device uint* data; };
+struct PFCoherentBuffer { coherent(device) device uint* data; ulong view; ulong meta; };
+static_assert(sizeof(PFCoherentBuffer) == 24, "coherent buffer ABI");
+inline uint pf_coherent_load(coherent(device) device uint* p, ulong size, ulong offset) {
+    if (p == nullptr || offset + 4ul > size) return 0u;
+    return atomic_load_explicit(reinterpret_cast<coherent(device) device atomic_uint*>(p) + (offset >> 2), memory_order_relaxed);
+}
+inline void pf_coherent_store(coherent(device) device uint* p, ulong size, ulong offset, uint bits) {
+    if (p != nullptr && offset + 4ul <= size)
+        atomic_store_explicit(reinterpret_cast<coherent(device) device atomic_uint*>(p) + (offset >> 2), bits, memory_order_relaxed);
+}
+"#;
 
 pub(in super::super) fn increment(ir: &Shader, i: &Inst) -> Result<bool> {
     match ir.uint(i.args[1])? {

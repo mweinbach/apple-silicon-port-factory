@@ -85,6 +85,12 @@ impl Check {
     }
 
     fn buffer_mode(&self, words: bool, texture: u64) -> Result<Mode, String> {
+        if self.access.globally_coherent {
+            if !words || texture != 0 {
+                return Err("unproved device-coherent buffer word access".into());
+            }
+            return Ok(Mode::CoherentWords);
+        }
         if self.access.atomic && !words {
             return Err("unproved device word access for buffer atomic".into());
         }
@@ -224,7 +230,12 @@ impl Check {
                         .map_err(|e| e.to_string())?;
                 }
 
-                let mode = if a.atomic {
+                let mode = if a.globally_coherent {
+                    if a.atomic || !self.needs_read_write {
+                        return Err("unproved device-coherent texture access".into());
+                    }
+                    Mode::CoherentTexture(slot.texture_view_id)
+                } else if a.atomic {
                     Mode::AtomicTexture(slot.texture_view_id)
                 } else if a.class == Class::Uav {
                     Mode::TextureUav(slot.texture_view_id, self.stage)

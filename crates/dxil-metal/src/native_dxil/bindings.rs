@@ -193,6 +193,11 @@ impl ResourceAccess {
         if self.class != Class::Uav {
             return false;
         }
+        // Metal texture fences operate on read_write textures. Keep this
+        // access mode even if a particular coherent handle only writes.
+        if self.globally_coherent && self.kind.texture_component().is_some() {
+            return true;
+        }
         if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
             // An interlocked handle always uses device words. Every other
             // typed UAV could still select a hardware texture at submission.

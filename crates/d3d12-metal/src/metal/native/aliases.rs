@@ -10,7 +10,9 @@ pub(super) enum Mode {
     Uav,
     AtomicRead,
     AtomicUav,
+    CoherentWords,
     TextureUav(u64, ShaderStage),
+    CoherentTexture(u64),
     AtomicTexture(u64),
     // Physical slot address. The same slot may be used many times, but
     // two distinct UAVs cannot name the same word in a dispatch.
@@ -44,7 +46,7 @@ impl Aliases {
         for c in group {
             let a = &c.access;
             if a.kind.texture_component().is_some() {
-                textures |= a.write;
+                textures |= a.write || a.globally_coherent;
             } else if a.class != Class::Sampler {
                 // Even ordinary raw and structured pointers must not alias
                 // an SRV or CBV with a write. Pure non-atomic raw/structured
@@ -52,8 +54,9 @@ impl Aliases {
                 check_buffers |= a.class != Class::Uav
                     || a.atomic
                     || a.counter
+                    || a.globally_coherent
                     || matches!(a.kind, ResourceKind::TypedBuffer { .. });
-                buffer_write |= a.write || a.counter;
+                buffer_write |= a.write || a.counter || a.globally_coherent;
             }
         }
         Self {

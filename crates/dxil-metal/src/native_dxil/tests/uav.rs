@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod coherence;
 
 #[test]
 fn decline_ambiguous_extension_slots_and_raster_order_separately() {

@@ -1792,6 +1792,9 @@ impl Resource {
     }
 
     pub(super) fn counter_texture(&self, offset: u64, elements: u64) -> Option<(u64, dxil_metal::native_dxil::CounterView)> {
+        if super::device()?.apple_gpu_family < 6 {
+            return None;
+        }
         // A real view supplies identity, extent and backing. Retain it in
         // buffer_views even when ordinary views use the Metal view pool.
         let t = self.buffer_texture(MTLPixelFormat::R32Uint, offset, elements, true, SWIZZLE_IDENTITY, true)?;
