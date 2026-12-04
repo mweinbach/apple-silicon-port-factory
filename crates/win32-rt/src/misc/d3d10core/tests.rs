@@ -39,6 +39,25 @@ fn rejects_unavailable_drivers_and_invalid_stream_output() {
 }
 
 #[test]
+fn removal_reason_follows_only_the_wrapped_device() {
+    unsafe {
+        assert_eq!(dev_get_device_removed_reason(null_mut()), E_INVALIDARG);
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let dev = device();
+        let other = device();
+        assert_eq!(dev_get_device_removed_reason(dev), S_OK);
+        let renderer = Obj::get(ComObj::inner(dev).renderer.dev());
+        *renderer.core.removed_reason.lock().unwrap() = DXGI_ERROR_INVALID_CALL;
+        assert_eq!(dev_get_device_removed_reason(dev), DXGI_ERROR_INVALID_CALL);
+        assert_eq!(dev_get_device_removed_reason(other), S_OK);
+        assert_eq!(ComObj::release(dev), 0);
+        assert_eq!(ComObj::release(other), 0);
+    }
+}
+
+#[test]
 fn overlapping_views_and_last_release_update_both_devices() {
     if d3d12_metal::metal::device().is_none() {
         return;

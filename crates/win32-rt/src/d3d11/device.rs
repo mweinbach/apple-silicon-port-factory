@@ -2119,7 +2119,7 @@ unsafe extern "win64" fn get_creation_flags(this: PDev) -> u32 {
     Obj::get(this).core.creation_flags
 }
 
-unsafe extern "win64" fn get_device_removed_reason(this: PDev) -> HRESULT {
+pub(crate) unsafe extern "win64" fn get_device_removed_reason(this: PDev) -> HRESULT {
     *Obj::get(this).core.removed_reason.lock().unwrap()
 }
 

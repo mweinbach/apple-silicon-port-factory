@@ -684,7 +684,6 @@ pub(crate) struct D3d10DeviceInner {
     pub(crate) feature_level: u32,
     pub(crate) creation_flags: u32,
     exception_mode: AtomicU32,
-    removed_reason: AtomicI32,
     max_frame_latency: AtomicU32,
     gpu_thread_priority: AtomicI32,
     multithread_protected: AtomicBool,
@@ -3459,7 +3458,9 @@ unsafe extern "win64" fn dev_get_device_removed_reason(this: PDevice) -> HRESULT
     if this.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this).removed_reason.load(Ordering::Acquire)
+    // Map and Present observe the private renderer. Query that same device
+    // so deferred draw and submission failures keep their original reason.
+    dev11::get_device_removed_reason(ComObj::inner(this).renderer.dev())
 }
 
 unsafe extern "win64" fn dev_set_exception_mode(this: PDevice, flags: u32) -> HRESULT {
@@ -4356,7 +4357,6 @@ pub(crate) unsafe fn create_d3d10_device_core(
             feature_level: fl,
             creation_flags: flags,
             exception_mode: AtomicU32::new(0),
-            removed_reason: AtomicI32::new(S_OK),
             max_frame_latency: AtomicU32::new(3),
             gpu_thread_priority: AtomicI32::new(0),
             multithread_protected: AtomicBool::new(false),

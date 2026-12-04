@@ -127,7 +127,8 @@ fn shaders(minor: u32, case: Case) -> Vec<Vec<u8>> {
                 0x0100_0013, // emit
             ]);
         }
-        gs.extend([0x0100_0014, 0x0100_003e]); // cut, ret
+        // CUT ends the strip. EMITTHENCUT (20) would emit an unwritten fourth vertex.
+        gs.extend([0x0100_0009, 0x0100_003e]); // cut, ret
         stages.push(build_container(&[
             (*b"ISGN", &words(&[0, 8])),
             (*b"OSGN", &signature("SV_Position", 1, 0xf)),
@@ -142,6 +143,16 @@ fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
     let cache = if mode == "miss" { &dir } else { root };
     for name in ["logs", "drive", "aot", "ctl", "home"] {
         fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    if mode == "miss" {
+        // Keep the requested namespace discoverable but omit every artifact.
+        // This exercises the actual stage miss even with a strict player.
+        for entry in fs::read_dir(root.join("shaders")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                fs::create_dir_all(cache.join("shaders").join(entry.file_name())).unwrap();
+            }
+        }
     }
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
     cmd.arg("--pe")
@@ -198,8 +209,7 @@ fn run(root: &Path, exe: &Path, mode: &str) -> guest_corpus_common::RunResult {
         );
     }
     // draw.c deliberately draws again after dropping the last guest references.
-    // Check both failures explicitly, even on a cold cache where all pixels
-    // would stay clear regardless of whether the stale objects were unbound.
+    // Check the unbinding diagnostics independently of the final Map result.
     for expected in [
         "D3D10 draw rejected input layout: missing input POSITION0",
         "D3D10 draw requires a vertex shader",
@@ -247,6 +257,7 @@ fn exercise(case: Case) {
         }
     }
     let exe = compile_guest(root, &header);
+    let policy = dxil_metal::CompilerPolicy::from_env().unwrap();
     for mode in ["compile", "cache", "miss"] {
         let result = run(root, &exe, mode);
         let log = &result.log;
@@ -256,16 +267,23 @@ fn exercise(case: Case) {
             }
         }
         if mode == "miss" {
-            assert_eq!(result.exit_code, Some(2), "{log}");
             assert!(
                 log.contains("D3D10 draw failed") && log.contains("cache miss"),
                 "{log}"
             );
-            for marker in ["D3D10 CLEAR sm4.0", "D3D10 CLEAR sm4.1"] {
-                assert!(log.contains(marker), "missing {marker}\n{log}");
+            let (exit, outcome) = if policy == dxil_metal::CompilerPolicy::Msc {
+                (2, "CLEAR")
+            } else {
+                assert!(log.contains("D3D11 rejected recording"), "{log}");
+                (3, "REMOVED")
+            };
+            assert_eq!(result.exit_code, Some(exit), "{log}");
+            for minor in 0..=1 {
+                let marker = format!("D3D10 {outcome} sm4.{minor}");
+                assert!(log.contains(&marker), "missing {marker}\n{log}");
             }
             assert!(!log.contains("D3D10 PASS"), "{log}");
-            eprintln!("empty cache rejected the draw and preserved the clear");
+            eprintln!("empty cache rejected both draws ({outcome})");
         } else {
             assert_eq!(result.exit_code, Some(0), "{mode}\n{log}");
             assert!(!log.contains("D3D10 draw failed"), "{mode}\n{log}");
@@ -285,16 +303,22 @@ fn exercise(case: Case) {
     });
     let manifest =
         dxil_metal::manifest::Manifest::load_strict(root.join("compile/manifest")).unwrap();
-    let recorded: Vec<_> = manifest
-        .entries
-        .iter()
-        .map(|e| manifest.dxil(e).unwrap())
-        .collect();
-    for original in originals.iter().flatten() {
-        assert!(
-            recorded.contains(original),
-            "missing original SHDR in shader manifest"
-        );
+    if policy == dxil_metal::CompilerPolicy::PreferNative {
+        // Selection is for the whole linked program. Replaying an independent
+        // stage would use a different key. Check every original below.
+        assert!(manifest.entries.is_empty(), "mixed stages escaped their group");
+    } else {
+        let recorded: Vec<_> = manifest
+            .entries
+            .iter()
+            .map(|e| manifest.dxil(e).unwrap())
+            .collect();
+        for original in originals.iter().flatten() {
+            assert!(
+                recorded.contains(original),
+                "missing original SHDR in shader manifest"
+            );
+        }
     }
     let recipes = PortablePsoManifest::load(root.join("compile/recipes")).unwrap();
     assert!(recipes.clean_tail);

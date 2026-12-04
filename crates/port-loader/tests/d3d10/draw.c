@@ -159,6 +159,7 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
         OK(D3D10CreateDevice(NULL, D3D10_DRIVER_TYPE_HARDWARE, NULL, 0, D3D10_SDK_VERSION, &dev));
         OK(ID3D10Device_CreateTexture2D(dev, &td, NULL, &target));
     }
+    CHECK(ID3D10Device_GetDeviceRemovedReason(dev) == S_OK);
     td.Usage = D3D10_USAGE_STAGING;
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
@@ -352,9 +353,16 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     ID3D10Device_ClearState(dev);
     ID3D10Device_CopyResource(dev, (ID3D10Resource *)staging, (ID3D10Resource *)target);
     D3D10_MAPPED_TEXTURE2D map;
-    OK(ID3D10Texture2D_Map(staging, 0, D3D10_MAP_READ, 0, &map));
-    CHECK(map.pData && map.RowPitch >= W * 4);
     int changed = 0, mismatch = 0;
+    HRESULT mapped = ID3D10Texture2D_Map(staging, 0, D3D10_MAP_READ, 0, &map);
+    if (mapped == DXGI_ERROR_DEVICE_REMOVED) {
+        CHECK(ID3D10Device_GetDeviceRemovedReason(dev) == DXGI_ERROR_DRIVER_INTERNAL_ERROR);
+        if (sc) CHECK(IDXGISwapChain_Present(sc, 0, DXGI_PRESENT_TEST) == DXGI_ERROR_DEVICE_REMOVED);
+        goto release;
+    }
+    OK(mapped);
+    CHECK(ID3D10Device_GetDeviceRemovedReason(dev) == S_OK);
+    CHECK(map.pData && map.RowPitch >= W * 4);
     for (int y = 0; y < H; y++) {
         const unsigned *row = (const unsigned *)((const char *)map.pData + y * map.RowPitch);
         for (int x = 0; x < W; x++) {
@@ -379,6 +387,7 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     if (!minor) CHECK(FAILED(ID3D10Device_CreateVertexShader(dev, vs1, sizeof(vs1), NULL)));
 #endif
 
+release:
     if (sampler) ID3D10SamplerState_Release(sampler);
     if (srv) ID3D10ShaderResourceView_Release(srv);
     if (source) ID3D10Texture2D_Release(source);
@@ -397,16 +406,20 @@ static int draw(int minor, const unsigned char *vs, size_t vs_len, const unsigne
     ID3D10RenderTargetView_Release(rtv);
     ID3D10Texture2D_Release(staging);
     ID3D10Texture2D_Release(target);
-    if (sc) {
+    if (sc && mapped == S_OK) {
         OK(IDXGISwapChain_Present(sc, 0, 0));
         OK(IDXGISwapChain_ResizeBuffers(sc, 2, W + 1, H, DXGI_FORMAT_UNKNOWN, 0));
         OK(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&target));
         ID3D10Texture2D_GetDesc(target, &td);
         CHECK(td.Width == W + 1 && td.Height == H);
         ID3D10Texture2D_Release(target);
-        IDXGISwapChain_Release(sc);
     }
+    if (sc) IDXGISwapChain_Release(sc);
     CHECK(ID3D10Device_Release(dev) == 0);
+    if (mapped == DXGI_ERROR_DEVICE_REMOVED) {
+        printf("D3D10 REMOVED sm4.%d\n", minor);
+        return 3;
+    }
     if (!changed) {
         printf("D3D10 CLEAR sm4.%d (all %d pixels)\n", minor, W * H);
         return 2;
