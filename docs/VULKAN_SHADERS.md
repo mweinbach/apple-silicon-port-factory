@@ -17,10 +17,12 @@ queue implementation, synchronization, presentation and Apple compilation.
 | `mixed-msl` | direct MSL | optimized SPIR-V vertex and direct MSL fragment | log and forward that original pipeline |
 | `mixed-msl-required` | same | same | reject the batch |
 
-An unknown mode fails closed. Explicit cache-only shader backends, sealed
-bundles, thread-local cache-only sections and iOS disable live processing.
-The same compatibility or required policy applies. No mode changes the
-Direct3D cache format, runs an external tool or ships a new driver.
+An unknown mode fails closed. Each pipeline call checks the shared compiler
+policy. Explicit or automatically selected cache-only shader backends, sealed
+bundles, thread-local cache-only and archive-only sections, and iOS disable
+live processing. The same compatibility or required policy applies. Ordinary
+driver passthrough may still compile shaders inside MoltenVK. No mode changes
+the Direct3D cache format, runs an external tool or ships a new driver.
 
 For example, with `PORT_VULKAN_DYLIB` pointing to the driver, launch a
 Windows Vulkan executable with either policy below.
