@@ -1250,6 +1250,30 @@ impl CommandList {
         args_cpu: Option<&[u8]>,
         count: Option<u64>,
     ) -> Result<(), String> {
+        self.encode_indirect(l, max_count, args, args_cpu, count)?;
+        // D3D resets exactly the arguments named by the signature, including
+        // when no commands ran. A later pipeline may switch producers while
+        // inheriting the same root. Update the real image as well as its
+        // write mask, after every path has finished using its template.
+        if !l.patches.is_empty() && crate::metal::native::enabled() {
+            let root = if l.work == Work::Dispatch {
+                &mut self.compute_root
+            } else {
+                &mut self.gfx_root
+            };
+            root.reset_indirect(&l.patches)?;
+        }
+        Ok(())
+    }
+
+    fn encode_indirect(
+        &mut self,
+        l: &IndirectLayout,
+        max_count: u32,
+        args: u64,
+        args_cpu: Option<&[u8]>,
+        count: Option<u64>,
+    ) -> Result<(), String> {
         if !matches!(l.work, Work::Draw | Work::DrawIndexed | Work::DispatchMesh) {
             self.disc_unmark(0);
         }
