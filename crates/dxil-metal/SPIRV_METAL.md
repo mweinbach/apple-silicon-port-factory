@@ -36,7 +36,7 @@ fn build(msl: &str) -> Result<(u128, Vec<u8>), dxil_metal::Error> {
   separate test.
 
 On a build Mac with a physical Metal 4 GPU, the three 26.0 or newer SDKs,
-the Metal tools and Khronos `spirv-val` on `PATH`, run
+the Metal tools, Khronos `spirv-val` and a SPIR-V capable `dxc` on `PATH`, run
 
 ```sh
 CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 \
@@ -44,15 +44,18 @@ CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 \
   --target aarch64-apple-darwin -- spirv_metal --include-ignored --test-threads=1
 ```
 
-Omit `--include-ignored` for the ordinary unit tests. If only `spirv-val` is
-missing, add `--skip independent_spirv_validation`. The opt-in readbacks
+Omit `--include-ignored` for the ordinary unit tests. Add
+`--skip independent_spirv` if external SPIR-V tools are unavailable, or
+`--skip independent_spirv_dxc` to skip only DXC. The opt-in readbacks
 load the emitted macOS libraries, create pipelines with `MTL4Compiler` and
 submit Metal 4 command buffers. Compute checks specialization, direct slots,
 push constants and guarded runtime arrays. A draw samples four distinct
 texels through interpolated coordinates and compares all 16 RGBA pixels.
 Both run the three authored input formats with the optional passes enabled
-and disabled. Separate tests compile all three stages for iOS and Simulator
-and inspect the library headers without running on either destination.
+and disabled. An independent test uses DXC to generate SPIR-V from authored
+HLSL, validates it and runs the same compute and graphics checks. DXC is
+only a fixture generator here. Separate tests compile all three stages for
+iOS and Simulator and inspect library headers without running on either.
 
 ## Translating SPIR-V, WGSL and GLSL
 

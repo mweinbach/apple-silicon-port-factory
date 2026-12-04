@@ -569,25 +569,28 @@ fn binary_pass_preserves_original_words_and_references() {
     assert!(optimize_spirv(&bytes(&original)).is_err());
 }
 
+fn validate_spirv(module: &[u8]) {
+    let dir = toolchain::Scratch::new().unwrap();
+    let file = dir.0.join("shader.spv");
+    std::fs::write(&file, module).unwrap();
+    let check = Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&file)
+        .output()
+        .expect("install Khronos SPIRV-Tools and add spirv-val to PATH");
+    assert!(
+        check.status.success(),
+        "spirv-val: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
 #[test]
 #[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
 fn independent_spirv_validation() {
-    let dir = toolchain::Scratch::new().unwrap();
-    let file = dir.0.join("shader.spv");
     for original in [bytes(&compute_spirv()), bytes(&graphics_spirv())] {
         let optimized = optimize_spirv(&original).unwrap();
-        for module in [&original, &optimized.bytes] {
-            std::fs::write(&file, module).unwrap();
-            let check = Command::new("spirv-val")
-                .args(["--target-env", "vulkan1.3"])
-                .arg(&file)
-                .output()
-                .expect("install Khronos SPIRV-Tools and add spirv-val to PATH");
-            assert!(
-                check.status.success(),
-                "spirv-val: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
-        }
+        validate_spirv(&original);
+        validate_spirv(&optimized.bytes);
     }
 }

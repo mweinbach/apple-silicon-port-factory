@@ -408,3 +408,51 @@ fn render_readback() {
         );
     }
 }
+
+// Exercise an independent, widely used SPIR-V producer. DXC is only a test
+// input generator. The entire production path starts at its binary output.
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools, dxc with SPIR-V support and spirv-val"]
+fn independent_spirv_dxc_readback() {
+    let gpu = Gpu::new();
+    std::fs::write(gpu.files.0.join("test.hlsl"), include_str!("dxc.hlsl")).unwrap();
+    let generate = |profile: &str, entry: &str| {
+        let out = Command::new("dxc")
+            .current_dir(&gpu.files.0)
+            .args([
+                "-spirv",
+                "-fspv-target-env=vulkan1.3",
+                "-T",
+                profile,
+                "-E",
+                entry,
+                "test.hlsl",
+                "-Fo",
+                "test.spv",
+            ])
+            .output()
+            .expect("add a SPIR-V capable dxc to PATH");
+        assert!(
+            out.status.success(),
+            "dxc {profile}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(gpu.files.0.join("test.spv")).unwrap();
+        validate_spirv(&bytes);
+        bytes
+    };
+    let cs = generate("cs_6_0", "main");
+    let vs = generate("vs_6_0", "vs");
+    let fs = generate("ps_6_0", "fs");
+    for optimize in [false, true] {
+        let mut opts = selected("main");
+        opts.optimize = optimize;
+        dispatch(&gpu, ShaderSource::Spirv(&cs), opts, false);
+        draw(
+            &gpu,
+            ShaderSource::Spirv(&vs),
+            ShaderSource::Spirv(&fs),
+            optimize,
+        );
+    }
+}
