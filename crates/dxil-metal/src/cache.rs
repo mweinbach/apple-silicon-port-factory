@@ -19,7 +19,7 @@ use crate::Error;
 
 mod groups;
 mod provenance;
-pub use groups::{graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
+pub use groups::{ray_dispatch_key, graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
 static GLOBAL_PIPELINE: OnceLock<Result<ShaderPipeline, Error>> = OnceLock::new();
 
