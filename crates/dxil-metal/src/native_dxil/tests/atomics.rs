@@ -148,8 +148,11 @@ fn texture_atomics_require_live_view_proof_even_for_write_only_source() {
     let req = CompileRequest::new(TEXTURE, Some(&rs), &opts);
     let t = translate(&req).unwrap();
     assert!(crate::translate_native(&req).is_ok());
-    assert!(matches!(crate::native::translate_for_dispatch(&req),
-        Err(crate::Error::Unsupported(s)) if s.contains("ShaderAtomic")));
+    let dispatch = crate::native::translate_for_dispatch(&req).unwrap();
+    assert_eq!(
+        dispatch.bindings,
+        crate::native::NativeBindings::Dxil(t.access.clone())
+    );
     let mut checked = 0;
     for r in &t.access {
         if r.register < 2 {

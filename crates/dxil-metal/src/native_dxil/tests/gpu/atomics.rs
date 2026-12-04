@@ -1,4 +1,4 @@
-use super::super::atomics::{uav_root, SHARED, UAV};
+use super::super::atomics::{texture_root, uav_root, SHARED, TEXTURE, UAV};
 use super::*;
 
 mod views;
@@ -175,8 +175,7 @@ fn dispatch_atomics_reference() {
     uav(&g, |rs| g.kernels(UAV, rs, true));
 }
 
-fn texture(g: &Gpu, reference: bool) {
-    use super::super::atomics::{texture_root, TEXTURE};
+fn texture(g: &Gpu, kernels: impl FnOnce(&RootSignature) -> Vec<Kernel>) {
     let rs = texture_root();
     let l = rs.layout();
     let opts = CompileOptions::default();
@@ -205,7 +204,7 @@ fn texture(g: &Gpu, reference: bool) {
     access(1)
         .check_atomic_texture(&slot(&extrema), &extrema, usage)
         .unwrap();
-    for k in g.kernels(TEXTURE, &rs, reference) {
+    for k in kernels(&rs) {
         for null in [false, true] {
             if null && k.reference {
                 continue;
@@ -270,19 +269,20 @@ fn texture(g: &Gpu, reference: bool) {
 #[test]
 #[ignore = "requires a physical Metal 4 device with texture atomics"]
 fn dispatch_texture_atomics_native() {
-    texture(&Gpu::new(), false);
+    let g = Gpu::new();
+    texture(&g, |rs| g.kernels(TEXTURE, rs, false));
 }
 
 #[test]
 #[ignore = "requires a physical Metal 4 device with texture atomics and the reference converter"]
 fn dispatch_texture_atomics_reference() {
-    texture(&Gpu::new(), true);
+    let g = Gpu::new();
+    texture(&g, |rs| g.kernels(TEXTURE, rs, true));
 }
 
 #[test]
 #[ignore = "requires macOS Metal 4 tools and hardware, with an isolated native cache"]
 fn dispatch_cached_memory() {
-    use super::super::atomics::{texture_root, TEXTURE};
     use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
     let g = Gpu::new();
     let dir = std::env::temp_dir().join(format!("native-memory-cache-{}", std::process::id()));
@@ -322,8 +322,11 @@ fn dispatch_cached_memory() {
     );
     let rs = texture_root();
     let req = CompileRequest::new(TEXTURE, Some(&rs), &opts);
-    assert!(
-        matches!(build.compile(&req), Err(crate::Error::Unsupported(e)) if e.contains("ShaderAtomic"))
+    let c = build.compile(&req).unwrap();
+    assert_eq!(c.producer, ShaderProducer::NativeDxil);
+    assert_eq!(
+        c.native_bindings,
+        Some(crate::native::NativeBindings::Dxil(translate(&req).unwrap().access))
     );
     drop(build);
 
@@ -339,7 +342,8 @@ fn dispatch_cached_memory() {
     };
     shared(&g, |rs| load(SHARED, rs, &a));
     uav(&g, |rs| load(UAV, rs, &b));
-    assert_eq!((player.stats().disk_hits, player.stats().compiles), (2, 0));
+    texture(&g, |rs| load(TEXTURE, rs, &c));
+    assert_eq!((player.stats().disk_hits, player.stats().compiles), (3, 0));
     drop(player);
     std::fs::remove_dir_all(dir).unwrap();
 }
