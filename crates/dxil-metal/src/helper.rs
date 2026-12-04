@@ -35,6 +35,7 @@ const MAGIC: u32 = u32::from_le_bytes(*b"AW2D");
 const OP_HELLO: u8 = 1;
 const OP_COMPILE: u8 = 2;
 const OP_STAGE_IN: u8 = 3;
+const OP_SM13: u8 = 4;
 /// Makes the worker abort (exercises crash recovery in tests).
 const OP_ABORT: u8 = 0xFF;
 /// Makes the worker sleep `u32` ms (exercises the request timeout in tests).
@@ -177,6 +178,23 @@ fn handle(
                 options: &options,
             };
             let s = compiler.compile(&req, route)?;
+            wire::put_shader(&mut w, &s);
+        }
+        OP_SM13 => {
+            let compiler = compiler.as_ref().ok_or_else(|| Error::Helper("missing compiler negotiation".into()))?;
+            let expected = ShaderStage::from_raw(r.u32()?);
+            let optimize = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::InvalidInput("invalid SM1–3 optimization flag".into())),
+            };
+            let bytes = r.bytes()?;
+            if r.remaining() != 0 {
+                return Err(Error::InvalidInput("trailing SM1–3 request data".into()));
+            }
+            let s = crate::native_sm13::compile_for_namespace(
+                bytes, Some(expected), optimize, compiler.native_tools()?, compiler.fingerprint(),
+            )?;
             wire::put_shader(&mut w, &s);
         }
         OP_STAGE_IN => {
@@ -905,6 +923,12 @@ impl HelperClient {
         let lrs = req.local_root_signature.map(|r| r.desc().to_rts0());
         w.opt_bytes(rs.as_deref()).opt_bytes(lrs.as_deref());
         wire::put_options(&mut w, req.options);
+        self.request(&w.buf, key)
+    }
+
+    pub(crate) fn compile_sm13(&self, bytes: &[u8], stage: ShaderStage, optimize: bool, key: u128) -> Result<CompiledShader, Error> {
+        let mut w = Writer::with_capacity(bytes.len() + 16);
+        w.u8(OP_SM13).u32(stage.to_raw()).bool(optimize).bytes(bytes);
         self.request(&w.buf, key)
     }
 

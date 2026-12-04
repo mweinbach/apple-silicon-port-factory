@@ -14,6 +14,7 @@ use crate::{
 pub enum NativeBindings {
     Dxil(Vec<crate::native_dxil::ResourceAccess>),
     Dxbc(Vec<crate::native_dxbc::Binding>),
+    Sm13(Box<crate::native_sm13::StageMetadata>),
 }
 
 /// Inspectable output before invoking the Apple device toolchain. Native entries
@@ -140,6 +141,25 @@ pub fn compiler_fingerprint(policy: CompilerPolicy) -> Result<String, Error> {
     Ok(DirectCompiler::open(policy)?.fingerprint)
 }
 
+fn build_key(policy: CompilerPolicy, build: &str, tools: u128) -> KeyHasher {
+    let mut key = KeyHasher::new("port-factory/direct-compiler/v2");
+    key.bytes(build.as_bytes())
+        .bytes(policy.as_str().as_bytes())
+        .u128(tools);
+    key
+}
+
+/// The same native namespace for explicit SDK builds and the configured pipeline.
+/// Does not load a converter or probe the host.
+pub fn native_namespace(tools: &MetalToolchain) -> String {
+    recorded_native_namespace(env!("PORT_SHADER_BUILD"), tools.fingerprint())
+}
+
+pub(crate) fn recorded_native_namespace(build: &str, tools: u128) -> String {
+    let key = build_key(CompilerPolicy::Native, build, tools);
+    format!("pf2-native-{:032x}", key.finish())
+}
+
 /// Parse a `PORT_SHADER_TARGET` value without changing the environment or probing tools.
 pub fn parse_target(raw: &str) -> Result<MetalTarget, Error> {
     let bad = || {
@@ -186,13 +206,10 @@ impl DirectCompiler {
             ));
         }
         let tools = MetalToolchain::discover(target)?;
-        let mut key = KeyHasher::new("port-factory/direct-compiler/v2");
-        key.bytes(env!("PORT_SHADER_BUILD").as_bytes())
-            .bytes(policy.as_str().as_bytes())
-            .u128(tools.fingerprint());
-        let kind = if policy == CompilerPolicy::Native {
-            "native"
+        let fingerprint = if policy == CompilerPolicy::Native {
+            native_namespace(&tools)
         } else {
+            let mut key = build_key(policy, env!("PORT_SHADER_BUILD"), tools.fingerprint());
             key.bytes(crate::ffi::api()?.fingerprint.as_bytes());
             if let Some(file) = crate::dxilconv::library_path() {
                 if let Some(uuid) = crate::ffi::macho_uuid(file) {
@@ -203,9 +220,8 @@ impl DirectCompiler {
                     key.bytes(b"dxilconv-content").u128(hash128(&bytes));
                 }
             }
-            "mixed"
+            format!("pf2-mixed-{:032x}", key.finish())
         };
-        let fingerprint = format!("pf2-{kind}-{:032x}", key.finish());
         let selection = Selection::load(policy, &fingerprint)?;
         let fingerprint = selection
             .as_ref()
@@ -228,10 +244,13 @@ impl DirectCompiler {
     }
 
     pub(crate) fn compile_linked_msl(&self, source: &str) -> Result<Vec<u8>, Error> {
-        let (_, tools) = self.native.as_ref().ok_or_else(|| {
-            Error::Unsupported("linked MSL requires a native Metal toolchain".into())
-        })?;
-        tools.compile(source)
+        self.native_tools()?.compile(source)
+    }
+
+    pub(crate) fn native_tools(&self) -> Result<&MetalToolchain, Error> {
+        self.native.as_ref().map(|(_, tools)| tools).ok_or_else(|| {
+            Error::Unsupported("this stage requires a native Metal toolchain".into())
+        })
     }
 
     pub(crate) fn compile(

@@ -36,37 +36,37 @@ struct Job {
 }
 
 struct Recorded {
-    entry_point: Option<String>,
+    entry: manifest::ManifestEntry,
     root_signature: Option<Vec<u8>>,
     local_root_signature: Option<Vec<u8>>,
-    expected_stage: Option<ShaderStage>,
-    options: CompileOptions,
 }
 
 /// Jobs from a manifest (`prewarm --manifest`); unreadable entries go to `failures`.
 fn manifest_jobs(dir: &std::path::Path, failures: &mut Vec<String>) -> Vec<Job> {
-    let m = manifest::Manifest::load(dir).unwrap_or_else(|e| {
+    let m = manifest::Manifest::load_strict(dir).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2)
     });
     let mut jobs = Vec::new();
     for e in &m.entries {
         let load = || -> Result<Job, Error> {
-            let dxil = m.dxil(e)?;
+            let dxil = m.input(e)?;
             let rs = e.root_signature.map(|h| m.root_signature_blob(h)).transpose()?;
             let lrs = e.local_root_signature.map(|h| m.root_signature_blob(h)).transpose()?;
-            let entry = e.entry_point.clone().or_else(|| dxbc::Container::parse(&dxil).ok()?.psv_entry_point()).unwrap_or_default();
+            let entry = if e.kind == manifest::ManifestKind::Direct3D {
+                e.entry_point.clone().or_else(|| dxbc::Container::parse(&dxil).ok()?.psv_entry_point()).unwrap_or_default()
+            } else {
+                format!("{:?} {:?}", e.kind, e.expected_stage)
+            };
             Ok(Job {
                 bundle: "manifest".into(),
                 stage_name: "recorded",
                 entry,
                 dxil,
                 recorded: Some(Recorded {
-                    entry_point: e.entry_point.clone(),
+                    entry: e.clone(),
                     root_signature: rs,
                     local_root_signature: lrs,
-                    expected_stage: e.expected_stage,
-                    options: e.options.clone(),
                 }),
             })
         };
@@ -406,7 +406,8 @@ fn prewarm(args: &[String], include_rfx: bool, include_pe: bool) {
                 if trace {
                     eprintln!("compile {} {} {}", i, job.bundle, job.entry);
                 }
-                let summary = dxbc::summarize(&job.dxil).ok();
+                let portable = job.recorded.as_ref().is_some_and(|r| r.entry.kind != manifest::ManifestKind::Direct3D);
+                let summary = if portable { None } else { dxbc::summarize(&job.dxil).ok() };
                 let mut profile = summary.as_ref().and_then(|s| s.program).map_or("unknown".into(), |p| p.profile());
                 let mut features = summary.as_ref().map_or(0, |s| s.features);
                 // For library exports, report the export kind and its own feature bits.
@@ -422,12 +423,16 @@ fn prewarm(args: &[String], include_rfx: bool, include_pe: bool) {
                     // Manifest replay: exactly the request the game made.
                     let load = |b: &Option<Vec<u8>>| b.as_ref().map(|b| pipeline.root_signature(b)).transpose();
                     r = match (load(&rec.root_signature), load(&rec.local_root_signature)) {
+                        (Ok(_), Ok(_)) if rec.entry.kind != manifest::ManifestKind::Direct3D => {
+                            rs = None;
+                            rec.entry.compile_portable(&pipeline, &job.dxil)
+                        }
                         (Ok(g), Ok(l)) => {
                             rs = g;
                             lrs = l;
-                            let mut req = CompileRequest::new(&job.dxil, rs.as_deref(), &rec.options);
-                            req.entry_point = rec.entry_point.as_deref();
-                            req.expected_stage = rec.expected_stage;
+                            let mut req = CompileRequest::new(&job.dxil, rs.as_deref(), &rec.entry.options);
+                            req.entry_point = rec.entry.entry_point.as_deref();
+                            req.expected_stage = rec.entry.expected_stage;
                             req.local_root_signature = lrs.as_deref();
                             pipeline.compile(&req)
                         }

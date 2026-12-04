@@ -519,6 +519,21 @@ impl PsoManifestWriter {
         Ok(true)
     }
 
+    pub(crate) fn record_sm13(
+        &self,
+        key: u128,
+        payload: &[u8],
+        stages: [(u128, &[u8]); 2],
+    ) -> Result<bool, String> {
+        if self.seen.read().unwrap().contains(&key) {
+            return Ok(false);
+        }
+        for (hash, bytes) in stages {
+            self.ensure_blob_with_hash(hash, bytes)?;
+        }
+        self.append_encoded_record(key, payload)
+    }
+
     /// Record a resolved executable state, including all local roots and linked libraries.
     pub fn record_raytracing(&self, desc: &StateObjectDesc) -> Result<bool, String> {
         self.record_ray_capture(&RayCapture::new(desc)?)
@@ -1104,7 +1119,7 @@ pub struct PrewarmProgress {
 /// or the unscoped default `<pso cache>/pso_manifest`) plus all read-only bundled fallback
 /// directories. When `PORT_PSO_MANIFEST` is unset, unrelated per-game `<pso cache>/pso_manifests/*`
 /// directories are intentionally excluded so raw `--pe` runs do not prewarm other titles.
-fn discover_warm_launch_pso_dirs() -> Vec<PathBuf> {
+pub(crate) fn discover_warm_launch_pso_dirs() -> Vec<PathBuf> {
     if dxil_metal::precompiled::active().is_some() {
         return PsoManifest::discover_dirs();
     }
@@ -1141,15 +1156,17 @@ fn unseen_pso_dirs_with_digests(
     for dir in candidate_dirs {
         let Ok(m) = dxil_metal::pso_manifest::PortablePsoManifest::load(dir) else { continue };
         let d = m.content_digest();
-        // A logical digest alone cannot certify the current ray producer or
-        // its specialized link. Only recheck ray entries on the warm fast path.
-        let ray_links_covered = || m.entries.iter().all(|entry| match &entry.recipe {
+        // The same input manifest can produce different specialized ray links
+        // or SM1–3 libraries. A live draw's archive cannot cover a portable pair.
+        let links_covered = || m.entries.iter().all(|entry| match &entry.recipe {
             PsoRecipe::Raytracing { state } => {
                 ray_link::warm_link_covered(cache, state, entry.key, |h| m.read_blob(h))
             }
+            PsoRecipe::Sm13 { state } => super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))
+                .is_ok_and(|key| cache.has_indexed_render_key(key)),
             _ => true,
         });
-        if d != 0 && (!cache.is_manifest_prewarmed(d) || !ray_links_covered()) {
+        if d != 0 && (!cache.is_manifest_prewarmed(d) || !links_covered()) {
             unseen.push((dir.clone(), d));
         }
     }
@@ -1185,6 +1202,10 @@ fn expected_keys_for_recipe(
     load_rs: &impl Fn(&PsoManifest, u128) -> Result<Arc<RootSignature>, String>,
 ) -> Result<Vec<ExpectedCacheKey>, String> {
     match &entry.recipe {
+        PsoRecipe::Sm13 { state } => {
+            let key = super::sm13::expected_key(state, entry.key, |h| m.read_blob(h))?;
+            Ok(vec![ExpectedCacheKey::Render(key)])
+        }
         PsoRecipe::Raytracing { state } => {
             let key = ray_link::expected_key(state, entry.key, |h| m.read_blob(h))?;
             Ok(vec![ExpectedCacheKey::Compute(key)])
@@ -1602,6 +1623,19 @@ fn default_prewarm_jobs() -> usize {
         })
 }
 
+fn replay_portable_stage(
+    pipe: &ShaderPipeline,
+    manifest: &dxil_metal::manifest::Manifest,
+    entry: &dxil_metal::manifest::ManifestEntry,
+) -> Result<(), String> {
+    let bytes = manifest.input(entry).map_err(|e| e.to_string())?;
+    let shader = entry.compile_portable(pipe, &bytes).map_err(|e| e.to_string())?;
+    if matches!(entry.kind, dxil_metal::manifest::ManifestKind::Sm13 { .. }) {
+        super::sm13::Shader::from_artifact(&shader)?;
+    }
+    Ok(())
+}
+
 fn replay_one_recipe(
     cache: &PipelineCache,
     m: &PsoManifest,
@@ -1609,6 +1643,7 @@ fn replay_one_recipe(
     load_rs: &impl Fn(&PsoManifest, u128) -> Result<Arc<RootSignature>, String>,
 ) -> Result<(), String> {
     match &entry.recipe {
+        PsoRecipe::Sm13 { state } => super::sm13::replay(cache, state, entry.key, |h| m.read_blob(h)),
         PsoRecipe::Raytracing { state } => ray_link::replay(cache, state, entry.key, |h| m.read_blob(h)),
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             load_rs(m, *rs_hash)
@@ -2140,7 +2175,7 @@ pub fn verify_cache_hits_in_dir_with_shaders(
 
     let mut shader_manifests = Vec::with_capacity(shader_manifest_dirs.len());
     for d in shader_manifest_dirs {
-        let m = dxil_metal::manifest::Manifest::load(d)
+        let m = dxil_metal::manifest::Manifest::load_strict(d)
             .map_err(|e| format!("shader verify: failed to load manifest {}: {e}", d.display()))?;
         shader_manifests.push(m);
     }
@@ -2249,6 +2284,9 @@ pub fn verify_cache_hits_in_dir_with_shaders(
                         };
                         let m = &shader_manifests[*mi];
                         let r = (|| -> Result<(), String> {
+                            if e.kind != dxil_metal::manifest::ManifestKind::Direct3D {
+                                return replay_portable_stage(shader_pipe, m, e);
+                            }
                             let dxil = m.dxil(e).map_err(|err| format!("{err}"))?;
                             let rs = e
                                 .root_signature
@@ -2503,6 +2541,9 @@ fn prewarm_for_current_device_dirs_with_progress(
                         let Some((mi, e)) = entries.get(i) else { break };
                         let m = &manifests[*mi];
                         let r = (|| -> Result<(), String> {
+                            if e.kind != dxil_metal::manifest::ManifestKind::Direct3D {
+                                return replay_portable_stage(pipe, m, e);
+                            }
                             let dxil = m.dxil(e).map_err(|err| format!("{err}"))?;
                             let rs = e
                                 .root_signature
