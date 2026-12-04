@@ -279,6 +279,9 @@ pub(super) fn translate(
             .at(i.loc));
         }
     }
+    if !super::arrays::parameters(&plan).is_empty() {
+        return Err(unsupported("direct heaps in a geometry pre-raster stage"));
+    }
     if super::ray_query::has_scene(ir) {
         return Err(unsupported("inline ray query in a geometry pre-raster stage"));
     }

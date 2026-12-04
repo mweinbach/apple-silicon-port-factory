@@ -133,6 +133,9 @@ impl Interface {
     }
 
     fn parameters(&self, s: &mut String, ir: &Shader, plan: &Plan) {
+        for parameter in super::super::arrays::parameters(plan) {
+            writeln!(s, "  {parameter},").unwrap();
+        }
         if !ir.resources.is_empty() {
             writeln!(
                 s,

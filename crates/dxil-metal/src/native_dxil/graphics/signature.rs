@@ -19,7 +19,7 @@ impl Interface {
     ) -> Result<Self> {
         let vertex = match stage {
             ProgramKind::Vertex => true,
-            ProgramKind::Pixel => false,
+            ProgramKind::Pixel | ProgramKind::Geometry => false,
             _ => return Err(unsupported(format!("graphics interface for {stage:?}"))),
         };
         let (input, output) = if signatures == 0 {
