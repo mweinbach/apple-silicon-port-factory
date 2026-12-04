@@ -446,19 +446,10 @@ impl RootSignatureDesc {
         }))
     }
 
-    /// Like [`covering`](Self::covering), from the DXIL's own binding tables (PSV0, or RDAT for
-    /// libraries) — works for shaders the converter refuses to compile without a root signature.
-    /// For SM4/SM5 (`SHEX`/`SHDR`) containers, converts via `dxilconv` first to read `PSV0`.
+    /// Like [`covering`](Self::covering), using only the shader's own declarations
+    /// (SHDR/SHEX, PSV0 or library RDAT). No converter is required to build the layout.
     pub fn covering_dxil(dxil: &[u8]) -> Option<Self> {
-        let parsed = Container::parse(dxil).ok()?;
-        let converted;
-        let container = if parsed.is_sm4_bytecode() {
-            converted = crate::dxilconv::convert_signed(dxil).ok()?;
-            Container::parse(&converted).ok()?
-        } else {
-            parsed
-        };
-        let res = container.resource_bindings()?;
+        let res = Container::parse(dxil).ok()?.resource_bindings()?;
         Some(Self::covering_bindings(res.iter().filter_map(|r| {
             let t = DescriptorRangeType::from_raw(r.range_type)?;
             let n = if r.upper_bound == u32::MAX { flags::UNBOUNDED } else { r.upper_bound.saturating_sub(r.lower_bound) + 1 };
