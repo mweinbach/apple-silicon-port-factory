@@ -349,6 +349,30 @@ fn exact_prewarm_and_archive_reopen() {
         (count, 0, count),
         "{report:?}"
     );
+    if policy == CompilerPolicy::PreferNative {
+        // The same shaders are already resident under both a native and
+        // an MSC group. A third, legal IA layout needs its own decision.
+        // Replay must miss even though every individual stage is available.
+        let mut other = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+        other.input_layout[1].aligned_byte_offset += 4;
+        preflight_native_tessellation(&other, &hs, &ds, None).unwrap();
+        let error = dxil_metal::cache::run_cache_only(|| {
+            GraphicsPipeline::new_tessellation_in_cache(
+                &cache,
+                rs.clone(),
+                &other,
+                &hs,
+                &ds,
+                None,
+                "unrecorded layout",
+                true,
+                true,
+            )
+        })
+        .err()
+        .expect("mixed replay reused another layout's stages");
+        assert!(error.contains("miss for key"), "{error}");
+    }
     drop(cache);
     let hits = verify_cache_hits_in_dir(&archive, &dirs, 1).unwrap();
     assert!(hits.passed(), "{hits:?}");
@@ -423,6 +447,24 @@ fn domain_contract_is_checked_on_direct_and_indirect_submission() {
     let t = p.tess_emu.as_ref().unwrap();
     assert!(contract
         .validate(&p.vs, &t.hs, &t.ds, None, p.ps.as_deref())
+        .is_err());
+    let mut stale = (*t.ds).clone();
+    stale.function_name = "old_domain".into();
+    stale.reflection.function_name = stale.function_name.clone();
+    assert!(contract
+        .validate(&p.vs, &t.hs, &stale, t.gs.as_deref(), p.ps.as_deref())
+        .is_err());
+    let mut bad_hull = (*t.hs).clone();
+    let dxil_metal::StageInfo::Hull {
+        max_object_threads_per_patch,
+        ..
+    } = &mut bad_hull.reflection.info
+    else {
+        unreachable!()
+    };
+    *max_object_threads_per_patch -= 1;
+    assert!(contract
+        .validate(&p.vs, &bad_hull, &t.ds, t.gs.as_deref(), p.ps.as_deref())
         .is_err());
     let q = Queue::new(ListType::Direct, "tessellation binding checks").unwrap();
     let rt = rt_texture("contract");

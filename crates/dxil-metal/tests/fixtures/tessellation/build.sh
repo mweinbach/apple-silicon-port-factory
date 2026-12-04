@@ -19,3 +19,7 @@ done
 "$DXC_COMPILE" routing.hlsl transit.ds.dxil ds_6_6 DSTransit -validator-version 1.6
 "$DXC_COMPILE" routing.hlsl routing.gs.dxil gs_6_6 GS -validator-version 1.6
 "$DXC_COMPILE" routing.hlsl routing.ps.dxil ps_6_6 PS -validator-version 1.6
+for stage in vs hs ds; do
+    entry=$(printf '%s' "$stage" | tr '[:lower:]' '[:upper:]')
+    "$DXC_COMPILE" comparison.hlsl "comparison.$stage.dxil" "${stage}_6_6" "$entry" -validator-version 1.6
+done

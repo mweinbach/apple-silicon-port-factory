@@ -150,7 +150,10 @@ impl Interface {
                     writes[b][reg as usize] |= 1 << l.column;
                 } else if !handles(op)
                     && math::signature(op).is_none()
-                    && !matches!(op, 57 | 59 | 62 | 63 | 66 | 68 | 72 | 73 | 139 | 216..=218)
+                    && !matches!(
+                        op,
+                        57 | 59 | 62 | 63 | 65 | 66 | 68 | 72 | 73 | 139 | 216..=218
+                    )
                 {
                     return Err(unsupported(format!("opcode {op} in tessellation")).at(i.loc));
                 }
