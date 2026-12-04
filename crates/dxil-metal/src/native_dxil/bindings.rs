@@ -180,6 +180,15 @@ impl ResourceAccess {
     /// establish matching view type, format/stride, sampler support, lifetime
     /// and residency. Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
+        if self.atomic && self.kind.texture_component().is_some()
+            && *slot != crate::runtime::DescriptorTableEntry::NULL
+        {
+            return Err(unsupported("atomic texture requires a live view, format and ShaderAtomic usage check"));
+        }
+        self.check_slot(slot)
+    }
+
+    pub(super) fn check_slot(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
         use crate::runtime::DescriptorTableEntry;
         if !matches!(
             self.binding,

@@ -121,3 +121,66 @@ fn rejects_bad_uav_coordinates_operation_and_overload() {
         assert!(err.to_string().contains(diagnostic), "{err}");
     }
 }
+
+pub(super) const TEXTURE: &[u8] = include_bytes!("../fixtures/texture_atomic.dxil");
+
+pub(super) fn texture_root() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![range(Class::Uav, 0, 2, 0)]),
+        storage::uav(2),
+    ])
+}
+
+#[test]
+fn texture_atomics_require_live_view_proof_even_for_write_only_source() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    let rs = texture_root();
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(TEXTURE, Some(&rs), &opts)).unwrap();
+    let mut checked = 0;
+    for r in &t.access {
+        if r.register < 2 {
+            assert!(r.atomic && r.read && r.write);
+            assert_eq!(r.texel_load, r.register == 0);
+            r.check_descriptor(&Slot::NULL).unwrap();
+            let err = r.check_descriptor(&Slot::texture(7, 0., 0)).unwrap_err();
+            assert!(err.is_unsupported() && err.to_string().contains("ShaderAtomic"));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2);
+    for part in [
+        "texture2d<uint, access::read_write>",
+        "texture2d<int, access::read_write>",
+        ".atomic_load(",
+        ".atomic_store(",
+        ".atomic_compare_exchange_weak(",
+    ] {
+        assert!(t.msl.contains(part), "{part}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires macOS and iOS Metal 4 SDKs"]
+fn compile_memory_sdks() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    let single = root(vec![storage::uav(0)]);
+    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for (dxil, rs) in [
+            (storage::STORAGE, single.clone()),
+            (storage::REDUCE, single.clone()),
+            (storage::SCOPED, single.clone()),
+            (SHARED, single.clone()),
+            (UAV, uav_root()),
+            (TEXTURE, texture_root()),
+        ] {
+            let t = translate(&CompileRequest::new(dxil, Some(&rs), &opts)).unwrap();
+            let library = tools.compile(&t.msl).unwrap();
+            assert!(library.starts_with(b"MTLB"));
+            eprintln!("{} {target:?}, {} bytes", t.source_entry, library.len());
+        }
+    }
+}

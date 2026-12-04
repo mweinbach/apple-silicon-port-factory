@@ -291,7 +291,7 @@ pub(super) fn descriptor(r: &ResourceAccess) -> Result<String> {
     let (_, component) = component(r.kind)?;
     let access = if r.sampled {
         "sample"
-    } else if r.write && r.texel_load {
+    } else if r.write && (r.texel_load || r.atomic) {
         "read_write"
     } else if r.write {
         "write"
@@ -312,6 +312,9 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
     let r = resource(0);
+    if r.atomic && matches!(op, 66 | 67) {
+        return super::memory::atomic::texture::load_store(s, ir, i, r, op);
+    }
     let srv = r.class == Class::Srv;
     writeln!(s, "  {{ // {} dx.op {op}", i.loc).unwrap();
     if op == 72 && matches!(r.kind, Kind::Raw | Kind::Structured { .. }) {

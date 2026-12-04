@@ -255,7 +255,20 @@ impl DirectCompiler {
                 "linked stages require a group decision".into(),
             ))
         } else {
-            translate_native(req)
+            translate_native(req).and_then(|t| {
+                // A table entry cannot prove Metal texture usage or format.
+                // Keep automatic selection closed until submission validates
+                // each possible live view. Explicit translation still exposes
+                // the checked contract for callers which can do that.
+                if matches!(&t.bindings, NativeBindings::Dxil(views)
+                    if views.iter().any(|r| r.atomic && r.kind.texture_component().is_some()))
+                {
+                    return Err(Error::Unsupported(
+                        "automatic dispatch cannot verify atomic texture format and ShaderAtomic usage".into(),
+                    ));
+                }
+                Ok(t)
+            })
         };
         let translated = match candidate {
             Err(Error::Unsupported(reason)) if mixed => {
