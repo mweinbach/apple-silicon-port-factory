@@ -1,0 +1,204 @@
+//! Independent known answers for a packed UAV load, store and same-lane
+//! reload. Compare both decoded floats and the packed allocation on the GPU.
+use super::*;
+use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier};
+
+const CS: &[u8] = include_bytes!("../fixtures/packed_rw.cs.dxil");
+
+fn pack(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 11) | (b << 22)
+}
+
+#[test]
+#[ignore = "independent control requiring Metal Shader Converter"]
+fn reference() {
+    run(
+        &Queue::new(ListType::Direct, "packed reference").unwrap(),
+        false,
+    );
+}
+
+pub(super) fn run(q: &Queue, native: bool) {
+    for edges in [false, true] {
+        exercise(q, native, edges);
+    }
+}
+
+fn exercise(q: &Queue, native: bool, edges: bool) {
+    let d = d3d12_metal::metal::device().unwrap();
+    let identity = dxil_metal::pso_cache::device_identity(&d.dev);
+    let verified = cfg!(target_arch = "aarch64")
+        && identity == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)"
+        && d.dev.readWriteTextureSupport() == Tier::Tier2;
+    // An explicit reference run can collect independent evidence on another
+    // Tier 2 device. It has no effect on native admission.
+    if !native {
+        assert_eq!(d.dev.readWriteTextureSupport(), Tier::Tier2);
+    }
+    let rs = signature(
+        vec![
+            Param::DescriptorTable(vec![range(Class::Uav, 0, 0, 1, 0)]),
+            root(RootDescriptorKind::Uav, 1),
+        ],
+        vec![],
+    );
+    let p = Arc::new(ComputePipeline::new(rs.clone(), CS, "packed read/write").unwrap());
+    assert_eq!(
+        p.shader.producer,
+        if native {
+            ShaderProducer::NativeDxil
+        } else {
+            ShaderProducer::Msc
+        }
+    );
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "packed table").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    let tex = texture(26, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let good = views::uav_entry(Some(&tex), Some(&desc(&[26, 4, 0, 0]))).unwrap();
+    put(&heap, 0, good);
+
+    // Two pitched rows, with untouched pixels on both sides.
+    let mut source = [GUARD; 128];
+    let mut expected = source;
+    let vectors = vectors(edges);
+    for (i, (before, after, _)) in [1, 2, 65, 66].into_iter().zip(vectors) {
+        source[i] = before;
+        expected[i] = after;
+    }
+    let upload = buffer(&source);
+    let pixels = buffer(&[GUARD; 128]);
+    let report = buffer(&[GUARD; 33]);
+    let fp = PlacedFootprint {
+        format: 26,
+        ..footprint(4, 2)
+    };
+    list.begin(&alloc).unwrap();
+    list.copy_texture_region(
+        CopyLoc::Subresource(&tex, 0),
+        [0; 3],
+        CopyLoc::Footprint(&upload, fp),
+        None,
+    )
+    .unwrap();
+    list.barrier();
+    list.set_compute_pipeline(p);
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.compute_root.set_table(0, heap.gpu_base).unwrap();
+    list.compute_root.set_descriptor(1, report.gpu_va).unwrap();
+    list.dispatch(1, 1, 1).unwrap();
+    list.barrier();
+    list.copy_texture_region(
+        CopyLoc::Footprint(&pixels, fp),
+        [0; 3],
+        CopyLoc::Subresource(&tex, 0),
+        None,
+    )
+    .unwrap();
+    list.close().unwrap();
+
+    if native {
+        let mip = texture(26, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS);
+        put(&heap, 0, views::uav_entry(Some(&mip), None).unwrap());
+        rejected(q, &list, "unverified R11G11B10_FLOAT");
+        let other = texture(24, 1, 1, resource_flags::ALLOW_UNORDERED_ACCESS);
+        put(&heap, 0, views::uav_entry(Some(&other), None).unwrap());
+        rejected(q, &list, "read_write");
+        put(&heap, 0, good);
+        if !verified {
+            rejected(q, &list, "unverified R11G11B10_FLOAT read_write device");
+        }
+        q.wait_idle();
+        assert_eq!(read::<33>(&report), [GUARD; 33]);
+        assert_eq!(read::<128>(&pixels), [GUARD; 128]);
+        if !verified {
+            eprintln!("verified packed rejection on {identity}");
+            return;
+        }
+    }
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    let mut actual = read::<128>(&pixels);
+    let got = read::<33>(&report);
+    if edges {
+        // NaN payloads can change. Require a NaN in the green field before
+        // normalizing just its payload for the exact packed comparison.
+        assert!(((actual[66] >> 11) & 0x7ff) > 0x7c0);
+        actual[66] = (actual[66] & !(0x7ff << 11)) | (0x7e0 << 11);
+    }
+    // Row padding is outside the copied image.
+    for row in [0, 64] {
+        assert_eq!(&actual[row..row + 4], &expected[row..row + 4]);
+    }
+    for (lane, (_, _, values)) in vectors.into_iter().enumerate() {
+        let [r, g, b, x, y, z] = values;
+        for (i, v) in [r, g, b, 1., x, y, z, 1.].into_iter().enumerate() {
+            let bits = got[8 * lane + i];
+            if v.is_nan() {
+                assert!(f32::from_bits(bits).is_nan());
+            } else {
+                assert_eq!(bits, v.to_bits(), "lane {lane}, channel {i}");
+            }
+        }
+    }
+    assert_eq!(got[32], GUARD);
+    eprintln!("packed load, store and reload passed on {identity}, edges={edges}");
+}
+
+// Packed input, packed output, and exact floats from the shader's two reads.
+fn vectors(edges: bool) -> [(u32, u32, [f32; 6]); 4] {
+    if edges {
+        let inf = f32::INFINITY;
+        let sub = 1.0 / 1048576.0;
+        return [
+            // Finite overflow saturates. Infinity survives narrowing.
+            (
+                pack(0x7bf, 0x7bf, 0x3df),
+                pack(0x7bf, 0x77e, 0x3df),
+                [65024., 65024., 64512., 65024., 32256., 64512.],
+            ),
+            (
+                pack(0x7c0, 0x3c0, 0x3e0),
+                pack(0x400, 0x7c0, 0x3e0),
+                [inf, 1., inf, 2., inf, inf],
+            ),
+            (
+                pack(1, 1, 1),
+                pack(2, 1, 0),
+                [sub, sub, sub * 2., sub * 2., sub, 0.],
+            ),
+            (
+                pack(0, 0, 0x3f0),
+                pack(0, 0x7e0, 0),
+                [0., 0., f32::NAN, 0., f32::NAN, 0.],
+            ),
+        ];
+    }
+    let tiny = 1.0 / 16384.0;
+    [
+        (
+            pack(0x3c0, 0x400, 0x220),
+            pack(0x440, 0x400, 0x1e0),
+            [1., 2., 4., 4., 2., 1.],
+        ),
+        // The shader subtracts one from zero in this lane. Blue is unsigned.
+        (
+            pack(0, 0x3e0, 0x210),
+            pack(0x420, 0x3e0, 0),
+            [0., 1.5, 3., 3., 1.5, 0.],
+        ),
+        (
+            pack(0x040, 0x440, 0x1e0),
+            pack(0x480, 0x380, 0x020),
+            [tiny, 4., 1., 8., 0.5, tiny],
+        ),
+        // Format conversion truncates toward zero. The halfway source is
+        // 1 + 19/64, so blue must contain 1 + 9/32.
+        (
+            pack(0x3d3, 0x3d8, 0x1f4),
+            pack(0x418, 0x3a8, 0x1e9),
+            [1.296875, 1.375, 1.625, 2.75, 0.8125, 1.28125],
+        ),
+    ]
+}
