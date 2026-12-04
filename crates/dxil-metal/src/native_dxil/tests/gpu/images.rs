@@ -136,7 +136,22 @@ pub(super) fn layers(g: &Gpu, reference: bool) {
             &(0..8).map(|i| b(z, i % 4, i / 4)).collect::<Vec<_>>(),
         );
     }
-    for k in g.kernels(LAYERS, &rs, reference) {
+    let mut kernels = g
+        .kernels(LAYERS, &rs, reference)
+        .into_iter()
+        .map(|k| (k, false))
+        .collect::<Vec<_>>();
+    if reference {
+        let opts = CompileOptions {
+            compatibility_flags: crate::compat::SAMPLER_LOD_BIAS,
+            ..Default::default()
+        };
+        kernels.push((
+            g.reference(&CompileRequest::new(LAYERS, Some(&rs), &opts)),
+            true,
+        ));
+    }
+    for (k, bias_enabled) in kernels {
         for bias in [0., 1.] {
             let report = g.buffer(&[0xcd; 24 * 16]);
             dispatch(
@@ -155,7 +170,8 @@ pub(super) fn layers(g: &Gpu, reference: bool) {
             // D3D11.3 §22.4.18 includes sampler MIPLODBIAS for sample_l.
             // Detect the reference ignoring it, then require the exact mip-0
             // result across both complete textures. Native must select mip 1.
-            let ignored_bias = k.reference && bias == 1. && get(&dst, 0)[0][2] == a(0, 0, 0)[2];
+            let ignored_bias =
+                k.reference && !bias_enabled && bias == 1. && get(&dst, 0)[0][2] == a(0, 0, 0)[2];
             if ignored_bias {
                 eprintln!("reference divergence: SampleLevel ignores sampler bias +1");
             }

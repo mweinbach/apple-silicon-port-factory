@@ -58,7 +58,10 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s, "kernel void {entry}(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
+    // A valid external name can still be an MSL keyword or collide with a
+    // helper declaration. Only the checked host name enters the string.
+    writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
+    writeln!(s, "kernel void pf_compute_impl(constant uint* root [[buffer({})]], uint3 group [[threadgroup_position_in_grid]]{}{}) {{",
         crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::compute_parameters(ir), wave::parameters(ir)).unwrap();
     wave::compute_ids(&mut s, ir)?;
     body(&mut s, ir, plan, "return;")?;

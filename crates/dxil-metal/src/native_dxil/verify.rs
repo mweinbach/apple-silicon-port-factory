@@ -55,7 +55,7 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
             plan.load_lanes.insert(id, lanes[id]);
         }
     }
-    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new());
+    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new())?;
     plan.memory = super::memory::layout(ir)?;
     Ok(plan)
 }
@@ -67,6 +67,16 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
         .transpose()?
         .unwrap_or(Ty::Void);
     let a = &i.args;
+    let arity = match &i.op {
+        Op::Binary { .. } | Op::Compare { .. } => 2,
+        Op::Cast(_) | Op::Extract(_) => 1,
+        Op::Select => 3,
+        Op::Phi(pred) => pred.len(),
+        _ => a.len(), // Extension operations check their own signatures.
+    };
+    if a.len() != arity {
+        return Err(invalid("instruction operand count"));
+    }
     if !matches!(i.op, Op::Dx { .. }) {
         for &id in a {
             // A phi is the only ordinary instruction allowed an undefined
@@ -157,11 +167,13 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             if index >= 4 {
                 return Err(unsupported("resource residency status"));
             }
-            if !matches!(
-                ir.ty(a[0])?,
-                Ty::Resource(_) | Ty::CBuffer(_) | Ty::Dimensions
-            ) {
-                return Err(unsupported("aggregate extraction type"));
+            let expected = match ir.ty(a[0])? {
+                Ty::Resource(s) | Ty::CBuffer(s) => Ty::Scalar(s),
+                Ty::Dimensions => UINT,
+                _ => return Err(unsupported("aggregate extraction type")),
+            };
+            if ty != expected {
+                return Err(invalid("aggregate extraction result type"));
             }
         }
         Op::Dx { opcode, callee } => {
@@ -179,6 +191,17 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
     use Ty::{Handle as H, Void};
     let a = &i.args;
     let signature = |family: &str, ret: Ty, params: &[Ty]| -> Result<()> {
+        if let (Some((want, _)), Some((got, suffix))) = (
+            family.rsplit_once('.'),
+            name.strip_prefix("dx.op.").and_then(|n| n.rsplit_once('.')),
+        ) {
+            if want == got
+                && matches!(suffix, "i8" | "i16" | "i64" | "f16" | "f64")
+                && family != format!("{got}.{suffix}")
+            {
+                return Err(unsupported(format!("intrinsic overload {suffix}")));
+            }
+        }
         if name != format!("dx.op.{family}") || ty != ret || a.len() != params.len() {
             return Err(invalid(format!(
                 "expected dx.op.{family} {params:?} -> {ret:?}"

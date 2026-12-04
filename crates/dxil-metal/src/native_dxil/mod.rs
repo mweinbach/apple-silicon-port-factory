@@ -20,6 +20,7 @@ mod metadata;
 mod optimize;
 pub mod ray;
 mod ray_query;
+mod request;
 mod stream;
 mod texture;
 mod typed_buffer;
@@ -132,15 +133,11 @@ fn compile(
     dumps: Option<&mut (String, String)>,
 ) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
+    request::container(req.dxil, &c, req.expected_stage)?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
     }
-    for tag in [
-        dxbc::FOURCC_DXIL,
-        dxbc::FOURCC_PSV0,
-        dxbc::FOURCC_SFI0,
-        dxbc::FOURCC_RTS0,
-    ] {
+    for tag in [dxbc::FOURCC_PSV0, dxbc::FOURCC_SFI0, dxbc::FOURCC_RTS0] {
         if c.parts.iter().filter(|p| p.fourcc == tag).count() > 1 {
             return Err(invalid(format!(
                 "duplicate {} part",
@@ -178,15 +175,10 @@ fn compile(
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
-    let mut ir = decode::import(&module, &c, profile)?;
     if let Some(e) = req.entry_point {
-        if e != ir.entry {
-            return Err(invalid(format!(
-                "requested entry {e:?}, module defines {:?}",
-                ir.entry
-            )));
-        }
+        request::entry(&module, e)?;
     }
+    let mut ir = decode::import(&module, &c, profile)?;
     let opts = req.options;
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -197,7 +189,9 @@ fn compile(
     if opts.function_constant_space.is_some()
         || opts.framebuffer_fetch_space.is_some()
         || opts.compatibility_flags
-            & !(crate::compat::BOUNDS_CHECK | crate::compat::DISABLE_NAN_INF_OPTIMIZATION)
+            & !(crate::compat::BOUNDS_CHECK
+                | crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+                | crate::compat::SAMPLER_LOD_BIAS)
             != 0
         || opts.validation_flags != 0
         || !opts.ignore_debug_info
