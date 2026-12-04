@@ -12,11 +12,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dxil_metal::pso_manifest::{
     export_portable_manifests, per_game_manifest_dir, per_game_shader_manifest_dir,
     ExportPsoManifestReport, PortablePsoManifest, PsoManifestSummary, RECORDS_FILE,
 };
+use dxil_metal::{precompiled, CompilerPolicy};
 use port_manifest::GameManifest;
 
 use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release_binary};
@@ -81,6 +82,9 @@ impl PsoPrewarmOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunnerPrewarmStats {
     pub device_identity: String,
+    pub shader_namespace: String,
+    pub shader_compiler: String,
+    pub shader_backend: String,
     pub was_cold_device: bool,
     pub manifests_processed: usize,
     pub tier1_total: usize,
@@ -118,6 +122,10 @@ pub struct RunnerPrewarmStats {
 #[derive(Debug, Clone, Default)]
 pub struct PsoPrewarmReport {
     pub app_id: Option<String>,
+    /// Only populated after verifying the complete shader index. Use
+    /// `bundle-verify --full` to also check the app signature.
+    pub sealed_namespace: Option<String>,
+    pub shader_producers: std::collections::BTreeMap<&'static str, usize>,
     pub pso_manifest_dirs: Vec<PathBuf>,
     pub shader_manifest_dir: Option<PathBuf>,
     pub manifest_summaries: Vec<PsoManifestSummary>,
@@ -262,6 +270,16 @@ impl PsoPrewarmReport {
             )
             .val("manifests", JsonValue::Array(summaries_arr));
 
+        if let Some(namespace) = &self.sealed_namespace {
+            let mut counts = JsonObj::new();
+            for (&name, &count) in &self.shader_producers {
+                counts = counts.usize(name, count);
+            }
+            obj = obj
+                .str("sealed_namespace", namespace.clone())
+                .val("shader_producers", counts.build());
+        }
+
         if let Some(ref exp) = self.export_report {
             obj = obj.val(
                 "export",
@@ -284,6 +302,9 @@ impl PsoPrewarmReport {
         if let Some(ref r) = self.runner {
             let mut robj = JsonObj::new()
                 .str("device_identity", r.device_identity.clone())
+                .str("shader_namespace", r.shader_namespace.clone())
+                .str("shader_compiler", r.shader_compiler.clone())
+                .str("shader_backend", r.shader_backend.clone())
                 .bool("was_cold_device", r.was_cold_device)
                 .usize("manifests_processed", r.manifests_processed)
                 .usize("tier1_total", r.tier1_total)
@@ -291,6 +312,7 @@ impl PsoPrewarmReport {
                 .usize("tier1_failed", r.tier1_failed)
                 .usize("tier1_cache_hits", r.tier1_cache_hits)
                 .usize("tier1_new_compiles", r.tier1_new_compiles)
+                .usize("utility_pipelines", r.utility_pipelines)
                 .usize("pso_total", r.pso_total)
                 .usize("pso_compiled", r.pso_compiled)
                 .usize("pso_failed", r.pso_failed)
@@ -437,11 +459,36 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
                 resolved_manifest_toml = Some(res.join("game.toml"));
             }
             let sc = res.join("ShaderCache");
+            // A packaged runner without the development helper cannot rebuild
+            // a lost release. Do not fall through to an unrelated host capture.
+            if gd.join("Contents/MacOS/port-runner").is_file()
+                && !gd.join("Contents/MacOS/dxil-metald").is_file()
+            {
+                ensure!(
+                    sc.join(precompiled::INDEX).is_file(),
+                    "missing required shader inventory in {}",
+                    sc.display()
+                );
+            }
             if sc.is_dir() {
                 app_bundle_shader_cache = Some(sc);
             }
         } else if resolved_manifest_toml.is_none() && gd.join("game.toml").is_file() {
             resolved_manifest_toml = Some(gd.join("game.toml"));
+        }
+    }
+
+    // `--manifest App.app/Contents/Resources/game.toml` must get the same
+    // sealed replay as `--game-dir App.app`. A build's empty staging directory
+    // has no release payload yet.
+    if app_bundle_shader_cache.is_none() {
+        if let Some(resources) = resolved_manifest_toml.as_deref().and_then(Path::parent) {
+            let root = resources.join("ShaderCache");
+            if resources.ends_with("Contents/Resources")
+                && precompiled::macos_inventory_required(&root)?
+            {
+                app_bundle_shader_cache = Some(root);
+            }
         }
     }
 
@@ -496,12 +543,17 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
         }
         // Honor explicit `PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST` (env > `game.toml [knobs]`)
         // before falling back to default per-game discovery, matching runtime discovery order.
-        if let Some(p) = effective_knob_path(
-            "PORT_PSO_MANIFEST",
-            "AW2_PSO_MANIFEST",
-            parsed_manifest.as_ref(),
-        ) {
-            push_unique_manifest_dir(&mut pso_dirs, p);
+        if !app_bundle_shader_cache
+            .as_ref()
+            .is_some_and(|sc| sc.join(precompiled::INDEX).is_file())
+        {
+            if let Some(p) = effective_knob_path(
+                "PORT_PSO_MANIFEST",
+                "AW2_PSO_MANIFEST",
+                parsed_manifest.as_ref(),
+            ) {
+                push_unique_manifest_dir(&mut pso_dirs, p);
+            }
         }
         if pso_dirs.is_empty() {
             if let Some(ref id) = app_id {
@@ -571,6 +623,7 @@ pub fn export_portable_pso_bundle(
     src_shader_manifest_dir: Option<&Path>,
     dst_shader_cache_dir: &Path,
 ) -> Result<ExportPsoManifestReport> {
+    precompiled::ensure_unsealed_destination(dst_shader_cache_dir)?;
     let dst_pso_manifest = dst_shader_cache_dir.join("pso").join("pso_manifest");
     let exp = export_portable_manifests(src_pso_manifest_dirs, &dst_pso_manifest)
         .map_err(anyhow::Error::msg)?;
@@ -594,9 +647,15 @@ pub fn export_portable_pso_bundle(
 /// Removes any accidentally present host-specific `*.mtl4a` / `*.idx` files under a bundle
 /// `ShaderCache` root.
 pub fn ensure_zero_mtl4a_in_dir(dir: &Path) -> usize {
+    if precompiled::ensure_unsealed_destination(dir).is_err() {
+        return 0;
+    }
     let mut removed = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
+        if cur.join(precompiled::INDEX).exists() || cur.is_symlink() {
+            continue;
+        }
         let Ok(rd) = fs::read_dir(&cur) else {
             continue;
         };
@@ -717,6 +776,9 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
     let device_identity = extract_json_str(data, "device_identity")?;
     let mut st = RunnerPrewarmStats {
         device_identity,
+        shader_namespace: extract_json_str(data, "shader_namespace").unwrap_or_default(),
+        shader_compiler: extract_json_str(data, "shader_compiler").unwrap_or_default(),
+        shader_backend: extract_json_str(data, "shader_backend").unwrap_or_default(),
         was_cold_device: extract_json_bool(data, "was_cold_device").unwrap_or(false),
         manifests_processed: extract_json_u64(data, "manifests_processed").unwrap_or(0) as usize,
         tier1_total: extract_json_u64(data, "tier1_total").unwrap_or(0) as usize,
@@ -764,10 +826,110 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
 /// Only the explicitly selected tools and captures may contribute to a release export.
 pub(crate) struct IsolatedBuild {
     pub home: PathBuf,
+    pub policy: CompilerPolicy,
+    pub msc: Option<ConverterTools>,
+    pub utility_export: Option<PathBuf>,
+}
+
+pub(crate) struct ConverterTools {
     pub helper: PathBuf,
     pub converter: PathBuf,
     pub dxilconv: Option<PathBuf>,
-    pub utility_export: Option<PathBuf>,
+}
+
+/// Match the runner's environment-over-manifest precedence without installing
+/// any game knobs in the factory process.
+pub(crate) fn package_policy(manifest: &GameManifest) -> Result<CompilerPolicy> {
+    if std::env::var_os("PORT_SHADER_COMPILER").is_none() {
+        if let Some(value) = manifest.knobs.get("PORT_SHADER_COMPILER") {
+            return Ok(value.parse()?);
+        }
+    }
+    Ok(CompilerPolicy::from_env()?)
+}
+
+pub(crate) fn check_package_target(manifest: &GameManifest, required: &str) -> Result<()> {
+    let expected = dxil_metal::native::parse_target(required)?;
+    let supplied = if std::env::var_os("PORT_SHADER_TARGET").is_some() {
+        dxil_metal::native::native_target()?
+    } else if let Some(value) = manifest.knobs.get("PORT_SHADER_TARGET") {
+        dxil_metal::native::parse_target(value)?
+    } else {
+        return Ok(());
+    };
+    ensure!(
+        supplied.platform == expected.platform && supplied.min_os == expected.min_os,
+        "PORT_SHADER_TARGET conflicts with the package target {required}"
+    );
+    Ok(())
+}
+
+impl IsolatedBuild {
+    /// A replay can encounter requests absent from the standalone capture.
+    /// Keep any new recordings private. In particular a mixed recipe stage can
+    /// have a derived key and need no standalone artifact at all.
+    pub(crate) fn request_input(&self, cmd: &mut Command, manifest: &Path, verifying: bool) {
+        if verifying {
+            cmd.env("PORT_SHADER_MANIFEST", manifest);
+        } else {
+            cmd.env("PORT_SHADER_MANIFEST", self.home.join("recordings"))
+                .env("PORT_SHADER_MANIFEST_FALLBACK", manifest);
+        }
+    }
+
+    pub fn command(&self, runner: &Path) -> Command {
+        let mut cmd = Command::new(runner);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &self.home)
+            .env("TMPDIR", &self.home)
+            .env("PORT_LOG_DIR", self.home.join("logs"))
+            .env("PORT_SHADER_COMPILER", self.policy.as_str())
+            .env("PORT_SHADER_MANIFEST_FALLBACK", "0")
+            .env("PORT_PSO_MANIFEST_FALLBACK", "0");
+        // Xcode selection matters to native compilation even without utility export.
+        for name in [
+            "DEVELOPER_DIR",
+            "MTL_DEBUG_LAYER",
+            "PORT_SHADERD_WORKERS",
+            "PORT_PREWARM_SHADER_THREADS",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd
+    }
+
+    pub(crate) fn runner(&self, runner: &Path, verify_namespace: Option<&str>) -> Command {
+        let mut cmd = self.command(runner);
+        if let Some(namespace) = verify_namespace {
+            cmd.env("PORT_SHADER_BACKEND", "cache-only")
+                .env("PORT_SHADER_FINGERPRINT", namespace);
+        } else {
+            // These are compiler inputs. A cache-only replay needs only the
+            // resulting exact namespace, even for recipe-specific selection.
+            for name in ["PORT_SHADER_TARGET", "PORT_SHADER_SELECTION"] {
+                if let Some(value) = std::env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            if let Some(msc) = &self.msc {
+                cmd.env("PORT_SHADER_BACKEND", "helper")
+                    .env("PORT_SHADERD", &msc.helper)
+                    .env("METAL_IRCONVERTER_DYLIB", &msc.converter);
+                if let Some(lib) = &msc.dxilconv {
+                    cmd.env("AW2_DXILCONV", lib);
+                }
+            } else {
+                cmd.env("PORT_SHADER_BACKEND", "inprocess");
+            }
+            if let Some(dir) = &self.utility_export {
+                cmd.env("PORT_METAL_UTILITY_EXPORT", dir);
+            }
+        }
+        cmd
+    }
 }
 
 pub(crate) fn run_pso_prewarm_with_build(
@@ -783,6 +945,43 @@ pub(crate) fn run_pso_prewarm_with_build(
         pso_dirs,
         shader_manifest_dir,
     } = resolve_manifest_inputs(opts)?;
+    let shader_manifest_dir = if build.is_some() {
+        // Packaging has already selected its captures. In particular, preserve
+        // an intentionally absent records.aw2m in a recipe-only build.
+        opts.shader_manifest_dir.clone()
+    } else {
+        shader_manifest_dir
+    };
+
+    let (sealed, shader_producers) = match &app_bundle_shader_cache {
+        Some(root) if precompiled::macos_inventory_required(root)? => {
+            let verified = precompiled::Bundle::verify_for(root, precompiled::Platform::MacOS)
+                .context("verifying source app shader inventory")?;
+            (Some(verified.bundle), verified.producers)
+        }
+        _ => (None, Default::default()),
+    };
+    if let Some(bundle) = &sealed {
+        let root = &bundle.root;
+        if !opts.inspect_only {
+            if let Some(dir) = &opts.pso_cache_dir {
+                precompiled::ensure_unsealed_destination(dir)?;
+            }
+            ensure!(
+                opts.export_bundle_dir.is_none(),
+                "a sealed app omits the standalone shader capture. Replay it directly, export recipes with --inspect, or rebuild with --precompiled-shaders and the original --shader-manifest"
+            );
+            ensure!(
+                pso_dirs == [root.join(precompiled::RECIPES)]
+                    && shader_manifest_dir.is_none() && opts.shader_cache_dir.is_none()
+                    && resolved_manifest_toml == root.parent().map(|d| d.join("game.toml")),
+                "a sealed app must replay its own manifests and shader cache. Use --pso-cache for a separate writable device cache"
+            );
+        }
+    } else if !opts.inspect_only {
+        precompiled::ensure_unsealed_destination(&host_shader_cache)?;
+        precompiled::ensure_unsealed_destination(&host_pso_cache)?;
+    }
 
     let mut manifest_summaries = Vec::with_capacity(pso_dirs.len());
     for dir in &pso_dirs {
@@ -792,6 +991,8 @@ pub(crate) fn run_pso_prewarm_with_build(
 
     let mut report = PsoPrewarmReport {
         app_id,
+        sealed_namespace: sealed.as_ref().map(|b| b.namespace.clone()),
+        shader_producers,
         pso_manifest_dirs: pso_dirs.clone(),
         shader_manifest_dir: shader_manifest_dir.clone(),
         manifest_summaries,
@@ -811,6 +1012,9 @@ pub(crate) fn run_pso_prewarm_with_build(
         } else {
             dst_raw.clone()
         };
+        if let Some(bundle) = &sealed {
+            precompiled::ensure_outside_bundle(&bundle.root, &dst_shader_cache)?;
+        }
         let exp = export_portable_pso_bundle(
             &pso_dirs,
             shader_manifest_dir.as_deref(),
@@ -863,30 +1067,21 @@ pub(crate) fn run_pso_prewarm_with_build(
     // verification in a second fresh `port-runner` invocation with `PORT_SHADER_CACHE_FALLBACK`
     // cleared so verification strictly proves the exported bundle itself persisted every
     // required Tier-1 `.aw2s` entry to disk (rather than passing via host cache fallback).
+    let replay = sealed.as_ref();
     let separate_export_verify =
-        report.exported_to.is_some() && opts.verify && !opts.verify_only;
+        (report.exported_to.is_some() || replay.is_some()) && opts.verify && !opts.verify_only;
 
-    let build_runner_cmd = |do_prewarm: bool, do_verify: bool, clear_fallback: bool| -> Command {
-        let mut cmd = Command::new(&runner);
-        if let Some(build) = build {
-            cmd.env_clear()
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .env("HOME", &build.home)
-                .env("TMPDIR", &build.home)
-                .env("PORT_LOG_DIR", build.home.join("logs"))
-                .env("PORT_SHADER_BACKEND", "helper")
-                .env("PORT_SHADERD", &build.helper)
-                .env("METAL_IRCONVERTER_DYLIB", &build.converter);
-            if let Some(lib) = &build.dxilconv {
-                cmd.env("AW2_DXILCONV", lib);
-            }
-            if let (true, Some(dir)) = (do_prewarm, &build.utility_export) {
-                cmd.env("PORT_METAL_UTILITY_EXPORT", dir);
-                if let Some(dev) = std::env::var_os("DEVELOPER_DIR") {
-                    cmd.env("DEVELOPER_DIR", dev);
-                }
-            }
-        }
+    let build_runner_cmd = |do_prewarm: bool,
+                            do_verify: bool,
+                            clear_fallback: bool,
+                            namespace: Option<&str>| {
+        let mut cmd = match build {
+            Some(build) => build.runner(&runner, namespace),
+            None => Command::new(&runner),
+        };
+        cmd.env_remove("PORT_PRECOMPILED_REPLAY_ROOT")
+            .env_remove("PORT_PRECOMPILED_REPLAY_CACHE")
+            .env_remove("PORT_PRECOMPILED_EXPORT_REFLECTION");
         if let Some(ref mp) = resolved_manifest_toml {
             cmd.arg("--manifest").arg(mp);
         }
@@ -895,6 +1090,28 @@ pub(crate) fn run_pso_prewarm_with_build(
         }
         if do_verify {
             cmd.arg("--verify-pso-cache");
+        }
+        if let Some(n) = opts.jobs {
+            cmd.arg("--prewarm-jobs").arg(n.to_string());
+        }
+        cmd.arg("--json");
+        if let Some(bundle) = replay {
+            // A workspace runner reading a signed input must activate the same
+            // policy, reflection inputs, utilities and archives as its launcher.
+            cmd.env("PORT_PRECOMPILED_REPLAY_ROOT", &bundle.root);
+            if std::env::var_os("PORT_SHADER_COMPILER").is_none() {
+                cmd.env("PORT_SHADER_COMPILER", bundle.policy().as_str());
+            }
+            if let Some(dir) = &opts.pso_cache_dir {
+                cmd.env("PORT_PRECOMPILED_REPLAY_CACHE", dir);
+            }
+            return cmd;
+        }
+        if let Some(ns) = namespace.filter(|s| CompilerPolicy::from_namespace(s).is_some()) {
+            cmd.env("PORT_SHADER_BACKEND", "cache-only")
+                .env("PORT_SHADER_FINGERPRINT", ns)
+                .env_remove("PORT_SHADER_TARGET")
+                .env_remove("PORT_SHADER_SELECTION");
         }
         for dir in &runner_pso_dirs {
             cmd.arg("--pso-manifest").arg(dir);
@@ -906,16 +1123,14 @@ pub(crate) fn run_pso_prewarm_with_build(
             cmd.env("PORT_PSO_MANIFEST", "0");
             cmd.env("AW2_PSO_MANIFEST", "0");
         }
-        if let Some(n) = opts.jobs {
-            cmd.arg("--prewarm-jobs").arg(n.to_string());
-        }
-        cmd.arg("--json");
-
         if let Some(ref exported_sc) = report.exported_to {
             // Route portable Tier-1 `.aw2s` shader cache entries directly into the exported bundle
             // while keeping device-specific `MTL4Archive` PSOs strictly outside it on the host.
             cmd.env("PORT_SHADER_CACHE", exported_sc);
             cmd.env("PORT_PSO_CACHE", &host_pso_cache);
+            if do_prewarm && build.is_some_and(|b| b.msc.is_some()) {
+                cmd.env("PORT_PRECOMPILED_EXPORT_REFLECTION", exported_sc);
+            }
             if clear_fallback || build.is_some() {
                 // Explicitly disable ALL fallback shader-cache discovery (`game.toml [knobs]`,
                 // exe-relative bundle paths, and `~/Library/Caches/port-factory/shaders`) so
@@ -959,7 +1174,11 @@ pub(crate) fn run_pso_prewarm_with_build(
             .filter(|m| m.join("records.aw2m").is_file())
             .or_else(|| shader_manifest_dir.clone());
         if let Some(ref sm) = runner_shader_manifest {
-            cmd.env("PORT_SHADER_MANIFEST", sm);
+            if let Some(build) = build {
+                build.request_input(&mut cmd, sm, namespace.is_some());
+            } else {
+                cmd.env("PORT_SHADER_MANIFEST", sm);
+            }
         } else if !opts.pso_manifest_dirs.is_empty()
             || report.app_id.is_some()
             || app_bundle_shader_cache.is_some()
@@ -970,6 +1189,13 @@ pub(crate) fn run_pso_prewarm_with_build(
             cmd.env("PORT_SHADER_MANIFEST", "0");
         }
         if build.is_none()
+            && namespace.and_then(CompilerPolicy::from_namespace).is_none()
+            && matches!(
+                dxil_metal::BackendKind::from_env(),
+                None | Some(dxil_metal::BackendKind::Helper)
+            )
+            && (CompilerPolicy::from_env() != Ok(CompilerPolicy::Native)
+                || dxil_metal::BackendKind::from_env() == Some(dxil_metal::BackendKind::Helper))
             && std::env::var_os("PORT_SHADERD").is_none()
             && std::env::var_os("AW2_SHADERD").is_none()
         {
@@ -990,6 +1216,7 @@ pub(crate) fn run_pso_prewarm_with_build(
         !opts.verify_only,
         (opts.verify && !separate_export_verify) || opts.verify_only,
         opts.verify_only,
+        None,
     );
     let out = cmd
         .output()
@@ -998,30 +1225,59 @@ pub(crate) fn run_pso_prewarm_with_build(
     let stderr = String::from_utf8_lossy(&out.stderr);
     report.runner_exit_code = out.status.code().unwrap_or(1);
     report.runner = parse_runner_prewarm_json(&stdout);
+    if let Some(bundle) = replay.filter(|_| out.status.success()) {
+        let stats = report
+            .runner
+            .as_ref()
+            .context("missing sealed replay report")?;
+        ensure!(
+            stats.shader_namespace == bundle.namespace
+                && stats.shader_compiler == bundle.policy().as_str()
+                && stats.shader_backend == "cache-only",
+            "runner did not activate the sealed shader inventory: {stats:?}"
+        );
+    }
 
     if let Some(ref exported_sc) = report.exported_to {
         ensure_zero_mtl4a_in_dir(exported_sc);
         // When the caller explicitly passed a separate `--shader-cache`, mirror any newly
         // compiled `.aw2s` entries back so both the bundle and explicit cache dir stay warm.
-        if !opts.verify_only {
+        if !opts.verify_only && build.is_none() {
             if let Some(ref explicit_sc) = opts.shader_cache_dir {
-                if explicit_sc != exported_sc {
+                if explicit_sc != exported_sc
+                    && precompiled::ensure_unsealed_destination(explicit_sc).is_ok()
+                {
                     let _ = mirror_aw2s_entries(exported_sc, explicit_sc);
                 }
             }
         }
     }
 
-    if report.runner.is_none() && !out.status.success() {
+    if (build.is_some() || report.runner.is_none()) && !out.status.success() {
         bail!(
-            "port-runner pso-prewarm failed (exit {}): {}",
+            "port-runner pso-prewarm failed (exit {}): {}\n{}",
             report.runner_exit_code,
+            stdout.trim(),
             stderr.trim()
         );
     }
+    if !out.status.success() && !stderr.is_empty() {
+        eprintln!("{}", stderr.trim());
+    }
 
     if separate_export_verify && report.runner_exit_code == 0 {
-        let mut verify_cmd = build_runner_cmd(false, true, true);
+        let namespace = report.runner.as_ref().map(|r| r.shader_namespace.as_str());
+        if let Some(build) = build {
+            ensure!(
+                namespace.and_then(precompiled::namespace_policy) == Some(build.policy),
+                "build runner returned namespace {namespace:?} for requested {} compiler",
+                build.policy.as_str()
+            );
+        }
+        let strict = build.is_some()
+            || replay.is_some()
+            || namespace.and_then(CompilerPolicy::from_namespace).is_some();
+        let mut verify_cmd = build_runner_cmd(false, true, true, namespace);
         let v_out = verify_cmd
             .output()
             .with_context(|| format!("invoking {} for export bundle verification", runner.display()))?;
@@ -1029,8 +1285,24 @@ pub(crate) fn run_pso_prewarm_with_build(
         let v_stderr = String::from_utf8_lossy(&v_out.stderr);
         let v_code = v_out.status.code().unwrap_or(1);
         report.runner_exit_code = v_code;
+        if build.is_some() && !v_out.status.success() {
+            bail!(
+                "isolated cache-only verification failed (exit {v_code}): {v_stdout}\n{v_stderr}"
+            );
+        }
+        if !v_out.status.success() && !v_stderr.is_empty() {
+            eprintln!("{}", v_stderr.trim());
+        }
         if let Some(v_stats) = parse_runner_prewarm_json(&v_stdout) {
             if let Some(ref mut main_stats) = report.runner {
+                ensure!(
+                    !strict
+                        || (v_stats.verify_ran
+                            && v_stats.shader_namespace == main_stats.shader_namespace
+                            && v_stats.shader_compiler == main_stats.shader_compiler
+                            && v_stats.shader_backend == "cache-only"),
+                    "isolated verification used the wrong shader cache or backend: {v_stats:?}"
+                );
                 main_stats.verify_ran = v_stats.verify_ran;
                 main_stats.verify_passed = v_stats.verify_passed;
                 main_stats.verify_archives_loaded = v_stats.verify_archives_loaded;
@@ -1049,13 +1321,34 @@ pub(crate) fn run_pso_prewarm_with_build(
             } else {
                 report.runner = Some(v_stats);
             }
-        } else if !v_out.status.success() {
+        } else if strict || !v_out.status.success() {
             bail!(
                 "port-runner export bundle verify failed (exit {}): {}",
                 v_code,
                 v_stderr.trim()
             );
         }
+    }
+    if let Some(bundle) = replay.filter(|_| report.runner_exit_code == 0) {
+        let stats = report
+            .runner
+            .as_ref()
+            .context("missing sealed replay report")?;
+        ensure!(
+            (opts.verify_only
+                || (stats.pso_total == bundle.recipes
+                    && stats.pso_compiled == bundle.recipes
+                    && stats.tier1_new_compiles == 0))
+                && (!(opts.verify || opts.verify_only)
+                    || (stats.verify_ran
+                        && stats.verify_passed
+                        && stats.verify_pso_total == bundle.recipes
+                        && stats.verify_pso_hits == bundle.recipes
+                        && stats.verify_compiles == 0
+                        && stats.verify_tier1_compiles == 0)),
+            "incomplete sealed replay of {} recipes: {stats:?}",
+            bundle.recipes
+        );
     }
     Ok(report)
 }
@@ -1076,7 +1369,7 @@ fn mirror_aw2s_entries(src_root: &Path, dst_root: &Path) -> Result<usize> {
         let Some(ns_name) = name.to_str() else {
             continue;
         };
-        if !ns_name.starts_with("ir") {
+        if precompiled::namespace_policy(ns_name).is_none() {
             continue;
         }
         let Ok(buckets) = fs::read_dir(&ns_dir) else {
@@ -1116,6 +1409,13 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
     let _ = writeln!(s, "=== Metal 4 Shader & PSO Prewarm ===");
     if let Some(ref id) = report.app_id {
         let _ = writeln!(s, "  App ID           : {id}");
+    }
+    if let Some(namespace) = &report.sealed_namespace {
+        let _ = writeln!(
+            s,
+            "  Sealed inventory : {namespace}, libraries by producer {:?}",
+            report.shader_producers
+        );
     }
     if report.manifest_summaries.is_empty() {
         let _ = writeln!(s, "  PSO Manifests    : (none found)");
@@ -1162,6 +1462,13 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
     }
     if let Some(ref r) = report.runner {
         let _ = writeln!(s, "  Device / OS      : {}", r.device_identity);
+        if !r.shader_namespace.is_empty() {
+            let _ = writeln!(
+                s,
+                "  Shader compiler  : {} ({}, {})",
+                r.shader_compiler, r.shader_backend, r.shader_namespace
+            );
+        }
         let _ = writeln!(s, "  Cold Device      : {}", r.was_cold_device);
         let _ = writeln!(
             s,
@@ -1231,6 +1538,27 @@ mod tests {
         };
         let framed = encode_framed_payload(&encode_recipe(&recipe));
         fs::write(dir.join(RECORDS_FILE), &framed).unwrap();
+    }
+
+    #[test]
+    fn loose_export_cannot_modify_a_sealed_destination_through_an_alias() {
+        let tmp = TempDirGuard::create_unique("sealed-export").unwrap();
+        let cache = tmp.path().join("Signed.app/Contents/Resources/ShaderCache");
+        fs::create_dir_all(cache.join("pso")).unwrap();
+        fs::write(cache.join(precompiled::INDEX), "signed").unwrap();
+        fs::write(cache.join("pso/keep.mtl4a"), "leave intact").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        let src = tmp.path().join("recorded");
+        write_sample_manifest(&src);
+        for dst in [&cache, &alias.join("pso/new")] {
+            let error =
+                export_portable_pso_bundle(std::slice::from_ref(&src), None, dst).unwrap_err();
+            assert!(error.to_string().contains("sealed shader bundle"));
+            assert!(!dst.join("pso/pso_manifest").exists());
+        }
+        assert_eq!(ensure_zero_mtl4a_in_dir(&alias.join("pso")), 0);
+        assert!(cache.join("pso/keep.mtl4a").is_file());
     }
 
     #[test]
@@ -1399,6 +1727,75 @@ mod tests {
                     None => std::env::remove_var(k),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn package_target_checks_manifest_and_explicit_build_override() {
+        let _env = EnvGuard::set(&[("PORT_SHADER_TARGET", None)]);
+        let mut game = GameManifest::default();
+        check_package_target(&game, "ios-26.0").unwrap();
+        game.knobs.insert("PORT_SHADER_TARGET".into(), "ios-26.0".into());
+        check_package_target(&game, "ios-26.0").unwrap();
+        assert!(check_package_target(&game, "ios-simulator-26.0").is_err());
+        assert!(check_package_target(&game, "ios-27.0").is_err());
+        let _override = EnvGuard::set(&[("PORT_SHADER_TARGET", Some(Path::new("macos-27.0")))]);
+        check_package_target(&game, "macos-27.0").unwrap();
+        assert!(check_package_target(&game, "ios-26.0").is_err());
+    }
+
+    #[test]
+    fn isolated_build_keeps_selection_and_tools_off_the_player() {
+        let tmp = TempDirGuard::create_unique("policy-build").unwrap();
+        let selection = tmp.path().join("recipe selection");
+        let _env = EnvGuard::set(&[
+            ("PORT_SHADER_TARGET", Some(Path::new("macos-27.0"))),
+            ("PORT_SHADER_SELECTION", Some(&selection)),
+            ("PORT_SHADER_FINGERPRINT", Some(Path::new("stale"))),
+            ("METAL_IRCONVERTER_DYLIB", Some(Path::new("host-converter"))),
+            ("AW2_DXILCONV", Some(Path::new("host-reflection"))),
+            ("PORT_SHADERD", Some(Path::new("host-worker"))),
+        ]);
+        let mut build = IsolatedBuild {
+            home: tmp.path().to_owned(),
+            policy: CompilerPolicy::PreferNative,
+            msc: Some(ConverterTools {
+                helper: "worker".into(),
+                converter: "converter".into(),
+                dxilconv: Some("reflection".into()),
+            }),
+            utility_export: None,
+        };
+        let env = |ns: Option<&str>, b: &IsolatedBuild| {
+            b.runner(Path::new("runner"), ns)
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let compile = env(None, &build);
+        assert_eq!(compile["PORT_SHADER_COMPILER"], "prefer-native");
+        assert_eq!(
+            compile["PORT_SHADER_SELECTION"],
+            selection.to_str().unwrap()
+        );
+        assert_eq!(compile["PORT_SHADER_TARGET"], "macos-27.0");
+        assert_eq!(compile["PORT_SHADERD"], "worker");
+        assert_eq!(compile["AW2_DXILCONV"], "reflection");
+        assert!(!compile.contains_key("PORT_SHADER_FINGERPRINT"));
+        let ns = "pf2-mixed-0123456789abcdef0123456789abcdef";
+        let verify = env(Some(ns), &build);
+        assert_eq!(verify["PORT_SHADER_BACKEND"], "cache-only");
+        assert_eq!(verify["PORT_SHADER_FINGERPRINT"], ns);
+        assert!(!verify.contains_key("PORT_SHADER_SELECTION"));
+        assert!(!verify.contains_key("PORT_SHADER_TARGET"));
+        build.policy = CompilerPolicy::Native;
+        build.msc = None;
+        let native = env(None, &build);
+        assert_eq!(native["PORT_SHADER_COMPILER"], "native");
+        assert_eq!(native["PORT_SHADER_BACKEND"], "inprocess");
+        for key in ["METAL_IRCONVERTER_DYLIB", "AW2_DXILCONV", "PORT_SHADERD"] {
+            assert!(!native.contains_key(key));
+            assert!(!verify.contains_key(key));
         }
     }
 

@@ -11,6 +11,9 @@ pub(crate) fn prepare_bundled_utilities(archive_only: bool) -> anyhow::Result<us
     use dxil_metal::pso_cache;
 
     if !archive_only && dxil_metal::precompiled::active().is_none() {
+        if let Some(root) = std::env::var_os("PORT_PRECOMPILED_EXPORT_REFLECTION") {
+            port_factory::steam_library::export_legacy_inputs(std::path::Path::new(&root))?;
+        }
         let export = pso_cache::export_dir().map(ToOwned::to_owned).or_else(|| {
             std::env::var_os("PORT_METAL_UTILITY_EXPORT")
                 .filter(|s| !s.is_empty())
