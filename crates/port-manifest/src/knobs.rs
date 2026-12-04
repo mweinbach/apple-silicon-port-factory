@@ -4329,7 +4329,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "msc",
         description: "Shader producer policy. When unset, a cache-only player can inherit its sealed namespace.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_FINGERPRINT",
@@ -4411,6 +4411,24 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Skip invoking registered SetUnhandledExceptionFilter callbacks.",
         affects_aot_key: false,
         crates: &["win32-rt"],
+    },
+    KnobSpec {
+        name: "PORT_SM13_ANGLE_DIR",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional directory of compiled ANGLE Direct3D 9 blit headers for the SM1–3 guest tests.",
+        affects_aot_key: false,
+        crates: &["port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_SM13_SDL_SOURCE",
+        aliases: &[],
+        kind: KnobType::Path,
+        default: "",
+        description: "Optional SDL2 SDL_shaders_d3d.c input for the SM1–3 YUV guest test.",
+        affects_aot_key: false,
+        crates: &["port-loader"],
     },
     KnobSpec {
         name: "PORT_SM66_CS_STAGE_EXACT",
