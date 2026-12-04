@@ -16,6 +16,8 @@ const DXBC_V1: u8 = 2;
 const DXIL_V2: u8 = 3;
 // Readers that cannot enforce depth/sampler constraints must reject these entries.
 const DXIL_V3: u8 = 4;
+// Counter lifetimes and device coherence require additional live checks.
+const DXIL_V4: u8 = 5;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -75,7 +77,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
-            w.u8(DXIL_V3).u64(entries.len() as u64);
+            let uav = entries.iter().any(|e| e.counter || e.globally_coherent);
+            w.u8(if uav { DXIL_V4 } else { DXIL_V3 })
+                .u64(entries.len() as u64);
             for e in entries {
                 let (kind, param) = match e.kind {
                     K::Texture2d { component } => (2, component),
@@ -117,6 +121,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     .u32(e.index_value.unwrap_or(0))
                     .u32(e.flags)
                     .u8(e.comparison as u8 | (e.zero_bias as u8) << 1);
+                if uav {
+                    w.u8(e.counter as u8 | (e.globally_coherent as u8) << 1);
+                }
             }
         }
         NativeBindings::Dxbc(entries) => {
@@ -215,7 +222,11 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         }
         (count, index_value, flags)
     };
-    let requirements = if version == DXIL_V3 { r.u8()? } else { 0 };
+    let requirements = if matches!(version, DXIL_V3 | DXIL_V4) {
+        r.u8()?
+    } else {
+        0
+    };
     let comparison = requirements & 1 != 0;
     let zero_bias = requirements & 2 != 0;
     let sampler = class == DescriptorRangeType::Sampler && kind == K::Sampler;
@@ -230,7 +241,13 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     {
         return Err(bad("DXIL sampling requirements"));
     }
-    Ok(il::ResourceAccess {
+    let uav = if version == DXIL_V4 { r.u8()? } else { 0 };
+    if uav & !3 != 0 {
+        return Err(bad("DXIL UAV flags"));
+    }
+    let record = il::ResourceAccess {
+        counter: uav & 1 != 0,
+        globally_coherent: uav & 2 != 0,
         comparison,
         zero_bias,
         class,
@@ -247,7 +264,11 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         sampled: access & 4 != 0,
         texel_load: access & 8 != 0,
         atomic,
-    })
+    };
+    record
+        .check_uav_requirements()
+        .map_err(|_| bad("DXIL UAV requirements"))?;
+    Ok(record)
 }
 
 fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
@@ -294,6 +315,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V1, ShaderProducer::NativeDxil) => 27,
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
+        (DXIL_V4, ShaderProducer::NativeDxil) => 41,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
     };
@@ -301,7 +323,13 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         return Err(bad("binding record length"));
     }
     Ok(if tag != DXBC_V1 {
-        NativeBindings::Dxil((0..n).map(|_| dxil(r, tag)).collect::<Result<_, _>>()?)
+        let entries = (0..n)
+            .map(|_| dxil(r, tag))
+            .collect::<Result<Vec<_>, _>>()?;
+        if tag == DXIL_V4 && !entries.iter().any(|e| e.counter || e.globally_coherent) {
+            return Err(bad("empty DXIL UAV requirements"));
+        }
+        NativeBindings::Dxil(entries)
     } else {
         NativeBindings::Dxbc((0..n).map(|_| dxbc(r)).collect::<Result<_, _>>()?)
     })
@@ -337,6 +365,8 @@ mod tests {
             comparison: false,
             zero_bias: false,
             atomic: false,
+            counter: false,
+            globally_coherent: false,
         };
         let heap = il::ResourceAccess {
             class: DescriptorRangeType::Uav,
@@ -375,6 +405,30 @@ mod tests {
         put(&mut samples, &sampling);
         assert_eq!(decode(&samples.buf).unwrap(), sampling);
 
+        let counter = il::ResourceAccess {
+            kind: K::Structured { stride: 8 },
+            counter: true,
+            ..heap.clone()
+        };
+        let extended = NativeBindings::Dxil(vec![table.clone(), counter]);
+        let mut v4 = Writer::default();
+        put(&mut v4, &extended);
+        assert_eq!(v4.buf[0], DXIL_V4);
+        assert_eq!(decode(&v4.buf).unwrap(), extended);
+        for (index, byte) in [(0, DXIL_V3), (49, 1), (90, 0), (90, 4), (62, 11)] {
+            let mut corrupt = v4.buf.clone();
+            corrupt[index] = byte;
+            assert!(decode(&corrupt).is_err(), "byte {index}");
+        }
+        assert!(decode(&v4.buf[..90]).is_err());
+        let coherent = NativeBindings::Dxil(vec![il::ResourceAccess {
+            globally_coherent: true,
+            ..heap.clone()
+        }]);
+        let mut v4 = Writer::default();
+        put(&mut v4, &coherent);
+        assert_eq!((v4.buf[0], v4.buf[49]), (DXIL_V4, 2));
+        assert_eq!(decode(&v4.buf).unwrap(), coherent);
         let bindings = NativeBindings::Dxil(vec![table, heap]);
         let mut w = Writer::default();
         put(&mut w, &bindings);
@@ -430,6 +484,7 @@ mod tests {
         let r = &entries[0];
         assert_eq!((r.space, r.register, r.flags), (4, 9, 3));
         assert_eq!(r.descriptor_range(6).unwrap(), 2..3);
+        assert!(!r.counter && !r.globally_coherent);
         assert!(r.read && !r.write && !r.nonuniform && !r.atomic && r.index_value.is_none());
     }
 }

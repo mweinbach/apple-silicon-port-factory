@@ -95,6 +95,8 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         read: b.read,
         write: b.write,
         atomic: false,
+        globally_coherent: false,
+        counter: false,
         sampled: false,
         texel_load: b.read,
         comparison: false,
@@ -144,6 +146,9 @@ struct Arguments<'a> {
 
 impl Arguments<'_> {
     fn source(&self, stage: ShaderStage, a: &ResourceAccess) -> Result<Option<Source>, String> {
+        if a.counter || a.globally_coherent {
+            return Err("native counter or device-coherent UAV checks unavailable".into());
+        }
         let layout = self.rs.layout();
         let count = a.count.filter(|&n| n != 0).ok_or(
             "empty or unbounded native descriptor selection has no provable stable extent",

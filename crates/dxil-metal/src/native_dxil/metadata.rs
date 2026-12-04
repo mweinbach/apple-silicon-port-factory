@@ -212,6 +212,8 @@ impl<'a> Metadata<'a> {
             name: self.string(*name)?,
             kind,
             comparison_sampler: class == Class::Sampler && shape == 1,
+            globally_coherent,
+            counter,
         })
     }
 
@@ -442,6 +444,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
             (Class::Srv, Kind::Structured { .. }) => 5,
             (Class::Srv, _) => 3,
             (Class::Uav, Kind::Raw) => 7,
+            (Class::Uav, Kind::Structured { .. }) if r.counter => 9,
             (Class::Uav, Kind::Structured { .. }) => 8,
             (Class::Uav, _) => 6,
         };
