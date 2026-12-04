@@ -31,6 +31,8 @@ use dxil_metal::{BackendKind, CompilerPolicy, InputElement, ShaderPipeline};
 
 #[path = "gpu_tessellation/capture.rs"]
 mod capture;
+#[path = "gpu_tessellation/comparison.rs"]
+mod comparison;
 #[path = "gpu_tessellation/native.rs"]
 mod native;
 use objc2_metal::*;

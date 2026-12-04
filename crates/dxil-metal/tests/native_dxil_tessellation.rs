@@ -28,6 +28,9 @@ const HEAP_VS: &[u8] = include_bytes!("fixtures/tessellation/heaps.vs.dxil");
 const HEAP_GS: &[u8] = include_bytes!("fixtures/tessellation/heaps.gs.dxil");
 const HEAP_HS: &[u8] = include_bytes!("fixtures/tessellation/heaps.hs.dxil");
 const HEAP_DS: &[u8] = include_bytes!("fixtures/tessellation/heaps.ds.dxil");
+const CMP_VS: &[u8] = include_bytes!("fixtures/tessellation/comparison.vs.dxil");
+const CMP_HS: &[u8] = include_bytes!("fixtures/tessellation/comparison.hs.dxil");
+const CMP_DS: &[u8] = include_bytes!("fixtures/tessellation/comparison.ds.dxil");
 
 fn translate(bytes: &[u8]) -> Result<native_dxil::Translation, native_dxil::Error> {
     translate_with_root(bytes, VS)
@@ -195,6 +198,39 @@ fn independent_metadata_and_visibility_are_enforced() {
 }
 
 #[test]
+fn comparison_contract_includes_the_patch_function() {
+    let link = tess::check_link(CMP_VS, CMP_HS, CMP_DS, None, None).unwrap();
+    assert_eq!((link.inputs, link.outputs), (32, 32));
+    translate_with_root(CMP_VS, CMP_HS).unwrap();
+    let h = translate_with_root(CMP_HS, CMP_HS).unwrap();
+    assert!(matches!(
+        h.reflection.info,
+        StageInfo::Hull {
+            tessellator_partitioning: 2,
+            max_object_threads_per_patch: 32,
+            ..
+        }
+    ));
+    let d = translate_with_root(CMP_DS, CMP_HS).unwrap();
+    for (stage, expected) in [(h, vec![0, 1]), (d, vec![2])] {
+        let mut views = vec![];
+        let mut comparison_sampler = false;
+        for access in stage.access.iter().filter(|a| a.read) {
+            assert!(access.comparison);
+            if access.class == DescriptorRangeType::Sampler {
+                comparison_sampler = true;
+            } else {
+                assert!(access.sampled);
+                views.push(access.register);
+            }
+        }
+        views.sort_unstable();
+        assert_eq!(views, expected);
+        assert!(comparison_sampler);
+    }
+}
+
+#[test]
 fn separate_heap_selections_and_profile_checks() {
     use native_dxil::Binding;
     let h = translate_with_root(HEAP_HS, HEAP_HS).unwrap();
@@ -335,6 +371,11 @@ fn original_stage_libraries() {
             .compile(&translate_with_root(bytes, HEAP_HS).unwrap().msl)
             .unwrap();
     }
+    for bytes in [CMP_VS, CMP_HS, CMP_DS] {
+        tools
+            .compile(&translate_with_root(bytes, CMP_HS).unwrap().msl)
+            .unwrap();
+    }
 }
 
 #[test]
@@ -440,7 +481,11 @@ fn captured_tessellation() {
             }
         }
     }
-    eprintln!("{} tessellation recipes, {linked} matching signatures, {complete} with all stages translated. Offline libraries = {}. No PSO or draw in this test.",inventory.tessellation,tools.is_some());
+    eprintln!(
+        "{} tessellation recipes, {linked} matching signatures, {complete} with all standalone stages translated. Offline libraries = {}. No render-state specialization, PSO or draw in this test.",
+        inventory.tessellation,
+        tools.is_some()
+    );
     for stage in [
         ShaderStage::Vertex,
         ShaderStage::Hull,

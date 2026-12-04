@@ -15,8 +15,7 @@ fn srv_desc(words: [u32; 6]) -> [u8; 40] {
 
 // A typeless resource, depth attachment and R32_FLOAT SRV exercise the same
 // view validation as a comparison sample in a captured fragment program.
-fn depth_texture(data: &[u8]) -> (Resource, Entry) {
-    let value = f32::from_le_bytes(data.try_into().unwrap());
+pub(crate) fn sampled_depth(value: f32) -> (Resource, Entry) {
     assert!((0.0..=1.).contains(&value));
     let tex = Resource::new_committed_default(
         &ResourceDesc {
@@ -126,6 +125,10 @@ pub(crate) fn sampler() -> Entry {
     point_sampler(false)
 }
 
+pub(crate) fn comparison_sampler() -> Entry {
+    point_sampler(true)
+}
+
 fn point_sampler(compare: bool) -> Entry {
     views::sampler_entry(&views::SamplerDesc {
         filter: if compare { 0x80 } else { 0 },
@@ -192,7 +195,7 @@ impl Tables {
                 "line" | "rgba" | "image" | "array" | "cube" | "volume" | "uint" | "uarray"
                 | "depth" => {
                     let (r, view) = if kind == "depth" {
-                        depth_texture(&data)
+                        sampled_depth(f32::from_le_bytes(data.as_slice().try_into().unwrap()))
                     } else {
                         texture(kind, &data)
                     };
@@ -200,7 +203,7 @@ impl Tables {
                     view
                 }
                 "sampler" if data.is_empty() => sampler(),
-                "compare" if data.is_empty() => point_sampler(true),
+                "compare" if data.is_empty() => comparison_sampler(),
                 _ => panic!("unknown probe descriptor {name:?}"),
             };
             let heap = usize::from(matches!(kind, "sampler" | "compare"));

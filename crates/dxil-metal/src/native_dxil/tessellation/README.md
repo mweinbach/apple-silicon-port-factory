@@ -107,7 +107,9 @@ linking a group does not prove that its descriptors or draw arguments are valid.
   verifier cannot prove complete on every return are declined. This includes
   some legal source programs.
 * HS, patch and DS use the shared scalar, control flow and supported read
-  operations. Group storage, execution barriers, writes, wave-dependent
+  operations. Explicit level-zero depth comparisons use the shared D32 and
+  comparison sampler checks, including reads found only in the patch function.
+  Group storage, execution barriers, writes, wave-dependent
   evaluation and unrecognized stage operations are declined. Direct heaps
   work across the linked group. The visible vertex and domain imports pass
   both heaps because the importing library can be reused with a different
@@ -182,6 +184,11 @@ draws and the complete 8192-triangle quad. Invalid views in an indirect draw's
 selectable interval must fail at submission even if an immutable direct
 selector can exclude the same slot. A GS control transforms the
 original patch ID, emits two instances and crosses a mesh batch boundary.
+The power-of-two control runs all 32 control points and sums their depth
+comparisons in the patch function. A second, incomplete patch would overwrite
+the result if it ran. Changing a valid patch-only depth descriptor after
+recording culls the whole patch. A color view in any depth slot or a regular
+sampler in the comparison slot must fail before native submission.
 
 From the workspace root, use private directories on a machine with Metal 4.
 
@@ -201,7 +208,8 @@ PORT_SHADER_BACKEND=cache-only cargo test -p d3d12-metal --test gpu_tessellation
 Repeat with fresh directories and `PORT_SHADER_COMPILER=prefer-native` on a
 machine with the reference compiler. The packed input test deliberately needs
 MSC and verifies the entire selected group, rendered pixels and exact archive
-reopen alongside native groups. With multiple compiler namespaces, pin the
+reopen alongside native groups. A third layout with the same shaders has no
+recorded decision and must miss during mixed replay. With multiple compiler namespaces, pin the
 exact `PORT_SHADER_FINGERPRINT` for replay. The default MSC controls run without
 `--include-ignored`. Set `PORT_TEST_TESS_IOS=1` for offline iOS stage libraries
 in `original_stage_libraries`. This does not exercise an iOS GPU.
