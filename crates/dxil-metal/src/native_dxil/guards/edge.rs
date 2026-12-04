@@ -1,6 +1,6 @@
 //! Follow one incoming phi edge through an acyclic suffix. DXC can propagate
 //! a skipped record's validity through integer flags and finally set counts
-//! to zero. A lane index cannot be unsigned-less-than that zero count.
+//! to zero. No unsigned lane index lies below that count.
 //!
 //! Facts mean only zero or nonzero, never an assumed value for undef. A
 //! reached use fails the proof, including uses in other phi copies. A live
@@ -120,4 +120,35 @@ pub(super) fn unobserved(
         }
     }
     true
+}
+
+#[test]
+fn comparisons_hold_for_every_represented_pair() {
+    // Equal, ordered and high-bit nonzero operands share the same fact.
+    // A missing fact represents both zero and nonzero.
+    let facts = [None, Some(false), Some(true)];
+    let values = [0, 1, 2, u64::MAX];
+    for x in facts {
+        for y in facts {
+            for a in values
+                .into_iter()
+                .filter(|&v| x.is_none_or(|b| b == (v != 0)))
+            {
+                for b in values
+                    .into_iter()
+                    .filter(|&v| y.is_none_or(|b| b == (v != 0)))
+                {
+                    let results = [a == b, a != b, a > b, a >= b, a < b, a <= b];
+                    for (i, expected) in results.into_iter().enumerate() {
+                        if let Some(got) = compare(32 + i as u32, x, y) {
+                            assert_eq!(got, expected, "predicate {}, {a} and {b}", 32 + i);
+                        }
+                    }
+                    for signed in 38..=41 {
+                        assert_eq!(compare(signed, x, y), None);
+                    }
+                }
+            }
+        }
+    }
 }

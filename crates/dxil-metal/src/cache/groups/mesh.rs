@@ -2,8 +2,11 @@
 //! lazy so a cache-only player never has to import LLVM or probe build tools.
 use super::{mesh_group_key, stage};
 use crate::{
-    native_dxil::mesh::check_link, selection::Route, native::translate_for_dispatch, CompileRequest,
-    CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer, ShaderStage,
+    native::translate_for_dispatch,
+    native_dxil::{self, mesh::check_link},
+    selection::Route,
+    CompileRequest, CompiledShader, CompilerPolicy, Error, ShaderPipeline, ShaderProducer,
+    ShaderStage,
 };
 use std::{cell::LazyCell, sync::Arc};
 
@@ -38,6 +41,15 @@ impl ShaderPipeline {
             if req.root_signature.map(|r| r.hash()) != m.root_signature.map(|r| r.hash()) {
                 return Err(Error::InvalidInput(
                     "mesh stages require the same global root signature".into(),
+                ));
+            }
+            // The legacy key encodes an absent name as an empty string. Do
+            // not let an explicitly empty native name hit or poison that key.
+            if self.policy != CompilerPolicy::Msc
+                && req.options.metal_function_name.as_deref() == Some("")
+            {
+                return Err(Error::InvalidInput(
+                    "empty mesh group Metal entry name".into(),
                 ));
             }
         }
@@ -84,14 +96,33 @@ impl ShaderPipeline {
             link.as_ref().map_err(Clone::clone)?;
             (*state).clone()?;
         }
-        let build = |r: &CompileRequest<'_>| {
-            self.compile_routed(r, group, || {
+        let build = |r: &CompileRequest<'_>| -> Result<_, Error> {
+            let shader = self.compile_routed(r, group, || {
                 if group.is_some() {
                     (*route).clone()
                 } else {
                     Ok(Route::Default)
                 }
-            })
+            })?;
+            if shader.producer.is_native() {
+                let default_name = match shader.stage {
+                    ShaderStage::Amplification => native_dxil::OBJECT_ENTRY,
+                    ShaderStage::Mesh => native_dxil::MESH_ENTRY,
+                    ShaderStage::Fragment => native_dxil::FRAGMENT_ENTRY,
+                    _ => return Err(Error::Io("unexpected native mesh group stage".into())),
+                };
+                let requested = r
+                    .options
+                    .metal_function_name
+                    .as_deref()
+                    .unwrap_or(default_name);
+                if Some(shader.stage) != r.expected_stage || shader.function_name != requested {
+                    return Err(Error::Io(
+                        "native mesh group export disagrees with request".into(),
+                    ));
+                }
+            }
+            Ok(shader)
         };
         let stages = MeshStages {
             amplification: a.as_ref().map(build).transpose()?,
