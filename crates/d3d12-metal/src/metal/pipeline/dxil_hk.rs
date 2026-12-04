@@ -19,11 +19,7 @@ use crate::metal::resource::{
     HK_TEXCUBE_INT, HK_TYPED_BUF,
 };
 
-use super::reflection::{
-    cached_metallib_res_desc_heap_unused, msc_stage_may_read_cbv_from_reflection,
-    msc_used_resources, stage_may_read_cbv_buffer_with, ComputeAccess, MscUsedResource,
-    ShaderStageSummary, READS_BUF, READS_TEX,
-};
+use super::reflection::{ComputeAccess, MscUsedResource, ShaderStageSummary, READS_BUF, READS_TEX};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HandleKindProfile {
@@ -176,22 +172,6 @@ pub(super) fn resolve_shader_hk_profile_from_summary(
     let raw = build_handle_kind_profile_raw_from_summary(summary, bytecode, rs);
     hk_profile_registry().write().unwrap().insert(shader.key, raw);
     raw
-}
-
-pub(super) fn register_shader_hk_profile(
-    dxil: &[u8],
-    rs: &RootSignature,
-    shader: &CompiledShader,
-    ru_opt: Option<u32>,
-) {
-    if shader.key == 0 || !hk_tracking_enabled() {
-        return;
-    }
-    if hk_profile_registry().read().unwrap().contains_key(&shader.key) {
-        return;
-    }
-    let raw = build_handle_kind_profile_raw(dxil, rs, shader, ru_opt);
-    hk_profile_registry().write().unwrap().insert(shader.key, raw);
 }
 
 fn psv_single_srv_hk(r: &PsvResource) -> u32 {
@@ -419,51 +399,20 @@ fn assemble_handle_kind_profile(
     }
 }
 
-fn build_handle_kind_profile_raw(
-    dxil: &[u8],
-    rs: &RootSignature,
-    shader: &CompiledShader,
-    ru_opt: Option<u32>,
-) -> HandleKindProfile {
-    const RESOURCE_HEAP_INDEXING: u64 = 1 << 25;
-    let detail_opt = dxil_handle_kinds_detail_opt(dxil);
-    let has_cbv = msc_stage_may_read_cbv_from_reflection(
-        &shader.metallib,
-        shader.reflection.json.as_str(),
-        rs,
-    )
-    .unwrap_or_else(|| stage_may_read_cbv_buffer_with(shader, dxil, rs, false));
-
-    assemble_handle_kind_profile(detail_opt.as_ref(), has_cbv, ru_opt, |ro_srv_kinds| {
-        let converted;
-        let container_opt = match dxil_metal::dxbc::Container::parse(dxil).ok() {
-            Some(parsed) if parsed.is_sm4_bytecode() => match dxil_metal::dxilconv::convert_signed(dxil) {
-                Ok(cv) => {
-                    converted = cv;
-                    dxil_metal::dxbc::Container::parse(&converted).ok()
-                }
-                Err(_) => None,
-            },
-            other => other,
-        };
-        let psv_opt = container_opt.as_ref().and_then(|c| c.psv_resources());
-        let heap_indexed = container_opt
-            .as_ref()
-            .is_none_or(|c| (c.feature_flags() & RESOURCE_HEAP_INDEXING) != 0);
-        let used_opt = msc_used_resources(shader.reflection.json.as_str());
-        let air_unused = cached_metallib_res_desc_heap_unused(shader)
-            && used_opt.as_deref().is_some_and(|u| !u.is_empty() || ru_opt == Some(0));
-        compute_unbounded_srv_hk_from_parts(
-            psv_opt.as_deref(),
-            heap_indexed,
-            air_unused,
-            used_opt.as_deref(),
-            ru_opt,
-            rs,
-            detail_opt.as_ref(),
-            ro_srv_kinds,
-        )
-    })
+// Use the whole declared range for legacy shaders and native artifacts. In
+// particular, keep both float and integer texture kinds when the declaration
+// alone cannot disambiguate them. Do not infer an empty set from missing AIR.
+fn declared_handle_kinds(bindings: &[PsvResource]) -> DxilHkDetail {
+    let (srv_mask, uav_mask) = psv_resource_handle_kinds(bindings);
+    let srv_ranges = bindings.iter().filter(|r| (3..=5).contains(&r.res_type)).map(|r| {
+        DxilSrvRangeHk {
+            space: r.space,
+            lower_bound: r.lower_bound,
+            upper_bound: r.upper_bound,
+            hk: psv_single_srv_hk(r),
+        }
+    }).collect();
+    DxilHkDetail { srv_mask, uav_mask, srv_ranges }
 }
 
 fn build_handle_kind_profile_raw_from_summary(
@@ -471,25 +420,29 @@ fn build_handle_kind_profile_raw_from_summary(
     bytecode: &[u8],
     rs: &RootSignature,
 ) -> HandleKindProfile {
-    const RESOURCE_HEAP_INDEXING: u64 = 1 << 25;
-    let detail_opt = summary
-        .dxil_bytes(bytecode)
-        .and_then(|bytes| dxil_handle_kinds_detail_from_dxil_container(bytes, summary.dxil_psv()));
+    let source = &summary.source;
+    let bindings = source.bindings.as_deref();
+    let detail_opt = if summary.native || source.legacy {
+        if source.heap_indexed_or_unknown || bindings.is_none_or(|r| r.iter().any(|b| b.res_type == 9)) {
+            return HandleKindProfile::OPAQUE;
+        }
+        bindings.map(declared_handle_kinds)
+    } else {
+        dxil_handle_kinds_detail_from_dxil_container(bytecode, bindings)
+    };
     let has_cbv = summary
         .msc_cbv_opt
         .unwrap_or_else(|| summary.stage_may_read_cbv(rs, false));
 
     assemble_handle_kind_profile(detail_opt.as_ref(), has_cbv, summary.ru_opt, |ro_srv_kinds| {
-        let heap_indexed =
-            !summary.dxil_parsed() || (summary.dxil_feature_flags() & RESOURCE_HEAP_INDEXING) != 0;
         let air_unused = summary.res_desc_heap_unused
             && summary
                 .used_resources
                 .as_deref()
                 .is_some_and(|u| !u.is_empty() || summary.ru_opt == Some(0));
         compute_unbounded_srv_hk_from_parts(
-            summary.dxil_psv(),
-            heap_indexed,
+            bindings,
+            source.heap_indexed_or_unknown,
             air_unused,
             summary.used_resources.as_deref(),
             summary.ru_opt,
@@ -507,7 +460,11 @@ pub fn build_handle_kind_profile(
     ru_opt: Option<u32>,
     acc: &ComputeAccess,
 ) -> HandleKindProfile {
-    build_handle_kind_profile_raw(dxil, rs, shader, ru_opt).intersect_access(acc)
+    let mut summary = ShaderStageSummary::new(dxil, shader, rs);
+    if !summary.native {
+        summary.ru_opt = ru_opt;
+    }
+    build_handle_kind_profile_raw_from_summary(&summary, dxil, rs).intersect_access(acc)
 }
 
 fn decode_dxil_comp_flt_int(comp: u32) -> (bool, bool) {
@@ -589,8 +546,7 @@ pub fn dxil_annotate_handle_kinds_opt(dxil: &[u8]) -> Option<(u32, u32)> {
     dxil_handle_kinds_detail_opt(dxil).map(|d| (d.srv_mask, d.uav_mask))
 }
 
-/// Like `dxil_handle_kinds_detail_opt`, reusing an already-converted DXIL container
-/// and pre-parsed PSV resources (avoids repeating `dxilconv::convert_signed`).
+/// Read DXIL handle metadata using the stage's already parsed PSV resources.
 fn dxil_handle_kinds_detail_from_dxil_container(
     dxil_container: &[u8],
     psv_opt: Option<&[PsvResource]>,
@@ -601,14 +557,10 @@ fn dxil_handle_kinds_detail_from_dxil_container(
 }
 
 pub fn dxil_handle_kinds_detail_opt(dxil: &[u8]) -> Option<DxilHkDetail> {
-    let parsed = dxil_metal::dxbc::Container::parse(dxil).ok()?;
-    let converted;
-    let c = if parsed.is_sm4_bytecode() {
-        converted = dxil_metal::dxilconv::convert_signed(dxil).ok()?;
-        dxil_metal::dxbc::Container::parse(&converted).ok()?
-    } else {
-        parsed
-    };
+    let c = dxil_metal::dxbc::Container::parse(dxil).ok()?;
+    if c.is_sm4_bytecode() {
+        return Some(declared_handle_kinds(&c.declared_resources()?));
+    }
     let dxil_part = c.part(dxil_metal::dxbc::FOURCC_DXIL)?;
     let psv_owned = c.psv_resources();
     dxil_handle_kinds_detail_from_part(dxil_part, psv_owned.as_deref())

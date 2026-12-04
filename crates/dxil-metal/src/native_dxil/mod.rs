@@ -11,16 +11,25 @@ mod bindings;
 mod cfg;
 mod decode;
 mod emit;
+mod graphics;
+mod guards;
 mod ir;
 mod math;
+mod memory;
 mod metadata;
+mod optimize;
+pub mod ray;
 mod ray_query;
 mod stream;
 mod texture;
+mod typed_buffer;
 mod verify;
+mod wave;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
+pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
@@ -74,11 +83,54 @@ pub struct Translation {
     /// non-aliasing, residency, descriptor stability or barrier elision.
     pub access: Vec<ResourceAccess>,
     pub source_entry: String,
+    /// Ordered explanations of the optional changes applied to checked SSA.
+    pub optimizations: Vec<Optimization>,
 }
 
 /// Translate a single original shader. An omitted stage or entry is derived
 /// from the container and its entry metadata. No external compiler is loaded.
+/// Before compute dispatch, check the final pipeline width against
+/// [`ComputeWaveRequirement::from_dxil`] for this same input.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::default())
+}
+
+/// Same importer, verification, ABI and emitter, without optional passes.
+pub fn translate_unoptimized(req: &CompileRequest<'_>) -> Result<Translation> {
+    translate_with_passes(req, Passes::NONE)
+}
+
+/// Select individual transformations for differential tests. A source
+/// DisableOptimizations flag suppresses all optional transformations.
+pub fn translate_with_passes(req: &CompileRequest<'_>, passes: Passes) -> Result<Translation> {
+    compile(req, passes, None)
+}
+
+/// Debug output for offline inspection. The IR spelling is intentionally
+/// unstable and must not be used as a cache key or a serialization format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inspection {
+    pub input_ir: String,
+    pub output_ir: String,
+    pub translation: Translation,
+}
+
+/// Return verified SSA dumps as well as bindings, MSL and pass explanations.
+pub fn inspect(req: &CompileRequest<'_>, passes: Passes) -> Result<Inspection> {
+    let mut dumps = (String::new(), String::new());
+    let translation = compile(req, passes, Some(&mut dumps))?;
+    Ok(Inspection {
+        input_ir: dumps.0,
+        output_ir: dumps.1,
+        translation,
+    })
+}
+
+fn compile(
+    req: &CompileRequest<'_>,
+    passes: Passes,
+    dumps: Option<&mut (String, String)>,
+) -> Result<Translation> {
     let c = dxbc::Container::parse(req.dxil).map_err(|e| invalid(e.to_string()))?;
     if c.is_sm4_bytecode() {
         return Err(unsupported("legacy SHDR/SHEX bytecode"));
@@ -101,17 +153,14 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
         .ok_or_else(|| invalid("missing DXIL part"))?;
     let profile =
         dxbc::ProgramInfo::parse(part).ok_or_else(|| invalid("bad DXIL program header"))?;
-    if profile.kind != dxbc::ProgramKind::Compute {
-        return Err(unsupported(format!("shader stage {:?}", profile.kind)));
-    }
-    if req
-        .expected_stage
-        .is_some_and(|s| s != ShaderStage::Compute)
-    {
-        return Err(invalid(format!(
-            "expected {:?}, got compute",
-            req.expected_stage.unwrap()
-        )));
+    let (stage, default_name) = match profile.kind {
+        dxbc::ProgramKind::Compute => (ShaderStage::Compute, "port_compute"),
+        dxbc::ProgramKind::Vertex => (ShaderStage::Vertex, "port_vertex"),
+        dxbc::ProgramKind::Pixel => (ShaderStage::Fragment, "port_fragment"),
+        other => return Err(unsupported(format!("shader stage {other:?}"))),
+    };
+    if let Some(expected) = req.expected_stage.filter(|&s| s != stage) {
+        return Err(invalid(format!("expected {expected:?}, got {stage:?}")));
     }
     if profile.major != 6 || profile.minor > 8 || profile.dxil_version >> 8 != 1 {
         return Err(unsupported(format!(
@@ -129,7 +178,7 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     let bytes =
         crate::bitcode::dxil_part_bitcode(part).ok_or_else(|| invalid("truncated DXIL bitcode"))?;
     let module = stream::module(bytes)?;
-    let ir = decode::import(&module, &c, profile)?;
+    let mut ir = decode::import(&module, &c, profile)?;
     if let Some(e) = req.entry_point {
         if e != ir.entry {
             return Err(invalid(format!(
@@ -158,10 +207,7 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     if !opts.ignore_embedded_root_signature && c.part(dxbc::FOURCC_RTS0).is_some() {
         return Err(unsupported("embedded root signature selection"));
     }
-    let function_name = opts
-        .metal_function_name
-        .as_deref()
-        .unwrap_or("port_compute");
+    let function_name = opts.metal_function_name.as_deref().unwrap_or(default_name);
     if function_name.is_empty()
         || !function_name
             .bytes()
@@ -170,23 +216,33 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     {
         return Err(unsupported(format!("Metal entry name {function_name:?}")));
     }
-    let plan = verify::check(&ir, req.root_signature)?;
+    let info = match &ir.graphics {
+        Some(graphics) => graphics.reflection(&ir, opts)?,
+        None => StageInfo::Compute {
+            threadgroup_size: ir.threads,
+        },
+    };
+    let mut plan = verify::check(&ir, req.root_signature)?;
+    let before = dumps.as_ref().map(|_| ir.dump());
+    let optimizations = optimize::run(&mut ir, req.root_signature, &mut plan, passes)?;
+    if let Some(dumps) = dumps {
+        *dumps = (before.unwrap(), ir.dump());
+    }
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,
         reflection: ShaderReflection {
-            stage: ShaderStage::Compute,
+            stage,
             function_name: function_name.to_owned(),
             resources: plan.locations(),
             needs_function_constants: false,
             function_constants: Vec::new(),
-            info: StageInfo::Compute {
-                threadgroup_size: ir.threads,
-            },
+            info,
             json: String::new(),
         },
         access: plan.access,
         source_entry: ir.entry,
+        optimizations,
     })
 }
 

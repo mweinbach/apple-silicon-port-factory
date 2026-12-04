@@ -38,9 +38,9 @@ pub const NON_INDEXED_DRAW: u16 = 0;
 /// the `GetDescriptorHandleIncrementSize` the D3D12 layer should report for shader-visible heaps.
 pub const DESCRIPTOR_TABLE_ENTRY_SIZE: usize = 24;
 
-const BUF_SIZE_MASK: u64 = 0xffff_ffff;
-const TEX_VIEW_OFFSET: u64 = 32;
-const TEX_VIEW_MASK: u64 = 0xff;
+pub(crate) const BUF_SIZE_MASK: u64 = 0xffff_ffff;
+pub(crate) const TEX_VIEW_OFFSET: u64 = 32;
+pub(crate) const TEX_VIEW_MASK: u64 = 0xff;
 /// Bits `40..46` of `IRDescriptorTableEntry.metadata` carry [`SwTypedFormat`] (`0` = native
 /// Metal hardware `MTLTextureTypeTextureBuffer`, non-zero = software raw-buffer decode/encode
 /// in [`crate::air_tbuf`] for views exceeding Metal's `maxTextureBufferWidth` or lacking
@@ -53,7 +53,7 @@ pub const SWIZZLE_OFFSET: u64 = 48;
 pub const SWIZZLE_MASK: u64 = 0xfff;
 /// 12-bit identity `Shader4ComponentMapping` (`R=0, G=1, B=2, A=3`, i.e., `0x1688 & 0xfff`).
 pub const DEFAULT_SWIZZLE: u32 = 0x0688;
-const TYPED_BUFFER_OFFSET: u64 = 63;
+pub(crate) const TYPED_BUFFER_OFFSET: u64 = 63;
 
 /// Software typed-buffer format tag packed in bits `40..46` of
 /// `IRDescriptorTableEntry.metadata`. `Native` (`0`) selects the unmodified Metal

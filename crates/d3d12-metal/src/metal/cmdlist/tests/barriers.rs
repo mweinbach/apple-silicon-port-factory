@@ -900,6 +900,7 @@ fn shader_pso_opt_v2_narrows_sm66_uav_and_preraster_reads_and_specializes_pso_bl
     let ps_dxil = sign_dxil(include_bytes!("../../../../tests/fixtures/mesh.ps.dxil"));
     let make_fake_sh = |json: &str| CompiledShader {
         producer: dxil_metal::ShaderProducer::Msc,
+        native_bindings: None,
         metallib: Vec::new(),
         function_name: "main".into(),
         stage: ShaderStage::Vertex,

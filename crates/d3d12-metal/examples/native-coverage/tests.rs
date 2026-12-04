@@ -1,0 +1,480 @@
+use crate::{
+    cli::isolated_command,
+    input::Input,
+    report::{Blocker, Category, Check, Key, Phase, Report},
+    requests::{inspect, options, policy_key},
+    validate::{check_linked, verify_device_keys, DeviceVariant},
+};
+use dxil_metal::{
+    dxbc::{build_container, sign_container},
+    hash::hash128,
+    pso_manifest::{
+        blob_path, encode_framed_payload, encode_recipe, PortableBlendDesc, PsoRecipe,
+        RECORDS_FILE, RECORD_VERSION,
+    },
+    CompileOptions, CompileRequest, Error, RootSignature, RootSignatureDesc, ShaderPipeline,
+    ShaderProducer, ShaderStage,
+};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+struct Capture(PathBuf);
+
+impl Capture {
+    fn new() -> Self {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "native-coverage-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn put(&self, data: &[u8]) -> u128 {
+        let key = hash128(data);
+        let file = blob_path(&self.0, key);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, data).unwrap();
+        key
+    }
+    fn write(&self, frames: &[Vec<u8>]) {
+        fs::write(self.0.join(RECORDS_FILE), frames.concat()).unwrap();
+    }
+    fn report(&self) -> Report {
+        inspect(Input::load(&self.0).unwrap(), Phase::Translate)
+    }
+    fn compute(&self, pin_tg: bool) -> PsoRecipe {
+        PsoRecipe::Compute {
+            rs_hash: self.put(&RootSignatureDesc::covering(&[]).to_rts0()),
+            cs_hash: self.put(&empty_compute()),
+            pin_tg,
+            immut_opt: false,
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn empty_compute() -> Vec<u8> {
+    // Authored cs_5_0 token stream with a 4 x 8 x 1 group and ret.
+    let bytes: Vec<_> = [0x50050u32, 7, 0x0400009b, 4, 8, 1, 0x0100003e]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    build_container(&[(*b"SHEX", &bytes)])
+}
+
+fn frame(r: &PsoRecipe) -> Vec<u8> {
+    encode_framed_payload(&encode_recipe(r))
+}
+
+fn graphics(lazy_icb: bool, with_icb: bool) -> PsoRecipe {
+    PsoRecipe::Graphics {
+        rs_hash: 1,
+        vs_hash: 2,
+        ps_hash: Some(3),
+        blend: PortableBlendDesc::default(),
+        sample_mask: 1,
+        input_layout: vec![],
+        strip_cut: 0,
+        topology_type: 3,
+        rtv_formats: vec![42],
+        dsv_format: 0,
+        sample_count: 2,
+        lazy_icb,
+        with_icb,
+        immut_opt: false,
+        pso_opt_v2: false,
+    }
+}
+
+#[test]
+fn repeatable_request_groups_and_separate_policy_decisions() {
+    let c = Capture::new();
+    let a = c.compute(false);
+    c.write(&[frame(&a), frame(&c.compute(true)), frame(&a)]);
+    let r = c.report();
+    assert_eq!(r.exit_code(true), 0);
+    assert!(r.inventory_complete && r.coverage_complete);
+    assert_eq!((r.summary.frames, r.summary.verified_blobs), (3, 2));
+    assert_eq!(
+        (
+            r.summary.distinct_policy_keys,
+            r.summary.distinct_groups,
+            r.summary.distinct_requests
+        ),
+        (2, 1, 1)
+    );
+    let rs = RootSignature::new_deferred(RootSignatureDesc::covering(&[]));
+    let opts = CompileOptions::default();
+    let expected = CompileRequest::new(&empty_compute(), Some(&rs), &opts)
+        .stage(ShaderStage::Compute)
+        .cache_key("");
+    for row in &r.recipes {
+        assert_eq!(row.policy_key, Some(row.portable_recipe_key));
+        assert_eq!(row.group_recipes, 2);
+        assert_eq!(row.stages[0].profile.as_deref(), Some("cs_5_0"));
+        assert_eq!(row.stages[0].request_key, Some(Key(expected)));
+        assert_eq!(row.stages[0].producer, Some("native-dxbc"));
+        assert_eq!(row.translation, Check::Passed);
+        assert_eq!(
+            (row.metallib, row.linked_pso, row.dispatch),
+            (Check::NotRun, Check::NotRun, Check::NotRun)
+        );
+    }
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(
+        json["recipes"][0]["portable_recipe_key"]
+            .as_str()
+            .unwrap()
+            .len(),
+        32
+    );
+    assert_eq!(json, serde_json::to_value(c.report()).unwrap());
+}
+
+#[test]
+fn graphics_policy_normalizes_only_icb_and_includes_real_pixel_options() {
+    let lazy = graphics(true, false);
+    let later = graphics(true, true);
+    let eager = graphics(false, true);
+    assert_ne!(
+        hash128(&encode_recipe(&lazy)),
+        hash128(&encode_recipe(&later))
+    );
+    assert_eq!(
+        policy_key(&later),
+        Some(Key(hash128(&encode_recipe(&lazy))))
+    );
+    assert_eq!(
+        policy_key(&graphics(false, false)),
+        Some(Key(hash128(&encode_recipe(&eager))))
+    );
+    assert_ne!(policy_key(&eager), policy_key(&later));
+    assert_eq!(
+        options(&lazy, ShaderStage::Vertex).unwrap(),
+        CompileOptions::default()
+    );
+    let ps = options(&lazy, ShaderStage::Fragment).unwrap();
+    assert_eq!((ps.int_rt_mask, ps.sample_mask), (1, Some(1)));
+}
+
+#[test]
+fn unknown_frames_are_addressable_and_do_not_hide_later_recipes() {
+    let c = Capture::new();
+    let opaque = [RECORD_VERSION, 254, 4, 5];
+    let frame_bytes = encode_framed_payload(&opaque);
+    let first = frame(&c.compute(true));
+    c.write(&[
+        first.clone(),
+        frame_bytes.clone(),
+        encode_framed_payload(&[255, 1]),
+        frame(&c.compute(false)),
+        frame_bytes.clone(),
+    ]);
+    let r = c.report();
+    assert_eq!(r.exit_code(false), 4);
+    assert!(!r.inventory_complete && !r.coverage_complete);
+    assert_eq!(
+        (
+            r.summary.frames,
+            r.recipes.len(),
+            r.summary.totals.translated
+        ),
+        (5, 4, 2)
+    );
+    let unknown = r
+        .recipes
+        .iter()
+        .find(|v| v.portable_recipe_key == Key(hash128(&opaque)))
+        .unwrap();
+    assert_eq!(
+        (unknown.wire.kind, unknown.wire.occurrences),
+        (Some(254), 2)
+    );
+    assert_eq!(
+        (unknown.wire.offset, unknown.wire.framed_bytes),
+        (first.len(), frame_bytes.len())
+    );
+    assert_eq!(
+        unknown.blocker.as_ref().unwrap().category,
+        Category::Unsupported
+    );
+    assert!(unknown.policy_key.is_none() && unknown.stages.is_empty());
+}
+
+#[test]
+fn empty_torn_corrupt_and_malformed_frames_never_pass() {
+    let c = Capture::new();
+    let good = frame(&c.compute(false));
+    c.write(&[]);
+    assert_eq!(c.report().exit_code(false), 4);
+    let mut corrupt = good.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    for tail in [
+        vec![1],
+        good[..8].to_vec(),
+        good[..good.len() - 1].to_vec(),
+        corrupt,
+    ] {
+        c.write(&[good.clone(), tail]);
+        let r = c.report();
+        assert_eq!(r.exit_code(false), 4);
+        assert!(r.frame_error.is_some() && !r.inventory_complete);
+        assert_eq!(r.summary.frames, 1);
+    }
+    c.write(&[encode_framed_payload(&[RECORD_VERSION, 1]), good]);
+    let r = c.report();
+    assert_eq!(r.exit_code(false), 4);
+    assert_eq!(
+        (r.summary.totals.invalid, r.summary.totals.translated),
+        (1, 1)
+    );
+}
+
+#[test]
+fn validates_every_blob_even_after_an_earlier_blocker() {
+    let c = Capture::new();
+    let mut r = graphics(true, false);
+    let mut vs = include_bytes!("../../../dxil-metal/tests/fixtures/entry_v2.vs.dxil").to_vec();
+    sign_container(&mut vs).unwrap();
+    let mut ps = include_bytes!("../../tests/fixtures/tess_color.ps.dxil").to_vec();
+    sign_container(&mut ps).unwrap();
+    let ps_key = c.put(&ps);
+    if let PsoRecipe::Graphics {
+        rs_hash,
+        vs_hash,
+        ps_hash,
+        ..
+    } = &mut r
+    {
+        *rs_hash = c.put(&RootSignatureDesc::covering(&[]).to_rts0());
+        *vs_hash = c.put(&vs);
+        *ps_hash = Some(ps_key);
+    }
+    c.write(&[frame(&r)]);
+    let report = c.report();
+    assert!(report.inventory_complete);
+    assert_eq!(report.recipes[0].stages.len(), 2);
+    assert!(report.recipes[0]
+        .stages
+        .iter()
+        .all(|s| s.profile.is_some() && s.request_key.is_some()));
+    // This pair exports a float to an integer attachment. Preserve the shared
+    // renderer's group rejection even when the importers decline both stages.
+    let rejection = report.recipes[0].blocker.as_ref().unwrap();
+    assert_eq!(
+        (rejection.phase, rejection.category),
+        (Phase::Preflight, Category::Invalid)
+    );
+    assert_eq!(report.exit_code(false), 4);
+    assert_eq!(report.recipes[0].translation, Check::Failed);
+    assert_eq!(report.recipes[0].metallib, Check::NotRun);
+    let file = blob_path(&c.0, ps_key);
+    fs::write(&file, &vs).unwrap();
+    let corrupt = c.report();
+    assert_eq!(corrupt.exit_code(false), 4);
+    assert!(corrupt.blob_errors[&Key(ps_key)].contains("hash mismatch"));
+    assert_eq!(corrupt.summary.totals.translated, 0);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(c.report().exit_code(false), 4);
+    let elsewhere = c.0.join("elsewhere");
+    fs::write(&elsewhere, &ps).unwrap();
+    std::os::unix::fs::symlink(elsewhere, &file).unwrap();
+    assert_eq!(c.report().exit_code(false), 4);
+}
+
+#[test]
+fn unvalidated_mesh_group_stays_visible_and_cannot_be_promoted() {
+    let c = Capture::new();
+    let mut ms = include_bytes!("../../tests/fixtures/mesh_direct.ms.dxil").to_vec();
+    sign_container(&mut ms).unwrap();
+    c.write(&[frame(&PsoRecipe::Mesh {
+        rs_hash: c.put(&RootSignatureDesc::covering(&[]).to_rts0()),
+        as_hash: None,
+        ms_hash: c.put(&ms),
+        ps_hash: None,
+        blend: PortableBlendDesc::default(),
+        sample_mask: u32::MAX,
+        rtv_formats: vec![],
+        dsv_format: 0,
+        sample_count: 1,
+        with_icb: false,
+        immut_opt: false,
+        pso_opt_v2: false,
+    })]);
+    let r = c.report();
+    let row = &r.recipes[0];
+    assert!(r.inventory_complete && !r.coverage_complete);
+    assert_eq!((r.exit_code(false), r.exit_code(true)), (0, 4));
+    assert!(row.policy_key.is_none() && row.group_key.is_some());
+    assert!(row.stages[0].profile.as_deref().unwrap().starts_with("ms_"));
+    assert_eq!(
+        row.blocker.as_ref().unwrap().category,
+        Category::Unsupported
+    );
+    assert_eq!(r.summary.first_blockers[0].distinct_shaders, 1);
+    assert_eq!(r.summary.totals.translated, 0);
+}
+
+#[test]
+fn missing_icb_archive_and_unproven_memory_hits_do_not_count() {
+    let c = Capture::new();
+    c.write(&[frame(&c.compute(false))]);
+    // Exercise lifecycle accounting independently of the hardware test.
+    for (extra, expected) in [
+        (None, Check::Failed),
+        (Some("archive_hit"), Check::Failed),
+        (Some("memory_hit"), Check::Failed),
+        (Some("compiled"), Check::Passed),
+    ] {
+        let mut r = c.report();
+        let row = &mut r.recipes[0];
+        row.linked_pso = Check::Passed;
+        row.required_icb_states = vec![false, true];
+        let portable_recipe_key = row.policy_key.unwrap();
+        r.device_variants.push(DeviceVariant {
+            portable_recipe_key,
+            device_key: Key(1),
+            icb: false,
+            outcome: "compiled",
+        });
+        if let Some(outcome) = extra {
+            r.device_variants.push(DeviceVariant {
+                portable_recipe_key,
+                device_key: Key(2),
+                icb: true,
+                outcome,
+            });
+        }
+        verify_device_keys(&mut r);
+        let row = &r.recipes[0];
+        assert_eq!(row.linked_pso, expected);
+        assert_eq!(row.blocker.is_none(), expected == Check::Passed);
+    }
+}
+
+#[test]
+fn mismatched_stage_or_container_checksum_is_invalid() {
+    let c = Capture::new();
+    let mut a = empty_compute();
+    a[4] ^= 1;
+    let mut b = empty_compute();
+    let at = b.windows(4).position(|v| v == b"SHEX").unwrap() + 8;
+    b[at + 2] = 1; // vs_5_0
+    sign_container(&mut b).unwrap();
+    for bytes in [a, b] {
+        let mut r = c.compute(false);
+        if let PsoRecipe::Compute { cs_hash, .. } = &mut r {
+            *cs_hash = c.put(&bytes);
+        }
+        c.write(&[frame(&r)]);
+        let report = c.report();
+        assert_eq!(report.exit_code(false), 4);
+        assert_eq!(report.summary.totals.invalid, 1);
+        assert!(report.recipes[0].stages[0].msl_hash.is_none());
+    }
+}
+
+#[test]
+fn groups_locations_without_losing_diagnostic_or_changing_error_type() {
+    let msg = "unsupported native DXIL: block 7 instruction 11: dx.op.foo opcode 7: detail";
+    let b = Blocker::compiler(Phase::Translate, Error::Unsupported(msg.into()));
+    assert_eq!(b.category, Category::Unsupported);
+    assert_eq!(b.reason, "dx.op.foo opcode 7: detail");
+    assert!(b.detail.contains("instruction 11"));
+    assert_eq!(
+        Blocker::compiler(Phase::Translate, Error::InvalidInput(msg.into())).category,
+        Category::Invalid
+    );
+    assert_eq!(
+        Blocker::compiler(Phase::Metallib, Error::Metal(msg.into())).category,
+        Category::Error
+    );
+}
+
+#[test]
+#[ignore = "requires Xcode Metal tools and a physical Metal 4 GPU"]
+fn strict_native_device_link() {
+    if std::env::var_os("PORT_COVERAGE_TEST_CHILD").is_none() {
+        let status = isolated_command(&std::env::current_exe().unwrap())
+            .env("PORT_COVERAGE_TEST_CHILD", "1")
+            .env("MTL_DEBUG_LAYER", "1")
+            .env_remove("PORT_SHADER_TARGET")
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::strict_native_device_link",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let c = Capture::new();
+    let mut dxil =
+        include_bytes!("../../../dxil-metal/tests/fixtures/static_samplers.cs.dxil").to_vec();
+    // The project-owned fixture is unsigned. Seal it while authoring the
+    // synthetic capture. The coverage reader never edits a captured blob.
+    sign_container(&mut dxil).unwrap();
+    let root = RootSignatureDesc::covering_dxil(&dxil).unwrap();
+    let dxil_recipe = PsoRecipe::Compute {
+        rs_hash: c.put(&root.to_rts0()),
+        cs_hash: c.put(&dxil),
+        pin_tg: false,
+        immut_opt: false,
+    };
+    c.write(&[
+        frame(&dxil_recipe),
+        frame(&c.compute(false)),
+        frame(&c.compute(true)),
+    ]);
+    let r = inspect(Input::load(&c.0).unwrap(), Phase::Link);
+    r.print();
+    assert_eq!(r.exit_code(true), 0);
+    assert_eq!(
+        (
+            r.summary.totals.metallibs,
+            r.summary.totals.linked_psos,
+            r.summary.totals.dispatched
+        ),
+        (3, 3, 0)
+    );
+    assert_eq!(r.device_variants.len(), 3);
+    assert_eq!(r.summary.compile_attempts, 2);
+    assert!(r.recipes.iter().all(|row| row.device_keys.len() == 1));
+    let pipeline = ShaderPipeline::global().unwrap();
+    assert_eq!(pipeline.stats().compiles, 2);
+    assert_eq!(pipeline.stats().disk_hits, 0);
+    assert!(!dxil_metal::converter_available());
+    let rs = RootSignature::new_deferred(root);
+    let shader = pipeline
+        .compile_stage(
+            ShaderStage::Compute,
+            &dxil,
+            Some(&rs),
+            &CompileOptions::default(),
+        )
+        .unwrap();
+    let stages = &r
+        .recipes
+        .iter()
+        .find(|v| v.portable_recipe_key == policy_key(&dxil_recipe).unwrap())
+        .unwrap()
+        .stages;
+    check_linked(stages, [shader.as_ref()]).unwrap();
+    assert!(check_linked(stages, []).is_err());
+    let mut wrong = (*shader).clone();
+    wrong.producer = ShaderProducer::Msc;
+    assert!(check_linked(stages, [&wrong]).is_err());
+}
