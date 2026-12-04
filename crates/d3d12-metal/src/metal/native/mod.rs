@@ -1,0 +1,16 @@
+//! Native descriptor admission for D3D command lists.
+//!
+//! Recording fixes root bytes, register layout and heap addresses. Submission
+//! resolves volatile slots again, validates each possible view and retains the
+//! actual backing objects through the queue timeline. See
+//! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
+mod record;
+mod registry;
+mod submission;
+mod validate;
+mod views;
+
+pub(super) use record::{record, Check};
+pub(super) use registry::{register_heap, unregister_heap, Registration};
+pub(super) use submission::{admit, attach, begin};
+pub(super) use views::{note_buffer, note_sampler, note_texture};

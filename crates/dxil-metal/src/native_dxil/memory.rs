@@ -111,10 +111,13 @@ pub(super) struct Layout {
     /// a single allocation. Pointers to unrelated objects cannot be merged.
     pub origins: BTreeMap<Id, Id>,
     pub group_sync: bool,
+    /// Read-only object data has an allocation identity and byte-offset
+    /// aliases like any other storage, but comes from an entry argument.
+    pub payload: Option<(Id, u32)>,
     locals: BTreeMap<Id, u32>,
     /// An allocation with even one atomic alias must use the same atomic
     /// word type for every access, including initialization and final reads.
-    atomics: BTreeSet<Id>,
+    pub atomics: BTreeSet<Id>,
 }
 
 pub(super) fn layout(ir: &Shader) -> Result<Layout> {
@@ -168,6 +171,12 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
             continue;
         }
         let sources = match i.op {
+            Op::Dx { opcode: 170, .. } if ir.mesh.is_some() => {
+                let words = ir.mesh.as_ref().unwrap().payload_words();
+                let (base, _) = *l.payload.get_or_insert((id, words));
+                l.origins.insert(id, base);
+                continue;
+            }
             Op::Memory(Access::Alloca { words }) => {
                 private += u64::from(words);
                 l.locals.insert(id, words);
@@ -207,6 +216,14 @@ pub(super) fn layout(ir: &Shader) -> Result<Layout> {
                 return Err(
                     unsupported(format!("pointer %{id} without a known allocation")).at(i.loc),
                 );
+            }
+        }
+        if let Some((base, _)) = l.payload {
+            if i.args.iter().any(|id| l.origins.get(id) == Some(&base))
+                && !matches!(i.op, Op::Memory(Access::Load | Access::Offset { .. } | Access::Bitcast)
+                    | Op::Phi(_) | Op::Select)
+            {
+                return Err(invalid("mesh payload is read-only").at(i.loc));
             }
         }
         if matches!(i.op, Op::Memory(Access::Atomic(_))) {
@@ -263,6 +280,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
                 .globals
                 .get(&base)
                 .map(|g| g.words)
+                .or_else(|| l.payload.filter(|&(id, _)| id == base).map(|(_, words)| words))
                 .unwrap_or_else(|| l.locals[&base]);
             let index = format!("(({}) >> 2)", v(0)?);
             let valid = format!("{index} < {words}u");

@@ -16,6 +16,7 @@ const PS: &[u8] = include_bytes!("fixtures/native_graphics.ps.dxil");
 const EXTENDED_VS: &[u8] = include_bytes!("fixtures/native_graphics_system.vs.dxil");
 const SPARSE_PS: &[u8] = include_bytes!("fixtures/native_graphics_system.ps.dxil");
 const NO_COLOR_PS: &[u8] = include_bytes!("fixtures/native_graphics_system.empty.dxil");
+const IMAGES: &[u8] = include_bytes!("fixtures/native_graphics_images.ps.dxil");
 
 fn root_desc() -> RootSignatureDesc {
     let constants = |visibility| RootParameter {
@@ -73,6 +74,14 @@ fn linked_signatures_and_visible_bindings() {
     let request = |bytes| CompileRequest::new(bytes, Some(&root), &opts);
     let vs = native_dxil::translate(&request(VS)).unwrap();
     let ps = native_dxil::translate(&request(PS)).unwrap();
+    let original = native_dxil::translate_unoptimized(&request(VS)).unwrap();
+    assert!(vs
+        .optimizations
+        .iter()
+        .any(|change| change.pass == "narrow_reads"));
+    assert_ne!(vs.msl, original.msl);
+    assert_eq!(vs.reflection, original.reflection);
+    assert_eq!(vs.access, original.access);
     assert_eq!(vs.source_entry, "VS");
     assert_eq!(ps.source_entry, "PS");
     assert_eq!(vs.reflection.stage, ShaderStage::Vertex);
@@ -203,7 +212,60 @@ fn arrays_draw_offsets_and_sparse_outputs() {
         }
     );
     assert!(empty.msl.contains("[[early_fragment_tests]]"));
+    assert!(empty.msl.contains("[[sample_id]]"));
     assert!(empty.msl.contains("fragment void"));
+}
+
+#[test]
+fn reject_contradictory_sample_frequency() {
+    let c = dxbc::Container::parse(NO_COLOR_PS).unwrap();
+    let mut psv = c.part(dxbc::FOURCC_PSV0).unwrap().to_owned();
+    assert_eq!(psv[5], 1); // SV_SampleIndex remains declared even without a load.
+    psv[5] = 0;
+    let parts: Vec<_> = c
+        .parts
+        .iter()
+        .map(|p| {
+            (
+                p.fourcc,
+                if p.fourcc == dxbc::FOURCC_PSV0 {
+                    psv.as_slice()
+                } else {
+                    p.data
+                },
+            )
+        })
+        .collect();
+    let bytes = dxbc::build_container(&parts);
+    let opts = CompileOptions::default();
+    let err = native_dxil::translate(&CompileRequest::new(&bytes, None, &opts)).unwrap_err();
+    assert!(
+        !err.is_unsupported() && err.to_string().contains("sample frequency"),
+        "{err}"
+    );
+}
+
+#[test]
+fn implicit_sampling_uses_the_shared_view_contract() {
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(IMAGES).unwrap());
+    let opts = CompileOptions::default();
+    let t = native_dxil::translate(&CompileRequest::new(IMAGES, Some(&root), &opts)).unwrap();
+    assert_eq!(t.access.len(), 5);
+    assert!(t.access.iter().all(|r| r.read && !r.write && !r.texel_load));
+    assert_eq!(t.access.iter().filter(|r| r.sampled).count(), 4);
+    for ty in [
+        "texture2d_array",
+        "texture3d",
+        "texturecube",
+        "texturecube_array",
+    ] {
+        assert!(
+            t.msl.contains(&format!("{ty}<float, access::sample>")),
+            "{ty}"
+        );
+    }
+    assert!(t.msl.contains("int3(1, 0, -1)"));
+    assert!(t.msl.contains("min_lod_clamp("));
 }
 
 #[cfg(target_os = "macos")]
@@ -213,21 +275,33 @@ fn offline_graphics_targets() {
     use spirv_metal::{MetalTarget, MetalToolchain};
     let opts = CompileOptions::default();
     let root = RootSignature::new_deferred(root_desc());
+    let images = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(IMAGES).unwrap());
+    let stages = [
+        (VS, &root),
+        (PS, &root),
+        (EXTENDED_VS, &root),
+        (SPARSE_PS, &root),
+        (NO_COLOR_PS, &root),
+        (IMAGES, &images),
+    ];
     for target in [
         MetalTarget::macos(26, 0),
         MetalTarget::ios(26, 0),
         MetalTarget::ios_simulator(26, 0),
     ] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [VS, PS, EXTENDED_VS, SPARSE_PS, NO_COLOR_PS] {
-            let t =
-                native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+        for (bytes, root) in stages {
+            let t = native_dxil::translate(&CompileRequest::new(bytes, Some(root), &opts)).unwrap();
             let lib = tools
                 .compile(&t.msl)
                 .unwrap_or_else(|err| panic!("{target:?} {} {err}", t.source_entry));
             assert!(lib.starts_with(b"MTLB"));
         }
-        eprintln!("compiled five graphics entries for {:?}", target.platform);
+        eprintln!(
+            "compiled {} graphics entries for {:?}",
+            stages.len(),
+            target.platform
+        );
     }
 }
 

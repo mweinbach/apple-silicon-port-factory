@@ -172,6 +172,7 @@ pub fn sampler_state(d: &SamplerDesc) -> Result<Retained<ProtocolObject<dyn MTLS
     sd.setLodMaxClamp(if d.max_lod.is_finite() { d.max_lod.max(d.min_lod.max(0.0)) } else { f32::MAX });
     sd.setSupportArgumentBuffers(true);
     let s = dev.dev.newSamplerStateWithDescriptor(&sd).ok_or_else(|| format!("newSamplerState({d:?})"))?;
+    super::native::note_sampler(d, &s);
     m.insert(key, s.clone());
     Ok(s)
 }
@@ -394,7 +395,9 @@ fn buffer_entry(
             };
             return Ok(DescriptorTableEntry::buffer_view(&v).to_bytes());
         }
-        return Ok(DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false)).to_bytes());
+        let entry = DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false));
+        super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
+        return Ok(entry.to_bytes());
     }
     // Check the guest contract first. A Metal texture format or a software
     // conversion routine alone says nothing about legal Direct3D buffer views.
@@ -468,6 +471,7 @@ fn buffer_entry(
         }
     };
     r.note_view_kind(super::resource::HK_TYPED_BUF);
+    super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
     Ok(entry.to_bytes())
 }
 
@@ -502,7 +506,9 @@ pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
         let fmt = r.mtl_format;
         let ty = t.textureType();
         let view = r.texture_view_id(fmt, ty, (0, r.desc.mip_levels()), (0, r.desc.array_size()));
-        return texture_entry(view, 0.0);
+        return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
+            r, None, false, *e, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()),
+        ));
     };
     let dxgi = u32s(d, 0);
     let dimension = u32s(d, 1);
@@ -532,7 +538,7 @@ pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry,
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     // Single-slice 2D views of an array texture keep their slice.
     let view = r.texture_view_id_swizzled_min_lod(fmt, ty, mips, slices, swz, min_lod);
-    texture_entry(view, min_lod)
+    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, ty, fmt, mips, slices))
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc)`; `desc` = the
@@ -564,7 +570,9 @@ pub fn uav_entry_with_counter(
         }
         let t = r.texture().ok_or("no texture")?;
         let view = r.texture_view_id(r.mtl_format, t.textureType(), (0, 1), (0, r.desc.array_size()));
-        return texture_entry(view, 0.0);
+        return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
+            r, None, true, *e, t.textureType(), r.mtl_format, (0, 1), (0, r.desc.array_size()),
+        ));
     };
     let dxgi = u32s(d, 0);
     let dimension = u32s(d, 1);
@@ -610,7 +618,7 @@ pub fn uav_entry_with_counter(
     };
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let view = r.texture_view_id(fmt, ty, (mip, 1), slices);
-    texture_entry(view, 0.0)
+    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, ty, fmt, (mip, 1), slices))
 }
 
 #[cfg(test)]

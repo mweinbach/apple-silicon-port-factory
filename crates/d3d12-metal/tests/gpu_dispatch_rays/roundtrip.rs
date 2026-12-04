@@ -29,6 +29,21 @@ fn state_error(desc: StateObjectDesc) -> String {
     StateObject::new(desc).err().expect("state unexpectedly succeeded")
 }
 
+fn compile_utilities(root: &Path, cache: &Path, msl: String) {
+    let source = root.join("utilities.metal");
+    fs::write(&source, msl).unwrap();
+    let rtz = dxil_metal::pso_cache::rtz_fp_conversion_enabled();
+    let mut cmd = Command::new("xcrun");
+    cmd.args(["--sdk", "macosx", "metal", "-std=metal4.1", "-target"])
+        .arg(format!("air64-apple-macosx{}", dxil_metal::compiler::DEFAULT_MIN_MACOS));
+    if rtz {
+        cmd.arg("-fmetal-rtz-fp-conversion");
+    }
+    let result =
+        cmd.arg(source).arg("-o").arg(cache.join(precompiled::utility_library(rtz))).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+}
+
 // Exercise the real inventory and activation code with an isolated
 // Resources tree. This tests resource sealing, without app code signing.
 fn seal(root: &Path) {
@@ -37,22 +52,7 @@ fn seal(root: &Path) {
     fs::write(resources.join("game.toml"), "name = \"DXR fixture\"\n").unwrap();
     let cache = resources.join("ShaderCache");
     fs::rename(root.join("portable"), &cache).unwrap();
-    let source = root.join("utilities.metal");
-    fs::write(&source, d3d12_metal::metal::clear::bundled_source()).unwrap();
-    let rtz = dxil_metal::pso_cache::rtz_fp_conversion_enabled();
-    let mut cmd = Command::new("xcrun");
-    cmd.args(["--sdk", "macosx", "metal", "-std=metal4.1", "-target"])
-        .arg(format!("air64-apple-macosx{}", dxil_metal::compiler::DEFAULT_MIN_MACOS));
-    if rtz {
-        cmd.arg("-fmetal-rtz-fp-conversion");
-    }
-    assert!(cmd
-        .arg(source)
-        .arg("-o")
-        .arg(cache.join(precompiled::utility_library(rtz)))
-        .status()
-        .unwrap()
-        .success());
+    compile_utilities(root, &cache, d3d12_metal::metal::clear::bundled_source());
     let requests = dxil_metal::manifest::Manifest::load(root.join("capture/requests")).unwrap();
     assert_eq!(requests.entries.len(), 3);
     let bundle = precompiled::Bundle {
@@ -92,6 +92,35 @@ fn sealed_player(root: &Path, warm: bool) {
         assert!(r.archive_written.is_some());
     }
     assert_eq!(ShaderPipeline::global().unwrap().stats().compiles, 0);
+    assert_no_converter();
+}
+
+// Both inventories are valid. Only the complete absence of AS kernels
+// identifies the historical format in which local MSL was always required.
+fn check_older_utilities(root: &Path, partial: bool) {
+    use d3d12_metal::{metal::clear, rt::kernels};
+    let cache = root.join("Contents/Resources/ShaderCache");
+    let bundle = precompiled::Bundle::verify(&cache).unwrap();
+    let source = if partial {
+        clear::bundled_source().replace("aw2_rt_copy", "missing_copy_entry")
+    } else {
+        clear::source()
+    };
+    compile_utilities(root, &cache, source);
+    bundle.seal().unwrap();
+    precompiled::activate_for_executable(&root.join("Contents/MacOS/player")).unwrap();
+    if partial {
+        let err = kernels::kernel("aw2_rt_instances").err().expect("accepted a partial utility set");
+        assert!(err.contains("incomplete DXR utility library (2/3"), "{err}");
+    } else {
+        let err = dxil_metal::pso_cache::run_archive_only(|| kernels::kernel("aw2_rt_instances"))
+            .err()
+            .expect("archive-only lookup built missing utilities");
+        assert!(err.contains("requires bundled"), "{err}");
+        // A failed strict lookup must leave normal legacy dispatch usable.
+        run_procedural(false);
+        assert_eq!(ShaderPipeline::global().unwrap().stats().compiles, 0);
+    }
     assert_no_converter();
 }
 
@@ -169,6 +198,8 @@ fn phase(root: &Path, phase: &str) {
             // fused functions with identical slots and different imports.
             assert_eq!(r.tier1_new_compiles, if phase == "rebuild" { 8 } else { 0 });
             if phase == "cold" {
+                fs::write(root.join("archive"), r.archive_written.unwrap().as_os_str().as_encoded_bytes())
+                    .unwrap();
                 assert_no_converter();
             } else {
                 fs::write(root.join("namespace"), ShaderPipeline::global().unwrap().converter_fingerprint())
@@ -191,6 +222,22 @@ fn phase(root: &Path, phase: &str) {
             assert!(err.contains("archive-only cache miss"), "{err}");
             let pipe = ShaderPipeline::global().unwrap();
             assert_eq!(pipe.stats().compiles, 0);
+            assert_no_converter();
+        }
+        "unindexed" => {
+            // Like bundled metal-tt archives, a legacy archive without an
+            // index must prove coverage by descriptor. A matching logical
+            // ledger alone would also incorrectly pass without these hits.
+            use std::os::unix::ffi::OsStrExt;
+            let file = fs::read(root.join("archive")).unwrap();
+            let archive = Path::new(std::ffi::OsStr::from_bytes(&file));
+            fs::remove_file(archive.with_extension("idx")).unwrap();
+            let cache = pso_cache().unwrap();
+            assert_eq!(cache.indexed_key_count(), 0);
+            assert_eq!(cache.unindexed_archive_count(), 1);
+            assert!(!pso::warm_launch_prewarm_needed_in_cache(cache, &dirs, true, 1));
+            assert_eq!(cache.stats().archive_hits, 2);
+            assert_eq!(cache.stats().compiles, 0);
             assert_no_converter();
         }
         "thread" => {
@@ -274,6 +321,7 @@ fn phase(root: &Path, phase: &str) {
         }
         "seal" => seal(root),
         "sealed-cold" | "sealed-warm" => sealed_player(root, phase == "sealed-warm"),
+        "legacy" | "partial" => check_older_utilities(root, phase == "partial"),
         _ => panic!("unknown test phase"),
     }
 }
@@ -292,14 +340,24 @@ fn portable_state_roundtrip() {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = env::temp_dir().join(format!("pf-dxr-{}-{nonce}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let mut phases =
-        vec!["capture", "rebuild", "cold", "warm", "thread", "stale", "native", "native-cache", "damaged"];
+    let mut phases = vec![
+        "capture",
+        "rebuild",
+        "cold",
+        "warm",
+        "thread",
+        "stale",
+        "native",
+        "native-cache",
+        "damaged",
+        "unindexed",
+    ];
     if Command::new("xcrun")
         .args(["--sdk", "macosx", "--find", "metal"])
         .output()
         .is_ok_and(|r| r.status.success())
     {
-        phases.extend(["seal", "sealed-cold", "sealed-warm"]);
+        phases.extend(["seal", "sealed-cold", "sealed-warm", "legacy", "partial"]);
     } else {
         eprintln!("skipping sealed utility replay, requires the offline Metal toolchain");
     }

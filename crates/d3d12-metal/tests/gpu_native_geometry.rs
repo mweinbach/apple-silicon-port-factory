@@ -136,7 +136,7 @@ fn run(f: impl FnOnce(&mut CommandList)) {
     l.begin(&a).unwrap();
     f(&mut l);
     l.close().unwrap();
-    q.submit(&[&l.cb]);
+    q.try_submit(&[&l.cb]).unwrap();
     q.wait_idle();
 }
 
@@ -444,7 +444,7 @@ fn indirect() {
             assert!(l
                 .execute_indirect(&bad, 1, args.gpu_va, None, None)
                 .unwrap_err()
-                .contains("constant range"));
+                .contains("constant patch"));
             l.execute_indirect(&layout, 2, args.gpu_va, None, None)
                 .unwrap();
         },

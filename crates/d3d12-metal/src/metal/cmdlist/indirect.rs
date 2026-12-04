@@ -1265,6 +1265,7 @@ impl CommandList {
                 l.work == Work::DrawIndexed,
                 !l.vb_offsets.is_empty() || l.ib_offset.is_some(),
             )?;
+            self.record_native_graphics(&l.patches)?;
             if self.gfx.pso.as_ref().is_some_and(|p| {
                 p.gs_emu.as_ref().is_some_and(|g| g.native_fetch.is_some())
             }) {
@@ -1283,8 +1284,14 @@ impl CommandList {
         } else {
             None
         };
-        if compute && self.compute_pso.is_none() {
-            return Err("ExecuteIndirect dispatch without a compute PSO".into());
+        let mut native_compute = false;
+        if compute {
+            let p = self.compute_pso.as_ref().ok_or("ExecuteIndirect dispatch without a compute PSO")?;
+            native_compute = p.shader.producer.is_native();
+            if native_compute {
+                let p = p.clone();
+                self.record_native_bindings(true, &p.rs, [p.shader.as_ref()], &l.patches)?;
+            }
         }
         let mesh = l.work == Work::DispatchMesh;
         if mesh && self.gfx.mesh.is_none() {
@@ -1346,7 +1353,7 @@ impl CommandList {
             None
         };
         let expanded = l.needs_expansion(count.is_some()) || pred.is_some();
-        let ei_cs_exact = compute && self.opts.opt_ei_dispatch_exact && self.ib_tight_active();
+        let ei_cs_exact = compute && !native_compute && self.opts.opt_ei_dispatch_exact && self.ib_tight_active();
         let (work_addr, work_stride, tlabs) = if expanded {
             let (tlab_size, patches) = if l.patches.is_empty() {
                 (0, Vec::new())

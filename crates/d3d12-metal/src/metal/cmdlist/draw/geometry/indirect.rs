@@ -8,7 +8,6 @@ use crate::metal::{
     indirect::{self, IndirectLayout, TessGridParams, Work},
     passtiming as pt,
 };
-use dxil_metal::root_signature::RootParameterLayoutKind;
 use objc2_metal::{MTL4ComputeCommandEncoder, MTLSize, MTLStages};
 
 const ARGS_STRIDE: u32 = 32;
@@ -61,16 +60,8 @@ impl CommandList {
                 return Err("too many indirect geometry root patches".into());
             }
             for patch in &layout.patches {
-                let Some(RootParameterLayoutKind::Constants {
-                    num_32bit_values, ..
-                }) = rs
-                    .layout()
-                    .parameters
-                    .get(patch.param as usize)
-                    .map(|p| &p.kind)
-                else {
-                    return Err("indirect geometry supports root constant patches only".into());
-                };
+                // record_native_graphics has checked the destination and
+                // rejected descriptor patches. Check the encoded source too.
                 let valid_source = match patch.src {
                     Some(off) => {
                         off & 3 == 0
@@ -79,13 +70,7 @@ impl CommandList {
                     }
                     None => patch.dwords == 1,
                 };
-                if !valid_source
-                    || patch.dwords == 0
-                    || patch
-                        .dest_dword
-                        .checked_add(patch.dwords)
-                        .is_none_or(|n| n > *num_32bit_values)
-                {
+                if !valid_source {
                     return Err("invalid indirect geometry root constant range".into());
                 }
             }
