@@ -3,12 +3,14 @@
 //! and target to the producer decoded from each persisted shader, including
 //! synthesized entries which have no standalone request in the capture.
 
+mod requests;
+
 use crate::{
     cache::{decode_entry, write_atomic},
     compiler::DEFAULT_MIN_MACOS,
     dxbc::{self, Container},
     hash::hash128,
-    pso_manifest::{blob_path, read_regular_file_nofollow, PortablePsoManifest},
+    pso_manifest::{blob_path, read_regular_file_nofollow, PortablePsoManifest, PsoRecipe},
     CompilerPolicy, ShaderProducer,
 };
 use std::{
@@ -134,6 +136,8 @@ pub fn namespace_policy(namespace: &str) -> Option<CompilerPolicy> {
 pub struct Bundle {
     pub root: PathBuf,
     pub namespace: String,
+    /// Zero only for iOS packages containing exclusively family-independent
+    /// SM1–3 and OpenGL keys. Direct3D container requests include the family.
     pub gpu_family: u32,
     pub moltenvk: bool,
     pub requests: usize,
@@ -159,6 +163,11 @@ pub fn active() -> Option<&'static Bundle> {
 pub fn legacy_path(root: &Path, dxbc: &[u8]) -> PathBuf {
     root.join("fxc")
         .join(format!("{:032x}.dxil", hash128(dxbc)))
+}
+
+/// Only Direct3D container captures can need a DXILConv reflection sidecar.
+pub fn uses_dxbc_inputs(recipe: &PsoRecipe) -> bool {
+    !matches!(recipe, PsoRecipe::Sm13 { .. } | PsoRecipe::OpenGl { .. })
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -282,6 +291,17 @@ impl Bundle {
         CompilerPolicy::from_namespace(&self.namespace).unwrap_or(CompilerPolicy::Msc)
     }
 
+    /// v1 stored the build count only. v2 retains every standalone request
+    /// for read-only discovery and strict replay, including unattached stages.
+    pub fn standalone_manifest(&self) -> Option<PathBuf> {
+        (self.requests != 0 && self.policy() != CompilerPolicy::Msc)
+            .then(|| self.root.join("manifest"))
+    }
+
+    pub fn standalone_requests(&self) -> usize {
+        self.standalone_manifest().map_or(0, |_| self.requests)
+    }
+
     fn inventory(
         &self,
         platform: Platform,
@@ -297,15 +317,16 @@ impl Bundle {
         let mac = platform == Platform::MacOS;
         let v2 = policy != CompilerPolicy::Msc;
         let minimum = os_version(minimum_os)?;
-        if !(1007..=1009).contains(&self.gpu_family)
-            // A v2 recipe can describe the entire pipeline (including stages
+        if (!(1007..=1009).contains(&self.gpu_family) && (mac || self.gpu_family != 0))
+            // A recipe can describe the entire pipeline (including stages
             // that never appear as standalone requests).
-            || (mac && (minimum_os != DEFAULT_MIN_MACOS || (!v2 && self.requests == 0) || self.recipes == 0))
+            || (mac && (minimum_os != DEFAULT_MIN_MACOS || self.recipes == 0))
             || (!mac
                 && (policy != CompilerPolicy::Native
                     || self.moltenvk
-                    || self.requests == 0
-                    || self.recipes != 0))
+                    || (self.requests == 0 && self.recipes == 0)
+                    || minimum[0] < 26
+                    || minimum[2] != 0))
         {
             return Err(invalid(
                 "invalid precompiled shader profile for this platform",
@@ -362,19 +383,50 @@ impl Bundle {
 
         let recipes = self.root.join(RECIPES);
         let mut blobs = HashSet::new();
-        if mac {
+        let mut direct3d = HashSet::new();
+        let mut linked = HashSet::new();
+        if self.recipes != 0 {
             let manifest = PortablePsoManifest::load(&recipes).map_err(invalid)?;
             if !manifest.clean_tail || manifest.entries.len() != self.recipes {
                 return Err(invalid("incomplete precompiled pipeline manifest"));
             }
             for entry in &manifest.entries {
+                if !mac && uses_dxbc_inputs(&entry.recipe) {
+                    return Err(invalid(format!(
+                        "unsupported iOS pipeline recipe {:032x}",
+                        entry.key
+                    )));
+                }
+                // Check the exact link and stage dependencies even without a
+                // standalone manifest or a device that can load the library.
+                match &entry.recipe {
+                    PsoRecipe::Sm13 { state } => {
+                        let pair = state
+                            .read(&self.root, &self.namespace, |h| manifest.read_blob(h))
+                            .map_err(|e| {
+                                invalid(format!("SM1–3 recipe {:032x}: {e}", entry.key))
+                            })?;
+                        linked.extend(pair.iter().map(|s| s.key));
+                    }
+                    PsoRecipe::OpenGl { state } => {
+                        let keys = requests::check_gl_link(self, state).map_err(|e| {
+                            invalid(format!("OpenGL recipe {:032x}: {e}", entry.key))
+                        })?;
+                        linked.extend(keys);
+                    }
+                    _ => {}
+                }
                 entry.recipe.visit_blob_hashes(|h| {
                     blobs.insert(h);
+                    if uses_dxbc_inputs(&entry.recipe) {
+                        direct3d.insert(h);
+                    }
                 });
             }
         }
         let mut producers = BTreeMap::new();
         let mut legacy = HashSet::new();
+        let mut requests = requests::Requests::load(self, &mut legacy)?;
         let mut reflection = HashSet::new();
         for (rel, file) in payload {
             if archives.contains(&file) {
@@ -393,10 +445,17 @@ impl Bundle {
                 let shader =
                     decode_entry(&bytes, key).map_err(|e| invalid(format!("{rel}: {e}")))?;
                 let producer = shader.producer.as_str();
-                if !policy.accepts(shader.producer) {
+                requests::check_producer(policy, &self.namespace, platform, minimum, &shader)
+                    .map_err(|e| invalid(format!("{rel}: {e}")))?;
+                requests.check(&shader, linked.remove(&key))?;
+                if self.gpu_family == 0
+                    && !matches!(
+                        shader.producer,
+                        ShaderProducer::NativeSm13 | ShaderProducer::Naga
+                    )
+                {
                     return Err(invalid(format!(
-                        "{rel}: producer {producer} is incompatible with {}. Rebuild this shader bundle",
-                        policy.as_str()
+                        "{rel}: a Direct3D container requires a GPU family"
                     )));
                 }
                 if v2 {
@@ -412,14 +471,15 @@ impl Bundle {
                 if v2 {
                     platform.check_library(&bytes, minimum, &rel)?;
                 }
-            } else if mac && rel == format!("{RECIPES}/records.p2m") {
-                // Parsed above.
-            } else if mac
-                && key == Some(hash)
-                && file == blob_path(&recipes, hash)
-                && blobs.remove(&hash)
+            } else if requests.files.remove(&file)
+                || (self.recipes != 0 && rel == format!("{RECIPES}/records.p2m"))
             {
-                if Container::parse(&bytes).is_ok_and(|c| c.is_sm4_bytecode()) {
+                // Parsed above.
+            } else if key == Some(hash) && file == blob_path(&recipes, hash) && blobs.remove(&hash)
+            {
+                if direct3d.contains(&hash)
+                    && Container::parse(&bytes).is_ok_and(|c| c.is_sm4_bytecode())
+                {
                     legacy.insert(hash);
                 }
             } else if let Some(input) = key.filter(|_| rel == format!("fxc/{stem}.dxil")) {
@@ -441,6 +501,10 @@ impl Bundle {
             }
             index.push('\n');
         }
+        requests.finish()?;
+        if !linked.is_empty() {
+            return Err(invalid("missing linked stage from shader inventory"));
+        }
         if producers.is_empty() || !blobs.is_empty() {
             return Err(invalid(format!(
                 "incomplete precompiled cache ({} shaders, {} missing pipeline blobs). Recapture and rebuild",
@@ -461,6 +525,11 @@ impl Bundle {
                 "missing DXBC reflection input fxc/{input:032x}.dxil. Rebuild the shader bundle"
             )));
         }
+        if v2 && !reflection.is_subset(&legacy) {
+            return Err(invalid(
+                "unexpected DXBC reflection input outside the captured requests and recipes",
+            ));
+        }
         Ok((index, producers))
     }
 
@@ -469,8 +538,8 @@ impl Bundle {
             .map(|_| ())
     }
 
-    /// Flat iOS bundles carry target-specific libraries from the recorded
-    /// shader requests. They do not contain host PSO recipes or archives.
+    /// Flat iOS bundles carry target-specific libraries and may retain neutral
+    /// recipes checked offline. Device pipeline archives stay local.
     pub fn seal_for(&self, platform: Platform, minimum_os: &str) -> io::Result<VerifiedBundle> {
         let (index, producers) = self.inventory(platform, minimum_os)?;
         write_atomic(&self.root.join(INDEX), index.as_bytes())?;
@@ -724,7 +793,7 @@ fn activate(verified: VerifiedBundle, cache_base: Option<&Path>) -> io::Result<(
         )));
     }
     let family = crate::CompileOptions::default().min_gpu_family as u32;
-    if family != bundle.gpu_family {
+    if bundle.gpu_family != 0 && family != bundle.gpu_family {
         return Err(invalid(format!(
             "precompiled shaders target GPU family {}, this runtime selects {family}",
             bundle.gpu_family
