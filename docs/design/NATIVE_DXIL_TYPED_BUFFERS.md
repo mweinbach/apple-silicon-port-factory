@@ -156,9 +156,18 @@ cargo test -p dxil-metal --test gpu_typed_buffer_fallback --target "$host" -- --
 The [Metal 4 suite](../../crates/d3d12-metal/tests/gpu_native_typed_buffers.rs)
 uses fresh child processes and temporary cache directories. Run
 `native_and_cache_only` alone for a converter-free check. Both native runs
-must satisfy the CPU expectations. These low-level renderer tests allocate
-CPU-visible Metal buffers with UAV permission so they can examine all the
-guard bytes. The Windows comparison uses separate default and staging resources.
+must satisfy the CPU expectations. With no private inputs, the first native
+dispatch closes its command list with two null slots. Only then does it
+create the mapped SRV and writable Metal views. This exercises
+[texture IDs reserved before recording](NATIVE_DESCRIPTOR_ADMISSION.md#views-created-after-recording).
+Set `MTL_SHADER_VALIDATION=1` to include GPU validation. Repeat with
+`PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1` to cover retained
+source views and asynchronous commit. Native registration still reserves
+IDs in this configuration.
+
+These renderer tests allocate CPU-visible Metal buffers with UAV
+permission so they can examine the guard bytes. The Windows comparison
+uses separate default and staging resources.
 The MSC comparison covers a subset of the authored cases. It compares a
 common byte stream and checks nondeterministic atomic results by their
 permitted sets. Normalized reads allow final-bit rounding differences.
@@ -201,6 +210,12 @@ supports fixed selections, bounded tables and optional root CBVs.
 The runner puts guards around each output and checks them on the CPU.
 Keep private inputs and derived data outside version control. Passing these
 vectors establishes only the inspected dispatches.
+
+When supplied, these cases run first in each fresh process. The native
+cache-only run delays creation of volatile typed views until after the
+command list closes. The runner sets static descriptors before dispatch.
+The log reports how many late descriptors used Metal texture IDs. The
+producer and MSC runs create all views before recording the dispatch.
 
 To compare older packaged libraries, set `PORT_TYPED_BUFFER_PREVIOUS_CACHE`
 to an isolated copy of the cache root containing the original converter
@@ -250,6 +265,12 @@ output. The last used six groups. Both native runs and fresh MSC matched
 the independently prepared outputs. Four previous cache entries also
 matched across five of these cases. The tests use inspected inputs and
 real Metal command lists. They establish no whole-frame or timing result.
+
+A follow-up on the reserved texture ID implementation (`02037d55`) used
+Metal API and GPU validation. Cache-only replay created all 12 typed views
+in these ten cases after closing their lists. Each had a Metal texture ID.
+All outputs and guards matched with the default settings and again with
+`PORT_TEXTURE_VIEW_POOL=0 PORT_ASYNC_COMMIT=1`.
 
 Separately, two portable manifests yielded 1 of 1 and 104 of 130 built
 compute pipelines declaring kind 10. Eight recipes with unknown resource

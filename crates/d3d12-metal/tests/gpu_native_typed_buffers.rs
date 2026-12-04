@@ -123,6 +123,19 @@ fn slot(e: views::Entry) -> Entry {
     }
 }
 
+// Called only when no submitted command can observe the heap.
+fn write_slot(heap: &DescriptorHeap, slot: u32, entry: Entry) {
+    assert!(slot < heap.count);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            entry.to_bytes().as_ptr(),
+            (heap.cpu_base as *mut u8).add(slot as usize * 24),
+            24,
+        )
+    };
+    descriptor::bump_desc_heap_gen();
+}
+
 #[derive(Clone, Copy, Debug)]
 struct View {
     dxgi: u32,
@@ -211,17 +224,8 @@ impl Gpu {
         std::array::from_fn(|i| data[10 * i..10 * i + 10].try_into().unwrap())
     }
 
-    // Called only when no submitted command can observe the heap.
     fn write(&self, slot: u32, entry: Entry) {
-        assert!(slot < self.heap.count);
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                entry.to_bytes().as_ptr(),
-                (self.heap.cpu_base as *mut u8).add(slot as usize * 24),
-                24,
-            )
-        };
-        descriptor::bump_desc_heap_gen();
+        write_slot(&self.heap, slot, entry);
     }
 
     fn dispatch(&self, src: Option<Entry>, dst: Entry, first: u32, len: usize) -> Vec<u32> {
@@ -326,16 +330,21 @@ fn dispatch(file: &Path) {
         "msc" => ShaderProducer::Msc,
         _ => unreachable!(),
     };
+    // Let the first captured dispatch exercise a fresh process with no
+    // previously created test views. Keep the comparison byte order stable.
+    let mut captures = vec![];
+    if let Some(dirs) = env::var_os("PORT_TYPED_BUFFER_CASES") {
+        let defer_views = producer == ShaderProducer::NativeDxil && replay;
+        for dir in env::split_paths(&dirs) {
+            captures.extend(captured::dispatch_case(&dir, producer, defer_views));
+        }
+    }
     let mut output = vec![];
     if producer != ShaderProducer::Unrecorded {
         output.extend(vectors::exercise(producer));
         output.extend(atomics::exercise(producer));
     }
-    if let Some(dirs) = env::var_os("PORT_TYPED_BUFFER_CASES") {
-        for dir in env::split_paths(&dirs) {
-            output.extend(captured::dispatch_case(&dir, producer));
-        }
-    }
+    output.extend(captures);
     assert!(
         !output.is_empty(),
         "previous cache replay requires inspected cases"
