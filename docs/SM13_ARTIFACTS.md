@@ -2,8 +2,8 @@
 
 The native SM1–3 path can record shader creation and draw state, build target
 Metal libraries on a Mac, then draw from those libraries on a player with the
-compiler disabled. The same language, resource and render-state limits apply
-to live and precompiled draws. Live translation remains opt-in.
+compiler disabled. The same [language, resource and render-state limits](SM13.md)
+apply to live and precompiled draws. Live translation remains opt-in.
 
 ## Capture
 
@@ -65,8 +65,31 @@ requests and libraries. Both `sealed` and `device_verified` are false.
 Supply either manifest or both. Repeat `--pso-manifest` to combine captures.
 A pair contains both stage inputs and can rebuild without `records.aw2m`. A
 guest that also creates unused shaders needs their standalone records. A stage
-alone cannot authorize a new draw layout. Use the general package workflow for
-mixed graphics APIs and package activation.
+alone cannot authorize a new draw layout.
+
+## Package the capture
+
+Use the [package workflow](PORTABLE_SHADER_COMPILERS.md) to build an app.
+Pass the original capture directories to `steam-convert --precompiled-shaders`
+or `ios-bundle`. These builders add runtime utilities and a checked inventory.
+For example, the iOS builder can take only the neutral draw recipes when they
+cover every stage the guest creates.
+
+```sh
+unset PORT_SHADER_TARGET
+PORT_SHADER_COMPILER=native "$bin/port-factory" ios-bundle "$GUEST" \
+  --target device --deployment-target 26.0 \
+  --pso-manifest "$work/live/pso/pso_manifest" --out "$work/Draw.app"
+"$bin/port-factory" ios-verify "$work/Draw.app" --json
+```
+
+Add `--shader-manifest "$work/live/manifest"` for unattached stages. Use
+`--target sim` and a different output directory for Simulator. The isolated
+iOS build and readback passes check the requested destination against the
+persisted library on the Mac. Only those passes can inspect foreign standalone
+stages during prewarm. A draw or device recipe always requires a library that
+can run on the current platform. An iOS inventory check gives no evidence of
+frame output on a phone.
 
 ## Prepare and verify a raw macOS directory
 
@@ -101,6 +124,11 @@ run. The focused GPU test enables shader validation for the separate cold draw.
 
 ## Interfaces and failure boundaries
 
+* `ManifestWriter::record_sm13(bytes, stage, optimize)` appends a typed request.
+  Use `ShaderStage::Vertex` for a vertex shader and `ShaderStage::Fragment`
+  for a pixel shader. `Manifest::load_strict` checks capture framing.
+  `ManifestEntry::compile_portable` dispatches from the stored kind and
+  original bytes, so these requests never enter DXBC reflection.
 * `native_sm13::compile_offline(bytes, optimize, tools)`,
   `ShaderPipeline::compile_sm13(bytes, expected, optimize)` and the compiler
   helper use the same artifact key. The native namespace identifies the
@@ -113,12 +141,18 @@ run. The focused GPU test enables shader validation for the separate cold draw.
   contains no generated MSL. Loading checks the envelope, stage identity,
   metadata, library digest and deployment. The renderer also checks the
   running platform and minimum OS before opening the library.
+* `port_factory::pso_prewarm::sm13::export(pso, standalone, dst)` implements
+  `--sm13-libraries-only`. It opens an isolated `ShaderPipeline::for_native_export`
+  and returns the exact namespace and counts. It leaves signing, runtime
+  utilities and inventory publication to the package builder.
 * `PsoRecipe::Sm13 { state }` uses `Sm13Recipe::prepare` for generation or
   replay, `read` for checking an export in isolation and `load` for read-only
   coverage checks. Both stages must agree on the compiler profile and link
   against the recorded fetch layout. The device key also identifies the exact
   libraries. The synchronous D3D8/9 encoder binds the same CPU snapshots on
-  live and precompiled paths.
+  live and precompiled paths. `d3d12_metal::metal::sm13::link_prepared`
+  validates caller-supplied stages and builds the matching device descriptor
+  for offline coverage checks.
 * A missing or invalid stage fails creation. An unrecorded combination or
   layout fails the draw before readback. Cache-only failures never launch a
   converter, compile source or repair a damaged stage. A strict archive miss
@@ -137,6 +171,8 @@ cargo test -p dxil-metal --lib --target "$host" -- native_sm13 manifest:: --test
 cargo test -p dxil-metal --test sm13_artifacts --target "$host" -- --ignored --test-threads=1
 cargo test -p port-factory --lib --target "$host" -- pso_prewarm::sm13 --include-ignored --test-threads=1
 cargo test -p d3d12-metal --test gpu_sm13_pack --target "$host" -- --ignored --nocapture --test-threads=1
+PORT_SHADER_COMPILER=native PORT_SHADER_TARGET=macos-27.0 \
+  cargo test -p port-loader --test sm13_precompiled --target "$host" -- --ignored --nocapture --test-threads=1
 for target in aarch64-apple-ios aarch64-apple-ios-sim
 do
   IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo check -p port-loader --lib --no-default-features --target "$target"
@@ -148,6 +184,31 @@ readback in fresh processes. It covers cold draws, device preparation, archive
 hits, unused stages and failures for damaged, missing, incompatible or
 unrecorded inputs. Cross-compilation checks the selected SDK and payload.
 Device execution requires a separate hardware run.
+
+The signed test needs Zig and macOS code signing tools. It builds the
+self-checking D3D8 and D3D9 guests, records their draws and signs a temporary
+app containing the runner, runtime utilities and a pair-only inventory. It
+draws with an empty home, then prepares and verifies the archive in another
+home. It checks guest pixels again, verifies the signature and tests rejection
+of a damaged stage and a missing index. This exercises executable-relative activation.
+The general package tests cover the generated launcher.
+
+To include external FXC inputs, set `PORT_SM13_SDL_SOURCE` and
+`PORT_SM13_ANGLE_DIR` as described in the [guest instructions](SM13.md#independent-fxc-inputs).
+Run the following command twice. First use the capture environment above
+in place of the `port-runner --pe` command. Export the resulting capture.
+Then use the raw player environment above with the exported namespace.
+
+```sh
+PORT_SHADER_COMPILER=native MTL_SHADER_VALIDATION=1 \
+  cargo test -p port-loader --test sm13_e2e --target aarch64-apple-darwin -- \
+  native_d3d8 native_d3d9 external_angle_blits external_sdl2_yuv \
+  --ignored --nocapture --test-threads=1
+```
+
+The external test harness compiles separate reference libraries on the host.
+The cache-only setting applies to the guests. The signed test separately
+blocks compiler tools on the player path.
 
 ### Guest results
 
