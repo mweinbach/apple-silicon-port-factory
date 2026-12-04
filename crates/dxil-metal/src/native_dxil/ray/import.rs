@@ -420,7 +420,7 @@ pub(super) fn read(
         let mut loaded = BTreeMap::new();
         ops.clear();
         report_sizes.clear();
-        let plan = verify::check_with(ir, plan, &inputs, |i, plan| {
+        let plan = verify::check_with(ir, plan, global, &inputs, |i, plan| {
             let op = match i.op {
                 Op::Memory(Access::Load)
                     if matches!(ir.value(i.args[0])?.data, Data::External(_)) =>
