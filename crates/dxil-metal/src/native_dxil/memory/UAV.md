@@ -1,8 +1,9 @@
 # DXIL unordered access views
 
-Rasterizer-ordered views require fragment ordering across overlapping
-primitives. An atomic update alone cannot provide that guarantee. The
-native importer declines them explicitly.
+[Rasterizer-ordered views](../../../../../docs/design/NATIVE_RASTER_ORDER.md)
+use a separate fragment contract for ordering accesses across overlapping
+primitives. That path currently declines combinations with atomics, counters
+or global coherence.
 
 ## Extension slots
 
