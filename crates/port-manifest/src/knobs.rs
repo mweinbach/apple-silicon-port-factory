@@ -2253,6 +2253,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
+        name: "PORT_DXR_CHILD",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Internal child-test selector for DXR cache and compiler subprocess tests.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_EH_CHILD",
         aliases: &["AW2_EH_CHILD"],
         kind: KnobType::String,
@@ -3663,7 +3672,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Build-only directory for Metal 4 pipeline descriptors and their input libraries.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_METAL_UTILITY_EXPORT",
@@ -4122,7 +4131,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Shader namespace required by a precompiled app launcher.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_RETINA",
@@ -4239,7 +4248,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to out-of-process dxil-metald shader compiler worker.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADERD_TIMEOUT_SECS",
@@ -4266,7 +4275,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "auto",
         description: "Shader conversion backend: auto, inprocess, helper, or cache-only.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE",
@@ -4275,7 +4284,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 .metallib shader disk cache directory (0 disables).",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_FALLBACK",
@@ -4296,13 +4305,22 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["dxil-metal"],
     },
     KnobSpec {
+        name: "PORT_SHADER_COMPILER",
+        aliases: &[],
+        kind: KnobType::Enum(&["msc", "native", "prefer-native"]),
+        default: "msc",
+        description: "Shader producer policy. DXR requires MSC and rejects strict native conversion.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "dxil-metal"],
+    },
+    KnobSpec {
         name: "PORT_SHADER_FINGERPRINT",
         aliases: &["AW2_SHADER_FINGERPRINT"],
         kind: KnobType::String,
         default: "",
         description: "Override Tier-1 shader cache namespace fingerprint.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_IMMUTABLE_OPT",
@@ -4329,7 +4347,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback Tier-1 shader manifest directory/file.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },
     KnobSpec {
         name: "PORT_SHADER_PSO_OPT_V2",
