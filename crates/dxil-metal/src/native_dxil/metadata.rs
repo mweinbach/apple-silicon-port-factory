@@ -244,6 +244,7 @@ impl<'a> Metadata<'a> {
         let mut props = self.properties(ir, props)?;
         if let Some(id) = props.remove(&0) {
             let flags = ir.bits(self.value(id)?)?;
+            ir.disable_optimizations = flags & 1 != 0;
             // Disable optimizations/refactoring, raw buffers, all bound, additional
             // typed UAV formats, 64 UAVs, native layout and no-alias permission.
             let known = 3 | 16 | 256 | (1 << 13) | (1 << 15) | (1 << 23) | (1 << 33);

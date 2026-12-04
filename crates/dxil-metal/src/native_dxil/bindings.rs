@@ -141,6 +141,9 @@ pub(super) struct Plan {
     /// SSA handle to logical resource index.
     pub handles: BTreeMap<usize, usize>,
     pub unannotated: BTreeMap<usize, usize>,
+    /// Ordinary buffer lanes to issue. Root SRVs and UAVs have no bound,
+    /// so a legacy load must never invent reads of unused adjacent words.
+    pub load_lanes: BTreeMap<usize, u32>,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -154,6 +157,7 @@ impl Plan {
             access: vec![],
             handles: BTreeMap::new(),
             unannotated: BTreeMap::new(),
+            load_lanes: BTreeMap::new(),
             locations: BTreeMap::new(),
         };
         for r in resources {

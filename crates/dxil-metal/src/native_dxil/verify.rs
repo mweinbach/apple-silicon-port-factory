@@ -38,6 +38,17 @@ pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
             }
         }
     }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if let Op::Dx {
+            opcode: 59 | 68 | 139,
+            ..
+        } = i.op
+        {
+            let id = i.result.unwrap();
+            plan.load_lanes.insert(id, lanes[id]);
+        }
+    }
+    super::optimize::select_lanes(ir, &mut plan, false, &mut Vec::new());
     Ok(plan)
 }
 
