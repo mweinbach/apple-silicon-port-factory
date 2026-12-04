@@ -277,6 +277,7 @@ impl<'a> Metadata<'a> {
         }
         ir.resources = self.resources(ir, resources)?;
         let mut props = self.properties(ir, props)?;
+        ir.wave = super::wave::entry(self, ir, profile, &mut props)?;
         let mut flags = 0;
         if let Some(id) = props.remove(&0) {
             flags = ir.bits(self.value(id)?)?;
@@ -290,6 +291,7 @@ impl<'a> Metadata<'a> {
                 | (1 << 15)
                 | (1 << 23)
                 | (1 << 33)
+                | super::wave::SHADER_FLAG
                 | super::graphics::shader_flags(profile.kind);
             if profile.minor >= 5 && super::ray_query::has_scene(ir) {
                 known |= 1 << 25; // RaytracingTier1_1
@@ -314,7 +316,7 @@ impl<'a> Metadata<'a> {
         }
         if !props.is_empty() {
             return Err(unsupported(format!(
-                "entry properties {:?} (including any wave constraint)",
+                "entry properties {:?}",
                 props.keys()
             )));
         }
@@ -347,7 +349,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         Some(g) => g.check_container(c)?,
         None => (5, 0),
     };
-    let mut known = 0x808 | features;
+    let mut known = 0x808 | features | super::wave::FEATURE;
     if c.program().is_some_and(|p| p.minor >= 5) && super::ray_query::has_scene(ir) {
         known |= 1 << 20; // D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1
     }
@@ -372,9 +374,6 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
     let size = word(0)?;
     if size < 24 || size as usize + 4 > p.len() {
         return Err(invalid("bad PSV0 runtime size"));
-    }
-    if c.expected_wave_lane_count() != Some((0, u32::MAX)) {
-        return Err(unsupported("PSV0 wave size constraint"));
     }
     if size >= 36 && p[28] != stage {
         return Err(invalid("PSV0 stage disagreement"));

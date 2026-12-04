@@ -23,10 +23,12 @@ mod stream;
 mod texture;
 mod typed_buffer;
 mod verify;
+mod wave;
 
 pub use bindings::{Binding, ResourceAccess, ResourceKind};
 pub use optimize::{Optimization, Passes};
 pub use ray_query::ACCELERATION_STRUCTURE_MSL;
+pub use wave::ComputeWaveRequirement;
 
 use crate::{dxbc, CompileRequest, ShaderReflection, ShaderStage, StageInfo};
 use std::fmt;
@@ -86,6 +88,8 @@ pub struct Translation {
 
 /// Translate a single original shader. An omitted stage or entry is derived
 /// from the container and its entry metadata. No external compiler is loaded.
+/// Before compute dispatch, check the final pipeline width against
+/// [`ComputeWaveRequirement::from_dxil`] for this same input.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation> {
     translate_with_passes(req, Passes::default())
 }

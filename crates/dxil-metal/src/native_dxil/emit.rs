@@ -4,7 +4,7 @@ use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     invalid,
     ir::*,
-    unsupported, Result,
+    unsupported, wave, Result,
 };
 use std::fmt::Write;
 
@@ -43,7 +43,7 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
-    writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT).unwrap();
+    writeln!(s,"kernel void {entry}(constant uint* root [[buffer({})]], uint3 tid [[thread_position_in_grid]], uint3 group [[threadgroup_position_in_grid]], uint3 local_id [[thread_position_in_threadgroup]], uint local_index [[thread_index_in_threadgroup]]{}) {{",crate::runtime::ARGUMENT_BUFFER_BIND_POINT, wave::parameters(ir)).unwrap();
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
     Ok(s)
@@ -83,6 +83,9 @@ pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Resu
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported("group synchronization requires structured control flow"));
     }
+    if flow == ControlFlow::BlockSelector {
+        wave::reject_selector(ir)?;
+    }
     Ok(flow)
 }
 
@@ -93,7 +96,7 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
         UINT => "uint",
         FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
-        Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions => "uint4",
+        Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
         _ => return Err(unsupported(format!("MSL value type {ty:?}"))),
     })
 }
@@ -232,6 +235,7 @@ fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()>
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
             return super::graphics::instruction(s, ir, plan, i, opcode);
         }
