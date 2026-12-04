@@ -145,6 +145,9 @@ unique recorded recipes, independent of invocation frequency.
   canonical root image. `inventory_complete` and `coverage_complete` separately
   describe input accounting and success at the requested level.
 * `recipes[].portable_recipe_key` identifies the exact recorded payload.
+  The scanner uses the shared `PsoRecipe::renderer_key()` for the renderer
+  identity, even if that primary variant has no record of its own. Only the
+  exact recorded key selects a row for `--validate-recipe`.
   `policy_key` is its compute recipe hash or its graphics recipe hash with
   `with_icb = !lazy_icb`. Other kinds have no selection key. Join a renderer
   frame's `portable_recipe_key` against **renderer_recipe_key**. For compute
