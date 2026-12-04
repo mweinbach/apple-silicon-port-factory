@@ -17,7 +17,7 @@ use d3d12_metal::{
 use dxil_metal::{
     dxbc, native_dxil,
     root_signature::*,
-    runtime::{buffer_metadata_sw, DescriptorTableEntry as Entry, SwTypedFormat, DEFAULT_SWIZZLE},
+    runtime::{DescriptorTableEntry as Entry, SwTypedFormat, DEFAULT_SWIZZLE},
     CompileOptions, CompileRequest, ShaderProducer,
 };
 use objc2_metal::MTLDevice;
@@ -129,7 +129,6 @@ struct View {
     first: u32,
     count: u32,
     map: u32,
-    force_software: bool,
 }
 
 impl View {
@@ -139,7 +138,6 @@ impl View {
             first,
             count,
             map: DEFAULT_SWIZZLE,
-            force_software: false,
         }
     }
 
@@ -148,16 +146,6 @@ impl View {
     }
 
     fn entry(self, r: &Resource, write: bool) -> Entry {
-        if self.force_software {
-            // Also cover software formats for which this device happens to
-            // have native support, without changing the renderer's policy.
-            let (fmt, n) = SwTypedFormat::from_dxgi(self.dxgi).unwrap();
-            views::note_sw_typed_view(fmt, write, self.map != DEFAULT_SWIZZLE);
-            return Entry::buffer(
-                r.gpu_va + u64::from(self.first) * n,
-                buffer_metadata_sw(u64::from(self.count) * n, fmt, self.map),
-            );
-        }
         let mut d = [0u8; 40];
         d[..4].copy_from_slice(&self.dxgi.to_le_bytes());
         d[4..8].copy_from_slice(&1u32.to_le_bytes()); // BUFFER

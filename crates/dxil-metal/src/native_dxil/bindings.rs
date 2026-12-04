@@ -142,8 +142,8 @@ pub struct ResourceAccess {
     pub flags: u32,
     pub read: bool,
     pub write: bool,
-    /// Includes a read-modify-write. A typed view also needs explicit
-    /// validation of the format and Metal atomic capabilities before use.
+    /// Includes a read-modify-write. Check the actual format and capabilities
+    /// of the backing memory path (buffer words or a Metal texture).
     pub atomic: bool,
     /// True if a texture is sampled (as opposed to integer texel reads).
     pub sampled: bool,
@@ -169,13 +169,14 @@ impl ResourceAccess {
             return false;
         }
         if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
-            // The hardware store helper always uses read_write and fences
-            // the converted value. An aliased load needs the same mode.
-            return self.write
-                || self.texel_load
-                    && stage.iter().any(|other| {
-                        other.write && matches!(other.kind, ResourceKind::TypedBuffer { .. })
-                    });
+            // An interlocked handle always uses device words. Every other
+            // typed UAV could still select a hardware texture at submission.
+            return !self.atomic && stage.iter().any(|other| {
+                other.class == Class::Uav
+                    && !other.atomic
+                    && matches!(other.kind, ResourceKind::TypedBuffer { .. })
+                    && (self.write && other.texel_load || self.texel_load && other.write)
+            });
         }
         self.kind.texture_component().is_some()
             && stage.iter().any(|other| {
