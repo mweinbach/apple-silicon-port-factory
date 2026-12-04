@@ -159,7 +159,7 @@ impl<'a> Metadata<'a> {
         let kind = match class {
             Class::Cbv if (1..=65536).contains(&shape) => Kind::ConstantBuffer { bytes: shape },
             Class::Cbv => return Err(unsupported(format!("cbuffer size {shape}"))),
-            Class::Sampler if shape == 0 => Kind::Sampler,
+            Class::Sampler if shape <= 1 => Kind::Sampler,
             Class::Sampler => return Err(unsupported(format!("sampler kind {shape}"))),
             _ => match shape {
                 11 => Kind::Raw,
@@ -199,6 +199,7 @@ impl<'a> Metadata<'a> {
             upper,
             name: self.string(*name)?,
             kind,
+            comparison_sampler: class == Class::Sampler && shape == 1,
         })
     }
 

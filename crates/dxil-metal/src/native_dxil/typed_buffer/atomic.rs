@@ -103,6 +103,7 @@ pub(super) fn ordinary(
     op: u32,
     r: &ResourceAccess,
     component: u32,
+    access: &str,
 ) -> Result<()> {
     s.push_str("  {\n");
     emit::buffer(s, r)?;
@@ -135,7 +136,7 @@ pub(super) fn ordinary(
     } else {
         // Another UAV in the same program may legitimately use a different
         // format. The submitter must exclude overlapping non-word views.
-        emit_view(s, ir, i, op, r, component)?;
+        emit_view(s, ir, i, op, r, component, access)?;
     }
     s.push_str("    }\n  }\n");
     Ok(())

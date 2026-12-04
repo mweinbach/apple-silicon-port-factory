@@ -101,6 +101,7 @@ fn interlocked_requires_proven_word_views() {
         let a = t.access.iter().find(|a| a.space == 1).unwrap();
         assert_eq!(a.kind, ResourceKind::TypedBuffer { component });
         assert!(a.atomic && a.read && a.write);
+        assert!(!a.needs_texture_read_write(&t.access));
         assert!(t.msl.contains("atomic_fetch_add_explicit(cell"));
         assert!(!t.msl.contains("pf_tb::store("));
         a.check_descriptor(&DescriptorTableEntry::NULL).unwrap();
@@ -201,9 +202,38 @@ fn both_handle_encodings_record_distinct_read_and_write_effects() {
         let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
         assert_eq!(t.msl.matches("pf_tb::load(").count(), 2);
         assert_eq!(t.msl.matches("pf_tb::store(").count(), 1);
-        assert!(t.msl.contains("access::read_write"));
+        assert!(dst.needs_texture_read_write(&plan.access));
+        assert!(t
+            .msl
+            .lines()
+            .any(|l| l.contains("pf_tb::store(") && l.contains("access::read_write")));
         assert!(!t.reflection.needs_function_constants);
     }
+}
+
+#[test]
+fn store_only_needs_no_typed_load_even_with_dimensions() {
+    let bytes = include_bytes!("../fixtures/typed_store_uint.dxil");
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let opts = CompileOptions::default();
+    let t = native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &opts)).unwrap();
+    let writer = t.access.iter().find(|a| a.space == 1 && a.write).unwrap();
+    assert!(writer.read && !writer.texel_load);
+    assert!(!writer.needs_texture_read_write(&t.access));
+    assert!(t
+        .msl
+        .lines()
+        .any(|l| l.contains("pf_tb::store(") && l.contains("access::write>")));
+
+    let mut alias = writer.clone();
+    alias.write = false;
+    alias.texel_load = true;
+    let stage = [writer.clone(), alias.clone()];
+    assert!(writer.needs_texture_read_write(&stage));
+    assert!(alias.needs_texture_read_write(&stage));
+    alias.atomic = true;
+    alias.write = true;
+    assert!(!writer.needs_texture_read_write(&[writer.clone(), alias]));
 }
 
 #[test]
