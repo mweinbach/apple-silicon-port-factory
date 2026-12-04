@@ -483,11 +483,15 @@ fn package_ios_for_device_and_simulator() {
                 target,
                 "--deployment-target",
                 "26.0",
+                "--xcode-project",
                 "--pso-manifest",
             ])
             .arg(&pairs)
             .arg("--out")
             .arg(&only));
+        let project = fs::read_to_string(dir.join("ColdTest.project.yml")).unwrap();
+        let plist = only.canonicalize().unwrap().join("Info.plist");
+        assert!(project.contains(&format!("INFOPLIST_FILE: \"{}\"", plist.display())));
         let pair = Bundle::verify_for(&only.join("ShaderCache"), platform).unwrap();
         assert_eq!((pair.bundle.requests, pair.bundle.recipes), (0, 3));
         assert_eq!(pair.bundle.gpu_family, 0);

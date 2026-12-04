@@ -259,7 +259,23 @@ unverified targets and coverage.
 
 An `.ipa` output is also supported. Use an `.app` output for the optional
 `--xcode-project` so its generated project can reference the persistent
-resources and pinned plist. Build a fresh project for each target.
+resources and pinned plist. Keep the staged app in place and give each
+target its own output directory. The generated project links the static
+runtime into the executable even in Debug because it uses
+`__mh_execute_header`.
+
+To check a generated device project locally, run the following from its
+output directory with XcodeGen installed. Set `NAME` to the basename of
+`NAME.project.yml`. For Simulator use `iphonesimulator` and
+`generic/platform=iOS Simulator`. This builds an unsigned product without
+installing it. Sign the product before running `ios-verify` on it.
+
+```sh
+xcodegen generate --spec "$NAME.project.yml"
+xcodebuild -project "$NAME.xcodeproj" -scheme "$NAME" -configuration Debug \
+  -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$PWD/derived" \
+  ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build
+```
 
 The iOS exporter rejects other recipe kinds, including DXR, and standalone
 requests that require linked Direct3D functions. It excludes host archives.
