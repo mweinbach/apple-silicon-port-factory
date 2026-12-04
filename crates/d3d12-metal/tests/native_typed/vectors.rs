@@ -31,6 +31,7 @@ struct Cases {
     store_only: bool,
     msc: bool,
     differences: usize,
+    software: std::collections::BTreeSet<(bool, u32)>,
 }
 
 impl Cases {
@@ -41,6 +42,7 @@ impl Cases {
             store_only: [STORE_UINT, STORE_SINT, STORE_FLOAT].contains(&shader),
             msc: producer == ShaderProducer::Msc,
             differences: 0,
+            software: Default::default(),
         }
     }
 
@@ -53,8 +55,14 @@ impl Cases {
                 let (x, y) = (f32::from_bits(a), f32::from_bits(b));
                 // Normalized reads may differ in the last bits. Signed zero,
                 // infinities and integer payloads still require exact bits.
+                let normalized = matches!(
+                    d3d12_metal::format::info(view.dxgi).num,
+                    d3d12_metal::format::Num::Snorm | d3d12_metal::format::Num::Unorm
+                );
                 if (x.is_nan() && y.is_nan())
-                    || (y.is_normal() && (x - y).abs() <= 2.0 * f32::EPSILON * y.abs())
+                    || (normalized
+                        && y.is_normal()
+                        && (x - y).abs() <= 2.0 * f32::EPSILON * y.abs())
                 {
                     continue;
                 }
@@ -89,6 +97,12 @@ impl Cases {
         let de = d.entry(&dst, true);
         assert_ne!(se, Entry::NULL);
         assert_ne!(de, Entry::NULL);
+        if se.texture_view_id == 0 {
+            self.software.insert((false, s.dxgi));
+        }
+        if de.texture_view_id == 0 {
+            self.software.insert((true, d.dxgi));
+        }
         let rows = self.gpu.run(se, de, 0);
         let mut compare = vec![];
         for (i, row) in rows.into_iter().enumerate() {
@@ -142,6 +156,50 @@ impl Cases {
 
     fn transfer(&mut self, s: u32, d: u32, samples: &[(Sample, Sample)]) -> Vec<u8> {
         self.check(View::new(s, 16, 5), View::new(d, 16, 4), samples)
+    }
+
+    fn mappings(&self, mut view: View, sample: &Sample) {
+        let off = view.first as usize * view.stride();
+        let len = view.count as usize * view.stride();
+        let mut src = buffer(off + len + 32);
+        bytes(&mut src, 0, off + len + 32).fill(GUARD);
+        for texel in bytes(&mut src, off, len).chunks_exact_mut(view.stride()) {
+            texel.copy_from_slice(&sample.0);
+        }
+        // The first five mappings match the Windows defaults probe. Also
+        // test packed mapping zero (all R) and reverse order. A miss always
+        // bypasses the mapping.
+        for map in [
+            DEFAULT_SWIZZLE,
+            4 << 6,
+            5 << 3 | 4 << 9,
+            4 * 0x249,
+            5 * 0x249,
+            0,
+            3 | 2 << 3 | 1 << 6,
+        ] {
+            view.map = map;
+            let expected = std::array::from_fn(|c| match (map >> (3 * c)) & 7 {
+                4 => 0,
+                5 if self.float => 1f32.to_bits(),
+                5 => 1,
+                i => sample.1[i as usize],
+            });
+            for (i, row) in self
+                .gpu
+                .run(view.entry(&src, false), Entry::NULL, 0)
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(row[4..], [0, 0, 0, 0, view.count, 0]);
+                let want = if i < view.count as usize {
+                    expected
+                } else {
+                    missing(view.dxgi, self.float)
+                };
+                self.check_lanes(view, i, &row[..4], want);
+            }
+        }
     }
 
     fn nulls(&self) {
@@ -235,9 +293,9 @@ pub(super) fn exercise(producer: ShaderProducer) -> Vec<u8> {
     out
 }
 
-// Cover every advertised format through the actual view selector and then
-// exercise its internal software representation on the same PSO. Store-only
-// fixtures avoid requiring a typed UAV load where the device advertises none.
+// Both offsets use the actual view selector so every slot has renderer
+// provenance. An element offset of one also exercises software fallback
+// where the device's native alignment is greater than the element size.
 fn formats(producer: ShaderProducer) {
     use d3d12_metal::format::{self, support1, support2};
     use std::collections::BTreeSet;
@@ -265,18 +323,10 @@ fn formats(producer: ShaderProducer) {
             )
         };
         let pair = [(sample, converted)];
-        for force_software in [false, true] {
-            gpu.check(
-                View {
-                    force_software,
-                    ..View::new(dxgi, 16, 5)
-                },
-                View {
-                    force_software,
-                    ..View::new(target, 16, 4)
-                },
-                &pair,
-            );
+        for first in [16, 1] {
+            let src = View::new(dxgi, first, 5);
+            gpu.check(src, View::new(target, first, 4), &pair);
+            gpu.mappings(src, &pair[0].0);
         }
     };
     // A known encoded vector and its independently specified 32-bit result.
@@ -402,21 +452,25 @@ fn formats(producer: ShaderProducer) {
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(tested, advertised);
-    eprintln!("Verified {} SRV and {stores} UAV formats via renderer selection and explicit software descriptors",tested.len());
+    let sw = uint
+        .software
+        .into_iter()
+        .chain(sint.software)
+        .chain(float.software)
+        .collect::<BTreeSet<_>>();
+    let reads = sw.iter().filter(|(write, _)| !write).count();
+    eprintln!(
+        "Verified {} SRV formats with seven mappings and {stores} UAV stores. Renderer selected software for {reads} SRV and {} UAV formats.",
+        tested.len(), sw.len() - reads
+    );
 }
 
 fn conversions(u: &mut Cases, i: &mut Cases, f: &mut Cases) {
     // The narrowest negative signed normalized value and its immediate
     // neighbor both decode to -1. Saturating integer writes must not wrap.
-    for force_software in [false, true] {
-        let src = |dxgi| View {
-            force_software,
-            ..View::new(dxgi, 16, 5)
-        };
-        let dst = |dxgi| View {
-            force_software,
-            ..View::new(dxgi, 16, 4)
-        };
+    for first in [16, 1] {
+        let src = |dxgi| View::new(dxgi, first, 5);
+        let dst = |dxgi| View::new(dxgi, first, 4);
         let v = floats([-1., -1., 1., 0.]);
         f.check(src(31), dst(2), &[((vec![128, 129, 127, 0], v), full(v))]);
         f.check(
