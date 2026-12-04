@@ -4,7 +4,7 @@ use d3d12_metal::{
     metal::{
         pipeline::{
             portable_blend_state, preflight_native_tessellation, GraphicsDesc, NativeGraphicsError,
-            TessellationRequests,
+            NativeTessellation, TessellationRequests,
         },
         pso_manifest::{blend_from_portable, prewarm_into_cache, verify_cache_hits_in_dir},
     },
@@ -16,14 +16,21 @@ use dxil_metal::{
         blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PortablePsoManifest,
         PsoRecipe, RECORDS_FILE,
     },
-    translate_native, CompilerPolicy, RootSignature, RootSignatureDesc,
+    translate_native, CompilerPolicy, RootSignature, RootSignatureDesc, ShaderPipeline,
+    ShaderProducer,
 };
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use std::collections::{BTreeMap, BTreeSet};
 
-// Count unbounded static spans separately. A recorded immutable root word
-// can narrow some of them. This link-only check has no draw state.
-fn has_unbounded_access(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<bool, String> {
+fn with_requests<T>(
+    m: &PortablePsoManifest,
+    recipe: &PsoRecipe,
+    check: impl FnOnce(
+        &TessellationRequests<'_>,
+        &TessellationRequests<'_>,
+        Result<NativeTessellation, NativeGraphicsError>,
+    ) -> T,
+) -> T {
     let PsoRecipe::Tessellation {
         rs_hash,
         vs_hash,
@@ -62,38 +69,92 @@ fn has_unbounded_access(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<b
         dsv_format: *dsv_format,
         sample_count: *sample_count,
     };
-    match preflight_native_tessellation(&d, &hs, &ds, gs.as_deref()) {
-        Ok(_) => (),
-        Err(NativeGraphicsError::Unsupported(e)) => return Err(e),
-        Err(e) => panic!("invalid original group: {e}"),
-    }
-    let mut unbounded = false;
     let blend = portable_blend_state(&d.blend, &d.rtv_formats, d.sample_count).unwrap();
-    let requests = TessellationRequests::new(&d, &hs, &ds, gs.as_deref(), &rs, &blend, true);
-    for request in [
-        Some(requests.vertex()),
-        Some(requests.hull()),
-        Some(requests.domain()),
-        requests.geometry(),
-        requests.fragment(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let stage = request.expected_stage.unwrap();
-        match translate_native(&request) {
-            Ok(t) => {
-                if let dxil_metal::native::NativeBindings::Dxil(access) = t.bindings {
-                    unbounded |= access
-                        .iter()
-                        .any(|a| (a.read || a.write) && a.count.is_none());
+    let requests =
+        |native| TessellationRequests::new(&d, &hs, &ds, gs.as_deref(), &rs, &blend, native);
+    check(
+        &requests(false),
+        &requests(true),
+        preflight_native_tessellation(&d, &hs, &ds, gs.as_deref()),
+    )
+}
+
+// Strict mode surveys the original corpus for admissible recipes. Still
+// inspect every stage so a decline cannot hide an invalid later input.
+fn admit(m: &PortablePsoManifest, recipe: &PsoRecipe) -> Result<(), String> {
+    with_requests(m, recipe, |_, requests, preflight| {
+        let mut result = match preflight {
+            Ok(_) => Ok(()),
+            Err(NativeGraphicsError::Unsupported(e)) => Err(e),
+            Err(e) => panic!("invalid original group: {e}"),
+        };
+        for request in [
+            Some(requests.vertex()),
+            Some(requests.hull()),
+            Some(requests.domain()),
+            requests.geometry(),
+            requests.fragment(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let stage = request.expected_stage.unwrap();
+            match translate_native(&request) {
+                Ok(_) => (),
+                Err(dxil_metal::Error::Unsupported(e)) => {
+                    result = result.and(Err(format!("{stage:?} {e}")));
                 }
+                Err(e) => panic!("{stage:?} import failed: {e}"),
             }
-            Err(dxil_metal::Error::Unsupported(e)) => return Err(format!("{stage:?} {e}")),
-            Err(e) => panic!("{stage:?} import failed: {e}"),
         }
+        result
+    })
+}
+
+// Read the selected artifacts using the rewritten manifest's real recipe
+// keys. This also works for the diagnostic whose original key is no longer
+// applicable. Count unbounded static spans separately from draw admission.
+fn check_cached_groups(dir: &std::path::Path, policy: CompilerPolicy) {
+    let m = PortablePsoManifest::load(dir).unwrap();
+    let pipe = ShaderPipeline::global().unwrap();
+    let (mut native, mut reference, mut unbounded) = (0, 0, 0);
+    for entry in &m.entries {
+        with_requests(&m, &entry.recipe, |r, n, preflight| {
+            let (stages, contract) = dxil_metal::cache::run_cache_only(|| {
+                pipe.compile_emulated_graphics(entry.key, &r.variants(n), || {
+                    preflight.map_err(Into::into)
+                })
+            })
+            .unwrap();
+            if let Some(contract) = contract {
+                let (h, d) = stages.tessellation.as_ref().unwrap();
+                contract
+                    .validate(
+                        &stages.vertex,
+                        h,
+                        d,
+                        stages.geometry.as_deref(),
+                        stages.pixel.as_deref(),
+                    )
+                    .unwrap();
+                unbounded += usize::from(stages.iter().any(|s| {
+                    matches!(&s.native_bindings, Some(dxil_metal::native::NativeBindings::Dxil(access))
+                        if access.iter().any(|a| (a.read || a.write) && a.count.is_none()))
+                }));
+                native += 1;
+            } else {
+                assert!(stages.iter().all(|s| s.producer == ShaderProducer::Msc));
+                reference += 1;
+            }
+        });
     }
-    Ok(unbounded)
+    assert_eq!(native + reference, m.entries.len());
+    match policy {
+        CompilerPolicy::Native => assert_eq!(reference, 0),
+        CompilerPolicy::Msc => assert_eq!(native, 0),
+        CompilerPolicy::PreferNative => (),
+    }
+    eprintln!("Cache contains {native} native groups ({unbounded} with unbounded descriptor selections) and {reference} MSC groups");
 }
 
 #[test]
@@ -109,7 +170,7 @@ fn pre_raster_libraries_only() {
 }
 
 fn verify(pre_raster: bool) {
-    assert_eq!(CompilerPolicy::from_env().unwrap(), CompilerPolicy::Native);
+    let policy = CompilerPolicy::from_env().unwrap();
     let m = PortablePsoManifest::load(
         std::env::var_os("PORT_TEST_TESS_MANIFEST").expect("read-only manifest"),
     )
@@ -131,7 +192,6 @@ fn verify(pre_raster: bool) {
     let mut declines = BTreeMap::new();
     let mut total = 0;
     let mut accepted = 0;
-    let mut unbounded = 0;
     for entry in &m.entries {
         let mut recipe = entry.recipe.clone();
         let PsoRecipe::Tessellation {
@@ -153,9 +213,8 @@ fn verify(pre_raster: bool) {
             *dsv_format = 40; // D32_FLOAT
         }
         total += 1;
-        match has_unbounded_access(&m, &recipe) {
-            Ok(b) => unbounded += usize::from(b),
-            Err(reason) => {
+        if policy == CompilerPolicy::Native {
+            if let Err(reason) = admit(&m, &recipe) {
                 *declines.entry(reason).or_insert(0usize) += 1;
                 continue;
             }
@@ -176,7 +235,7 @@ fn verify(pre_raster: bool) {
         "original complete recipes"
     };
     eprintln!(
-        "{label} accepted for linking {accepted}/{total}, {} distinct, {unbounded} with unbounded descriptor selections",
+        "{label} selected for {policy:?} linking {accepted}/{total}, {} distinct",
         seen.len()
     );
     for (why, n) in declines {
@@ -205,6 +264,13 @@ fn verify(pre_raster: bool) {
         drop(cache);
         let hits = verify_cache_hits_in_dir(&archive, &dirs, 1).unwrap();
         assert!(hits.passed() && hits.pso_hits == seen.len(), "{hits:?}");
+        assert_eq!(hits.archive_hits as usize, hits.indexed_keys, "{hits:?}");
+        assert_eq!(
+            hits.archive_hits + hits.memory_hits,
+            hits.pso_total as u64,
+            "{hits:?}"
+        );
+        check_cached_groups(&dirs[0], policy);
         eprintln!(
             "{label} linked {}, reopened {} archive hits, {} memory hits, {} compiles. No draw.",
             cold.pso_new_compiles, hits.archive_hits, hits.memory_hits, hits.compiles

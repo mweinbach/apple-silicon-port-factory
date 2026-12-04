@@ -5,7 +5,8 @@ use d3d12_metal::metal::{
 };
 use std::{collections::BTreeMap, fs, path::Path};
 
-fn srv_desc(words: [u32; 6]) -> [u8; 40] {
+fn srv_desc<const N: usize>(words: [u32; N]) -> [u8; 40] {
+    assert!(N <= 10);
     let mut bytes = [0u8; 40];
     for (word, value) in bytes.chunks_exact_mut(4).zip(words) {
         word.copy_from_slice(&value.to_le_bytes());
@@ -59,6 +60,7 @@ fn texture(kind: &str, data: &[u8]) -> (Resource, Entry) {
         "image" | "uint" => (dim::TEXTURE2D, SIZE, 1),
         "array" | "uarray" => (dim::TEXTURE2D, SIZE, array_layers),
         "cube" => (dim::TEXTURE2D, 1, 6),
+        "cubes" => (dim::TEXTURE2D, 1, 12),
         "volume" => (dim::TEXTURE3D, 1, 2),
         _ => unreachable!(),
     };
@@ -104,6 +106,7 @@ fn texture(kind: &str, data: &[u8]) -> (Resource, Entry) {
     });
     let desc = match kind {
         "cube" => Some(srv_desc([format, 9, 0x1688, 0, 0, 1])),
+        "cubes" => Some(srv_desc([format, 10, 0x1688, 0, 0, 1, 0, 2])),
         "line" => Some(srv_desc([format, 2, 0x1688, 0, 0, 1])),
         _ => None,
     };
@@ -192,8 +195,8 @@ impl Tables {
                     resources.push(r);
                     view
                 }
-                "line" | "rgba" | "image" | "array" | "cube" | "volume" | "uint" | "uarray"
-                | "depth" => {
+                "line" | "rgba" | "image" | "array" | "cube" | "cubes" | "volume" | "uint"
+                | "uarray" | "depth" => {
                     let (r, view) = if kind == "depth" {
                         sampled_depth(f32::from_le_bytes(data.as_slice().try_into().unwrap()))
                     } else {
