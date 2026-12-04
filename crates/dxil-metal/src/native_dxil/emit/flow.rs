@@ -206,7 +206,7 @@ struct Regions<'a> {
     ir: &'a Shader,
     blocks: &'a [String],
     exit: &'a str,
-    joins: Vec<Option<usize>>,
+    joins: &'a [Option<usize>],
     loops: BTreeMap<usize, usize>,
     emitted: BTreeSet<usize>,
     text: String,
@@ -333,27 +333,28 @@ pub(super) fn write(
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
-    let natural = cfg::natural_loops(&ir.blocks, &order, &pred);
-    if let Some(loops) = natural.as_ref().and_then(|m| single_exits(ir, m)) {
-        let mut regions = Regions {
-            ir,
-            blocks,
-            exit,
-            joins: cfg::joins(&ir.blocks, &pred),
-            loops,
-            emitted: BTreeSet::new(),
-            text: String::new(),
-        };
-        if regions.region(0, blocks.len(), None, 0).is_some()
-            && regions.emitted.len() == order.len()
-        {
-            indented(out, &regions.text, 1);
-            return Ok(super::ControlFlow::Structured);
+    if let Some(natural) = cfg::natural_loops(&ir.blocks, &order, &pred) {
+        let joins = cfg::joins(&ir.blocks, &pred);
+        if let Some(loops) = single_exits(ir, &natural) {
+            let mut regions = Regions {
+                ir,
+                blocks,
+                exit,
+                joins: &joins,
+                loops,
+                emitted: BTreeSet::new(),
+                text: String::new(),
+            };
+            if regions.region(0, blocks.len(), None, 0).is_some()
+                && regions.emitted.len() == order.len()
+            {
+                indented(out, &regions.text, 1);
+                return Ok(super::ControlFlow::Structured);
+            }
         }
-    }
-    if convergent {
-        if let Some(loops) = natural {
-            scoped::write(out, ir, blocks, exit, &order, &loops)?;
+        if convergent {
+            scoped::check_loop_masks(ir, &natural, &joins)?;
+            scoped::write(out, ir, blocks, exit, &order, &natural)?;
             return Ok(super::ControlFlow::Scoped);
         }
     }
