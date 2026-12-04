@@ -184,6 +184,13 @@ pub(super) fn check_descriptor(
     let (fmt, storage) = formats()
         .find(|(f, _)| *f as u64 == tag)
         .ok_or_else(|| unsupported(format!("unknown software typed buffer format {tag}")))?;
+    // The renderer saturates the byte count. Only single-byte elements can
+    // reach this exact count without losing part of the requested u32 range.
+    if size == BUF_SIZE_MASK && fmt.bpe() > 1 {
+        return Err(unsupported(
+            "ambiguous saturated software typed buffer size",
+        ));
+    }
     if storage != channels && !(channels == Channels::Float && storage.msl() == "float") {
         return Err(unsupported(format!(
             "typed buffer component {component} with {fmt:?}"
@@ -213,9 +220,16 @@ pub(super) fn preamble() -> &'static str {
         writeln!(s, "inline bool typed(ulong m) {{ return (m >> {TYPED_BUFFER_OFFSET}) != 0; }}").unwrap();
         writeln!(s, "inline uint format(ulong m) {{ return uint(m >> {SW_FORMAT_OFFSET}) & {SW_FORMAT_MASK}u; }}").unwrap();
         writeln!(s, "inline uint prefix(ulong m) {{ return uint(m >> {TEX_VIEW_OFFSET}) & {TEX_VIEW_MASK}u; }}").unwrap();
+        writeln!(s, "inline uint mapping(ulong m) {{ return uint(m >> {SWIZZLE_OFFSET}) & {SWIZZLE_MASK}u; }}").unwrap();
+        writeln!(s, "constant uint identity = {DEFAULT_SWIZZLE}u;").unwrap();
+        s.push_str("enum : uint {\n");
+        for (fmt, _) in formats() {
+            writeln!(s, "{fmt:?} = {}u,", fmt as u32).unwrap();
+        }
+        s.push_str("};\n");
         s.push_str("inline uint stride(uint f) { switch (f) {\n");
         for (fmt, _) in formats() {
-            writeln!(s, "case {}u: return {}u; // {fmt:?}", fmt as u32, fmt.bpe()).unwrap();
+            writeln!(s, "case {fmt:?}: return {}u;", fmt.bpe()).unwrap();
         }
         s.push_str("default: return 0u; } }\n");
         s.push_str(include_str!("typed_buffer.metal"));
@@ -226,7 +240,7 @@ pub(super) fn preamble() -> &'static str {
 
 pub(super) fn emit(
     s: &mut String,
-    _ir: &Shader,
+    ir: &Shader,
     i: &Inst,
     op: u32,
     r: &ResourceAccess,
@@ -235,11 +249,29 @@ pub(super) fn emit(
         return Err(invalid("expected typed buffer"));
     };
     let t = Channels::from_dxil(component)?.msl();
+    let vector = if t == "float" { "float4" } else { "uint4" };
     let access = if r.write { "read_write" } else { "read" };
     let slot = emit::table(r, &format!("pf_tb::Slot<{t}, access::{access}>"))?;
+    let v = |n: usize| emit::value(ir, i.args[n]);
     match op {
+        68 => writeln!(
+            s,
+            "  v{} = as_type<{vector}>(pf_tb::load({slot}, {}));",
+            i.result.unwrap(),
+            v(1)?
+        )
+        .unwrap(),
+        69 => {
+            let lanes = (3..7).map(v).collect::<Result<Vec<_>>>()?.join(", ");
+            writeln!(
+                s,
+                "  pf_tb::store({slot}, {}, as_type<{t}4>({vector}({lanes})));",
+                v(1)?
+            )
+            .unwrap();
+        }
         72 => writeln!(s, "  v{}.x = pf_tb::width({slot});", i.result.unwrap()).unwrap(),
-        _ => return Err(unsupported(format!("typed buffer opcode {op}"))),
+        _ => return Err(invalid(format!("unverified typed buffer opcode {op}"))),
     }
     Ok(())
 }

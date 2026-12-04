@@ -29,15 +29,29 @@ inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
 }
 "#;
 
-pub(super) fn preamble() -> String {
+fn common_preamble() -> String {
     let mut s = String::from(HEADER);
     s.push_str(super::math::HELPERS);
+    s
+}
+
+/// Includes helpers for linked stages whose plans may differ.
+pub(super) fn preamble() -> String {
+    let mut s = common_preamble();
     s.push_str(super::typed_buffer::preamble());
     s
 }
 
+pub(super) fn preamble_for(plan: &Plan) -> String {
+    if plan.access.iter().any(|r| matches!(r.kind, Kind::TypedBuffer { .. })) {
+        preamble()
+    } else {
+        common_preamble()
+    }
+}
+
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
-    let mut s = preamble();
+    let mut s = preamble_for(plan);
     super::ray_query::preamble(&mut s, ir);
     if let Some(g) = &ir.graphics {
         g.emit(&mut s, ir, plan, entry)?;
