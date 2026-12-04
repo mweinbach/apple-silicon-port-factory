@@ -152,7 +152,7 @@ fn native_refusal() {
 
 #[test]
 fn native_rejects_ray_conversion_without_a_device_or_converter() {
-    if env::var_os("PORT_TEST_DXR_NATIVE").is_some() {
+    if env::var("PORT_DXR_CHILD").as_deref() == Ok("native-refusal") {
         return native_refusal();
     }
     let status = Command::new(env::current_exe().unwrap())
@@ -161,7 +161,7 @@ fn native_rejects_ray_conversion_without_a_device_or_converter() {
             "portable::roundtrip::native_rejects_ray_conversion_without_a_device_or_converter",
             "--test-threads=1",
         ])
-        .env("PORT_TEST_DXR_NATIVE", "1")
+        .env("PORT_DXR_CHILD", "native-refusal")
         .env("PORT_SHADER_COMPILER", "native")
         .env("PORT_SHADER_BACKEND", "inprocess")
         .status()
@@ -344,9 +344,8 @@ fn phase(root: &Path, phase: &str) {
 
 #[test]
 fn portable_state_roundtrip() {
-    if let Ok(phase_name) = env::var("PORT_TEST_DXR_PHASE") {
-        let dir = env::var_os("PORT_TEST_DXR_ROOT").unwrap();
-        phase(Path::new(&dir), &phase_name);
+    if let Ok(phase_name) = env::var("PORT_DXR_CHILD") {
+        phase(&env::current_dir().unwrap(), &phase_name);
         return;
     }
     if dxil_metal::BackendKind::from_env() == Some(dxil_metal::BackendKind::CacheOnly) || !ready() {
@@ -389,8 +388,8 @@ fn portable_state_roundtrip() {
             "--test-threads=1",
             "--nocapture",
         ])
-        .env("PORT_TEST_DXR_PHASE", phase)
-        .env("PORT_TEST_DXR_ROOT", &root)
+        .current_dir(&root)
+        .env("PORT_DXR_CHILD", phase)
         .env("PORT_SHADER_COMPILER", policy.as_str())
         .env_remove("PORT_SHADER_SELECTION")
         .env("PORT_SHADER_BACKEND", "inprocess")

@@ -47,9 +47,9 @@ pub struct CachedShaderInfo {
 }
 
 impl CachedShaderInfo {
-    pub(super) fn inspect(bytes: &[u8]) -> Result<Self, Error> {
-        let shader = decode_aw2s(bytes)?;
-        Ok(Self {
+    pub(super) fn inspect(bytes: &[u8]) -> Result<(Self, Vec<MetalEntry>), Error> {
+        let (shader, entries) = read_record(bytes)?;
+        let info = Self {
             // The runtime decoder already checked the exact supported magic.
             version: cache::entry_version(bytes).expect("verified cache magic"),
             key: shader.key,
@@ -59,7 +59,8 @@ impl CachedShaderInfo {
             metallib_len: shader.metallib.len(),
             metallib_hash: hash128(&shader.metallib),
             target: library_target(&shader.metallib),
-        })
+        };
+        Ok((info, entries))
     }
 }
 
@@ -67,15 +68,19 @@ impl CachedShaderInfo {
 /// V4 adds typed native bindings. Missing historical fields stay unknown.
 /// A portable inventory must additionally check the key against its own index.
 pub fn decode_aw2s(bytes: &[u8]) -> Result<CompiledShader, Error> {
+    read_record(bytes).map(|(shader, _)| shader)
+}
+
+fn read_record(bytes: &[u8]) -> Result<(CompiledShader, Vec<MetalEntry>), Error> {
     let key = bytes
         .get(8..24)
         .ok_or_else(|| Error::InvalidInput("truncated .aw2s header".into()))?;
     let shader = cache::decode_entry(bytes, u128::from_le_bytes(key.try_into().unwrap()))?;
-    verify_library(&shader)?;
-    Ok(shader)
+    let entries = verify_library(&shader)?;
+    Ok((shader, entries))
 }
 
-pub(super) fn verify_library(shader: &CompiledShader) -> Result<(), Error> {
+pub(super) fn verify_library(shader: &CompiledShader) -> Result<Vec<MetalEntry>, Error> {
     if shader.stage != shader.reflection.stage
         || shader.function_name != shader.reflection.function_name
     {
@@ -83,8 +88,9 @@ pub(super) fn verify_library(shader: &CompiledShader) -> Result<(), Error> {
             "shader stage or entry disagrees with its reflection".into(),
         ));
     }
-    let entry = metal_entries(&shader.metallib)?
-        .into_iter()
+    let entries = metal_entries(&shader.metallib)?;
+    let entry = entries
+        .iter()
         .find(|e| e.name == shader.function_name)
         .ok_or_else(|| {
             Error::InvalidInput(format!(
@@ -106,7 +112,7 @@ pub(super) fn verify_library(shader: &CompiledShader) -> Result<(), Error> {
             shader.stage
         )));
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// Write the current wire version using the runtime codec. For byte-identical
@@ -168,6 +174,11 @@ pub(super) struct MetalEntry {
 }
 
 impl MetalEntry {
+    pub fn into_summary(self) -> (String, String) {
+        let stage = self.description();
+        (self.name, stage)
+    }
+
     pub fn stage(&self) -> Option<ShaderStage> {
         match self.kind {
             0 => Some(ShaderStage::Vertex),

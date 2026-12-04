@@ -2,6 +2,7 @@
 //! words below come from the analytic triangle/plane geometry and HLSL.
 mod controls;
 mod distance;
+mod textures;
 use super::*;
 use d3d12_metal::metal::{
     descriptor::{self, heap_kind, DescriptorHeap},

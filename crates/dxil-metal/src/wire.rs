@@ -343,6 +343,9 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
     if producer == crate::ShaderProducer::NativeSm13 {
         shader.validate_sm13()?;
     }
+    if matches!(shader.native_bindings, Some(crate::native::NativeBindings::OpenGl(_))) {
+        crate::spirv_metal::opengl::validate_artifact(&shader)?;
+    }
     Ok(shader)
 }
 

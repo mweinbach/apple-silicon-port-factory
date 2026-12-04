@@ -75,11 +75,13 @@ fn replay_recorded_inline_compute_requests() {
     )
     .unwrap();
     let tools = MetalToolchain::discover(native_target().unwrap()).unwrap();
-    let mut unique = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    let mut linked_external = BTreeSet::new();
     let mut declines = BTreeMap::new();
     let mut selected = 0;
     let mut linked = 0;
     let mut fixtures = 0;
+    let mut traced = 0;
     let mut invalid = 0;
 
     for e in &manifest.entries {
@@ -94,7 +96,14 @@ fn replay_recorded_inline_compute_requests() {
             continue;
         }
         selected += 1;
-        unique.insert(e.dxil_hash);
+        // Local recordings can contain the repository tests. Ignore the
+        // 16-byte container checksum when identifying those inputs.
+        let fixture = FIXTURES.iter().any(|(_, b)| d[20..] == b[20..]);
+        if fixture {
+            fixtures += 1;
+        } else {
+            external.insert(e.dxil_hash);
+        }
         let root = |hash| {
             let bytes = manifest.root_signature_blob(hash).unwrap();
             RootSignature::new_deferred(RootSignatureDesc::from_blob(&bytes).unwrap())
@@ -116,9 +125,14 @@ fn replay_recorded_inline_compute_requests() {
                     .unwrap_or_else(|e2| panic!("Metal link for request {:032x}: {e2}", e.key));
                 assert!(library.starts_with(b"MTLB"));
                 linked += 1;
-                // Local captures may also contain the repository tests. Ignore
-                // the 16-byte container checksum when identifying those inputs.
-                fixtures += usize::from(FIXTURES.iter().any(|(_, b)| d[20..] == b[20..]));
+                if !fixture
+                    && t.access
+                        .iter()
+                        .any(|r| r.read && r.kind == ResourceKind::AccelerationStructure)
+                {
+                    traced += 1;
+                    linked_external.insert(e.dxil_hash);
+                }
             }
             Err(Error::Unsupported(s)) => *declines.entry(s).or_insert(0usize) += 1,
             Err(Error::Invalid(s)) => {
@@ -127,7 +141,11 @@ fn replay_recorded_inline_compute_requests() {
             }
         }
     }
-    eprintln!("{selected} Tier 1.1 compute requests, {} distinct DXIL blobs, {linked} linked (including {fixtures} project fixtures), {invalid} invalid", unique.len());
+    eprintln!("{selected} Tier 1.1 compute requests including {fixtures} from project fixtures, {linked} linked, {invalid} invalid");
+    eprintln!(
+        "{traced}/{} external requests linked with a scene read, {}/{} distinct external DXIL blobs",
+        selected - fixtures, linked_external.len(), external.len()
+    );
     for (why, n) in declines {
         eprintln!("{n} declined: {why}");
     }

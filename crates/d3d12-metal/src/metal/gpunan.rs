@@ -143,6 +143,12 @@ pub fn sanitize_f16_target(res: &Resource) -> Option<(Retained<MtlTexture>, u32,
 /// `RGBA16Float` and `RG11B10Float` saturates to max finite (D3D12 spec + Apple M1-M3) or
 /// overflows to `+Inf` (e.g. A19 Pro / iOS 27.3 `24C5049f`).
 pub fn probe_f16_overflow_for_device(dev: &super::device::MtlDevice, dev_name: &str) {
+    // This diagnostic builds MSL and fresh device pipelines. A skipped probe
+    // leaves BIT_PROBED clear and preserves an explicit PORT_F16_SATURATE.
+    if dxil_metal::cache::source_compilation_disabled() {
+        log::info!(target: "d3d", "{dev_name}: f16 overflow behavior unknown (source probe disabled)");
+        return;
+    }
     static PROBED: OnceLock<()> = OnceLock::new();
     PROBED.get_or_init(|| {
         objc2::rc::autoreleasepool(|_| {
@@ -673,6 +679,24 @@ mod tests {
     use crate::metal::cmdlist::{CommandAllocator, CommandList};
     use crate::metal::queue::ListType;
     use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+
+    #[test]
+    #[ignore = "requires a physical Metal 4 device"]
+    fn strict_device_init_leaves_overflow_probe_unknown() {
+        // Both the device and probe are process singletons.
+        if std::env::var_os("PORT_TEST_STRICT_PROBE_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "strict_device_init_leaves_overflow_probe_unknown", "--test-threads=1"])
+                .env("PORT_TEST_STRICT_PROBE_CHILD", "1")
+                .env("PORT_SHADER_BACKEND", "cache-only")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(dxil_metal::cache::source_compilation_disabled());
+        crate::metal::device().expect("Metal 4 device");
+        assert_eq!(F16_OVERFLOW_MASK.load(Ordering::Acquire) & BIT_PROBED, 0);
+    }
 
     #[test]
     fn gpunan_detects_nan_and_inf_on_gpu() {

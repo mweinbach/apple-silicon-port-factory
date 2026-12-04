@@ -775,6 +775,10 @@ impl CommandList {
         }
     }
 
+    pub(in crate::metal) fn has_pass_log(&self) -> bool {
+        self.pt.is_some()
+    }
+
     /// The pass timing log of the closed recording (moved to the submission).
     pub fn take_pass_log(&mut self) -> Option<pt::PassLog> {
         if self.open {

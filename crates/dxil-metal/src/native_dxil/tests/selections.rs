@@ -9,6 +9,8 @@ pub(super) const TABLES: [&[u8]; 2] = [
 ];
 pub(super) const DIRECT: &[u8] = include_bytes!("../fixtures/direct66.dxil");
 pub(super) const TICKETS: &[u8] = include_bytes!("../fixtures/tickets66.dxil");
+pub(super) const DEPTH_HEAP: &[u8] = include_bytes!("../fixtures/depth_heap66.dxil");
+const BOUNDS: &[u8] = include_bytes!("../fixtures/bounds66.dxil");
 pub(super) const ALIAS: &[u8] = include_bytes!("../fixtures/alias66.dxil");
 pub(super) const EDGE: &[u8] = include_bytes!("../fixtures/edge66.dxil");
 const PIXEL: &[u8] = include_bytes!("../fixtures/direct_pixel66.dxil");
@@ -54,7 +56,21 @@ pub(super) fn alias_root(tail: u32) -> Arc<RootSignature> {
 }
 
 pub(super) fn direct_root() -> Arc<RootSignature> {
-    let mut desc = root(vec![]).desc().clone();
+    with_heaps(vec![])
+}
+
+pub(super) fn depth_root() -> Arc<RootSignature> {
+    with_heaps(vec![Param::DescriptorTable(vec![slots(
+        Class::Sampler,
+        4,
+        5,
+        2,
+        0,
+    )])])
+}
+
+fn with_heaps(params: Vec<Param>) -> Arc<RootSignature> {
+    let mut desc = root(params).desc().clone();
     desc.flags |= flags::SAMPLER_HEAP_DIRECTLY_INDEXED;
     RootSignature::new_deferred(desc)
 }
@@ -64,6 +80,16 @@ pub(super) fn edge_root(n: u32) -> Arc<RootSignature> {
         slots(Class::Srv, 7, u32::MAX - 1, n, 1),
         slots(Class::Uav, 0, 0, 1, 3),
     ])])
+}
+
+fn bounds_root() -> Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![
+            slots(Class::Uav, 0, 0, 1, 0),
+            slots(Class::Srv, 7, u32::MAX - 1, u32::MAX, 1),
+        ]),
+        Param::DescriptorTable(vec![slots(Class::Srv, 4, 6, u32::MAX, 0)]),
+    ])
 }
 
 fn translated(bytes: &[u8], rs: &RootSignature) -> Result<Translation> {
@@ -127,6 +153,71 @@ fn both_handle_encodings_rebase_registers_and_keep_effects_separate() {
             assert_eq!(access, translate(&req).unwrap().access);
         }
     }
+}
+
+#[test]
+fn table_and_direct_samplers_keep_distinct_requirements() {
+    use crate::runtime::DescriptorTableEntry as Slot;
+    use ir::Op;
+
+    let rs = depth_root();
+    let t = translated(DEPTH_HEAP, &rs).unwrap();
+    assert_eq!(t.access.len(), 5);
+    for r in &t.access {
+        let (start, comparison, zero_bias) = match (r.class, r.binding) {
+            (Class::Uav, Binding::Heap { index: 0 }) => continue,
+            (Class::Srv, Binding::Heap { index: 2 }) => (2, true, false),
+            (Class::Sampler, Binding::Heap { index: 4 }) => (4, true, false),
+            (Class::Sampler, Binding::Heap { index: 6 }) => (6, false, true),
+            (Class::Sampler, Binding::Table { index: 0, .. }) => {
+                assert_eq!((r.space, r.register), (4, 5));
+                (0, true, false)
+            }
+            _ => panic!("unexpected selection {r:?}"),
+        };
+        assert!(r.nonuniform && r.read && !r.write);
+        assert_eq!(r.descriptor_range(8).unwrap(), start..start + 2);
+        assert_eq!((r.comparison, r.zero_bias), (comparison, zero_bias));
+        if r.class == Class::Sampler {
+            assert!(r.check_descriptor(&Slot::NULL).is_err());
+            r.check_descriptor(&Slot::sampler(7, -0.)).unwrap();
+            assert_eq!(
+                r.check_descriptor(&Slot::sampler(7, 1.)).is_err(),
+                zero_bias
+            );
+        }
+    }
+
+    // A declared comparison annotation must agree with metadata.
+    let mut shader = imported(DEPTH_HEAP);
+    shader
+        .resources
+        .iter_mut()
+        .find(|r| r.class == Class::Sampler)
+        .unwrap()
+        .comparison_sampler = false;
+    let e = verify::check(&shader, Some(&rs)).err().unwrap();
+    assert!(e.to_string().contains("annotation"), "{e}");
+
+    // The direct heap has no declaration. The ordinary gradient sampler
+    // cannot stand in for the comparison handle.
+    let mut shader = imported(DEPTH_HEAP);
+    let ordinary = shader
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 63, .. }))
+        .unwrap()
+        .args[1];
+    shader
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 65, .. }))
+        .unwrap()
+        .args[1] = ordinary;
+    let e = verify::check(&shader, Some(&rs)).err().unwrap();
+    assert!(e.to_string().contains("matching sampler type"), "{e}");
 }
 
 #[test]
@@ -208,12 +299,46 @@ fn overlapping_unknown_ranges_preserve_per_selection_effects_and_fence() {
         for r in views {
             assert!(r.nonuniform && r.needs_texture_read_write(&t.access));
             assert_eq!(r.count, (tail != u32::MAX).then_some(tail));
-            assert_eq!(
-                r.descriptor_range(11).unwrap(),
-                3..if tail == 3 { 6 } else { 11 }
-            );
+            if tail == 3 {
+                assert_eq!(r.descriptor_range(11).unwrap(), 3..6);
+            } else {
+                assert!(r.descriptor_range(11).unwrap_err().is_unsupported());
+            }
         }
         assert!(t.msl.contains(".fence()"));
+    }
+}
+
+#[test]
+fn live_heap_size_is_not_an_index_bound() {
+    let rs = bounds_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(BOUNDS, Some(&rs), &opts);
+    for t in [
+        translate_unoptimized(&req).unwrap(),
+        translate(&req).unwrap(),
+    ] {
+        let high = t.access.iter().find(|r| r.space == 7).unwrap();
+        assert_eq!((high.register, high.count), (u32::MAX - 1, Some(2)));
+        assert_eq!(high.descriptor_range(3).unwrap(), 1..3);
+        let data = |reg| {
+            t.access
+                .iter()
+                .find(|r| r.space == 4 && r.register == reg)
+                .unwrap()
+        };
+        let raw = data(6);
+        let masked = data(6 + 0x35);
+        assert!(raw.nonuniform && masked.nonuniform);
+        assert_eq!(raw.count, None);
+        assert!(raw.descriptor_range(u32::MAX).unwrap_err().is_unsupported());
+        assert_eq!(masked.count, Some(0x01ff_ff81));
+        assert!(masked
+            .descriptor_range(1_000_000)
+            .unwrap_err()
+            .is_unsupported());
+        let end = 0x35 + 0x01ff_ff81;
+        assert_eq!(masked.descriptor_range(end).unwrap(), 0x35..end);
     }
 }
 
@@ -411,6 +536,8 @@ fn compile_descriptor_libraries() {
             (TABLES[1], tables_root(u32::MAX)),
             (DIRECT, direct_root()),
             (TICKETS, direct_root()),
+            (DEPTH_HEAP, depth_root()),
+            (BOUNDS, bounds_root()),
             (PIXEL, direct_root()),
             (ALIAS, alias_root(u32::MAX)),
             (EDGE, edge_root(2)),
@@ -429,7 +556,9 @@ fn descriptor_requirements_survive_cache_only() {
             (TABLES[0], tables_root(9)),
             (ALIAS, alias_root(u32::MAX)),
             (DIRECT, direct_root()),
+            (DEPTH_HEAP, depth_root()),
             (EDGE, edge_root(2)),
+            (BOUNDS, bounds_root()),
         ],
         |_| {},
     );

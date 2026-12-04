@@ -241,10 +241,10 @@ pub fn translate_with_passes(p: &Pipeline<'_>, passes: Passes) -> Result<Transla
                 let library = parse(e.dxil).map_err(|err| err.at(r.name))?;
                 if let Some(desc) = &library.0.global_root {
                     let rs = embedded_root(desc)?;
-                    if p.global_root.or(embedded.as_deref()).is_some_and(|other| {
-                        other.layout() != rs.layout()
-                            || other.desc().static_samplers != rs.desc().static_samplers
-                    }) {
+                    if p.global_root
+                        .or(embedded.as_deref())
+                        .is_some_and(|other| other.desc() != rs.desc())
+                    {
                         return Err(unsupported(format!(
                             "{} conflicts with embedded global root",
                             r.name
@@ -257,8 +257,8 @@ pub fn translate_with_passes(p: &Pipeline<'_>, passes: Passes) -> Result<Transla
         }
     }
     let global = p.global_root.or(embedded.as_deref());
-    let mut stages = vec![];
-    let mut bodies = String::new();
+    let mut checked = vec![];
+    let (mut reader, mut writer) = (None, None);
     for r in &p.records {
         let slot = layout.identifiers[r.name][1];
         let mut attr_sizes = vec![];
@@ -297,27 +297,22 @@ pub fn translate_with_passes(p: &Pipeline<'_>, passes: Passes) -> Result<Transla
                 passes,
             )
             .map_err(|err| err.at(format!("record {:?} export {:?}", r.name, e.entry)))?;
-            super::emit::stage(&mut bodies, slot, kind, &stage)
-                .map_err(|err| err.at(format!("record {:?} export {:?}", r.name, e.entry)))?;
             attr_sizes.extend(&stage.report_sizes);
-            let mut report = Stage {
-                record: r.name.into(),
-                entry: e.entry.into(),
-                kind,
-                payload_bytes: function.payload_size,
-                attribute_bytes: function.attribute_size,
-                global: vec![],
-                local: vec![],
-                optimizations: stage.optimizations,
-            };
-            for (access, local) in stage.plan.access.into_iter().zip(stage.local) {
-                if local {
-                    report.local.push(access)
-                } else {
-                    report.global.push(access)
+            // All exports share one kernel. A texture written in one export
+            // can be loaded in another, even through a different UAV slot.
+            for a in &stage.plan.access {
+                if a.class == crate::DescriptorRangeType::Uav
+                    && a.kind.texture_component().is_some()
+                {
+                    if a.texel_load {
+                        reader.get_or_insert_with(|| a.clone());
+                    }
+                    if a.write {
+                        writer.get_or_insert_with(|| a.clone());
+                    }
                 }
             }
-            stages.push(report);
+            checked.push((slot, r.name, e.entry, function, stage));
         }
         if r.program.kind() == "PFTriangle" {
             attr_sizes.push(8);
@@ -328,6 +323,39 @@ pub fn translate_with_passes(p: &Pipeline<'_>, passes: Passes) -> Result<Transla
                 r.name
             )));
         }
+    }
+    let mut stages = vec![];
+    let mut bodies = String::new();
+    for (slot, record, entry, function, mut stage) in checked {
+        // Give the shared texture emitter witnesses for its access mode and
+        // fence decisions. No handle points at these extra effects. Remove
+        // them before publishing each export's actual binding contract.
+        let own = stage.plan.access.len();
+        stage
+            .plan
+            .access
+            .extend(reader.iter().chain(&writer).cloned());
+        super::emit::stage(&mut bodies, slot, function.kind, &stage)
+            .map_err(|err| err.at(format!("record {record:?} export {entry:?}")))?;
+        stage.plan.access.truncate(own);
+        let mut report = Stage {
+            record: record.into(),
+            entry: entry.into(),
+            kind: function.kind,
+            payload_bytes: function.payload_size,
+            attribute_bytes: function.attribute_size,
+            global: vec![],
+            local: vec![],
+            optimizations: stage.optimizations,
+        };
+        for (access, local) in stage.plan.access.into_iter().zip(stage.local) {
+            if local {
+                report.local.push(access)
+            } else {
+                report.global.push(access)
+            }
+        }
+        stages.push(report);
     }
     let msl = super::emit::source(p, &layout, &bodies);
     Ok(Translation {

@@ -53,6 +53,11 @@ pub(super) enum Data {
     External(String),
     /// Typed metadata view of an external SM 6.6 handle global.
     ExternalCast(Id),
+    /// Constant GEP into a library descriptor array, in elements.
+    ExternalElement {
+        symbol: Id,
+        index: u32,
+    },
     Bits(u64),
     Zero,
     Undef,

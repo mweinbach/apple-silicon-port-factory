@@ -499,6 +499,17 @@ fn groups_locations_without_losing_diagnostic_or_changing_error_type() {
     assert_eq!(b.category, Category::Unsupported);
     assert_eq!(b.reason, "dx.op.foo opcode 7: detail");
     assert!(b.detail.contains("instruction 11"));
+    for location in ["%948 from block 40", "%139 from block 0"] {
+        let detail = format!("possibly live undef for phi {location}");
+        let b = Blocker::compiler(Phase::Translate, Error::Unsupported(detail));
+        assert_eq!(b.reason, "possibly live undef for phi");
+        assert!(b.detail.contains(location));
+    }
+    let detail = "block 7 may return incomplete SV_TARGET1 (mask 0x3)";
+    assert_eq!(
+        Blocker::compiler(Phase::Translate, Error::Unsupported(detail.into())).reason,
+        "may return incomplete SV_TARGET1 (mask 0x3)"
+    );
     assert_eq!(
         Blocker::compiler(Phase::Translate, Error::InvalidInput(msg.into())).category,
         Category::Invalid

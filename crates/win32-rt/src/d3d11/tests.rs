@@ -3808,7 +3808,7 @@ fn sm5_geometry_shader_emulation_draw_on_metal() {
         const CYAN: u32 = 0xFFFF_FF00;
         check("direct geometry", CYAN);
 
-        if native {
+        if dxil_metal::ShaderPipeline::global().unwrap().policy() == dxil_metal::CompilerPolicy::Native {
             let draw: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
                 std::mem::transmute(vtbl_slot(ctx, 40));
             let indexed: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =

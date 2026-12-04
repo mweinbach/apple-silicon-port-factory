@@ -19,6 +19,7 @@ use crate::Error;
 
 mod groups;
 mod sm13;
+mod opengl;
 mod provenance;
 pub use groups::{ray_dispatch_key, graphics_group_key, group_stage_key, mesh_group_key, LinkedStages, MeshStages, StageVariants};
 
@@ -146,6 +147,16 @@ pub(crate) fn build_disabled() -> bool {
         || is_cache_only_mode()
         || BackendKind::from_env() == Some(BackendKind::CacheOnly)
         || crate::precompiled::active().is_some()
+}
+
+/// Check policy before discovering tools or compiling auxiliary Metal source.
+/// Observing a resolved cache-only backend must not initialize a converter.
+pub fn source_compilation_disabled() -> bool {
+    #[cfg(feature = "metal")]
+    if crate::pso_cache::is_archive_only_mode() {
+        return true;
+    }
+    build_disabled() || ShaderPipeline::backend_if_initialized() == Some(BackendKind::CacheOnly)
 }
 
 /// Memory + disk cache keyed by a 128-bit content key.

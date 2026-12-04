@@ -75,12 +75,10 @@ struct Selection {
 }
 
 impl Selection {
-    fn count(self, bounded: bool) -> Option<u32> {
-        if !bounded && self.last == u32::MAX && self.value.is_some() {
-            None
-        } else {
-            Some(self.last - self.first + 1)
-        }
+    fn count(self) -> Option<u32> {
+        // A proved interval can end at UINT_MAX. Only the full unsigned
+        // domain lacks a representable length.
+        (self.last - self.first).checked_add(1)
     }
 }
 
@@ -119,6 +117,23 @@ impl Selections {
     }
 
     fn selection(&self, ir: &Shader, index: Id, nonuniform: Id) -> Result<Selection> {
+        self.index(ir, index, bit(ir, nonuniform, "nonUniformIndex")?)
+    }
+
+    /// The library importer converts element GEPs to absolute registers.
+    /// Without proving lane uniformity, conservatively allow divergence.
+    pub(super) fn library_index(
+        &mut self,
+        ir: &Shader,
+        access: &mut Vec<ResourceAccess>,
+        declaration: usize,
+        index: Id,
+    ) -> Result<usize> {
+        let selection = self.index(ir, index, matches!(ir.value(index)?.data, Data::Result))?;
+        self.declared(access, declaration, selection)
+    }
+
+    fn index(&self, ir: &Shader, index: Id, nonuniform: bool) -> Result<Selection> {
         ir.defined(index)?;
         let (value, bounds) = match ir.value(index)?.data {
             Data::Result => {
@@ -135,7 +150,7 @@ impl Selections {
             first: bounds.lo,
             last: bounds.hi,
             value,
-            nonuniform: bit(ir, nonuniform, "nonUniformIndex")?,
+            nonuniform,
         })
     }
 
@@ -174,6 +189,9 @@ impl Selections {
         });
         let mut r = declaration.base.clone();
         let upper = r.count.map_or(u32::MAX, |n| r.register + (n - 1));
+        // Record whether anything bounded the selection before intersecting.
+        // A nonzero base register alone cannot bound an unrestricted index.
+        let bounded = r.count.is_some() || selection.count().is_some();
         // Defined executions must index within the declared and bound range.
         // This intersection only describes possible accesses. No shader clamp.
         selection.first = selection.first.max(r.register);
@@ -187,7 +205,7 @@ impl Selections {
         if let Some(&slot) = declaration.selections.get(&selection) {
             return Ok(slot);
         }
-        let count = selection.count(r.count.is_some());
+        let count = if bounded { selection.count() } else { None };
         match &mut r.binding {
             Binding::Table { index, .. } => {
                 *index = index
@@ -297,7 +315,7 @@ pub(super) fn verify(
                         binding: Binding::Heap {
                             index: selection.first,
                         },
-                        count: selection.count(false),
+                        count: selection.count(),
                         index_value: selection.value,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
@@ -306,7 +324,7 @@ pub(super) fn verify(
                         atomic: false,
                         sampled: false,
                         texel_load: false,
-                        comparison: sampler && basic & (1 << 15) != 0,
+                        comparison: sampler && basic & properties::COMPARISON != 0,
                         zero_bias: false,
                     });
                     plan.access.len() - 1
@@ -344,8 +362,7 @@ fn heap_name(sampler: bool) -> (&'static str, u64) {
     }
 }
 
-fn parameter(sampler: bool) -> String {
-    let (name, slot) = heap_name(sampler);
+fn parameter((name, slot): (&str, u64)) -> String {
     format!("constant ulong* {name} [[buffer({slot})]]")
 }
 
@@ -353,18 +370,25 @@ fn parameter(sampler: bool) -> String {
 /// callee's accesses. Pass both heaps in the linked ABI. Admission still
 /// checks only the actual accesses of each original stage.
 pub(super) fn linked_parameters() -> String {
-    [false, true].map(parameter).join(", ")
+    [false, true].map(heap_name).map(parameter).join(", ")
 }
 
-/// Append these parameters to every stage wrapper using the common body.
-pub(super) fn parameters(plan: &Plan) -> Vec<String> {
+/// Heap names and slots in entry parameter order. Linked stages also need
+/// these names to forward the pointers to their inline bodies.
+pub(super) fn heaps(plan: &Plan) -> impl Iterator<Item = (&'static str, u64)> + '_ {
     [false, true]
         .into_iter()
-        .filter(|&sampler| {
+        .filter(move |&sampler| {
             plan.access.iter().any(|r| {
                 matches!(r.binding, Binding::Heap { .. }) && (r.class == Class::Sampler) == sampler
             })
         })
+        .map(heap_name)
+}
+
+/// Append these parameters to every stage wrapper using the common body.
+pub(super) fn parameters(plan: &Plan) -> Vec<String> {
+    heaps(plan)
         .map(parameter)
         .collect()
 }

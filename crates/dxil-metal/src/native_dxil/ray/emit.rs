@@ -121,17 +121,49 @@ fn declare(s: &mut String, ir: &Shader, i: &Inst) -> Result<()> {
 /// Local records can contain GPU-authored descriptor table addresses.
 fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Result<()> {
     use super::super::ResourceKind as Kind;
-    // The queue already checked and pinned the final global descriptors.
-    if !stage.local[n] {
-        return Ok(());
-    }
     let r = &stage.plan.access[n];
+    let local = stage.local[n];
     let address = |offset: u32| {
+        let base = if local {
+            "record.local"
+        } else {
+            "ctx.args->root"
+        };
         format!(
-            "(*reinterpret_cast<constant ulong*>(record.local + {}))",
+            "(*reinterpret_cast<constant ulong*>({base} + {}))",
             offset / 4
         )
     };
+    let slot = |index: u32| match r.index_value {
+        Some(v) => format!("{index}ul + ulong(v{v} - {}u)", r.register),
+        None => format!("{index}ul"),
+    };
+    if let Some(v) = r.index_value {
+        let Binding::Table { offset, index } = r.binding else {
+            return Err(invalid("indexed ray binding requires a descriptor table"));
+        };
+        let end = match r.count {
+            Some(count) => format!("v{v} - {}u >= {count}u", r.register),
+            None if r.class == crate::DescriptorRangeType::Sampler => {
+                return Err(super::unsupported("unbounded sampler array in ray stage"));
+            }
+            None => format!(
+                "!pf_slot_in_heap(ctx, {}, {})",
+                address(offset),
+                slot(index)
+            ),
+        };
+        writeln!(
+            s,
+            "  if (v{v} < {}u || {end}) {{ pf_fault(ctx, PFDescriptor); {done} }}",
+            r.register
+        )
+        .unwrap();
+    }
+    // The queue already checked and pinned every possible global descriptor.
+    if !local {
+        return Ok(());
+    }
     let (bytes, stride, cbv) = match r.kind {
         Kind::ConstantBuffer { bytes } => (bytes, 0, true),
         Kind::Structured { stride } if stride % 4 == 0 && (4..=2048).contains(&stride) => {
@@ -154,7 +186,7 @@ fn check_binding(s: &mut String, stage: &Checked, n: usize, done: &str) -> Resul
         Binding::Table { offset, index } => {
             let va = address(offset);
             let tag = super::abi::view_tag(r.class, stride);
-            format!("!pf_local_slot(ctx, {va}, {index}u, {cbv}, {tag}ul)")
+            format!("!pf_local_slot(ctx, {va}, {}, {cbv}, {tag}ul)", slot(index))
         }
         _ => {
             return Err(super::unsupported(

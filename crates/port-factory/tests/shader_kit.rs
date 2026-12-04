@@ -276,6 +276,36 @@ fn strict_diagnostics_and_unsupported_inputs_do_not_emit_artifacts() {
 }
 
 #[test]
+fn output_aliases_leave_originals_and_existing_sidecars_intact() {
+    let k = Kit::new();
+    k.put("source", sm1());
+    k.put("existing", "keep");
+    fs::hard_link(k.dir.join("source"), k.dir.join("alias")).unwrap();
+    let attempt = |msl: &str, json: &str| {
+        k.fail(
+            &[
+                "source",
+                "--msl-only",
+                "--msl-out",
+                msl,
+                "--reflection-out",
+                json,
+            ],
+            1,
+        );
+    };
+    attempt("existing", "alias");
+    assert_eq!(k.read("source"), sm1());
+    assert_eq!(k.read("existing"), b"keep");
+    attempt("fresh", "alias");
+    assert!(!k.dir.join("fresh").exists());
+    if k.dir.join("SOURCE").exists() {
+        attempt("fresh", "FRESH");
+        assert!(!k.dir.join("fresh").exists());
+    }
+}
+
+#[test]
 fn library_inspection_keeps_rdat_global_root_and_declines_inferred_local_roots() {
     let k = Kit::new();
     k.put(
@@ -621,10 +651,20 @@ fn target_and_public_function_selection_are_real_and_copies_stay_copies() {
         "macos-26.0",
         "--out",
         "both.metallib",
+        "--aw2s-out",
+        "yellow.aw2s",
     ]);
     assert_eq!(text(field(&s, "reflection"), "stage"), "Fragment");
     assert_eq!(field(field(&s, "reflection"), "resources"), &Value::Null);
-    assert_eq!(array(&k.inspect("both.metallib"), "entry_points").len(), 2);
+    let raw = k.inspect("both.metallib");
+    let record = k.inspect("yellow.aw2s");
+    assert_eq!(array(&raw, "entry_points").len(), 2);
+    assert_eq!(field(&record, "entry_points"), field(&raw, "entry_points"));
+    assert_eq!(
+        text(field(field(&record, "cache"), "reflection"), "metal_entry"),
+        "yellow"
+    );
+    k.fail(&["yellow.aw2s", "--entry", "increment", "--out", "bad"], 1);
     let copy = k.convert(&["both.metallib", "--stage", "cs", "--out", "copied.metallib"]);
     assert_eq!(text(&copy, "action"), "copy");
     assert_eq!(field(&copy, "converted"), &Value::Bool(false));

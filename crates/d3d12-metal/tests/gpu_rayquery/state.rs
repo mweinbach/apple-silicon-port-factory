@@ -255,6 +255,35 @@ fn boundary_cases() -> Vec<(Ray, &'static [Hit])> {
         ),
         (point, boxes),
         (Ray { flags: 4, ..point }, boxes),
+        // A procedural hit can be exactly at the origin, including an
+        // outward-facing ray on the exit plane and a stationary point.
+        (
+            Ray {
+                origin: [3.75, 2., 4.],
+                min: 0.,
+                max: 0.,
+                ..ray
+            },
+            boxes,
+        ),
+        (
+            Ray {
+                origin: [3.75, 2., 2.],
+                min: 0.,
+                max: 0.,
+                ..ray
+            },
+            boxes,
+        ),
+        (
+            Ray {
+                origin: [3.75, 2., 4.],
+                min: 0.,
+                max: 0.,
+                ..point
+            },
+            boxes,
+        ),
         (
             Ray {
                 mask: 2,
@@ -372,14 +401,14 @@ fn expected(r: Ray, order: impl Iterator<Item = Hit>, root: bool) -> [Row; ROWS]
     out
 }
 
-fn check(got: &[Row], ray: Ray, hits: &[Hit], root: bool) {
+fn mismatch(got: &[Row], ray: Ray, hits: &[Hit], root: bool) -> Option<String> {
     // There are at most two intersections. Either traversal order is legal,
     // but the entire transcript must agree with one of them.
-    let a = difference(got, expected(ray, hits.iter().copied(), root));
-    let b = difference(got, expected(ray, hits.iter().rev().copied(), root));
-    if let (Some(a), Some(b)) = (a, b) {
-        panic!("{ray:?} {hits:?} root={root}, forward {a}, reverse {b}");
-    }
+    let a = difference(got, expected(ray, hits.iter().copied(), root))?;
+    let b = difference(got, expected(ray, hits.iter().rev().copied(), root))?;
+    Some(format!(
+        "{ray:?} {hits:?} root={root}, forward {a}, reverse {b}"
+    ))
 }
 
 fn difference(got: &[Row], want: [Row; ROWS]) -> Option<String> {
@@ -565,12 +594,14 @@ fn rayquery_state_and_transforms() {
     });
 
     let mut cases = cases();
-    if p.shader.producer == dxil_metal::ShaderProducer::NativeDxil {
+    if p.shader.producer == dxil_metal::ShaderProducer::NativeDxil
+        || std::env::var_os("PORT_TEST_RAY_QUERY_BOUNDARIES").is_some()
+    {
         // MSC on the test device drops inclusive and stationary candidates.
         // These cases use the DXR CPU oracle and must run in the native lane.
         cases.extend(boundary_cases());
     } else {
-        eprintln!("run with PORT_SHADER_COMPILER=native for inclusive and stationary box cases");
+        eprintln!("inclusive and stationary cases run by default on native only. Set PORT_TEST_RAY_QUERY_BOUNDARIES=1 to diagnose reference differences");
     }
     let n = cases.len();
     let groups = (n as u32).div_ceil(8);
@@ -607,14 +638,23 @@ fn rayquery_state_and_transforms() {
     list.close().unwrap();
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
+    let mut failures = Vec::new();
     for (table, root, buf) in outputs {
         let out = unsafe { std::slice::from_raw_parts(buf.cpu_ptr().unwrap().cast::<Row>(), rows) };
-        for (record, &(ray, encounter)) in out.chunks_exact(ROWS).zip(&cases) {
-            check(record, ray, if table { encounter } else { &[] }, root);
+        for (i, (record, &(ray, encounter))) in out.chunks_exact(ROWS).zip(&cases).enumerate() {
+            if let Some(why) = mismatch(record, ray, if table { encounter } else { &[] }, root) {
+                failures.push(format!("case {i} table={table} {why}"));
+            }
         }
         assert!(out[n * ROWS..].iter().all(|r| *r == UNWRITTEN));
     }
     eprintln!("{n} ray cases with both scenes bound, a null table SRV and a null root SRV");
+    assert!(
+        failures.is_empty(),
+        "{} mismatched records\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
