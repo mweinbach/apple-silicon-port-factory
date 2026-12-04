@@ -4,7 +4,8 @@
 use naga::{
     compact::{compact, KeepUnused},
     valid::{Capabilities, GlobalUse, ModuleInfo, ValidationFlags, Validator},
-    Block, Expression, ImageClass, Literal, Module, Statement, StorageAccess, TypeInner,
+    Block, Expression, ImageClass, Literal, Module, Statement, StorageAccess, SwitchCase,
+    SwitchValue, TypeInner,
 };
 
 use crate::{Error, ErrorCode};
@@ -13,6 +14,7 @@ use crate::{Error, ErrorCode};
 /// compact the module in the reference path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OptimizationReport {
+    /// Ifs resolved and switches with unreachable cases removed.
     pub branches_folded: usize,
     pub functions_removed: usize,
     pub globals_removed: usize,
@@ -30,25 +32,60 @@ fn expression_count(module: &Module) -> usize {
 }
 
 // process_overrides can leave a reference to a resolved module constant here.
-fn bool_value(
+fn literal(
     expr: &Expression,
     constants: &naga::Arena<naga::Constant>,
     globals: &naga::Arena<Expression>,
-) -> Option<bool> {
+    types: &naga::UniqueArena<naga::Type>,
+) -> Option<Literal> {
     let mut e = expr;
     while let Expression::Constant(c) = *e {
         e = &globals[constants[c].init];
     }
     match e {
-        Expression::Literal(Literal::Bool(b)) => Some(*b),
-        Expression::ZeroValue(_) => Some(false), // validated If condition always has type bool
+        Expression::Literal(v) => Some(*v),
+        Expression::ZeroValue(ty) => match types[*ty].inner {
+            TypeInner::Scalar(naga::Scalar::BOOL) => Some(Literal::Bool(false)),
+            TypeInner::Scalar(naga::Scalar::I32) => Some(Literal::I32(0)),
+            TypeInner::Scalar(naga::Scalar::U32) => Some(Literal::U32(0)),
+            _ => None,
+        },
         _ => None,
     }
 }
 
+fn prune_switch(cases: &mut Vec<SwitchCase>, value: Literal) -> bool {
+    let target = match value {
+        Literal::I32(v) => SwitchValue::I32(v),
+        Literal::U32(v) => SwitchValue::U32(v),
+        _ => return false,
+    };
+    // Validated switches have a default and cannot fall through the final case.
+    // Keep the switch itself as a break target, including inside enclosing loops.
+    let start = cases
+        .iter()
+        .position(|c| c.value == target)
+        .unwrap_or_else(|| {
+            cases
+                .iter()
+                .position(|c| c.value == SwitchValue::Default)
+                .unwrap()
+        });
+    let end = start + cases[start..].iter().position(|c| !c.fall_through).unwrap() + 1;
+    if start == 0 && end == cases.len() {
+        return false;
+    }
+    cases.truncate(end);
+    cases.drain(..start);
+    if !cases.iter().any(|c| c.value == SwitchValue::Default) {
+        cases[0].value = SwitchValue::Default;
+    }
+    true
+}
+
 fn fold(
     block: &mut Block,
-    value: &impl Fn(naga::Handle<Expression>) -> Option<bool>,
+    value: &impl Fn(naga::Handle<Expression>) -> Option<Literal>,
     count: &mut usize,
 ) {
     for statement in block.iter_mut() {
@@ -58,7 +95,7 @@ fn fold(
                 accept,
                 reject,
             } => {
-                if let Some(take) = value(*condition) {
+                if let Some(Literal::Bool(take)) = value(*condition) {
                     let selected = if take { accept } else { reject };
                     fold(selected, value, count);
                     // Keep the lexical scope and all statements in the chosen arm.
@@ -76,7 +113,10 @@ fn fold(
                 fold(body, value, count);
                 fold(continuing, value, count);
             }
-            Statement::Switch { cases, .. } => {
+            Statement::Switch { selector, cases } => {
+                if value(*selector).is_some_and(|v| prune_switch(cases, v)) {
+                    *count += 1;
+                }
                 for case in cases {
                     fold(&mut case.body, value, count);
                 }
@@ -98,6 +138,7 @@ fn revalidate(module: &Module, caps: Capabilities, pass: &str) -> Result<ModuleI
 pub(super) fn optimize(
     module: &mut Module,
     caps: Capabilities,
+    keep: KeepUnused,
 ) -> Result<(ModuleInfo, OptimizationReport), Error> {
     let mut report = OptimizationReport::default();
     let before = (
@@ -114,10 +155,11 @@ pub(super) fn optimize(
         fold(
             &mut f.body,
             &|h| {
-                bool_value(
+                literal(
                     &f.expressions[h],
                     &module.constants,
                     &module.global_expressions,
+                    &module.types,
                 )
             },
             &mut report.branches_folded,
@@ -127,7 +169,7 @@ pub(super) fn optimize(
         f.named_expressions
             .retain(|h, _| matches!(f.expressions[*h], Expression::GlobalVariable(_)));
     }
-    compact(module, KeepUnused::No);
+    compact(module, keep);
     let mut info = revalidate(module, caps, "branch folding and dead code removal")?;
     report.functions_removed = before.0 - module.functions.len();
     report.globals_removed = before.1 - module.global_variables.len();
