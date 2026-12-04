@@ -35,7 +35,7 @@ impl CommandList {
         } else {
             (None, 0)
         };
-        let grid = grid(emu, self.gfx.topology, p.strip_cut, 0, 1, indexed)?;
+        let grid = grid(emu, self.gfx.topology, p.strip_cut, 0, indexed)?;
         if args == 0
             || count == Some(0)
             || (args | count.unwrap_or(0)) & 3 != 0
