@@ -67,7 +67,8 @@ impl ShaderPipeline {
     ) -> Result<Arc<CompiledShader>, Error> {
         let ns = self.converter_fingerprint();
         let key = gl::stage_key(ns, source, stage, optimize);
-        let shader = if source_compilation_disabled() || self.backend() == BackendKind::CacheOnly {
+        let read_only = source_compilation_disabled() || self.backend() == BackendKind::CacheOnly;
+        let shader = if read_only {
             self.cache.lookup_exact(key, self.backend() == BackendKind::CacheOnly).map_err(|e| Error::Io(format!(
                 "OpenGL {stage:?} cache-only lookup {key:032x} in {ns} failed. Recapture the original stage and rebuild the cache. {e}"
             )))?
@@ -96,7 +97,22 @@ impl ShaderPipeline {
                 "incompatible OpenGL stage for {key:032x}"
             )));
         }
-        if !source_compilation_disabled() && self.backend() != BackendKind::CacheOnly {
+        // A loose player can infer a single matching compiler namespace
+        // without SDK discovery. It must still honor an explicit deployment.
+        if read_only && std::env::var_os("PORT_SHADER_TARGET").is_some() {
+            let requested = crate::native::native_target()?;
+            let build = m
+                .build
+                .as_ref()
+                .expect("validate_artifact checked the build");
+            let recorded = crate::native::parse_target(&build.target)?;
+            if recorded != requested {
+                return Err(Error::Io(format!(
+                    "OpenGL deployment {recorded:?} differs from requested {requested:?}"
+                )));
+            }
+        }
+        if !read_only {
             if let Some(writer) = self.manifest() {
                 if let Err(e) = writer.record_opengl(source, stage, optimize) {
                     log::warn!(target: "shaders", "OpenGL shader manifest: {e}");
