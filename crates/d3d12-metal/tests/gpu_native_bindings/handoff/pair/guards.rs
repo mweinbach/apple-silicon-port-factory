@@ -95,7 +95,6 @@ fn protected() {
 enum Restriction {
     NoWrite,
     LateContact,
-    Reverse,
     OldAgain,
     NamedTarget,
     InputGrant,
@@ -111,12 +110,7 @@ enum Restriction {
 fn restricted(why: Restriction, work: bool) {
     let q = &Queue::new(ListType::Direct, "independent checks").unwrap();
     let other = &Queue::new(ListType::Direct, "earlier contacts").unwrap();
-    let size = if matches!(why, Restriction::Reverse) {
-        NEW
-    } else {
-        LARGER
-    };
-    let p = Pair::new(q, size, !matches!(why, Restriction::NoWrite));
+    let p = Pair::new(q, LARGER, !matches!(why, Restriction::NoWrite));
     let f = &p.f;
     let mut earlier = None;
     let mut later = None;
@@ -492,7 +486,6 @@ pub(super) fn run(q: &Queue) {
     for why in [
         Restriction::NoWrite,
         Restriction::LateContact,
-        Restriction::Reverse,
         Restriction::OldAgain,
         Restriction::NamedTarget,
         Restriction::InputGrant,

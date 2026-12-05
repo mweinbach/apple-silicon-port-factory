@@ -317,6 +317,15 @@ impl History {
         self.render_target.as_ref().map(|_| self.image)
     }
 
+    // Only compare tracked images of the same kind for a returning
+    // gather. The caller checks uniqueness across *all* registrations,
+    // including the destination itself. Equal rounded spans are common.
+    pub(super) fn pair_image(&self, destination: &Self) -> Option<Image> {
+        let next = destination.image;
+        (self.image == next || self.image.replaces(next) || self.image.grows_from(next))
+            .then_some(self.image)
+    }
+
     pub(super) fn capture(r: &Resource) -> Option<Box<Self>> {
         let heap = r.placed_in.as_ref()?;
         let d = r.desc;
