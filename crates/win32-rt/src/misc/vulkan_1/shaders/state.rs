@@ -194,18 +194,38 @@ pub(crate) fn destroyed(device: usize, handle: u64, kind: Object) {
 // Fixed-size MSL arrays have no descriptor byte lengths. Do not promise
 // robust accesses against a shorter bound range, including optional device
 // features supplied in an unrecognized pNext chain.
-unsafe fn descriptor_access(info: &VkDeviceCreateInfo) -> Result<(), Failure> {
+unsafe fn descriptor_access(info: &VkDeviceCreateInfo, whole: bool) -> Result<(), Failure> {
     // robustBufferAccess is the first VkBool32 in VkPhysicalDeviceFeatures.
     let mut features = info.p_enabled_features.cast::<u32>();
     let mut next = info.p_next.cast::<Header>();
-    for _ in 0..4 {
+    for _ in 0..if whole { 32 } else { 4 } {
         if next.is_null() {
             break;
         }
         let h = next.read_unaligned();
         match h.ty {
             1_000_059_000 => features = next.add(1).cast(), // VkPhysicalDeviceFeatures2
+            // robustImageAccess is the first feature in both structures.
+            53 | 1_000_335_000 if whole => {
+                if next.add(1).cast::<u32>().read_unaligned() != 0 {
+                    return Err(unsupported("robustImageAccess needs checked image operations"));
+                }
+            }
             49 | 51 | 53 => {} // Vulkan 1.1, 1.2 and 1.3 feature structs
+            // These enable additional instructions or pipeline states,
+            // which still pass through the ordinary module and state checks.
+            55 // Vulkan 1.4
+            | 1_000_044_003 // dynamic rendering
+            | 1_000_063_000 // shader draw parameters
+            | 1_000_082_000 | 1_000_083_000 | 1_000_177_000 // small types
+            | 1_000_161_001 // descriptor indexing
+            | 1_000_207_000 // timeline semaphores
+            | 1_000_221_000 // scalar block layout
+            | 1_000_241_000 // separate depth/stencil layouts
+            | 1_000_314_007 // synchronization2
+            | 1_000_325_000 // explicit workgroup initializers checked by compiler
+            | 1_000_413_000 | 1_000_470_000 // maintenance4 and maintenance5
+                if whole => {}
             ty => {
                 return Err(unsupported(format!(
                     "unverified descriptor access with device pNext sType={ty}"
@@ -227,11 +247,10 @@ unsafe fn descriptor_access(info: &VkDeviceCreateInfo) -> Result<(), Failure> {
 
 pub(crate) unsafe fn device_created(device: usize, info: &VkDeviceCreateInfo) {
     if mode().tracks(Object::PipelineLayout) {
-        live()
-            .lock()
-            .unwrap()
-            .descriptor_access
-            .insert(device, descriptor_access(info));
+        live().lock().unwrap().descriptor_access.insert(
+            device,
+            descriptor_access(info, matches!(mode().target, Ok(Some(t)) if t.whole())),
+        );
     }
 }
 
@@ -415,10 +434,10 @@ mod tests {
     #[test]
     fn direct_descriptors_require_known_nonrobust_access() {
         let mut info: VkDeviceCreateInfo = unsafe { std::mem::zeroed() };
-        assert!(unsafe { descriptor_access(&info) }.is_ok());
+        assert!(unsafe { descriptor_access(&info, false) }.is_ok());
         let feature = 1u32;
         info.p_enabled_features = ptr::from_ref(&feature).cast();
-        assert!(unsafe { descriptor_access(&info) }.is_err());
+        assert!(unsafe { descriptor_access(&info, false) }.is_err());
         info.p_enabled_features = ptr::null();
         #[repr(C)]
         struct Features2 {
@@ -437,18 +456,31 @@ mod tests {
             robust: 0,
         };
         info.p_next = ptr::from_ref(&features).cast();
-        assert!(unsafe { descriptor_access(&info) }.is_ok());
+        assert!(unsafe { descriptor_access(&info, false) }.is_ok());
         let robust = Features2 {
             robust: 1,
             ..features
         };
         info.p_next = ptr::from_ref(&robust).cast();
-        assert!(unsafe { descriptor_access(&info) }.is_err());
+        assert!(unsafe { descriptor_access(&info, false) }.is_err());
+        let images = Features2 {
+            header: core,
+            robust: 1,
+        };
+        info.p_next = ptr::from_ref(&images).cast();
+        assert!(unsafe { descriptor_access(&info, true) }.is_err());
+        let rendering = Header {
+            ty: 1_000_044_003,
+            next: ptr::null(),
+        };
+        info.p_next = ptr::from_ref(&rendering).cast();
+        assert!(unsafe { descriptor_access(&info, true) }.is_ok());
+        assert!(unsafe { descriptor_access(&info, false) }.is_err());
         let unknown = Header {
             ty: 0,
             next: ptr::null(),
         };
         info.p_next = ptr::from_ref(&unknown).cast();
-        assert!(unsafe { descriptor_access(&info) }.is_err());
+        assert!(unsafe { descriptor_access(&info, false) }.is_err());
     }
 }
