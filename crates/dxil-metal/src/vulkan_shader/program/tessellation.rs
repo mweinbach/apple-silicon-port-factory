@@ -1,0 +1,73 @@
+//! Vulkan tessellation for an explicit Metal patch host.
+//!
+//! The kernel consumes the previous vertex stage's assembled patches. The
+//! fixed-function Metal tessellator feeds the evaluation vertex function.
+//! See [the host ABI](tessellation/README.md). Neither entry has the ABI of
+//! a standalone shader passed to the stock Vulkan module bridge.
+
+use super::{ExecutionModel as Model, Failure, Function, FunctionKind, Stage, Translation};
+
+mod abi;
+mod emit;
+#[cfg(feature = "metal")]
+mod host;
+mod import;
+#[cfg(feature = "metal")]
+mod metal;
+mod phases;
+#[cfg(test)]
+mod tests;
+
+pub use abi::*;
+#[cfg(feature = "metal")]
+pub use host::{Argument, BoundDraw, PatchBuffers};
+#[cfg(feature = "metal")]
+pub use metal::{configure_render, link};
+
+type Result<T> = std::result::Result<T, Failure>;
+fn invalid(why: impl Into<String>) -> Failure {
+    Failure::Invalid(why.into())
+}
+fn unsupported(why: impl Into<String>) -> Failure {
+    Failure::Unsupported(why.into())
+}
+
+/// Translate a control stage, an evaluation stage, or the ordered pair.
+/// As elsewhere in `program`, the caller validates the original module for
+/// Vulkan first. No source file, previous pipeline or sample state is used.
+pub fn translate(stages: &[Stage<'_>]) -> Result<Translation> {
+    use Model::{TessellationControl as C, TessellationEvaluation as E};
+    let (control, evaluation) = match stages {
+        [c] if c.model == Some(C) => (Some(c), None),
+        [e] if e.model == Some(E) => (None, Some(e)),
+        [c, e] if c.model == Some(C) && e.model == Some(E) => (Some(c), Some(e)),
+        _ => {
+            return Err(unsupported(
+                "expected control, evaluation, or control then evaluation",
+            ))
+        }
+    };
+    let control = control.map(import::read).transpose()?;
+    let evaluation = evaluation.map(import::read).transpose()?;
+    let modes = control
+        .as_ref()
+        .map_or_else(Modes::default, import::Source::modes)
+        .merge(
+            evaluation
+                .as_ref()
+                .map_or_else(Modes::default, import::Source::modes),
+        )?;
+    let mut msl = String::from("#include <metal_stdlib>\n#include <simd/simd.h>\n");
+    let control = control
+        .map(|s| emit::stage(import::lower(s, modes)?, true, &mut msl))
+        .transpose()?;
+    let evaluation = evaluation
+        .map(|s| emit::stage(import::lower(s, modes)?, false, &mut msl))
+        .transpose()?;
+    let interface = Interface::new(control, evaluation)?;
+    Ok(Translation {
+        msl,
+        functions: interface.functions(),
+        interface: serde_json::to_value(interface).map_err(|e| invalid(e.to_string()))?,
+    })
+}

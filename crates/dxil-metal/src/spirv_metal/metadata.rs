@@ -31,7 +31,7 @@ fn slot(n: Option<u8>) -> String {
     n.map_or_else(|| "null".to_owned(), |v| v.to_string())
 }
 
-fn binding_type(json: &mut String, ty: MetalBindingType) -> std::fmt::Result {
+fn binding_type(json: &mut String, ty: MetalBindingType, formatless: bool) -> std::fmt::Result {
     match ty {
         MetalBindingType::Buffer => Ok(()),
         MetalBindingType::Sampler { comparison } => write!(json, r#","comparison":{comparison}"#),
@@ -48,6 +48,21 @@ fn binding_type(json: &mut String, ty: MetalBindingType) -> std::fmt::Result {
                 ),
                 ImageClass::Depth { multi } => {
                     write!(json, r#","image":"depth","multisampled":{multi}"#)
+                }
+                ImageClass::Storage { format, access } if formatless => {
+                    let scalar = match format {
+                        naga::StorageFormat::Rgba32Float => "Float",
+                        naga::StorageFormat::Rgba32Sint => "Sint",
+                        naga::StorageFormat::Rgba32Uint => "Uint",
+                        _ => unreachable!("formatless scalar verified at emission"),
+                    };
+                    write!(
+                        json,
+                        r#","image":"storage","format":null,"sample_type":"{scalar}","loadable":{},"storable":{},"atomic_capable":{}"#,
+                        access.contains(StorageAccess::LOAD),
+                        access.contains(StorageAccess::STORE),
+                        access.contains(StorageAccess::ATOMIC)
+                    )
                 }
                 ImageClass::Storage { format, access } => write!(
                     json,
@@ -142,7 +157,7 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
         if r.descriptor_array.is_some() {
             json.push_str(r#","descriptor_array":true"#);
         }
-        binding_type(&mut json, r.ty).unwrap();
+        binding_type(&mut json, r.ty, r.formatless).unwrap();
         if let Some(a) = r.runtime_array {
             write!(
                 json,

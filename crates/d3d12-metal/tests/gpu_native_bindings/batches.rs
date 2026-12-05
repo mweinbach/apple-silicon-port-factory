@@ -2,6 +2,9 @@
 //! overflow batch, and preparation that outlives the original list state.
 use super::*;
 
+#[path = "batches/placed.rs"]
+mod placed;
+
 pub(super) fn run(q: &Queue) {
     let rs = signature(
         vec![
@@ -99,6 +102,8 @@ pub(super) fn run(q: &Queue) {
     ];
     assert_eq!(read::<32>(&out).as_slice(), expected.repeat(2));
     rejected(q, &first, "null");
+
+    placed::roots(q, &p, &rs, &src, expected);
 
     // The count does not bound the argument reads of the GPU expander.
     let args = buffer(&[1, 1, 1]);

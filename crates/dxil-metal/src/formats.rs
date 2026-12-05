@@ -40,6 +40,18 @@ pub(crate) fn check_single_export(
     Ok(())
 }
 
+/// Raw public MTLB export tags, which differ from runtime MTLFunctionType.
+/// Reject a repeated name even when the two records have the same type.
+pub(crate) fn metal_exports(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, u8>, Error> {
+    let mut exports = std::collections::BTreeMap::new();
+    for entry in artifact::metal_entries(bytes)? {
+        if exports.insert(entry.name, entry.kind).is_some() {
+            return Err(Error::InvalidInput("duplicate Metal export".into()));
+        }
+    }
+    Ok(exports)
+}
+
 /// Canonical identifier for every shader file/container format recognized by the translator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShaderFormatId {

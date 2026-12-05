@@ -25,7 +25,6 @@ enum Origin {
     View(Generation),
     // CBVs and acceleration structure SRVs are created from GPU addresses.
     Address(Generation),
-    Invalid(&'static str),
 }
 
 struct Write {
@@ -38,23 +37,48 @@ struct Write {
     uav: Option<[u8; 40]>,
 }
 
+struct Range {
+    end: usize,
+    released: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Heaps {
-    ends: BTreeMap<usize, usize>,
-    writes: BTreeMap<usize, Arc<Write>>,
+    ranges: BTreeMap<usize, Range>,
+    writes: BTreeMap<usize, Result<Arc<Write>, &'static str>>,
 }
 
 impl Heaps {
-    fn contains(&self, addr: usize) -> bool {
-        self.ends
-            .range(..=addr)
-            .next_back()
-            .is_some_and(|(&base, &end)| addr < end && (addr - base).is_multiple_of(STRIDE))
+    fn register(&mut self, base: usize, count: usize) {
+        let end = base + count * STRIDE;
+        self.ranges.insert(
+            base,
+            Range {
+                end,
+                released: false,
+            },
+        );
+    }
+
+    fn range(&self, addr: usize) -> Option<&Range> {
+        let (&base, range) = self.ranges.range(..=addr).next_back()?;
+        (addr < range.end && (addr - base).is_multiple_of(STRIDE)).then_some(range)
+    }
+
+    // Deferred destruction can keep even a CPU staging allocation mapped.
+    // Copies made earlier own their records. A later copy from this storage
+    // cannot use either the old record or the raw encoding fallback.
+    pub(super) fn release(&mut self, base: usize) {
+        if let Some(range) = self.ranges.get_mut(&base) {
+            range.released = true;
+            let end = range.end;
+            self.erase(base, end);
+        }
     }
 
     pub(super) fn forget(&mut self, base: usize) {
-        if let Some(end) = self.ends.remove(&base) {
-            self.erase(base, end);
+        if let Some(range) = self.ranges.remove(&base) {
+            self.erase(base, range.end);
         }
     }
 
@@ -72,30 +96,23 @@ impl Heaps {
             let (to, from) = (dst + off, src + off);
             let bytes = unsafe { (from as *const Entry).read_unaligned() };
             unsafe { (to as *mut Entry).write_unaligned(bytes) };
-            if !self.contains(to) {
+            if self.range(to).is_none() {
                 continue;
             }
-            match self.writes.get(&from) {
-                Some(w) if w.bytes == bytes => {
-                    self.writes.insert(to, w.clone());
+            let write = if self.range(from).is_some_and(|r| r.released) {
+                Err("copied from a released descriptor heap")
+            } else if let Some(w) = self.writes.get(&from) {
+                match w {
+                    Ok(w) if w.bytes != bytes => {
+                        Err("copied descriptor bytes disagree with the recorded write")
+                    }
+                    _ => w.clone(),
                 }
-                Some(w) => {
-                    self.writes.insert(
-                        to,
-                        Arc::new(Write {
-                            bytes,
-                            class: w.class,
-                            origin: Origin::Invalid(
-                                "copied descriptor bytes disagree with the recorded write",
-                            ),
-                            uav: None,
-                        }),
-                    );
-                }
-                None => {
-                    self.writes.remove(&to);
-                }
-            }
+            } else {
+                self.writes.remove(&to);
+                continue;
+            };
+            self.writes.insert(to, write);
         }
     }
 }
@@ -110,6 +127,7 @@ impl Registry {
         let Some(w) = address.and_then(|addr| self.resource_heaps.writes.get(&addr)) else {
             return Ok(None);
         };
+        let w = w.as_ref().map_err(|&e| e)?;
         if w.bytes != slot.to_bytes() {
             return Err("live descriptor bytes disagree with the recorded write");
         }
@@ -117,7 +135,6 @@ impl Registry {
             return Err("descriptor class disagrees with the recorded write");
         }
         match w.origin {
-            Origin::Invalid(reason) => Err(reason),
             Origin::Null => Ok(None),
             Origin::View(generation) => {
                 if matches!(
@@ -153,8 +170,7 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
             .write()
             .unwrap()
             .resource_heaps
-            .ends
-            .insert(h.cpu_base, h.cpu_base + count as usize * STRIDE);
+            .register(h.cpu_base, count as usize);
     }
     Ok(h)
 }
@@ -174,11 +190,11 @@ pub(in crate::metal) fn invalidate(addr: usize, bytes: usize) {
 
 pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLookup> {
     let live = LIVE.get()?.read().unwrap();
-    if !live.resource_heaps.contains(addr) {
-        return None;
+    if live.resource_heaps.range(addr)?.released {
+        return Some(UavClearLookup::MissingBufferView);
     }
     let lookup = || {
-        let w = live.resource_heaps.writes.get(&addr)?;
+        let w = live.resource_heaps.writes.get(&addr)?.as_ref().ok()?;
         let Origin::View(id) = w.origin else {
             return None;
         };
@@ -190,6 +206,10 @@ pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLooku
         let p = live
             .publication((Class::Uav, slot), Some(id), "missing UAV")
             .ok()?;
+        if p.owner.released() || matches!(&p.fact, super::Fact::Counter(c) if c.counter.released())
+        {
+            return None;
+        }
         Arc::ptr_eq(&p.owner, &r.native.as_ref()?.owner).then_some(UavClearLookup::Found(w.uav))
     };
     Some(lookup().unwrap_or(UavClearLookup::MissingBufferView))
@@ -206,32 +226,30 @@ unsafe fn store(
     let tracked = if let Some(live) = LIVE.get() {
         let mut live = live.write().unwrap();
         unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-        let tracked = live.resource_heaps.contains(dst);
+        let tracked = live.resource_heaps.range(dst).is_some();
         if tracked {
             let origin = match encoded {
-                None => Origin::Invalid("descriptor creation failed"),
-                Some(_) if address_or_null && bytes == [0; STRIDE] => Origin::Null,
-                Some(e) if address_or_null => live.address_generation(e.gpu_va()).map_or(
-                    Origin::Invalid("no unique live backing at descriptor creation"),
-                    Origin::Address,
-                ),
-                Some(_) if bytes == [0; STRIDE] => {
-                    Origin::Invalid("non-null resource encoded an empty view")
-                }
-                Some(e) => e.view.map_or(
-                    Origin::Invalid("missing native view registration at descriptor creation"),
-                    Origin::View,
-                ),
+                None => Err("descriptor creation failed"),
+                Some(_) if address_or_null && bytes == [0; STRIDE] => Ok(Origin::Null),
+                Some(e) if address_or_null => live
+                    .address_generation(e.gpu_va())
+                    .map(Origin::Address)
+                    .ok_or("no unique live backing at descriptor creation"),
+                Some(_) if bytes == [0; STRIDE] => Err("non-null resource encoded an empty view"),
+                Some(e) => e
+                    .view
+                    .map(Origin::View)
+                    .ok_or("missing native view registration at descriptor creation"),
             };
-            live.resource_heaps.writes.insert(
-                dst,
+            let write = origin.map(|origin| {
                 Arc::new(Write {
                     bytes,
                     class,
                     origin,
                     uav: uav.copied(),
-                }),
-            );
+                })
+            });
+            live.resource_heaps.writes.insert(dst, write);
         }
         tracked
     } else {
@@ -359,34 +377,37 @@ mod tests {
         let base = memory.as_mut_ptr() as usize;
         let end = base + memory.len() * STRIDE;
         let mut h = Heaps::default();
-        h.ends.insert(base, end);
-        assert!(!h.contains(base + 1) && !h.contains(end));
+        h.register(base, memory.len());
+        assert!(h.range(base + 1).is_none() && h.range(end).is_none());
         for i in [0, 1, 3, 4] {
             h.writes.insert(
                 base + i * STRIDE,
-                Arc::new(Write {
+                Ok(Arc::new(Write {
                     bytes: memory[i],
                     class: Class::Uav,
                     origin: Origin::View(Generation::new()),
                     uav: None,
-                }),
+                })),
             );
         }
         let original = h.writes.clone();
         unsafe { h.copy(base + STRIDE, base, 4) };
         for i in [0, 1, 3] {
             assert!(Arc::ptr_eq(
-                &h.writes[&(base + (i + 1) * STRIDE)],
-                &original[&(base + i * STRIDE)]
+                h.writes[&(base + (i + 1) * STRIDE)].as_ref().unwrap(),
+                original[&(base + i * STRIDE)].as_ref().unwrap()
             ));
         }
         assert!(!h.writes.contains_key(&(base + 3 * STRIDE)));
         unsafe { h.copy(base, base + STRIDE, 4) };
         assert!(!h.writes.contains_key(&(base + 2 * STRIDE)));
-        assert!(Arc::ptr_eq(&h.writes[&base], &original[&base]));
+        assert!(Arc::ptr_eq(
+            h.writes[&base].as_ref().unwrap(),
+            original[&base].as_ref().unwrap()
+        ));
         h.forget(base);
-        assert!(!h.contains(base));
-        h.ends.insert(base, end);
+        assert!(h.range(base).is_none());
+        h.register(base, memory.len());
         assert!(h.writes.is_empty());
     }
 }

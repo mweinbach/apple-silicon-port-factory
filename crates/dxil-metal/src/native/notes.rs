@@ -119,7 +119,9 @@ impl NativeTranslation {
                 unwritten_color(&mut notes, slot, mask);
             }
         }
-        if let crate::StageInfo::StandaloneFragment { outputs, .. } = &self.reflection.info {
+        if let crate::StageInfo::StandaloneFragment { outputs, .. }
+        | crate::StageInfo::OrderedStandaloneFragment { outputs, .. } = &self.reflection.info
+        {
             for (slot, color) in outputs.colors.iter().enumerate() {
                 unwritten_color(&mut notes, slot, outputs.possibly_unwritten[slot]);
                 if let Some(c) = color.filter(|_| outputs.float_bits_to_uint & (1 << slot) != 0) {

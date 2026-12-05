@@ -141,10 +141,22 @@ impl Interface {
         }
     }
 
+    pub(in crate::native_dxil) fn ordered_inputs(&self) -> Option<crate::OrderedFragmentInputs> {
+        let has = |kind| self.inputs.iter().any(|f| f.semantic == kind);
+        let layer = has(Semantic::Layer);
+        let viewport = has(Semantic::Viewport);
+        (layer || viewport).then(|| crate::OrderedFragmentInputs {
+            layer,
+            viewport,
+            primitive_base: has(Semantic::PrimitiveId),
+        })
+    }
+
     pub(in crate::native_dxil) fn reflection(
         &self,
         ir: &Shader,
         opts: &CompileOptions,
+        standalone_route: Option<crate::OrderedFragmentInputs>,
     ) -> Result<StageInfo> {
         if opts.geometry_tessellation_emulation
             || opts.input_topology.is_some()
@@ -199,6 +211,13 @@ impl Interface {
                 vertex_output_size_in_bytes: size.next_multiple_of(align),
                 needs_draw_params: false,
                 inputs,
+            });
+        }
+        if let Some(inputs) = standalone_route {
+            return Ok(StageInfo::OrderedStandaloneFragment {
+                inputs,
+                outputs: self.standalone.expect("verified standalone pixel exports"),
+                discards: uses(ir, 82),
             });
         }
         if let Some(outputs) = self.linked {

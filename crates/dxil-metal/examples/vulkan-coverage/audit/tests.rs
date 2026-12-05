@@ -91,9 +91,9 @@ fn compiler_disagreement_is_not_an_invalid_original() {
         declarations: Check::passed(),
         entries: vec![entry],
     };
-    let status = |m: &report::Module, strict| {
+    let status = |m: &mut report::Module, strict| {
         report::summarize(
-            std::slice::from_ref(m),
+            std::slice::from_mut(m),
             &[],
             &[],
             true,
@@ -102,18 +102,18 @@ fn compiler_disagreement_is_not_an_invalid_original() {
             strict,
         )
     };
-    assert_eq!(status(&module, false).files.all.msl.unsupported, 2);
-    assert_eq!(status(&module, false).unique.all.msl.unsupported, 1);
-    assert_eq!(status(&module, false).exit_code, 0);
-    assert_eq!(status(&module, true).exit_code, 5);
+    assert_eq!(status(&mut module, false).files.all.msl.unsupported, 2);
+    assert_eq!(status(&mut module, false).unique.all.msl.unsupported, 1);
+    assert_eq!(status(&mut module, false).exit_code, 0);
+    assert_eq!(status(&mut module, true).exit_code, 5);
     module.entries[0].msl = Check::error("compiler failure");
-    assert_eq!(status(&module, false).exit_code, 4);
-    assert_eq!(status(&module, false).unique.original.invalid, 0);
+    assert_eq!(status(&mut module, false).exit_code, 4);
+    assert_eq!(status(&mut module, false).unique.original.invalid, 0);
     module.entries.clear();
-    assert_eq!(status(&module, true).exit_code, 5);
+    assert_eq!(status(&mut module, true).exit_code, 5);
     module.original = Check::new(Status::Invalid, "bad original");
-    assert_eq!(status(&module, false).exit_code, 3);
-    assert!(!status(&module, false).coverage_complete);
+    assert_eq!(status(&mut module, false).exit_code, 3);
+    assert!(!status(&mut module, false).coverage_complete);
 }
 
 struct Temp(PathBuf);
@@ -311,6 +311,33 @@ fn point_coordinates_require_a_supplied_point_vertex() {
     assert_eq!(s.exit_code, 0, "{r}");
     assert_eq!(s.ordinary_probes.passed, 1);
     assert_eq!(r["ordinary_probes"][0]["evidence"]["topology"], "point");
+
+    // The exporter and the audit must preserve the same declared output.
+    use dxil_metal::vulkan_shader::program;
+    let bytes = std::fs::read(&vertex).unwrap();
+    let digest = input::sha256(&bytes);
+    assert_eq!(
+        r["ordinary_probes"][0]["evidence"]["vertex"]["sha256"],
+        digest
+    );
+    let m = r["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sha256"] == digest)
+        .unwrap();
+    let entry = &m["entries"][0];
+    let export = program::translate(&[program::Stage {
+        words: &Binary::read(&bytes).words,
+        model: Some(program::ExecutionModel::Vertex),
+        entry: entry["name"].as_str().unwrap(),
+        specialization: &[],
+    }])
+    .unwrap();
+    let evidence = &entry["msl"]["evidence"];
+    assert_eq!(evidence["reflection"]["point_size"], true);
+    assert_eq!(evidence["reflection"], export.interface["reflection"]);
+    assert_eq!(evidence["sha256"], input::sha256(export.msl.as_bytes()));
 }
 
 #[test]
@@ -370,6 +397,61 @@ fn list(dir: &Temp, name: &str, groups: Value) -> PathBuf {
     let file = dir.0.join(name);
     std::fs::write(&file, serde_json::to_vec(&groups).unwrap()).unwrap();
     file
+}
+
+fn pinned_sample(name: &str, expected: &str) -> PathBuf {
+    let root = env::var_os("PORT_TEST_VULKAN_SAMPLES")
+        .expect("set PORT_TEST_VULKAN_SAMPLES to the pinned Vulkan-Samples shaders directory");
+    let file = PathBuf::from(root).join(name);
+    assert_eq!(
+        input::sha256(&std::fs::read(&file).unwrap()),
+        expected,
+        "{name}"
+    );
+    file
+}
+
+#[test]
+#[ignore = "requires the public pin, spirv-val, Xcode Metal tools and a physical Metal 4 device"]
+fn external_vulkan_triangle_table_keeps_the_host_contract() {
+    let fragment = pinned_sample(
+        "fragment_shader_barycentric/glsl/object.frag.spv",
+        "b69f337eb93ddcbc2b1b987d0e79939f5f2eafeeee66ed40cf6d3bb18addb747",
+    );
+    let vertex = pinned_sample(
+        "fragment_shader_barycentric/glsl/object.vert.spv",
+        "95632c0b2c8a24a232e0968334653fd23e81a8117a5267406d5e7dbe112e1e15",
+    );
+    let dir = Temp::new();
+    let mut opts = dir.options();
+    opts.level = Level::SyntheticLink;
+    opts.roots = vec![fragment];
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 5, "{r}");
+    assert_eq!(s.files.all.device_function.passed, 1);
+    assert_eq!(s.files.all.default_direct.metal_link, 0);
+    let entry = &r["modules"][0]["entries"][0];
+    let requirements = &entry["msl"]["evidence"]["reflection"]["requirements"];
+    let table: Value =
+        serde_json::from_str(requirements["triangle_table.v1"].as_str().unwrap()).unwrap();
+    assert_eq!(table["topology"], "triangle_list");
+    assert_eq!(table["per_vertex"][0]["location"], 0);
+    assert_eq!(table["ir_affine_location"], 1);
+
+    opts.roots.push(vertex);
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 0, "{r}");
+    assert_eq!(s.ordinary_probes.passed, 1);
+    let probe = &r["ordinary_probes"][0]["evidence"];
+    assert_eq!(probe["topology"], "triangle");
+    let inputs = &probe["fragment_interface"]["inputs"];
+    assert_eq!(inputs["locations"], json!({}));
+    assert_eq!(
+        inputs["ir_only_locations"],
+        json!({"0":"triangle_attribute","1":"affine_barycentrics"})
+    );
+    assert_eq!(r["device"]["draw"], "not_run");
+    assert_eq!(r["vulkan"]["application_pipeline"], "not_run");
 }
 
 #[test]
@@ -515,6 +597,10 @@ fn byte_identical_program_replays_with_a_reflected_slot_and_guard_words() {
     assert_eq!(s.exit_code, 0, "{r}");
     assert!(s.coverage_complete);
     assert_eq!(s.requested_programs.link.passed, 1);
+    assert_eq!(
+        r["modules"][0]["entries"][0]["default_direct"]["metal_link"],
+        "entry"
+    );
     assert_eq!(s.ordinary_probes.passed, 1);
     assert_eq!(s.unique.all.default_direct.metal_link, 1);
     assert_eq!(r["vulkan"]["dispatch"], "not_run");
@@ -604,4 +690,86 @@ fn byte_identical_program_replays_with_a_reflected_slot_and_guard_words() {
             [data[0], 15, 34, 59, 72, data[5]]
         );
     });
+}
+
+#[test]
+#[ignore = "requires Khronos spirv-val on PATH"]
+fn default_credit_names_the_actual_program_and_excludes_other_specializations() {
+    // Add a uint SpecId 27 with default 7 to the control module.
+    let mut module = validator::CONTROL.to_vec();
+    module[3] = 7;
+    let before_types = module.iter().position(|&w| w == 0x20013).unwrap();
+    module.splice(
+        before_types..before_types,
+        [
+            0x40047, 6, 1, 27, // OpDecorate %6 SpecId 27
+            0x40015, 5, 32, 0, // %5 = OpTypeInt 32 0
+            0x40032, 5, 6, 7, // %6 = OpSpecConstant %5 7
+        ],
+    );
+    let bytes = words(&module);
+    let plain = stage(&bytes, Some(5), "main");
+    let mut variant = plain.clone();
+    variant["specialization"] = json!([[27, 41]]);
+    let dir = Temp::new();
+    let validator = validator::Validator::open(
+        std::path::Path::new("spirv-val"),
+        vec!["--target-env".into(), "vulkan1.3".into()],
+    )
+    .unwrap();
+    for with_default in [false, true] {
+        let mut groups = vec![json!({"label":"variant","stages":[variant]})];
+        if with_default {
+            groups.push(json!({"label":"default","stages":[plain]}));
+        }
+        let mut errors = vec![];
+        // Isolate the real program route. No ordinary emission or device probe
+        // is requested here, so neither can accidentally supply the evidence.
+        let mut audit = compile::Audit {
+            validator: Some(&validator),
+            target: None,
+            tools: None,
+            device: None,
+            functions: Default::default(),
+            programs: programs::Programs::read(
+                &[list(&dir, "requests.json", json!(groups))],
+                &mut errors,
+            ),
+        };
+        assert!(errors.is_empty());
+        let mut modules = [audit.inspect(&input::sha256(&bytes), &bytes)];
+        modules[0].paths.push(input::Location {
+            root: 0,
+            path: "compute".into(),
+        });
+        audit.programs.run(&mut modules, None, None);
+        let s = report::summarize(
+            &mut modules,
+            &audit.programs.rows,
+            &[],
+            true,
+            true,
+            Level::Translation,
+            true,
+        );
+        assert_eq!(
+            s.requested_programs.msl.passed,
+            groups.len(),
+            "{}",
+            json!(audit.programs.rows)
+        );
+        assert_eq!(s.exit_code, if with_default { 0 } else { 5 });
+        assert_eq!(s.files.all.msl.not_run, 1);
+        assert_eq!(s.files.all.default_direct.msl, usize::from(with_default));
+        let evidence = json!(modules[0].entries[0].default_direct);
+        assert_eq!(
+            evidence["msl"],
+            if with_default {
+                json!({"program":1})
+            } else {
+                Value::Null
+            }
+        );
+        assert!(evidence["metal_link"].is_null());
+    }
 }

@@ -280,6 +280,7 @@ impl Context<'_> {
             self.create as *const c_void,
             self.pipelines as *const c_void,
             has_sets,
+            false,
         )?;
         if has_sets {
             state::check_descriptor_access(self.device)?;
@@ -456,7 +457,10 @@ impl Context<'_> {
         }
         // With fixed discard, fragment state (including its pointers) may be
         // ignored. Do not inspect that state even on the SPIR-V route.
-        if ci.count == 2 && read(ci.raster, "rasterization state")?.discard != 0 {
+        if !self.target.whole()
+            && ci.count == 2
+            && read(ci.raster, "rasterization state")?.discard != 0
+        {
             return Err(unsupported("rasterizer discard with fragment stage"));
         }
         if self.target.whole() {

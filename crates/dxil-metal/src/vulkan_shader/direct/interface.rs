@@ -12,6 +12,7 @@ pub(super) struct Value(Scalar, u32);
 #[derive(Default)]
 pub(super) struct Interface {
     pub inputs: BTreeMap<u32, Value>,
+    pub fetch_widths: BTreeMap<u32, (u32, u32)>,
     outputs: BTreeMap<u32, Value>,
     position: bool,
 }
@@ -189,11 +190,14 @@ impl Interface {
                 .find(|a| a.location == location)
                 .ok_or_else(|| unsupported(format!("missing vertex attribute {location}")))?;
             let (kind, count, _) = format(a.format, true)?;
-            if value.0.kind != kind || value.0.width != 4 || value.1 != count {
+            if value.0.kind != kind || value.0.width != 4 {
                 return Err(unsupported(format!(
                     "vertex attribute {location} format {} does not match {value:?}",
                     a.format
                 )));
+            }
+            if count != value.1 {
+                self.fetch_widths.insert(location, (count, value.1));
             }
         }
         if stage == Fragment && !input {

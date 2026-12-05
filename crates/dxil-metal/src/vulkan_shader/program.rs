@@ -12,12 +12,17 @@ use std::collections::BTreeSet;
 
 #[cfg(feature = "metal")]
 mod device;
+pub mod geometry;
 mod group;
+pub mod mesh;
+pub mod ray;
+pub mod tensor;
+pub mod tessellation;
 mod translate;
 #[cfg(feature = "metal")]
 pub use device::{check_functions, link, load_library};
 pub use group::{Group, Input};
-pub use translate::translate;
+pub use translate::{prepare_ordinary, translate};
 
 /// A Vulkan-validated original module and the entry requested by the caller.
 /// Graph entries have no SPIR-V execution model. Specialization pairs hold
@@ -58,7 +63,7 @@ pub struct Translation {
     pub interface: serde_json::Value,
 }
 
-fn check_names(functions: &[Function]) -> Result<(), Failure> {
+pub(crate) fn check_names(functions: &[Function]) -> Result<(), Failure> {
     if functions.is_empty() {
         return Err(Failure::Invalid("program has no exported functions".into()));
     }
@@ -74,7 +79,7 @@ fn check_names(functions: &[Function]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn check_interface(interface: &serde_json::Value) -> Result<(), Failure> {
+pub(crate) fn check_interface(interface: &serde_json::Value) -> Result<(), Failure> {
     let valid = interface
         .get("schema")
         .and_then(|s| s.as_str())

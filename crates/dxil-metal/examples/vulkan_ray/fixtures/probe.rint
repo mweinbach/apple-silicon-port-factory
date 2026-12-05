@@ -1,0 +1,21 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+layout(shaderRecordEXT, std430) readonly buffer Record { uint terminateEarly; } recordData;
+hitAttributeEXT vec2 attr;
+void main() {
+    float t = -gl_ObjectRayOriginEXT.z / gl_ObjectRayDirectionEXT.z;
+    attr = vec2(9,9);
+    // The test host also supplies a reserved kind as a dynamic negative control.
+    uint kind = recordData.terminateEarly > 127 ? recordData.terminateEarly : 5u;
+    bool first = reportIntersectionEXT(t - 0.5, kind);
+    attr = vec2(first ? 7 : 2, 3);
+    bool accepted = reportIntersectionEXT(t, 6);
+    attr = vec2(8,8);
+    reportIntersectionEXT(t - 0.25, 5);
+    if (recordData.terminateEarly != 0 && accepted) {
+        attr = vec2(gl_RayTmaxEXT, 4);
+        reportIntersectionEXT(t - 0.125, 7);
+        attr = vec2(10,10);
+        reportIntersectionEXT(t - 0.75, 6);
+    }
+}

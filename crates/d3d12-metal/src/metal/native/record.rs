@@ -1,5 +1,5 @@
 //! Capture immutable facts. Never read mutable descriptor memory here.
-use super::registry::{bound_heaps, BoundHeap};
+use super::registry::{BoundHeap, BufferAddress};
 use crate::metal::{
     binding::{self, RootState},
     indirect::RootPatch,
@@ -16,7 +16,7 @@ use dxil_metal::{
 use std::sync::Arc;
 
 pub(super) enum Source {
-    Root(u64),
+    Root(BufferAddress),
     Table { heap: BoundHeap, table: u64 },
     Static(Slot),
 }
@@ -96,6 +96,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         count: Some(1),
         index_value: None,
         root_index: None,
+        mip_guard: None,
         nonuniform: false,
         flags: 0,
         read: b.read,
@@ -345,7 +346,7 @@ impl Arguments<'_> {
                 && root_class(*kind) == a.class
                 && matches(*shader_register, *register_space) =>
             {
-                Ok(Some(Source::Root(value(offset)?)))
+                Ok(Some(Source::Root(BufferAddress::capture(value(offset)?))))
             }
             (Param::DescriptorTable { sampler: s, ranges }, Binding::Table { index, .. })
                 if *s == sampler
@@ -404,13 +405,13 @@ fn patches(rs: &RootSignature, patches: &[RootPatch]) -> Result<(), String> {
 pub(in crate::metal) fn record<'a>(
     out: &mut Vec<Check>,
     root: &RootState,
-    heaps: [u64; 2],
+    heaps: [BoundHeap; 2],
     rs: &RootSignature,
     shaders: impl IntoIterator<Item = &'a CompiledShader>,
     changes: &[RootPatch],
 ) -> Result<(), String> {
     patches(rs, changes)?;
-    let args = Arguments { rs, root, heaps: bound_heaps(heaps) };
+    let args = Arguments { rs, root, heaps };
     let bound = root.rs.as_ref().is_some_and(|r| r.hash() == rs.hash());
     if !changes.is_empty() && !bound {
         return Err("native indirect patches require the pipeline root signature".into());
@@ -463,6 +464,11 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
+                if dxil_metal::native_dxil::mip::contract(list).map_err(|e| e.to_string())?.is_some()
+                    && shader.stage != ShaderStage::Compute
+                {
+                    return Err("mip projection requires a native compute entry".into());
+                }
                 let atomic = list
                     .iter()
                     .any(|a| a.atomic || a.globally_coherent)

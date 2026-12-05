@@ -1,0 +1,81 @@
+{
+  "metal": "MSL 4 with safe math and contraction disabled. Tier 2 argument buffers and hardware ray tracing for traversal. Build the single listed compute kernel as a Metal 4 PSO without linked functions or function constants. Separate host required.",
+  "source": "One Vulkan-validated SPIR-V 1.4 to 1.6 entry per module. Preserve source features, descriptor equivalence, pipeline state and valid dynamic inputs. Stage indices and binding indices are zero based. Specialization contains all effective 32-bit scalar SpecId bits.",
+  "program": "With groups, stage 0 is ray generation. Otherwise the sole stage consumes independent invocation frames. A triangle_adapter explicitly maps the two barycentric words to a native wrapper or the first two constant-indexed lanes. Such declarations differ from the strict Vulkan float2 interface.",
+  "grid": "Exact uint3 launch extent, one thread per ray or invocation, x fastest, product 1..UINT_MAX.",
+  "buffer_0_u64": [
+    "status_address",
+    "physical_spans_address",
+    "physical_count",
+    "record_spans_address",
+    "record_count",
+    "invocations_address",
+    "invocation_count",
+    "width_low32_height_high32",
+    "depth"
+  ],
+  "bindings": "Append at the zero-based u64 word offset. Each push binding is stage-local, identified by stages[].variables[].bindings. Uniform, storage and push are [GPU address, byte length]. Scene is a header GPU address. Image and sampler arrays are contiguous Metal resource IDs. Supply all elements, normalized float 2D color views, Vulkan-equivalent sampling, argument-buffer samplers. Storage image formats 0/1/2/4 mean matching float-compatible/rgba32f/rgba16f/rgba8. Storage buffers may read and write. Storage images only write. Other bindings only read. No view alias hazards, robustness, null or sparse descriptors.",
+  "residency": "Keep all allocations, TLAS, BLAS, views, samplers, tables and indirect targets live, resident and stable through completion. Synchronize externally.",
+  "status_u32": [
+    "atomic fault mask, initially zero",
+    "atomic completed count, initially zero"
+  ],
+  "success": "Require successful command, zero fault mask and completed count equal to grid volume. Discard the whole submission on failure. Prior effects are not rolled back.",
+  "fault_bits": {
+    "1": "descriptor/range",
+    "2": "record/geometry",
+    "4": "payload",
+    "8": "depth",
+    "16": "ray flags, interval or procedural hit kind",
+    "32": "hit object/state",
+    "64": "position data",
+    "128": "launch dimensions"
+  },
+  "span_u64": [
+    "resident Metal buffer GPU address",
+    "bytes"
+  ],
+  "physical": "Use actual Metal GPU addresses. List all permitted aligned read ranges as spans, including indirect targets. Stage physical_views gives the converted pointer types. aligned_bytes reports explicit SPIR-V alignment promises by pointer ID. Align each effective address at its access. No physical writes.",
+  "scene_u64": [
+    "instance_acceleration_structure resource ID",
+    "address of u32 SBT base by instance ordinal",
+    "zero",
+    "zero",
+    "zero",
+    "zero",
+    "zero",
+    "zero",
+    "instance count"
+  ],
+  "scene": "Static two-level TLAS. Preserve instance/geometry/primitive order, mask, opacity, culling, winding and transforms. User ID is the 24-bit custom index. Match geometry kind to every selected record. Map the four low Vulkan instance flag bits directly to Metal instance options. Disable duplicate intersection invocations in BLAS builds. No motion, micromaps, pipeline skip flags or geometry types except triangles and AABBs. Position fetch requires triangles only and BLAS primitive data of nine packed f32 object-space coordinates after geometry transform in source order per primitive.",
+  "sbt": "Fixed non-null records, in raygen, miss, hit, callable order. Materialize any repeated slots. If record data is used, provide one span per record after removing the Vulkan handle. Hit index = instance base + (offset & 15) + geometry * (stride & 15). Miss index masked to 16 bits. Callable index unmasked. Selected call variable types must match exactly.",
+  "limits": "The nested call bound counts trace and callable edges together. An intersection report shares its trace depth. Honor the source recursion limit as well. Only ray flag bits 0..9, within Vulkan combinations. Procedural hit kinds are 0..127. Equal eligible hits can tie. Traversal order and lane scheduling are unspecified.",
+  "max_stages": 64,
+  "max_records": 65536,
+  "max_descriptor_elements_per_binding": 128,
+  "max_argument_words": 4096,
+  "layout": "Byte offsets. Bool uses one u32. Matrix counts columns. Array count zero means runtime. Preserve partial writes and incoming words. Source-undefined lanes have no promised value.",
+  "invocation_offsets_u32": {
+    "origin": 0,
+    "tmin": 3,
+    "direction": 4,
+    "flags": 11,
+    "tmax": 7,
+    "object_origin": 8,
+    "object_direction": 12,
+    "mask": 15,
+    "instance": 16,
+    "custom": 17,
+    "geometry": 18,
+    "primitive": 19,
+    "kind": 20,
+    "action_out": 21,
+    "object_to_world_columns": 24,
+    "world_to_object_columns": 36,
+    "triangle_positions": 48,
+    "attributes": 57,
+    "payload_in_out": 65
+  },
+  "invocation": "For an independent stage, supply the complete invocation state, including incoming and attribute layouts. Any-hit action 0 ignores, 1 accepts, 2 terminates. Transforms are four columns of three f32, positions are three packed object-space float3 values. Use one record span for stage 0 if needed. Intersection attributes are in/out only for an independent intersection with no report.",
+  "reorder": "NV hit objects retain traversal and defer execution. Reorder hints use the permitted unchanged schedule. No subgroup operations."
+}

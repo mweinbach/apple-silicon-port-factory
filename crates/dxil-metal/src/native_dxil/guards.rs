@@ -26,7 +26,7 @@ pub struct PhiRefinement {
     pub instruction: usize,
     pub phi: usize,
     pub predecessor: usize,
-    /// LLVM scalar spelling (i1, i32, i64 or float).
+    /// LLVM scalar spelling. A supported `half` uses minimum precision.
     pub ty: &'static str,
     /// Exact bits assigned when taking this edge.
     pub bits: u64,
@@ -221,6 +221,8 @@ fn analyze(ir: &Shader) -> Result<(Proof, Vec<PhiRefinement>)> {
             UINT => "i32",
             ULONG => "i64",
             FLOAT => "float",
+            DOUBLE => "double",
+            MIN_FLOAT => "half",
             _ => return Err(unsupported("non-scalar undef phi input").at(i.loc)),
         };
         choices.push(PhiRefinement {

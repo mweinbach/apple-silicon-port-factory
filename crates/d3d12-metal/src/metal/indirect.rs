@@ -17,10 +17,10 @@
 //! would need CPU-side binding and are rejected (`LayoutError`).
 
 use dxil_metal::root_signature::{RootParameterLayoutKind, RootSignatureLayout};
-use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::sync::OnceLock;
+
+pub(crate) mod utility;
 
 /// `D3D12_INDIRECT_ARGUMENT_TYPE`.
 pub mod arg {
@@ -258,7 +258,7 @@ impl IndirectLayout {
     }
 }
 
-const SRC: &str = r#"
+pub(super) const SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -418,31 +418,14 @@ kernel void aw2_execute_indirect_tess_grid(constant TessGridParams& p [[buffer(0
 
 pub type MtlComputePso = ProtocolObject<dyn MTLComputePipelineState>;
 
-struct Kernels(Result<(Retained<MtlComputePso>, Retained<MtlComputePso>), String>);
-unsafe impl Send for Kernels {}
-unsafe impl Sync for Kernels {}
-
-fn compiled_kernels() -> &'static Kernels {
-    static K: OnceLock<Kernels> = OnceLock::new();
-    K.get_or_init(|| {
-        Kernels((|| {
-            let lib = super::pipeline::library_from_source("indirect kernel", SRC)?;
-            let tg = super::pipeline::fast_bind_pso().then_some([64, 1, 1]);
-            let main = super::pipeline::compute_pipeline_from_function_tg(&lib, "aw2_execute_indirect", tg)?;
-            let tess = super::pipeline::compute_pipeline_from_function_tg(&lib, "aw2_execute_indirect_tess_grid", tg)?;
-            Ok((main, tess))
-        })())
-    })
-}
-
-/// The expansion kernel (compiled once from source via `MTL4Compiler` targeting Metal 4.1).
+/// Expand ordinary indirect arguments using the bundled or local utility.
 pub fn kernel() -> Result<&'static MtlComputePso, String> {
-    compiled_kernels().0.as_ref().map(|(m, _)| &**m).map_err(|e| e.clone())
+    utility::Kernel::Expand.get()
 }
 
-/// Indirect tessellation draw-to-mesh-grid expansion kernel (compiled once alongside [`kernel`]).
+/// Convert a tessellation draw to an indirect mesh grid.
 pub fn tess_grid_kernel() -> Result<&'static MtlComputePso, String> {
-    compiled_kernels().0.as_ref().map(|(_, t)| &**t).map_err(|e| e.clone())
+    utility::Kernel::TessGrid.get()
 }
 
 #[cfg(test)]

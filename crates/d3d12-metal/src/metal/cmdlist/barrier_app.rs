@@ -4,7 +4,8 @@
 
 use super::opts::*;
 use super::state::*;
-use super::CommandList;
+use super::{AliasingBarrier, CommandList};
+use crate::metal::native::{self, Step};
 use crate::metal::encstats as stats;
 use crate::metal::pipeline::{READS_BUF, READS_TEX};
 use crate::metal::queue::ListType;
@@ -2008,7 +2009,75 @@ impl CommandList {
     /// resources execute first; the next work waits for the stages of the
     /// "before" states and blocks the stages of the "after" states.
     pub fn barrier_list(&mut self, items: &[Barrier]) {
+        self.apply_barriers(items, None);
+    }
+
+    /// D3D12_RESOURCE_ALIASING_BARRIER. Either endpoint may be null.
+    pub fn aliasing_barrier(&mut self, before: Option<&Resource>, after: Option<&Resource>) {
+        self.barrier_list_scoped(&[Barrier::Full], vec![AliasingBarrier::new(before, after)]);
+    }
+
+    /// Preserve the scopes of a mixed ResourceBarrier batch. Supply one
+    /// captured pair per Full in array order. The GPU synchronization is
+    /// still shared by the entire batch.
+    pub fn barrier_list_scoped(&mut self, items: &[Barrier], aliases: Vec<AliasingBarrier>) {
+        self.apply_barriers(items, Some(aliases));
+    }
+
+    fn apply_barriers(&mut self, items: &[Barrier], aliases: Option<Vec<AliasingBarrier>>) {
+        let count = items.iter().filter(|b| matches!(b, Barrier::Full)).count();
+        let track = (count != 0 || aliases.as_ref().is_some_and(|a| !a.is_empty()))
+            && self.open
+            && (self.native_checks.is_some() || native::enabled());
+        if track {
+            let plan = self.native_checks.get_or_insert_with(Default::default);
+            match aliases {
+                Some(pairs) if pairs.len() == count => {
+                    plan.steps.extend(pairs.into_iter().map(Step::Alias));
+                }
+                Some(_) => plan.error = Some("missing or extra alias barrier endpoints".into()),
+                None => plan.steps.push(Step::Alias(AliasingBarrier::default())),
+            }
+        }
         self.barrier_list_with(items, barrier_r2r_elide(), barrier_uav0_keep());
+        if track {
+            self.order_placements();
+            self.end_encoder();
+        }
+    }
+
+    /// A renderer-inserted dependency does not authorize D3D alias reuse.
+    pub(super) fn internal_barrier(&mut self) {
+        self.barrier_list_with(&[Barrier::Full], barrier_r2r_elide(), barrier_uav0_keep());
+    }
+
+    /// The producer barrier covers the whole current pass (including tile
+    /// stores) and earlier passes. The caller ends this encoder before any
+    /// consumer. Keep a barrier-only list even when empty lists are elided.
+    pub(super) fn order_placements(&mut self) {
+        self.flush_draw_batch(true);
+        self.flush_pending_mfx_wait_fence_on_close();
+        let emit = |e: &ProtocolObject<dyn MTL4CommandEncoder>| {
+            e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                MTLStages::All,
+                MTLStages::All,
+                MTL4VisibilityOptions::Device,
+            );
+        };
+        match &self.enc {
+            Encoder::Render(e) => emit(ProtocolObject::from_ref(&**e)),
+            Encoder::Compute(e) => emit(ProtocolObject::from_ref(&**e)),
+            Encoder::None => {
+                let Some(e) = self.cb.computeCommandEncoder() else {
+                    self.native_checks.get_or_insert_with(Default::default).error =
+                        Some("cannot encode placed resource ordering".into());
+                    return;
+                };
+                emit(ProtocolObject::from_ref(&*e));
+                e.endEncoding();
+            }
+        }
+        self.bar.has_gpu_work = true;
     }
 
     fn sanitize_f16_barriers(&mut self, items: &[Barrier]) {
@@ -3147,6 +3216,9 @@ impl CommandList {
         };
         if let Err(e) = flushed {
             log::warn!(target: "d3d", "ResourceBarrier: deferred clear: {e}");
+            if let Some(plan) = self.native_checks.as_mut() {
+                plan.error.get_or_insert_with(|| format!("ResourceBarrier deferred clear: {e}"));
+            }
         }
         let had_flushed_clears = self.clears.pending_clears.len() != pre_clear_len;
         if had_flushed_clears && !split_begin_keys.is_empty() {

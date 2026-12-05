@@ -75,6 +75,8 @@ pub(super) fn for_reader(words: &mut Vec<u32>) -> Result<(), Error> {
     }
     let mut annotations = Vec::new();
     let mut assigned = BTreeMap::new();
+    let mut clones = BTreeMap::new();
+    let mut out = Writer::new(words);
     let mut remove = BTreeSet::new();
     for (id, (ty, input)) in variables {
         let members = structs[&ty];
@@ -94,14 +96,22 @@ pub(super) fn for_reader(words: &mut Vec<u32>) -> Result<(), Error> {
             remove.insert(id);
         }
         let key = (base, inherited.clone());
-        if let Some(prev) = assigned.insert(ty, key.clone()) {
-            if prev != key {
-                return Err(unsupported(
-                    "different location layouts on one interface block type",
-                ));
+        // Locations belong to the interface variable. When two variables
+        // share a logical type but not their locations, give only the second
+        // boundary its own member decorations. Whole loads/stores convert by
+        // member. Access chains still point at the unchanged member types.
+        let target = match assigned.get(&ty) {
+            Some(prev) if *prev == key => continue,
+            Some(_) => {
+                let clone = out.id()?;
+                clones.insert(id, (ty, clone));
+                clone
             }
-            continue;
-        }
+            None => {
+                assigned.insert(ty, key);
+                ty
+            }
+        };
         let mut next = base;
         for (i, &member) in members.iter().enumerate() {
             let i = i as u32;
@@ -112,7 +122,7 @@ pub(super) fn for_reader(words: &mut Vec<u32>) -> Result<(), Error> {
                 let count = widths
                     .get(&member)
                     .ok_or_else(|| unsupported("nested or wide interface block member"))?;
-                annotations.push((Op::MemberDecorate, vec![ty, i, D::Location as u32, loc]));
+                annotations.push((Op::MemberDecorate, vec![target, i, D::Location as u32, loc]));
                 next = Some(
                     loc.checked_add(*count)
                         .ok_or_else(|| invalid("block location overflow"))?,
@@ -121,15 +131,60 @@ pub(super) fn for_reader(words: &mut Vec<u32>) -> Result<(), Error> {
                 return Err(invalid("unbound location block member"));
             }
             for &q in &inherited {
-                annotations.push((Op::MemberDecorate, vec![ty, i, q]));
+                annotations.push((Op::MemberDecorate, vec![target, i, q]));
             }
         }
     }
     if annotations.is_empty() {
         return Ok(());
     }
-    let mut out = Writer::new(words);
     for (_, op, w) in instructions(words) {
+        match (op, w) {
+            (Some(Op::Decorate | Op::MemberDecorate | Op::MemberName), [_, ty, tail @ ..]) => {
+                for &(original, clone) in clones.values() {
+                    if original == *ty {
+                        let mut args = vec![clone];
+                        args.extend_from_slice(tail);
+                        out.push(op.unwrap(), &args)?;
+                    }
+                }
+            }
+            (Some(Op::Variable), [_, _, id, space, init @ ..]) if clones.contains_key(id) => {
+                if !init.is_empty() {
+                    return Err(unsupported("initializer on relocated interface block"));
+                }
+                let (old, new) = clones[id];
+                let mut args = vec![new];
+                args.extend_from_slice(structs[&old]);
+                out.push(Op::TypeStruct, &args)?;
+                let ptr = out.id()?;
+                out.push(Op::TypePointer, &[ptr, *space, new])?;
+                out.push(Op::Variable, &[ptr, *id, *space])?;
+                continue;
+            }
+            (Some(Op::Load), [_, ty, id, var, access @ ..]) if clones.contains_key(var) => {
+                let (old, new) = clones[var];
+                if *ty != old {
+                    return Err(invalid("interface block load type"));
+                }
+                let value = out.id()?;
+                let mut args = vec![new, value, *var];
+                args.extend_from_slice(access);
+                out.push(Op::Load, &args)?;
+                reconstruct(&mut out, structs[&old], old, *id, value)?;
+                continue;
+            }
+            (Some(Op::Store), [_, var, value, access @ ..]) if clones.contains_key(var) => {
+                let (old, new) = clones[var];
+                let converted = out.id()?;
+                reconstruct(&mut out, structs[&old], new, converted, *value)?;
+                let mut args = vec![*var, converted];
+                args.extend_from_slice(access);
+                out.push(Op::Store, &args)?;
+                continue;
+            }
+            _ => {}
+        }
         if op.is_some_and(Op::is_type) {
             for (op, args) in annotations.drain(..) {
                 out.push(op, &args)?;
@@ -143,4 +198,18 @@ pub(super) fn for_reader(words: &mut Vec<u32>) -> Result<(), Error> {
     }
     *words = out.finish();
     Ok(())
+}
+
+fn reconstruct(
+    out: &mut Writer,
+    members: &[u32],
+    ty: u32,
+    id: u32,
+    value: u32,
+) -> Result<(), Error> {
+    let mut args = vec![ty, id];
+    for (i, &member) in members.iter().enumerate() {
+        args.push(out.value(Op::CompositeExtract, member, &[value, i as u32])?);
+    }
+    out.push(Op::CompositeConstruct, &args)
 }

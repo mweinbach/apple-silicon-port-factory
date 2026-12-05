@@ -9,6 +9,7 @@ use crate::spirv_metal::{
 use spirv::{Decoration, ExecutionMode, Op, StorageClass};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod arguments;
 mod interface;
 mod layout;
 mod metal;
@@ -46,9 +47,9 @@ fn check_request<M>(request: &ProgramRequest<M>) -> Result<(), Failure> {
     ) {
         return Err(unsupported(format!("unverified MoltenVK ABI {d:?}")));
     }
-    if d.argument_buffers && !request.sets.is_empty() {
+    if d.argument_buffers && !request.sets.is_empty() && d.metadata_version != 1 {
         return Err(unsupported(
-            "direct descriptors require discrete Metal slots",
+            "direct argument buffers require MoltenVK metadata v1",
         ));
     }
     let stages: Vec<_> = request.stages.iter().map(|s| s.stage).collect();
@@ -207,11 +208,20 @@ pub fn compile_program(request: &ProgramRequest) -> Result<Vec<DirectStage>, Fai
         let plan = emitted.bindings();
         let used = slots.check_plan(plan)?;
         let source = metal::adapt(&shader, &emitted)?;
+        let source = if let Some(arguments) = &slots.arguments {
+            arguments.emit(source, &msl.metal_function_name, plan)?
+        } else {
+            source
+        };
+        let source = metal::vertex_fetch(source, &io.fetch_widths)?;
         let info = DirectInfo {
             metal_entry: msl.metal_function_name.clone(),
             workgroup: (stage.stage == COMPUTE)
                 .then_some(shader.module().entry_points[0].workgroup_size),
-            sizes_buffer: plan.sizes_buffer.map(u32::from),
+            sizes_buffer: plan
+                .sizes_buffer
+                .filter(|_| slots.arguments.is_none())
+                .map(u32::from),
             used_bindings: used.into_iter().collect(),
             used_attributes: if stage.stage == VERTEX {
                 io.inputs.keys().copied().collect()
@@ -227,7 +237,7 @@ pub fn compile_program(request: &ProgramRequest) -> Result<Vec<DirectStage>, Fai
             _ => {}
         }
         result.push(DirectStage {
-            words: metal::envelope(&source)?,
+            words: super::msl::source_envelope(&source)?,
             info,
         });
     }
@@ -237,9 +247,23 @@ pub fn compile_program(request: &ProgramRequest) -> Result<Vec<DirectStage>, Fai
     Ok(result)
 }
 
+impl DirectStage {
+    /// Require the expected private envelope and return its exact byte size.
+    /// A cache lookup must never turn into a driver source compilation.
+    pub fn submission_size(&self, compiled: bool) -> Result<usize, Failure> {
+        let expected = if compiled { MSL_COMPILED } else { MSL_SOURCE };
+        if self.words.first() != Some(&expected) {
+            return Err(invalid("wrong direct module envelope for Vulkan mode"));
+        }
+        self.code_size()
+    }
+}
+
 /// Validate saved metadata against the requested layout without compiling.
 /// Each row is the V1 driver's [set, binding, buffer, texture, sampler].
-/// Missing indices are UINT32_MAX, as is the reserved push descriptor set.
+/// Missing indices are UINT32_MAX. In the reserved UINT32_MAX set, binding
+/// zero represents push constants, UINT32_MAX marks tier-2 argument buffers
+/// and binding one verifies a dynamic offset as [set, binding, index].
 pub fn driver_bindings<M>(
     request: &ProgramRequest<M>,
     index: usize,
@@ -280,9 +304,22 @@ pub fn driver_bindings<M>(
         if request.driver.metadata_version != 1 {
             return Err(unsupported("runtime sizes require MoltenVK metadata v1"));
         }
+        if slots.arguments.is_some() {
+            return Err(invalid("argument buffers carry sizes in each set"));
+        }
         slots.check_sizes(size)?;
     }
-    slots.driver_rows(&info.used_bindings)
+    let mut rows = slots.driver_rows(&info.used_bindings)?;
+    if request.driver.metadata_version == 1
+        && request.driver.argument_buffers
+        && request.sets.is_empty()
+    {
+        // MVKPipeline takes its conversion mode from the device even with
+        // zero sets. MVKPipelineLayout reserves set slots only when a set
+        // uses argument buffers, so a push-only layout still uses slot 0.
+        rows.insert(0, [u32::MAX; 5]);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]

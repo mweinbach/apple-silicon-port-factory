@@ -159,3 +159,22 @@ fn small_4kb_alignment_works_for_genuinely_small_textures_and_rejects_forbidden_
     let (_, msaa_al) = allocation_info(&msaa_def).expect("MSAA default alignment");
     assert_eq!(msaa_al, MSAA_ALIGNMENT);
 }
+
+#[test]
+fn a_small_buffer_aliases_the_whole_default_alignment_region() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+    let heap = default_heap(2 * DEFAULT_ALIGNMENT);
+    let small = tex2d_desc(4, 4, 1, 1, 61, 1, 0, SMALL_ALIGNMENT);
+    let size = allocation_info(&small).unwrap().0;
+    assert!(size <= DEFAULT_ALIGNMENT / 2);
+    let at = |offset| Resource::new_placed_default(&heap, offset, &small, "small").unwrap();
+    let left = at(0);
+    let right = at(DEFAULT_ALIGNMENT - size);
+    let adjacent = at(DEFAULT_ALIGNMENT);
+    assert!(!left.may_alias_placed() && !right.may_alias_placed());
+    let b = Resource::new_placed_default(&heap, 0, &buf_desc(16, 0), "short buffer").unwrap();
+    assert!(b.may_alias_placed() && left.may_alias_placed() && right.may_alias_placed());
+    assert!(!adjacent.may_alias_placed());
+}

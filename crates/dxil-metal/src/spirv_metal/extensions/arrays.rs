@@ -48,10 +48,12 @@ enum Kind {
     Uniform,
     Storage(StorageAccess),
     Image,
+    StorageImage(StorageAccess),
     Sampler,
 }
 
 struct Arrays {
+    image_helpers: BTreeMap<String, ResourceBinding>,
     // A combined descriptor has two entries, selected by element kind.
     source: BTreeMap<ResourceBinding, Vec<(Kind, bool)>>,
     non_uniform: Vec<u32>,
@@ -78,8 +80,20 @@ impl Extension for Arrays {
         // arrays of blocks as contiguous data. Reclassify just the descriptor
         // variable. Its struct and all member offsets remain the shader's.
         let mut tails = BTreeMap::new();
+        let mut image_access = BTreeMap::new();
         for (_, var) in module.global_variables.iter_mut() {
             let Some(rb) = var.binding else { continue };
+            if let Some([(Kind::StorageImage(access), _)]) = self.source.get(&rb).map(Vec::as_slice)
+            {
+                let TypeInner::BindingArray { base, .. } = module.types[var.ty].inner else {
+                    return Err(invalid("missing storage image table"));
+                };
+                image_access
+                    .entry(base)
+                    .and_modify(|a| *a |= *access)
+                    .or_insert(*access);
+                continue;
+            }
             let Some([(kind @ (Kind::Uniform | Kind::Storage(_)), runtime)]) =
                 self.source.get(&rb).map(Vec::as_slice)
             else {
@@ -122,6 +136,52 @@ impl Extension for Arrays {
                 module.types.get_span(var.ty),
             );
         }
+        // The reader applies image permissions only to direct globals.
+        // Update each indirect element type and its helper arguments
+        // together. If several bindings share the type, require a Metal
+        // view supporting their union. Their actual operations stay intact.
+        for (ty, access) in image_access {
+            let mut new = module.types[ty].clone();
+            let TypeInner::Image {
+                class: naga::ImageClass::Storage { access: a, .. },
+                ..
+            } = &mut new.inner
+            else {
+                return Err(invalid("expected typed storage image"));
+            };
+            if !a.is_empty() || access.is_empty() {
+                return Err(unsupported("storage image access mismatch"));
+            }
+            *a = access;
+            if module.types.get(&new).is_some() {
+                new.name = Some(format!("indirect_image_{}", ty.index()));
+                if module.types.get(&new).is_some() {
+                    return Err(unsupported("ambiguous indirect storage image type"));
+                }
+            }
+            module.types.replace(ty, new);
+        }
+        import::images::restore(module, &self.image_helpers)?;
+        // The pinned writer derives storage access from a global. It cannot
+        // print a storage image passed by value across an arbitrary call.
+        for (_, f) in module.functions.iter() {
+            if f.arguments
+                .iter()
+                .map(|a| a.ty)
+                .chain(f.result.iter().map(|r| r.ty))
+                .any(|ty| {
+                    matches!(
+                        module.types[ty].inner,
+                        TypeInner::Image {
+                            class: naga::ImageClass::Storage { .. },
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(unsupported("storage image function parameter or return"));
+            }
+        }
         let compact = !tails.is_empty();
         for (ty, inner) in tails {
             let new = naga::Type {
@@ -163,8 +223,10 @@ impl Extension for Arrays {
                 .find(|(kind, _)| {
                     matches!(
                         (kind, r.ty),
-                        (Kind::Image, MetalBindingType::Texture { .. })
-                            | (Kind::Sampler, MetalBindingType::Sampler { .. })
+                        (
+                            Kind::Image | Kind::StorageImage(_),
+                            MetalBindingType::Texture { .. }
+                        ) | (Kind::Sampler, MetalBindingType::Sampler { .. })
                             | (Kind::Uniform | Kind::Storage(_), MetalBindingType::Buffer)
                     )
                 })
@@ -277,4 +339,4 @@ pub(in crate::spirv_metal) fn writer_module(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::spirv_metal) mod tests;

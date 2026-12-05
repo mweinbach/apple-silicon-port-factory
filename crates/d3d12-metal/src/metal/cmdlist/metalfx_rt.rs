@@ -210,16 +210,19 @@ impl CommandList {
         self.flush_icb_prepass_if_pending();
         let mut touch = Vec::with_capacity(6);
         for r in [params.output, params.color, params.depth, params.motion] {
+            self.placed_access(r);
             r.register_ptr();
             r.mark_gpu_used();
             touch.push(r as *const Resource as usize);
         }
         if let Some(exp) = params.exposure {
+            self.placed_access(exp);
             exp.register_ptr();
             exp.mark_gpu_used();
             touch.push(exp as *const Resource as usize);
         }
         if let Some(rm) = params.reactive_mask {
+            self.placed_access(rm);
             rm.register_ptr();
             rm.mark_gpu_used();
             touch.push(rm as *const Resource as usize);
@@ -1735,6 +1738,8 @@ impl CommandList {
         tight_stages: bool,
     ) -> Result<(), String> {
         self.flush_icb_prepass_if_pending();
+        self.placed_access(dst);
+        self.placed_access(src);
         dst.register_ptr();
         src.register_ptr();
         dst.mark_gpu_used();
@@ -1932,6 +1937,9 @@ impl CommandList {
         use crate::metal::clear::{self, FfxReactiveParams};
 
         self.flush_icb_prepass_if_pending();
+        self.placed_access(out_reactive);
+        self.placed_access(opaque);
+        self.placed_access(pre_upscale);
         out_reactive.register_ptr();
         opaque.register_ptr();
         pre_upscale.register_ptr();
@@ -2326,9 +2334,9 @@ impl CommandList {
             }
             // SBT contents (including addresses) can come from GPU writes.
             // Pin the ranges at submission and check live records in the kernel.
-            self.barrier();
+            self.internal_barrier();
             let (address, check) = native.status.begin(
-                &mut ring.lock().unwrap(), so.clone(), *desc, native.local_addresses, self.heaps[0],
+                &mut ring.lock().unwrap(), so.clone(), *desc, native.local_addresses, self.native_heaps,
             )?;
             self.native_checks.get_or_insert_with(Default::default).rays.push(check);
             address

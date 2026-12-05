@@ -1146,3 +1146,123 @@ fn inverse_and_smod_use_checked_ordinary_ir() {
         assert!(!t.translation().msl_source.contains("metal::floor("));
     }
 }
+
+#[test]
+fn triangle_records_are_bounded_and_outside_the_descriptor_namespace() {
+    let source = bytes(&paired_weights());
+    let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
+    assert!(t.bindings().resources.is_empty());
+    let layout = t.triangle_table().unwrap();
+    let mut record = Triangle {
+        metal_lane: [2, 0, 1],
+        clip_w: [1., 2., 4.],
+        attributes: Default::default(),
+    };
+    let data = layout.pack(&[record.clone()]).unwrap();
+    assert_eq!(
+        data,
+        [2, 0, 1, 1f32.to_bits(), 2f32.to_bits(), 4f32.to_bits()]
+    );
+    assert!(layout.set_size(&data, &mut []).is_err());
+    assert!(layout.set_size(&data[..5], &mut [0]).is_err());
+    record.clip_w[1] = 0.;
+    assert!(layout.pack(&[record.clone()]).is_err());
+    record.clip_w[1] = 1.;
+    record.metal_lane = [0, 1, 1];
+    assert!(layout.pack(&[record]).is_err());
+    let mut opts = selected("main");
+    opts.limits.buffers = 1;
+    assert!(translate_test(ShaderSource::Spirv(&source), &opts).is_err());
+}
+
+#[test]
+fn one_block_type_can_occupy_two_location_ranges() {
+    for vertex in [false, true] {
+        let words = relocated_block(vertex);
+        let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+        for location in 3..=12 {
+            assert!(t
+                .translation()
+                .reflection
+                .json
+                .contains(&format!(r#""location":{location},"#)));
+        }
+    }
+}
+
+#[test]
+fn texture_exchange_is_native_or_rejected() {
+    let input = bytes(&signed_exchange(false));
+    let source = ShaderSource::Spirv(&input);
+    let opts = selected("main");
+    let stage = prepare(source, &opts).unwrap();
+    assert!(stage.has_extensions());
+    let mut msl = MetalTarget::macos(26, 0).msl;
+    msl.naga_lang_version = (3, 0);
+    assert!(stage
+        .emit(&opts.bindings, msl)
+        .unwrap_err()
+        .to_string()
+        .contains("MSL 3.1"));
+    let t = translate_test(source, &opts).unwrap();
+    let code = &t.translation().msl_source;
+    assert!(code.contains(".atomic_exchange("));
+    assert!(!code.contains(".write(") && !code.contains(".read("));
+    assert!(t.requirements()["image_exchange.v1"].contains("R32Sint"));
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&signed_exchange(true))), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("device-scope relaxed")
+    );
+}
+
+#[test]
+fn forced_early_tests_are_explicit_and_reject_depth_writes() {
+    let opts = selected("main");
+    for early in [false, true] {
+        let words = depth_side_effects(early);
+        assert_eq!(
+            spv::instructions(&words).any(|(_, op, w)| op == Some(spirv::Op::ExecutionMode)
+                && w[2] == spirv::ExecutionMode::EarlyFragmentTests as u32),
+            early
+        );
+        let input = bytes(&words);
+        let source = ShaderSource::Spirv(&input);
+        let t = translate_test(source, &opts).unwrap();
+        assert_eq!(
+            t.translation()
+                .msl_source
+                .matches("[[early_fragment_tests]]")
+                .count(),
+            usize::from(early)
+        );
+        assert_eq!(
+            t.translation()
+                .reflection
+                .json
+                .contains(r#""early_depth_test":"Force""#),
+            early
+        );
+        let mut denied = opts.clone();
+        denied
+            .capabilities
+            .remove(ShaderCapabilities::EARLY_DEPTH_TEST);
+        assert_eq!(prepare(source, &denied).is_err(), early);
+    }
+    let depth =
+        "@fragment @early_depth_test(force) fn main()->@builtin(frag_depth) f32 {return 0.25;}";
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&wgsl_spirv(depth))), &opts)
+            .unwrap_err()
+            .to_string()
+            .contains("forbid depth")
+    );
+    let conservative = depth.replace("force", "less_equal");
+    let t = translate_test(ShaderSource::Wgsl(&conservative), &opts).unwrap();
+    assert!(t.translation().msl_source.contains("[[depth(any)]]"));
+    assert!(!t
+        .translation()
+        .msl_source
+        .contains("[[early_fragment_tests]]"));
+}

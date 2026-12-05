@@ -146,22 +146,31 @@ impl StandaloneOutputs {
         self.possibly_unwritten != [0; 8] || self.float_bits_to_uint != 0
     }
 
-    pub(crate) fn valid(&self) -> bool {
-        self.adapted()
-            && self.colors.iter().enumerate().all(|(slot, target)| {
-                let cast = self.float_bits_to_uint & (1 << slot) != 0;
-                let missing = self.possibly_unwritten[slot];
-                match target {
-                    None => !cast && missing == 0,
-                    Some(t) => {
-                        t.valid()
-                            && t.mask == (1 << t.width) - 1
-                            && missing & !t.mask == 0
-                            && (!cast || t.component == FragmentComponent::Uint)
-                    }
+    pub(crate) fn valid_fields(&self) -> bool {
+        self.colors.iter().enumerate().all(|(slot, target)| {
+            let cast = self.float_bits_to_uint & (1 << slot) != 0;
+            let missing = self.possibly_unwritten[slot];
+            match target {
+                None => !cast && missing == 0,
+                Some(t) => {
+                    t.valid()
+                        && t.mask == (1 << t.width) - 1
+                        && missing & !t.mask == 0
+                        && (!cast || t.component == FragmentComponent::Uint)
                 }
-            })
+            }
+        })
     }
+}
+
+/// Flat inputs required from the native ordered vertex ABI. The renderer
+/// routes the physical layer and viewport separately from these raw values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderedFragmentInputs {
+    pub layer: bool,
+    pub viewport: bool,
+    /// Splitting a draw must retain the original D3D primitive ID.
+    pub primitive_base: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

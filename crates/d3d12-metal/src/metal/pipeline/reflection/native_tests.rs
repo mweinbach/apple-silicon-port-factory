@@ -236,6 +236,7 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             count,
             index_value: Some(0),
             root_index: None,
+            mip_guard: None,
             nonuniform: true,
             flags: 0,
             read: true,

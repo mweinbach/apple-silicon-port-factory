@@ -12,13 +12,13 @@
 //! Per-command root argument patches, index buffer views and vertex buffer
 //! views are applied on the GPU. `AW2_EI_ICB=0` disables the path.
 
+use super::indirect::utility::{Expander, Kernel};
 use super::indirect::{KernelPatch, MAX_PATCHES};
 use super::pipeline::MAX_VERTEX_SLOTS;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 pub type MtlIcb = ProtocolObject<dyn MTLIndirectCommandBuffer>;
 
@@ -96,13 +96,13 @@ impl IcbParams {
     }
 }
 
-const SRC: &str = r#"
+pub(super) const SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
 #define VB 24
 #define MAX_VBO 8
-struct Patch { uint src; uint dst; uint dwords; uint kind; };
+struct IcbPatch { uint src; uint dst; uint dwords; uint kind; };
 struct IcbParams {
     command_buffer icb;
     ulong args, count, args_out, tlab_out, tlab_in, pred, range_out;
@@ -113,7 +113,7 @@ struct IcbParams {
     uint ib_offset, ib_format, indexed, prim, vb_mask, nvbo, draw_params;
     uint vbo_slot[MAX_VBO];
     uint vbo_off[MAX_VBO];
-    Patch patches[16];
+    IcbPatch patches[16];
 };
 
 template <typename T> static inline device T* ptr(ulong va) { return reinterpret_cast<device T*>(va); }
@@ -149,7 +149,7 @@ static void encode(constant IcbParams& p, uint i) {
         device const uchar* tin = ptr<uchar>(p.tlab_in);
         for (uint b = 0; b < p.tlab_size; b += 4) *(device uint*)(t + b) = *(device const uint*)(tin + b);
         for (uint k = 0; k < p.npatch; ++k) {
-            Patch q = p.patches[k];
+            IcbPatch q = p.patches[k];
             for (uint w = 0; w < q.dwords; ++w) *(device uint*)(t + q.dst + 4 * w) = q.kind == 1 ? i : rd(cmd, q.src + 4 * w);
         }
         tl = p.tlab_out + (ulong)i * p.tlab_stride;
@@ -260,7 +260,7 @@ static void encode_v2(constant IcbParams& p, uint i) {
         for (uint b = 0; b < b16; b += 16) *(device uint4*)(t + b) = *(device const uint4*)(tin + b);
         for (uint b = b16; b < p.tlab_size; b += 4) *(device uint*)(t + b) = *(device const uint*)(tin + b);
         for (uint k = 0; k < p.npatch; ++k) {
-            Patch q = p.patches[k];
+            IcbPatch q = p.patches[k];
             for (uint w = 0; w < q.dwords; ++w) *(device uint*)(t + q.dst + 4 * w) = q.kind == 1 ? i : rd(cmd, q.src + 4 * w);
         }
         tl = p.tlab_out + (ulong)i * p.tlab_stride;
@@ -373,7 +373,7 @@ static void encode_v3_inner(constant IcbParams& p, uint i, bool write_range) {
         for (uint b = 0; b < b16; b += 16) *(device uint4*)(t + b) = *(device const uint4*)(tin + b);
         for (uint b = b16; b < p.tlab_size; b += 4) *(device uint*)(t + b) = *(device const uint*)(tin + b);
         for (uint k = 0; k < p.npatch; ++k) {
-            Patch q = p.patches[k];
+            IcbPatch q = p.patches[k];
             for (uint w = 0; w < q.dwords; ++w) *(device uint*)(t + q.dst + 4 * w) = q.kind == 1 ? i : rd(cmd, q.src + 4 * w);
         }
         tl = p.tlab_out + (ulong)i * p.tlab_stride;
@@ -471,6 +471,8 @@ kernel void aw2_ei_icb_prep_batch(constant PrepBatch& b [[buffer(0)]], uint i [[
 kernel void aw2_ei_icb_v3(constant IcbParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) { encode_v3_inner(p, i, true); }
 kernel void aw2_ei_icb_v3_clamped(constant IcbParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) { encode_v3_inner(p, i, false); }
 vertex void aw2_ei_icb_vs_v3(constant IcbParams& p [[buffer(0)]], uint i [[vertex_id]]) { encode_v3_inner(p, i, true); }
+#undef VB
+#undef MAX_VBO
 "#;
 
 /// Maximum items in a single `aw2_ei_icb_prep_batch` dispatch.
@@ -511,67 +513,30 @@ impl Default for PrepBatch {
 pub type MtlComputePso = ProtocolObject<dyn MTLComputePipelineState>;
 pub type MtlRenderPso = ProtocolObject<dyn MTLRenderPipelineState>;
 
-struct Lib(Result<Retained<super::pipeline::MtlLibrary>, String>);
-unsafe impl Send for Lib {}
-unsafe impl Sync for Lib {}
-
-fn library() -> Result<&'static super::pipeline::MtlLibrary, String> {
-    static L: OnceLock<Lib> = OnceLock::new();
-    L.get_or_init(|| Lib(super::pipeline::library_from_source("indirect icb kernel", SRC))).0.as_deref().map_err(|e| e.clone())
-}
-
-struct Kernel(Result<Retained<MtlComputePso>, String>);
-unsafe impl Send for Kernel {}
-unsafe impl Sync for Kernel {}
-
-/// The ICB expansion kernel (compiled once).
+/// The original ICB expansion kernel.
 pub fn kernel() -> Result<&'static MtlComputePso, String> {
     kernel_with(false)
 }
 
-/// The ICB expansion kernel (`v2 = true` selects zero-spill `aw2_ei_icb_v2`).
+/// Select the zero-spill v2 kernel when requested.
 pub fn kernel_with(v2: bool) -> Result<&'static MtlComputePso, String> {
-    let tg = super::pipeline::fast_bind_pso().then_some([64, 1, 1]);
-    if v2 {
-        static K2: OnceLock<Kernel> = OnceLock::new();
-        let k = K2.get_or_init(|| Kernel(library().and_then(|lib| super::pipeline::compute_pipeline_from_function_tg(lib, "aw2_ei_icb_v2", tg))));
-        k.0.as_deref().map_err(|e| e.clone())
-    } else {
-        static K1: OnceLock<Kernel> = OnceLock::new();
-        let k = K1.get_or_init(|| Kernel(library().and_then(|lib| super::pipeline::compute_pipeline_from_function_tg(lib, "aw2_ei_icb", tg))));
-        k.0.as_deref().map_err(|e| e.clone())
-    }
+    if v2 { Kernel::IcbV2.get() } else { Kernel::Icb.get() }
 }
 
-/// Fragment-aware zero-spill v3 ICB compute expansion kernel (`AW2_ICB_FAST_V3=1`).
+/// Fragment-aware zero-spill v3 ICB compute expansion.
 pub fn kernel_v3() -> Result<&'static MtlComputePso, String> {
-    let tg = super::pipeline::fast_bind_pso().then_some([64, 1, 1]);
-    static K3: OnceLock<Kernel> = OnceLock::new();
-    let k = K3.get_or_init(|| Kernel(library().and_then(|lib| super::pipeline::compute_pipeline_from_function_tg(lib, "aw2_ei_icb_v3", tg))));
-    k.0.as_deref().map_err(|e| e.clone())
+    Kernel::IcbV3.get()
 }
 
-/// Indirect-threadgroup-clamped v3 ICB compute expansion kernel (`AW2_ICB_PREPASS_COMPUTE=1`),
-/// where `aw2_ei_icb_prep_batch` already wrote `range_out` and `MTLDispatchThreadgroupsIndirectArguments`.
+/// Clamped expansion consumes the range and indirect dispatch written by the prepass.
 pub fn kernel_v3_clamped() -> Result<&'static MtlComputePso, String> {
-    let tg = super::pipeline::fast_bind_pso().then_some([64, 1, 1]);
-    static K3C: OnceLock<Kernel> = OnceLock::new();
-    let k = K3C.get_or_init(|| Kernel(library().and_then(|lib| super::pipeline::compute_pipeline_from_function_tg(lib, "aw2_ei_icb_v3_clamped", Some([64, 1, 1])))));
-    let _ = tg;
-    k.0.as_deref().map_err(|e| e.clone())
+    Kernel::IcbClamped.get()
 }
 
-/// Batched indirect count -> `(range_out, indirect_tg_args)` preparation kernel (`AW2_ICB_PREPASS_COMPUTE=1`).
+/// Prepare batched indirect counts for the clamped expansion.
 pub fn prep_batch_kernel() -> Result<&'static MtlComputePso, String> {
-    let tg = super::pipeline::fast_bind_pso().then_some([64, 1, 1]);
-    static KP: OnceLock<Kernel> = OnceLock::new();
-    let k = KP.get_or_init(|| Kernel(library().and_then(|lib| super::pipeline::compute_pipeline_from_function_tg(lib, "aw2_ei_icb_prep_batch", tg))));
-    k.0.as_deref().map_err(|e| e.clone())
+    Kernel::PrepBatch.get()
 }
-
-struct Expanders(Mutex<HashMap<(Vec<u32>, u32, u8), Retained<MtlRenderPso>>>);
-unsafe impl Send for Expanders {}
-unsafe impl Sync for Expanders {}
 
 /// The vertex-stage expander for a render pass with `rtv_formats` (DXGI)
 /// and `sample_count`: `drawPrimitives(point, 0, max_count)` with the
@@ -583,43 +548,12 @@ pub fn expander(rtv_formats: &[u32], sample_count: u32) -> Result<Retained<MtlRe
 /// Vertex-stage ICB expander (`v2 = true` selects zero-spill `aw2_ei_icb_vs_v2`
 /// under a distinct `PipelineCache` archive key).
 pub fn expander_with(rtv_formats: &[u32], sample_count: u32, v2: bool) -> Result<Retained<MtlRenderPso>, String> {
-    expander_ver(rtv_formats, sample_count, u8::from(v2))
+    Expander::draw(v2, false).get(rtv_formats, sample_count)
 }
 
 /// Fragment-aware zero-spill v3 vertex-stage ICB expander (`AW2_ICB_FAST_V3=1`).
 pub fn expander_v3(rtv_formats: &[u32], sample_count: u32) -> Result<Retained<MtlRenderPso>, String> {
-    expander_ver(rtv_formats, sample_count, 2)
-}
-
-fn expander_ver(rtv_formats: &[u32], sample_count: u32, ver: u8) -> Result<Retained<MtlRenderPso>, String> {
-    static E: OnceLock<Expanders> = OnceLock::new();
-    let e = E.get_or_init(|| Expanders(Mutex::new(HashMap::new())));
-    let key = (rtv_formats.to_vec(), sample_count.max(1), ver);
-    if let Some(p) = e.0.lock().unwrap().get(&key) {
-        return Ok(p.clone());
-    }
-    let lib = library()?;
-    let (fn_name, label, salt) = match ver {
-        2 => ("aw2_ei_icb_vs_v3", "aw2 ExecuteIndirect expander v3", "d3d12-metal ei expander v3"),
-        1 => ("aw2_ei_icb_vs_v2", "aw2 ExecuteIndirect expander v2", "d3d12-metal ei expander v2"),
-        _ => ("aw2_ei_icb_vs", "aw2 ExecuteIndirect expander", "d3d12-metal ei expander v1"),
-    };
-    let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&super::pipeline::function_descriptor(lib, fn_name)));
-    desc.setRasterizationEnabled(false);
-    desc.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
-    let ca = desc.colorAttachments();
-    for (i, f) in rtv_formats.iter().enumerate().take(8) {
-        let a = unsafe { ca.objectAtIndexedSubscript(i) };
-        a.setPixelFormat(crate::format::info(*f).mtl);
-    }
-    unsafe { desc.setRasterSampleCount(key.1 as usize) };
-    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Point);
-    let mut h = dxil_metal::hash::KeyHasher::new(salt);
-    h.bytes(format!("{:?}|{}", key.0, key.1).as_bytes());
-    let pso = super::pipeline::pso_cache()?.render_pipeline(Some(h.finish()), &desc).map_err(|e| format!("ExecuteIndirect expander: {e}"))?;
-    e.0.lock().unwrap().insert(key, pso.clone());
-    Ok(pso)
+    Expander::DrawV3.get(rtv_formats, sample_count)
 }
 
 /// `PORT_ICB_FAST_V3` (alias `AW2_ICB_FAST_V3`, default **on**; `=0` disables):
@@ -644,8 +578,8 @@ pub fn compact_icb_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("PORT_COMPACT_ICB").is_none_or(|v| v != "0"))
 }
 
-/// `AW2_EI_INPASS` (default on): encode in the render pass (vertex stage)
-/// instead of a compute dispatch that splits the pass.
+/// `PORT_EI_INPASS` (alias `AW2_EI_INPASS`, default on) prefers vertex
+/// expansion. Bundled draws check that preference against actual archive hits.
 pub fn in_pass() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

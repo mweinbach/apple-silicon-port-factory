@@ -143,7 +143,7 @@ impl Default for ShaderOptions {
             constants: BTreeMap::new(),
             bindings: BindingOptions::default(),
             input_attachments: attachments::Options::default(),
-            capabilities: msl::supported_capabilities(),
+            capabilities: supported_capabilities(),
             limits: MetalLimits::default(),
             bounds: BoundsCheckPolicy::ReadZeroSkipWrite,
             optimize: true,
@@ -153,10 +153,16 @@ impl Default for ShaderOptions {
     }
 }
 
+fn supported_capabilities() -> ShaderCapabilities {
+    // The pinned writer omits this feature. depth::fragment_tests handles it
+    // on the complete Metal entry, including any extension changes.
+    msl::supported_capabilities() | ShaderCapabilities::EARLY_DEPTH_TEST
+}
+
 impl ShaderOptions {
     /// Effective allow-list after intersecting the request with the MSL backend.
     pub fn effective_capabilities(&self) -> ShaderCapabilities {
-        self.capabilities & msl::supported_capabilities()
+        self.capabilities & supported_capabilities()
     }
 }
 
@@ -326,6 +332,7 @@ fn check_image_levels(
 pub struct ShaderTranslation {
     pub(super) output: MslTranslation,
     bindings: BindingPlan,
+    triangle_table: Option<super::TriangleTable>,
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
     msl: MslCompileOptions,
@@ -337,6 +344,12 @@ impl ShaderTranslation {
     pub fn translation(&self) -> &MslTranslation {
         &self.output
     }
+    /// Additional triangle data for this exact emitted stage, outside the
+    /// descriptor namespace. Also serialized as requirement triangle_table.v1.
+    pub fn triangle_table(&self) -> Option<&super::TriangleTable> {
+        self.triangle_table.as_ref()
+    }
+
     pub fn bindings(&self) -> &BindingPlan {
         &self.bindings
     }
@@ -450,6 +463,7 @@ pub struct PreparedShader<'a> {
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
     frozen: Vec<spv::Frozen>,
+    barycentric: Option<u32>,
     notes: Vec<String>,
     split: super::bindings::SplitBindings,
     extensions: Vec<Box<dyn Extension>>,
@@ -473,6 +487,7 @@ fn prepare_inner<'a>(
     let spv::Imported {
         mut module,
         caps: spirv_capabilities,
+        barycentric,
         frozen,
         notes,
         split,
@@ -537,8 +552,14 @@ fn prepare_inner<'a>(
     }
     let ep = &module.entry_points[0];
     check_image_levels(source, &module, &info)?;
+    let barycentric = if ep.stage == naga::ShaderStage::Fragment {
+        barycentric.get(&ep.name).copied()
+    } else {
+        None
+    };
     options.limits.check(stage, ep.workgroup_size)?;
     Ok(PreparedShader {
+        barycentric,
         source,
         options: options.clone(),
         module,
@@ -562,14 +583,58 @@ impl PreparedShader<'_> {
     /// Extension IR may need additional bindings or interface lowering during
     /// emission. Inspect [ShaderTranslation::requirements] before using it.
     pub fn has_extensions(&self) -> bool {
-        !self.extensions.is_empty()
+        self.needs_triangles() || !self.extensions.is_empty()
+    }
+
+    fn needs_triangles(&self) -> bool {
+        matches!(self.source, ShaderSource::Spirv(_)) && super::triangles::needed(&self.module)
+    }
+
+    /// When both barycentric forms are present, this validated IR input
+    /// is the affine weight consumed by the triangle adapter during emission.
+    /// Exclude it when matching producer locations.
+    pub fn barycentric_location(&self) -> Option<u32> {
+        self.barycentric
     }
 
     /// Entry zero is the sole selected entry. Reflection's `ir_interface`
     /// describes this validated stage before emission. For extended stages
-    /// also inspect [ShaderTranslation::requirements] for Metal ABI changes.
+    /// this may include private intrinsic signatures describing effects
+    /// (e.g. texture reads and writes for a single atomic exchange). Use
+    /// [Self::emit] to implement those operations and inspect
+    /// [ShaderTranslation::requirements] for the final Metal contract.
     pub fn module(&self) -> &naga::Module {
         &self.module
+    }
+
+    /// An offline stage has no input assembly state yet. Keep an existing
+    /// point size export so a future point-list link can consume it. The
+    /// writer option only affects emission and the reported configuration.
+    pub(crate) fn preserve_point_size(mut self) -> Self {
+        fn writes(
+            m: &naga::Module,
+            ty: naga::Handle<naga::Type>,
+            binding: Option<&naga::Binding>,
+        ) -> bool {
+            match binding {
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::PointSize)) => true,
+                None => match &m.types[ty].inner {
+                    naga::TypeInner::Struct { members, .. } => members
+                        .iter()
+                        .any(|field| writes(m, field.ty, field.binding.as_ref())),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        let entry = &self.module.entry_points[0];
+        self.options.point_size |= entry.stage == naga::ShaderStage::Vertex
+            && entry
+                .function
+                .result
+                .as_ref()
+                .is_some_and(|r| writes(&self.module, r.ty, r.binding.as_ref()));
+        self
     }
 
     /// Use `get_entry_point(0)` for transitive resource usage.
@@ -626,8 +691,18 @@ impl PreparedShader<'_> {
         let source = self.source;
         let options = &self.options;
         let report = self.report;
-        let module = &self.module;
-        let info = &self.info;
+        let adapted = if self.needs_triangles() {
+            Some(super::triangles::adapt(&self.module, self.barycentric)?)
+        } else {
+            None
+        };
+        let adapted_info;
+        let (module, info) = if let Some(a) = &adapted {
+            adapted_info = source.validate(&a.module, options.effective_capabilities(), true)?;
+            (&a.module, &adapted_info)
+        } else {
+            (&self.module, &self.info)
+        };
         let ep = &module.entry_points[0];
         let stage = map_naga_stage(ep.stage);
         let uses = info.get_entry_point(0);
@@ -640,6 +715,10 @@ impl PreparedShader<'_> {
         let mut bindings =
             BindingPlan::for_entry(module, uses, &internal_layout, options.limits, arrays)?;
         let resources = bindings.naga_resources();
+        let triangle_table = adapted
+            .as_ref()
+            .map(|a| a.resolve(&mut bindings))
+            .transpose()?;
         for r in &mut bindings.resources {
             let internal = naga::ResourceBinding {
                 group: r.source.space,
@@ -710,6 +789,12 @@ impl PreparedShader<'_> {
         };
 
         let mut requirements = BTreeMap::new();
+        if let Some(table) = &triangle_table {
+            requirements.insert(
+                "triangle_table.v1".into(),
+                table.requirement(self.barycentric),
+            );
+        }
         for extension in &self.extensions {
             let mut extra = BTreeMap::new();
             extension.emit(&mut ExtensionOutput {
@@ -739,14 +824,15 @@ impl PreparedShader<'_> {
                 }
             }
         }
+        depth::fragment_tests(ep, &metal_function_name, &mut msl_source)?;
         let json = metadata::reflection(metadata::Entry {
             frozen: &self.frozen,
             notes: &self.notes,
             requirements: &requirements,
             zero_initialize_workgroup_memory,
             source,
-            module,
-            ep,
+            module: &self.module,
+            ep: &self.module.entry_points[0],
             metal: &metal_function_name,
             options,
             plan: &bindings,
@@ -786,6 +872,7 @@ impl PreparedShader<'_> {
             reflection,
         };
         Ok(ShaderTranslation {
+            triangle_table,
             output,
             bindings,
             report,

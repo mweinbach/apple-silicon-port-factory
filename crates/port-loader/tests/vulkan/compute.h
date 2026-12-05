@@ -51,7 +51,11 @@ static void dispatch_compute(VkDevice device, VkQueue queue, VkCommandBuffer cmd
     p_vkCmdBindPipeline(cmd, 1, pipeline);
     p_vkCmdBindDescriptorSets(cmd, 1, layout, 0, 1, &set, 0, NULL);
     if (salt) p_vkCmdPushConstants(cmd, layout, 32, 0, 4, salt);
+#ifdef STORE_VOLUME
+    p_vkCmdDispatch(cmd, x, 1, y);
+#else
     p_vkCmdDispatch(cmd, x, y, 1);
+#endif
     MemoryBarrierInfo barrier = {46, NULL, 0x40, 0x2000}; // shader write -> host read
     p_vkCmdPipelineBarrier(cmd, 0x800, 0x4000, 0, 1, &barrier, 0, NULL, 0, NULL);
     CHECK_VK(p_vkEndCommandBuffer(cmd));
@@ -93,6 +97,9 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
     // The original guest allocation can disappear before pipeline creation.
     uint32_t* code = malloc(sizeof(COMPUTE_SPV));
     memcpy(code, COMPUTE_SPV, sizeof(COMPUTE_SPV));
+#ifdef STORE_CHANGED_SOURCE
+    code[2] ^= 1; // Same program, different SPIR-V generator word.
+#endif
     VkShaderModuleCreateInfo sm = {16, NULL, 0, sizeof(COMPUTE_SPV), code};
     VkShaderModule module;
     CHECK_VK(vkCreateShaderModule(device, &sm, allocator, &module));
@@ -106,6 +113,9 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
         // Reverse declaration order. An extra unused low binding in the
         // second layout shifts both Metal slots. Destroy the set layout early.
         Binding bindings[] = {{7, 7, 1, 32}, {3, 7, 1, 32}, {1, 7, 1, 32}};
+#ifdef STORE_CHANGED_LAYOUT
+        bindings[0].stages |= 1; // Also visible to vertex. Compute slots stay the same.
+#endif
         SetInfo set_info = {32, NULL, 0, 2 + variant, bindings};
         uint64_t sl, pool, set;
         CHECK_VK(vkCreateDescriptorSetLayout(device, &set_info, NULL, &sl));
@@ -123,6 +133,9 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
         // One module, default and overridden SpecId 11 in the same driver
         // batch. The override has an intentionally odd byte offset.
         uint32_t bias = 0x80000123u + variant;
+#ifdef STORE_CHANGED_SECOND
+        bias ^= 0x80; // Only the second member of the batch should miss.
+#endif
         uint8_t bytes[5] = {0};
         memcpy(bytes + 1, &bias, 4);
         SpecEntry map = {11, 1, 4};
@@ -131,6 +144,9 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
             {29, NULL, 2, {18, NULL, 0, 32, module, "main", NULL}, layout, 0, -1},
             {29, NULL, 4, {18, NULL, 0, 32, module, "main", &spec}, layout, 0, 0}
         };
+#ifdef STORE_PARTIAL_CAPTURE
+        ci[1].flags |= 1; // Valid Vulkan, unsupported by required processing.
+#endif
         VkPipeline pipelines[] = {~0ull, ~0ull};
         VkResult result = variant
             ? p_vkCreateComputePipelines(device, cache, 2, ci, allocator, pipelines)
@@ -172,9 +188,16 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
             for (uint32_t i = 0; i < 32; ++i) {
                 uint32_t x = expected[64 * j + i];
                 expected[128 + i] = (x / 8u) ^ (x % 16u) ^ (i * 4u) ^ (salt + (j ? bias : 7u));
+#ifdef STORE_VOLUME
+                expected[128 + i] ^= 2 - j; // OpArrayLength in 256-byte elements.
+#endif
             }
             // Leave the unused low binding uninitialized. Its slot still counts.
             BufferInfo buffers[] = {{buffer, 512, 256}, {buffer, 256 * j, 256}};
+#ifdef STORE_VOLUME
+            // The descriptor stops at the output region, before the end of the allocation.
+            buffers[1].range = (2 - j) * 256;
+#endif
             Write writes[2];
             for (int i = 0; i < 2; ++i) {
                 writes[i] = (Write){35, NULL, set, bindings[i].binding, 0, 1, 7, NULL, &buffers[i], NULL};
@@ -262,6 +285,27 @@ static void compute_readback(VkInstance instance, VkDevice device, VkQueue queue
     vkDestroyDescriptorSetLayout(device, sl, NULL);
 #endif
     vkDestroyShaderModule(device, module, allocator);
+#ifdef STORE_EXPORT_CACHE
+    // Private negative-control input. Serialize the actual populated driver
+    // cache so a second Windows process can try importing these same bytes.
+    typedef VkResult (*GetData)(VkDevice, VkPipelineCache, size_t*, void*);
+    GetData get_data = (GetData)vkGetDeviceProcAddr(device, "vkGetPipelineCacheData");
+    CHECK_COND(get_data, "pipeline cache query");
+    size_t size = 0;
+    CHECK_VK(get_data(device, cache, &size, NULL));
+    CHECK_COND(size && size < 16 * 1024 * 1024, "fixture cache size");
+    uint8_t* blob = malloc(size);
+    CHECK_VK(get_data(device, cache, &size, blob));
+    char* hex = malloc(2 * size + 1);
+    for (size_t i = 0; i < size; ++i) {
+        hex[2 * i] = "0123456789abcdef"[blob[i] >> 4];
+        hex[2 * i + 1] = "0123456789abcdef"[blob[i] & 15];
+    }
+    hex[2 * size] = 0;
+    printf("STORE_CACHE_DATA %s\n", hex);
+    free(hex);
+    free(blob);
+#endif
     p_vkDestroyPipelineCache(device, cache, NULL);
     p_vkUnmapMemory(device, memory);
     p_vkDestroyBuffer(device, buffer, NULL);

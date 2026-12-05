@@ -140,7 +140,7 @@ pub(in crate::spirv_metal) fn requirements(t: &ShaderTranslation) -> Requirement
         json["requirements"][REQUIREMENT],
         t.requirements()[REQUIREMENT]
     );
-    serde_json::from_str(&t.requirements()[REQUIREMENT]).unwrap()
+    Requirements::from_reflection(&t.translation().reflection).unwrap()
 }
 
 #[test]
@@ -202,11 +202,14 @@ fn unnumbered_depth_and_pass_rejection() {
         source: Source::StoredDepth,
         numeric: Numeric::Float,
         samples: 1,
+        arrayed: false,
         layers: 1,
         overlaps_writes: false,
     };
     let mut pass = Pass {
         layers: 1,
+        raster_samples: 1,
+        ordered_color_access: false,
         ordinary_pixel_coordinates: true,
         views: BTreeMap::new(),
     };
@@ -224,6 +227,10 @@ fn unnumbered_depth_and_pass_rejection() {
         },
         PassView {
             overlaps_writes: true,
+            ..view
+        },
+        PassView {
+            arrayed: true,
             ..view
         },
         PassView { samples: 4, ..view },
@@ -313,12 +320,30 @@ pub(in crate::spirv_metal) fn validator(bytes: &[u8]) {
     assert!(child.wait().unwrap().success());
 }
 
+// Check the private intermediate as well as the original. This validates
+// structural edits only. The flat proxies need the final Metal attributes.
+pub(in crate::spirv_metal) fn validate_import_copy(original: &[u8], options: &ShaderOptions) {
+    let mut words = spv::words(original).unwrap();
+    lower(&mut words, &options.input_attachments, &mut Vec::new()).unwrap();
+    validator(&bytes(&words));
+}
+
 #[test]
 #[ignore = "requires spirv-val"]
 fn validate_authored_inputs() {
     for kind in [Numeric::Float, Numeric::Uint, Numeric::Sint] {
         for ms in [false, true] {
-            validator(&bytes(&fixture(kind, ms, true)));
+            let original = bytes(&fixture(kind, ms, true));
+            validator(&original);
+            for layered in [false, true] {
+                validate_import_copy(&original, &options(Source::StoredColor, layered));
+                if kind == Numeric::Float {
+                    validate_import_copy(&original, &options(Source::StoredDepth, layered));
+                }
+                if !ms {
+                    validate_import_copy(&original, &options(Source::FramebufferColor(3), layered));
+                }
+            }
         }
     }
     validator(&bytes(&fixture(Numeric::Float, false, false)));
@@ -356,4 +381,120 @@ fn constant_coordinates_and_layout_reemission() {
     assert_eq!(requirements(&a).inputs[0].texture_slot, Some(6));
     assert_eq!(requirements(&b).inputs[0].texture_slot, Some(2));
     assert_ne!(a.request_key(), b.request_key());
+}
+
+#[test]
+fn reject_inconsistent_cached_bindings_and_feedback_state() {
+    let w = fixture(Numeric::Float, false, true);
+    let t = translate_words(&w, &options(Source::StoredColor, false)).unwrap();
+    let mut r = t.translation().reflection.clone();
+    let original: serde_json::Value = serde_json::from_str(&r.json).unwrap();
+    for (field, wrong) in [
+        ("index", serde_json::json!(7)),
+        ("set", serde_json::json!(0)),
+        ("arrayed", serde_json::json!(true)),
+        ("multisampled", serde_json::json!(true)),
+        ("image", serde_json::json!("depth")),
+        ("sample_type", serde_json::json!("Sint")),
+        ("combined", serde_json::json!(true)),
+        ("write", serde_json::json!(true)),
+    ] {
+        let mut changed = original.clone();
+        changed["bindings"][0][field] = wrong;
+        r.json = changed.to_string();
+        assert!(Requirements::from_reflection(&r).is_err(), "{field}");
+    }
+    let mut changed = original.clone();
+    changed["requirements"][REQUIREMENT] = serde_json::Value::Null;
+    r.json = changed.to_string();
+    assert!(Requirements::from_reflection(&r).is_err());
+
+    let t = translate_words(&w, &options(Source::FramebufferColor(0), false)).unwrap();
+    let req = requirements(&t);
+    let mut pass = Pass {
+        layers: 1,
+        raster_samples: 1,
+        ordinary_pixel_coordinates: true,
+        ordered_color_access: false,
+        views: BTreeMap::from([(
+            KEY,
+            PassView {
+                input_attachment_index: Some(5),
+                source: Source::FramebufferColor(0),
+                numeric: Numeric::Float,
+                samples: 1,
+                arrayed: false,
+                layers: 1,
+                overlaps_writes: true,
+            },
+        )]),
+    };
+    assert!(req.check_pass(&pass).is_err());
+    pass.ordered_color_access = true;
+    req.check_pass(&pass).unwrap();
+    pass.raster_samples = 4;
+    assert!(req.check_pass(&pass).is_err());
+}
+
+fn insert_before(w: &[u32], before: Op, op: Op, args: &[u32]) -> Vec<u32> {
+    let (at, _, _) = spv::instructions(w)
+        .find(|(_, o, _)| *o == Some(before))
+        .unwrap();
+    let mut result = w[..at].to_vec();
+    result.push(((args.len() as u32 + 1) << 16) | op as u32);
+    result.extend_from_slice(args);
+    result.extend_from_slice(&w[at..]);
+    result
+}
+
+#[test]
+fn opaque_handle_annotations_and_incompatible_interfaces() {
+    let w = fixture(Numeric::Float, false, true);
+    let opts = options(Source::StoredColor, true);
+    // Give both the removed image handle and the reused int2 a debug name.
+    let name = u32::from_le_bytes(*b"test");
+    let named = insert_before(&w, Op::Decorate, Op::Name, &[23, name, 0]);
+    let named = insert_before(&named, Op::Decorate, Op::Name, &[7, name, 0]);
+    let relaxed = insert_before(
+        &named,
+        Op::Decorate,
+        Op::Decorate,
+        &[23, D::RelaxedPrecision as u32],
+    );
+    let t = translate_words(&relaxed, &opts).unwrap();
+    assert_eq!(requirements(&t).inputs[0].texture_slot, Some(6));
+    for bad in [
+        insert_before(&w, Op::Decorate, Op::Decorate, &[23, D::Coherent as u32]),
+        insert_before(&w, Op::Decorate, Op::Decorate, &[11, D::Binding as u32, 5]),
+        insert_before(&w, Op::Function, Op::TypeRuntimeArray, &[31, 9]),
+        insert_before(&w, Op::ImageRead, Op::CopyObject, &[9, 31, 23]),
+        insert_before(
+            &w,
+            Op::MemoryModel,
+            Op::Capability,
+            &[Capability::MultiView as u32],
+        ),
+        insert_before(
+            &w,
+            Op::MemoryModel,
+            Op::Capability,
+            &[Capability::FragmentShadingRateKHR as u32],
+        ),
+        insert_before(
+            &w,
+            Op::MemoryModel,
+            Op::Capability,
+            &[Capability::FragmentDensityEXT as u32],
+        ),
+        replace(&w, Op::Load, &[9, 0, 11]),
+        replace(&w, Op::Load, &[9, 32, 11]),
+    ] {
+        assert!(translate_words(&bad, &opts).is_err());
+    }
+    let mut unused = opts;
+    unused
+        .input_attachments
+        .sources
+        .insert((0, 0), Source::StoredColor);
+    assert!(translate_words(&w, &unused).is_err());
 }

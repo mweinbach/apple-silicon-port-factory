@@ -2,7 +2,7 @@
 //! from mutable slots. Render targets are the views the pass actually uses.
 use super::{
     aliases::{Aliases, Mode},
-    registry::{Pins, RecordedResource, Registry},
+    registry::{BufferAddress, Pins, RecordedResource, Registry},
 };
 use crate::metal::{
     cmdlist::{view_flags, TargetView},
@@ -11,7 +11,7 @@ use crate::metal::{
 use objc2_metal::MTLPixelFormat;
 
 pub(in crate::metal) enum Input {
-    Buffer(&'static str, u64, u64),
+    Buffer(&'static str, BufferAddress, u64),
     Attachment {
         resource: RecordedResource,
         mip: u32,
@@ -22,6 +22,10 @@ pub(in crate::metal) enum Input {
 }
 
 impl Input {
+    pub(in crate::metal) fn buffer(name: &'static str, va: u64, bytes: u64) -> Self {
+        Self::Buffer(name, BufferAddress::capture(va), bytes)
+    }
+
     pub(in crate::metal) fn attachment(
         r: &Resource,
         view: &TargetView,
@@ -75,8 +79,9 @@ impl Input {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         match *self {
-            Self::Buffer(name, va, bytes) => {
-                live.buffer(va, bytes, keep)
+            Self::Buffer(name, address, bytes) => {
+                let va = address.va();
+                live.buffer(address, bytes, keep)
                     .map_err(|e| format!("native {name}: {e}"))?;
                 aliases.input_buffer(va, va + bytes);
             }

@@ -93,6 +93,7 @@ impl ShaderPipeline {
                 }
             })?;
             if shader.producer.is_native() {
+                super::ordered::reject_other_partner(&shader)?;
                 let default_name = match shader.stage {
                     ShaderStage::Amplification => native_dxil::OBJECT_ENTRY,
                     ShaderStage::Mesh => native_dxil::MESH_ENTRY,

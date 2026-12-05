@@ -1,7 +1,7 @@
 //! Synthetic descriptors use only the specialized entry and its actual slots.
 //! A successful probe says nothing about a Vulkan vertex binding or render pass.
 
-use dxil_metal::spirv_metal::{BindingPlan, MetalSlot};
+use dxil_metal::spirv_metal::{MetalSlot, PreparedShader, ShaderTranslation};
 use naga::{Binding, BuiltIn, ScalarKind, TypeInner};
 use objc2::rc::Retained;
 use objc2_metal::*;
@@ -54,9 +54,19 @@ impl Shape {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Removed {
+    TriangleAttribute,
+    AffineBarycentrics,
+}
+
 #[derive(Default, Serialize)]
 struct Ports {
     locations: BTreeMap<u32, Shape>,
+    /// IR locations removed by the checked Metal emission path.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    ir_only_locations: BTreeMap<u32, Removed>,
     builtins: Vec<String>,
     position: bool,
     point_size: bool,
@@ -88,12 +98,23 @@ impl Ports {
             }
             Some(Binding::Location {
                 location,
+                interpolation,
                 blend_src,
                 per_primitive,
                 ..
             }) => {
                 if blend_src.is_some() || *per_primitive {
                     return Err("dual-source or per-primitive interface".into());
+                }
+                let per_vertex = *interpolation == Some(naga::Interpolation::PerVertex);
+                if let Some(&source) = self.ir_only_locations.get(location) {
+                    if per_vertex != (source == Removed::TriangleAttribute) {
+                        return Err(format!("triangle input mismatch at location {location}"));
+                    }
+                    return Ok(());
+                }
+                if per_vertex {
+                    return Err(format!("unmapped per-vertex input at location {location}"));
                 }
                 let (scalar, lanes) = match inner {
                     TypeInner::Scalar(s) => (*s, 1),
@@ -125,28 +146,7 @@ pub struct Interface {
     inputs: Ports,
     outputs: Ports,
     vertex_buffer: Option<usize>,
-}
-
-/// Preserve an explicit source point size in a point pipeline. Enabling the
-/// option for every vertex would also synthesize an output when none exists.
-pub fn has_point_size(module: &naga::Module) -> bool {
-    fn contains(m: &naga::Module, ty: naga::Handle<naga::Type>, binding: Option<&Binding>) -> bool {
-        match binding {
-            Some(Binding::BuiltIn(BuiltIn::PointSize)) => true,
-            None => match &m.types[ty].inner {
-                TypeInner::Struct { members, .. } => members
-                    .iter()
-                    .any(|s| contains(m, s.ty, s.binding.as_ref())),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-    module.entry_points[0]
-        .function
-        .result
-        .as_ref()
-        .is_some_and(|r| contains(module, r.ty, r.binding.as_ref()))
+    triangle_only: bool,
 }
 
 // A link tests a pipeline descriptor. It cannot test argument table contents,
@@ -156,16 +156,24 @@ fn check_requirements(
     stage: naga::ShaderStage,
     requirements: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    use dxil_metal::spirv_metal::extensions::{arrays, attachments};
+    use dxil_metal::spirv_metal::extensions::{address, arrays, attachments, image, query, tensor};
     if stage == naga::ShaderStage::Compute {
         return Ok(());
     }
     for (key, contract) in requirements {
         match key.as_str() {
             arrays::REQUIREMENT
-            | "physical_storage_buffer.v1"
-            | "ray_query.v1"
-            | "sparse_texture_v1" => (),
+            | tensor::REQUIREMENT
+            | address::REQUIREMENT
+            | query::REQUIREMENT
+            | "formatless_storage.v1"
+            | image::SPARSE_TEXTURE => (),
+            image::FRAGMENT_REGIONS if stage == naga::ShaderStage::Fragment => {
+                // Single-sample color PSO. The scaled viewport, region uniform
+                // and expansion into whole logical cells are draw obligations.
+                image::FragmentContract::parse(contract).map_err(|e| e.to_string())?;
+            }
+            "triangle_table.v1" if stage == naga::ShaderStage::Fragment => (),
             attachments::REQUIREMENT if stage == naga::ShaderStage::Fragment => {
                 let value: attachments::Requirements =
                     serde_json::from_str(contract).map_err(|e| e.to_string())?;
@@ -185,21 +193,55 @@ fn check_requirements(
 
 impl Interface {
     pub fn reflect(
-        module: &naga::Module,
-        plan: &BindingPlan,
-        requirements: &BTreeMap<String, String>,
+        prepared: &PreparedShader<'_>,
+        shader: &ShaderTranslation,
+        point_size: bool,
     ) -> Result<Self, String> {
+        let module = prepared.module();
+        let plan = shader.bindings();
+        let requirements = shader.requirements();
         let [entry] = module.entry_points.as_slice() else {
             return Err("expected exactly one specialized entry".into());
         };
         check_requirements(entry.stage, requirements)?;
         let mut inputs = Ports::default();
         let mut outputs = Ports::default();
+        // The host table replaces per-vertex arrays. When both weight forms
+        // occur, the extra IR location is also absent from the Metal varyings.
+        // This establishes which inputs the linker sees, without providing
+        // primitive order, clip W or table contents for a draw.
+        let triangle_only = shader.triangle_table().is_some();
+        if triangle_only != requirements.contains_key("triangle_table.v1") {
+            return Err("inconsistent triangle table reflection".into());
+        }
+        if let Some(table) = shader.triangle_table() {
+            for attr in &table.attributes {
+                if inputs
+                    .ir_only_locations
+                    .insert(attr.location, Removed::TriangleAttribute)
+                    .is_some()
+                {
+                    return Err("duplicate triangle table attribute".into());
+                }
+            }
+            if let Some(location) = prepared.barycentric_location() {
+                if inputs
+                    .ir_only_locations
+                    .insert(location, Removed::AffineBarycentrics)
+                    .is_some()
+                {
+                    return Err("overlapping triangle table inputs".into());
+                }
+            }
+        }
         for arg in &entry.function.arguments {
             inputs.add(module, arg.ty, arg.binding.as_ref())?;
         }
         if let Some(result) = &entry.function.result {
             outputs.add(module, result.ty, result.binding.as_ref())?;
+        }
+        if outputs.point_size != point_size {
+            return Err("declared point size disagrees with effective emission mode".into());
         }
         let mut vertex_buffer = None;
         if entry.stage == naga::ShaderStage::Vertex && !inputs.locations.is_empty() {
@@ -237,12 +279,14 @@ impl Interface {
             inputs,
             outputs,
             vertex_buffer,
+            triangle_only,
         })
     }
 
     /// The numeric interface selects a candidate. Metal must actually link it.
     pub fn extra_outputs_for(&self, fragment: &Self) -> Option<usize> {
         (self.outputs.position
+            && !(fragment.triangle_only && self.outputs.point_size)
             && (!fragment.inputs.point_coord || self.outputs.point_size)
             && fragment
                 .inputs
@@ -317,5 +361,29 @@ impl Interface {
             );
         }
         json!(colors)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreviewed_or_layered_graphics_contracts_cannot_get_ordinary_links() {
+        let fragment = naga::ShaderStage::Fragment;
+        let requirements =
+            |key: &str, value: Value| BTreeMap::from([(key.to_string(), value.to_string())]);
+        assert!(check_requirements(fragment, &requirements("new_interface", json!({}))).is_err());
+        let key = dxil_metal::spirv_metal::extensions::attachments::REQUIREMENT;
+        for layered in [false, true] {
+            let value = json!({"layered":layered,"inputs":[{
+                "set":0,"binding":0,"input_attachment_index":0,"numeric":"float",
+                "multisampled":false,"source":"stored_color","texture_slot":0
+            }]});
+            assert_eq!(
+                check_requirements(fragment, &requirements(key, value)).is_ok(),
+                !layered
+            );
+        }
     }
 }

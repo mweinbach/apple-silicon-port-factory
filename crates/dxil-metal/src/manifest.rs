@@ -27,6 +27,8 @@ use crate::root_signature::RootSignature;
 use crate::wire::{self, Reader, Writer};
 use crate::Error;
 
+mod inventory;
+pub use inventory::{ManifestFrame, ManifestInventory};
 mod portable;
 pub use portable::ManifestKind;
 
@@ -34,7 +36,7 @@ pub(crate) const RECORDS: &str = "records.aw2m";
 const RECORD_VERSION: u8 = 1;
 
 /// One recorded compile request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ManifestEntry {
     pub kind: ManifestKind,
     /// Converter-independent request key (cache key without the converter fingerprint).
@@ -113,19 +115,11 @@ fn decode_entry(b: &[u8]) -> Result<ManifestEntry, Error> {
 /// Parses `records.aw2m` bytes; stops at the first torn/corrupt record.
 fn parse_records(b: &[u8]) -> (Vec<ManifestEntry>, bool) {
     let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < b.len() {
-        let Some(len) = b.get(pos..pos + 4).map(|l| u32::from_le_bytes(l.try_into().unwrap()) as usize) else { return (out, false) };
-        let Some(payload) = b.get(pos + 4..pos + 4 + len) else { return (out, false) };
-        let Some(sum) = b.get(pos + 4 + len..pos + 12 + len) else { return (out, false) };
-        if xxh64(payload, 0).to_le_bytes() != sum {
-            return (out, false);
-        }
-        match decode_entry(payload) {
+    for (_, payload) in inventory::frames(b) {
+        match payload.and_then(decode_entry) {
             Ok(e) => out.push(e),
             Err(_) => return (out, false),
         }
-        pos += 12 + len;
     }
     (out, true)
 }
@@ -521,10 +515,14 @@ impl Manifest {
         Self::read(dir.into(), true)
     }
 
+    fn records(dir: &Path) -> Result<Vec<u8>, Error> {
+        crate::pso_manifest::read_regular_file_nofollow(dir, Path::new(RECORDS))
+            .map_err(|e| io(&dir.join(RECORDS), e))
+    }
+
     fn read(dir: PathBuf, strict: bool) -> Result<Self, Error> {
         let path = dir.join(RECORDS);
-        let b = crate::pso_manifest::read_regular_file_nofollow(&dir, Path::new(RECORDS))
-            .map_err(|e| io(&path, e))?;
+        let b = Self::records(&dir)?;
         let (entries, clean) = parse_records(&b);
         if !clean {
             if strict {

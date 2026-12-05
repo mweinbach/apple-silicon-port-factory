@@ -28,7 +28,7 @@
 +    std::unique_ptr<PFMetadata> _portMetadata;
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
-@@ -397,0 +398,73 @@
+@@ -397,0 +398,94 @@
 +// A host-only symbol, deliberately absent from Vulkan proc tables. Call once
 +// on a private direct module before its synchronous pipeline creation.
 +extern "C" MVK_PUBLIC_SYMBOL VkResult portSetShaderMetadataMVK1(VkShaderModule module, const PFShaderV1* info) {
@@ -59,6 +59,8 @@
 +    auto& result = _directMSLLibrary->_shaderConversionResultInfo;
 +    result.entryPoint.mtlFunctionName = info.metalEntry;
 +    result.needsBufferSizeBuffer = info.sizesBuffer != UINT32_MAX;
++    result.needsDynamicOffsetBuffer = info.argumentBuffers && !data->bindings.empty() &&
++                                      data->bindings.front().buffer != UINT32_MAX;
 +    _portMetadata = std::move(data);
 +    return VK_SUCCESS;
 +}
@@ -70,7 +72,7 @@
 +                                               opt.shouldFlipVertexY != bool(flipY) || opt.shouldFixupClipSpace)) ||
 +        (stage == VK_SHADER_STAGE_FRAGMENT_BIT && opt.entryPointStage != spv::ExecutionModelFragment) ||
 +        (stage == VK_SHADER_STAGE_COMPUTE_BIT && opt.entryPointStage != spv::ExecutionModelGLCompute) ||
-+        msl.argument_buffers != bool(argumentBuffers) ||
++        msl.multiview || msl.argument_buffers != bool(argumentBuffers) ||
 +        (sizesBuffer != UINT32_MAX && msl.buffer_size_buffer_index != sizesBuffer)) {
 +        return false;
 +    }
@@ -86,6 +88,25 @@
 +    }
 +    // The same config is reused by both stages. Only edit this stage.
 +    size_t found = 0;
++    if (argumentBuffers) {
++        // A tier-2 set occupies its own buffer slot. Its argument IDs
++        // include holes, the optional size table and other stages.
++        if (uint32_t(msl.argument_buffers_tier) != 1 || !config.discreteDescriptorSets.empty() ||
++            bindings.empty() || bindings.front().set != UINT32_MAX ||
++            bindings.front().binding != UINT32_MAX) { return false; }
++        uint32_t dynamicSlot = bindings.front().buffer;
++        if (dynamicSlot != UINT32_MAX && dynamicSlot != msl.dynamic_offsets_buffer_index) { return false; }
++        ++found;
++        for (const auto& b : bindings) {
++            // The reserved dynamic row encodes set, binding and table index.
++            if (b.set != UINT32_MAX || b.binding != 1) { continue; }
++            if (dynamicSlot == UINT32_MAX) { return false; }
++            for (const auto& db : config.dynamicBufferDescriptors) {
++                if (db.stage == opt.entryPointStage && db.descriptorSet == b.buffer &&
++                    db.binding == b.texture && db.index == b.sampler) { ++found; break; }
++            }
++        }
++    }
 +    for (auto& resource : config.resourceBindings) {
 +        const auto& r = resource.resourceBinding;
 +        if (r.stage != opt.entryPointStage) { continue; }
@@ -93,7 +114,7 @@
 +        for (const auto& b : bindings) {
 +            if (b.set != r.desc_set || b.binding != r.binding) { continue; }
 +            if ((b.buffer != UINT32_MAX && b.buffer != r.msl_buffer) ||
-+                (b.texture != UINT32_MAX && b.texture != r.msl_texture) ||
++                (b.texture != UINT32_MAX && (msl.swizzle_texture_samples || b.texture != r.msl_texture)) ||
 +                (b.sampler != UINT32_MAX && b.sampler != r.msl_sampler)) { return false; }
 +            resource.outIsUsedByShader = true;
 +            ++found;
@@ -102,7 +123,7 @@
 +    return found == bindings.size();
 +}
 +
-@@ -411,0 +485,5 @@
+@@ -411,0 +506,5 @@
 +    } else if (_portMetadata) {
 +        if (!_portMetadata->apply(*pShaderConfig)) {
 +            reportError(VK_ERROR_INITIALIZATION_FAILED, "Direct shader metadata disagrees with the MoltenVK pipeline layout.");
@@ -124,3 +145,13 @@
 @@ -1277 +1277 @@
 -			if (b.isDirty) { updateImplicitBuffer(_resourceBindings.bufferSizes, b.index, b.size); }
 +			updateImplicitBuffer(_resourceBindings.bufferSizes, b.index, b.size);
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -357,0 +358,3 @@
++	// Compatible sets may remain bound when this pipeline first reads
++	// implicit sizes, dynamic offsets or a different set of resources.
++	cmdEncGRS.MVKResourcesCommandEncoderState::markDirty();
+@@ -2267,0 +2271,3 @@
++	// Compatible sets may remain bound when this pipeline first reads
++	// implicit sizes, dynamic offsets or a different set of resources.
++	cmdEncoder->_computeResourcesState.MVKResourcesCommandEncoderState::markDirty();

@@ -95,7 +95,17 @@ pub(super) fn reflection(r: &mut Reader<'_>, tag: u8) -> Result<StageInfo, Error
     Ok(StageInfo::LinkedFragment { outputs, discards })
 }
 
-pub(super) fn standalone(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
+pub(super) fn put_standalone(w: &mut Writer, outputs: &crate::StandaloneOutputs, discards: bool) {
+    w.u8(outputs.float_bits_to_uint);
+    w.buf.extend_from_slice(&outputs.possibly_unwritten);
+    w.buf
+        .extend_from_slice(&crate::fragment::encode(&outputs.colors));
+    w.u8(outputs.depth as u8)
+        .bool(outputs.coverage)
+        .bool(discards);
+}
+
+fn full_outputs(r: &mut Reader<'_>) -> Result<(crate::StandaloneOutputs, bool), Error> {
     let float_bits_to_uint = r.u8()?;
     let mut possibly_unwritten = [0; 8];
     for mask in &mut possibly_unwritten {
@@ -110,10 +120,46 @@ pub(super) fn standalone(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
         possibly_unwritten,
         float_bits_to_uint,
     };
-    if !outputs.valid() {
+    if !outputs.valid_fields() {
         return Err(bad("invalid standalone fragment adaptations"));
     }
+    Ok((outputs, discards))
+}
+
+pub(super) fn standalone(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
+    let (outputs, discards) = full_outputs(r)?;
+    if !outputs.adapted() {
+        return Err(bad("missing standalone fragment adaptations"));
+    }
     Ok(StageInfo::StandaloneFragment { outputs, discards })
+}
+
+pub(super) fn ordered_standalone(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
+    let inputs = crate::OrderedFragmentInputs {
+        layer: flag(r)?,
+        viewport: flag(r)?,
+        primitive_base: flag(r)?,
+    };
+    let (outputs, discards) = full_outputs(r)?;
+    if !(inputs.layer || inputs.viewport)
+        || outputs.coverage
+        || !matches!(outputs.depth, FragmentDepth::None | FragmentDepth::Any)
+    {
+        return Err(bad("invalid standalone ordered fragment interface"));
+    }
+    Ok(StageInfo::OrderedStandaloneFragment {
+        inputs,
+        outputs,
+        discards,
+    })
+}
+
+fn flag(r: &mut Reader<'_>) -> Result<bool, Error> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(bad("fragment flag")),
+    }
 }
 
 fn flags(r: &mut Reader<'_>) -> Result<(FragmentDepth, bool, bool), Error> {
@@ -124,12 +170,7 @@ fn flags(r: &mut Reader<'_>) -> Result<(FragmentDepth, bool, bool), Error> {
         3 => FragmentDepth::GreaterEqual,
         _ => return Err(bad("fragment depth mode")),
     };
-    let mut flag = || match r.u8()? {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(bad("fragment flag")),
-    };
-    Ok((depth, flag()?, flag()?))
+    Ok((depth, flag(r)?, flag(r)?))
 }
 
 #[cfg(test)]
@@ -145,6 +186,55 @@ mod tests {
             mask,
             width,
         })
+    }
+
+    #[test]
+    fn standalone_ordered_inputs_require_canonical_flags_and_a_supported_fragment() {
+        let mut outputs = crate::StandaloneOutputs::default();
+        outputs.colors[0] = field(Float, 3, 2);
+        let mut w = Writer::default();
+        w.bool(true).bool(false).bool(false);
+        put_standalone(&mut w, &outputs, false);
+        let decode = |bytes: &[u8]| ordered_standalone(&mut Reader::new(bytes));
+        let info = decode(&w.buf).unwrap();
+        assert_eq!(info.fragment_summary(), Some((1, 0, false)));
+        assert_eq!(
+            info.standalone_ordered_inputs(),
+            Some(crate::OrderedFragmentInputs {
+                layer: true,
+                viewport: false,
+                primitive_base: false,
+            })
+        );
+        // The ordinary adaptation tag cannot stand in for the link requirement.
+        assert!(standalone(&mut Reader::new(&w.buf[3..])).is_err());
+        for n in 0..w.buf.len() {
+            assert!(decode(&w.buf[..n]).is_err());
+        }
+        let depth = w.buf.len() - 3;
+        for (index, byte) in [(0, 0), (0, 2), (1, 2), (2, 2), (depth, 2), (depth + 1, 1)] {
+            let mut bad = w.buf.clone();
+            bad[index] = byte;
+            assert!(decode(&bad).is_err(), "byte {index}");
+        }
+        // Viewport alone, ordinary depth and a missing color lane can coexist.
+        outputs.depth = FragmentDepth::Any;
+        outputs.possibly_unwritten[0] = 2;
+        let mut w = Writer::default();
+        w.bool(false).bool(true).bool(true);
+        put_standalone(&mut w, &outputs, true);
+        assert_eq!(
+            decode(&w.buf).unwrap(),
+            StageInfo::OrderedStandaloneFragment {
+                inputs: crate::OrderedFragmentInputs {
+                    layer: false,
+                    viewport: true,
+                    primitive_base: true,
+                },
+                outputs,
+                discards: true,
+            }
+        );
     }
 
     #[test]

@@ -7,8 +7,11 @@ use std::collections::BTreeMap;
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
 use crate::{Error, StageInfo};
 
+pub mod address;
 pub mod arrays;
 pub mod attachments;
+pub mod image;
+pub mod query;
 pub mod tensor;
 
 pub struct ExtensionOutput<'a> {
@@ -52,6 +55,9 @@ pub(super) fn lower(
     let mut extensions = Vec::new();
     attachments::lower(words, inputs, &mut extensions)?;
     tensor::lower(words, values, &mut extensions)?;
+    query::lower(words, values, &mut extensions)?;
+    address::lower(words, values, &mut extensions)?;
+    image::lower(words, values, &mut extensions)?;
     arrays::lower(words, values, &mut extensions)?;
     Ok(extensions)
 }

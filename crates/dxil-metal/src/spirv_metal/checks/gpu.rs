@@ -19,7 +19,9 @@ type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     pipelines: PipelineCache,
-    tools: MetalToolchain,
+    // A cache-only readback can create the device and submit work without
+    // discovering the offline producer.
+    tools: std::sync::LazyLock<MetalToolchain>,
     files: toolchain::Scratch,
 }
 
@@ -39,7 +41,9 @@ impl Gpu {
         Self {
             device,
             pipelines,
-            tools: MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap(),
+            tools: std::sync::LazyLock::new(|| {
+                MetalToolchain::discover(MetalTarget::macos(26, 0)).unwrap()
+            }),
             files: toolchain::Scratch::new().unwrap(),
         }
     }
@@ -377,7 +381,7 @@ fn draw_at(
         gpu,
         (vlib, vertex),
         (flib, fragment),
-        start,
+        start..start + 3,
         &table,
         &[&vertices],
         &[&src],
@@ -392,10 +396,30 @@ fn render_rgba(
     gpu: &Gpu,
     (vlib, vertex): (&Library, &CompiledShader),
     (flib, fragment): (&Library, &CompiledShader),
-    start: usize,
+    vertices: std::ops::Range<usize>,
     table: &ProtocolObject<dyn MTL4ArgumentTable>,
     buffers: &[&Buffer],
     textures: &[&Texture],
+) -> [[u8; 4]; 16] {
+    render_pass(
+        gpu,
+        (vlib, vertex),
+        (flib, fragment),
+        vertices,
+        table,
+        (buffers, textures),
+        None,
+    )
+}
+
+fn render_pass(
+    gpu: &Gpu,
+    (vlib, vertex): (&Library, &CompiledShader),
+    (flib, fragment): (&Library, &CompiledShader),
+    vertices: std::ops::Range<usize>,
+    table: &ProtocolObject<dyn MTL4ArgumentTable>,
+    (buffers, textures): (&[&Buffer], &[&Texture]),
+    depth: Option<(&Texture, &ProtocolObject<dyn MTLDepthStencilState>, f64)>,
 ) -> [[u8; 4]; 16] {
     let desc = MTL4RenderPipelineDescriptor::new();
     desc.setVertexFunctionDescriptor(Some(&function(vlib, &vertex.function_name)));
@@ -421,13 +445,26 @@ fn render_rgba(
     let dst = gpu.texture(4, MTLTextureUsage::RenderTarget);
     let mut textures = textures.to_vec();
     textures.push(&dst);
+    if let Some((image, _, _)) = depth {
+        textures.push(image);
+    }
     gpu.run(buffers, &textures, |cb| {
         let pass = MTL4RenderPassDescriptor::new();
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         color.setTexture(Some(&dst));
         color.setLoadAction(MTLLoadAction::Clear);
         color.setStoreAction(MTLStoreAction::Store);
+        if let Some((image, _, clear)) = depth {
+            let a = pass.depthAttachment();
+            a.setTexture(Some(image));
+            a.setClearDepth(clear);
+            a.setLoadAction(MTLLoadAction::Clear);
+            a.setStoreAction(MTLStoreAction::DontCare);
+        }
         let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        if let Some((_, state, _)) = depth {
+            enc.setDepthStencilState(Some(state));
+        }
         enc.setRenderPipelineState(&pipeline);
         enc.setArgumentTable_atStages(table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         enc.setViewport(MTLViewport {
@@ -444,7 +481,13 @@ fn render_rgba(
             width: 4,
             height: 4,
         });
-        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, start, 3) }
+        unsafe {
+            enc.drawPrimitives_vertexStart_vertexCount(
+                MTLPrimitiveType::Triangle,
+                vertices.start,
+                vertices.len(),
+            )
+        }
         enc.endEncoding();
     });
 
@@ -1063,7 +1106,7 @@ fn projected_comparison_mip_readback() {
         // 0.75/2 < mip 0. The unprojected reference fails there. The
         // implicit gradient selects a coarser level where 0.375 also fails.
         assert_eq!(
-            render_rgba(&gpu, (&vl, &v), (&fl, &f), 0, &table, &[], &[&depth]),
+            render_rgba(&gpu, (&vl, &v), (&fl, &f), 0..3, &table, &[], &[&depth]),
             [[255, 0, 0, 255]; 16]
         );
     }
@@ -1215,3 +1258,5 @@ fn external_vulkan_narrow_push_readback() {
         }
     }
 }
+
+mod advanced;

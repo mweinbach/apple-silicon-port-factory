@@ -813,6 +813,7 @@ impl super::cmdlist::CommandList {
             return Ok(());
         }
         if let Some(h) = heap.timestamps.as_deref() {
+            self.placed_access(dst);
             let dst_is_readback = dst.heap.Type == crate::types::heap_type::READBACK;
             self.resolve_counters(
                 h,

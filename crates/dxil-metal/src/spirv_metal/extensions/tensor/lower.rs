@@ -105,8 +105,8 @@ impl Types {
             match (op, a) {
                 (Op::Extension, s) if tensor_extension(s) => declared = true,
                 (Op::EntryPoint, [0 | 4 | 5, ..]) => entries += 1,
-                // Tensor accesses use image memory semantics. Mapping them to
-                // storage requires remapping barriers as well, beyond v1.
+                // Moving accesses to storage would also require checking
+                // and translating barrier memory classes and scopes.
                 (
                     Op::EntryPoint
                     | Op::TypeGraphARM

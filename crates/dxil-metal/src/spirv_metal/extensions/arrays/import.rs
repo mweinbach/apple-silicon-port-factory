@@ -13,7 +13,9 @@ use crate::spirv_metal::spv::{
     instructions,
 };
 
+pub(super) mod images;
 mod packed;
+mod values;
 
 const HANDLE: u32 = S::UniformConstant as u32;
 
@@ -25,6 +27,7 @@ struct Declarations {
     pointers: BTreeMap<u32, (u32, u32)>,
     arrays: BTreeMap<u32, (u32, Option<u32>)>,
     images: BTreeSet<u32>,
+    storage_images: BTreeMap<u32, u32>,
     sampled: BTreeMap<u32, u32>,
     sampler: Option<u32>,
     access: BTreeMap<u32, StorageAccess>,
@@ -92,8 +95,11 @@ impl Declarations {
                 (Some(Op::TypeRuntimeArray), [_, id, base]) => {
                     d.arrays.insert(*id, (*base, None));
                 }
-                (Some(Op::TypeImage), [_, id, ..]) => {
+                (Some(Op::TypeImage), [_, id, _, _, _, _, _, sampled, format, ..]) => {
                     d.images.insert(*id);
+                    if *sampled == 2 {
+                        d.storage_images.insert(*id, *format);
+                    }
                 }
                 (Some(Op::TypeSampledImage), [_, id, image]) => {
                     d.sampled.insert(*id, *image);
@@ -125,6 +131,7 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
     let mut source = BTreeMap::<ResourceBinding, Vec<(Kind, bool)>>::new();
     let mut active_types = BTreeSet::new();
     let mut block_ptrs = BTreeSet::new();
+    let mut image_roots = BTreeSet::new();
     let mut companions = BTreeMap::new();
     for &(ptr, id, class) in &d.variables {
         let Some(&(space, array)) = d.pointers.get(&ptr) else {
@@ -156,9 +163,22 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
         let kinds = source.entry(rb).or_default();
         if class == HANDLE {
             if d.sampled.contains_key(&base) {
+                image_roots.insert(id);
                 companions.insert(id, out.id()?);
                 kinds.extend([(Kind::Image, runtime), (Kind::Sampler, runtime)]);
+            } else if let Some(&format) = d.storage_images.get(&base) {
+                if format == spirv::ImageFormat::Unknown as u32 {
+                    return Err(unsupported("formatless storage image table"));
+                }
+                image_roots.insert(id);
+                let access = d
+                    .access
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(StorageAccess::LOAD | StorageAccess::STORE);
+                kinds.push((Kind::StorageImage(access), runtime));
             } else if d.images.contains(&base) {
+                image_roots.insert(id);
                 kinds.push((Kind::Image, runtime));
             } else if Some(base) == d.sampler {
                 kinds.push((Kind::Sampler, runtime));
@@ -199,6 +219,24 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
     }
     if source.is_empty() {
         return Ok(None);
+    }
+    // A scalar alias (including a co-bound image or sampler) cannot
+    // share the per-element ABI. Reject it before any binding remap.
+    for &(ptr, id, _) in &d.variables {
+        let (Some(&group), Some(&binding)) = (d.sets.get(&id), d.bindings.get(&id)) else {
+            continue;
+        };
+        let rb = ResourceBinding { group, binding };
+        if source.contains_key(&rb)
+            && !d
+                .pointers
+                .get(&ptr)
+                .is_some_and(|(_, ty)| active_types.contains(ty))
+        {
+            return Err(unsupported(format!(
+                "scalar alias of descriptor array at {rb:?}"
+            )));
+        }
     }
     for (rb, kinds) in &source {
         if kinds.len() > 1
@@ -398,8 +436,11 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
         }
     }
     *words = out.finish();
+    values::lower(words, &d, &block_ptrs)?;
     packed::lower(words, &d, &block_ptrs)?;
+    let image_helpers = images::lower(words, &image_roots, &d)?;
     Ok(Some(Arrays {
+        image_helpers,
         source,
         non_uniform: d.non_uniform,
     }))

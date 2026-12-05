@@ -123,26 +123,38 @@ impl Drop for Claims {
     }
 }
 
-/// All-or-nothing, before the first commit or asynchronous handoff. No heap
-/// scans, allocation, locks or Objective-C lookups in reference-only processes.
+// The private timing queue waits for synchronous commit feedback and reads
+// its reports itself. All public queues use ordered completion below.
+#[cfg(target_os = "macos")]
+impl Hold {
+    pub(in crate::metal) fn check_reports(&self) -> Result<(), String> {
+        self.pins.reports.iter().try_for_each(|r| r.check())
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(in crate::metal) fn admit<'a>(
     cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
 ) -> Result<Option<Hold>, String> {
-    admit_observed(cbs, None::<fn(String)>).map(|(hold, _)| hold)
+    admit_observed(cbs, None::<fn(String)>, None).map(|(hold, _)| hold)
 }
 
-/// An observed ray batch uses a private shared event. The queue signals 1
+/// An observed ray batch or guarded mip dispatch uses a private shared event. The queue signals 1
 /// after the GPU writes the diagnostics and waits for 2 before publishing
 /// its timeline or any later guest signals. Keep all other batches unchanged.
 pub(in crate::metal) fn admit_observed<'a>(
     cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
     on_fault: Option<impl FnOnce(String) + Send + 'static>,
+    errors: Option<&Arc<Mutex<Option<String>>>>,
 ) -> Result<(Option<Hold>, Option<Arc<Fence>>), String> {
     if RECORDINGS.load(Ordering::Acquire) == 0 {
         return Ok((None, None));
     }
     let mut hold = Hold::default();
     let mut claims = Claims::default();
+    // Keep a single live owner set from the first native recording to the
+    // last. A concurrent retirement cannot split a named handoff in two.
+    let mut registry_guard = None;
     for (i, cb) in cbs.into_iter().enumerate() {
         let Some(recording) = recording(cb) else {
             continue;
@@ -155,36 +167,34 @@ pub(in crate::metal) fn admit_observed<'a>(
         hold.pins.visible_chunks = recorded.visible_chunks;
         hold.rings.push(recorded.ring.clone());
         hold.rings.extend(recorded.scratch.iter().cloned());
-        let live = registry().read().unwrap();
+        let live = registry_guard.get_or_insert_with(|| registry().read().unwrap());
         recorded
             .plan
-            .admit_groups(&live, &mut hold.pins)
+            .admit_groups(live, &mut hold.pins)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
-        admit_rays(&recorded.plan.rays, &live, &mut hold.pins, &recorded.ring)
+        admit_rays(&recorded.plan.rays, live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
     }
+    drop(registry_guard);
+    hold.pins.finish_batch();
     // Finish every fallible step before taking ownership of any completion.
     // A rejected batch can still be repaired and retried by Rust callers.
-    let observe = match on_fault {
-        Some(f)
-            if claims
-                .recordings
-                .iter()
-                .any(|r| !r.ivars().plan.rays.is_empty()) =>
-        {
-            Some((
-                Arc::new(Fence::new(0).ok_or("native ray completion event allocation failed")?),
-                f,
-            ))
-        }
-        _ => None,
+    let watch_rays = on_fault.is_some()
+        && claims.recordings.iter().any(|r| !r.ivars().plan.rays.is_empty());
+    let watch_mips = !hold.pins.reports.is_empty() && (errors.is_some() || on_fault.is_some());
+    let observe = if watch_rays || watch_mips {
+        Some(Arc::new(Fence::new(0).ok_or("native completion event allocation failed")?))
+    } else {
+        None
     };
     for recording in &claims.recordings {
         hold.rays
             .extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
     }
     claims.accepted = true;
-    let gate = observe.map(|(gate, on_fault)| {
+    let gate = observe.map(|gate| {
+        let errors = errors.cloned();
+        let reports = std::mem::take(&mut hold.pins.reports);
         let rays = std::mem::take(&mut hold.rays);
         let done = gate.clone();
         gate.on_queue_barrier(
@@ -196,8 +206,18 @@ pub(in crate::metal) fn admit_observed<'a>(
                         first.get_or_insert(e);
                     }
                 }
+                for report in &reports {
+                    if let Err(e) = report.check() {
+                        first.get_or_insert(e);
+                    }
+                }
                 if let Some(e) = first {
-                    on_fault(e);
+                    if let Some(on_fault) = on_fault {
+                        on_fault(e);
+                    } else if let Some(errors) = errors {
+                        log::error!(target: "d3d", "native queue completion: {e}");
+                        *errors.lock().unwrap() = Some(e);
+                    }
                 }
                 // This private event has no deferred signals or queue backpointer.
                 done.signal_cpu(2);

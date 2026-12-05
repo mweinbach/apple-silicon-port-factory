@@ -2,6 +2,8 @@ use super::com::*;
 use d3d12::pso::{self, Bytecode, ComputePipelineDesc};
 use dxil_metal::{DescriptorRange, DescriptorRangeType, ShaderProducer};
 
+#[path = "placed.rs"]
+mod placed;
 #[path = "capture.rs"]
 mod capture;
 #[path = "slots.rs"]
@@ -74,6 +76,7 @@ pub(super) fn run() {
     slots::run();
     recording();
     graphics();
+    placed::run();
     stale_allocator();
     wrong_queue();
     repeated_member();

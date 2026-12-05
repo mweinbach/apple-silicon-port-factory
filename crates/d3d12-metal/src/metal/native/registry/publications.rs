@@ -3,21 +3,22 @@
 //! Heap copies carry only that identity. They cannot extend resource life or
 //! bind to an allocation that later reuses the same address or Metal ID.
 use super::{counters::Counter, Class, Key, Registration, Registry, Resident, Slot, View};
+use std::num::NonZeroU64;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::metal) struct Generation(u64);
+pub(in crate::metal) struct Generation(NonZeroU64);
 
 impl Generation {
     pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .expect("native registration generation exhausted"),
-        )
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("native registration generation exhausted");
+        Self(NonZeroU64::new(id).unwrap())
     }
 }
 

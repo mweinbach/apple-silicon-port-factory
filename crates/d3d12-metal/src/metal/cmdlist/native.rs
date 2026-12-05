@@ -1,7 +1,7 @@
 use super::{CommandList, GfxState, TargetView};
 use crate::metal::{
     indirect::{IndirectLayout, RootPatch, Work, MAX_PATCHES},
-    native::{self, Input},
+    native::{self, Input, RecordedResource, Step},
     resource::Resource,
 };
 use dxil_metal::{CompiledShader, RootSignature};
@@ -27,17 +27,29 @@ fn graphics_inputs(
     let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);
     while mask != 0 {
         let (va, bytes, _) = gfx.vbs[mask.trailing_zeros() as usize];
-        out.push(Input::Buffer("vertex buffer", va, bytes.into()));
+        out.push(Input::buffer("vertex buffer", va, bytes.into()));
         mask &= mask - 1;
     }
     if indexed {
         let (va, bytes, _) = gfx.ib.ok_or("native indexed draw needs an index buffer")?;
-        out.push(Input::Buffer("index buffer", va, bytes.into()));
+        out.push(Input::buffer("index buffer", va, bytes.into()));
     }
     Ok(())
 }
 
 impl CommandList {
+    /// Record even when the heap currently has no overlapping owner. A
+    /// second placement can be created after Close and used in another list.
+    #[inline]
+    pub(in crate::metal) fn placed_access(&mut self, r: &Resource) {
+        if r.placed_in.is_some() && r.native.is_some() {
+            self.native_checks
+                .get_or_insert_with(Default::default)
+                .steps
+                .push(Step::Access(RecordedResource::capture(r)));
+        }
+    }
+
     #[inline]
     fn native_graphics(&self) -> bool {
         self.gfx.pso.as_ref().is_some_and(|p| {
@@ -159,12 +171,15 @@ impl CommandList {
         let plan = self.native_checks.as_mut().unwrap();
         if !uploaded {
             plan.inputs
-                .push(Input::Buffer("indirect arguments", args, bytes));
+                .push(Input::buffer("indirect arguments", args, bytes));
         }
         if let Some(v) = count {
-            plan.inputs.push(Input::Buffer("indirect count", v, 4));
+            plan.inputs.push(Input::buffer("indirect count", v, 4));
         }
-        plan.groups.last_mut().unwrap().input_end = plan.inputs.len();
+        let Some(Step::Group(group)) = plan.steps.last_mut() else {
+            return Err("missing native indirect operation".into());
+        };
+        group.input_end = plan.inputs.len();
         Ok(compute)
     }
 
@@ -192,7 +207,7 @@ impl CommandList {
         let plan = self.native_checks.get_or_insert_with(Default::default);
         let checks = &mut plan.checks;
         let start = checks.len();
-        if let Err(e) = native::record(checks, root, self.heaps, rs, shaders, patches) {
+        if let Err(e) = native::record(checks, root, self.native_heaps.0, rs, shaders, patches) {
             checks.truncate(start);
             return Err(e);
         }
@@ -206,20 +221,27 @@ impl CommandList {
         }
         if let Some(p) = self.predication {
             plan.inputs
-                .push(Input::Buffer("indirect predicate", p.gpu_va, 8));
+                .push(Input::buffer("indirect predicate", p.gpu_va, 8));
         }
         // Even with no shader descriptors an attachment, IA or indirect
         // operand may use placed storage. The caller adds any indirect inputs.
-        plan.groups.push(native::Group {
+        plan.steps.push(Step::Group(native::Group {
             end: checks.len(),
             input_end: plan.inputs.len(),
             kind,
-        });
+            projection: None,
+        }));
         if checks.len() != start {
             // A deferred clear or a dependency must not be elided by inspecting
             // an early descriptor that can still be replaced before submission.
-            self.barrier();
+            self.internal_barrier();
         }
         Ok(())
+    }
+
+    /// Call only for the direct dispatch about to bind this exact address.
+    /// Indirect and predicated work must keep the original root ABI.
+    pub(in crate::metal) fn native_dispatch_root(&mut self, root: u64) -> Result<u64, String> {
+        self.native_checks.as_mut().ok_or("missing native dispatch checks")?.direct_root(root)
     }
 }

@@ -47,7 +47,7 @@ impl Influence {
                         | Op::Select
                         | Op::Memory(Access::Offset { .. } | Access::Bitcast) => true,
                         Op::Dx { opcode, .. } => {
-                            matches!(opcode, 57 | 59 | 216..=218)
+                            matches!(opcode, 57 | 59 | 101 | 102 | 216..=218)
                                 || math::signature(opcode).is_some()
                         }
                         _ => false,
@@ -258,9 +258,15 @@ pub(super) fn check(ir: &Shader, plan: &Plan, mut roots: Vec<Id>) -> Result<()> 
                     bases.insert(plan.memory.origins[&a[0]]);
                     continue;
                 }
+                // Even with fixed stores and loads, a conditional lifetime
+                // boundary between them can invalidate the earlier writes.
+                Op::Memory(Access::Lifetime) => {
+                    bases.insert(plan.memory.origins[&a[1]]);
+                    continue;
+                }
                 // These form integer offsets only. Check every eventual
                 // dereference through its allocation, including aliases.
-                Op::Memory(Access::Lifetime | Access::Offset { .. } | Access::Bitcast) => continue,
+                Op::Memory(Access::Offset { .. } | Access::Bitcast) => continue,
                 Op::Memory(_) => "storage address or conditional access",
                 Op::Dx { opcode, .. } => match opcode {
                     op if math::signature(op).is_some() => continue,
@@ -283,6 +289,8 @@ pub(super) fn check(ir: &Shader, plan: &Plan, mut roots: Vec<Id>) -> Result<()> 
                     171 | 172 if !control && !arg(1) && !arg(4) => continue,
                     168..=173 => "mesh addressing or control",
                     4 | 103 | 104 if any => "stage input address",
+                    // makeDouble and splitDouble only join or separate bits.
+                    101 | 102 => continue,
                     4 | 5 | 59..=67 | 72 | 73 | 82..=86 | 90..=96 | 100 | 103..=108 | 256 | 257 => {
                         continue
                     }

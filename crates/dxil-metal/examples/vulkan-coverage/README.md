@@ -36,7 +36,8 @@ mkdir -p out/vulkan-audit
 ```
 
 Add `--metallib` for offline Apple compilation. Use `--pso` for compilation
-plus device checks. `PORT_SHADER_TARGET=ios-26.0` selects a device library
+plus device checks. The audit keeps identities and diagnostics. Its temporary
+build products are disposable. `PORT_SHADER_TARGET=ios-26.0` selects a device library
 build with `--metallib`. A macOS probe rejects iOS targets. Keep reports private
 when auditing private inputs. They contain paths, diagnostics, names, reflection
 and host interfaces. The command never extracts modules from opaque packages.
@@ -105,8 +106,10 @@ diagnostics on stderr as well as JSON, including any Metal validation output.
 
 ```sh
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 dest=out/vulkan-audit
 git rev-parse HEAD >"$dest/revision"
+shasum -a 256 "$audit" "$validator" "$example/samples-programs.json" >"$dest/tools.sha256"
 survey() {
   name=$1
   shift
@@ -126,6 +129,8 @@ survey plain
 survey scalar --scalar-block-layout
 jq -e '.summary.files.original | .passed == 584 and .invalid == 8' "$dest/plain.json"
 jq -e '.summary.files.original | .passed == 587 and .invalid == 5' "$dest/scalar.json"
+jq -e '.summary.requested_programs.inputs | .passed == 33 and .invalid == 1' "$dest/plain.json"
+jq -e '.summary.requested_programs.inputs | .passed == 34 and .invalid == 0' "$dest/scalar.json"
 jq '.summary | {files: .files.all, unique: .unique.all, ordinary_probes,
     requested_programs, automatic_programs, coverage_complete}' "$dest/plain.json"
 jq -r '.summary.files.by_model | to_entries[] |
@@ -222,6 +227,14 @@ interface, including warnings, and each stage's reflection, including import
 notes and extra host requirements. Absence of a warning supplies no behavioral
 proof. A readback can only test the executed inputs and their defined results.
 
+The quantized ARM convolution graph has two 32-bit rescales with shift two.
+The [TOSA 1.0.1 scaling rule](https://www.mlplatform.org/tosa/tosa_spec_1_0_1.html)
+then permits integer values from −2 through 1 at those operations. The
+[graph host and replay checks](../../ARM_TENSORS.md) flag out-of-range
+dispatches. Their output bytes cannot serve as a numeric oracle. Keep the
+program interface with the libraries, including the flag buffer and external
+tensor and constant requirements.
+
 ## Read the report
 
 `--json` sends one versioned object to stdout. The short summary and diagnostics
@@ -245,7 +258,7 @@ A compiler that disagrees with it reports its own decline or error.
    visible even when a direct translation succeeds.
 3. Entry-level `msl`, `metallib`, `device_function` and `synthetic_link`
    describe **ordinary** vertex, fragment and compute attempts. The command
-   feeds the original to `spirv_metal::prepare` and `emit_vulkan` with module
+   feeds the original to `program::prepare_ordinary` and `emit_vulkan` with module
    defaults and project-assigned slots. It retains a declared vertex point
    size for point probes. Reflection records the option. Vulkan emission
    leaves ordinary uninitialized workgroup storage uninitialized.
@@ -291,6 +304,21 @@ the probe. Successful linkage does not test resources, precision of a color
 store, primitive assembly, memory residency, synchronization, a source draw
 or any live driver path.
 
+For graphics, inspect the reflected `requirements` along with the numeric
+interface. A binding contract can still need argument tables, immutable
+stored subpass inputs, resident device addresses, particular texture views
+or acceleration structures. [Sparse images and fragment regions](../../SPIRV_IMAGES.md)
+need their own residency or scaled draw and expansion steps. Those obligations
+remain with the host. For a
+fragment using [triangle data](../../src/spirv_metal/triangles.rs), the
+compiler removes per-vertex arrays and any temporary affine-weight location
+from the stage varyings. The probe lists these under
+`fragment_interface.inputs.ir_only_locations`, requires triangle topology
+and matches the remaining varyings. It never produces the required table.
+A draw needs the actual lane order, attributes and clip W as specified in
+`triangle_table.v1`. The recorded built-ins describe the validated IR before
+the compiler adapts it for Metal.
+
 ### Totals and exit status
 
 * `summary.files` weights each module by path occurrences. `summary.unique`
@@ -305,6 +333,11 @@ or any live driver path.
   their actual level. Read the separate requested and automatic program
   totals for group outcomes. Never add them to entry totals. A grouped link
   gives no independent standalone link to its participants.
+  Each entry's own `default_direct` object points to the evidence behind
+  those counts. The string `"entry"` refers to its own result for the step.
+  An object such as `{"program": 2}` refers to `programs[2]`. A null value
+  means no credit. Different steps can have different witnesses. Follow
+  each reference before attributing multiple checks to one artifact.
 * `ordinary_probes` in the summary counts actual probe outcomes without file
   weighting. `device.ordinary_pipeline_builds` is the ordinary compiler's
   build counter. Neither includes backend program links.
@@ -315,9 +348,20 @@ or any live driver path.
   `coverage_complete` requires all three and no errors. An unsupported
   automatic singleton is allowed if a default program covers the entry.
   A failed explicit request stays visible even if another group succeeds.
-* `vulkan` records the untested driver, passthrough, ABI and application
+* `device` records the local Metal device and its Apple10 family query.
+  Even a linker that accepts an export cannot establish correct execution
+  of every feature on that hardware. `vulkan` records the untested driver, passthrough, ABI and application
   paths. Dispatch and draw receive no credit. The report makes no signed
   packaging or runtime policy changes.
+
+For example, list validated entries that lack a default Metal link after
+`--pso`. The original paths and program indices remain available for diagnosis.
+
+```sh
+jq '.modules[] | select(.original.status=="passed") | . as $m | .entries[] |
+    select(.default_direct.metal_link==null) |
+    {paths:$m.paths, model, name, programs, synthetic_link}' "$dest/plain.json"
+```
 
 | Exit | Meaning, in precedence order |
 | ---: | --- |
@@ -331,10 +375,13 @@ or any live driver path.
 
 Use the validator built above on `PATH`. The default test subset covers
 inventory, schema and failure accounting. The following also runs the external
-validator, offline compiler and device tests.
+validator, offline compiler and device tests. Without the public pin, append
+`--skip external_vulkan_` to skip only tests that read those samples.
 
 ```sh
-PATH="$(dirname "$validator"):$PATH" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+PORT_TEST_VULKAN_SAMPLES="$samples" PATH="$(dirname "$validator"):$PATH" \
+  MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+  MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
   cargo test --locked -p dxil-metal --example vulkan-coverage --target "$target_triple" \
   -- --include-ignored --test-threads=1 --nocapture
 ```
@@ -346,3 +393,22 @@ compute fixture matches a rebuilt library to its reported SHA-256, blocks
 tool discovery, rejects wrong exports and checks four exact GPU results plus
 two untouched guard words using the reflected slot. This readback is evidence
 for that fixture alone. It contributes nothing to corpus execution counts.
+
+To associate a separate [ARM graph replay](../../ARM_TENSORS.md#reproduce-the-checks)
+with specific probe artifacts, run its producer and isolated playback, then
+compare each stored record with the report from the same toolchain. This checks
+the digest, exported functions and complete host interface. Keep the actual
+readback log and the defined input domain with this comparison.
+
+```sh
+for graph in pool conv quant; do
+  jq -e --slurpfile stored "$TENSOR_TEST_DIR/$graph.json" '
+    $stored[0] as $s | .compiler.metal_toolchain == $s.toolchain and
+    any(.programs[];
+      .group.stages[0].sha256 == $s.source and .link.status == "passed" and
+      .metallib.evidence.sha256 == $s.library and
+      .msl.evidence.functions == $s.functions and
+      .msl.evidence.interface == $s.interface)
+  ' "$dest/plain.json" || exit 1
+done
+```

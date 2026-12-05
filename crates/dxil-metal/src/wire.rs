@@ -195,10 +195,12 @@ pub(crate) fn put_reflection(w: &mut Writer, s: &ShaderReflection) {
                 .bool(*discards);
         }
         StageInfo::StandaloneFragment { outputs, discards } => {
-            w.u8(12).u8(outputs.float_bits_to_uint);
-            w.buf.extend_from_slice(&outputs.possibly_unwritten);
-            w.buf.extend_from_slice(&crate::fragment::encode(&outputs.colors));
-            w.u8(outputs.depth as u8).bool(outputs.coverage).bool(*discards);
+            w.u8(12);
+            fragment::put_standalone(w, outputs, *discards);
+        }
+        StageInfo::OrderedStandaloneFragment { inputs, outputs, discards } => {
+            w.u8(14).bool(inputs.layer).bool(inputs.viewport).bool(inputs.primitive_base);
+            fragment::put_standalone(w, outputs, *discards);
         }
         StageInfo::Geometry {
             outputs,
@@ -339,6 +341,9 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
         9 => StageInfo::RayTracing { is_indirect_intersection_function: r.bool()? },
         tag @ (10 | 11 | 13) if stage == ShaderStage::Fragment => fragment::reflection(r, tag)?,
         12 if stage == ShaderStage::Fragment => fragment::standalone(r)?,
+        14 if stage == ShaderStage::Fragment
+            && function_name == crate::native_dxil::STANDALONE_ORDERED_FRAGMENT_ENTRY =>
+            fragment::ordered_standalone(r)?,
         _ => return Err(bad("stage info tag")),
     };
     let json = r.string()?;
@@ -371,12 +376,29 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
         return Err(bad("standalone fragment adaptations require a native DXIL pixel shader"));
     }
     if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
-        if rows.iter().any(|a| a.raster_ordered))
+        if rows.iter().any(|a| a.mip_guard.is_some()))
+        && (shader.stage != ShaderStage::Compute
+            || shader.reflection.stage != ShaderStage::Compute
+            || !matches!(shader.reflection.info, StageInfo::Compute { .. }))
+    {
+        return Err(bad("mip projection requires native compute reflection"));
+    }
+    let ordered = matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
+        if rows.iter().any(|a| a.raster_ordered));
+    let partner = shader.reflection.info.standalone_ordered_inputs().is_some();
+    let reserved = crate::native_dxil::STANDALONE_ORDERED_FRAGMENT_ENTRY;
+    let names_entry = producer == crate::ShaderProducer::NativeDxil
+        && (shader.function_name == reserved || shader.reflection.function_name == reserved);
+    if partner != names_entry || partner && (!ordered || shader.function_name != reserved) {
+        return Err(bad("standalone ordered entry requires its exact ABI and ordered DXIL bindings"));
+    }
+    if ordered
         && (shader.stage != ShaderStage::Fragment
             || shader.reflection.stage != ShaderStage::Fragment
             || !matches!(
                 shader.reflection.info,
-                StageInfo::LinkedFragment { .. } | StageInfo::StandaloneFragment { .. } | StageInfo::Fragment { .. }
+                StageInfo::LinkedFragment { .. } | StageInfo::StandaloneFragment { .. }
+                    | StageInfo::OrderedStandaloneFragment { .. } | StageInfo::Fragment { .. }
             ))
     {
         return Err(bad("ordered bindings require native fragment reflection"));
