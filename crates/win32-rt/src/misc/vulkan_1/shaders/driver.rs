@@ -172,8 +172,7 @@ pub(super) unsafe fn attach(
             .fold(0, |mask, &loc| mask | (1u32 << loc)),
         sizes_buffer: info.sizes_buffer.unwrap_or(u32::MAX),
         flip_y: request.driver.flip_y.into(),
-        // A layout without sets uses no argument buffers even when globally enabled.
-        argument_buffers: (request.driver.argument_buffers && !request.sets.is_empty()).into(),
+        argument_buffers: request.driver.argument_buffers.into(),
     };
     Ok(set(module, &metadata))
 }
