@@ -253,6 +253,7 @@ fn native_dxil_requires_the_entire_array_and_matching_texture_kind() {
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
             packed_samplers: None,
+            float16_filter: false,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,
@@ -352,6 +353,7 @@ fn cube_access_requires_the_original_cube_declaration() {
     };
     let mut sh = native(ShaderStage::Fragment);
     sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        filter_samplers: None,
         class: DescriptorRangeType::Srv,
         register: 7,
         resource: Resource::TextureCube(Scalar::Float),
@@ -381,6 +383,7 @@ fn persisted_access_cannot_be_hidden_by_empty_or_disagreeing_declarations() {
     };
     let mut sh = native(ShaderStage::Fragment);
     sh.native_bindings = Some(NativeBindings::Dxbc(vec![Binding {
+        filter_samplers: None,
         class: DescriptorRangeType::Uav,
         register: 2,
         resource: Resource::RawBuffer,

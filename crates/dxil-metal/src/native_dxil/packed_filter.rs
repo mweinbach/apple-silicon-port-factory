@@ -3,7 +3,7 @@
 //! final IR. In particular a gather can set the same sampled bit.
 //!
 //! In strict native slots, the high texture metadata word identifies the
-//! physical packed format and the two mapped border colors. The sampler
+//! physical format and the mapped border colors. The sampler
 //! carries addressing, filter and limits. Authenticate these against the
 //! final live descriptions. Shared MSC layouts leave the extensions zero.
 use super::{
@@ -50,7 +50,35 @@ pub fn mapped_image(black: u8, white: u8) -> u64 {
     PACKED | (u64::from(black) << 8) | (u64::from(white) << 12)
 }
 
+/// R16_FLOAT, R16G16_FLOAT and R16G16B16A16_FLOAT. Encode Metal's
+/// four selectors (zero, one, R, G, B, A) after resolving channels
+/// absent in the physical view. This applies the SRV mapping to all
+/// three border colors, their signed zeros and the empty-interval value.
+pub fn half_image(dxgi: u32, swizzle: [u8; 4]) -> Option<u64> {
+    let count = match dxgi {
+        54 => 1,
+        34 => 2,
+        10 => 4,
+        _ => return None,
+    };
+    let mut word = u64::from(dxgi);
+    for (i, channel) in swizzle.into_iter().enumerate() {
+        let channel = match channel {
+            0..=5 if channel < count + 2 => channel,
+            2..=5 => u8::from(channel == 5),
+            _ => return None,
+        };
+        word |= u64::from(channel) << (8 + 3 * i);
+    }
+    Some(word)
+}
+
 pub(super) fn valid_image(a: &ResourceAccess, word: u64) -> bool {
+    if word & 255 != PACKED {
+        let channels = std::array::from_fn(|i| ((word >> (8 + 3 * i)) & 7) as u8);
+        return (ordinary(a) || float_cube(a))
+            && half_image((word & 255) as u32, channels) == Some(word);
+    }
     let black = ((word >> 8) & 15) as u8;
     let white = ((word >> 12) & 15) as u8;
     (float_cube(a) && word == PACKED)
@@ -110,7 +138,51 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     }
     for (a, rows) in plan.access.iter_mut().zip(links) {
         a.packed_samplers = rows.map(|s| s.into_iter().collect());
+        a.float16_filter = half_sample(a);
     }
+}
+
+fn half_sample(a: &ResourceAccess) -> bool {
+    (ordinary(a) || float_cube(a)) && a.packed_samplers.as_ref().is_some_and(|s| !s.is_empty())
+}
+
+/// Match a freshly reconstructed *use* proof to the library that will
+/// execute. An older packed object can consume the same rows without the
+/// new arithmetic. Only downgrade the reconstruction, and only for a
+/// whole old plan. Submission still checks the actual library per pair.
+pub(super) fn match_consumers(source: &mut [ResourceAccess], library: &[ResourceAccess]) -> bool {
+    if !library.iter().any(|a| a.float16_filter) {
+        for a in source.iter_mut() {
+            a.float16_filter = false;
+        }
+    }
+    source == library
+}
+
+/// The token importer has already checked its three legal sample
+/// shapes. Emit the identical view-relative reads in both frontends.
+pub(crate) fn token_fetch(s: &mut String, cube: bool, array: bool, offset: &str, line: bool) {
+    let kind = if cube {
+        Kind::TextureCube { component: 9 }
+    } else if array {
+        Kind::Texture2dArray { component: 9 }
+    } else {
+        Kind::Texture2d { component: 9 }
+    };
+    let layer = if array {
+        ", min(pf_ftou(rint(uv)).z, pf_tex.get_array_size() - 1u)"
+    } else {
+        ""
+    };
+    super::texture::shape(kind)
+        .expect("token sample shape")
+        .packed_fetch(
+            s,
+            if cube { "uv.xyz" } else { "uv.xy" },
+            offset,
+            layer,
+            line,
+        );
 }
 
 /// Append one separately lowered body, omitting unused or local rows.
@@ -161,9 +233,13 @@ pub(crate) fn append(
 /// A legacy plan grants no permission to use the packed filtering path.
 pub(crate) fn contract(rows: &[ResourceAccess]) -> Result<()> {
     let current = rows.iter().any(|a| a.packed_samplers.is_some());
+    let half = rows.iter().any(|a| a.float16_filter);
     for a in rows {
         if current && (a.cube_samplers.is_some() || a.packed_samplers.is_some() != image(a)) {
             return Err(invalid("incomplete packed filter image links"));
+        }
+        if a.float16_filter != (half && half_sample(a)) {
+            return Err(invalid("inconsistent float16 filtering proof"));
         }
         let Some(links) = a.packed_samplers.as_ref().or(a.cube_samplers.as_ref()) else {
             continue;
@@ -218,7 +294,7 @@ pub fn check_entry(
     use crate::{ShaderStage as S, StageInfo as I};
     if !rows
         .iter()
-        .any(|r| r.cube_samplers.is_some() || r.packed_samplers.is_some())
+        .any(|r| r.cube_samplers.is_some() || r.packed_samplers.is_some() || r.float16_filter)
     {
         return Ok(());
     }

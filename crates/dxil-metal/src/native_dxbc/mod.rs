@@ -82,6 +82,47 @@ pub struct Binding {
     pub location: Location,
     pub read: bool,
     pub write: bool,
+    /// s0..s15 used for ordinary samples of this float SRV. Some(0)
+    /// proves loads, queries or gathers only. Older objects lack this
+    /// proof and the corresponding signed half filter.
+    pub filter_samplers: Option<u16>,
+}
+
+/// Validate sampler register links even when consuming an older portable
+/// object without compiling the token program again.
+pub fn check_filter_links(rows: &[Binding]) -> Result<(), Error> {
+    if !rows.iter().any(|b| b.filter_samplers.is_some()) {
+        return Ok(());
+    }
+    let mut samplers = 0u16;
+    for b in rows
+        .iter()
+        .filter(|b| b.class == DescriptorRangeType::Sampler || b.resource == Resource::Sampler)
+    {
+        let bit = 1u16
+            .checked_shl(b.register)
+            .ok_or_else(|| Error::Invalid("DXBC sampler register".into()))?;
+        if b.class != DescriptorRangeType::Sampler
+            || b.resource != Resource::Sampler
+            || !b.read
+            || b.write
+            || samplers & bit != 0
+        {
+            return Err(Error::Invalid("invalid DXBC sampler row".into()));
+        }
+        samplers |= bit;
+    }
+    for b in rows {
+        if b.filter_samplers.is_some() != b.float_image()
+            || b.filter_samplers
+                .is_some_and(|mask| mask & !samplers != 0 || samplers == 0)
+        {
+            return Err(Error::Invalid(
+                "inconsistent DXBC float filter links".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,7 +293,8 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     } else {
         None
     };
-    let bindings = p.bindings(req.root_signature.or(embedded.as_deref()))?;
+    let mut bindings = p.bindings(req.root_signature.or(embedded.as_deref()))?;
     p.optimizations = optimize::run(&mut p)?;
+    p.link_samples(&mut bindings)?;
     Ok((p, bindings))
 }

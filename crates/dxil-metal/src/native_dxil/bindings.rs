@@ -266,6 +266,10 @@ pub struct ResourceAccess {
     /// empty list proves that only gathers set the sampled bit. When the
     /// view floor also has a proof it must name precisely these samplers.
     pub packed_samplers: Option<Box<[u32]>>,
+    /// Every linked ordinary sample in this library can filter signed
+    /// half texels with authenticated view and sampler words. An older
+    /// packed link alone only proves R11G11B10 handling.
+    pub float16_filter: bool,
 }
 
 impl ResourceAccess {
@@ -368,6 +372,7 @@ impl ResourceAccess {
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
             packed_samplers: None,
+            float16_filter: false,
             sampler_lod: if r.kind == ResourceKind::Sampler {
                 SamplerLod::Explicit
             } else {

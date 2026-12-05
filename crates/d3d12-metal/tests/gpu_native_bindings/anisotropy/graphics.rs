@@ -64,6 +64,7 @@ fn draw(
             .unwrap();
         for row in rows.iter_mut() {
             row.packed_samplers = None;
+            row.float16_filter = false;
             if row.heap_lod_samplers.contains(&(index as u32)) {
                 row.heap_lod_samplers = Box::default();
             }

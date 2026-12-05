@@ -1,11 +1,7 @@
 // D3D11.3 §§3.2.4.1, 7.18.5–11 and 7.18.16. Apple9 can round
-// RG11B10Float spatial samples at half precision. Read the actual mapped
+// narrow float spatial samples at half precision. Read the actual mapped
 // view, round each spatial result once and blend mips in float. Never
 // fetch an unused neighbor, including at exact mip and texel centers.
-inline float4 pf_mapped_color(uint mask) {
-    return float4((uint4(mask) >> uint4(0, 1, 2, 3)) & 1u);
-}
-
 // Range reduction precedes scaling. Remove the nearest whole period, so
 // tiny negative coordinates keep their low bits. A period is an even
 // number of fixed-point units and cannot change a tie. Nonperiodic axes
@@ -50,6 +46,7 @@ inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
     int fixed = pf_fixed_texel(u, n, mode, linear);
     int i = (fixed >> 8) + offset;
     uint f = linear ? uint(fixed & 255) : 0u;
+    if (uint(i) < uint(n - 1)) return {int2(i, i + 1), f};
     int a = pf_address(i, n, mode);
     int b = f == 0u ? a : pf_address(i + 1, n, mode);
     return {int2(a, b), a == b ? 0u : f};
@@ -67,9 +64,23 @@ inline float4 pf_packed_spatial(float3 uv, int3 extent, int3 offset, uint axes,
         int3 p(x.p.x, y.p.x, z.p.x);
         return any(p < 0) ? border : read_texel(uint3(p));
     }
+    // Keep 2D reads straight-line. Do not fetch an unweighted or
+    // out-of-range neighbor, even for a speculative intermediate.
+    if (axes < 3u) {
+        auto tap = [&](int2 p) {
+            return any(p < 0) ? border : read_texel(uint3(uint2(p), 0u));
+        };
+        uint a = 256u - x.f, b = 256u - y.f;
+        PFPlaneSum sum = {};
+        pf_packed_add(sum, tap(int2(x.p.x, y.p.x)), a * b);
+        if (x.f) pf_packed_add(sum, tap(int2(x.p.y, y.p.x)), x.f * b);
+        if (y.f) pf_packed_add(sum, tap(int2(x.p.x, y.p.y)), a * y.f);
+        if (x.f && y.f) pf_packed_add(sum, tap(int2(x.p.y, y.p.y)), x.f * y.f);
+        return pf_packed_result(sum);
+    }
     // Inactive and collapsed axes contribute weight 256 to one tap.
-    // Each tap weight has denominator 2^24. Texel units add 20 bits.
-    PFPackedSum sum = {};
+    // Each tap weight has denominator 2^24. Texel units add 24 bits.
+    PFVolumeSum sum = {};
     for (uint k = 0; k <= uint(z.f != 0u); ++k) {
         uint wz = k ? z.f : 256u - z.f;
         for (uint j = 0; j <= uint(y.f != 0u); ++j) {
@@ -81,42 +92,5 @@ inline float4 pf_packed_spatial(float3 uv, int3 extent, int3 offset, uint axes,
             }
         }
     }
-    return pf_packed_result(sum, 0x1p-44f);
-}
-
-// Integer reads bypass hardware sampler clamps. Keep their original
-// endpoints, choose min vs mag on the clamped LOD (even on a single-level
-// view), then limit the chosen levels to the actual view. The instruction
-// minimum can make the interval empty (§5.9.4.5.4).
-template<class Fetch>
-inline float4 pf_packed_filter(ulong spatial, uint word, uint image, float last,
-                               float floor_lod, float lod, bool has_min, float minimum,
-                               Fetch fetch) {
-    bool exact = (word >> 24) == 0x4eu;
-    uint mode = exact ? ((word >> 16) & 255u) : word >> 24;
-    float lo = exact ? as_type<float>(uint(spatial >> 16)) : float(word & 4095u) / 64.0f;
-    float hi = exact ? as_type<float>((word << 16) | uint(spatial >> 48))
-                     : float((word >> 12) & 4095u) / 64.0f;
-    if (floor_lod > 0.0f) lo = max(lo, floor_lod);
-    if (has_min) {
-        lo = pf_max(lo, minimum);
-        if (lo > min(hi, last)) return pf_mapped_color(image >> 8);
-    }
-    float clamped = pf_max(lo, pf_min(hi, lod));
-    uint filter = uint(spatial) & 3u;
-    bool linear = filter == 1u || filter == (clamped <= 0.0f ? 2u : 3u);
-    float4 border = pf_mapped_color(image >> ((spatial & 2048ul) ? 12 : 8));
-    float l = clamp(clamped, 0.0f, last);
-    uint m = uint(floor(l));
-    float f = l - float(m);
-    if (mode == 0xa3u) {
-        m += uint(f >= 0.5f);
-        f = 0.0f;
-    }
-    float4 result;
-    for (uint i = 0; i <= uint(f != 0.0f); ++i) {
-        float4 t = fetch(m + i, linear, border);
-        result = i == 0 ? t : pf_weighted(result, t, f);
-    }
-    return result;
+    return pf_packed_result(sum);
 }

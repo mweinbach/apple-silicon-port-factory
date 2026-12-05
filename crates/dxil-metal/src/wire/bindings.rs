@@ -84,6 +84,9 @@ const VIEW_LOD_IMAGE: u8 = 21;
 const DXIL_PACKED_FILTER: u8 = 19;
 const PACKED_IMAGE: u8 = 22;
 const WITH_FLOOR: u32 = 1 << 8;
+// Also complemented in the link stream. Older readers see an invalid
+// stage. Keep this bit clear for pre-existing libraries on read and re-export.
+const WITH_HALF: u32 = 1 << 31;
 
 // Exactly the plans outside the old wire contract must name their stage
 // above the floor bit, on every floor image and in its complemented copy.
@@ -124,7 +127,7 @@ fn packed_param(e: &il::ResourceAccess, stage: u32) -> u32 {
     let Some(component @ (9 | 13 | 14)) = e.kind.texture_component() else {
         return 0;
     };
-    let shape = shape | (component << 4);
+    let shape = shape | (component << 4) | if e.float16_filter { WITH_HALF } else { 0 };
     if e.cube_samplers.is_some() {
         return 0;
     }
@@ -168,6 +171,13 @@ fn lod_image(tag: Option<u8>) -> u8 {
     } else {
         HEAP_LOD_IMAGE
     }
+}
+
+// Echo the filter mask with the image kind and stage folded into its
+// complement. A changed shape or stage must never reinterpret the mask.
+fn token_filter(kind: u8, stage: ShaderStage, mask: u16) -> u32 {
+    let echo = !mask ^ (u16::from(kind) << 8) ^ (stage.to_raw() as u16);
+    u32::from(mask) | (u32::from(echo) << 16)
 }
 
 fn scalar(s: Scalar) -> u32 {
@@ -325,6 +335,7 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                     // Never silently discard a conflicting link on encode.
                     // Kind zero is invalid in every DXIL binding version.
                     k if (e.guarded_raw && k != K::Raw)
+                        || (e.float16_filter && e.packed_samplers.is_none())
                         || (tag == DXIL_INDEXED_DRAW && e.inactive.is_some())
                         || (tag != DXIL_V7 && e.mip_guard.is_some()) =>
                     {
@@ -478,6 +489,17 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                     R::TextureCube(t) => (7, scalar(t)),
                     R::Sampler => (6, 0),
                 };
+                // Kind 8/9/10 proves a float SRV with checked ordinary
+                // samples. The mask and its complement fit the former
+                // scalar parameter. Keep the original kind on re-export.
+                let (kind, param) = match (kind, param, e.filter_samplers) {
+                    (k @ (4 | 5 | 7), 0, Some(mask)) => {
+                        let k = if k == 7 { 10 } else { k + 4 };
+                        (k, token_filter(k, stage, mask))
+                    }
+                    (_, _, Some(_)) => (255, 0),
+                    (k, p, None) => (k, p),
+                };
                 w.u32(e.class as u32).u32(e.register).u8(kind).u32(param);
                 location(w, e.location);
                 w.u8(e.read as u8 | (e.write as u8) << 1);
@@ -504,6 +526,7 @@ fn dxil(
     let mut heap_lod_samplers = Box::default();
     let mut cube_samplers = None;
     let mut packed_samplers = None;
+    let mut float16_filter = false;
     let kind = match (kind_tag, param) {
         (HEAP_LOD_IMAGE | VIEW_LOD_IMAGE, 2 | 7) | (CUBE_IMAGE, 5 | 9) | (PACKED_IMAGE, _)
             if version >= DXIL_V3 =>
@@ -522,7 +545,8 @@ fn dxil(
                 return Err(bad("DXIL packed image shape"));
             }
             let floor = kind_tag == PACKED_IMAGE && param & WITH_FLOOR != 0;
-            let stage = param >> 9;
+            float16_filter = kind_tag == PACKED_IMAGE && param & WITH_HALF != 0;
+            let stage = (param & !WITH_HALF) >> 9;
             if (floor && floor_stage.replace(stage).is_some_and(|old| old != stage))
                 || (!floor && stage != 0)
             {
@@ -751,6 +775,7 @@ fn dxil(
         heap_lod_samplers,
         cube_samplers,
         packed_samplers,
+        float16_filter,
         class,
         space,
         register,
@@ -786,8 +811,9 @@ fn dxil(
     Ok(record)
 }
 
-fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
+fn dxbc(r: &mut Reader<'_>, stage: ShaderStage) -> Result<bc::Binding, Error> {
     let (class, register) = (class(r)?, r.u32()?);
+    let mut filter_samplers = None;
     let resource = match (r.u8()?, r.u32()?) {
         (0, vectors) => R::ConstantBuffer { vectors },
         (1, 0) => R::RawBuffer,
@@ -797,6 +823,14 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
         (5, n) => R::Texture2DArray(read_scalar(n)?),
         (7, n) => R::TextureCube(read_scalar(n)?),
         (6, 0) => R::Sampler,
+        (k @ 8..=10, bits) if bits == token_filter(k, stage, bits as u16) => {
+            filter_samplers = Some(bits as u16);
+            match k {
+                8 => R::Texture2D(Scalar::Float),
+                9 => R::Texture2DArray(Scalar::Float),
+                _ => R::TextureCube(Scalar::Float),
+            }
+        }
         _ => return Err(bad("DXBC binding kind")),
     };
     let location = read_location(r)?;
@@ -811,6 +845,7 @@ fn dxbc(r: &mut Reader<'_>) -> Result<bc::Binding, Error> {
         location,
         read: flags & 1 != 0,
         write: flags & 2 != 0,
+        filter_samplers,
     })
 }
 
@@ -955,7 +990,11 @@ pub(super) fn get(
         }
         NativeBindings::Dxil(entries)
     } else {
-        NativeBindings::Dxbc((0..n).map(|_| dxbc(r)).collect::<Result<_, _>>()?)
+        let rows = (0..n)
+            .map(|_| dxbc(r, stage))
+            .collect::<Result<Vec<_>, _>>()?;
+        bc::check_filter_links(&rows).map_err(|_| bad("DXBC filter links"))?;
+        NativeBindings::Dxbc(rows)
     })
 }
 
@@ -972,6 +1011,66 @@ mod tests {
     }
 
     use crate::{wire, CompiledShader, ShaderReflection, ShaderStage as S, StageInfo};
+
+    #[test]
+    fn token_half_links_are_checked_and_old_plans_remain_old() {
+        let image = bc::Binding {
+            class: DescriptorRangeType::Srv,
+            register: 1,
+            resource: R::Texture2D(Scalar::Float),
+            location: L::Linear { offset: 0 },
+            read: true,
+            write: false,
+            filter_samplers: Some(1 << 15),
+        };
+        let sampler = bc::Binding {
+            class: DescriptorRangeType::Sampler,
+            register: 15,
+            resource: R::Sampler,
+            location: L::Linear { offset: 24 },
+            filter_samplers: None,
+            ..image.clone()
+        };
+        let encode = |rows: &NativeBindings| {
+            let mut w = Writer::default();
+            put(&mut w, rows);
+            w.buf
+        };
+        let read =
+            |bytes: &[u8], stage| get(&mut Reader::new(bytes), ShaderProducer::NativeDxbc, stage);
+        for mask in [None, Some(0), Some(1 << 15)] {
+            let rows = NativeBindings::Dxbc(vec![
+                bc::Binding {
+                    filter_samplers: mask,
+                    ..image.clone()
+                },
+                sampler.clone(),
+            ]);
+            let bytes = encode(&rows);
+            assert_eq!(bytes[17], if mask.is_some() { 8 } else { 4 });
+            let restored = read(&bytes, S::Fragment).unwrap();
+            assert_eq!(rows, restored);
+            assert_eq!(encode(&restored), bytes);
+            if mask.is_some() {
+                assert!(read(&bytes, S::Compute).is_err());
+                for i in 17..22 {
+                    let mut broken = bytes.clone();
+                    broken[i] ^= 1;
+                    assert!(read(&broken, S::Fragment).is_err());
+                }
+            }
+        }
+        for register in [0, 16] {
+            let rows = NativeBindings::Dxbc(vec![
+                image.clone(),
+                bc::Binding {
+                    register,
+                    ..sampler.clone()
+                },
+            ]);
+            assert!(read(&encode(&rows), S::Fragment).is_err());
+        }
+    }
 
     fn fragment(bindings: NativeBindings) -> CompiledShader {
         CompiledShader {
@@ -1073,6 +1172,7 @@ mod tests {
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
             packed_samplers: None,
+            float16_filter: false,
             atomic: false,
             counter: false,
             globally_coherent: false,
@@ -1238,6 +1338,17 @@ mod tests {
                 ..current[0].clone()
             });
         }
+        // Retain the older link spelling exactly. The new proof only
+        // applies to float rows with at least one ordinary sampler.
+        let old = fragment(NativeBindings::Dxil(current.clone()));
+        assert_eq!(round_trip(&old).unwrap(), old);
+        for a in &mut current {
+            a.float16_filter = a.kind.texture_component() == Some(9)
+                && a.packed_samplers.as_ref().is_some_and(|s| !s.is_empty());
+        }
+        let mut partial = current.clone();
+        partial[0].float16_filter = false;
+        reject(partial);
         let combined = fragment(NativeBindings::Dxil(current.clone()));
         assert_eq!(round_trip(&combined).unwrap(), combined);
         // Linked bodies have independent handle numbering. Project out
@@ -1277,6 +1388,9 @@ mod tests {
         assert_eq!(packed.buf[0], DXIL_PACKED_FILTER);
         let base = 9 + u64::from_le_bytes(packed.buf[1..9].try_into().unwrap()) as usize;
         assert!(decode(&packed.buf[base..]).is_err());
+        let mut lost = packed.buf.clone();
+        lost[base + 9 + 16] ^= 0x80;
+        assert!(decode(&lost).is_err(), "lost float16 bit");
         for i in 0..base {
             let mut bytes = packed.buf.clone();
             bytes[i] ^= 1;

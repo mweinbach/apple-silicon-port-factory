@@ -137,6 +137,7 @@ pub(super) fn run(q: &Queue) {
             };
             for row in rows.iter_mut() {
                 row.packed_samplers = None;
+                row.float16_filter = false;
                 row.heap_lod_samplers = Box::default();
             }
             let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();

@@ -388,6 +388,7 @@ pub(super) fn verify(
                         heap_lod_samplers: Box::default(),
                         cube_samplers: None,
                         packed_samplers: None,
+                        float16_filter: false,
                         sampler_lod: if sampler {
                             super::SamplerLod::Explicit
                         } else {

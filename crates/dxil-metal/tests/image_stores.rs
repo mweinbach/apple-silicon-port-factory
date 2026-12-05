@@ -63,6 +63,10 @@ fn prove_the_actual_coordinates_and_complete_plan() {
         assert_eq!(copy.extent([3, 2, 2], [1, 1, 0]), None);
         assert_eq!(copy.extent([3, 2, 2], [65536, 1, 1]), None);
         assert_eq!(copy.extent([3, 2, 1], [2, 3, 4]), None);
+        let mut rows = t.access;
+        let copy = copy.for_library(&rows).unwrap();
+        rows[0].register += 1;
+        assert!(copy.for_library(&rows).is_none());
     }
 }
 

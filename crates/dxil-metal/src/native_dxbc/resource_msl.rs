@@ -15,6 +15,21 @@ pub(super) fn declarations(bindings: &[Binding], types: &mut String, init: &mut 
         return;
     }
     types.push_str(include_str!("descriptors.metal"));
+    if bindings
+        .iter()
+        .any(|b| b.filter_samplers.is_some_and(|m| m != 0))
+    {
+        // The LOD rules choose the ordered operand for a single NaN.
+        types.push_str(
+            "inline float pf_max(float a, float b) { return isnan(b) || a >= b ? a : b; }\n",
+        );
+        types.push_str(
+            "inline float pf_min(float a, float b) { return isnan(b) || a < b ? a : b; }\n",
+        );
+        types.push_str(include_str!("../native_dxil/texture/lod.metal"));
+        types.push_str(include_str!("../native_dxil/texture/packed.metal"));
+        types.push_str(include_str!("../native_dxil/texture/cube.metal"));
+    }
     if bindings.iter().any(|b| matches!(b.resource, Resource::TypedBuffer(_))) {
         super::typed::helpers(types);
     }
@@ -236,6 +251,50 @@ fn typed(m: &Memory, s: &mut String, ty: &str, fence: bool) {
     s.push_str("  }\n}\n");
 }
 
+// Only a checked half pair takes this branch. Keep all other token
+// operations on their original path, including standalone zero-word
+// descriptors. Both resource and sampler selections are fixed registers.
+fn half_sample(
+    s: &mut String,
+    n: &str,
+    sam: &str,
+    mode: &Sample,
+    cube: bool,
+    array: bool,
+    offset: &str,
+) {
+    writeln!(s, "    uint pf_image = uint({n}->meta >> 32);").unwrap();
+    writeln!(s, "    uint pf_word = uint({sam}->meta >> 32);").unwrap();
+    s.push_str("    if (min_lod <= float(tex.get_num_mip_levels()-1u) && pf_word != 0u && pf_image != 0u && (pf_image & 255u) != 26u) {\n");
+    writeln!(s, "      auto pf_tex = tex; ulong pf_state = {sam}_view->spatial;").unwrap();
+    writeln!(s, "      float pf_bias = as_type<float>(uint({sam}->meta));").unwrap();
+    let line = !cube && !matches!(mode, Sample::Level(_));
+    let requested = if let Sample::Level(lod) = mode {
+        format!("{}.x + pf_bias", float(*lod))
+    } else {
+        let sw = if cube { "xyz" } else { "xy" };
+        let (dx, dy) = if let Sample::Grad(x, y) = mode {
+            (format!("{}.{sw}", float(*x)), format!("{}.{sw}", float(*y)))
+        } else {
+            (format!("dfdx(uv.{sw})"), format!("dfdy(uv.{sw})"))
+        };
+        let base = if cube {
+            format!("pf_cube_lod(uv.xyz, {dx}, {dy}, float(tex.get_width()))")
+        } else {
+            writeln!(s, "      auto pf_fp = pf_footprint(pf_read_limits(pf_word), float2(tex.get_width(), tex.get_height()), {dx}, {dy});").unwrap();
+            "pf_fp.lod".into()
+        };
+        let mut lod = format!("{base} + pf_bias");
+        if let Sample::Bias(b) = mode {
+            write!(lod, " + {}.x", float(*b)).unwrap();
+        }
+        lod
+    };
+    writeln!(s, "      float pf_requested = {requested};").unwrap();
+    crate::native_dxil::packed_filter::token_fetch(s, cube, array, offset, line);
+    s.push_str("      result = as_type<uint4>(pf_packed_filter(pf_state, pf_word, pf_image, float(tex.get_num_mip_levels()-1u), min_lod, pf_requested, false, 0.0f, pf_level_color, [&]() { return pf_mapped_color(pf_image, 0u); }));\n    } else\n");
+}
+
 fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
     let n = binding(m);
     let array = matches!(m.resource, Resource::Texture2DArray(_));
@@ -328,6 +387,9 @@ fn texture(m: &Memory, s: &mut String, ty: &str, fence: bool) {
                     format!("sample(state, {uv}, {lod}, min_lod_clamp(min_lod){texel_offset})")
                 }
             };
+            if !matches!(mode, Sample::Gather(..)) {
+                half_sample(s, &n, &sam, mode, cube, array, &offset);
+            }
             writeln!(
                 s,
                 "    if (min_lod <= float(tex.get_num_mip_levels()-1u){extra}) result = as_type<uint4>(tex.{method});"

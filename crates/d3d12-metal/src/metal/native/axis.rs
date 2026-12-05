@@ -52,11 +52,13 @@ pub(in crate::metal) fn checked(
     {
         return Ok(None);
     }
-    let proof = DispatchUses::from_dxil(dxil, rs).map_err(|e| e.to_string())?;
-    if proof.as_ref().is_some_and(|p| p.bindings() != rows) {
-        return Err("dispatch axis proof disagrees with the complete native binding plan".into());
-    }
-    Ok(proof)
+    let Some(proof) = DispatchUses::from_dxil(dxil, rs).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    proof
+        .for_library(rows)
+        .map(Some)
+        .ok_or_else(|| "dispatch axis proof disagrees with the complete native binding plan".into())
 }
 
 // The public fields of a pipeline can be replaced. Pin the exact original

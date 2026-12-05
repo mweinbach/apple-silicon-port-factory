@@ -111,6 +111,8 @@ fn complete_plan_includes_empty_gather_and_nonempty_sample_links() {
             .unwrap()
     };
     assert_eq!(srv(0).packed_samplers.as_deref(), Some([].as_slice()));
+    assert!(!srv(0).float16_filter);
+    assert!(srv(1).float16_filter);
     assert_eq!(
         srv(1).packed_samplers.as_deref(),
         Some([sampler].as_slice())
@@ -122,4 +124,18 @@ fn complete_plan_includes_empty_gather_and_nonempty_sample_links() {
             .collect::<Vec<_>>(),
         [srv(1)]
     );
+    let reconstructed = || DispatchUses::from_dxil(dxil, &root).unwrap().unwrap();
+    assert_eq!(reconstructed().for_library(rows).unwrap().bindings(), rows);
+    let mut old = rows.to_vec();
+    for a in &mut old {
+        a.float16_filter = false;
+    }
+    assert_eq!(reconstructed().for_library(&old).unwrap().bindings(), old);
+    assert!(indexed::matches_optimized_access(dxil, &root, &old).unwrap());
+    old.iter_mut()
+        .find(|a| a.packed_samplers.is_some())
+        .unwrap()
+        .packed_samplers = None;
+    assert!(reconstructed().for_library(&old).is_none());
+    assert!(!indexed::matches_optimized_access(dxil, &root, &old).unwrap());
 }

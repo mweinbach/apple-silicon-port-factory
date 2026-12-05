@@ -186,6 +186,7 @@ impl Program {
                     location,
                     read: d.read,
                     write: d.write,
+                    filter_samplers: None,
                 })
             })
             .collect()
