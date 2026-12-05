@@ -86,6 +86,16 @@ pub(super) fn run(q: &Queue) {
         .execute_indirect(&patch(4), 1, args.gpu_va, None, None)
         .unwrap_err();
     assert!(e.contains("unbounded"), "{e}");
+    let sampler = |u| {
+        views::sampler_entry(&views::SamplerDesc {
+            address: [u, 1, 1],
+            max_lod: f32::MAX,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    // Create the Metal states now. Both heap slots are still filled after Close.
+    let (wrap, clamp) = (sampler(1), sampler(3));
     list.dispatch(1, 1, 1).unwrap();
     list.compute_root.set_constants(1, 4, &second).unwrap();
     list.execute_indirect(&patch(7), 1, args.gpu_va, None, None)
@@ -100,22 +110,14 @@ pub(super) fn run(q: &Queue) {
     put(&heap, 5, raw(&input[0], false));
     put(&heap, 6, [0xff; 24]); // Unselected even though it lies between the two slots.
     put(&heap, 7, srv); // Wrong view for the second command's table SRV.
-    let sampler = |u| {
-        views::sampler_entry(&views::SamplerDesc {
-            address: [u, 1, 1],
-            max_lod: f32::MAX,
-            ..Default::default()
-        })
-        .unwrap()
-    };
-    put(&samplers, 0, sampler(1));
-    put(&samplers, 1, sampler(3));
+    put(&samplers, 0, wrap);
+    put(&samplers, 1, clamp);
     rejected(q, &list, "slot 6"); // Diagnostics are relative to the interior table.
     put(&heap, 7, raw(&input[1], false));
     put(&samplers, 0, NULL);
     rejected(q, &list, "slot 0");
     assert_eq!(read::<16>(&out[0]), [GUARD; 16]);
-    put(&samplers, 0, sampler(1));
+    put(&samplers, 0, wrap);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     check(&out[0], 10, 11., 11);

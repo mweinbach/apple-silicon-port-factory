@@ -204,7 +204,49 @@ pub(super) struct Registry {
     views: HashMap<Key, Publications>,
     resource_heaps: resource_heap::Heaps,
     pub(super) samplers: HashMap<Slot, Result<super::views::SamplerFact, &'static str>>,
+    // views::sampler_state retains every state for the life of the process.
+    // This append-only map assigns each opaque Metal ID its first publication
+    // ordinal, independent of guest slot writes and descriptor descriptions.
+    sampler_ids: HashMap<u64, usize>,
     sampler_heaps: sampler_heap::Heaps,
+}
+
+impl Registry {
+    pub(super) fn publish_sampler_id(&mut self, id: u64) {
+        let next = self.sampler_ids.len();
+        self.sampler_ids.entry(id).or_insert(next);
+    }
+
+    pub(super) fn check_sampler_id(&self, id: u64, count: usize) -> Result<(), String> {
+        match self.sampler_ids.get(&id) {
+            Some(&ordinal) if ordinal < count => Ok(()),
+            Some(_) => Err(format!(
+                "Metal sampler state first published after recording this operation (ID {id:#x}). \
+                 Use an earlier state or record the command again"
+            )),
+            None => Err("unknown Metal sampler state".into()),
+        }
+    }
+}
+
+// Snapshot before encoding each operation. An indirect sampler ID first
+// created later can silently select a different filter on already encoded
+// work. MTLSamplerState is not an allocation we can add to a residency set.
+pub(super) fn published_sampler_count() -> usize {
+    registry().read().unwrap().sampler_ids.len()
+}
+
+#[test]
+fn sampler_visibility_follows_first_publication_of_the_opaque_id() {
+    let mut r = Registry::default();
+    r.publish_sampler_id(90);
+    let recorded = r.sampler_ids.len();
+    r.publish_sampler_id(3);
+    r.publish_sampler_id(90);
+    assert!(r.check_sampler_id(90, recorded).is_ok());
+    assert!(r.check_sampler_id(3, recorded).is_err());
+    assert!(r.check_sampler_id(3, r.sampler_ids.len()).is_ok());
+    assert!(r.check_sampler_id(4, usize::MAX).is_err());
 }
 
 static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();

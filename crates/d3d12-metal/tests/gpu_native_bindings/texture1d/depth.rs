@@ -76,6 +76,7 @@ pub(super) fn run(q: &Queue) {
         list.compute_root.set_table(0, heap.gpu_base).unwrap();
         list.compute_root.set_table(1, samplers.gpu_base).unwrap();
         list.compute_root.set_descriptor(2, out.gpu_va).unwrap();
+        let selected = comparison(min_lod, 3);
         list.dispatch(1, 1, 1).unwrap();
         list.close().unwrap();
         put(&heap, 0, if bound { single } else { NULL });
@@ -83,12 +84,12 @@ pub(super) fn run(q: &Queue) {
         if bound && min_lod == 0. {
             put(&samplers, 0, ordinary);
             rejected(q, &list, "sampler comparison");
-            put(&samplers, 0, comparison(0., 3));
+            put(&samplers, 0, selected);
             put(&heap, 0, views::srv_entry(Some(&color), None).unwrap());
             rejected(q, &list, "requires a D32 or D16 depth view");
             put(&heap, 0, single);
         }
-        put(&samplers, 0, comparison(min_lod, 3));
+        put(&samplers, 0, selected);
         q.try_submit(&[&list.cb]).unwrap();
         q.wait_idle();
         let actual = read::<17>(&out);

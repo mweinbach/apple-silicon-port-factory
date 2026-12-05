@@ -223,6 +223,7 @@ impl Check {
                 if fact.anisotropic && self.requires_isotropic {
                     return Err("cannot prove isotropic filtering for a sampled 1D or 3D view".into());
                 }
+                live.check_sampler_id(slot.gpu_va, self.published_samplers)?;
                 if let Some(p) = &mut aliases.projection {
                     p.sampler(binding, fact.projectable);
                 }
