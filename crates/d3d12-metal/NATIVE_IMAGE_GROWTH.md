@@ -1,8 +1,10 @@
-# Compute handoffs to larger placed images
+# Compute handoffs to larger placed images and back to used volumes
 
 This extends the [direct image handoff](NATIVE_IMAGE_HANDOFF.md) and
 [tiled handoff](NATIVE_TILED_HANDOFF.md) when
 the incoming image grows along at least one axis and shrinks along none.
+A direct full-volume store can also return to a previously used smaller
+volume under the conditions below.
 The ordinary alias check runs first. An explicit activation can use
 different shapes, partial writes and the application's own initialization.
 Only a failed ordinary check can reach this compatibility path. Each
@@ -67,6 +69,18 @@ For a dynamic origin the GPU reads the final words after prior work.
 Only zero enables the requested grid. A miss leaves zero groups for the
 entire dispatch, including its other outputs, and reports an error.
 
+**Return to a smaller used volume.** The same direct full store, source,
+origin and queue proofs apply. The entire larger predecessor must still
+be active and ungranted, with no intervening contact by another alias.
+The new volume starts at the same base, shrinks along at least one axis,
+grows along none and fits inside the previous allocation. Either exact
+owner can have earlier work pending in order on this queue. A third
+pending overlap anywhere in the larger interval rejects the return.
+Only the smaller span changes owners. The old owner still occupies the
+suffix, and the whole larger interval and exact input stay protected
+through diagnosis. A fresh smaller volume keeps its original first-use
+check. No partial writer gains permission to reuse valid contents.
+
 **Renderable 2D UAVs.** The existing typed discard writes transparent
 black. A previously used destination still needs a confirmed invalidating
 write on the other owner after every prior destination contact. Each
@@ -129,6 +143,9 @@ read every row and check padding, live and retired suffixes, changed
 descriptors, queue order, denial and explicit initialization. Comparing
 both physical alias views across a denied operation checks that it did
 no writes. It assigns no D3D value to an invalid alias.
+The [return tests](tests/gpu_native_bindings/handoff/volume/returns.rs)
+grow and shrink the same pair, check an explicit suffix grant and verify
+both physical views after a late origin denial.
 The [color tests](tests/gpu_native_bindings/handoff/color/growth.rs)
 check independent invalidations and both outputs on a late witness miss.
 The [tile tests](tests/gpu_native_bindings/handoff/tile_growth.rs)

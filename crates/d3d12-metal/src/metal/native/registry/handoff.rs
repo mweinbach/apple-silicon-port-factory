@@ -287,10 +287,9 @@ impl Operation {
             let input = linked.ok_or("no still-active input from the preceding possible reader")?;
             // A previously submitted color target needs independent
             // invalidation. Publication rechecks after the final operand.
-            let renewal = !b.image.volume
-                && keep.allocations[&c.next.owner]
-                    .submitted
-                    .load(Ordering::Acquire);
+            let submitted = keep.allocations[&c.next.owner]
+                .submitted
+                .load(Ordering::Acquire);
             let action = if b.image.volume {
                 if store.volume_source.is_none() || !store.unconditional {
                     return Err("volume lacks an independent full store".into());
@@ -304,36 +303,41 @@ impl Operation {
                 args.discard(n, b.texture, b.image.size)?;
                 if store.unconditional {
                     "render-target initialization to transparent black before full stores"
-                } else if renewal {
+                } else if submitted {
                     args.require_store(n)?;
                     "render-target discard to transparent black subject to GPU confirmation of a store. Unwritten texels are undefined in the source and may differ"
                 } else {
                     "fresh render-target discard to transparent black. This consumes the previous alias even if all conditional stores skip. Unwritten texels are undefined in the source and may differ"
                 }
             };
-            if grows {
-                keep.require_growth(
+            // A reused smaller volume has the same full overwrite
+            // requirement as growth. Still consume only the smaller
+            // interval below. A racing first use fails the ordinary
+            // freshness check if we did not request history here.
+            if grows || (b.image.volume && submitted) {
+                keep.require_resize(
                     c.old,
                     c.earlier.image,
                     c.next,
                     b.image,
                     input.range,
-                    renewal,
+                    submitted,
                 )?;
+            } else if submitted {
+                keep.require_image_history(
+                    c.old,
+                    c.earlier.image,
+                    c.next,
+                    b.image,
+                    Scope::Ordinary,
+                )?;
+            } else {
+                keep.handoffs.required.push(c.next.owner);
+            }
+            if grows {
                 keep.activity.grow_image(c.old, c.next, c.earlier)?;
             } else {
                 keep.activity.initialize_image(c.old, c.next, c.earlier)?;
-                if renewal {
-                    keep.require_image_history(
-                        c.old,
-                        c.earlier.image,
-                        c.next,
-                        b.image,
-                        Scope::Ordinary,
-                    )?;
-                } else {
-                    keep.handoffs.required.push(c.next.owner);
-                }
             }
             let r = &rows[b.row];
             keep.handoff_warnings.push(format!(
@@ -578,7 +582,7 @@ pub(super) struct Publication {
 }
 impl Pins {
     pub(in crate::metal::native) fn has_handoffs(&self) -> bool {
-        !self.handoffs.required.is_empty() || !self.growth.is_empty()
+        !self.handoffs.required.is_empty() || !self.resizes.is_empty()
     }
     pub(in crate::metal::native) fn publish_placements(
         &mut self,
@@ -610,7 +614,7 @@ impl Pins {
             weak.upgrade()
                 .is_some_and(|r| !r.complete.load(Ordering::Acquire))
         });
-        self.check_growth(queue, live, |id| active.contains_key(&id))?;
+        self.check_resizes(queue, live, |id| active.contains_key(&id))?;
         for (&id, weak) in active.iter() {
             if !self.allocations.contains_key(&id) {
                 continue;
@@ -661,7 +665,7 @@ impl Pins {
                 .copied()
                 .chain(self.invalidations.predecessors())
                 .chain(
-                    self.growth
+                    self.resizes
                         .iter()
                         .flat_map(|g| [g.before.owner, g.after.owner]),
                 )

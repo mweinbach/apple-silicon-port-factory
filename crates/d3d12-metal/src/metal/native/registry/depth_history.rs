@@ -6,8 +6,8 @@
 use super::{
     depth_order::{Envelope, Values},
     depth_reuse::placement,
-    growth::Growth,
     handoff::QueueId,
+    resize::Resize,
     strict_native, Class, MtlTexture, Pins, Range, RecordedResource, Resident, Resource, Slot,
     View,
 };
@@ -500,26 +500,21 @@ impl Flight {
     }
 
     // check() already requires queue order for every protected overlap
-    // and quarantines failures. Growth also needs an empty extension.
-    // Even on this queue, allow only the exact active predecessor while
-    // earlier work is pending. Its D3D handle may already have retired.
-    fn check_growth(&self, growth: &[Growth]) -> Result<(), String> {
-        if growth.is_empty()
+    // and quarantines failures. Check every pending interval as well.
+    // Its D3D handle may already have retired.
+    fn check_resizes(&self, resizes: &[Resize]) -> Result<(), String> {
+        if resizes.is_empty()
             || matches!(&self.lifetime, Lifetime::Observed(e) if e.lease.result() != PENDING)
         {
             return Ok(());
         }
         if self.images.unbounded {
-            return Err("unbounded pending placement use conflicts with growing image".into());
+            return Err("unbounded pending placement use conflicts with image resize".into());
         }
-        for g in growth {
-            if let Some(r) = self
-                .touched
-                .iter()
-                .find(|&&r| g.overlaps(r) && r != g.before)
-            {
+        for resize in resizes {
+            if let Some(r) = self.touched.iter().find(|&&r| resize.pending_conflict(r)) {
                 return Err(format!(
-                    "pending placement use conflicts with growing image on heap {:#x}, owner {:#x} [{:#x},{:#x})",
+                    "pending placement use conflicts with image resize on heap {:#x}, owner {:#x} [{:#x},{:#x})",
                     r.heap, r.owner, r.lo, r.hi
                 ));
             }
@@ -766,7 +761,7 @@ impl Pins {
         protected.append(&mut self.handoffs.protected);
         for f in &history.flying {
             f.check(queue, &touched, &protected, self.depth.opaque, images)?;
-            f.check_growth(&self.growth)?;
+            f.check_resizes(&self.resizes)?;
         }
         if !protected.is_empty() && queue.is_none() {
             return Err("protected placements require an observed public queue".into());
