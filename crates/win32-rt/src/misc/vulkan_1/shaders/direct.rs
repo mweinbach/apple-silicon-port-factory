@@ -65,6 +65,7 @@ impl Context<'_> {
             self.create as *const c_void,
             self.pipelines as *const c_void,
             has_sets,
+            true,
         )?;
         let request = ProgramRequest {
             driver,
@@ -100,16 +101,12 @@ impl Context<'_> {
             };
             // The reviewed mvk_private_api.h headers distinguish source
             // from data. A replay must never submit source, even on a hit.
-            let backend = match (replay, output.words.first().copied()) {
-                (true, Some(0x1998_1215)) => "metallib",
-                (false, Some(0x1996_0412)) => "msl",
-                _ => return Err(invalid("wrong direct module envelope for Vulkan mode")),
-            };
+            let backend = if replay { "metallib" } else { "msl" };
             let info = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 p_next: ptr::null(),
                 flags: 0,
-                code_size: output.code_size()?,
+                code_size: output.submission_size(replay)?,
                 p_code: output.words.as_ptr(),
             };
             let name = CString::new(output.info.metal_entry.as_str())
@@ -138,6 +135,7 @@ impl Context<'_> {
             // and stores the MSL function name on the library. Specialization
             // is already baked and leaves no Metal function constants.
             stage.header.next = ptr::null();
+            stage.specialization = ptr::null();
             stage.module = handle;
         }
         if store {

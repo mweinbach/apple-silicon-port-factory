@@ -5,22 +5,6 @@
 use super::{compiler, unsupported, Failure};
 use crate::spirv_metal::{BindingPlan, MetalSlot, PreparedShader, ShaderTranslation};
 
-pub(super) fn envelope(source: &str) -> Result<Vec<u32>, Failure> {
-    if source.is_empty() || source.contains('\0') {
-        return Err(compiler("invalid MSL text"));
-    }
-    let mut bytes = source.as_bytes().to_vec();
-    bytes.push(0);
-    bytes.resize(bytes.len().next_multiple_of(4), 0);
-    let mut words = vec![super::MSL_SOURCE];
-    words.extend(
-        bytes
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
-    );
-    Ok(words)
-}
-
 fn adapt_sizes(
     shader: &PreparedShader<'_>,
     plan: &BindingPlan,
