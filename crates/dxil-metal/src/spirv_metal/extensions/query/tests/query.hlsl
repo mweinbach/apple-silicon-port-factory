@@ -147,3 +147,28 @@ void overlapping(uint lane : SV_GroupIndex) {
         error |= 32;
     records[lane] = uint4(seen,first,count,error);
 }
+
+// Ignoring a candidate must continue even with TerminateOnFirstHit. The
+// other lane confirms every candidate and must finish at the nearer hit.
+[numthreads(2,1,1)]
+void continuedTriangles(uint lane : SV_GroupIndex) {
+    RayQuery<RAY_FLAG_NONE> q;
+    RayDesc ray;
+    ray.Origin = float3(0,0,0);
+    ray.Direction = float3(0,0,1);
+    ray.TMin = 0;
+    ray.TMax = 10;
+    q.TraceRayInline(scene,lane ? RAY_FLAG_SKIP_CLOSEST_HIT_SHADER :
+                     RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,255,ray);
+    uint first = ~0u, count = 0;
+    while (q.Proceed()) {
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        if (count == 0) first = q.CandidateInstanceIndex();
+        ++count;
+        if (lane || count != 1) q.CommitNonOpaqueTriangleHit();
+    }
+    uint4 result = uint4(first,count,~0u,~0u);
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        result.zw = uint2(q.CommittedInstanceIndex(),asuint(q.CommittedRayT()));
+    records[lane] = result;
+}
