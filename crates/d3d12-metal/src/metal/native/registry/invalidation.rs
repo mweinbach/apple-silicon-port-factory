@@ -328,7 +328,9 @@ impl History {
         let (ty, allowed, usage) = match d.Dimension {
             dim::TEXTURE2D
                 if d.DepthOrArraySize == 1
-                    && (render || d.Flags == flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS) =>
+                    && (render
+                        || d.Flags
+                            == flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS) =>
             {
                 (MTLTextureType::Type2D, 0x84, MTLTextureUsage::RenderTarget)
             }

@@ -210,7 +210,9 @@ impl Contacts {
     }
 
     pub(super) fn untouched_since(&self, at: usize, range: Range) -> bool {
-        self.events.get(at..).is_some_and(|events| events.iter().all(|&(r, _)| r != range))
+        self.events
+            .get(at..)
+            .is_some_and(|events| events.iter().all(|&(r, _)| r != range))
     }
 
     pub(super) fn touch(&mut self, r: Range) {

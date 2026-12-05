@@ -216,7 +216,9 @@ impl ColorClear {
         } else {
             None
         };
-        let fragment = if format == 26 && owner.history.is_some() && !plan.pending_depth()
+        let fragment = if format == 26
+            && owner.history.is_some()
+            && !plan.pending_depth()
             && plan.rays.is_empty()
         {
             plan.fragment_clear_start
@@ -283,11 +285,14 @@ impl ColorClear {
         }
         // The switch, lease and warning remain provisional until the
         // entire Execute (including the physical extension) is admitted.
-        let Some(read) = keep.activity.clear_after_read(next, self.size, |r| match r.kind {
-            Reader::Direct => self.direct,
-            Reader::Indirect(_) => self.indirect,
-            Reader::Fragment { .. } => self.fragment,
-        }) else {
+        let Some(read) = keep
+            .activity
+            .clear_after_read(next, self.size, |r| match r.kind {
+                Reader::Direct => self.direct,
+                Reader::Indirect(_) => self.indirect,
+                Reader::Fragment { .. } => self.fragment,
+            })
+        else {
             return Err(error);
         };
         if let Reader::Fragment { image, shader, .. } = read.kind {
@@ -346,7 +351,11 @@ impl ColorClear {
 enum Reader {
     Direct,
     Indirect(Image),
-    Fragment { image: Image, shader: u128, binding: Binding },
+    Fragment {
+        image: Image,
+        shader: u128,
+        binding: Binding,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,11 +451,17 @@ impl Pins {
             return;
         };
         let candidate = if readers.indirect && readers.render && *render_read {
-            owner.history.as_ref().and_then(|h| h.render_image())
+            owner
+                .history
+                .as_ref()
+                .and_then(|h| h.render_image())
                 .and_then(|image| Some((image, image.render_size()?)))
         } else {
             whole_image.and_then(|image| {
-                Some((image, image.clear_size(if readers.indirect { *dxgi } else { 26 })?))
+                Some((
+                    image,
+                    image.clear_size(if readers.indirect { *dxgi } else { 26 })?,
+                ))
             })
         };
         let Some((image, size)) = candidate else {
@@ -461,7 +476,11 @@ impl Pins {
             step: readers.step,
             register: a.register,
             space: a.space,
-            kind: if readers.indirect { Reader::Indirect(image) } else { Reader::Direct },
+            kind: if readers.indirect {
+                Reader::Indirect(image)
+            } else {
+                Reader::Direct
+            },
         });
     }
 

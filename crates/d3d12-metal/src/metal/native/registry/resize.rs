@@ -234,12 +234,10 @@ impl Pins {
             let render = matches!(initialization, Initialization::RenderLoad);
             for r in [before, after].into_iter().chain(volume_input) {
                 let owner = &self.allocations[&r.owner];
-                if !owner
-                    .history
-                    .as_ref()
-                    .is_some_and(|h| (!render || h.continuous())
-                        && h.ordered_or_fresh(q, owner.submitted.load(Ordering::Relaxed)))
-                {
+                if !owner.history.as_ref().is_some_and(|h| {
+                    (!render || h.continuous())
+                        && h.ordered_or_fresh(q, owner.submitted.load(Ordering::Relaxed))
+                }) {
                     return Err(format!(
                         "placed image {action} requires ordered contacts on this queue for owner {:#x}",
                         r.owner
@@ -265,7 +263,9 @@ impl Pins {
                 let lower = if render { after.lo } else { before.hi };
                 let upper = resize.larger().hi;
                 if render && tracker.ever_retired {
-                    return Err("render Load cannot reconstruct a retired placement's history".into());
+                    return Err(
+                        "render Load cannot reconstruct a retired placement's history".into(),
+                    );
                 }
                 let mut found = [false; 2];
                 let mut images = std::collections::HashSet::new();
@@ -273,9 +273,7 @@ impl Pins {
                     // A returning Load also needs continuous tracking of
                     // every sibling, including the occupied predecessor tail
                     // when the incoming attachment is smaller.
-                    if *lo >= upper || *hi <= lower
-                        || (!render && Arc::ptr_eq(flag, &p.alias))
-                    {
+                    if *lo >= upper || *hi <= lower || (!render && Arc::ptr_eq(flag, &p.alias)) {
                         continue;
                     }
                     // An idle same-base object owns no bytes in this
@@ -308,7 +306,10 @@ impl Pins {
                         return Err(reject());
                     }
                     if render {
-                        let image = idle.history.as_ref().and_then(|h| h.render_image())
+                        let image = idle
+                            .history
+                            .as_ref()
+                            .and_then(|h| h.render_image())
                             .ok_or_else(reject)?;
                         if !images.insert(image) {
                             return Err("render Load cannot ignore an equivalent placement".into());
@@ -325,7 +326,8 @@ impl Pins {
                     if self.allocations.contains_key(&id)
                         || reserved(id)
                         || !idle.history.as_ref().is_some_and(|h| {
-                            h.render_target.is_some() == render && (!render || h.continuous())
+                            h.render_target.is_some() == render
+                                && (!render || h.continuous())
                                 && h.ordered_or_fresh(q, idle.submitted.load(Ordering::Relaxed))
                         })
                     {

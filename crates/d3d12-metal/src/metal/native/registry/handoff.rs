@@ -53,7 +53,9 @@ impl Image {
     // These images cannot participate in the compute or requested-clear
     // rules. Only an observed render write can invalidate a returning Load.
     pub(in crate::metal::native) fn render_size(self) -> Option<[u32; 2]> {
-        (!self.volume && self.format == 54 && self.size[2] == 1
+        (!self.volume
+            && self.format == 54
+            && self.size[2] == 1
             && self.flags == flags::ALLOW_RENDER_TARGET)
             .then_some([self.size[0], self.size[1]])
     }
