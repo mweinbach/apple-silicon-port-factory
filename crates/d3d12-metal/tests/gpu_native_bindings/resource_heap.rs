@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 #[path = "placed_counter.rs"]
 mod placed_counter;
+#[path = "placed_stencil.rs"]
+mod placed_stencil;
 #[path = "placed_views.rs"]
 mod placed_views;
 
@@ -97,6 +99,7 @@ pub(super) fn run(q: &Queue) {
     let raw_heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "raw writes").unwrap();
     let input = buffer(&[1, 3, 0, 5, 0, 7, 0, 0]);
     placed_views::run(q, &p, &rs, &input);
+    placed_stencil::run(q);
     let out = buffer(&[GUARD; 20]);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let encode = |base: u64, bindings: DescriptorBindings| {

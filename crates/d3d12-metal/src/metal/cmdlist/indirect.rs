@@ -897,11 +897,8 @@ impl CommandList {
                     || ((self.opts.opt_queue_start_stage_exact || self.list_rsplit_v2_active())
                         && self.occlusion.is_none()));
             self.bar.opening_pre_raster_stages = MTLStages::Vertex;
-            // Open the deferred batch's render pass using its captured segment PSO's RTV
-            // mask rather than `self.gfx.pso`, which may already hold a narrower next PSO.
-            let batch_rtv_fmts = segs.first().map(|s| s.pso.rtv_formats.as_slice());
-            let enc_res =
-                unsafe { self.draw_encoder_for_rtv_formats(first_eff_reads, batch_rtv_fmts) };
+            let captured = segs.first().map(|s| s.pso.as_ref());
+            let enc_res = unsafe { self.draw_encoder_for_rtv_formats(first_eff_reads, captured) };
             self.bar.opening_pre_raster_stages = PRE_RASTER;
             self.bar.opening_render_split_ok = false;
             self.icb.icb_prepass_flushing = false;

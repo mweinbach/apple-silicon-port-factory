@@ -6,6 +6,7 @@
 mod ray;
 mod activity;
 mod counters;
+mod depth;
 mod placement;
 mod projections;
 mod publications;
@@ -74,6 +75,7 @@ pub(in crate::metal) struct Resident {
     explicit: bool,
     flags: u32,
     placement: Option<placement::Placement>,
+    transient_depth: OnceLock<Box<depth::Attachments>>,
     published: Mutex<HashMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
 }
@@ -230,6 +232,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         explicit: true,
         flags: 0,
         placement: None,
+        transient_depth: OnceLock::new(),
         published: Mutex::default(),
         retired: OnceLock::new(),
     });
@@ -396,6 +399,7 @@ impl Registration {
                 span: r.placed_span,
                 alias: alias.expect("placed resource has an overlap flag"),
             }),
+            transient_depth: OnceLock::new(),
             published: Mutex::default(),
             retired: OnceLock::new(),
         });

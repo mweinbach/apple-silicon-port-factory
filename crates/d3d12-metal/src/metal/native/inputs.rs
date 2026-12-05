@@ -12,6 +12,9 @@ use objc2_metal::MTLPixelFormat;
 
 pub(in crate::metal) enum Input {
     Buffer(&'static str, BufferAddress, u64),
+    // The pass uses this DSV's shape and a memoryless Metal attachment.
+    // Keep its exact lifetime without declaring an access to heap storage.
+    TransientDepth(RecordedResource),
     Attachment {
         resource: RecordedResource,
         mip: u32,
@@ -31,6 +34,7 @@ impl Input {
         view: &TargetView,
         slot: u8,
         depth: bool,
+        unused: bool,
     ) -> Result<Self, String> {
         let resource = r
             .native
@@ -54,6 +58,14 @@ impl Input {
                 .is_none_or(|end| end > count)
         {
             return Err("invalid native attachment subresources".into());
+        }
+        if depth && unused && r.placed_in.is_some() {
+            if view.format != r.mtl_format.0 as u32
+                || !matches!(r.mtl_format, MTLPixelFormat::Depth16Unorm | MTLPixelFormat::Depth32Float | MTLPixelFormat::Depth32Float_Stencil8)
+            {
+                return Err("invalid inactive depth/stencil view".into());
+            }
+            return Ok(Self::TransientDepth(resource));
         }
         let stencil = r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8;
         let read_only = depth
@@ -79,6 +91,7 @@ impl Input {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         match *self {
+            Self::TransientDepth(ref resource) => resource.retain_attachment(keep)?,
             Self::Buffer(name, address, bytes) => {
                 let va = address.va();
                 live.buffer(address, bytes, keep)
