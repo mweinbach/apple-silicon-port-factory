@@ -126,12 +126,13 @@ pub(super) fn run(q: &Queue, native: bool, format: u32, subview: bool) {
         unsafe { tracked::write_uav(slot(61), Some(&stale), None, None).unwrap() };
         stale.retire_native_access();
         rejected(q, &list, "released before submission");
-        if format == 16 {
-            // R32G32_TYPELESS shares RG32Float storage with the admitted
-            // typed parent. That alone cannot qualify this interpretation.
-            let typeless = chain(15);
+        if matches!(format, 16 | 34) {
+            // The typeless parent shares storage with the admitted format.
+            // That alone cannot qualify this interpretation.
+            let typeless = chain(if format == 16 { 15 } else { 33 });
             unsafe { tracked::write_uav(slot(61), Some(&typeless), None, Some(&good)).unwrap() };
-            rejected(q, &list, "unverified R32G32_FLOAT");
+            let name = d3d12_metal::format::info(format).name;
+            rejected(q, &list, &format!("unverified {name}"));
         }
         if subview {
             placed_overlap(q, &list, image.desc, slot(61), slot(62));
@@ -170,11 +171,12 @@ pub(super) fn run(q: &Queue, native: bool, format: u32, subview: bool) {
 
 fn words(format: u32) -> ([u32; WORDS], [u32; WORDS]) {
     let mut source = [0x12345678; WORDS];
-    if format == 26 {
-        source[2 * STRIDE] = pack(0x3c0, 0, 0);
-    } else {
-        source[2 * STRIDE] = 1f32.to_bits();
-    }
+    source[2 * STRIDE] = match format {
+        26 => pack(0x3c0, 0, 0),
+        16 => 1f32.to_bits(),
+        34 => rg16(0x3c03, 0), // 1 + 3/1024
+        _ => unreachable!(),
+    };
     for y in 0..2 {
         for x in 0..4 {
             let i = 4 * y + x;
@@ -182,6 +184,8 @@ fn words(format: u32) -> ([u32; WORDS], [u32; WORDS]) {
             source[3 * STRIDE + row + x] = ((0xface + i as u32) << 16) | i as u32;
             if format == 26 {
                 source[row + x] = pack(0x3d3 + i as u32, 0x400, 0);
+            } else if format == 34 {
+                source[row + x] = rg16(0x3c00 + i as u16, 0xc100); // G = -2.5
             } else {
                 let at = row + 2 * x;
                 source[at..at + 2].copy_from_slice(&[i as f32, -2.5].map(f32::to_bits));
@@ -201,6 +205,10 @@ fn words(format: u32) -> ([u32; WORDS], [u32; WORDS]) {
                 // Narrow 1 + (19 + i)/64 to five fraction bits toward zero.
                 let blue = 0x1e0 + (19 + (4 * y + x) as u32) / 2;
                 expected[STRIDE + row + x + 1] = pack(0x440, [0x3c0, 0x400, 0x420][x], blue);
+            } else if format == 34 {
+                // Bias + 1 and bias + 2 land halfway between half values.
+                // D3D truncates toward zero. Nearest-even would round both up.
+                expected[STRIDE + row + x + 1] = rg16(0xc500, [0x3c03, 0x4001, 0x4201][x]);
             } else {
                 let at = STRIDE + row + 2 * (x + 1);
                 expected[at..at + 2].copy_from_slice(&[-5., 1. + x as f32].map(f32::to_bits));

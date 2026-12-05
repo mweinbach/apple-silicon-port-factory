@@ -214,14 +214,19 @@ fn oracle(format: u32, subview: bool) -> ([u32; WORDS], [u32; WORDS], [u32; REPO
     let (dst, rw) = if subview { (28, 36) } else { (36, 28) };
     let mut input = [0x12345678; WORDS];
     let mut report = [GUARD; REPORT];
-    input[34 * ROW] = if format == 26 { 0x3c0 } else { 1f32.to_bits() };
+    input[34 * ROW] = match format {
+        26 => 0x3c0,
+        16 => 1f32.to_bits(),
+        34 => rg16(0x3c00, 0),
+        _ => unreachable!(),
+    };
     let mut expected = input;
     for i in 0..24 {
         let (x, y, z) = (i % 4, i / 4 % 2, i / 8);
-        let channels = if format == 26 { 1 } else { 2 };
-        let src = (4 * z + y) * ROW + x * channels;
-        let a = (dst + 2 * (z + 1) + y) * ROW + x * channels;
-        let b = (rw + 2 * z + y) * ROW + x * channels;
+        let words = if format == 16 { 2 } else { 1 };
+        let src = (4 * z + y) * ROW + x * words;
+        let a = (dst + 2 * (z + 1) + y) * ROW + x * words;
+        let b = (rw + 2 * z + y) * ROW + x * words;
         let r = 1. + i as f32 / 64.;
         let blue = if format == 26 {
             input[src] = pack(0x3c0 + i as u32, 0x400, 0);
@@ -232,6 +237,15 @@ fn oracle(format: u32, subview: bool) -> ([u32; WORDS], [u32; WORDS], [u32; REPO
             }
             expected[b] = pack(0x440, 0x3c0 + i as u32, 0x200);
             2.
+        } else if format == 34 {
+            let half_r = 0x3c00 + 16 * i as u16; // 1 + i/64
+            input[src] = rg16(half_r, 0xc000);
+            input[b] = rg16(0x4000, 0);
+            if z < 2 {
+                expected[a] = rg16(0x4200, 0xc000); // (3, -2)
+            }
+            expected[b] = rg16(0xc400, half_r); // (-4, r)
+            0.
         } else {
             input[src..src + 2].copy_from_slice(&[r, -2.].map(f32::to_bits));
             input[b] = 2f32.to_bits();
@@ -241,7 +255,7 @@ fn oracle(format: u32, subview: bool) -> ([u32; WORDS], [u32; WORDS], [u32; REPO
             expected[b..b + 2].copy_from_slice(&[-4., r].map(f32::to_bits));
             0.
         };
-        expected[src..src + channels].copy_from_slice(&input[src..src + channels]);
+        expected[src..src + words].copy_from_slice(&input[src..src + words]);
         let lane = &mut report[12 * i..12 * (i + 1)];
         lane[..4].copy_from_slice(&[4, 2, 3, 1f32.to_bits()]);
         let red = if format == 26 { 4. } else { -4. };

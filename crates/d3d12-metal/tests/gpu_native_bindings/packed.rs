@@ -13,6 +13,10 @@ fn pack(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 11) | (b << 22)
 }
 
+fn rg16(r: u16, g: u16) -> u32 {
+    u32::from(r) | (u32::from(g) << 16)
+}
+
 #[test]
 #[ignore = "independent control requiring Metal Shader Converter"]
 fn reference() {
@@ -56,8 +60,9 @@ pub(super) fn run(q: &Queue, native: bool) {
             exercise(q, native, 26, mip, edges);
         }
         exercise(q, native, 16, mip, false);
+        exercise(q, native, 34, mip, false);
     }
-    for format in [26, 16] {
+    for format in [26, 16, 34] {
         split::run(q, native, format, false);
         split::run(q, native, format, true);
         volume::run(q, native, format);
@@ -188,6 +193,27 @@ fn exercise(q: &Queue, native: bool, format: u32, mip: u32, edges: bool) {
                 expected[i..i + 2].copy_from_slice(&[2. * g, 0.].map(f32::to_bits));
             }
             (8, pairs.map(|[r, g]| [r, g, 0., 2. * g, 0., 0.]))
+        }
+        34 => {
+            // The shader doubles G into R and writes the missing B (zero)
+            // into G. Check signed subnormals and finite overflow separately
+            // from infinity. The reload must observe the narrowed result.
+            let tiny = 2f32.powi(-24);
+            let cases = [
+                (rg16(0xc500, 0x3800), 0x3c00, [-5., 0.5, 1.]),
+                (rg16(0x8000, 0x8001), 0x8002, [-0., -tiny, -2. * tiny]),
+                (rg16(1, 0x7bff), 0x7bff, [tiny, 65504., 65504.]),
+                (
+                    rg16(0x7e01, 0xfc00),
+                    0xfc00,
+                    [f32::NAN, f32::NEG_INFINITY, f32::NEG_INFINITY],
+                ),
+            ];
+            for (i, (before, after, _)) in [1, 2, 65, 66].into_iter().zip(cases) {
+                source[i] = before;
+                expected[i] = rg16(after, 0);
+            }
+            (4, cases.map(|(_, _, [r, g, x])| [r, g, 0., x, 0., 0.]))
         }
         _ => unreachable!(),
     };
