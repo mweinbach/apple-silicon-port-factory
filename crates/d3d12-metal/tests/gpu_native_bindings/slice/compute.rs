@@ -62,7 +62,12 @@ pub(super) fn run(q: &Queue, native: bool) {
     exercise(q, native, None);
 }
 
-fn exercise(q: &Queue, native: bool, observe_only: Option<bool>) {
+enum Observe {
+    ArrayReader,
+    ImageReader,
+}
+
+fn exercise(q: &Queue, native: bool, observe_only: Option<(Observe, bool)>) {
     let rs = signature(
         vec![
             Param::DescriptorTable(vec![
@@ -122,12 +127,15 @@ fn exercise(q: &Queue, native: bool, observe_only: Option<bool>) {
         l.close().unwrap();
         l
     };
-    if let Some(tracked) = observe_only {
-        set(1, &one, IMAGE);
+    if let Some((reader, tracked)) = observe_only {
+        match reader {
+            Observe::ArrayReader => set(1, &one, IMAGE),
+            Observe::ImageReader => set(1, &two, &[28, 5, 0x1688, 0, 0, 2, 1, 1]),
+        }
         if !tracked {
             descriptor::bump_desc_heap_range(heap.cpu_base + 24, 24);
         }
-        let mut l = record(false, false);
+        let mut l = record(false, matches!(reader, Observe::ImageReader));
         l.begin(&alloc).unwrap();
         l.close().unwrap();
         assert_eq!(read::<50>(&out), EMPTY);

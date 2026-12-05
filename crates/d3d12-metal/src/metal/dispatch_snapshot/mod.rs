@@ -275,6 +275,7 @@ impl Snapshot {
         self.requires_indexed_replay()
             || self.requires_cube_projection().unwrap_or(true)
             || self.requires_slice_projection().unwrap_or(true)
+            || self.requires_image_projection().unwrap_or(true)
             || self.null_texture_uavs() != 0
             || self.requires_array_uav_projection().unwrap_or(true)
     }
