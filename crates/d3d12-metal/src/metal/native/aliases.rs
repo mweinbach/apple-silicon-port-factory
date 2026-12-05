@@ -53,6 +53,7 @@ enum Space {
 
 #[derive(Default)]
 pub(super) struct Aliases {
+    pub(super) direct_compute: bool,
     buffers: bool,
     textures: bool,
     unorm_store: bool,

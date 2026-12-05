@@ -62,6 +62,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
+                aliases.direct_compute = kind == GroupKind::Compute;
                 aliases.tables = tables.as_ref().map(|_| super::tables::Selection::new(kind));
                 if kind == GroupKind::Compute && tables.is_some()
                     && group.iter().any(|c| c.access.globally_coherent && super::array_uav::eligible(c))
@@ -422,6 +423,7 @@ impl Check {
             }
         }
         let words = self.words(Some(&slot));
+        let mut qualified_buffer = false;
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
             (Kind::Structured { stride }, View::Structured(s))
@@ -435,7 +437,7 @@ impl Check {
                 }
                 u64::from(slot.metadata as u32)
             }
-            (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes }) => {
+            (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes, read_write_source }) => {
                 if words
                     && (!matches!((component, *dxgi), (5, 42) | (4, 43))
                         || *bytes != u64::from(slot.metadata as u32)
@@ -445,13 +447,13 @@ impl Check {
                         "atomic buffer words require an exact writable R32 integer UAV".into(),
                     );
                 }
-                format(
-                    self,
-                    component,
-                    *dxgi,
-                    self.needs_read_write && slot.texture_view_id != 0 && !words,
-                    false,
-                )?;
+                let rw = self.needs_read_write && slot.texture_view_id != 0 && !words;
+                qualified_buffer = rw
+                    && aliases.direct_compute
+                    && exact.is_some()
+                    && *read_write_source == Some(source.texture_view_id)
+                    && super::typed_buffer::fixed(a);
+                format(self, component, *dxgi, rw, qualified_buffer)?;
                 *bytes
             }
             (
@@ -622,7 +624,13 @@ impl Check {
             _ => return Err(format!("incompatible live view {view:?}")),
         };
         live.view_buffer(resource, exact, slot.gpu_va, bytes, a.class)?;
-        let mode = self.buffer_mode(words, slot.texture_view_id, binding)?;
+        let mode = if qualified_buffer {
+            // Even two slots containing the same ID cannot alias this
+            // argument. Compare the whole view in buffer address space.
+            Mode::ReadWriteTexture(binding)
+        } else {
+            self.buffer_mode(words, slot.texture_view_id, binding)?
+        };
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
         Ok(())
     }
@@ -695,6 +703,9 @@ fn check_support(
         let tier = read_write::tier();
         if a.raster_ordered {
             can_load |= super::ordered::admit(check, dxgi, qualified_view, tier)?;
+        } else if matches!(a.kind, Kind::TypedBuffer { component: 5 }) && dxgi == 17 && qualified_view {
+            read_write::require_device(check, info.name, tier)?;
+            can_load = true;
         } else if matches!(a.kind, Kind::Texture2d { .. } | Kind::Texture2dArray { .. } | Kind::Texture3d { .. }) {
             can_load |= super::read_write::admit(check, dxgi, qualified_view, tier)?;
         }

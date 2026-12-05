@@ -20,6 +20,7 @@ mod registry;
 pub(super) mod slice;
 mod submission;
 mod tables;
+mod typed_buffer;
 mod validate;
 mod view_lod;
 mod views;

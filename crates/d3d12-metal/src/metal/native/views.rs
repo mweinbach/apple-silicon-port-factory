@@ -47,6 +47,7 @@ pub(super) enum View {
     Typed {
         dxgi: u32,
         bytes: u64,
+        read_write_source: Option<u64>,
     },
     Texture {
         ty: Texture,
@@ -112,22 +113,15 @@ pub(in crate::metal) fn note_buffer(
         if !writable && (raw || stride != 0) && !matches!(mapping, 0 | IDENTITY_MAPPING) {
             return Err("unrepresented raw or structured component mapping");
         }
-        let (kind, unit) = if raw {
-            (View::Raw, 4)
+        let unit = if raw {
+            4
         } else if stride != 0 {
             if stride % 4 != 0 || stride > 2048 {
                 return Err("invalid structured buffer format or stride");
             }
-            (View::Structured(stride), u64::from(stride))
+            u64::from(stride)
         } else {
-            let unit = u64::from(format::info(dxgi).bytes);
-            (
-                View::Typed {
-                    dxgi,
-                    bytes: u64::from(count) * unit,
-                },
-                unit,
-            )
+            u64::from(format::info(dxgi).bytes)
         };
         // Hardware typed accesses use the exact texture width. Its auxiliary
         // byte count may saturate at 4 GiB. Software, raw and structured
@@ -148,7 +142,21 @@ pub(in crate::metal) fn note_buffer(
         {
             return Err("buffer view was truncated or its address or byte count is inconsistent");
         }
-        Ok(kind)
+        Ok(if raw {
+            View::Raw
+        } else if stride != 0 {
+            View::Structured(stride)
+        } else {
+            View::Typed {
+                dxgi,
+                bytes: len,
+                read_write_source: if writable {
+                    super::typed_buffer::source(r, slot, dxgi, first, count)
+                } else {
+                    None
+                },
+            }
+        })
     })();
     Some(reg.view(class(writable), slot, fact))
 }
