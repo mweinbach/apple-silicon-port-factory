@@ -37,14 +37,44 @@ impl Guard {
     pub fn accepts(self, word: u32) -> bool {
         (word == 0) == self.zero
     }
+
+    /// An indexed CBV selection can also visit the same physical slot.
+    /// Only the fixed source row establishes the required declaration size.
+    pub fn source_bytes(self, a: &ResourceAccess) -> Option<u32> {
+        let Kind::ConstantBuffer { bytes } = a.kind else {
+            return None;
+        };
+        (a.binding == self.cbv()
+            && a.class == Class::Cbv
+            && singleton(a)
+            && a.read
+            && !a.write
+            && bytes <= 65536
+            && self.word < bytes / 4)
+            .then_some(bytes)
+    }
+
+    /// Only a complete table CBV can justify an exception. The caller
+    /// separately checks the backing allocation and exact descriptor write.
+    pub fn covered_by(self, start: u64, size: u64, declared: u32) -> bool {
+        start % 256 == 0
+            && size % 256 == 0
+            && size <= 65536
+            && u64::from(declared) <= size
+            && self.word < declared / 4
+    }
 }
 
 fn eligible(a: &ResourceAccess) -> bool {
-    a.class == Class::Srv
-        && matches!(
-            a.kind,
-            Kind::Texture2d { .. } | Kind::Texture2dArray { .. } | Kind::Structured { .. }
-        )
+    let supported = match a.kind {
+        Kind::Texture2d { component } | Kind::Texture2dArray { component } => {
+            matches!(component, 4 | 5 | 9 | 13 | 14)
+        }
+        Kind::Structured { stride } => (4..=2048).contains(&stride) && stride % 4 == 0,
+        _ => false,
+    };
+    supported
+        && a.class == Class::Srv
         && matches!(a.binding, Binding::Table { offset, .. } if offset % 8 == 0)
         && singleton(a)
         && a.read
@@ -55,15 +85,6 @@ fn eligible(a: &ResourceAccess) -> bool {
         && !a.globally_coherent
 }
 
-fn source_row(a: &ResourceAccess, g: Guard) -> bool {
-    a.binding == g.cbv()
-        && a.class == Class::Cbv
-        && singleton(a)
-        && a.read
-        && !a.write
-        && matches!(a.kind, Kind::ConstantBuffer { bytes } if bytes <= 65536 && g.word < bytes / 4)
-}
-
 /// Revalidate the common predicate, its exact source and every linked row
 /// when decoding the cache. No live descriptor contents travel on the wire.
 pub fn contract(rows: &[ResourceAccess]) -> Result<Option<Guard>> {
@@ -71,7 +92,7 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<Guard>> {
         return Ok(None);
     };
     if g.offset % 8 != 0
-        || rows.iter().filter(|a| source_row(a, g)).count() != 1
+        || rows.iter().filter_map(|a| g.source_bytes(a)).count() != 1
         || rows.iter().any(|a| {
             a.mip_guard.is_some()
                 || a.guarded_raw
@@ -119,7 +140,8 @@ fn condition(
         word,
         zero: true,
     };
-    source_row(a, g).then_some((g, id, op == 32))
+    g.source_bytes(a)?;
+    Some((g, id, op == 32))
 }
 
 /// Handles are symbolic in this emitter. Constructing or annotating a
@@ -152,7 +174,10 @@ fn reachable_uses(ir: &Shader, plan: &Plan, edge: Option<(usize, usize)>) -> Vec
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
-    if plan.access.iter().any(|a| a.mip_guard.is_some() || a.guarded_raw)
+    if plan
+        .access
+        .iter()
+        .any(|a| a.mip_guard.is_some() || a.guarded_raw)
         || !plan.access.iter().any(eligible)
         || !ir
             .blocks

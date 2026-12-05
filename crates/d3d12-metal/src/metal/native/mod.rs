@@ -25,7 +25,7 @@ pub(super) use validate::check_component;
 pub use registry::{AliasingBarrier, IndirectBuffer};
 
 #[cfg(target_os = "macos")]
-pub(super) use views::sampler_fact;
+pub(super) use views::{sampler_fact, valid_mapping};
 
 pub(super) use inputs::Input;
 pub(super) use record::record;

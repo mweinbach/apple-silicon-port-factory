@@ -263,9 +263,14 @@ impl Check {
             }
             return Ok(());
         }
+        // A real structured view can cover a whole number of its own elements
+        // without covering a whole number of the shader's. Defer the slot
+        // check until we know its actual stride and can require exclusion.
+        let check_stride = slot != Slot::NULL && matches!(a.kind, Kind::Structured { .. })
+            && exact.is_some() && a.inactive.is_some() && aliases.inactive.is_some();
         // Non-null texture atomics require the stronger check_atomic_texture
         // below. It includes the compiler's normal slot checks.
-        if slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none() {
+        if !check_stride && (slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none()) {
             a.check_descriptor(&slot).map_err(|e| e.to_string())?;
         }
         if slot == Slot::NULL {
@@ -279,8 +284,9 @@ impl Check {
                 }
                 live.buffer(slot.gpu_va, slot.metadata, keep)?;
                 if let Some(p) = &mut aliases.inactive {
-                    if p.guard.cbv() == binding {
-                        p.source = slot.metadata / 4 > u64::from(p.guard.word)
+                    if let Some(bytes) = p.guard.source_bytes(a) {
+                        p.source = p.guard.cbv() == binding
+                            && p.guard.covered_by(slot.gpu_va, slot.metadata, bytes)
                             && live.written_cbv(address, slot)?;
                     }
                 }
@@ -298,6 +304,11 @@ impl Check {
                 if stride == *s || aliases.inactive.as_mut()
                     .is_some_and(|p| p.request(a.inactive, exact.is_some())) =>
             {
+                if check_stride {
+                    let mut physical = a.clone();
+                    physical.kind = Kind::Structured { stride: *s };
+                    physical.check_descriptor(&slot).map_err(|e| e.to_string())?;
+                }
                 u64::from(slot.metadata as u32)
             }
             (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes }) => {
