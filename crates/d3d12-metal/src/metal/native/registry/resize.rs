@@ -27,7 +27,10 @@ impl Resize {
     pub(super) fn range_name(self) -> &'static str {
         if self.growing {
             "growing image"
-        } else if matches!(self.initialization, Initialization::WholeClear) {
+        } else if matches!(
+            self.initialization,
+            Initialization::WholeClear | Initialization::RenderLoad
+        ) {
             "shrinking image"
         } else {
             "returning volume pair"
@@ -96,7 +99,7 @@ impl Pins {
         self.track_resize(before, old, after, new, Initialization::WholeClear)
     }
 
-    pub(super) fn require_render_growth(
+    pub(super) fn require_render_resize(
         &mut self,
         before: Range,
         old: Image,
@@ -145,16 +148,20 @@ impl Pins {
         initialization: Initialization,
     ) -> Result<(), String> {
         // The indirect tile and sampled-store bounds checks remain growth only.
-        let render = matches!(initialization, Initialization::RenderLoad);
-        let growing = before.hi <= after.hi && if render {
-            old.render_size().zip(new.render_size())
-                .is_some_and(|([w, h], [x, y])| w < x && h < y)
-        } else {
-            new.grows_from(old)
+        let (grows, shrinks) = match initialization {
+            // Invalidation is for the overlapping opaque resource in either
+            // direction. A sample tells us nothing about individual bytes.
+            Initialization::RenderLoad => match old.render_size().zip(new.render_size()) {
+                Some(([w, h], [x, y])) => (w < x && h < y, x < w && y < h),
+                None => (false, false),
+            },
+            Initialization::Growth => (new.grows_from(old), false),
+            Initialization::WholeClear | Initialization::Volume(_) => {
+                (new.grows_from(old), new.replaces(old))
+            }
         };
-        let shrinking = !matches!(initialization, Initialization::Growth | Initialization::RenderLoad)
-            && new.replaces(old)
-            && after.hi <= before.hi;
+        let growing = grows && before.hi <= after.hi;
+        let shrinking = shrinks && after.hi <= before.hi;
         let resize = Resize {
             before,
             after,
@@ -252,10 +259,11 @@ impl Pins {
             if before.hi < after.hi || render {
                 // Include padding. Never infer a free suffix from logical
                 // dimensions, the alias bit, or a retirement epoch.
-                let live = live.ok_or("growth requires the live placement registry")?;
+                let live = live.ok_or("resize requires the live placement registry")?;
                 let p = self.allocations[&after.owner].placement.as_ref().unwrap();
                 let tracker = p.heap.placed_spans.lock().unwrap();
                 let lower = if render { after.lo } else { before.hi };
+                let upper = resize.larger().hi;
                 if render && tracker.ever_retired {
                     return Err("render Load cannot reconstruct a retired placement's history".into());
                 }
@@ -263,8 +271,9 @@ impl Pins {
                 let mut images = std::collections::HashSet::new();
                 for (_, lo, hi, flag) in &tracker.live {
                     // A returning Load also needs continuous tracking of
-                    // every live sibling in the prefix, even at equal pitches.
-                    if *lo >= after.hi || *hi <= lower
+                    // every sibling, including the occupied predecessor tail
+                    // when the incoming attachment is smaller.
+                    if *lo >= upper || *hi <= lower
                         || (!render && Arc::ptr_eq(flag, &p.alias))
                     {
                         continue;
@@ -275,9 +284,12 @@ impl Pins {
                     // grant it access, or infer an invalidation. The flight
                     // check also covers released and newly created aliases.
                     let reject = || {
-                        format!(
-                        "another live placement [{lo:#x},{hi:#x}) occupies the growing image extension or lacks proven idle history"
-                    )
+                        let span = if render {
+                            "protected render range"
+                        } else {
+                            "growing image extension"
+                        };
+                        format!("another live placement [{lo:#x},{hi:#x}) occupies the {span} or lacks proven idle history")
                     };
                     if *lo != after.lo {
                         return Err(reject());
