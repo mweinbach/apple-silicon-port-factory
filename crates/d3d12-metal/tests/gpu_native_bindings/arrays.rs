@@ -118,6 +118,16 @@ pub(super) fn direct(q: &Queue) {
     list.set_compute_pipeline(p);
     list.set_descriptor_heaps(resources.gpu_base, samplers.gpu_base);
     list.compute_root.set_root_signature(rs).unwrap();
+    let sampler = |u| {
+        views::sampler_entry(&views::SamplerDesc {
+            address: [u, 1, 1],
+            max_lod: f32::MAX,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    // Create the Metal states now. Both heap slots are still filled after Close.
+    let (wrap, clamp) = (sampler(1), sampler(3));
     list.dispatch(1, 1, 1).unwrap();
     list.close().unwrap();
     put(&resources, 1, views::cbv_entry(salt.gpu_va, 4));
@@ -128,17 +138,9 @@ pub(super) fn direct(q: &Queue) {
     for (i, out) in outputs.iter().enumerate() {
         put(&resources, 7 + i, raw(out, true));
     }
-    let sampler = |u| {
-        views::sampler_entry(&views::SamplerDesc {
-            address: [u, 1, 1],
-            max_lod: f32::MAX,
-            ..Default::default()
-        })
-        .unwrap()
-    };
-    put(&samplers, 2, sampler(1));
+    put(&samplers, 2, wrap);
     rejected(q, &list, "slot 3");
-    put(&samplers, 3, sampler(3));
+    put(&samplers, 3, clamp);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     for (n, out) in outputs.iter().enumerate() {

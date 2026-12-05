@@ -570,7 +570,6 @@ fn sampled(q: &Queue, statics: bool) {
         list.dispatch(1, 1, 1).unwrap();
         list.close().unwrap();
     };
-    record(&mut list);
     let sampler = |u, bias| {
         views::sampler_entry(&views::SamplerDesc {
             address: [u, 1, 1],
@@ -582,12 +581,16 @@ fn sampled(q: &Queue, statics: bool) {
         })
         .unwrap()
     };
-    if !statics {
+    // Keep the static case lazy. For dynamic slots only the states need to
+    // exist at dispatch. Install and replace their IDs after Close.
+    let entries = (!statics).then(|| (sampler(2, 0.), sampler(3, 0.), sampler(2, 1.0)));
+    record(&mut list);
+    if let Some((mirror, clamp, biased)) = entries {
         rejected(q, &list, "Sampler");
-        put(&sh, 0, sampler(2, 1.0));
-        put(&sh, 1, sampler(3, 0.0));
+        put(&sh, 0, biased);
+        put(&sh, 1, clamp);
         rejected(q, &list, "MipLODBias");
-        put(&sh, 0, sampler(2, 0.0));
+        put(&sh, 0, mirror);
     }
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
@@ -646,9 +649,9 @@ fn sampled(q: &Queue, statics: bool) {
     // Keep a handle to observe membership after the D3D owner dies.
     let view = mip(&late);
     let source: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(&*view);
-    if !statics {
-        put(&sh, 0, sampler(3, 0.0));
-        put(&sh, 1, sampler(2, 0.0));
+    if let Some((mirror, clamp, _)) = entries {
+        put(&sh, 0, clamp);
+        put(&sh, 1, mirror);
     }
     write(&out, &[GUARD; 8]);
     // Hold the GPU behind a real wait while dropping both original heaps

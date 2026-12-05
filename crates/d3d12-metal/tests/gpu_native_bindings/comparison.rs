@@ -59,7 +59,7 @@ fn compare(q: &Queue, immutable: bool, filter: u32, limit: u32) {
         })
         .unwrap()
     };
-    let comparison = sampler(filter, 0.);
+    let entries = (!immutable).then(|| (sampler(0, 0.), sampler(filter, 0.), sampler(0, -0.25)));
     let out = buffer(&[GUARD; 65]);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
@@ -86,14 +86,14 @@ fn compare(q: &Queue, immutable: bool, filter: u32, limit: u32) {
         1,
         views::srv_entry(Some(&array), Some(&desc(&[41, 5, 0x1688, 0, 0, 1, 0, 2]))).unwrap(),
     );
-    if !immutable {
-        put(&samplers, 0, sampler(0, 0.));
-        put(&samplers, 1, sampler(0, 0.));
+    if let Some((ordinary, comparison, biased)) = entries {
+        put(&samplers, 0, ordinary);
+        put(&samplers, 1, ordinary);
         rejected(q, &list, "sampler comparison");
         put(&samplers, 0, comparison);
-        put(&samplers, 1, sampler(0, -0.25));
+        put(&samplers, 1, biased);
         rejected(q, &list, "bias");
-        put(&samplers, 1, sampler(0, 0.));
+        put(&samplers, 1, ordinary);
     }
     put(&heap, 0, srv(&color));
     rejected(q, &list, "D32");

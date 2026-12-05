@@ -27,6 +27,7 @@ pub(in crate::metal) struct Check {
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
     pub(super) required_slots: u32,
+    pub(super) published_samplers: usize,
     pub(super) needs_read_write: bool,
     pub(super) requires_isotropic: bool,
     // Stages with interlocked or coherent word operations need the complete list
@@ -413,6 +414,7 @@ pub(in crate::metal) fn record<'a>(
 ) -> Result<(), String> {
     patches(rs, changes)?;
     let args = Arguments { rs, root, heaps };
+    let mut published_samplers = None;
     let bound = root.rs.as_ref().is_some_and(|r| r.hash() == rs.hash());
     if !changes.is_empty() && !bound {
         return Err("native indirect patches require the pipeline root signature".into());
@@ -459,6 +461,12 @@ pub(in crate::metal) fn record<'a>(
                 };
                 out.push(Check {
                     key: shader.key,
+                    published_samplers: if access.kind == Kind::Sampler {
+                        *published_samplers
+                            .get_or_insert_with(super::registry::published_sampler_count)
+                    } else {
+                        0
+                    },
                     producer: shader.producer,
                     stage: shader.stage,
                     access,
