@@ -12,6 +12,13 @@ use dxil_metal::{native_dxil::Binding, root_signature::flags};
 use objc2_metal::MTLCullMode;
 
 pub(super) fn draw(q: &Queue) {
+    // The same integral line LODs must survive an anisotropic sampler.
+    for anisotropic in [false, true] {
+        draw_with_sampler(q, anisotropic);
+    }
+}
+
+fn draw_with_sampler(q: &Queue, use_anisotropy: bool) {
     let rs = RootSignature::new_deferred(RootSignatureDesc {
         version: RootSignatureVersion::V1_1,
         flags: flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | flags::SAMPLER_HEAP_DIRECTLY_INDEXED,
@@ -99,7 +106,8 @@ pub(super) fn draw(q: &Queue) {
     let anisotropic = views::sampler_entry(&views::SamplerDesc {
         filter: 0x55,
         max_anisotropy: 8,
-        address: [3; 3],
+        address: [1, 4, 4],
+        border: [1.; 4],
         max_lod: 2.,
         ..Default::default()
     })
@@ -172,9 +180,9 @@ pub(super) fn draw(q: &Queue) {
     put(&heap, 2, one);
     rejected(q, &list, "incompatible live view");
     put(&heap, 2, array);
-    put(&samplers, 0, anisotropic);
-    rejected(q, &list, "isotropic filtering");
-    put(&samplers, 0, ordinary);
+    if use_anisotropy {
+        put(&samplers, 0, anisotropic);
+    }
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     for row in read::<128>(&rb[0]).chunks_exact(64) {

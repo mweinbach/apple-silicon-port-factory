@@ -11,7 +11,7 @@ use crate::{
     rt::accel,
 };
 use dxil_metal::{
-    native_dxil::{Binding, ResourceKind as Kind},
+    native_dxil::{Binding, ResourceKind as Kind, SamplerLod},
     runtime::DescriptorTableEntry as Slot,
     DescriptorRangeType as Class,
 };
@@ -259,7 +259,10 @@ impl Check {
                 a.check_shared_sampler(&slot, fact.limits)
                     .map_err(|e| e.to_string())?;
             }
-            if fact.anisotropic && self.requires_isotropic {
+            if fact.anisotropic
+                && self.requires_isotropic
+                && a.sampler_lod != SamplerLod::DimensionAware
+            {
                 return Err("cannot prove isotropic filtering for a sampled 1D or 3D view".into());
             }
             live.check_sampler_id(slot.gpu_va, self.published_samplers)?;

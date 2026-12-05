@@ -14,7 +14,15 @@ fn shapes(passes: Passes) -> Translation {
 fn instruction_clamp_covers_each_view_and_only_the_selected_sampler() {
     for passes in [Passes::NONE, Passes::default()] {
         let t = shapes(passes);
-        assert_eq!(t.msl.matches("bool pf_empty =").count(), 8);
+        assert_eq!(t.msl.matches("bool pf_empty =").count(), 11);
+        assert!(t.msl.contains("pf_isotropic_lod(dfdx("));
+        assert!(t
+            .msl
+            .contains("float3(t.tex.get_width(), t.tex.get_height(), t.tex.get_depth())"));
+        assert_eq!(
+            t.msl.matches("float pf_requested = pf_cube_lod(").count(),
+            4
+        );
         let samplers = t
             .access
             .iter()
@@ -24,8 +32,8 @@ fn instruction_clamp_covers_each_view_and_only_the_selected_sampler() {
         assert_eq!(
             samplers,
             [
-                (0, Some(true), SamplerLod::BiasedGradient, false),
-                (1, Some(false), SamplerLod::Explicit, false),
+                (0, Some(true), SamplerLod::DimensionAware, false),
+                (1, Some(false), SamplerLod::DimensionAware, false),
             ]
         );
     }

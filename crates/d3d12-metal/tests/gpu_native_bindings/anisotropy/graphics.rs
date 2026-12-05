@@ -9,10 +9,14 @@ use d3d12_metal::{
 };
 use objc2_metal::MTLCullMode;
 
+#[path = "dimensions.rs"]
+mod dimensions;
+
 enum Outcome {
     Run,
     Reject(&'static str),
     MissingClampProof,
+    MissingDimensionProof,
 }
 
 // Two 4 by 2 MRTs. Preserve every padding word through the readback.
@@ -47,6 +51,16 @@ fn draw(
     let mut pipeline = GraphicsPipeline::new(rs.clone(), &desc, "sampler LOD").unwrap();
     let ps = pipeline.ps.as_mut().unwrap();
     assert_eq!(ps.producer, ShaderProducer::NativeDxil);
+    if matches!(expect, Outcome::MissingDimensionProof) {
+        // Even a footprint-aware library may still treat a logical line
+        // as a 2D image or derive a volume LOD from an anisotropic sampler.
+        let Some(NativeBindings::Dxil(rows)) = &mut Arc::make_mut(ps).native_bindings else {
+            unreachable!()
+        };
+        let sampler = rows.iter_mut().find(|r| r.class == Class::Sampler).unwrap();
+        assert_eq!(sampler.sampler_lod, SamplerLod::DimensionAware);
+        sampler.sampler_lod = SamplerLod::BiasedGradient;
+    }
     if matches!(expect, Outcome::MissingClampProof) {
         // Model an earlier cached uniform fragment program. Even positive
         // knowledge of the operation does not prove empty-interval handling.
@@ -104,6 +118,7 @@ fn draw(
         Outcome::Run => None,
         Outcome::Reject(reason) => Some(reason),
         Outcome::MissingClampProof => Some("legacy fragment sampler"),
+        Outcome::MissingDimensionProof => Some("isotropic filtering"),
     } {
         rejected(q, &list, reason);
         for result in &rb {
@@ -125,6 +140,7 @@ fn draw(
 }
 
 pub(super) fn run(q: &Queue, tex: &Resource) {
+    dimensions::run(q);
     let depth = image(q, 39);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 2, true, "sampled views").unwrap();
     put(&heap, 0, views::srv_entry(Some(tex), None).unwrap());

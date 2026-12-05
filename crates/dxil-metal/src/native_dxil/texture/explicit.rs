@@ -35,15 +35,13 @@ pub(super) fn verify(
     if r.class != Class::Srv || smp.kind != Kind::Sampler || smp.comparison != compare {
         return Err(invalid("sample requires an SRV and matching sampler type"));
     }
-    let normalized_line = !compare
-        && matches!(
-            r.kind,
-            Kind::Texture1d { component: 13 | 14 } | Kind::Texture1dArray { component: 13 | 14 }
-        );
-    if !r.kind.supports_depth() && !normalized_line {
+    if compare && !r.kind.supports_depth() {
         return Err(unsupported(
-            "explicit gradients and depth comparisons require supported 1D or 2D float views",
+            "depth comparisons require supported 1D or 2D float views",
         ));
+    }
+    if !compare && component(r.kind)?.0 != Scalar::F32 {
+        return Err(unsupported("integer texture sampling"));
     }
     let dim = shape(r.kind)?;
     dim.coordinates(ir, &a[2..6])?;
@@ -88,10 +86,20 @@ pub(super) fn verify(
 /// the same depth view. Never fabricate missing color or residency lanes.
 pub(in crate::native_dxil) fn check_sampling(
     ir: &Shader,
-    plan: &Plan,
+    plan: &mut Plan,
     root: Option<&RootSignature>,
 ) -> Result<()> {
-    for r in &plan.access {
+    // The persisted stage does not pair texture and sampler selections.
+    // Each newly emitted lookup handles its actual dimension, so every
+    // used sampler in such a stage can carry that stronger contract.
+    let dimensional = plan
+        .access
+        .iter()
+        .any(ResourceAccess::samples_line_or_volume);
+    for r in &mut plan.access {
+        if dimensional && r.kind == Kind::Sampler && r.read {
+            r.sampler_lod = SamplerLod::DimensionAware;
+        }
         if let Binding::StaticSampler { index, .. } = r.binding {
             let sampler = root
                 .and_then(|rs| rs.desc().static_samplers.get(index as usize))
