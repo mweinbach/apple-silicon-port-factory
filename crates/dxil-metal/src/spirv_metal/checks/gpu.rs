@@ -300,8 +300,18 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
 
 fn draw_texels(
     gpu: &Gpu,
+    vertex: (&Library, &CompiledShader),
+    fragment: &(Library, CompiledShader, ShaderTranslation),
+    expected: impl Fn(usize, &[[u8; 4]; 4]) -> [u8; 4],
+) {
+    draw_at(gpu, vertex, fragment, 0, expected)
+}
+
+fn draw_at(
+    gpu: &Gpu,
     (vlib, vertex): (&Library, &CompiledShader),
     (flib, fragment, t): &(Library, CompiledShader, ShaderTranslation),
+    start: usize,
     expected: impl Fn(usize, &[[u8; 4]; 4]) -> [u8; 4],
 ) {
     let desc = MTL4RenderPipelineDescriptor::new();
@@ -384,7 +394,7 @@ fn draw_texels(
             width: 4,
             height: 4,
         });
-        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) }
+        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, start, 3) }
         enc.endEncoding();
     });
 
@@ -770,6 +780,73 @@ fn external_vulkan_specialized_nbody_readback() {
                 );
                 assert!((f32::from_bits(actual[start + 7]) - 0.06).abs() < 1e-6);
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_draw_parameters_and_nonsemantic_debug() {
+    let v = pinned_sample(
+        "color_write_enable/slang/composition.vert.spv",
+        "5883304be1bbf1b48c6a23b530957e933731f749066eeecf84ea42a629b9f6b0",
+    );
+    let debug = pinned_sample(
+        "shader_relaxed_extended_instruction/hlsl/relaxed_demo.comp.spv",
+        "d32c7fe7f446f1213b77c8732e6c879a16fb95d9a17af53bf698418952033231",
+    );
+    let gpu = Gpu::new();
+    let fs = gpu.shader(
+        ShaderSource::Wgsl(
+            "@fragment fn solid() -> @location(0) vec4<f32> { return vec4(1.,0.,1.,1.); }",
+        ),
+        &selected("solid"),
+    );
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, vs, _) = gpu.shader(ShaderSource::Spirv(&v), &opts);
+        // The original constructs the full-screen triangle from vertex_id
+        // minus base_vertex. Omitting the subtraction changes the triangle.
+        for start in [0, 3] {
+            draw_at(&gpu, (&lib, &vs), &fs, start, |_, _| [255, 0, 255, 255]);
+        }
+        // This sample's only external action is non-semantic DebugPrintf.
+        // Assert the diagnostic disclosure, never count it as printed output.
+        let (_, shader, _) = gpu.shader(ShaderSource::Spirv(&debug), &opts);
+        assert!(shader
+            .reflection
+            .json
+            .contains("Omitted non-semantic instruction set NonSemantic.DebugPrintf"));
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn aggregate_interface_readback() {
+    let gpu = Gpu::new();
+    let vs = bytes(&interface_block(true));
+    let fs = bytes(&interface_block(false));
+    validate_spirv(&vs);
+    validate_spirv(&fs);
+    let explicit = r#"@fragment fn main(
+        @location(3) a: vec2<f32>, @location(4) b: vec2<f32>,
+        @location(5) c: vec2<f32>, @location(6) d: vec2<f32>,
+        @location(7) @interpolate(flat) e: u32) -> @location(0) vec4<f32> {
+        return vec4(a.x, b.y, c.y * d.x, f32(e));
+    }"#;
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, v, _) = gpu.shader(ShaderSource::Spirv(&vs), &opts);
+        // Also link against an independently declared scalar/vector consumer.
+        for source in [ShaderSource::Spirv(&fs), ShaderSource::Wgsl(explicit)] {
+            let f = gpu.shader(source, &opts);
+            draw_texels(&gpu, (&lib, &v), &f, |_, _| [255, 0, 255, 255]);
         }
     }
 }
