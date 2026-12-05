@@ -28,7 +28,7 @@ impl log::Log for Diagnostics {
         }
         let text = r.args().to_string();
         eprintln!("{} {text}", r.level());
-        if text.contains("compatibility placed image handoff") {
+        if text.contains("compatibility placed image ") {
             WARNINGS.lock().unwrap().push(text);
         }
     }

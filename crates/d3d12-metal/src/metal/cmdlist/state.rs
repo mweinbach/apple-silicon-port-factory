@@ -142,9 +142,12 @@ impl TargetView {
         }
         let fmt = desc.map_or(r.mtl_format, |d| crate::format::view_format(d[0], r.mtl_format));
         let mut v = Self::whole(r, fmt);
-        if r.placed_in.is_some() && r.desc.Format == 26 && desc.is_none_or(|d| {
-            matches!(d[0], 0 | 26) && matches!(d, [_, 4, 0, 0, _, _])
-        }) {
+        if r.placed_in.is_some()
+            && (r.desc.Format == 26 || crate::metal::native::ClearWrite::eligible(r))
+            && desc.is_none_or(|d| {
+                (d[0] == 0 || d[0] == r.desc.Format) && matches!(d, [_, 4, 0, 0, _, _])
+            })
+        {
             v.flags = view_flags::EXACT_RTV_2D;
         }
         let Some(d) = desc else { return Ok(v) };
@@ -300,6 +303,9 @@ impl ClearKind {
 pub(super) struct PendingClear {
     pub(super) view: TargetView,
     pub(super) kind: ClearKind,
+    // Predication belongs to the request, which may be replaced before
+    // emission. This bit alone never proves a write.
+    pub(super) unpredicated: bool,
     pub(super) defer_frag_after: MTLStages,
     pub(super) defer_frag_req: [u32; 7],
 }
