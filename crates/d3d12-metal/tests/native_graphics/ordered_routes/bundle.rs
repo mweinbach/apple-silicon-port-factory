@@ -11,8 +11,9 @@ use std::fs;
 mod portable;
 
 pub(super) fn exercise(dir: &Path, ns: &str) {
-    // Two primary PSOs and one lazy ICB variant.
-    let bundle = portable::export(dir, ns, 3);
+    // The strip cut changes the two portable recipes for the primary and
+    // counted layer-only draw. Both reuse their respective Metal PSOs.
+    let bundle = portable::export(dir, ns, 5);
     let run = |mode| child(dir, mode, "native", Some(ns));
     let source = clear::bundled_source();
     portable::seal(&bundle, &source);
