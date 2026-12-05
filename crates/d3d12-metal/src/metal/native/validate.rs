@@ -292,7 +292,7 @@ impl Check {
                     return Ok(());
                 }
                 if a.comparison && !*depth {
-                    return Err("comparison sampling requires a D32 view".into());
+                    return Err("comparison sampling requires a D32 or D16 depth view".into());
                 }
                 if *depth
                     && !a.comparison
@@ -301,7 +301,7 @@ impl Check {
                         && matches!(kind, Kind::Texture2d { component: 9 }))
                 {
                     return Err(
-                        "ordinary depth access requires a 2D float SRV with R32 channel defaults"
+                        "ordinary depth access requires a 2D float SRV with single-channel defaults"
                             .into(),
                     );
                 }

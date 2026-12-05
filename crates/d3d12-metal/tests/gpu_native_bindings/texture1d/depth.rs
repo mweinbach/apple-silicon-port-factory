@@ -85,7 +85,7 @@ pub(super) fn run(q: &Queue) {
             rejected(q, &list, "sampler comparison");
             put(&samplers, 0, comparison(0., 3));
             put(&heap, 0, views::srv_entry(Some(&color), None).unwrap());
-            rejected(q, &list, "requires a D32 view");
+            rejected(q, &list, "requires a D32 or D16 depth view");
             put(&heap, 0, single);
         }
         put(&samplers, 0, comparison(min_lod, 3));

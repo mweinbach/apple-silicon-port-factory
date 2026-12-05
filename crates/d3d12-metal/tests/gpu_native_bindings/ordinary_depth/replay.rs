@@ -9,16 +9,17 @@ use std::{path::Path, time::Duration};
 fn legacy_views() {
     const CHILD: &str = "PORT_TEST_DEPTH_REPLAY";
     if let Some(file) = env::var_os(CHILD) {
+        let case = Path::new(&file).file_stem().unwrap().to_str().unwrap();
         match env::var("PORT_SHADER_COMPILER").unwrap().as_str() {
             "msc" => {
                 let q = Queue::new(ListType::Direct, "record legacy depth").unwrap();
-                exercise(&q, true);
+                exercise(&q, Some(case));
                 assert_eq!(
                     wait_for_capture(Duration::from_secs(30)).unwrap(),
                     Path::new(&file)
                 );
             }
-            "native" => check(Snapshot::load(file).unwrap()),
+            "native" => check(Snapshot::load(&file).unwrap(), case),
             _ => unreachable!(),
         }
         return;
@@ -32,38 +33,40 @@ fn legacy_views() {
             .as_nanos()
     ));
     fs::create_dir_all(&root).unwrap();
-    let file = root.join("depth.pfd");
-    for compiler in ["msc", "native"] {
-        let mut cmd = Command::new(env::current_exe().unwrap());
-        cmd.args([
-            "--ignored",
-            "--exact",
-            "ordinary_depth::replay::legacy_views",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(CHILD, &file)
-        .env("PORT_SHADER_COMPILER", compiler)
-        .env("PORT_SHADER_BACKEND", "inprocess")
-        .env("PORT_SHADER_CACHE", root.join("shaders"))
-        .env("PORT_PSO_CACHE", root.join("psos"))
-        .env("PORT_SHADER_CACHE_FALLBACK", "0")
-        .env("PORT_SHADER_MANIFEST", "0")
-        .env("PORT_PSO_MANIFEST", "0")
-        .env_remove("PORT_SHADER_FINGERPRINT")
-        .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
-        .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
-        .env_remove("PORT_D3D12_DISPATCH_RECIPE");
-        if compiler == "msc" {
-            cmd.env("PORT_D3D12_DISPATCH_CAPTURE", &file)
-                .env("PORT_D3D12_DISPATCH_INDEX", "0");
+    for case in ["depth", "d16"] {
+        let file = root.join(format!("{case}.pfd"));
+        for compiler in ["msc", "native"] {
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "ordinary_depth::replay::legacy_views",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, &file)
+            .env("PORT_SHADER_COMPILER", compiler)
+            .env("PORT_SHADER_BACKEND", "inprocess")
+            .env("PORT_SHADER_CACHE", root.join("shaders"))
+            .env("PORT_PSO_CACHE", root.join("psos"))
+            .env("PORT_SHADER_CACHE_FALLBACK", "0")
+            .env("PORT_SHADER_MANIFEST", "0")
+            .env("PORT_PSO_MANIFEST", "0")
+            .env_remove("PORT_SHADER_FINGERPRINT")
+            .env_remove("PORT_D3D12_DISPATCH_CAPTURE")
+            .env_remove("PORT_D3D12_DISPATCH_TRIGGER")
+            .env_remove("PORT_D3D12_DISPATCH_RECIPE");
+            if compiler == "msc" {
+                cmd.env("PORT_D3D12_DISPATCH_CAPTURE", &file)
+                    .env("PORT_D3D12_DISPATCH_INDEX", "0");
+            }
+            assert!(cmd.status().unwrap().success(), "{compiler} child failed");
         }
-        assert!(cmd.status().unwrap().success(), "{compiler} child failed");
     }
     fs::remove_dir_all(root).unwrap();
 }
 
-fn check(mut s: Snapshot) {
+fn check(mut s: Snapshot, case: &str) {
     let (_, p) = pipeline();
     let index = s.resources.iter().position(|r| r.desc.is_buffer()).unwrap();
     let recorded: Vec<_> = s.resources.iter().map(|r| r.after.clone()).collect();
@@ -76,8 +79,8 @@ fn check(mut s: Snapshot) {
         .chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    verify(&words, "depth");
-    // Only the absent channels of the original D32 view are unspecified.
+    verify(&words, case);
+    // Only the absent channels of the original depth view are unspecified.
     // Compare every red load/sample, the red gather, dimensions, comparison
     // result and guard. Replay above checked every recorded byte separately.
     let original = &recorded[index];
@@ -118,7 +121,7 @@ fn check(mut s: Snapshot) {
         } = b
         {
             assert_eq!(view.swizzle, SWIZZLE_IDENTITY);
-            view.swizzle = 0x0100_0002; // already has R32 defaults
+            view.swizzle = 0x0100_0002; // already has single-channel defaults
         }
     }
     assert_eq!(execute_native(&s, &p.shader).unwrap(), native);

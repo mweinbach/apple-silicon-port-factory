@@ -282,11 +282,19 @@ const DEFAULT_MAPPING: u32 = 0x1688;
 
 // Metal leaves unused depth channels undefined. Keep the actual depth plane
 // (including its filtering and comparison support), but supply the channel
-// defaults of the D3D R32_FLOAT SRV to ordinary texture2d<float> operations.
-pub(super) const R32_DEPTH_SWIZZLE: u32 = 0x0100_0002; // red, zero, zero, one
+// defaults of the D3D single-channel SRV to ordinary texture2d<float> operations.
+pub(super) const DEPTH_SRV_SWIZZLE: u32 = 0x0100_0002; // red, zero, zero, one
 
-pub(super) fn r32_depth_srv(fmt: MTLPixelFormat, dxgi: u32, dimension: u32, mapping: u32) -> bool {
-    fmt == MTLPixelFormat::Depth32Float && dxgi == 41 && dimension == 4 && mapping == DEFAULT_MAPPING
+pub(super) fn depth_srv_format(fmt: MTLPixelFormat) -> Option<u32> {
+    match fmt {
+        MTLPixelFormat::Depth16Unorm => Some(56), // R16_UNORM
+        MTLPixelFormat::Depth32Float => Some(41), // R32_FLOAT
+        _ => None,
+    }
+}
+
+pub(super) fn single_depth_srv(fmt: MTLPixelFormat, dxgi: u32, dimension: u32, mapping: u32) -> bool {
+    depth_srv_format(fmt) == Some(dxgi) && dimension == 4 && mapping == DEFAULT_MAPPING
 }
 
 fn mip_range(r: &Resource, most_detailed: u32, levels: u32) -> (u32, u32) {
@@ -664,8 +672,8 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
     }
     let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
-    let swz = if r.native.is_some() && r32_depth_srv(fmt, dxgi, dimension, mapping) {
-        R32_DEPTH_SWIZZLE
+    let swz = if r.native.is_some() && single_depth_srv(fmt, dxgi, dimension, mapping) {
+        DEPTH_SRV_SWIZZLE
     } else {
         swz
     };

@@ -73,6 +73,7 @@ pub(super) fn depth_format(d: &ResourceDesc) -> Option<MTLPixelFormat> {
         return None;
     }
     match d.Format {
+        53 | 55 => Some(MTLPixelFormat::Depth16Unorm),
         39 | 40 => Some(MTLPixelFormat::Depth32Float),
         19 | 20 => Some(MTLPixelFormat::Depth32Float_Stencil8),
         _ => None,
@@ -112,7 +113,7 @@ impl Footprint {
             || !((fi.is_bc() && !volume) || (fi.block_w, fi.block_h) == (1, 1))
         {
             return Err(format!(
-                "unsupported texture (need single-sample 2D or 3D color, 2D D32 or 2D D32S8): {d:?}"
+                "unsupported texture (need single-sample 2D or 3D color, 2D D16, D32 or D32S8): {d:?}"
             ));
         }
         let (levels, size) =

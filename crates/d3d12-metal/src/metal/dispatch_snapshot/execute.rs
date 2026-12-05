@@ -182,7 +182,7 @@ fn entry(d: &Descriptor, images: &[Image], native_counter: bool) -> Result<[u8; 
 }
 
 // Compatible timing reuses one heap. Preserve the exact recorded view for
-// the reference when native needs explicit R32 channel defaults.
+// the reference when native needs explicit single-channel defaults.
 struct DepthSlot {
     index: u32,
     recorded: [u8; ENTRY],
@@ -285,7 +285,7 @@ fn compatible(
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 let mut bytes = entry(descriptor, images, shader.is_some() && slot.psv_type == 9)?;
                 if shader.is_some() {
-                    if let Some(d) = native::r32_depth(slot, descriptor) {
+                    if let Some(d) = native::single_depth(slot, descriptor) {
                         let recorded = bytes;
                         bytes = entry(&d, images, false)?;
                         depth_slots.push(DepthSlot { index: *index, recorded, native: bytes });
@@ -502,7 +502,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_r32_depth_relocation_changes_only_the_native_channel_map() {
+    fn legacy_single_depth_relocation_changes_only_the_native_channel_map() {
         let slot = Slot {
             class: Class::Srv,
             space: 0,
@@ -521,12 +521,20 @@ mod tests {
             swizzle: crate::metal::resource::SWIZZLE_IDENTITY,
             min_lod_bits: 0,
         };
-        let mapped = ViewKey { swizzle: views::R32_DEPTH_SWIZZLE, ..original };
+        let mapped = ViewKey { swizzle: views::DEPTH_SRV_SWIZZLE, ..original };
         let origin = |fmt, dim, map| Some(ViewDesc::Explicit([fmt, dim, map, 0, 1, 2, 0, 0, 0, 0]));
         let identity = origin(41, 4, 0x1688);
         let srv = |view, origin| Descriptor::Texture { resource: 3, view, metadata: 0, origin };
-        assert_eq!(native::r32_depth(slot, &srv(original, identity)), Some(srv(mapped, identity)));
+        assert_eq!(native::single_depth(slot, &srv(original, identity)), Some(srv(mapped, identity)));
+        let short = ViewKey { format: MTLPixelFormat::Depth16Unorm.0, ..original };
+        let r16 = origin(56, 4, 0x1688);
+        assert_eq!(
+            native::single_depth(slot, &srv(short, r16)),
+            Some(srv(ViewKey { swizzle: views::DEPTH_SRV_SWIZZLE, ..short }, r16)),
+        );
         for other in [
+            srv(original, r16),
+            srv(short, identity),
             srv(original, None),
             srv(original, Some(ViewDesc::Default)),
             srv(original, origin(39, 4, 0x1688)),
@@ -537,7 +545,7 @@ mod tests {
             srv(ViewKey { format: MTLPixelFormat::Depth32Float_Stencil8.0, ..original }, identity),
             srv(ViewKey { ty: MTLTextureType::Type2DArray.0, ..original }, identity),
         ] {
-            assert_eq!(native::r32_depth(slot, &other), None, "{other:?}");
+            assert_eq!(native::single_depth(slot, &other), None, "{other:?}");
         }
     }
 

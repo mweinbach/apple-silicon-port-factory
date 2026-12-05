@@ -6,7 +6,7 @@ use crate::{
     format::{self, Num},
     metal::{
         resource::{MtlTexture, Resource},
-        views::{Entry, SamplerDesc, R32_DEPTH_SWIZZLE},
+        views::{depth_srv_format, Entry, SamplerDesc, DEPTH_SRV_SWIZZLE},
     },
     types::resource_flags,
 };
@@ -214,7 +214,8 @@ pub(in crate::metal) fn note_texture(
             }
         }
         let info = format::info(dxgi);
-        let depth = fmt == MTLPixelFormat::Depth32Float;
+        let depth_format = depth_srv_format(fmt);
+        let depth = depth_format.is_some();
         let plane_source = if combined {
             if writable {
                 return Err("combined depth/stencil requires an explicit SRV");
@@ -223,13 +224,14 @@ pub(in crate::metal) fn note_texture(
         } else {
             None
         };
-        if depth {
+        if let Some(expected) = depth_format {
             if writable
-                || dxgi != 41
-                || t.pixelFormat() != MTLPixelFormat::Depth32Float
-                || desc.is_none_or(|d| d[8..12] != IDENTITY_MAPPING.to_le_bytes())
+                || t.pixelFormat() != fmt
+                || desc.is_none_or(|d| {
+                    d[..4] != expected.to_le_bytes() || d[8..12] != IDENTITY_MAPPING.to_le_bytes()
+                })
             {
-                return Err("expected identity R32_FLOAT SRV on D32_FLOAT storage");
+                return Err("expected identity R16_UNORM on D16 or identity R32_FLOAT on D32");
             }
         } else if !combined
             && (fmt == MTLPixelFormat::Invalid
@@ -283,12 +285,12 @@ pub(in crate::metal) fn note_texture(
             depth,
             plane_source,
             // The exact retained source has this swizzle before the pool
-            // copy. A bare D32, including a comparison-only view, cannot
-            // supply the missing R32 channels to ordinary vector fetches.
+            // copy. A bare depth view cannot supply the missing channels
+            // to ordinary vector fetches.
             ordinary_depth: !combined && depth
                 && ty == Texture::Type2D
                 && t.textureType() == Texture::Type2D
-                && swizzle == R32_DEPTH_SWIZZLE,
+                && swizzle == DEPTH_SRV_SWIZZLE,
             readable: t.usage().contains(Usage::ShaderRead),
             // Extra read/write evidence (packed or ordered) covers only
             // whole, single-level 2D allocations with no reinterpretation.
