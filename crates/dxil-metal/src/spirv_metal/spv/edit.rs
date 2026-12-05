@@ -29,6 +29,15 @@ impl Writer {
         Ok(())
     }
 
+    pub fn value(&mut self, op: Op, ty: u32, operands: &[u32]) -> Result<u32, Error> {
+        let id = self.id()?;
+        let mut args = Vec::with_capacity(operands.len() + 2);
+        args.extend([ty, id]);
+        args.extend_from_slice(operands);
+        self.push(op, &args)?;
+        Ok(id)
+    }
+
     pub fn copy(&mut self, inst: &[u32]) {
         self.0.extend_from_slice(inst);
     }

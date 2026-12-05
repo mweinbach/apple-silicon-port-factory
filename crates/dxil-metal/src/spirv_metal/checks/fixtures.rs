@@ -372,3 +372,28 @@ pub fn interface_block(vertex: bool) -> Vec<u32> {
     op(Op::FunctionEnd, &[]);
     words
 }
+
+/// Read a block into a structurally equivalent local aggregate with its own
+/// nested array declaration. No pointer or layout is copied.
+pub fn logical_fragment() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let mut words = interface_block(false);
+    words[1] = 0x0001_0400;
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::Function) => {
+                out.push(Op::TypeArray, &[41, 7, 18]).unwrap();
+                out.push(Op::TypeStruct, &[42, 41, 8]).unwrap();
+            }
+            Some(Op::Load) => {
+                out.push(Op::Load, &[10, 43, 15]).unwrap();
+                out.push(Op::CopyLogical, &[42, 32, 43]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}

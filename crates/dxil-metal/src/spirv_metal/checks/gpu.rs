@@ -831,6 +831,11 @@ fn aggregate_interface_readback() {
     let fs = bytes(&interface_block(false));
     validate_spirv(&vs);
     validate_spirv(&fs);
+    let mut logical = logical_fragment();
+    let original = bytes(&logical);
+    validate_spirv(&original);
+    spv::logical::lower(&mut logical).unwrap();
+    validate_spirv(&bytes(&logical));
     let explicit = r#"@fragment fn main(
         @location(3) a: vec2<f32>, @location(4) b: vec2<f32>,
         @location(5) c: vec2<f32>, @location(6) d: vec2<f32>,
@@ -844,7 +849,11 @@ fn aggregate_interface_readback() {
         };
         let (lib, v, _) = gpu.shader(ShaderSource::Spirv(&vs), &opts);
         // Also link against an independently declared scalar/vector consumer.
-        for source in [ShaderSource::Spirv(&fs), ShaderSource::Wgsl(explicit)] {
+        for source in [
+            ShaderSource::Spirv(&fs),
+            ShaderSource::Spirv(&original),
+            ShaderSource::Wgsl(explicit),
+        ] {
             let f = gpu.shader(source, &opts);
             draw_texels(&gpu, (&lib, &v), &f, |_, _| [255, 0, 255, 255]);
         }

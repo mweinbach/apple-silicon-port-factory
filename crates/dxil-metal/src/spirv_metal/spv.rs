@@ -7,6 +7,7 @@ pub(super) mod edit;
 mod features;
 mod interface;
 mod interface_blocks;
+pub(super) mod logical;
 mod specialize;
 
 pub(super) use specialize::Frozen;
@@ -295,6 +296,7 @@ fn parse(
     check_framing(&words)?;
     let notes = features::lower(&mut words)?;
     let frozen = specialize::freeze(&mut words, values)?;
+    logical::lower(&mut words)?;
     let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
     let mut shader = false;
