@@ -87,6 +87,13 @@ Metal functions from disk for all 22,314 requests, including repetitions.
 Native DXIL handled 22,134 and native DXBC handled 180. Removing the cache
 made every request miss. Of the original requests, 4,077 carry source notes.
 
+We repeated library production for iOS 26 and iOS Simulator 26. On each
+target all 7,750 recipes compiled through the library step. The standalone
+check read all 22,314 artifacts from disk with source builds disabled.
+An empty cache missed all 22,314. These mobile checks stopped before
+function loading, pipeline linking and execution on a device. Use
+`--libraries-only` with the capture check to reproduce this scope.
+
 We also built separate, locally signed native apps from the two complete
 captures. Each app carries portable libraries and manifests. We denied
 access to conversion tools and external converter libraries, started with
@@ -188,7 +195,9 @@ branches, descriptors, scheduling and error paths.
 | Packed 2D outputs | Mismatch in values and membership. Native returned 833,749 records and the original library returned 841,235. Even the original library changes the output order on replay. |
 | Packed volumes | Mismatch in 258 and 1,755 bytes in two images. The original replay matched all 637,302,024 captured bytes. Both native runs produced identical images. |
 | Single cube | Mismatch in 1,898,719 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
+| Fog with a cube and a single-layer view | Mismatch in 194,741 of 570,099,264 bytes on the 8 × 8 × 32 dispatch. The two output volumes differed in 194,713 and 28 bytes. |
 | Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
+| Two-channel array mip stores | Mismatch. The same kernel on an RG8 image left all 145,402,562 captured bytes unchanged. One native run differed in 2,794,154 bytes of the lower levels. |
 | Half-resolution normals | Mismatch in 6,983 bytes in one half-float output. The other eight resources matched. The recorded library reproduced all 141,820,000 bytes. |
 
 Three of these twelve dispatches matched exactly. Replay with only cached
@@ -238,6 +247,16 @@ distinguish likely causes.
   affected 514,080 texels. With matching view shapes on both backends,
   the two images still differed at 445 and 17 texels respectively, by
   one packed code per differing channel.
+* **[Fog](../../crates/d3d12-metal/NATIVE_SINGLE_SLICE.md).**
+  Two additional recordings of the larger 30 × 17 × 32 dispatch also
+  differed from the recorded output. Set `PORT_D3D12_DISPATCH_GROUPS=8,8,32`
+  to select the smaller grid before the recorder counts occurrences.
+  Here native also presents a 2D view to the shader as a one-layer array.
+  Correcting all three view shapes, including an inactive input, left
+  every native byte unchanged. With those matching shapes the original
+  converter's output changed by 194,641 bytes in the first volume.
+  The two backends still differed by 324 and 28 bytes. Each differing
+  finite channel was one packed code apart.
 * **[Array mip stores](../../crates/d3d12-metal/NATIVE_ARRAY_UAV.md).**
   The capture retains the original single-image
   views and four explicitly written null UAVs. Native uses private
@@ -266,7 +285,7 @@ distinguish likely causes.
   describes loads with floating-point elements.
 
 Use `d3d12-replay --dispatch FILE --inspect` first. With partial tables,
-unwritten entries or required cube or array UAV projections, use `--native` for
+unwritten entries or required view projections, use `--native` for
 checked execution against the recorded bytes. Never infer safety for
 an unchecked reference replay from a native
 dispatch that happened to avoid a hole. A fault can follow earlier effects.

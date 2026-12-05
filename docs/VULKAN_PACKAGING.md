@@ -328,8 +328,9 @@ validation. Direct3D archive preparation has a separate instrumentation
 constraint on this OS. With GPU validation enabled, the same signed combined
 app produced a thin device image during preparation. The archive reader
 rejected it. Instrumented strict replay also reported an archive miss against
-a previously usable archive. Check diagnostics and strict replay even if a
-prewarm command exits successfully. The combined test keeps API validation
+a previously usable archive. Explicit prewarm now returns an error if it
+cannot write a usable archive file. Still run strict verification to check
+that Metal can reopen every requested pipeline. The combined test keeps API validation
 on for cold launch, archive preparation and strict verification, then runs
 the Vulkan guest with both layers using that prepared cache. This test choice
 does not change application policy. Strict verification found the one
