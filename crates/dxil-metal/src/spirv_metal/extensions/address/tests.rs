@@ -161,6 +161,20 @@ fn original_interface_and_recursive_pointer_layout() {
 }
 
 #[test]
+fn padded_push_table_changes_binding_size_but_preserves_physical_transfers() {
+    let mut options = ShaderOptions::default();
+    options.bindings.push_constant_buffer = 11;
+    let tight = translated(&fixtures::linked(8), &options).unwrap();
+    let padded = translated(&fixtures::linked(16), &options).unwrap();
+    let plan = padded.bindings();
+    let push = plan.push_constants.unwrap();
+    assert_eq!((push.buffer, push.size, push.alignment), (11, 32, 8));
+    assert!(plan.resources.is_empty() && plan.sizes_buffer.is_none());
+    assert_eq!(contract(&padded), contract(&tight));
+    assert_ne!(padded.request_key(), tight.request_key());
+}
+
+#[test]
 fn specialization_changes_physical_footprints_and_identity() {
     let opts = ShaderOptions::default();
     let words = fixtures::packed();
@@ -254,12 +268,13 @@ fn validate(data: &[u8], scalar: bool) {
 
 // This checks internal typing and framing, including the private declarations
 // carrying through Naga. Only completed Metal output has execution semantics.
-fn validate_lowering(mut words: Vec<u32>, scalar: bool) {
+fn validate_lowering(mut words: Vec<u32>, scalar: bool) -> Vec<u32> {
     validate(&bytes(&words), scalar);
     let mut extensions = Vec::new();
     super::lower(&mut words, &Default::default(), &mut extensions).unwrap();
     assert_eq!(extensions.len(), 1);
     validate(&bytes(&words), false);
+    words
 }
 
 #[test]
@@ -269,7 +284,11 @@ fn authored_validation() {
     validate_lowering(fixtures::packed(), true);
     validate_lowering(fixtures::fragment(), false);
     for stride in [8, 16] {
-        validate_lowering(fixtures::linked(stride), false);
+        // The physical pass has reduced each pointer in the push array to
+        // u64. Validate the common layout pass on that exact representation.
+        let mut words = validate_lowering(fixtures::linked(stride), false);
+        spv::layout::lower(&mut words).unwrap();
+        validate(&bytes(&words), false);
     }
     validate(&bytes(&reject::volatile()), false);
     validate(&bytes(&reject::atomic()), false);

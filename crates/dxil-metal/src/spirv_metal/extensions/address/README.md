@@ -89,9 +89,10 @@ the completed Naga IR. It does not replace Vulkan environment validation.
   physical atomics, byte or object memory copies, volatile/coherent operations,
   other addressing or memory models and unsupported types or layouts. Runtime
   arrays can be indexed, but a raw address carries no length. Whole transfers
-  are bounded to 4,096 lanes and nesting depth 64. Ordinary bindings remain
-  subject to the common importer's layout limits. In particular, a padded
-  address table cannot be emitted as a tightly packed array.
+  are bounded to 4,096 lanes and nesting depth 64. The common block layout
+  pass preserves padding in ordinary address tables after pointer lowering.
+  The shared binding planner checks the resulting host layouts before Metal
+  emission.
 * Integration runs this pass on framed native-endian words before ordinary
   specialization, logical copies and interface lowering. Other extensions
   must preserve the identity and shape of surviving intrinsic declarations.
@@ -151,9 +152,14 @@ links Metal pipelines.
   function arguments and returns, recursive mixed-width nodes, padding,
   row-major matrices and specialized packed aggregate copies. Packed input
   validation enables scalar block layout. Both optimization settings ran
-  with both specialization choices. Rejection cases include validator-accepted
-  volatile, atomic and copy operations, corrupt contracts, type mismatches,
-  incorrect Metal definitions and missing residency.
+  with both specialization choices. The recursive node test indexes the
+  second address in push tables with 8-byte and 16-byte strides. The tight
+  stage first uses an exact 16-byte allocation. Both stages then read the
+  same 32-byte table. The tight stage reads a live address in the padded
+  stage's first gap. Each selects a distinct payload for the same destination.
+  Swapping the addresses repeats the check in reverse. Rejection cases include
+  validator-accepted volatile, atomic and copy operations, corrupt contracts,
+  type mismatches, incorrect Metal definitions and missing residency.
 * These checks establish a direct Metal stage path under the stated contract.
   They cover neither a complete sample application nor live MoltenVK execution,
   signed packaging or mobile GPU execution.
