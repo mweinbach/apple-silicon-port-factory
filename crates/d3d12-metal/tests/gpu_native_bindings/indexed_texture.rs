@@ -362,9 +362,18 @@ pub(super) fn run(q: &Queue) {
         tracked::write_uav(f.slot(5), Some(&f.image), None, Some(&desc(&[2, 4, 0, 0]))).unwrap()
     };
     f.fault(q, [5, 1, 0, 0], "not an SRV");
-    f.srv(5, Some(&f.a), mip(1));
+    // A valid earlier slot may share the very same write record. The
+    // destination still needs all three words checked independently.
+    unsafe { tracked::copy(f.slot(5), f.slot(0), 1) };
     put(&f.heap, BASE + 5, NULL);
     f.fault(q, [5, 1, 0, 0], "bytes disagree");
+    unsafe { tracked::copy(f.slot(5), f.slot(3), 1) };
+    for last in [7, 15, 23] {
+        let mut damaged = NULL;
+        damaged[last] = 1;
+        put(&f.heap, BASE + 5, damaged);
+        f.fault(q, [5, 1, 0, 0], "table slot 9: live descriptor bytes disagree");
+    }
     let retired = colors_resource(q, [99., 101.]);
     f.srv(5, Some(&retired), mip(1));
     retired.retire_native_access();

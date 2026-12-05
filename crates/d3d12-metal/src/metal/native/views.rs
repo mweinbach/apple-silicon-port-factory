@@ -67,9 +67,12 @@ pub(super) enum View {
     },
 }
 
-fn slot(bytes: Entry) -> Slot {
-    // repr(C), three u64 fields, no padding or invalid bit patterns.
-    unsafe { std::mem::transmute::<Entry, Slot>(bytes) }
+pub(super) fn slot(bytes: Entry) -> Slot {
+    Slot {
+        gpu_va: u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        texture_view_id: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        metadata: u64::from_le_bytes(bytes[16..].try_into().unwrap()),
+    }
 }
 
 fn class(writable: bool) -> Class {

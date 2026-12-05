@@ -173,10 +173,12 @@ impl Registry {
 
     // Check *each destination*, even for repeated copies of a publication.
     // Only a positively identified compatible null can omit the generation.
+    #[inline]
     fn indexed_write(
         access: &ResourceAccess,
         addr: usize,
-        write: Result<(&Write, Entry), &'static str>,
+        write: Result<(&Write, &Entry), &'static str>,
+        last_texture_null: &mut Option<Null>,
     ) -> IndexedWrite {
         let (w, bytes) = write?;
         if w.class != Class::Srv {
@@ -184,12 +186,20 @@ impl Registry {
         }
         // Only managed writers populate this range. They take the exclusive
         // registry lock for both the slot and its provenance. Never read holes.
-        let slot = unsafe { (addr as *const Slot).read_unaligned() };
-        if slot.to_bytes() != bytes {
+        let actual = unsafe { (addr as *const Entry).read_unaligned() };
+        if &actual != bytes {
             return Err("live descriptor bytes disagree with the recorded write");
         }
+        let slot = super::super::views::slot(actual);
         match w.origin {
-            Origin::Null(null) if slot == Slot::NULL && access.guarded_texture && null.texture(access) => {
+            // Reuse only the format decision for this access. The origin
+            // proves the description and the destination bytes matched above.
+            Origin::Null(null)
+                if slot == Slot::NULL
+                    && access.guarded_texture
+                    && (*last_texture_null == Some(null) || null.texture(access)) =>
+            {
+                *last_texture_null = Some(null);
                 Ok(None)
             }
             Origin::Null(Null::Raw) if slot == Slot::NULL && access.guarded_raw => Ok(None),
@@ -254,9 +264,10 @@ impl Registry {
         access: &'a ResourceAccess,
     ) -> impl Iterator<Item = (u32, IndexedWrite)> + 'a {
         let start = range.0.start;
+        let mut last_texture_null = None;
         self.resource_heaps.written(start, range.0.end).map(move |(addr, w)| {
             let index = ((addr - start) / STRIDE) as u32;
-            (index, Self::indexed_write(access, addr, w))
+            (index, Self::indexed_write(access, addr, w, &mut last_texture_null))
         })
     }
 }
