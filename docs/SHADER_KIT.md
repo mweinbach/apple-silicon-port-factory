@@ -225,6 +225,46 @@ Use `--msl-only` to inspect supported source lowering without compiling a
 library. Keep reflection and the root with the library. A dump of instructions
 cannot tell you which views a later descriptor write will select.
 
+## Run a Windows example without a game
+
+For Direct3D 12, install Zig on the build Mac and run the
+[example builder](../scripts/build_d3d12_example.sh) from the same checkout
+that produced the kit. Choose a fresh output directory.
+
+```sh
+sh scripts/build_d3d12_example.sh "$bin" out/triangle
+```
+
+The [Windows x64 guest](../crates/port-loader/tests/d3d12/triangle_compute.c)
+embeds three Shader Model 5 DXBC programs. It draws a green triangle on
+a blue background and dispatches a compute shader. The build runs this
+guest headlessly with the native compiler and captures the original stage
+requests and both pipeline recipes. It packages them with the executable,
+signs the app locally and checks playback. No installed game or external
+shader converter is needed.
+
+To repeat the check on a compatible Metal 4 Mac, copy `Direct3D.app`
+and the [verification script](../scripts/check_d3d12_example.py). Keep
+the app intact. Run in their new directory with Python 3.
+
+```sh
+python3 check_d3d12_example.py Direct3D.app
+```
+
+The verifier uses a temporary home and blocks shader tools, reference
+libraries, external network connections and app writes. It first checks
+that strict verification rejects the empty device cache. After local
+pipeline preparation, a fresh process must find the three libraries
+and both guest pipelines with compilation disabled. Finally the Windows
+guest checks the fence, three pixels and all 64 output vectors. The script
+checks the playback counters and prints the log directory. This check
+uses Metal API validation. On the development Mac, shader instrumentation
+can prevent later use of an exported device archive.
+
+For Vulkan, use the [signed guest examples](VULKAN_PACKAGING.md#reproduce-the-signed-win64-checks).
+They cover stock and metadata drivers, including a separate
+[Windows host for original Khronos programs](VULKAN_PACKAGING.md#run-original-vulkan-sample-shaders-in-a-signed-guest).
+
 ## Select a Direct3D implementation
 
 Set policy before creating the device. Use a separate writable cache per
