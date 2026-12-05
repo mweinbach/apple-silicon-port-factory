@@ -62,7 +62,7 @@ pub struct Translation {
     pub interface: serde_json::Value,
 }
 
-fn check_names(functions: &[Function]) -> Result<(), Failure> {
+pub(crate) fn check_names(functions: &[Function]) -> Result<(), Failure> {
     if functions.is_empty() {
         return Err(Failure::Invalid("program has no exported functions".into()));
     }
@@ -78,7 +78,7 @@ fn check_names(functions: &[Function]) -> Result<(), Failure> {
     Ok(())
 }
 
-fn check_interface(interface: &serde_json::Value) -> Result<(), Failure> {
+pub(crate) fn check_interface(interface: &serde_json::Value) -> Result<(), Failure> {
     let valid = interface
         .get("schema")
         .and_then(|s| s.as_str())

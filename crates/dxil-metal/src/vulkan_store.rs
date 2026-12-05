@@ -16,6 +16,7 @@ use std::{
 mod build;
 mod capture;
 mod playback;
+pub mod programs;
 #[cfg(test)]
 mod tests;
 

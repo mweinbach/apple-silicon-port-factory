@@ -41,6 +41,36 @@ pub struct MetalTarget {
 }
 
 impl MetalTarget {
+    /// Check the current process before opening a portable Metal library.
+    /// Offline inventory verification can run on a different platform.
+    #[cfg(feature = "metal")]
+    pub fn check_runtime(self) -> Result<(), Error> {
+        let platform = if cfg!(all(target_os = "ios", target_abi = "sim")) {
+            ApplePlatform::IosSimulator
+        } else if cfg!(all(target_os = "ios", not(target_abi = "macabi"))) {
+            ApplePlatform::Ios
+        } else if cfg!(target_os = "macos") {
+            ApplePlatform::MacOS
+        } else {
+            return Err(Error::Unsupported(
+                "unsupported Metal playback platform".into(),
+            ));
+        };
+        let os = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        let (major, minor) = self.min_os;
+        if self.platform != platform
+            || (major as isize, minor as isize) > (os.majorVersion, os.minorVersion)
+        {
+            return Err(Error::Unsupported(format!(
+                "{} cannot run on {platform:?} {}.{}",
+                self.os(""),
+                os.majorVersion,
+                os.minorVersion
+            )));
+        }
+        Ok(())
+    }
+
     pub const fn macos(major: u16, minor: u16) -> Self {
         Self {
             platform: ApplePlatform::MacOS,
