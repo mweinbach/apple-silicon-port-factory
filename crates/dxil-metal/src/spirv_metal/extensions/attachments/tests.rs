@@ -320,12 +320,30 @@ pub(in crate::spirv_metal) fn validator(bytes: &[u8]) {
     assert!(child.wait().unwrap().success());
 }
 
+// Check the private intermediate as well as the original. This validates
+// structural edits only. The flat proxies need the final Metal attributes.
+pub(in crate::spirv_metal) fn validate_import_copy(original: &[u8], options: &ShaderOptions) {
+    let mut words = spv::words(original).unwrap();
+    lower(&mut words, &options.input_attachments, &mut Vec::new()).unwrap();
+    validator(&bytes(&words));
+}
+
 #[test]
 #[ignore = "requires spirv-val"]
 fn validate_authored_inputs() {
     for kind in [Numeric::Float, Numeric::Uint, Numeric::Sint] {
         for ms in [false, true] {
-            validator(&bytes(&fixture(kind, ms, true)));
+            let original = bytes(&fixture(kind, ms, true));
+            validator(&original);
+            for layered in [false, true] {
+                validate_import_copy(&original, &options(Source::StoredColor, layered));
+                if kind == Numeric::Float {
+                    validate_import_copy(&original, &options(Source::StoredDepth, layered));
+                }
+                if !ms {
+                    validate_import_copy(&original, &options(Source::FramebufferColor(3), layered));
+                }
+            }
         }
     }
     validator(&bytes(&fixture(Numeric::Float, false, false)));
@@ -416,4 +434,67 @@ fn reject_inconsistent_cached_bindings_and_feedback_state() {
     req.check_pass(&pass).unwrap();
     pass.raster_samples = 4;
     assert!(req.check_pass(&pass).is_err());
+}
+
+fn insert_before(w: &[u32], before: Op, op: Op, args: &[u32]) -> Vec<u32> {
+    let (at, _, _) = spv::instructions(w)
+        .find(|(_, o, _)| *o == Some(before))
+        .unwrap();
+    let mut result = w[..at].to_vec();
+    result.push(((args.len() as u32 + 1) << 16) | op as u32);
+    result.extend_from_slice(args);
+    result.extend_from_slice(&w[at..]);
+    result
+}
+
+#[test]
+fn opaque_handle_annotations_and_incompatible_interfaces() {
+    let w = fixture(Numeric::Float, false, true);
+    let opts = options(Source::StoredColor, true);
+    // Give both the removed image handle and the reused int2 a debug name.
+    let name = u32::from_le_bytes(*b"test");
+    let named = insert_before(&w, Op::Decorate, Op::Name, &[23, name, 0]);
+    let named = insert_before(&named, Op::Decorate, Op::Name, &[7, name, 0]);
+    let relaxed = insert_before(
+        &named,
+        Op::Decorate,
+        Op::Decorate,
+        &[23, D::RelaxedPrecision as u32],
+    );
+    let t = translate_words(&relaxed, &opts).unwrap();
+    assert_eq!(requirements(&t).inputs[0].texture_slot, Some(6));
+    for bad in [
+        insert_before(&w, Op::Decorate, Op::Decorate, &[23, D::Coherent as u32]),
+        insert_before(&w, Op::Decorate, Op::Decorate, &[11, D::Binding as u32, 5]),
+        insert_before(&w, Op::Function, Op::TypeRuntimeArray, &[31, 9]),
+        insert_before(&w, Op::ImageRead, Op::CopyObject, &[9, 31, 23]),
+        insert_before(
+            &w,
+            Op::MemoryModel,
+            Op::Capability,
+            &[Capability::MultiView as u32],
+        ),
+        insert_before(
+            &w,
+            Op::MemoryModel,
+            Op::Capability,
+            &[Capability::FragmentShadingRateKHR as u32],
+        ),
+        insert_before(
+            &w,
+            Op::MemoryModel,
+            Op::Capability,
+            &[Capability::FragmentDensityEXT as u32],
+        ),
+        replace(&w, Op::Load, &[9, 0, 11]),
+        replace(&w, Op::Load, &[9, 32, 11]),
+    ] {
+        assert!(translate_words(&bad, &opts).is_err());
+    }
+    let mut unused = opts;
+    unused
+        .input_attachments
+        .sources
+        .insert((0, 0), Source::StoredColor);
+    assert!(translate_words(&w, &unused).is_err());
 }

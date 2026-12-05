@@ -58,13 +58,29 @@ pub(super) fn bind(
         _ => return Err(bad()),
     };
 
-    let src = &out.msl_source;
+    replace_attribute(
+        out.msl_source,
+        out.metal_function_name,
+        location,
+        expected,
+        &replacement,
+    )
+    .ok_or_else(bad)
+}
+
+fn replace_attribute(
+    src: &mut String,
+    entry: &str,
+    location: u32,
+    expected: &str,
+    replacement: &str,
+) -> Option<()> {
     let token = format!("[[user(loc{location}), flat]]");
-    let (before, after) = src.split_once(&token).ok_or_else(bad)?;
+    let (before, after) = src.split_once(&token)?;
     if after.contains(&token) || !after.starts_with(';') {
-        return Err(bad());
+        return None;
     }
-    let field = before.lines().last().ok_or_else(bad)?;
+    let field = before.lines().last()?;
     let mut parts = field.split_whitespace();
     if parts.next() != Some(expected)
         || !parts
@@ -72,28 +88,61 @@ pub(super) fn bind(
             .is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         || parts.next().is_some()
     {
-        return Err(bad());
+        return None;
     }
     // The enclosing struct must be the stage_in parameter of this exact entry.
-    let (_, body) = before.rsplit_once("\nstruct ").ok_or_else(bad)?;
-    let (structure, fields) = body.split_once(" {\n").ok_or_else(bad)?;
+    let (_, body) = before.rsplit_once("\nstruct ")?;
+    let (structure, fields) = body.split_once(" {\n")?;
     if fields.contains('}') || structure.contains(char::is_whitespace) {
-        return Err(bad());
+        return None;
     }
-    let (_, signature) = after
-        .split_once(&format!(" {}(\n", out.metal_function_name))
-        .ok_or_else(bad)?;
-    let mut first = signature.lines().next().ok_or_else(bad)?.split_whitespace();
+    let marker = format!(" {entry}(\n");
+    let (declaration, signature) = after.split_once(&marker)?;
+    if signature.contains(&marker)
+        || declaration.lines().last()?.split_whitespace().next()? != "fragment"
+    {
+        return None;
+    }
+    let mut first = signature.lines().next()?.split_whitespace();
     if first.next() != Some(structure)
         || first.next().is_none()
         || !first
             .next()
             .is_some_and(|s| s.trim_end_matches(',') == "[[stage_in]]")
     {
-        return Err(bad());
+        return None;
     }
     let start = before.len();
-    out.msl_source
-        .replace_range(start..start + token.len(), &replacement);
-    Ok(())
+    src.replace_range(start..start + token.len(), replacement);
+    Some(())
+}
+
+#[test]
+fn refuses_ambiguous_or_unrelated_stage_fields() {
+    let src = "
+struct Inputs {
+    uint layer [[user(loc2), flat]];
+};
+fragment void shade(
+    Inputs in [[stage_in]]
+) {}";
+    let bind =
+        |s: &mut String| replace_attribute(s, "shade", 2, "uint", "[[render_target_array_index]]");
+    for mut bad in [
+        src.replace("uint layer", "float layer"),
+        src.replace("uint layer", "uint layer[2]"),
+        src.replace("Inputs in", "Other in"),
+        src.replace("stage_in", "position"),
+        src.replace("fragment", "vertex"),
+        src.replace("shade", "shade2"),
+        src.replace("loc2", "loc12"),
+        format!("{src}{src}"),
+    ] {
+        let copy = bad.clone();
+        assert!(bind(&mut bad).is_none());
+        assert_eq!(copy, bad);
+    }
+    let mut renamed = src.replace("layer", "arbitrary_93");
+    bind(&mut renamed).unwrap();
+    assert!(renamed.contains("uint arbitrary_93 [[render_target_array_index]];"));
 }

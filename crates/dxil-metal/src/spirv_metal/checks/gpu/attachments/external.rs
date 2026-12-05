@@ -87,6 +87,7 @@ impl<'a> Scene<'a> {
             .1;
         let bytes = pinned_sample(relative, sha);
         eprintln!("drawing {relative} {sha} {:?}", self.views);
+        authored::validate_import_copy(&bytes, &self.opts);
         let t = translate(
             ShaderSource::Spirv(&bytes),
             &self.opts,
