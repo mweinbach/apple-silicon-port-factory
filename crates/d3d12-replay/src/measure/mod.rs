@@ -88,6 +88,11 @@ pub struct Report {
 /// Setup errors return Err. Once a report exists, operational failures and
 /// unavailable variants are recorded in it, with complete set to false.
 pub fn measure(snapshot: &Snapshot, options: &Options) -> Result<Report, String> {
+    if snapshot.requires_guarded_replay() {
+        return Err(
+            "paired timing needs recorded execution. This snapshot requires guarded native replay".into()
+        );
+    }
     if options.warmup == 0 || options.trials == 0 {
         return Err("warmup and trials must both be positive".into());
     }

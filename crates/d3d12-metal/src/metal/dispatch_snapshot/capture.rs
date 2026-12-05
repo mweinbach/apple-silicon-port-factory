@@ -16,7 +16,7 @@ use crate::metal::{
 use dxil_metal::{DescriptorRangeType, RootParameterLayoutKind, RootSignature};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -453,12 +453,54 @@ struct Check {
     slot: Option<(usize, Option<slots::Tagged>)>,
 }
 
+// Build the address map once from the frozen catalog. Adjacent allocations
+// may touch. A point inside two live allocations must still be rejected,
+// even if one is wholly contained in the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    None,
+    One(usize),
+    Aliased,
+}
+
+fn addresses(ranges: impl IntoIterator<Item = (usize, u64, u64)>) -> BTreeMap<u64, Owner> {
+    let mut events = Vec::new();
+    for (key, va, width) in ranges {
+        if va != 0 && width != 0 {
+            events.push((va, true, key));
+            if let Some(end) = va.checked_add(width) {
+                events.push((end, false, key));
+            }
+        }
+    }
+    events.sort_unstable();
+    let mut active = BTreeSet::new();
+    let mut map = BTreeMap::new();
+    for (va, begin, key) in events {
+        if begin {
+            active.insert(key);
+        } else {
+            active.remove(&key);
+        }
+        map.insert(
+            va,
+            match active.len() {
+                0 => Owner::None,
+                1 => Owner::One(*active.first().unwrap()),
+                _ => Owner::Aliased,
+            },
+        );
+    }
+    map
+}
+
 struct Graph<'a> {
     recorder: &'a Recorder,
     catalog: &'a Catalog,
     heaps: [u64; 2],
     ids: HashMap<usize, u32>,
     heap_ids: HashMap<usize, u32>,
+    addresses: OnceLock<BTreeMap<u64, Owner>>,
     views: OnceLock<HashMap<u64, Option<(usize, LiveView)>>>,
     images: Vec<ResourceImage>,
     backing: Vec<Backing>,
@@ -483,16 +525,15 @@ impl Graph<'_> {
     }
 
     fn address(&mut self, va: u64) -> Result<(u32, u64), String> {
-        let mut matching = self
-            .catalog
-            .resources
-            .iter()
-            .filter(|(_, a)| a.va != 0 && va.checked_sub(a.va).is_some_and(|off| off < a.desc.Width));
-        let (&k, a) = matching.next().ok_or_else(|| format!("unidentified or null GPU address {va:#x}"))?;
-        if matching.next().is_some() {
-            return Err(format!("ambiguous aliased GPU address {va:#x}"));
-        }
-        let offset = va - a.va;
+        let map = self
+            .addresses
+            .get_or_init(|| addresses(self.catalog.resources.iter().map(|(&k, a)| (k, a.va, a.desc.Width))));
+        let k = match map.range(..=va).next_back().map(|(_, &o)| o) {
+            Some(Owner::One(k)) => k,
+            Some(Owner::Aliased) => return Err(format!("ambiguous aliased GPU address {va:#x}")),
+            _ => return Err(format!("unidentified or null GPU address {va:#x}")),
+        };
+        let offset = va - self.catalog.resources[&k].va;
         Ok((self.id(k), offset))
     }
 
@@ -877,6 +918,7 @@ pub(crate) fn begin(
             heaps,
             ids: HashMap::new(),
             heap_ids: HashMap::new(),
+            addresses: OnceLock::new(),
             views: OnceLock::new(),
             images: vec![],
             backing: vec![],
@@ -986,6 +1028,22 @@ pub(crate) fn begin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_ownership_changes_at_exact_half_open_boundaries() {
+        let map = addresses([(0, 0, 1000), (1, 10, 20), (2, 15, 5), (3, 30, 1), (4, u64::MAX, 1)]);
+        assert_eq!(
+            map.into_iter().collect::<Vec<_>>(),
+            [
+                (10, Owner::One(1)),
+                (15, Owner::Aliased),
+                (20, Owner::One(1)),
+                (30, Owner::One(3)),
+                (31, Owner::None),
+                (u64::MAX, Owner::One(4)),
+            ]
+        );
+    }
 
     #[test]
     fn a_capture_trigger_waits_for_a_file_then_stays_active() {

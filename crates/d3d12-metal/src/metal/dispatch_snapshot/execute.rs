@@ -272,6 +272,7 @@ fn write_native(heap: &DescriptorHeap, index: u32, class: Class, entry: views::E
 struct Arguments {
     heaps: [DescriptorHeap; 2],
     variant_slots: Vec<VariantSlot>,
+    requires_guard: bool,
     root: Shared,
     state: binding::RootState,
     // Inline constants become resident CBVs under the linear ABI.
@@ -308,7 +309,11 @@ impl Arguments {
         );
         std::mem::swap(&mut list.compute_root, &mut self.state);
         result?;
-        let root = list.native_dispatch_root(self.root.0.gpuAddress())?;
+        let original = self.root.0.gpuAddress();
+        let root = list.native_dispatch_root(original)?;
+        if self.requires_guard && root == original {
+            return Err("missing checked native dispatch arguments".into());
+        }
         unsafe { table.setAddress_atIndex(root, ARGUMENT_BUFFER_BIND_POINT as usize) };
         Ok(())
     }
@@ -336,12 +341,21 @@ fn compatible(
     rs: &Arc<RootSignature>,
     shader: Option<&CompiledShader>,
 ) -> Result<Arguments, String> {
-    native::check_unwritten(s, slots, rs, shader)?;
+    let requires_guard = s.requires_guarded_replay();
+    if requires_guard && shader.is_none() {
+        return Err("this snapshot requires guarded native replay".into());
+    }
     let mut count = [0; 2];
     for (slot, b) in slots.iter().zip(&s.bindings) {
-        if let Binding::Table { index, .. } = b {
+        if let Binding::Table { index, descriptor } = b {
+            // Even a wholly omitted table must have its original physical
+            // extent. The last retained descriptor need not be near its end.
+            let span = match descriptor {
+                Descriptor::OmittedTextures(len) => *len,
+                _ => 1,
+            };
             let n = &mut count[(slot.class == Class::Sampler) as usize];
-            *n = (*n).max(index + 1);
+            *n = (*n).max(index.checked_add(span).ok_or("replay heap extent overflow")?);
         }
     }
     let heaps = heaps(count, shader.is_some())?;
@@ -372,10 +386,15 @@ fn compatible(
                 let heap = &heaps[(slot.class == Class::Sampler) as usize];
                 if shader.is_none() {
                     write_slot(heap, *index, entry(descriptor, images, None)?);
-                } else if matches!(descriptor, Descriptor::UnwrittenRaw) {
+                } else if matches!(
+                    descriptor,
+                    Descriptor::UnwrittenRaw | Descriptor::UnwrittenTexture | Descriptor::OmittedTextures(_)
+                ) {
                     // Preserve the hole in the fresh managed heap. Still set
                     // the table base below, even for a wholly empty range.
-                } else if let Descriptor::NullBufferSrv(words) = descriptor {
+                } else if let Descriptor::NullBufferSrv(words) | Descriptor::NullTextureSrv(words) =
+                    descriptor
+                {
                     let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
                     // The validated slot is private. A byte copy here would
                     // lose the distinction between a null SRV and a hole.
@@ -419,18 +438,8 @@ fn compatible(
         }
     }
     // The exact root image seen by record_native_bindings is uploaded.
-    let root = Shared::upload(
-        state
-            .argument_image()
-            .ok_or("missing relocated root image")?,
-    )?;
-    Ok(Arguments {
-        heaps,
-        variant_slots,
-        root,
-        state,
-        _constants: vec![],
-    })
+    let root = Shared::upload(state.argument_image().ok_or("missing relocated root image")?)?;
+    Ok(Arguments { heaps, variant_slots, requires_guard, root, state, _constants: vec![] })
 }
 
 fn linear_offsets(slots: &[Slot], locations: &[ResourceLocation]) -> Result<Vec<usize>, String> {
@@ -491,7 +500,7 @@ fn linear(
     rs: &RootSignature,
     locations: &[ResourceLocation],
 ) -> Result<Arguments, String> {
-    native::check_unwritten(s, slots, rs, None)?;
+    s.require_ordinary()?;
     let offsets = linear_offsets(slots, locations)?;
     let mut flat = vec![0; offsets.iter().max().ok_or("empty linear layout")? + ENTRY];
     let mut constants = Vec::new();
@@ -522,6 +531,7 @@ fn linear(
     Ok(Arguments {
         heaps: heaps([1, 1], false)?,
         variant_slots: vec![],
+        requires_guard: false,
         state: binding::RootState::default(),
         root: Shared::upload(&flat)?,
         _constants: constants,
@@ -532,7 +542,10 @@ fn linear(
 /// and residency, restore the original preimages, wait for successful GPU
 /// feedback and return complete postimages in snapshot resource order.
 pub fn execute(s: &Snapshot, k: &Kernel, layout: Layout<'_>) -> Result<Vec<Vec<u8>>, String> {
-    s.require_complete_textures()?;
+    s.require_ordinary()?;
+    if s.validated_exclusion()? && (k != &s.kernel || !matches!(layout, Layout::Compatible)) {
+        return Err("conditional snapshot requires its recorded kernel or checked native admission".into());
+    }
     run(s, k, layout, None)
 }
 
@@ -540,7 +553,7 @@ pub fn execute(s: &Snapshot, k: &Kernel, layout: Layout<'_>) -> Result<Vec<Vec<u
 /// Keep the requirements through the last check against the destination PSO
 /// and the actual relocated descriptors, including on cache hits.
 pub fn execute_native(s: &Snapshot, shader: &CompiledShader) -> Result<Vec<Vec<u8>>, String> {
-    s.require_complete_textures()?;
+    s.validate()?;
     let k = native_kernel(s, shader)?;
     native::registered(|| run(s, &k, Layout::Compatible, Some(shader)))
 }
@@ -551,9 +564,8 @@ fn native_kernel(s: &Snapshot, shader: &CompiledShader) -> Result<Kernel, String
     else {
         return Err("expected a native DXIL candidate with persisted binding requirements".into());
     };
-    let k = Kernel::from_shader(shader, (0, 0))?;
-    native::coverage(&s.slots()?, access)?;
-    Ok(k)
+    native::coverage(s, shader, access)?;
+    Kernel::from_shader(shader, (0, 0))
 }
 
 fn checked_pipeline(
@@ -580,11 +592,6 @@ fn run(
     layout: Layout<'_>,
     shader: Option<&CompiledShader>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    if s.validated_exclusion()? && shader.is_none()
-        && (k != &s.kernel || !matches!(layout, Layout::Compatible))
-    {
-        return Err("conditional snapshot requires its recorded kernel or checked native admission".into());
-    }
     let pso = checked_pipeline(s, k, shader.is_some())?;
     let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);

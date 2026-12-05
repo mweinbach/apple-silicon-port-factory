@@ -4,7 +4,11 @@
 
 use super::*;
 use dxil_metal::native_dxil::{Binding as Location, ResourceKind as Kind};
+use dxil_metal::{BackendKind, CacheConfig, CompileOptions, CompilerPolicy, ShaderPipeline};
 use std::cell::Cell;
+
+mod coverage;
+pub(super) use coverage::check as coverage;
 
 thread_local! {
     static REGISTER: Cell<bool> = const { Cell::new(false) };
@@ -43,106 +47,29 @@ fn kind_matches(kind: Kind, psv: u32) -> bool {
     )
 }
 
-/// A recorded zero with no write is neither a null SRV nor evidence that
-/// the original never read it. The candidate must guard the exact register
-/// and root location. Ordinary overlapping users still go through queue
-/// admission. A successful completion proves non-use only on this dispatch.
-pub(super) fn check_unwritten(
-    s: &Snapshot,
-    slots: &[Slot],
-    rs: &RootSignature,
-    shader: Option<&CompiledShader>,
-) -> Result<(), String> {
-    if s.unwritten_raw_slots() == 0 {
-        return Ok(());
-    }
-    let Some(NativeBindings::Dxil(rows)) = shader.and_then(|s| s.native_bindings.as_ref()) else {
-        return Err("unwritten raw slot requires guarded native replay".into());
-    };
-    let guard = dxil_metal::native_dxil::indexed_raw::contract(rows)
-        .map_err(|e| e.to_string())?
-        .ok_or("native shader lacks an indexed raw guard")?;
-    let Location::Table {
-        offset: root,
-        index,
-    } = guard.binding
-    else {
-        return Err("expected a guarded descriptor table".into());
-    };
-    let layout = rs.layout();
-    for (slot, binding) in slots.iter().zip(&s.bindings) {
-        if !matches!(
-            binding,
-            Binding::Table {
-                descriptor: Descriptor::UnwrittenRaw,
-                ..
-            }
-        ) {
-            continue;
+impl Snapshot {
+    /// Resolve the original compute request with the strict native policy.
+    /// Both ordinary callers and guarded admission use this same cache
+    /// identity. A cache-only miss cannot fall back to a compiler.
+    pub fn compile_native_identified(&self) -> Result<(Arc<CompiledShader>, String, BackendKind), String> {
+        let backend =
+            if dxil_metal::cache::is_cache_only_mode() || dxil_metal::precompiled::active().is_some() {
+                BackendKind::CacheOnly
+            } else {
+                BackendKind::from_env().unwrap_or(BackendKind::InProcess)
+            };
+        let rs = RootSignature::new_deferred(plan::signature(&self.root_signature)?);
+        let context = |e| format!("compiling strict native candidate: {e}");
+        let pipe = ShaderPipeline::with_policy(CacheConfig::from_env(), backend, CompilerPolicy::Native)
+            .map_err(context)?;
+        let shader = pipe
+            .compile_stage(ShaderStage::Compute, &self.dxil, Some(&rs), &CompileOptions::default())
+            .map_err(context)?;
+        if shader.producer != ShaderProducer::NativeDxil {
+            return Err(format!("unexpected native candidate producer {:?}", shader.producer));
         }
-        let covered = match (slot.source, slot.register.checked_sub(guard.register)) {
-            (Source::Table { parameter, offset }, Some(n)) => {
-                slot.class == guard.class
-                    && slot.space == guard.space
-                    && n < guard.count.unwrap_or(0)
-                    && layout.parameters[parameter as usize].offset == root
-                    && index.checked_add(n) == Some(offset)
-            }
-            _ => false,
-        };
-        if !covered {
-            return Err(format!(
-                "unwritten raw slot outside the native guard: {slot:?}"
-            ));
-        }
+        Ok((shader, pipe.converter_fingerprint().to_owned(), pipe.backend()))
     }
-    Ok(())
-}
-
-pub(super) fn coverage(slots: &[Slot], access: &[ResourceAccess]) -> Result<(), String> {
-    let by_register: HashMap<_, _> = slots
-        .iter()
-        .map(|s| ((s.class, s.space, s.register), (s.psv_kind, s.psv_type == 9)))
-        .collect();
-    let mut checked = HashSet::new();
-    for a in access {
-        let count = a
-            .count
-            .filter(|&n| n > 0 && n as usize <= MAX_SLOTS)
-            .ok_or_else(|| format!("unbounded or invalid native selection {a:?}"))?;
-        // For typed buffer atomics the checked queue verifies signedness,
-        // the exact R32 word range and any aliases on the relocated views.
-        if matches!(a.binding, Location::Heap { .. })
-            || (a.atomic && !matches!(a.kind, Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. }))
-        {
-            return Err(format!("unsupported native access {a:?}"));
-        }
-        for n in 0..count {
-            let register = a
-                .register
-                .checked_add(n)
-                .ok_or("native register overflow")?;
-            let key = (a.class, a.space, register);
-            let &(psv, counter) = by_register
-                .get(&key)
-                .ok_or_else(|| format!("native access needs uncaptured {key:?}"))?;
-            if !kind_matches(a.kind, psv) {
-                return Err(format!("wrong native resource kind for {key:?}"));
-            }
-            if a.counter != counter {
-                return Err(format!("wrong native counter requirement for {key:?}"));
-            }
-            checked.insert(key);
-        }
-    }
-    // A missing span in cached metadata is indistinguishable here from a
-    // proven dead register. Require full coverage, even for sparse selections.
-    if let Some(key) = by_register.keys().find(|key| !checked.contains(*key)) {
-        return Err(format!(
-            "incomplete native requirements for captured {key:?}"
-        ));
-    }
-    Ok(())
 }
 
 // Check private sampler descriptions before creating any states. Metal
@@ -238,7 +165,7 @@ pub(super) fn recreate(
     }
     let (resource, origin) = match desc {
         Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture | Descriptor::NullTextureSrv(_) => {
-            return Err("texture subset requires guarded native replay".into())
+            return Err("texture subset needs a managed table".into())
         }
         Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot needs a guarded table".into()),

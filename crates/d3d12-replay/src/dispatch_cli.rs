@@ -62,7 +62,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         .filter(|b| matches!(b, Binding::Table { descriptor: Descriptor::NullTextureSrv(_), .. }))
         .count();
     if omitted != 0 || holes != 0 || nulls != 0 {
-        println!("omitted_texture_slots={omitted} unwritten_texture_slots={holes} explicit_null_texture_slots={nulls} capture_only=true");
+        println!("omitted_texture_slots={omitted} unwritten_texture_slots={holes} explicit_null_texture_slots={nulls} guarded_native_required=true");
     }
     if inspect {
         println!(
@@ -89,18 +89,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         return Ok(());
     }
-    if omitted != 0 || holes != 0 || nulls != 0 {
-        bail!("texture subset requires guarded native replay, currently capture only");
+    let guarded = s.requires_guarded_replay();
+    if guarded && !native {
+        bail!("this snapshot requires --native for guarded replay against captured GPU bytes");
     }
     let device = d3d12_metal::metal::device().context("no Metal 4 device")?;
     println!("replay_device={:?}", dxil_metal::pso_cache::device_identity(&device.dev));
     let runner = Runner::new(&s).map_err(|e| anyhow!(e))?;
-    if unwritten == 0 {
-        report("recorded library", runner.reference())?;
-    } else if native {
-        println!("Recorded library replay unavailable for unwritten slots. Comparing guarded native execution to captured GPU bytes.");
+    if guarded {
+        println!("Recorded replay unavailable. Restoring retained GPU inputs and comparing all retained bytes after guarded native execution.");
     } else {
-        bail!("unwritten raw slots require --native for guarded replay against captured GPU bytes");
+        report("recorded library", runner.reference())?;
     }
     if linear || native {
         let shader = if native { runner.compile_native() } else { runner.compile_linear_msc() }

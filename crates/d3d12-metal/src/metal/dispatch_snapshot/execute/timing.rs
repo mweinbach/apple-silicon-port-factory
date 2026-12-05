@@ -59,20 +59,17 @@ pub struct TimedReplay<'a> {
     compatible: Option<Bound>,
     conditional: bool,
     started: bool,
-    variants: Vec<Variant>,
+    // Reserve index zero even when the snapshot forbids recorded execution.
+    // Never install that variant on a heap prepared for guarded use only.
+    variants: Vec<Option<Variant>>,
 }
 
 impl<'a> TimedReplay<'a> {
-    /// The recorded compatible kernel always has index zero.
+    /// Reserved for the recorded compatible kernel. Sampling it fails
+    /// for any snapshot that requires guarded native execution.
     pub const RECORDED: usize = 0;
 
     pub fn new(snapshot: &'a Snapshot) -> Result<Self, String> {
-        snapshot.require_complete_textures()?;
-        if snapshot.unwritten_raw_slots() != 0 {
-            return Err(
-                "unwritten raw slots require guarded native replay, incompatible with paired timing".into()
-            );
-        }
         let conditional = snapshot.validated_exclusion()?;
         let d = device().ok_or("no Metal 4 device")?;
         let desc = MTL4CommandQueueDescriptor::new();
@@ -82,7 +79,12 @@ impl<'a> TimedReplay<'a> {
             .newMTL4CommandQueueWithDescriptor_error(&desc)
             .map_err(|e| format!("creating measurement queue: {e}"))?;
         d.attach_residency(&queue);
-        let pso = checked_pipeline(snapshot, &snapshot.kernel, false)?;
+        let recorded = if snapshot.requires_guarded_replay() {
+            None
+        } else {
+            let pso = checked_pipeline(snapshot, &snapshot.kernel, false)?;
+            Some(Variant { pso, native: None, linear: None })
+        };
         let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
         let images = native::registered(|| {
             snapshot.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()
@@ -95,7 +97,7 @@ impl<'a> TimedReplay<'a> {
             compatible: None,
             conditional,
             started: false,
-            variants: vec![Variant { pso, native: None, linear: None }],
+            variants: vec![recorded],
         })
     }
 
@@ -119,7 +121,7 @@ impl<'a> TimedReplay<'a> {
             }
             Ok::<_, String>(())
         })?;
-        self.variants.push(Variant { pso, native: Some(shader), linear: None });
+        self.variants.push(Some(Variant { pso, native: Some(shader), linear: None }));
         Ok(self.variants.len() - 1)
     }
 
@@ -130,13 +132,14 @@ impl<'a> TimedReplay<'a> {
             return Err("prepare linear variants before sampling".into());
         }
         let s = self.snapshot;
+        s.require_ordinary()?;
         if self.conditional {
             return Err("conditional snapshot cannot authorize a different linear kernel".into());
         }
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
         let pso = checked_pipeline(s, &kernel, false)?;
         let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;
-        self.variants.push(Variant { pso, native: None, linear: Some(Bound::new(args)?) });
+        self.variants.push(Some(Variant { pso, native: None, linear: Some(Bound::new(args)?) }));
         Ok(self.variants.len() - 1)
     }
 
@@ -144,7 +147,12 @@ impl<'a> TimedReplay<'a> {
     /// postimage, including untouched bytes. Each phase waits for GPU feedback.
     pub fn sample(&mut self, index: usize) -> Result<(GpuInterval, Vec<Vec<u8>>), String> {
         autoreleasepool(|_| {
-            let v = self.variants.get_mut(index).ok_or("unknown replay variant")?;
+            let v = self
+                .variants
+                .get_mut(index)
+                .ok_or("unknown replay variant")?
+                .as_mut()
+                .ok_or("this snapshot requires guarded native replay")?;
             if self.compatible.is_none() {
                 // No native variant passed preparation. The reference is
                 // still valid for older snapshots without D3D view origins.
@@ -249,6 +257,7 @@ fn submit(
     let alloc = CommandAllocator::new(ListType::Compute).ok_or("creating replay allocator")?;
     let mut list = CommandList::new(ListType::Compute).ok_or("creating replay list")?;
     list.begin(&alloc)?;
+    let guarded = check.as_ref().is_some_and(|(args, ..)| args.requires_guard);
     if let Some((args, rs, shader, table)) = check {
         if let Err(e) = args.record_native(&mut list, rs, shader, table) {
             list.close()?;
@@ -266,6 +275,9 @@ fn submit(
     // Same admission and residency as Queue::try_submit. Keep the pins,
     // recording, allocator, and all caller-owned objects through feedback.
     let pins = crate::metal::native::admit([&*list.cb])?;
+    if guarded && pins.is_none() {
+        return Err("missing native admission for guarded timing".into());
+    }
     let (tx, rx) = mpsc::channel();
     {
         let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {

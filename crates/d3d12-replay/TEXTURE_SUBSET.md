@@ -25,7 +25,7 @@ Never combine images from two dispatches.
 
 The recorder derives the full declaration from the DXIL and root signature,
 checks its entire extent against the bound heap, keeps independent declarations,
-fixed users of the same array and physical aliases, and copies whole retained
+all ordinary users of the same array and physical aliases, and copies whole retained
 allocations on both sides. It checks the root bytes and retained descriptors on
 both sides and rechecks write provenance at submission. Ordinary size, placement
 and staging checks still apply. The list accepts at most 65,536 candidates.
@@ -39,21 +39,79 @@ rechecks the complete range and rejects an omission overlapping any retained
 physical entry. An omission makes no claim about what was there. Tag 8 means
 a retained slot proved untouched since managed heap creation. Tag 9 carries
 the ten original normalized words of a retained explicit null Texture2D SRV.
+It must use a supported typed single-plane color format, identity mapping,
+plane zero, a [possible mip range](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_srv)
+and a zero minimum LOD clamp. Native admission also checks numeric compatibility.
 Older readers reject unknown tags. Ordinary recordings remain readable.
-
-Files with these new tags currently support inspection only. All execution
-and paired timing paths reject them. Comparing the retained resources alone
-without checking every executed texture operation would miss live dependencies.
 
 The [D3D binding rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/resource-binding-in-hlsl)
 allow an open shader declaration to match a finite root range. The
 [descriptor rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/creating-descriptors)
 distinguish typed null writes from uninitialized storage.
 
-Run the project-owned capture check on a Mac with Metal 4 and the converter.
+## Replaying against the original GPU copies
+
+Use a trusted local recording and trusted shader cache. For example, with
+`file` set to the fresh recording and `replay` set to the built executable,
+run the following in an offline process.
 
 ```sh
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 cargo test --locked -p d3d12-replay \
+export PORT_SHADER_CACHE="$PWD/out/dispatch-native-cache"
+export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
+export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
+"$replay" --dispatch "$file" --inspect
+PORT_SHADER_BACKEND=inprocess "$replay" --dispatch "$file" --native
+PORT_SHADER_BACKEND=cache-only "$replay" --dispatch "$file" --native
+```
+
+The new tags and unwritten raw slots require guarded native replay.
+The CLI skips the embedded reference library. Recorded, custom, linear
+and paired measurement paths refuse these files, including after a native
+heap was prepared. The Rust API exposes `Snapshot::requires_guarded_replay`.
+Use `Runner::compile_native` and `Runner::run_native`, or
+`TimedReplay::prepare_native` and `sample` for a checked single variant.
+Always compare the returned images before using any interval. The native
+lookup must resolve the exact artifact again at admission, including its
+library, entry, reflection and binding rows. Cache-only lookup cannot
+compile a missing artifact. A checksum protects against accidental file
+damage. It cannot establish trust in code supplied by a third party.
+
+The [indexed compute contract](../d3d12-metal/NATIVE_INDEXED_TEXTURE.md)
+checks each original DXIL consumer and each compiled consumer. A row may
+start above the first declared register. Both analyses must agree on the
+protected intervals, and every ordinary selection must remain fully
+available even if another selection guards the same registers. Replay
+checks exact root locations. It allocates the whole addressed extent in
+a fresh managed heap, restores real views, rebuilds the recorded sampler
+from its 13 words and uses typed SRV writes for explicit nulls. Omitted
+and proven unwritten entries stay inaccessible. A compatible explicit null
+can return zero. Any executed access outside its checked interval or to
+an unavailable entry faults before the operation. Queue completion and
+synchronous sampling both check GPU reports before returning images.
+Discard a failed execution even if earlier instructions wrote data.
+
+Inspection prints counts for omissions, proven holes and explicit nulls.
+A successful guard report applies only to that replay. The reference may
+have followed a different path. A byte match
+covers every retained allocation, including read-only data, untouched
+bytes, and all recorded subresources. It makes no claim about the contents
+of omitted entries or a later dispatch. The CLI reports any byte mismatch
+and exits nonzero, including when a source permits several output orders.
+Analyze such differences separately against the original operations.
+
+## Project-owned controls
+
+Run this check on a Mac with Metal 4, the reference converter and Xcode
+Metal tools. It records the full original dispatch with both an empty
+and a populated candidate list. The first replay faults on an omitted read.
+The second checks both selected values, including the final slot. The test also exercises a fixed reader,
+a physical alias, a selected explicit null, an unwritten slot, bounds,
+forged requirements and library bytes, timed failures and cache-only
+hits and misses with the converter and build tools unavailable.
+
+```sh
+CARGO_BUILD_JOBS=2 cargo test --locked -p d3d12-replay \
   --test gpu_dispatch --target aarch64-apple-darwin -- \
-  subset::texture_subset_round_trip --ignored --nocapture --test-threads=1
+  subset:: --include-ignored --nocapture --test-threads=1
 ```

@@ -1,7 +1,35 @@
 use super::{check_file, checked, cli, isolated, support::subset as fixture};
 use d3d12_metal::metal::dispatch_snapshot::TimedReplay;
 use d3d12_replay::dispatch::*;
-use std::{fs, path::Path, time::Duration};
+use dxil_metal::{native::NativeBindings, native_dxil::Binding as Location};
+use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+
+#[test]
+fn indexed_plan_keeps_the_declaration_and_independent_users() {
+    use dxil_metal::{native_dxil::indexed, RootParameterKind, RootSignature};
+    let dxil = fixture::shader();
+    let mut desc = fixture::root(fixture::COUNT);
+    let rs = RootSignature::new_deferred(desc.clone());
+    let rows = indexed::source(&dxil, &rs).unwrap();
+    let a = indexed::texture_range(&rows).unwrap().unwrap();
+    // Adding the nonzero base to the unconstrained i32 selector can
+    // wrap. Keep the complete checked interval, including the fixed read.
+    assert_eq!((a.space, a.register), (3, fixture::FIRST));
+    assert_eq!(a.count, Some(fixture::COUNT));
+    assert!(rows.iter().any(|a| a.space == 3 && a.register == fixture::FIRST + 1 && !a.guarded_texture));
+    // The full physical interval still needs to exist. A dense plan keeps
+    // its ordinary budget and an ambiguous interior cannot be skipped.
+    assert!(binding_plan(&dxil, &desc.to_rts0()).unwrap_err().contains("oversized"));
+    desc = fixture::root(32);
+    let slots = binding_plan(&dxil, &desc.to_rts0()).unwrap();
+    assert_eq!(slots.iter().filter(|s| s.space == 3).count(), 32);
+    let RootParameterKind::DescriptorTable(ranges) = &mut desc.parameters[1].kind else { unreachable!() };
+    let mut middle = ranges[0].clone();
+    middle.base_shader_register += 13;
+    middle.num_descriptors = 1;
+    ranges.push(middle);
+    assert!(binding_plan(&dxil, &desc.to_rts0()).is_err());
+}
 
 fn verify(file: &Path, discovery: bool) {
     let s = Snapshot::load(file).unwrap();
@@ -36,7 +64,7 @@ fn verify(file: &Path, discovery: bool) {
     let mut other = s.kernel.clone();
     other.entry = "custom".into();
     assert!(r.run(&other, Layout::Compatible).unwrap_err().contains("guarded native"));
-    assert!(TimedReplay::new(&s).is_err());
+    assert!(s.requires_guarded_replay());
 
     let run = s
         .bindings
@@ -53,12 +81,141 @@ fn verify(file: &Path, discovery: bool) {
     let Binding::Table { index, .. } = &mut bad.bindings[run] else { unreachable!() };
     *index += 1;
     assert!(bad.validate().is_err());
+
+    let native = r.compile_native().unwrap();
+    let mut timed = TimedReplay::new(&s).unwrap();
+    assert!(timed.sample(TimedReplay::RECORDED).unwrap_err().contains("guarded native"));
+    assert!(timed.prepare_linear(&native).unwrap_err().contains("guarded native"));
+    // Neither a copied cache key nor copied guard flags authorize another
+    // library, including on the timed path sharing private heap storage.
+    let mut forged = (*native).clone();
+    forged.metallib = s.kernel.metallib.clone();
+    assert!(r.readback_native(&forged).unwrap_err().contains("exact native artifact"));
+    assert!(timed.prepare_native(Arc::new(forged)).unwrap_err().contains("exact native artifact"));
+    let mut forged = (*native).clone();
+    let Some(NativeBindings::Dxil(rows)) = &mut forged.native_bindings else { unreachable!() };
+    let mut ordinary = rows.iter().find(|a| a.guarded_texture).unwrap().clone();
+    ordinary.guarded_texture = false;
+    ordinary.index_value = None;
+    ordinary.register = fixture::FIRST + 7;
+    ordinary.count = Some(1);
+    let Location::Table { index, .. } = &mut ordinary.binding else { unreachable!() };
+    *index = 4 + 7;
+    rows.push(ordinary);
+    let err = r.readback_native(&forged).unwrap_err();
+    assert!(err.contains("ordinary native selection"), "{err}");
+    let mut forged = (*native).clone();
+    let Some(NativeBindings::Dxil(rows)) = &mut forged.native_bindings else { unreachable!() };
+    let a = rows.iter_mut().find(|a| a.guarded_texture).unwrap();
+    let Location::Table { index, .. } = &mut a.binding else { unreachable!() };
+    *index += 1;
+    let err = r.readback_native(&forged).unwrap_err();
+    assert!(err.contains("root location"), "{err}");
+
+    let index = timed.prepare_native(native.clone()).unwrap();
+    assert!(timed.sample(TimedReplay::RECORDED).unwrap_err().contains("guarded native"));
+    if discovery {
+        gpu_fault(r.readback_native(&native).unwrap_err(), None);
+        gpu_fault(timed.sample(index).unwrap_err(), None);
+        return;
+    }
+    let comparison = r.run_native(&native).unwrap();
+    assert!(comparison.passed(), "{comparison}");
+    for _ in 0..2 {
+        let (_, bytes) = timed.sample(index).unwrap();
+        assert!(compare(&s, &bytes).unwrap().passed());
+    }
+    assert!(timed.sample(TimedReplay::RECORDED).unwrap_err().contains("guarded native"));
+    check_selected(&s, &native);
+}
+
+fn gpu_fault(err: String, register: Option<u32>) {
+    eprintln!("expected GPU refusal: {err}");
+    assert!(err.contains("rejected indexed texture SRV") && err.contains("space 3"), "{err}");
+    if let Some(reg) = register {
+        assert!(err.contains(&format!("t{reg} ")), "{err}");
+    }
+}
+
+fn check_selected(s: &Snapshot, native: &dxil_metal::CompiledShader) {
+    let mut bad = s.clone();
+    let aliased =
+        s.slots().unwrap().iter().position(|a| a.space == 3 && a.register == fixture::FIRST + 2).unwrap();
+    let Binding::Table { descriptor, .. } = &mut bad.bindings[aliased] else { unreachable!() };
+    *descriptor = Descriptor::OmittedTextures(1);
+    assert!(bad.validate().unwrap_err().contains("overlaps"));
+
+    // A forged file can omit the fixed t8 read without violating physical
+    // continuity. Compact its image IDs so the independent consumer check
+    // is what stops the real native shader.
+    let mut bad = s.clone();
+    let fixed =
+        s.slots().unwrap().iter().position(|a| a.space == 3 && a.register == fixture::FIRST + 1).unwrap();
+    let Binding::Table { descriptor, .. } = &mut bad.bindings[fixed] else { unreachable!() };
+    let Descriptor::Texture { resource: id, .. } = *descriptor else { unreachable!() };
+    *descriptor = Descriptor::OmittedTextures(1);
+    bad.resources.remove(id as usize);
+    for b in &mut bad.bindings {
+        if let Binding::Table {
+            descriptor: Descriptor::Texture { resource, .. } | Descriptor::Buffer { resource, .. },
+            ..
+        } = b
+        {
+            assert_ne!(*resource, id);
+            *resource -= u32::from(*resource > id);
+        }
+    }
+    let err = Runner::new(&bad).unwrap().readback_native(native).unwrap_err();
+    assert!(err.contains("ordinary native selection"), "{err}");
+    let null = s
+        .bindings
+        .iter()
+        .position(|b| matches!(b, Binding::Table { descriptor: Descriptor::NullTextureSrv(_), .. }))
+        .unwrap();
+    for (i, value) in [(0, 0), (1, 1), (2, 0), (4, 15), (5, 0), (5, 16), (6, 1), (7, 1), (9, 1)] {
+        let mut bad = s.clone();
+        let Binding::Table { descriptor: Descriptor::NullTextureSrv(w), .. } = &mut bad.bindings[null] else {
+            unreachable!()
+        };
+        w[i] = value;
+        assert!(bad.validate().is_err(), "accepted changed null word {i}");
+    }
+
+    // These are separate, synthetic inputs. Change only lane zero's job
+    // in private copies. A selected explicit null must sample zero, while
+    // a proven hole, an omission and an out-of-bounds register must fault.
+    let jobs = s.resources.iter().position(|r| r.desc.is_buffer() && r.before.len() == 16).unwrap();
+    let output = s.resources.iter().position(|r| r.before == vec![0xba; 64]).unwrap();
+    for n in [5u32, 6, 7, fixture::COUNT + 4] {
+        let mut control = s.clone();
+        control.resources[jobs].before[..4].copy_from_slice(&n.to_le_bytes());
+        let result = Runner::new(&control).unwrap().readback_native(native);
+        if n == 5 {
+            let mut expected: Vec<_> = s.resources.iter().map(|r| r.after.clone()).collect();
+            expected[jobs] = control.resources[jobs].before.clone();
+            expected[output][..4].copy_from_slice(&0f32.to_le_bytes());
+            assert_eq!(result.unwrap(), expected);
+        } else {
+            gpu_fault(result.unwrap_err(), Some(fixture::FIRST + n));
+        }
+    }
+}
+
+fn rejected(cmd: &mut Command, reason: &str) {
+    let out = cmd.output().unwrap();
+    let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    eprintln!("{msg}");
+    assert!(!out.status.success() && msg.contains(reason) && !msg.lines().any(|l| l == "MATCH"), "{msg}");
 }
 
 #[test]
-#[ignore = "requires Metal 4 and the reference converter"]
+#[ignore = "requires Metal 4, the reference converter and Xcode Metal tools"]
 fn texture_subset_round_trip() {
     if let Ok(case) = std::env::var("D3D12_REPLAY_TEST_CASE") {
+        if let Some(label) = case.strip_prefix("verify/") {
+            verify(Path::new("sample.pfd"), label == "discovery");
+            return;
+        }
         fixture::record(&case).unwrap();
         let result = wait_for_capture(Duration::from_secs(60));
         match case.as_str() {
@@ -115,12 +272,48 @@ fn texture_subset_round_trip() {
         }
         eprintln!("{}", checked(&mut cmd));
         if matches!(case, "discovery" | "selected") {
-            verify(&file, case == "discovery");
+            eprintln!(
+                "{}",
+                checked(
+                    cmd.env_remove("PORT_D3D12_DISPATCH_CAPTURE")
+                        .env_remove("PORT_D3D12_DISPATCH_TEXTURE_SUBSET")
+                        .env("D3D12_REPLAY_TEST_CASE", format!("verify/{case}"))
+                )
+            );
             let inspect = checked(cli(&dir, &file).arg("--inspect"));
             assert!(
                 inspect.contains("omitted_texture_slots=") && inspect.contains("OmittedTextures("),
                 "{inspect}"
             );
+            for args in [&[][..], &["--linear-msc"], &["--metallib", "absent", "--entry", "custom"]] {
+                rejected(cli(&dir, &file).args(args), "requires --native");
+            }
+            rejected(
+                isolated(env!("CARGO_BIN_EXE_d3d12-replay"), &dir).arg("--measure-dispatch").arg(&file),
+                "paired timing needs recorded execution",
+            );
+            // First use an empty cache. Then supply only the saved result
+            // while the converter is missing and PATH has no Metal tools.
+            let cached = || {
+                let mut cmd = cli(&dir, &file);
+                cmd.arg("--native").env("PATH", dir.join("empty-home"));
+                cmd
+            };
+            rejected(&mut cached(), "compiling strict native candidate");
+            let mut cached = cached();
+            cached.env("PORT_SHADER_CACHE_FALLBACK", dir.join("shaders"));
+            if case == "discovery" {
+                rejected(&mut cached, "space 3");
+            } else {
+                let text = checked(&mut cached);
+                eprintln!("{text}");
+                assert!(
+                    text.contains("producer=native-dxil") && text.contains("omitted_texture_slots=262138")
+                );
+                assert!(text.contains("Recorded replay unavailable"));
+                assert_eq!(text.lines().filter(|l| *l == "MATCH").count(), 1);
+            }
         }
     }
+    fs::remove_dir_all(root).unwrap();
 }
