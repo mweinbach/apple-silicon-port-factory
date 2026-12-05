@@ -333,8 +333,17 @@ mod tests {
         assert!(a.access(OLD).is_err());
         assert!(a.access(suffix).is_err());
         assert_eq!(a.clear_after_read(suffix, SIZE, 0), None);
-        // A grant for the new prefix cannot transfer the occupied tail.
         let whole = Range { owner: 4, ..NEXT };
+        // Even an independent fresh read of the prefix cannot grow back
+        // across the old owner's remaining bytes.
+        a.access(small).unwrap();
+        a.remember_color(Read {
+            range: small,
+            size: SIZE,
+            ..READ
+        });
+        assert_eq!(a.clear_after_read(whole, READ.size, 0), None);
+        // A grant for the new prefix cannot transfer the occupied tail.
         a.barrier(Some(small), Some(whole));
         assert!(a.access(whole).is_err());
         a.barrier(Some(OLD), Some(whole));
