@@ -42,7 +42,7 @@ pub(super) fn checked(
         || !rows
             .iter()
             .any(|a| a.kind == ResourceKind::Structured { stride: 4 })
-        || rows.iter().filter(|a| a.write && !a.read).count() != 2
+        || !matches!(rows.iter().filter(|a| a.write && !a.read).count(), 1 | 2)
         || !registry::strict_native()
     {
         return Ok(None);
