@@ -1,0 +1,348 @@
+# Vulkan shader coverage
+
+Run `vulkan-coverage` on loose SPIR-V modules on a Mac. It inventories the
+originals, checks them with Khronos `spirv-val`, tries the project's SPIR-V
+optimizer and independently translates the originals to MSL. Optional checks
+build real libraries and resolve and link their functions on the local device.
+
+**A Metal link here establishes only the pipeline described in that probe.**
+The command never opens a Vulkan device or submits work. It cannot establish
+a game's descriptor layout, render pass, specialization choices, dispatch
+results or compatibility with a MoltenVK build. The ordinary runtime still uses
+MoltenVK. See [live Vulkan processing](../../../../docs/VULKAN_SHADERS.md) and
+[the Vulkan store](../../../../docs/VULKAN_STORE.md) for driver evidence. In
+particular, `dxil-metal`'s `vulkan-store verify STORE --links RUNNER_LOG` consumes actual bridge
+records. Keep those counts separate.
+
+## Run on local inputs
+
+From the repository root, use the workspace Rust toolchain. Put `spirv-val`
+on `PATH` or use `--spirv-val /path/to/spirv-val`. Only `--metallib` and `--pso`
+need the Xcode Metal tools. The latter also needs a physical Metal 4 device.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2
+export PORT_SHADER_TARGET=macos-26.0
+target_triple=aarch64-apple-darwin
+cargo build --locked -p dxil-metal --example vulkan-coverage --target "$target_triple"
+audit="$CARGO_TARGET_DIR/$target_triple/debug/examples/vulkan-coverage"
+example=crates/dxil-metal/examples/vulkan-coverage
+mkdir -p out/vulkan-audit
+
+"$audit" --help
+"$audit" --json --strict --target-env vulkan1.3 \
+  /path/to/shaders /path/to/another/tree /path/to/single-module \
+  >out/vulkan-audit/local.json 2>out/vulkan-audit/local.log
+```
+
+Add `--metallib` for offline Apple compilation. Use `--pso` for compilation
+plus device checks. `PORT_SHADER_TARGET=ios-26.0` selects a device library
+build with `--metallib`. A macOS probe rejects iOS targets. Keep reports private
+when auditing private inputs. They contain paths, diagnostics, names, reflection
+and host interfaces. The command never extracts modules from opaque packages.
+
+* A directory includes all regular files ending in `.spv` or `.spirv` (case
+  insensitive), even malformed ones. It also detects either SPIR-V byte order
+  by magic under any other name. Explicit files always count. For a directory
+  of arbitrarily named binary inputs, use `--all-files` to include even files
+  with damaged magic. Put reports and program lists outside those roots.
+* Roots may overlap. Each occurrence retains its root index and relative
+  path. The SHA-256 of the raw bytes identifies a module, so byte order matters.
+  The command follows regular file symlinks. It reports nested directory links,
+  unreadable paths, non-UTF-8 relative names and roots without candidates as
+  inventory errors. Supply linked directory targets explicitly.
+* Each complete root records a manifest SHA-256 over sorted UTF-8 relative
+  paths. Each line has the lowercase file digest, two spaces, the relative
+  name and LF. As with `shasum`, names containing backslash or LF use a leading
+  backslash before the digest and escape those characters as `\\` and `\n`.
+  Moving a whole tree preserves the digest. Renames and duplicate files matter.
+* The default validation environment is `vulkan1.3`. Set `--target-env` and
+  the exposed layout flags to match the environment being studied. The report
+  records the executable path, SHA-256, version, target and flags. A known good
+  module must pass and malformed input must fail with a validation diagnostic
+  before any original can get credit. The validator receives the same bytes
+  that are hashed. Changing feature assumptions requires a separate run.
+
+## Reproduce the public inventory
+
+The pin is [Khronos Vulkan-Samples at 65d2ec56](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders).
+Use the checked-in binaries. Recompiling neighboring GLSL, HLSL or Slang changes
+the experiment. If the pinned tree and tools are already available, set
+`samples` and `validator` to those paths and skip the downloads. Otherwise,
+start in the same shell with an empty `out/vulkan-audit/pinned`. The following
+uses curl, tar, CMake, Ninja, Python 3, jq and a C++ toolchain. The headers revision
+comes from [SPIRV-Tools DEPS](https://github.com/KhronosGroup/SPIRV-Tools/blob/340b4c41f92610d914abbf3754ba2354856a580f/DEPS).
+
+```sh
+set -o pipefail
+pins="$PWD/out/vulkan-audit/pinned"
+samples_rev=65d2ec562c5d34ab025e208b4588be102b9f86b7
+tools_rev=340b4c41f92610d914abbf3754ba2354856a580f
+headers_rev=fb1379425b16e58dcbdda7be0f8604a7f5cdce78
+archive() {
+  mkdir -p "$pins/$1" &&
+  curl -fLsS "https://codeload.github.com/KhronosGroup/$1/tar.gz/$2" |
+    tar -xz --strip-components=1 -C "$pins/$1"
+}
+archive Vulkan-Samples "$samples_rev"
+archive SPIRV-Headers "$headers_rev"
+archive SPIRV-Tools "$tools_rev"
+cmake -S "$pins/SPIRV-Tools" -B "$pins/build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DSPIRV_SKIP_TESTS=ON \
+  -DSPIRV-Headers_SOURCE_DIR="$pins/SPIRV-Headers"
+# A source archive has no Git revision. Avoid picking up the enclosing checkout.
+FORCED_BUILD_VERSION_DESCRIPTION="source-archive-$tools_rev" \
+  cmake --build "$pins/build" --target spirv-val -j2
+samples="$pins/Vulkan-Samples/shaders"
+validator="$pins/build/tools/spirv-val"
+"$validator" --version
+```
+
+Run both profiles. The original corpus contains invalid inputs. Expect a
+nonzero exit even when all available compiler work succeeds. Preserve the
+exit status, report, stderr, build revision and command together. Inspect the
+diagnostics on stderr as well as JSON, including any Metal validation output.
+
+```sh
+export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
+dest=out/vulkan-audit
+git rev-parse HEAD >"$dest/revision"
+survey() {
+  name=$1
+  shift
+  rc=0
+  "$audit" --json --strict --pso --spirv-val "$validator" --target-env vulkan1.3 \
+    --programs "$example/samples-programs.json" "$@" "$samples" \
+    >"$dest/$name.json" 2>"$dest/$name.log" || rc=$?
+  echo "$rc" >"$dest/$name.exit"
+  cat "$dest/$name.log"
+  jq -e --argjson rc "$rc" '
+    .summary.exit_code == $rc and .summary.inventory_complete and
+    .roots[0].manifest_sha256 == "b12c66087eb9cf2c19171d3e8f2381d6435fb00d5739c22419725ae042fcae20" and
+    .summary.files.modules == 592 and .summary.unique.modules == 516
+  ' "$dest/$name.json"
+}
+survey plain
+survey scalar --scalar-block-layout
+jq -e '.summary.files.original | .passed == 584 and .invalid == 8' "$dest/plain.json"
+jq -e '.summary.files.original | .passed == 587 and .invalid == 5' "$dest/scalar.json"
+jq '.summary | {files: .files.all, unique: .unique.all, ordinary_probes,
+    requested_programs, automatic_programs, coverage_complete}' "$dest/plain.json"
+jq -r '.summary.files.by_model | to_entries[] |
+    [.key, .value.entries, .value.original.passed, .value.changed,
+     .value.default_direct.msl, .value.default_direct.metallib,
+     .value.default_direct.device_function, .value.default_direct.metal_link] | @tsv' \
+    "$dest/plain.json"
+```
+
+The manifest check above proves input identity only. With the pinned
+[SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools/tree/340b4c41f92610d914abbf3754ba2354856a580f)
+the following **original validation** counts are reproducible. They include
+duplicate paths. All 592 inputs have one discoverable declaration each, even
+among the damaged files.
+
+| Input | Files | Vulkan 1.3 accepted | Also enabling scalar block layout, total accepted |
+| --- | ---: | ---: | ---: |
+| Vertex | 226 | 223 | 223 |
+| Fragment | 255 | 251 | 253 |
+| Compute | 39 | 39 | 39 |
+| Tessellation control and evaluation | 16 | 16 | 16 |
+| Geometry | 5 | 5 | 5 |
+| Task and mesh | 7 | 7 | 7 |
+| Ray generation, miss and closest hit | 41 | 40 | 41 |
+| ARM graph entries | 3 | 3 | 3 |
+| **All** | **592** | **584** | **587** |
+
+The plain profile rejects two mobile NeRF ray-query fragments and the reflection
+closest-hit module on layout. The other five rejections persist in the scalar
+profile. Two Slang grid stages carry disallowed interface offsets and three
+HLSL barycentric binaries have damaged instructions or lengths. Never overwrite
+the first verdict with the second. Feature support and enabled features belong
+to a particular Vulkan device and application. See the
+[Vulkan SPIR-V environment](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
+
+## Ordered programs
+
+`--programs FILE` accepts a JSON array of the exporter's
+[`program::Group`](../../src/vulkan_shader/program/group.rs) values and can be
+repeated. Each stage names an exact scanned digest, numeric execution model
+(or explicit `null` for an ARM graph), entry name and optional specialization
+pairs `[SpecId, raw_u32_bits]`. The default is an empty array. Stage order
+matters, including within ray miss and hit tables. Labels are descriptive.
+No filenames select backends. Generate a compute singleton from a prior report,
+for example, then pass the result to a second run over the same inputs.
+
+```sh
+jq '[first(.modules[] | select(.original.status=="passed") | . as $m |
+    .entries[] | select(.execution_model==5) |
+    {label:"selected compute", stages:[{sha256:$m.sha256, model:.execution_model,
+                                       entry:.name, specialization:[]}]})]' \
+    "$dest/plain.json" >"$dest/one.json"
+"$audit" --json --spirv-val "$validator" --programs "$dest/one.json" "$samples" \
+    >"$dest/example.json"
+```
+
+The [pinned list](samples-programs.json) has 34 ordered requests with 88 stage
+occurrences, covering the 72 files outside ordinary vertex, fragment and
+compute. These are explicit link experiments. No application layout or shader
+binding table was captured.
+
+* Eight tessellation pairs select matching control and evaluation sources.
+* Five geometry triples combine vertex, geometry and fragment entries. The
+  [shader object](https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/samples/extensions/shader_object/shader_object.cpp)
+  probes select the scene vertex and normals fragment for each geometry variant.
+* Six mesh groups include a supplied fragment and, for culling, the task stage.
+* Twelve ray groups keep the original miss and closest-hit order, including
+  [reflection's second miss](https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/samples/extensions/ray_tracing_reflection/ray_tracing_reflection.cpp)
+  and [invocation reorder's three hit records](https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/samples/extensions/ray_tracing_invocation_reorder/ray_tracing_invocation_reorder.cpp).
+* Three graph programs select their own named graph.
+
+The audit also probes each validated extension entry alone unless an explicit
+default singleton already covers that request. This exposes partial exports
+and missing companions. It never guesses a missing stage for a program.
+A geometry expansion kernel can link on its own. A full render path needs
+its own group. Inspect the returned interface to see which pipelines a given
+backend built.
+
+### Validation and defined behavior
+
+A module can pass validation and still be unusable in a particular group.
+In the pinned Slang invocation-reorder binaries, the ray generator sends a
+struct of three `float4` values. The miss shader declares one `float3`. The
+list deliberately keeps that original pair as a negative control. Its payload
+types fail the [Vulkan ray interface rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html).
+
+Both pinned culling stages branch on local invocation index zero in workgroups
+of four. The task stage executes `OpEmitMeshTasksEXT` and the mesh stage executes
+`OpSetMeshOutputsEXT` inside those branches. The
+[SPIR-V mesh extension](https://github.com/KhronosGroup/SPIRV-Registry/blob/main/extensions/EXT/SPV_EXT_mesh_shader.asciidoc)
+leaves this nonuniform behavior undefined. Even a successful build or link
+cannot establish portable output values. Inspect each program's complete
+interface, including warnings, and each stage's reflection, including import
+notes and extra host requirements. Absence of a warning supplies no behavioral
+proof. A readback can only test the executed inputs and their defined results.
+
+## Read the report
+
+`--json` sends one versioned object to stdout. The short summary and diagnostics
+go to stderr. Save both streams. A status is `passed`, `invalid`,
+`unsupported`, `error` or `not_run`. A missing prerequisite leaves later
+steps at `not_run`. Only the external validator can mark an original invalid.
+A compiler that disagrees with it reports its own decline or error.
+
+1. `modules[]` contains one record per digest with all occurrences in `paths`.
+   The scanner records the instruction, numeric model, ID and literal name of
+   each [SPIR-V entry](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpEntryPoint).
+   [ARM graphs](https://github.com/KhronosGroup/SPIRV-Registry/blob/main/extensions/ARM/SPV_ARM_graph.asciidoc)
+   use `model: "GraphARM"` and a null execution model. On validated input the
+   shared program reader must agree. A damaged tail can leave useful earlier
+   declarations in the inventory. Check `declarations`, `without_entries`
+   and `entry_inventory_complete` before using entry totals as a denominator.
+2. Each entry's `optimized_spirv` measures `vulkan_shader::optimize_spirv`.
+   A pass requires revalidation with the same target and flags, identical
+   declarations, and agreement between byte changes and the rewrite count.
+   Unchanged outputs count separately. An unsupported optimizer remains
+   visible even when a direct translation succeeds.
+3. Entry-level `msl`, `metallib`, `device_function` and `synthetic_link`
+   describe **ordinary** vertex, fragment and compute attempts. The command
+   feeds the original to `spirv_metal::prepare` and `emit_vulkan` with module
+   defaults and project-assigned slots. It retains a declared vertex point
+   size for point probes. Reflection records the option. Vulkan emission
+   leaves ordinary uninitialized workgroup storage uninitialized.
+4. `programs[]` covers explicit requests and automatic extension singletons
+   through [the shared program API](../../src/vulkan_shader/program.rs).
+   `source` is the zero-based pair of list and group indices, or null for an
+   automatic request. `program_lists` records each list digest. Entries refer
+   to program indices. A program uses the exact validated words in the stated
+   order. MSL evidence includes the full host interface and every expected
+   export. One input can need several functions. Several inputs can become
+   one kernel. The library, **all** exports and backend link are separate
+   checks. A translation with open companions can stop after the export check.
+5. `--metallib` uses the resolved offline toolchain for fresh MSL to AIR to
+   library builds and checks the deployment header. Compare `compiler.build`,
+   `compiler.metal_toolchain`, source digests, request identities where
+   available, and library digests across runs. There is no project artifact
+   cache hit or driver fallback on this path.
+6. `--pso` loads those bytes and checks function names and kinds. Link steps
+   run inside the project's cache-only scope. Ordinary probes require a fresh
+   [Metal 4 compiler](https://developer.apple.com/documentation/metal/mtl4compiler)
+   pipeline result with no project archive or memory hit. The OS may use its
+   own caches. Programs use their backend's `program::link` implementation
+   and its declared host interface. One successful program can cover several
+   PSOs. The audit counts that as one successful program.
+
+Ordinary compute probes link a kernel. For graphics, the command uses two real
+translated stages from the current inventory. The selected vertex must export
+position and cover the fragment's numeric varying locations, widths and shapes.
+Point coordinates require an explicit point-size output. The probe chooses the
+same module, directory, root, then any supplied root in that order, breaking ties
+by fewer extra outputs, digest and entry index. It visits fragments first and
+then remaining vertices. This is a deterministic sample of pairs. A compatible
+candidate can still fail at the real linker. Every attempted result remains in
+`ordinary_probes`. An entry points to its first successful probe, or its first
+failure if none linked. With no match it receives no link credit.
+
+The descriptor is synthetic. It uses one sample, points or triangles, a
+per-vertex stream with 16 bytes per reflected attribute in a free buffer slot,
+and color formats and write masks selected from output kinds and widths.
+Inspect the recorded descriptor, input and output reflection, extra host
+requirements and both entry identities. Unhandled graphics contracts decline
+the probe. Successful linkage does not test resources, precision of a color
+store, primitive assembly, memory residency, synchronization, a source draw
+or any live driver path.
+
+### Totals and exit status
+
+* `summary.files` weights each module by path occurrences. `summary.unique`
+  counts it once. `original` at that level counts files or modules. Their
+  `all` and `by_model` children count **entries**, so a multi-entry file can
+  contribute more than one. Rewrites are per optimizer invocation, with the
+  same weighting.
+* `default_direct` counts entries covered at each direct step through either
+  the ordinary path or participation in at least one program with **no
+  specialization overrides on any stage**. Each entry counts at most once
+  per step before path weighting. This includes partial stage exports at
+  their actual level. Read the separate requested and automatic program
+  totals for group outcomes. Never add them to entry totals. A grouped link
+  gives no independent standalone link to its participants.
+* `ordinary_probes` in the summary counts actual probe outcomes without file
+  weighting. `device.ordinary_pipeline_builds` is the ordinary compiler's
+  build counter. Neither includes backend program links.
+* `optimizer_complete` and `default_direct_complete` require a complete
+  inventory, accepted originals, at least one entry per module and every
+  corresponding step requested for every entry. `requested_programs_complete`
+  also tracks the explicitly selected groups at their requested level.
+  `coverage_complete` requires all three and no errors. An unsupported
+  automatic singleton is allowed if a default program covers the entry.
+  A failed explicit request stays visible even if another group succeeds.
+* `vulkan` records the untested driver, passthrough, ABI and application
+  paths. Dispatch and draw receive no credit. The report makes no signed
+  packaging or runtime policy changes.
+
+| Exit | Meaning, in precedence order |
+| ---: | --- |
+| 2 | Usage, unsupported host build or output failure. A complete report may be unavailable. |
+| 4 | Setup, inventory, manifest, compiler, validation tool or device error, including a rejected optimizer output. |
+| 3 | An original failed external validation or the translator rejected a program as invalid. Check the two verdicts separately. |
+| 5 | `--strict` (also `--require-all`) found remaining missing coverage, including unsupported work. |
+| 0 | No higher-priority condition applied. Without strict mode, inspect the coverage fields for gaps. |
+
+## Focused checks
+
+Use the validator built above on `PATH`. The default test subset covers
+inventory, schema and failure accounting. The following also runs the external
+validator, offline compiler and device tests.
+
+```sh
+PATH="$(dirname "$validator"):$PATH" MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+  cargo test --locked -p dxil-metal --example vulkan-coverage --target "$target_triple" \
+  -- --include-ignored --test-threads=1 --nocapture
+```
+
+The tests exercise duplicates, renamed and malformed modules, multiple
+entries, byte order, incompatible interfaces, missing tools, cache-only
+refusal, point topology and sparse attachment indices. A separate authored
+compute fixture matches a rebuilt library to its reported SHA-256, blocks
+tool discovery, rejects wrong exports and checks four exact GPU results plus
+two untouched guard words using the reflected slot. This readback is evidence
+for that fixture alone. It contributes nothing to corpus execution counts.

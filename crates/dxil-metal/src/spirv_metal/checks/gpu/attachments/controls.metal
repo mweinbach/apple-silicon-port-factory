@@ -45,3 +45,9 @@ fragment uint4 seed_uint(float4 p [[position]], uint layer [[render_target_array
 fragment Depth seed_depth(float4 p [[position]], uint layer [[render_target_array_index]], uint s [[sample_id]]) {
     return {float(value(p,layer,s)) / 512.0};
 }
+
+struct TexCoord { float4 p [[position]]; float2 uv [[user(loc1)]]; };
+vertex TexCoord texture_only(uint id [[vertex_id]]) {
+    float4 p = position(id);
+    return {p, p.xy * float2(0.5,-0.5) + 0.5};
+}
