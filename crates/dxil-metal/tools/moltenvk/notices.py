@@ -44,31 +44,61 @@ def notices(root, sealed):
     # for nested dependencies that have no top-level file of their own.
     sources = [
         ("KhronosGroup/MoltenVK", src, ["LICENSE"]),
-        ("KhronosGroup/SPIRV-Cross", external / "SPIRV-Cross", [
-            "LICENSE", "LICENSES/Apache-2.0.txt", "LICENSES/CC-BY-4.0.txt",
-            "LICENSES/LicenseRef-KhronosFreeUse.txt", "LICENSES/MIT.txt",
-        ]),
+        (
+            "KhronosGroup/SPIRV-Cross",
+            external / "SPIRV-Cross",
+            [
+                "LICENSE",
+                "LICENSES/Apache-2.0.txt",
+                "LICENSES/CC-BY-4.0.txt",
+                "LICENSES/LicenseRef-KhronosFreeUse.txt",
+                "LICENSES/MIT.txt",
+            ],
+        ),
         ("KhronosGroup/SPIRV-Tools", external / "SPIRV-Tools", ["LICENSE"]),
-        ("KhronosGroup/SPIRV-Headers", external / "SPIRV-Tools/external/spirv-headers", ["LICENSE"]),
-        ("KhronosGroup/Vulkan-Headers", external / "Vulkan-Headers", [
-            "LICENSE.md", "LICENSES/Apache-2.0.txt", "LICENSES/MIT.txt",
-        ]),
+        (
+            "KhronosGroup/SPIRV-Headers",
+            external / "SPIRV-Tools/external/spirv-headers",
+            ["LICENSE"],
+        ),
+        (
+            "KhronosGroup/Vulkan-Headers",
+            external / "Vulkan-Headers",
+            [
+                "LICENSE.md",
+                "LICENSES/Apache-2.0.txt",
+                "LICENSES/MIT.txt",
+            ],
+        ),
         ("KhronosGroup/Vulkan-Tools", external / "Vulkan-Tools", ["LICENSE.txt"]),
-        ("USCiLab/cereal", external / "cereal", ["LICENSE", "include/cereal/external/rapidxml/license.txt"]),
+        (
+            "USCiLab/cereal",
+            external / "cereal",
+            ["LICENSE", "include/cereal/external/rapidxml/license.txt"],
+        ),
         ("zeux/Volk", external / "Volk", ["LICENSE.md"]),
     ]
     for repo, directory, licenses in sources:
         name = repo.split("/")[1]
-        rev = "v1.4.0" if directory == src else (
-            src / "ExternalRevisions" / f"{name}_repo_revision"
-        ).read_text().strip()
+        rev = (
+            "v1.4.0"
+            if directory == src
+            else (src / "ExternalRevisions" / f"{name}_repo_revision")
+            .read_text()
+            .strip()
+        )
         archive = root / "downloads" / f"{name}.tgz"
         yield f"\nhttps://github.com/{repo}/tree/{rev}\nSource archive SHA-256 {digest(archive)}\n"
         for filename in licenses:
-            yield section(f"{name}/{filename}", (directory / filename).read_text(encoding="utf-8"))
+            yield section(
+                f"{name}/{filename}", (directory / filename).read_text(encoding="utf-8")
+            )
 
     for relative, end in [
-        ("MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h", "*/"),
+        (
+            "MoltenVK/MoltenVK/Commands/MVKCommandPipelineStateFactoryShaderSource.h",
+            "*/",
+        ),
         ("MoltenVK/MoltenVK/Utility/MVKWatermarkShaderSource.h", "*/"),
         ("External/cereal/include/cereal/external/base64.hpp", "*/"),
         ("External/cereal/include/cereal/external/rapidjson/rapidjson.h", "#ifndef"),
@@ -79,7 +109,10 @@ def notices(root, sealed):
         yield section(relative, header + (marker if end == "*/" else ""))
 
     for name in ["LICENSE-APACHE", "LICENSE-MIT"]:
-        yield section(f"Apple Silicon Port Factory/{name}", (PROJECT / name).read_text(encoding="utf-8"))
+        yield section(
+            f"Apple Silicon Port Factory/{name}",
+            (PROJECT / name).read_text(encoding="utf-8"),
+        )
 
 
 if __name__ == "__main__":
