@@ -47,6 +47,12 @@ overlap. An empty list gives no general guarantee of defined behavior or
 agreement with a different compiler. Record actual draw or dispatch checks
 separately.
 
+Two linked fragment notes contain a `targets` bitset, with bit zero for
+`SV_Target0`. In `unspecified_blend_alpha`, blending reads a source alpha the
+shader leaves unspecified and the entry supplies positive zero. In
+`float_bits_to_uint`, an R32_UINT attachment receives the raw float32 red
+bits. This records the interpretation chosen for that format combination.
+
 ### Retest specific failures
 
 Use `--validate-recipe` with `--metallib` or `--pso` to restrict expensive
