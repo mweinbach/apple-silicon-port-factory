@@ -5,6 +5,7 @@ mod bindings;
 mod cfg;
 mod convergence;
 mod decode;
+mod dispatch;
 mod emit;
 pub mod geometry;
 mod graphics;
@@ -40,6 +41,7 @@ mod wave;
 
 pub use arrays::RootIndex;
 pub use bindings::{Binding, ResourceAccess, ResourceKind, SamplerLod};
+pub use dispatch::DispatchUses;
 pub use graphics::link_pixel_writes;
 pub use guards::PhiRefinement;
 pub use inspect::{compute_descriptor_limits, compute_texture_load_components};
