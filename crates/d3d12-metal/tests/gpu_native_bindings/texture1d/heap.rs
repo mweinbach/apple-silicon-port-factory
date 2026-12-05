@@ -383,12 +383,12 @@ fn shared_sampler(q: &Queue, p: &Arc<GraphicsPipeline>) {
     d.set(2, &r, &view);
     d.sampler(Filter::Linear);
     neighbor[2] = MAP;
-    neighbor[9] = 0.5f32.to_bits();
+    neighbor[9] = 1f32.next_up().to_bits();
     d.set(5, &r, &neighbor);
     d.reject(
         q,
         &l,
-        "ResourceMinLODClamp must be a positive integral level",
+        "ResourceMinLODClamp leaves no supported mip interval",
     );
     neighbor[9] = 1f32.to_bits();
     d.set(5, &r, &neighbor);
