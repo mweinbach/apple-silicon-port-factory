@@ -1,5 +1,7 @@
 //! Import, select, specialize, optimize, bind and emit a single Metal entry.
 
+mod depth;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use naga::{
@@ -280,16 +282,6 @@ fn check_image_levels(
                     level: SampleLevel::Auto,
                     ..
                 } => continue,
-                E::ImageSample {
-                    level: SampleLevel::Zero,
-                    depth_ref: Some(_),
-                    gather: None,
-                    ..
-                } if ep.stage == naga::ShaderStage::Fragment => {
-                    return Err(unsupported(
-                        "explicit zero comparison LOD is lost in fragment MSL",
-                    ))
-                }
                 E::ImageSample { image, .. }
                 | E::ImageLoad {
                     image,
@@ -540,6 +532,9 @@ fn prepare_inner<'a>(
         (info, report) = optimize(&mut module, caps, keep)?;
     }
 
+    if depth::add_literals(&mut module) {
+        info = source.validate(&module, caps, true)?;
+    }
     let ep = &module.entry_points[0];
     check_image_levels(source, &module, &info)?;
     options.limits.check(stage, ep.workgroup_size)?;
@@ -570,7 +565,9 @@ impl PreparedShader<'_> {
         !self.extensions.is_empty()
     }
 
-    /// Entry zero is the sole selected entry.
+    /// Entry zero is the sole selected entry. Reflection's `ir_interface`
+    /// describes this validated stage before emission. For extended stages
+    /// also inspect [ShaderTranslation::requirements] for Metal ABI changes.
     pub fn module(&self) -> &naga::Module {
         &self.module
     }
@@ -694,12 +691,17 @@ impl PreparedShader<'_> {
         } else {
             None
         };
-        let (mut msl_source, names) = if let Some(ref adjusted) = adjusted {
-            let checked = source.validate(adjusted, options.effective_capabilities(), true)?;
-            msl::write_string(adjusted, &checked, &writer, &pipeline)
-        } else {
-            msl::write_string(module, info, &writer, &pipeline)
-        }
+        let checked = adjusted
+            .as_ref()
+            .map(|m| source.validate(m, options.effective_capabilities(), true))
+            .transpose()?;
+        let writer_module = depth::writer_view(adjusted.as_ref().unwrap_or(module))?;
+        let (mut msl_source, names) = msl::write_string(
+            &writer_module,
+            checked.as_ref().unwrap_or(info),
+            &writer,
+            &pipeline,
+        )
         .map_err(|e| fail(e.to_string()))?;
         let metal_function_name = match names.entry_point_names.as_slice() {
             [Ok(name)] if !name.is_empty() => name.clone(),
@@ -743,6 +745,7 @@ impl PreparedShader<'_> {
             requirements: &requirements,
             zero_initialize_workgroup_memory,
             source,
+            module,
             ep,
             metal: &metal_function_name,
             options,

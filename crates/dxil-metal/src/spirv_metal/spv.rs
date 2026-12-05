@@ -2,12 +2,14 @@
 //! or cannot represent. This complements full Naga IR validation. Vulkan
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
+pub(super) mod arithmetic;
 pub(super) mod combined;
 pub(super) mod edit;
 mod features;
 mod interface;
 mod interface_blocks;
 pub(super) mod logical;
+pub(super) mod push;
 mod specialize;
 
 pub(super) use specialize::Frozen;
@@ -107,7 +109,7 @@ fn decoration(word: u32, at: usize) -> Result<D, Error> {
 
 // The pinned SPIR-V reader warns and skips unknown image operands. Reject
 // them before import so offsets, mip selection and memory flags cannot vanish.
-fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
+fn check_image(op: Op, w: &[u32], at: usize, zero_lod: &BTreeSet<u32>) -> Result<(), Error> {
     use spirv::ImageOperands as I;
     let (index, allowed, explicit_lod) = match op {
         Op::ImageWrite => (4, I::empty(), false),
@@ -122,11 +124,15 @@ fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
         Op::ImageSampleExplicitLod | Op::ImageSampleProjExplicitLod => {
             (5, I::LOD | I::GRAD | I::CONST_OFFSET, true)
         }
-        // Naga assumes the comparison LOD is zero, including for gradients.
+        // Naga represents an explicit comparison as level zero. Check
+        // the actual specialized scalar before handing it to the reader.
         Op::ImageSampleDrefExplicitLod | Op::ImageSampleProjDrefExplicitLod => {
-            return Err(unsupported(format!(
-                "SPIR-V {op:?} at word {at}: explicit depth comparison LOD cannot be preserved"
-            )))
+            if !w.get(7).is_some_and(|id| zero_lod.contains(id)) {
+                return Err(unsupported(format!(
+                    "SPIR-V {op:?} at word {at}: comparison LOD must be constant zero"
+                )));
+            }
+            (6, I::LOD | I::CONST_OFFSET, true)
         }
         _ => return Ok(()),
     };
@@ -286,11 +292,16 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
         Vec::new()
     };
     check_framing(&words)?;
-    let notes = features::lower(&mut words)?;
+    let mut notes = Vec::new();
     let frozen = specialize::freeze(&mut words, values)?;
+    push::lower(&mut words, &mut notes)?;
+    notes.extend(features::lower(&mut words)?);
     logical::lower(&mut words)?;
+    arithmetic::lower(&mut words)?;
     let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
+    let mut floats = BTreeSet::new();
+    let mut zero_lod = BTreeSet::new();
     let mut shader = false;
     let mut entries = BTreeSet::new();
     let mut memory_model = false;
@@ -342,6 +353,15 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
                         "SPIR-V member Coherent decoration at word {at}"
                     )));
                 }
+            }
+            (Some(Op::TypeFloat), [_, id, 32]) => {
+                floats.insert(*id);
+            }
+            (Some(Op::Constant), [_, ty, id, 0 | 0x8000_0000])
+            | (Some(Op::ConstantNull), [_, ty, id])
+                if floats.contains(ty) =>
+            {
+                zero_lod.insert(*id);
             }
             (Some(Op::TypeInt), [_, id, 32, _]) => {
                 scalars.types.insert(*id);
@@ -433,7 +453,7 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
         }
         if strict {
             scalars.check_memory(op, w, at)?;
-            check_image(op, w, at)?;
+            check_image(op, w, at, &zero_lod)?;
         }
         normalized.extend_from_slice(w);
     }

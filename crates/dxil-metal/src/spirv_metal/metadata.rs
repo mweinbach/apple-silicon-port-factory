@@ -1,6 +1,8 @@
 //! Persist the direct-slot ABI in the existing reflection payload. This is
 //! native metadata. It cannot be passed to MSC stage-in synthesis.
 
+mod interface;
+
 use std::fmt::Write;
 
 use super::{
@@ -77,6 +79,7 @@ pub(super) struct Entry<'a> {
     pub requirements: &'a std::collections::BTreeMap<String, String>,
     pub zero_initialize_workgroup_memory: bool,
     pub source: ShaderSource<'a>,
+    pub module: &'a naga::Module,
     pub ep: &'a naga::EntryPoint,
     pub metal: &'a str,
     pub options: &'a ShaderOptions,
@@ -93,6 +96,7 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
         requirements,
         zero_initialize_workgroup_memory,
         source,
+        module,
         ep,
         metal,
         options,
@@ -184,6 +188,12 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
     }
     json.push('}');
     if matches!(source, ShaderSource::Spirv(_)) {
+        write!(
+            json,
+            r#","ir_interface":{}"#,
+            interface::describe(module, ep, !requirements.is_empty())
+        )
+        .unwrap();
         write!(
             json,
             r#","zero_initialize_workgroup_memory":{zero_initialize_workgroup_memory}"#
