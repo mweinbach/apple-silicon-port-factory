@@ -32,7 +32,7 @@ fn proof_follows_all_handle_uses() {
     let options = CompileOptions::default();
     for (blob, expected, sites) in [
         (SAMPLES, vec![1, 1, 2], 4),
-        (QUERY_TOO, vec![0, 1], 1),
+        (QUERY_TOO, vec![1, 1], 2),
         (GATHER_TOO, vec![0], 0),
         (INSTRUCTION, vec![0], 0),
         (COMPUTED, vec![1], 1),
@@ -202,7 +202,6 @@ fn consumers(q: &Queue, d: &Draw, ib: &Resource, two: &Resource, one: &Resource)
         (VS, GATHER_TOO, [0., 1., 0., 0.]),
         (VS, INSTRUCTION, [1., 1., 0., 0.]),
         (LOAD_VS, SAMPLES, [0., 5., 1., 0.]),
-        (VS, QUERY_TOO, [0., 5., 64., 7.]),
     ] {
         let p = Arc::new(pipeline(vs, ps));
         d.set(0, two, &array(0.));
@@ -214,18 +213,20 @@ fn consumers(q: &Queue, d: &Draw, ib: &Resource, two: &Resource, one: &Resource)
         let l = d.heap_draw(&p, ib, words(5, SMALL), &d.target);
         d.set(0, two, &array(2.));
         d.refuse(q, &l, "nonzero texture ResourceMinLODClamp");
-        if ps == QUERY_TOO {
-            // Both rows now reach the same slot. One ordinary sample
-            // cannot authorize the other row's dimension query.
-            let mut w = words(5, SMALL);
-            w[0] |= 1;
-            d.refuse(
-                q,
-                &d.heap_draw(&p, ib, w, &d.target),
-                "nonzero texture ResourceMinLODClamp",
-            );
-        }
     }
+
+    // A query keeps the original mip count. For a clamped-off mip
+    // Direct3D also permits the ordinary width chosen here.
+    let query = Arc::new(pipeline(VS, QUERY_TOO));
+    let draw = |w| d.heap_draw(&query, ib, w, &d.target);
+    d.set(0, two, &array(0.));
+    d.check(q, &draw(words(5, SMALL)), [0., 5., 64., 7.]);
+    let late = draw(words(5, SMALL));
+    d.set(0, two, &array(2.));
+    d.check(q, &late, [2., 5., 64., 7.]);
+    let mut w = words(5, SMALL);
+    w[0] |= 1;
+    d.check(q, &draw(w), [5., 5., 64., 7.]);
 
     // A library without per-operation evidence retains the legacy rules,
     // even when all other bindings describe the same ordinary shader.

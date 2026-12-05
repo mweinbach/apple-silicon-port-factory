@@ -198,7 +198,8 @@ pub(super) fn translate(
     };
     let mut ir = reader.read_void(module, entry)?;
     decode::check_profile(&ir, module, c, profile, flags)?;
-    let (plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
+    let (mut plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
+    super::heap_lod::derive(&ir, &mut plan);
     let t = ir.tessellation.as_ref().unwrap();
     let mut access = Vec::new();
     let mut phi_refinements: Vec<_> = ir.refined.values().cloned().collect();
@@ -207,8 +208,9 @@ pub(super) fn translate(
         decode::check_profile(&pc, module, c, profile, flags)
             .map_err(|e| e.at("patch constant"))?;
         pc.refined_control_points = !ir.refined.is_empty();
-        let (pc_plan, changes) =
+        let (mut pc_plan, changes) =
             super::lower(&mut pc, req, passes, dumps).map_err(|e| e.at("patch constant"))?;
+        super::heap_lod::derive(&pc, &mut pc_plan);
         phi_refinements.extend(pc.refined.values().cloned());
         optimizations.extend(changes.into_iter().map(|mut change| {
             change.reason = format!("patch constant {}: {}", pc.entry, change.reason);

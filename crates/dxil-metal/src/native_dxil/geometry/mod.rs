@@ -297,7 +297,7 @@ pub(super) fn translate(
     stage: ShaderStage,
     name: &str,
     mode: Mode,
-    plan: super::bindings::Plan,
+    mut plan: super::bindings::Plan,
     optimizations: Vec<super::Optimization>,
 ) -> Result<Translation> {
     if let Mode::Helper(expected) = mode {
@@ -323,6 +323,7 @@ pub(super) fn translate(
         ));
     }
     check_repeatable(ir, &plan)?;
+    super::heap_lod::derive(ir, &mut plan);
     let heaps = codegen::HeapArgs::new(&plan);
     if matches!(mode, Mode::Helper(_)) && !heaps.is_empty() {
         return Err(unsupported(

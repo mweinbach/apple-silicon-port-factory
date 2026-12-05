@@ -124,7 +124,10 @@ pub(crate) fn append(
     let mut remap = Vec::new();
     for row in body {
         if let Some(row) = row {
-            if row.cube_samplers.is_some() || !row.heap_lod_samplers.is_empty() {
+            if row.cube_samplers.is_some()
+                || (!row.heap_lod_samplers.is_empty()
+                    && row.packed_samplers.as_deref() != Some(&*row.heap_lod_samplers))
+            {
                 return Err(invalid(
                     "unexpected additional links in a linked shader body",
                 ));
@@ -143,6 +146,11 @@ pub(crate) fn append(
                     .copied()
                     .flatten()
                     .ok_or_else(|| invalid("missing linked body sampler"))?;
+            }
+            // A hull and its patch body each number their own samplers.
+            // Preserve the separate, positive floor proof across rebasing.
+            if !image.heap_lod_samplers.is_empty() {
+                image.heap_lod_samplers = links.clone();
             }
         }
     }
@@ -175,6 +183,31 @@ pub(crate) fn contract(rows: &[ResourceAccess]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn ordinary_stage(
+    stage: crate::ShaderStage,
+    reflection: &crate::ShaderReflection,
+) -> bool {
+    use crate::{ShaderStage as S, StageInfo as I};
+    reflection.stage == stage
+        && matches!(
+            (stage, &reflection.info),
+            (S::Compute, I::Compute { .. })
+                | (S::Vertex, I::Vertex { .. })
+                | (S::Geometry, I::Geometry { .. })
+                | (S::Hull, I::Hull { .. })
+                | (S::Domain, I::Domain { .. })
+                | (S::Mesh, I::Mesh { .. })
+                | (S::Amplification, I::Amplification { .. })
+                | (
+                    S::Fragment,
+                    I::Fragment { .. }
+                        | I::LinkedFragment { .. }
+                        | I::StandaloneFragment { .. }
+                        | I::OrderedStandaloneFragment { .. }
+                )
+        )
+}
+
 /// A sampler row is meaningful only inside its own complete entry. Reject
 /// mismatched stage records even when two neighboring plans share a layout.
 pub fn check_entry(
@@ -192,28 +225,10 @@ pub fn check_entry(
     // A linked ray dispatch is a compute kernel with a reserved name
     // and no fixed threadgroup shape. Its global rows are already rebased.
     let dispatch = stage == S::Compute
+        && reflection.stage == stage
         && matches!(reflection.info, I::None)
         && reflection.function_name == super::ray::ENTRY;
-    if reflection.stage != stage
-        || !dispatch
-            && !matches!(
-                (stage, &reflection.info),
-                (S::Compute, I::Compute { .. })
-                    | (S::Vertex, I::Vertex { .. })
-                    | (S::Geometry, I::Geometry { .. })
-                    | (S::Hull, I::Hull { .. })
-                    | (S::Domain, I::Domain { .. })
-                    | (S::Mesh, I::Mesh { .. })
-                    | (S::Amplification, I::Amplification { .. })
-                    | (
-                        S::Fragment,
-                        I::Fragment { .. }
-                            | I::LinkedFragment { .. }
-                            | I::StandaloneFragment { .. }
-                            | I::OrderedStandaloneFragment { .. }
-                    )
-            )
-    {
+    if !dispatch && !ordinary_stage(stage, reflection) {
         return Err(invalid("packed filter entry stage mismatch"));
     }
     contract(rows)

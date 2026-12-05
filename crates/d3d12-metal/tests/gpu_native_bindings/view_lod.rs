@@ -504,9 +504,20 @@ fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline)
     d.set(1, two, &array(2.));
     d.check(q, &d.record(&p, SMALL, 4), [6., 2., 4., 7.]);
 
-    // A vertex sample can share s5. It still lacks its own floor proof.
-    let p = pipeline(include_bytes!("../fixtures/view_lod.share_vs.dxil"), PS);
-    let retry = d.record(&p, SMALL, 4);
+    // Both stages can share s5, but an older vertex plan without its
+    // own positive link cannot inherit the fragment's permission.
+    let vs = include_bytes!("../fixtures/view_lod.share_vs.dxil");
+    let p = pipeline(vs, PS);
+    d.check(q, &d.record(&p, SMALL, 4), [4., 1., 4., 7.]);
+    let mut old = pipeline(vs, PS);
+    let vertex = Arc::make_mut(&mut Arc::get_mut(&mut old).unwrap().vs);
+    let Some(dxil_metal::native::NativeBindings::Dxil(rows)) = &mut vertex.native_bindings else {
+        panic!()
+    };
+    let image = rows.iter_mut().find(|a| a.sampled).unwrap();
+    assert_eq!(image.heap_lod_samplers.len(), 1);
+    image.heap_lod_samplers = Box::default();
+    let retry = d.record(&old, SMALL, 4);
     d.refuse(q, &retry, "ResourceMinLODClamp");
     d.set(1, two, &array(0.));
     d.check(q, &retry, [4., 1., 4., 7.]);

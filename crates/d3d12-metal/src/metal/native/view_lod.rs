@@ -202,7 +202,7 @@ fn clamped_view(
 // Only the greatest required floor matters when checking a sampler's
 // reach. The shader applies the individual image minimum at each sample.
 #[derive(Default)]
-pub(super) struct Limits(BTreeMap<(u128, usize), u32>);
+pub(super) struct Limits(BTreeMap<(u128, ShaderStage, usize), u32>);
 
 // The caller verified either the legacy exclusive pair or a positive list
 // of sampler links in this stage. Only the former edits a sampler table.
@@ -243,11 +243,19 @@ pub(super) fn admit(
             }
         }
         binding @ Binding::Table { .. } => {
-            let projection =
-                slice::compatible(c, dxgi).ok_or("incompatible ResourceMinLODClamp sample")?;
+            // An exact type needs no sibling permission. Keep the existing
+            // per-stage restrictions on actual single-slice projections.
+            if format::support(dxgi).0 & format::support1::SHADER_SAMPLE == 0 {
+                return Err("incompatible ResourceMinLODClamp sample".into());
+            }
+            let projection = (view.ty != requested.0)
+                .then(|| {
+                    slice::compatible(c, dxgi).ok_or("incompatible ResourceMinLODClamp sample")
+                })
+                .transpose()?;
             let id = keep.sampled_view(owner, slot.texture_view_id, view, requested)?;
             let legacy = c.access.heap_lod_samplers.is_empty();
-            if legacy || view.mips.0 != 0 || view.ty != requested.0 {
+            if legacy || view.mips.0 != 0 || projection.is_some() {
                 let tables = aliases
                     .tables
                     .as_mut()
@@ -259,7 +267,7 @@ pub(super) fn admit(
                 } else if view.mips.0 != 0 {
                     tables.relative_minimum(binding, minimum)?;
                 }
-                if view.ty != requested.0 {
+                if let Some(projection) = projection {
                     tables.insert(binding, projection, id)?;
                 }
             }
@@ -271,7 +279,11 @@ pub(super) fn admit(
     // Keep checking that sampler against every hardware-filtered sibling.
     if slot.metadata >> 32 == 0 {
         for &row in &c.access.heap_lod_samplers {
-            let floor = aliases.view_lod.0.entry((c.key, row as usize)).or_default();
+            let floor = aliases
+                .view_lod
+                .0
+                .entry((c.key, c.stage, row as usize))
+                .or_default();
             *floor = (*floor).max(minimum);
         }
     }
@@ -290,9 +302,9 @@ impl Limits {
         live: &Registry,
         keep: &mut Pins,
     ) -> Result<(), String> {
-        for (&(key, row), &minimum) in &self.0 {
+        for (&(key, stage, row), &minimum) in &self.0 {
             let mut selected = checks.iter().filter(|c| {
-                c.stage == ShaderStage::Fragment
+                c.stage == stage
                     && c.producer == ShaderProducer::NativeDxil
                     && c.key == key
                     && c.row == row
