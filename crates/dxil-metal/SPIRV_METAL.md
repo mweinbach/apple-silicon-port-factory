@@ -43,16 +43,21 @@ the Metal tools, Python 3, Khronos `spirv-val` and a SPIR-V capable `dxc`
 on `PATH`, run
 
 ```sh
-CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4 MTL_DEBUG_LAYER=1 \
+PORT_TEST_VULKAN_SAMPLES="$samples/shaders" \
+  CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2 \
+  MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
   cargo test --locked -p dxil-metal --lib \
   --target aarch64-apple-darwin -- spirv_metal --include-ignored --test-threads=1
 ```
 
-Omit `--include-ignored` for the ordinary unit tests. Add
-`--skip independent_spirv` if external SPIR-V tools are unavailable, or
-`--skip independent_spirv_dxc` to skip only DXC. The opt-in readbacks
-load the emitted macOS libraries, create pipelines with `MTL4Compiler` and
-submit Metal 4 command buffers. Compute checks specialization, direct slots,
+Set `samples` to a local copy of
+[Khronos Vulkan-Samples at 65d2ec56](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7).
+The common `external_vulkan_` readbacks check each original's SHA-256 and
+validate it for Vulkan 1.3. Skip those with `--skip external_vulkan` when
+the sample tree is unavailable. Other extension tests can have additional
+inputs listed in their ignore reasons. Omit `--include-ignored` for ordinary
+unit tests. The opt-in readbacks load the emitted macOS libraries, create
+pipelines with `MTL4Compiler` and submit Metal 4 command buffers. Compute checks specialization, direct slots,
 push constants and guarded runtime arrays. A draw samples four distinct
 texels through interpolated coordinates and compares all 16 RGBA pixels.
 Both run the three authored input formats with the optional passes enabled
@@ -99,10 +104,32 @@ fn build(source: &[u8], cache: &ShaderCache) -> Result<(), dxil_metal::Error> {
   `metal_function_name` is the actual emitted symbol, which may differ from
   the source entry. `compile(input, &options, &tools)` returns both
   `CompiledShader` and `ShaderTranslation` without a cache.
+- For separate inspection and slot assignment, call `prepare(input, &options)`.
+  Entry zero of `PreparedShader::module()` is the selected, specialized stage.
+  Use `info().get_entry_point(0)` for transitive usage and
+  `original_binding(rb)` for the source set and binding. Call
+  `emit(&layout, msl_options)` on that same object. For an adapter that needs
+  Vulkan's uninitialized workgroup storage, `emit_vulkan` disables implicit
+  initialization and declines explicit workgroup initializers. The chosen
+  mode is recorded in SPIR-V reflection. The ordinary entry point retains its
+  previous initialization policy. Vulkan leaves ordinary uninitialized
+  shared values unspecified. Do not use their contents as an oracle.
+- `has_extensions()` flags additional emission steps. The IR can include
+  private intrinsic signatures that describe resource effects, including the
+  read and write of a single texture exchange. Only the final emission
+  implements the atomic operation. Consume the emitted symbol, plan and
+  `ShaderTranslation::requirements()` together. Unknown contracts must
+  prevent execution. A successful preparation or library build alone
+  establishes no live Vulkan compatibility.
 - Use decimal SPIR-V SpecId or WGSL `@id` keys. An unnumbered WGSL override
   takes its source name. Supply finite numbers, whole integers and 0 or 1
   for booleans. The compiler resolves defaults and workgroup dimensions
-  before emission. The resulting library needs no late specialization.
+  before emission. SPIR-V booleans and 32-bit signed, unsigned and floating
+  values are frozen before array layout. Supported dependent expressions
+  include composites, integer add, subtract, multiply, equality and inequality.
+  `spirv_specialization` records original result ID, SpecId, scalar type,
+  effective bits and whether the caller supplied the value. The resulting
+  library needs no late specialization.
 - The original helpers still select the first entry when unnamed, preserve
   clip coordinates and use unchecked indexing. For the modules these helpers
   previously handled (no unresolved overrides), slots and length words retain
@@ -126,11 +153,11 @@ fn build(source: &[u8], cache: &ShaderCache) -> Result<(), dxil_metal::Error> {
 
 ### Binding the result
 
-Use `t.bindings()` for the selected variant. The same direct-slot plan is
-recorded under `binding_abi = "direct-metal-v1"` in `ShaderReflection.json`.
-Legacy source register fields retain set and binding. The argument-buffer
-offset is `u32::MAX` because these shaders use direct Metal slots. Never pass
-this JSON to MSC for stage-in synthesis.
+Use `t.bindings()` for the selected variant. Ordinary direct slots use
+`binding_abi = "direct-metal-v1"` in `ShaderReflection.json`. Check the
+actual ABI before binding extensions. Source register fields retain set
+and binding. Direct slots use `u32::MAX` for the argument-buffer offset.
+Never pass this JSON to MSC for stage-in synthesis.
 
 - Each resource carries its source binding, Metal buffer, texture or sampler
   slot, transitive access flags and minimum buffer layout. Set explicit slots
@@ -143,6 +170,20 @@ this JSON to MSC for stage-in synthesis.
   includes dimensions, array status and Naga image class (sample type,
   multisampling, depth or storage format and access as applicable). Samplers
   indicate whether the entry uses comparison sampling.
+- A combined image sampler may appear twice with the same source set and
+  binding. The importer splits both sampled-image variables and separately
+  declared image and sampler aliases. `MetalBinding.combined` identifies
+  the active halves. Set the texture in `BindingOptions.slots` and its
+  sampler in `combined_samplers`, both keyed by the original pair.
+  `PreparedShader::is_combined(rb)` also works before emission. A fetch can
+  leave the sampler inactive.
+- Keep original block bytes. The importer can add physical padding fields
+  and represent row-major matrices as arrays of stored vectors. It reconstructs
+  logical values at the actual load and scatters stores, including dynamic
+  columns. It also decodes supported narrow push fields from their original
+  word offsets. The binding planner checks active array strides and member
+  placement against the pinned Metal writer. Unsupported layouts decline.
+  Supply the reflected minimum size even if the last field needs fewer bytes.
 - If present, bind the push-constant bytes at `push_constants.buffer` (default
   30). At `sizes_buffer` (default 29), bind `sizes_word_count` packed `u32`
   byte lengths. Each runtime array's `size_index` selects its word independently
@@ -156,17 +197,64 @@ this JSON to MSC for stage-in synthesis.
   of 31 arguments and 32 KiB in total. Check the device budget including
   static pipeline memory too. Use the reflected threadgroup dimensions.
 - `ShaderOptions.capabilities` limits the Naga features available to this
-  entry. `effective_capabilities()` intersects the request with Naga's MSL
-  backend. `limits` can lower slot counts and the workgroup product. Check
-  platform features, pipeline-specific thread limits, vertex layouts, texture
-  formats, aliasing and residency in the encoder. The offline stage compiler
+  entry. `effective_capabilities()` intersects the request with the backend,
+  including the project's forced early-test emission. `limits` can lower
+  slot counts and the workgroup product. Check platform features,
+  pipeline-specific thread limits, vertex layouts, texture formats, aliasing
+  and residency in the encoder. The offline stage compiler
   does not link arbitrary graphics pipelines or infer a Vulkan pipeline layout.
+
+### Vulkan interfaces and extra requirements
+
+`ir_interface` describes the validated entry **before** extension emission.
+It records inputs, outputs, scalar widths, locations, interpolation, builtins
+and the early depth mode. Matrix columns and array elements occupy consecutive
+locations. Two variables of the same block type can start at different
+locations. The emitted stage uses Metal base vertex and base instance for the
+corresponding [Vulkan draw inputs](https://docs.vulkan.org/spec/latest/chapters/interfaces.html).
+An ordinary stage cannot infer `DrawIndex`. Input or output `Offset` requiring
+transform feedback or per-task data also falls outside ordinary locations.
+Forced [early fragment tests](https://docs.vulkan.org/spec/latest/chapters/fragops.html)
+emit `[[early_fragment_tests]]`. The [Metal language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+forbids depth or stencil outputs with that attribute. Such combinations
+decline. A conservative depth promise alone does not force early tests.
+
+The `requirements` object, when present, contains one entry per additional
+contract. It is available even for a stage with no ordinary descriptors.
+Values below are JSON strings. Several contracts can apply simultaneously.
+Other extensions can supply further keys.
+
+| Key | What the encoder must provide |
+|---|---|
+| `image_exchange.v1` | Bind the listed direct, single-sample 2D R32 signed or unsigned texture with shader read, write and atomic usage. Require Metal texture atomics and MSL 3.1 or later. Only device-scope relaxed exchange is implemented here. The native operation returns the old texel. |
+| `formatless_storage.v1` | Choose a storage view compatible with the shader's scalar class, Vulkan format features and Metal access. For `MetalBinding.formatless`, the IR format carries a scalar type. The reflected format is null. |
+| `compute_derivatives.v1` | Dispatch complete reflected threadgroups. The shader derives Vulkan linear or spatial invocation coordinates from Metal quad group and lane IDs. Ordinary derivatives use fine differences. Do not assign a defined result to a derivative that needs an inactive lane. See [SPV_KHR_compute_shader_derivatives](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_compute_shader_derivatives.html). |
+| `triangle_table.v1` | Draw a triangle list with one pre-raster record for every draw-local Metal primitive ID. Supply the permutation from Vulkan vertex order to Metal lanes, the original clip W when requested, and the required raw per-vertex attribute words. |
+
+For the last contract, obtain `t.triangle_table()`, construct one `Triangle`
+per primitive and call `pack`. Bind those words at the returned buffer slot.
+Call `set_size` on the ordinary sizes table and bind that table at the indicated
+slot. Account for provoking order, degenerate primitives and any instance that
+would reuse an ID with different values. Rebind or split the draw when needed.
+The shader discards an incomplete record. The caller must ensure primitive
+identity and that the Metal affine weights describe the supplied triangle.
+The compiler does not produce the pre-raster table automatically.
+
+Perspective weights divide the affine coordinates in Vulkan order by each
+vertex's finite nonzero clip W, then normalize by their sum. The table supplies
+per-vertex attributes directly. Exclude `PerVertex` inputs and the optional
+`PreparedShader::barycentric_location()` from ordinary varying matching.
+Those inputs exist only in the IR. The second location carries the affine
+builtin when both weight forms are present. This path avoids relying on
+`vertex_value` outside its [Apple GPU family support](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
+On Apple9 the direct perspective input also failed an unequal-W readback.
 
 ### Cache and coverage boundaries
 
 `request_key()` includes the original source, resolved entry, frontend version,
-options, specialization and reflected ABI. The artifact key additionally
-includes the actual emitted MSL and Apple producer. Old ambiguous keys are
+options, specialization and reflected ABI. SPIR-V requests also hash the
+final MSL. The artifact key includes the emitted source and Apple producer.
+The requirements and original specialization evidence survive disk replay. Old ambiguous keys are
 deliberately invalidated. Keep the artifact key and cache namespace in the
 build inventory. `load_cached(cache, key)` works without discovery, source
 translation or host tools and returns an error on a miss. This API does not
@@ -178,20 +266,33 @@ test starts a new process with an empty tool search path, reads back identical
 bytes and checks that a missing key never compiles. It also checks reflection
 with an independent JSON parser.
 
-The [SPIR-V specification](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html)
-defines more inputs than Naga represents. Import checks framing and rejects
-known unsupported semantics such as non-Logical/GLSL450 memory models, stronger
-atomic ordering, strong compare/exchange, unsupported barriers and unhandled
-decorations. It rejects image operands the reader would discard, such as a
-constant offset on `OpImageFetch`. Other diagnosed gaps include explicit 1D
-mip selection and depth comparison levels that would be lost in translation.
-`LocalSizeId` and three-component `WorkgroupSize` can use ordinary
-integer constants or scalar specialization. The latter builtin takes priority
-over execution modes under the [Vulkan interface rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-workgroupsize).
-General SPIR-V specialization expressions, descriptor arrays, external
-multi-plane textures and stages beyond vertex, fragment and compute are outside
-this path. Inventory via `summarize_spirv` remains more permissive.
-Naga validates IR. Use `spirv-val` separately for Vulkan environment rules.
+Validate input separately against the intended
+[Vulkan environment](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
+Naga validates its IR. Inventory via `summarize_spirv` is more permissive.
+After any registered extension lowering, ordinary import requires Logical
+GLSL450 memory, supported scopes, ordering, barriers and decorations.
+Strong compare/exchange and image operands the reader would lose decline.
+Explicit depth comparison mip zero stays explicit after projection. Unsupported
+levels and gradients decline. The `WorkgroupSize` builtin takes priority over
+`LocalSize` and `LocalSizeId` under the
+[Vulkan interface rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-builtin-variables-workgroupsize).
+General specialization expressions, external multi-plane textures and other
+execution models need separate support. Check the emitted contract for any
+descriptor tables and other extensions.
+
+`import_notes` records omitted
+[non-semantic instruction sets](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_non_semantic_info.html),
+including debug printing. No message is printed for a removed DebugPrintf.
+The full-helper-quad mode is accepted by the ordinary importer only when the
+checked fragment operations cannot observe helper activity. Logical aggregate
+copies reconstruct corresponding members across different type IDs.
+Signed modulus uses integer remainder and a sign correction. Vulkan's rules
+for negative operands depend on `maintenance8`. The
+[GLSL.std.450](https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html)
+inverse for square f32 matrices of orders two through four scales by the largest
+magnitude before evaluating cofactors. Singular and poorly conditioned inputs
+have no promised inverse. Floating-point rounding and denormal behavior still
+depend on the target.
 
 The existing Naga dependency enables `glsl-in` with pp-rs 0.2.1 (BSD-3-Clause)
 and unicode-xid 0.2.6 (MIT or Apache-2.0). The SPIR-V writer is test-only.
@@ -200,32 +301,46 @@ and unicode-xid 0.2.6 (MIT or Apache-2.0). The SPIR-V writer is test-only.
 
 `optimize_spirv(&[u8]) -> Result<SpirvOptimization, Error>` returns `bytes`,
 `removed_nops`, `removed_dead_instructions` and a `changed()` predicate. It
-requires a valid input in the checked importer subset. It validates imported
-IR on both sides of a change and copies the surviving original instructions,
-including all entries, IDs, layout decorations and specialization operations,
-in their original byte order. It removes `OpNop` and unused integer add,
-subtract, multiply, negate and bitwise results. A possible reference anywhere
-in the module, even a literal matching an ID, conservatively keeps the result.
-No memory or control flow operation is eligible.
+requires valid input in the checked importer subset and validates imported
+IR before and after a change. It preserves the original entry points, header,
+specialization, layout, byte order and retained IDs. It removes `OpNop` and
+unused integer, aggregate and address operations. It also redirects known
+pointer uses of identical same-block
+[access chains](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpAccessChain)
+to the first address. Opcode, result type, base and index IDs must agree.
+Names, decorations, escapes, unknown operands and even ambiguous literal
+references prevent sharing. The resulting redundant calculations count as
+removed dead instructions. The pass retains the memory instructions and
+their order.
 
-The standalone function has no live Vulkan hook. Validate against the intended
-Vulkan environment separately. The independent test uses
-`spirv-val --target-env vulkan1.3` before and after cleanup of the fixtures.
-The compute readback also dispatches the cleaned input after translation.
+This explicit byte-to-byte cleanup is separate from the Vulkan runtime
+optimizer and from `ShaderOptions.optimize` on the selected Metal stage.
+Always check `changed()` before counting a rewrite. Validate returned bytes
+for the target Vulkan environment. The tests check both byte orders, stronger
+in-bounds promises, separate blocks, named pointers and a load after a store.
 
 ## Verification scope
 
-On 4 December 2026 the opt-in suite ran on an Apple M3 Ultra with macOS 27.3,
-Xcode 27.3, Metal 32023.925, SPIRV-Tools v2025.5 and DXC 1.11. Metal API
-validation was enabled. The readback tests checked 17 dispatches and eight
-draws. The iOS 26 device and Simulator checks each linked compute, vertex and
-fragment libraries from all three frontends. These checks cover authored
-fixtures. Game coverage, iOS execution and performance remain unmeasured.
+The common tests include offline libraries and Metal 4 readbacks on an
+Apple M3 Ultra under API and GPU validation. Authored cases cover negative
+indexed base vertex, nonzero first instance, failed early versus late depth,
+nonsymmetric matrices, dynamic row/column transfers, stride gaps, explicit
+comparison mip zero and signed texture exchange. Pinned inputs exercise
+combined sampling, particle specialization before and after binary cleanup,
+narrow push fields, a row-major grid, both compute derivative modes and
+triangle tables with nonuniform clip W. The fragment exchange test checks all
+reachable nodes, unique ownership and capacity guards. The order of competing
+fragments, winning subset under saturation and native vector padding may vary.
+
+The iOS 26 device and Simulator checks build libraries offline. Source
+translation, library production, Metal pipeline creation, GPU readback,
+live Vulkan admission and signed application replay each require their own
+evidence. These tests do not certify arbitrary applications or speedups.
 
 For the cache-only and platform checks, run these from the repository root.
 
 ```sh
-export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target"
+export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
 PORT_SHADER_BACKEND=cache-only cargo test --locked -p dxil-metal --lib \
   --no-default-features --target aarch64-apple-darwin -- spirv_metal --test-threads=1
 for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-darwin; do
