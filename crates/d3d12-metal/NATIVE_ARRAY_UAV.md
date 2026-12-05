@@ -1,4 +1,4 @@
-# One-layer array UAVs in native compute
+# Array UAVs in native compute
 
 Direct3D distinguishes a [2D UAV](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_uav)
 from a [2D array UAV](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_array_uav).
@@ -37,41 +37,57 @@ access must be an ordinary store with a compatible numeric type. The
 existing null check discards it. No dimensions or dispatch counts are
 used to predict which branches execute.
 
-## RG8 read/write arrays
+## Additional read/write array formats
 
 [Metal Tier 2](https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier2)
-does not guarantee `RG8Unorm` for `access::read_write`.
+does not guarantee `RG8Unorm` or `RG11B10Float` for `access::read_write`.
 The [additional format check](src/metal/native/read_write.rs) admits
-this combination on arm64 macOS with Tier 2 and the exact execution
+these combinations on arm64 macOS with Tier 2 and the exact execution
 device identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)`.
 It applies to fixed native DXIL selections in direct compute, including
 matching arrays and the one-layer interpretation above. The queue checks
 the device again on a cache hit. Format feature bits stay unchanged.
 
-[Direct3D treats RG8 typed loads as an optional per-format capability](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
+| Typed storage and view | DXGI | DXIL component |
+| --- | ---: | --- |
+| `R8G8_UNORM` | 49 | float (9) or unsigned normalized float (14) |
+| `R11G11B10_FLOAT` | 26 | float (9) |
+
+[Direct3D checks these typed loads per format](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
 DXC preserves both float (component 9) and unsigned normalized float
-(14). Current Direct3D guidance allows float loads from a supported
-UNORM view. The older [functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+(14). Microsoft's September 2026 guidance describes float loads from a
+supported UNORM view on current hardware. The older
+[functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
 requires matching declaration types in §22.3.42 and assigns conversion
 to the bound view in §§22.4.8–9. Here both declarations use the actual
 normalized Metal view. This choice gives no general permission to
 reinterpret integer formats or to change the shader's dimensionality.
 
-* Require typed `R8G8_UNORM` storage (DXGI 49) with UAV usage and an
+For packed RGB, the view supplies three unsigned floating-point channels.
+The [conversion rules](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+in §§3.1.6 and 3.2.2 distinguish arithmetic from narrowing a store.
+Negative values clamp to zero. Narrowing discards low fraction bits
+toward zero, saturates finite overflow and preserves representable
+subnormals, positive infinity and the NaN class. A reference calculation
+must account separately for any permitted intermediate shader precision.
+The native path uses the original Metal view for these conversions.
+
+* Require the matching typed storage above with UAV usage and an
   exact view of plane zero, one mip and a nonempty in-bounds slice range.
   A default view covers mip zero and all slices. An explicit view must
-  specify 49. Typeless storage and an explicit unknown format stay outside
-  this qualification.
+  specify the storage format. Typeless storage and an explicit unknown
+  format stay outside this qualification.
 * Check the final managed write, generation, original Metal ID, parent,
   dimensions, mip and slice offsets, lengths, identity swizzle and shader
   read/write usage. This includes a view that is the whole parent. A
   projection must also pass the sibling checks. Reject failed creations,
   stale copies and overlapping placements before dispatch.
-* Keep the original layer coordinates. For the tested RG8 view a load
+* Keep the original layer coordinates. For both tested views a load
   outside the selected interval reads `(0,0,0,1)`, including the absent
   alpha channel's default. A compatible explicit array null reads four
   zeros. Both discard stores. A managed slot with no successful write
-  cannot supply this null. An RG8 null load has the same device restriction.
+  cannot supply this null. The additional null loads have the same
+  device restriction.
 
 ## Shared writable views
 
@@ -93,7 +109,7 @@ For source controls, compile with `-res-may-alias` and check the
 Sharing storage cannot restore a dependency lost to a source no-alias
 promise.
 
-For the additional RG8 format, overlapping accesses must either use one
+For either additional format, overlapping accesses must either use one
 argument with consistent type and coherence, or satisfy the shared table
 rule above. The [live check](src/metal/native/array_uav.rs) intersects
 these choices over all uses of the final ID. The
@@ -131,11 +147,16 @@ The additive wire tag **11** carries `NullTextureUav` and the ten
 canonical little-endian D3D words. It has no resource image. Older
 readers reject the unknown tag. No shader key, descriptor ABI or
 compiler setting changes. For these files the loader reconstructs the
-original fixed selections, checks view origins, bounds and aliases, and
-requires a compatible use for each explicit null. Indexed omissions
-cannot be combined with this proof. A gap in native coverage of a full
-UAV array needs matching original and compiled selections. Every
-retained image still participates in the comparison.
+original fixed selections and checks view origins, bounds and aliases.
+Every selected use must accept its null. An unselected register can
+also contain an explicit null if a fixed use in that declaration proves
+the numeric type. The null must still have a valid 2D or array description
+and a compatible typed store format. Preserve the original description,
+including a mismatched dimension. No access is inferred from group
+counts, input data or branch outcomes. A gap requires identical original
+and compiled selections. An added, removed or dynamic selector fails.
+Indexed omissions cannot be combined with this proof. Every retained
+image still participates in the comparison.
 
 ```sh
 cargo run --locked -p d3d12-replay --target aarch64-apple-darwin -- --dispatch "$file" --inspect
@@ -167,6 +188,14 @@ when rounding differs. A control with exact endpoint values can test the
 entire binding and write path without this ambiguity. None of these
 controls relaxes the byte comparison on the original.
 
+To locate variation, compare independent runs of the unchanged input by
+resource, slice, mip and texel. Within a shared mip, compute both writers'
+coordinate sets and compare their intersection separately. Keep fixed
+differences outside that intersection in the report. Seeing both writers
+win on different runs is evidence of contention. Even if every observed
+value equals one writer's result, that observation supplies no ordering
+guarantee.
+
 ## Physical checks
 
 The [authored shader](tests/fixtures/array_uav.hlsl) includes a rebuild
@@ -190,6 +219,19 @@ compares complete MSC postimages for four matching configurations,
 projects the single-layer case with those same expected bytes, rejects
 invalid descriptions and checks an empty cache miss.
 
+The [packed RGB fixture](tests/fixtures/packed_array.hlsl) uses the same
+ordered handoff with four lanes. Its [test](tests/gpu_native_bindings/array_uav/r11.rs)
+checks a placed 256 × 256 texture with six layers and six mips, whole
+single-mip parents, a four-slice subrange starting at slice one, an
+explicit null exchange and both one-layer shapes. It compares every
+texel and report word, including guard values. Special vectors check
+narrowing, overflow and subnormals. Only converted NaN payloads may vary
+in that test. It still checks the NaN class and the other packed bits.
+The capture test compares five finite packed configurations byte for
+byte and repeats the single-layer case with projected descriptors.
+Capture also checks a null in a proved gap, including replacement with
+another null after recording, failed creation and missing provenance.
+
 Run from the repository root on a physical Metal 4 Mac with the offline
 Metal tools and reference converter available.
 
@@ -200,8 +242,10 @@ export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 cache=$(mktemp -d)
 export PORT_SHADER_CACHE="$cache/shaders" PORT_PSO_CACHE="$cache/psos"
-export PORT_SHADER_CACHE_FALLBACK=0 PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
+export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
+export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
 export PORT_SHADER_BACKEND=inprocess
+unset PORT_SHADER_FINGERPRINT PORT_SHADER_COMPILER
 for compiler in native msc; do
   PORT_SHADER_COMPILER="$compiler" cargo test --locked -p d3d12-metal --test gpu_native_bindings \
     --target aarch64-apple-darwin -- --ignored --exact array_uav::physical --test-threads=1 --nocapture
@@ -212,9 +256,10 @@ cargo test --locked -p d3d12-metal --lib --target aarch64-apple-darwin -- \
   metal::native::array_uav metal::native::read_write metal::dispatch_snapshot:: --test-threads=1
 ```
 
-Use `array_uav::rg8::physical` for the RG8 cases alone. On the measured
-device the native run checked 26 dispatches and the matching MSC run
-checked 20. The converter warned about possible reliance on forward
+Use `array_uav::rg8::physical` or `array_uav::r11::physical` for one
+format. On the measured device the native checks covered 26 RG8 and
+seven packed cases. Matching MSC checks covered 20 and six respectively.
+The converter warned about possible reliance on forward
 progress. Neither Metal validator reported a fault. To check reusable
 pipeline archives separately, leave API validation on and disable GPU
 instrumentation for both the archive build and consumption. With the
@@ -225,16 +270,18 @@ environment above, run the following in a subshell.
   set -e
   unset MTL_SHADER_VALIDATION MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING
   unset MTL_SHADER_VALIDATION_REPORT_TO_STDERR MTL_SHADER_VALIDATION_ABORT_ON_FAULT
-  export PORT_SHADER_CACHE="$cache/rg8" PORT_PSO_CACHE="$cache/rg8-archive"
-  export PORT_PSO_CACHE_FALLBACK=0 METAL_IRCONVERTER_DYLIB="$cache/absent.dylib"
-  PORT_SHADER_COMPILER=native cargo test --locked -p d3d12-metal --test gpu_native_bindings \
-    --target aarch64-apple-darwin -- --ignored --exact array_uav::rg8::physical --test-threads=1 --nocapture
-  unset PORT_SHADER_COMPILER
-  export PORT_SHADER_BACKEND=cache-only
-  export PORT_SHADER_FINGERPRINT="$(basename "$PORT_SHADER_CACHE"/pf2-native-*)"
+  export METAL_IRCONVERTER_DYLIB="$cache/absent.dylib"
   mkdir -p "$cache/home" "$cache/empty"
-  bin=$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/deps" -type f -name 'gpu_native_bindings-*' -perm -111)
-  HOME="$cache/home" PATH="$cache/empty" "$bin" --ignored --exact array_uav::rg8::physical --test-threads=1 --nocapture
+  for fmt in rg8 r11; do
+    export PORT_SHADER_CACHE="$cache/$fmt" PORT_PSO_CACHE="$cache/$fmt-archive"
+    test="array_uav::${fmt}::physical"
+    PORT_SHADER_COMPILER=native cargo test --locked -p d3d12-metal --test gpu_native_bindings \
+      --target aarch64-apple-darwin -- --ignored --exact "$test" --test-threads=1 --nocapture
+    bin=$(find "$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/deps" -type f -name 'gpu_native_bindings-*' -perm -111)
+    fingerprint=$(basename "$PORT_SHADER_CACHE"/pf2-native-*)
+    PORT_SHADER_BACKEND=cache-only PORT_SHADER_FINGERPRINT="$fingerprint" \
+      HOME="$cache/home" PATH="$cache/empty" "$bin" --ignored --exact "$test" --test-threads=1 --nocapture
+  done
 )
 ```
 
