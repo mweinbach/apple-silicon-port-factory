@@ -74,60 +74,6 @@ fn matches_row(slot: Slot, rs: &RootSignature, a: &ResourceAccess) -> bool {
         && table(slot, rs) == Some(a.binding)
 }
 
-// Check both representations so changing just the recorded Metal type
-// to Cube cannot hide an original array SRV. Admission requires agreement.
-fn cube_array(b: &Binding) -> bool {
-    let Binding::Table {
-        descriptor: Descriptor::Texture { view, origin, .. },
-        ..
-    } = b
-    else {
-        return false;
-    };
-    Ty(view.ty) == Ty::TypeCubeArray || matches!(origin, Some(ViewDesc::Explicit([_, 10, ..])))
-}
-
-impl Snapshot {
-    /// A captured array at a cube binding must never be sent directly to
-    /// the recorded library. This shape test only restricts replay. The
-    /// full source and descriptor proof below decides admission.
-    pub fn requires_cube_projection(&self) -> Result<bool, String> {
-        if !self.bindings.iter().any(cube_array) {
-            return Ok(false);
-        }
-        Ok(self
-            .slots()?
-            .into_iter()
-            .zip(&self.bindings)
-            .any(|(slot, b)| slot.psv_kind == 5 && cube_array(b)))
-    }
-}
-
-fn cube(s: &Snapshot, descriptor: &Descriptor) -> Result<u32, String> {
-    let Descriptor::Texture {
-        resource,
-        view,
-        metadata: 0,
-        origin: Some(ViewDesc::Explicit(w)),
-    } = *descriptor
-    else {
-        return Err("projected cube requires its exact original array SRV".into());
-    };
-    let d = s
-        .resources
-        .get(resource as usize)
-        .ok_or("missing cube image")?
-        .desc;
-    let raw = std::array::from_fn(|i| w[i / 4].to_le_bytes()[i % 4]);
-    if ViewDesc::from_d3d(false, Some(&raw)) != Some(ViewDesc::Explicit(w))
-        || native::cube::single_view(d, w) != Some(view)
-    {
-        return Err("projected cube differs from its one-cube array SRV".into());
-    }
-    native::check_component(9, w[0])?;
-    Ok(resource)
-}
-
 // These entries need the exact source access. A fixed null must agree
 // with the declared numeric type, which PSV alone does not describe.
 // Structured descriptors carry their D3D stride in the original write,
@@ -142,7 +88,7 @@ fn candidate<'a>(s: &Snapshot, slot: Slot, b: &'a Binding) -> Option<&'a Descrip
     };
     match descriptor {
         Descriptor::NullFixedTextureSrv(_) => Some(descriptor),
-        Descriptor::Texture { .. } if slot.psv_kind == 5 && cube_array(b) => Some(descriptor),
+        Descriptor::Texture { .. } if cube::mismatch(slot.psv_kind, descriptor) => Some(descriptor),
         Descriptor::Texture { .. } if slice::mismatch(s, slot.psv_kind, descriptor) => Some(descriptor),
         Descriptor::Buffer { .. } if slot.psv_kind == 12 => Some(descriptor),
         _ => None,
@@ -321,25 +267,19 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
             continue;
         }
         let row = matched.next();
-        if slot.psv_kind == 5 {
-            if slot.count != 1
-                || !row.is_some_and(native::cube::sampled)
-                || matched.next().is_some()
-            {
-                return Err(format!(
-                    "expected a single sampled cube binding for {slot:?}"
-                ));
+        if matches!(slot.psv_kind, 5 | 9) {
+            let Some(row) = row.filter(|_| matched.next().is_none()) else {
+                return Err(format!("expected a single sampled cube binding for {slot:?}"));
+            };
+            // Separate parameters can read the same heap entry in different
+            // ways. Within one parameter all readers must agree on the type.
+            if slots.iter().any(|other| {
+                other.source == slot.source && other.psv_kind != slot.psv_kind
+            }) {
+                let original = if slot.psv_kind == 5 { "cube-array" } else { "cube" };
+                return Err(format!("another captured binding needs the original {original} slot"));
             }
-            // The private copy is per root parameter. A second parameter
-            // can retain the original array at the same heap index, but
-            // the same slot within one table cannot have both shapes.
-            if slots
-                .iter()
-                .any(|other| other.source == slot.source && other.psv_kind != 5)
-            {
-                return Err("another captured binding needs the original cube-array slot".into());
-            }
-            protected.insert(cube(s, descriptor)?);
+            protected.insert(cube::check(s, slot, descriptor, row)?);
             textures.insert(i);
             projects_cube = true;
             continue;

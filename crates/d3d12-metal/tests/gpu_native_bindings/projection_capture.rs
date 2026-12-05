@@ -12,6 +12,22 @@ pub fn run(
     reference: impl Fn(&Queue),
     replay: impl Fn(Snapshot),
 ) {
+    run_with_error(
+        name,
+        check_untracked.then_some("requires the original tracked 2D or array SRV write"),
+        observe,
+        reference,
+        replay,
+    );
+}
+
+pub fn run_with_error(
+    name: &str,
+    untracked_error: Option<&str>,
+    observe: impl Fn(&Queue, bool),
+    reference: impl Fn(&Queue),
+    replay: impl Fn(Snapshot),
+) {
     if let Ok(phase) = env::var("PORT_TEST_NATIVE_CHILD") {
         let file = env::current_dir().unwrap().join("matching.pfd");
         let wait = || wait_for_capture(Duration::from_secs(30));
@@ -24,7 +40,7 @@ pub fn run(
                 let reason = if tracked {
                     "recording discarded without successful submission"
                 } else {
-                    "requires the original tracked 2D or array SRV write"
+                    untracked_error.unwrap()
                 };
                 let err = wait().unwrap_err();
                 assert!(err.contains(reason), "{err}");
@@ -55,7 +71,7 @@ pub fn run(
     let dir = dir.canonicalize().unwrap();
     let file = dir.join("matching.pfd");
     for phase in ["untracked", "discard", "record", "replay"] {
-        if phase == "untracked" && !check_untracked {
+        if phase == "untracked" && untracked_error.is_none() {
             continue;
         }
         let compiler = if phase == "replay" { "native" } else { "msc" };

@@ -109,6 +109,7 @@ enum Case {
     Native,
     Reference,
     RecordOnly,
+    RecordArrayOnly { tracked: bool },
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
@@ -196,10 +197,16 @@ fn exercise(q: &Queue, case: Case) {
         l
     };
     let record = |same: bool| make(&pso, Some(if same { 24 } else { 0 }), None);
-    if matches!(case, Case::RecordOnly) {
+    if let Case::RecordOnly | Case::RecordArrayOnly { .. } = case {
         // Let the stock observer see the mismatch. Reset the recording
         // before submission so the reference kernel never executes it.
-        srv(1, ARRAY);
+        match case {
+            Case::RecordOnly => srv(1, ARRAY),
+            Case::RecordArrayOnly { tracked: false } => {
+                descriptor::bump_desc_heap_range(heap.cpu_base + 24, 24);
+            }
+            _ => {}
+        }
         let mut l = record(true);
         l.begin(&alloc).unwrap();
         l.close().unwrap();
