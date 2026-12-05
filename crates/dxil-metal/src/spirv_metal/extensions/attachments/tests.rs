@@ -140,7 +140,7 @@ pub(in crate::spirv_metal) fn requirements(t: &ShaderTranslation) -> Requirement
         json["requirements"][REQUIREMENT],
         t.requirements()[REQUIREMENT]
     );
-    serde_json::from_str(&t.requirements()[REQUIREMENT]).unwrap()
+    Requirements::from_reflection(&t.translation().reflection).unwrap()
 }
 
 #[test]
@@ -202,11 +202,14 @@ fn unnumbered_depth_and_pass_rejection() {
         source: Source::StoredDepth,
         numeric: Numeric::Float,
         samples: 1,
+        arrayed: false,
         layers: 1,
         overlaps_writes: false,
     };
     let mut pass = Pass {
         layers: 1,
+        raster_samples: 1,
+        ordered_color_access: false,
         ordinary_pixel_coordinates: true,
         views: BTreeMap::new(),
     };
@@ -224,6 +227,10 @@ fn unnumbered_depth_and_pass_rejection() {
         },
         PassView {
             overlaps_writes: true,
+            ..view
+        },
+        PassView {
+            arrayed: true,
             ..view
         },
         PassView { samples: 4, ..view },
@@ -356,4 +363,57 @@ fn constant_coordinates_and_layout_reemission() {
     assert_eq!(requirements(&a).inputs[0].texture_slot, Some(6));
     assert_eq!(requirements(&b).inputs[0].texture_slot, Some(2));
     assert_ne!(a.request_key(), b.request_key());
+}
+
+#[test]
+fn reject_inconsistent_cached_bindings_and_feedback_state() {
+    let w = fixture(Numeric::Float, false, true);
+    let t = translate_words(&w, &options(Source::StoredColor, false)).unwrap();
+    let mut r = t.translation().reflection.clone();
+    let original: serde_json::Value = serde_json::from_str(&r.json).unwrap();
+    for (field, wrong) in [
+        ("index", serde_json::json!(7)),
+        ("set", serde_json::json!(0)),
+        ("arrayed", serde_json::json!(true)),
+        ("multisampled", serde_json::json!(true)),
+        ("image", serde_json::json!("depth")),
+        ("sample_type", serde_json::json!("Sint")),
+        ("combined", serde_json::json!(true)),
+        ("write", serde_json::json!(true)),
+    ] {
+        let mut changed = original.clone();
+        changed["bindings"][0][field] = wrong;
+        r.json = changed.to_string();
+        assert!(Requirements::from_reflection(&r).is_err(), "{field}");
+    }
+    let mut changed = original.clone();
+    changed["requirements"][REQUIREMENT] = serde_json::Value::Null;
+    r.json = changed.to_string();
+    assert!(Requirements::from_reflection(&r).is_err());
+
+    let t = translate_words(&w, &options(Source::FramebufferColor(0), false)).unwrap();
+    let req = requirements(&t);
+    let mut pass = Pass {
+        layers: 1,
+        raster_samples: 1,
+        ordinary_pixel_coordinates: true,
+        ordered_color_access: false,
+        views: BTreeMap::from([(
+            KEY,
+            PassView {
+                input_attachment_index: Some(5),
+                source: Source::FramebufferColor(0),
+                numeric: Numeric::Float,
+                samples: 1,
+                arrayed: false,
+                layers: 1,
+                overlaps_writes: true,
+            },
+        )]),
+    };
+    assert!(req.check_pass(&pass).is_err());
+    pass.ordered_color_access = true;
+    req.check_pass(&pass).unwrap();
+    pass.raster_samples = 4;
+    assert!(req.check_pass(&pass).is_err());
 }

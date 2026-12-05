@@ -2,14 +2,13 @@
 //! reflection and Apple producer as ordinary modules. An extension must
 //! describe every extra host contract in its emitted requirements.
 
-pub mod attachments;
-
 use std::collections::BTreeMap;
 
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
 use crate::{Error, StageInfo};
 
 pub mod arrays;
+pub mod attachments;
 pub mod query;
 
 pub struct ExtensionOutput<'a> {
