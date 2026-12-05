@@ -675,6 +675,32 @@ and reported device removal. All three physical parts of the submission
 completed successfully. The ordered check still failed. Neither the
 actual tile list nor the following grid is known for this instance.
 
+The renderer now checks returns to a smaller destination as well.
+It checks the entire larger allocation, including padding and the part
+beyond the smaller image. Any retired placement on that heap prevents
+this optimization because the renderer cannot reconstruct its history.
+The renderer considers at most one pair per submission, giving growth
+priority. If the placement history is insufficient, both commands
+still have to prove zero work. A nonempty grid with no in-bounds
+writer tile remains an error.
+
+We ran the three original programs with constructed grids of 2, 405
+and 6 groups. The writer found an in-bounds tile at list index 64.
+Across 24 trials in each of three processes, all 279 image readbacks
+matched the independent calculation or the corresponding explicit
+control. Both fresh cache-only players loaded three libraries and
+compiled none. Changing only the explicit fill from zero to 0.75 changed
+440,064 bytes in the incoming image, 1,024 downstream color bytes and
+128 single-channel bytes.
+
+In a separate instrumented city run, 14 shrinking pairs and three
+growing pairs completed. Every command in those pairs read (0, 1, 1)
+from its own argument address. No pair ran a shader or changed image
+ownership. A later, unrelated submission failed the ordered completion
+check after 4,570 frames. Metal reported success for its command buffer,
+but the renderer withheld all five write confirmations. The trace lacks
+the callback timestamps needed to explain the failure.
+
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
 image. A later compute shader needs stencil from the smaller image.
