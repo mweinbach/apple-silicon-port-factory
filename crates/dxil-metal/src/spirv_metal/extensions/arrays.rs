@@ -339,4 +339,4 @@ pub(in crate::spirv_metal) fn writer_module(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::spirv_metal) mod tests;

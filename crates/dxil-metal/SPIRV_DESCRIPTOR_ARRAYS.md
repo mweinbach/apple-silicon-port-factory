@@ -90,6 +90,11 @@ The lowering checks the generated size layout, selected entry's actual
 buffer slot, pointee, guard and access chain before using the descriptor's
 own byte length for this check. Ordinary buffer bounds policy is unchanged.
 
+If an access chain selects a whole sized block, an offset-zero member
+contains its original type. This preserves the block layout while making
+the Metal writer dereference the table pointer for whole-value loads and
+stores. Unsized blocks keep the runtime tail directly visible to arrayLength.
+
 For indexed fetches, reads and stores the SPIR-V reader needs the selected
 image type. The lowering passes operands through typed helpers, including
 the original image operand mask. After import it checks the caller's
@@ -121,7 +126,8 @@ run the authored cases from the repository root.
 CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
   extensions::arrays::tests independent_indices_and_cached_tables \
-  scalar_records_and_per_descriptor_lengths indexed_fetch_storage_read_and_write \
+  scalar_records_and_per_descriptor_lengths copy_selected_block_values \
+  indexed_fetch_storage_read_and_write \
   --include-ignored --nocapture --test-threads=1
 ```
 
@@ -140,6 +146,10 @@ Additional out-of-range **data** probes check the explicit Metal policies
 ReadZeroSkipWrite and Restrict. They establish no Vulkan result for an
 undefined source access. The tests never dispatch an invalid descriptor
 index.
+
+The whole-block test copies two complete records from a fixed table into
+a runtime table in reverse order. It checks the source and destination
+allocations, including guard words around each visible descriptor range.
 
 The image test selects a constant and a lane-dependent sampled image,
 reads a different storage image, queries dimensions and writes a result
@@ -197,7 +207,17 @@ to under-decorated divergence or unspecified implicit derivatives. See the
 [Vulkan SPIR-V environment](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
 
 The two remaining default-valid array fragments need the input-attachment
-contract as well. Test them with the attachment encoder. Test the two
-scalar-layout exceptions with the inline-query encoder. These are stage
-proofs for specific pass state and draw inputs. They do not demonstrate
-execution of a complete sample, signed delivery or direct MoltenVK binding.
+contract as well. The two scalar-layout exceptions need the inline-query
+encoder. With both extensions registered, run the following checks using
+the same pinned directory.
+
+```sh
+CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  mobile_network_with_descriptor_array original_scalar_layout_pairs \
+  --ignored --nocapture --test-threads=1
+```
+
+These are stage proofs for specific pass state and draw inputs. They do
+not demonstrate execution of a complete sample, signed delivery or direct
+MoltenVK binding.

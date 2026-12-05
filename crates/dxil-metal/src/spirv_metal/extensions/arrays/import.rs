@@ -15,6 +15,7 @@ use crate::spirv_metal::spv::{
 
 pub(super) mod images;
 mod packed;
+mod values;
 
 const HANDLE: u32 = S::UniformConstant as u32;
 
@@ -435,6 +436,7 @@ pub(super) fn lower(words: &mut Vec<u32>) -> Result<Option<Arrays>, Error> {
         }
     }
     *words = out.finish();
+    values::lower(words, &d, &block_ptrs)?;
     packed::lower(words, &d, &block_ptrs)?;
     let image_helpers = images::lower(words, &image_roots, &d)?;
     Ok(Some(Arrays {
