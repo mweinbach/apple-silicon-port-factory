@@ -297,6 +297,22 @@ impl Case {
 fn core_operations() {
     round_trip(
         |b| {
+            // Finish constructing this authored SPIR-V fixture. DXC cannot
+            // infer SkipTriangles/SkipAABBs from a run-time uniform. Declare
+            // their capability explicitly before spirv-val and import. Keep
+            // every instruction from DXC, and leave external modules alone.
+            let path = b.compile_hlsl("cs_6_5", "main");
+            let mut words = crate::spirv_metal::spv::words(&fs::read(path).unwrap()).unwrap();
+            let cap = spirv::Capability::RayTraversalPrimitiveCullingKHR as u32;
+            if !instructions(&words).any(|(_, op, w)| op == Some(Op::Capability) && w[1..] == [cap])
+            {
+                let mut declaration = vec![];
+                import::put(&mut declaration, Op::Capability, &[cap]);
+                words.splice(5..5, declaration);
+                eprintln!("declared RayTraversalPrimitiveCullingKHR for authored dynamic flags");
+            }
+            let file = b.dir.join("dynamic-culling.spv");
+            fs::write(&file, super::super::fixture::bytes(&words)).unwrap();
             for (label, optimize) in [("optimized", true), ("unoptimized", false)] {
                 let mut opts = ShaderOptions {
                     optimize,
@@ -304,7 +320,7 @@ fn core_operations() {
                 };
                 opts.bindings.slots.insert((2, 3), MetalSlot::Buffer(12));
                 opts.bindings.slots.insert((2, 4), MetalSlot::Buffer(3));
-                b.dxc(label, "cs_6_5", "main", opts);
+                b.spv(label, &file, false, opts);
             }
         },
         |gpu, stages| {
@@ -392,6 +408,14 @@ fn address_and_helper_calls() {
     use super::super::fixture::{bytes, module, Input};
     round_trip(
         |b| {
+            let file = b.dir.join("selector.spv");
+            fs::write(&file, super::super::specialized_selector()).unwrap();
+            b.spv(
+                "specialized-selector",
+                &file,
+                false,
+                ShaderOptions::default(),
+            );
             for input in [Input::Descriptor, Input::Pair, Input::Long] {
                 for private in [false, true] {
                     let label = format!("{input:?}-private-{private}");
@@ -497,6 +521,58 @@ fn dynamic_query_index() {
                     assert_eq!(got, [i, 0, 1, CANARY]);
                 }
             }
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires DXC, spirv-val, Apple tools and a ray-tracing GPU"]
+fn reject_then_continue_and_nearest() {
+    round_trip(
+        |b| {
+            b.dxc(
+                "triangles",
+                "cs_6_5",
+                "continuedTriangles",
+                ShaderOptions::default(),
+            )
+        },
+        |gpu, stages| {
+            let stage = &stages["triangles"];
+            let pipeline = gpu.compute(stage);
+            let table = gpu.table();
+            let blas = gpu.triangles(&[&[[-1., -1., 0.], [2., -1., 0.], [-1., 2., 0.]]], false);
+            bind(
+                &table,
+                stage.slot(2, 3),
+                &gpu.scene(&[instance(blas, 2.), instance(blas, 4.)]),
+            );
+            let dst = gpu.buffer(&[CANARY; 8]);
+            bind(&table, stage.slot(1, 2), &dst);
+            bind(
+                &table,
+                stage.reflection["sizes_buffer"].as_u64().unwrap() as usize,
+                &gpu.buffer(&[32]),
+            );
+            gpu.dispatch(stage, &pipeline, &table, 2);
+            let [skip, nearest] = unsafe {
+                dst.contents()
+                    .as_ptr()
+                    .cast::<[Record; 2]>()
+                    .read_unaligned()
+            };
+            eprintln!(
+                "triangle first/visits/ordinal/t bits: reject first={skip:?}, closest={nearest:?}"
+            );
+            assert!(skip[0] < 2);
+            let other = 1 - skip[0];
+            assert_eq!(
+                skip,
+                [skip[0], 2, other, (2f32 + 2. * other as f32).to_bits()]
+            );
+            // A nearer confirmed triangle can prune the farther candidate.
+            assert!(nearest[0] < 2 && (1..=2).contains(&nearest[1]));
+            assert_eq!(nearest[2..], [0, 2f32.to_bits()]);
         },
     );
 }

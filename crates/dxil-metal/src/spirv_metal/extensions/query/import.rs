@@ -421,8 +421,15 @@ pub(in crate::spirv_metal::extensions) fn lower(
     extensions: &mut Vec<Box<dyn super::Extension>>,
 ) -> Result<(), Error> {
     use Op::*;
-    let query_cap = spirv::Capability::RayQueryKHR as u32;
-    if !instructions(words).any(|(_, op, w)| op == Some(Capability) && w[1..] == [query_cap]) {
+    // In SPV_KHR_ray_query the primitive-culling capability implicitly
+    // declares RayQueryKHR, which in turn implicitly declares Shader.
+    let query_caps = [
+        spirv::Capability::RayQueryKHR as u32,
+        spirv::Capability::RayTraversalPrimitiveCullingKHR as u32,
+    ];
+    if !instructions(words)
+        .any(|(_, op, w)| op == Some(Capability) && w.len() == 2 && query_caps.contains(&w[1]))
+    {
         return Ok(());
     }
     // Standalone ray pipeline stages have their own linker and ABI.
@@ -459,9 +466,7 @@ pub(in crate::spirv_metal::extensions) fn lower(
             funcs_start.get_or_insert(body.len());
         }
         match (op, a) {
-            (Capability, [c])
-                if *c == query_cap
-                    || *c == spirv::Capability::RayTraversalPrimitiveCullingKHR as u32 => {}
+            (Capability, [c]) if query_caps.contains(c) => {}
             (Capability, [c]) if *c == spirv::Capability::Shader as u32 => {
                 shader = true;
                 body.extend_from_slice(w);
@@ -490,6 +495,9 @@ pub(in crate::spirv_metal::extensions) fn lower(
                 b.call(&mut body, &s, Intrinsic::Load(*ptr), *ty, *id, &[])?;
             }
             (ConvertUToAccelerationStructureKHR, [ty, id, addr]) => {
+                if *ty == 0 || *ty != s.handle || s.types.get(id) != Some(ty) {
+                    return Err(invalid("bad acceleration conversion result ID or type"));
+                }
                 b.call(&mut body, &s, Intrinsic::Address, *ty, *id, &[*addr])?
             }
             (ConvertUToAccelerationStructureKHR, _) => {

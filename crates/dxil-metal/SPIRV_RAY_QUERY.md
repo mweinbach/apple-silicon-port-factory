@@ -16,6 +16,9 @@ As with the other SPIR-V paths, importer checks and Naga validation complement
 environment validation. Use `prepare` and `emit_vulkan` with the actual entry,
 specialization and bindings. Only consume the finished translation and its
 reflection. The intermediate Naga module contains private compiler intrinsics.
+Use the offline target's precise floating-point settings (`-fno-fast-math`
+and `-ffp-contract=off`). The interval code handles infinity and uses
+`nextafter` at box endpoints.
 
 The importer carries traversal operations as typed calls through validation,
 specialization and optimization. This preserves the side effect of a discarded
@@ -80,6 +83,9 @@ arrays, pointer parameters to those descriptors, nested or runtime query
 arrays, motion, micromaps, position fetch and standalone ray programs.
 Unsupported host geometry and ray features must be declined by the host.
 The shader alone cannot establish their absence.
+In particular, ensure runtime flags obey the source capabilities. The
+[SPIR-V ray flags](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#Ray_Flags)
+for skipping triangles or AABBs require `RayTraversalPrimitiveCullingKHR`.
 
 ## Traversal and results
 
@@ -126,6 +132,8 @@ Keep those external inputs outside the repository.
 export PORT_TEST_VULKAN_SAMPLES=/path/to/Vulkan-Samples/shaders
 export PORT_TEST_SPIRV_VAL=/path/to/spirv-val
 export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2
+unset PORT_SHADER_BACKEND
+export PORT_SHADER_CACHE_FALLBACK=0
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
   spirv_metal::extensions::query --include-ignored --nocapture --test-threads=1
@@ -142,6 +150,34 @@ The three original shadow vertex/fragment pairs cover misses, ignored
 nonopaque candidates, shadows and analytically checked ambient occlusion.
 Authored vertex and compute controls cover both address encodings, helper
 calls, query arrays, barriers, transforms, culling, instance metadata, multiple
-reports and divergent termination. These are native stage and host contract
-tests. They establish neither a MoltenVK bridge ABI nor full application or
-signed-package execution.
+reports, rejecting the first triangle and divergent termination.
+The dynamic-flags fixture declares `RayTraversalPrimitiveCullingKHR` before
+validation if DXC cannot infer it from the uniform input. A separate fixture
+uses that capability's implicit query declaration. The original external
+modules are validated and imported byte for byte.
+
+### Separate scalar-layout cases
+
+Of the 592 tagged modules, five execute inline queries. The three shadow
+fragments pass default Vulkan 1.3 and 1.4 validation. Two further fragments
+in `mobile_nerf_rayquery` place a two-component vector at byte 12 of a
+20-byte record. Both fail default validation and pass with
+`--scalar-block-layout`. Keep that feature requirement explicit. A shared
+vertex header with an unused acceleration declaration adds no traversal
+execution. Modules that declare the capability for standalone ray pipelines
+also do not add inline-query cases.
+
+The scalar-layout test checks the default rejection and validates the original
+bytes with the feature enabled. It links the original quad vertex with each
+fragment and supplies both `ray_query.v1` and
+[`descriptor_arrays.v1`](SPIRV_DESCRIPTOR_ARRAYS.md). Run query lowering before
+the descriptor-array pass so ordinary arrays retain their original access
+chains. In a single draw, two adjacent pixels hit primitive 1 in different
+instances with custom indices opposite to their ordinals. The original loads
+through divergent buffer pointers carry NonUniform, as do the sampled images
+used with explicit LOD. The test checks packed UV interpolation, both texture
+tables, and the network output against a CPU calculation. Swapping one table
+changes both predictions. Masking the instances must leave the clear intact.
+
+These are native stage and host contract tests. They establish neither a
+MoltenVK bridge ABI nor full application or signed-package execution.

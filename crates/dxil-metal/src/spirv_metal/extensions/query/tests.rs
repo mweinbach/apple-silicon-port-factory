@@ -290,9 +290,14 @@ fn indexed_queries_keep_distinct_local_traversals() {
     }
 }
 
-#[test]
-fn selector_is_specialized_before_choosing_the_getter() {
+fn specialized_selector() -> Vec<u8> {
     let mut w = module(Input::Descriptor, false);
+    // Exercise the implicit RayQueryKHR and Shader declarations.
+    edit(
+        &mut w,
+        Op::Capability,
+        &[spirv::Capability::RayTraversalPrimitiveCullingKHR as u32],
+    );
     let at = instructions(&w)
         .find(|(_, op, _)| *op == Some(Op::TypeStruct))
         .unwrap()
@@ -312,9 +317,18 @@ fn selector_is_specialized_before_choosing_the_getter() {
     );
     w.splice(at..at, d);
     edit(&mut w, Op::RayQueryGetIntersectionTypeKHR, &[3, 44, 41, 45]);
-    let b = bytes(&w);
+    bytes(&w)
+}
+
+#[test]
+fn selector_is_specialized_before_choosing_the_getter() {
+    let b = specialized_selector();
     let mut opts = ShaderOptions::default();
     let t = translate_words(&b, &opts).unwrap();
+    assert_eq!(
+        t.spirv_capabilities(),
+        &[spirv::Capability::RayTraversalPrimitiveCullingKHR as u32]
+    );
     assert!(t.translation().msl_source.contains("return r.status(q);"));
     // Inspect only. This fixture's force-opaque hit does not expose a triangle
     // candidate, so executing the alternate getter would have no oracle.
