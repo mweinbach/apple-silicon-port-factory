@@ -12,6 +12,7 @@ use spirv::{ExecutionModel, Op};
 use std::collections::{HashMap, HashSet};
 
 mod msl;
+pub mod program;
 mod request;
 pub use msl::{compile_moltenvk_msl, Buffer, BufferKind, MoltenVkLayout, MoltenVkMsl};
 pub use request::*;
