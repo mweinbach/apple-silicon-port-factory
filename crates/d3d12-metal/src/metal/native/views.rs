@@ -286,7 +286,16 @@ pub(in crate::metal) fn note_texture(
         } else {
             None
         };
-        let projection_swizzle = if !writable && ty == Texture::TypeCubeArray {
+        let clamp = slot(bytes).metadata as u32;
+        let projection_swizzle = if !writable && !depth && !combined
+            && f32::from_bits(clamp) != 0.
+            && (ty == Texture::Type2DArray
+                || ty == Texture::Type2D && t.textureType() == Texture::Type2D && slices == (0, 1))
+        {
+            let array = (ty == Texture::Type2DArray).then_some(slices);
+            super::slice::color_mapping(r.desc, desc, dxgi, mips, array, clamp)
+                .filter(|s| *s == swizzle)
+        } else if !writable && ty == Texture::TypeCubeArray {
             desc.and_then(|d| {
                 let words = std::array::from_fn(|i| {
                     u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())
@@ -354,6 +363,7 @@ pub(in crate::metal) fn note_texture(
 pub(in crate::metal) struct SamplerFact {
     pub comparison: bool,
     pub anisotropic: bool,
+    pub border: bool,
     pub limits: Option<u32>,
     // Integral levels unchanged by the clamps, with identical spatial
     // filters before and after rebasing a one-level view to level zero.
@@ -454,6 +464,7 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
         Ok(SamplerFact {
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
+            border: d.address.contains(&4),
             limits: dxil_metal::native_dxil::sampler::limits(
                 d.filter,
                 d.max_anisotropy,
@@ -485,6 +496,7 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
         *old = match (*old, fact) {
             (Ok(mut a), Ok(b)) if a.comparison == b.comparison => {
                 a.anisotropic |= b.anisotropic;
+                a.border |= b.border;
                 if a.limits != b.limits {
                     a.limits = None;
                 }

@@ -120,12 +120,14 @@ mod tests {
         let ordinary = Ok(SamplerFact {
             comparison: false,
             anisotropic: false,
+            border: false,
             limits: None,
             projectable: 3,
         });
         let compare = Ok(SamplerFact {
             comparison: true,
             anisotropic: false,
+            border: false,
             limits: None,
             projectable: 0,
         });

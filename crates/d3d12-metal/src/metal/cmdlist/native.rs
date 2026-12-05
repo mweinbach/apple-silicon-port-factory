@@ -132,7 +132,7 @@ impl CommandList {
             .chain(p.gs_emu.as_ref().map(|g| g.gs.as_ref()))
             .chain(p.ps.as_deref());
         self.record_native_bindings(
-            native::GroupKind::Graphics { indexed },
+            native::GroupKind::Graphics { indexed, view_lod: p.view_lod },
             &p.rs,
             stages,
             patches,
@@ -249,7 +249,7 @@ impl CommandList {
             return Err("native work requires an open command list".into());
         }
         let (root, targets) = match kind {
-            native::GroupKind::Graphics { indexed } => {
+            native::GroupKind::Graphics { indexed, .. } => {
                 (&self.gfx_root, Some((indexed, self.effective_rtvs())))
             }
             native::GroupKind::Compute | native::GroupKind::IndirectCompute | native::GroupKind::OtherCompute => {

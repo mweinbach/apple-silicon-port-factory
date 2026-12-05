@@ -45,11 +45,11 @@ impl Pins {
             if source.arrayLength() != slices.1 as usize {
                 return Err("mip source differs from the checked SRV slice range".into());
             }
-            Ok((
+            Ok(Some((
                 source.pixelFormat(),
                 source.textureType(),
                 NSRange::new((mips.0 + relative) as usize, 1),
-            ))
+            )))
         })
     }
 
@@ -98,7 +98,50 @@ impl Pins {
                 return Err("Metal view differs from the projection source".into());
             }
             let (first, count) = expected.mips;
-            Ok((format, target, NSRange::new(first as usize, count as usize)))
+            Ok(Some((format, target, NSRange::new(first as usize, count as usize))))
+        })
+    }
+
+    // The private sampler applies an integral minimum before selecting
+    // either tap. An identical hardware minimum is then redundant. A
+    // one-image sibling needs the original mip interval and swizzle only.
+    pub(in crate::metal::native) fn sampled_array(
+        &self,
+        owner: usize,
+        id: u64,
+        expected: ViewKey,
+    ) -> Result<u64, String> {
+        let usage = MTLTextureUsage::ShaderRead;
+        self.sibling(owner, id, expected.mips, expected.slices, usage, |source| {
+            if source.textureType().0 != expected.ty
+                || source.pixelFormat().0 != expected.format
+                || source.arrayLength() != expected.slices.1 as usize
+                || source.sampleCount() != 1
+                || source.swizzle() != unpack_swizzle(expected.swizzle)
+                || !source.usage().contains(usage)
+            {
+                return Err("Metal view differs from the clamped SRV".into());
+            }
+            // minLOD is optional before Metal 4.1. Check the retained
+            // object, including fallback when the view request failed.
+            let getter: objc2::runtime::Bool = unsafe {
+                objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)]
+            };
+            if getter.as_bool() {
+                let floor: f32 = unsafe { objc2::msg_send![source, minLOD] };
+                if floor != 0. && floor.to_bits() != expected.min_lod_bits {
+                    return Err("unexpected hardware minimum on clamped SRV".into());
+                }
+            }
+            match source.textureType() {
+                Ty::Type2DArray => Ok(None),
+                Ty::Type2D if expected.slices == (0, 1) => {
+                    let (first, count) = expected.mips;
+                    Ok(Some((source.pixelFormat(), Ty::Type2DArray,
+                        NSRange::new(first as usize, count as usize))))
+                }
+                _ => Err("invalid clamped array source".into()),
+            }
         })
     }
 
@@ -109,7 +152,7 @@ impl Pins {
         mips: (u32, u32),
         slices: (u32, u32),
         usage: MTLTextureUsage,
-        target: impl FnOnce(&MtlTexture) -> Result<(Format, Ty, NSRange), String>,
+        target: impl FnOnce(&MtlTexture) -> Result<Option<(Format, Ty, NSRange)>, String>,
     ) -> Result<u64, String> {
         let lease = self
             .allocations
@@ -132,7 +175,9 @@ impl Pins {
                 "projection source differs from the checked range or allocation".into(),
             );
         }
-        let (format, ty, levels) = target(source)?;
+        let Some((format, ty, levels)) = target(source)? else {
+            return Ok(id);
+        };
         // The driver can assert on an unsupported cast before returning
         // nil. Check the actual allocation and the execution device first.
         if format != source.pixelFormat()
