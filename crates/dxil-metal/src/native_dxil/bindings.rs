@@ -252,10 +252,11 @@ pub struct ResourceAccess {
     /// in a shader with native sampler limits and precise mip blending.
     /// None is a non-sampler or a legacy artifact without that proof.
     pub instruction_clamp: Option<bool>,
-    /// Nonempty only when every image consumer applies this direct heap
-    /// slot's integral resource floor in the packed sampler path. These
-    /// are sampler row numbers in the same complete stage plan. Admission
-    /// must check every linked selection and the original mip-zero view.
+    /// Nonempty only when every sample applies this image's integral
+    /// resource floor in the packed sampler path. These are sampler row
+    /// numbers in the same complete stage plan. Admission must check all
+    /// linked selections and supply a view-relative floor. Direct heap
+    /// images must start at mip zero. Fixed tables can use a private copy.
     pub heap_lod_samplers: Box<[u32]>,
     /// Some identifies a library that can filter packed float cubes from
     /// individual texels. These are all ordinary sample operands, by sampler

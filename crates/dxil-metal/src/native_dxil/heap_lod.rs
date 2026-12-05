@@ -1,4 +1,4 @@
-//! Direct heap image minima for ordinary pixel samples. A gather can share
+//! Per-image minima for ordinary pixel samples. A gather can share
 //! the exact same access flags as a sample. Prove every handle use on the
 //! final IR and retain all sampler selections, even if they often coincide.
 use super::{
@@ -12,10 +12,20 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-fn direct(a: &ResourceAccess) -> bool {
-    matches!(a.binding, Binding::Heap { .. })
-        && (a.register, a.space) == (u32::MAX, u32::MAX)
-        && a.flags == flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+fn selection(a: &ResourceAccess) -> bool {
+    let fixed = a.count == Some(1) && a.index_value.is_none() && a.root_index.is_none();
+    let bound = match a.binding {
+        Binding::Heap { .. } => {
+            (a.register, a.space) == (u32::MAX, u32::MAX)
+                && a.flags == flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV
+        }
+        // The renderer can re-express the absolute minimum in a private
+        // table only for a fixed image. Samplers keep their original slots.
+        Binding::Table { .. } => fixed || a.class == Class::Sampler,
+        Binding::StaticSampler { .. } => fixed && a.class == Class::Sampler && a.flags == 0,
+        _ => false,
+    };
+    bound
         && a.read
         && !a.write
         && !a.atomic
@@ -38,22 +48,27 @@ fn image(a: &ResourceAccess) -> bool {
             a.kind,
             Kind::Texture2d { component: 9 } | Kind::Texture2dArray { component: 9 }
         )
-        && direct(a)
+        && selection(a)
         && a.sampled
         && a.sampler_lod == SamplerLod::Unknown
         && a.instruction_clamp.is_none()
 }
 
-fn sampler(a: &ResourceAccess) -> bool {
+fn sampler(image: &ResourceAccess, a: &ResourceAccess) -> bool {
     a.class == Class::Sampler
         && a.kind == Kind::Sampler
-        && direct(a)
+        && selection(a)
         && !a.sampled
         && a.instruction_clamp == Some(false)
-        && matches!(
-            a.sampler_lod,
-            SamplerLod::ImplicitGradient | SamplerLod::BiasedGradient | SamplerLod::DimensionAware
-        )
+        && match a.sampler_lod {
+            SamplerLod::ImplicitGradient
+            | SamplerLod::BiasedGradient
+            | SamplerLod::DimensionAware => true,
+            SamplerLod::Explicit | SamplerLod::Gradient => {
+                matches!(image.binding, Binding::Table { .. })
+            }
+            _ => false,
+        }
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
@@ -71,11 +86,27 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
                 continue;
             };
             let Some(states) = &mut uses[n] else { continue };
-            // Verification has checked the signature. Exclude every other
-            // consumer, including a second use that has no separate flags.
-            if operand == 0 && matches!(i.op, Op::Dx { opcode: 60, .. }) && ir.undef(i.args[9]) {
+            let image = &plan.access[n];
+            let fixed = matches!(image.binding, Binding::Table { .. });
+            // Keep the original direct image contract. Fixed views retain
+            // all levels. Below the floor GetDimensions may return ordinary
+            // dimensions (D3D11.3 §22.4.14). A query supplies no link.
+            if fixed && operand == 0 && matches!(i.op, Op::Dx { opcode: 72, .. }) {
+                continue;
+            }
+            // All four verified operations use texture::lod::emit. The
+            // sampler must also prove absence of instruction minima. Any
+            // other consumer, including a gather on this handle, vetoes it.
+            let sample = match i.op {
+                Op::Dx { opcode: 60, .. } => ir.undef(i.args[9]),
+                Op::Dx { opcode: 61, .. } => fixed && ir.undef(i.args[10]),
+                Op::Dx { opcode: 62, .. } => fixed,
+                Op::Dx { opcode: 63, .. } => fixed && ir.undef(i.args[15]),
+                _ => false,
+            };
+            if operand == 0 && sample {
                 let s = plan.handles[&i.args[1]];
-                if sampler(&plan.access[s]) {
+                if sampler(image, &plan.access[s]) {
                     if let Ok(row) = u32::try_from(s) {
                         states.insert(row);
                         continue;
@@ -99,9 +130,9 @@ pub(crate) fn contract(rows: &[ResourceAccess]) -> Result<()> {
             || !a
                 .heap_lod_samplers
                 .iter()
-                .all(|&i| rows.get(i as usize).is_some_and(sampler))
+                .all(|&i| rows.get(i as usize).is_some_and(|s| sampler(a, s)))
         {
-            return Err(invalid("inconsistent direct heap resource minimum links"));
+            return Err(invalid("inconsistent resource minimum links"));
         }
     }
     Ok(())
@@ -127,9 +158,7 @@ pub fn check_entry(
                 | StageInfo::Fragment { .. }
         )
     {
-        return Err(invalid(
-            "direct heap resource minima require a fragment entry",
-        ));
+        return Err(invalid("resource minima require a fragment entry"));
     }
     contract(rows)
 }

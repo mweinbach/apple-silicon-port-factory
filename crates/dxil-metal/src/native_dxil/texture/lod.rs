@@ -155,8 +155,8 @@ pub(super) fn emit(
     )
     .unwrap();
     if !r.heap_lod_samplers.is_empty() {
-        // The live proof requires a mip-zero view and an integral floor
-        // within both maxima. Raising the lower endpoint before splitting
+        // The live proof supplies a view-relative integral floor within
+        // both maxima. Raising the lower endpoint before splitting
         // cannot cut a fractional tap interval. Keep the original extent,
         // tap line, bias and sampler, including any fractional endpoints.
         writeln!(
