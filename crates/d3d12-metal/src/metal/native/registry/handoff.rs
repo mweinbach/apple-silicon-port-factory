@@ -41,7 +41,7 @@ impl Image {
             .then_some([self.size[0], self.size[1]])
     }
 
-    fn replaces(self, old: Self) -> bool {
+    pub(super) fn replaces(self, old: Self) -> bool {
         let expected = if self.volume {
             flags::ALLOW_UNORDERED_ACCESS
         } else {
@@ -90,6 +90,8 @@ pub(super) struct Operation {
     pending: Vec<Conflict>,
 }
 impl Operation {
+    fn prepare_witness(&self, _args: &Arc<Arguments>, _keep: &mut Pins) {}
+
     // Spans has already inserted this allocation, including its whole
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
@@ -201,6 +203,11 @@ impl Operation {
             if !linked {
                 return Err("no still-active input from the preceding possible reader".into());
             }
+            // Only an explicitly requested invalidation may replace the
+            // lifetime check. A new use racing this observation is caught
+            // at publication. Never infer a conditional store from binding.
+            let renewal = !b.image.volume
+                && keep.allocations[&c.next.owner].submitted.load(Ordering::Acquire);
             let action = if b.image.volume {
                 if store.volume_source.is_none() || !store.unconditional {
                     return Err("volume lacks an independent full store".into());
@@ -213,16 +220,23 @@ impl Operation {
             } else {
                 args.discard(n, b.texture, b.image.size)?;
                 if store.unconditional {
-                    "fresh render-target initialization to transparent black before full stores"
+                    "render-target initialization to transparent black before full stores"
+                } else if renewal {
+                    args.require_store(n)?;
+                    "render-target discard to transparent black subject to GPU confirmation of a store. Unwritten texels are undefined in the source and may differ"
                 } else {
                     "fresh render-target discard to transparent black. This consumes the previous alias even if all conditional stores skip. Unwritten texels are undefined in the source and may differ"
                 }
             };
             keep.activity.initialize_image(c.old, c.next, c.earlier)?;
-            keep.handoffs.required.push(c.next.owner);
+            if renewal {
+                keep.require_invalidated_image(c.old, c.earlier.image, c.next, b.image)?;
+            } else {
+                keep.handoffs.required.push(c.next.owner);
+            }
             let r = &rows[b.row];
             keep.handoff_warnings.push(format!(
-                "compatibility placed image handoff without a D3D aliasing barrier. Possible SRV read at step {}, heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to fresh owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. Metal orders both aliases. No contents inherited. {action}",
+                "compatibility placed image handoff without a D3D aliasing barrier. Possible SRV read at step {}, heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. Metal orders both aliases. No contents inherited. {action}",
                 c.earlier.step, b.range.heap, c.old.owner, c.old.lo, c.old.hi, c.earlier.image.size,
                 b.range.owner, b.range.lo, b.range.hi, b.image.size, b.image.format, r.register, r.space));
         }
@@ -352,6 +366,9 @@ impl Pins {
         let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.take()) else {
             return Ok(());
         };
+        if let Some(args) = args {
+            op.prepare_witness(args, self);
+        }
         if let Some(first) = op.pending.first() {
             let args = args.ok_or("missing ordered image arguments")?;
             op.qualify(args, self).map_err(|why| {
@@ -366,6 +383,24 @@ impl Pins {
                     None => format!("native descriptor admission: {reason}"),
                 }
             })?;
+        }
+        // Only actual, nonempty direct dispatches can get here with a
+        // checked store plan. Record even an ordinary non-conflicting
+        // write. Successful Metal completion must still confirm it.
+        if let Some(args) = args {
+            for (n, store) in args.proof.stores().iter().enumerate() {
+                let Some(b) = op.images.iter().find(|b| b.row == store.destination && b.write) else {
+                    continue;
+                };
+                if b.image.volume || (0..3).any(|i| args.extent[i] < b.image.size[i]) {
+                    continue;
+                }
+                if store.unconditional {
+                    self.record_store(b.range, b.image, None);
+                } else if let Some(witness) = args.store_witness(n) {
+                    self.record_store(b.range, b.image, Some(witness));
+                }
+            }
         }
         for b in &op.images {
             self.activity.remember(
@@ -386,7 +421,7 @@ impl Pins {
 // owner must also be reserved until its GPU work completes. Otherwise a
 // different queue could be admitted later but execute first behind a wait.
 // Only subsequent work already ordered on this queue can share that owner.
-type QueueId = Arc<Mutex<Option<String>>>;
+pub(super) type QueueId = Arc<Mutex<Option<String>>>;
 struct Reservation {
     queue: Option<QueueId>,
     enqueued: AtomicBool,
@@ -394,7 +429,7 @@ struct Reservation {
 }
 #[derive(Default)]
 pub(super) struct Publication {
-    required: Vec<usize>,
+    pub(super) required: Vec<usize>,
     reservation: Option<Arc<Reservation>>,
 }
 impl Pins {
@@ -404,7 +439,8 @@ impl Pins {
     pub(in crate::metal::native) fn publish_placements(
         &mut self,
         queue: Option<&QueueId>,
-    ) -> Result<impl FnOnce() + Send + 'static + use<>, String> {
+        observed: bool,
+    ) -> Result<impl FnOnce(bool) + Send + 'static + use<>, String> {
         static RESERVED: Mutex<BTreeMap<usize, Weak<Reservation>>> = Mutex::new(BTreeMap::new());
         let mut active = RESERVED.lock().unwrap();
         active.retain(|_, weak| {
@@ -422,7 +458,7 @@ impl Pins {
                     && r.enqueued.load(Ordering::Acquire);
                 if !ordered && !r.complete.load(Ordering::Acquire) {
                     return Err(format!(
-                        "fresh placed image {id:#x} is reserved by an unordered submission"
+                        "placed image {id:#x} is reserved by an unordered submission"
                     ));
                 }
             }
@@ -432,9 +468,11 @@ impl Pins {
                 let owner = self
                     .allocations
                     .get(id)
-                    .ok_or("fresh placed image was not pinned")?;
-                if owner.submitted.load(Ordering::Relaxed) {
-                    return Err(format!("overlapping placed allocations without a matching aliasing barrier in this submission (destination {id:#x} has a prior accepted use)"));
+                    .ok_or("placed image was not pinned")?;
+                if let Some(warning) = self.invalidations.check(
+                    *id, owner.submitted.load(Ordering::Relaxed), queue,
+                )? {
+                    self.handoff_warnings.push(warning);
                 }
             }
             let lease = Arc::new(Reservation {
@@ -442,24 +480,28 @@ impl Pins {
                 enqueued: AtomicBool::new(false),
                 complete: AtomicBool::new(false),
             });
-            for &id in &self.handoffs.required {
+            for id in self.handoffs.required.iter().copied().chain(self.invalidations.predecessors()) {
                 active.insert(id, Arc::downgrade(&lease));
             }
             self.handoffs.reservation = Some(lease);
         }
+        self.invalidations.publish(self.allocations.values(), queue, observed);
         for owner in self.allocations.values().filter(|r| r.placement.is_some()) {
             owner.submitted.store(true, Ordering::Relaxed);
         }
         // Observed queues release only after all diagnostics are delivered.
         // Synchronous private timing instead drops its Hold on completion.
         let reservation = self.handoffs.reservation.clone();
-        Ok(move || {
+        let outcome = self.invalidations.outcome();
+        Ok(move |success| {
+            outcome(success);
             if let Some(r) = reservation {
                 r.complete.store(true, Ordering::Release);
             }
         })
     }
     pub(in crate::metal::native) fn enqueued(&self) {
+        self.invalidations.enqueued();
         if let Some(r) = &self.handoffs.reservation {
             r.enqueued.store(true, Ordering::Release);
         }

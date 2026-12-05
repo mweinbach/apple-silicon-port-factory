@@ -10,6 +10,7 @@ mod counters;
 mod depth_reuse;
 mod depth;
 mod handoff;
+mod invalidation;
 mod placement;
 mod projections;
 mod publications;
@@ -22,6 +23,7 @@ pub(super) use depth_reuse::DepthOrder;
 pub(super) use placement::IndexedPlacements;
 pub(in crate::metal) use color::ColorClear;
 pub(super) use handoff::Image;
+pub(in crate::metal) use invalidation::ConfirmedWrites;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
 pub(super) use ray::admit_rays;
@@ -117,6 +119,7 @@ pub(in crate::metal) struct Resident {
     flags: u32,
     placement: Option<placement::Placement>,
     submitted: AtomicBool,
+    history: Option<Box<invalidation::History>>,
     transient_depth: OnceLock<Box<depth::Attachments>>,
     published: Mutex<HashMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
@@ -224,6 +227,7 @@ pub(super) struct Pins {
     // A later operand or command list can still reject the entire batch.
     pub(super) handoff_warnings: Vec<String>,
     handoffs: handoff::Publication,
+    invalidations: invalidation::Pending,
 }
 type Key = (Class, Slot);
 
@@ -337,6 +341,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         api_released: AtomicBool::new(false),
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: OnceLock::from(()),
+        history: None,
         flags: 0,
         placement: None,
         transient_depth: OnceLock::new(),
@@ -513,6 +518,7 @@ impl Registration {
         }
         let owner = Arc::new(Resident {
             submitted: AtomicBool::new(false),
+            history: invalidation::History::capture(r),
             generation: Generation::new(),
             base: r.gpu_va,
             api_released: AtomicBool::new(false),

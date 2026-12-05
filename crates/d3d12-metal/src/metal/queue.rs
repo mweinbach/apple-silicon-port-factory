@@ -795,17 +795,25 @@ pub(crate) fn now_uptime_ns() -> u64 {
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 }
 
-/// Commit with a feedback handler that forwards GPU start/end times to `hook`.
+/// Preserve optional timing while checking actual completion for native writes.
 #[cold]
 #[inline(never)]
-fn commit_with_feedback(q: &MtlQueue, ptrs: &mut [NonNull<MtlCommandBuffer>], kind: ListType, hook: GpuFeedbackHook) {
+fn commit_with_feedback(
+    q: &MtlQueue, ptrs: &mut [NonNull<MtlCommandBuffer>], kind: ListType,
+    hook: Option<GpuFeedbackHook>, writes: Vec<Arc<super::native::ConfirmedWrites>>,
+) {
     let n = ptrs.len() as u32;
     let commit_ns = now_uptime_ns();
     let block = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
         let fb = unsafe { fb.as_ref() };
-        let s = (fb.GPUStartTime() * 1e9) as u64;
-        let e = (fb.GPUEndTime() * 1e9) as u64;
-        hook(kind as u32, n, commit_ns, s, e);
+        for write in &writes {
+            write.completed(fb.error().is_none());
+        }
+        if let Some(hook) = hook {
+            let s = (fb.GPUStartTime() * 1e9) as u64;
+            let e = (fb.GPUEndTime() * 1e9) as u64;
+            hook(kind as u32, n, commit_ns, s, e);
+        }
     });
     let opts = MTL4CommitOptions::new();
     unsafe {
@@ -866,6 +874,7 @@ fn commit_native(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, feedba
         if super::dispatch_snapshot::commit(q, cbs, kind, feedback) {
             return;
         }
+        let writes = super::native::write_feedback(cbs);
         const STACK_CAP: usize = 32;
         if cbs.len() <= STACK_CAP {
             let mut stack: [std::mem::MaybeUninit<NonNull<MtlCommandBuffer>>; STACK_CAP] =
@@ -877,15 +886,15 @@ fn commit_native(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, feedba
             let slice = unsafe {
                 std::slice::from_raw_parts_mut(stack.as_mut_ptr() as *mut NonNull<MtlCommandBuffer>, cbs.len())
             };
-            if let Some(hook) = feedback {
-                commit_with_feedback(q, slice, kind, hook);
+            if feedback.is_some() || !writes.is_empty() {
+                commit_with_feedback(q, slice, kind, feedback, writes);
             } else {
                 unsafe { q.commit_count(NonNull::new(slice.as_mut_ptr()).unwrap(), slice.len()) };
             }
         } else {
             let mut ptrs: Vec<NonNull<MtlCommandBuffer>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
-            if let Some(hook) = feedback {
-                commit_with_feedback(q, &mut ptrs, kind, hook);
+            if feedback.is_some() || !writes.is_empty() {
+                commit_with_feedback(q, &mut ptrs, kind, feedback, writes);
             } else {
                 unsafe { q.commit_count(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len()) };
             }
