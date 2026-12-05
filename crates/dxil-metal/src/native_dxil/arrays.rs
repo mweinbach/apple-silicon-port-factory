@@ -385,6 +385,7 @@ pub(super) fn verify(
                         comparison: sampler && basic & properties::COMPARISON != 0,
                         zero_bias: false,
                         instruction_clamp: sampler.then_some(false),
+                        heap_lod_samplers: Box::default(),
                         sampler_lod: if sampler {
                             super::SamplerLod::Explicit
                         } else {

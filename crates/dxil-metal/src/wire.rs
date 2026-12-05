@@ -381,6 +381,8 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
         }
         crate::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, rows)
             .map_err(|_| bad("indexed SRV entry"))?;
+        crate::native_dxil::heap_lod::check_entry(shader.stage, &shader.reflection, rows)
+            .map_err(|_| bad("direct heap resource minimum entry"))?;
     }
     if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
         if rows.iter().any(|a| a.mip_guard.is_some() || a.inactive.is_some()))
