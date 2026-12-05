@@ -46,14 +46,14 @@ impl Arguments {
         })
     }
 
-    pub(in crate::metal) fn address(&self) -> u64 {
+    pub(super) fn address(&self) -> u64 {
         self.buffer.0.gpuAddress()
     }
 }
 
 pub(super) struct Published {
     _args: Arc<Arguments>,
-    _tables: Vec<Shared>,
+    _tables: Vec<(usize, Shared)>,
 }
 
 // Root byte offset -> relative slot -> exact replacement ID. Different
@@ -62,6 +62,10 @@ pub(super) struct Published {
 pub(super) struct Selection(BTreeMap<u32, BTreeMap<u32, u64>>);
 
 impl Selection {
+    pub(super) fn projects(&self, binding: Binding) -> bool {
+        matches!(binding, Binding::Table { offset, .. } if self.0.contains_key(&offset))
+    }
+
     pub(super) fn insert(&mut self, binding: Binding, id: u64) -> Result<(), String> {
         let Binding::Table { offset, index } = binding else {
             return Err("a projected view needs a root table".into());
@@ -87,9 +91,13 @@ impl Selection {
     ) -> Result<(), String> {
         let mut tables = Vec::new();
         for (offset, ids) in self.0 {
-            let rows = checks.iter().filter(
-                |c| matches!(c.access.binding, Binding::Table { offset: o, .. } if o == offset),
-            );
+            // Indexed draw publication proved a separate live directory
+            // for every guarded range sharing this parameter. Never copy
+            // those sparse ranges, including unwritten slots.
+            let rows = checks.iter().filter(|c| {
+                matches!(c.access.binding, Binding::Table { offset: o, .. } if o == offset)
+                    && !(args.ordinary.is_some() && c.access.indexed_draw.is_some())
+            });
             let mut count = 0;
             for c in rows.clone() {
                 if c.access.guarded_index() {
@@ -152,10 +160,21 @@ impl Selection {
             };
             image.copy_from_slice(original);
             for (at, copy) in &tables {
-                image
+                let word = image
                     .get_mut(*at..*at + 8)
-                    .ok_or("projected table outside root image")?
-                    .copy_from_slice(&copy.0.gpuAddress().to_le_bytes());
+                    .ok_or("projected table outside root image")?;
+                // Only directory tags differ between the two templates.
+                // Keep the tag in the bound image. The shader follows it
+                // to the ordinary image, where it gets the private table.
+                if start == 0
+                    && args
+                        .ordinary
+                        .as_ref()
+                        .is_some_and(|(_, bytes)| bytes.get(*at..*at + 8) != Some(&*word))
+                {
+                    continue;
+                }
+                word.copy_from_slice(&copy.0.gpuAddress().to_le_bytes());
             }
             Ok(())
         };
@@ -176,7 +195,7 @@ impl Selection {
         }
         keep.tables.push(Published {
             _args: args.clone(),
-            _tables: tables.into_iter().map(|(_, copy)| copy).collect(),
+            _tables: tables,
         });
         Ok(())
     }

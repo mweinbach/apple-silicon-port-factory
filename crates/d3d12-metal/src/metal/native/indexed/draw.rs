@@ -1,7 +1,7 @@
 //! One immutable root template per logical draw, including an entire
 //! ExecuteIndirect. The expander patches only inline constants. Tables and
 //! other descriptors still use the original image, common to every command.
-use super::super::{aliases::Exclusions, slice, tables};
+use super::super::{aliases::Exclusions, slice, tables, Group};
 use super::{
     guarded, Aliases, Binding, Check, Directory, Dispatch, Pins, Registry, Shared, FAILED,
 };
@@ -16,7 +16,7 @@ pub(in crate::metal) struct Arguments {
 }
 
 impl Arguments {
-    pub(in crate::metal) fn address(&self) -> u64 {
+    fn address(&self) -> u64 {
         self.buffer.0.gpuAddress()
     }
 }
@@ -35,20 +35,20 @@ fn directories(checks: &[Check]) -> [Option<&Check>; SLOTS] {
 }
 
 pub(in crate::metal) fn record(
+    group: &mut Group,
     checks: &[Check],
     image: Option<&[u8]>,
-) -> Result<(Option<Arc<Arguments>>, Option<Arc<tables::Arguments>>), String> {
+) -> Result<Option<u64>, String> {
     let dirs = directories(checks);
     let project = checks.iter().any(slice::eligible);
     if dirs.iter().all(Option::is_none) {
-        let tables = if project {
-            Some(tables::Arguments::new(
-                image.ok_or("missing native draw root")?,
-            )?)
-        } else {
-            None
-        };
-        return Ok((None, tables));
+        if !project {
+            return Ok(None);
+        }
+        let args = tables::Arguments::new(image.ok_or("missing native draw root")?)?;
+        let address = args.address();
+        group.tables = Some(args);
+        return Ok(Some(address));
     }
     let image = image.ok_or("missing indexed draw root")?;
     let stride = image.len().next_multiple_of(256);
@@ -93,8 +93,10 @@ pub(in crate::metal) fn record(
         }
         word.copy_from_slice(&tag.to_le_bytes());
     }
-    let tables = project.then(|| tables::Arguments::indexed(buffer.clone(), bound, stride, image));
-    Ok((Some(Arc::new(Arguments { buffer, stride })), tables))
+    group.tables =
+        project.then(|| tables::Arguments::indexed(buffer.clone(), bound, stride, image));
+    group.draw = Some(Arc::new(Arguments { buffer, stride }));
+    Ok(Some(gpu))
 }
 
 /// Scoped to one recording under one registry read lock. Visibility,
@@ -176,6 +178,19 @@ impl Arguments {
             let directory = pages
                 .get(check, live, aliases, keep, root)
                 .map_err(|e| check.diagnostic(e))?;
+            // Only a real sparse directory makes every guarded lookup
+            // independent of the ordinary table. A dense fallback would
+            // still dereference the original interval, holes included.
+            if directory.dispatch.pages == 0
+                && aliases
+                    .tables
+                    .as_ref()
+                    .is_some_and(|s| s.projects(check.access.binding))
+            {
+                return Err(
+                    check.diagnostic("projected table needs a managed draw directory".into())
+                );
+            }
             let offset = self.status_offset(i);
             let dispatch = Dispatch {
                 root,
