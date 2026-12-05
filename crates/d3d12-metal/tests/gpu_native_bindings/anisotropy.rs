@@ -164,9 +164,10 @@ pub(super) fn run(q: &Queue) {
             rejected(q, &list, "MaxAnisotropy");
             set(0x45, limit, bias);
             rejected(q, &list, "unsupported sampler filter");
-            set(0x55, limit, 16.);
-            rejected(q, &list, "MipLODBias");
-            if !levels {
+            if levels {
+                set(0x55, limit, 16.);
+                rejected(q, &list, "MipLODBias");
+            } else {
                 set(0x55, limit, 0.5);
                 rejected(q, &list, "explicit gradients");
             }
