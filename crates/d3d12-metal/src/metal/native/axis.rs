@@ -88,16 +88,18 @@ impl Pipeline {
                 && rows.iter().any(eligible)
                 && rows.iter().any(|a| a.class == Class::Uav && a.write)
                 && super::registry::strict_native());
-        Ok((proof.is_some() || stores.is_some() || tiles.is_some() || reader).then(|| {
-            Box::new(Self {
-                proof,
-                stores,
-                tiles,
-                shader: shader.clone(),
-                pso: pso.clone(),
-                root: rs.hash(),
-            })
-        }))
+        Ok(
+            (proof.is_some() || stores.is_some() || tiles.is_some() || reader).then(|| {
+                Box::new(Self {
+                    proof,
+                    stores,
+                    tiles,
+                    shader: shader.clone(),
+                    pso: pso.clone(),
+                    root: rs.hash(),
+                })
+            }),
+        )
     }
 
     fn identifies(&self, p: &ComputePipeline) -> bool {

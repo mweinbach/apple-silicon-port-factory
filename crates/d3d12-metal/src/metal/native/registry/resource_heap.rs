@@ -386,7 +386,9 @@ impl Registry {
         access: &ResourceAccess,
     ) -> bool {
         self.indexed_writes(range, access).any(|(_, write)| {
-            let Ok(Some((generation, slot))) = write else { return false };
+            let Ok(Some((generation, slot))) = write else {
+                return false;
+            };
             self.half_metadata(slot, Some(generation)).is_some()
         })
     }
@@ -449,9 +451,14 @@ impl Registry {
         Some(ClearSlot {
             owner: &p.owner,
             desc: w.uav,
-            whole_image: matches!(&p.fact, Fact::View(Ok(View::Texture {
-                whole_image: Some(_), depth: false, ..
-            }))),
+            whole_image: matches!(
+                &p.fact,
+                Fact::View(Ok(View::Texture {
+                    whole_image: Some(_),
+                    depth: false,
+                    ..
+                }))
+            ),
         })
     }
 }
@@ -463,7 +470,8 @@ pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLooku
     }
     let lookup = || {
         let slot = live.clear_slot(addr)?;
-        Arc::ptr_eq(slot.owner, &r.native.as_ref()?.owner).then_some(UavClearLookup::Found(slot.desc))
+        Arc::ptr_eq(slot.owner, &r.native.as_ref()?.owner)
+            .then_some(UavClearLookup::Found(slot.desc))
     };
     Some(lookup().unwrap_or(UavClearLookup::MissingBufferView))
 }
@@ -488,12 +496,18 @@ impl ResolvedClear {
                 if !Arc::ptr_eq(slot.owner, &r.native.as_ref()?.owner) {
                     return None;
                 }
-                let source = (gpu != 0 && slot.whole_image && slot.owner.history.is_some()
+                let source = (gpu != 0
+                    && slot.whole_image
+                    && slot.owner.history.is_some()
                     && !live.heaps.values().any(|h| {
-                        cpu.checked_sub(h.cpu).is_some_and(|d| d < h.count as usize * STRIDE)
+                        cpu.checked_sub(h.cpu)
+                            .is_some_and(|d| d < h.count as usize * STRIDE)
                     }))
-                    .then_some((slot.owner.generation, gpu));
-                return Some(Self { desc: slot.desc, source });
+                .then_some((slot.owner.generation, gpu));
+                return Some(Self {
+                    desc: slot.desc,
+                    source,
+                });
             }
         }
         match descriptor::resolve_uav_for_clear(cpu, r, what) {
@@ -503,10 +517,17 @@ impl ResolvedClear {
     }
 
     pub(super) fn matches(&self, live: &Registry, bound: BoundHeap, owner: &Arc<Resident>) -> bool {
-        let Some((generation, gpu)) = self.source else { return false };
-        let Ok(h) = live.bound_heap(bound, heap_kind::CBV_SRV_UAV) else { return false };
-        let Some(offset) = gpu.checked_sub(bound.base) else { return false };
-        if owner.generation != generation || offset % STRIDE as u64 != 0
+        let Some((generation, gpu)) = self.source else {
+            return false;
+        };
+        let Ok(h) = live.bound_heap(bound, heap_kind::CBV_SRV_UAV) else {
+            return false;
+        };
+        let Some(offset) = gpu.checked_sub(bound.base) else {
+            return false;
+        };
+        if owner.generation != generation
+            || offset % STRIDE as u64 != 0
             || offset / STRIDE as u64 >= u64::from(h.count)
         {
             return false;
@@ -514,9 +535,8 @@ impl ResolvedClear {
         // For this single-mip, one-slice typed owner there is one exact
         // whole UAV. Unused union bytes and an omitted default description
         // need not have the same representation on the two handles.
-        live.clear_slot(h.cpu + offset as usize).is_some_and(|slot| {
-            slot.whole_image && Arc::ptr_eq(slot.owner, owner)
-        })
+        live.clear_slot(h.cpu + offset as usize)
+            .is_some_and(|slot| slot.whole_image && Arc::ptr_eq(slot.owner, owner))
     }
 }
 

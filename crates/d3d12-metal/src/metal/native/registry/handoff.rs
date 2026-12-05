@@ -2,8 +2,8 @@
 //! Keep the original Activity error pending only for one exact, ungranted
 //! predecessor. All ordinary descriptor, residency, simultaneous and later
 //! ordered checks still run. No state transition creates an alias grant.
-use super::super::{handoff::Arguments, record::Check};
 use super::super::tiles::Arguments as TileArguments;
+use super::super::{handoff::Arguments, record::Check};
 use super::{Activity, Pins, Range, Resident, View};
 use crate::types::{dim, heap_type, resource_flags as flags, ResourceDesc};
 use dxil_metal::{
@@ -44,7 +44,7 @@ impl Image {
             && self.format == 26
             && self.size[2] == 1
             && self.flags == (flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS))
-        .then_some([self.size[0], self.size[1]])
+            .then_some([self.size[0], self.size[1]])
     }
 
     pub(super) fn replaces(self, old: Self) -> bool {
@@ -105,7 +105,10 @@ impl Operation {
     // simultaneous range. No two different owners can enter here together
     // for any of these bytes. Preserve the ordinary error for every decline.
     pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
-        let prior = self.candidate.then(|| activity.covering_image(r)).flatten()
+        let prior = self
+            .candidate
+            .then(|| activity.covering_image(r))
+            .flatten()
             .filter(|(_, e)| e.indirect_read.is_some() == self.indirect);
         match (activity.access(r), prior) {
             (Ok(()), Some((old, e))) if old == r && e.write => {
@@ -125,7 +128,10 @@ impl Operation {
         }
     }
 
-    fn distinct_images(&self, rows: &[dxil_metal::native_dxil::ResourceAccess]) -> Result<(), String> {
+    fn distinct_images(
+        &self,
+        rows: &[dxil_metal::native_dxil::ResourceAccess],
+    ) -> Result<(), String> {
         // Require ordinary, positively identified views even for inputs
         // a different, guarded rendering path could legally omit.
         let textures = rows
@@ -222,7 +228,9 @@ impl Operation {
             // lifetime check. A new use racing this observation is caught
             // at publication. Never infer a conditional store from binding.
             let renewal = !b.image.volume
-                && keep.allocations[&c.next.owner].submitted.load(Ordering::Acquire);
+                && keep.allocations[&c.next.owner]
+                    .submitted
+                    .load(Ordering::Acquire);
             let action = if b.image.volume {
                 if store.volume_source.is_none() || !store.unconditional {
                     return Err("volume lacks an independent full store".into());
@@ -267,7 +275,12 @@ impl Pins {
         self.activity.begin_list();
     }
 
-    pub(in crate::metal::native) fn begin_images(&mut self, group: &[Check], candidate: bool, indirect: bool) {
+    pub(in crate::metal::native) fn begin_images(
+        &mut self,
+        group: &[Check],
+        candidate: bool,
+        indirect: bool,
+    ) {
         let Some(spans) = &mut self.dispatch else {
             return;
         };
@@ -419,7 +432,11 @@ impl Pins {
         // write. Successful Metal completion must still confirm it.
         if let Some(args) = args {
             for (n, store) in args.proof.stores().iter().enumerate() {
-                let Some(b) = op.images.iter().find(|b| b.row == store.destination && b.write) else {
+                let Some(b) = op
+                    .images
+                    .iter()
+                    .find(|b| b.row == store.destination && b.write)
+                else {
                     continue;
                 };
                 if b.image.volume || (0..3).any(|i| args.extent[i] < b.image.size[i]) {
@@ -500,13 +517,17 @@ impl Pins {
                     .allocations
                     .get(id)
                     .ok_or("placed image was not pinned")?;
-                if let Some(warning) = self.invalidations.check(
-                    *id, owner.submitted.load(Ordering::Relaxed), queue,
-                )? {
+                if let Some(warning) =
+                    self.invalidations
+                        .check(*id, owner.submitted.load(Ordering::Relaxed), queue)?
+                {
                     // An indirect transfer may still be suppressed by
                     // the GPU. Report both facts together only on success.
-                    if let Some((_, notice)) = self.tile_warnings.iter().find(|(key, _)| key == id) {
-                        notice.set(warning).map_err(|_| "duplicate tiled transfer")?;
+                    if let Some((_, notice)) = self.tile_warnings.iter().find(|(key, _)| key == id)
+                    {
+                        notice
+                            .set(warning)
+                            .map_err(|_| "duplicate tiled transfer")?;
                     } else {
                         self.handoff_warnings.push(warning);
                     }
@@ -517,12 +538,19 @@ impl Pins {
                 enqueued: AtomicBool::new(false),
                 complete: AtomicBool::new(false),
             });
-            for id in self.handoffs.required.iter().copied().chain(self.invalidations.predecessors()) {
+            for id in self
+                .handoffs
+                .required
+                .iter()
+                .copied()
+                .chain(self.invalidations.predecessors())
+            {
                 active.insert(id, Arc::downgrade(&lease));
             }
             self.handoffs.reservation = Some(lease);
         }
-        self.invalidations.publish(self.allocations.values(), queue, observed);
+        self.invalidations
+            .publish(self.allocations.values(), queue, observed);
         for owner in self.allocations.values().filter(|r| r.placement.is_some()) {
             owner.submitted.store(true, Ordering::Relaxed);
         }

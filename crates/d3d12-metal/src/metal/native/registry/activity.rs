@@ -223,7 +223,14 @@ impl Activity {
         let last = self.spans.get(&(r.heap, r.lo))?;
         (r.lo < r.hi && r.hi <= last.end && last.allowed.is_empty()).then_some(())?;
         let earlier = last.earlier.as_ref()?.compute?;
-        Some((Range { hi: last.end, owner: last.owner, ..r }, earlier))
+        Some((
+            Range {
+                hi: last.end,
+                owner: last.owner,
+                ..r
+            },
+            earlier,
+        ))
     }
 
     pub(super) fn initialize_image(
@@ -368,13 +375,23 @@ mod tests {
     #[test]
     fn depth_resize_requires_one_exact_active_source() {
         let mut s = Activity::default();
-        let small = Range { owner: 2, hi: 8, ..A };
+        let small = Range {
+            owner: 2,
+            hi: 8,
+            ..A
+        };
         let large = Range { hi: 16, ..small };
         assert!(!s.sole_depth_source(A, small));
         s.access(A).unwrap();
         assert!(s.sole_depth_source(A, small));
         assert!(s.sole_depth_source(A, large));
-        for other in [A, B, C, Range { heap: 2, ..small }, Range { hi: A.lo, ..small }] {
+        for other in [
+            A,
+            B,
+            C,
+            Range { heap: 2, ..small },
+            Range { hi: A.lo, ..small },
+        ] {
             assert!(!s.sole_depth_source(A, other));
         }
         assert!(!s.sole_depth_source(Range { hi: 10, ..A }, small));
@@ -386,7 +403,13 @@ mod tests {
         assert!(!s.sole_depth_source(A, small));
         s.access(small).unwrap();
         assert!(s.access(A).is_err());
-        assert!(s.access(Range { lo: small.hi, hi: A.hi, ..C }).is_err());
+        assert!(s
+            .access(Range {
+                lo: small.hi,
+                hi: A.hi,
+                ..C
+            })
+            .is_err());
         s.access(tail).unwrap();
     }
 

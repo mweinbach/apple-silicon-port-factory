@@ -226,7 +226,11 @@ impl Arguments {
             return Err("invalid image initialization target".into());
         }
         let mut discard = Discard::new(target, width, height);
-        if self.witness.as_ref().is_some_and(witness::Witness::required) {
+        if self
+            .witness
+            .as_ref()
+            .is_some_and(witness::Witness::required)
+        {
             discard.counts = [0; 3];
         }
         unsafe {

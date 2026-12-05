@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 impl Operation {
     pub(super) fn prepare_witness(&self, args: &Arc<Arguments>, keep: &mut Pins) {
-        if args.witness_address().is_none() || self.distinct_images(args.proof.bindings()).is_err() {
+        if args.witness_address().is_none() || self.distinct_images(args.proof.bindings()).is_err()
+        {
             return;
         }
         // The compiler proved direct XY stores, a nonempty grid and one z
