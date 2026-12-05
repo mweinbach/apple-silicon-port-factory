@@ -10,6 +10,7 @@ use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, Shad
 use crate::{Error, StageInfo};
 
 pub mod arrays;
+pub mod query;
 
 pub struct ExtensionOutput<'a> {
     pub prepared: &'a PreparedShader<'a>,
@@ -50,6 +51,7 @@ pub(super) fn lower(
     inputs: &attachments::Options,
 ) -> Result<Vec<Box<dyn Extension>>, Error> {
     let mut extensions = Vec::new();
+    query::lower(words, values, &mut extensions)?;
     attachments::lower(words, inputs, &mut extensions)?;
     arrays::lower(words, values, &mut extensions)?;
     Ok(extensions)
