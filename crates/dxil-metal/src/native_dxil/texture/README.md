@@ -96,6 +96,12 @@ The ordinary descriptor test covers fingerprint-based reload separately.
 The last command checks the default producer on single-mip color resources
 and needs an installed Metal Shader Converter.
 
+Keep API and GPU validation enabled for the descriptor readbacks. Run the
+separate archive test with API validation alone. On the tested M3 Ultra,
+GPU instrumentation changed the serialized archive header to `cf fa ed fe`.
+The archive reader requires the universal container header `cb fe ba be`.
+The same sealed inputs passed that check with instrumentation off.
+
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
 export MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
@@ -106,7 +112,7 @@ export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
 export PORT_SHADER_MANIFEST_FALLBACK=0 PORT_PSO_MANIFEST_FALLBACK=0
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- texture1d wire::bindings --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- --exact native_descriptor_submission --test-threads=1 --nocapture
-cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- --ignored --exact texture1d::sealed::reload --test-threads=1 --nocapture
+MTL_SHADER_VALIDATION=0 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- --ignored --exact texture1d::sealed::reload --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin -- --ignored --exact texture1d::single_level_converter --test-threads=1 --nocapture
 ```
 
