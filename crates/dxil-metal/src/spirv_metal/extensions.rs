@@ -28,6 +28,11 @@ pub struct ExtensionOutput<'a> {
 }
 
 pub(super) trait Extension: Send + Sync {
+    /// Only the descriptor-array lowering supplies a table ABI for BindingArray.
+    fn descriptor_arrays(&self) -> bool {
+        false
+    }
+
     /// Finish lowering before the complete module is validated.
     fn after_import(&self, _module: &mut naga::Module) -> Result<(), Error> {
         Ok(())
