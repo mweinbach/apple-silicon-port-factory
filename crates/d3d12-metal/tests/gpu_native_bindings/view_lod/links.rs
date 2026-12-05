@@ -181,7 +181,7 @@ fn linear() -> SamplerDesc {
 
 // A malformed live plan must fail even with both image minima at zero.
 // The ordinary cache decoder separately checks the serialized links.
-fn missing_sampler_proof(d: &Draw) {
+fn missing_sampler_proof(d: &Draw, legacy: bool) {
     let mut p = with_root(root(false, false), VS, PAIRS);
     let ps = Arc::get_mut(&mut p).unwrap().ps.as_mut().unwrap();
     let Some(NativeBindings::Dxil(rows)) = &mut Arc::make_mut(ps).native_bindings else {
@@ -189,6 +189,15 @@ fn missing_sampler_proof(d: &Draw) {
     };
     let s = rows.iter().find(|a| a.sampled).unwrap().heap_lod_samplers[0];
     assert_eq!(rows[s as usize].instruction_clamp.take(), Some(false));
+    let reason = if legacy {
+        // Exercise the older floor-only contract independently.
+        for row in rows {
+            row.packed_samplers = None;
+        }
+        "inconsistent resource minimum links"
+    } else {
+        "inconsistent packed filter sampler links"
+    };
     let mut l = d.begin(&p, &d.target);
     l.gfx_root.set_constants(0, 0, &[0; 4]).unwrap();
     l.gfx_root.set_table(1, d.heap.gpu_base).unwrap();
@@ -196,10 +205,7 @@ fn missing_sampler_proof(d: &Draw) {
     let error = l.draw(3, 1, 0, 0).unwrap_err();
     // Release the open Metal command buffer before reusing the allocator.
     l.close().unwrap();
-    assert!(
-        error.contains("inconsistent resource minimum links"),
-        "{error}"
-    );
+    assert!(error.contains(reason), "{error}");
 }
 
 fn pairs(q: &Queue, d: &Draw, image: &Resource) {
@@ -222,7 +228,8 @@ fn pairs(q: &Queue, d: &Draw, image: &Resource) {
     d.set(0, image, &single(0.));
     d.set(1, image, &single(0.));
     d.check(q, &d.record(&p, SMALL, 0), [0.; 4]);
-    missing_sampler_proof(d);
+    missing_sampler_proof(d, false);
+    missing_sampler_proof(d, true);
     let late = d.record(&p, SMALL, 0);
     d.set(0, image, &single(3.));
     d.set(1, image, &single(1.));

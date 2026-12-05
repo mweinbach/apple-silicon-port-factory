@@ -315,6 +315,41 @@ fn verify(out: &Resource, expected: [[f32; 4]; 4]) {
     }
 }
 
+pub(super) fn packed_floor(q: &Queue) {
+    let image = super::packed_filter::image(
+        q,
+        dim::TEXTURE2D,
+        [8, 8, 2],
+        4,
+        |layer, mip, _, _, _| match (layer, mip) {
+            (1, 1) => 0x4fde_023f,
+            (1, 2) => 0x7fc0_03ff,
+            _ => u32::MAX,
+        },
+    );
+    let d = Draw::new();
+    let p = pipeline(VS, PS);
+    // MostDetailedMip is one. The absolute minimum of two must win
+    // over MaxLOD, select minification, and preserve the G/R mapping.
+    // At (0, 0) only a quarter of the bilinear footprint is in bounds.
+    let view = |floor: f32| [26, 5, 0x1681, 0, 1, 3, 0, 2, 0, floor.to_bits()];
+    d.sampler(SamplerDesc {
+        filter: 0x10,
+        address: [4; 3],
+        max_lod: 0.,
+        ..state()
+    });
+    d.set(0, &image, &view(0.));
+    d.check(q, &d.record(&p, 0., 1), [1., 0.01550293, 2., 3.]);
+    let late = d.record(&p, 0., 1);
+    d.set(0, &image, &view(2.));
+    d.check(q, &late, [0., 1.984375 * 0.25, 2., 3.]);
+    let late = d.record(&p, 0., 1);
+    d.set(0, &image, &view(2.5));
+    d.refuse(q, &late, "ResourceMinLODClamp");
+    heap::packed_floor(q);
+}
+
 fn levels(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource, one: &Resource) {
     d.sampler(state());
     d.set(0, two, &array(0.));
@@ -656,6 +691,16 @@ fn shared_layout() {
     assert_eq!(before[1][5][20..24], [0; 4]);
     d.refuse(&q, &d.record(&p, SMALL, 4), "packed sampler limits");
     assert_eq!(d.slots(), before);
+    let packed = super::packed_filter::image(&q, dim::TEXTURE2D, [2, 2, 2], 1, |_, _, _, y, _| {
+        [0x7fc0_03ff, 0x4fde_023f][y as usize]
+    });
+    d.set(0, &packed, &[26, 5, 0x1688, 0, 0, 1, 0, 2]);
+    assert_eq!(d.slots()[0][0][20..24], [0; 4]);
+    d.refuse(
+        &q,
+        &d.record(&p, SMALL, 0),
+        "checked native image and sampler metadata",
+    );
     heap::shared_layout(&q);
 }
 

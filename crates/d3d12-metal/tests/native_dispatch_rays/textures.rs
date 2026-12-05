@@ -12,7 +12,8 @@ struct Case {
     height: u32,
     inputs: Vec<Vec<u8>>,
     constants: Vec<Vec<u8>>,
-    point_sampler: bool,
+    packed_inputs: bool,
+    samplers: Vec<dxil_metal::StaticSampler>,
     initial: Vec<u8>,
     expected: Vec<u8>,
 }
@@ -20,7 +21,7 @@ struct Case {
 impl Case {
     fn footprint(&self, format: u32) -> PlacedFootprint {
         let bytes = match format {
-            41 => 4,
+            26 | 41 => 4,
             2 => 16,
             _ => unreachable!(),
         };
@@ -38,6 +39,7 @@ impl Case {
     fn texture(&self, list: &mut CommandList, data: &[u8], uav: bool) -> (Resource, Buffer) {
         let pixels = self.width as usize * self.height as usize;
         let format = match data.len() / pixels {
+            4 if !uav && self.packed_inputs && data.len() == pixels * 4 => 26,
             4 if data.len() == pixels * 4 => 41,          // R32_FLOAT
             16 if !uav && data.len() == pixels * 16 => 2, // R32G32B32A32_FLOAT
             _ => panic!("expected one float per pixel or four for an input"),
@@ -128,12 +130,9 @@ impl Case {
             ));
         }
         let mut global = root(false, params);
-        if self.point_sampler {
+        if !self.samplers.is_empty() {
             let mut desc = global.desc().clone();
-            desc.static_samplers.push(dxil_metal::StaticSampler {
-                filter: 0,
-                ..Default::default()
-            });
+            desc.static_samplers.clone_from(&self.samplers);
             global = RootSignature::new_deferred(desc);
         }
         let mut d = StateObjectDesc {
@@ -167,6 +166,9 @@ impl Case {
         let state = StateObject::new(d).unwrap();
         let rt = state.pipeline.as_ref().unwrap();
         let native = rt.native_shader().is_some();
+        if self.packed_inputs {
+            assert!(native, "packed readback requires the native linked kernel");
+        }
         eprintln!("complete library producer {}", rt.producer);
         let mut records = [0u8; 160];
         for (i, name) in [
@@ -324,7 +326,11 @@ fn indexed_textures_across_exports() {
             height: 4,
             inputs: (0..4).map(|l| words(&|p| value(l, p))).collect(),
             constants: vec![1u32.to_le_bytes().to_vec()],
-            point_sampler: true,
+            packed_inputs: false,
+            samplers: vec![dxil_metal::StaticSampler {
+                filter: 0,
+                ..Default::default()
+            }],
             initial: words(&|_| -99.),
             expected: words(&|p| {
                 let i = (p % 8 + p / 8 + 1) % 3;
@@ -338,6 +344,38 @@ fn indexed_textures_across_exports() {
         }
         .run(Some(1));
     }
+}
+
+#[test]
+#[ignore = "requires strict native and physical Metal 4 ray tracing"]
+fn packed_samples_across_exports() {
+    // Launch reads the midpoint. One lane hits and uses point filtering
+    // on the other image. The miss uses its own linear link to that image.
+    let mid = 1f32 - 2f32.powi(-14);
+    let high = 127f32 / 8192.;
+    Case {
+        dxil: signed(include_bytes!("../fixtures/packed_filter.ray.dxil")),
+        exports: ["Launch", "Miss", "Hit"].map(str::to_owned).to_vec(),
+        width: 2,
+        height: 1,
+        inputs: vec![bytes_of(&[0x7fc0_03ffu32, 0x4fde_023f]).to_vec(); 2],
+        constants: vec![],
+        packed_inputs: true,
+        samplers: vec![
+            dxil_metal::StaticSampler {
+                filter: 0x15,
+                ..Default::default()
+            },
+            dxil_metal::StaticSampler {
+                shader_register: 1,
+                filter: 0,
+                ..Default::default()
+            },
+        ],
+        initial: bytes_of(&[-99f32; 2]).to_vec(),
+        expected: bytes_of(&[mid + high, mid + mid]).to_vec(),
+    }
+    .run(None);
 }
 
 #[test]
@@ -371,7 +409,8 @@ fn external_texture_library() {
         height,
         inputs: sequence("srv"),
         constants: sequence("cb"),
-        point_sampler: false,
+        packed_inputs: false,
+        samplers: vec![],
         initial: read("initial"),
         expected: read("expected"),
     }

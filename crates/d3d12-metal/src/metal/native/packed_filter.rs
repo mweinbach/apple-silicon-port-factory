@@ -113,6 +113,12 @@ impl Uses {
         if c.producer != ShaderProducer::NativeDxil || !a.sampled || a.comparison {
             return Ok(Policy::default());
         }
+        // The native importer accepts integer Gather, but no filtered
+        // integer samples. Gather uses only the physical sampler state.
+        // It cannot inherit another image's extended limit restrictions.
+        if matches!(a.kind.texture_component(), Some(4 | 5)) {
+            return Ok(Policy::default());
+        }
         let current = a.packed_samplers.as_deref();
         let links = current.or(a.cube_samplers.as_deref());
         let mut states = States::default();

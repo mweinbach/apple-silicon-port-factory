@@ -35,6 +35,8 @@ mod capture;
 mod comparison;
 #[path = "gpu_tessellation/native.rs"]
 mod native;
+#[path = "gpu_tessellation/packed.rs"]
+mod packed;
 use objc2_metal::*;
 
 const VS_TRI: &[u8] = include_bytes!("fixtures/tess_tri.vs.dxil");

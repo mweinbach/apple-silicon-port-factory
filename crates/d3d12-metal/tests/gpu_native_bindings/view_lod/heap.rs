@@ -423,6 +423,42 @@ pub(super) fn shared_layout(q: &Queue) {
     d.refuse(q, &draw(), "packed sampler limits");
 }
 
+// s5 is shared by both physical paths. A packed image can read a mip
+// above sampler MaxLOD. Its ordinary sibling still needs a hardware mip.
+pub(super) fn packed_floor(q: &Queue) {
+    let two =
+        super::super::packed_filter::image(q, dim::TEXTURE2D, [8, 8, 2], 4, |_, mip, _, y, _| {
+            match mip {
+                1 => 0x4fde_023f,
+                2 => [0x7fc0_03ff, 0x4fde_023f][y as usize],
+                _ => u32::MAX,
+            }
+        });
+    let one = image(q, 1, false);
+    let d = Draw::new();
+    let ib = buffer(&[0, 1, 2]);
+    let p = Arc::new(pipeline(VS, SAMPLES));
+    let view = |floor: f32| [26, 5, 0x1688, 0, 0, 4, 0, 2, 0, floor.to_bits()];
+    d.sampler(SamplerDesc {
+        filter: 0x15,
+        max_anisotropy: 1,
+        mip_lod_bias: 0.,
+        max_lod: 0.,
+        ..state()
+    });
+    d.set(0, &two, &view(2.));
+    d.set(1, &two, &view(1.));
+    d.set(2, &one, &single(0.));
+    let mut args = words(5, 0.);
+    args[6..].fill(0.5f32.to_bits());
+    let draw = || d.heap_draw(&p, &ib, args, &d.target);
+    let mid = 1. - 2f32.powi(-14);
+    d.check(q, &draw(), [mid, 127. / 8192., 0., mid]);
+    let late = draw();
+    d.set(2, &one, &single(1.));
+    d.refuse(q, &late, "exceeds physical sampler MaxLOD");
+}
+
 pub(super) fn run(q: &Queue) {
     let d = Draw::new();
     let ib = buffer(&[0, 1, 2]);

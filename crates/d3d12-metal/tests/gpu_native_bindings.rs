@@ -62,6 +62,8 @@ mod mip;
 mod ordinary_depth;
 #[path = "gpu_native_bindings/packed.rs"]
 mod packed;
+#[path = "gpu_native_bindings/packed_filter.rs"]
+mod packed_filter;
 #[path = "gpu_native_bindings/portable.rs"]
 mod portable;
 #[path = "gpu_native_bindings/projection_capture.rs"]
@@ -113,6 +115,7 @@ fn native_descriptor_submission() {
         sampled(&q, true);
         sampled(&q, false);
         packed::run(&q, true);
+        packed_filter::run(&q);
         batches::run(&q);
         arrays::tables(&q);
         arrays::direct(&q);
