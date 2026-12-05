@@ -84,6 +84,20 @@ pub struct Input {
     pub texture_slot: Option<u8>,
 }
 
+impl Input {
+    fn class(&self) -> Option<ImageClass> {
+        let multi = self.multisampled;
+        match self.source {
+            Source::FramebufferColor(_) => None,
+            Source::StoredDepth => Some(ImageClass::Depth { multi }),
+            Source::StoredColor => Some(ImageClass::Sampled {
+                kind: self.numeric.kind(),
+                multi,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requirements {
@@ -249,23 +263,41 @@ struct Attachments {
 }
 
 impl Extension for Attachments {
+    fn after_import(&self, module: &mut naga::Module) -> Result<(), Error> {
+        // Establish descriptor identity before specialization can remove an
+        // inactive global. A failed import must never look like dead code.
+        for i in &self.requirements.inputs {
+            let Some(class) = i.class() else { continue };
+            let expected = naga::TypeInner::Image {
+                dim: ImageDimension::D2,
+                arrayed: self.requirements.layered,
+                class,
+            };
+            let mut found = module.global_variables.iter().filter(|(_, v)| {
+                v.binding
+                    .is_some_and(|b| (b.group, b.binding) == (i.set, i.binding))
+            });
+            let valid = found.next().is_some_and(|(_, v)| {
+                v.space == naga::AddressSpace::Handle && module.types[v.ty].inner == expected
+            });
+            if !valid || found.next().is_some() {
+                return Err(unsupported(
+                    "input attachment identity changed during import",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn emit(&self, out: &mut ExtensionOutput<'_>) -> Result<(), Error> {
         let mut plan = Requirements {
             layered: self.requirements.layered,
             inputs: Vec::new(),
         };
         for mut input in self.requirements.inputs.iter().cloned() {
-            if matches!(input.source, Source::FramebufferColor(_)) {
+            let Some(class) = input.class() else {
                 plan.inputs.push(input);
                 continue;
-            }
-            let multi = input.multisampled;
-            let class = match input.source {
-                Source::StoredDepth => ImageClass::Depth { multi },
-                _ => ImageClass::Sampled {
-                    kind: input.numeric.kind(),
-                    multi,
-                },
             };
             let expected = MetalBindingType::Texture {
                 dimension: ImageDimension::D2,
@@ -279,6 +311,17 @@ impl Extension for Attachments {
                 .filter(|r| (r.source.space, r.source.slot) == (input.set, input.binding));
             // A specialization or dead branch can eliminate a stored input.
             let Some(binding) = found.next() else {
+                let uses = out.prepared.info().get_entry_point(0);
+                let missing = out.prepared.module().global_variables.iter().any(|(h, v)| {
+                    v.binding
+                        .is_some_and(|b| (b.group, b.binding) == (input.set, input.binding))
+                        && !uses[h].is_empty()
+                });
+                if missing {
+                    return Err(unsupported(
+                        "active input attachment missing from binding plan",
+                    ));
+                }
                 continue;
             };
             let MetalSlot::Texture(slot) = binding.slot else {

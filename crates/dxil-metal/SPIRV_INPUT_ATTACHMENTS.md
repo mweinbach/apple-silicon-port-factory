@@ -139,20 +139,33 @@ The ignored iOS compile test also requires both mobile SDKs.
 
 ```sh
 CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 \
 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
   attachments --include-ignored --nocapture --test-threads=1
 ```
 
-The tagged tree has 592 modules. Under the surveyed Vulkan 1.3 and 1.4
-validation, 513 of 520 vertex, fragment and compute modules are valid.
-The other 72 entries include 71 valid modules. All 15 modules declaring
-`InputAttachment` are valid fragments. The
-[external tests](src/spirv_metal/checks/gpu/attachments/external.rs)
-pin their SHA-256 digests and validate the original bytes.
+SPIRV-Tools v2026.5 produced the same validity results for Vulkan 1.3
+and 1.4 across all 592 tagged modules.
 
-On M3 Ultra, the original fragments ran with independent vertices, bound
-inputs and full-image CPU comparisons. Twelve have observable attachment
+| Modules | Valid | Invalid |
+| --- | ---: | ---: |
+| Vertex | 223 | 3 |
+| Fragment | 251 | 4 |
+| Compute | 39 | 0 |
+| Other stages | 68 | 1 |
+| No entry point | 3 | 0 |
+
+All 15 modules declaring `InputAttachment` are valid fragments. Thirteen
+contain a total of 37 attachment reads. The
+[external tests](src/spirv_metal/checks/gpu/attachments/external.rs)
+pin their SHA-256 digests. SPIRV-Tools checks both the original bytes and
+the private copy immediately after attachment lowering. The latter still
+needs the checked Metal stage attributes before execution.
+
+On M3 Ultra, 19 draws of original fragments and 16 authored cases ran
+with independent vertices, bound inputs and full-image CPU comparisons.
+Twelve original fragments have observable attachment
 effects in these controls. The transparent GLSL fragment reads an attachment
 without affecting its output. Its HLSL and Slang counterparts only declare
 the capability. The draws also distinguish ordered overlapping color
