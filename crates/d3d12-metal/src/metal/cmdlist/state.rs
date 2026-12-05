@@ -36,6 +36,9 @@ pub mod view_flags {
     pub const DSV_READ_ONLY_DEPTH: u32 = 1;
     pub const DSV_READ_ONLY_STENCIL: u32 = 2;
     pub const IS_DSV: u32 = 0x100;
+    // The legacy Metal view may normalize the DXGI family, clamp a slice
+    // range or narrow a mip. Such a view cannot prove an unused native DSV.
+    pub(super) const INEXACT_DSV: u32 = 0x200;
 }
 
 fn clamp_slices(total: u32, first: u32, size: u32) -> (u32, u32) {
@@ -45,6 +48,52 @@ fn clamp_slices(total: u32, first: u32, size: u32) -> (u32, u32) {
 }
 
 impl TargetView {
+    // Each supported resource family has exactly one legal typed DSV.
+    // D24S8 and D32S8 have the same Metal representation.
+    fn depth_format(format: u32) -> Option<u32> {
+        match format {
+            19 | 20 => Some(20),
+            39 | 40 => Some(40),
+            44 | 45 => Some(45),
+            53 | 55 => Some(55),
+            _ => None,
+        }
+    }
+
+    pub(super) fn matches_depth(&self, r: &Resource, format: u32, samples: u32) -> bool {
+        self.flags & (view_flags::IS_DSV | view_flags::INEXACT_DSV) == view_flags::IS_DSV
+            && r.desc.Flags & crate::types::resource_flags::ALLOW_DEPTH_STENCIL != 0
+            && Self::depth_format(r.desc.Format) == Some(format)
+            && r.desc.SampleCount.max(1) == samples
+            && self.format == r.mtl_format.0 as u32
+            && crate::format::info(format).mtl == r.mtl_format
+    }
+
+    fn exact_dsv(&self, r: &Resource, d: &[u32; 6]) -> bool {
+        use crate::types::dim;
+        let format = if d[0] == 0 { r.desc.Format } else { d[0] };
+        if Self::depth_format(r.desc.Format) != Some(format) || d[2] & !3 != 0 {
+            return false;
+        }
+        let ms = r.desc.SampleCount > 1;
+        let array = |first, count| {
+            self.first_slice == first
+                && self.slices != 0
+                && (count == u32::MAX || self.slices == count)
+        };
+        match (r.desc.Dimension, ms, d[1]) {
+            (dim::TEXTURE1D, false, 1) | (dim::TEXTURE2D, false, 3) => {
+                r.desc.array_size() == 1 && u32::from(self.mip) == d[3]
+            }
+            (dim::TEXTURE1D, false, 2) | (dim::TEXTURE2D, false, 4) => {
+                u32::from(self.mip) == d[3] && array(d[4], d[5])
+            }
+            (dim::TEXTURE2D, true, 5) => r.desc.array_size() == 1,
+            (dim::TEXTURE2D, true, 6) => array(d[3], d[4]),
+            _ => false,
+        }
+    }
+
     pub const NULL: TargetView = TargetView {
         resource: 0,
         format: 0,
@@ -132,6 +181,12 @@ impl TargetView {
         let Some(d) = desc else {
             let mut v = Self::whole(r, r.mtl_format);
             v.flags = view_flags::IS_DSV;
+            if r.placed_in.is_some()
+                && r.native.is_some()
+                && Self::depth_format(r.desc.Format) != Some(r.desc.Format)
+            {
+                v.flags |= view_flags::INEXACT_DSV;
+            }
             return Ok(v);
         };
         let fmt = crate::format::view_format(d[0], r.mtl_format);
@@ -158,6 +213,9 @@ impl TargetView {
             5 => v.slices = 1,
             6 => (v.first_slice, v.slices) = clamp_slices(arr, u[0], u[1]),
             dim => return Err(format!("DSV view dimension {dim}")),
+        }
+        if r.placed_in.is_some() && r.native.is_some() && !v.exact_dsv(r, d) {
+            v.flags |= view_flags::INEXACT_DSV;
         }
         Ok(v)
     }
@@ -2235,7 +2293,7 @@ pub struct GfxState {
     pub(super) draw_pass: bool,
     /// Fast-path flag: `self.enc` is an open `draw_pass` whose `open_rtvs`/`open_dsv`
     /// already match the bound `rtvs`/`dsv`/PSO `rtv_formats` with no new pending clears
-    /// or discards, allowing `draw_encoder_for_rtv_formats` to return in O(1).
+    /// or discards, allowing `draw_encoder_for_pipeline` to return in O(1).
     pub(super) targets_clean: bool,
     /// A draw in the open draw pass may have written through UAVs.
     pub(super) pass_uav: bool,

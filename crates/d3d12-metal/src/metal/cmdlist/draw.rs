@@ -65,9 +65,36 @@ fn sanitize_metal_sample_position(x: f32, y: f32) -> MTLSamplePosition {
 }
 
 impl super::GfxState {
-    pub(super) fn depth_stencil_unused(&self) -> bool {
+    fn depth_stencil_unused(&self) -> bool {
         self.pso.as_ref().is_some_and(|p| p.depth_stencil_unused)
             || self.mesh.as_ref().is_some_and(|p| p.depth_stencil_unused)
+    }
+
+    // Admission and encoding must agree about which DSV touches real heap
+    // storage. The caller holds the bound target resources live while recording.
+    pub(super) unsafe fn transient_dsv(
+        &self,
+        captured: Option<&GraphicsPipeline>,
+    ) -> Result<Option<TargetView>, String> {
+        let Some(v) = self.dsv.filter(|v| v.resource != 0) else { return Ok(None) };
+        let (unused, format, samples) = if let Some(p) = captured.or(self.pso.as_deref()) {
+            (p.depth_stencil_unused, p.dsv_format, p.sample_count)
+        } else if let Some(p) = &self.mesh {
+            (p.depth_stencil_unused, p.dsv_format, p.sample_count)
+        } else {
+            return Ok(None);
+        };
+        if !unused {
+            return Ok(None);
+        }
+        let r = &*(v.resource as *const Resource);
+        if r.placed_in.is_none() {
+            return Ok(None);
+        }
+        if !v.matches_depth(r, format, samples) {
+            return Err("invalid inactive depth/stencil view for native pipeline".into());
+        }
+        Ok(Some(v))
     }
 }
 
@@ -678,9 +705,9 @@ impl CommandList {
         out
     }
 
-    /// True when the currently bound PSO's effective RTV mask matches the staged ICB batch
-    /// (or open render pass), so batching can continue without splitting passes.
-    pub(super) fn batch_rtvs_compatible(&self) -> bool {
+    /// Both the color mask and depth attachment must match the staged ICB
+    /// batch or open pass for batching to continue.
+    pub(super) fn batch_targets_compatible(&self) -> bool {
         let (eff_buf, eff_len) = self.effective_rtvs();
         let eff = &eff_buf[..eff_len];
         if self.icb.icb_prepass_pending {
@@ -707,12 +734,12 @@ impl CommandList {
         &mut self,
         opening_pre_raster_reads: u8,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
-        self.draw_encoder_for_rtv_formats(opening_pre_raster_reads, None)
+        self.draw_encoder_for_pipeline(opening_pre_raster_reads, None)
     }
 
     /// A deferred ICB batch can outlive the current PSO binding. Use its
     /// captured color mask and depth/stencil state together.
-    pub(super) unsafe fn draw_encoder_for_rtv_formats(
+    pub(super) unsafe fn draw_encoder_for_pipeline(
         &mut self,
         opening_pre_raster_reads: u8,
         captured: Option<&GraphicsPipeline>,
@@ -786,7 +813,7 @@ impl CommandList {
         // The registered DSV still constrains pass dimensions, samples and
         // layers. Its heap bytes must remain untouched when both tests and
         // writes are disabled. An explicit clear still targets the real DSV.
-        let transient = dsv.filter(|v| unused && (*(v.resource as *const Resource)).placed_in.is_some());
+        let transient = self.gfx.transient_dsv(captured)?;
         if !self.clears.pending_clears.is_empty() {
             let mut rtv_foldable = [false; 8];
             for (i, v) in rtvs.iter().enumerate().take(8) {
@@ -2016,7 +2043,7 @@ impl CommandList {
         }
         self.record_native_graphics(false, &[])?;
         if !self.icb.icb_segs.is_empty()
-            && self.batch_rtvs_compatible()
+            && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(false)
             && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov || p.ordered_route.is_some())
         {
@@ -2128,7 +2155,7 @@ impl CommandList {
         }
         self.record_native_graphics(true, &[])?;
         if !self.icb.icb_segs.is_empty()
-            && self.batch_rtvs_compatible()
+            && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(true)
             && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov || p.ordered_route.is_some())
         {

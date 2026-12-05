@@ -12,16 +12,19 @@ fn graphics_inputs(
     rtvs: &[TargetView],
     indexed: bool,
 ) -> Result<(), String> {
+    // SAFETY: The bound resources are live while the draw is recorded.
+    // Use the same attachment choice as the Metal pass, including for ICB.
+    let transient = unsafe { gfx.transient_dsv(None)? }.is_some();
     for (slot, v) in rtvs
         .iter()
         .enumerate()
         .chain(gfx.dsv.iter().map(|v| (8, v)))
     {
         if v.resource != 0 {
-            // SAFETY: Same lifetime contract as draw_encoder_for_rtv_formats.
+            // SAFETY: Same lifetime contract as draw_encoder_for_pipeline.
             // Capture the exact registration now, never a movable Resource address.
             let r = unsafe { &*(v.resource as *const Resource) };
-            out.push(Input::attachment(r, v, slot as u8, slot == 8, gfx.depth_stencil_unused())?);
+            out.push(Input::attachment(r, v, slot as u8, slot == 8 && transient)?);
         }
     }
     let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);

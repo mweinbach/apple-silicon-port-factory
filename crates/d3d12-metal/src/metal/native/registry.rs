@@ -121,6 +121,10 @@ impl Resident {
     }
 
     fn pin(self: &Arc<Self>, keep: &mut Pins) -> Result<(), String> {
+        self.bind(keep, true)
+    }
+
+    fn bind(self: &Arc<Self>, keep: &mut Pins, accesses_storage: bool) -> Result<(), String> {
         if self.released() {
             return Err("D3D owner was released before submission".into());
         }
@@ -128,7 +132,7 @@ impl Resident {
         // Repeat the placement check even for a lease acquired by an earlier
         // group. Each operation has its own set of potentially accessed slots.
         if let Some(placement) = &self.placement {
-            placement.check(id, keep)?;
+            placement.check(id, keep, accesses_storage)?;
         }
         keep.allocations
             .entry(id)
@@ -328,9 +332,13 @@ impl RecordedResource {
             .ok_or_else(|| "recorded resource is no longer live".into())
     }
 
-    pub(super) fn pin(&self, keep: &mut Pins) -> Result<usize, String> {
+    pub(super) fn bind_attachment(
+        &self,
+        keep: &mut Pins,
+        accesses_storage: bool,
+    ) -> Result<usize, String> {
         let owner = self.live()?;
-        owner.pin(keep)?;
+        owner.bind(keep, accesses_storage)?;
         Ok(Arc::as_ptr(&owner) as usize)
     }
 

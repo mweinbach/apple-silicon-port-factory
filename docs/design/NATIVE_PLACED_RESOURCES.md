@@ -29,6 +29,30 @@ required vertex and index buffers, indirect argument and count ranges,
 predication and all linked native stages. Shader tables and acceleration
 structures can reach additional objects and retain conservative checks.
 
+Binding a depth/stencil view can constrain the framebuffer even when
+[depth and stencil state](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_depth_stencil_desc)
+makes both planes irrelevant. A native pipeline that declares the format,
+always passes depth, disables depth writes and bounds, and disables both
+stencil faces can draw without accessing the placed depth/stencil bytes.
+The Metal pipeline still requires a matching attachment. Use a
+[memoryless texture](https://developer.apple.com/documentation/metal/mtlstoragemode/memoryless)
+of the selected mip size, format, sample count and layer count. Neither
+plane loads or stores. Keep the exact D3D registration alive and split
+passes when the pipeline starts using the real planes. Explicit clears
+still operate on the original texture, even if recorded before a draw
+that uses a memoryless attachment. An ordinary transition in this case
+does not transfer ownership or imply data inheritance between objects.
+
+Admission checks the original
+[typed DSV](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_depth_stencil_view_desc)
+before using this path. A clamped array range, a narrowed mip index or
+a format from a different DXGI family cannot establish a match. The
+bound DSV participates in same-draw conflicts even when its bytes are
+unused. If the shader samples that same resource through a compatible
+read-only binding, the sample counts as an actual heap access and must
+be ordered against earlier aliases. A deferred indirect batch uses the
+pipeline captured for the batch even if the current binding has changed.
+
 A recorded attachment, fixed placement use or named barrier captures the
 actual registration while the resource is alive. Submission checks that it
 is still live under the registry lock. Only after admission do queue leases
@@ -40,15 +64,22 @@ the allocation generation. Submission must find the same unique live buffer.
 An equal GPU address can belong to a replacement. A predecessor lookup can
 also hide an enclosing allocation, so the registry checks for overlapping
 addresses on both sides of a potentially aliased buffer. An ambiguous raw
-address fails even if an alias barrier has ordered the GPU work. A volatile
-table can still change after Close and undergoes the normal final slot and
-view checks. The guest bridge checks the ranges in the named buffers before
-forming addresses for [indirect commands](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect)
-and [predication](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-setpredication).
+address fails even if an alias barrier has ordered the GPU work.
 
-A tracked SRV or UAV write identifies the exact resource even if two live
-Metal buffers have identical GPU addresses. A tracked copy preserves that
-identity. Check the descriptor bytes, class, publication generation and
+For [indirect commands](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect)
+and [predication](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-setpredication),
+the guest bridge and trace reader know the exact argument, count and
+predicate buffers. They use `IndirectBuffer::new`, `execute_indirect_buffers`
+and `set_predication_buffer` to carry that identity through deferred encoding.
+Offsets, alignment and extents must fit those buffers. Each named owner
+must survive until submission, including when another live buffer has the
+same address.
+
+A volatile table can still change after Close and undergoes the normal
+final slot and view checks. A tracked SRV or UAV write identifies the exact
+resource even if two live Metal buffers have identical GPU addresses.
+A tracked copy preserves that identity. Check the descriptor bytes,
+class, publication generation and
 access type, then look up that owner at its own registered base. Check the
 entire extent against that allocation and its flags. For a
 [structured UAV counter](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters),
@@ -100,39 +131,72 @@ discard or full subresource copy. A discard alone promises no texel value.
 A successful admission makes no assertion about unspecified contents.
 
 The [authored draw and list tests](../../crates/d3d12-metal/tests/gpu_native_bindings/gather/placed.rs)
-fully clear each new render target. A separate test writes two rows through
-one ordinary texture and reads them through another without rewriting them.
-Both have the same description, offset, creation method and clear value,
-and both are in COMMON at the handoff. These tests cover late replacement,
+fully clear each new placed render target. A separate test writes two rows
+through one texture and reads them through another. Both have the same
+description, offset, creation method and clear value, and both are in COMMON
+at the handoff. For this opaque layout the test requires inherited pixels
+only with `D3D12_HEAP_FLAG_SHARED`. Without it the test reports the observed
+values and checks the untouched row padding. This exercises local placement.
+It does not test interprocess sharing. These tests cover late replacement,
 direct and indirect draws, named and wildcard barriers, unrelated and
 reversed barriers, retirement behind a fence, guarded readbacks, separate
 Execute calls and cross-queue waits. The
 [fixed root test](../../crates/d3d12-metal/tests/gpu_native_bindings/batches/placed.rs)
 checks replacement, nested placements and retirement with a guarded
 compute readback. The
+[depth/stencil test](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_stencil.rs)
+reads an initialized stencil plane following direct and indirect color
+draws with an unused overlapping DSV. Enabling depth or adding an explicit
+clear must reject that unordered combination. A separate positive case
+uses an aliasing barrier and clears both new planes. Other cases switch
+stencil writes on and off without rebinding the DSV and verify the explicit
+clear outside a scissor. The D32S8 stencil read uses compute. A separate
+D32 fragment load reads a read-only depth view after a late slot repair.
+The [attachment shape cases](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_stencil/shape.rs)
+check a D16 array view starting at mip one and slice one, and a four-sample
+D32 pass with a color resolve. The
+[shader source](../../crates/d3d12-metal/tests/fixtures/placed_stencil.hlsl)
+includes the DXC commands for reproducing all three inputs. The
 [structured view](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_views.rs)
 and [counter](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_counter.rs)
 cases switch between live aliases and repair a staged descriptor after
 Close. The counter test checks the exact count, padding and set of values.
-The source issues two separate atomic operations, so it leaves the order
-of returned values open. The
+The source issues two separate [atomic operations](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/interlockedadd),
+so it leaves the order of returned values open. The
 [guest COM test](../../crates/win32-rt/tests/d3d12_native_errors/placed.rs)
 also checks defined buffer inheritance with no intervening initialization
-of the destination. Both harnesses run cache-only readers.
+of the destination, final Release while the Metal allocation survives,
+and a predicated indirect dispatch with an overlapping dormant buffer.
+Substituting that neighbor in any one role must reject the entire batch.
+Both harnesses run cache-only readers.
 
 ```sh
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
+export PORT_REQUIRE_NATIVE_TESTS=1 PORT_SHADER_CACHE="$PWD/out/placed/shaders"
+export PORT_PSO_CACHE="$PWD/out/placed/psos" PORT_SHADER_CACHE_FALLBACK=0
+export PORT_PSO_MANIFEST=0 PORT_PSO_MANIFEST_FALLBACK=0
+export PORT_SHADER_MANIFEST=0 PORT_SHADER_MANIFEST_FALLBACK=0
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --lib -- metal::native:: metal::cmdlist::tests::overlap_hk:: metal::resource::tests::placed --test-threads=1
-cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --exact native_descriptor_submission --test-threads=1 --nocapture
+PORT_EI_ICB=1 PORT_ASYNC_COMMIT=1 AW2_SUBMIT_COALESCE=1 PORT_EMPTY_ENC_ELIDE=1 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- --exact native_descriptor_submission --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_placed_resources -- --test-threads=1
-PORT_SHADER_COMPILER=native PORT_REQUIRE_NATIVE_TESTS=1 cargo test --locked -p win32-rt --target aarch64-apple-darwin --test d3d12_native_errors -- --test-threads=1 --nocapture
+PORT_SHADER_COMPILER=native cargo test --locked -p win32-rt --target aarch64-apple-darwin --test d3d12_native_errors -- --test-threads=1 --nocapture
+PORT_SHADER_COMPILER=native cargo test --locked -p win32-rt --target aarch64-apple-darwin --lib -- --exact d3d12::resource::tests::placed_texture_residency_and_deferred_com_release_on_gpu --test-threads=1
+PORT_SHADER_COMPILER=native MTL_SHADER_VALIDATION=0 PORT_EI_ICB=1 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_graphics -- --exact linked_graphics_control --test-threads=1 --nocapture
+cargo check --locked -p d3d12-replay --target aarch64-apple-darwin
+cargo test --locked -p d3d12-replay --lib --target aarch64-apple-darwin -- metal_backend_barrier_chains_and_golden metal_backend_indirect_ indirect_va_offsets_tracks_all_address_bearing_arguments predication_clear_state_stencil_and_clear_rects_validation --test-threads=1 --nocapture
 ```
 
-Repeat the draw test with `MTL_SHADER_VALIDATION=0 PORT_EI_ICB=1` for the
+Repeat the binding and guest COM tests with `MTL_SHADER_VALIDATION=0 PORT_EI_ICB=1` for the
 ordinary indirect command buffer path. Keep API validation enabled. On an
 M3 Ultra, the same live placements shared GPU addresses in this mode and
 had distinct addresses with shader validation enabled. Each test reports
 which address layout it observed.
+
+For deferred expansion, repeat the binding test with
+`MTL_SHADER_VALIDATION=0 PORT_EI_ICB=1 PORT_ICB_PREPASS_COMPUTE=1 PORT_ENC_STATS=1`.
+Check the reported number of compute prepasses while recording the inactive
+DSV. Repeat the guest COM test with the parent compiler selector unset
+to include mixed producers on a host with the reference converter.

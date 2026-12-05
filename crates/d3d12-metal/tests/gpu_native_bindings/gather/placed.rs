@@ -34,7 +34,19 @@ pub(super) fn draw(q: &Queue, p: &Arc<GraphicsPipeline>, rs: &Arc<RootSignature>
         .unwrap(),
     );
     let at = |i| Resource::new_placed_default(&parent, stride * i, &d, "placed").unwrap();
-    inherited_texture(q, &parent, ResourceDesc { Flags: 0, ..d });
+    let ordinary = ResourceDesc { Flags: 0, ..d };
+    let shared = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                Flags: SHARED,
+                ..parent.desc
+            },
+            "shared texture aliases",
+        )
+        .unwrap(),
+    );
+    texture_handoff(q, &shared, ordinary);
+    texture_handoff(q, &parent, ordinary);
     ordered_lists(q, &at);
     let (a, b, target, other_target) = (at(0), at(0), at(1), at(1));
     let srv = |r| views::srv_entry(Some(r), None).unwrap();
@@ -199,10 +211,12 @@ fn missing_barrier(error: String) {
     );
 }
 
-// D3D defines inheritance here even for an opaque layout. Both objects are
-// placed at the same offset, have identical descriptions and no optimized
-// clear value, and are in COMMON at the handoff. Neither is an RT or DS.
-fn inherited_texture(q: &Queue, heap: &Arc<Heap>, d: ResourceDesc) {
+const SHARED: u32 = 1; // D3D12_HEAP_FLAG_SHARED
+
+// The descriptions, offsets and optimized clear values match and both
+// textures are in COMMON at the handoff. For this opaque layout D3D
+// guarantees inheritance with the shared flag. Test only local aliasing.
+fn texture_handoff(q: &Queue, heap: &Arc<Heap>, d: ResourceDesc) {
     let a = Resource::new_placed_default(heap, 0, &d, "written").unwrap();
     let b = Resource::new_placed_default(heap, 0, &d, "inherited").unwrap();
     let mut expected = [GUARD; 128];
@@ -250,8 +264,18 @@ fn inherited_texture(q: &Queue, heap: &Arc<Heap>, d: ResourceDesc) {
     let ordered = record(true);
     q.try_submit(&[&ordered.cb]).unwrap();
     q.wait_idle();
-    assert_eq!(read::<128>(&dst), expected);
-    eprintln!("placed texture inherited both rows and preserved padding");
+    let got = read::<128>(&dst);
+    for row in got.chunks_exact(64) {
+        assert_eq!(row[16..], [GUARD; 48]);
+    }
+    if heap.desc.Flags & SHARED != 0 {
+        assert_eq!(got, expected);
+    } else {
+        eprintln!(
+            "ordinary heap opaque texture retained both rows (unspecified): {}",
+            got == expected
+        );
+    }
 }
 
 // Producer and consumer lists contain only deferred clears and blits. The
