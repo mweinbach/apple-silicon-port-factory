@@ -249,6 +249,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unselected_null_still_needs_a_typed_compatible_view() {
+        assert!(unselected_null([28, 4, 0, 0, 0, 0], 9));
+        assert!(unselected_null([49, 5, 14, 2047, 1, 0], 14));
+        assert!(unselected_null([26, 5, 0, 0, 6, 0], 9));
+        assert!(!unselected_null([26, 5, 0, 0, 6, 0], 14));
+        for w in [
+            [0, 4, 0, 0, 0, 0],
+            [48, 5, 0, 0, 1, 0],
+            [50, 4, 0, 0, 0, 0],
+            [28, 8, 0, 0, 1, 0],
+            [28, 4, 15, 0, 0, 0],
+            [28, 4, 0, 1, 0, 0],
+            [28, 5, 0, 0, 0, 0],
+            [28, 5, 0, 2047, 2, 0],
+            [28, 5, 0, u32::MAX, 1, 0],
+            [28, 5, 0, 0, 1, 1],
+        ] {
+            assert!(!unselected_null(w, 9), "{w:?}");
+        }
+    }
+
+    #[test]
     fn additional_formats_require_fixed_matching_array_texels() {
         for (shader, component) in [
             (

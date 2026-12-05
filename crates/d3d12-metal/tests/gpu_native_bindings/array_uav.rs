@@ -20,6 +20,67 @@ const ROW: usize = 64;
 const IMAGE: usize = 8 * ROW;
 const STORAGE: usize = 8 * IMAGE;
 
+// Exercise the same logical mip chain as views of one placed array and
+// as whole single-mip parents. Preserve the original subresource order.
+enum MipImages {
+    Placed(Arc<Heap>, Box<Resource>),
+    Whole(Vec<Resource>),
+}
+
+impl MipImages {
+    fn new(d: &ResourceDesc, whole: bool) -> Self {
+        let hp = HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        };
+        if whole {
+            return Self::Whole(
+                (0..d.mip_levels())
+                    .map(|mip| {
+                        let single = ResourceDesc {
+                            Width: (d.Width >> mip).max(1),
+                            Height: (d.Height >> mip).max(1),
+                            MipLevels: 1,
+                            ..*d
+                        };
+                        Resource::new_committed_default(&single, &hp, "whole array").unwrap()
+                    })
+                    .collect(),
+            );
+        }
+        let heap = Arc::new(
+            Heap::new(
+                &HeapDesc {
+                    SizeInBytes: allocation_info(d).unwrap().0,
+                    Properties: hp,
+                    ..Default::default()
+                },
+                "array placement",
+            )
+            .unwrap(),
+        );
+        let image = Resource::new_placed_default(&heap, 0, d, "array mips").unwrap();
+        Self::Placed(heap, Box::new(image))
+    }
+
+    fn image(&self, mip: u32) -> &Resource {
+        match self {
+            Self::Placed(_, r) => r,
+            Self::Whole(levels) => &levels[mip as usize],
+        }
+    }
+
+    fn subresource(&self, sub: u32) -> CopyLoc<'_> {
+        match self {
+            Self::Placed(_, r) => CopyLoc::Subresource(r, sub),
+            Self::Whole(levels) => {
+                let mips = levels.len() as u32;
+                CopyLoc::Subresource(self.image(sub % mips), sub / mips)
+            }
+        }
+    }
+}
+
 fn pixel(layer: usize, mip: usize, x: usize, y: usize) -> [u32; 4] {
     let base = 1 + 400 * layer + 32 * mip + 16 * y + x;
     std::array::from_fn(|c| (base + c * 64) as u32)
@@ -97,6 +158,8 @@ enum Case {
     ReplaceNull,
     NullGap,
     ReplaceGap,
+    HoleGap,
+    FailedGap,
 }
 
 fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
@@ -145,7 +208,7 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
     let exchange = if shared { 1 } else { 2 };
     let bind = |array| {
         for (i, mip) in [0, exchange, 1, exchange, 3].into_iter().enumerate() {
-            if i == 4 && case == Case::Hole {
+            if i == 4 && case == Case::Hole || i == 1 && case == Case::HoleGap {
                 continue;
             }
             let gap = i == 1 && matches!(case, Case::NullGap | Case::ReplaceGap);
@@ -164,9 +227,10 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
         case,
         Case::Discard | Case::Hole | Case::Failed | Case::Untracked
     ));
-    if case == Case::Failed {
+    if matches!(case, Case::Failed | Case::FailedGap) {
+        let i = if case == Case::Failed { 4 } else { 1 };
         let bad = desc(&[28, 4]);
-        assert!(unsafe { tracked::write_uav(slot(4), None, Some((&out, 0)), Some(&bad)) }.is_err());
+        assert!(unsafe { tracked::write_uav(slot(i), None, Some((&out, 0)), Some(&bad)) }.is_err());
     }
     if case == Case::Untracked {
         descriptor::bump_desc_heap_range(slot(1), 24);
@@ -235,7 +299,12 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
     let mut l = record(None);
     if matches!(
         case,
-        Case::Discard | Case::Hole | Case::Failed | Case::Untracked
+        Case::Discard
+            | Case::Hole
+            | Case::Failed
+            | Case::Untracked
+            | Case::HoleGap
+            | Case::FailedGap
     ) {
         // Exercise capture planning. Never submit the mismatched reference.
         l.begin(&alloc).unwrap();
@@ -332,8 +401,9 @@ pub(super) fn run(q: &Queue, native: bool) {
     exercise(q, 2, false, false, Case::Matching);
     if native || super::packed::verified() {
         rg8::run(q, native);
+        r11::run(q, native);
     } else {
-        eprintln!("Skipping RG8 reference dispatches on an unqualified device");
+        eprintln!("Skipping additional array reference dispatches on an unqualified device");
     }
 }
 
@@ -342,4 +412,38 @@ pub(super) fn run(q: &Queue, native: bool) {
 fn physical() {
     let q = Queue::new(ListType::Direct, "array UAV checks").unwrap();
     run(&q, env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc"));
+}
+
+fn qualified_physical(label: &str, libraries: u64, run: fn(&Queue, bool)) {
+    let q = Queue::new(ListType::Direct, label).unwrap();
+    let native = env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc");
+    if !native {
+        assert!(
+            super::packed::verified(),
+            "reference dispatch requires the qualified device"
+        );
+        return run(&q, false);
+    }
+    let cache = d3d12_metal::metal::pipeline::pso_cache().unwrap();
+    let cached = env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only");
+    // Instrumented PSOs cannot supply a reusable Metal archive.
+    let instrumented = env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1");
+    if cached && !instrumented {
+        dxil_metal::pso_cache::run_archive_only(|| run(&q, true));
+        assert_eq!(cache.stats().compiles, 0);
+        assert!(cache.stats().archive_hits >= libraries);
+    } else {
+        run(&q, true);
+        if !instrumented {
+            cache.flush().unwrap();
+        }
+    }
+    if cached {
+        let stats = ShaderPipeline::global().unwrap().stats();
+        assert_eq!(stats.compiles, 0);
+        assert!(stats.disk_hits >= libraries);
+        eprintln!("{} shader disk hits, zero conversions", stats.disk_hits);
+    }
+    eprintln!("{:?}", cache.stats());
+    converters::assert_no_converters();
 }
