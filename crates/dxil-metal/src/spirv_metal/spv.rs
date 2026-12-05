@@ -2,6 +2,9 @@
 //! or cannot represent. This complements full Naga IR validation. Vulkan
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
+pub(super) mod combined;
+mod edit;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use spirv::{Decoration as D, ExecutionMode, MemorySemantics as Sem, Op, Scope};
@@ -281,8 +284,8 @@ pub(super) fn import(
 
 // Inventory can still report resources for modules that cannot be emitted as
 // MSL. Never use this permissive route to compile.
-pub(super) fn inspect(bytes: &[u8]) -> Result<naga::Module, Error> {
-    Ok(parse(bytes, false, &BTreeMap::new(), false)?.module)
+pub(super) fn inspect(bytes: &[u8]) -> Result<Imported, Error> {
+    parse(bytes, false, &BTreeMap::new(), false)
 }
 
 fn parse(
@@ -306,6 +309,7 @@ fn parse(
         Vec::new()
     };
     check_framing(&words)?;
+    let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
     let mut shader = false;
     let mut entries = BTreeSet::new();
@@ -528,13 +532,22 @@ fn parse(
             }
         }
     }
+    for (_, var) in module.global_variables.iter_mut() {
+        if let Some(rb) = var.binding {
+            if let Some(original) = split.0.get(&rb) {
+                var.name.get_or_insert_with(|| {
+                    format!("set{}_binding{}", original.group, original.binding)
+                });
+            }
+        }
+    }
     for extension in &extensions {
         extension.after_import(&mut module)?;
     }
     Ok(Imported {
         module,
         caps,
-        split: SplitBindings::default(),
+        split,
         extensions,
     })
 }
