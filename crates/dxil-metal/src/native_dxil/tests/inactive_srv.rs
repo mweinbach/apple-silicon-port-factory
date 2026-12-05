@@ -27,10 +27,15 @@ fn linked(access: &[ResourceAccess]) -> Vec<(u32, inactive::Guard)> {
 
 fn expected(zero: bool) -> Vec<(u32, inactive::Guard)> {
     let g = inactive::Guard {
+        group: 0,
         offset: 8,
         index: 3,
         word: 3,
-        zero,
+        predicate: if zero {
+            inactive::Predicate::Zero
+        } else {
+            inactive::Predicate::Nonzero
+        },
     };
     vec![(5, g), (6, g)]
 }
@@ -49,7 +54,7 @@ fn original_and_emitted_edges_exclude_only_the_two_loop_reads() {
         translate_unoptimized(&req).unwrap(),
     ] {
         assert_eq!(linked(&t.access), expected(true));
-        assert!(t.msl.contains("pf_args->unused"));
+        assert!(t.msl.contains("pf_args[0].unused"));
         assert!(t.msl.find("if (!valid) return;").unwrap() < t.msl.find("t.tex.read(").unwrap());
     }
 }
@@ -57,7 +62,7 @@ fn original_and_emitted_edges_exclude_only_the_two_loop_reads() {
 #[test]
 fn only_the_fixed_cbv_can_authorize_a_complete_physical_view() {
     let mut rows = inactive::source(DXIL, &layout()).unwrap();
-    let g = inactive::contract(&rows).unwrap().unwrap();
+    let g = inactive::contract(&rows).unwrap()[0];
     let mut alias = rows
         .iter()
         .find(|a| g.source_bytes(a).is_some())
@@ -77,7 +82,7 @@ fn only_the_fixed_cbv_can_authorize_a_complete_physical_view() {
     alias.index_value = Some(1);
     assert_eq!(g.source_bytes(&alias), None);
     rows.push(alias);
-    assert_eq!(inactive::contract(&rows).unwrap(), Some(g));
+    assert_eq!(inactive::contract(&rows).unwrap(), [g]);
     let i = rows
         .iter()
         .position(|a| matches!(a.kind, ResourceKind::Structured { .. }))
@@ -178,4 +183,139 @@ fn an_effect_before_the_check_or_on_a_skipped_path_forbids_exclusion() {
         append(&mut ir, b, 140, args, None);
         assert!(rows(&ir).is_empty());
     }
+}
+
+const INDEPENDENT: &[u8] = include_bytes!("../fixtures/independent.dxil");
+
+#[test]
+fn independent_arms_check_the_same_loaded_bits_before_effects() {
+    use inactive::{Guard, Predicate};
+    let rs = layout();
+    let options = CompileOptions::default();
+    let req = CompileRequest::new(INDEPENDENT, Some(&rs), &options);
+    let original = inactive::source(INDEPENDENT, &rs).unwrap();
+    let links = linked(&original);
+    assert_eq!(links.len(), 2);
+    let (tex, g) = links[0];
+    assert_eq!(tex, 5);
+    assert_eq!(
+        g,
+        Guard {
+            group: g.group,
+            offset: 8,
+            index: 3,
+            word: 5,
+            predicate: Predicate::FloatZero
+        }
+    );
+    for w in [0, 0x8000_0000] {
+        assert!(g.accepts(w));
+    }
+    for w in [
+        1,
+        0x8000_0001,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_1234,
+        1f32.to_bits(),
+    ] {
+        assert!(!g.accepts(w));
+    }
+    let (buffer, h) = links[1];
+    assert_eq!(buffer, 6);
+    assert_eq!(
+        h,
+        Guard {
+            group: h.group,
+            word: 3,
+            predicate: Predicate::Zero,
+            ..g
+        }
+    );
+    assert_ne!(g.group, h.group);
+    for t in [
+        translate(&req).unwrap(),
+        translate_unoptimized(&req).unwrap(),
+    ] {
+        let rows = linked(&t.access);
+        assert_eq!(rows.len(), 2);
+        for ((reg, g), &(expected, h)) in rows.into_iter().zip(&links) {
+            assert_eq!(reg, expected);
+            assert_eq!(
+                g,
+                Guard {
+                    group: g.group,
+                    ..h
+                }
+            );
+            assert!(t.msl.contains(&format!("pf_args[{}].unused", g.group)));
+        }
+        // The comparison follows the loop. The already executed CBV load
+        // supplies its raw word to both the guard and the actual vector.
+        let test = t.msl.find("bits & 0x7fffffffu").unwrap();
+        assert!(test < t.msl.find("as_type<float>(pf_word1)").unwrap());
+        assert!(test < t.msl.find("t.tex.read(").unwrap());
+        assert!(t.msl.contains("!= as_type<float>(0x00000000u)") || t.msl.contains("!= 0.0f"));
+    }
+}
+
+#[test]
+fn float_proof_requires_an_exact_zero_literal_and_the_correct_edge() {
+    for op in [1, 6, 9, 14] {
+        let mut ir = imported(INDEPENDENT);
+        let b = ir
+            .blocks
+            .iter_mut()
+            .find(|b| {
+                b.code
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Compare { predicate: 14, .. }))
+            })
+            .unwrap();
+        let cmp = b
+            .code
+            .iter_mut()
+            .find(|i| matches!(i.op, Op::Compare { predicate: 14, .. }))
+            .unwrap();
+        let Op::Compare { predicate, .. } = &mut cmp.op else {
+            unreachable!()
+        };
+        *predicate = op;
+        cmp.args.swap(0, 1);
+        let literal = cmp.args[0];
+        if matches!(op, 1 | 9) {
+            let Exit::Branch { yes, no, .. } = &mut b.exit else {
+                unreachable!()
+            };
+            std::mem::swap(yes, no);
+        }
+        ir.values[literal].data = ir::Data::Bits(0x8000_0000);
+        assert_eq!(rows(&ir).len(), 2);
+        for bits in [1, 0x3f80_0000, 0x7fc0_0000] {
+            ir.values[literal].data = ir::Data::Bits(bits);
+            assert!(rows(&ir).iter().all(|(r, _)| *r != 5));
+        }
+    }
+}
+
+#[test]
+fn a_write_before_the_float_load_prevents_early_rejection() {
+    let mut ir = imported(INDEPENDENT);
+    let store = find(&ir, 140);
+    let mut args = store.args.clone();
+    let zero = test(&mut ir).args[1];
+    args[1] = zero;
+    args[3] = zero;
+    append(&mut ir, 0, 140, args, None);
+    let code = &mut ir.blocks[0].code;
+    let i = code
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 59, .. }))
+        .unwrap();
+    let store = code.pop().unwrap();
+    code.insert(i, store);
+    for (instruction, op) in code.iter_mut().enumerate() {
+        op.loc.instruction = instruction;
+    }
+    assert!(rows(&ir).is_empty());
 }

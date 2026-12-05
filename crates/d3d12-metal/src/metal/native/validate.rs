@@ -294,11 +294,9 @@ impl Check {
                 }
                 live.buffer(slot.gpu_va, slot.metadata, keep)?;
                 if let Some(p) = &mut aliases.inactive {
-                    if let Some(bytes) = p.guard.source_bytes(a) {
-                        p.source = p.guard.cbv() == binding
-                            && p.guard.covered_by(slot.gpu_va, slot.metadata, bytes)
-                            && live.written_cbv(address, slot)?;
-                    }
+                    p.cbv(a, binding, slot.gpu_va, slot.metadata, || {
+                        live.written_cbv(address, slot)
+                    })?;
                 }
                 aliases.buffer(slot.gpu_va, slot.gpu_va + slot.metadata, Mode::Read);
                 return Ok(());

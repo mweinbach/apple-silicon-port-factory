@@ -4,10 +4,14 @@ use super::*;
 use descriptor::resource_heap as heap;
 use dxil_metal::{native::NativeBindings, native_dxil::inactive};
 
+#[path = "inactive/independent.rs"]
+mod independent;
 #[path = "inactive/replay.rs"]
 mod replay;
 
 const DXIL: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/inactive.dxil");
+const INDEPENDENT: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/independent.dxil");
 
 fn signature_for_test() -> Arc<RootSignature> {
     let mut cb = range(Class::Cbv, 2, 0, 1, 3);
@@ -40,9 +44,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_shader(DXIL)
+    }
+
+    fn with_shader(dxil: &[u8]) -> Self {
         let rs = signature_for_test();
         let pso = Arc::new(
-            ComputePipeline::new_with_all_opts(rs.clone(), DXIL, "conditional", true, false)
+            ComputePipeline::new_with_all_opts(rs.clone(), dxil, "conditional", true, false)
                 .unwrap(),
         );
         let f = Self {
@@ -74,8 +82,12 @@ impl Fixture {
     }
 
     fn params(&self, first: u32, end: u32, count: u32) {
+        self.words(first, end, count, 0);
+    }
+
+    fn words(&self, first: u32, end: u32, count: u32, weight: u32) {
         let mut words = [GUARD; 128];
-        words[64..68].copy_from_slice(&[first, end, 10, count]);
+        words[64..70].copy_from_slice(&[first, end, 10, count, 2f32.to_bits(), weight]);
         write(&self.cb, &words);
     }
 
@@ -254,12 +266,13 @@ fn late(q: &Queue, f: &Fixture, first: u32, count: u32) {
 }
 
 pub(super) fn run(q: &Queue) {
+    independent::run(q);
     let f = Fixture::new();
     let Some(NativeBindings::Dxil(rows)) = &f.pso.shader.native_bindings else {
         panic!("expected DXIL")
     };
-    let g = inactive::contract(rows).unwrap().unwrap();
-    assert!(g.zero);
+    let g = inactive::contract(rows).unwrap()[0];
+    assert_eq!(g.predicate, inactive::Predicate::Zero);
     assert_eq!((g.offset, g.index, g.word), (8, 3, 3));
     assert_eq!(rows.iter().filter(|a| a.inactive.is_some()).count(), 2);
     gpu_predicate(q, &f);

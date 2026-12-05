@@ -1,29 +1,38 @@
-//! A direct compute entry may require that one uniform branch stay inactive.
-//! Remove its edge and walk the entire remaining CFG, including back edges.
-//! Only rows with no reachable uses can benefit. The GPU checks the original
-//! integer operand at its comparison, before any shader effect.
+//! Remove one edge at a time and walk the remaining CFG, including back
+//! edges. Only rows with no reachable uses can benefit. Each exclusion
+//! needs its own uniform condition checked on the GPU before any effect.
 
 use super::{
     bindings::{Binding, Plan, ResourceAccess, ResourceKind as Kind},
     guarded::{before_effects, legacy_word, singleton},
     invalid,
-    ir::{Exit, Id, Inst, Op, Shader, Ty, UINT},
+    ir::{Exit, Id, Inst, Op, Shader, Ty, FLOAT, UINT},
     mip::{FAILED, MARKER, PASSED, SKIPPED},
     Result,
 };
 use crate::{
     runtime::DescriptorTableEntry, DescriptorRangeType as Class, RootSignature, ShaderStage,
 };
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write};
 
-/// A fixed DWORD in a table CBV. The marked SRVs have no reachable uses
-/// when the word's zero test equals `zero`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Predicate {
+    Zero,
+    Nonzero,
+    /// Either binary32 zero encoding. No dependence on denormal flushing,
+    /// NaN handling, or floating point reassociation is permitted.
+    FloatZero,
+}
+
+/// A fixed DWORD in a table CBV. Equal predicates share one private
+/// dispatch record, numbered in order of first use in the binding list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Guard {
+    pub group: u32,
     pub offset: u32,
     pub index: u32,
     pub word: u32,
-    pub zero: bool,
+    pub predicate: Predicate,
 }
 
 impl Guard {
@@ -35,7 +44,11 @@ impl Guard {
     }
 
     pub fn accepts(self, word: u32) -> bool {
-        (word == 0) == self.zero
+        match self.predicate {
+            Predicate::Zero => word == 0,
+            Predicate::Nonzero => word != 0,
+            Predicate::FloatZero => word & 0x7fff_ffff == 0,
+        }
     }
 
     /// An indexed CBV selection can also visit the same physical slot.
@@ -85,24 +98,59 @@ fn eligible(a: &ResourceAccess) -> bool {
         && !a.globally_coherent
 }
 
-/// Revalidate the common predicate, its exact source and every linked row
-/// when decoding the cache. No live descriptor contents travel on the wire.
-pub fn contract(rows: &[ResourceAccess]) -> Result<Option<Guard>> {
-    let Some(g) = rows.iter().find_map(|a| a.inactive) else {
-        return Ok(None);
-    };
-    if g.offset % 8 != 0
-        || rows.iter().filter_map(|a| g.source_bytes(a)).count() != 1
-        || rows.iter().any(|a| {
+fn number(groups: &mut HashMap<Guard, u32>, mut g: Guard) -> u32 {
+    g.group = 0;
+    let next = groups.len() as u32;
+    *groups.entry(g).or_insert(next)
+}
+
+/// The compiler, decoder and recording path must agree on record offsets.
+/// Never size an allocation from an unchecked group number.
+pub fn groups(guards: impl Iterator<Item = Guard>) -> Result<Vec<Guard>> {
+    let mut seen = HashMap::new();
+    let mut ordered = Vec::new();
+    for g in guards {
+        if g.group != number(&mut seen, g) {
+            return Err(invalid("noncanonical inactive SRV group"));
+        }
+        if g.group as usize == ordered.len() {
+            ordered.push(g);
+        }
+    }
+    Ok(ordered)
+}
+
+/// Revalidate each predicate, its exact source and every linked row when
+/// decoding the cache. No live descriptor contents travel on the wire.
+pub fn contract(rows: &[ResourceAccess]) -> Result<Vec<Guard>> {
+    let guards = groups(rows.iter().filter_map(|a| a.inactive))?;
+    if !guards.is_empty()
+        && (rows.iter().any(|a| {
             a.mip_guard.is_some()
                 || a.guarded_raw
                 || a.raster_ordered
-                || a.inactive.is_some_and(|h| h != g || !eligible(a))
-        })
+                || (a.inactive.is_some() && !eligible(a))
+        }) || guards.iter().any(|g| {
+            g.offset % 8 != 0 || rows.iter().filter_map(|a| g.source_bytes(a)).count() != 1
+        }))
     {
         return Err(invalid("inconsistent compute inactive SRV contract"));
     }
-    Ok(Some(g))
+    Ok(guards)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Site {
+    Integer {
+        comparison: Id,
+        operand: Id,
+    },
+    /// Inspect the exact bits that feed the original float extract. The
+    /// comparison may be much later, past other reads or shader effects.
+    Float {
+        load: Id,
+        lane: u32,
+    },
 }
 
 fn condition(
@@ -110,38 +158,63 @@ fn condition(
     plan: &Plan,
     defs: &[Option<&Inst>],
     cond: Id,
-) -> Option<(Guard, Id, bool)> {
+) -> Option<(Guard, Site, bool)> {
     let test = defs[cond]?;
     let Op::Compare {
-        predicate: op @ (32 | 33),
+        predicate: op @ (1 | 6 | 9 | 14 | 32 | 33),
         ..
     } = test.op
     else {
         return None;
     };
     let (x, y) = (test.args[0], test.args[1]);
-    let id = if ir.uint(x).ok() == Some(0) {
+    let float = op < 32;
+    let ty = if float { FLOAT } else { UINT };
+    let zero = |v| match ir.uint(v) {
+        Ok(0) => true,
+        Ok(0x8000_0000) => float,
+        _ => false,
+    };
+    let id = if zero(x) {
         y
-    } else if ir.uint(y).ok() == Some(0) {
+    } else if zero(y) {
         x
     } else {
         return None;
     };
-    if ir.ty(id).ok()? != UINT {
+    if ir.ty(id).ok()? != ty {
         return None;
     }
     let (a, word) = legacy_word(ir, plan, defs, id)?;
     let Binding::Table { offset, index } = a.binding else {
         return None;
     };
+    let (predicate, site) = if float {
+        let load = defs[id]?.args[0];
+        let lane = word % 4;
+        if plan.load_lanes.get(&load)? & (1 << lane) == 0 {
+            return None;
+        }
+        (Predicate::FloatZero, Site::Float { load, lane })
+    } else {
+        (
+            Predicate::Zero,
+            Site::Integer {
+                comparison: cond,
+                operand: id,
+            },
+        )
+    };
     let g = Guard {
+        group: 0,
         offset,
         index,
         word,
-        zero: true,
+        predicate,
     };
     g.source_bytes(a)?;
-    Some((g, id, op == 32))
+    // With two exact zeros, ordered and unordered equality agree.
+    Some((g, site, matches!(op, 1 | 9 | 32)))
 }
 
 /// Handles are symbolic in this emitter. Constructing or annotating a
@@ -193,21 +266,32 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
         }
     }
     let used = reachable_uses(ir, plan, None);
-    let mut best = vec![];
-    let mut test = None;
+    // Keep the previous largest integer proof for every row it covered.
+    // Other rows can have independent tests. Never combine two partial
+    // proofs to excuse a row used on both sides of a branch.
+    let mut best = vec![None; plan.access.len()];
     for (b, block) in ir.blocks.iter().enumerate() {
         let Exit::Branch { cond, yes, no } = block.exit else {
             continue;
         };
-        let Some((mut g, operand, eq)) = condition(ir, plan, &defs, cond) else {
+        let Some((g, site, eq)) = condition(ir, plan, &defs, cond) else {
             continue;
         };
-        // Test the actual SSA comparison. It can dominate the branch from
-        // an earlier block. A path returning before it must have no effects.
-        if !before_effects(ir, plan, |i| i.result == Some(cond)) {
+        let at = match site {
+            Site::Integer { comparison, .. } => comparison,
+            Site::Float { load, .. } => load,
+        };
+        if !before_effects(ir, plan, |i| i.result == Some(at)) {
             continue;
         }
         for (target, zero) in [(yes, eq), (no, !eq)] {
+            let mut guard = g;
+            if !zero {
+                if guard.predicate == Predicate::FloatZero {
+                    continue;
+                }
+                guard.predicate = Predicate::Nonzero;
+            }
             let active = reachable_uses(ir, plan, Some((b, target)));
             let rows: Vec<_> = plan
                 .access
@@ -215,24 +299,29 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
                 .enumerate()
                 .filter_map(|(n, a)| (used[n] && !active[n] && eligible(a)).then_some(n))
                 .collect();
-            if rows.len() > best.len() {
-                g.zero = zero;
-                best = rows;
-                test = Some((cond, operand, g));
+            let rank = (guard.predicate != Predicate::FloatZero, rows.len());
+            for n in rows {
+                if best[n].is_none_or(|(prev, _, _)| rank > prev) {
+                    best[n] = Some((rank, site, guard));
+                }
             }
         }
     }
-    let Some((cond, operand, g)) = test else {
-        return;
-    };
-    for &n in &best {
-        plan.access[n].inactive = Some(g);
+    let mut groups = HashMap::new();
+    for (a, choice) in plan.access.iter_mut().zip(best) {
+        let Some((_, site, mut g)) = choice else {
+            continue;
+        };
+        g.group = number(&mut groups, g);
+        a.inactive = Some(g);
+        if !plan.inactive_tests.contains(&(site, g)) {
+            plan.inactive_tests.push((site, g));
+        }
     }
-    if contract(&plan.access).is_ok() {
-        plan.inactive_test = Some((cond, operand, g.zero));
-    } else {
-        for n in best {
-            plan.access[n].inactive = None;
+    if contract(&plan.access).is_err() {
+        plan.inactive_tests.clear();
+        for a in &mut plan.access {
+            a.inactive = None;
         }
     }
 }
@@ -275,37 +364,83 @@ static_assert(sizeof(PFInactive) == {}, \"inactive dispatch ABI\");",
     .unwrap();
 }
 
-pub(super) fn prologue(s: &mut String, g: Guard) {
+pub(super) fn prologue(s: &mut String, guards: &[Guard]) {
+    let g = guards[0];
     writeln!(
         s,
         "  constant uint* root = pf_arguments;
   constant PFInactive* pf_args = reinterpret_cast<constant PFInactive*>(pf_arguments + {});
-  bool pf_exclude = false;
-  if (*reinterpret_cast<constant ulong*>(pf_arguments + {}) == {MARKER}ul) {{
-    root = pf_args->original;
-    pf_exclude = pf_args->report != nullptr;
-  }}
-  bool pf_checked = false;",
+  bool pf_private = *reinterpret_cast<constant ulong*>(pf_arguments + {}) == {MARKER}ul;
+  if (pf_private) root = pf_args->original;",
         g.offset / 4,
         g.offset / 4
     )
     .unwrap();
+    // In an ordinary indirect dispatch only the original table pointer
+    // exists. Do not touch any private record unless the marker is present.
+    for g in guards {
+        let n = g.group;
+        writeln!(
+            s,
+            "  bool pf_exclude{n} = pf_private && pf_args[{n}].report != nullptr;
+  bool pf_checked{n} = false;"
+        )
+        .unwrap();
+    }
 }
 
-pub(super) fn check(s: &mut String, operand: &str, zero: bool) {
-    let cmp = if zero { "==" } else { "!=" };
-    writeln!(s, "    if (pf_exclude && !pf_checked) {{
+fn check(s: &mut String, operand: &str, g: Guard) {
+    let n = g.group;
+    let cmp = match g.predicate {
+        Predicate::Zero => "bits == 0u",
+        Predicate::Nonzero => "bits != 0u",
+        Predicate::FloatZero => "(bits & 0x7fffffffu) == 0u",
+    };
+    writeln!(s, "    if (pf_exclude{n}) {{
       uint bits = {operand};
-      bool valid = bits {cmp} 0u;
+      bool valid = {cmp};
       if (!valid || all(tid == uint3(0))) {{
-        atomic_store_explicit(pf_args->report + 1, bits, memory_order_relaxed);
-        atomic_fetch_or_explicit(pf_args->report, valid ? {PASSED}u : {FAILED}u, memory_order_relaxed);
+        atomic_store_explicit(pf_args[{n}].report + 1, bits, memory_order_relaxed);
+        atomic_fetch_or_explicit(pf_args[{n}].report, valid ? {PASSED}u : {FAILED}u, memory_order_relaxed);
       }}
       if (!valid) return;
-      pf_checked = true;
+      pf_checked{n} = true;
     }}").unwrap();
 }
 
-pub(super) fn exit() -> String {
-    format!("{{ if (pf_exclude && !pf_checked && all(tid == uint3(0))) atomic_fetch_or_explicit(pf_args->report, {SKIPPED}u, memory_order_relaxed); return; }}")
+pub(super) fn comparison(s: &mut String, plan: &Plan, result: Option<Id>) {
+    for &(site, g) in &plan.inactive_tests {
+        if let Site::Integer {
+            comparison,
+            operand,
+        } = site
+        {
+            if result == Some(comparison) {
+                check(s, &format!("v{operand}"), g);
+            }
+        }
+    }
+}
+
+/// Read once, check the unmodified bits, and feed that same word to the
+/// float vector. This never hoists a conditional load or rounds a denormal.
+pub(super) fn loaded(s: &mut String, plan: &Plan, load: Id, lane: u32, expr: String) -> String {
+    let site = Site::Float { load, lane };
+    let Some((_, g)) = plan.inactive_tests.iter().find(|(at, _)| *at == site) else {
+        return expr;
+    };
+    let word = format!("pf_word{lane}");
+    writeln!(s, "    uint {word} = {expr};").unwrap();
+    check(s, &word, *g);
+    word
+}
+
+pub(super) fn exit(guards: &[Guard]) -> String {
+    let mut s = String::from("{ ");
+    for g in guards {
+        let n = g.group;
+        write!(s, "if (pf_exclude{n} && !pf_checked{n} && all(tid == uint3(0))) atomic_fetch_or_explicit(pf_args[{n}].report, {SKIPPED}u, memory_order_relaxed); ").unwrap();
+    }
+    s.push_str("return; }");
+    s
 }
