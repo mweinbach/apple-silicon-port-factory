@@ -518,7 +518,15 @@ fn indexed_fetch_storage_read_and_write() {
         );
         assert!(make(&[Descriptor::Texture(&wrong), planes[1]]).is_err());
         let snap = make(&planes).unwrap();
-        dispatch_tables(&gpu, &snap, &lib, &shader.function_name, 8);
+        dispatch_tables(
+            &gpu,
+            &snap,
+            &lib,
+            &shader.function_name,
+            8,
+            &gpu.table(),
+            &[],
+        );
         for d in 0..2 {
             let mut actual = [[0f32; 4]; 16];
             unsafe {
@@ -547,9 +555,10 @@ fn dispatch_tables(
     lib: &Library,
     name: &str,
     width: usize,
+    table: &ProtocolObject<dyn MTL4ArgumentTable>,
+    direct_buffers: &[&Buffer],
 ) {
-    let table = gpu.table();
-    unsafe { snap.bind(&table) }
+    unsafe { snap.bind(table) }
     let resident = gpu
         .device
         .newResidencySetWithDescriptor_error(&MTLResidencySetDescriptor::new())
@@ -560,11 +569,11 @@ fn dispatch_tables(
         .pipelines
         .compute_pipeline_from_function(None, lib, name)
         .unwrap();
-    gpu.run(&[], &[], |cb| {
+    gpu.run(direct_buffers, &[], |cb| {
         cb.useResidencySet(&resident);
         let enc = cb.computeCommandEncoder().unwrap();
         enc.setComputePipelineState(&pso);
-        enc.setArgumentTable(Some(&table));
+        enc.setArgumentTable(Some(table));
         enc.dispatchThreadgroups_threadsPerThreadgroup(line(1), line(width));
         enc.endEncoding();
     });
@@ -600,7 +609,15 @@ fn copy_selected_block_values() {
                 &[binding(0, 0, 2, &src), binding(0, 1, 2, &dst)],
             )
             .unwrap();
-        dispatch_tables(&gpu, &snap, &lib, &shader.function_name, 2);
+        dispatch_tables(
+            &gpu,
+            &snap,
+            &lib,
+            &shader.function_name,
+            2,
+            &gpu.table(),
+            &[],
+        );
         for i in 0..2 {
             for (b, expected) in [(&read[i], input[i]), (&write[i], input[1 - i])] {
                 let actual =
@@ -608,5 +625,104 @@ fn copy_selected_block_values() {
                 assert_eq!(actual, expected, "block {i}, optimize {optimize}");
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "DXC, spirv-val, offline Metal tools and a physical Metal 4 device"]
+fn co_bound_arrays_and_scalar_pair_keep_independent_slots() {
+    let gpu = Gpu::new();
+    let bytes = authored(&gpu, include_str!("aliases.hlsl"), false);
+    let source = ShaderSource::Spirv(&bytes);
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let yellow = [255, 255, 0, 255];
+    let rg = pixels(&gpu, red, green);
+    let by = pixels(&gpu, blue, yellow);
+    let clamp = sampler(&gpu, false);
+    let repeat = sampler(&gpu, true);
+    let pairs = [
+        Descriptor::Combined(&rg, &clamp),
+        Descriptor::Combined(&by, &repeat),
+    ];
+    let direct = gpu
+        .device
+        .newSamplerStateWithDescriptor(&sd(false))
+        .unwrap();
+    let mut opts = selected("main");
+    opts.bindings.slots.extend([
+        ((1, 0), MetalSlot::Buffer(6)),
+        ((1, 1), MetalSlot::Buffer(2)),
+        ((1, 2), MetalSlot::Texture(6)),
+    ]);
+    opts.bindings.combined_samplers.insert((1, 2), 7);
+    // Array sampler slots share the buffer namespace with the output.
+    opts.bindings.combined_samplers.insert((1, 0), 2);
+    assert!(translate_test(source, &opts).is_err());
+    opts.bindings.combined_samplers.insert((1, 0), 7);
+    for optimize in [false, true] {
+        opts.optimize = optimize;
+        let (lib, shader, t) = gpu.shader(source, &opts);
+        let abi = DescriptorArrays::from_reflection(&shader.reflection).unwrap();
+        assert_eq!(abi.tables.len(), 2);
+        assert!(abi
+            .tables
+            .iter()
+            .all(|t| t.combined && (t.set, t.binding) == (1, 0)));
+        let snap = abi
+            .snapshot(&gpu.device, &[binding(1, 0, 2, &pairs)])
+            .unwrap();
+        let plan = t.bindings();
+        assert_eq!(plan.resources.len(), 5);
+        for (binding, slot) in [
+            (0, MetalSlot::Buffer(6)),
+            (0, MetalSlot::Buffer(7)),
+            (1, MetalSlot::Buffer(2)),
+            (2, MetalSlot::Texture(6)),
+            (2, MetalSlot::Sampler(7)),
+        ] {
+            assert!(plan.resources.iter().any(|r| (
+                r.source.space,
+                r.source.slot,
+                r.slot,
+                r.combined
+            ) == (1, binding, slot, binding != 1)));
+        }
+        let output = gpu.buffer(&[GUARD; 20]);
+        let mut sizes = vec![0; plan.sizes_word_count as usize];
+        let tail = plan.resources.iter().find_map(|r| r.runtime_array).unwrap();
+        sizes[tail.size_index as usize] = 64;
+        let sizes = gpu.buffer(&sizes);
+        let table = gpu.table();
+        unsafe {
+            table.setAddress_atIndex(output.gpuAddress(), 2);
+            table.setAddress_atIndex(sizes.gpuAddress(), plan.sizes_buffer.unwrap().into());
+            table.setTexture_atIndex(rg.gpuResourceID(), 6);
+            table.setSamplerState_atIndex(direct.gpuResourceID(), 7);
+        }
+        // The snapshot already retains the texture used in the direct slot.
+        dispatch_tables(
+            &gpu,
+            &snap,
+            &lib,
+            &shader.function_name,
+            4,
+            &table,
+            &[&output, &sizes],
+        );
+        let words =
+            unsafe { std::slice::from_raw_parts(output.contents().as_ptr().cast::<u32>(), 20) };
+        for (i, selected) in [green, yellow, red, blue].iter().enumerate() {
+            let expected: [u32; 4] = std::array::from_fn(|k| {
+                ((selected[k] as f32 + 0.5 * green[k] as f32) / 255.).to_bits()
+            });
+            assert_eq!(
+                words[i * 4..i * 4 + 4],
+                expected,
+                "lane {i}, optimize {optimize}"
+            );
+        }
+        assert_eq!(words[16..], [GUARD; 4]);
     }
 }

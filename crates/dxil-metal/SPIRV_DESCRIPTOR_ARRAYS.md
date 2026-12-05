@@ -26,7 +26,10 @@ usual meaning. The array lowering needs no hidden vertex slots.
   the effective descriptor offsets. Image and sampler words are their Metal
   resource IDs. Create samplers with argument buffer support. Both halves of
   a combined descriptor use the same logical table of pairs. Distinct image
-  and sampler operands retain their own indices.
+  and sampler operands retain their own indices. The array extension pairs
+  separately declared image and sampler arrays at the same set and binding
+  before the scalar pass. Both halves must agree on their visible count.
+  Only private binding number allocation is shared with scalar pairs.
 * A `storage_texture` table requires the reflected view dimension, array
   shape, exact typed pixel format and read/write usage. Bind a compatible
   view for every element. Tables sharing a Metal image type can require
@@ -127,7 +130,7 @@ CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
   extensions::arrays::tests independent_indices_and_cached_tables \
   scalar_records_and_per_descriptor_lengths copy_selected_block_values \
-  indexed_fetch_storage_read_and_write \
+  indexed_fetch_storage_read_and_write co_bound_arrays_and_scalar_pair_keep_independent_slots \
   --include-ignored --nocapture --test-threads=1
 ```
 
@@ -156,6 +159,11 @@ reads a different storage image, queries dimensions and writes a result
 row. Both optimization settings check every texel in both images on the
 M3 Ultra, including untouched rows. A texture view exercises residency.
 Wrong usage and format are rejected before encoding.
+
+The co-bound array test crosses two image indices with two sampler indices
+in four lanes. A scalar pair in the same set uses the same numeric Metal
+indices in the texture and sampler namespaces. The test also rejects a
+sampler table that would overwrite the output buffer slot.
 
 ## Original stage readbacks
 

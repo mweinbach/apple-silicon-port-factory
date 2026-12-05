@@ -298,7 +298,8 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
     notes.extend(features::lower(&mut words)?);
     logical::lower(&mut words)?;
     arithmetic::lower(&mut words)?;
-    let split = combined::lower(&mut words)?;
+    let pairs = extensions.iter().flat_map(|e| e.paired_samplers()).copied();
+    let split = combined::lower(&mut words, pairs)?;
     let mut scalars = Scalars::default();
     let mut floats = BTreeSet::new();
     let mut zero_lod = BTreeSet::new();

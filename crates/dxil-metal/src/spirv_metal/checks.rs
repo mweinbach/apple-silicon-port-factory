@@ -692,7 +692,7 @@ fn independent_spirv_validation() {
     for aliases in [false, true] {
         let mut words = combined_fragment(aliases);
         validate_spirv(&bytes(&words));
-        spv::combined::lower(&mut words).unwrap();
+        spv::combined::lower(&mut words, []).unwrap();
         validate_spirv(&bytes(&words));
     }
     for original in [
