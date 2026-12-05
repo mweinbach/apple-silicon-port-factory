@@ -285,3 +285,115 @@ pub fn combined_fragment(aliases: bool) -> Vec<u32> {
     emit(Op::FunctionEnd, &[]);
     words
 }
+
+/// Two mat2 columns per array element occupy locations 3..=6. The integer
+/// follows at 7. Only the fragment declares Flat on that member. The vertex
+/// carries four distinct columns, so a transpose or a missing element is visible.
+pub fn interface_block(vertex: bool) -> Vec<u32> {
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x00010300, 0, 60, 0];
+    let mut op = |o: Op, w: &[u32]| {
+        words.push((((w.len() + 1) as u32) << 16) | o as u32);
+        words.extend_from_slice(w);
+    };
+    let io = if vertex { Space::Output } else { Space::Input } as u32;
+    op(Op::Capability, &[spirv::Capability::Shader as u32]);
+    op(Op::MemoryModel, &[0, 1]);
+    let mut entry = vec![if vertex { 0 } else { 4 }, 1, 0x6e69616d, 0, 15, 16];
+    if vertex {
+        entry.push(17);
+    }
+    op(Op::EntryPoint, &entry);
+    if !vertex {
+        op(
+            Op::ExecutionMode,
+            &[1, ExecutionMode::OriginUpperLeft as u32],
+        );
+    }
+    op(Op::Decorate, &[10, D::Block as u32]);
+    op(Op::Decorate, &[15, D::Location as u32, 3]);
+    if vertex {
+        op(
+            Op::Decorate,
+            &[16, D::BuiltIn as u32, BuiltIn::Position as u32],
+        );
+        op(Op::Decorate, &[17, D::Location as u32, 2]);
+    } else {
+        op(Op::MemberDecorate, &[10, 1, D::Flat as u32]);
+        op(Op::Decorate, &[16, D::Location as u32, 0]);
+    }
+    op(Op::TypeVoid, &[2]);
+    op(Op::TypeFunction, &[3, 2]);
+    op(Op::TypeFloat, &[4, 32]);
+    op(Op::TypeVector, &[5, 4, 2]);
+    op(Op::TypeVector, &[6, 4, 4]);
+    op(Op::TypeMatrix, &[7, 5, 2]);
+    op(Op::TypeInt, &[8, 32, 0]);
+    op(Op::Constant, &[8, 18, 2]);
+    op(Op::TypeArray, &[9, 7, 18]);
+    op(Op::TypeStruct, &[10, 9, 8]);
+    op(Op::TypePointer, &[11, io, 10]);
+    op(Op::TypePointer, &[12, Space::Output as u32, 6]);
+    op(Op::Variable, &[11, 15, io]);
+    op(Op::Variable, &[12, 16, Space::Output as u32]);
+    op(Op::Constant, &[4, 20, 0]);
+    op(Op::Constant, &[4, 21, 1f32.to_bits()]);
+    if vertex {
+        op(Op::TypePointer, &[13, Space::Input as u32, 5]);
+        op(Op::Variable, &[13, 17, Space::Input as u32]);
+        op(Op::Constant, &[8, 22, 1]);
+        for (id, x, y) in [(23, 21, 20), (24, 20, 20), (25, 20, 21), (26, 21, 21)] {
+            op(Op::ConstantComposite, &[5, id, x, y]);
+        }
+        op(Op::ConstantComposite, &[7, 27, 23, 24]);
+        op(Op::ConstantComposite, &[7, 28, 25, 26]);
+        op(Op::ConstantComposite, &[9, 29, 27, 28]);
+        op(Op::ConstantComposite, &[10, 30, 29, 22]);
+    }
+    op(Op::Function, &[2, 1, 0, 3]);
+    op(Op::Label, &[31]);
+    if vertex {
+        op(Op::Load, &[5, 32, 17]);
+        op(Op::CompositeConstruct, &[6, 33, 32, 20, 21]);
+        op(Op::Store, &[16, 33]);
+        op(Op::Store, &[15, 30]);
+    } else {
+        op(Op::Load, &[10, 32, 15]);
+        op(Op::CompositeExtract, &[4, 33, 32, 0, 0, 0, 0]);
+        op(Op::CompositeExtract, &[4, 34, 32, 0, 0, 1, 1]);
+        op(Op::CompositeExtract, &[4, 35, 32, 0, 1, 0, 1]);
+        op(Op::CompositeExtract, &[4, 36, 32, 0, 1, 1, 0]);
+        op(Op::FMul, &[4, 37, 35, 36]);
+        op(Op::CompositeExtract, &[8, 38, 32, 1]);
+        op(Op::ConvertUToF, &[4, 39, 38]);
+        op(Op::CompositeConstruct, &[6, 40, 33, 34, 37, 39]);
+        op(Op::Store, &[16, 40]);
+    }
+    op(Op::Return, &[]);
+    op(Op::FunctionEnd, &[]);
+    words
+}
+
+/// Read a block into a structurally equivalent local aggregate with its own
+/// nested array declaration. No pointer or layout is copied.
+pub fn logical_fragment() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let mut words = interface_block(false);
+    words[1] = 0x0001_0400;
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::Function) => {
+                out.push(Op::TypeArray, &[41, 7, 18]).unwrap();
+                out.push(Op::TypeStruct, &[42, 41, 8]).unwrap();
+            }
+            Some(Op::Load) => {
+                out.push(Op::Load, &[10, 43, 15]).unwrap();
+                out.push(Op::CopyLogical, &[42, 32, 43]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}

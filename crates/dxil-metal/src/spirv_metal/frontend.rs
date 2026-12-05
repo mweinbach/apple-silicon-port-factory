@@ -449,6 +449,7 @@ pub struct PreparedShader<'a> {
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
     frozen: Vec<spv::Frozen>,
+    notes: Vec<String>,
     split: super::bindings::SplitBindings,
     extensions: Vec<Box<dyn Extension>>,
     legacy_layout: bool,
@@ -472,6 +473,7 @@ fn prepare_inner<'a>(
         mut module,
         caps: spirv_capabilities,
         frozen,
+        notes,
         split,
         extensions,
     } = source.import(options)?;
@@ -540,6 +542,7 @@ fn prepare_inner<'a>(
         report,
         spirv_capabilities,
         frozen,
+        notes,
         split,
         extensions,
         legacy_layout: keep == KeepUnused::Yes,
@@ -717,6 +720,7 @@ impl PreparedShader<'_> {
         }
         let json = metadata::reflection(metadata::Entry {
             frozen: &self.frozen,
+            notes: &self.notes,
             requirements: &requirements,
             zero_initialize_workgroup_memory,
             source,
