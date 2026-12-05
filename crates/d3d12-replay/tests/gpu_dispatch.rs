@@ -562,7 +562,7 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
     let mut missing = (*native).clone();
     missing.native_bindings = None;
     assert!(runner.run_native(&missing).unwrap_err().contains("persisted binding"));
-    for problem in ["incomplete", "heap", "unbounded", "format", "atomic"] {
+    for problem in ["incomplete", "heap", "unbounded", "stale links", "format", "atomic"] {
         let mut invalid = (*native).clone();
         let Some(NativeBindings::Dxil(access)) = &mut invalid.native_bindings else { unreachable!() };
         let i = access.iter().position(|a| a.class == Class::Srv).unwrap();
@@ -579,8 +579,16 @@ fn check_samplers(dir: &Path, file: &Path, s: &Snapshot, stat: bool) {
                 access[i].count = None;
                 "unbounded"
             }
-            "format" => {
+            "stale links" => {
                 access[i].kind = ResourceKind::Texture2d { component: 5 };
+                "incomplete packed filter image links"
+            }
+            "format" => {
+                // An integer image has no float sampling proofs. Keep the plan
+                // consistent so the original view reaches the format check.
+                access[i].kind = ResourceKind::Texture2d { component: 5 };
+                access[i].packed_samplers = None;
+                access[i].heap_lod_samplers = Box::default();
                 "incompatible"
             }
             "atomic" => {
