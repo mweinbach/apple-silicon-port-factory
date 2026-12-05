@@ -1,0 +1,234 @@
+//! Authored GPU oracles. Compare NaNs by class because payloads may differ.
+//! Require exact bits for every other value, including signed zero.
+use super::super::precision::BINARY64;
+use super::*;
+use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
+
+fn run_words(g: &Gpu, k: &Kernel, input: &[u32], groups: u32) -> Vec<u32> {
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let layout = rs.layout();
+    let buffer = g.buffer(&bytes(input));
+    let mut args = layout.new_argument_buffer();
+    args.set_root_descriptor(layout, 0, buffer.gpuAddress());
+    g.dispatch(k, &args.bytes, &[&buffer], &[], [groups, 1, 1]);
+    read(&buffer)
+}
+
+fn double(words: &[u32]) -> f64 {
+    f64::from_bits(u64::from(words[0]) | (u64::from(words[1]) << 32))
+}
+
+fn check_double(actual: f64, expected: f64, lane: usize) {
+    if expected.is_nan() {
+        assert!(actual.is_nan(), "lane {lane}");
+    } else {
+        assert_eq!(actual.to_bits(), expected.to_bits(), "lane {lane}");
+    }
+}
+
+fn binary64(g: &Gpu, k: &Kernel) {
+    const GUARD: u32 = 0xcdcd_cdcd;
+    const N: usize = 32768;
+    let edge = [
+        0,
+        1 << 63,
+        1,
+        3,
+        0x000f_ffff_ffff_ffff,
+        f64::MIN_POSITIVE.to_bits(),
+        0.5f64.to_bits(),
+        1f64.to_bits(),
+        1f64.to_bits() + 1,
+        (-2f64).to_bits(),
+        f64::MAX.to_bits(),
+        f64::INFINITY.to_bits(),
+        f64::NEG_INFINITY.to_bits(),
+        f64::NAN.to_bits(),
+        0x7ff0_0000_0000_0001,
+        2f64.powi(-150).to_bits(),
+        2f64.powi(-150).to_bits() + 1,
+        f64::from(f32::MIN_POSITIVE).to_bits(),
+        f64::from(f32::MAX).to_bits(),
+        // Multiplication by 1 + 2^-52 crosses the binary32 midpoint
+        // by less than half a binary64 ulp. The product rounds back to
+        // the midpoint before the second tie rounds down to 1.0f.
+        0x3ff0_0000_0fff_ffff,
+        0x3ff0_0000_1000_0000,
+        0x3ff0_0000_3000_0000,
+    ];
+    let singles = [
+        0,
+        1 << 31,
+        1,
+        0x007f_ffff,
+        f32::MIN_POSITIVE.to_bits(),
+        f32::MAX.to_bits(),
+        f32::INFINITY.to_bits(),
+        f32::NEG_INFINITY.to_bits(),
+        f32::NAN.to_bits(),
+        0x7f80_0001,
+    ];
+    let mut seed = 0xc379_f571_b481_b2d5u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut input = vec![GUARD; 12 * N + 7];
+    for (lane, row) in input.chunks_exact_mut(12).enumerate() {
+        let (a, b) = if lane < edge.len().pow(2) {
+            (edge[lane / edge.len()], edge[lane % edge.len()])
+        } else {
+            (random(), random())
+        };
+        row[..4].copy_from_slice(&[a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]);
+        row[4] = singles
+            .get(lane)
+            .copied()
+            .unwrap_or_else(|| random() as u32);
+    }
+    let result = run_words(g, k, &input, (N / 64) as u32);
+    assert_eq!(&result[12 * N..], &[GUARD; 7]);
+    for (lane, row) in result.chunks_exact(12).enumerate() {
+        assert_eq!(&row[..5], &input[12 * lane..12 * lane + 5]);
+        assert_eq!(row[11], GUARD);
+        let product = double(row) * double(&row[2..]);
+        check_double(double(&row[5..]), product, lane);
+        if product.is_nan() {
+            assert!(f32::from_bits(row[7]).is_nan());
+        } else {
+            assert_eq!(row[7], (product as f32).to_bits(), "narrow lane {lane}");
+        }
+        let sign = if lane & 1 == 0 { 1 << 31 } else { 0 };
+        assert_eq!(row[8], sign | 0x3f80_0000 | ((lane as u32 >> 1) & 1));
+        check_double(double(&row[9..]), f64::from(f32::from_bits(row[4])), lane);
+    }
+    eprintln!("checked {N} binary64 products, conversions, midpoint selects and guards");
+}
+
+type Oracle = fn(&Gpu, &Kernel);
+const CASES: &[(&[u8], Oracle)] = &[(BINARY64, binary64)];
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn both_native_modes() {
+    let g = Gpu::new();
+    let rs = root(vec![super::super::storage::uav(0)]);
+    for &(dxil, check) in CASES {
+        for k in g.kernels(dxil, &rs, false) {
+            check(&g, &k);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the macOS and iPhoneOS Metal toolchains"]
+fn offline_targets() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let options = CompileOptions::default();
+    for target in [MetalTarget::macos(26, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for &(dxil, _) in CASES {
+            let req = CompileRequest::new(dxil, Some(&rs), &options);
+            for translate in [translate, translate_unoptimized] {
+                let t = translate(&req).unwrap();
+                assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+            }
+        }
+        eprintln!("both modes compiled for {target:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires macOS Metal tools and a physical Metal 4 device"]
+fn cached_precision() {
+    let player = std::env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only");
+    let dir = if player {
+        std::path::PathBuf::from(std::env::var_os("PORT_SHADER_CACHE").unwrap())
+    } else {
+        let dir = std::env::temp_dir().join(format!("precision-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let backend = if player {
+        BackendKind::CacheOnly
+    } else {
+        BackendKind::InProcess
+    };
+    let p = ShaderPipeline::with_policy(
+        CacheConfig {
+            disk_dir: Some(dir.clone()),
+            memory_limit_bytes: 1 << 20,
+        },
+        backend,
+        CompilerPolicy::Native,
+    )
+    .unwrap();
+    let g = Gpu::new();
+    let rs = root(vec![super::super::storage::uav(0)]);
+    let opts = CompileOptions {
+        min_macos: None,
+        ..Default::default()
+    };
+    for &(dxil, check) in CASES {
+        let req = CompileRequest::new(dxil, Some(&rs), &opts);
+        let s = p.compile(&req).unwrap();
+        assert_eq!(s.producer, ShaderProducer::NativeDxil);
+        assert_eq!(
+            s.native_bindings,
+            Some(crate::native::NativeBindings::Dxil(
+                translate(&req).unwrap().access
+            ))
+        );
+        check(&g, &g.metallib(&s));
+        if player {
+            let other = CompileOptions {
+                metal_function_name: Some("absent".into()),
+                ..opts.clone()
+            };
+            assert!(matches!(
+                p.compile(&CompileRequest::new(dxil, Some(&rs), &other)),
+                Err(crate::Error::Load(_))
+            ));
+        }
+    }
+    let stats = p.stats();
+    eprintln!(
+        "{backend:?} disk hits {}, compiles {}",
+        stats.disk_hits, stats.compiles
+    );
+    if player {
+        assert_eq!(stats.disk_hits as usize, CASES.len());
+        assert_eq!(stats.compiles, 0);
+        return;
+    }
+    assert_eq!(stats.compiles as usize, CASES.len());
+    drop(p);
+    let home = dir.join("empty");
+    std::fs::create_dir(&home).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "native_dxil::tests::gpu::precision::cached_precision",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("HOME", &home)
+        .env("PATH", &home)
+        .env("METAL_IRCONVERTER_DYLIB", home.join("missing"))
+        .env("PORT_SHADERD", home.join("missing"))
+        .env("PORT_NATIVE_DXIL_ASSERT_NO_CONVERTER", "1")
+        .env("PORT_SHADER_BACKEND", "cache-only")
+        .env("PORT_SHADER_CACHE", &dir)
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env("PORT_SHADER_TARGET", "unavailable")
+        .env_remove("PORT_SHADER_FINGERPRINT")
+        .env_remove("AW2_SHADER_FINGERPRINT")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}

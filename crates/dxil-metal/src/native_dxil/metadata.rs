@@ -308,6 +308,9 @@ impl<'a> Metadata<'a> {
                 | super::graphics::shader_flags(profile.kind)
                 | super::tessellation::shader_flags(profile.kind)
                 | super::mesh::shader_flags(profile.kind);
+            if profile.kind == dxbc::ProgramKind::Compute {
+                known |= super::precision::FLAGS;
+            }
             // A direct heap scene has no metadata declaration. Its actual
             // TraceRayInline and checked annotation are required after decode.
             let resource_heap = profile.minor >= 6 && flags & (1 << 30) != 0;
@@ -395,7 +398,7 @@ pub(super) fn check_container(c: &dxbc::Container<'_>, ir: &Shader) -> Result<()
         (Some(g), None, None) => g.check_container(c)?,
         (None, Some(m), None) => m.check_container(c)?,
         (None, None, Some(t)) => t.check_container(c)?,
-        (None, None, None) => (5, 0),
+        (None, None, None) => (5, super::precision::FEATURES),
         _ => return Err(invalid("multiple stage interfaces")),
     };
     let mut known = 0x808 | features | super::wave::FEATURE | super::arrays::FEATURES

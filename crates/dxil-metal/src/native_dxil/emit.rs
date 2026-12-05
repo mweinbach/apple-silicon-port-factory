@@ -59,6 +59,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     let mut s = preamble_for(plan);
+    if ir.values.iter().any(|v| v.ty == DOUBLE) {
+        s.push_str(include_str!("binary64.metal"));
+    }
     super::ray_query::preamble(&mut s, ir);
     if let Some(m) = &ir.mesh {
         m.emit(&mut s, ir, plan, entry)?;
@@ -181,9 +184,9 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
         Ty::Pointer { .. } => "uint",
-        Ty::CompareExchange => "uint2",
+        Ty::CompareExchange | Ty::SplitDouble => "uint2",
         UINT => "uint",
-        ULONG => "ulong",
+        ULONG | DOUBLE => "ulong",
         FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
         Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
@@ -199,7 +202,7 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     if matches!(v.data, Data::Result) {
         return Ok(format!("v{id}"));
     }
-    if v.ty == ULONG {
+    if matches!(v.ty, ULONG | DOUBLE) {
         return Ok(format!("0x{:016x}ul", ir.bits(id)?));
     }
     let bits = ir.uint(id)?;
@@ -293,6 +296,12 @@ fn buffer_argument(
 }
 
 fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
+    if ty == DOUBLE {
+        return match code {
+            2 => Ok(format!("pf_dmul({x}, {y})")),
+            _ => Err(invalid("unverified double operation")),
+        };
+    }
     if ty == FLOAT && code == 6 {
         return Ok(format!("fmod({x}, {y})"));
     }
@@ -327,6 +336,8 @@ fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
         4 => format!("pf_ftoi({x})"),
         5 => format!("float({x})"),
         6 => format!("float(as_type<int>({x}))"),
+        7 => format!("pf_dtof({x})"),
+        8 => format!("pf_ftod({x})"),
         11 => format!("as_type<{}>({x})", msl_type(ty)?),
         _ => return Err(invalid("unverified cast")),
     })
@@ -375,6 +386,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Cast(code) => cast(ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Dx { opcode: 101, .. } => format!("(ulong({}) | (ulong({}) << 32))", v(0)?, v(1)?),
+        Op::Dx { opcode: 102, .. } => format!("uint2(uint({0}), uint({0} >> 32))", v(0)?),
         Op::Dx {
             opcode: op @ (4 | 5 | 97..=100 | 108),
             ..

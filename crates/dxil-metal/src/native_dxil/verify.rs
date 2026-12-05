@@ -163,7 +163,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
             }
         }
         Op::Select | Op::Phi(_) => {
-            if !matches!(ty, BOOL | UINT | ULONG | FLOAT | Ty::Pointer { .. }) {
+            if !matches!(ty, BOOL | UINT | ULONG | FLOAT | DOUBLE | Ty::Pointer { .. }) {
                 return Err(unsupported(format!("select or phi on {ty:?}")));
             }
             let inputs = if matches!(i.op, Op::Select) {
@@ -188,6 +188,7 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                 ULONG => super::unsigned64::binary(code, flags),
                 UINT => code <= 12 && flags & !3 == 0,
                 FLOAT => matches!(code, 0..=2 | 4 | 6) && flags & !31 == 0,
+                DOUBLE => code == 2 && flags & !31 == 0,
                 BOOL => matches!(code, 10..=12) && flags == 0,
                 _ => false,
             };
@@ -208,8 +209,15 @@ fn instruction(ir: &Shader, i: &Inst, plan: &mut Plan) -> Result<()> {
                     | (3 | 4 | 11, FLOAT, UINT)
                     | (5 | 6 | 11, UINT, FLOAT)
                     | (5, BOOL, FLOAT)
+                    | (7, DOUBLE, FLOAT)
+                    | (8, FLOAT, DOUBLE)
             ) {
                 return Err(unsupported(format!("cast {code} from {src:?} to {ty:?}")));
+            }
+        }
+        Op::Extract(index) if ir.ty(a[0])? == Ty::SplitDouble => {
+            if index >= 2 || ty != UINT {
+                return Err(invalid("splitDouble extraction requires word 0 or 1"));
             }
         }
         Op::Extract(index) if ir.ty(a[0])? == Ty::Mask => {
@@ -293,6 +301,16 @@ fn check_dx(ir: &Shader, i: &Inst, ty: Ty, op: u32, name: &str, plan: &mut Plan)
         return Ok(());
     }
     match op {
+        101 | 102 => {
+            if op == 101 {
+                signature("makeDouble.f64", DOUBLE, &[UINT, UINT])?;
+            } else {
+                signature("splitDouble.f64", Ty::SplitDouble, &[DOUBLE])?;
+            }
+            for &id in a {
+                ir.defined(id)?;
+            }
+        }
         168..=173 => {
             let mesh = ir
                 .mesh

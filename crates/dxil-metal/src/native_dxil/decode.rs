@@ -21,7 +21,7 @@ pub(super) enum Type {
     Other,
 }
 
-fn types(block: &stream::Block) -> Result<Vec<Type>> {
+fn types(block: &stream::Block, compute: bool) -> Result<Vec<Type>> {
     let mut out = vec![];
     let mut name = None;
     let mut count = None;
@@ -33,6 +33,7 @@ fn types(block: &stream::Block) -> Result<Vec<Type>> {
             }
             (2, []) => Type::Plain(Ty::Void),
             (3, []) => Type::Plain(FLOAT),
+            (4, []) if compute => Type::Plain(DOUBLE),
             (7, [1]) => Type::Plain(BOOL),
             (7, [8]) => Type::Plain(BYTE),
             (7, [32]) => Type::Plain(UINT),
@@ -112,6 +113,7 @@ fn shape(types: &[Type], id: usize) -> Result<Ty> {
         ("dx.types.CBufRet.f32", [FLOAT, FLOAT, FLOAT, FLOAT]) => Ty::CBuffer(Scalar::F32),
         ("dx.types.Dimensions", [UINT, UINT, UINT, UINT]) => Ty::Dimensions,
         ("dx.types.fouri32", [UINT, UINT, UINT, UINT]) => Ty::Mask,
+        ("dx.types.splitdouble", [UINT, UINT]) => Ty::SplitDouble,
         _ => Ty::Other,
     };
     Ok(t)
@@ -136,6 +138,13 @@ pub(super) struct Import {
     pub value_types: Vec<usize>,
     expected: Vec<(Id, usize, Location)>,
     pub ir: Shader,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleKind {
+    Stage,
+    Compute,
+    Library,
 }
 
 impl Import {
@@ -175,6 +184,7 @@ impl Import {
                     _ => return Err(invalid("integer constant type")),
                 }),
                 (6, [v]) if t == FLOAT && *v <= u32::MAX as u64 => Data::Bits(*v),
+                (6, [v]) if t == DOUBLE => Data::Bits(*v),
                 (7, ids) => Data::Aggregate(ids.iter().map(|&x| x as usize).collect()),
                 (22, elements) if t == Ty::Other => Data::Packed(elements.to_vec()),
                 (11 | 12 | 20, _) => self.constant_address(ty, r)?,
@@ -575,14 +585,14 @@ impl Operands<'_> {
 
 impl Import {
     pub fn module(module: &stream::Block) -> Result<Self> {
-        Self::open(module, false)
+        Self::open(module, ModuleKind::Stage)
     }
 
     pub fn library(module: &stream::Block) -> Result<Self> {
-        Self::open(module, true)
+        Self::open(module, ModuleKind::Library)
     }
 
-    fn open(module: &stream::Block, library: bool) -> Result<Self> {
+    fn open(module: &stream::Block, kind: ModuleKind) -> Result<Self> {
         // PARAMATTR_GROUP strings are nul-terminated byte operands. The default
         // mode allows either treatment. No producer contract for forced FTZ or
         // preservation exists yet, even when only one function specifies it.
@@ -599,7 +609,10 @@ impl Import {
                 }
             }
         }
-        let mut reader = Self::with_types(types(module.one(TYPE_BLOCK_NEW)?)?, library)?;
+        let mut reader = Self::with_types(
+            types(module.one(TYPE_BLOCK_NEW)?, kind == ModuleKind::Compute)?,
+            kind == ModuleKind::Library,
+        )?;
         reader.functions(module)?;
         for b in module.children(CONSTANTS_BLOCK) {
             reader.constants(b)?;
@@ -629,7 +642,11 @@ pub(super) fn import(
     c: &dxbc::Container<'_>,
     profile: dxbc::ProgramInfo,
 ) -> Result<Shader> {
-    let mut reader = Import::module(module)?;
+    let mut reader = if profile.kind == dxbc::ProgramKind::Compute {
+        Import::open(module, ModuleKind::Compute)?
+    } else {
+        Import::module(module)?
+    };
     let &[function] = reader.definitions.as_slice() else {
         return Err(unsupported("multiple function bodies"));
     };
@@ -648,6 +665,7 @@ pub(super) fn check_profile(
     flags: u64,
 ) -> Result<()> {
     super::unsigned64::check_profile(ir, c, flags)?;
+    super::precision::check_profile(ir, c, flags)?;
     super::arrays::check_profile(ir, profile, c, flags)?;
     super::raster_order::check_profile(ir, profile, c, flags)?;
     super::wave::check_module(ir, c, module)?;
