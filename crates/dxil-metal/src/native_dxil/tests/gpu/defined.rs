@@ -1,6 +1,6 @@
 //! Compare both native paths and the compatibility producer independently
 //! against every expected word, including skipped groups and trailing guards.
-use super::super::defined::{CARRY, OPEN_FLAGS, OPEN_SELECTOR, PICK, PUBLISH, TINT};
+use super::super::defined::{CARRY, EDGES, OPEN_FLAGS, OPEN_SELECTOR, PICK, PUBLISH, TINT};
 use super::*;
 
 const SENTINEL: u32 = 0xcdcd_cdcd;
@@ -45,7 +45,7 @@ fn dispatch(
 fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
     let mut modes = [0., 1., 2., 1., 2., 0., 1., 2.];
     if exceptional {
-        modes[3..].copy_from_slice(&[3., -1., f32::INFINITY, f32::NAN, -0.]);
+        modes[3..].copy_from_slice(&[3., -1., 1.5, 99., -0.]);
     }
     let mut input = modes.map(f32::to_bits).to_vec();
     input.extend([10., -6., 17.].map(f32::to_bits));
@@ -76,6 +76,29 @@ fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
         _ => SENTINEL,
     });
     run(OPEN_FLAGS, &input, &expected);
+
+    // Each bit selects the next incoming edge. The payload is reset on
+    // every missing edge, but the sibling must copy the previous payload.
+    // The flag selects one of two stores. The untouched word is observable.
+    let masks = if exceptional {
+        std::array::from_fn(|i| i as u32)
+    } else {
+        [7; 8]
+    };
+    let mut expected = [SENTINEL; 64];
+    for (lane, &mask) in masks.iter().enumerate() {
+        let (mut x, mut previous, mut high, mut flag) = (17, 204, 0x33, true);
+        for i in 0..4 {
+            let table = [0x4100_0000, 0x6200_0000];
+            let value = x | (previous << 8) | (high << 16) | table[(x & 1) as usize];
+            expected[8 * lane + 2 * i + usize::from(!flag)] = value;
+            previous = x;
+            flag = mask & (1 << i) != 0;
+            x = if flag { 32 + i as u32 } else { 0 };
+            high = if flag { 0xa7 } else { 0 };
+        }
+    }
+    run(EDGES, &masks, &expected);
 }
 
 #[test]

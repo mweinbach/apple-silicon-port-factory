@@ -8,6 +8,7 @@ pub(super) const PICK: &[u8] = include_bytes!("../fixtures/guard_pick.dxil");
 pub(super) const TINT: &[u8] = include_bytes!("../fixtures/guard_tint.dxil");
 pub(super) const OPEN_FLAGS: &[u8] = include_bytes!("../fixtures/guard_open_flags.dxil");
 pub(super) const OPEN_SELECTOR: &[u8] = include_bytes!("../fixtures/guard_open_selector.dxil");
+pub(super) const EDGES: &[u8] = include_bytes!("../fixtures/guard_edges.dxil");
 
 fn declined(ir: &Shader) {
     match verify::check(ir, Some(&guard_root())) {
@@ -70,7 +71,7 @@ fn compile_guarded_libraries() {
     let opts = CompileOptions::default();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for bytes in [CARRY, PUBLISH, PICK, TINT, OPEN_FLAGS, OPEN_SELECTOR] {
+        for bytes in [CARRY, PUBLISH, PICK, TINT, OPEN_FLAGS, OPEN_SELECTOR, EDGES] {
             let req = CompileRequest::new(bytes, Some(&rs), &opts);
             for t in [
                 translate_unoptimized(&req).unwrap(),
@@ -81,6 +82,66 @@ fn compile_guarded_libraries() {
             }
         }
     }
+}
+
+#[test]
+fn back_edges_have_typed_copies_and_keep_the_original_range_contract() {
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(EDGES, Some(&rs), &opts);
+    let choices = phi_refinements(&req).unwrap();
+    assert_eq!(choices.len(), 3);
+    assert!(translate_strict(&req).is_err());
+    for t in [
+        translate_unoptimized(&req).unwrap(),
+        translate(&req).unwrap(),
+    ] {
+        assert_eq!(t.phi_refinements, choices);
+        for (ty, rhs) in [
+            ("i1", "false"),
+            ("i32", "0u"),
+            ("i64", "0x0000000000000000ul"),
+        ] {
+            let choice = choices.iter().find(|c| c.ty == ty).unwrap();
+            assert_eq!(choice.entry, "Edges");
+            assert_eq!(choice.bits, 0);
+            assert!(t
+                .msl
+                .contains(&format!("const auto next{} = {rhs};", choice.phi)));
+        }
+        assert!(t.msl.contains("0x000000a700000000ul"));
+        assert_eq!(t.access.len(), 2);
+    }
+
+    // The missing flag decides which store to execute. A bare GPU address
+    // has no length. The same conditional stores need a bounded view.
+    let rs = root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+        Param::Descriptor(
+            RootDescriptorKind::Uav,
+            RootDescriptor {
+                shader_register: 0,
+                register_space: 0,
+                flags: 0,
+            },
+        ),
+    ]);
+    let req = CompileRequest::new(EDGES, Some(&rs), &opts);
+    assert!(matches!(phi_refinements(&req),
+        Err(Error::Unsupported(e)) if e.contains("unchecked root buffer address")));
+}
+
+#[test]
+fn affected_private_load_needs_every_word_even_if_the_chosen_index_is_zero() {
+    let mut ir = imported(EDGES);
+    let mut stores = ir.blocks[0]
+        .code
+        .iter_mut()
+        .filter(|i| matches!(i.op, Op::Memory(Access::Store)));
+    let first = stores.next().unwrap().args[0];
+    // A second write through the same alias cannot initialize the other word.
+    stores.next().unwrap().args[0] = first;
+    cannot_refine(ir, "uninitialized private storage");
 }
 
 #[test]
