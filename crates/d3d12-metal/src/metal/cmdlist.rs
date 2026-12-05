@@ -27,6 +27,7 @@ mod opts;
 mod state;
 #[cfg(test)]
 mod tests;
+mod transitions;
 
 #[cfg(target_os = "macos")]
 pub(crate) use copy::metal_pixel_format_view_compatible;

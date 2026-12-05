@@ -2220,7 +2220,6 @@ impl CommandList {
     }
 
     pub(super) fn barrier_list_with(&mut self, items: &[Barrier], elide_r2r: bool, uav0_keep: bool) {
-        use MTLStages as S;
         // A kept transition can defer work until the next draw. It must
         // see the normal full native dependency, including deferred clears.
         self.rp_sync.native_attachments = 0..0;
@@ -2288,6 +2287,27 @@ impl CommandList {
             }
         }
         stats::inc(&stats::c::app_barrier);
+        self.plan_barriers(items, elide_r2r, uav0_keep, false);
+
+        // Forwarded dependencies describe accesses, not D3D state changes.
+        // Use the same queue and intra-pass planning, without recording new
+        // history. Returning to the original write state still needs a wait.
+        if !self.bar.transitions.edges.is_empty() {
+            let mut edges = std::mem::take(&mut self.bar.transitions.edges);
+            self.plan_barriers(&edges, false, uav0_keep, true);
+            edges.clear();
+            self.bar.transitions.edges = edges;
+        }
+    }
+
+    fn plan_barriers(
+        &mut self,
+        items: &[Barrier],
+        elide_r2r: bool,
+        uav0_keep: bool,
+        forwarded: bool,
+    ) {
+        use MTLStages as S;
         let masked_mode = !legacy_barriers() && barrier_masks();
         let elide_r2r = elide_r2r && masked_mode;
         let uav0_keep = uav0_keep && masked_mode;
@@ -2296,6 +2316,7 @@ impl CommandList {
         let non_uav_uav0 = self.opts.opt_clear_pass_fold_v2 && masked_mode && !uav0_keep;
         let ib_tight = self.opts.opt_ib_tight && masked_mode;
         let copy_light = self.is_copy_queue_light();
+        let track_transitions = masked_mode && !copy_light && !forwarded;
         let shader =
             S::Vertex | S::Object | S::Mesh | S::Fragment | S::Dispatch | S::AccelerationStructure;
         let track_read_only =
@@ -2627,7 +2648,7 @@ impl CommandList {
                             self.bar.mark_blit_safe(r);
                         }
                     }
-                    if s0 == s1 {
+                    if s0 == s1 && !forwarded {
                         stats::inc(&stats::c::rb_noop);
                         if elide_r2r {
                             continue;
@@ -2639,6 +2660,9 @@ impl CommandList {
                             && (!self.ps_to_cs_active()
                                 || self.cs_disp_passthrough_for(r).is_empty())
                         {
+                            if track_transitions {
+                                self.bar.transitions.transition(r, s0, s1);
+                            }
                             stats::inc(&stats::c::rb_r2r_elided);
                             continue;
                         }
@@ -2676,11 +2700,17 @@ impl CommandList {
                     } else {
                         self.source_stages_for_transition_with(r, eff_s0, s0, true, &batch_pt)
                     };
-                    if (eff_s0 & 0x8) != 0 && (eff_s1 & 0x8) == 0 {
-                        Self::pt_remove(&mut batch_pt, r);
+                    // A proven fresh COMMON upload has no source to carry.
+                    if track_transitions && !st_after.is_empty() {
+                        self.bar.transitions.transition(r, s0, s1);
                     }
-                    if (eff_s1 & 0x8) != 0 {
-                        Self::pt_insert(&mut batch_pt, r, st_after);
+                    if !forwarded {
+                        if (eff_s0 & 0x8) != 0 && (eff_s1 & 0x8) == 0 {
+                            Self::pt_remove(&mut batch_pt, r);
+                        }
+                        if (eff_s1 & 0x8) != 0 {
+                            Self::pt_insert(&mut batch_pt, r, st_after);
+                        }
                     }
                     let is_read_dst =
                         track_read_only && s1 != 0 && (eff_s1 & D3D12_WRITE_STATES) == 0;
