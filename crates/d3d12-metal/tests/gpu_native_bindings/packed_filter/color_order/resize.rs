@@ -4,13 +4,13 @@ use super::*;
 
 const WORDS: usize = 192 * 123 + 4;
 
-fn checked_pixels(r: &Resource, result: &Resource) {
+fn checked_pixels(r: &Resource, result: &Resource, expected: u32) {
     let w = r.desc.Width as usize;
     let h = r.desc.Height as usize;
     let pitch = w.next_multiple_of(64);
     for (i, got) in read::<WORDS>(result).into_iter().enumerate() {
         let pixel = i / pitch < h && i % pitch < w;
-        assert_eq!(got, if pixel { WORD } else { GUARD }, "word {i}");
+        assert_eq!(got, if pixel { expected } else { GUARD }, "word {i}");
     }
 }
 
@@ -53,7 +53,7 @@ pub(super) fn exercise(q: &Queue) {
                 warnings + usize::from(!explicit)
             );
             assert_eq!(read::<4>(&p.output), OLD.map(f32::to_bits));
-            checked_pixels(dst, &result);
+            checked_pixels(dst, &result, WORD);
         }
         // Neither an occupied old suffix nor a newly acquired extension
         // can be reused independently without ordering.
@@ -83,14 +83,19 @@ pub(super) fn exercise(q: &Queue) {
     reject(l);
     let tail_result = buffer(&[GUARD; WORDS]);
     write(&result, &[GUARD; WORDS]);
+    let warnings = WARNINGS.load(Ordering::Relaxed);
     let mut l = sample_from(&large);
     clear(&mut l, &small, NEW);
     l.aliasing_barrier(Some(&large), Some(&tail));
-    clear(&mut l, &tail, NEW);
+    // Different colors expose a store that corrupts the adjacent image.
+    assert_eq!(color(OTHER), [1.; 4]);
+    clear(&mut l, &tail, [1.; 4]);
     copy(&mut l, &tail, &tail_result);
     copy(&mut l, &small, &result);
     l.close().unwrap();
     submit(q, &l);
-    checked_pixels(&small, &result);
-    checked_pixels(&tail, &tail_result);
+    assert_eq!(WARNINGS.load(Ordering::Relaxed), warnings + 1);
+    assert_eq!(read::<4>(&p.output), OLD.map(f32::to_bits));
+    checked_pixels(&small, &result, WORD);
+    checked_pixels(&tail, &tail_result, OTHER);
 }
