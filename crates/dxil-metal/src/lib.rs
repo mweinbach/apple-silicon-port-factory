@@ -48,6 +48,7 @@ mod selection;
 pub mod signature;
 pub mod spirv_metal;
 pub mod vulkan_shader;
+pub mod vulkan_store;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, LinkedStages, MeshStages, ShaderCache, ShaderPipeline, StageVariants};
