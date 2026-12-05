@@ -57,7 +57,7 @@ pub(super) fn verify(
         }
         if op == 64 {
             let smp = &mut plan.access[sampler];
-            smp.sampler_lod = smp.sampler_lod.max(SamplerLod::Implicit);
+            smp.sampler_lod = smp.sampler_lod.max(SamplerLod::ImplicitGradient);
         }
         plan.access[n].comparison = true;
     } else {
@@ -74,7 +74,8 @@ pub(super) fn verify(
             ir.defined(a[15])?;
             plan.access[sampler].instruction_clamp = Some(true);
         }
-        plan.access[sampler].zero_bias = true;
+        let smp = &mut plan.access[sampler];
+        smp.sampler_lod = smp.sampler_lod.max(SamplerLod::Gradient);
     }
     plan.access[n].read = true;
     plan.access[n].sampled = true;
@@ -98,11 +99,6 @@ pub(in crate::native_dxil) fn check_sampling(
             if ((sampler.filter >> 7) & 3 == 1) != r.comparison {
                 return Err(invalid(
                     "static sampler comparison filter disagrees with declaration",
-                ));
-            }
-            if r.zero_bias && sampler.mip_lod_bias != 0. {
-                return Err(unsupported(
-                    "nonzero static sampler bias with explicit gradients",
                 ));
             }
         }
@@ -167,32 +163,15 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
     let v = |j: usize| value(ir, a[j]);
     let r = &plan.access[plan.handles[&a[0]]];
     let smp = &plan.access[plan.handles[&a[1]]];
-    writeln!(
-        s,
-        "      constant auto& smp = {};",
-        sampler(plan, smp)?
-    )
-    .unwrap();
+    writeln!(s, "      constant auto& smp = {};", sampler(plan, smp)?).unwrap();
     let dim = shape(r.kind)?;
-    let coords = dim.sample_coords(ir, &a[2..6])?;
-    let offsets = dim.offsets(ir, &a[6..9])?;
-    let offset = dim.sample_offset(&offsets);
-    let id = i.result.unwrap();
     if matches!(op, 64 | 65) {
-        let sample = lod::Sample {
-            dim,
-            dest: format!("v{id}.x"),
-            prefix: format!("t.tex.sample_compare(smp.state, {coords}, {}, ", v(9)?),
-            suffix: format!(", {offset})"),
-        };
-        writeln!(s, "      float lod = as_type<float>(uint(smp.meta));").unwrap();
-        if op == 64 {
-            let spatial = dim.sample_spatial(ir, &a[2..6])?;
-            let level = format!("t.tex.calculate_unclamped_lod(smp.state, {spatial}) + lod");
-            sample.emit(s, &level, lod::Operation::Implicit("bias(lod)"));
+        let operation = if op == 64 {
+            lod::Operation::Implicit { bias: None }
         } else {
-            sample.emit(s, "lod", lod::Operation::Level("level(lod)"));
-        }
+            lod::Operation::Level("pf_bias".into())
+        };
+        lod::emit(s, ir, i, r, Some(v(9)?), operation, None)
     } else {
         let gradient = |j| -> Result<String> {
             let values = (j..j + dim.axes)
@@ -201,24 +180,11 @@ pub(super) fn emit(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, op: u32) 
                 .join(", ");
             Ok(dim.spatial("float", &values, "0.0f"))
         };
-        let (dx, dy) = (gradient(9)?, gradient(12)?);
-        let field = if r.comparison { ".x" } else { "" };
-        if ir.undef(a[15]) {
-            writeln!(s, "      v{id}{field} = t.tex.sample(smp.state, {coords}, gradient2d({dx}, {dy}), {offset});").unwrap();
-        } else {
-            // The clamped operation requires isotropic filtering at submission.
-            // D3D11.3 §7.18.11 scales only the spatial derivatives by the
-            // dimensions of the first view level. A logical line has dy.y=0.
-            writeln!(s, "      float2 extent = float2(t.tex.get_width(), t.tex.get_height());").unwrap();
-            writeln!(s, "      float lod = log2(pf_max(length({dx} * extent), length({dy} * extent)));").unwrap();
-            let sample = lod::Sample {
-                dim,
-                dest: format!("v{id}{field}"),
-                prefix: format!("t.tex.sample(smp.state, {coords}, "),
-                suffix: format!(", {offset})"),
-            };
-            sample.emit(s, "lod", lod::Operation::Clamped(v(15)?));
-        }
+        let op = lod::Operation::Gradient {
+            dx: gradient(9)?,
+            dy: gradient(12)?,
+        };
+        let minimum = (!ir.undef(a[15])).then(|| v(15)).transpose()?;
+        lod::emit(s, ir, i, r, None, op, minimum)
     }
-    Ok(())
 }

@@ -355,23 +355,28 @@ impl SamplerFact {
         if access.sampler_lod == SamplerLod::Unknown {
             return Err("missing native sampler LOD operation");
         }
-        // At the anisotropy limit Metal can apply bias to the minor axis
-        // before limiting the ratio. D3D11.3 §7.18.11 biases the resulting
-        // LOD. An 8:1 footprint, 2x sampler and +1 instruction bias on
-        // Apple9 give mip 2 where D3D needs mip 3.
+        // Older derivative libraries cannot apply bias after limiting
+        // anisotropy, or keep spatial taps under an instruction minimum.
+        // Preserve those restrictions even after re-exporting the plan.
+        let footprint = access.sampler_lod.has_footprint();
         if self.anisotropic && access.sampler_lod == SamplerLod::InstructionBias {
             return Err("anisotropic filtering cannot preserve implicit instruction bias");
         }
         if bias != 0.
-            && (access.zero_bias || self.anisotropic && access.sampler_lod != SamplerLod::Explicit)
+            && (access.zero_bias
+                || self.anisotropic && !footprint && access.sampler_lod != SamplerLod::Explicit)
         {
             return Err("nonzero sampler MipLODBias with explicit gradients or implicit anisotropic filtering");
         }
         if (self.anisotropic || bias != 0.) && limits == 0 {
             return Err("anisotropy or MipLODBias requires representable native sampler limits");
         }
-        if access.instruction_clamp == Some(true) && (self.anisotropic || self.limits.is_none()) {
-            return Err("instruction MinLOD needs representable isotropic sampler limits");
+        if access.instruction_clamp == Some(true)
+            && (self.anisotropic && !footprint || self.limits.is_none())
+        {
+            return Err(
+                "instruction MinLOD needs representable sampler limits and a compatible shader",
+            );
         }
         Ok(())
     }

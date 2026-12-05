@@ -13,7 +13,9 @@
 //! neighboring mips, shortened to those endpoints when necessary.
 
 const LINEAR: u32 = 0xa1;
-const ANISOTROPIC: u32 = 0xa2;
+// The old a2 tag said only that anisotropy was enabled. Never infer a
+// limit from it. The new tags carry the actual ratio used by lod.metal.
+const ANISOTROPIC_BASE: u32 = 0xb0;
 const NEAREST: u32 = 0xa3;
 const LAST: u32 = 31 * 64;
 
@@ -40,7 +42,7 @@ pub fn limits(filter: u32, anisotropy: u32, min: f32, max: f32) -> Option<u32> {
         0 | 0x14 if integral => NEAREST,
         1 | 0x15 => LINEAR,
         0x55 if anisotropy == 1 => LINEAR,
-        0x55 if matches!(anisotropy, 2 | 4 | 8 | 16) => ANISOTROPIC,
+        0x55 if matches!(anisotropy, 2 | 4 | 8 | 16) => ANISOTROPIC_BASE + anisotropy,
         _ => return None,
     };
     Some((mode << 24) | (hi << 12) | lo)
@@ -52,9 +54,9 @@ pub(super) fn valid(word: u32) -> bool {
     lo <= hi
         && hi <= LAST
         && match word >> 24 {
-            LINEAR | ANISOTROPIC => true,
+            LINEAR => true,
             NEAREST => lo % 64 == 0 && hi % 64 == 0,
-            _ => false,
+            mode => matches!(mode.checked_sub(ANISOTROPIC_BASE), Some(2 | 4 | 8 | 16)),
         }
 }
 
@@ -88,7 +90,15 @@ mod tests {
             assert!(valid(limits(filter, 2, 0., 2.).unwrap()));
         }
         assert_eq!(limits(0x11, 0, 0., 1.), None);
-        for bad in [0, 1, 0xa1000001, 0xa1fff000, 0xa3001000, 0xff000000] {
+        for limit in [2, 4, 8, 16] {
+            let word = limits(0x55, limit, 0., f32::MAX).unwrap();
+            assert_eq!(word >> 24, 0xb0 + limit);
+            assert!(valid(word));
+        }
+        for bad in [
+            0, 1, 0xa1000001, 0xa1fff000, 0xa3001000, 0xff000000, 0xa27c0000, 0xb17c0000,
+            0xb37c0000, 0xc17c0000,
+        ] {
             assert!(!valid(bad));
         }
     }
