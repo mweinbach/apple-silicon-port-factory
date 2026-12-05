@@ -18,9 +18,18 @@ use objc2_metal::{
 };
 use std::sync::OnceLock;
 
-// RG32Float, RG11B10Float and RG16Float. View provenance, alias checks
-// and final admission must cover the same formats, including on cache hits.
-const QUALIFIED_FORMATS: [u32; 3] = [16, 26, 34];
+// The DXIL component and the actual view format are both significant.
+// Normalization comes from the view. DXC can describe the same load as
+// float or unorm float. Keep provenance, alias checks and admission in sync.
+// https://learn.microsoft.com/windows/win32/direct3d12/typed-unordered-access-view-loads
+fn components(dxgi: u32) -> &'static [u32] {
+    match dxgi {
+        16 | 26 | 34 => &[9], // RG32Float, RG11B10Float, RG16Float
+        17 | 36 | 50 => &[5], // RG32Uint, RG16Uint, RG8Uint
+        35 | 49 => &[9, 14],  // RG16Unorm, RG8Unorm
+        _ => &[],
+    }
+}
 
 // Called after the ordinary UAV checks, including usage, the 2D plane
 // and the 3D W range. A volume mip has one Metal slice. D3D's FirstWSlice
@@ -33,7 +42,7 @@ pub(super) fn source(
     ty: Texture,
     mip: u32,
 ) -> Option<u64> {
-    if !QUALIFIED_FORMATS.contains(&dxgi)
+    if components(dxgi).is_empty()
         || r.desc.Format != dxgi
         || r.desc.SampleCount != 1
         || r.desc.SampleQuality != 0
@@ -108,7 +117,8 @@ pub(super) fn admit(
     exact_view: bool,
     tier: Tier,
 ) -> Result<bool, String> {
-    if !QUALIFIED_FORMATS.contains(&dxgi) {
+    let allowed = components(dxgi);
+    if allowed.is_empty() {
         return Ok(false);
     }
     let format = format::info(dxgi).name;
@@ -122,7 +132,8 @@ pub(super) fn admit(
         || a.class != Class::Uav
         || !matches!(
             a.kind,
-            ResourceKind::Texture2d { component: 9 } | ResourceKind::Texture3d { component: 9 }
+            ResourceKind::Texture2d { component } | ResourceKind::Texture3d { component }
+                if allowed.contains(&component)
         )
         || !matches!(a.binding, Binding::Table { .. })
         || a.count != Some(1)
@@ -134,7 +145,7 @@ pub(super) fn admit(
         || a.raster_ordered
         || a.globally_coherent
     {
-        return Err(format!("unverified {format} read_write access (requires an exact single-mip 2D or full-depth 3D float UAV in one table slot with a load or store)"));
+        return Err(format!("unverified {format} read_write access (requires an exact single-mip 2D or full-depth 3D UAV in one table slot with a matching typed load or store)"));
     }
     // Query the execution device, including on a cache-only player. A
     // captured device string or the package builder's GPU proves nothing
@@ -172,11 +183,15 @@ mod tests {
         for other in ["", &id.replace("M3", "M4"), &id.replace("5047e", "5047f")] {
             assert!(!verified(other, Tier::Tier2, dxil, cs));
         }
-        for dxgi in QUALIFIED_FORMATS {
+        for dxgi in [16, 17, 26, 34, 35, 36, 49, 50] {
+            assert!(!components(dxgi).is_empty());
             assert_eq!(
                 crate::format::support(dxgi).1 & crate::format::support2::UAV_TYPED_LOAD,
                 0
             );
+        }
+        for other in [15, 18, 24, 33, 37, 38, 48, 51, 52] {
+            assert!(components(other).is_empty());
         }
     }
 }
