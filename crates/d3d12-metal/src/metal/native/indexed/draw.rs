@@ -40,7 +40,9 @@ pub(in crate::metal) fn record(
     image: Option<&[u8]>,
 ) -> Result<Option<u64>, String> {
     let dirs = directories(checks);
-    let project = checks.iter().any(|c| cube::eligible(c) || slice::eligible(c))
+    let project = checks
+        .iter()
+        .any(|c| cube::eligible(c) || slice::eligible(c))
         || (checks.iter().any(|c| c.r32 == Some(r32::Access::Sample))
             && checks.iter().any(|c| c.r32 == Some(r32::Access::Load)));
     if dirs.iter().all(Option::is_none) {

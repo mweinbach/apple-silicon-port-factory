@@ -372,7 +372,11 @@ pub(super) fn run(q: &Queue) {
         let mut damaged = NULL;
         damaged[last] = 1;
         put(&f.heap, BASE + 5, damaged);
-        f.fault(q, [5, 1, 0, 0], "table slot 9: live descriptor bytes disagree");
+        f.fault(
+            q,
+            [5, 1, 0, 0],
+            "table slot 9: live descriptor bytes disagree",
+        );
     }
     let retired = colors_resource(q, [99., 101.]);
     f.srv(5, Some(&retired), mip(1));

@@ -21,16 +21,33 @@ enum Case {
 fn compute(rs: &RootSignatureDesc, dxil: &[u8]) -> Writer<Vec<u8>> {
     let mut w = Writer::new(Vec::new()).unwrap();
     let mut emit = |c: Call<'_>| w.write(&c, 0).unwrap();
-    emit(Call::CreateDevice { device: DEV, feature_level: 0xc200 });
+    emit(Call::CreateDevice {
+        device: DEV,
+        feature_level: 0xc200,
+    });
     emit(Call::CreateCommandQueue {
         device: DEV,
         queue: QUEUE,
         desc: bytes_of(&CommandQueueDesc::default()),
     });
-    emit(Call::CreateCommandAllocator { device: DEV, allocator: ALLOC, list_type: 0 });
-    emit(Call::CreateRootSignature { device: DEV, root_signature: RS, blob: &rs.to_blob() });
+    emit(Call::CreateCommandAllocator {
+        device: DEV,
+        allocator: ALLOC,
+        list_type: 0,
+    });
+    emit(Call::CreateRootSignature {
+        device: DEV,
+        root_signature: RS,
+        blob: &rs.to_blob(),
+    });
     let cs = signed(dxil);
-    emit(Call::CreateComputePipelineState { device: DEV, pso: PSO, root_signature: RS, cs: &cs, flags: 0 });
+    emit(Call::CreateComputePipelineState {
+        device: DEV,
+        pso: PSO,
+        root_signature: RS,
+        cs: &cs,
+        flags: 0,
+    });
     w
 }
 
@@ -49,11 +66,21 @@ fn trace(case: Case) -> Vec<u8> {
         parameters: vec![],
         static_samplers: vec![],
     };
-    let mut w = compute(&rs, include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/coherent66.dxil"));
+    let mut w = compute(
+        &rs,
+        include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/coherent66.dxil"),
+    );
     let mut emit = |c: Call<'_>| w.write(&c, 0).unwrap();
-    for (resource, kind) in [(UP, heap_type::UPLOAD), (OUT, heap_type::DEFAULT), (READ, heap_type::READBACK)]
-    {
-        let flags = if resource == OUT { resource_flags::ALLOW_UNORDERED_ACCESS } else { 0 };
+    for (resource, kind) in [
+        (UP, heap_type::UPLOAD),
+        (OUT, heap_type::DEFAULT),
+        (READ, heap_type::READBACK),
+    ] {
+        let flags = if resource == OUT {
+            resource_flags::ALLOW_UNORDERED_ACCESS
+        } else {
+            0
+        };
         // A malformed trace can claim overlapping recorded addresses even
         // when playback has two unrelated backing allocations.
         let alias = case == Case::AmbiguousAddress && resource == READ;
@@ -61,27 +88,67 @@ fn trace(case: Case) -> Vec<u8> {
         emit(Call::CreateCommittedResource {
             device: DEV,
             resource,
-            heap_properties: bytes_of(&HeapProperties { Type: kind, ..Default::default() }),
+            heap_properties: bytes_of(&HeapProperties {
+                Type: kind,
+                ..Default::default()
+            }),
             heap_flags: 0,
             desc: bytes_of(&buffer_desc(size, flags)),
             initial_state: if resource == UP { 0xac3 } else { 0x400 },
             clear_value: None,
-            gpu_va: if alias { (UP << 24) + 256 } else { resource << 24 },
+            gpu_va: if alias {
+                (UP << 24) + 256
+            } else {
+                resource << 24
+            },
         });
     }
-    emit(Call::WriteResource { resource: UP, subresource: 0, offset: 0, data: bytes_of(&[GUARD; 4]) });
-    emit(Call::CreateCommandList { device: DEV, list: 30, list_type: 0, allocator: ALLOC, initial_pso: 0 });
+    emit(Call::WriteResource {
+        resource: UP,
+        subresource: 0,
+        offset: 0,
+        data: bytes_of(&[GUARD; 4]),
+    });
+    emit(Call::CreateCommandList {
+        device: DEV,
+        list: 30,
+        list_type: 0,
+        allocator: ALLOC,
+        initial_pso: 0,
+    });
     for dst in [OUT, READ] {
-        emit(Call::CopyBufferRegion { list: 30, dst, dst_offset: 0, src: UP, src_offset: 0, size: 16 });
+        emit(Call::CopyBufferRegion {
+            list: 30,
+            dst,
+            dst_offset: 0,
+            src: UP,
+            src_offset: 0,
+            size: 16,
+        });
     }
-    emit(Call::ResourceBarrier { list: 30, barriers: bytes_of(&transition(OUT, 0x400, 8, 0)) });
+    emit(Call::ResourceBarrier {
+        list: 30,
+        barriers: bytes_of(&transition(OUT, 0x400, 8, 0)),
+    });
     emit(Call::Close { list: 30 });
-    emit(Call::ExecuteCommandLists { queue: QUEUE, lists: U64s::from_slice(&[30]) });
+    emit(Call::ExecuteCommandLists {
+        queue: QUEUE,
+        lists: U64s::from_slice(&[30]),
+    });
 
     for (heap, cpu_start, gpu_start) in [(STAGE, CPU, 0), (VISIBLE, DST, GPU)] {
-        let d =
-            DescriptorHeapDesc { NumDescriptors: 4, Flags: u32::from(heap == VISIBLE), ..Default::default() };
-        emit(Call::CreateDescriptorHeap { device: DEV, heap, desc: bytes_of(&d), cpu_start, gpu_start });
+        let d = DescriptorHeapDesc {
+            NumDescriptors: 4,
+            Flags: u32::from(heap == VISIBLE),
+            ..Default::default()
+        };
+        emit(Call::CreateDescriptorHeap {
+            device: DEV,
+            heap,
+            desc: bytes_of(&d),
+            cpu_start,
+            gpu_start,
+        });
     }
     let raw = [39u32, 1, 1, 0, 1, 0, 0, 0, 1, 0];
     let structured = [0u32, 1, 1, 0, 1, 4, 0, 0, 0, 0];
@@ -93,12 +160,31 @@ fn trace(case: Case) -> Vec<u8> {
         desc: Some(bytes_of(&clear)),
         dest: CPU,
     });
-    emit(Call::CopyDescriptorsSimple { count: 1, dest: CPU + STEP, src: CPU, heap_type: 0 });
-    emit(Call::CopyDescriptorsSimple { count: 1, dest: DST, src: CPU, heap_type: 0 });
+    emit(Call::CopyDescriptorsSimple {
+        count: 1,
+        dest: CPU + STEP,
+        src: CPU,
+        heap_type: 0,
+    });
+    emit(Call::CopyDescriptorsSimple {
+        count: 1,
+        dest: DST,
+        src: CPU,
+        heap_type: 0,
+    });
     // Overwrite the clear's source. Both the latest UAV and the late
     // shader location differ from the copied CPU handle used by the clear.
-    for (dest, desc) in [(CPU, &raw), (CPU + 2 * STEP, &structured), (DST + STEP, &structured)] {
-        emit(Call::CreateUnorderedAccessView { resource: OUT, counter: 0, desc: Some(bytes_of(desc)), dest });
+    for (dest, desc) in [
+        (CPU, &raw),
+        (CPU + 2 * STEP, &structured),
+        (DST + STEP, &structured),
+    ] {
+        emit(Call::CreateUnorderedAccessView {
+            resource: OUT,
+            counter: 0,
+            desc: Some(bytes_of(desc)),
+            dest,
+        });
     }
     emit(Call::CreateCommandList {
         device: DEV,
@@ -107,23 +193,58 @@ fn trace(case: Case) -> Vec<u8> {
         allocator: ALLOC,
         initial_pso: PSO,
     });
-    emit(Call::SetDescriptorHeaps { list: LIST, heaps: U64s::from_slice(&[VISIBLE]) });
+    emit(Call::SetDescriptorHeaps {
+        list: LIST,
+        heaps: U64s::from_slice(&[VISIBLE]),
+    });
     emit(Call::ClearUnorderedAccessViewUint {
         list: LIST,
         gpu_handle: GPU,
-        cpu_handle: if case == Case::UnknownClear { CPU + 4 * STEP } else { CPU + STEP },
+        cpu_handle: if case == Case::UnknownClear {
+            CPU + 4 * STEP
+        } else {
+            CPU + STEP
+        },
         resource: OUT,
         values: U32s::from_slice(&[13; 4]),
         rects: &[],
     });
-    emit(Call::ResourceBarrier { list: LIST, barriers: bytes_of(&uav_barrier(OUT)) });
-    emit(Call::SetComputeRootSignature { list: LIST, root_signature: 0 });
-    emit(Call::SetComputeRootSignature { list: LIST, root_signature: RS });
-    emit(Call::Dispatch { list: LIST, x: 1, y: 1, z: 1 });
-    emit(Call::ResourceBarrier { list: LIST, barriers: bytes_of(&transition(OUT, 8, 0x800, 0)) });
-    emit(Call::CopyBufferRegion { list: LIST, dst: READ, dst_offset: 0, src: OUT, src_offset: 0, size: 16 });
+    emit(Call::ResourceBarrier {
+        list: LIST,
+        barriers: bytes_of(&uav_barrier(OUT)),
+    });
+    emit(Call::SetComputeRootSignature {
+        list: LIST,
+        root_signature: 0,
+    });
+    emit(Call::SetComputeRootSignature {
+        list: LIST,
+        root_signature: RS,
+    });
+    emit(Call::Dispatch {
+        list: LIST,
+        x: 1,
+        y: 1,
+        z: 1,
+    });
+    emit(Call::ResourceBarrier {
+        list: LIST,
+        barriers: bytes_of(&transition(OUT, 8, 0x800, 0)),
+    });
+    emit(Call::CopyBufferRegion {
+        list: LIST,
+        dst: READ,
+        dst_offset: 0,
+        src: OUT,
+        src_offset: 0,
+        size: 16,
+    });
     emit(Call::Close { list: LIST });
-    let src = if case == Case::Structured { CPU + 2 * STEP } else { CPU };
+    let src = if case == Case::Structured {
+        CPU + 2 * STEP
+    } else {
+        CPU
+    };
     emit(Call::CopyDescriptors {
         dest_ranges: U64s::from_slice(&[DST + STEP, 1]),
         src_ranges: U64s::from_slice(&[src, 1]),
@@ -140,7 +261,10 @@ fn trace(case: Case) -> Vec<u8> {
         }),
         _ => {}
     }
-    emit(Call::ExecuteCommandLists { queue: QUEUE, lists: U64s::from_slice(&[LIST]) });
+    emit(Call::ExecuteCommandLists {
+        queue: QUEUE,
+        lists: U64s::from_slice(&[LIST]),
+    });
     w.into_inner()
 }
 
@@ -156,20 +280,31 @@ fn exercise() {
         let mut backend = MetalBackend::new().unwrap();
         let report = replay::replay(&trace(case), &mut backend, None, 10).unwrap();
         assert!(!report.truncated && report.skipped.is_empty(), "{report}");
-        assert_eq!(report.decode_errors.total + report.warnings.total, 0, "{report}");
+        assert_eq!(
+            report.decode_errors.total + report.warnings.total,
+            0,
+            "{report}"
+        );
         let expected = if case == Case::Valid {
             assert_eq!(report.failed.total, 0, "{report}");
             [GUARD, 42, 13, GUARD]
         } else if case == Case::UnknownClear {
             assert_eq!(report.failed.total, 1, "{report}");
-            assert!(report.failed.items[0].1.contains("unknown or ambiguous UAV clear handle"), "{report}");
+            assert!(
+                report.failed.items[0]
+                    .1
+                    .contains("unknown or ambiguous UAV clear handle"),
+                "{report}"
+            );
             // Playback collects errors and continues with the valid dispatch.
             [GUARD, 42, GUARD, GUARD]
         } else {
             let reason = match case {
                 Case::AmbiguousAddress => {
                     assert!(
-                        report.failed.items[0].1.contains("ambiguous recorded descriptor address"),
+                        report.failed.items[0]
+                            .1
+                            .contains("ambiguous recorded descriptor address"),
                         "{report}"
                     );
                     "descriptor creation failed"
@@ -177,7 +312,11 @@ fn exercise() {
                 Case::Structured => "incompatible live view Structured(4)",
                 _ => "D3D owner was released",
             };
-            assert_eq!(report.failed.total, if case == Case::AmbiguousAddress { 2 } else { 1 }, "{report}");
+            assert_eq!(
+                report.failed.total,
+                if case == Case::AmbiguousAddress { 2 } else { 1 },
+                "{report}"
+            );
             let error = &report.failed.items.last().unwrap().1;
             assert!(
                 error.contains("ExecuteCommandLists rejected batch") && error.contains(reason),
@@ -205,7 +344,10 @@ fn native_descriptor_trace() {
         assert_eq!(p.policy(), dxil_metal::CompilerPolicy::Native);
         let stats = p.stats();
         let backend = env::var("PORT_SHADER_BACKEND").unwrap();
-        eprintln!("{backend} replay used {} conversions and {} disk hits", stats.compiles, stats.disk_hits);
+        eprintln!(
+            "{backend} replay used {} conversions and {} disk hits",
+            stats.compiles, stats.disk_hits
+        );
         assert!(!dxil_metal::converter_available() && !dxil_metal::dxilconv::available());
         if backend == "cache-only" {
             assert_eq!(stats.compiles, 0);
@@ -216,7 +358,10 @@ fn native_descriptor_trace() {
         }
         return;
     }
-    let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let root = env::temp_dir().join(format!("descriptor-trace-{}-{stamp}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let namespace = root.join("namespace");
@@ -242,12 +387,18 @@ fn native_descriptor_trace() {
         .env_remove("AW2_SHADER_FINGERPRINT")
         .env_remove("PORT_SHADER_SELECTION");
         if backend == "cache-only" {
-            cmd.env_remove("PORT_SHADER_COMPILER")
-                .env("PORT_SHADER_FINGERPRINT", fs::read_to_string(&namespace).unwrap());
+            cmd.env_remove("PORT_SHADER_COMPILER").env(
+                "PORT_SHADER_FINGERPRINT",
+                fs::read_to_string(&namespace).unwrap(),
+            );
         } else {
-            cmd.env("PORT_SHADER_COMPILER", "native").env_remove("PORT_SHADER_FINGERPRINT");
+            cmd.env("PORT_SHADER_COMPILER", "native")
+                .env_remove("PORT_SHADER_FINGERPRINT");
         }
-        assert!(cmd.status().unwrap().success(), "{backend} trace replay failed");
+        assert!(
+            cmd.status().unwrap().success(),
+            "{backend} trace replay failed"
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }

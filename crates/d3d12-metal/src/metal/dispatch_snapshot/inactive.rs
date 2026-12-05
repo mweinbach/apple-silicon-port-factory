@@ -319,7 +319,9 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
                         && native::resource_heap::compatible_null_texture(words, a)
                 })
             {
-                return Err(format!("incompatible fixed null Texture2D SRV for {slot:?}"));
+                return Err(format!(
+                    "incompatible fixed null Texture2D SRV for {slot:?}"
+                ));
             }
             continue;
         }
@@ -378,13 +380,12 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     }
     // Independent parameters can see the same guest slot differently.
     // Within one parameter every reader must authorize the replacement.
-    let locations: HashSet<_> = projected_slices
+    let locations: HashSet<_> = projected_slices.iter().map(|&i| slots[i].source).collect();
+    if slots
         .iter()
-        .map(|&i| slots[i].source)
-        .collect();
-    if slots.iter().enumerate().any(|(i, slot)| {
-        !projected_slices.contains(&i) && locations.contains(&slot.source)
-    }) {
+        .enumerate()
+        .any(|(i, slot)| !projected_slices.contains(&i) && locations.contains(&slot.source))
+    {
         return Err("another captured binding needs the original 2D slot".into());
     }
     let mut predicates = Vec::new();
@@ -397,15 +398,16 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     }
     // A projection alone has no predicate. Every requested exclusion
     // still has to consume its own matched predicate above.
-    if !required.is_empty() || (!projects_cube && projected_slices.is_empty() && predicates.is_empty()) {
+    if !required.is_empty()
+        || (!projects_cube && projected_slices.is_empty() && predicates.is_empty())
+    {
         return Err("missing inactive predicate".into());
     }
     if pairs()
         .any(|(slot, b)| slot.class == Class::Uav && protected.iter().any(|&id| writes(b, id)))
     {
         return Err(
-            "snapshot has a writable alias of the predicate, excluded view or projected SRV"
-                .into(),
+            "snapshot has a writable alias of the predicate, excluded view or projected SRV".into(),
         );
     }
     Ok(Some(Pending {

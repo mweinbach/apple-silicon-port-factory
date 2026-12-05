@@ -16,9 +16,15 @@ pub fn shader() -> Vec<u8> {
 }
 
 pub fn root(count: u32) -> RootSignatureDesc {
-    let ordinary = DescriptorRange { base_shader_register: 1, ..range(Class::Srv, 1, BASE + 2) };
-    let array =
-        DescriptorRange { base_shader_register: FIRST, register_space: 3, ..range(Class::Srv, count, 4) };
+    let ordinary = DescriptorRange {
+        base_shader_register: 1,
+        ..range(Class::Srv, 1, BASE + 2)
+    };
+    let array = DescriptorRange {
+        base_shader_register: FIRST,
+        register_space: 3,
+        ..range(Class::Srv, count, 4)
+    };
     RootSignatureDesc {
         version: RootSignatureVersion::V1_1,
         parameters: [
@@ -27,7 +33,10 @@ pub fn root(count: u32) -> RootSignatureDesc {
             vec![range(Class::Sampler, 1, 0)],
         ]
         .into_iter()
-        .map(|ranges| RootParameter { kind: Param::DescriptorTable(ranges), visibility: 0 })
+        .map(|ranges| RootParameter {
+            kind: Param::DescriptorTable(ranges),
+            visibility: 0,
+        })
         .collect(),
         static_samplers: vec![],
         flags: 0,
@@ -49,7 +58,9 @@ pub fn record(case: &str) -> Result<(), String> {
     let mut desc = root(COUNT);
     let program = if mixed {
         // Eight raw SRVs in the ordinary table, before the texture array.
-        let Param::DescriptorTable(ranges) = &mut desc.parameters[0].kind else { unreachable!() };
+        let Param::DescriptorTable(ranges) = &mut desc.parameters[0].kind else {
+            unreachable!()
+        };
         ranges.push(DescriptorRange {
             base_shader_register: 9,
             register_space: 4,
@@ -62,7 +73,11 @@ pub fn record(case: &str) -> Result<(), String> {
         shader()
     };
     let rs = RootSignature::new_deferred(desc);
-    let pso = Arc::new(ComputePipeline::new(rs.clone(), &program, "texture subset")?);
+    let pso = Arc::new(ComputePipeline::new(
+        rs.clone(),
+        &program,
+        "texture subset",
+    )?);
     let q = Queue::new(ListType::Compute, "texture capture").unwrap();
     let alloc = CommandAllocator::new(ListType::Compute).unwrap();
     let mut l = CommandList::new_for_queue(ListType::Compute).unwrap();
@@ -91,7 +106,11 @@ pub fn record(case: &str) -> Result<(), String> {
             data[off..off + 4].copy_from_slice(&value.to_le_bytes());
         });
         unsafe {
-            resource_heap::write_srv(stage.cpu_base, Some(&t), Some(&words(&[2, 4, 0x1688, 0, 1, 1])))?;
+            resource_heap::write_srv(
+                stage.cpu_base,
+                Some(&t),
+                Some(&words(&[2, 4, 0x1688, 0, 1, 1])),
+            )?;
             resource_heap::copy(slot(n), stage.cpu_base, 1);
         }
         textures.push((t, src));
@@ -102,14 +121,22 @@ pub fn record(case: &str) -> Result<(), String> {
         indices.extend([4, 7, 4, 7]);
         let first = 3f32.to_bits() ^ 4;
         let last = 29f32.to_bits() ^ (COUNT - 1);
-        for (word, x) in result[48..].chunks_exact_mut(4).zip([first, last, first, last]) {
+        for (word, x) in result[48..]
+            .chunks_exact_mut(4)
+            .zip([first, last, first, last])
+        {
             word.copy_from_slice(&x.to_le_bytes());
         }
     }
     let count = indices.len() as u32;
     let bytes = u64::from(count) * 4;
     let jobs = buffer(bytes as usize, hp::DEFAULT);
-    let inputs = upload(&indices.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+    let inputs = upload(
+        &indices
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
     let output = buffer(64, hp::DEFAULT);
     let init = upload(&[0xba; 64]);
     let read = buffer(64, hp::READBACK);
@@ -160,7 +187,8 @@ pub fn record(case: &str) -> Result<(), String> {
     l.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
     l.compute_root.set_root_signature(rs)?;
     l.compute_root.set_table(0, heap.gpu_base)?;
-    l.compute_root.set_table(1, heap.gpu_base + u64::from(BASE - 4) * 24)?;
+    l.compute_root
+        .set_table(1, heap.gpu_base + u64::from(BASE - 4) * 24)?;
     l.compute_root.set_table(2, samplers.gpu_base)?;
     l.dispatch(1, 1, 1)?;
     l.barrier();

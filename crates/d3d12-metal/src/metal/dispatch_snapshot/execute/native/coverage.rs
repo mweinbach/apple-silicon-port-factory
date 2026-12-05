@@ -21,17 +21,25 @@ impl Declaration {
         let layout = rs.layout();
         let delta = register - self.first.register;
         Ok(match self.first.source {
-            Source::Root(i) => Location::Root { offset: layout.parameters[i].offset },
+            Source::Root(i) => Location::Root {
+                offset: layout.parameters[i].offset,
+            },
             Source::Constants(i) => {
                 let p = &layout.parameters[i];
-                Location::Constants { offset: p.offset, words: p.size / 4 }
+                Location::Constants {
+                    offset: p.offset,
+                    words: p.size / 4,
+                }
             }
             Source::Table { parameter, offset } => Location::Table {
                 offset: layout.parameters[parameter].offset,
                 index: offset.checked_add(delta).ok_or("table offset overflow")?,
             },
             Source::StaticSampler(i) => Location::StaticSampler {
-                offset: layout.static_samplers.ok_or("missing static samplers")?.offset,
+                offset: layout
+                    .static_samplers
+                    .ok_or("missing static samplers")?
+                    .offset,
                 index: i as u32 + delta,
             },
         })
@@ -66,7 +74,10 @@ impl Declaration {
             if self.first.array_uav() {
                 return Ok(true);
             }
-            return Err(format!("incomplete native requirements for captured {:?} at {next}", self.first));
+            return Err(format!(
+                "incomplete native requirements for captured {:?} at {next}",
+                self.first
+            ));
         }
         Ok(false)
     }
@@ -98,14 +109,18 @@ fn selections(
     let mut spaces = HashMap::<_, BTreeMap<u32, Declaration>>::new();
     for (&slot, b) in slots.iter().zip(bindings) {
         let space = spaces.entry((slot.class, slot.space)).or_default();
-        let d = space.entry(slot.first_register).or_insert_with(|| Declaration {
-            first: slot,
-            missing: vec![],
-            texture_subset: false,
-            checked_texture: false,
-            covered: vec![],
-        });
-        let Binding::Table { descriptor, .. } = b else { continue };
+        let d = space
+            .entry(slot.first_register)
+            .or_insert_with(|| Declaration {
+                first: slot,
+                missing: vec![],
+                texture_subset: false,
+                checked_texture: false,
+                covered: vec![],
+            });
+        let Binding::Table { descriptor, .. } = b else {
+            continue;
+        };
         let len = match descriptor {
             Descriptor::OmittedTextures(n) => *n,
             Descriptor::UnwrittenTexture | Descriptor::UnwrittenRaw => 1,
@@ -124,14 +139,25 @@ fn selections(
     let texture = indexed::texture_range(rows).map_err(|e| e.to_string())?;
     let mut protected = Protected::new();
     for a in rows {
-        let limit = if a.guarded_texture { MAX_HEAP_ENTRIES } else { MAX_SLOTS as u32 };
+        let limit = if a.guarded_texture {
+            MAX_HEAP_ENTRIES
+        } else {
+            MAX_SLOTS as u32
+        };
         let count = a
             .count
             .filter(|&n| n != 0 && n <= limit)
             .ok_or_else(|| format!("unbounded or invalid native selection {a:?}"))?;
-        let end = a.register.checked_add(count).ok_or("native register overflow")?;
+        let end = a
+            .register
+            .checked_add(count)
+            .ok_or("native register overflow")?;
         if matches!(a.binding, Location::Heap { .. })
-            || (a.atomic && !matches!(a.kind, Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. }))
+            || (a.atomic
+                && !matches!(
+                    a.kind,
+                    Kind::Raw | Kind::Structured { .. } | Kind::TypedBuffer { .. }
+                ))
         {
             return Err(format!("unsupported native access {a:?}"));
         }
@@ -142,14 +168,22 @@ fn selections(
             .filter(|d| end <= d.first.register + d.first.count)
             .ok_or_else(|| format!("native access needs uncaptured registers {a:?}"))?;
         if !kind_matches(a.kind, d.first.psv_kind) || a.binding != d.location(rs, a.register)? {
-            return Err(format!("wrong native resource kind or root location for {a:?}"));
+            return Err(format!(
+                "wrong native resource kind or root location for {a:?}"
+            ));
         }
         if a.counter != (d.first.psv_type == 9) {
             return Err(format!("wrong native counter requirement for {a:?}"));
         }
-        let checked = if d.texture_subset { a.guarded_texture && texture.is_some() } else { a.guarded_raw };
+        let checked = if d.texture_subset {
+            a.guarded_texture && texture.is_some()
+        } else {
+            a.guarded_raw
+        };
         if d.intersects_missing(a.register, end) && !checked {
-            return Err(format!("ordinary native selection reaches an unavailable descriptor: {a:?}"));
+            return Err(format!(
+                "ordinary native selection reaches an unavailable descriptor: {a:?}"
+            ));
         }
         if checked && (d.texture_subset || !d.missing.is_empty()) {
             d.checked_texture |= a.guarded_texture;
@@ -203,9 +237,9 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
             // list, including the exact remaining SSA selectors.
             let agrees = compiled == expected
                 || (compiled.len() == expected.len()
-                    && compiled
-                        .iter()
-                        .all(|(reader, n)| expected.get(reader).is_some_and(|original| n <= original))
+                    && compiled.iter().all(|(reader, n)| {
+                        expected.get(reader).is_some_and(|original| n <= original)
+                    })
                     && indexed::matches_optimized_access(&s.dxil, &rs, access)
                         .map_err(|e| e.to_string())?);
             if compiled.is_empty() || !agrees {
@@ -220,7 +254,8 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
         let (original, _, _) = s.compile_native_identified()?;
         if original.as_ref() != shader {
             return Err(
-                "guarded replay requires the exact native artifact for the original DXIL and root".into()
+                "guarded replay requires the exact native artifact for the original DXIL and root"
+                    .into(),
             );
         }
     }

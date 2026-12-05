@@ -152,14 +152,14 @@ impl<'a> Table<'a> {
                     nulls.last_mut().unwrap().1 |= 1 << (i % 32);
                     continue;
                 }
-                Ok(Some((generation, slot))) => *proofs
-                    .entry(ProofKey(generation, slot))
-                    .or_insert_with(|| {
+                Ok(Some((generation, slot))) => {
+                    *proofs.entry(ProofKey(generation, slot)).or_insert_with(|| {
                         let read =
                             live.indexed_view(access, generation, slot, key.visible_chunks)?;
                         views.push((i, read));
                         Ok(views.len() - 1)
-                    }),
+                    })
+                }
             };
             match view {
                 Ok(n) => rows.push((i, n as u32)),

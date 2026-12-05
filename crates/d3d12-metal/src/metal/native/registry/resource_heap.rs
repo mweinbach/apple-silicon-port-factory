@@ -27,7 +27,10 @@ use texture::Null;
 /// Playback has the original D3D description but no live publication yet.
 /// Apply the same view and component checks as a managed texture null.
 #[cfg(target_os = "macos")]
-pub(in crate::metal) fn compatible_null_texture(words: &[u32; 10], access: &ResourceAccess) -> bool {
+pub(in crate::metal) fn compatible_null_texture(
+    words: &[u32; 10],
+    access: &ResourceAccess,
+) -> bool {
     let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
     Null::from_desc(Class::Srv, Some(&desc)).texture(access)
 }
@@ -80,12 +83,16 @@ impl Registry {
             // Raw heaps cannot request a projection or share coherent IDs.
             return Ok(());
         }
-        let Some(Write { class: Class::Uav, origin: Origin::Null(_), uav: Some(d) }) =
-            self.resource_heaps.get(addr, Slot::NULL.to_bytes())?
+        let Some(Write {
+            class: Class::Uav,
+            origin: Origin::Null(_),
+            uav: Some(d),
+        }) = self.resource_heaps.get(addr, Slot::NULL.to_bytes())?
         else {
             return Err("missing explicit array UAV null write".into());
         };
-        let w = std::array::from_fn(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()));
+        let w =
+            std::array::from_fn(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()));
         if !super::super::array_uav::null_matches(w, access) {
             return Err("incompatible array UAV null description".into());
         }
@@ -131,10 +138,13 @@ impl Registry {
         address: Option<usize>,
         slot: Slot,
     ) -> Result<bool, &'static str> {
-        let Some(addr) = address else { return Ok(false) };
-        Ok(self.resource_heaps.get(addr, slot.to_bytes())?.is_some_and(|w| {
-            w.class == Class::Cbv && matches!(w.origin, Origin::Address(_))
-        }))
+        let Some(addr) = address else {
+            return Ok(false);
+        };
+        Ok(self
+            .resource_heaps
+            .get(addr, slot.to_bytes())?
+            .is_some_and(|w| w.class == Class::Cbv && matches!(w.origin, Origin::Address(_))))
     }
 
     pub(in crate::metal::native) fn written_view(
@@ -284,7 +294,10 @@ impl Registry {
         let (base, indices) = self.slot_range(bound, table, access, 0, keep)?;
         let start = base + indices.start as usize * STRIDE;
         let end = base + indices.end as usize * STRIDE;
-        Ok(self.resource_heaps.contains(start).then_some(IndexedRange(start..end)))
+        Ok(self
+            .resource_heaps
+            .contains(start)
+            .then_some(IndexedRange(start..end)))
     }
 
     pub(in crate::metal::native) fn indexed_writes<'a>(
@@ -294,10 +307,15 @@ impl Registry {
     ) -> impl Iterator<Item = (u32, IndexedWrite)> + 'a {
         let start = range.0.start;
         let mut last_texture_null = None;
-        self.resource_heaps.written(start, range.0.end).map(move |(addr, w)| {
-            let index = ((addr - start) / STRIDE) as u32;
-            (index, Self::indexed_write(access, addr, w, &mut last_texture_null))
-        })
+        self.resource_heaps
+            .written(start, range.0.end)
+            .map(move |(addr, w)| {
+                let index = ((addr - start) / STRIDE) as u32;
+                (
+                    index,
+                    Self::indexed_write(access, addr, w, &mut last_texture_null),
+                )
+            })
     }
 }
 

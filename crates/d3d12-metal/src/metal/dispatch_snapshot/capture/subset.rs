@@ -30,7 +30,9 @@ impl Selection {
             for reg in list.split(',') {
                 let reg = number(reg)?;
                 if reg < first || !keep.insert(reg) || keep.len() > MAX_SLOTS {
-                    return Err(format!("invalid, duplicate or excessive texture subset member t{reg}"));
+                    return Err(format!(
+                        "invalid, duplicate or excessive texture subset member t{reg}"
+                    ));
                 }
             }
         }
@@ -56,14 +58,18 @@ impl Selection {
         if self.keep.last().is_some_and(|&r| r >= end) {
             return Err("texture subset register outside the declared extent".into());
         }
-        let Source::Table { parameter, .. } = range.source else { unreachable!() };
+        let Source::Table { parameter, .. } = range.source else {
+            unreachable!()
+        };
         let base = location(range, parameter)?;
         let mut needed = Vec::new();
 
         // Root parameters and register spaces can independently name the
         // same physical entries. Keep these even for an empty request.
         for &other in ranges {
-            let Source::Table { parameter, .. } = other.source else { continue };
+            let Source::Table { parameter, .. } = other.source else {
+                continue;
+            };
             if other == range || other.class == DescriptorRangeType::Sampler {
                 continue;
             }
@@ -81,7 +87,10 @@ impl Selection {
             .map_err(|e| format!("cannot establish texture subset consumers: {e}"))?;
         let mut indexed = false;
         for a in rows {
-            if a.class != range.class || a.space != self.space || !(self.first..end).contains(&a.register) {
+            if a.class != range.class
+                || a.space != self.space
+                || !(self.first..end).contains(&a.register)
+            {
                 continue;
             }
             let hi = a
@@ -117,7 +126,12 @@ impl Selection {
         if !self.matches(slot) {
             return None;
         }
-        let next = self.keep.range(slot.register..).next().copied().unwrap_or(self.first + slot.count);
+        let next = self
+            .keep
+            .range(slot.register..)
+            .next()
+            .copied()
+            .unwrap_or(self.first + slot.count);
         (next > slot.register).then_some(next - slot.register)
     }
 }
