@@ -165,9 +165,15 @@ fn half_sample(a: &ResourceAccess) -> bool {
 /// new arithmetic. Only downgrade the reconstruction, and only for a
 /// whole old plan. Submission still checks the actual library per pair.
 pub(super) fn match_consumers(source: &mut [ResourceAccess], library: &[ResourceAccess]) -> bool {
-    if !library.iter().any(|a| a.float16_filter) {
+    let half = library.iter().any(|a| a.float16_filter);
+    let fractional = library.iter().any(|a| a.fractional_lod);
+    if fractional && !half {
+        return false;
+    }
+    if !fractional {
         for a in source.iter_mut() {
-            a.float16_filter = false;
+            a.fractional_lod = false;
+            a.float16_filter &= half;
         }
     }
     source == library

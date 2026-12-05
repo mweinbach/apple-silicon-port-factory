@@ -209,13 +209,14 @@ pub(super) fn emit(
     )
     .unwrap();
     if !r.heap_lod_samplers.is_empty() {
-        // The live proof supplies a view-relative integral floor within
-        // both maxima. Raising the lower endpoint before splitting
-        // cannot cut a fractional tap interval. Keep the original extent,
-        // tap line, bias and sampler, including any fractional endpoints.
+        // Admission proves the view-relative floor is reachable. Clamp
+        // the biased request before mip rounding, keeping the physical
+        // endpoints for interpolation. Treating the image floor as a
+        // sampler endpoint would send a fractional tap to Metal and
+        // quantize its weight. Keep pf_min first for a NaN request.
         writeln!(
             s,
-            "        pf_lo = max(pf_lo, as_type<float>(uint(t.meta)));"
+            "        pf_requested = pf_max(as_type<float>(uint(t.meta)), pf_min(pf_hi, pf_requested));"
         )
         .unwrap();
     }

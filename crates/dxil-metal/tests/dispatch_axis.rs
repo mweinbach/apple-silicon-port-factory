@@ -113,6 +113,8 @@ fn complete_plan_includes_empty_gather_and_nonempty_sample_links() {
     assert_eq!(srv(0).packed_samplers.as_deref(), Some([].as_slice()));
     assert!(!srv(0).float16_filter);
     assert!(srv(1).float16_filter);
+    assert!(!srv(0).fractional_lod);
+    assert!(srv(1).fractional_lod);
     assert_eq!(
         srv(1).packed_samplers.as_deref(),
         Some([sampler].as_slice())
@@ -127,6 +129,15 @@ fn complete_plan_includes_empty_gather_and_nonempty_sample_links() {
     let reconstructed = || DispatchUses::from_dxil(dxil, &root).unwrap().unwrap();
     assert_eq!(reconstructed().for_library(rows).unwrap().bindings(), rows);
     let mut old = rows.to_vec();
+    for a in &mut old {
+        a.fractional_lod = false;
+    }
+    assert_eq!(reconstructed().for_library(&old).unwrap().bindings(), old);
+    assert!(indexed::matches_optimized_access(dxil, &root, &old).unwrap());
+    let mut forged = old.clone();
+    forged[0].register ^= 1;
+    assert!(reconstructed().for_library(&forged).is_none());
+    assert!(!indexed::matches_optimized_access(dxil, &root, &forged).unwrap());
     for a in &mut old {
         a.float16_filter = false;
     }

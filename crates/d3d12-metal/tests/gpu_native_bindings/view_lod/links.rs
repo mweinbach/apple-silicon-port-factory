@@ -111,6 +111,7 @@ fn check_variants(mut check_source: impl FnMut(&str)) {
         };
         let mut links = vec![];
         for image in rows.iter().filter(|a| a.sampled) {
+            assert_eq!(image.fractional_lod, !image.heap_lod_samplers.is_empty());
             let mut samplers: Vec<_> = image
                 .heap_lod_samplers
                 .iter()
@@ -134,7 +135,7 @@ fn check_variants(mut check_source: impl FnMut(&str)) {
         assert_eq!(links, expected);
         assert_eq!(
             t.msl
-                .matches("pf_lo = max(pf_lo, as_type<float>(uint(t.meta)))")
+                .matches("pf_requested = pf_max(as_type<float>(uint(t.meta)), pf_min(pf_hi, pf_requested))")
                 .count(),
             sites
         );
@@ -194,6 +195,7 @@ fn missing_sampler_proof(d: &Draw, legacy: bool) {
         for row in rows {
             row.packed_samplers = None;
             row.float16_filter = false;
+            row.fractional_lod = false;
         }
         "inconsistent resource minimum links"
     } else {

@@ -46,7 +46,7 @@ pub(super) fn programs(mut compile: impl FnMut(&str)) {
             );
             assert_eq!(
                 t.msl
-                    .matches("pf_lo = max(pf_lo, as_type<float>(uint(t.meta)))")
+                    .matches("pf_requested = pf_max(as_type<float>(uint(t.meta)), pf_min(pf_hi, pf_requested))")
                     .count(),
                 samples.len()
             );
@@ -107,6 +107,7 @@ fn paired(q: &Queue, d: &Draw, ib: &Resource) {
     };
     let sample = rows.iter_mut().find(|a| a.sampled).unwrap();
     sample.heap_lod_samplers = Box::default();
+    sample.fractional_lod = false;
     let old = Arc::new(old);
     let recorded = d.heap_draw(&old, ib, select(0, 0, SMALL), &d.target);
     d.refuse(q, &recorded, "nonzero texture ResourceMinLODClamp");

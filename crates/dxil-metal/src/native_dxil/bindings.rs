@@ -252,12 +252,15 @@ pub struct ResourceAccess {
     /// in a shader with native sampler limits and precise mip blending.
     /// None is a non-sampler or a legacy artifact without that proof.
     pub instruction_clamp: Option<bool>,
-    /// Nonempty only when every sample applies this image's integral
+    /// Nonempty only when every sample applies this image's
     /// resource floor in the packed sampler path. These are sampler row
     /// numbers in the same complete stage plan. Admission must check all
     /// linked selections and supply a view-relative floor. Direct heap
     /// images must start at mip zero. Fixed tables can use a private copy.
     pub heap_lod_samplers: Box<[u32]>,
+    /// Every linked sample clamps the requested LOD independently of the
+    /// physical tap endpoints. Older links only admit integral minima.
+    pub fractional_lod: bool,
     /// Legacy cubes test the entire sampler word for equality to one.
     /// Do not upgrade this proof when re-exporting an older library.
     pub cube_samplers: Option<Box<[u32]>>,
@@ -376,6 +379,7 @@ impl ResourceAccess {
             zero_bias: false,
             instruction_clamp: (r.kind == ResourceKind::Sampler).then_some(false),
             heap_lod_samplers: Box::default(),
+            fractional_lod: false,
             cube_samplers: None,
             packed_samplers: None,
             float16_filter: false,

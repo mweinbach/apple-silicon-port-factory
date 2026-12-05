@@ -389,6 +389,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                     "heap_lod_sampler_rows",
                     array(a.heap_lod_samplers.iter().map(|&i| Value::UInt(i.into()))),
                 )
+                .bool("fractional_lod", a.fractional_lod)
                 .val(
                     "cube_sampler_rows",
                     a.cube_samplers.as_ref().map_or(Value::Null, |rows| {
@@ -607,6 +608,7 @@ mod tests {
             sampler_lod: Default::default(),
             instruction_clamp: None,
             heap_lod_samplers: Box::default(),
+            fractional_lod: false,
             cube_samplers: None,
             packed_samplers: None,
             float16_filter: false,
@@ -672,6 +674,7 @@ mod tests {
             atomic: false,
             nonuniform: false,
             heap_lod_samplers: Box::new([1, 2]),
+            fractional_lod: true,
             packed_samplers: Some(Box::new([1, 2])),
             float16_filter: true,
             ..heap
@@ -684,6 +687,7 @@ mod tests {
             instruction_clamp: Some(false),
             sampler_lod: SamplerLod::ImplicitGradient,
             heap_lod_samplers: Box::default(),
+            fractional_lod: false,
             packed_samplers: None,
             float16_filter: false,
             ..image.clone()
@@ -692,6 +696,8 @@ mod tests {
         let report = bindings(&NativeBindings::Dxil(vec![image, a, b]));
         let rows = report.as_array().unwrap();
         assert_eq!(rows[0].get("float16_filter"), Some(&Value::Bool(true)));
+        assert_eq!(rows[0].get("fractional_lod"), Some(&Value::Bool(true)));
+        assert_eq!(rows[1].get("fractional_lod"), Some(&Value::Bool(false)));
         assert_eq!(rows[1].get("float16_filter"), Some(&Value::Bool(false)));
         assert_eq!(
             rows[0].get("packed_sampler_rows"),
