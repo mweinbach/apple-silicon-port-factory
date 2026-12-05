@@ -10,6 +10,7 @@ use super::discovery::{
     inspect_game_directory, scan_all_steam_libraries, GameLibrarySource, InstalledGameEntry,
 };
 use super::html::html_escape;
+use super::shader_kit::{BuildTools, ShaderKit};
 use super::vdf::apply_post_install;
 use crate::aot::{compile_pe_file_to_rust, AotOptions};
 use crate::audit_game::detect_v8_or_cohtml_in_game_dir;
@@ -960,6 +961,51 @@ pub fn convert_steam_game(
     workspace_root: &Path,
     opts: &SteamConvertOptions,
 ) -> Result<SteamConvertResult> {
+    convert_game(&BuildTools::Workspace(workspace_root), None, opts)
+}
+
+/// Package a local game or rebuild an app using explicitly selected, trusted kit tools.
+/// No checkout, host library scan or implicit shader captures participate in this build.
+pub fn convert_steam_game_with_kit(
+    dir: &Path,
+    manifest: Option<&Path>,
+    opts: &SteamConvertOptions,
+) -> Result<SteamConvertResult> {
+    anyhow::ensure!(
+        opts.format == ConversionFormat::MacOsApp && (opts.precompiled.is_some() || opts.vulkan.is_some()),
+        "--shader-kit requires a sealed app (--precompiled-shaders, --vulkan-store or --vulkan-capture)"
+    );
+    anyhow::ensure!(
+        opts.max_aot_functions == 0,
+        "--shader-kit requires --max-fns 0"
+    );
+    anyhow::ensure!(
+        !opts
+            .precompiled
+            .as_ref()
+            .is_some_and(|p| p.include_moltenvk),
+        "--with-moltenvk searches the host. Use explicit direct Vulkan inputs with --shader-kit"
+    );
+    let out = opts
+        .output_path
+        .as_deref()
+        .context("--shader-kit requires --out NEW.app")?;
+    anyhow::ensure!(
+        out.extension().is_some_and(|s| s == "app"),
+        "expected --out NEW.app"
+    );
+    anyhow::ensure!(!out.is_symlink(), "use a new output for --shader-kit");
+    let kit = ShaderKit::open(dir)?;
+    dxil_metal::precompiled::ensure_outside_bundle(&kit.root, out)?;
+    convert_game(&BuildTools::Kit(&kit), manifest, opts)
+}
+
+fn convert_game(
+    tools: &BuildTools<'_>,
+    explicit_manifest: Option<&Path>,
+    opts: &SteamConvertOptions,
+) -> Result<SteamConvertResult> {
+    let workspace_root = tools.root();
     let sealed = opts.precompiled.is_some() || opts.vulkan.is_some();
     if opts.format == ConversionFormat::MacOsApp
         && !sealed
@@ -990,8 +1036,16 @@ pub fn convert_steam_game(
             "add --precompiled-shaders to include a Direct3D --pso-manifest"
         );
     }
-    let report = scan_all_steam_libraries(workspace_root)?;
-    let db = Win32Database::from_workspace_src(workspace_root)?;
+    let (report, db) = match tools {
+        BuildTools::Workspace(root) => (
+            scan_all_steam_libraries(root)?,
+            Win32Database::from_workspace_src(root)?,
+        ),
+        BuildTools::Kit(_) => (
+            Default::default(),
+            Win32Database::from_tsv(include_str!("../../../../db/win32_apis.tsv"))?,
+        ),
+    };
 
     // An existing development app supplies both its game payload and exact captures.
     // Rebuild in a new destination, applying the same manifest and signing rules as a fresh port.
@@ -1004,16 +1058,36 @@ pub fn convert_steam_game(
     let mut source_name = None;
     let mut source_manifest = None;
     let mut target = opts.target.trim().to_owned();
+    if matches!(tools, BuildTools::Kit(_)) {
+        target = Path::new(&target)
+            .canonicalize()
+            .context("--shader-kit needs a local PE, game directory or .app path")?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("expected UTF-8 game path"))?;
+    }
     if sealed {
         let app = Path::new(&target);
         if app.extension().is_some_and(|s| s == "app") && app.is_dir() {
+            anyhow::ensure!(
+                explicit_manifest.is_none(),
+                "a source app supplies its own game.toml. Omit --manifest"
+            );
             let resources = app.canonicalize()?.join("Contents/Resources");
             let game = resources.join("Game").canonicalize()?;
             let text = fs::read_to_string(resources.join("game.toml"))?;
             let manifest = GameManifest::parse(&text);
-            let exe = game
-                .join(manifest.exe.context("bundle manifest has no exe")?)
-                .canonicalize()?;
+            let exe = match tools {
+                BuildTools::Kit(_) => super::shader_kit::manifest_target(&game, &manifest)?.1,
+                BuildTools::Workspace(_) => game
+                    .join(
+                        manifest
+                            .exe
+                            .as_ref()
+                            .context("bundle manifest has no exe")?,
+                    )
+                    .canonicalize()?,
+            };
             anyhow::ensure!(
                 exe.starts_with(&game) && exe.is_file(),
                 "expected a bundled game executable"
@@ -1046,7 +1120,27 @@ pub fn convert_steam_game(
                 pso_manifest_from
                     .get_or_insert_with(|| capture.join(dxil_metal::precompiled::RECIPES));
             }
+        } else if let Some(file) = explicit_manifest {
+            let text = fs::read_to_string(file)
+                .with_context(|| format!("reading --manifest {}", file.display()))?;
+            let manifest = GameManifest::parse(&text);
+            let (game, exe) = super::shader_kit::manifest_target(app, &manifest)?;
+            target = exe
+                .to_str()
+                .context("expected UTF-8 executable path")?
+                .to_owned();
+            source_game = Some(game);
+            source_name = manifest.name;
+            source_manifest = Some(text);
+        } else if matches!(tools, BuildTools::Kit(_)) {
+            eprintln!("generating game.toml without checkout defaults. Pass --manifest FILE for game-specific settings");
         }
+    }
+    if matches!(tools, BuildTools::Kit(_)) && precompiled.is_some() {
+        anyhow::ensure!(
+            pso_manifest_from.is_some(),
+            "--shader-kit needs --pso-manifest DIR for Direct3D or a source app"
+        );
     }
     let q = target.as_str();
     let q_lower = q.to_ascii_lowercase();
@@ -1188,6 +1282,24 @@ pub fn convert_steam_game(
         }
     }
 
+    // An explicit or rebaked kit manifest is kept verbatim. Make the launcher
+    // and post-install use the same Steam identity, including for a local PE.
+    if matches!(tools, BuildTools::Kit(_)) {
+        if let Some(id) = source_manifest
+            .as_deref()
+            .and_then(|s| GameManifest::parse(s).steam_app_id)
+            .filter(|id| is_numeric_steam_app_id(id))
+        {
+            anyhow::ensure!(
+                acquire_manifest
+                    .as_ref()
+                    .is_none_or(|a| a.steam_app_id() == Some(id.as_str())),
+                "game.toml Steam AppID conflicts with {ACQUIRE_MANIFEST_FILENAME}"
+            );
+            resolved_entry.app_id = id;
+        }
+    }
+
     let store_label = acquire_manifest
         .as_ref()
         .map(|a| a.store.trim())
@@ -1209,6 +1321,23 @@ pub fn convert_steam_game(
             resolved_entry.app_id
         )
     })?;
+    if let BuildTools::Kit(kit) = tools {
+        let game = resolved_entry.install_dir.canonicalize()?;
+        anyhow::ensure!(
+            primary_exe.is_file() && primary_exe.canonicalize()?.starts_with(&game),
+            "expected a primary executable inside the copied game directory"
+        );
+        for src in std::iter::once(&kit.root)
+            .chain(&pso_manifest_from)
+            .chain(precompiled.iter().flat_map(|p| &p.shader_manifest))
+        {
+            anyhow::ensure!(
+                !src.canonicalize()?.starts_with(&game),
+                "keep the shader kit and captures outside the copied game directory: {}",
+                src.display()
+            );
+        }
+    }
 
     let mut clean_title: String = resolved_entry
         .name
@@ -1367,7 +1496,7 @@ pub fn convert_steam_game(
                 None => out_app.clone(),
             };
             let mut result = package_macos_game_bundle(
-                workspace_root,
+                tools,
                 &resolved_entry,
                 &primary_exe,
                 &clean_title,
@@ -1427,7 +1556,7 @@ pub fn convert_steam_game(
 
 #[allow(clippy::too_many_arguments)]
 fn package_macos_game_bundle(
-    workspace_root: &Path,
+    tools: &BuildTools<'_>,
     entry: &InstalledGameEntry,
     primary_exe: &Path,
     clean_title: &str,
@@ -1449,6 +1578,7 @@ fn package_macos_game_bundle(
     db: &Win32Database,
 ) -> Result<SteamConvertResult> {
     let t_total = Instant::now();
+    let workspace_root = tools.root();
     let sealed = precompiled.is_some() || vulkan.is_some();
     let mut stage_timings = BundleStageTimings::default();
     let resolved_sign_identity = resolve_macos_codesign_identity(codesign_identity)?;
@@ -1486,7 +1616,7 @@ fn package_macos_game_bundle(
     // 1. Extract AppIcon.icns from the PE .rsrc section if available
     let icon_icns = resources_dir.join("AppIcon.icns");
     let extract_icon_py = workspace_root.join("tools/extract_pe_icon.py");
-    if extract_icon_py.is_file() {
+    if matches!(tools, BuildTools::Workspace(_)) && extract_icon_py.is_file() {
         let _ = Command::new("python3")
             .arg(&extract_icon_py)
             .arg(primary_exe)
@@ -1505,7 +1635,7 @@ fn package_macos_game_bundle(
 
     // 3. Copy or build lightweight universal `port-runner` (zero game-specific shards) and `dxil-metald`
     let loader_bin = if sealed {
-        crate::bundle_common::build_release_binary(workspace_root, "port-runner")?
+        tools.release_binary("port-runner")?
     } else {
         find_or_build_release_binary(workspace_root, "port-runner")?
     };
@@ -1557,6 +1687,9 @@ fn package_macos_game_bundle(
     let rebaking = source_manifest.is_some();
     let manifest_toml = source_manifest
         .or_else(|| {
+            let BuildTools::Workspace(workspace_root) = tools else {
+                return None;
+            };
             find_repo_game_manifest(
                 workspace_root,
                 resolved_steam_app_id.unwrap_or("custom"),
@@ -1585,7 +1718,12 @@ fn package_macos_game_bundle(
     // optional `libMoltenVK.dylib`) into `Contents/Frameworks/` so cold launch from Finder
     // works with zero developer environment variables set.
     let t_bake = Instant::now();
-    let staged_vulkan = vulkan.map(|v| v.stage(out_app)).transpose()?;
+    let staged_vulkan = vulkan
+        .map(|v| match tools {
+            BuildTools::Workspace(_) => v.stage(out_app),
+            BuildTools::Kit(kit) => kit.vulkan(v)?.stage(out_app),
+        })
+        .transpose()?;
     let staged_frameworks = if staged_vulkan.is_some() {
         StagedFrameworks {
             moltenvk: Some(contents_dir.join(dxil_metal::vulkan_bundle::DRIVER)),
@@ -1609,13 +1747,15 @@ fn package_macos_game_bundle(
     let baked = precompiled
         .map(|profile| {
             super::precompiled::bake(
-                workspace_root,
+                tools,
                 &loader_bin,
                 &resources_dir,
                 // A source app already supplied its own captures, including
                 // an intentionally absent standalone manifest. Do not merge
                 // in a host recording when rebuilding with the default MSC.
-                manifest_app_id.as_deref().filter(|_| !rebaking),
+                manifest_app_id
+                    .as_deref()
+                    .filter(|_| !rebaking && matches!(tools, BuildTools::Workspace(_))),
                 pso_manifest_from,
                 profile,
             )
