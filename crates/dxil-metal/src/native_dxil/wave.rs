@@ -260,6 +260,11 @@ fn float_extreme(s: &mut String, x: &str, min: bool) -> String {
     "as_type<float>(best ^ ((best >> 31) != 0u ? 0x80000000u : ~0u))".into()
 }
 
+// Elect the same lane that supplies WaveReadLaneFirst under the current
+// mask. On M3 Ultra, simd_is_first() can skip a leader-only texture read
+// after lane zero exits, even though the broadcast correctly reads lane one.
+const FIRST_LANE: &str = "(pf_lane == simd_broadcast_first(pf_lane))";
+
 pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()> {
     let id = i
         .result
@@ -284,7 +289,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
     };
     writeln!(s, "  {guard}{{ // {} wave", i.loc).unwrap();
     let expr = match op {
-        110 => "simd_is_first()".into(),
+        110 => FIRST_LANE.into(),
         111 => "pf_lane".into(),
         112 => "pf_width".into(),
         113 => format!("simd_any({})", v(0)?),
@@ -326,7 +331,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Result<()>
                 // Metal can use -0 as its additive identity. DXIL's empty
                 // prefix is 0. Run the collective before selecting by lane.
                 writeln!(s, "    float sum = {f}({});", v(0)?).unwrap();
-                "(simd_is_first() ? 0.0f : sum)".into()
+                format!("({FIRST_LANE} ? 0.0f : sum)")
             } else if kind >= 2 && t == FLOAT {
                 float_extreme(s, &v(0)?, kind == 2)
             } else if kind >= 2 && ir.uint(a[2])? == 0 {

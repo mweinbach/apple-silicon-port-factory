@@ -4,6 +4,19 @@
 //! destination through the remaining guards and rejoins outside the loop.
 use super::{cfg, indented, transfer, Regions, Result, Shader};
 use crate::native_dxil::{graphics, unsupported, wave};
+use std::collections::BTreeSet;
+
+fn single_latch_and_exit(ir: &Shader, h: usize, members: &BTreeSet<usize>) -> bool {
+    let mut latches = 0;
+    let mut exits = 0;
+    for &b in members {
+        for to in ir.blocks[b].exit.targets() {
+            latches += usize::from(to == h);
+            exits += usize::from(!members.contains(&to));
+        }
+    }
+    latches == 1 && exits == 1
+}
 
 pub(super) fn check_loop_masks(
     ir: &Shader,
@@ -17,21 +30,9 @@ pub(super) fn check_loop_masks(
         // iteration, with precisely their union as its active mask. The one
         // break leaves no side exit to defer past another iteration. Neither
         // flat sweeps nor interleaved RPO intervals have this property.
-        let mut latches = 0;
-        let mut exits = 0;
         let simple = wave::is_compute(ir)
-            && members.iter().all(|&b| {
-                if b != h && loops.contains_key(&b) {
-                    return false;
-                }
-                for to in ir.blocks[b].exit.targets() {
-                    latches += usize::from(to == h);
-                    exits += usize::from(!members.contains(&to));
-                }
-                true
-            })
-            && latches == 1
-            && exits == 1;
+            && members.iter().all(|&b| b == h || !loops.contains_key(&b))
+            && single_latch_and_exit(ir, h, members);
         (h, move |b| members.contains(&b), simple)
     });
     super::check_exit_masks(ir, joins, regions)
@@ -113,7 +114,19 @@ pub(in super::super) fn masked_schedule(ir: &Shader) -> Result<MaskedSchedule> {
     let loops = cfg::natural_loops(&ir.blocks, &order, &pred)
         .ok_or_else(|| unsupported("masked operations require reducible, bounded loop nesting"))?;
     let joins = cfg::joins(&ir.blocks, &pred);
-    check_loop_masks(ir, &loops, &joins)?;
+    if wave::is_compute(ir) && loops.iter().all(|(&h, m)| single_latch_and_exit(ir, h, m)) {
+        // Only this schedule keeps *all* lanes at each lexical iteration
+        // until the last active lane leaves. Collapse each inner loop to
+        // its one exit, from the leaves up. No forward block can run twice
+        // in the same enclosing iteration or mix different iterations.
+        // Still prove every wave site on a path from an exit to its join.
+        let regions = loops
+            .iter()
+            .map(|(&h, m)| (h, move |b| m.contains(&b), true));
+        super::check_exit_masks(ir, &joins, regions)?;
+    } else {
+        check_loop_masks(ir, &loops, &joins)?;
+    }
     Ok(MaskedSchedule {
         order: schedule(&order, &loops, ir.blocks.len()),
         loops,
