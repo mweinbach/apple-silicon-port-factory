@@ -593,7 +593,9 @@ impl Pins {
         let depth = self.prepare_depth(queue)?;
         if self.depth_watched() {
             if !complete {
-                return Err("protected placements require a fully tracked native submission".into());
+                return Err(
+                    "protected placements require a fully tracked native submission".into(),
+                );
             }
             if gate.is_none() {
                 *gate = Some(Arc::new(
