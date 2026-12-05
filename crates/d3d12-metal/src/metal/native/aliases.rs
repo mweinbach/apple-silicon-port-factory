@@ -57,6 +57,7 @@ pub(super) struct Aliases {
     buffers: bool,
     textures: bool,
     unorm_store: bool,
+    pub(super) raw_vertex: Option<(u128, u32, u32)>,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) tables: Option<super::tables::Selection>,
     pub(super) packed_filter: super::packed_filter::Uses,
@@ -262,6 +263,11 @@ impl Aliases {
             if span.is_none_or(|(_, end, _)| end < hi) {
                 *span = Some((lo, hi, next));
             }
+        }
+        if let Some((key, register, space)) = self.raw_vertex {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| log::warn!(target: "d3d",
+                "native vertex {key:032x} t{register} space {space} declares a raw SRV but binds R16G16_SINT. If accessed, the shader reads bounded backing words without typed conversion. D3D does not guarantee this mismatch (first occurrence)"));
         }
         if self.unorm_store {
             static ONCE: std::sync::Once = std::sync::Once::new();

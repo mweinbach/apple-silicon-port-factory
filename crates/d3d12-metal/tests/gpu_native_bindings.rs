@@ -70,6 +70,8 @@ mod portable;
 mod projection_capture;
 #[path = "gpu_native_bindings/r32.rs"]
 mod r32;
+#[path = "gpu_native_bindings/raw_vertex.rs"]
+mod raw_vertex;
 #[path = "gpu_native_bindings/root_words.rs"]
 mod root_words;
 #[path = "gpu_native_bindings/resource_heap.rs"]
@@ -135,6 +137,7 @@ fn native_descriptor_submission() {
         slice::run(&q, true);
         view_lod::run(&q);
         r32::run(&q, true);
+        raw_vertex::run(&q);
         mip::run(&q);
         inactive::run(&q);
         gather::draw(&q);

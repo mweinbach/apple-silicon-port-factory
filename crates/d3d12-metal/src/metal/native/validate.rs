@@ -362,9 +362,18 @@ impl Check {
         // check until we know its actual stride and can require exclusion.
         let check_stride = slot != Slot::NULL && matches!(a.kind, Kind::Structured { .. })
             && exact.is_some() && a.inactive.is_some() && aliases.inactive.is_some();
+        // A raw declaration normally forbids any image ID. Only the exact
+        // typed publication below can prove the same bounded word accesses
+        // with the original slot, including its typed ID for other readers.
+        let typed_raw = a.kind == Kind::Raw
+            && slot.texture_view_id != 0
+            && exact.is_some()
+            && super::typed_buffer::raw_reader(self);
         // Non-null texture atomics require the stronger check_atomic_texture
         // below. It includes the compiler's normal slot checks.
-        if !check_stride && (slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none()) {
+        if !typed_raw && !check_stride
+            && (slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none())
+        {
             a.check_descriptor(&slot).map_err(|e| e.to_string())?;
         }
         if slot == Slot::NULL {
@@ -465,7 +474,13 @@ impl Check {
         let words = self.words(Some(&slot));
         let mut qualified_buffer = false;
         let bytes = match (a.kind, view) {
-            (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),
+            (Kind::Raw, View::Raw) if !typed_raw => u64::from(slot.metadata as u32),
+            (Kind::Raw, View::Typed { dxgi: 38, bytes, qualified_source: Some(id) })
+                if typed_raw && *id == source.texture_view_id =>
+            {
+                aliases.raw_vertex = Some((self.key, a.register, a.space));
+                *bytes
+            }
             (Kind::Structured { stride }, View::Structured(s))
                 if stride == *s || aliases.inactive.as_mut()
                     .is_some_and(|p| p.request(a.inactive, exact.is_some())) =>
@@ -477,7 +492,7 @@ impl Check {
                 }
                 u64::from(slot.metadata as u32)
             }
-            (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes, read_write_source }) => {
+            (Kind::TypedBuffer { component }, View::Typed { dxgi, bytes, qualified_source }) => {
                 if words
                     && (!matches!((component, *dxgi), (5, 42) | (4, 43))
                         || *bytes != u64::from(slot.metadata as u32)
@@ -491,7 +506,8 @@ impl Check {
                 qualified_buffer = rw
                     && aliases.compute_dispatch
                     && exact.is_some()
-                    && *read_write_source == Some(source.texture_view_id)
+                    && *dxgi == 17
+                    && *qualified_source == Some(source.texture_view_id)
                     && super::typed_buffer::fixed(a);
                 format(self, component, *dxgi, rw, qualified_buffer)?;
                 *bytes
