@@ -1,8 +1,7 @@
-//! A one-cube array bound to a non-array cube sampler has one possible set
-//! of faces. Give the native shader a real cube over exactly those faces.
-//! D3D does not promise this interpretation of mismatched view dimensions.
-//! The guest descriptor stays an array for every other consumer.
-use super::record::Check;
+//! A cube and a one-cube array can expose the same six faces. Give each
+//! eligible reader its declared Metal type without changing the guest SRV.
+//! D3D does not promise this interpretation of mismatched dimensions.
+use super::{record::Check, tables::Projection};
 use crate::{
     format::{self, support1},
     format_ext::{view_cast_ok, ViewKind},
@@ -18,8 +17,12 @@ use objc2_metal::MTLTextureType;
 // Rebuild the physical key from the *original* SRV. A clamped interval,
 // clamped LOD, or overflowing NumCubes must never qualify as one cube.
 pub(in crate::metal) fn single_view(d: ResourceDesc, w: [u32; 10]) -> Option<ViewKey> {
-    let [fmt, 10, mapping, _, first, levels, face, 1, clamp, _] = w else {
-        return None;
+    let [fmt, _, mapping, _, first, levels, ..] = w;
+    let (ty, face, clamp) = match w {
+        // Cube has no face offset or count. Its clamp is in word 6.
+        [_, 9, _, _, _, _, clamp, ..] => (MTLTextureType::TypeCube, 0, clamp),
+        [_, 10, _, _, _, _, face, 1, clamp, _] => (MTLTextureType::TypeCubeArray, face, clamp),
+        _ => return None,
     };
     let levels = if levels == u32::MAX {
         d.mip_levels().checked_sub(first)?
@@ -45,7 +48,7 @@ pub(in crate::metal) fn single_view(d: ResourceDesc, w: [u32; 10]) -> Option<Vie
     }
     Some(ViewKey {
         format: format::info(fmt).mtl.0,
-        ty: MTLTextureType::TypeCubeArray.0,
+        ty: ty.0,
         mips: (first, levels),
         slices: (face, 6),
         swizzle: views::swizzle(mapping, fmt),
@@ -53,9 +56,8 @@ pub(in crate::metal) fn single_view(d: ResourceDesc, w: [u32; 10]) -> Option<Vie
     })
 }
 
-pub(in crate::metal) fn sampled(a: &ResourceAccess) -> bool {
+fn fixed_sample(a: &ResourceAccess) -> bool {
     a.class == Class::Srv
-        && matches!(a.kind, ResourceKind::TextureCube { component: 9 })
         && matches!(a.binding, Binding::Table { .. })
         && a.count == Some(1)
         && a.index_value.is_none()
@@ -72,17 +74,83 @@ pub(in crate::metal) fn sampled(a: &ResourceAccess) -> bool {
         && !a.raster_ordered
 }
 
-pub(super) fn eligible(check: &Check) -> bool {
-    matches!(
+pub(in crate::metal) fn sampled(a: &ResourceAccess) -> bool {
+    matches!(a.kind, ResourceKind::TextureCube { component: 9 }) && fixed_sample(a)
+}
+
+pub(in crate::metal) fn array_sampled(a: &ResourceAccess) -> bool {
+    matches!(a.kind, ResourceKind::TextureCubeArray { component: 9 })
+        && fixed_sample(a)
+        && a.inactive.is_none()
+        && a.mip_guard.is_none()
+        && !a.guarded_index()
+        && a.indexed_draw.is_none()
+}
+
+pub(super) fn projection(check: &Check) -> Option<Projection> {
+    if !matches!(
         check.stage,
         ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment
-    ) && check.producer == ShaderProducer::NativeDxil
-        && sampled(&check.access)
+    ) || check.producer != ShaderProducer::NativeDxil
+    {
+        return None;
+    }
+    if sampled(&check.access) {
+        Some(Projection::Cube)
+    } else if array_sampled(&check.access) {
+        Some(Projection::CubeArray)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cube_selects_only_the_first_six_faces_and_uses_its_own_clamp() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 12,
+            MipLevels: 6,
+            SampleCount: 1,
+            Format: 26,
+            ..Default::default()
+        };
+        // Padding and the unused tail of the union are not descriptor fields.
+        let w = [26, 9, 0x1688, 77, 1, u32::MAX, 0, 2, 3, 4];
+        let key = single_view(d, w).unwrap();
+        assert_eq!(key.ty, MTLTextureType::TypeCube.0);
+        assert_eq!(key.mips, (1, 5));
+        assert_eq!(key.slices, (0, 6));
+        for (i, value) in [
+            (0, 28),
+            (1, 5),
+            (2, 0x168f),
+            (4, 6),
+            (5, 0),
+            (5, 6),
+            (6, 0.25f32.to_bits()),
+            (6, f32::NAN.to_bits()),
+        ] {
+            let mut bad = w;
+            bad[i] = value;
+            assert_eq!(single_view(d, bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            single_view(
+                ResourceDesc {
+                    DepthOrArraySize: 5,
+                    ..d
+                },
+                w
+            ),
+            None
+        );
+    }
 
     #[test]
     fn only_a_complete_unclamped_single_cube_qualifies() {

@@ -295,13 +295,13 @@ pub(in crate::metal) fn note_texture(
             let array = (ty == Texture::Type2DArray).then_some(slices);
             super::slice::color_mapping(r.desc, desc, dxgi, mips, array, clamp)
                 .filter(|s| *s == swizzle)
-        } else if !writable && ty == Texture::TypeCubeArray {
+        } else if !writable && matches!(ty, Texture::TypeCube | Texture::TypeCubeArray) {
             desc.and_then(|d| {
                 let words = std::array::from_fn(|i| {
                     u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())
                 });
                 let key = super::cube::single_view(r.desc, words)?;
-                (key.format == fmt.0 && key.mips == mips && key.slices == slices
+                (key.ty == ty.0 && key.format == fmt.0 && key.mips == mips && key.slices == slices
                     && key.swizzle == swizzle).then_some(swizzle)
             })
         } else if !writable && ty == Texture::Type2D && !depth && !combined

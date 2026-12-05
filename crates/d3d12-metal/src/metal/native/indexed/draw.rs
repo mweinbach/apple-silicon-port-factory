@@ -42,7 +42,7 @@ pub(in crate::metal) fn record(
     let dirs = directories(checks);
     let project = checks
         .iter()
-        .any(|c| cube::eligible(c) || slice::projection(c).is_some())
+        .any(|c| cube::projection(c).is_some() || slice::projection(c).is_some())
         || (checks.iter().any(|c| c.r32 == Some(r32::Access::Sample))
             && checks.iter().any(|c| c.r32 == Some(r32::Access::Load)));
     if dirs.iter().all(Option::is_none) {

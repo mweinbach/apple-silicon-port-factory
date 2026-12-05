@@ -378,7 +378,8 @@ impl Check {
                 tables.uint_loads.push(generation);
             }
             let projection = match *ty {
-                Texture::TypeCubeArray if super::cube::eligible(self) => Some(Projection::Cube),
+                Texture::TypeCubeArray => super::cube::projection(self).filter(|p| *p == Projection::Cube),
+                Texture::TypeCube => super::cube::projection(self).filter(|p| *p == Projection::CubeArray),
                 Texture::Type2DArray if slices.1 == 1
                     && super::slice::compatible(self, *dxgi) == Some(Projection::Image) => Some(Projection::Image),
                 Texture::Type2D if super::slice::compatible(self, *dxgi) == Some(Projection::Array) => Some(Projection::Array),

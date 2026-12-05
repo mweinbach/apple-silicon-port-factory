@@ -250,6 +250,14 @@ fn exercise(q: &Queue, case: Case) {
     if !native {
         return;
     }
+    // Both roots now point at an ordinary cube. Only the array reader
+    // gets a private one-element array. Resolve it after Close, including
+    // a retry whose bytes match but whose tracked write was invalidated.
+    let l = record(true);
+    descriptor::bump_desc_heap_range(heap.cpu_base + 24, 24);
+    rejected(q, &l, "incompatible live view");
+    srv(1, CUBE);
+    check(&l, false);
     let l = record(true);
     srv(1, ARRAY);
     check(&l, false);
@@ -284,6 +292,7 @@ fn exercise(q: &Queue, case: Case) {
     // when a second root parameter independently reads the same slot.
     let args = buffer(&[1, 6, 1]);
     check(&make(&pso, Some(0), Some(&args)), false);
+    check(&make(&pso, Some(24), Some(&args)), false);
     let indirect = make(&pso, Some(24), Some(&args));
     srv(1, &[95, 10, 0x1688, 0, 0, 6, 0, 2]);
     rejected(q, &indirect, "incompatible live view");
@@ -373,6 +382,9 @@ fn exercise(q: &Queue, case: Case) {
         &make(&both, None, Some(&args)),
         "requires the original cube-array slot",
     );
+    srv(1, CUBE);
+    rejected(q, &make(&both, None, None), "requires the original cube slot");
+    srv(1, ARRAY);
     assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
 
     // Release every input while the accepted projection waits behind a fence.

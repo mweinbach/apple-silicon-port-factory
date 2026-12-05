@@ -60,7 +60,7 @@ pub(super) fn record_dispatch(
 ) -> Result<u64, String> {
     let direct = group.kind == GroupKind::Compute;
     if !checks.iter().any(|c| {
-        cube::eligible(c) || slice::projection(c).is_some() || direct && array_uav::eligible(c)
+        cube::projection(c).is_some() || slice::projection(c).is_some() || direct && array_uav::eligible(c)
     }) {
         return Ok(root);
     }
@@ -84,6 +84,7 @@ pub(super) struct Published {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Projection {
     Cube,
+    CubeArray,
     Image,
     Array,
     ArrayUav,
@@ -93,7 +94,7 @@ pub(super) enum Projection {
 impl Projection {
     fn accepts(self, c: &Check) -> bool {
         match self {
-            Self::Cube => cube::eligible(c),
+            Self::Cube | Self::CubeArray => cube::projection(c) == Some(self),
             Self::Image | Self::Array => slice::projection(c) == Some(self),
             Self::ArrayUav => array_uav::eligible(c),
             Self::Float(_) => c.r32 == Some(r32::Access::Sample),
@@ -106,6 +107,11 @@ impl Projection {
                 static ONCE: Once = Once::new();
                 ONCE.call_once(|| log::warn!(target: "d3d",
                     "native shader uses an exact six-face Metal cube for a one-cube array SRV. D3D does not guarantee this dimension mismatch"));
+            }
+            Self::CubeArray => {
+                static ONCE: Once = Once::new();
+                ONCE.call_once(|| log::warn!(target: "d3d",
+                    "native shader samples a cube SRV as a one-cube Metal array. D3D does not guarantee this dimension mismatch"));
             }
             Self::Image => {
                 static ONCE: Once = Once::new();
@@ -228,6 +234,9 @@ impl Selection {
                         return Err(match projection {
                             Projection::Cube => {
                                 "another shader access requires the original cube-array slot"
+                            }
+                            Projection::CubeArray => {
+                                "another shader access requires the original cube slot"
                             }
                             Projection::Image => {
                                 "another shader access requires the original 2D array slot"

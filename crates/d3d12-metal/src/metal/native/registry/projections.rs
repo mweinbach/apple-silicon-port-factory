@@ -77,6 +77,11 @@ impl Pins {
                 {
                     (source.pixelFormat(), Ty::TypeCube)
                 }
+                (Projection::CubeArray, Ty::TypeCube, (0, 6))
+                    if source.width() == source.height() =>
+                {
+                    (source.pixelFormat(), Ty::TypeCubeArray)
+                }
                 (Projection::Array | Projection::ArrayUav, Ty::Type2D, (0, 1)) => {
                     (source.pixelFormat(), Ty::Type2DArray)
                 }
