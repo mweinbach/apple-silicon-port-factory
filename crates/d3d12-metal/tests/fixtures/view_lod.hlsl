@@ -1,6 +1,6 @@
 // dxc -T ps_6_6 -E sample_array -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo view_lod.ps.dxil view_lod.hlsl
-// Repeat for ps_6_6 entries load_too, gather_too, share, instruction_min, sample_2d and gather_2d,
-// naming each output view_lod.<entry>.dxil. Use vs_6_6 for share_vs.
+// Repeat for each remaining entry, naming the output view_lod.<entry>.dxil.
+// Use vs_6_6 for share_vs.
 // Sign unsigned DXC output with dxil_metal::dxbc::sign_container.
 Texture2DArray<float4> image : register(t0);
 SamplerState state : register(s5);
@@ -42,7 +42,42 @@ float4 sample_2d(float4 p : SV_Position) : SV_Target {
     return surface.Sample(state, p.xy * step_uv);
 }
 
-// The same binding summary as sample_2d. Gather still needs view mip zero.
+// The same aggregate access flags as sample_2d. Gather still needs view mip zero.
 float4 gather_2d(float4 p : SV_Position) : SV_Target {
     return sample_2d(p) + surface.GatherRed(state, p.xy * step_uv);
+}
+
+Texture2D<float4> detail : register(t1);
+SamplerState aux : register(s3);
+
+float4 pairs(float4 p : SV_Position) : SV_Target {
+    float2 uv = p.xy * step_uv;
+    return float4(surface.Sample(state, uv).ra, detail.SampleLevel(aux, uv, query).ra);
+}
+
+// Each sampler is also used by the other image.
+float4 two_samplers(float4 p : SV_Position) : SV_Target {
+    float2 uv = p.xy * step_uv;
+    return float4(surface.Sample(state, uv).r, detail.SampleLevel(aux, uv, query).r,
+                  surface.SampleBias(aux, uv, 1.25, int2(1, 0)).r,
+                  detail.SampleGrad(state, uv, float2(.125, 0), float2(0, .125)).r);
+}
+
+float4 other_gather(float4 p : SV_Position) : SV_Target {
+    float2 uv = p.xy * step_uv;
+    return float4(surface.Sample(state, uv).r, detail.GatherRed(state, uv).xyz);
+}
+
+float4 mixed(float4 p : SV_Position) : SV_Target {
+    SamplerState s = SamplerDescriptorHeap[query & 7];
+    Texture2D<float4> t = ResourceDescriptorHeap[2];
+    float2 uv = p.xy * step_uv;
+    return float4(surface.Sample(s, uv).rg, t.Sample(state, uv).rg);
+}
+
+SamplerState choices[3] : register(s3);
+
+float4 ranged(float4 p : SV_Position) : SV_Target {
+    return surface.SampleGrad(choices[query % 3], p.xy * (step_uv * 0.125),
+                              float2(step_uv.x, 0), float2(0, step_uv.y));
 }
