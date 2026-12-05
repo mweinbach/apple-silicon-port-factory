@@ -26,6 +26,7 @@ use texture::Null;
 
 /// Playback has the original D3D description but no live publication yet.
 /// Apply the same view and component checks as a managed texture null.
+#[cfg(target_os = "macos")]
 pub(in crate::metal) fn compatible_null_texture(words: &[u32; 10], access: &ResourceAccess) -> bool {
     let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
     Null::from_desc(Class::Srv, Some(&desc)).texture(access)
