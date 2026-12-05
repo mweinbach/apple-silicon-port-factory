@@ -1,10 +1,10 @@
 //! Placed DSVs. Check real plane handoffs, inactive attachments and
 //! simultaneous shader reads with guarded color and stencil readbacks.
 use super::*;
-#[path = "placed_stencil/shape.rs"]
-mod shape;
 #[path = "placed_stencil/depth.rs"]
 mod depth;
+#[path = "placed_stencil/shape.rs"]
+mod shape;
 use d3d12_metal::metal::cmdlist::{Barrier, TargetView};
 
 use d3d12_metal::{
@@ -124,7 +124,9 @@ pub(super) fn run(q: &Queue) {
     }
     eprintln!("placed depth/stencil clears and plane reads passed");
     dormant(q, &parent, &b, &rs, &p);
-    sample_bound_depth(q, &parent, b.desc);
+    sample_bound_depth(q, &parent, b.desc, (39, 40, 41), 0.625);
+    // 26214 / 65535 is the D16 value nearest 0.4.
+    sample_bound_depth(q, &parent, b.desc, (53, 55, 56), 0.4);
     shape::run(q, b.desc);
 }
 
@@ -307,6 +309,13 @@ fn dormant(
         );
         list.close().unwrap();
     }
+    let mut list = begin(TargetView::dsv(&typed, Some(&[20, 3, 2, 0, 0, 0])).unwrap());
+    list.set_graphics_pipeline(stencil.clone());
+    assert!(list
+        .draw(3, 1, 0, 0)
+        .unwrap_err()
+        .contains("enabled stencil writes"));
+    list.close().unwrap();
     let record =
         |dsv: &Resource, pso: &Arc<GraphicsPipeline>, explicit_clear: bool, indirect: bool| {
             let mut list = begin(TargetView::dsv(dsv, None).unwrap());
@@ -408,35 +417,62 @@ fn dormant(
     eprintln!("placed stencil writes and explicit clear survived both pipeline switches");
 }
 
-// A D32 shader read touches real heap storage even when the same draw
+// A depth shader read touches real heap storage even when the same draw
 // needs the bound DSV only for its shape.
-fn sample_bound_depth(q: &Queue, parent: &Arc<Heap>, desc32s8: ResourceDesc) {
-    let desc32 = ResourceDesc {
-        Format: 39,
-        ..desc32s8
+fn sample_bound_depth(
+    q: &Queue,
+    parent: &Arc<Heap>,
+    base: ResourceDesc,
+    (storage, dsv, srv_format): (u32, u32, u32),
+    value: f32,
+) {
+    let depth = ResourceDesc {
+        Format: storage,
+        ..base
     };
-    let make = || Resource::new_placed_default(parent, 0, &desc32, "sampled D32").unwrap();
+    let make = || Resource::new_placed_default(parent, 0, &depth, "sampled depth").unwrap();
     let (source, other) = (make(), make());
     let heap = tracked::new(1, true, "sampled depth").unwrap();
-    let srv = desc(&[41, 4, 0x1688, 0, 0, 1, 0, 0]);
+    let srv = desc(&[srv_format, 4, 0x1688, 0, 0, 1, 0, 0]);
     let select =
         |r: &Resource| unsafe { tracked::write_srv(heap.cpu_base, Some(r), Some(&srv)).unwrap() };
     let table = signature(
         vec![Param::DescriptorTable(vec![range(Class::Srv, 1, 0, 1, 0)])],
         vec![],
     );
-    let sample = pipeline(
+    let ps = include_bytes!("../fixtures/placed_stencil.read.ps.dxil");
+    let off = pipeline(
         &table,
-        include_bytes!("../fixtures/placed_stencil.read.ps.dxil"),
+        ps,
         DepthStencilState::without_depth_stencil(),
-        40,
+        dsv,
+        1,
+    );
+    let test = pipeline(
+        &table,
+        ps,
+        DepthStencilState {
+            depth_write: false,
+            depth_compare: MTLCompareFunction::LessEqual,
+            ..Default::default()
+        },
+        dsv,
+        1,
+    );
+    let writer = pipeline(
+        &table,
+        include_bytes!("../fixtures/placed_stencil.ps.dxil"),
+        DepthStencilState::default(),
+        dsv,
         1,
     );
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-    let target = color_target(desc32);
-    let colors = buffer(&[GUARD; 128]);
+    let target = color_target(depth);
+    let colors = depth::readback();
     let rtv = TargetView::rtv(&target, None).unwrap();
-    let view = |r: &Resource, flags| TargetView::dsv(r, Some(&[40, 3, flags, 0, 0, 0])).unwrap();
+    let words = |flags| [dsv, 3, flags, 0, 0, 0];
+    let view = |r: &Resource, flags| TargetView::dsv(r, Some(&words(flags))).unwrap();
+    let d3d11 = |flags| TargetView::dsv_for_d3d11(&source, &words(flags)).unwrap();
     let clear_depth = |list: &mut CommandList, r: &Resource, value| unsafe {
         list.clear_dsv(&view(r, 0), true, value, false, 0, &[])
             .unwrap()
@@ -444,41 +480,92 @@ fn sample_bound_depth(q: &Queue, parent: &Arc<Heap>, desc32s8: ResourceDesc) {
     const SAMPLE: u32 = 0x20 | 0x80; // DEPTH_READ | PIXEL_SHADER_RESOURCE
     let mut init = CommandList::new(ListType::Direct).unwrap();
     init.begin(&alloc).unwrap();
+    init.aliasing_barrier(None, Some(&source));
     init.barrier_list(&[transition(&source, 0, DS_WRITE)]);
-    clear_depth(&mut init, &source, 0.625);
+    clear_depth(&mut init, &source, value);
     init.barrier_list(&[transition(&source, DS_WRITE, SAMPLE)]);
     init.close().unwrap();
     q.try_submit(&[&init.cb]).unwrap();
     q.wait_idle();
 
-    let record = |flags, prior_clear| {
-        let mut list = begin(&alloc, heap.gpu_base, &table, rtv, view(&source, flags));
+    let record = |attachment, pso: &Arc<GraphicsPipeline>, prior_clear, switch| {
+        let mut list = begin(&alloc, heap.gpu_base, &table, rtv, attachment);
+        list.barrier_list(&[transition(&target, 0, 4)]);
+        unsafe { list.clear_rtv(&rtv, [-1.; 4], &[]).unwrap() };
         if prior_clear {
             list.barrier_list(&[transition(&other, 0, DS_WRITE)]);
             clear_depth(&mut list, &other, 0.125);
         }
-        list.set_graphics_pipeline(sample.clone());
+        list.set_graphics_pipeline(pso.clone());
         list.gfx_root.set_table(0, heap.gpu_base).unwrap();
         list.draw(3, 1, 0, 0).unwrap();
+        if switch {
+            // Unchanged views. A descriptor-free writer stores z=0 in
+            // the first two columns. Both the test and load must see it.
+            list.barrier_list(&[transition(&source, SAMPLE, DS_WRITE)]);
+            list.set_graphics_pipeline(writer.clone());
+            list.set_scissors(vec![scissor(2)]);
+            list.draw(3, 1, 0, 0).unwrap();
+            list.barrier_list(&[transition(&source, DS_WRITE, SAMPLE)]);
+            list.set_graphics_pipeline(pso.clone());
+            list.set_scissors(vec![scissor(8)]);
+            list.draw(3, 1, 0, 0).unwrap();
+        }
         read_color(&mut list, &target, &colors);
+        list.barrier_list(&[transition(&target, 4, 0)]);
         list.close().unwrap();
         list
     };
-    let valid = record(1, false);
+    let flagged = view(&source, 1);
+    let normal = view(&source, 0);
+    let valid = record(flagged, &off, false, false);
+    let active = record(normal, &test, false, true);
     select(&source);
-    rejected(q, &record(0, false), "incompatible overlapping");
-    rejected(q, &record(1, true), "without a matching aliasing barrier");
+    rejected(
+        q,
+        &record(normal, &off, false, false),
+        "incompatible overlapping",
+    );
+    rejected(
+        q,
+        &record(d3d11(0), &test, false, false),
+        "incompatible overlapping",
+    );
+    rejected(
+        q,
+        &record(flagged, &off, true, false),
+        "without a matching aliasing barrier",
+    );
+    let stale = {
+        let gone = make();
+        record(view(&gone, 0), &test, false, false)
+    };
+    rejected(q, &stale, "recorded resource is no longer live");
     select(&other);
     rejected(q, &valid, "overlapping placed allocations in one operation");
+    rejected(
+        q,
+        &active,
+        "overlapping placed allocations in one operation",
+    );
     assert_eq!(read::<128>(&colors), [GUARD; 128]);
     select(&source);
-    q.try_submit(&[&valid.cb]).unwrap();
-    q.wait_idle();
-    for row in read::<128>(&colors).chunks_exact(64) {
-        for pixel in row[..32].chunks_exact(4) {
-            assert_eq!(pixel, [0.625f32, 3., 5., 7.].map(f32::to_bits));
+    for (list, switched) in [
+        (valid, false),
+        (record(d3d11(1), &test, false, false), false),
+        (active, true),
+    ] {
+        write(&colors, &[GUARD; 128]);
+        q.try_submit(&[&list.cb]).unwrap();
+        q.wait_idle();
+        assert_eq!(q.take_submission_error(), None);
+        for row in read::<128>(&colors).chunks_exact(64) {
+            for (x, pixel) in row[..32].chunks_exact(4).enumerate() {
+                let expected = if switched && x < 2 { 0.0 } else { value };
+                assert_eq!(pixel, [expected, 3., 5., 7.].map(f32::to_bits));
+            }
+            assert_eq!(row[32..], [GUARD; 32]);
         }
-        assert_eq!(row[32..], [GUARD; 32]);
     }
-    eprintln!("read-only depth sampling checked simultaneous aliases and prior heap accesses");
+    eprintln!("DSV {dsv} checked D3D11 flags, D3D12 write switches, placement and lifetime");
 }

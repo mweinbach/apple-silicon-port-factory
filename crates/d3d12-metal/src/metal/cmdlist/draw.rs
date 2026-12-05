@@ -937,14 +937,15 @@ impl CommandList {
             );
             let mut depth_ro_dc = false;
             let mut stencil_ro_dc = false;
-            // An ordered layered draw may reuse the pass. A native SRV
-            // can also select the depth texture after recording. In both
-            // cases preserve the contents (DontCare leaves them undefined)
-            // and track the physical store, even for a read-only test.
+            // An ordered layered draw may reuse the pass. A native SRV can
+            // select depth after recording, and a D3D11 read-only plane
+            // must survive a view switch. DontCare leaves contents undefined.
             let r = &*(v.resource as *const Resource);
-            let preserve_depth = has_depth && !has_stencil && r.native.is_some()
+            let ro = view_flags::DSV_READ_ONLY_DEPTH | view_flags::DSV_READ_ONLY_STENCIL;
+            let d3d11_read_only = v.flags & view_flags::D3D11_DSV != 0 && v.flags & ro != 0;
+            let native_depth = has_depth && !has_stencil && r.native.is_some()
                 && r.desc.Flags & crate::types::resource_flags::DENY_SHADER_RESOURCE == 0;
-            let preserve_planes = pass_layers > 1 || preserve_depth;
+            let preserve_planes = pass_layers > 1 || native_depth || d3d11_read_only;
             if has_depth {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex));
@@ -1001,7 +1002,7 @@ impl CommandList {
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
             }
-            if self.opts.opt_ro_dsv_dontcare || preserve_depth {
+            if self.opts.opt_ro_dsv_dontcare || native_depth || d3d11_read_only {
                 sync_targets.push(v.resource);
                 let writes_any_plane =
                     (has_depth && !depth_ro_dc) || (has_stencil && !stencil_ro_dc);
@@ -1009,7 +1010,6 @@ impl CommandList {
                     write_targets.push(v.resource);
                 }
             } else {
-                let ro = view_flags::DSV_READ_ONLY_DEPTH | view_flags::DSV_READ_ONLY_STENCIL;
                 if v.flags & ro != ro {
                     sync_targets.push(v.resource);
                     write_targets.push(v.resource);

@@ -1,9 +1,40 @@
-//! Switch only the depth write mask between two mesh draws. The fragment
-//! load and the second draw's depth test must see the first draw's writes.
+//! Guarded readbacks for simultaneous depth testing and shader access.
 use super::*;
 use d3d12_metal::mesh::{MeshDesc, MeshPipeline};
 
 const SAMPLE: u32 = 0x20 | 0x80; // DEPTH_READ | PIXEL_SHADER_RESOURCE
+
+pub(super) fn readback() -> Resource {
+    let r = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 512,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        },
+        &HeapProperties {
+            Type: heap_type::READBACK,
+            ..Default::default()
+        },
+        "guarded readback",
+    )
+    .unwrap();
+    write(&r, &[GUARD; 128]);
+    r
+}
+
+#[test]
+#[ignore = "requires native shaders and a physical Metal 4 device"]
+fn placed_depth() {
+    let q = Queue::new(ListType::Direct, "placed depth").unwrap();
+    super::run(&q);
+    assert_eq!(q.take_submission_error(), None);
+    converters::assert_no_converters();
+}
 
 fn pipeline(rs: &Arc<RootSignature>, write: bool) -> Arc<MeshPipeline> {
     let mut blend = BlendDesc::default();
@@ -39,6 +70,8 @@ fn pipeline(rs: &Arc<RootSignature>, write: bool) -> Arc<MeshPipeline> {
 #[test]
 #[ignore = "requires native shaders and a physical Metal 4 device"]
 fn mesh_depth() {
+    // Switch only the depth write mask. The fragment load and the second
+    // draw's depth test must both see the first draw's writes.
     let q = Queue::new(ListType::Direct, "mesh depth").unwrap();
     let rs = signature(
         vec![
@@ -94,8 +127,8 @@ fn mesh_depth() {
     )
     .unwrap();
     let args = buffer_with_flags(&[0, 1, 1, 1, 1], 0);
-    let colors = buffer_with_flags(&[GUARD; 128], 0);
-    let depths = buffer_with_flags(&[GUARD; 128], 0);
+    let colors = readback();
+    let depths = readback();
     let record = |view, indirect, z: f32| {
         let mut list = begin(&alloc, heap.gpu_base, &rs, rtv, dsv(&depth, 0));
         list.barrier_list(&[
@@ -165,12 +198,14 @@ fn mesh_depth() {
     // Even a view that normalized to mip zero needs the original DSV proof.
     bind(0, &other, 41);
     bind(1, &depth, 41);
-    let invalid = TargetView::dsv(&depth, Some(&[40, 3, 0, 65536, 0, 0])).unwrap();
-    rejected(
-        &q,
-        &record(invalid, false, 0.5),
-        "incompatible overlapping texture",
-    );
+    for flags in [0, 1] {
+        let invalid = TargetView::dsv(&depth, Some(&[40, 3, flags, 65536, 0, 0])).unwrap();
+        rejected(
+            &q,
+            &record(invalid, false, 0.5),
+            "incompatible overlapping texture",
+        );
+    }
     let mut invalid = begin(&alloc, heap.gpu_base, &rs, rtv, dsv(&depth, 1));
     invalid.set_mesh_pipeline(writer.clone());
     invalid.gfx_root.set_table(1, heap.gpu_base).unwrap();
@@ -186,6 +221,9 @@ fn mesh_depth() {
             for z in [0.5f32, 0.75] {
                 write(&colors, &[GUARD; 128]);
                 write(&depths, &[GUARD; 128]);
+                // At recording the count suppresses all work and the
+                // argument fails both depth tests. Change both after Close.
+                write(&args, &[1.0f32.to_bits(), 1, 1, 1, 0]);
                 let list = record(dsv(&depth, flags), indirect, z);
                 write(&args, &[z.to_bits(), 1, 1, 1, 1]);
                 // A late SRV on the writer still conflicts. So does an SRV

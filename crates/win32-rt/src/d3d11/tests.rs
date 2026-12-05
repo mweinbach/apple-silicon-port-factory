@@ -2459,6 +2459,15 @@ fn texture2d_array_per_slice_rtv_and_srv_sampling_on_metal() {
 
 #[test]
 fn depth_stencil_less_test_rejects_far_quad_on_metal() {
+    depth_draws(false);
+}
+
+#[test]
+fn read_only_dsv_flags_mask_depth_and_stencil_independently_on_metal() {
+    depth_draws(true);
+}
+
+fn depth_draws(switch_planes: bool) {
     if !gpu_sm5_ready() {
         return;
     }
@@ -2529,6 +2538,12 @@ fn depth_stencil_less_test_rejects_far_quad_on_metal() {
         verts.extend_from_slice(&quad(0.25)); // start_vertex 0: near
         verts.extend_from_slice(&quad(0.75)); // start_vertex 6: far
         verts.extend_from_slice(&quad(0.10)); // start_vertex 12: nearest
+        if switch_planes {
+            // Culling is disabled. Check both stencil faces in each readback.
+            for pair in verts.chunks_exact_mut(6) {
+                pair.swap(4, 5);
+            }
+        }
 
         let vb_desc = D3D11_BUFFER_DESC {
             ByteWidth: (verts.len() * 16) as u32,
@@ -2551,7 +2566,8 @@ fn depth_stencil_less_test_rejects_far_quad_on_metal() {
             ..Default::default()
         };
         let stg_td = D3D11_TEXTURE2D_DESC { Usage: usage::STAGING, BindFlags: 0, CPUAccessFlags: cpu_access::READ, ..rt_td };
-        let ds_td = D3D11_TEXTURE2D_DESC { Format: 40 /* D32_FLOAT */, BindFlags: bind_flag::DEPTH_STENCIL, ..rt_td };
+        // D32_FLOAT or D32_FLOAT_S8X24_UINT.
+        let ds_td = D3D11_TEXTURE2D_DESC { Format: if switch_planes { 20 } else { 40 }, BindFlags: bind_flag::DEPTH_STENCIL, ..rt_td };
 
         let (mut vb, mut cb, mut rt, mut stg, mut ds_tex) =
             (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
@@ -2584,6 +2600,11 @@ fn depth_stencil_less_test_rejects_far_quad_on_metal() {
         dss_desc.DepthEnable = TRUE;
         dss_desc.DepthWriteMask = 1; // ALL
         dss_desc.DepthFunc = 2; // LESS
+        if switch_planes {
+            dss_desc.StencilEnable = TRUE;
+            dss_desc.FrontFace.StencilPassOp = 3; // REPLACE
+            dss_desc.BackFace = dss_desc.FrontFace;
+        }
         assert_eq!(create_dss(dev, &dss_desc, &mut dss), S_OK);
         let mut rdesc = D3D11_RASTERIZER_DESC::default_d3d11();
         rdesc.CullMode = 1;
@@ -2595,7 +2616,8 @@ fn depth_stencil_less_test_rejects_far_quad_on_metal() {
         let blue = [0.0f32, 0.0, 1.0, 1.0];
 
         clear_rtv(ctx, rtv, &black);
-        context::clear_depth_stencil_view(ctx as context::PCtx, dsv, clear_flag::DEPTH, 1.0, 0);
+        let clear = clear_flag::DEPTH | if switch_planes { clear_flag::STENCIL } else { 0 };
+        context::clear_depth_stencil_view(ctx as context::PCtx, dsv, clear, 1.0, 0);
         om_set_rts(ctx, 1, &rtv, dsv);
         om_set_dss(ctx, dss, 0);
         let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 };
@@ -2618,21 +2640,69 @@ fn depth_stencil_less_test_rejects_far_quad_on_metal() {
         update_sub(ctx, cb, 0, std::ptr::null(), red.as_ptr() as *const c_void, 16, 16);
         draw_fn(ctx, 6, 6);
 
-        copy_res(ctx, stg, rt);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
-        assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut mapped), S_OK);
-        let px1 = *(mapped.pData as *const u32);
-        assert_eq!(px1, 0xFF00_FF00, "far red quad must be rejected by LESS depth test, preserving near green quad");
-        unmap_fn(ctx, stg, 0);
+        let check_color = |expected: u32, why: &str| {
+            copy_res(ctx, stg, rt);
+            let mut m = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
+            assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut m), S_OK);
+            for y in 0..8 {
+                let row = m.pData.cast::<u8>().add(y * m.RowPitch as usize).cast::<u32>();
+                for x in 0..8 {
+                    assert_eq!(std::ptr::read_unaligned(row.add(x)), expected, "{why} at ({x}, {y})");
+                }
+            }
+            unmap_fn(ctx, stg, 0);
+        };
+        check_color(0xFF00_FF00, "far red quad must fail LESS and preserve green");
 
-        // Draw 3: even nearer quad (z = 0.10) in blue -> passes (0.10 < 0.25) and overwrites green.
+        let bind_view = |flags| {
+            let desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
+                Format: ds_td.Format,
+                ViewDimension: dsv_dim::TEXTURE2D,
+                Flags: flags,
+                u: [0; 3],
+            };
+            let mut view = std::ptr::null_mut();
+            assert_eq!(create_dsv_fn(dev, ds_tex, &desc, &mut view), S_OK);
+            om_set_rts(ctx, 1, &rtv, view);
+            com_release(view);
+        };
+        if switch_planes {
+            bind_view(1); // Read-only depth. Only stencil may change.
+            om_set_dss(ctx, dss, 7);
+        }
+        // The even nearer quad at z=0.10 passes and turns the target blue.
         update_sub(ctx, cb, 0, std::ptr::null(), blue.as_ptr() as *const c_void, 16, 16);
         draw_fn(ctx, 6, 12);
-        copy_res(ctx, stg, rt);
-        assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut mapped), S_OK);
-        let px2 = *(mapped.pData as *const u32);
-        assert_eq!(px2, 0xFFFF_0000, "nearer blue quad (z=0.10) must pass LESS depth test against z=0.25");
-        unmap_fn(ctx, stg, 0);
+        if switch_planes {
+            // Change only the reference. Even with encoder reuse, LESS
+            // must see 0.25 again and allow stencil 42 to replace 7.
+            om_set_dss(ctx, dss, 42);
+            draw_fn(ctx, 6, 12);
+        }
+        check_color(0xFFFF_0000, "nearer blue quad must pass LESS");
+
+        if switch_planes {
+            // Same state object, opposite view flags. LESS must still see
+            // 0.25. Store 0.10 but preserve stencil 42 despite reference 55.
+            bind_view(2);
+            om_set_dss(ctx, dss, 55);
+            update_sub(ctx, cb, 0, std::ptr::null(), red.as_ptr().cast(), 16, 16);
+            draw_fn(ctx, 6, 12);
+            om_set_rts(ctx, 1, &rtv, dsv);
+            update_sub(ctx, cb, 0, std::ptr::null(), green.as_ptr().cast(), 16, 16);
+            draw_fn(ctx, 6, 12); // Equal depth now fails LESS.
+            check_color(0xFF00_00FF, "only the red z=0.10 draw may write depth");
+            dss_desc.DepthEnable = FALSE;
+            dss_desc.StencilWriteMask = 0;
+            dss_desc.FrontFace.StencilFunc = 3; // EQUAL
+            dss_desc.BackFace = dss_desc.FrontFace;
+            let mut check = std::ptr::null_mut();
+            assert_eq!(create_dss(dev, &dss_desc, &mut check), S_OK);
+            om_set_dss(ctx, check, 42);
+            draw_fn(ctx, 6, 6);
+            check_color(0xFF00_FF00, "stencil must still equal 42");
+            com_release(check);
+        }
 
         com_release(rs);
         com_release(dss);

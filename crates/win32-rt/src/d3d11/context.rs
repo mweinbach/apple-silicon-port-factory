@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::metal::clear::ClearValue;
-use d3d12_metal::metal::cmdlist::{Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
+use d3d12_metal::metal::cmdlist::{view_flags, Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
 use d3d12_metal::metal::descriptor::{bump_desc_heap_gen, heap_kind, DescriptorHeap, RESOURCE_DESCRIPTOR_SIZE};
 use d3d12_metal::metal::indirect::{IndirectLayout, Work};
 use d3d12_metal::metal::pipeline::{GraphicsDesc, GraphicsPipeline, MAX_VERTEX_SLOTS};
@@ -1467,6 +1467,10 @@ fn get_or_build_gfx_pso(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
     };
 
+    // D3D11.3 §17.13 restricts each plane independently of the state
+    // object. Include those restrictions in the cached encoder state.
+    let read_only = st.dsv.as_ref().map_or(0, |v| v.desc.Flags)
+        & (view_flags::DSV_READ_ONLY_DEPTH | view_flags::DSV_READ_ONLY_STENCIL);
     let key = GraphicsPsoKey {
         vs_id: vs.id,
         hs_id: hs.map_or(0, |h| h.id),
@@ -1480,6 +1484,7 @@ fn get_or_build_gfx_pso(
         ds_state_id: if dsv_format == 0 { 0 } else { st.ds_state.as_ref().map_or(0, |d| d.id) },
         rtv_formats,
         dsv_format,
+        dsv_read_only: read_only as u8,
         topology_type,
         strip_cut,
         num_rtvs,
@@ -1522,10 +1527,18 @@ fn get_or_build_gfx_pso(
         Some(r) => r.mtl,
         None => d3d12_metal::state::raster_state(&D3D11_RASTERIZER_DESC::default_d3d11().to_desc1().to_d3d12()),
     };
-    let ds_mtl = match &st.ds_state {
+    let mut ds_mtl = match &st.ds_state {
         Some(d) => d.mtl,
         None => d3d12_metal::state::depth_stencil_state(&D3D11_DEPTH_STENCIL_DESC::default_d3d11().to_d3d12()),
     };
+    if read_only & view_flags::DSV_READ_ONLY_DEPTH != 0 {
+        ds_mtl.depth_write = false;
+    }
+    if read_only & view_flags::DSV_READ_ONLY_STENCIL != 0 {
+        for face in [&mut ds_mtl.front, &mut ds_mtl.back].into_iter().flatten() {
+            face.write_mask = 0;
+        }
+    }
     let rtv_formats_u32: Vec<u32> = rtv_formats[..num_rtvs as usize].iter().map(|&f| f as u32).collect();
     let gdesc = GraphicsDesc {
         vs: &vs_bc,

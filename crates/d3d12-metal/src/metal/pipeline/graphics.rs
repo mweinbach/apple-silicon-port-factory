@@ -370,15 +370,22 @@ pub(crate) enum NativeDepth {
     Other,
     Unused,
     TestOnly,
-    WritesDepth,
+    Writes { depth: bool, stencil: bool },
 }
 
 impl NativeDepth {
     pub(crate) fn new(native: bool, format: u32, ds: &DepthStencilState) -> Self {
         if !native || format == 0 {
-            Self::Other
-        } else if ds.depth_write {
-            Self::WritesDepth
+            return Self::Other;
+        }
+        let stencil = [ds.front, ds.back].into_iter().flatten().any(|face| {
+            face.write_mask & 0xff != 0
+                && [face.fail, face.depth_fail, face.pass]
+                    .iter()
+                    .any(|&op| op != MTLStencilOperation::Keep)
+        });
+        if ds.depth_write || stencil {
+            Self::Writes { depth: ds.depth_write, stencil }
         } else if *ds == DepthStencilState::without_depth_stencil() {
             Self::Unused
         } else if !ds.depth_bounds && ds.front.is_none() && ds.back.is_none() {
