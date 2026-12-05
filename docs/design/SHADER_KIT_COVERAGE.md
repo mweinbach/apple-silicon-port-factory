@@ -175,6 +175,21 @@ a median 15.7 ms. Isolate the individual dispatches before attributing
 that time to a compute program. Retained examples can differ from the
 full window, and the independent medians do not sum to a frame interval.
 
+We repeated the same route after adding the packed texture filters. Two
+shaders can impose the same checks even if their sampler rows have
+different numbers. Including those numbers in the cache key made the
+renderer scan large tables repeatedly. It now checks each consumer's
+samplers first and shares the result only when the effective restrictions
+agree. Each submission checks the tables afresh and retains its pages
+until the GPU finishes.
+
+In two development builds differing only in this reuse logic, the median
+interval fell from 316 to 108 ms while stationary and from 332 to 118 ms
+while moving. Another run of the faster configuration measured 107 and
+119 ms. All three processes loaded their shader and device caches with
+zero compiles. The same sampling windows and shared-machine limitations
+apply. These are still long frame intervals.
+
 The Spider-Man 2 city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
 on a sampled array. This GPU rejects the hardware view clamp. The compiler
 records the sampler rows used with each eligible image. At submission the
@@ -216,6 +231,27 @@ affected draws among the first 1,000 inspected. Other draws in those two
 command buffers recorded 333,687 passing samples. A fragment can still
 sample before discard. These observations cannot establish a pixel value
 for the mismatched view.
+
+A different mismatch affects vertex data that the shader actually reads.
+The vertex stage declares a raw buffer while the guest supplies a typed
+R16G16_SINT view. A diagnostic draw copied the GPU descriptors, index
+buffer range, constants and source data before and after execution. The
+copies agreed. The 240 indices selected all 160 vertices numbered 0
+through 159. The branch conditions and offsets in the original shader
+select four raw words for each, covering the first 2,560 bytes of a
+4 MiB view. All 160 records were distinct and nonzero. Native checks
+the tracked backing and bounds, reads the words directly and warns about
+the declaration mismatch. This choice has no guaranteed Windows result.
+
+During city loading, [successive draws can share a render pass](NATIVE_DRAW_PASSES.md)
+when their attachments and read-only inputs allow it. In a controlled
+512-draw test, sharing reduced both the pass count and full waits from
+512 to one. Readbacks agreed. Two diagnostic city runs each recorded
+208,712 direct binding groups across 32 busy presentation intervals.
+Forcing separate passes averaged 6,563 draw passes per interval. Sharing
+averaged 182. The detailed work counts differed in every interval and the
+screenshots showed a loading indicator. These runs only illustrate the
+change in pass count. They do not measure gameplay speed.
 
 ### What the captured dispatches returned
 
