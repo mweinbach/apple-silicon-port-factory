@@ -39,6 +39,9 @@ pub mod view_flags {
     // The legacy Metal view may normalize the DXGI family, clamp a slice
     // range or narrow a mip. Such a view cannot prove native DSV access.
     pub(super) const INEXACT_DSV: u32 = 0x200;
+    // D3D11.3 §17.13 checks simultaneous SRV bindings against the DSV
+    // flags independently of the current depth/stencil state.
+    pub(in crate::metal::cmdlist) const D3D11_DSV: u32 = 0x400;
 }
 
 fn clamp_slices(total: u32, first: u32, size: u32) -> (u32, u32) {
@@ -216,6 +219,13 @@ impl TargetView {
         if r.native.is_some() && !v.exact_dsv(r, d) {
             v.flags |= view_flags::INEXACT_DSV;
         }
+        Ok(v)
+    }
+
+    /// Preserve D3D11 binding rules even when both APIs use the same PSO.
+    pub fn dsv_for_d3d11(r: &Resource, desc: &[u32; 6]) -> Result<TargetView, String> {
+        let mut v = Self::dsv(r, Some(desc))?;
+        v.flags |= view_flags::D3D11_DSV;
         Ok(v)
     }
 

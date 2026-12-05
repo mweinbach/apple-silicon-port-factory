@@ -1465,6 +1465,7 @@ pub struct GraphicsPsoKey {
     pub ds_state_id: u32,
     pub rtv_formats: [u8; 8],
     pub dsv_format: u8,
+    pub dsv_read_only: u8,
     pub topology_type: u8,
     pub strip_cut: u8,
     pub num_rtvs: u8,

@@ -2175,7 +2175,7 @@ impl DsvInner {
             self.desc.u[1],
             self.desc.u[2],
         ];
-        let tv = TargetView::dsv(&mtl, Some(&words))?;
+        let tv = TargetView::dsv_for_d3d11(&mtl, &words)?;
         Ok((mtl, tv))
     }
 
@@ -2512,7 +2512,7 @@ pub unsafe fn create_dsv(
     }
     let mtl = res.current_mtl();
     let words = [d.Format, d.ViewDimension, d.Flags, d.u[0], d.u[1], d.u[2]];
-    if let Err(e) = TargetView::dsv(&mtl, Some(&words)) {
+    if let Err(e) = TargetView::dsv_for_d3d11(&mtl, &words) {
         return d11_failed!(E_INVALIDARG, "CreateDepthStencilView({d:?}): {e}");
     }
     if out.is_null() {
