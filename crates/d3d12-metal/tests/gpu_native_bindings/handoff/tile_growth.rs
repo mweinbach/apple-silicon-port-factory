@@ -21,6 +21,7 @@ fn sparse(deny: bool) {
     let other = Queue::new(ListType::Direct, "other placement queue").unwrap();
     let f = larger(q, true);
     let dormant = || placed(f.new.desc, Some(&f.new));
+    let untouched = dormant();
     let fresh = dormant();
     let ordered = dormant();
     let prior = named(&f, &ordered);
@@ -40,6 +41,30 @@ fn sparse(deny: bool) {
     l.close().unwrap();
     let before = warnings();
     if !deny {
+        // Same base and no published view are insufficient. This live
+        // render target lacks a tracked UAV image history.
+        let untracked = placed(
+            ResourceDesc {
+                Format: 16, // RG32_FLOAT has the same texel size.
+                ..f.new.desc
+            },
+            Some(&f.new),
+        );
+        assert!(
+            allocation_info(&untracked.desc).unwrap().0 > allocation_info(&f.old.desc).unwrap().0
+        );
+        decline(q, &l, "idle history");
+        drop(untracked);
+
+        // Inspecting an idle sibling gives no subsequent alias grant.
+        let mut next = begin(&f.a);
+        next.barrier_list(&[transition(&untouched, 0, 8)]);
+        next.clear_uav(&untouched, Some(&desc(&[10, 4])), CLEAR, &[])
+            .unwrap();
+        next.close().unwrap();
+        let error = q.try_submit(&[&l.cb, &next.cb]).unwrap_err();
+        assert!(error.contains(MISSING), "{error}");
+
         // Neither a prior foreign contact nor a later contact in this
         // Execute qualifies an idle alias. Retry after removing just it.
         let foreign = dormant();
@@ -97,8 +122,53 @@ fn sparse(deny: bool) {
         assert_eq!(peer.read(), other_bytes);
         // The successful transfer spent the old invalidation.
         reject(q, f.pair(), "no confirmed ordered invalidation");
+        idle_is_not_a_contact(q, &f, &untouched, &expected);
     }
     drop(fresh);
+}
+
+fn idle_is_not_a_contact(q: &Queue, f: &Case, idle: &Resource, expected: &[u8]) {
+    let clear_old = |before: Option<&Resource>| {
+        let mut l = begin(&f.a);
+        l.aliasing_barrier(before, Some(&f.old));
+        l.barrier_list(&[transition(&f.old, 0x40, 8)]);
+        l.clear_uav(&f.old, Some(&desc(&[10, 4])), CLEAR, &[])
+            .unwrap();
+        l.barrier_list(&[transition(&f.old, 8, 0x40)]);
+        execute(q, l);
+    };
+    // If publication had counted the idle registration as a use, this
+    // subsequent confirmed clear could now satisfy the tiled demand.
+    clear_old(Some(&f.new));
+    f.paint.uav(1, idle);
+    let mut l = begin(&f.a);
+    l.barrier_list(&[
+        transition(&f.args, 0x200, 0x400),
+        transition(&f.list, 0x40, 0x400),
+    ]);
+    f.reader(&mut l);
+    l.barrier_list(&[transition(idle, 0, 8)]);
+    f.writer(&mut l);
+    let got = snapshot(&mut l, idle, 8);
+    l.close().unwrap();
+    decline(q, &l, NO_WRITE);
+
+    // A named endpoint in the clearing submission is itself a contact.
+    // Only a strictly later clear can qualify this actual use.
+    let mut init = begin(&f.a);
+    init.aliasing_barrier(Some(&f.old), Some(idle));
+    init.barrier_list(&[transition(idle, 0, 8)]);
+    init.clear_uav(idle, Some(&desc(&[10, 4])), CLEAR, &[])
+        .unwrap();
+    init.barrier_list(&[transition(idle, 8, 0)]);
+    execute(q, init);
+    clear_old(Some(idle));
+    decline(q, &l, NO_WRITE);
+    clear_old(None);
+    after_feedback(|| q.try_submit(&[&l.cb]).map(|_| ())).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    assert!(got.read() == expected);
 }
 
 pub(super) fn run(q: &Queue) {
