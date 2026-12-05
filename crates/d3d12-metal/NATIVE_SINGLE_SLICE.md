@@ -46,8 +46,9 @@ shader apply each rule independently, including on cache hits.
   final [volatile descriptors](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
   The exact managed write or copy must identify a live single-image 2D
   allocation and a default or explicit 2D view. The original mip range,
-  numeric format, plane, component mapping and zero minimum LOD must
-  agree with the physical view. Clamped ranges cannot qualify.
+  numeric format, plane and component mapping must agree with the physical
+  view. The minimum LOD must be zero unless a fragment sample also meets
+  the [resource minimum checks](NATIVE_VIEW_LOD.md).
 * A [Metal texture view](https://developer.apple.com/documentation/metal/mtltexture/maketextureview%28pixelformat%3Atexturetype%3Alevels%3Aslices%3A%29)
   shares that allocation, format, mip interval and swizzle. The queue
   checks the sibling and pool visibility. Placement and read/write

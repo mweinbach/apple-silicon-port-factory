@@ -198,6 +198,7 @@ branches, descriptors, scheduling and error paths.
 | Fog with a cube and a single-layer view | Mismatch in 194,741 of 570,099,264 bytes on the 8 × 8 × 32 dispatch. The two output volumes differed in 194,713 and 28 bytes. |
 | Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
 | Two-channel array mip stores | Mismatch. The same kernel on an RG8 image left all 145,402,562 captured bytes unchanged. One native run differed in 2,794,154 bytes of the lower levels. |
+| Light-shaft integration | The original library reproduced all 147,707,904 bytes. Native differed in five bytes of the output. All three inputs matched. |
 | Half-resolution normals | Mismatch in 6,983 bytes in one half-float output. The other eight resources matched. The recorded library reproduced all 141,820,000 bytes. |
 
 Three of these twelve dispatches matched exactly. Replay with only cached
@@ -269,6 +270,16 @@ distinguish likely causes.
   reductions using the precision of each path accounted for all 87,360
   uncontested texels, including untouched data. This excludes the
   overlapping mip and the two levels that depend on publication.
+* **Two-channel mip stores.** The RG8 capture has one explicitly written
+  null. It targets 1,024 mip-5 texels through two different outputs.
+  Repeated native runs also differed in levels 7 through 11. With matching
+  array views both compilers write the texture. The reference control
+  uses a separate sentinel image for an unreachable null slot. Splitting
+  the outputs and stopping after six levels removed the conflicting
+  writes and the dependence on cross-group publication. Independent
+  reductions then reproduced every byte with full float precision for
+  native and half precision for the reference. The two results still
+  differed by up to one code per channel.
 * **[Half-resolution normals](../../crates/d3d12-metal/NATIVE_UNORM_STORES.md).**
   The shader declares normalized stores
   and the application binds RGBA16_FLOAT. The native path follows the

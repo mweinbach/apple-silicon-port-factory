@@ -120,8 +120,10 @@ An empty interval reads outside the actual Metal view. This preserves absent
 components and component mapping, including a missing alpha of one. A null
 view retains its separate D3D result. An ordinary sampler without an instruction
 minimum still selects an available mip. Comparison instructions with a
-per-instruction minimum remain unsupported. Nonzero resource-relative
-clamps also remain unsupported.
+per-instruction minimum remain unsupported. For a fixed fragment array
+and an exclusive sampler, the renderer can also apply an integral
+[resource minimum](NATIVE_VIEW_LOD.md) in a private sampler table.
+Other nonzero resource-relative clamps remain unsupported.
 
 ## Slots and compatibility
 
