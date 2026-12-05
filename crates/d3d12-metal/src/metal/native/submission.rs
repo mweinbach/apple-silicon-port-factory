@@ -19,6 +19,7 @@ use std::sync::{
 struct Recorded {
     claimed: AtomicBool,
     writes: OnceLock<Arc<super::ConfirmedWrites>>,
+    depth: OnceLock<Arc<depth::Vote>>,
     visible_chunks: usize,
     plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
@@ -64,6 +65,7 @@ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
     }
 }
 
+mod depth;
 mod feedback;
 pub(in crate::metal) use feedback::{split_feedback, write_feedback, WriteFeedback};
 
@@ -93,6 +95,7 @@ pub(in crate::metal) fn attach(
     let obj = Recording::alloc().set_ivars(Recorded {
         claimed: AtomicBool::new(false),
         writes: OnceLock::new(),
+        depth: OnceLock::new(),
         visible_chunks,
         plan,
         ring,
@@ -120,6 +123,12 @@ struct Claims {
 }
 
 impl Hold {
+    pub(in crate::metal) fn depth_boundary(&self) -> Option<&MtlCommandBuffer> { self.pins.depth_boundary() }
+
+    pub(in crate::metal) fn depth_commands(&self) -> Option<(&MtlCommandBuffer,&MtlCommandBuffer)> {
+        self.pins.depth_envelope().map(|e|(&*e.before,&*e.after))
+    }
+
     pub(in crate::metal) fn enqueued(&self) {
         self.pins.enqueued();
     }
@@ -165,6 +174,7 @@ pub(in crate::metal) fn admit_observed<'a>(
     let mut hold = Hold::default();
     let mut claims = Claims::default();
     let mut writes = Vec::new();
+    let mut complete = true;
     // Keep a single live owner set from the first native recording to the
     // last. A concurrent retirement cannot split a named handoff in two.
     let registry_guard = OnceCell::new();
@@ -173,6 +183,7 @@ pub(in crate::metal) fn admit_observed<'a>(
     let mut pages = super::indexed::Cache::default();
     for (i, cb) in cbs.into_iter().enumerate() {
         let Some(recording) = recording(cb) else {
+            complete = false;
             continue;
         };
         if recording.ivars().claimed.swap(true, Ordering::AcqRel) {
@@ -193,7 +204,6 @@ pub(in crate::metal) fn admit_observed<'a>(
         writes.push(hold.pins.take_writes(live, &recorded.plan));
     }
     drop(pages);
-    drop(registry_guard);
     hold.pins.finish_batch();
     // Finish every fallible step before taking ownership of any completion.
     // A rejected batch can still be repaired and retried by Rust callers.
@@ -201,12 +211,29 @@ pub(in crate::metal) fn admit_observed<'a>(
         && claims.recordings.iter().any(|r| !r.ivars().plan.rays.is_empty());
     let watch_reports = (!hold.pins.reports.is_empty() || hold.pins.has_handoffs())
         && (errors.is_some() || on_fault.is_some());
-    let observe = if watch_rays || watch_reports {
+    let mut observe = if watch_rays || watch_reports {
         Some(Arc::new(Fence::new(0).ok_or("native completion event allocation failed")?))
     } else {
         None
     };
-    let completed = hold.pins.publish_placements(errors, observe.is_some())?;
+    let completed = hold.pins.publish_placements(errors, &mut observe, complete)?;
+    drop(registry_guard);
+    let joined = hold.pins.depth_watched().then(|| {
+        let extra = hold.pins.depth_envelope();
+        let join = depth::Join::new(claims.recordings.len() + if extra.is_some() { 2 } else { 0 });
+        for r in &claims.recordings {
+            r.ivars().depth.set(join.vote()).unwrap_or_else(|_| unreachable!("one depth vote per recording"));
+        }
+        if let Some(e) = extra {
+            for cb in [&*e.before, &*e.after] {
+                attach(cb, 0, Box::default(), hold.rings[0].clone(), None);
+                let r = recording(cb).expect("new private depth recording");
+                r.ivars().claimed.store(true, Ordering::Release);
+                r.ivars().depth.set(join.vote()).unwrap_or_else(|_| unreachable!("new depth vote"));
+            }
+        }
+        join
+    });
     for (recording, writes) in claims.recordings.iter().zip(writes) {
         if let Some(writes) = hold.pins.commit_writes(writes) {
             recording.ivars().writes.set(writes).unwrap_or_else(|_| unreachable!("one admission per recording"));
@@ -223,6 +250,7 @@ pub(in crate::metal) fn admit_observed<'a>(
         let reports = std::mem::take(&mut hold.pins.reports);
         let rays = std::mem::take(&mut hold.rays);
         let done = gate.clone();
+        let depth_outcome = hold.pins.depth_outcome();
         gate.on_queue_barrier(
             1,
             Box::new(move || {
@@ -237,18 +265,29 @@ pub(in crate::metal) fn admit_observed<'a>(
                         first.get_or_insert(e);
                     }
                 }
-                let success = first.is_none();
-                if let Some(e) = first {
-                    if let Some(on_fault) = on_fault {
-                        on_fault(e);
-                    } else if let Some(errors) = errors {
-                        log::error!(target: "d3d", "native queue completion: {e}");
-                        *errors.lock().unwrap() = Some(e);
+                let finish = move |physical: bool| {
+                    if !physical {
+                        first.get_or_insert_with(|| "failed or incomplete physical depth placement execution".into());
                     }
+                    let first = depth_outcome(first);
+                    let success = first.is_none();
+                    if let Some(e) = first {
+                        if let Some(on_fault) = on_fault {
+                            on_fault(e);
+                        } else if let Some(errors) = errors {
+                            log::error!(target: "d3d", "native queue completion: {e}");
+                            *errors.lock().unwrap() = Some(e);
+                        }
+                    }
+                    completed(success);
+                    // A private event, with no deferred signals or queue backpointer.
+                    done.signal_cpu(2);
+                };
+                if let Some(join) = joined {
+                    join.ordered(Box::new(finish));
+                } else {
+                    finish(true);
                 }
-                completed(success);
-                // This private event has no deferred signals or queue backpointer.
-                done.signal_cpu(2);
             }),
         );
         gate

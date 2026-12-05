@@ -34,6 +34,7 @@ impl Plan {
             return Err(e.clone());
         }
         keep.begin_image_list();
+        keep.begin_depth_list(self)?;
         let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
@@ -61,6 +62,7 @@ impl Plan {
                 }
                 Step::Access(r) => {
                     r.access(keep)?;
+                    keep.fixed_depth(self, ordinal, r)?;
                     continue;
                 }
                 Step::Alias(b) => {
@@ -81,6 +83,7 @@ impl Plan {
             if !complete {
                 trace_tiles = false;
             }
+            keep.depth_dispatch(direct && kind == GroupKind::Compute && complete && inputs.is_empty());
             keep.with_placements(complete, |keep| {
                 if let Some(args) = handoff {
                     if !direct {
@@ -130,9 +133,10 @@ impl Plan {
                 }
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
-                for input in inputs {
+                for (i, input) in inputs.iter().enumerate() {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
+                    keep.depth_input(self, input_start + i, input);
                 }
                 // Resolve the actual, narrowed sampler rows under this same
                 // lock before any image (including a private projection).
@@ -478,6 +482,7 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         if exact.is_some() {
+            keep.depth_view(self, resource, view, source);
             keep.image_view(self, resource, view, source);
             keep.color_view(self, resource, view);
         }

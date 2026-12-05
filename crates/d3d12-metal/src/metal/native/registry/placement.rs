@@ -63,6 +63,7 @@ type Slots = Arc<Vec<(u32, Range)>>;
 pub(in crate::metal::native) struct IndexedPlacements {
     slots: Slots,
     barriers: usize,
+    depth_epoch: usize,
 }
 
 impl IndexedPlacements {
@@ -77,6 +78,7 @@ impl IndexedPlacements {
             let r = p.range(Arc::as_ptr(owner) as usize);
             Arc::make_mut(&mut self.slots).push((slot, r));
             self.barriers = keep.activity.barriers();
+            self.depth_epoch = keep.depth.epoch;
         }
         Ok(())
     }
@@ -98,6 +100,14 @@ impl IndexedPlacements {
         // be disjoint or name the same whole allocation. This also holds
         // for other such sets in this operation. A memoryless attachment
         // participates in simultaneous checks without entering Activity.
+        // Within this admission the original pins are sufficient until
+        // a depth copy, reset or replacement can create new evidence.
+        if self.depth_epoch != keep.depth.epoch {
+            for &(_, r) in self.slots.iter() {
+                keep.depth.touch(r);
+            }
+            self.depth_epoch = keep.depth.epoch;
+        }
         if self.barriers == keep.activity.barriers() && !spans.has_nonstorage {
             spans.active.push(self.slots.clone());
         } else {
@@ -323,6 +333,7 @@ mod tests {
                 [vec![(3, a), (7, b)], vec![(0, b), (2, other)]].map(|slots| IndexedPlacements {
                     slots: Arc::new(slots),
                     barriers: 0,
+                    depth_epoch: 0,
                 });
             let scalar = |p: &mut Pins, set: &IndexedPlacements| {
                 for &(i, r) in set.slots.iter() {

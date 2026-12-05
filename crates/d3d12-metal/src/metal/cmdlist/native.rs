@@ -92,6 +92,11 @@ fn graphics_inputs(
 
 impl CommandList {
     pub(super) fn opaque_depth_work(&mut self) {
+        // Opaque work can be recorded before the overlapping placements
+        // even exist. Keep its admission visible on the strict path.
+        if native::Plan::tracks_depth_history() {
+            self.native_checks.get_or_insert_with(Default::default);
+        }
         if let Some(plan) = &mut self.native_checks {
             plan.opaque_depth_work();
         }
@@ -422,6 +427,14 @@ impl CommandList {
             && opts::barrier_masks()
             && !crate::metal::passtiming::split()
             && !crate::metal::gpunan::is_capturing();
+        if direct && self.predication.is_none()
+            && self.gfx.depth_binding(None).is_some_and(|(state, format, samples)|
+                state == NativeDepth::TestOnly && format == 20 && samples == 1)
+            && self.gfx.dsv.is_some_and(|v| v.flags == view_flags::IS_DSV
+                && v.mip == 0 && v.plane == 0 && v.first_slice == 0 && v.slices == 1)
+        {
+            plan.depth_tests(attachments.clone());
+        }
         if !eligible {
             attachments = 0..0;
         }

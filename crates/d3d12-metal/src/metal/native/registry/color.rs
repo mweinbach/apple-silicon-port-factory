@@ -142,6 +142,7 @@ impl ColorClear {
         let owner = self.target.live()?;
         let next = placement(&owner).ok_or("ordered color clear lost its placement")?;
         let first = keep.allocations.insert(next.owner, owner).is_none();
+        keep.depth.touch(next);
         let Err(error) = keep.activity.access(next) else {
             return Ok(());
         };

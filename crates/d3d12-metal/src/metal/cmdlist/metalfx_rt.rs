@@ -210,8 +210,15 @@ impl CommandList {
         self.flush_icb_prepass_if_pending();
         self.flush_depth_handoff()?;
         let mut touch = Vec::with_capacity(6);
-        for r in [params.output, params.color, params.depth, params.motion] {
+        for (index, r) in [params.output, params.color, params.depth, params.motion].into_iter().enumerate() {
             self.placed_access(r);
+            // Only this operand is the read-only temporal depth input.
+            // An alias in any other position retains its ordinary contact.
+            if index == 2 {
+                if let Some(plan) = &mut self.native_checks {
+                    plan.temporal_depth(r);
+                }
+            }
             r.register_ptr();
             r.mark_gpu_used();
             touch.push(r as *const Resource as usize);

@@ -8,6 +8,8 @@ mod activity;
 mod color;
 mod counters;
 mod depth_reuse;
+mod depth_history;
+mod depth_order;
 mod depth;
 mod handoff;
 mod invalidation;
@@ -20,6 +22,7 @@ mod slot_writes;
 pub(in crate::metal) use counters::note_counter;
 pub(in crate::metal) use depth_reuse::DepthHandoff;
 pub(super) use depth_reuse::DepthOrder;
+pub(super) use depth_history::DepthPlan;
 pub(super) use placement::IndexedPlacements;
 pub(in crate::metal) use color::ColorClear;
 pub(super) use handoff::Image;
@@ -121,6 +124,9 @@ pub(in crate::metal) struct Resident {
     submitted: AtomicBool,
     history: Option<Box<invalidation::History>>,
     transient_depth: OnceLock<Box<depth::Attachments>>,
+    // Typed parent for a checked, submission-time whole depth copy. Its
+    // lifetime is the registration's. History itself owns only weak IDs.
+    depth_parent: Option<Retained<MtlTexture>>,
     published: Mutex<HashMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
 }
@@ -176,6 +182,9 @@ impl Resident {
         // A lease alone says nothing about simultaneous or ordered accesses.
         if let Some(placement) = &self.placement {
             placement.check(id, keep, accesses_storage)?;
+            if accesses_storage {
+                keep.depth.touch(placement.range(id));
+            }
         }
         keep.allocations
             .entry(id)
@@ -230,6 +239,7 @@ pub(super) struct Pins {
     pub(super) handoff_warnings: Vec<String>,
     handoffs: handoff::Publication,
     invalidations: invalidation::Pending,
+    depth: depth_history::Contacts,
 }
 type Key = (Class, Slot);
 
@@ -344,6 +354,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: OnceLock::from(()),
         history: None,
+        depth_parent: None,
         flags: 0,
         placement: None,
         transient_depth: OnceLock::new(),
@@ -385,6 +396,7 @@ pub(in crate::metal) struct Registration {
 /// Captured from the actual resource during encoding, when the caller
 /// guarantees it is alive. A command list is not itself a residency lease.
 /// Never follow the recording-time D3D pointer at submission.
+#[derive(Clone)]
 pub(in crate::metal) struct RecordedResource(Weak<Resident>);
 
 impl RecordedResource {
@@ -426,6 +438,7 @@ impl RecordedResource {
     pub(super) fn access(&self, keep: &mut Pins) -> Result<(), String> {
         if let Some(r) = self.retain(keep)? {
             keep.activity.access(r)?;
+            keep.depth.touch(r);
         }
         Ok(())
     }
@@ -457,6 +470,9 @@ impl AliasingBarrier {
     pub(super) fn admit(&self, keep: &mut Pins) -> Result<(), String> {
         let before = self.before.as_ref().map(|r| r.retain(keep)).transpose()?;
         let after = self.after.as_ref().map(|r| r.retain(keep)).transpose()?;
+        for r in [before, after].into_iter().flatten().flatten() {
+            keep.depth.named(r);
+        }
         // A named committed resource aliases no placement. It must not
         // accidentally release another resource as a null endpoint would.
         if !matches!(before, Some(None)) && !matches!(after, Some(None)) {
@@ -533,6 +549,8 @@ impl Registration {
                 alias: alias.expect("placed resource has an overlap flag"),
             }),
             transient_depth: OnceLock::new(),
+            depth_parent: r.texture().filter(|_| r.placed_in.is_some()
+                && matches!(r.desc.Format, 19 | 20)).map(|t| t.retain()),
             published: Mutex::default(),
             retired: OnceLock::new(),
         });

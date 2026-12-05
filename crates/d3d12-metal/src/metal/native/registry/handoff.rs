@@ -487,10 +487,23 @@ impl Pins {
     pub(in crate::metal::native) fn publish_placements(
         &mut self,
         queue: Option<&QueueId>,
-        observed: bool,
+        gate: &mut Option<Arc<crate::metal::fence::Fence>>,
+        complete: bool,
     ) -> Result<impl FnOnce(bool) + Send + 'static + use<>, String> {
         static RESERVED: Mutex<BTreeMap<usize, Weak<Reservation>>> = Mutex::new(BTreeMap::new());
         let mut active = RESERVED.lock().unwrap();
+        // Resolve ordered depth contacts and pin any additional parents
+        // before checking every reservation. Publish only after all checks.
+        let depth = self.prepare_depth(queue)?;
+        if self.depth_watched() {
+            if !complete {
+                return Err("depth recovery requires a fully tracked native submission".into());
+            }
+            if gate.is_none() {
+                *gate = Some(Arc::new(crate::metal::fence::Fence::new(0)
+                    .ok_or("native depth completion event allocation failed")?));
+            }
+        }
         active.retain(|_, weak| {
             weak.upgrade()
                 .is_some_and(|r| !r.complete.load(Ordering::Acquire))
@@ -549,8 +562,11 @@ impl Pins {
             }
             self.handoffs.reservation = Some(lease);
         }
+        if let Some(depth) = depth {
+            depth.publish();
+        }
         self.invalidations
-            .publish(self.allocations.values(), queue, observed);
+            .publish(self.allocations.values(), queue, gate.is_some());
         for owner in self.allocations.values().filter(|r| r.placement.is_some()) {
             owner.submitted.store(true, Ordering::Relaxed);
         }
@@ -566,6 +582,7 @@ impl Pins {
         })
     }
     pub(in crate::metal::native) fn enqueued(&self) {
+        self.depth_enqueued();
         self.invalidations.enqueued();
         if let Some(r) = &self.handoffs.reservation {
             r.enqueued.store(true, Ordering::Release);
