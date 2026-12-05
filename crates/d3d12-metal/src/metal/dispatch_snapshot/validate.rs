@@ -51,7 +51,7 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, proved:
         9 => MTLTextureType::TypeCubeArray,
         _ => return Err("expected a buffer or sampler, found a texture".into()),
     };
-    // A proved exclusion or cube projection may differ. Still validate
+    // A proved exclusion or projection may differ. Still validate
     // the physical dimension, format and complete subresource range.
     let ty = if proved { MTLTextureType(v.ty) } else { ty };
     let fits = |(start, n): (u32, u32), size| n > 0 && start.checked_add(n).is_some_and(|end| end <= size);
@@ -149,6 +149,9 @@ impl Resources<'_> {
             Descriptor::NullFixedTextureSrv(words) if slot.fixed_texture() && valid_null_texture(words) => {
                 return Ok(())
             }
+            // The original DXIL and canonical D3D description are checked
+            // together below, even if no other descriptor needs projection.
+            Descriptor::NullTextureUav(_) if slot.array_uav() => return Ok(()),
             Descriptor::UnwrittenRaw
                 if slot.class == Class::Srv && slot.psv_type == 4 && slot.psv_kind == 11
                     && slot.count > 1 => return Ok(()),
@@ -299,14 +302,15 @@ impl Snapshot {
         }
         self.check_resources()?;
         let pending = inactive::pending(self, &slots)?;
-        if pending.is_some() && self.requires_indexed_replay() {
+        let arrays = self.checked_array_uavs(&slots);
+        if (pending.is_some() || arrays) && self.requires_indexed_replay() {
             return Err("cannot combine a binding exception with indexed replay".into());
         }
         let mut resources = Resources { images: &self.resources, used: HashSet::new() };
         let mut tables = HashMap::new();
         let mut entries = HashMap::new();
         let mut omitted = std::collections::BTreeMap::new();
-        for (i, (slot, binding)) in slots.into_iter().zip(&self.bindings).enumerate() {
+        for (i, (&slot, binding)) in slots.iter().zip(&self.bindings).enumerate() {
             let result = match (slot.source, binding) {
                 (Source::StaticSampler(_) | Source::Constants(_), Binding::Embedded) => Ok(()),
                 (Source::Root(_), Binding::Root { resource, offset }) => {
@@ -332,7 +336,9 @@ impl Snapshot {
                     {
                         return Err(format!("{slot:?}: oversized heap or inconsistent shared table entries"));
                     }
-                    resources.descriptor(slot, descriptor, pending.as_ref().is_some_and(|p| p.textures.contains(&i)))
+                    let proved = (arrays && slot.array_uav())
+                        || pending.as_ref().is_some_and(|p| p.textures.contains(&i));
+                    resources.descriptor(slot, descriptor, proved)
                 }
                 _ => Err("missing or wrong relocation kind".into()),
             };
@@ -347,6 +353,9 @@ impl Snapshot {
         }
         if resources.used.len() != self.resources.len() {
             return Err("unreferenced resource in snapshot".into());
+        }
+        if arrays {
+            array_uav::original(self, &slots)?;
         }
         Ok(pending)
     }

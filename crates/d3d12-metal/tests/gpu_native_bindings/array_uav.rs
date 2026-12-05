@@ -7,6 +7,9 @@ use d3d12_metal::{
 };
 use descriptor::resource_heap as tracked;
 
+#[path = "array_uav/replay.rs"]
+mod replay;
+
 const SHADER: &[u8] = include_bytes!("../fixtures/array_uav.cs.dxil");
 const WORDS: usize = 2 + 3 * 8 * 8;
 const ROW: usize = 64;
@@ -84,6 +87,10 @@ enum Case {
     Matching,
     Projected,
     Discard,
+    Hole,
+    Failed,
+    Untracked,
+    ReplaceNull,
 }
 
 fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
@@ -132,6 +139,9 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
     let exchange = if shared { 1 } else { 2 };
     let bind = |array| {
         for (i, mip) in [0, exchange, 1, exchange, 3].into_iter().enumerate() {
+            if i == 4 && case == Case::Hole {
+                continue;
+            }
             let r = (i != 4 || !null).then_some(&texture);
             let fmt = if r.is_some() { 10 } else { 28 };
             if array {
@@ -143,7 +153,17 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
             }
         }
     };
-    bind(case != Case::Discard);
+    bind(!matches!(
+        case,
+        Case::Discard | Case::Hole | Case::Failed | Case::Untracked
+    ));
+    if case == Case::Failed {
+        let bad = desc(&[28, 4]);
+        assert!(unsafe { tracked::write_uav(slot(4), None, Some((&out, 0)), Some(&bad)) }.is_err());
+    }
+    if case == Case::Untracked {
+        descriptor::bump_desc_heap_range(slot(1), 24);
+    }
     set(
         5,
         Some(&out),
@@ -206,13 +226,21 @@ fn exercise(q: &Queue, layers: usize, shared: bool, null: bool, case: Case) {
         }
     };
     let mut l = record(None);
-    if case == Case::Discard {
+    if matches!(
+        case,
+        Case::Discard | Case::Hole | Case::Failed | Case::Untracked
+    ) {
         // Exercise capture planning. Never submit the mismatched reference.
         l.begin(&alloc).unwrap();
         l.close().unwrap();
         return;
     }
-    if case == Case::Matching {
+    if case == Case::ReplaceNull {
+        // Same zero entry, different original D3D description. The live
+        // matching dispatch remains valid but the recording must fail.
+        set(4, None, Some(&[10, 5, 0, 0, 1, 0]));
+    }
+    if matches!(case, Case::Matching | Case::ReplaceNull) {
         q.try_submit(&[&l.cb]).unwrap();
         verify();
         return;

@@ -502,6 +502,7 @@ struct Graph<'a> {
     heap_ids: HashMap<usize, u32>,
     addresses: OnceLock<BTreeMap<u64, Owner>>,
     views: OnceLock<HashMap<u64, Option<(usize, LiveView)>>>,
+    untracked_array_uav: bool,
     images: Vec<ResourceImage>,
     backing: Vec<Backing>,
     checks: Vec<Check>,
@@ -600,6 +601,7 @@ impl Graph<'_> {
             label: format!("{slot:?}"),
             slot: Some((handle, tag)),
         });
+        self.untracked_array_uav |= slot.array_uav() && tag.is_none();
         let va = word(&entry, 0);
         let tex = word(&entry, 8);
         let metadata = word(&entry, 16);
@@ -626,6 +628,8 @@ impl Graph<'_> {
             } else {
                 return Err("null texture requires explicit texture subset capture".into());
             }
+        } else if let Some(slots::Origin::NullTextureUav(words)) = tag.map(|t| t.origin) {
+            Descriptor::NullTextureUav(words)
         } else if matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten)) {
             Descriptor::UnwrittenRaw
         } else if let Some(slots::Origin::NullBufferSrv(words)) = tag.map(|t| t.origin) {
@@ -923,6 +927,7 @@ pub(crate) fn begin(
             heap_ids: HashMap::new(),
             addresses: OnceLock::new(),
             views: OnceLock::new(),
+            untracked_array_uav: false,
             images: vec![],
             backing: vec![],
             checks: vec![Check {
@@ -1002,6 +1007,15 @@ pub(crate) fn begin(
         if snapshot.validate_metadata()?.is_some_and(|p| p.projects_cube) {
             report(log::Level::Warn, format_args!(
                 "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native cube view"
+            ));
+        }
+        let projected = snapshot.requires_array_uav_projection()?;
+        if (projected || snapshot.null_texture_uavs() != 0) && graph.untracked_array_uav {
+            return Err("array UAV capture requires original tracked writes for every member".into());
+        }
+        if projected {
+            report(log::Level::Warn, format_args!(
+                "observing a 2D/array UAV dimension mismatch. Captured outputs are observations only. Replay requires checked native array views"
             ));
         }
         if selection.is_some() {

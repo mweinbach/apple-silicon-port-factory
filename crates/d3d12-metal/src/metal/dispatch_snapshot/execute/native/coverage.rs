@@ -42,7 +42,9 @@ impl Declaration {
         self.missing.get(i).is_some_and(|&(lo, _)| lo < end)
     }
 
-    fn finish(mut self) -> Result<(), String> {
+    // Return whether a fully retained UAV array needs the separate
+    // original-versus-compiled proof for unselected registers.
+    fn finish(mut self) -> Result<bool, String> {
         // A selector can start above the first declared register. Allow
         // gaps only after the original *and* the exact compiled program
         // independently account for the readers of this texture array.
@@ -50,7 +52,7 @@ impl Declaration {
             if !self.checked_texture {
                 return Err(format!("no indexed texture guard for {:?}", self.first));
             }
-            return Ok(());
+            return Ok(false);
         }
         self.covered.sort_unstable();
         let mut next = self.first.register;
@@ -61,9 +63,12 @@ impl Declaration {
             next = next.max(hi);
         }
         if next != self.first.register + self.first.count {
+            if self.first.array_uav() {
+                return Ok(true);
+            }
             return Err(format!("incomplete native requirements for captured {:?} at {next}", self.first));
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -89,7 +94,7 @@ fn selections(
     slots: &[Slot],
     bindings: &[Binding],
     rows: &[ResourceAccess],
-) -> Result<Protected, String> {
+) -> Result<(Protected, bool), String> {
     let mut spaces = HashMap::<_, BTreeMap<u32, Declaration>>::new();
     for (&slot, b) in slots.iter().zip(bindings) {
         let space = spaces.entry((slot.class, slot.space)).or_default();
@@ -162,10 +167,11 @@ fn selections(
         }
         d.covered.push((a.register, end));
     }
+    let mut array_gap = false;
     for d in spaces.into_values().flat_map(BTreeMap::into_values) {
-        d.finish()?;
+        array_gap |= d.finish()?;
     }
-    Ok(protected)
+    Ok((protected, array_gap))
 }
 
 pub(in crate::metal::dispatch_snapshot::execute) fn check(
@@ -175,28 +181,39 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
 ) -> Result<(), String> {
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);
     let slots = s.slots()?;
-    let compiled = selections(&rs, &slots, &s.bindings, access)?;
-    if s.requires_indexed_replay() {
-        // Check both programs independently, including in cache-only
-        // processes. Do not infer dead prefixes from a supplied access list.
+    let (compiled, mut array_gap) = selections(&rs, &slots, &s.bindings, access)?;
+    let indexed = s.requires_indexed_replay();
+    let arrays = s.checked_array_uavs(&slots);
+    // A supplied access list can hide a gap by inventing a selector. Check
+    // both programs independently, including in cache-only processes.
+    if indexed || arrays || array_gap || slots.iter().any(|s| s.count > 1 && s.array_uav()) {
         let source = indexed::source(&s.dxil, &rs).map_err(|e| e.to_string())?;
-        let expected = selections(&rs, &slots, &s.bindings, &source)?;
-        // SSA simplification can remove a repeated selector. Every distinct
-        // protected interval and use must survive. For fewer occurrences,
-        // reproduce the verified passes and require their entire binding
-        // list, including the exact remaining SSA selectors.
-        let agrees = compiled == expected
-            || (compiled.len() == expected.len()
-                && compiled
-                    .iter()
-                    .all(|(reader, n)| expected.get(reader).is_some_and(|original| n <= original))
-                && indexed::matches_optimized_access(&s.dxil, &rs, access)
-                    .map_err(|e| e.to_string())?);
-        if compiled.is_empty() || !agrees {
-            return Err("guarded selections disagree with original DXIL".into());
+        let (expected, original_gap) = selections(&rs, &slots, &s.bindings, &source)?;
+        array_gap |= original_gap;
+        if indexed && array_gap {
+            return Err("cannot combine an array UAV gap with indexed replay".into());
+        }
+        if arrays || array_gap {
+            array_uav::check(s, &slots, &rs, &source, Some(access))?;
+        }
+        if indexed {
+            // SSA simplification can remove a repeated selector. Every distinct
+            // protected interval and use must survive. For fewer occurrences,
+            // reproduce the verified passes and require their entire binding
+            // list, including the exact remaining SSA selectors.
+            let agrees = compiled == expected
+                || (compiled.len() == expected.len()
+                    && compiled
+                        .iter()
+                        .all(|(reader, n)| expected.get(reader).is_some_and(|original| n <= original))
+                    && indexed::matches_optimized_access(&s.dxil, &rs, access)
+                        .map_err(|e| e.to_string())?);
+            if compiled.is_empty() || !agrees {
+                return Err("guarded selections disagree with original DXIL".into());
+            }
         }
     }
-    if s.requires_guarded_replay() {
+    if array_gap || s.requires_guarded_replay() {
         // CompiledShader is public. Matching a key, producer or even every
         // binding row alone would allow an arbitrary library to bypass the
         // guard. Use exactly the build or trusted cache entry for this input.

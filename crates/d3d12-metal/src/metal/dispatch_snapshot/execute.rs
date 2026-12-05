@@ -143,6 +143,7 @@ fn entry(
             return Err("texture subset requires guarded native replay".into())
         }
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot requires guarded native replay".into()),
+        Descriptor::NullTextureUav(_) => return Err("null texture UAV requires guarded native replay".into()),
         Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => return Ok([0; ENTRY]),
         Descriptor::Sampler(words) => {
             return views::sampler_entry_for(&sampler_desc(*words), native_slot.is_some())
@@ -391,6 +392,11 @@ fn compatible(
                     // The validated slot is private. A byte copy here would
                     // lose the distinction between a null SRV and a hole.
                     unsafe { resource_heap::write_srv(slot_address(heap, *index), None, Some(&desc))? };
+                } else if let Descriptor::NullTextureUav(words) = descriptor {
+                    let desc = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+                    // Retain positive creation and the exact numeric and shape
+                    // evidence for the same submission check as a live heap.
+                    unsafe { resource_heap::write_uav(slot_address(heap, *index), None, None, Some(&desc))? };
                 } else if let Descriptor::Sampler(words) = descriptor {
                     // Validation proved the descriptor class. Keep this
                     // exact sampler even when Metal interns its ID.
