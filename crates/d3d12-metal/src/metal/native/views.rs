@@ -59,8 +59,8 @@ pub(super) enum View {
         projection_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
-        // Implicit ID of the single-mip view qualified for extra compute formats.
-        read_write_source: Option<u64>,
+        // The single-mip source ID and the particular use proved for it.
+        qualified_uav: Option<super::read_write::QualifiedUav>,
         mips: (u32, u32),
         slices: (u32, u32),
         atomic: Option<Box<AtomicView>>,
@@ -337,7 +337,7 @@ pub(in crate::metal) fn note_texture(
                 && t.pixelFormat() == fmt
                 && t.mipmapLevelCount() == 1
                 && t.usage().contains(Usage::ShaderRead),
-            read_write_source: if writable && slices == (0, 1) {
+            qualified_uav: if writable && slices == (0, 1) {
                 super::read_write::source(r, desc, dxgi, ty, mips.0)
             } else {
                 None

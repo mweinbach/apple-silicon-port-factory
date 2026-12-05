@@ -19,7 +19,7 @@ pub(super) enum Mode {
     Ordered(Binding),
     // The additional compute formats are qualified for a single writable
     // argument per subresource. Two different slots can hold the same ID.
-    ReadWriteTexture(Binding),
+    SingleTexture(Binding),
     AtomicRead,
     AtomicUav,
     CoherentWords,
@@ -52,6 +52,7 @@ enum Space {
 pub(super) struct Aliases {
     buffers: bool,
     textures: bool,
+    pub(super) unorm_store: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) tables: Option<super::tables::Selection>,
     pub(super) shared_arrays: Option<super::array_uav::Shared>,
@@ -245,6 +246,11 @@ impl Aliases {
             if span.is_none_or(|(_, end, _)| end < hi) {
                 *span = Some((lo, hi, next));
             }
+        }
+        if self.unorm_store {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| log::warn!(target: "d3d",
+                "native compute uses the bound R16G16B16A16_FLOAT UAV conversion for a write-only UNormF32 declaration, without UNORM clamping. D3D does not guarantee this type mismatch"));
         }
         Ok(())
     }

@@ -74,6 +74,8 @@ mod sampler_heap;
 mod slice;
 #[path = "gpu_native_bindings/uav.rs"]
 mod uav;
+#[path = "gpu_native_bindings/unorm_store.rs"]
+mod unorm_store;
 #[path = "gpu_native_bindings/texture1d.rs"]
 mod texture1d;
 // The shared fixture also has helpers gated by the sibling crate metal feature.
@@ -114,6 +116,7 @@ fn native_descriptor_submission() {
         indexed_draw::run(&q);
         root_words::run(&q);
         uav::run(&q);
+        unorm_store::run(&q, true);
         atomics::run(&q);
         comparison::run(&q, false);
         comparison::run(&q, true);
