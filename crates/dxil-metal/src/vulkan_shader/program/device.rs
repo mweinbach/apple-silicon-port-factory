@@ -56,6 +56,14 @@ pub fn link(
     check_interface(interface)?;
     match model {
         None => super::tensor::link(device, library, functions, interface),
+        Some(
+            ExecutionModel::RayGenerationKHR
+            | ExecutionModel::MissKHR
+            | ExecutionModel::ClosestHitKHR
+            | ExecutionModel::AnyHitKHR
+            | ExecutionModel::IntersectionKHR
+            | ExecutionModel::CallableKHR,
+        ) => super::ray::link(device, library, functions, interface),
         Some(ExecutionModel::TaskEXT | ExecutionModel::MeshEXT) => {
             super::mesh::link(device, library, functions, interface)
         }

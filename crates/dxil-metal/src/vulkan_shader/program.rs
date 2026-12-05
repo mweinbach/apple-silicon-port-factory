@@ -15,6 +15,7 @@ mod device;
 pub mod geometry;
 mod group;
 pub mod mesh;
+pub mod ray;
 pub mod tensor;
 pub mod tessellation;
 mod translate;
