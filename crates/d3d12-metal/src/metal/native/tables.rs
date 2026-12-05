@@ -187,6 +187,12 @@ struct Replacement {
     filter: Option<(Slot, Slot)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexedSource {
+    Pages,
+    Table,
+}
+
 // Root byte offset -> relative slot -> exact replacement. Different
 // parameters may legitimately need different views of the same heap slot.
 #[derive(Default)]
@@ -195,6 +201,10 @@ pub(super) struct Selection {
     pub(super) sample_pair: Option<super::SamplePair>,
     pub(super) legacy_minimum: Option<u32>,
     slots: BTreeMap<u32, BTreeMap<u32, Replacement>>,
+    // A checked directory either has private pages or admits the whole
+    // range through the ordinary root. Record the actual result for every
+    // linked row, including shorter suffixes and other stages.
+    indexed: BTreeMap<(u128, dxil_metal::ShaderStage, usize), IndexedSource>,
     excluded_zeros: std::collections::BTreeSet<usize>,
     pub(super) uint_loads: Vec<Generation>,
 }
@@ -217,8 +227,20 @@ impl Selection {
         self.direct_compute && array_uav::eligible(c)
     }
 
-    pub(super) fn projects(&self, binding: Binding) -> bool {
-        matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
+    pub(super) fn record_directory(&mut self, c: &Check, sparse: bool) -> Result<(), String> {
+        let source = if sparse {
+            IndexedSource::Pages
+        } else {
+            IndexedSource::Table
+        };
+        if self
+            .indexed
+            .insert((c.key, c.stage, c.row), source)
+            .is_some_and(|old| old != source)
+        {
+            return Err("conflicting indexed table admissions".into());
+        }
+        Ok(())
     }
 
     fn replacement(&mut self, binding: Binding) -> Result<&mut Replacement, String> {
@@ -311,17 +333,18 @@ impl Selection {
                     }
                 }
             }
-            // Indexed draw publication proved a separate live directory
-            // for every guarded range sharing this parameter. Never copy
-            // those sparse ranges, including unwritten slots.
+            // Only an actual page directory lets us omit a range. Dense
+            // readers follow this root even when their index is guarded.
+            // They were admitted slot by slot, just like ordinary readers.
+            let indexed = |c: &Check| self.indexed.get(&(c.key, c.stage, c.row)).copied();
             let rows = checks.iter().filter(|c| {
                 matches!(c.access.binding, Binding::Table { offset: o, .. } | Binding::StaticSampler { offset: o, .. } if o == offset)
-                    && !(args.ordinary.is_some() && c.access.indexed_draw.is_some())
+                    && !(c.access.guarded_index() && indexed(c) == Some(IndexedSource::Pages))
             });
             let mut count = 0;
             for c in rows.clone() {
-                if c.access.guarded_index() {
-                    return Err("cannot copy a guarded indexed range into a projected table".into());
+                if c.access.guarded_index() && indexed(c) != Some(IndexedSource::Table) {
+                    return Err("missing indexed admission for projected table".into());
                 }
                 let span = c
                     .access

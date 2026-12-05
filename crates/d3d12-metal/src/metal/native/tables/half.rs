@@ -71,8 +71,10 @@ impl Selection {
                     if live.indexed_half(&range, &c.access) {
                         link();
                     }
+                    continue;
                 }
-                continue;
+                // An unmanaged range follows the ordinary root. Every
+                // slot must pass full admission before it can be copied.
             }
             for (i, address, slot) in live
                 .slots(heap, table, &c.access, c.required_slots, keep)

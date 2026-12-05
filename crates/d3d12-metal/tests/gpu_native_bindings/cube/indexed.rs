@@ -12,7 +12,7 @@ const COMMANDS: [[u32; 5]; 4] = [
     [3, 104, 1, 1, 1],
 ];
 
-fn pipeline(shared: bool, native: bool) -> Arc<ComputePipeline> {
+fn pipeline(shared: bool, native: bool, filter: u32) -> Arc<ComputePipeline> {
     let mut fixed = vec![
         range(Class::Srv, 0, 0, 2, 0),
         range(Class::Uav, 0, 0, 1, 3),
@@ -34,7 +34,7 @@ fn pipeline(shared: bool, native: bool) -> Arc<ComputePipeline> {
     let rs = signature(
         params,
         vec![StaticSampler {
-            filter: 0,
+            filter,
             address_u: 3,
             address_v: 3,
             address_w: 3,
@@ -73,8 +73,14 @@ fn verify(out: &Resource, jobs: &[(usize, u32)], shifted: bool) {
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
-    let p = pipeline(false, native);
-    let cube = image(q);
+    exercise(q, native, Box::new(image(q)), false);
+}
+
+pub(crate) fn half(q: &Queue, cube: Box<Resource>) {
+    exercise(q, true, cube, true);
+}
+
+fn exercise(q: &Queue, native: bool, cube: Box<Resource>, half: bool) {
     let heap = tracked::new(8, true, "independent tables").unwrap();
     let requests = buffer(&[0, 3, 1, u32::MAX]);
     let data = buffer(&[73, 82]);
@@ -161,6 +167,33 @@ pub(super) fn run(q: &Queue, native: bool) {
         l.close().unwrap();
         l
     };
+    if half {
+        // The fixed cube and the raw directory use one table pointer.
+        // Leave two raw holes. Change both the dimensional projection
+        // and the filter at the same root layout.
+        for (filter, red) in [(0, 0.50048828125f32), (0x15, 0.500244140625)] {
+            let p = pipeline(true, true, filter);
+            for indirect in [false, true] {
+                for view in [
+                    &[10, 10, 0x1688, 0, 0, 1, 0, 1][..],
+                    &[10, 9, 0x1688, 0, 0, 1],
+                ] {
+                    let l = record(&p, indirect);
+                    set(view);
+                    submit(q, &l);
+                    let mut want = EMPTY;
+                    let [r, b] = [red, -red].map(f32::to_bits);
+                    want[1..5].copy_from_slice(&[r, b, 83, if indirect { 103 } else { 99 }]);
+                    if indirect {
+                        want[5..9].copy_from_slice(&[r, b, 93, 101]);
+                    }
+                    assert_eq!(read::<18>(&out), want);
+                }
+            }
+        }
+        return;
+    }
+    let p = pipeline(false, native, 0);
     set(CUBE);
     let good = [(0, 103), (1, 101)];
     submit(q, &record(&p, true));
@@ -182,48 +215,53 @@ pub(super) fn run(q: &Queue, native: bool) {
     assert_eq!(read::<20>(&args), read::<20>(&upload));
     drop(l);
 
-    // Copying the sparse range into an ordinary private table would
-    // require reading unowned holes. A matching cube needs no copy.
-    let shared = pipeline(true, true);
+    // The checked raw directory stays separate from the private table
+    // even when both ranges use the same root parameter.
+    let shared = pipeline(true, true, 0);
     let l = record(&shared, true);
-    rejected(q, &l, "cannot copy a guarded indexed range");
-    assert_eq!(read::<18>(&out), EMPTY);
+    submit(q, &l);
+    verify(&out, &good, true);
+    drop(l);
+    let l = record(&shared, true);
     set(CUBE);
     submit(q, &l);
     verify(&out, &good, false);
-    drop((l, shared));
+    drop(l);
 
     set(ARRAY);
-    for (skip_first, count_value, reason) in [
-        (false, 4, Some("command 1:")),
-        (true, 4, Some("command 3:")),
-        (true, 3, None),
-    ] {
-        let l = record(&p, true);
-        let mut actual = COMMANDS;
-        actual[1][3] = u32::from(!skip_first);
-        write(&upload, actual.as_flattened());
-        write(&count_upload, &[count_value]);
-        q.try_submit(&[&l.cb]).unwrap();
-        q.wait_idle();
-        let error = q.take_submission_error();
-        assert_eq!(read::<1>(&count), [count_value]);
-        if let Some(reason) = reason {
-            let e = error.unwrap();
-            assert!(
-                e.contains(reason)
-                    && e.contains(if skip_first {
-                        "outside the checked range"
-                    } else {
-                        "raw SRV t8 "
-                    }),
-                "{e}"
-            );
-        } else {
-            assert_eq!(error, None);
+    for pipeline in [&p, &shared] {
+        for (skip_first, count_value, reason) in [
+            (false, 4, Some("command 1:")),
+            (true, 4, Some("command 3:")),
+            (true, 3, None),
+        ] {
+            let l = record(pipeline, true);
+            let mut actual = COMMANDS;
+            actual[1][3] = u32::from(!skip_first);
+            write(&upload, actual.as_flattened());
+            write(&count_upload, &[count_value]);
+            q.try_submit(&[&l.cb]).unwrap();
+            q.wait_idle();
+            let error = q.take_submission_error();
+            assert_eq!(read::<1>(&count), [count_value]);
+            if let Some(reason) = reason {
+                let e = error.unwrap();
+                assert!(
+                    e.contains(reason)
+                        && e.contains(if skip_first {
+                            "outside the checked range"
+                        } else {
+                            "raw SRV t8 "
+                        }),
+                    "{e}"
+                );
+            } else {
+                assert_eq!(error, None);
+            }
+            verify(&out, &good, false);
         }
-        verify(&out, &good, false);
     }
+    drop(shared);
 
     // Direct dispatch can project the UAV too. Both views and the
     // sparse directory must survive releasing the inputs behind a fence.

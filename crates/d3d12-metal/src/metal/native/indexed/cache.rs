@@ -79,9 +79,11 @@ impl<'a> Cache<'a> {
         keep: &mut Pins,
     ) -> Result<Directory, String> {
         let a = &check.access;
-        let images = checks.iter().filter(|c| {
-            a.guarded_texture
-                && c.access.guarded_texture
+        // The compiler proves one directory of each kind per entry.
+        // Its widest range also covers every rebased suffix.
+        let consumers = checks.iter().filter(|c| {
+            c.access.guarded_index()
+                && c.access.guarded_texture == a.guarded_texture
                 && c.key == check.key
                 && c.stage == check.stage
         });
@@ -97,7 +99,7 @@ impl<'a> Cache<'a> {
         // resolve the complete physical interval before considering reuse.
         let packed = if let Some(slots) = live.indexed_range(*heap, *table, a, keep)? {
             let mut policies = Vec::new();
-            for c in images {
+            for c in consumers.clone().filter(|c| c.access.guarded_texture) {
                 let start = c
                     .access
                     .register
@@ -150,15 +152,16 @@ impl<'a> Cache<'a> {
         } else {
             // Ordinary admission can itself add spans for subsequent checks.
             // An unmanaged table never gets a sparse exemption.
-            if a.guarded_texture {
-                for c in images {
-                    c.admit(live, keep, aliases)?;
-                }
-            } else {
-                check.admit(live, keep, aliases)?;
+            for c in consumers.clone() {
+                c.admit(live, keep, aliases)?;
             }
             None
         };
+        if let Some(tables) = &mut aliases.tables {
+            for c in consumers {
+                tables.record_directory(c, packed.is_some())?;
+            }
+        }
         Ok(Directory {
             packed,
             stage: check.stage,

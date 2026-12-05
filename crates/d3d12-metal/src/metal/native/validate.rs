@@ -103,14 +103,18 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
-                aliases
-                    .view_lod
-                    .check(group, aliases.tables.as_ref(), live, keep)?;
-                // A projected table can omit indexed draw ranges only after
-                // proving the shader will use their separate directories.
+                // Resolve directories against the complete ordinary write
+                // set. A dense directory adds checked root consumers of its
+                // own. A sparse one reads separately published pages.
                 if let Some(args) = draw {
                     args.publish(group, live, &mut aliases, keep, pages)?;
                 }
+                if let Some(args) = indexed {
+                    args.publish(group, live, &mut aliases, keep, pages)?;
+                }
+                aliases
+                    .view_lod
+                    .check(group, aliases.tables.as_ref(), live, keep)?;
                 if let Some(args) = tables {
                     aliases.tables.take().ok_or("missing private table selection")?
                         .publish(args, &self.roots, group, live, keep)
@@ -128,11 +132,6 @@ impl Plan {
                     aliases.inactive.take().ok_or("missing inactive SRV selection")?
                         .publish(args, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
-                }
-                if let Some(args) = indexed {
-                    // Resolve all marked ranges after collecting the complete
-                    // ordinary write set, including overlapping selections.
-                    args.publish(group, live, &mut aliases, keep, pages)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => format!(

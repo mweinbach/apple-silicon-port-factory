@@ -397,6 +397,46 @@ fn indexed(q: &Queue) {
     );
 }
 
+// Without managed writes the directory follows the ordinary root for
+// every element, including the sampled suffix of the loaded range.
+fn dense(q: &Queue) {
+    let code = include_bytes!("../../../fixtures/packed_filter.indexed.dxil");
+    let mut p = Probe::new(code, &[[0.; 4]], 2);
+    p.images = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 7, true, "dense half array").unwrap();
+    let tex = plane(q);
+    let half = views::srv_entry(Some(&tex), Some(&desc(&[10, 4, ID, 0, 0, 1]))).unwrap();
+    let other = colors_resource(q, [11., 22.]);
+    let wide = views::srv_entry(Some(&other), Some(&desc(&[2, 4, ID, 0, 1, 1]))).unwrap();
+    for (i, slot) in [wide, half, half, wide].into_iter().enumerate() {
+        put(&p.images, i, slot);
+    }
+    p.sampler(0, state());
+    let args = buffer(&[1, 1, 1]);
+    for indirect in [None, Some(&args)] {
+        let l = p.dispatch(1, indirect);
+        write(&p.inputs, &[4]);
+        assert_eq!(
+            p.read(q, &l),
+            [[0.5, -0., -0.5, 1.].map(f32::to_bits), result()]
+        );
+        let l = p.dispatch(1, indirect);
+        write(&p.inputs, &[9]);
+        assert_eq!(
+            p.read(q, &l),
+            [
+                [0.5, -0., -0.5, 1.].map(f32::to_bits),
+                [16.5, 0., 0., 1.].map(f32::to_bits),
+            ]
+        );
+        // No sparse exemption. Even an unselected hole is an error.
+        let l = p.dispatch(1, indirect);
+        put(&p.images, 0, [0; 24]);
+        p.reject(q, &l, "unproven null in checked SRV range");
+        put(&p.images, 0, wide);
+        assert_eq!(entry(&p.images, 2), half);
+    }
+}
+
 fn projected(q: &Queue) {
     let p = Probe::new(
         include_bytes!("../../../fixtures/packed_filter.projected.dxil"),
@@ -521,6 +561,11 @@ pub(super) fn run(q: &Queue, shared: bool) {
     late(q, shared);
     crate::view_lod::half_floor(q);
     indexed(q);
+    dense(q);
+    let cube = upload_bytes(q, dim::TEXTURE2D, [2, 2, 6], 1, 0, 10, |_, _, x, _, _| {
+        rgba([END[x as usize], 0, 0xb800 + x as u16, 0x3c00])
+    });
+    crate::cube::indexed::half(q, cube);
     projected(q);
     crate::indexed_draw::half(q, &plane(q));
 }

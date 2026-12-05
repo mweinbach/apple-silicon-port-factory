@@ -479,7 +479,7 @@ pub(super) fn run(q: &Queue) {
 }
 
 pub(super) fn half(q: &Queue, tex: &Resource) {
-    let f = Draw::new(q);
+    let mut f = Draw::new(q);
     unsafe {
         samplers::write(
             f.samplers.cpu_base,
@@ -496,16 +496,45 @@ pub(super) fn half(q: &Queue, tex: &Resource) {
     }
     let values = [0.5, 0.5001220703125, 0.5003662109375, 0.50048828125];
     let view = desc(&[10, 4, 0x1688, 0, 0, 1]);
-    for mesh in [false, true] {
-        let direct = f.direct(mesh, 4, WORDS);
-        f.write(TILE + 31, Some(tex), view);
-        f.write(TILE + 32, Some(tex), view);
-        f.submit(q, direct, [7, 7], None, None);
-        f.expect(values.map(|sample| [0.5, 0., sample, 2.]));
-        f.submit(q, f.indirect(mesh), [7, 7], Some((mesh, 2)), None);
-        f.expect(std::array::from_fn(|i| {
-            [0.5, 0., values[i], if i < 2 { 3. } else { 4. }]
-        }));
+    for dense in [false, true] {
+        if dense {
+            // Unmanaged entries follow the original image behind the
+            // directory tag. Fill every reachable range, including entries
+            // which no invocation in this particular draw selects.
+            f.heap = DescriptorHeap::new(
+                heap_kind::CBV_SRV_UAV,
+                (TILE + 65) as u32,
+                true,
+                "dense draw",
+            )
+            .unwrap();
+            let raw = desc(&[39, 1, 0x1688, 0, 0, 0, 2, 0, 1]);
+            let job = views::srv_entry(Some(&f.jobs), Some(&raw)).unwrap();
+            let stream = views::srv_entry(Some(&f.streams[0]), Some(&raw)).unwrap();
+            let tile = views::srv_entry(Some(tex), Some(&view)).unwrap();
+            put(&f.heap, 0, job);
+            for i in 0..65 {
+                put(&f.heap, RAW + i, stream);
+                put(&f.heap, TILE + i, tile);
+            }
+            let l = f.direct(false, 4, WORDS);
+            put(&f.heap, TILE + 1, [0; 24]);
+            rejected(q, &l, "unproven null in checked SRV range");
+            put(&f.heap, TILE + 1, tile);
+        }
+        for mesh in [false, true] {
+            let direct = f.direct(mesh, 4, WORDS);
+            if !dense {
+                f.write(TILE + 31, Some(tex), view);
+                f.write(TILE + 32, Some(tex), view);
+            }
+            f.submit(q, direct, [7, 7], None, None);
+            f.expect(values.map(|sample| [0.5, 0., sample, 2.]));
+            f.submit(q, f.indirect(mesh), [7, 7], Some((mesh, 2)), None);
+            f.expect(std::array::from_fn(|i| {
+                [0.5, 0., values[i], if i < 2 { 3. } else { 4. }]
+            }));
+        }
     }
 }
 
