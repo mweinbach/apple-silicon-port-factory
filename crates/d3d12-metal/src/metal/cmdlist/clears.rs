@@ -1574,7 +1574,7 @@ impl CommandList {
         }
         let r = &*(v.resource as *const Resource);
         let (d_val, s_val) = (clear_d.then_some(depth), clear_s.then_some(stencil));
-        if clear_d
+        let whole_depth = clear_d
             && rects.is_empty()
             && (0.0..=1.0).contains(&depth)
             && !depth.is_subnormal()
@@ -1586,12 +1586,24 @@ impl CommandList {
             && v.mip == 0
             && v.plane == 0
             && v.first_slice == 0
-            && v.slices == 1
+            && v.slices == 1;
+        if whole_depth
             && self.native_checks.as_mut().is_some_and(|p| p.defer_depth(r, depth, s_val))
         {
             return Ok(());
         }
         self.placed_access(r);
+        // A queued or folded clear can be discarded. Only a genuine full
+        // two-plane store can discharge an invalidated opaque placement.
+        if whole_depth && clear_s && self.native_checks.as_ref().is_some_and(|p| p.depth_reset(r, &tex)) {
+            self.flush_clears(&stats::c::cf_rect, |_| true)?;
+            self.order_placements();
+            self.end_encoder();
+            self.dsv_clear_slice(&tex, 0, 0, 1, d_val, s_val, v.resource)?;
+            self.order_placements();
+            self.native_checks.as_mut().unwrap().stored_depth(r);
+            return Ok(());
+        }
         let slices = v.slices.max(1) as usize;
         if rects.is_empty() && slices == 1 && !legacy_barriers() {
             return self.defer_clear(

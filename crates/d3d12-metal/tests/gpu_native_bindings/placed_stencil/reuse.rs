@@ -1,6 +1,9 @@
 //! Whole depth copies, late reads and overlapping DSV clears. Read every
 //! texel of the copy and the newly initialized placement, including stencil.
 use super::*;
+
+#[path = "reuse/recovery.rs"]
+mod recovery;
 use d3d12_metal::{
     layout::{copyable_footprints, SubresourceLayout},
     metal::resource::allocation_info,
@@ -20,7 +23,10 @@ impl log::Log for Warnings {
     fn log(&self, r: &log::Record<'_>) {
         if self.enabled(r.metadata()) {
             let s = r.args().to_string();
-            if s.contains("missing D3D12 aliasing barrier after whole depth copy") {
+            if s.contains("missing D3D12 aliasing barrier after whole depth copy")
+                || s.contains("temporarily restored")
+                || s.contains("Temporarily restored")
+            {
                 eprintln!("{s}");
                 WARNINGS.lock().unwrap().push(s);
             }
@@ -594,6 +600,7 @@ fn depth_copy_order() {
     deferred(&q, &reader, false, None);
     deferred(&q, &reader, true, Some(91));
     negatives(&q, &reader);
+    recovery::exercise(&q, &reader);
     converters::assert_no_converters();
     let pipeline = ShaderPipeline::global().unwrap();
     let stats = pipeline.stats();

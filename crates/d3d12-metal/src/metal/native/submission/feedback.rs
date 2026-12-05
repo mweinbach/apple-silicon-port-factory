@@ -10,7 +10,8 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 
 #[derive(Clone)]
 pub(crate) struct WriteFeedback {
-    writes: Arc<ConfirmedWrites>,
+    writes: Option<Arc<ConfirmedWrites>>,
+    depth: Option<Arc<super::depth::Delivery>>,
     part: Option<(Arc<Mutex<Parts>>, usize)>,
 }
 
@@ -20,8 +21,11 @@ impl WriteFeedback {
             None => Some(success),
             Some((parts, i)) => parts.lock().unwrap().record(*i, success),
         };
-        if let Some(success) = result {
-            self.writes.completed(success);
+        if let (Some(success), Some(writes)) = (result, &self.writes) {
+            writes.completed(success);
+        }
+        if let Some(depth) = &self.depth {
+            depth.received(result);
         }
     }
 }
@@ -37,10 +41,19 @@ pub(in crate::metal) fn write_feedback(cbs: &[&MtlCommandBuffer]) -> Vec<WriteFe
             let r = recording(cb)?;
             let r = r.ivars();
             if r.plan.temporal_passes != 0 {
+                if let Some(v) = r.depth.get() {
+                    v.finish(false);
+                }
+                return None;
+            }
+            let writes = r.writes.get().cloned();
+            let depth = r.depth.get().map(|v| v.delivery());
+            if writes.is_none() && depth.is_none() {
                 return None;
             }
             Some(WriteFeedback {
-                writes: r.writes.get()?.clone(),
+                writes,
+                depth,
                 part: None,
             })
         })
@@ -53,12 +66,22 @@ pub(in crate::metal) fn split_feedback(
 ) -> Option<impl Iterator<Item = WriteFeedback> + use<>> {
     let r = recording(cb)?;
     let r = r.ivars();
-    let writes = r.writes.get()?.clone();
-    let parts = Parts::new(r.plan.temporal_passes, passes)?;
+    let writes = r.writes.get().cloned();
+    let depth = r.depth.get().cloned();
+    if writes.is_none() && depth.is_none() {
+        return None;
+    }
+    let Some(parts) = Parts::new(r.plan.temporal_passes, passes) else {
+        if let Some(v) = depth {
+            v.finish(false);
+        }
+        return None;
+    };
     let count = parts.seen.len();
     let parts = Arc::new(Mutex::new(parts));
     Some((0..count).map(move |i| WriteFeedback {
         writes: writes.clone(),
+        depth: depth.as_ref().map(|v| v.delivery()),
         part: Some((parts.clone(), i)),
     }))
 }

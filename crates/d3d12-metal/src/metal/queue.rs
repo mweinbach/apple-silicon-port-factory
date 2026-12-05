@@ -1858,8 +1858,17 @@ impl Queue {
             cbs.iter().copied(), None::<fn(String)>, Some(&self.admission_error),
         )?;
         let logs = logs();
-        let value = if let Some(gate) = gate {
-            self.submit_eager(cbs, None, logs, false, Some(&gate))
+        let value = if let Some(gate) = gate.as_deref() {
+            let gate = (gate, hold.as_ref().and_then(|h| h.depth_boundary()));
+            if let Some((before, after)) = hold.as_ref().and_then(|h| h.depth_commands()) {
+                let mut ordered = Vec::with_capacity(cbs.len() + 2);
+                ordered.push(before);
+                ordered.extend_from_slice(cbs);
+                ordered.push(after);
+                self.submit_eager(&ordered, None, logs, false, Some(gate))
+            } else {
+                self.submit_eager(cbs, None, logs, false, Some(gate))
+            }
         } else if d3d {
             self.submit_d3d_lists_inner(cbs, None, logs, false)
         } else {
@@ -1888,7 +1897,7 @@ impl Queue {
         alloc_keys: Option<&[usize]>,
         mut logs: Vec<super::passtiming::PassLog>,
         cbs_has_ml: bool,
-        native_gate: Option<&Fence>,
+        native_gate: Option<(&Fence, Option<&MtlCommandBuffer>)>,
     ) -> u64 {
         self.ensure_registered_active();
         let cb_ptrs: Vec<usize> = if crate::mesh::has_active_mesh_icbs() {
@@ -1920,7 +1929,7 @@ impl Queue {
             let mut pending = self.take_pending_cbs_locked();
             let mut sigs = self.take_deferred_fence_signals_locked();
             let (v, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
-            let (event, value) = native_gate.map_or((&self.timeline.ev, v), |g| (&g.ev, 1));
+            let (event, value) = native_gate.map_or((&self.timeline.ev, v), |(g, _)| (&g.ev, 1));
             let batch_has_ml = pending.has_ml || cbs_has_ml;
             if self.use_commit_worker_locked(batch_has_ml).is_some() {
                 if !cbs.is_empty() {
@@ -1964,7 +1973,17 @@ impl Queue {
                 self.timeline.note_gpu_signal_emitted(v);
                 self.q.signalEvent_value(ProtocolObject::from_ref(&**event), value);
             }
-            if let Some(gate) = native_gate {
+            if let Some((gate, boundary)) = native_gate {
+                if let Some(cb) = boundary {
+                    // A distinct commit isolates earlier physical feedback
+                    // from the wait that acknowledges it. Preserve FIFO when
+                    // the commit worker owns any preceding signals.
+                    if let Some(cw) = self.use_commit_worker_locked(false) {
+                        cw.enqueue_commit(vec![(cb.retain(), 0)]);
+                    } else {
+                        commit_cbs(&self.temporal, &self.q, &[cb], self.kind, self.is_swapchain_internal);
+                    }
+                }
                 // Keep this pair under the same submit lock, including when
                 // the worker switches back to inline submission. Only the GPU
                 // waits. A later guest fence cannot race ahead of diagnosis.
@@ -2199,7 +2218,26 @@ impl Queue {
         let (hold, gate) = super::native::admit_observed(
             cbs.map(|(cb, _)| &**cb), on_fault, Some(&self.admission_error),
         )?;
-        let result = self.submit_prepared_inner(batch, gate.as_deref());
+        let gate = gate.as_deref().map(|g| (g, hold.as_ref().and_then(|h| h.depth_boundary())));
+        let result = if let Some((before, after)) = hold.as_ref().and_then(|h| h.depth_commands()) {
+            // Keep private encoders inside the single ordered submission,
+            // including when the worker commits a classic temporal split.
+            let submitted_cbs = batch.len();
+            let mut refs = Vec::with_capacity(submitted_cbs + 2);
+            let mut keys = Vec::with_capacity(submitted_cbs + 2);
+            refs.push(before);
+            keys.push(0);
+            for (cb, ak) in batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow) {
+                refs.push(&**cb);
+                keys.push(*ak);
+            }
+            refs.push(after);
+            keys.push(0);
+            let timeline_value = self.submit_eager(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work, gate);
+            ExecuteResult { submitted_cbs, timeline_value }
+        } else {
+            self.submit_prepared_inner(batch, gate)
+        };
         if let Some(hold) = hold {
             hold.enqueued();
             // last_submitted includes pending coalesced and asynchronous work.
@@ -2208,7 +2246,7 @@ impl Queue {
         Ok(result)
     }
 
-    fn submit_prepared_inner(&self, mut batch: PreparedSubmit, native_gate: Option<&Fence>) -> ExecuteResult {
+    fn submit_prepared_inner(&self, mut batch: PreparedSubmit, native_gate: Option<(&Fence, Option<&MtlCommandBuffer>)>) -> ExecuteResult {
         let submitted_cbs = batch.len();
         let coalesce = self.kind == ListType::Direct
             && !self.is_swapchain_internal

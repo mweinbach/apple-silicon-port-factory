@@ -114,4 +114,5 @@ pub(super) struct Plan {
     // legitimately appear on opposite sides of a barrier in different groups.
     pub(super) inputs: Vec<Input>,
     depth_order: Option<Box<registry::DepthOrder>>,
+    depth: registry::DepthPlan,
 }

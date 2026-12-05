@@ -16,7 +16,7 @@ use std::{ptr, sync::Arc};
 
 // Private, opaque, single-subresource D32S8 only. Reject shared, cross-adapter
 // and special heaps. The only heap flags allowed restrict resource classes.
-fn placement(r: &Resource) -> Option<(Range, &MtlHeap)> {
+pub(super) fn placement(r: &Resource) -> Option<(Range, &MtlHeap)> {
     let d = &r.desc;
     if !matches!(d.Format, 19 | 20)
         || d.Dimension != dim::TEXTURE2D
@@ -58,6 +58,7 @@ fn placement(r: &Resource) -> Option<(Range, &MtlHeap)> {
 pub(in crate::metal::native) struct DepthOrder {
     steps: usize,
     source: RecordedResource,
+    copy: RecordedResource,
     state: State,
 }
 
@@ -83,13 +84,16 @@ pub(in crate::metal) struct DepthPass {
 pub(in crate::metal) struct DepthHandoff {
     source: RecordedResource,
     target: RecordedResource,
-    unspecified_stencil: bool,
+    copy: RecordedResource,
+    depth: f32,
+    stencil: Option<u8>,
 }
 
 impl Plan {
     /// Called only after encoding a direct whole-texture blit. Failed,
     /// partial, staged and predicated copies cannot create this evidence.
     pub(in crate::metal) fn copied_depth(&mut self, src: &Resource, dst: &Resource) {
+        self.whole_depth_copy(src, dst);
         if src.desc.Format != 19 || src.desc != dst.desc || self.pending_depth() || !strict_native()
         {
             return;
@@ -111,6 +115,7 @@ impl Plan {
         self.depth_order = Some(Box::new(DepthOrder {
             steps: self.steps.len(),
             source,
+            copy: RecordedResource::capture(dst),
             state: State::Copied {
                 range,
                 size: (src.desc.Width, src.desc.Height),
@@ -127,6 +132,7 @@ impl Plan {
     // A command without a complete native placement record must not be
     // mistaken for an empty interval between the copy and the physical clear.
     pub(in crate::metal) fn opaque_depth_work(&mut self) {
+        self.depth.opaque = true;
         if self.pending_depth() {
             self.error.get_or_insert_with(|| {
                 "cannot defer a placed depth clear across opaque work".into()
@@ -192,7 +198,9 @@ impl Plan {
         let handoff = DepthHandoff {
             source: order.source,
             target,
-            unspecified_stencil: pass.stencil.is_none(),
+            copy: order.copy,
+            depth: pass.depth,
+            stencil: pass.stencil,
         };
         let touches = |r: &RecordedResource| {
             r.same_registration(&handoff.source) || r.same_registration(&handoff.target)
@@ -228,7 +236,9 @@ impl DepthHandoff {
         // invalidation. No permission survives on the bytes the clear uses.
         keep.activity.barrier(Some(before), Some(after));
         self.target.access(keep)?;
-        let stencil = if self.unspecified_stencil {
+        let copy = self.copy.retain(keep)?.ok_or("missing independent depth copy")?;
+        keep.depth.replace(before, copy, after, self.depth, self.stencil.unwrap_or(0))?;
+        let stencil = if self.stencil.is_none() {
             " Later reads of the replacement can observe zero in its invalidated, unspecified stencil plane."
         } else {
             ""

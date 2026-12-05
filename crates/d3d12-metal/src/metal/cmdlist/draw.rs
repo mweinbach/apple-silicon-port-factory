@@ -1076,6 +1076,10 @@ impl CommandList {
         let e = self
             .render_pass_with_sync(&rp, &sync_targets, &write_targets, opening_pre_raster_reads)
             .ok_or("render encoder")?;
+        if let (Some(v), None, Some(plan)) = (dsv, &transient, &mut self.native_checks) {
+            let r = &*(v.resource as *const Resource);
+            plan.depth_pass(r, &rp, depth == NativeDepth::TestOnly && self.predication.is_none());
+        }
         e.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         self.gfx.draw_pass = true;
         self.gfx.targets_clean = pso_rtv_override.is_none();
