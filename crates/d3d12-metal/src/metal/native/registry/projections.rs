@@ -45,6 +45,12 @@ fn hardware_minimum(source: &MtlTexture) -> f32 {
     }
 }
 
+// An identical integral hardware minimum is redundant. A fractional
+// one could clamp the lower tap a second time after the shader split.
+fn compatible_minimum(hardware: f32, requested: u32) -> bool {
+    hardware == 0. || (hardware.to_bits() == requested && hardware.fract() == 0.)
+}
+
 impl Pins {
     pub(in crate::metal::native) fn sample_line(
         &self,
@@ -177,8 +183,6 @@ impl Pins {
         })
     }
 
-    // An identical integral hardware minimum is redundant. A fractional
-    // one could clamp the lower tap a second time after the shader split.
     // Only the fixed table path can ask for a different texture type.
     pub(in crate::metal::native) fn sampled_view(
         &self,
@@ -199,8 +203,7 @@ impl Pins {
             {
                 return Err("Metal view differs from the clamped SRV".into());
             }
-            let floor = hardware_minimum(source);
-            if floor != 0. && (floor.to_bits() != expected.min_lod_bits || floor.fract() != 0.) {
+            if !compatible_minimum(hardware_minimum(source), expected.min_lod_bits) {
                 return Err("unexpected hardware minimum on clamped SRV".into());
             }
             match (source.textureType(), requested) {
@@ -344,4 +347,14 @@ impl Pins {
         }
         Ok(pooled.id)
     }
+}
+
+#[test]
+fn physical_minimum_must_leave_both_taps_available() {
+    assert!(compatible_minimum(0., 1.25f32.to_bits()));
+    assert!(compatible_minimum(1., 1f32.to_bits()));
+    assert!(!compatible_minimum(1.25, 1.25f32.to_bits()));
+    assert!(!compatible_minimum(1., 1.25f32.to_bits()));
+    assert!(!compatible_minimum(2., 1f32.to_bits()));
+    assert!(!compatible_minimum(f32::NAN, 1f32.to_bits()));
 }

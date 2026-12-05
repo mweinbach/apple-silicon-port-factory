@@ -122,8 +122,10 @@ fn paired(q: &Queue, d: &Draw, ib: &Resource) {
     ] {
         let p = Arc::new(pipeline(vs, ps));
         let l = d.heap_draw(&p, ib, select(0, 1, SMALL), &d.target);
-        d.set(0, &two, &array(2.));
-        d.refuse(q, &l, "nonzero texture ResourceMinLODClamp");
+        for minimum in [2., 0.25] {
+            d.set(0, &two, &array(minimum));
+            d.refuse(q, &l, "nonzero texture ResourceMinLODClamp");
+        }
         d.set(0, &two, &array(0.));
         d.check(q, &l, expected);
     }
@@ -224,8 +226,71 @@ fn compressed(q: &Queue, d: &Draw, ib: &Resource) {
     let late = draw();
     set(2.);
     d.check(q, &late, [5., 1., 0., 1.]);
+    set(2.25);
+    d.check(q, &draw(), [5., 1., 0., 0.75]);
     set(4.);
     d.check(q, &draw(), [5., 1., 1., 1.]);
+}
+
+fn fractional(q: &Queue, d: &Draw, ib: &Resource) {
+    // BC5 selects endpoint zero in both channels. The first two levels
+    // span red [0,1], so the off-grid minimum must survive bit for bit.
+    // Query and sample can select the same one-layer array.
+    let image = links::compressed_mips(q, 83, 128, 64, 5, |mip| {
+        [if mip == 1 { 255 } else { 0 }, 0, 0, 0]
+    });
+    let set = |i, f: f32| d.set(i, &image, &[83, 5, 0x1688, 0, 0, 5, 0, 1, 0, f.to_bits()]);
+    d.sampler(SamplerDesc {
+        address: [1; 3],
+        mip_lod_bias: -1.4,
+        max_anisotropy: 4,
+        ..aniso()
+    });
+    let record = |p, sample| d.heap_draw(p, ib, select(0, sample, 1. / 128.), &d.target);
+    let p = Arc::new(pipeline(VS, PAIR));
+    set(0, 1.);
+    for f in [
+        0.037_125,
+        0.078_321,
+        0.5f32.next_down(),
+        f32::MIN_POSITIVE,
+        0.,
+    ] {
+        let late = record(&p, 0);
+        set(0, f);
+        d.check(q, &late, [5., 1., f, 1.]);
+    }
+
+    // A subnormal cannot change which dimensions are defined. The
+    // sampled path must still refuse it when the selectors coincide.
+    set(0, f32::from_bits(1));
+    set(1, 1.);
+    d.check(q, &record(&p, 1), [5., 1., 1., 1.]);
+    let retry = record(&p, 0);
+    d.refuse(q, &retry, "sampled subnormal");
+    set(0, f32::MIN_POSITIVE);
+    d.check(q, &retry, [5., 1., f32::MIN_POSITIVE, 1.]);
+
+    // The previous emitter had sampler links and the half filter but
+    // could only apply integral image minima. The query can see the
+    // fraction independently. Aliasing its slot still needs sample proof.
+    let mut old = pipeline(VS, PAIR);
+    let Some(NativeBindings::Dxil(rows)) =
+        &mut Arc::make_mut(old.ps.as_mut().unwrap()).native_bindings
+    else {
+        panic!()
+    };
+    let sample = rows.iter_mut().find(|a| a.sampled).unwrap();
+    assert!(sample.fractional_lod && sample.float16_filter);
+    assert!(!sample.heap_lod_samplers.is_empty());
+    sample.fractional_lod = false;
+    let old = Arc::new(old);
+    set(0, 0.25);
+    d.check(q, &record(&old, 1), [5., 1., 1., 1.]);
+    let retry = record(&old, 0);
+    d.refuse(q, &retry, "requires a rebuilt native library");
+    set(0, 1.);
+    d.check(q, &retry, [5., 1., 1., 1.]);
 }
 
 pub(super) fn run(q: &Queue) {
@@ -234,6 +299,7 @@ pub(super) fn run(q: &Queue) {
     range(q, &d, &ib);
     paired(q, &d, &ib);
     compressed(q, &d, &ib);
+    fractional(q, &d, &ib);
 }
 
 #[test]

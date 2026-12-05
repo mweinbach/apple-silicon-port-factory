@@ -302,6 +302,24 @@ pub(super) fn bc7(
     levels: u16,
     endpoint: impl Fn(u16) -> (u8, u8),
 ) -> Box<Resource> {
+    compressed_mips(q, 99, width, height, levels, |mip| {
+        // Mode 5 with zero rotation and both sets of indices zero.
+        // Endpoint zero has seven red bits and eight alpha bits.
+        let (red, alpha) = endpoint(mip);
+        assert!(red < 128);
+        let block = 0x20 | (u64::from(red) << 8) | (u64::from(alpha) << 50);
+        [block as u32, (block >> 32) as u32, 0, 0]
+    })
+}
+
+pub(super) fn compressed_mips(
+    q: &Queue,
+    format: u32,
+    width: u32,
+    height: u32,
+    levels: u16,
+    block: impl Fn(u16) -> [u32; 4],
+) -> Box<Resource> {
     let desc = ResourceDesc {
         Dimension: dim::TEXTURE2D,
         Width: width.into(),
@@ -309,7 +327,7 @@ pub(super) fn bc7(
         DepthOrArraySize: 1,
         MipLevels: levels,
         SampleCount: 1,
-        Format: 99,
+        Format: format,
         ..Default::default()
     };
     let mut words = vec![];
@@ -318,18 +336,14 @@ pub(super) fn bc7(
         let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
         let pitch = (w.div_ceil(4) * 16).next_multiple_of(256);
         copies.push(PlacedFootprint {
-            format: 99,
+            format,
             offset: words.len() as u64 * 4,
             row_pitch: pitch,
             ..footprint(w, h)
         });
-        // Mode 5 with zero rotation and both sets of indices zero.
-        // Endpoint zero has seven red bits and eight alpha bits.
-        let (red, alpha) = endpoint(mip);
-        assert!(red < 128);
-        let block = 0x20 | (u64::from(red) << 8) | (u64::from(alpha) << 50);
+        let tag = block(mip);
         for _ in 0..(h.div_ceil(4) * pitch / 16) {
-            words.extend([block as u32, (block >> 32) as u32, 0, 0]);
+            words.extend(tag);
         }
         words.resize(words.len().next_multiple_of(128), 0);
     }

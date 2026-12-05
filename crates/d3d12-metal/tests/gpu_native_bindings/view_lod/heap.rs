@@ -9,6 +9,7 @@ mod dimensions;
 mod linked;
 #[path = "heap/operations.rs"]
 mod operations;
+pub(super) use operations::cache_miss;
 
 const SAMPLES: &[u8] = include_bytes!("../../fixtures/heap_lod.samples.dxil");
 const GATHER_TOO: &[u8] = include_bytes!("../../fixtures/heap_lod.gather_too.dxil");
@@ -522,8 +523,10 @@ pub(super) fn packed_floor(q: &Queue) {
     let draw = || d.heap_draw(&p, &ib, args, &d.target);
     let mid = 1. - 2f32.powi(-14);
     d.check(q, &draw(), [mid, 127. / 8192., 0., mid]);
+    d.set(1, &two, &view(1.5));
+    d.check(q, &draw(), [mid, (127. / 8192. + mid) * 0.5, 0., mid]);
     let late = draw();
-    d.set(2, &one, &single(1.));
+    d.set(2, &one, &single(0.25));
     d.refuse(q, &late, "exceeds physical sampler MaxLOD");
 }
 
