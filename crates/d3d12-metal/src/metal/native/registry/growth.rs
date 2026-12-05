@@ -1,7 +1,7 @@
-//! Additional requirements for a direct switch to a larger opaque image.
+//! Additional requirements for a switch to a larger opaque image.
 //! Activity checks the intact prefix, including grants. A retired interval
 //! can still have a contact in this Execute or work pending on another queue.
-use super::{handoff::QueueId, invalidation::Scope, strict_native, Image, Pins, Range};
+use super::{handoff::QueueId, invalidation::Scope, strict_native, Image, Pins, Range, Registry};
 use std::sync::{atomic::Ordering, Arc};
 
 #[derive(Clone, Copy)]
@@ -20,6 +20,19 @@ impl Growth {
 }
 
 impl Pins {
+    // Other qualifiers must supply their own positive proof. In particular
+    // an indirect tile write still needs a confirmed invalidation and a
+    // GPU witness, regardless of whether the destination appears fresh.
+    pub(super) fn require_growth_bounds(
+        &mut self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+    ) -> Result<(), String> {
+        self.track_growth(before, old, after, new, None)
+    }
+
     // Called only after the direct store and its possible reader are linked.
     // No other contact, even a named endpoint or an inactive shader operand,
     // may supply an apparently empty tail by consuming an ordinary grant.
@@ -32,12 +45,38 @@ impl Pins {
         input: Range,
         renewal: bool,
     ) -> Result<(), String> {
+        self.track_growth(before, old, after, new, new.volume.then_some(input))?;
+        self.handoffs.protected.push(input);
+        if !new.volume {
+            if renewal {
+                self.demand_invalidation(before, old, after, new, Scope::Ordinary)?;
+            } else {
+                self.handoffs.required.push(after.owner);
+            }
+        }
+        Ok(())
+    }
+
+    fn track_growth(
+        &mut self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+        volume_input: Option<Range>,
+    ) -> Result<(), String> {
         let grow = Growth {
             before,
             after,
-            volume_input: new.volume.then_some(input),
+            volume_input,
         };
         if !strict_native()
+            || before.owner == after.owner
+            || before.heap != after.heap
+            || before.lo != after.lo
+            || before.lo >= before.hi
+            || before.hi > after.hi
+            || !new.grows_from(old)
             || self.retained_image(before, old).is_none()
             || self.retained_image(after, new).is_none()
         {
@@ -51,17 +90,10 @@ impl Pins {
         }) {
             return Err("another placement already contacted the growing image range".into());
         }
-        if !new.volume {
-            if renewal {
-                self.demand_invalidation(before, old, after, new, Scope::Ordinary)?;
-            } else {
-                self.handoffs.required.push(after.owner);
-            }
-        }
         // The larger interval covers the intact prefix too. Protect the
-        // pair and link in both directions through physical and ordered
+        // pair in both directions through physical and ordered
         // diagnosis, including aliases created after this admission.
-        self.handoffs.protected.extend([after, input]);
+        self.handoffs.protected.push(after);
         self.growth.push(grow);
         Ok(())
     }
@@ -71,7 +103,12 @@ impl Pins {
     // still follows. For a volume the current full store makes *all*
     // incoming texels independent of earlier values. A dynamic origin
     // miss suppresses the entire dispatch, including sibling stores.
-    pub(super) fn check_growth(&mut self, queue: Option<&QueueId>) -> Result<(), String> {
+    pub(super) fn check_growth(
+        &mut self,
+        queue: Option<&QueueId>,
+        live: Option<&Registry>,
+        reserved: impl Fn(usize) -> bool,
+    ) -> Result<(), String> {
         for &Growth {
             before,
             after,
@@ -107,14 +144,44 @@ impl Pins {
             if before.hi < after.hi {
                 // Include padding. Never infer a free suffix from logical
                 // dimensions, the alias bit, or a retirement epoch.
+                let live = live.ok_or("growth requires the live placement registry")?;
                 let p = self.allocations[&after.owner].placement.as_ref().unwrap();
                 let tracker = p.heap.placed_spans.lock().unwrap();
-                if tracker.live.iter().any(|(_, lo, hi, flag)| {
-                    *lo < after.hi && before.hi < *hi && !Arc::ptr_eq(flag, &p.alias)
-                }) {
-                    return Err(
-                        "another live placement occupies the growing image extension".into(),
-                    );
+                for (_, lo, hi, flag) in &tracker.live {
+                    if *lo >= after.hi || *hi <= before.hi || Arc::ptr_eq(flag, &p.alias) {
+                        continue;
+                    }
+                    // An idle same-base object owns no bytes in this
+                    // Execute. Verify the exact registration under the
+                    // registry read lock. Never add it to the contact set,
+                    // grant it access, or infer an invalidation. The flight
+                    // check also covers released and newly created aliases.
+                    let reject = || {
+                        format!(
+                        "another live placement [{lo:#x},{hi:#x}) occupies the growing image extension or lacks proven idle history"
+                    )
+                    };
+                    if *lo != after.lo {
+                        return Err(reject());
+                    }
+                    let idle = live
+                        .placed_images
+                        .get(&(Arc::as_ptr(flag) as usize))
+                        .ok_or_else(reject)?
+                        .live()?;
+                    let id = Arc::as_ptr(&idle) as usize;
+                    let other = idle.placement.as_ref().ok_or_else(reject)?;
+                    if !Arc::ptr_eq(&other.alias, flag)
+                        || !Arc::ptr_eq(&other.heap, &p.heap)
+                        || other.span != (*lo, *hi)
+                        || self.allocations.contains_key(&id)
+                        || reserved(id)
+                        || !idle.history.as_ref().is_some_and(|h| {
+                            h.ordered_or_fresh(q, idle.submitted.load(Ordering::Relaxed))
+                        })
+                    {
+                        return Err(reject());
+                    }
                 }
             }
         }

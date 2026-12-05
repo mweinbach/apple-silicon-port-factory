@@ -73,9 +73,18 @@ impl Operation {
             .iter()
             .find(|a| a.row == b.row)
             .ok_or("missing image binding")?;
+        // Check the intact relation without consuming it. A larger
+        // potential operand must also have an empty extension in Activity.
+        // It acquires no bytes and needs no lifetime invalidation.
+        let prior = if b.image.replaces(c.earlier.image) {
+            keep.activity.covering_image(c.next)
+        } else if b.image.grows_from(c.earlier.image) {
+            keep.activity.growing_image(c.next)
+        } else {
+            None
+        };
         if c.earlier.step < args.start
-            || keep.activity.covering_image(c.next) != Some((c.old, c.earlier))
-            || !b.image.replaces(c.earlier.image)
+            || prior != Some((c.old, c.earlier))
             || keep.retained_image(c.old, c.earlier.image).is_none()
             || keep.retained_image(c.next, b.image).is_none()
             || !keep
@@ -84,7 +93,7 @@ impl Operation {
                 .is_some_and(|s| s.sole_operand(b.range))
         {
             return Err(
-                "empty dispatch requires an intact whole reader and one smaller image".into(),
+                "empty dispatch requires an intact whole reader and one compatible image".into(),
             );
         }
         // No permission or invalidating write is needed for a command that

@@ -246,7 +246,7 @@ impl Activity {
         ))
     }
 
-    // Only the direct resize proof may extend an intact predecessor.
+    // Only a separately qualified resize may extend an intact predecessor.
     // Even a tail interval explicitly granted to the new owner is a
     // second history. Check the entire extension, including beyond gaps.
     pub(super) fn growing_image(&self, next: Range) -> Option<(Range, Earlier)> {
