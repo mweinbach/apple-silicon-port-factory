@@ -123,3 +123,11 @@ mod offline;
 #[cfg(feature = "metal")]
 #[path = "vulkan_tensor/metal.rs"]
 mod metal;
+
+#[path = "vulkan_tensor/graph.rs"]
+mod graph;
+#[cfg(feature = "metal")]
+#[path = "vulkan_tensor/graph_device.rs"]
+mod graph_device;
+#[path = "vulkan_tensor/graph_fixtures.rs"]
+mod graph_fixtures;
