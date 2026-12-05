@@ -53,9 +53,9 @@ pub(super) fn checked(
     let Some(proof) = ImageStores::from_dxil(dxil, rs).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    if proof.bindings() != rows {
-        return Err("image store proof disagrees with the complete native binding plan".into());
-    }
+    let proof = proof.for_library(rows).ok_or_else(|| {
+        "image store proof disagrees with the complete native binding plan".to_owned()
+    })?;
     Ok(Some(Arc::new(proof)))
 }
 

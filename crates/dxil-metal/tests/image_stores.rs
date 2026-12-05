@@ -126,6 +126,17 @@ fn distinguish_conditional_stores_from_full_coverage() {
     assert_eq!(proof.offsets(), [None; 3]);
     assert_eq!(proof.extent([4, 3, 1], [2, 2, 1]), Some([8, 6, 1]));
     assert_eq!(proof.extent([4, 3, 1], [2, 2, 2]), None);
+    assert_eq!(proof.for_library(&t.access).unwrap().bindings(), t.access);
+    // Matching an older plan may discard a filter permission. It must
+    // never mint one for a store or hide a changed binding.
+    let mut forged = t.access.to_vec();
+    let i = forged.iter().position(|a| a.class == Class::Uav).unwrap();
+    forged[i].float16_filter = true;
+    let derive = || ImageStores::from_dxil(dxil, &rs).unwrap().unwrap();
+    assert!(derive().for_library(&forged).is_none());
+    forged[i].float16_filter = false;
+    forged[i].register += 1;
+    assert!(derive().for_library(&forged).is_none());
     let duplicate = include_bytes!("fixtures/image_stores_duplicate.cs.dxil");
     assert_eq!(ImageStores::from_dxil(duplicate, &rs).unwrap(), None);
 }
