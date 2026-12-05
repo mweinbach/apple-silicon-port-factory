@@ -45,7 +45,10 @@ pub(super) fn projection(c: &Check) -> Option<Projection> {
         return None;
     }
     match (c.stage, c.access.kind) {
-        (ShaderStage::Compute, ResourceKind::Texture2d { .. }) => Some(Projection::Image),
+        (
+            ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment,
+            ResourceKind::Texture2d { .. },
+        ) => Some(Projection::Image),
         (ShaderStage::Compute | ShaderStage::Fragment, ResourceKind::Texture2dArray { .. }) => {
             Some(Projection::Array)
         }
