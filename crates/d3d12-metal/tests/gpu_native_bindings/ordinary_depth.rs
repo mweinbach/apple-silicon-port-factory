@@ -284,6 +284,12 @@ fn negatives(
         },
     );
     if fmt == 21 {
+        for (format, dimension, why) in [(41, 4, "format"), (21, 6, "sample count")] {
+            let d = desc(&[format, dimension, 0x1688, 0, 0, 1]);
+            assert!(views::srv_entry(Some(depth), Some(&d))
+                .unwrap_err()
+                .contains(why));
+        }
         for (first, count) in [(0, 0), (1, 2), (u32::MAX, 2)] {
             let d = desc(&[fmt, 5, 0x1688, 0, 0, 2, first, count]);
             assert!(views::srv_entry(Some(&array), Some(&d))

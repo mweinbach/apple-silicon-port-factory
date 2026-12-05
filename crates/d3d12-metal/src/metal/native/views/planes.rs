@@ -23,6 +23,8 @@ pub(super) fn check(
     // precision. Fully typed allocations would need independent cast proof.
     if r.desc.Dimension != dim::TEXTURE2D
         || r.desc.Format != 19
+        || r.desc.SampleCount != 1
+        || r.desc.SampleQuality != 0
         || r.desc.Flags & resource_flags::ALLOW_DEPTH_STENCIL == 0
         || r.desc.Flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0
         || t.pixelFormat() != Format::Depth32Float_Stencil8

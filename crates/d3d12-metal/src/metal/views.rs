@@ -712,12 +712,19 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
         return Err("invalid 1D SRV mip range".into());
     }
     let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
-    // Metal validates slice bounds when creating the view, before the queue
-    // can reject a malformed descriptor.
-    if r.native.is_some() && r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 && ty == T::Type2DArray
-        && (slices.1 == 0 || slices.0.checked_add(slices.1).is_none_or(|end| end > r.desc.array_size()))
-    {
-        return Err("invalid depth/stencil SRV slice range".into());
+    // Reject invalid physical requests before Metal creates a view. The
+    // queue checks the exact D3D format, plane and mip range at submission.
+    if r.native.is_some() && r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
+        if !matches!(fmt, MTLPixelFormat::Depth32Float_Stencil8 | MTLPixelFormat::X32_Stencil8) {
+            return Err("invalid packed depth/stencil SRV format".into());
+        }
+        let ms = matches!(ty, T::Type2DMultisample | T::Type2DMultisampleArray);
+        if ms != (r.desc.SampleCount > 1) {
+            return Err("depth/stencil SRV sample count mismatch".into());
+        }
+        if slices.1 == 0 || slices.0.checked_add(slices.1).is_none_or(|end| end > r.desc.array_size()) {
+            return Err("invalid depth/stencil SRV slice range".into());
+        }
     }
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let swz = if r.native.is_some() && single_depth_srv(fmt, physical, dxgi, dimension, mapping) {
