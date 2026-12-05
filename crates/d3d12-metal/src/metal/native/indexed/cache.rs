@@ -37,13 +37,6 @@ struct Key {
     policies: Vec<(u32, Policy)>,
 }
 
-impl Key {
-    fn policy(&self, index: u32) -> Policy {
-        let n = self.policies.partition_point(|&(start, _)| start <= index);
-        self.policies[..n].last().map(|p| p.1).unwrap_or_default()
-    }
-}
-
 struct Table<'a> {
     key: Key,
     page_count: usize,
@@ -57,12 +50,13 @@ struct Table<'a> {
 }
 
 #[derive(PartialEq, Eq)]
-struct ProofKey(Generation, Slot, Policy);
+struct ProofKey(Generation, Slot, usize);
 
 impl Hash for ProofKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Registration allocates a generation per distinct publication.
-        // Equality also compares all 24 bytes and the applicable policy.
+        // Equality also compares all 24 bytes. During this one scan the
+        // policy index identifies the exact checks, including diagnostics.
         self.0.hash(state);
         self.2.hash(state);
     }
@@ -114,20 +108,16 @@ impl<'a> Cache<'a> {
                     policies.push((start, policy));
                 }
             }
-            policies.sort_by_key(|p| p.0);
-            let mut prior = Policy::default();
-            for (_, policy) in &mut policies {
-                prior.include(*policy);
-                *policy = prior;
-            }
             // Recording proved each logical mapping. These coordinates,
             // shader-local SSA number and reporting stage do not participate
-            // in indexed_write or indexed_view. Keep every other access fact.
+            // in indexed_write or indexed_view. The sampler row numbers are
+            // local to the stage too. Only forget them here, after checking
+            // every original link against this operation's final samplers.
             let key = Key {
                 heap: *heap,
                 slots,
                 visible_chunks: keep.visible_chunks,
-                policies,
+                policies: Policy::suffixes(policies),
                 access: ResourceAccess {
                     binding: Binding::Table {
                         offset: 0,
@@ -137,6 +127,8 @@ impl<'a> Cache<'a> {
                     space: 0,
                     index_value: None,
                     indexed_draw: None,
+                    cube_samplers: None,
+                    packed_samplers: None,
                     ..a.clone()
                 },
             };
@@ -197,10 +189,11 @@ impl<'a> Table<'a> {
                     continue;
                 }
                 Ok(Some((generation, slot))) => {
-                    let policy = key.policy(i);
+                    let n = key.policies.partition_point(|&(start, _)| start <= i);
                     *proofs
-                        .entry(ProofKey(generation, slot, policy))
+                        .entry(ProofKey(generation, slot, n))
                         .or_insert_with(|| {
+                            let policy = key.policies[..n].last().map(|p| p.1).unwrap_or_default();
                             let read = live.indexed_view(
                                 access,
                                 generation,

@@ -63,7 +63,7 @@ impl States {
 
 // Stored in the indexed directory cache key. Reject only a selected
 // incompatible slot. A different use of that same view can be legal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Policy {
     packed: Option<&'static str>,
     unmarked: Option<&'static str>,
@@ -71,10 +71,32 @@ pub(super) struct Policy {
 }
 
 impl Policy {
-    pub(super) fn include(&mut self, other: Self) {
+    fn include(&mut self, other: Self) {
         self.packed = self.packed.or(other.packed);
         self.unmarked = self.unmarked.or(other.unmarked);
         self.other = self.other.or(other.other);
+    }
+
+    /// Each image row applies from its first slot to the common end.
+    /// Keep one change per start, preserving the first reason in each
+    /// field (including source order for rows with the same start).
+    pub(super) fn suffixes(mut rows: Vec<(u32, Self)>) -> Vec<(u32, Self)> {
+        rows.sort_by_key(|r| r.0);
+        rows.dedup_by(|later, first| {
+            if first.0 != later.0 {
+                return false;
+            }
+            first.1.include(later.1);
+            true
+        });
+        let mut active = Self::default();
+        rows.retain_mut(|(_, policy)| {
+            let previous = active;
+            active.include(*policy);
+            *policy = active;
+            active != previous
+        });
+        rows
     }
 
     pub(super) fn check(self, dxgi: u32, slot: Slot) -> Result<(), &'static str> {
@@ -204,6 +226,48 @@ mod tests {
         views::{packed_metadata, sampler_slot, SamplerDesc},
     };
     use objc2_metal::{MTLPixelFormat as Format, MTLTextureType as Texture};
+
+    #[test]
+    fn indexed_suffixes_keep_all_changes_and_the_first_reason_at_each_start() {
+        let unmarked = Policy {
+            unmarked: Some("missing metadata"),
+            ..Policy::default()
+        };
+        let packed = Policy {
+            packed: Some("first packed reason"),
+            ..Policy::default()
+        };
+        let both = Policy {
+            packed: Some("later packed reason"),
+            other: Some("ordinary limits"),
+            ..Policy::default()
+        };
+        // Different links may contribute the same restriction repeatedly.
+        // At slot 7 both new fields matter, even for copies of earlier slots.
+        let rows = vec![
+            (7, packed),
+            (2, unmarked),
+            (7, both),
+            (9, both),
+            (4, unmarked),
+        ];
+        let merged = Policy {
+            packed: packed.packed,
+            unmarked: unmarked.unmarked,
+            other: both.other,
+        };
+        let runs = Policy::suffixes(rows);
+        assert_eq!(runs, [(2, unmarked), (7, merged)]);
+        assert_eq!(runs, Policy::suffixes(vec![(2, unmarked), (7, merged)]));
+        assert_ne!(runs, Policy::suffixes(vec![(2, unmarked), (6, merged)]));
+        assert_ne!(
+            runs,
+            Policy::suffixes(vec![(2, unmarked), (7, both), (7, packed)])
+        );
+        assert_eq!(runs[0].1.check(26, Slot::NULL), Err("missing metadata"));
+        assert_eq!(runs[1].1.check(26, Slot::NULL), Err("first packed reason"));
+        assert_eq!(runs[1].1.check(2, Slot::NULL), Err("ordinary limits"));
+    }
 
     #[test]
     fn packed_views_keep_physical_mapping_and_shared_slots() {
