@@ -187,7 +187,7 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
         Ty::CompareExchange | Ty::SplitDouble => "uint2",
         UINT => "uint",
         ULONG | DOUBLE => "ulong",
-        FLOAT => "float",
+        FLOAT | MIN_FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
         Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
         _ => return Err(unsupported(format!("MSL value type {ty:?}"))),
@@ -209,7 +209,7 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     Ok(match v.ty {
         BOOL => (bits != 0).to_string(),
         UINT => format!("{bits}u"),
-        FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
+        FLOAT | MIN_FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
         _ => return Err(unsupported(format!("literal {:?}", v.ty))),
     })
 }
@@ -325,7 +325,7 @@ fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
     })
 }
 
-fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
+fn cast(src: Ty, ty: Ty, code: u32, x: &str) -> Result<String> {
     Ok(match code {
         0 if ty == UINT => format!("uint({x})"),
         0 => format!("(({x} & 1u) != 0u)"),
@@ -336,8 +336,12 @@ fn cast(ty: Ty, code: u32, x: &str) -> Result<String> {
         4 => format!("pf_ftoi({x})"),
         5 => format!("float({x})"),
         6 => format!("float(as_type<int>({x}))"),
-        7 => format!("pf_dtof({x})"),
-        8 => format!("pf_ftod({x})"),
+        // Legacy minimum precision executes at full float precision, including
+        // across private and shared storage. Keep the verified conversion sites.
+        7 if src == FLOAT && ty == MIN_FLOAT => x.into(),
+        8 if src == MIN_FLOAT && ty == FLOAT => x.into(),
+        7 if src == DOUBLE && ty == FLOAT => format!("pf_dtof({x})"),
+        8 if src == FLOAT && ty == DOUBLE => format!("pf_ftod({x})"),
         11 => format!("as_type<{}>({x})", msl_type(ty)?),
         _ => return Err(invalid("unverified cast")),
     })
@@ -383,7 +387,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Compare { predicate, .. } => compare(predicate, &v(0)?, &v(1)?),
         Op::Select => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
         Op::Binary { code, .. } => binary(ty, code, &v(0)?, &v(1)?)?,
-        Op::Cast(code) => cast(ty, code, &v(0)?)?,
+        Op::Cast(code) => cast(ir.ty(a[0])?, ty, code, &v(0)?)?,
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(index) => format!("{}[{index}]", v(0)?),
         Op::Dx { opcode: 101, .. } => format!("(ulong({}) | (ulong({}) << 32))", v(0)?, v(1)?),

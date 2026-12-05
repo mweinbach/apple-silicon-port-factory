@@ -21,7 +21,8 @@ pub(super) enum Type {
     Other,
 }
 
-fn types(block: &stream::Block, compute: bool) -> Result<Vec<Type>> {
+fn types(module: &stream::Block, compute: bool) -> Result<Vec<Type>> {
+    let block = module.one(TYPE_BLOCK_NEW)?;
     let mut out = vec![];
     let mut name = None;
     let mut count = None;
@@ -34,6 +35,9 @@ fn types(block: &stream::Block, compute: bool) -> Result<Vec<Type>> {
             (2, []) => Type::Plain(Ty::Void),
             (3, []) => Type::Plain(FLOAT),
             (4, []) if compute => Type::Plain(DOUBLE),
+            // The very same LLVM half record denotes an exact two-byte type
+            // under the native layout. Leave it unsupported in that case.
+            (10, []) if compute && storage::legacy_layout(module)? => Type::Plain(MIN_FLOAT),
             (7, [1]) => Type::Plain(BOOL),
             (7, [8]) => Type::Plain(BYTE),
             (7, [32]) => Type::Plain(UINT),
@@ -132,6 +136,7 @@ fn signed(x: u64) -> u64 {
 /// belong only to that definition, even when the declarations are shared.
 pub(super) struct Import {
     library: bool,
+    minimum: bool,
     pub definitions: Vec<Id>,
     pub types: Vec<Type>,
     shapes: Vec<Ty>,
@@ -185,6 +190,7 @@ impl Import {
                 }),
                 (6, [v]) if t == FLOAT && *v <= u32::MAX as u64 => Data::Bits(*v),
                 (6, [v]) if t == DOUBLE => Data::Bits(*v),
+                (6, [v]) if t == MIN_FLOAT => Data::Bits(super::precision::widen(*v)?.into()),
                 (7, ids) => Data::Aggregate(ids.iter().map(|&x| x as usize).collect()),
                 (22, elements) if t == Ty::Other => Data::Packed(elements.to_vec()),
                 (11 | 12 | 20, _) => self.constant_address(ty, r)?,
@@ -325,6 +331,7 @@ impl Import {
                 let dest = p.word()? as usize;
                 let code = p.u32()?;
                 if code == 11 && matches!(self.types.get(src), Some(Type::Pointer(..))) {
+                    storage::check_cast(&self.types, self.minimum, src, dest)?;
                     (dest, Op::Memory(super::memory::Access::Bitcast))
                 } else {
                     (dest, Op::Cast(code))
@@ -610,7 +617,7 @@ impl Import {
             }
         }
         let mut reader = Self::with_types(
-            types(module.one(TYPE_BLOCK_NEW)?, kind == ModuleKind::Compute)?,
+            types(module, kind == ModuleKind::Compute)?,
             kind == ModuleKind::Library,
         )?;
         reader.functions(module)?;
@@ -622,11 +629,12 @@ impl Import {
     }
 
     fn with_types(types: Vec<Type>, library: bool) -> Result<Self> {
-        let shapes = (0..types.len())
+        let shapes: Vec<_> = (0..types.len())
             .map(|i| shape(&types, i))
             .collect::<Result<_>>()?;
         Ok(Self {
             library,
+            minimum: shapes.contains(&MIN_FLOAT),
             definitions: vec![],
             types,
             shapes,
@@ -665,7 +673,9 @@ pub(super) fn check_profile(
     flags: u64,
 ) -> Result<()> {
     super::unsigned64::check_profile(ir, c, flags)?;
-    super::precision::check_profile(ir, c, flags)?;
+    if profile.kind == dxbc::ProgramKind::Compute {
+        super::precision::check_profile(ir, c, flags)?;
+    }
     super::arrays::check_profile(ir, profile, c, flags)?;
     super::raster_order::check_profile(ir, profile, c, flags)?;
     super::wave::check_module(ir, c, module)?;

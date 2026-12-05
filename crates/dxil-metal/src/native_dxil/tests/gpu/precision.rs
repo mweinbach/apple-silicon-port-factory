@@ -1,6 +1,6 @@
 //! Authored GPU oracles. Compare NaNs by class because payloads may differ.
 //! Require exact bits for every other value, including signed zero.
-use super::super::precision::BINARY64;
+use super::super::precision::{BINARY64, MINIMUM};
 use super::*;
 use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
 
@@ -107,8 +107,49 @@ fn binary64(g: &Gpu, k: &Kernel) {
     eprintln!("checked {N} binary64 products, conversions, midpoint selects and guards");
 }
 
+fn minimum(g: &Gpu, k: &Kernel) {
+    // Exact binary32 values. The low bits would be lost by rounding each
+    // temporary to binary16. Other devices may choose that precision.
+    const GROUPS: usize = 5;
+    let mut input = vec![0xcdcd_cdcd; GROUPS * 64 * 4 + 7];
+    let x = |id: usize| 4. + (id * 3 + 1) as f32 / 65536.;
+    for id in 0..GROUPS * 64 {
+        input[4 * id] = x(id).to_bits();
+    }
+    let mut expected = input.clone();
+    for group in 0..GROUPS {
+        let mut rows = [[0f32; 64]; 2];
+        let mut carry = [0f32; 64];
+        for lane in 0..64 {
+            let f = x(group * 64 + lane);
+            let bias = [-0.5, 0.25, 1.5, 0.125][lane % 4];
+            let private = [f + bias, f - 0.25, f * 0.5, f];
+            rows[0][lane] = f + private[lane % 4];
+            rows[1][lane] = private[(lane + 2) % 4] * 0.25 + private[(lane + 1) % 4];
+            carry[lane] = private[(lane + 3) % 4] * 0.25;
+        }
+        for lane in 0..64 {
+            let i = 4 * (group * 64 + lane);
+            let left = rows[0][lane ^ 32];
+            let right = rows[1][63 - lane];
+            expected[i + 1] = left.to_bits();
+            expected[i + 2] = right.to_bits();
+            expected[i + 3] = if left < 7.0 {
+                input[i]
+            } else {
+                carry[lane].to_bits()
+            };
+        }
+    }
+    let actual = run_words(g, k, &input, GROUPS as u32);
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(*a, b, "minimum-precision word {i}");
+    }
+    eprintln!("checked 320 lanes of private storage and cross-SIMD exchange, inputs and guards");
+}
+
 type Oracle = fn(&Gpu, &Kernel);
-const CASES: &[(&[u8], Oracle)] = &[(BINARY64, binary64)];
+const CASES: &[(&[u8], Oracle)] = &[(BINARY64, binary64), (MINIMUM, minimum)];
 
 #[test]
 #[ignore = "requires a physical Metal 4 device"]

@@ -15,6 +15,9 @@ pub(super) enum Scalar {
     U64,
     F32,
     F64,
+    /// Legacy DXIL half with minimum precision and a four-byte allocation.
+    /// Native 16-bit values have a different arithmetic and storage contract.
+    MinFloat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,7 @@ pub(super) const UINT: Ty = Ty::Scalar(Scalar::U32);
 pub(super) const ULONG: Ty = Ty::Scalar(Scalar::U64);
 pub(super) const FLOAT: Ty = Ty::Scalar(Scalar::F32);
 pub(super) const DOUBLE: Ty = Ty::Scalar(Scalar::F64);
+pub(super) const MIN_FLOAT: Ty = Ty::Scalar(Scalar::MinFloat);
 
 #[derive(Debug)]
 pub(super) enum Data {

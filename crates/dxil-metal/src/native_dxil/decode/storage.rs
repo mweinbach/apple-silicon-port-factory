@@ -29,18 +29,29 @@ fn pointer_to(types: &[Type], elem: usize, space: u32) -> Result<usize> {
         })
 }
 
+#[derive(Clone, Copy)]
+struct Layout {
+    bytes: u32,
+    align: u32,
+    minimum: bool,
+}
+
+pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> {
+    Ok(layout(types, ty)?.bytes)
+}
+
 // Both DXIL layouts use 32-bit pointers and naturally aligned i32/f32.
 // Packing changes nothing for nonempty aggregates made solely of words.
 // Memoization bounds work on DAGs, depth bounds recursion even for cycles.
-pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> {
+fn layout(types: &[Type], ty: usize) -> Result<Layout> {
     // Keep the same byte strides for packed and unpacked records. Reject
     // shapes where vector alignment could introduce implicit padding.
     fn size(
         types: &[Type],
         t: usize,
         depth: usize,
-        memo: &mut BTreeMap<usize, (u32, u32)>,
-    ) -> Result<(u32, u32)> {
+        memo: &mut BTreeMap<usize, Layout>,
+    ) -> Result<Layout> {
         if depth > 48 {
             return Err(unsupported("nested or recursive storage type"));
         }
@@ -49,37 +60,57 @@ pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> 
         }
         let overflow = || unsupported("storage type exceeds 32-bit address space");
         let n = match get(types, t)? {
-            Type::Plain(UINT | FLOAT) => (4, 4),
+            Type::Plain(s @ (UINT | FLOAT | MIN_FLOAT)) => Layout {
+                bytes: 4,
+                align: 4,
+                minimum: *s == MIN_FLOAT,
+            },
             Type::Vector(elem, count @ (2 | 4))
                 if matches!(get(types, *elem)?, Type::Plain(UINT | FLOAT)) =>
             {
                 let bytes = *count as u32 * 4;
-                (bytes, bytes)
+                Layout {
+                    bytes,
+                    align: bytes,
+                    minimum: false,
+                }
             }
             Type::Array(elem, count) => {
-                let (bytes, align) = size(types, *elem, depth + 1, memo)?;
-                (
-                    bytes
+                let e = size(types, *elem, depth + 1, memo)?;
+                Layout {
+                    bytes: e
+                        .bytes
                         .checked_mul((*count).try_into().map_err(|_| overflow())?)
                         .ok_or_else(overflow)?,
-                    align,
-                )
+                    ..e
+                }
             }
             Type::Struct(_, fields) => {
                 let mut total = 0u32;
                 let mut align = 4;
+                let mut minimum = false;
                 for &field in fields {
-                    let (bytes, a) = size(types, field, depth + 1, memo)?;
-                    if total % a != 0 {
+                    let f = size(types, field, depth + 1, memo)?;
+                    // A GEP from a field can reach another word of the same
+                    // allocation. Keep the representation uniform throughout.
+                    if total != 0 && f.minimum != minimum {
+                        return Err(unsupported("mixed minimum-precision storage"));
+                    }
+                    minimum = f.minimum;
+                    if total % f.align != 0 {
                         return Err(unsupported("padded vector field"));
                     }
-                    align = align.max(a);
-                    total = total.checked_add(bytes).ok_or_else(overflow)?;
+                    align = align.max(f.align);
+                    total = total.checked_add(f.bytes).ok_or_else(overflow)?;
                 }
                 if total % align != 0 {
                     return Err(unsupported("padded vector record"));
                 }
-                (total, align)
+                Layout {
+                    bytes: total,
+                    align,
+                    minimum,
+                }
             }
             other => {
                 return Err(unsupported(format!(
@@ -87,13 +118,35 @@ pub(in super::super) fn storage_bytes(types: &[Type], ty: usize) -> Result<u32> 
                 )))
             }
         };
-        if n.0 == 0 {
+        if n.bytes == 0 {
             return Err(unsupported("empty storage type"));
         }
         memo.insert(t, n);
         Ok(n)
     }
-    Ok(size(types, ty, 0, &mut BTreeMap::new())?.0)
+    size(types, ty, 0, &mut BTreeMap::new())
+}
+
+pub(super) fn legacy_layout(module: &stream::Block) -> Result<bool> {
+    let mut layouts = module.records.iter().filter(|r| r.code == 3);
+    let layout = stream::string(
+        &layouts
+            .next()
+            .ok_or_else(|| invalid("missing storage data layout"))?
+            .data,
+    )?;
+    if layouts.next().is_some() {
+        return Err(invalid("duplicate storage data layout"));
+    }
+    match layout.as_str() {
+        "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64" => {
+            Ok(true)
+        }
+        "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64" => {
+            Ok(false)
+        }
+        _ => Err(unsupported(format!("storage data layout {layout:?}"))),
+    }
 }
 
 fn alignment(encoded: u64) -> Result<()> {
@@ -102,6 +155,24 @@ fn alignment(encoded: u64) -> Result<()> {
     }
     // The IR never exposes a machine address. Every permitted access is
     // exactly one word. A stronger source promise is unnecessary in Metal.
+    Ok(())
+}
+
+pub(super) fn check_cast(types: &[Type], minimum: bool, src: usize, dest: usize) -> Result<()> {
+    if !minimum {
+        return Ok(());
+    }
+    let (src, _) = pointer(types, src)?;
+    let (dest, _) = pointer(types, dest)?;
+    // DXC casts allocas to i8* for llvm.lifetime. Byte pointers cannot
+    // be loaded, stored through, or cast back past the layout check.
+    if get(types, dest)? != &Type::Plain(BYTE)
+        && layout(types, src)?.minimum != layout(types, dest)?.minimum
+    {
+        return Err(unsupported(
+            "pointer reinterpretation of minimum-precision storage",
+        ));
+    }
     Ok(())
 }
 
@@ -172,23 +243,7 @@ impl Import {
         {
             return Ok(());
         }
-        let mut layouts = module.records.iter().filter(|r| r.code == 3);
-        let layout = stream::string(
-            &layouts
-                .next()
-                .ok_or_else(|| invalid("missing storage data layout"))?
-                .data,
-        )?;
-        if layouts.next().is_some() {
-            return Err(invalid("duplicate storage data layout"));
-        }
-        if !matches!(
-            layout.as_str(),
-            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
-                | "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
-        ) {
-            return Err(unsupported(format!("storage data layout {layout:?}")));
-        }
+        legacy_layout(module)?;
         let mut remaining = 1 << 20; // Bound materialized zero/aggregate expansion.
         for (base, r) in module
             .records
@@ -234,12 +289,17 @@ impl Import {
                 out.len() + (storage_bytes(&self.types, ty)? / 4) as usize,
                 0,
             ),
-            (Type::Plain(UINT | FLOAT), Data::Bits(_)) => out.push(self.ir.uint(id)?),
+            (Type::Plain(UINT | FLOAT | MIN_FLOAT), Data::Bits(_)) => out.push(self.ir.uint(id)?),
             (Type::Array(elem, n) | Type::Vector(elem, n), Data::Packed(words))
-                if *n == words.len() as u64 && matches!(self.shape(*elem)?, UINT | FLOAT) =>
+                if *n == words.len() as u64
+                    && matches!(self.shape(*elem)?, UINT | FLOAT | MIN_FLOAT) =>
             {
                 for &x in words {
-                    out.push(x.try_into().map_err(|_| invalid("oversized DATA word"))?);
+                    out.push(if self.shape(*elem)? == MIN_FLOAT {
+                        super::super::precision::widen(x)?
+                    } else {
+                        x.try_into().map_err(|_| invalid("oversized DATA word"))?
+                    });
                 }
             }
             (Type::Array(elem, n) | Type::Vector(elem, n), Data::Aggregate(fields))
@@ -272,6 +332,7 @@ impl Import {
             {
                 return Err(invalid("constant pointer bitcast type or address space"));
             }
+            check_cast(&self.types, self.minimum, src as usize, dest)?;
             if self.library && matches!(self.ir.value(id as usize)?.data, Data::External(_)) {
                 return Ok(Data::ExternalCast(id as usize));
             }
@@ -607,6 +668,37 @@ pub(super) fn instruction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_storage_rejects_reinterpretation_but_allows_lifetime_markers() {
+        let types = vec![
+            Type::Plain(MIN_FLOAT),
+            Type::Array(0, 2),
+            Type::Pointer(1, PRIVATE),
+            Type::Plain(BYTE),
+            Type::Pointer(3, PRIVATE),
+            Type::Plain(UINT),
+            Type::Pointer(5, PRIVATE),
+            Type::Plain(FLOAT),
+            Type::Pointer(7, PRIVATE),
+            Type::Struct(String::new(), vec![1, 7]),
+            Type::Pointer(0, PRIVATE),
+        ];
+        assert!(storage_bytes(&types, 9).unwrap_err().is_unsupported());
+        let mut r = Import::with_types(types, false).unwrap();
+        check_cast(&r.types, r.minimum, 2, 4).unwrap();
+        check_cast(&r.types, r.minimum, 6, 8).unwrap();
+        check_cast(&r.types, r.minimum, 2, 10).unwrap();
+        for (src, dest) in [(2, 6), (6, 2), (4, 6)] {
+            assert!(check_cast(&r.types, r.minimum, src, dest)
+                .unwrap_err()
+                .is_unsupported());
+        }
+        let id = r.push(1, Data::Packed(vec![0x8000, 1])).unwrap();
+        let mut words = vec![];
+        r.initializer(1, id, &mut words).unwrap();
+        assert_eq!(words, [0x8000_0000, 2f32.powi(-24).to_bits()]);
+    }
 
     #[test]
     fn array_of_vector_constants_preserves_lane_bits_and_checks_shape() {
