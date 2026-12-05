@@ -52,6 +52,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
+                aliases.indexed_slots = live.indexed_ranges(group, keep)?;
                 aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 aliases.inactive = inactive.as_deref().map(super::inactive::Selection::new);
                 for input in inputs {
@@ -158,7 +159,7 @@ impl Check {
         keep: &mut Pins,
         aliases: &mut Aliases,
     ) -> Result<(), String> {
-        let exact = live.written_view(Some(cpu), &self.access, slot)?;
+        let exact = live.written_view(Some(cpu), &self.access, slot, &aliases.indexed_slots)?;
         let word = live.counter(&self.access, slot, exact, keep)?;
         let bytes = u64::from(slot.metadata as u32);
         let mode = self.buffer_mode(self.words(Some(&slot)), 0, self.access.binding)?;
@@ -262,7 +263,7 @@ impl Check {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         let a = &self.access;
-        let exact = live.written_view(address, a, slot)?;
+        let exact = live.written_view(address, a, slot, &aliases.indexed_slots)?;
         if a.kind == Kind::Sampler {
             let shared = a.instruction_clamp == Some(true) && slot.metadata >> 32 == 0;
             if !shared {

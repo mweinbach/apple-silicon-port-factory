@@ -325,14 +325,15 @@ pub(super) fn run(q: &Queue) {
     f.write(TILE + 32, Some(&f.b), mip(1));
     let jobs = [7, 8];
     let clear = [-1.; 4];
+    let expected = [
+        [11., 22., 11., 2.],
+        [33., 22., 33., 2.],
+        [11., 22., 22., 2.],
+        [33., 22., 44., 2.],
+    ];
     for (mesh, l) in [(true, l), (false, f.direct(false, 4, WORDS))] {
         f.submit(q, l, jobs, None, None);
-        f.expect([
-            [11., 22., 11., 2.],
-            [33., 22., 33., 2.],
-            [11., 22., 22., 2.],
-            [33., 22., 44., 2.],
-        ]);
+        f.expect(expected);
         // Only even pixels survive, but the discarded neighbors contribute.
         f.submit(q, f.direct(mesh, 4, [0, 0, 1, 0]), jobs, None, None);
         f.expect([[11., 22., 11., 2.], clear, [11., 22., 22., 2.], clear]);
@@ -355,6 +356,32 @@ pub(super) fn run(q: &Queue) {
             Some("raw SRV t9"),
         );
     }
+    // Rebase the ordinary mesh or vertex job read into an interval checked
+    // by the pixel stage. No pixel selects this slot. The earlier stage
+    // has no conditional check on jobs and still needs a real write.
+    for (mesh, slot) in [(true, TILE + 13), (false, RAW + 13)] {
+        let mut l = f.begin(mesh, 4, WORDS);
+        l.gfx_root
+            .set_table(1, f.heap.gpu_base + (slot * size_of::<Entry>()) as u64)
+            .unwrap();
+        if mesh {
+            l.dispatch_mesh(1, 1, 1).unwrap();
+        } else {
+            l.draw(3, 1, 0, 0).unwrap();
+        }
+        let l = f.end(l);
+        rejected(q, &l, "missing write in checked SRV range");
+        f.write(slot, None, mip(0));
+        rejected(q, &l, "incompatible indexed raw null");
+        f.write(
+            slot,
+            Some(&f.jobs),
+            desc(&[39, 1, 0x1688, 0, 0, 0, 2, 0, 1]),
+        );
+        f.submit(q, l, jobs, None, None);
+        f.expect(expected);
+    }
+    eprintln!("checked and repaired ordinary vertex and mesh reads inside pixel SRV ranges");
     f.submit(
         q,
         f.direct(true, 4, WORDS),

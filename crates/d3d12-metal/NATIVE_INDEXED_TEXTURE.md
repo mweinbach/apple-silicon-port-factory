@@ -18,6 +18,15 @@ slots overlap. Existing root-word, mip and inactive-branch proofs take
 precedence. The source inspection API reproduces the proof on the original
 consumers. Capture must also check the compiled consumers.
 
+For example, a shader can read a fixed array member as well as a
+GPU-selected member. The fixed read has no selector check. The queue
+resolves all marked intervals to physical slots on the final pinned heaps.
+On a tracked heap, an ordinary reader of any of those slots needs a
+recorded write, even through a different table. A null must match each
+ordinary raw or 2D SRV reader. The other view checks still apply. This
+also covers [draws](NATIVE_INDEXED_DRAW.md) where a vertex or mesh shader
+reads a slot inside a pixel shader's indexed range.
+
 Selectors can have different lower bounds. A shared directory requires
 the same space, kind, stability flags, table offset, final register and
 final table index. Each executed operation checks its own DXIL interval
@@ -59,7 +68,8 @@ the matching directory membership bits. Mixed dispatches use two private
 argument records, raw first. Earlier raw-only entries retain their tag 10
 and single record. Rebuild native libraries to obtain the new checks.
 The private arguments leave the guest root and descriptor heap intact.
-Unmanaged heaps retain their ordinary full-interval contract.
+Unmanaged Rust heaps still require full admission. Use a tracked heap for
+nulls inside a checked interval. An untyped zero cannot prove a null write.
 
 ## Indirect and predicated dispatch
 
@@ -91,15 +101,21 @@ use delayed GPU requests, late staged writes, a divergent loop, wave prefix
 results and two UAV readbacks. The [indirect shader](../dxil-metal/src/native_dxil/fixtures/indexed_indirect.hlsl)
 tests GPU-patched constants, count clipping, overwritten arguments and
 predication. Placement tests check disjoint mips, alias barriers and retry
-after a failed submission. The ordinary descriptor test also runs these
-cases in fresh loose and sealed cache-only processes.
+after a failed submission. The [integer shader](../dxil-metal/src/native_dxil/fixtures/indexed_ordinary.hlsl)
+checks ordinary readers sharing physical slots with the indexed array.
+The [draw test](tests/gpu_native_bindings/indexed_draw.rs) rebases ordinary
+mesh and vertex reads into dormant pixel slots, rejects a hole and a
+wrongly typed null, then repairs each closed list and checks every pixel.
+The descriptor submission test repeats these cases in fresh cache-only
+processes with both loose and sealed libraries.
 
 ```sh
 export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
-  indexed_texture indexed_raw wire::bindings --include-ignored --test-threads=1
+  native_dxil::tests::indexed_texture native_dxil::tests::indexed_raw wire::bindings \
+  --include-ignored --test-threads=1
 cargo test --locked -p d3d12-metal --target aarch64-apple-darwin --test gpu_native_bindings -- \
   native_descriptor_submission --exact --nocapture --test-threads=1
 ```
