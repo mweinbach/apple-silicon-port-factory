@@ -361,6 +361,7 @@ pub(in crate::metal) fn note_texture(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::metal) struct SamplerFact {
+    pub spatial: crate::metal::views::Spatial,
     pub comparison: bool,
     pub anisotropic: bool,
     pub border: bool,
@@ -462,6 +463,7 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
             }
         }
         Ok(SamplerFact {
+            spatial: crate::metal::views::Spatial::of(d),
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
             border: d.address.contains(&4),
@@ -481,11 +483,7 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
         return;
     }
     let id = unsafe { std::mem::transmute::<MTLResourceID, u64>(state.gpuResourceID()) };
-    let slot = Slot {
-        gpu_va: id,
-        texture_view_id: 0,
-        metadata: crate::metal::views::sampler_metadata(d, registry::native_sampler_layout()),
-    };
+    let slot = crate::metal::views::sampler_slot(id, d, registry::native_sampler_layout());
     let fact = sampler_fact(d);
     // Metal may intern distinct D3D descriptions to the same sampler ID.
     // An approximated description must never be admitted via that collision.
@@ -495,6 +493,9 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
     if *old != fact {
         *old = match (*old, fact) {
             (Ok(mut a), Ok(b)) if a.comparison == b.comparison => {
+                if a.spatial != b.spatial {
+                    a.spatial = crate::metal::views::Spatial::Mixed;
+                }
                 a.anisotropic |= b.anisotropic;
                 a.border |= b.border;
                 if a.limits != b.limits {

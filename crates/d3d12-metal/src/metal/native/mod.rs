@@ -7,6 +7,7 @@
 mod aliases;
 pub(super) mod array_uav;
 pub(super) mod cube;
+mod cube_filter;
 mod guarded;
 mod inactive;
 mod indexed;

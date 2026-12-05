@@ -86,6 +86,7 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
+                aliases.cube_filter.check(group, live, keep)?;
                 aliases.heap_lod.check(group, live, keep)?;
                 // A projected table can omit indexed draw ranges only after
                 // proving the shader will use their separate directories.
@@ -360,6 +361,7 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         let owner = std::sync::Arc::as_ptr(resource) as usize;
+        aliases.cube_filter.image(self, slot, view)?;
         let mut projected_uav = None;
         if let (
             Some(generation),

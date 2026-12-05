@@ -257,6 +257,11 @@ pub struct ResourceAccess {
     /// are sampler row numbers in the same complete stage plan. Admission
     /// must check every linked selection and the original mip-zero view.
     pub heap_lod_samplers: Box<[u32]>,
+    /// Some identifies a library that can filter packed float cubes from
+    /// individual texels. These are all ordinary sample operands, by sampler
+    /// row in this stage before narrowing. An empty proof covers gathers
+    /// alone. None includes old libraries with no spatial precision proof.
+    pub cube_samplers: Option<Box<[u32]>>,
 }
 
 impl ResourceAccess {
@@ -357,6 +362,7 @@ impl ResourceAccess {
             zero_bias: false,
             instruction_clamp: (r.kind == ResourceKind::Sampler).then_some(false),
             heap_lod_samplers: Box::default(),
+            cube_samplers: None,
             sampler_lod: if r.kind == ResourceKind::Sampler {
                 SamplerLod::Explicit
             } else {
@@ -396,7 +402,10 @@ impl ResourceAccess {
     /// LOD clamp and byte bounds. Call on the final, stable descriptor at
     /// submission, also for static sampler slots. The caller must separately
     /// establish matching view type, format/stride, sampler support, lifetime
-    /// and residency. For ordered fragments also check the execution device,
+    /// and residency. For a packed cube sample, authenticate both markers
+    /// against the live views and filters, and check every linked sampler
+    /// row in this stage. Without these proofs require spatial point filtering.
+    /// For ordered fragments also check the execution device,
     /// typed argument extents and aliases across every reachable binding.
     /// Root addresses and inline constants have no slot.
     pub fn check_descriptor(&self, slot: &crate::runtime::DescriptorTableEntry) -> Result<()> {
@@ -494,7 +503,11 @@ impl ResourceAccess {
                 if f32::from_bits(low) != 0.0 {
                     return Err(unsupported("nonzero texture ResourceMinLODClamp"));
                 }
-                slot.gpu_va == 0 && slot.texture_view_id != 0 && high == 0
+                slot.gpu_va == 0
+                    && slot.texture_view_id != 0
+                    && (high == 0
+                        || (high == super::cube_filter::PACKED
+                            && super::cube_filter::float_cube(self)))
             }
             ResourceKind::Sampler => {
                 if self.zero_bias && f32::from_bits(low) != 0.0 {
@@ -506,7 +519,10 @@ impl ResourceAccess {
                     ));
                 }
                 slot.gpu_va != 0
-                    && slot.texture_view_id == 0
+                    && (slot.texture_view_id == 0
+                        || (slot.texture_view_id == super::cube_filter::LINEAR
+                            && !self.comparison
+                            && high != 0))
                     && (high == 0 || super::sampler::valid(high as u32))
                     && f32::from_bits(low).is_finite()
             }

@@ -639,15 +639,16 @@ impl Graph<'_> {
         let tex = word(&entry, 8);
         let metadata = word(&entry, 16);
         let descriptor = if sampler {
-            if tex != 0 {
-                return Err("unexpected sampler texture ID".into());
-            }
             let words = match tag.map(|t| t.origin) {
                 Some(slots::Origin::Sampler(words)) => words,
-                None => views::sampler_words(va, metadata)
+                None => views::sampler_words(va, tex, metadata)
                     .ok_or("unidentified or ambiguous sampler state or bias")?,
                 _ => return Err("expected sampler description".into()),
             };
+            let d = unsafe { std::mem::transmute::<[u32; 13], views::SamplerDesc>(words) };
+            if views::sampler_slot(va, &d, crate::metal::native::native_sampler_layout()).to_bytes() != entry {
+                return Err("sampler metadata differs from its description".into());
+            }
             Descriptor::Sampler(words)
         } else if self.recorder.subset.as_ref().is_some_and(|s| s.matches(slot))
             && matches!(tag.map(|t| t.origin), Some(slots::Origin::Unwritten))
@@ -672,7 +673,14 @@ impl Graph<'_> {
                 return Err("texture references buffer view".into());
             };
             let origin = self.origin(resource, slot.class, entry, tag)?;
-            Descriptor::Texture { resource, view, metadata, origin }
+            // The PFD stores source metadata. Check the exact private word
+            // before removing it so a corrupted slot cannot be normalized.
+            let bits = views::cube_metadata(MTLPixelFormat(view.format), MTLTextureType(view.ty),
+                slot.class == DescriptorRangeType::Srv && crate::metal::native::native_sampler_layout());
+            if metadata >> 32 != bits >> 32 {
+                return Err("texture metadata differs from its physical view".into());
+            }
+            Descriptor::Texture { resource, view, metadata: metadata ^ bits, origin }
         } else {
             let (resource, offset) = self.address(va)?;
             let texture = if tex == 0 {

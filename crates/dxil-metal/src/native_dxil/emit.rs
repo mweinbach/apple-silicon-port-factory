@@ -20,7 +20,7 @@ using namespace metal;
 #pragma clang fp contract(off)
 struct PFAddress { device uint* data; };
 struct PFBuffer { device uint* data; ulong view; ulong meta; };
-struct PFSampler { sampler state; ulong unused; ulong meta; };
+struct PFSampler { sampler state; ulong spatial; ulong meta; };
 template<typename T> struct PFTexture { ulong unused; T tex; ulong meta; };
 template<typename T> struct PFTable { constant T* slots; };
 static_assert(sizeof(PFBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
@@ -45,6 +45,7 @@ pub(super) fn preamble() -> String {
     let mut s = common_preamble();
     s.push_str(super::typed_buffer::preamble());
     s.push_str(include_str!("texture/lod.metal"));
+    s.push_str(include_str!("texture/cube.metal"));
     s
 }
 
@@ -59,6 +60,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         let mut s = common_preamble();
         if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
             s.push_str(include_str!("texture/lod.metal"));
+            if plan.access.iter().any(|a| a.cube_samplers.is_some()) {
+                s.push_str(include_str!("texture/cube.metal"));
+            }
         }
         s
     };
