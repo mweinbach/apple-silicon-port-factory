@@ -4,12 +4,16 @@ inline float pf_last_lod(uint limits, float last) {
     return limits == 0u ? last : min(last, float((limits >> 12) & 4095u) / 64.0f);
 }
 
-// Keep a finite blend in the range of its inputs, including a constant
-// texture. Comparisons leave a NaN result alone. Avoid a difference of
-// potentially opposite, near-maximum floats.
+// For nearby finite values the difference is exact (Sterbenz). Use a
+// single rounding there. Keep separate products for distant endpoints,
+// including opposite signs whose difference can overflow. Bound finite
+// blends to the interval and preserve constant colors (§7.18.16).
 template<typename T>
 inline T pf_weighted(T a, T b, float f) {
     T value = a * (1.0f - f) + b * f;
+    T delta = b - a;
+    value = select(value, fma(T(f), delta, a), abs(delta) <= min(abs(a), abs(b)));
+    value = select(value, a, a == b);
     value = select(value, min(a, b), value < min(a, b));
     return select(value, max(a, b), value > max(a, b));
 }
@@ -45,6 +49,13 @@ struct PFFootprint {
     uint taps;
 };
 
+// Keep squared lengths through log2. In particular, sqrt(2) rounded to
+// float and then logged on Apple9 can fall below a nearest-mip midpoint.
+template<typename T>
+inline float pf_isotropic_lod(T x, T y) {
+    return 0.5f * log2(pf_max(dot(x, x), dot(y, y)));
+}
+
 inline PFFootprint pf_footprint(uint limits, float2 extent, float2 dx, float2 dy) {
     float2 x = dx * extent, y = dy * extent;
     uint mode = limits >> 24;
@@ -52,36 +63,46 @@ inline PFFootprint pf_footprint(uint limits, float2 extent, float2 dx, float2 dy
         // Isotropic approximation using the longer spatial difference.
         // Skip the ellipse transform for nonfinite derivatives. In
         // particular never turn a nonfinite ratio into a loop count.
-        return {log2(pf_max(length(x), length(y))), float2(0), 1u};
+        return {pf_isotropic_lod(x, y), float2(0), 1u};
     }
     float limit = float(mode - 0xb0u);
     float2 largest = max(abs(x), abs(y));
-    float scale = max(largest.x, largest.y);
-    if (scale == 0.0f) return {-INFINITY, float2(0), 1u};
-    x /= scale;
-    y /= scale;
+    float size = max(largest.x, largest.y);
+    if (size == 0.0f) return {-INFINITY, float2(0), 1u};
+    // A common power of two preserves parallel and perpendicular inputs.
+    // The largest scaled component is in [1/2, 1), so major2 stays in
+    // [1/4, 4] even for differences that would overflow when squared.
+    int exponent = ilogb(size) + 1;
+    x = ldexp(x, int2(-exponent));
+    y = ldexp(y, int2(-exponent));
 
     // The principal direction is the major eigenvector of J J^T.
-    // Work at unit scale to keep the discriminant in range. For zero,
-    // parallel or perpendicular vectors use the original longer vector.
+    // For zero, parallel or perpendicular vectors use the longer input.
     float area = abs(x.x * y.y - x.y * y.x);
-    float2 axis = dot(x, x) > dot(y, y) ? x : y;
+    float xx = dot(x, x), yy = dot(y, y);
+    float2 axis = xx > yy ? x : y;
+    float major2 = max(xx, yy);
     if (area != 0.0f && dot(x, y) != 0.0f) {
         float2 u = float2(x.x, y.x), v = float2(x.y, y.y);
         float a = dot(u, u), c = dot(v, v), b = 2.0f * dot(u, v);
         float d = length(float2(a - c, b));
         if (d != 0.0f) {
             float2 direction = a >= c ? float2(d + (a - c), b) : float2(b, d + (c - a));
-            axis = normalize(direction) * sqrt(0.5f * (a + c + d));
+            major2 = 0.5f * (a + c + d);
+            axis = normalize(direction / d) * sqrt(major2);
         }
     }
-    float major = length(axis);
-    float minor = max(area / major, major / limit);
+    float limitedArea = max(area, major2 / limit);
+    float minor2 = (limitedArea * limitedArea) / major2;
     // Reduce the ratio for subtexel minor lengths, but retain negative
     // LOD for a subsequent positive bias. The tap pattern is an
     // approximation: equal subintervals centered along the major axis.
-    float ratio = clamp(min(major / minor, major * scale), 1.0f, limit);
-    return {log2(minor * scale), axis * scale / extent, uint(ceil(ratio))};
+    // Above exponent 5 even the smallest major length already spans the
+    // maximum 16 taps. Do not overflow just to compare it with the ratio.
+    float span = ldexp(sqrt(major2), min(exponent, 5));
+    float ratio = clamp(min(major2 / limitedArea, span), 1.0f, limit);
+    return {0.5f * log2(minor2) + float(exponent),
+            ldexp(axis / extent, int2(exponent)), uint(ceil(ratio))};
 }
 
 template<typename Fetch>
@@ -105,6 +126,8 @@ inline float pf_cube_lod(float3 p, float3 dx, float3 dy, float width) {
     float3 a = abs(p);
     uint k = a.z >= max(a.x, a.y) ? 2u : (a.y >= a.x ? 1u : 0u);
     float3 q = p / p[k];
-    return log2((0.5f * width / a[k]) *
-                pf_max(length(dx - q * dx[k]), length(dy - q * dy[k])));
+    dx = (dx - q * dx[k]) / a[k];
+    dy = (dy - q * dy[k]) / a[k];
+    dx[k] = dy[k] = 0.0f;
+    return pf_isotropic_lod(dx * (0.5f * width), dy * (0.5f * width));
 }
