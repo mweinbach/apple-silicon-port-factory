@@ -17,11 +17,13 @@ use std::{
 };
 
 const USAGE: &str = "\
-native-coverage [--metallib | --pso] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
+native-coverage [--metallib | --pso] [--jobs N] [--validate-recipe KEY]... [--mixed-fingerprint] [--require-all] [--deny-source-notes] [--json] MANIFEST
 
 Read a records.p2m file or its directory and verify every referenced blob.
 By default translate original stages to MSL. --metallib builds strict native
 libraries. --pso also links through the local Metal renderer. Neither dispatches.
+--jobs N allows 1 to 64 concurrent DXBC/DXIL library groups (default 1).
+Translation scans and device links remain serial.
 --validate-recipe limits these builds to exact portable_recipe_key values.
 All inputs are still checked and translated. Every named recipe must pass.
 --mixed-fingerprint additionally identifies the unfiltered prefer-native build
@@ -116,6 +118,7 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
     let (mut requested, mut json, mut require_all, mut mixed) =
         (Phase::Translate, false, false, false);
     let mut manifest = None;
+    let mut jobs = None;
     let mut deny_source_notes = false;
     let mut build_recipes = BTreeSet::new();
     let mut it = args.iter();
@@ -129,6 +132,19 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
             Some("--require-all") => require_all = true,
             Some("--deny-source-notes") => deny_source_notes = true,
             Some("--mixed-fingerprint") => mixed = true,
+            Some("--jobs") => {
+                if jobs.is_some() {
+                    return Err("duplicate --jobs".into());
+                }
+                let count = it
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or("--jobs needs an integer from 1 to 64")?;
+                jobs = Some(count);
+            }
             Some("--validate-recipe") => {
                 let key = recipe_key(it.next().and_then(|s| s.to_str()).unwrap_or_default())?;
                 if !build_recipes.insert(key) {
@@ -169,12 +185,29 @@ pub fn run_with(args: Vec<OsString>, mut output: impl Write) -> Result<u8, Strin
             return Err(format!("no verified record with portable_recipe_key {key}"));
         }
     }
-    let report = inspect(
+    let Ok(report) = inspect(
         input,
         requested,
         mixed.then(mixed_identity).transpose(),
         build_recipes,
-    );
+        jobs.unwrap_or(1),
+    ) else {
+        // Restore serial cache admission and retry order from a fresh pipeline
+        // and lifecycle trace. No partial report has reached stdout.
+        eprintln!("Discarding the partial scan. Restarting the entire scan with --jobs 1. Counts will describe the fresh process only.");
+        let mut serial = args;
+        let flag = serial
+            .iter()
+            .position(|s| s == "--jobs")
+            .expect("parallel scan");
+        serial[flag + 1] = "1".into();
+        return Err(
+            isolated_command(&env::current_exe().map_err(|e| e.to_string())?)
+                .args(serial)
+                .exec()
+                .to_string(),
+        );
+    };
     report.print();
     if json {
         let mut out = io::BufWriter::new(output);
