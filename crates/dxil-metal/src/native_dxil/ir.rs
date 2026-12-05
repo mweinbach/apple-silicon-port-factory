@@ -194,6 +194,9 @@ pub(super) struct Shader {
     /// PHI. Still unknown to folding, bounds, alias and convergence analysis.
     /// Fresh value IDs survive block renumbering and preserve source provenance.
     pub refined: std::collections::BTreeMap<Id, super::PhiRefinement>,
+    /// The separately lowered patch function can read the hull body's
+    /// output control points. Include those reads in its access checks.
+    pub refined_control_points: bool,
     pub blocks: Vec<Block>,
 }
 

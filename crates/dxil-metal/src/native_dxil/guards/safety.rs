@@ -102,9 +102,10 @@ impl Influence {
         }
     }
 
-    fn trace(mut self, ir: &Shader, choices: &[PhiRefinement]) -> Result<Vec<bool>> {
+    fn trace(mut self, ir: &Shader, mut work: Vec<Id>) -> Result<Vec<bool>> {
         let pred = cfg::predecessors(&ir.blocks)?;
         let joins = cfg::joins(&ir.blocks, &pred);
+        let loops = cfg::natural_loops(&ir.blocks, &cfg::order(&ir.blocks)?, &pred);
         let mut branches = vec![vec![]; ir.values.len()];
         for (b, block) in ir.blocks.iter().enumerate() {
             if let Some(v) = block.exit.operand() {
@@ -113,7 +114,7 @@ impl Influence {
         }
         let mut seen = vec![false; self.users.len()];
         let mut visited = vec![None; ir.blocks.len()];
-        let mut work: Vec<_> = choices.iter().map(|e| e.phi).collect();
+        let mut budget = 16_000_000usize;
         while let Some(v) = work.pop() {
             if std::mem::replace(&mut seen[v], true) {
                 continue;
@@ -126,13 +127,15 @@ impl Influence {
                 // Even a constant-valued sibling PHI at the common join
                 // can select different inputs. In a loop a changed decision
                 // can affect later iterations through the header copies.
+                // Without a reducible loop tree, conservatively follow both
+                // alternatives all the way to their exits.
+                let mut stop = loops.as_ref().and(joins[b]);
                 let mut next = ir.blocks[b].exit.targets();
                 while let Some(n) = next.pop() {
-                    if visited[n] == Some(b) {
-                        continue;
-                    }
-                    visited[n] = Some(b);
-                    if Some(n) == joins[b] {
+                    budget = budget
+                        .checked_sub(1)
+                        .ok_or_else(|| unsupported("undef phi control proof budget"))?;
+                    if Some(n) == stop {
                         work.extend(
                             ir.blocks[n]
                                 .code
@@ -140,10 +143,27 @@ impl Influence {
                                 .take_while(|i| matches!(i.op, Op::Phi(_)))
                                 .filter_map(|i| i.result),
                         );
-                    } else {
-                        work.push(self.blocks + n);
-                        next.extend(ir.blocks[n].exit.targets());
+                        continue;
                     }
+                    if visited[n] == Some(b) {
+                        continue;
+                    }
+                    visited[n] = Some(b);
+                    // A path can take a back edge before reaching the join
+                    // in a *later* iteration. As for convergence, extend
+                    // control dependence to the first join outside the loop.
+                    if let (Some(join), Some(members)) =
+                        (stop, loops.as_ref().and_then(|l| l.get(&n)))
+                    {
+                        if members.contains(&join) {
+                            next.push(join);
+                            while let Some(j) = stop.filter(|j| members.contains(j)) {
+                                stop = joins[j];
+                            }
+                        }
+                    }
+                    work.push(self.blocks + n);
+                    next.extend(ir.blocks[n].exit.targets());
                 }
             }
         }
@@ -151,10 +171,24 @@ impl Influence {
     }
 }
 
-pub(super) fn check(ir: &Shader, plan: &Plan, choices: &[PhiRefinement]) -> Result<()> {
+pub(super) fn check(ir: &Shader, plan: &Plan, mut roots: Vec<Id>) -> Result<()> {
+    if ir.refined_control_points {
+        // A patch function has its own SSA numbering and may read any
+        // output control point written by the hull body in this request.
+        roots.extend(
+            ir.blocks
+                .iter()
+                .flat_map(|b| &b.code)
+                .filter(|i| matches!(i.op, Op::Dx { opcode: 103, .. }))
+                .filter_map(|i| i.result),
+        );
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
     let g = Influence::new(ir, plan);
     let blocks = g.blocks;
-    let affected = g.trace(ir, choices)?;
+    let affected = g.trace(ir, roots)?;
     let bounds = Bounds::analyze(ir);
     let mut bases = BTreeSet::new();
     for (b, block) in ir.blocks.iter().enumerate() {
@@ -165,6 +199,27 @@ pub(super) fn check(ir: &Shader, plan: &Plan, choices: &[PhiRefinement]) -> Resu
             let any = a.iter().any(|&v| affected[v]);
             if !control && !any {
                 continue;
+            }
+            if control {
+                // The handle may have been built *before* the branch. Taking
+                // the branch must not expose an out-of-range register even
+                // if the index itself is independent of the missing value.
+                // Declared ranges intersect the inferred interval. Only the
+                // original, unclipped bound proves that subtraction in the
+                // emitted table subscript cannot escape that interval.
+                for n in a.iter().filter_map(|v| plan.handles.get(v)) {
+                    let r = &plan.access[*n];
+                    if let (Binding::Table { .. }, Some(v)) = (r.binding, r.index_value) {
+                        let b = bounds[v as usize];
+                        if b.lo < r.register || r.count.is_some_and(|len| b.hi - r.register >= len)
+                        {
+                            return Err(unsupported(
+                                "undef phi may expose a clipped descriptor selection",
+                            )
+                            .at(i.loc));
+                        }
+                    }
+                }
             }
             let reason = match i.op {
                 Op::Binary {
