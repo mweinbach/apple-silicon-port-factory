@@ -17,6 +17,7 @@ mod download;
 mod html;
 mod macos_bundle;
 mod precompiled;
+mod shader_kit;
 mod vdf;
 mod verify;
 mod vulkan;
@@ -47,7 +48,7 @@ pub use download::{
 };
 pub use html::{format_steam_scan_report, write_steam_browser_html};
 pub use macos_bundle::{
-    convert_steam_game, dxilconv_candidates, find_repo_game_manifest,
+    convert_steam_game, convert_steam_game_with_kit, dxilconv_candidates, find_repo_game_manifest,
     generate_bundle_game_manifest_toml, generate_bundle_launcher_source,
     generate_game_manifest_toml, generate_info_plist, is_macho_file,
     metal_irconverter_candidates, moltenvk_candidates, parse_vtool_macos_versions,

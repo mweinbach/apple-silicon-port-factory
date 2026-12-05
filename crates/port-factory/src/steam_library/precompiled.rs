@@ -6,7 +6,8 @@ mod metal_scripts;
 use super::macos_bundle::{
     metal_irconverter_candidates, FrameworkDiscoveryEnv, NativePipelines, PrecompiledOptions,
 };
-use crate::bundle_common::{build_release_binary, TempDirGuard};
+use super::shader_kit::BuildTools;
+use crate::bundle_common::TempDirGuard;
 use crate::pso_prewarm::{
     check_package_target, default_pso_cache_root, discover_per_game_pso_manifest,
     discover_per_game_shader_manifest, package_policy, parse_runner_prewarm_json,
@@ -366,7 +367,7 @@ fn single_namespace(root: &Path, policy: CompilerPolicy) -> Result<String> {
 }
 
 pub(super) fn bake(
-    workspace: &Path,
+    tools: &BuildTools<'_>,
     runner: &Path,
     resources: &Path,
     app_id: Option<&str>,
@@ -431,12 +432,32 @@ pub(super) fn bake(
         None
     } else {
         let env = FrameworkDiscoveryEnv::from_process_env();
+        let helper = tools.release_binary("dxil-metald")?;
+        let converter = metal_irconverter_candidates(&env)
+            .into_iter()
+            .find(|p| p.is_file())
+            .context(
+                "install Metal Shader Converter on the build Mac or set METAL_IRCONVERTER_DYLIB",
+            )?;
+        let dxilconv = dxil_metal::dxilconv::library_path().map(Path::to_owned);
+        if matches!(tools, BuildTools::Kit(_)) {
+            ensure!(
+                env.metal_irconverter_dylib
+                    .as_ref()
+                    .is_none_or(|p| p == &converter),
+                "could not select the explicit METAL_IRCONVERTER_DYLIB"
+            );
+            ensure!(
+                env.aw2_dxilconv
+                    .as_ref()
+                    .is_none_or(|p| Some(p) == dxilconv.as_ref()),
+                "could not load the explicit AW2_DXILCONV"
+            );
+        }
         Some(ConverterTools {
-            helper: build_release_binary(workspace, "dxil-metald")?,
-            converter: metal_irconverter_candidates(&env)
-                .into_iter().find(|p| p.is_file())
-                .context("install Metal Shader Converter on the build Mac or set METAL_IRCONVERTER_DYLIB")?,
-            dxilconv: dxil_metal::dxilconv::library_path().map(Path::to_owned),
+            helper,
+            converter,
+            dxilconv,
         })
     };
     let build = IsolatedBuild {
@@ -454,7 +475,7 @@ pub(super) fn bake(
         fs::read_dir(&root)?.next().is_none(),
         "precompiled export needs an empty staging directory"
     );
-    let mut opts = PsoPrewarmOptions::new(workspace.to_owned());
+    let mut opts = PsoPrewarmOptions::new(tools.root().to_owned());
     opts.manifest_path = Some(resources.join("game.toml"));
     opts.runner_override = Some(runner.to_owned());
     opts.shader_manifest_dir = shader_src.filter(|_| requests > 0);

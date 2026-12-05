@@ -361,6 +361,37 @@ impl Win32Database {
         }
     }
 
+    /// Read the checked-in export catalog used by readiness and standalone packaging.
+    pub(crate) fn from_tsv(text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        anyhow::ensure!(
+            lines.next()
+                == Some("dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file"),
+            "invalid win32_apis.tsv header"
+        );
+        let mut entries = Vec::new();
+        for (i, line) in lines.enumerate() {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [dll, symbol, ordinal, _, kind, rust_path, source_file] = fields[..] else {
+                anyhow::bail!("invalid win32_apis.tsv row {}", i + 2);
+            };
+            entries.push(Win32ApiEntry {
+                dll: dll.into(),
+                symbol: symbol.into(),
+                ordinal: if ordinal == "-" {
+                    None
+                } else {
+                    Some(ordinal.parse()?)
+                },
+                category: Win32Category::for_dll(dll),
+                impl_kind: ImplKind::parse(kind).context("unknown Win32 implementation kind")?,
+                rust_path: rust_path.into(),
+                source_file: source_file.into(),
+            });
+        }
+        Ok(Self::from_entries(entries))
+    }
+
     /// Format the canonical Win32 API database as TSV (`db/win32_apis.tsv`).
     pub fn format_tsv(&self) -> String {
         use std::fmt::Write as _;

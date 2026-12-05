@@ -5,9 +5,10 @@ use anyhow::Result;
 use port_factory::json_output::{exit_codes, steam_scan_data_json, JsonEnvelope};
 use port_factory::launcher::{build_launcher_app_bundle, run_launcher, LauncherOptions};
 use port_factory::steam_library::{
-    apply_post_install, convert_steam_game, default_apps_dir, default_steam_downloads_dir,
-    download_steam_game, find_depot_downloader, format_steam_scan_report, install_depot_downloader,
-    port_steam_game, resolve_steam_target_app_id, sanitize_game_title, scan_all_steam_libraries,
+    apply_post_install, convert_steam_game, convert_steam_game_with_kit, default_apps_dir,
+    default_steam_downloads_dir, download_steam_game, find_depot_downloader,
+    format_steam_scan_report, install_depot_downloader, port_steam_game,
+    resolve_steam_target_app_id, sanitize_game_title, scan_all_steam_libraries,
     write_steam_browser_html, ConversionFormat, NativePipelines, PrecompiledOptions,
     SteamConvertOptions, SteamDownloadOptions, SteamPortOptions, VulkanOptions,
 };
@@ -357,18 +358,50 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
     Ok(exit_codes::OK)
 }
 
+const CONVERT_HELP: &str = "\
+steam-convert TARGET [--format app|aot-crate|shaders] [--out PATH] [--sign-identity ID]
+  By default build from the workspace. TARGET can be a store ID, name or local path.
+  Use --max-fns N for static Rust AOT (default 2000, 0 disables it).
+  Development options include --no-shaders, --shader-limit N, --bundle-shader-cache [DIR]
+  and --no-host-pso-prewarm. Sealed apps require full replay.
+
+For a sealed macOS app select Direct3D, direct Vulkan, or both.
+  --precompiled-shaders [--pso-manifest DIR] [--shader-manifest DIR]
+      Add standalone requests when needed. PORT_SHADER_COMPILER defaults to msc.
+      Optional --native-pipelines host|family. Workspace-only --with-moltenvk
+      selects host passthrough and cannot be combined with direct Vulkan.
+  --vulkan-store DIR and/or --vulkan-capture DIR --moltenvk FILE --moltenvk-notices FILE
+      Supply an explicit compatible driver and its complete notices.
+
+To package without a checkout or Cargo, use a trusted scripts/build_shader_kit.sh release.
+  steam-convert PE|DIR|APP --shader-kit DIR --out NEW.app [--manifest FILE] <sealed options>
+  Run the matching port-factory. SHA256SUMS checks consistency only. The kit supplies
+  port-runner and, for msc or prefer-native, dxil-metald. Install any required converter
+  libraries separately. Xcode tools, Metal and rustc for the app launcher are still required.
+  Only --max-fns 0 is supported (the kit default). Block cache prewarming still runs.
+  For PE or DIR, supply --pso-manifest for Direct3D and --shader-manifest for standalone
+  stages. There is no checkout profile or host capture discovery. A PE copies its parent.
+  Use DIR and --manifest game.toml to select a nested exe. The supplied file is copied
+  verbatim and must name the game-relative exe. Otherwise settings are generated.
+  An input .app supplies its own game.toml and can supply Direct3D captures.
+  Keep tools and captures outside the copied game. Package only material you may use.
+  Signing defaults to ad hoc unless PORT_CODESIGN_IDENTITY is set. Use --sign-identity - to force it.";
+
 pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        println!("{CONVERT_HELP}");
+        return Ok(exit_codes::OK);
+    }
     if args.is_empty() {
-        return Err(usage_err(
-            "steam-convert requires <APPID_OR_NAME_OR_DIR_OR_APP> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N] [--precompiled-shaders [--shader-manifest DIR] [--pso-manifest DIR] [--native-pipelines host|family] [--with-moltenvk]] [--vulkan-store DIR and/or --vulkan-capture DIR, --moltenvk FILE --moltenvk-notices FILE] [--sign-identity ID]",
-        ));
+        return Err(usage_err(CONVERT_HELP));
     }
     let mut target: Option<String> = None;
     let mut format = ConversionFormat::MacOsApp;
     let mut output_path: Option<PathBuf> = None;
     let mut precompile_shaders = true;
     let mut shader_limit: Option<usize> = None;
-    let mut max_aot_functions = 2000usize;
+    let mut max_aot_functions = None;
+    let (mut shader_kit, mut manifest) = (None, None);
     let mut bundle_shader_cache_from: Option<PathBuf> = None;
     let mut pso_manifest_from: Option<PathBuf> = None;
     let mut prewarm_host_pso_cache = true;
@@ -389,9 +422,10 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             }
             "--max-fns" => {
                 let raw = cur.next_or_err("--max-fns requires N")?;
-                max_aot_functions = raw
-                    .parse()
-                    .map_err(|_| usage_err(format!("invalid --max-fns value {raw:?}")))?;
+                max_aot_functions = Some(
+                    raw.parse()
+                        .map_err(|_| usage_err(format!("invalid --max-fns value {raw:?}")))?,
+                );
             }
             "--copy-game" => {
                 // Self-contained copy into `Contents/Resources/Game` is always enabled.
@@ -399,8 +433,11 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             "--no-shaders" => precompile_shaders = false,
             "--precompiled-shaders" => precompiled = true,
             "--with-moltenvk" => release.include_moltenvk = true,
-            "--vulkan-store" | "--vulkan-capture" | "--moltenvk" | "--moltenvk-notices" => {
+            "--shader-kit" | "--manifest" | "--vulkan-store" | "--vulkan-capture"
+            | "--moltenvk" | "--moltenvk-notices" => {
                 let slot = match a {
+                    "--shader-kit" => &mut shader_kit,
+                    "--manifest" => &mut manifest,
                     "--vulkan-store" => &mut store,
                     "--vulkan-capture" => &mut capture,
                     "--moltenvk" => &mut driver,
@@ -507,15 +544,21 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         output_path,
         precompile_shaders,
         shader_limit,
-        max_aot_functions,
+        max_aot_functions: max_aot_functions.unwrap_or(if shader_kit.is_some() { 0 } else { 2000 }),
         bundle_shader_cache_from,
         pso_manifest_from,
         prewarm_host_pso_cache,
         codesign_identity,
     };
 
-    let root = workspace_root();
-    let res = convert_steam_game(&root, &opts)?;
+    let res = if let Some(kit) = shader_kit {
+        convert_steam_game_with_kit(&kit, manifest.as_deref(), &opts)?
+    } else {
+        if manifest.is_some() {
+            return Err(usage_err("--manifest requires --shader-kit"));
+        }
+        convert_steam_game(&workspace_root(), &opts)?
+    };
     let store_tag = match res.store.as_deref() {
         Some(s) => format!("{s}:{}", res.app_id),
         None => format!("AppID {}", res.app_id),

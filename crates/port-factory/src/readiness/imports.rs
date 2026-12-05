@@ -1,6 +1,6 @@
 use super::{Finding, Package};
 use crate::stub_inventory::{parse_inventory_tsv, StubInventoryEntry};
-use crate::win32_db::{ImplKind, Win32ApiEntry, Win32Category, Win32Database};
+use crate::win32_db::{ImplKind, Win32Database};
 use anyhow::{ensure, Context, Result};
 use pe_image::{normalize_dll_name, ExportTarget, ImportName};
 use port_manifest::DllRoutingTable;
@@ -28,32 +28,7 @@ impl Catalog {
     pub fn read(root: &Path) -> Result<Self> {
         let apis =
             fs::read_to_string(root.join("win32_apis.tsv")).context("reading win32_apis.tsv")?;
-        let mut lines = apis.lines();
-        ensure!(
-            lines.next()
-                == Some("dll\tsymbol\tordinal\tcategory\timpl_kind\trust_path\tsource_file"),
-            "invalid win32_apis.tsv header"
-        );
-        let mut entries = Vec::new();
-        for (i, line) in lines.enumerate() {
-            let fields: Vec<_> = line.split('\t').collect();
-            let [dll, symbol, ordinal, _, kind, rust_path, source_file] = fields[..] else {
-                anyhow::bail!("invalid win32_apis.tsv row {}", i + 2);
-            };
-            entries.push(Win32ApiEntry {
-                dll: dll.into(),
-                symbol: symbol.into(),
-                ordinal: if ordinal == "-" {
-                    None
-                } else {
-                    Some(ordinal.parse()?)
-                },
-                category: Win32Category::for_dll(dll),
-                impl_kind: ImplKind::parse(kind).context("unknown Win32 implementation kind")?,
-                rust_path: rust_path.into(),
-                source_file: source_file.into(),
-            });
-        }
+        let apis = Win32Database::from_tsv(&apis)?;
         let inventory = fs::read_to_string(root.join("stub_inventory.tsv"))
             .context("reading stub_inventory.tsv")?;
         ensure!(
@@ -62,7 +37,8 @@ impl Catalog {
         );
         // Several DLLs re-export the same Rust implementation. Join the inventory
         // against that target once so aliases retain the original stub-site evidence.
-        let targets: BTreeMap<_, _> = entries
+        let targets: BTreeMap<_, _> = apis
+            .entries
             .iter()
             .map(|e| ((e.dll.as_str(), e.symbol.as_str()), e.rust_path.as_str()))
             .collect();
@@ -73,7 +49,7 @@ impl Catalog {
             }
         }
         Ok(Self {
-            apis: Win32Database::from_entries(entries),
+            apis,
             sites,
             routes: DllRoutingTable::new(),
         })
