@@ -6,7 +6,7 @@ use super::super::{
     packed_filter::Policy,
     registry::{
         resource_heap::{IndexedRange, Read},
-        BoundHeap, Generation, IndexedPlacements,
+        BoundHeap, Generation, IndexedBlock, IndexedPlacements,
     },
 };
 use super::{
@@ -65,7 +65,7 @@ impl Hash for ProofKey {
 
 struct Selection {
     excluded: Exclusions,
-    allowed: Vec<bool>,
+    blocked: Vec<Option<IndexedBlock>>,
     packed: Arc<Packed>,
     placed: IndexedPlacements,
 }
@@ -272,29 +272,38 @@ impl<'a> Table<'a> {
         if !complete {
             self.last = None;
         }
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|last| last.excluded != excluded)
+        // A prior operation, barrier or different mandatory placement can
+        // change a direct mask even with identical ordinary access spans.
+        let direct = check.access.guarded_heap();
+        if direct
+            || self
+                .last
+                .as_ref()
+                .is_none_or(|last| last.excluded != excluded)
         {
-            let mut allowed = Vec::with_capacity(self.views.len());
+            let mut blocked = Vec::with_capacity(self.views.len());
             for &(_, read) in &self.views {
-                allowed.push(match read {
-                    Read::Raw(_, slot) => excluded.allows_buffer(
+                blocked.push(match read {
+                    Read::Raw(_, slot) => (!excluded.allows_buffer(
                         slot.gpu_va,
                         slot.gpu_va
                             .checked_add(slot.metadata)
                             .ok_or("raw SRV end overflow")?,
-                    ),
+                    ))
+                    .then_some(IndexedBlock::Buffer),
                     Read::Texture(owner, _, mips, slices) => {
-                        excluded.allows_texture(Arc::as_ptr(owner) as usize, mips, slices)
+                        (!excluded.allows_texture(Arc::as_ptr(owner) as usize, mips, slices))
+                            .then_some(IndexedBlock::Texture)
                     }
                 });
             }
-            if let Some(last) = self.last.as_mut().filter(|last| last.allowed == allowed) {
+            if direct {
+                keep.exclude_volumes(&self.views, &mut blocked)?;
+            }
+            if let Some(last) = self.last.as_mut().filter(|last| last.blocked == blocked) {
                 last.excluded = excluded;
             } else {
-                let selection = self.build(texture, index, keep, excluded, allowed)?;
+                let selection = self.build(texture, index, keep, excluded, blocked)?;
                 let packed = selection.packed.clone();
                 self.last = complete.then_some(selection);
                 return Ok(packed);
@@ -311,7 +320,7 @@ impl<'a> Table<'a> {
         index: u32,
         keep: &mut Pins,
         excluded: Exclusions,
-        allowed: Vec<bool>,
+        blocked: Vec<Option<IndexedBlock>>,
     ) -> Result<Selection, String> {
         let mut pages = vec![Page::default(); self.page_count];
         for &(page, mask) in &self.nulls {
@@ -328,13 +337,8 @@ impl<'a> Table<'a> {
         }
         for &(i, n) in &self.rows {
             let n = n as usize;
-            if !allowed[n] {
-                let reason = if texture {
-                    "incompatible overlapping texture access"
-                } else {
-                    "incompatible overlapping buffer access"
-                };
-                Arc::make_mut(&mut denied).push((i, reason));
+            if let Some(reason) = blocked[n] {
+                Arc::make_mut(&mut denied).push((i, reason.reason()));
                 continue;
             }
             let (first, read) = self.views[n];
@@ -386,7 +390,7 @@ impl<'a> Table<'a> {
         });
         Ok(Selection {
             excluded,
-            allowed,
+            blocked,
             packed,
             placed,
         })
