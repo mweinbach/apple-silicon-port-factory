@@ -18,6 +18,52 @@ inline T pf_weighted(T a, T b, float f) {
     return select(value, max(a, b), value > max(a, b));
 }
 
+// D3D11.3 §7.18.16.3 requires monotone bilinear ramps. Rounding
+// horizontal rows separately can reverse a ramp when their slopes
+// cancel. For RG11B10_FLOAT, all finite mapped components (including
+// border and swizzle constants) are multiples of 2^-20 below 2^16.
+// Thus the exact numerator fits ulong for integer weights totaling
+// less than 2^28. Only round the completed spatial sum to float.
+struct PFPackedSum {
+    ulong4 units;
+    uint4 peak;
+};
+
+// Call only for positive weights. Skipping zero-weight reads is one
+// permitted choice for NaNs (§7.18.16.2). All finite inputs are
+// nonnegative. Ordering unsigned magnitudes makes any contributing
+// NaN win over positive infinity, independently in each mapped lane.
+inline void pf_packed_add(thread PFPackedSum& sum, float4 texel, uint weight) {
+    uint4 bits = as_type<uint4>(texel) & 0x7fffffffu;
+    sum.peak = max(sum.peak, bits);
+    float4 finite = select(texel, float4(0), bits >= 0x7f800000u);
+    sum.units += ulong4(finite * 0x1p20f) * ulong(weight);
+}
+
+inline float4 pf_packed_finish(PFPackedSum sum, float4 finite) {
+    return select(finite, as_type<float4>(sum.peak), sum.peak >= 0x7f800000u);
+}
+
+// MSL §2.23 converts integers to float with ties to even. The
+// remaining scale is an exact power of two, including for thirds.
+inline float4 pf_packed_result(PFPackedSum sum, float scale) {
+    return pf_packed_finish(sum, static_cast<float4>(sum.units) * scale);
+}
+
+// A cube corner distributes the missing tap among three real texels.
+// Their integer weights total 3 * 2^16. Normalize small numerators so
+// every nonzero quotient has at least 31 significant bit positions.
+// Its low bit lies below the float halfway bit. OR the remainder into
+// that sticky bit so a value just above a tie rounds the right way.
+inline float4 pf_packed_thirds(PFPackedSum sum) {
+    bool4 small = sum.units < (1ul << 32);
+    ulong4 n = select(sum.units, sum.units << 32, small);
+    ulong4 q = n / 3ul;
+    q |= ulong4(n != q * 3ul);
+    float4 scale = select(float4(0x1p-36f), float4(0x1p-68f), small);
+    return pf_packed_finish(sum, static_cast<float4>(q) * scale);
+}
+
 template<typename Fetch>
 inline auto pf_filter_lod(uint limits, float lo, float hi, float lod, Fetch fetch) {
     // D3D11.3 §§7.18.10–11. An ordinary sampler minimum beyond the last
