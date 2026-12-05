@@ -217,7 +217,16 @@ while moving. Another run of the faster configuration measured 107 and
 zero compiles. The same sampling windows and shared-machine limitations
 apply. These are still long frame intervals.
 
-The Spider-Man 2 city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
+In Spider-Man 2 a development player reached the city, swung between
+buildings and landed in traffic. It completed the 4,225-frame route
+with 3,277 disk shader hits, zero shader builds, 3,235 device archive
+hits and 48 device builds. This run allowed compilation and had no
+diagnostic patches. The same controller inputs can produce different
+camera paths and resolution changes. Other runs stopped at descriptor
+or placement checks. One successful route cannot establish that all
+those paths work.
+
+The city draws include a [minimum mip level of four](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md)
 on a sampled array. This GPU rejects the hardware view clamp. The compiler
 records the sampler rows used with each eligible image. At submission the
 renderer checks the actual image, its mip range and all those samplers.
@@ -356,7 +365,21 @@ of write matters.
   the entire new image. When coverage depends on an offset in a constant
   buffer, the GPU checks the actual origin. Failure suppresses the copy
   and fails the queue. The source and destination must also pass the
-  ordinary checks for simultaneous accesses.
+  ordinary checks for simultaneous accesses. When resolution increases,
+  the [growth check](../../crates/d3d12-metal/NATIVE_IMAGE_GROWTH.md)
+  covers the extension through the end of the allocation,
+  including padding. Pending work, an occupied range or an outstanding
+  grant there can rule out reuse. A previously used larger volume also
+  needs a verified complete replacement and ordered queue history.
+* One occlusion pass samples an intermediate image and overwrites every
+  channel of a smaller destination. An earlier indirect pass may read the
+  old owner and write that intermediate. The renderer checks the live
+  link even if the indirect dispatch ends up empty. It requires a
+  confirmed earlier write to the old owner and ordered histories on the
+  same queue. For this complete overwrite, the incoming image may have
+  been used more recently. Its previous bytes cannot contribute through
+  the destination. This gives no guarantee about the intermediate if
+  the earlier pass read undefined bytes.
 * A [full color clear](NATIVE_PLACED_COLOR_CLEAR.md) supplies its own
   replacement value. The renderer
   can apply that requested clear after a qualified read of a different
@@ -377,6 +400,17 @@ of write matters.
 See the [image ordering checks](../../crates/d3d12-metal/NATIVE_IMAGE_HANDOFF.md)
 for the allocation and queue requirements. The image history experiment
 below shows how the choice of black can affect later sampling.
+
+The renderer also checks work outstanding on other queues. In one
+refused submission a copy queue held two aliasing barriers with both
+endpoints null. None of its storage overlapped the proposed replacement
+or the intermediate. Treating those barriers as accesses to every heap
+blocked submission on the direct queue. They still order accesses within
+the submission.
+Across submissions the renderer now checks actual ranges, named
+endpoints and any work whose storage it cannot bound. A separate test
+held a copy queue open across the transfer. Adding an overlapping named
+endpoint restored the refusal.
 
 A sparse dispatch illustrates the danger of assuming a complete write.
 In the original stream the queue refused an overlap before submission.
