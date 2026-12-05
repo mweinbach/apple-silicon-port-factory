@@ -277,6 +277,12 @@ impl ResourceAccess {
         self.guarded_raw || self.guarded_texture
     }
 
+    /// A direct heap has no table pointer at which to detect optional
+    /// arguments. These compute entries require the private directory.
+    pub fn guarded_heap(&self) -> bool {
+        self.guarded_texture && matches!(self.binding, Binding::Heap { .. })
+    }
+
     /// D3D11.3 §7.18.11 requires isotropic LOD on these dimensions even
     /// when the sampler is anisotropic. Metal sees a line as a 2D texture.
     pub fn samples_line_or_volume(&self) -> bool {

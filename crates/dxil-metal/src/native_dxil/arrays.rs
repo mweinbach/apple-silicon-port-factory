@@ -451,7 +451,9 @@ pub(super) fn heaps(plan: &Plan) -> impl Iterator<Item = (&'static str, u64)> + 
         .into_iter()
         .filter(move |&sampler| {
             plan.access.iter().any(|r| {
-                matches!(r.binding, Binding::Heap { .. }) && (r.class == Class::Sampler) == sampler
+                matches!(r.binding, Binding::Heap { .. })
+                    && !r.guarded_heap()
+                    && (r.class == Class::Sampler) == sampler
             })
         })
         .map(heap_name)

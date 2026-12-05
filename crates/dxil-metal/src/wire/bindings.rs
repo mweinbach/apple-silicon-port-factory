@@ -87,6 +87,11 @@ const WITH_FLOOR: u32 = 1 << 8;
 // Also complemented in the link stream. Older readers see an invalid
 // stage. Keep this bit clear for pre-existing libraries on read and re-export.
 const WITH_HALF: u32 = 1 << 31;
+// Direct heap guards always consume a private argument at byte zero.
+// Require both the compute plan tag and a distinct location on each
+// protected row. Older table and ordinary heap entries grant no access.
+const DXIL_INDEXED_HEAP: u8 = 20;
+const GUARDED_HEAP_LOCATION: u8 = 6;
 
 // Exactly the plans outside the old wire contract must name their stage
 // above the floor bit, on every floor image and in its complemented copy.
@@ -314,6 +319,8 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                 DXIL_INDEXED_DRAW
             } else if let Some(tag) = inactive_tag(entries) {
                 tag
+            } else if entries.iter().any(il::ResourceAccess::guarded_heap) {
+                DXIL_INDEXED_HEAP
             } else if entries.iter().any(|e| e.guarded_texture) {
                 DXIL_INDEXED_TEXTURE
             } else if entries.iter().any(|e| e.guarded_raw) {
@@ -387,7 +394,8 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                         location(w, L::StaticSampler { offset, index })
                     }
                     B::Heap { index } => {
-                        w.u8(5).u32(0).u32(index);
+                        let tag = if e.guarded_heap() { GUARDED_HEAP_LOCATION } else { 5 };
+                        w.u8(tag).u32(0).u32(index);
                     }
                 }
                 w.u8(e.read as u8
@@ -419,7 +427,7 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                             il::SamplerLod::DimensionAware => FOOTPRINT | ALL_LOD_OPS,
                         });
                 if tag >= DXIL_V4 {
-                    let directory = if matches!(tag, DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW) {
+                    let directory = if matches!(tag, DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW | DXIL_INDEXED_HEAP) {
                         (e.guarded_raw as u8) << 3 | (e.guarded_texture as u8) << 4
                     } else {
                         0
@@ -615,7 +623,7 @@ fn dxil(
         _ => return Err(bad("DXIL binding kind")),
     };
     let (tag, offset, index) = (r.u8()?, r.u32()?, r.u32()?);
-    let binding = if version != DXIL_V1 && tag == 5 && offset == 0 {
+    let binding = if version != DXIL_V1 && matches!(tag, 5 | GUARDED_HEAP_LOCATION) && offset == 0 {
         B::Heap { index }
     } else {
         match decode_location(tag, offset, index)? {
@@ -630,7 +638,7 @@ fn dxil(
     let atomic = access & 64 != 0;
     let allowed = match version {
         DXIL_V1 => 15,
-        DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW => 255,
+        DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW | DXIL_INDEXED_HEAP => 255,
         _ => 127,
     };
     if access & !allowed != 0
@@ -720,6 +728,11 @@ fn dxil(
     let uav = if version >= DXIL_V4 { r.u8()? } else { 0 };
     let guarded_raw = (kind_tag, param) == (11, 1);
     let guarded_texture = access & 128 != 0;
+    if (tag == GUARDED_HEAP_LOCATION) != (guarded_texture && matches!(binding, B::Heap { .. }))
+        || tag == GUARDED_HEAP_LOCATION && version != DXIL_INDEXED_HEAP
+    {
+        return Err(bad("DXIL guarded heap location"));
+    }
     let indexed_draw = match (version, guarded_raw || guarded_texture, uav >> 5) {
         (DXIL_INDEXED_DRAW, true, 1) => Some(crate::ShaderStage::Mesh),
         (DXIL_INDEXED_DRAW, true, 2) => Some(crate::ShaderStage::Fragment),
@@ -728,7 +741,7 @@ fn dxil(
         (_, _, 0) => None,
         _ => return Err(bad("unexpected indexed draw stage")),
     };
-    let directory = if matches!(version, DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW) {
+    let directory = if matches!(version, DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW | DXIL_INDEXED_HEAP) {
         (guarded_raw as u8) << 3 | (guarded_texture as u8) << 4
     } else {
         0
@@ -884,7 +897,7 @@ pub(super) fn get(
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
-        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW | DXIL_INDEXED_HEAP, ShaderProducer::NativeDxil) => 54,
         (DXIL_V8, ShaderProducer::NativeDxil) => 55,
         (DXIL_INACTIVE_GROUPS, ShaderProducer::NativeDxil) => 54 + GROUP_BYTES,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
@@ -913,6 +926,12 @@ pub(super) fn get(
         }
         if tag == DXIL_INDEXED_DRAW && !matches!(il::indexed::contract(&entries), Ok(Some(_))) {
             return Err(bad("DXIL indexed draw contract"));
+        }
+        if tag == DXIL_INDEXED_HEAP
+            && (stage != ShaderStage::Compute
+                || !matches!(il::indexed::contract(&entries), Ok(Some(a)) if a.guarded_heap()))
+        {
+            return Err(bad("DXIL indexed heap contract"));
         }
         if tag == DXIL_V7 {
             let row = r.u32()? as usize;
@@ -1719,6 +1738,62 @@ mod tests {
             threadgroup_size: [2, 1, 1],
         };
         assert_eq!(round_trip(&shader).unwrap(), shader);
+    }
+
+    #[test]
+    fn direct_heap_requires_the_new_compute_plan_and_each_guarded_location() {
+        let a = il::ResourceAccess {
+            kind: K::Texture3d { component: 9 },
+            guarded_texture: true,
+            space: u32::MAX,
+            register: u32::MAX,
+            binding: B::Heap { index: 0 },
+            count: None,
+            flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
+            texel_load: true,
+            ..table()
+        };
+        let encode = |row| {
+            let mut w = Writer::default();
+            super::put(&mut w, S::Compute, &NativeBindings::Dxil(vec![row]));
+            w.buf
+        };
+        let read = |bytes: &[u8]| {
+            get(&mut Reader::new(bytes), ShaderProducer::NativeDxil, S::Compute)
+        };
+        let bytes = encode(a.clone());
+        assert_eq!(bytes[0], DXIL_INDEXED_HEAP);
+        assert_eq!(bytes[9 + 17], GUARDED_HEAP_LOCATION);
+        let bindings = read(&bytes).unwrap();
+        assert_eq!(bindings, NativeBindings::Dxil(vec![a.clone()]));
+        assert!(decode(&bytes).is_err()); // fragment
+        for (at, value) in [
+            (0, DXIL_INDEXED_TEXTURE),
+            (0, DXIL_INDEXED_DRAW),
+            (9 + 17, 5), // ordinary heap location
+            (9 + 22, 1), // nonzero base
+            (9 + 26, bytes[9 + 26] ^ 128),
+            (9 + 27, 1), // forged finite interval
+            (9 + 40, 0), // lost membership
+        ] {
+            let mut bad = bytes.clone();
+            bad[at] = value;
+            assert!(read(&bad).is_err(), "accepted byte {at}");
+        }
+        let mut shader = fragment(bindings);
+        shader.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.stage = S::Compute;
+        shader.reflection.info = StageInfo::Compute { threadgroup_size: [4, 1, 1] };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+
+        let mut old = a;
+        old.guarded_texture = false;
+        let mut bytes = encode(old.clone());
+        assert_eq!(bytes[9 + 17], 5);
+        assert_eq!(read(&bytes).unwrap(), NativeBindings::Dxil(vec![old]));
+        bytes[0] = DXIL_INDEXED_HEAP;
+        assert!(read(&bytes).is_err());
     }
 
     #[test]

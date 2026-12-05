@@ -1,6 +1,6 @@
-//! Checked GPU descriptor selection. Raw loads and ordinary
-//! 2D texture reads can each use one directory. The original root stays
-//! usable by callers that admit every slot. Never use CPU selector data.
+//! Checked GPU descriptor selection. Finite table directories can also
+//! use an ordinary root with full admission. Direct heap directories are
+//! mandatory. Never use CPU selector data.
 use super::{
     bindings::Plan,
     indexed_raw::{self, vote},
@@ -12,6 +12,7 @@ use crate::{DescriptorRangeType as Class, RootSignature, ShaderStage};
 use std::fmt::Write;
 
 pub mod draw;
+pub mod heap;
 pub(super) use vote::Vote;
 
 /// At the table pointer offset. No aligned D3D table can have this value.
@@ -34,6 +35,8 @@ pub struct Page {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Dispatch {
+    /// MARKER at a table pointer, or the exact nonzero heap length for
+    /// a mandatory heap directory at argument byte zero.
     pub marker: u64,
     pub root: u64,
     pub pages: u64,
@@ -41,7 +44,7 @@ pub struct Dispatch {
     pub report: u64,
 }
 
-fn candidate(a: &ResourceAccess) -> bool {
+fn dynamic_read(a: &ResourceAccess) -> bool {
     a.class == Class::Srv
         && a.read
         && !a.write
@@ -52,6 +55,10 @@ fn candidate(a: &ResourceAccess) -> bool {
         && a.instruction_clamp.is_none()
         && a.index_value.is_some()
         && a.root_index.is_none()
+}
+
+fn candidate(a: &ResourceAccess) -> bool {
+    dynamic_read(a)
         && matches!(a.binding, Binding::Table { offset, .. } if offset % 8 == 0)
         && a.count
             .is_some_and(|n| n != 0 && a.register.checked_add(n - 1).is_some())
@@ -105,6 +112,10 @@ fn same_directory(a: &ResourceAccess, b: &ResourceAccess) -> bool {
 /// Check the common directory shape. The enclosing entry must separately
 /// prove its stage, argument layout and reporting contract.
 pub fn contract(rows: &[ResourceAccess]) -> Result<Option<&ResourceAccess>> {
+    if let Some(first) = rows.iter().find(|a| a.guarded_heap()) {
+        heap::check(rows)?;
+        return Ok(Some(first));
+    }
     let mut raw = None;
     let mut texture = None;
     let stage = rows.iter().find_map(|a| a.indexed_draw);
@@ -159,7 +170,8 @@ pub fn check_entry(
 }
 
 /// The widest checked texture row. Its interval covers every marked
-/// selection. Combine the access modes for final view validation.
+/// selection. For a direct heap this stays unbounded until submission.
+/// Combine the access modes for final view validation.
 pub fn texture_range(rows: &[ResourceAccess]) -> Result<Option<ResourceAccess>> {
     contract(rows)?;
     let textures = rows.iter().filter(|a| a.guarded_texture);
@@ -224,8 +236,8 @@ fn supported_use(raw: bool, i: &Inst, fragment: bool) -> bool {
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
-    if !plan.access.iter().any(candidate)
-        || !plan.access.iter().all(ordinary)
+    let heap = plan.access.iter().any(heap::candidate);
+    if (!heap && (!plan.access.iter().any(candidate) || !plan.access.iter().all(ordinary)))
         || !vote::supported(ir, plan)
         || ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
             matches!(
@@ -239,7 +251,31 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     {
         return;
     }
-    mark(ir, plan, false);
+    if heap {
+        heap::derive(ir, plan);
+    } else {
+        mark(ir, plan, false);
+    }
+}
+
+// Never grant the private ABI to a handle with even one unchecked
+// consumer. This is the same predicate used at emission below.
+fn checked_uses(
+    ir: &Shader,
+    plan: &Plan,
+    selected: impl Fn(&ResourceAccess) -> bool,
+    raw: bool,
+    fragment: bool,
+) -> bool {
+    ir.blocks.iter().flat_map(|b| &b.code).all(|i| {
+        i.args.iter().enumerate().all(|(n, v)| {
+            !plan
+                .handles
+                .get(v)
+                .is_some_and(|&row| selected(&plan.access[row]))
+                || n == 0 && supported_use(raw, i, fragment)
+        })
+    })
 }
 
 fn mark(ir: &Shader, plan: &mut Plan, fragment: bool) {
@@ -254,16 +290,7 @@ fn mark(ir: &Shader, plan: &mut Plan, fragment: bool) {
             continue;
         };
         let selected = |a: &ResourceAccess| candidate(a) && same_directory(a, &first);
-        // Never grant the private ABI to a handle with even one unchecked
-        // consumer. This is the same predicate used at emission below.
-        if ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
-            i.args.iter().enumerate().any(|(n, v)| {
-                plan.handles
-                    .get(v)
-                    .is_some_and(|&row| selected(&plan.access[row]))
-                    && !(n == 0 && supported_use(raw, i, fragment))
-            })
-        }) {
+        if !checked_uses(ir, plan, selected, raw, fragment) {
             continue;
         }
         for a in &mut plan.access {
@@ -312,12 +339,16 @@ pub(super) fn prologue(
     first: &ResourceAccess,
     rows: &[ResourceAccess],
 ) -> Result<()> {
-    let Binding::Table { offset, .. } = first.binding else {
-        unreachable!()
-    };
     if Vote::for_shader(ir) == Some(Vote::Group) {
         s.push_str("  threadgroup atomic_uint pf_vote;\n");
     }
+    if first.guarded_heap() {
+        heap::prologue(s);
+        return Ok(());
+    }
+    let Binding::Table { offset, .. } = first.binding else {
+        unreachable!()
+    };
     let texture = texture_range(rows)?;
     let mixed = first.guarded_raw && texture.is_some();
     writeln!(
@@ -406,6 +437,10 @@ pub(super) fn select(s: &mut String, a: &ResourceAccess, vote: Option<Vote>) -> 
 // register for a widened lookup). Never form a typed pointer on rejection.
 fn lookup(s: &mut String, a: &ResourceAccess) -> Result<()> {
     let v = a.index_value.unwrap();
+    if a.guarded_heap() {
+        heap::lookup(s, v);
+        return Ok(());
+    }
     let base = a.register;
     let count = a.count.unwrap();
     writeln!(
