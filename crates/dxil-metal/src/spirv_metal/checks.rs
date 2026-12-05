@@ -689,6 +689,12 @@ fn validate_spirv(module: &[u8]) {
 #[test]
 #[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
 fn independent_spirv_validation() {
+    for aliases in [false, true] {
+        let mut words = combined_fragment(aliases);
+        validate_spirv(&bytes(&words));
+        spv::combined::lower(&mut words).unwrap();
+        validate_spirv(&bytes(&words));
+    }
     for original in [
         sample_vulkan_compute_spirv(),
         bytes(&compute_spirv()),
@@ -1021,4 +1027,73 @@ fn direct_vulkan_preserves_uninitialized_workgroup_storage() {
         .contains(r#""zero_initialize_workgroup_memory":false"#));
     assert_eq!(ordinary.bindings(), direct.bindings());
     assert_ne!(ordinary.request_key(), direct.request_key());
+}
+
+#[test]
+fn combined_resources_keep_source_bindings_and_have_independent_metal_slots() {
+    for aliases in [false, true] {
+        let data = bytes(&combined_fragment(aliases));
+        let source = ShaderSource::Spirv(&data);
+        let summary = summarize_spirv(&data).unwrap();
+        assert_eq!(summary.resources.len(), 2);
+        assert!(summary
+            .resources
+            .iter()
+            .all(|r| (r.space, r.slot) == (1, 4)));
+        let opts = selected("fs");
+        let p = prepare(source, &opts).unwrap();
+        let original = naga::ResourceBinding {
+            group: 1,
+            binding: 4,
+        };
+        let mut internal = None;
+        for (_, var) in p.module().global_variables.iter() {
+            if let Some(rb) = var.binding {
+                assert!(p.is_combined(rb));
+                assert_eq!(p.original_binding(rb), original);
+                if rb != original {
+                    internal = Some(rb);
+                }
+            }
+        }
+        let internal = internal.unwrap();
+        let mut layout = BindingOptions::default();
+        layout.slots.insert((1, 4), MetalSlot::Texture(3));
+        layout.combined_samplers.insert((1, 4), 7);
+        let emit = |layout: &BindingOptions| p.emit(layout, MslCompileOptions::default());
+        let t = emit(&layout).unwrap();
+        assert_eq!(t.bindings().resources.len(), 2);
+        assert!(t
+            .bindings()
+            .resources
+            .iter()
+            .all(|r| r.combined && (r.source.space, r.source.slot) == (1, 4)));
+        assert_eq!(
+            t.translation()
+                .reflection
+                .json
+                .matches(r#""combined":true"#)
+                .count(),
+            2
+        );
+        assert!(t.translation().msl_source.contains("[[texture(3)]]"));
+        assert!(t.translation().msl_source.contains("[[sampler(7)]]"));
+        layout.combined_samplers.insert((1, 4), 16);
+        assert!(emit(&layout).is_err());
+        layout.combined_samplers.clear();
+        layout
+            .slots
+            .insert((internal.group, internal.binding), MetalSlot::Sampler(1));
+        assert!(emit(&layout).is_err());
+        assert_eq!(optimize_spirv(&data).unwrap().bytes, data);
+        assert!(translate_spirv_to_msl(&data, None).is_ok());
+    }
+    let mut data = combined_fragment(false);
+    data[3] = MAX_ID_BOUND;
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&data)), &selected("fs"))
+            .unwrap_err()
+            .to_string()
+            .contains("bound exhausted")
+    );
 }
