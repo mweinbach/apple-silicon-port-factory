@@ -208,7 +208,7 @@ pub struct ResourceAccess {
     /// argument in `indexed_raw`. Ordinary roots still require the whole range.
     pub guarded_raw: bool,
     /// Every use checks the GPU selector before reading a texture descriptor.
-    /// Only a direct dispatch with the private arguments can omit unsafe slots.
+    /// Only work with the private arguments and a report can omit unsafe slots.
     pub guarded_texture: bool,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.

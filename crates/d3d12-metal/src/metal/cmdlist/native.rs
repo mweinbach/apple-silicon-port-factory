@@ -247,7 +247,7 @@ impl CommandList {
     }
 
     /// Call only for the direct dispatch about to bind this exact address.
-    /// Indirect and predicated work must keep the original root ABI.
+    /// Checked indirect work binds its own per-command records during expansion.
     pub(in crate::metal) fn native_dispatch_root(&mut self, root: u64) -> Result<u64, String> {
         self.native_checks.as_mut().ok_or("missing native dispatch checks")?.direct_root(root)
     }
