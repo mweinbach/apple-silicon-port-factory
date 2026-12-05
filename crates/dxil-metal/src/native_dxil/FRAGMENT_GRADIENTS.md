@@ -40,11 +40,23 @@ attribute can prove agreement within one primitive's quad. This proof never
 licenses a wave broadcast.
 
 * If participation can split, the emitter schedules each block once per
-  enclosing source iteration. A natural loop continues while any lane of the
-  quad still targets its header. A lane leaving early retains its destination,
-  including a parked return. Source branches, simultaneous phi copies, reads,
-  writes, atomics, discards and wave operations retain their participation
-  masks. Only the gradient operation is widened. An empty mask does no lookup.
+  enclosing source iteration. A loop containing a gradient continues while
+  any lane of the quad still targets its header. A lane leaving early retains
+  its destination, including a parked return. Source branches, simultaneous
+  phi copies, reads, writes, atomics, discards and wave operations retain their
+  participation masks. Only the gradient operation is widened. An empty mask
+  does no lookup.
+* A natural loop can run independently on the lanes that enter its header
+  when its entire body is free of derivatives, implicit samples and wave or
+  quad operations. The emitter first applies the usual convergence checks.
+  It then tries ordinary branches and loops, requiring one break destination
+  per loop and exactly one emission of every member of the nest. Otherwise
+  it keeps the guarded schedule. Both paths snapshot the incoming values on
+  each edge before assigning any [phi results](https://llvm.org/docs/LangRef.html#phi-instruction).
+  Bypassing lanes retain their destinations and reach later widened sites
+  with their neighbors. Separate guards can make iteration-local values
+  appear live across the back edge. Using ordinary branches here reduces
+  that extra work for Metal's register allocator.
 * A direct input loaded inside a skipped block can be read from the raster
   argument. A dominating quad-wide definition is already available unless
   its phi can omit a copy. For an unavailable temporary the emitter borrows
@@ -108,13 +120,15 @@ backend selection or runtime defaults.
 
 ## Reproduction
 
-The adjacent `fixtures/masked_gradients.hlsl` lists the DXC commands for the
-four authored stages. From the workspace root on an Apple Silicon Mac with
-Metal 4 and both offline SDKs, run
+The adjacent `fixtures/masked_gradients.hlsl` and `fixtures/quad_loops.hlsl`
+list the DXC commands for the authored stages. From the workspace root on
+an Apple Silicon Mac with Metal 4 and both offline SDKs, run
 
 ```sh
 CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+  MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
   cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- \
+  native_dxil::emit::flow:: \
   native_dxil::tests::convergence::gradients:: \
   native_dxil::tests::gpu::convergence::gradients:: \
   --include-ignored --test-threads=1 --nocapture
@@ -124,8 +138,11 @@ The 8×8 draws use different slopes on adjacent triangles, spatially varying
 mip texels, independently selected textures and samplers, null views, depth
 comparisons and guard words around counted effects. CPU expectations distinguish
 fine pairs, the chosen coarse pair, discarded helpers and differing iteration
-counts. A checked IR variant places interpolant reads inside the loop and
-has two returns. The single-participant temporary case checks our documented
-choice only. A fresh cache-only child matches request keys and library hashes,
-rejects a changed request and draws again. It creates local device pipelines.
-A sealed device archive replay is a separate check.
+counts. The nested-loop draw swaps two loop-carried values, accumulates
+per-pixel atomic sums and differentiates direct inputs after lanes skip or
+leave the nest. It checks all four channels by bit pattern, all sums and
+four guard words. A checked IR variant places interpolant reads inside the
+loop and has two returns. The single-participant temporary case checks our
+documented choice only. A fresh cache-only child matches request keys and
+library hashes, rejects a changed request and draws again. It creates local
+device pipelines. A sealed device archive replay is a separate check.
