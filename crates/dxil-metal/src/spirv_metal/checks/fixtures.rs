@@ -397,3 +397,55 @@ pub fn logical_fragment() -> Vec<u32> {
     }
     out.finish()
 }
+
+/// Build the common storage ABI with the WGSL writer, then request the two
+/// SPIR-V operations WGSL does not spell. Both forms go through spirv-val.
+pub fn arithmetic_spirv(n: usize) -> Vec<u32> {
+    use super::super::spv::{
+        edit::{string, Writer},
+        instructions,
+    };
+    let words = wgsl_spirv(&format!(
+        r#"
+        struct Data {{ a: mat{n}x{n}<f32>, b: mat{n}x{n}<f32>, x: vec4<i32>, y: vec4<i32>, z: vec4<i32> }}
+        @group(0) @binding(0) var<storage,read_write> data: Data;
+        @compute @workgroup_size(1) fn main() {{
+            data.b = transpose(data.a);
+            data.z = data.x ^ data.y;
+        }}
+    "#
+    ));
+    let glsl = instructions(&words)
+        .find_map(|(_, o, w)| {
+            (o == Some(Op::ExtInstImport) && string(&w[2..]).unwrap() == "GLSL.std.450")
+                .then(|| w[1])
+        })
+        .unwrap();
+    let mut out = Writer::new(&words);
+    let mut replaced = [false; 2];
+    for (_, o, w) in instructions(&words) {
+        match o {
+            Some(Op::Transpose) => {
+                out.push(
+                    Op::ExtInst,
+                    &[
+                        w[1],
+                        w[2],
+                        glsl,
+                        spirv::GlslStd450Op::MatrixInverse as u32,
+                        w[3],
+                    ],
+                )
+                .unwrap();
+                replaced[0] = true;
+            }
+            Some(Op::BitwiseXor) => {
+                out.push(Op::SMod, &w[1..]).unwrap();
+                replaced[1] = true;
+            }
+            _ => out.copy(w),
+        }
+    }
+    assert_eq!(replaced, [true, true]);
+    out.finish()
+}

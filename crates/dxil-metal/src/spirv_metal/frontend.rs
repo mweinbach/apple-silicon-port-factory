@@ -570,7 +570,9 @@ impl PreparedShader<'_> {
         !self.extensions.is_empty()
     }
 
-    /// Entry zero is the sole selected entry.
+    /// Entry zero is the sole selected entry. Reflection's `ir_interface`
+    /// describes this validated stage before emission. For extended stages
+    /// also inspect [ShaderTranslation::requirements] for Metal ABI changes.
     pub fn module(&self) -> &naga::Module {
         &self.module
     }
@@ -725,6 +727,7 @@ impl PreparedShader<'_> {
             requirements: &requirements,
             zero_initialize_workgroup_memory,
             source,
+            module,
             ep,
             metal: &metal_function_name,
             options,
