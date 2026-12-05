@@ -306,6 +306,22 @@ impl Check {
     ) -> Result<(), String> {
         let a = &self.access;
         let exact = live.written_view(address, a, slot, &aliases.indexed_slots)?;
+        // Only the private copy can omit a proven unused entry. A larger
+        // grid or indirect command still needs an actual compatible write.
+        use super::axis::Use;
+        if self.axis != Use::Ordinary {
+            let hole = slot == Slot::NULL && !live.managed_texture_null(address, a)?;
+            if self.axis == Use::Unused && (hole || slot.gpu_va != 0) {
+                return self.exclude(slot, address, exact, live, keep, aliases);
+            }
+            if hole {
+                return Err("reachable dispatch image needs a compatible explicit null SRV write".into());
+            }
+        }
+        // A buffer's low metadata word is its byte count, never a texture LOD.
+        if a.class == Class::Srv && a.kind.texture_component().is_some() && slot.gpu_va != 0 {
+            return Err("required texture SRV contains a buffer address".into());
+        }
         if f32::from_bits(slot.metadata as u32) != 0. {
             let legacy = aliases.tables.as_ref().and_then(|t| t.sample_pair);
             if !a.heap_lod_samplers.is_empty() || legacy.is_some_and(|p| p.applies(self, binding)) {

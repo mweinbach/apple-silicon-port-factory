@@ -63,7 +63,7 @@ pub(super) fn record_dispatch(
     if !checks.iter().any(|c| {
         cube::projection(c).is_some()
             || slice::projection(c).is_some()
-            || direct && array_uav::eligible(c)
+            || direct && (array_uav::eligible(c) || c.axis == super::axis::Use::Unused)
     }) {
         return Ok(root);
     }
@@ -145,6 +145,7 @@ impl Projection {
 // minimum. Keep the two proofs independent, even at the same slot.
 #[derive(Default)]
 struct Replacement {
+    excluded: bool,
     view: Option<(Projection, u64)>,
     minimum: Option<u32>,
 }
@@ -157,6 +158,7 @@ pub(super) struct Selection {
     pub(super) sample_pair: Option<super::SamplePair>,
     pub(super) legacy_minimum: Option<u32>,
     slots: BTreeMap<u32, BTreeMap<u32, Replacement>>,
+    excluded_zeros: std::collections::BTreeSet<usize>,
     pub(super) uint_loads: Vec<Generation>,
 }
 
@@ -187,6 +189,17 @@ impl Selection {
             return Err("a projected view needs a root table".into());
         };
         Ok(self.slots.entry(offset).or_default().entry(index).or_default())
+    }
+
+    pub(super) fn exclude(&mut self, binding: Binding, zero: Option<usize>) -> Result<(), String> {
+        if !self.direct_compute {
+            return Err("excluding a slot requires a direct compute dispatch".into());
+        }
+        self.replacement(binding)?.excluded = true;
+        if let Some(address) = zero {
+            self.excluded_zeros.insert(address);
+        }
+        Ok(())
     }
 
     pub(super) fn relative_minimum(&mut self, binding: Binding, minimum: u32) -> Result<(), String> {
@@ -226,6 +239,7 @@ impl Selection {
         keep: &mut Pins,
     ) -> Result<(), String> {
         let mut tables = Vec::new();
+        live.check_excluded_zeros(&self.excluded_zeros, checks, keep)?;
         if let Some(minimum) = self.legacy_minimum {
             let pair = self
                 .sample_pair
@@ -259,6 +273,13 @@ impl Selection {
                     .descriptor_range(u32::MAX)
                     .map_err(|e| e.to_string())?;
                 for (_, replacement) in slots.range(span.clone()) {
+                    if replacement.excluded
+                        && (c.axis != super::axis::Use::Unused
+                            || replacement.view.is_some()
+                            || replacement.minimum.is_some())
+                    {
+                        return Err("another access needs the excluded table entry".into());
+                    }
                     if replacement.minimum.is_some() && c.access.heap_lod_samplers.is_empty() {
                         return Err("another shader access needs the original resource minimum".into());
                     }
@@ -301,6 +322,12 @@ impl Selection {
                     live.slots(heap, table, &c.access, c.required_slots, keep)?
                 {
                     if let Some(replacement) = slots.get(&i) {
+                        // No invocation consumes this entry. Keep a speculative
+                        // descriptor fetch inside the private table, away from
+                        // the incompatible object. Never change the guest write.
+                        if replacement.excluded {
+                            slot = Slot::NULL;
+                        }
                         if let Some((_, id)) = replacement.view {
                             slot.texture_view_id = id;
                         }

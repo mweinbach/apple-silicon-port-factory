@@ -70,6 +70,44 @@ type IndexedWrite = Result<Option<(Generation, Slot)>, &'static str>;
 pub(in crate::metal::native) struct IndexedRange(Range<usize>);
 
 impl Registry {
+    pub(in crate::metal::native) fn managed_texture_null(
+        &self,
+        address: Option<usize>,
+        access: &ResourceAccess,
+    ) -> Result<bool, String> {
+        let addr = address.ok_or("missing texture slot")?;
+        if !self.resource_heaps.contains(addr) {
+            return Err("dispatch image needs a managed SRV slot for zero bytes".into());
+        }
+        Ok(matches!(self.resource_heaps.get(addr, Slot::NULL.to_bytes())?,
+            Some(Write { class: Class::Srv, origin: Origin::Null(null), .. }) if null.texture(access)))
+    }
+
+    // An untyped zero is never evidence of a null for a second consumer,
+    // even through another table base, descriptor class or direct heap.
+    pub(in crate::metal::native) fn check_excluded_zeros(
+        &self,
+        addresses: &std::collections::BTreeSet<usize>,
+        checks: &[Check],
+        keep: &mut Pins,
+    ) -> Result<(), String> {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        for c in checks {
+            if c.axis == super::super::axis::Use::Unused || c.access.class == Class::Sampler {
+                continue;
+            }
+            let Source::Table { heap, table } = c.source else { continue };
+            let (base, span) = self.slot_range(heap, table, &c.access, c.required_slots, keep)?;
+            let range = base + span.start as usize * STRIDE..base + span.end as usize * STRIDE;
+            if addresses.range(range).next().is_some() {
+                return Err(c.diagnostic("another access needs the excluded zero slot".into()));
+            }
+        }
+        Ok(())
+    }
+
     // Only a successful null write can stand in for a texture in a
     // managed array table. Fresh zeroes and invalidated copies are holes.
     pub(in crate::metal::native) fn check_array_null(

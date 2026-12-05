@@ -749,6 +749,7 @@ fn g49_d_cs_intra_barrier_v2_class_touch_and_pure_war_uav_write_only() {
         ],
     };
     let pso_unb_buf = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
@@ -1856,6 +1857,7 @@ fn g50_d_cs_fast_bind_placed_exact_no_enc_barrier_inflation_gpu_readback() {
         ],
     };
     let pso_unb_buf = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
@@ -2105,6 +2107,7 @@ fn g50_abcd_combined_gpu_readback_and_bad_zero() {
     };
     let cs_key = cs_raw.shader.key;
     let cs_unb_pso = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
@@ -2521,6 +2524,7 @@ fn g51_a_sm66_handle_kind_v2_unb_narrow_and_ro_war_and_util_clear() {
     let mut sh_unb = pso.shader.clone();
     Arc::make_mut(&mut sh_unb).key = shader_unb_buf_key;
     let pso_unb_buf = Arc::new(ComputePipeline {
+        axis: None,
         linear: None,
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),

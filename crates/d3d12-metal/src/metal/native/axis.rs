@@ -1,0 +1,166 @@
+//! Direct dispatch can exclude a fixed image when no launched thread can
+//! consume its handle. Keep the exact physical write, allocation, alias and
+//! residency checks. Isolate only incompatible slots in private tables.
+use super::{
+    aliases::{Aliases, Mode},
+    record::Check,
+    registry::{Generation, Pins, Registry},
+    views::View,
+    GroupKind, Plan,
+};
+use crate::metal::pipeline::{ComputePipeline, MtlComputePipeline};
+use dxil_metal::{
+    native::NativeBindings,
+    native_dxil::{Binding, DispatchUses, ResourceAccess, ResourceKind},
+    runtime::DescriptorTableEntry as Slot,
+    CompiledShader, DescriptorRangeType as Class, RootSignature, ShaderProducer, ShaderStage,
+};
+use objc2::rc::Retained;
+use std::sync::Arc;
+
+pub(in crate::metal) fn eligible(a: &ResourceAccess) -> bool {
+    a.class == Class::Srv
+        && matches!(a.kind, ResourceKind::Texture2d { .. })
+        && matches!(a.binding, Binding::Table { .. })
+        && a.count == Some(1)
+        && a.index_value.is_none()
+        && a.root_index.is_none()
+        && !a.nonuniform
+        && a.read
+        && !a.write
+        && !a.comparison
+        && !a.atomic
+        && !a.counter
+        && !a.globally_coherent
+        && !a.raster_ordered
+}
+
+pub(in crate::metal) fn checked(
+    dxil: &[u8],
+    rs: &RootSignature,
+    shader: &CompiledShader,
+) -> Result<Option<DispatchUses>, String> {
+    let (ShaderProducer::NativeDxil, ShaderStage::Compute, Some(NativeBindings::Dxil(rows))) =
+        (shader.producer, shader.stage, &shader.native_bindings)
+    else {
+        return Ok(None);
+    };
+    if !rows.iter().any(eligible)
+        || rows
+            .iter()
+            .any(|a| a.guarded_index() || a.inactive.is_some() || a.mip_guard.is_some())
+    {
+        return Ok(None);
+    }
+    let proof = DispatchUses::from_dxil(dxil, rs).map_err(|e| e.to_string())?;
+    if proof.as_ref().is_some_and(|p| p.bindings() != rows) {
+        return Err("dispatch axis proof disagrees with the complete native binding plan".into());
+    }
+    Ok(proof)
+}
+
+// The public fields of a pipeline can be replaced. Pin the exact original
+// objects and never transfer this proof to another shader, PSO or root.
+pub(in crate::metal) struct Pipeline {
+    proof: DispatchUses,
+    shader: Arc<CompiledShader>,
+    pso: Retained<MtlComputePipeline>,
+    root: u128,
+}
+impl Pipeline {
+    pub(in crate::metal) fn new(
+        dxil: &[u8],
+        rs: &RootSignature,
+        shader: &Arc<CompiledShader>,
+        pso: &Retained<MtlComputePipeline>,
+    ) -> Result<Option<Box<Self>>, String> {
+        Ok(checked(dxil, rs, shader)?.map(|proof| {
+            Box::new(Self {
+                proof,
+                shader: shader.clone(),
+                pso: pso.clone(),
+                root: rs.hash(),
+            })
+        }))
+    }
+
+    pub(in crate::metal) fn get(&self, p: &ComputePipeline) -> Result<&DispatchUses, String> {
+        if !Arc::ptr_eq(&self.shader, &p.shader)
+            || !std::ptr::eq(&*self.pso, &*p.pso)
+            || self.root != p.rs.hash()
+            || p.tbuf_spec.is_some()
+        {
+            return Err("dispatch axis proof no longer identifies this compute pipeline".into());
+        }
+        Ok(&self.proof)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Use {
+    Ordinary,
+    Required,
+    Unused,
+}
+
+impl Plan {
+    pub(in crate::metal) fn dispatch_uses(
+        &mut self,
+        proof: &DispatchUses,
+        threads: [u32; 3],
+        groups: Option<[u32; 3]>,
+    ) -> Result<(), String> {
+        let (group, checks) = self.current_dispatch()?;
+        if !matches!(
+            (group.kind, groups),
+            (GroupKind::Compute, Some(_)) | (GroupKind::IndirectCompute, None)
+        ) {
+            return Err("invalid dispatch shape for axis proof".into());
+        }
+        for c in checks {
+            if c.producer != ShaderProducer::NativeDxil || c.stage != ShaderStage::Compute {
+                return Err("dispatch axis proof needs a single native DXIL stage".into());
+            }
+            if eligible(&c.access) {
+                c.axis = Use::Required;
+                if let Some(groups) = groups {
+                    if proof
+                        .unused(threads, groups)
+                        .any(|(row, a)| c.row == row && c.access == *a)
+                    {
+                        c.axis = Use::Unused;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Check {
+    pub(super) fn exclude(
+        &self,
+        slot: Slot,
+        address: Option<usize>,
+        exact: Option<Generation>,
+        live: &Registry,
+        keep: &mut Pins,
+        aliases: &mut Aliases,
+    ) -> Result<(), String> {
+        if slot != Slot::NULL {
+            let generation =
+                exact.ok_or("unused image needs the exact original typed buffer write")?;
+            let (resource, view, _) = live.view(Class::Srv, slot, Some(generation), keep)?;
+            let View::Typed { bytes, .. } = *view else {
+                return Err("unused image requires a tracked typed buffer SRV".into());
+            };
+            live.view_buffer(resource, exact, slot.gpu_va, bytes, Class::Srv)?;
+            aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, Mode::Read);
+        }
+        aliases
+            .tables
+            .as_mut()
+            .ok_or("unused image needs a private dispatch table")?
+            .exclude(self.access.binding, address.filter(|_| slot == Slot::NULL))
+    }
+}

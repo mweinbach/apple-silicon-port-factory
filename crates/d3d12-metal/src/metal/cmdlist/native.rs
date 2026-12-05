@@ -222,6 +222,7 @@ impl CommandList {
                 [p.shader.as_ref()],
                 &l.patches,
             )?;
+            self.record_dispatch_uses(&p, None)?;
         } else if l.work == Work::DispatchMesh {
             self.record_native_mesh(&l.patches)?;
         } else {
@@ -322,6 +323,29 @@ impl CommandList {
             self.gfx_root.draw_image = Some(address);
         }
         Ok(())
+    }
+
+    pub(super) fn record_dispatch_uses(
+        &mut self,
+        p: &crate::metal::pipeline::ComputePipeline,
+        groups: Option<[u32; 3]>,
+    ) -> Result<(), String> {
+        if let Some(axis) = &p.axis {
+            self.native_dispatch_uses(axis.get(p)?, p.threadgroup, groups)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::metal) fn native_dispatch_uses(
+        &mut self,
+        proof: &dxil_metal::native_dxil::DispatchUses,
+        threads: [u32; 3],
+        groups: Option<[u32; 3]>,
+    ) -> Result<(), String> {
+        self.native_checks
+            .as_mut()
+            .ok_or("missing native dispatch checks")?
+            .dispatch_uses(proof, threads, groups)
     }
 
     /// Call only for the direct dispatch about to bind this exact address.

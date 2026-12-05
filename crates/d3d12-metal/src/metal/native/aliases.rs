@@ -127,6 +127,8 @@ impl Aliases {
         for c in group {
             let a = &c.access;
             if a.kind.texture_component().is_some() {
+                // A proven unused image can retain a physical typed buffer.
+                check_buffers |= c.axis == super::axis::Use::Unused;
                 textures |= a.write || a.globally_coherent || a.raster_ordered;
             } else if a.class != Class::Sampler {
                 // Even ordinary raw and structured pointers must not alias
