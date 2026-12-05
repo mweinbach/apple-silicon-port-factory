@@ -1,6 +1,6 @@
 # Minimum mip levels on sampled views
 
-A native DXIL graphics or compute shader can honor a positive integral
+A native DXIL graphics or compute shader can honor a fractional or integral
 `ResourceMinLODClamp` on a float `Texture2D` or `Texture2DArray`. The
 compiler records which samplers each image actually uses. At submission
 the renderer checks the final views and all those samplers. Each lookup
@@ -12,7 +12,7 @@ then applies its own image minimum. For example, two views with minima
 | Fixed table slot | `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, optional `GetDimensions` | Selected image metadata, adjusted in a private table when the first mip is nonzero |
 | Uniform direct heap selection | `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, optional `GetDimensions` | Original image metadata on a matching view starting at mip zero |
 | Uniform direct heap selection in a fragment | [Only `GetDimensions`](NATIVE_HEAP_DIMENSIONS.md) | Query the unchanged view after checking the minimum and the final descriptor |
-| Older library with one exclusive fixed table pair | Implicit `Sample`, optional dimension queries, checked against the original module | Private copy of the sampler slot |
+| Older library with one exclusive fixed table pair | Implicit `Sample`, optional dimension queries, checked against the original module | Private copy of the sampler slot, integral minima only |
 
 The first two rows allow table, static and uniform direct heap samplers
 when the checks below hold. The fragment path supports all four operations.
@@ -29,44 +29,69 @@ The resource minimum counts from mip zero of the allocation and applies
 after the sampler limits. Microsoft [recommends leaving one of the two
 fields at zero](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_srv).
 When both are set, the fixed table path intersects the view with the
-resource range. For a view starting at mip 2, a minimum of 4 therefore
-selects at least view level 2. A minimum of 1 leaves this view unrestricted.
+resource range. For a view starting at mip 2, a minimum of 4.25 therefore
+selects at least view level 2.25. A minimum of 1 leaves this view unrestricted.
 
-Let `r = max(0, ResourceMinLODClamp - MostDetailedMip)`. Require
-`r < mip_count`. Hardware sampling also requires `r <= sampler_max`. The
+Let `r = max(0, ResourceMinLODClamp - MostDetailedMip)`. Keep this value
+as a float. Require a nonempty view and `r <= mip_count - 1`. Even the
+next float past the last level makes the interval empty (§5.8.5). For
+example, 5.1 on six levels requires format-dependent out-of-bounds
+results. Submission refuses this case before any rounding.
+
+Sampled views also reject positive subnormal resource minima. The
+[Direct3D float rules](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+allow hardware to flush subnormal state. This path requires a positive
+floor to survive filter selection. On M3 Ultra, an `R16G16_FLOAT` texture
+with point magnification, linear minification and a black border made the
+difference visible at a corner. The smallest positive normal minimum
+gave a quarter of the texel. The largest subnormal gave the entire
+texel, just like zero. Both results were normal floats. A query alone
+does no filtering and can still use a subnormal within the view.
+
+Hardware sampling also requires `r <= sampler_max`. The
 [packed limits](../dxil-metal/src/native_dxil/sampler.rs) already
 require matching minification and magnification filters and representable
-endpoints over levels 0 through 31. Within these limits the two clamps
-compose by using `max(sampler_min, r)` as the lower endpoint. The existing
-[filter](../dxil-metal/src/native_dxil/texture/lod.metal) computes the
-footprint at the original extent and applies the limits before rounding
-or splitting the mip lookup. Array selection, spatial offsets and the
-[anisotropic approximation](NATIVE_SAMPLER_LOD.md) are unchanged.
+endpoints over levels 0 through 31. Only these sampler endpoints use
+the 1/64 grid. Compute the biased request at the original extent and
+apply the sampler limits, the image minimum and the last available level.
+For finite requests the effective level is
+`min(last, max(r, clamp(request, sampler_min, sampler_max)))`.
+The [filter](../dxil-metal/src/native_dxil/texture/lod.metal) retains
+its existing NaN handling, spatial offsets, array selection and
+[anisotropic approximation](NATIVE_SAMPLER_LOD.md).
+
+Choose taps **after** this clamp. Nearest takes the upper level at a
+half tie. Linear filtering blends adjacent levels in float. With an
+unrestricted sampler and a request below 1.1, a resource minimum of
+1.1 uses levels 1 and 2 and gives level 2 a weight of about 0.1.
+Asking Metal to fetch directly at 1.1 loses precision on M3 Ultra.
 
 The [physical sampler](https://developer.apple.com/documentation/metal/mtlsamplerdescriptor/lodminclamp)
-can clamp each explicit tap again. An integral new minimum cannot lie
-inside the interval between adjacent integer taps. Existing fractional
-sampler endpoints keep their shortened interpolation interval. A simple
-per-tap clamp at a fractional boundary can change the answer. On a float
-mip ramp on M3 Ultra, a physical minimum of 4.25 gave 4.5 for a fetch at
-4.5 and 4.625 for the mean of separately requested levels 4 and 5.
-Fractional **resource** minima remain unsupported.
+can clamp each explicit tap again. Only its endpoints shorten a linear
+interpolation interval. For example, with a physical minimum of 4.25,
+the M3 Ultra returned 4.5 for one fetch at 4.5 on a float mip ramp.
+Averaging fetches at 4 and 5 gave 4.625. To reconstruct 4.5, blend
+the physical endpoints 4.25 and 5 with upper weight 1/3. This remains
+true if a fractional image minimum raised the request to 4.5.
 
 The [packed texel filter](NATIVE_PACKED_FILTER.md) for authenticated
-`R11G11B10_FLOAT` views reads individual integer levels. It can apply
-the image minimum after the sampler maximum even when the former is
-higher. A hardware-filtered image sharing that sampler still needs the
-reach check above. This distinction concerns texel filtering. Both
-paths need the appropriate live sampler metadata.
+`R11G11B10_FLOAT`, [half](NATIVE_HALF_FILTER.md) and supported
+[decoded float](../../docs/design/NATIVE_DECODED_FLOAT_FILTERING.md)
+views reads individual integer levels. It can apply an image minimum
+above the sampler maximum. A hardware-filtered image sharing that
+sampler still needs the reach check above. Both paths need authenticated
+live sampler metadata.
 
 [Metal texture view minLOD](https://developer.apple.com/documentation/metal/mtltextureviewdescriptor/minlod)
 applies after the view offset. When the getter exists, the retained view
-must report zero or the exact requested resource minimum. The latter is
-redundant for the admitted taps. Availability of the API alone is
+must report zero or the exact requested **integral** resource minimum.
+The latter is redundant for the admitted taps. A fractional hardware
+minimum could clamp the lower tap a second time, so submission refuses
+it even when it matches the descriptor. Availability of the API alone is
 insufficient. An M3 Ultra exposed the descriptor but rejected a nonzero
-hardware minimum under API validation. Both paths work with the
-ordinary view on this device. The hardware view case needs separate
-device verification.
+hardware minimum under API validation. The readbacks on this device
+use an ordinary Metal view. A nonzero hardware minimum still needs a
+test on a device that supports it.
 
 ## Why keep the entire view
 
@@ -112,31 +137,39 @@ must prove its own accesses. Reach checks use the shader key, stage and
 row together.
 
 [Emit the lower bound](../dxil-metal/src/native_dxil/texture/lod.rs)
-only on proven lookups. The packed filter reads the low 32 bits of the
-selected image metadata as a float and combines it with the sampler
-minimum before choosing taps. The stored sampler, including its bias,
-limits and any separate cube use, stays intact.
+only on proven lookups. Both filters read the low 32 bits of the
+selected image metadata as a float. The packed filter can combine this
+with the sampler minimum because it reads individual texels. The
+hardware path keeps the physical endpoints separate. Neither changes
+the stored sampler or any independent cube lookup.
 
 ### Cache representation
 
 Each proven image records all its sampler row numbers, sorted and unique.
 The JSON report calls this list `heap_lod_sampler_rows` for both paths.
 The ordinals start at zero within the original stage and count inline
-constants. An empty list confers no per-lookup permission.
+constants. An empty list confers no per-lookup permission. A nonempty
+list alone proves only integral minima. The additional `fractional_lod`
+flag identifies code that keeps the resource limit separate from the
+physical sampler endpoints.
 
 The [binding encoding](../dxil-metal/src/wire/bindings.rs) keeps one
 stream in stage row order. Plans with [packed filter links](NATIVE_PACKED_FILTER.md)
 use wrapper 19. On an image of kind 22 the shape parameter includes a
-bit that makes the same checked sampler list apply to the resource
-minimum. Without that bit a filtering link grants no minimum. The
-decoder checks the parameter and its complement. A direct image using
-an explicit-only or gradient-only sampler and every non-fragment entry
-with minima require an additional stage code in bits 9 and above on all
-floor images. These combinations were outside the earlier contract.
-The decoder checks the canonical code against the entry and reflection.
-Older readers reject the extended shape. A previously valid fragment
-plan keeps its encoding. In particular, reloading a packed link with no
-minimum bit still grants no minimum, even when it names the right sampler.
+bit (8) that makes the same checked sampler list apply to the resource
+minimum. Without it a filtering link grants no minimum. Bit 30 grants
+fractional minima. The decoder checks the parameter and its complement.
+For the new emitter every linked minimum in a stage must have bit 30,
+the half filter flag (31), identical packed links and the exact stage
+code starting at bit 9, including fragments. The stage must agree with
+reflection. Older readers reject the extended shape.
+
+Libraries predating bit 30 keep their original stage encoding and
+integral limits. Matching freshly reconstructed dispatch and store
+proofs against such a library removes only the unavailable permissions
+from the reconstruction for the entire stage. It still compares every
+field of every ordered row, including guards. An old sampled row cannot
+inherit a fraction from a query, another stage or a matching sampler list.
 
 The following earlier encodings keep their original restrictions.
 
@@ -208,17 +241,19 @@ sampler. Aggregate flags alone cannot distinguish a sample from a sample
 plus a gather. The module check limits handle consumers to known
 operations and allows loads only on other bindings.
 
-At submission require exclusive use of the sampler and its root parameter
-across participating stages. Apply the same view and sampler checks. In
-a private copy of the selected sampler slot, raise only the low 12 bits
-of the packed limits, in units of 1/64 mip. The original Metal ID, bias
+At submission require an integral resource minimum and exclusive use of
+the sampler and its root parameter across participating stages. Apply
+the same view and sampler checks. In a private copy of the selected
+sampler slot, raise only the low 12 bits of the packed limits, in
+units of 1/64 mip. The original Metal ID, bias
 and other fields survive. This path reads the supplied bitcode without
 source tools or a compiler invocation.
 
 ## Boundaries
 
-* Fractional, negative and nonfinite resource minima decline. An empty
-  mip interval requires format-aware out-of-bounds behavior and declines.
+* Negative and nonfinite resource minima decline. Sampled subnormals
+  also decline. An empty mip interval requires format-aware
+  out-of-bounds behavior and declines.
   On the hardware sampling path, an unreachable mip and border addressing
   also decline. The separate packed texel path retains its own rules.
 * Indexed table images without a fixed slot, depth planes, untracked
@@ -229,10 +264,11 @@ source tools or a compiler invocation.
   for these minima. Their packed filtering links grant no permission here.
 * Loads and gathers have separate integer availability rules. Implicit
   derivatives still need suitable quad participation for defined results.
-  For `GetDimensions` below the minimum, §22.4.14 of the
+  For `GetDimensions` below `floor(r)`, §22.4.14 of the
   [functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
   leaves the returned sizes unspecified. Both paths choose ordinary
-  dimensions there. The mip count must always describe the entire view.
+  dimensions there. Sizes at `floor(r)` remain defined for nonempty
+  intervals. The mip count must always describe the entire view.
   Thus querying just the count at level zero and then the array size at
   the last available level has defined results even with a positive floor.
 
@@ -251,13 +287,15 @@ and halfway to the next mip. The other readbacks check mip tags, queried
 widths and counts, array layers, table restoration, aliasing and lifetime.
 
 Run from the repository root on a Metal 4 Mac with the offline Metal
-tools. The descriptor test compiles the checked-in DXIL from the
-[public fixtures](tests/fixtures/view_lod.hlsl) and repeats the
-[draw checks](tests/gpu_native_bindings/view_lod.rs) from loose and sealed
-caches. Confirm that all three processes ran on a device. The separate
-offline tests build six fixed table and fifteen direct or linked shader
-variants for macOS, iOS and iOS Simulator. The device readbacks below
-run on macOS.
+tools. Both the focused replay and the descriptor test compile the
+checked-in DXIL from the [public fixtures](tests/fixtures/view_lod.hlsl)
+and repeat the [draw checks](tests/gpu_native_bindings/view_lod.rs)
+from loose and sealed caches. Confirm that all three processes ran on
+a device. The focused loose player also retries the identical compute
+request with an empty cache in the same namespace and must report the
+missing key. The offline tests build six fixed table and fifteen direct
+or linked shader variants for macOS, iOS and iOS Simulator. The device
+readbacks below run on macOS.
 
 The [heap fixtures](tests/fixtures/heap_lod.hlsl) and
 [indexed readbacks](tests/gpu_native_bindings/view_lod/heap.rs) cover
@@ -269,6 +307,16 @@ retirement, overlapping attachments and allocations, and unreachable
 floors. The mixed layout test rejects a nonzero minimum without packed
 limits. Run device archive reloads separately with API validation alone
 on systems where GPU instrumentation prevents archive serialization.
+
+The [query and sample tests](tests/gpu_native_bindings/view_lod/heap/dimensions.rs)
+use a BC5 array whose red channel is zero at mip zero and one at mip
+one. The expected result preserves the exact bits of the tested
+fractional image minima between them, down to the smallest normal float.
+A late alias checks that older links still refuse the fraction while
+allowing the query and integral sample separately. Other controls use
+two physical endpoints in one interval, adjacent floats at the upper
+reach and nearest midpoint, a shifted fixed view, and a packed image
+that can read above the shared sampler maximum.
 
 The [direct operation tests](tests/gpu_native_bindings/view_lod/heap/operations.rs)
 use [public DXIL inputs](tests/fixtures/image_minimum.hlsl). Three
@@ -297,6 +345,12 @@ exact texture type.
 ```sh
 set -e
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
+work=$(mktemp -d)
+unset PORT_SHADER_COMPILER PORT_SHADER_FINGERPRINT AW2_SHADER_FINGERPRINT PORT_SHADER_BACKEND
+export PORT_SHADER_CACHE="$work/shaders" PORT_PSO_CACHE="$work/psos"
+export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
+export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
+export PORT_SHADER_MANIFEST_FALLBACK=0 PORT_PSO_MANIFEST_FALLBACK=0
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
@@ -312,21 +366,17 @@ cargo test --locked -p d3d12-metal --lib --target "$target_triple" -- \
   metal::native:: metal::pipeline::dxil_hk::tests:: \
   metal41_view_min_lod_creates_hardware_min_lod_view_when_enabled --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
+  --ignored --exact view_lod::cache_replay --test-threads=1 --nocapture
+cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
   --exact native_descriptor_submission --test-threads=1 --nocapture
 ```
 
-For focused physical checks, run the native draw twice in separate
-processes. The second process should report disk hits and zero conversions.
-The last test checks refusal on the mixed layout and needs the reference
-converter.
+For focused physical checks, keep the shell setup above and run the
+native draw twice in separate processes. The second process should
+report disk hits and zero conversions. The last test checks refusal
+on the mixed layout and needs the reference converter.
 
 ```sh
-work=$(mktemp -d)
-unset PORT_SHADER_COMPILER PORT_SHADER_FINGERPRINT
-export PORT_SHADER_CACHE="$work/shaders" PORT_PSO_CACHE="$work/psos"
-export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
-export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
-export PORT_SHADER_MANIFEST_FALLBACK=0 PORT_PSO_MANIFEST_FALLBACK=0
 PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess METAL_IRCONVERTER_DYLIB="$work/absent" \
   cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
   --ignored --exact view_lod::physical --test-threads=1 --nocapture >"$work/seed.log" 2>&1

@@ -65,9 +65,10 @@ positions.
 [LOD lowering](../dxil-metal/src/native_dxil/texture/lod.rs) uses the
 existing derivative and bias rules (§§7.18.10–11). It adds sampler bias,
 then instruction bias when present. The effective minimum takes precedence
-over the maximum. A proved integral resource floor is expressed relative
-to the selected view, including a shifted `MostDetailedMip`. The instruction
-minimum has its own empty-interval rule (§5.9.4.5.4). The clamped LOD
+over the maximum. A proved [resource floor](NATIVE_VIEW_LOD.md) retains
+its fraction relative to the selected view, including a shifted
+`MostDetailedMip`. The instruction minimum has its own empty-interval
+rule (§5.9.4.5.4). The clamped LOD
 selects magnification at or below zero and minification above zero, even
 when only one mip is available. Then restrict level selection to the view.
 
