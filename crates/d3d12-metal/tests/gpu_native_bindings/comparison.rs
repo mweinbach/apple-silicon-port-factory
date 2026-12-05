@@ -6,6 +6,12 @@ use d3d12_metal::metal::cmdlist::TargetView;
 const COMPARE: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/compare.dxil");
 
 pub(super) fn run(q: &Queue, immutable: bool) {
+    for (filter, limit) in [(0x80, 1), (0xd5, 8)] {
+        compare(q, immutable, filter, limit);
+    }
+}
+
+fn compare(q: &Queue, immutable: bool, filter: u32, limit: u32) {
     let mut params = vec![
         Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 2, 0)]),
         root(RootDescriptorKind::Uav, 0),
@@ -14,7 +20,8 @@ pub(super) fn run(q: &Queue, immutable: bool) {
         [0, 1]
             .map(|reg| StaticSampler {
                 shader_register: reg,
-                filter: if reg == 0 { 0x80 } else { 0 },
+                filter: if reg == 0 { filter } else { 0 },
+                max_anisotropy: limit,
                 comparison_func: 2, // LESS
                 address_u: 3,
                 address_v: 3,
@@ -40,6 +47,19 @@ pub(super) fn run(q: &Queue, immutable: bool) {
     let color = texture(41, 1, 1, 0);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 2, true, "depth").unwrap();
     let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 2, true, "comparison").unwrap();
+    let sampler = |filter, bias| {
+        views::sampler_entry(&views::SamplerDesc {
+            filter,
+            address: [3; 3],
+            comparison: 2,
+            max_anisotropy: limit,
+            mip_lod_bias: bias,
+            max_lod: f32::MAX,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let comparison = sampler(filter, 0.);
     let out = buffer(&[GUARD; 65]);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut list = CommandList::new(ListType::Direct).unwrap();
@@ -67,22 +87,10 @@ pub(super) fn run(q: &Queue, immutable: bool) {
         views::srv_entry(Some(&array), Some(&desc(&[41, 5, 0x1688, 0, 0, 1, 0, 2]))).unwrap(),
     );
     if !immutable {
-        let sampler = |filter, bias| {
-            views::sampler_entry(&views::SamplerDesc {
-                filter,
-                address: [3; 3],
-                comparison: 2,
-                max_anisotropy: 1,
-                mip_lod_bias: bias,
-                max_lod: f32::MAX,
-                ..Default::default()
-            })
-            .unwrap()
-        };
         put(&samplers, 0, sampler(0, 0.));
         put(&samplers, 1, sampler(0, 0.));
         rejected(q, &list, "sampler comparison");
-        put(&samplers, 0, sampler(0x80, 0.));
+        put(&samplers, 0, comparison);
         put(&samplers, 1, sampler(0, -0.25));
         rejected(q, &list, "bias");
         put(&samplers, 1, sampler(0, 0.));

@@ -88,18 +88,23 @@ pub(super) fn draw(q: &Queue) {
     );
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 5, true, "line heap").unwrap();
     let samplers = DescriptorHeap::new(heap_kind::SAMPLER, 2, true, "line sampler").unwrap();
-    put(
-        &samplers,
-        0,
-        views::sampler_entry(&views::SamplerDesc {
-            filter: 0x14,
-            address: [1, 4, 4],
-            border: [1.; 4],
-            max_lod: 2.,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
+    let ordinary = views::sampler_entry(&views::SamplerDesc {
+        filter: 0x14,
+        address: [1, 4, 4],
+        border: [1.; 4],
+        max_lod: 2.,
+        ..Default::default()
+    })
+    .unwrap();
+    let anisotropic = views::sampler_entry(&views::SamplerDesc {
+        filter: 0x55,
+        max_anisotropy: 8,
+        address: [3; 3],
+        max_lod: 2.,
+        ..Default::default()
+    })
+    .unwrap();
+    put(&samplers, 0, ordinary);
     put(&samplers, 1, depth::comparison(0., 1));
     let targets = [(); 2].map(|_| texture(2, 1, 1, resource_flags::ALLOW_RENDER_TARGET));
     let rb = [(); 2].map(|_| buffer(&[GUARD; 128]));
@@ -167,6 +172,9 @@ pub(super) fn draw(q: &Queue) {
     put(&heap, 2, one);
     rejected(q, &list, "incompatible live view");
     put(&heap, 2, array);
+    put(&samplers, 0, anisotropic);
+    rejected(q, &list, "isotropic filtering");
+    put(&samplers, 0, ordinary);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();
     for row in read::<128>(&rb[0]).chunks_exact(64) {

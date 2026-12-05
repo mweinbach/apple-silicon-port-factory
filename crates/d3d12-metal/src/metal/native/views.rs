@@ -315,6 +315,7 @@ pub(in crate::metal) fn note_texture(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::metal) struct SamplerFact {
     pub comparison: bool,
+    pub anisotropic: bool,
     // Integral levels unchanged by the clamps, with identical spatial
     // filters before and after rebasing a one-level view to level zero.
     pub projectable: u32,
@@ -322,8 +323,16 @@ pub(in crate::metal) struct SamplerFact {
 
 pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'static str> {
     let comparison = d.filter & 0x80 != 0;
-    if d.filter & !0x95 != 0 {
-        Err("only point/linear and comparison point/linear filters are admitted")
+    // sampler_state sets linear min/mag/mip and the D3D limit for these
+    // two enumerants. Do not admit arbitrary combinations of the aniso bit,
+    // reduction filters or the optional OPTIONS19 point-mip extension.
+    let aniso = matches!(d.filter, 0x55 | 0xd5);
+    if !aniso && d.filter & !0x95 != 0 {
+        Err("unsupported sampler filter")
+    } else if aniso && !matches!(d.max_anisotropy, 1 | 2 | 4 | 8 | 16) {
+        // Metal accepts intermediate limits but can round UP (e.g. 3 to
+        // 4 on Apple9). Never let that or the builder's clamp prove a limit.
+        Err("anisotropic sampler requires exactly representable MaxAnisotropy (1, 2, 4, 8 or 16)")
     } else if comparison && !(1..=8).contains(&d.comparison) {
         Err("invalid sampler comparison function")
     } else if d.address.iter().any(|a| !(1..=5).contains(a)) {
@@ -343,7 +352,11 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
                 }
             }
         }
-        Ok(SamplerFact { comparison, projectable })
+        Ok(SamplerFact {
+            comparison,
+            anisotropic: aniso && d.max_anisotropy > 1,
+            projectable,
+        })
     }
 }
 
@@ -361,10 +374,54 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
     if *old != fact {
         *old = match (*old, fact) {
             (Ok(mut a), Ok(b)) if a.comparison == b.comparison => {
+                a.anisotropic |= b.anisotropic;
                 a.projectable &= b.projectable;
                 Ok(a)
             }
             _ => Err("ambiguous Metal sampler encoding"),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anisotropic_sampler_limits_and_projection() {
+        let mut d = SamplerDesc {
+            address: [3; 3],
+            comparison: 2,
+            max_lod: f32::MAX,
+            ..Default::default()
+        };
+        for filter in [0x55, 0xd5] {
+            d.filter = filter;
+            for limit in 0..=17 {
+                d.max_anisotropy = limit;
+                let fact = sampler_fact(&d);
+                if matches!(limit, 1 | 2 | 4 | 8 | 16) {
+                    let fact = fact.unwrap();
+                    assert_eq!(fact.comparison, filter == 0xd5);
+                    assert_eq!(fact.anisotropic, limit > 1);
+                    assert_eq!(fact.projectable, 0);
+                } else {
+                    assert!(fact.unwrap_err().contains("MaxAnisotropy"));
+                }
+            }
+        }
+        d.max_anisotropy = 8;
+        for filter in [0x40, 0x45, 0x54, 0x56, 0xd4, 0x155, 0x1d5, 0x255] {
+            d.filter = filter;
+            assert!(sampler_fact(&d).is_err(), "{filter:#x}");
+        }
+        d.filter = 0xd5;
+        d.comparison = 0;
+        assert!(sampler_fact(&d).is_err());
+        // Ordinary trilinear ignores the inactive limit, as before.
+        d.filter = 0x15;
+        d.max_anisotropy = 0;
+        assert!(!sampler_fact(&d).unwrap().anisotropic);
+        assert_ne!(sampler_fact(&d).unwrap().projectable, 0);
     }
 }

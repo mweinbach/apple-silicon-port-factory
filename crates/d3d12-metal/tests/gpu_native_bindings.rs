@@ -26,6 +26,8 @@ use std::{env, fs, process::Command, sync::Arc};
 #[path = "common/converters.rs"]
 mod converters;
 
+#[path = "gpu_native_bindings/anisotropy.rs"]
+mod anisotropy;
 #[path = "gpu_native_bindings/arrays.rs"]
 mod arrays;
 #[path = "gpu_native_bindings/atomics.rs"]
@@ -93,6 +95,7 @@ fn native_descriptor_submission() {
         atomics::run(&q);
         comparison::run(&q, false);
         comparison::run(&q, true);
+        anisotropy::run(&q);
         ordinary_depth::run(&q);
         gather::draw(&q);
         texture1d::run(&q);
