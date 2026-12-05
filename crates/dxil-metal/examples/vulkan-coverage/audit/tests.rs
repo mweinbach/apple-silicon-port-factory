@@ -91,9 +91,9 @@ fn compiler_disagreement_is_not_an_invalid_original() {
         declarations: Check::passed(),
         entries: vec![entry],
     };
-    let status = |m: &report::Module, strict| {
+    let status = |m: &mut report::Module, strict| {
         report::summarize(
-            std::slice::from_ref(m),
+            std::slice::from_mut(m),
             &[],
             &[],
             true,
@@ -102,18 +102,18 @@ fn compiler_disagreement_is_not_an_invalid_original() {
             strict,
         )
     };
-    assert_eq!(status(&module, false).files.all.msl.unsupported, 2);
-    assert_eq!(status(&module, false).unique.all.msl.unsupported, 1);
-    assert_eq!(status(&module, false).exit_code, 0);
-    assert_eq!(status(&module, true).exit_code, 5);
+    assert_eq!(status(&mut module, false).files.all.msl.unsupported, 2);
+    assert_eq!(status(&mut module, false).unique.all.msl.unsupported, 1);
+    assert_eq!(status(&mut module, false).exit_code, 0);
+    assert_eq!(status(&mut module, true).exit_code, 5);
     module.entries[0].msl = Check::error("compiler failure");
-    assert_eq!(status(&module, false).exit_code, 4);
-    assert_eq!(status(&module, false).unique.original.invalid, 0);
+    assert_eq!(status(&mut module, false).exit_code, 4);
+    assert_eq!(status(&mut module, false).unique.original.invalid, 0);
     module.entries.clear();
-    assert_eq!(status(&module, true).exit_code, 5);
+    assert_eq!(status(&mut module, true).exit_code, 5);
     module.original = Check::new(Status::Invalid, "bad original");
-    assert_eq!(status(&module, false).exit_code, 3);
-    assert!(!status(&module, false).coverage_complete);
+    assert_eq!(status(&mut module, false).exit_code, 3);
+    assert!(!status(&mut module, false).coverage_complete);
 }
 
 struct Temp(PathBuf);
@@ -515,6 +515,10 @@ fn byte_identical_program_replays_with_a_reflected_slot_and_guard_words() {
     assert_eq!(s.exit_code, 0, "{r}");
     assert!(s.coverage_complete);
     assert_eq!(s.requested_programs.link.passed, 1);
+    assert_eq!(
+        r["modules"][0]["entries"][0]["default_direct"]["metal_link"],
+        "entry"
+    );
     assert_eq!(s.ordinary_probes.passed, 1);
     assert_eq!(s.unique.all.default_direct.metal_link, 1);
     assert_eq!(r["vulkan"]["dispatch"], "not_run");
@@ -604,4 +608,86 @@ fn byte_identical_program_replays_with_a_reflected_slot_and_guard_words() {
             [data[0], 15, 34, 59, 72, data[5]]
         );
     });
+}
+
+#[test]
+#[ignore = "requires Khronos spirv-val on PATH"]
+fn default_credit_names_the_actual_program_and_excludes_other_specializations() {
+    // Add a uint SpecId 27 with default 7 to the control module.
+    let mut module = validator::CONTROL.to_vec();
+    module[3] = 7;
+    let before_types = module.iter().position(|&w| w == 0x20013).unwrap();
+    module.splice(
+        before_types..before_types,
+        [
+            0x40047, 6, 1, 27, // OpDecorate %6 SpecId 27
+            0x40015, 5, 32, 0, // %5 = OpTypeInt 32 0
+            0x40032, 5, 6, 7, // %6 = OpSpecConstant %5 7
+        ],
+    );
+    let bytes = words(&module);
+    let plain = stage(&bytes, Some(5), "main");
+    let mut variant = plain.clone();
+    variant["specialization"] = json!([[27, 41]]);
+    let dir = Temp::new();
+    let validator = validator::Validator::open(
+        std::path::Path::new("spirv-val"),
+        vec!["--target-env".into(), "vulkan1.3".into()],
+    )
+    .unwrap();
+    for with_default in [false, true] {
+        let mut groups = vec![json!({"label":"variant","stages":[variant]})];
+        if with_default {
+            groups.push(json!({"label":"default","stages":[plain]}));
+        }
+        let mut errors = vec![];
+        // Isolate the real program route. No ordinary emission or device probe
+        // is requested here, so neither can accidentally supply the evidence.
+        let mut audit = compile::Audit {
+            validator: Some(&validator),
+            target: None,
+            tools: None,
+            device: None,
+            functions: Default::default(),
+            programs: programs::Programs::read(
+                &[list(&dir, "requests.json", json!(groups))],
+                &mut errors,
+            ),
+        };
+        assert!(errors.is_empty());
+        let mut modules = [audit.inspect(&input::sha256(&bytes), &bytes)];
+        modules[0].paths.push(input::Location {
+            root: 0,
+            path: "compute".into(),
+        });
+        audit.programs.run(&mut modules, None, None);
+        let s = report::summarize(
+            &mut modules,
+            &audit.programs.rows,
+            &[],
+            true,
+            true,
+            Level::Translation,
+            true,
+        );
+        assert_eq!(
+            s.requested_programs.msl.passed,
+            groups.len(),
+            "{}",
+            json!(audit.programs.rows)
+        );
+        assert_eq!(s.exit_code, if with_default { 0 } else { 5 });
+        assert_eq!(s.files.all.msl.not_run, 1);
+        assert_eq!(s.files.all.default_direct.msl, usize::from(with_default));
+        let evidence = json!(modules[0].entries[0].default_direct);
+        assert_eq!(
+            evidence["msl"],
+            if with_default {
+                json!({"program":1})
+            } else {
+                Value::Null
+            }
+        );
+        assert!(evidence["metal_link"].is_null());
+    }
 }

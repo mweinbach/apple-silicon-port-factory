@@ -75,6 +75,7 @@ pub struct Entry {
     pub synthetic_link: Check,
     /// Indices into the separate program results, including partial attempts.
     pub programs: Vec<usize>,
+    pub(super) default_direct: Evidence,
     // The audit never creates Vulkan objects, records commands or reads back a dispatch.
     pub dispatch: Status,
 }
@@ -120,27 +121,54 @@ pub struct Direct {
     pub metal_link: usize,
 }
 
-impl Direct {
-    fn add(&mut self, entry: &Entry, programs: &[Program], weight: usize) {
-        let mut msl = entry.msl.status == Status::Passed;
-        let mut library = entry.metallib.status == Status::Passed;
-        let mut function = entry.device_function.status == Status::Passed;
-        let mut link = entry.synthetic_link.status == Status::Passed;
-        for p in entry
-            .programs
-            .iter()
-            .map(|&i| &programs[i])
-            .filter(|p| p.uses_defaults())
-        {
-            msl |= p.msl.status == Status::Passed;
-            library |= p.metallib.status == Status::Passed;
-            function |= p.device_functions.status == Status::Passed;
-            link |= p.link.status == Status::Passed;
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Origin {
+    Entry,
+    Program(usize),
+}
+
+/// Each non-null field points directly to the evidence counted for that step.
+/// Prefer the entry itself, then the first successful default program.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Evidence {
+    msl: Option<Origin>,
+    metallib: Option<Origin>,
+    device_function: Option<Origin>,
+    metal_link: Option<Origin>,
+}
+
+impl Evidence {
+    fn for_entry(entry: &Entry, programs: &[Program]) -> Self {
+        let first = |own: &Check, phase: fn(&Program) -> &Check| {
+            if own.status == Status::Passed {
+                return Some(Origin::Entry);
+            }
+            entry
+                .programs
+                .iter()
+                .copied()
+                .find(|&i| {
+                    let p = &programs[i];
+                    p.uses_defaults() && phase(p).status == Status::Passed
+                })
+                .map(Origin::Program)
+        };
+        Self {
+            msl: first(&entry.msl, |p| &p.msl),
+            metallib: first(&entry.metallib, |p| &p.metallib),
+            device_function: first(&entry.device_function, |p| &p.device_functions),
+            metal_link: first(&entry.synthetic_link, |p| &p.link),
         }
-        self.msl += weight * usize::from(msl);
-        self.metallib += weight * usize::from(library);
-        self.device_function += weight * usize::from(function);
-        self.metal_link += weight * usize::from(link);
+    }
+}
+
+impl Direct {
+    fn add(&mut self, e: &Evidence, weight: usize) {
+        self.msl += weight * usize::from(e.msl.is_some());
+        self.metallib += weight * usize::from(e.metallib.is_some());
+        self.device_function += weight * usize::from(e.device_function.is_some());
+        self.metal_link += weight * usize::from(e.metal_link.is_some());
     }
 }
 
@@ -181,7 +209,7 @@ pub struct EntryCounts {
 }
 
 impl EntryCounts {
-    fn add(&mut self, module: &Module, entry: &Entry, programs: &[Program], weight: usize) {
+    fn add(&mut self, module: &Module, entry: &Entry, weight: usize) {
         self.entries += weight;
         self.original.add(&module.original, weight);
         self.optimized_spirv.add(&entry.optimized_spirv, weight);
@@ -198,7 +226,7 @@ impl EntryCounts {
         self.metallib.add(&entry.metallib, weight);
         self.device_function.add(&entry.device_function, weight);
         self.synthetic_link.add(&entry.synthetic_link, weight);
-        self.default_direct.add(entry, programs, weight);
+        self.default_direct.add(&entry.default_direct, weight);
     }
 }
 
@@ -212,18 +240,18 @@ pub struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, module: &Module, programs: &[Program], weight: usize) {
+    fn add(&mut self, module: &Module, weight: usize) {
         self.modules += weight;
         self.original.add(&module.original, weight);
         if module.entries.is_empty() {
             self.without_entries += weight;
         }
         for entry in &module.entries {
-            self.all.add(module, entry, programs, weight);
+            self.all.add(module, entry, weight);
             self.by_model
                 .entry(entry.point.model.clone())
                 .or_default()
-                .add(module, entry, programs, weight);
+                .add(module, entry, weight);
         }
     }
 }
@@ -245,7 +273,7 @@ pub struct Summary {
 }
 
 pub fn summarize(
-    modules: &[Module],
+    modules: &mut [Module],
     programs: &[Program],
     probes: &[Check],
     inventory_ok: bool,
@@ -260,8 +288,11 @@ pub fn summarize(
     s.entry_inventory_complete = s.inventory_complete;
     let mut error = !s.inventory_complete || !setup_ok;
     for m in modules {
-        s.files.add(m, programs, m.paths.len());
-        s.unique.add(m, programs, 1);
+        for entry in &mut m.entries {
+            entry.default_direct = Evidence::for_entry(entry, programs);
+        }
+        s.files.add(m, m.paths.len());
+        s.unique.add(m, 1);
         s.entry_inventory_complete &= m.declarations.status == Status::Passed;
         error |= m.declarations.status == Status::Error || m.original.status == Status::Error;
     }
