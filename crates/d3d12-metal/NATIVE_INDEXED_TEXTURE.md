@@ -40,10 +40,12 @@ The [queue](src/metal/native/indexed.rs) verifies the entire physical
 interval fits the bound heap. It resolves the final managed writes on
 each submission attempt. Across operations, the queue can
 [share packed pages](NATIVE_INDEXED_DRAW.md#reuse-during-submission)
-for the same physical range even when the logical registers differ.
-It checks each recording's pool visibility and each operation's ordinary
-access spans. Each consumer reports faults against its own mapping. The
-application must obey [D3D descriptor lifetime and volatility rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
+for the same physical range even when logical registers or sampler row
+numbers differ. Every slot must have the same effective sampling checks
+and rejection reasons. The queue checks each recording's pool visibility
+and each operation's ordinary access spans. Each consumer reports faults
+against its own mapping. The application must obey
+[D3D descriptor lifetime and volatility rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
 For each group of 32 slots the queue stores two masks and the first packed
 view index in 12 bytes.
 
@@ -110,7 +112,10 @@ later operand, consumption of alias permissions across lists and retry
 after a failed submission. The
 [reuse tests](tests/gpu_native_bindings/indexed_texture/reuse.rs) change
 the root mapping and writable output, check ordered faults and submit
-recordings with different pool visibility. The [integer shader](../dxil-metal/src/native_dxil/fixtures/indexed_ordinary.hlsl)
+recordings with different pool visibility. The [sampler tests](tests/gpu_native_bindings/packed_filter/guards.rs)
+copy one publication into a load-only prefix and a sampled suffix, change
+the sampler table between dispatches, check the second dispatch's fault
+and repair the sampler after recording. The [integer shader](../dxil-metal/src/native_dxil/fixtures/indexed_ordinary.hlsl)
 checks ordinary readers sharing physical slots with the indexed array.
 The [draw test](tests/gpu_native_bindings/indexed_draw.rs) rebases ordinary
 mesh and vertex reads into dormant pixel slots, rejects a hole and a

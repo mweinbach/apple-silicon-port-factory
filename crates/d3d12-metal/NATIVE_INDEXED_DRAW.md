@@ -34,8 +34,19 @@ submission attempt. Draws and dispatches in different lists can share
 immutable pages. Each use must resolve the same pinned heap generation
 and physical interval, match the view checks and see the same texture
 pool chunks. The queue checks each tracked destination against its final
-bytes and creation result. Copies with the same generation and bytes can
-then share the live publication check. A retry starts over.
+bytes and creation result. Copies with the same generation, bytes and
+applicable view checks can then share the live publication check. A
+retry starts over.
+
+Before looking up a texture range, the queue resolves every original
+[sampler link](src/metal/native/packed_filter.rs) against the current
+operation. Each image row adds restrictions from its first register to
+the common end of the range. The key records the relative slots where
+the cumulative checks or fault reasons change. Equal starts preserve
+the original order when choosing the first reason. Shader-local sampler
+row numbers and redundant boundaries can differ between consumers.
+Within one scan, the index of the applicable checks also distinguishes
+copies of a publication on opposite sides of a change.
 
 Each operation supplies its own ordinary accesses. When the conflicting
 spans change, the queue checks every candidate view again, including
