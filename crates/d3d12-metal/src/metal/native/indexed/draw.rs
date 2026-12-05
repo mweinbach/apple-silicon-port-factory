@@ -1,7 +1,7 @@
 //! One immutable root template per logical draw, including an entire
 //! ExecuteIndirect. The expander patches only inline constants. Tables and
 //! other descriptors still use the original image, common to every command.
-use super::super::{aliases::Exclusions, slice, tables, Group};
+use super::super::{aliases::Exclusions, r32, slice, tables, Group};
 use super::{
     guarded, Aliases, Binding, Check, Directory, Dispatch, Pins, Registry, Shared, FAILED,
 };
@@ -40,7 +40,9 @@ pub(in crate::metal) fn record(
     image: Option<&[u8]>,
 ) -> Result<Option<u64>, String> {
     let dirs = directories(checks);
-    let project = checks.iter().any(slice::eligible);
+    let project = checks.iter().any(slice::eligible)
+        || (checks.iter().any(|c| c.r32 == Some(r32::Access::Sample))
+            && checks.iter().any(|c| c.r32 == Some(r32::Access::Load)));
     if dirs.iter().all(Option::is_none) {
         if !project {
             return Ok(None);

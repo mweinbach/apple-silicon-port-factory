@@ -1,12 +1,17 @@
 //! Project the exact final SRV onto one mip or a compatible type. Cache siblings
 //! with that publication. Its allocation lease pins every view and pool slot.
+use super::super::tables::Projection;
 use super::{device, view_pool, MtlTexture, Pins};
 use crate::metal::resource::{mtl_tex_id, unpack_swizzle, ViewKey};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSRange;
-use objc2_metal::{MTLAllocation, MTLTexture, MTLTextureType as Ty, MTLTextureUsage};
+use objc2_metal::{
+    MTLAllocation, MTLDevice, MTLPixelFormat as Format, MTLTexture, MTLTextureType as Ty,
+    MTLTextureUsage,
+};
 
 pub(super) struct View {
+    format: Format,
     ty: Ty,
     levels: NSRange,
     pooled: view_pool::PooledView,
@@ -41,6 +46,7 @@ impl Pins {
                 return Err("mip source differs from the checked SRV slice range".into());
             }
             Ok((
+                source.pixelFormat(),
                 source.textureType(),
                 NSRange::new((mips.0 + relative) as usize, 1),
             ))
@@ -52,14 +58,24 @@ impl Pins {
         owner: usize,
         id: u64,
         expected: ViewKey,
+        projection: Projection,
     ) -> Result<u64, String> {
         self.sibling(owner, id, expected.mips, expected.slices, |source| {
             let ty = source.textureType();
             // Metal arrayLength counts cubes. The view creation API and
             // parentRelativeSlice count faces for both cube types.
-            let target = match (ty, expected.slices) {
-                (Ty::TypeCubeArray, (_, 6)) if source.width() == source.height() => Ty::TypeCube,
-                (Ty::Type2D, (0, 1)) => Ty::Type2DArray,
+            let (format, target) = match (projection, ty, expected.slices) {
+                (Projection::Cube, Ty::TypeCubeArray, (_, 6))
+                    if source.width() == source.height() =>
+                {
+                    (source.pixelFormat(), Ty::TypeCube)
+                }
+                (Projection::Array, Ty::Type2D, (0, 1)) => (source.pixelFormat(), Ty::Type2DArray),
+                (Projection::Float(_), Ty::Type2D, (0, 1))
+                    if source.pixelFormat() == Format::R32Uint && expected.mips == (0, 1) =>
+                {
+                    (Format::R32Float, Ty::Type2D)
+                }
                 _ => return Err("invalid texture projection shape".into()),
             };
             if ty.0 != expected.ty
@@ -73,7 +89,7 @@ impl Pins {
                 return Err("Metal view differs from the projected SRV source".into());
             }
             let (first, count) = expected.mips;
-            Ok((target, NSRange::new(first as usize, count as usize)))
+            Ok((format, target, NSRange::new(first as usize, count as usize)))
         })
     }
 
@@ -83,7 +99,7 @@ impl Pins {
         id: u64,
         mips: (u32, u32),
         slices: (u32, u32),
-        target: impl FnOnce(&MtlTexture) -> Result<(Ty, NSRange), String>,
+        target: impl FnOnce(&MtlTexture) -> Result<(Format, Ty, NSRange), String>,
     ) -> Result<u64, String> {
         let lease = self
             .allocations
@@ -106,17 +122,28 @@ impl Pins {
                 "projection source differs from the checked SRV range or allocation".into(),
             );
         }
-        let (ty, levels) = target(source)?;
+        let (format, ty, levels) = target(source)?;
+        // The driver can assert on an unsupported cast before returning
+        // nil. Check the actual allocation and the execution device first.
+        if format != source.pixelFormat()
+            && (base.pixelFormat() != Format::R32Uint
+                || !base.usage().contains(MTLTextureUsage::PixelFormatView)
+                || !device().is_some_and(|d| d.dev.supports32BitFloatFiltering()))
+        {
+            return Err(
+                "R32_UINT float sampling requires PixelFormatView and float32 filtering".into(),
+            );
+        }
         let pooled = if let Some(v) = entry
             .projections
             .iter()
-            .find(|v| v.ty == ty && v.levels == levels)
+            .find(|v| v.format == format && v.ty == ty && v.levels == levels)
         {
             v.pooled
         } else {
             let view = unsafe {
                 base.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
-                    source.pixelFormat(),
+                    format,
                     ty,
                     levels,
                     NSRange::new(slices.0 as usize, slices.1 as usize),
@@ -132,7 +159,7 @@ impl Pins {
                 || view.parentRelativeSlice() != slices.0 as usize
                 || view.arrayLength() != source.arrayLength()
                 || view.textureType() != ty
-                || view.pixelFormat() != source.pixelFormat()
+                || view.pixelFormat() != format
                 || view.swizzle() != source.swizzle()
                 || !view.usage().contains(MTLTextureUsage::ShaderRead)
             {
@@ -142,6 +169,7 @@ impl Pins {
             let pooled = view_pool::copy_native(&view).ok_or("cannot publish projected view")?;
             d.add_resident(ProtocolObject::from_ref(&*view));
             entry.projections.push(View {
+                format,
                 ty,
                 levels,
                 pooled,

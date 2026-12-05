@@ -30,6 +30,7 @@ pub(in crate::metal) struct Check {
     pub(super) published_samplers: usize,
     pub(super) needs_read_write: bool,
     pub(super) requires_isotropic: bool,
+    pub(super) r32: Option<super::r32::Access>,
     // Stages with interlocked or coherent word operations need the complete list
     // to identify the emitted access path for each final buffer view.
     pub(super) atomic_stage: Option<Arc<[ResourceAccess]>>,
@@ -476,6 +477,7 @@ pub(in crate::metal) fn record<'a>(
                     required_slots,
                     needs_read_write,
                     requires_isotropic,
+                    r32: super::r32::access(shader, original),
                     atomic_stage,
                     source,
                 });

@@ -12,6 +12,7 @@ mod indexed;
 mod inputs;
 mod mip;
 mod ordered;
+mod r32;
 mod read_write;
 mod record;
 mod registry;
@@ -32,6 +33,7 @@ pub(super) use views::{sampler_fact, valid_mapping};
 
 pub(super) use inputs::Input;
 pub(super) use indexed::draw::record as record_draw;
+pub(super) use r32::render_image as r32_render_image;
 pub(super) use record::record;
 pub(super) use registry::{bound_heaps, BoundHeap};
 pub(super) use registry::{

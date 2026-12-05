@@ -1064,9 +1064,10 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
         usage |= MTLTextureUsage::ShaderAtomic;
     }
     let fi = format::info(desc.Format);
-    // PixelFormatView disables lossless compression, and Metal needs it only
-    // for views that change the pixel layout: sRGB/linear casts don't, and
-    // the members of a D3D12 typeless colour family share one layout.
+    // PixelFormatView can disable lossless compression. Metal validation
+    // requires it for R32Uint -> R32Float even with the same channel layout.
+    // Reserve it for native candidates in both placement queries and creation.
+    // Ordinary sRGB/linear casts do not need it.
     // Depth/stencil resources keep it for plane and depth-as-colour views,
     // and typeless BC resources (which never have lossless framebuffer
     // compression) keep it for signed/unsigned/float casts (e.g. BC4/5/6H).
@@ -1074,6 +1075,8 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
         || fi.has_stencil()
         || fmt == MTLPixelFormat::Depth32Float_Stencil8
         || (fi.block_w > 1 && fi.num == format::Num::Typeless)
+        || (super::native::r32_render_image(desc) && super::native::enabled()
+            && super::device().is_some_and(|d| d.dev.supports32BitFloatFiltering()))
     {
         usage |= MTLTextureUsage::PixelFormatView;
     }
