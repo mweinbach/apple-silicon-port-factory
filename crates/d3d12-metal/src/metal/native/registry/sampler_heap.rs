@@ -50,7 +50,7 @@ impl Heaps {
         }
     }
 
-    fn forget(&mut self, base: usize) {
+    pub(super) fn forget(&mut self, base: usize) {
         if let Some(end) = self.ends.remove(&base) {
             while let Some((&key, _)) = self.writes.range(base..end).next() {
                 self.writes.remove(&key);
@@ -88,12 +88,6 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
             .insert(heap.cpu_base, heap.cpu_base + count as usize * STRIDE);
     }
     Ok(heap)
-}
-
-pub(in crate::metal) fn forget(base: usize) {
-    if let Some(live) = LIVE.get() {
-        live.write().unwrap().sampler_heaps.forget(base);
-    }
 }
 
 /// Write a D3D sampler, or a null entry on failure.

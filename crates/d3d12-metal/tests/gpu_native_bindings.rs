@@ -48,6 +48,8 @@ mod packed;
 mod portable;
 #[path = "gpu_native_bindings/root_words.rs"]
 mod root_words;
+#[path = "gpu_native_bindings/resource_heap.rs"]
+mod resource_heap;
 #[path = "gpu_native_bindings/sampler_heap.rs"]
 mod sampler_heap;
 #[path = "gpu_native_bindings/uav.rs"]
@@ -95,6 +97,7 @@ fn native_descriptor_submission() {
         gather::draw(&q);
         texture1d::run(&q);
         sampler_heap::run(&q);
+        resource_heap::run(&q);
         if env::var_os("PORT_TEST_UAV_MANIFEST").is_some() {
             capture::run(&q, true);
         }

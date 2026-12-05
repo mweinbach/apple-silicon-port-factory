@@ -1,4 +1,5 @@
 //! Capture immutable facts. Never read mutable descriptor memory here.
+use super::registry::{bound_heaps, BoundHeap};
 use crate::metal::{
     binding::{self, RootState},
     indirect::RootPatch,
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 pub(super) enum Source {
     Root(u64),
-    Table { heap: u64, table: u64 },
+    Table { heap: BoundHeap, table: u64 },
     Static(Slot),
 }
 
@@ -147,7 +148,7 @@ fn root_class(kind: RootDescriptorKind) -> Class {
 struct Arguments<'a> {
     rs: &'a RootSignature,
     root: &'a RootState,
-    heaps: [u64; 2],
+    heaps: [BoundHeap; 2],
 }
 
 impl Arguments<'_> {
@@ -286,7 +287,7 @@ impl Arguments<'_> {
                 if layout.flags & flag == 0 || !matches(u32::MAX, u32::MAX) {
                     return Err("invalid direct heap binding".into());
                 }
-                return Ok(Some(Source::Table { heap, table: heap }));
+                return Ok(Some(Source::Table { heap, table: heap.base }));
             }
             Binding::StaticSampler { offset, index } => {
                 let s = self
@@ -409,7 +410,7 @@ pub(in crate::metal) fn record<'a>(
     changes: &[RootPatch],
 ) -> Result<(), String> {
     patches(rs, changes)?;
-    let args = Arguments { rs, root, heaps };
+    let args = Arguments { rs, root, heaps: bound_heaps(heaps) };
     let bound = root.rs.as_ref().is_some_and(|r| r.hash() == rs.hash());
     if !changes.is_empty() && !bound {
         return Err("native indirect patches require the pipeline root signature".into());

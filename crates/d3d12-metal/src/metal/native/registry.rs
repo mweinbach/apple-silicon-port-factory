@@ -6,8 +6,12 @@
 mod ray;
 mod counters;
 mod placement;
+mod publications;
+pub mod resource_heap;
 pub mod sampler_heap;
 pub(in crate::metal) use counters::note_counter;
+pub(in crate::metal) use publications::Generation;
+use publications::{Fact, Publications};
 pub(super) use ray::admit_rays;
 use super::views::View;
 use crate::metal::{
@@ -55,6 +59,7 @@ pub(in crate::metal) fn enabled() -> bool {
 /// owner unregisters before destruction. A submitted batch may still need
 /// the Metal IDs, pool slots and residency until its queue timeline passes.
 pub(in crate::metal) struct Resident {
+    generation: Generation,
     allocation: Retained<ProtocolObject<dyn MTLAllocation>>,
     explicit: bool,
     flags: u32,
@@ -149,12 +154,28 @@ struct HeapRecord {
     count: u32,
 }
 
+// Recording identifies the bound allocation without retaining it. A new
+// heap at the same GPU address cannot satisfy an earlier command list.
+#[derive(Clone, Copy)]
+pub(super) struct BoundHeap {
+    pub(super) base: u64,
+    generation: Option<Generation>,
+}
+
+pub(super) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
+    let live = registry().read().unwrap();
+    bases.map(|base| BoundHeap {
+        base,
+        generation: live.heaps.get(&base).map(|h| h.owner.generation),
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     heaps: HashMap<u64, HeapRecord>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
-    views: HashMap<Key, (Arc<Resident>, Result<View, &'static str>)>,
-    counters: HashMap<Slot, counters::Counter>,
+    views: HashMap<Key, Publications>,
+    resource_heaps: resource_heap::Heaps,
     pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
     sampler_heaps: sampler_heap::Heaps,
 }
@@ -176,6 +197,7 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
         return;
     }
     let owner = Arc::new(Resident {
+        generation: Generation::new(),
         allocation: ProtocolObject::from_ref(b).retain(),
         explicit: true,
         flags: 0,
@@ -195,11 +217,17 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
 }
 
 /// True if the native lease handles removal from the residency set.
-pub(in crate::metal) fn unregister_heap(base: u64) -> bool {
+pub(in crate::metal) fn unregister_heap(base: u64, cpu: usize) -> bool {
     // A registered heap may be released outside the scope that enabled
     // tracking. Its actual registration determines who owns residency.
     let Some(live) = LIVE.get() else { return false };
-    let heap = live.write().unwrap().heaps.remove(&base);
+    let mut live = live.write().unwrap();
+    // Retire CPU staging ranges too. Admission must never see a visible
+    // heap after its slot history has been discarded.
+    live.resource_heaps.forget(cpu);
+    live.sampler_heaps.forget(cpu);
+    let heap = live.heaps.remove(&base);
+    drop(live);
     heap.is_some()
 }
 
@@ -207,7 +235,6 @@ pub(in crate::metal) struct Registration {
     owner: Arc<Resident>,
     base: u64,
     keys: Mutex<Vec<Key>>,
-    counter_keys: Mutex<Vec<Slot>>,
     pub(super) creation_usage: MTLTextureUsage,
 }
 
@@ -241,6 +268,7 @@ impl Registration {
             return None;
         }
         let owner = Arc::new(Resident {
+            generation: Generation::new(),
             allocation: r.allocation().retain(),
             explicit,
             flags: r.desc.Flags,
@@ -267,7 +295,6 @@ impl Registration {
             owner,
             base: r.gpu_va,
             keys: Mutex::new(Vec::new()),
-            counter_keys: Mutex::new(Vec::new()),
             creation_usage,
         }))
     }
@@ -291,29 +318,6 @@ impl Registration {
         );
     }
 
-    pub(super) fn view(&self, class: Class, slot: Slot, fact: Result<View, &'static str>) {
-        // Copies of the 24 bytes retain the same facts. If the encoding loses
-        // information (e.g. two different structured strides), fail closed.
-        use std::collections::hash_map::Entry;
-        if slot == Slot::NULL {
-            return;
-        }
-        let key = (class, slot);
-        let mut live = registry().write().unwrap();
-        match live.views.entry(key) {
-            Entry::Vacant(e) => {
-                e.insert((self.owner.clone(), fact));
-                self.keys.lock().unwrap().push(key);
-            }
-            Entry::Occupied(mut e) => {
-                let (owner, old) = e.get_mut();
-                if !Arc::ptr_eq(owner, &self.owner) || *old != fact {
-                    *old = Err("ambiguous descriptor encoding (different views share these bytes)");
-                }
-            }
-        }
-    }
-
     pub(in crate::metal) fn retire<'a>(
         self: Box<Self>,
         views: impl Iterator<Item = &'a Retained<MtlTexture>>,
@@ -328,11 +332,8 @@ impl Registration {
                 }
             }
             for key in self.keys.into_inner().unwrap() {
-                live.views.remove(&key);
-            }
-            for key in self.counter_keys.into_inner().unwrap() {
-                if live.counters.get(&key).is_some_and(|c| c.uses(&self.owner)) {
-                    live.counters.remove(&key);
+                if live.views.get_mut(&key).is_some_and(|v| v.retire(&self.owner)) {
+                    live.views.remove(&key);
                 }
             }
             // Mark retirement before unlocking. A later submission must
@@ -350,16 +351,20 @@ impl Registration {
 impl Registry {
     pub(super) fn slots(
         &self,
-        base: u64,
+        bound: BoundHeap,
         table: u64,
         access: &dxil_metal::native_dxil::ResourceAccess,
         required_slots: u32,
         keep: &mut Pins,
     ) -> Result<impl Iterator<Item = (u32, usize, Slot)> + '_, String> {
+        let base = bound.base;
         let heap = self
             .heaps
             .get(&base)
             .ok_or_else(|| format!("no live bound heap at {base:#x}"))?;
+        if Some(heap.owner.generation) != bound.generation {
+            return Err(format!("no live bound heap of the recorded generation at {base:#x}"));
+        }
         let expected = if access.class == Class::Sampler {
             heap_kind::SAMPLER
         } else {
@@ -398,6 +403,12 @@ impl Registry {
 
     pub(super) fn buffer(&self, va: u64, bytes: u64, keep: &mut Pins) -> Result<(), String> {
         self.buffer_end(va, bytes, None, keep).map(|_| ())
+    }
+
+    fn address_generation(&self, va: u64) -> Option<Generation> {
+        let (&start, bufs) = self.buffers.range(..=va).next_back()?;
+        let [(len, owner)] = bufs.as_slice() else { return None };
+        (va - start < *len).then_some(owner.generation)
     }
 
     pub(super) fn buffer_end(
@@ -439,13 +450,19 @@ impl Registry {
         &self,
         class: Class,
         slot: Slot,
+        exact: Option<Generation>,
         keep: &mut Pins,
     ) -> Result<(usize, &View, Slot), String> {
-        let (owner, fact) = self
-            .views
-            .get(&(class, slot))
-            .ok_or("no matching live view for the final descriptor bytes")?;
+        let missing = "no matching live view for the final descriptor bytes";
+        let p = self.publication((class, slot), exact, missing)?;
+        let Fact::View(fact) = &p.fact else {
+            return Err(missing.into());
+        };
+        let owner = &p.owner;
         owner.pin(keep)?;
+        if slot.gpu_va != 0 && self.address_generation(slot.gpu_va) != Some(owner.generation) {
+            return Err("view address no longer identifies its backing allocation".into());
+        }
         Ok((
             Arc::as_ptr(owner) as usize,
             fact.as_ref().map_err(|e| e.to_string())?,

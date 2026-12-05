@@ -33,7 +33,12 @@ fn directory(
         }
     }
     let n = rows.len();
-    for (&(class, slot), (owner, view)) in &live.views {
+    for (&(class, slot), records) in &live.views {
+        // The GPU directory has no CPU slot identity. Only an unambiguous
+        // encoding can be published here, even for bridge-owned heaps.
+        let Some(p) = records.unique() else { continue };
+        let super::Fact::View(view) = &p.fact else { continue };
+        let owner = &p.owner;
         if !matches!(class, Class::Srv | Class::Uav)
             || slot.texture_view_id != 0
             || slot.metadata > u64::from(u32::MAX)

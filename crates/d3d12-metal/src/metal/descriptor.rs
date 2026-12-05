@@ -8,7 +8,7 @@
 //! * RTV/DSV heaps are host memory holding 32-byte
 //!   [`TargetView`](super::cmdlist::TargetView) records.
 
-pub use super::native::sampler_heap;
+pub use super::native::{resource_heap, sampler_heap};
 use super::resource::MtlBuffer;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -58,8 +58,9 @@ pub struct DescriptorHeap {
     pub kind: u32,
     pub count: u32,
     pub shader_visible: bool,
-    /// CPU handle of descriptor 0. After a direct CBV/SRV/UAV write, call
-    /// [`bump_desc_heap_gen`] before recording commands that consume the new entry.
+    /// CPU handle of descriptor 0. On raw heaps publish writes with
+    /// [`bump_desc_heap_gen`] or [`bump_desc_heap_range`]. On tracked heaps
+    /// use the writers in [`resource_heap`] or [`sampler_heap`].
     pub cpu_base: usize,
     /// GPU handle of descriptor 0 (0 when not shader-visible).
     pub gpu_base: u64,
@@ -208,12 +209,20 @@ pub fn bump_desc_heap_gen() {
 }
 
 /// Publish completed CBV/SRV/UAV descriptor writes to `[cpu_addr, cpu_addr + byte_len)`.
+/// This is a raw overwrite. It erases native write provenance for every
+/// touched slot, even if the bytes are unchanged.
 ///
 /// CPU-only staging heaps skip atomic writes completely via [`overlaps_shader_visible_cbv_srv_uav`];
 /// writes into a shader-visible `CBV_SRV_UAV` heap bump only the 128-byte-aligned 64 KiB
 /// stripe(s) covering the written range.
 #[inline]
 pub fn bump_desc_heap_range(cpu_addr: usize, byte_len: usize) {
+    resource_heap::invalidate(cpu_addr, byte_len);
+    publish_desc_heap_range(cpu_addr, byte_len);
+}
+
+#[inline]
+pub(super) fn publish_desc_heap_range(cpu_addr: usize, byte_len: usize) {
     if cfg!(test) || super::cmdlist::opt_cs_bind_intra_safe_env() {
         DESC_HEAP_GEN.fetch_add(1, Ordering::Release);
     }
@@ -322,9 +331,6 @@ impl DescriptorHeap {
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
-        if self.kind == heap_kind::SAMPLER {
-            sampler_heap::forget(self.cpu_base);
-        }
         #[cfg(target_os = "macos")]
         if matches!(self.kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
             super::dispatch_snapshot::slots::forget_heap(self.cpu_base, self.count.max(1) as usize);
@@ -348,8 +354,14 @@ impl Drop for DescriptorHeap {
         if self.gpu_bytes != 0 {
             super::device::note_desc_free(self.gpu_bytes);
         }
+        // Use storage identity even if a Rust caller changed the public handles.
+        let (gpu, cpu) = match &self.storage {
+            Storage::Gpu(b) => (b.gpuAddress(), b.contents().as_ptr() as usize),
+            Storage::Host(v) => (0, v.as_ptr() as usize),
+        };
+        let leased = super::native::unregister_heap(gpu, cpu);
         if let (Storage::Gpu(b), Some(d)) = (&self.storage, super::device()) {
-            if !super::native::unregister_heap(self.gpu_base) {
+            if !leased {
                 d.remove_resident(ProtocolObject::from_ref(&**b));
             }
         }
@@ -420,13 +432,16 @@ pub enum UavClearLookup {
     /// Descriptor resolved cleanly (exact handle match, resource fallback, or
     /// `None` whole-texture clear when no UAV descriptor was tracked).
     Found(Option<[u8; 40]>),
-    /// Buffer UAV clear with no tracked UAV descriptor at `cpu` or for `resource`.
+    /// No matching live UAV in a tracked heap, or no legacy buffer view.
     MissingBufferView,
 }
 
 /// Resolve the `D3D12_UNORDERED_ACCESS_VIEW_DESC` for `ClearUnorderedAccessView*`
 /// at CPU descriptor handle `cpu` targeting `resource`.
 pub fn resolve_uav_for_clear(cpu: usize, resource: &super::resource::Resource, what: &str) -> UavClearLookup {
+    if let Some(exact) = resource_heap::clear(cpu, resource) {
+        return exact;
+    }
     let res_key = resource as *const super::resource::Resource as usize;
     let m = uav_descs().lock().unwrap();
     match m.by_handle.get(&cpu).copied() {

@@ -21,6 +21,25 @@ use std::sync::{Mutex, OnceLock};
 
 pub type Entry = [u8; 24];
 
+/// Carry the registration returned by this encoding operation. Another
+/// write can publish identical bytes with different facts before the
+/// caller even gets a chance to store this descriptor.
+#[derive(Clone, Copy)]
+pub(super) struct Encoded {
+    pub(super) bytes: Entry,
+    pub(super) view: Option<super::native::Generation>,
+}
+
+impl Encoded {
+    pub(super) fn plain(bytes: Entry) -> Self {
+        Self { bytes, view: None }
+    }
+
+    pub(super) fn gpu_va(self) -> u64 {
+        u64::from_le_bytes(self.bytes[..8].try_into().unwrap())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Active software typed-buffer format mask (for Metal function-constant PSO specialization)
 // ---------------------------------------------------------------------------
@@ -394,7 +413,7 @@ fn buffer_entry(
     flags: u32,
     writable: bool,
     counter: Option<(&Resource, u64)>,
-) -> Result<Entry, String> {
+) -> Result<Encoded, String> {
     let Some(b) = r.buffer() else {
         return Err("buffer view of a non-buffer resource".into());
     };
@@ -442,7 +461,7 @@ fn buffer_entry(
             None
         };
         let Some((off, size)) = plan_raw_or_structured_buffer_view(len, elem, first, num) else {
-            return Ok(DescriptorTableEntry::NULL.to_bytes());
+            return Ok(Encoded::plain(DescriptorTableEntry::NULL.to_bytes()));
         };
         if let Some((cr, coff)) = validated_counter {
             cr.register_ptr();
@@ -474,14 +493,14 @@ fn buffer_entry(
                 typed_buffer: false,
             };
             let entry = DescriptorTableEntry::buffer_view(&v);
-            if let Some((_, view)) = native {
-                super::native::note_counter(r, cr, entry, first, num, stride, coff, view);
-            }
-            return Ok(entry.to_bytes());
+            let view = native.and_then(|(_, view)| {
+                super::native::note_counter(r, cr, entry, first, num, stride, coff, view)
+            });
+            return Ok(Encoded { bytes: entry.to_bytes(), view });
         }
         let entry = DescriptorTableEntry::buffer(base + off, dxil_metal::runtime::buffer_metadata(size, 0, false));
-        super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
-        return Ok(entry.to_bytes());
+        let view = super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
+        return Ok(Encoded { bytes: entry.to_bytes(), view });
     }
     // Check the guest contract first. A Metal texture format or a software
     // conversion routine alone says nothing about legal Direct3D buffer views.
@@ -520,7 +539,7 @@ fn buffer_entry(
         }
     }
     let entry = match plan {
-        TypedBufferPlan::Empty => return Ok(DescriptorTableEntry::NULL.to_bytes()),
+        TypedBufferPlan::Empty => return Ok(Encoded::plain(DescriptorTableEntry::NULL.to_bytes())),
         TypedBufferPlan::Native { format, offset, elements, metadata_size } => {
             let swz = if writable { SWIZZLE_IDENTITY } else { swizzle(mapping, dxgi) };
             let id = r
@@ -557,8 +576,8 @@ fn buffer_entry(
         }
     };
     r.note_view_kind(super::resource::HK_TYPED_BUF);
-    super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
-    Ok(entry.to_bytes())
+    let view = super::native::note_buffer(r, writable, entry, dxgi, first, num, stride, raw, mapping);
+    Ok(Encoded { bytes: entry.to_bytes(), view })
 }
 
 fn u32s(d: &[u8], i: usize) -> u32 {
@@ -574,26 +593,29 @@ fn u64at(d: &[u8], off: usize) -> u64 {
 /// `CreateShaderResourceView(resource, desc)`; `desc` = the 40-byte
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` or `None` (whole resource).
 pub fn srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry, String> {
-    #[cfg(target_os = "macos")]
-    if super::dispatch_snapshot::armed() {
-        return make_srv_entry(r, desc).inspect(|e| {
-            if let Some(r) = r {
-                super::dispatch_snapshot::record_descriptor(r, false, *e, desc);
-            }
-        });
-    }
-    make_srv_entry(r, desc)
+    encode_srv(r, desc).map(|e| e.bytes)
 }
 
-fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry, String> {
+pub(super) fn encode_srv(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encoded, String> {
+    let e = make_srv_entry(r, desc)?;
+    #[cfg(target_os = "macos")]
+    if super::dispatch_snapshot::armed() {
+        if let Some(r) = r {
+            super::dispatch_snapshot::record_descriptor(r, false, e.bytes, desc);
+        }
+    }
+    Ok(e)
+}
+
+fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encoded, String> {
     let Some(r) = r else {
         // NULL resource: null descriptor (acceleration structures excepted).
         if let Some(d) = desc {
             if u32s(d, 1) == 11 {
-                return Ok(DescriptorTableEntry::buffer(u64at(d, 16), 0).to_bytes());
+                return Ok(Encoded::plain(DescriptorTableEntry::buffer(u64at(d, 16), 0).to_bytes()));
             }
         }
-        return Ok(DescriptorTableEntry::NULL.to_bytes());
+        return Ok(Encoded::plain(DescriptorTableEntry::NULL.to_bytes()));
     };
     r.register_ptr();
     let Some(d) = desc else {
@@ -604,9 +626,11 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry
         let fmt = r.mtl_format;
         let ty = t.textureType();
         let view = r.texture_view_id(fmt, ty, (0, r.desc.mip_levels()), (0, r.desc.array_size()));
-        return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
-            r, None, false, *e, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
-        ));
+        let bytes = texture_entry(view, 0.0)?;
+        let view = super::native::note_texture(
+            r, None, false, bytes, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
+        );
+        return Ok(Encoded { bytes, view });
     };
     let dxgi = u32s(d, 0);
     let dimension = u32s(d, 1);
@@ -647,7 +671,9 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Entry
     };
     // Single-slice 2D views of an array texture keep their slice.
     let view = r.texture_view_id_swizzled_min_lod(fmt, physical, mips, slices, swz, min_lod);
-    texture_entry(view, min_lod).inspect(|e| super::native::note_texture(r, Some(d), false, *e, physical, fmt, mips, slices, swz))
+    let bytes = texture_entry(view, min_lod)?;
+    let view = super::native::note_texture(r, Some(d), false, bytes, physical, fmt, mips, slices, swz);
+    Ok(Encoded { bytes, view })
 }
 
 /// `CreateUnorderedAccessView(resource, counter, desc)`; `desc` = the
@@ -663,27 +689,34 @@ pub fn uav_entry_with_counter(
     counter: Option<(&Resource, u64)>,
     desc: Option<&[u8; 40]>,
 ) -> Result<Entry, String> {
+    encode_uav(r, counter, desc).map(|e| e.bytes)
+}
+
+pub(super) fn encode_uav(
+    r: Option<&Resource>,
+    counter: Option<(&Resource, u64)>,
+    desc: Option<&[u8; 40]>,
+) -> Result<Encoded, String> {
+    let e = make_uav_entry(r, counter, desc)?;
     #[cfg(target_os = "macos")]
     if super::dispatch_snapshot::armed() {
-        return make_uav_entry(r, counter, desc).inspect(|e| {
-            if let Some(r) = r {
-                super::dispatch_snapshot::record_descriptor(r, true, *e, desc);
-            }
-        });
+        if let Some(r) = r {
+            super::dispatch_snapshot::record_descriptor(r, true, e.bytes, desc);
+        }
     }
-    make_uav_entry(r, counter, desc)
+    Ok(e)
 }
 
 fn make_uav_entry(
     r: Option<&Resource>,
     counter: Option<(&Resource, u64)>,
     desc: Option<&[u8; 40]>,
-) -> Result<Entry, String> {
+) -> Result<Encoded, String> {
     let Some(r) = r else {
         if counter.is_some() {
             return Err("UAV counter requires a structured buffer resource".into());
         }
-        return Ok(DescriptorTableEntry::NULL.to_bytes());
+        return Ok(Encoded::plain(DescriptorTableEntry::NULL.to_bytes()));
     };
     r.register_ptr();
     let Some(d) = desc else {
@@ -695,9 +728,11 @@ fn make_uav_entry(
         }
         let t = r.texture().ok_or("no texture")?;
         let view = r.texture_view_id(r.mtl_format, t.textureType(), (0, 1), (0, r.desc.array_size()));
-        return texture_entry(view, 0.0).inspect(|e| super::native::note_texture(
-            r, None, true, *e, t.textureType(), r.mtl_format, (0, 1), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
-        ));
+        let bytes = texture_entry(view, 0.0)?;
+        let view = super::native::note_texture(
+            r, None, true, bytes, t.textureType(), r.mtl_format, (0, 1), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
+        );
+        return Ok(Encoded { bytes, view });
     };
     let dxgi = u32s(d, 0);
     let dimension = u32s(d, 1);
@@ -744,7 +779,9 @@ fn make_uav_entry(
     let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let view = r.texture_view_id(fmt, physical, (mip, 1), slices);
-    texture_entry(view, 0.0).inspect(|e| super::native::note_texture(r, Some(d), true, *e, physical, fmt, (mip, 1), slices, SWIZZLE_IDENTITY))
+    let bytes = texture_entry(view, 0.0)?;
+    let view = super::native::note_texture(r, Some(d), true, bytes, physical, fmt, (mip, 1), slices, SWIZZLE_IDENTITY);
+    Ok(Encoded { bytes, view })
 }
 
 #[cfg(test)]
