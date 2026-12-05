@@ -5,6 +5,8 @@ use descriptor::{resource_heap as srv, sampler_heap as sam};
 use dxil_metal::{native::NativeBindings, root_signature::flags};
 use views::SamplerDesc;
 
+#[path = "packed_filter/color_order.rs"]
+mod color_order;
 #[path = "packed_filter/edges.rs"]
 mod edges;
 #[path = "packed_filter/guards.rs"]

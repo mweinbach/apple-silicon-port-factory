@@ -2,7 +2,7 @@
 //! Walk their *submitted* operands in order. In D3D's advanced model the
 //! first use needs no activation, but two distinct uses of the same bytes
 //! need an intervening alias barrier. A new Execute call starts fresh.
-use super::handoff::Earlier;
+use super::{color::Read, handoff::Earlier};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +22,16 @@ struct Last {
     end: u64,
     owner: usize,
     allowed: Vec<usize>,
-    earlier: Option<Earlier>,
+    earlier: Option<Box<Evidence>>,
+}
+
+// Both proofs expire on precisely the same storage access. A possible
+// reader for an actual RTV clear alone cannot justify a compute discard.
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct Evidence {
+    compute: Option<Earlier>,
+    color: Option<Read>,
 }
 
 impl Last {
@@ -164,20 +173,26 @@ impl Activity {
         }
     }
 
+    fn evidence(&mut self, r: Range) -> Option<&mut Evidence> {
+        let last = self.spans.get_mut(&(r.heap, r.lo))?;
+        if last.owner != r.owner || last.end != r.hi || !last.allowed.is_empty() {
+            return None;
+        }
+        self.tagged = true;
+        self.barriers += 1;
+        Some(last.earlier.get_or_insert_with(Default::default))
+    }
+
     pub(super) fn remember(&mut self, r: Range, earlier: Earlier) {
-        if let Some(last) = self.spans.get_mut(&(r.heap, r.lo)) {
-            if last.owner == r.owner && last.end == r.hi && last.allowed.is_empty() {
-                last.earlier = Some(earlier);
-                self.tagged = true;
-                self.barriers += 1;
-            }
+        if let Some(e) = self.evidence(r) {
+            e.compute = Some(earlier);
         }
     }
 
     pub(super) fn earlier(&self, r: Range) -> Option<(usize, Earlier)> {
         let last = self.spans.get(&(r.heap, r.lo))?;
         (last.end == r.hi && last.allowed.is_empty()).then_some(())?;
-        Some((last.owner, last.earlier?))
+        Some((last.owner, last.earlier.as_ref()?.compute?))
     }
 
     /// Consume exactly one rejected interval, only after independently
@@ -196,6 +211,34 @@ impl Activity {
         last.earlier = None;
         self.barriers += 1;
         Ok(())
+    }
+
+    pub(super) fn remember_color(&mut self, read: Read) {
+        if let Some(e) = self.evidence(read.range) {
+            e.color = Some(read);
+        }
+    }
+
+    // A split remainder must never masquerade as the whole old placement.
+    // Consume the exact interval without granting any later switches back.
+    pub(super) fn clear_after_read(
+        &mut self,
+        next: Range,
+        size: [u32; 2],
+        start: usize,
+    ) -> Option<Read> {
+        let last = self.spans.get_mut(&(next.heap, next.lo))?;
+        let read = last.earlier.as_ref()?.color?;
+        if last.end != next.hi || !last.allowed.is_empty() || last.owner == next.owner
+            || read.range != (Range { owner: last.owner, ..next })
+            || read.size == size || read.step < start
+        {
+            return None;
+        }
+        last.owner = next.owner;
+        last.earlier = None;
+        self.barriers += 1;
+        Some(read)
     }
 }
 

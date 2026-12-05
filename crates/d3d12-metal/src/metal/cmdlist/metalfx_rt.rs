@@ -1575,6 +1575,9 @@ impl CommandList {
         self.bar.has_gpu_work = true;
         self.bar.uav_passthrough.clear();
         self.bar.cs_disp_passthrough.clear();
+        if let Some(plan) = &mut self.native_checks {
+            plan.color_start = plan.steps.len();
+        }
         let policy = metalfx_post_sync_policy(
             output_usage,
             has_fence,

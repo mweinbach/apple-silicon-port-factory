@@ -42,6 +42,9 @@ pub mod view_flags {
     // D3D11.3 §17.13 checks simultaneous SRV bindings against the DSV
     // flags independently of the current depth/stencil state.
     pub(in crate::metal::cmdlist) const D3D11_DSV: u32 = 0x400;
+    // Positive provenance from the original RTV, before narrowing mip
+    // and plane or clamping slices. Recheck the backing at the clear.
+    pub(in crate::metal::cmdlist) const EXACT_RTV_2D: u32 = 0x800;
 }
 
 fn clamp_slices(total: u32, first: u32, size: u32) -> (u32, u32) {
@@ -137,11 +140,14 @@ impl TargetView {
         if r.texture().is_none() {
             return Err("RTV of a buffer is not supported".into());
         }
-        let Some(d) = desc else {
-            return Ok(Self::whole(r, r.mtl_format));
-        };
-        let fmt = crate::format::view_format(d[0], r.mtl_format);
+        let fmt = desc.map_or(r.mtl_format, |d| crate::format::view_format(d[0], r.mtl_format));
         let mut v = Self::whole(r, fmt);
+        if r.placed_in.is_some() && r.desc.Format == 26 && desc.is_none_or(|d| {
+            matches!(d[0], 0 | 26) && matches!(d, [_, 4, 0, 0, _, _])
+        }) {
+            v.flags = view_flags::EXACT_RTV_2D;
+        }
+        let Some(d) = desc else { return Ok(v) };
         let u = &d[2..];
         let arr = r.desc.array_size();
         match d[1] {
@@ -173,6 +179,12 @@ impl TargetView {
             dim => return Err(format!("RTV view dimension {dim}")),
         }
         Ok(v)
+    }
+
+    /// A bridge that defaulted missing clear arguments has no proof of
+    /// an explicit, complete initialization. Keep ordinary RTV handling.
+    pub fn invalidate_clear_proof(&mut self) {
+        self.flags &= !view_flags::EXACT_RTV_2D;
     }
 
     /// `CreateDepthStencilView(resource, desc)`; `desc` = 6 u32 words

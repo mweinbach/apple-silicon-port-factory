@@ -35,6 +35,12 @@ impl Image {
         }
     }
 
+    pub(super) fn packed_color_size(self) -> Option<[u32; 2]> {
+        (!self.volume && self.format == 26 && self.size[2] == 1
+            && self.flags == flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS)
+            .then_some([self.size[0], self.size[1]])
+    }
+
     fn replaces(self, old: Self) -> bool {
         let expected = if self.volume {
             flags::ALLOW_UNORDERED_ACCESS

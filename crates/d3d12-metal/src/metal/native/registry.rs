@@ -5,6 +5,7 @@
 #[path = "ray.rs"]
 mod ray;
 mod activity;
+mod color;
 mod counters;
 mod depth;
 mod handoff;
@@ -16,6 +17,7 @@ pub mod sampler_heap;
 mod slot_writes;
 pub(in crate::metal) use counters::note_counter;
 pub(super) use placement::IndexedPlacements;
+pub(in crate::metal) use color::ColorClear;
 pub(super) use handoff::Image;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
