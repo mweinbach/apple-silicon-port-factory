@@ -11,6 +11,12 @@ the historical compatibility path and its measurements. The [initial proposal](d
 and [capture analysis](design/SHADER_PIPELINE_EVIDENCE.md) explain why the
 project measures complete pipelines before changing producer selection.
 
+For the current [native results and limits](design/SHADER_KIT_COVERAGE.md),
+check both pipeline links and GPU readbacks. Vulkan has two consumers.
+The [direct Metal host](VULKAN_PROGRAMS.md) supplies reflected program
+state. The [guest bridge](VULKAN_SHADERS.md) supports a narrower set of
+layouts through MoltenVK, with optional [offline playback](VULKAN_PACKAGING.md).
+
 ---
 
 ## 1. Compatibility inputs

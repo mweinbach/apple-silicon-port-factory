@@ -1,0 +1,357 @@
+# Native shader coverage on M3 Ultra
+
+The [shader kit](../SHADER_KIT.md) translated, compiled and linked **7,750
+of 7,750** captured Direct3D pipeline recipes. With scalar block layout
+enabled, **587 of 587 valid** files in the pinned Vulkan sample set
+participated in a Metal link. Five other files failed independent SPIR-V
+validation. A separate build covers all 592 sample paths using five
+documented replacement inputs.
+
+These tests used an Apple M3 Ultra, macOS 27.3 build 26C5047e and Xcode
+27.3. Each count answers a different question. The device can open a
+function before it has a compatible partner. A pipeline can link before
+the guest supplies a descriptor. A dispatch can complete and return
+different bytes. Keep the checks in that order when qualifying a new title.
+
+## Direct3D
+
+| Private capture | Earlier native links | Native links | Standalone requests | Distinct standalone keys |
+| --- | ---: | ---: | ---: | ---: |
+| Alan Wake 2 | 1,410 / 1,464 | 1,464 / 1,464 | 4,089 / 4,089 | 1,440 |
+| Marvel's Spider-Man 2 | 4,473 / 6,286 | 6,286 / 6,286 | 18,225 / 18,225 | 3,051 |
+
+The [earlier run](SHADER_KIT_RESULTS.md) measured the same recipe streams.
+Both columns count complete original recipes, including their recorded
+indirect variants. The additional 1,867 links required work on compute
+synchronization, missing PHI values, fragment gradients, color exports,
+raster order and Metal control flow. No game shader was substituted.
+The standalone stream also contains repeated requests and historical
+key formats. Its denominator is independent of the pipeline stream.
+
+Compute coverage rose from **1,079 to 1,095 of 1,095**. The complete
+breakdown counts each recipe once.
+
+| Pipeline | Alan Wake 2 linked / captured | Spider-Man 2 linked / captured |
+| --- | ---: | ---: |
+| Compute | 581 / 581 | 514 / 514 |
+| Ordinary graphics | 780 / 780 | 5,673 / 5,673 |
+| Geometry | — | 2 / 2 |
+| Tessellation | — | 97 / 97 |
+| Mesh | 103 / 103 | — |
+
+Use the [capture check](../SHADER_KIT.md#check-a-direct3d-capture). Pin
+the two record streams by SHA-256 and keep the blobs beside them.
+
+| Capture | Stream | SHA-256 |
+| --- | --- | --- |
+| Alan Wake 2 | `records.aw2m` | `dac447f16f1bbad63c9a5aefb4805369eae9d9fc0aa72874c3f4a1fd14d59604` |
+| Alan Wake 2 | `records.p2m` | `5933d927713d53db383c952212bbfc54a6a62ccbee2e19a0070ca98907543659` |
+| Spider-Man 2 | `records.aw2m` | `b7fe4bb4597f8651c540f52899ea3a7b201dab83c585f66875bd800bf1b98e93` |
+| Spider-Man 2 | `records.p2m` | `ff3f0bff11cf639918105890b522769645f1d742142306d3b27dd25b35e5503d` |
+
+**Read the source notes.** They occur on 125 and 1,825 recipes respectively.
+One shader can have several notes. Use `native-coverage --deny-source-notes`
+when a review requires zero notes. In particular,
+
+* Selected [undefined PHI inputs](NATIVE_DXIL_PHI_REFINEMENT.md) and
+  [unwritten color lanes](../../crates/d3d12-metal/NATIVE_FRAGMENT_EXPORTS.md)
+  receive explicit values. Later stores still execute. Blend equations can
+  observe the chosen alpha.
+* [Workgroup synchronization](NATIVE_DXIL_COMPUTE_SYNCHRONIZATION.md) records
+  padded barriers, serialized stores and selected shared memory values.
+  [UAV ordering](../../crates/dxil-metal/src/native_dxil/memory/UAV.md)
+  describes the required publication chain. Source races and unspecified
+  values need independent controls.
+* [Pixel gradients](../../crates/dxil-metal/src/native_dxil/FRAGMENT_GRADIENTS.md)
+  can require neighboring helper lanes. A direct input can have a defined
+  derivative where a conditional temporary has an unspecified neighbor.
+  Keep these components separate in comparisons.
+* Twelve standalone Spider-Man requests need a specific
+  [ordered vertex partner and draw state](NATIVE_RASTER_ORDER.md).
+  A standalone explicit integer mask transports register bits without
+  inferring a signed target format.
+
+[Descriptor admission](NATIVE_DESCRIPTOR_ADMISSION.md) checks the final
+views, lifetimes and aliases. On supported indexed paths the GPU also
+checks the actual selection. Wait for the completion result. A successful
+link, an earlier table or a CPU read of a volatile constant cannot replace
+these checks.
+
+### What the player needs
+
+Across both standalone inventories, 4,360 distinct input byte strings
+produced 4,491 request keys and 4,158 distinct Metal library hashes.
+Different options can produce identical library bytes. Keep the exact
+request keys and their metadata. The isolated player opened the named
+Metal functions from disk for all 22,314 requests, including repetitions.
+Native DXIL handled 22,134 and native DXBC handled 180. Removing the cache
+made every request miss. Of the original requests, 4,077 carry source notes.
+
+We also built separate, locally signed native apps from the two complete
+captures. Each app carries portable libraries and manifests. We denied
+access to conversion tools and external converter libraries, started with
+empty user caches and verified the signature after playback. On this Mac,
+preparation includes 79 utility compute pipelines. The destination builds
+its own device archives. Run both the cold check and the separate strict
+verification described in [the packaging guide](../SHADER_KIT.md#prepare-another-machine).
+Check actual archive hits, memory reuse, misses and compilations.
+An entry in an index alone cannot establish that Metal reopened a pipeline.
+
+The first preparation used the bundled libraries without any shader
+compilation. A separate verification process then made the following
+lookups. It had zero misses and built zero pipelines.
+
+| Capture | Standalone library hits | Recipes verified | Device archive hits | Device memory hits |
+| --- | ---: | ---: | ---: | ---: |
+| Alan Wake 2 | 4,089 | 1,464 | 1,596 | 9 |
+| Spider-Man 2 | 18,225 | 6,286 | 6,072 | 214 |
+
+Count device lookups separately. A recipe can need several pipelines,
+including a companion that checks a vertex shader's indexed reads.
+Several recipes can also reuse one pipeline. The archive additionally
+contains the utility pipelines. A later draw can require a variant
+that never appeared during capture.
+
+For example, on this device a rasterization-disabled vertex helper could
+run but could not reopen from a serialized archive. Bundled counted draws
+can use a prebuilt compute expander, which can split an encoder. Direct
+requests for a missing vertex pipeline still fail. GPU shader instrumentation
+also produced an incompatible archive on this OS. We used API validation
+for archive checks and ran shader validation separately for execution tests.
+
+Capture indirect work as well as pipeline creation. Two controlled mesh
+draws needed indirect variants absent from their original records. Strict
+playback rejected the missing variants. Adding the two records from those
+draws and preparing the archive again gave three device hits per process,
+including the compute helper, with zero compiles. Keep these additional
+records separate when reporting the original 7,750.
+
+### Interactive checks
+
+We used private copies of the games and save data. The Alan Wake 2
+forest rendered, responded to movement and camera input and displayed
+the movement tutorial. One pass sampled the floating-point bits of a
+single R32_UINT image while also reading its integers. The
+[paired view](../../crates/d3d12-metal/NATIVE_PAIRED_R32.md) preserves
+the integer load and gives only the sample a float view. The observed
+177 × 99 input contained all zeros. A separate marker and nonzero test
+checked all 17,523 pixels against a matching float view. This is an
+explicit compatibility choice for a mismatched declaration.
+
+In this scene, many draws need the same large descriptor tables. The
+renderer now shares verified pages during submission. It checks the
+current writes, generations, conflicting spans and placement order.
+The GPU still checks selected slots and reports faults for each operation.
+We repeated the same forest input with warm caches before and after these
+changes. No run in this table compiled a shader or a pipeline.
+
+| Development build, in run order | Still frame interval | Moving frame interval | GPU busy while moving |
+| --- | ---: | ---: | ---: |
+| Before sharing across operations | 831 ms | 881 ms | 117 ms |
+| With shared tables and placement checks | 141 ms | 164 ms | 95 ms |
+| Repeat of the earlier build | 588 ms | 664 ms | 101 ms |
+| With the additional descriptor scan changes | 110 ms | 127 ms | 103 ms |
+
+Each row uses the median of 20 still and 42 moving frames around the
+same controller input. The development player ran headless at optimization
+level 1, with Metal instrumentation off. Other builds ran on the Mac.
+The long intervals and variation matter. GPU work overlaps CPU work, so
+these measurements cannot isolate shader execution time. They cover one
+route and include changes elsewhere in the renderer.
+
+We also joined the last run's [frame report](../FRAME_RECIPE_REPORT.md)
+to the recorded recipes, including one additional live record. Nine of
+the 42 moving frames had retained encoder details. In those nine examples
+one mesh pipeline accounted for a median 38.8 ms of exclusive encoder
+time. This includes raster and pixel work. Mixed encoders accounted for
+a median 15.7 ms. Isolate the individual dispatches before attributing
+that time to a compute program. Retained examples can differ from the
+full window, and the independent medians do not sum to a frame interval.
+
+### What the captured dispatches returned
+
+The [replay tool](../../crates/d3d12-replay) restores the recorded inputs,
+runs the kernel and compares every retained byte, including unchanged
+ranges. The following checks use original dispatches. They cover particular
+inputs. The compiler and renderer tests also use authored resources to vary
+branches, descriptors, scheduling and error paths.
+
+| Dispatch | Exact native comparison with the recorded GPU bytes |
+| --- | --- |
+| Mip generation | Matched all 19,726,188 bytes. Changing the GPU-visible level to one outside the proof faults before the guest signal. |
+| Wind, both predicates zero | Matched all 145,753,216 bytes, including 476,255 changed bytes. |
+| Two-channel half-float blend | Matched all 10,819,482 bytes. The 553 changed bytes only affect signs of zero. A separate nonzero control checks the rounded pairs and their dependent mask. |
+| Wind, earlier input | Mismatch in 757 red half-floats, one representable step each. |
+| Skinning | Mismatch in 1,799 bytes. Each changed packed field moved by one code across 1,785 affected vertices. |
+| Bounds | Mismatch in 31,236 bytes, affecting 19,209 of 27,154 records. |
+| Triangle selection | Mismatch in the output order. All 1,159 members, counters, guards and the order inside each of 68 wave reservations agreed. |
+| Packed 2D outputs | Mismatch in values and membership. Native returned 833,749 records and the original library returned 841,235. Even the original library changes the output order on replay. |
+| Packed volumes | Mismatch in 258 and 1,755 bytes in two images. The original replay matched all 637,302,024 captured bytes. Both native runs produced identical images. |
+| Single cube | Mismatch in 1,898,719 of 590,892,544 bytes. The shader declares a cube and receives a one-cube array. |
+| Array mip stores | Mismatch in the texture. The recording left all 134,916,800 bytes unchanged. Native wrote lower levels. |
+| Half-resolution normals | Mismatch in 6,983 bytes in one half-float output. The other eight resources matched. The recorded library reproduced all 141,820,000 bytes. |
+
+Three of these twelve dispatches matched exactly. Replay with only cached
+native libraries gave the same pass or fail result in each case. The two
+deliberately incomplete texture captures below are separate error checks.
+Keep the nine exact comparison failures visible. Separate checks help
+distinguish likely causes.
+
+* **Wind.** The [inactive view checks](../../crates/d3d12-metal/NATIVE_INACTIVE_SRVS.md)
+  read the actual uniform on the GPU. Supplying compatible views preserved
+  each backend's result. On finite controls, separate and contracted
+  multiply-add models predicted the two outputs. The earlier capture also
+  contains nonfinite constants. Its largest observed difference was
+  0.000030517578125.
+* **Skinning and bounds.** Source-order binary32 arithmetic reproduced
+  every native output byte. Contraction, reassociation and independently
+  measured fast operations on this device reproduced the recorded bytes.
+  These models infer how the results arose. The largest center component
+  difference was about 0.00001526 and the largest radius difference about
+  0.00000859. A controlled plane decision flipped. Two wave leaders can
+  store the same bounds. Even a separate single-writer test retained the
+  numerical differences. On the matching contracted radicands, 643 of the
+  measured reference square roots exceeded one ULP of the real root.
+  Treat visibility and packing thresholds as open questions on new inputs.
+* **Triangle selection.** Independent atomic reservations can change order.
+  [Partial texture capture](../../crates/d3d12-replay/TEXTURE_SUBSET.md)
+  retained 1,250 slots and omitted 261,918. Two smaller captures faulted
+  when the GPU selected an omitted entry. All candidate textures in the
+  successful dispatch were opaque. Separate [sampler tests](../../crates/d3d12-metal/NATIVE_SAMPLER_LOD.md)
+  exercise fractional bias and found reference disagreements.
+* **Packed 2D outputs.** The snapshot includes an explicitly created
+  null Texture2D input. The original replay matched all resources apart
+  from the allocation order in the index buffer. Native also differed in
+  9,375 half-float pixels and 266 low bytes in a second output. The CLI
+  reports both comparisons when the reference completes with different
+  bytes and the user requests native replay. Repeating the 2D and volume
+  dispatches with wider outputs isolated differences before the packed
+  stores. Narrowing each producer's own values reproduced its stored bits.
+  An independent evaluation of the DXIL with measured Metal operations
+  reproduced the native images and record membership. Some lanes had
+  nonfinite intermediate values, so this observation is device-specific.
+* **[Single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md).**
+  The native implementation exposes the six selected faces as one cube
+  in a private table. A separate GPU predicate excludes an inactive
+  array read. On an earlier capture, correcting either or both view shapes
+  left every native byte unchanged. Changing the selected BC6H data
+  affected 514,080 texels. With matching view shapes on both backends,
+  the two images still differed at 445 and 17 texels respectively, by
+  one packed code per differing channel.
+* **[Array mip stores](../../crates/d3d12-metal/NATIVE_ARRAY_UAV.md).**
+  The capture retains the original single-image
+  views and four explicitly written null UAVs. Native uses private
+  one-layer array views. Two real outputs address mip 5 through slots
+  with different coherence declarations. Writers can race, and the
+  counter alone cannot publish their data. The original dimension
+  mismatch gives no portable reference. A control with matching arrays,
+  disjoint outputs, six levels and exactly representable input values
+  matched the independent reduction. With the original data, separate
+  reductions using the precision of each path accounted for all 87,360
+  uncontested texels, including untouched data. This excludes the
+  overlapping mip and the two levels that depend on publication.
+* **[Half-resolution normals](../../crates/d3d12-metal/NATIVE_UNORM_STORES.md).**
+  The shader declares normalized stores
+  and the application binds RGBA16_FLOAT. The native path follows the
+  conversion of the actual view and warns about the mismatch. Keep
+  that choice separate from a claim about Windows. The older
+  [typed UAV declaration and store rules](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+  cover both type agreement and conversion. The two results differ on
+  3,650 half-float words by one representable step and on three zero
+  signs. Switching the destination to a matching RGBA16_UNORM view
+  still leaves 170 one-code differences. A separate CPU evaluation of
+  the DXIL using individual float operations and the respective storage
+  conversions reproduced both entire native outputs. Microsoft's
+  [typed load guidance](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads)
+  describes loads with floating-point elements.
+
+Use `d3d12-replay --dispatch FILE --inspect` first. With partial tables,
+unwritten entries or required cube or array UAV projections, use `--native` for
+checked execution against the recorded bytes. Never infer safety for
+an unchecked reference replay from a native
+dispatch that happened to avoid a hole. A fault can follow earlier effects.
+See [indexed buffers](../../crates/d3d12-metal/NATIVE_INDEXED_RAW.md),
+[textures](../../crates/d3d12-metal/NATIVE_INDEXED_TEXTURE.md),
+[draws](../../crates/d3d12-metal/NATIVE_INDEXED_DRAW.md) and
+[placed allocations](NATIVE_PLACED_RESOURCES.md) for the admission rules.
+
+## Vulkan
+
+Use the [public inventory and commands](../../crates/dxil-metal/examples/vulkan-coverage/README.md#reproduce-the-public-inventory).
+The input is the `shaders` directory in
+[Khronos Vulkan-Samples](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders).
+There are 592 paths and 516 distinct modules. Validation uses Vulkan 1.3.
+An entry counts when its exact bytes and default specialization participate
+in a successful device link. Duplicate files can share that evidence.
+The group column counts the actual requests in the named group list, where
+stage order and compatibility also matter.
+
+| Input and group selection | Valid paths | Linked paths | Distinct linked entries | Linked groups |
+| --- | ---: | ---: | ---: | ---: |
+| Original, default layout | 584 | 583 | 507 | 32 / 34 |
+| Original, default layout plus a separate empty hit table | 584 | 584 | 508 | 33 / 35 |
+| Original, scalar block layout | 587 | 587 | 511 | 33 / 34 |
+| Prepared, scalar block layout | 592 | 592 | 516 | 35 / 35 |
+| Optimized prepared inputs | 592 | 592 | 516 | 35 / 35 |
+
+The reflection ray generator's original closest hit needs scalar layout.
+The extra empty hit table exercises the generator separately. The original
+Slang invocation-reorder group always fails. Its miss payload contains
+one `float3` where the generator and hits use three `float4` values.
+The same generator bytes also occur in the compatible GLSL group. Keep
+the incompatible tuple as a negative even when every valid entry links.
+
+The [recovery procedure](../../crates/dxil-metal/tools/spirv-reference/RECOVERY.md)
+retains 587 originals, takes three intact HLSL binaries from a predecessor
+and rebuilds two grid shaders from Slang sources. The prepared list includes
+the independent miss and a separately composed group with the GLSL miss.
+Its optimized copy uses the [checked binary pass](../VULKAN_PROGRAMS.md#export-optimized-spir-v).
+The kit validates outputs, remaps requests by digest, exports libraries and
+repeats device links using only the package and report. Keep each profile's
+inventory and strict exit status. Original checks retain invalid inputs
+(exit 3) and two dependent culling stages that cannot link alone on replay
+(exit 5). Both prepared checks pass strictly.
+
+We also rebuilt and reproduced the scalar and prepared packages separately
+for iOS 26 and iOS Simulator 26. On each target, the original scalar package
+contained 529 requests and 491 distinct libraries. The prepared package
+contained 484 requests and 446 libraries. The difference reflects how the
+stages were grouped. Use the input map to compare individual entries.
+
+### Which Vulkan path to use
+
+* A [Metal host](../VULKAN_PROGRAMS.md) can supply the reflected stage
+  contract. Examples include complete descriptor arrays, stored attachment
+  views, triangle tables, resident pointer targets, patch inputs, mesh
+  payloads, ray records and tensor data. Some probes supply synthetic
+  partners or adapt triangle attributes. The report records each choice.
+  A linked probe establishes neither an application's resource setup nor
+  every pixel value. The original culling task and mesh use nonuniform
+  group operations. Keep their readbacks observational.
+* A [Windows Vulkan guest](../VULKAN_SHADERS.md) still uses MoltenVK for
+  Vulkan commands. Capture actual supported graphics and compute pipelines,
+  build a [store](../VULKAN_STORE.md) and [package the matching driver](../VULKAN_PACKAGING.md).
+  The bridge checks driver capabilities and binding layout. A direct Metal
+  package with a custom host cannot be dropped into a stock Vulkan pipeline.
+* For playback with zero source builds use the sealed driver and a complete
+  store. The ordinary metadata driver compiles its own startup commands.
+  The [sealed build](../../crates/dxil-metal/tools/moltenvk/sealed/README.md)
+  embeds commands and rejects missing utility variants. Both still create
+  device pipelines. Apple tools compile MSL during offline production.
+
+### What ran through the Windows bridge
+
+The [signed app tests](../VULKAN_PACKAGING.md) exercise Win64 compute, a
+resizing graphics guest, a combined Direct3D and Vulkan package, and
+deliberately missing or inconsistent inputs. The two sealed graphics runs
+use discrete bindings and tier-2 argument buffers. Each reopens eight
+guest stage occurrences across six groups, checks four 192-word buffers
+and compares frames before and after resize. The driver reports eleven
+binary loads, six local pipeline builds and zero conversions or source
+compilations including startup. The ordinary driver still compiles a
+startup library. Keep the driver and its notices together.
+
+Those guests exercise a subset of the public shader inventory. Advanced
+program tests run directly on Metal with the required host state. Mobile
+results cover compilation for iOS and Simulator. We have no physical iOS
+execution result or general speedup measurement for this build.

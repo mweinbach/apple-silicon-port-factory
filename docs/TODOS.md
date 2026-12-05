@@ -126,6 +126,10 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       `MTL_DEBUG_LAYER=1`.
 
 ### Vulkan (`crates/win32-rt/src/misc/vulkan_1.rs`)
+- [x] Support [offline guest playback](VULKAN_PACKAGING.md) for checked graphics and
+      compute layouts. Verify both descriptor modes with the optional sealed driver.
+- [ ] Extend guest admission one complete host contract at a time. Check bindings,
+      specialization, residency and actual readbacks against the [program interface](VULKAN_PROGRAMS.md).
 - [x] Add an optional live-MoltenVK integration test (`PORT_TEST_MOLTENVK=1`) exercising instance,
       physical device, Metal surface (`CAMetalLayer`), logical device, dynamic proc forwarding, and
       SPIR-V shader module creation against real `libMoltenVK.dylib` (live-verified on Apple M3
@@ -139,8 +143,11 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 
 - [x] Add the [shader kit](SHADER_KIT.md) with direct imports, checked binding metadata,
       pipeline selection, capture replay and offline libraries. Keep compatibility defaults.
-- [ ] Expand native coverage from reproducible declines. Track translation, device linking,
-      submission and correct execution separately. Keep an explicit refusal for unknown behavior.
+- [x] Link all 7,750 original Direct3D recipes on M3 Ultra and check every independently
+      valid Vulkan sample entry with scalar layout. Preserve the [input pins, declines
+      and separate recovery results](design/SHADER_KIT_COVERAGE.md).
+- [ ] Qualify execution on more real inputs. Track submission, readback, rendering and
+      timing separately. Keep mismatches and unsupported inputs visible.
 - [ ] Qualify individual optimizations with controlled output checks and repeated frame runs on
       each target. Rebuild the selection when compiler inputs change. See the
       [promotion procedure](../tools/shader-promotion/README.md).

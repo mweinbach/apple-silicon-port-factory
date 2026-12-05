@@ -1,4 +1,9 @@
-# Shader kit results on M3 Ultra
+# Earlier shader kit results on M3 Ultra
+
+These counts and timings describe the original selection experiment.
+See the [later coverage report](SHADER_KIT_COVERAGE.md) for the complete
+Direct3D inventory and Vulkan results. Repeat the timing experiments
+before applying the original selections to a new compiler or device.
 
 The [shader kit](../SHADER_KIT.md) linked **5,883 of 7,750** captured
 pipelines with the project compiler. Four selected compute passes ran in

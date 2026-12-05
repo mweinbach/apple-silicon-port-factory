@@ -52,13 +52,16 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
     same renderer while preserving guest interfaces and state.
   - **Direct3D 11.0 / 11.1** supports immediate and deferred contexts and feeds original
     SM 4/5 bytecode to the shared compiler.
-  - **Vulkan**: Dynamic `libMoltenVK.dylib` bridge translating `VK_KHR_win32_surface` to
-    `VK_EXT_metal_surface` (`CAMetalLayer`) + `VK_KHR_portability_enumeration`.
+  - **[Vulkan](docs/VULKAN_SHADERS.md)** uses MoltenVK for commands and surfaces. The optional
+    native path captures compatible guest pipelines, compiles their SPIR-V offline and
+    [packages](docs/VULKAN_PACKAGING.md) them with a matching driver for playback.
   - **[Shader kit](docs/SHADER_KIT.md)** translates supported original Direct3D programs to Metal,
     processes Vulkan shaders and links opt-in WGL programs. Inspect inputs, replay captured
     compute work and package checked libraries for another machine. MSC remains the default
     for modern Direct3D. Each destination prepares its own Metal pipeline archives.
     Build the host tools together with `scripts/build_shader_kit.sh out/shader-kit`.
+    The [coverage report](docs/design/SHADER_KIT_COVERAGE.md) separates the 7,750 linked
+    Direct3D recipes, Vulkan sample results, device tests and remaining differences.
 - **Audio (`crates/win32-rt/src/audio`, `crates/wwise-audio`)** — CoreAudio-backed WASAPI shim
   with device hotplug and real-time Mach scheduling for any game, plus an optional standalone Rust
   Wwise 2022.1 (v145) `.bnk`/`.wem` runtime.

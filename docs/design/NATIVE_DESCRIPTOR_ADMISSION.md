@@ -141,6 +141,11 @@ Reference-only processes keep the existing optional view pool behavior.
   every other consumer's checks and the distinction between a compatible
   explicit null and a slot with no tracked write. A successful execution
   proves nothing about the next selection on the same pipeline.
+  [Draws and dispatches can share checked pages](../../crates/d3d12-metal/NATIVE_INDEXED_DRAW.md#reuse-during-submission)
+  while the queue holds the registry lock for one submission. Each
+  operation retains its own roots, conflicting ranges and completion
+  checks. Aliasing barriers still change which placements can be used.
+  A retry or a new submission starts with the current descriptors.
 * Submitters may update volatile descriptors up to submission. Keep all candidate
   slots stable until completion and obey any stronger static declarations.
   See [Root Signature 1.1](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
@@ -188,6 +193,42 @@ Reference-only processes keep the existing optional view pool behavior.
   A late edit may select a different state already available when the
   operation was encoded. Re-record if it introduces an unseen state.
   See the [visibility test](../../crates/d3d12-metal/NATIVE_SAMPLER_VISIBILITY.md).
+* A D3D12 draw can test and sample the same depth image. The
+  [attachment check](../../crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md)
+  accepts matching single-sample D16 and D32 views
+  without a read-only view flag when the real attachment is bound and the
+  pipeline disables depth writes, bounds and stencil. A change in effective
+  access can split the pass, including pending indirect draws. A clear still
+  writes. A combined D32S8 view needs both read-only flags to share reads.
+  The caller must establish the corresponding
+  [resource states](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_states).
+  A portable pipeline recipe alone cannot prove the live depth state.
+  D3D11 requires the read-only flag on each shared plane. The shim masks
+  writes to those planes and includes both flags in its in-memory state key.
+* Some shaders and bound views disagree on dimension. A fixed direct
+  compute binding can
+  expose the six faces of a [single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md)
+  from a cube array. A fixed [fragment binding](../../crates/d3d12-metal/NATIVE_SINGLE_SLICE.md)
+  can use a single 2D image as an array of length one. Loads retain
+  out-of-range behavior. Ordinary filtered samples select layer zero.
+  The renderer checks the final view and uses a private table.
+  It warns on first use and leaves
+  the guest descriptors intact. Test these choices against matching views.
+  An observed result from a mismatched D3D binding has no portable guarantee.
+* A [fixed compute array UAV](../../crates/d3d12-metal/src/metal/native/array_uav.rs)
+  can also need a private view of one 2D image. A null must come from
+  a compatible tracked write. Sharing an image between ordinary and
+  coherent slots requires the same final texture ID, a compatible
+  table and type, and checked access through both slots. A common ID
+  supplies no ordering between the shader's reads and writes.
+* The [paired R32 rule](../../crates/d3d12-metal/NATIVE_PAIRED_R32.md)
+  covers a linked fragment that exports
+  float bits to an unsigned target. Two fixed slots must identify the same
+  whole R32_UINT render image. The integer load sees its original words.
+  The float sample uses a private R32Float view of the same bits. This
+  interpretation can affect filtering. The first use warns. Eligible
+  native allocations request Metal pixel format views, which may also
+  affect compression.
 * Typed buffer interlocked operations require a matching, exact R32_UINT or
   R32_SINT UAV range. The emitted device-word path can safely share storage
   with other proved atomic word accesses. The runtime uses the compiler's
@@ -257,7 +298,7 @@ owner where the API names one. A bare GPU address must resolve uniquely.
 The caller still owns D3D synchronization and initialization. Final API
 release prevents new admission even when a prior submission pins the object.
 
-## R11G11B10_FLOAT and R32G32_FLOAT read and write
+## Device checks for typed texture reads and writes
 
 Apple's [Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
 list writes for ordinary RG11B10Float textures. The texture-buffer table lists
@@ -268,22 +309,41 @@ same UAV really needs `access::read_write`. A write-only handle cannot express
 that load. Reinterpreting storage as R32_UINT would require a compatible view,
 explicit conversion and separate alias checks.
 
-Two ordinary texture formats have device measurements. Native DXIL compute may use a single table
-slot that both loads and stores a whole, single-mip, single-sample, non-array
-2D float UAV with matching RG11B10Float or RG32Float storage. The renderer checks the **execution**
-device at submission, including on cache-only players. It requires Tier 2 and
+Native DXIL compute can bind the following exact typed allocations through
+a single table slot for a load, a store or both.
+
+| Metal storage | DXIL component |
+| --- | --- |
+| RG11B10Float, RG32Float, RG16Float | float |
+| RG32Uint, RG16Uint, RG8Uint | unsigned integer |
+| RG16Unorm, RG8Unorm | float or unsigned normalized float |
+
+The [format checks](../../crates/d3d12-metal/src/metal/native/read_write.rs)
+require the matching typed parent even if Metal can make another view.
+Another UAV in the shader can force
+Metal read/write access even when this slot only stores. The renderer checks
+each final view and rejects conflicting overlaps. The view must select one
+complete mip of a single-sample, non-array 2D texture or a 3D volume. For a
+volume it must start at W slice zero and cover the full depth at that mip.
+An implicit view selects mip zero. Atomic, ordered and globally coherent
+operations remain outside this path.
+
+The renderer checks the **execution** device at submission, including
+on cache-only players. It requires Tier 2 and
 the exact identity `Apple M3 Ultra | Version 27.3 (Build 26C5047e)` on arm64
 macOS. An unknown build, localized identity mismatch or unproved view fails
 admission with a diagnostic. No device approval travels in the library.
 Texture buffers, other stages and the public D3D format bits keep their
-existing limits. Microsoft defines this as an
-[individually optional typed load format](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
+existing limits. See Microsoft's
+[typed UAV load groups and feature queries](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
 
 To qualify another execution device, run the independent reference test below
 and the native test with a candidate identity locally. Require exact guarded
 readback on that device under Metal validation, both fresh and cache-only.
 Retain the unsupported-device and invalid late-view controls. The [fixture](../../crates/d3d12-metal/tests/gpu_native_bindings/packed.rs)
-checks RG32Float channel defaults and readback separately. For RG11B10Float it
+checks RG32Float channel defaults and readback separately. The
+[two-channel controls](../../crates/d3d12-metal/tests/gpu_native_bindings/packed/split.rs)
+also exercise RG16Float narrowing and nonzero results. For RG11B10Float the fixture
 checks packed words, both loads around the store, default alpha and neighboring
 pixels. Its vectors cover negative clamp, finite overflow, infinity,
 subnormals and NaN classification. Replacing the final slot with a partial mip
@@ -293,7 +353,11 @@ Rounding matters. The
 leaves the default texture write mode to hardware. The halfway control checks
 the truncation required for narrowing by the
 [D3D conversion rules, section 3.2.2](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
-The measured result does not establish a family-wide capability.
+The [split access tests](../../crates/d3d12-metal/tests/gpu_native_bindings/packed/split.rs)
+exercise separate readers and writers. The [mip and volume tests](../../crates/d3d12-metal/tests/gpu_native_bindings/packed/mips.rs)
+vary the mip, W range, owner and overlap. The [two-channel tests](../../crates/d3d12-metal/tests/gpu_native_bindings/packed/pairs.rs)
+check conversion and reloads. The qualification applies only to the
+tested device and OS build.
 
 ## Reproduce
 

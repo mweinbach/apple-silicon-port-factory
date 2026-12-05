@@ -13,9 +13,12 @@ Vulkan shaders and link a subset of desktop OpenGL programs. Coverage depends
 on the program, pipeline state, resources and device. Keep the originals and
 record failures. A successful compile alone says little about a frame.
 
-The [M3 Ultra results](design/SHADER_KIT_RESULTS.md) separate pipeline
-coverage, exact output comparisons, GPU timings and playback in two games.
-Use them to decide which paths to try on a new capture.
+The [coverage report](design/SHADER_KIT_COVERAGE.md) records native links
+for all 7,750 captured Direct3D recipes and all 587 valid Vulkan sample
+paths with scalar layout enabled. It explains the five rejected Vulkan
+inputs, the host requirements and the readbacks that differ. The
+[earlier comparison](design/SHADER_KIT_RESULTS.md) includes GPU timings
+for an older compiler. Measure again before selecting a faster path.
 
 ## Build the tools together
 
@@ -46,6 +49,35 @@ those links from a verified package in a separate process. It preserves
 invalid inputs and incomplete groups in the reports.
 Add `--recovery` with the pinned alternate directory to repeat the full
 process on prepared and optimized inputs under separate names.
+
+The sample check performs real links, so run it with a Mac deployment
+target on a Mac. To cross-compile the same requests, reuse one profile's
+`requests.json` with [vulkan-program](VULKAN_PROGRAMS.md). For example,
+set `survey` to the output directory of the check with `--recovery`.
+
+```sh
+(
+set -e
+target=ios-26.0
+profile="$survey/prepared"
+work=$(mktemp -d)
+export PORT_SHADER_TARGET="$target" PORT_SHADER_BACKEND=inprocess
+"$bin/vulkan-program" build "$profile/shaders" --programs "$profile/requests.json" \
+  --target "$target" --target-env vulkan1.3 --scalar-block-layout \
+  --spirv-val "$(command -v spirv-val)" --out "$work/package" >"$work/build.json"
+id=$(jq -er .inventory_sha256 "$work/build.json")
+"$bin/vulkan-program" verify "$work/package" --id "$id" --target "$target"
+"$bin/vulkan-program" reproduce "$work/package" "$profile/shaders" \
+  --spirv-val "$(command -v spirv-val)"
+printf 'Checked package in %s\n' "$work/package"
+)
+```
+
+For Simulator, repeat with `target=ios-simulator-26.0`. For the unchanged
+valid originals use `scalar/requests.json` and the original shaders
+directory in both commands that take source input. These checks verify
+the package and rebuild its libraries byte for byte. Device links and
+draws require a compatible host.
 
 ### Check a Direct3D capture
 
@@ -299,7 +331,8 @@ its producer decision with the base draw and still need a separate device key.
    [promotion reviewer](../tools/shader-promotion/README.md) within its
    supported scope. Keep diagnostic selections separate from release approvals.
 
-For a previously recorded file, run the following from a fresh shell. Set
+For a complete recording that admits linear MSC, run the following from
+a fresh shell. Set
 `CAPTURE` to its path. The timing command exits unsuccessfully if a requested
 comparison is incomplete. Preserve its JSON and inspect the reason.
 
@@ -316,6 +349,12 @@ unset MTL_DEBUG_LAYER MTL_SHADER_VALIDATION
 "$replay" --measure-dispatch "$CAPTURE" --linear-msc \
   --warmup 5 --trials 40 --seed 42 > "$work/timing.json"
 ```
+
+For [partial texture captures](../crates/d3d12-replay/TEXTURE_SUBSET.md),
+inspect first, then use `"$replay" --dispatch "$CAPTURE" --native`.
+The GPU checks which entries this execution uses. An omitted entry can
+fault when the input changes. Keep the checked replay and exact comparison
+results with any timing data.
 
 ## Prepare another machine
 
