@@ -48,6 +48,8 @@ mod cube;
 mod gather;
 #[path = "gpu_native_bindings/graphics.rs"]
 mod graphics;
+#[path = "gpu_native_bindings/handoff.rs"]
+mod handoff;
 #[path = "gpu_native_bindings/inactive.rs"]
 mod inactive;
 #[path = "gpu_native_bindings/indexed_raw.rs"]
