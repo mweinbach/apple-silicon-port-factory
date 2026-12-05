@@ -681,7 +681,21 @@ mod tests {
             native::single_depth(slot, &srv(short, r16)),
             Some(srv(ViewKey { swizzle: views::DEPTH_SRV_SWIZZLE, ..short }, r16)),
         );
+        let packed = ViewKey { format: MTLPixelFormat::Depth32Float_Stencil8.0, ..original };
+        let array = ViewKey { ty: MTLTextureType::Type2DArray.0, slices: (2, 1), ..packed };
+        let plane = origin(21, 4, 0x1688);
+        let layer = Some(ViewDesc::Explicit([21, 5, 0x1688, 0, 1, 2, 2, 1, 0, 0]));
+        for (view, desc) in [(packed, plane), (array, layer)] {
+            assert_eq!(
+                native::single_depth(slot, &srv(view, desc)),
+                Some(srv(ViewKey { swizzle: views::DEPTH_SRV_SWIZZLE, ..view }, desc)),
+            );
+        }
         for other in [
+            srv(packed, layer),
+            srv(array, plane),
+            srv(packed, origin(22, 4, 0x1688)),
+            srv(packed, origin(21, 4, 0x1681)),
             srv(original, r16),
             srv(short, identity),
             srv(original, None),
@@ -691,7 +705,7 @@ mod tests {
             srv(original, origin(41, 4, 0x1681)),
             srv(mapped, identity),
             srv(ViewKey { format: MTLPixelFormat::R32Float.0, ..original }, identity),
-            srv(ViewKey { format: MTLPixelFormat::Depth32Float_Stencil8.0, ..original }, identity),
+            srv(packed, identity),
             srv(ViewKey { ty: MTLTextureType::Type2DArray.0, ..original }, identity),
         ] {
             assert_eq!(native::single_depth(slot, &other), None, "{other:?}");

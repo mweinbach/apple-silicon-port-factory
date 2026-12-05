@@ -61,9 +61,8 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, proved:
         slot.class == Class::Srv
             && matches!(ty, MTLTextureType::Type2D | MTLTextureType::Type2DArray)
             && ((fmt == storage && v.swizzle == resource::SWIZZLE_IDENTITY)
-                || (crate::metal::views::depth_srv_format(storage).is_some()
-                    && fmt == storage
-                    && ty == MTLTextureType::Type2D
+                || (fmt == storage
+                    && crate::metal::views::mapped_depth_format(storage, ty).is_some()
                     && v.swizzle == crate::metal::views::DEPTH_SRV_SWIZZLE)
                 || (storage == MTLPixelFormat::Depth32Float_Stencil8 && fmt == MTLPixelFormat::X32_Stencil8))
     } else {

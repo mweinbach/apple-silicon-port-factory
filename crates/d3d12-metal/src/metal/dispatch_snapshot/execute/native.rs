@@ -138,9 +138,8 @@ pub(super) fn single_depth(slot: Slot, d: &Descriptor) -> Option<Descriptor> {
         return None;
     };
     if slot.class != Class::Srv
-        || view.ty != MTLTextureType::Type2D.0
         || view.swizzle != crate::metal::resource::SWIZZLE_IDENTITY
-        || !views::single_depth_srv(MTLPixelFormat(view.format), w[0], w[1], w[2])
+        || !views::single_depth_srv(MTLPixelFormat(view.format), MTLTextureType(view.ty), w[0], w[1], w[2])
     {
         return None;
     }

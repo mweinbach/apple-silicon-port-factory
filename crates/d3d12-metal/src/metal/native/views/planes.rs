@@ -4,7 +4,7 @@ use super::{Resource, Texture, Usage, IDENTITY_MAPPING};
 use crate::{
     metal::{
         resource::{mtl_tex_id, unpack_swizzle},
-        views::swizzle,
+        views::{swizzle, DEPTH_SRV_SWIZZLE},
     },
     types::{dim, resource_flags},
 };
@@ -41,16 +41,15 @@ pub(super) fn check(
         return Err("D32S8 SRV minimum LOD must be zero");
     }
     // note_texture already checked component selectors and exact mip bounds.
-    match (word(0), word(plane_index), fmt) {
-        (21, 0, Format::Depth32Float_Stencil8) if word(2) == IDENTITY_MAPPING => {}
-        (22, 1, Format::X32_Stencil8) => {}
+    let mapping = match (word(0), word(plane_index), fmt) {
+        (21, 0, Format::Depth32Float_Stencil8) if word(2) == IDENTITY_MAPPING => DEPTH_SRV_SWIZZLE,
+        (22, 1, Format::X32_Stencil8) => swizzle(word(2), word(0)),
         _ => {
             return Err(
                 "expected identity D32S8 depth SRV on plane 0 or X32 stencil SRV on plane 1",
             )
         }
-    }
-    let mapping = swizzle(word(2), word(0));
+    };
     let view = r
         .texture_view_swizzled(fmt, ty, mips, slices, mapping)
         .ok_or("missing D32S8 Metal view")?;

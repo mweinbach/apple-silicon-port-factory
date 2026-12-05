@@ -696,13 +696,7 @@ fn verify(case: &str, file: &Path) {
     assert!(trivial.passed() && trivial.to_string().contains("no bytes changed"));
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
-    if case == "planes" {
-        // An ordinary float texture binding cannot read the depth aspect.
-        let native = r.compile_native().unwrap();
-        let err = r.run_native(&native).unwrap_err();
-        assert!(err.contains("native descriptor admission") && err.contains("depth comparison"), "{err}");
-    }
-    if views || matches!(case, "volume" | "arrays" | "words" | "compare" | "stencil") {
+    if views || matches!(case, "volume" | "arrays" | "words" | "compare" | "planes" | "stencil") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();
         assert!(replay.passed(), "{replay}");
@@ -877,11 +871,11 @@ fn dispatch_round_trip() {
             cmd.env_remove("PORT_D3D12_DISPATCH_CAPTURE")
                 .env("D3D12_REPLAY_TEST_CASE", format!("verify/{case}"));
             eprintln!("{case} replay\n{}", checked(&mut cmd));
-            if case == "stencil" {
-                cmd.env("D3D12_REPLAY_TEST_CASE", "live/stencil")
+            if matches!(case, "planes" | "stencil") {
+                cmd.env("D3D12_REPLAY_TEST_CASE", format!("live/{case}"))
                     .env("PORT_SHADER_COMPILER", "native")
                     .env("METAL_IRCONVERTER_DYLIB", dir.join("absent.dylib"));
-                eprintln!("live native stencil\n{}", checked(&mut cmd));
+                eprintln!("live native {case}\n{}", checked(&mut cmd));
                 let cached = checked(
                     cli(&dir, &file)
                         .arg("--native")

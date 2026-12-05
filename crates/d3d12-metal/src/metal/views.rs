@@ -305,7 +305,7 @@ const DEFAULT_MAPPING: u32 = 0x1688;
 
 // Metal leaves unused depth channels undefined. Keep the actual depth plane
 // (including its filtering and comparison support), but supply the channel
-// defaults of the D3D single-channel SRV to ordinary texture2d<float> operations.
+// defaults of the D3D single-channel SRV to ordinary vector fetches.
 pub(super) const DEPTH_SRV_SWIZZLE: u32 = 0x0100_0002; // red, zero, zero, one
 
 pub(super) fn depth_srv_format(fmt: MTLPixelFormat) -> Option<u32> {
@@ -316,8 +316,22 @@ pub(super) fn depth_srv_format(fmt: MTLPixelFormat) -> Option<u32> {
     }
 }
 
-pub(super) fn single_depth_srv(fmt: MTLPixelFormat, dxgi: u32, dimension: u32, mapping: u32) -> bool {
-    depth_srv_format(fmt) == Some(dxgi) && dimension == 4 && mapping == DEFAULT_MAPPING
+// The packed format stays packed. An ordinary read and a comparison can
+// share this depth view while a sibling X32_Stencil8 view reads stencil.
+pub(super) fn mapped_depth_format(fmt: MTLPixelFormat, ty: MTLTextureType) -> Option<u32> {
+    use MTLTextureType as T;
+    match (fmt, ty) {
+        (MTLPixelFormat::Depth32Float_Stencil8, T::Type2D | T::Type2DArray) => Some(21),
+        (_, T::Type2D) => depth_srv_format(fmt),
+        _ => None,
+    }
+}
+
+pub(super) fn single_depth_srv(
+    fmt: MTLPixelFormat, ty: MTLTextureType, dxgi: u32, dimension: u32, mapping: u32,
+) -> bool {
+    matches!((dimension, ty), (4, MTLTextureType::Type2D) | (5, MTLTextureType::Type2DArray))
+        && mapping == DEFAULT_MAPPING && mapped_depth_format(fmt, ty) == Some(dxgi)
 }
 
 fn mip_range(r: &Resource, most_detailed: u32, levels: u32) -> (u32, u32) {
@@ -698,8 +712,15 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
         return Err("invalid 1D SRV mip range".into());
     }
     let (physical, slices) = texture_view_shape(r, ty, mips, slices)?;
+    // Metal validates slice bounds when creating the view, before the queue
+    // can reject a malformed descriptor.
+    if r.native.is_some() && r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 && ty == T::Type2DArray
+        && (slices.1 == 0 || slices.0.checked_add(slices.1).is_none_or(|end| end > r.desc.array_size()))
+    {
+        return Err("invalid depth/stencil SRV slice range".into());
+    }
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
-    let swz = if r.native.is_some() && single_depth_srv(fmt, dxgi, dimension, mapping) {
+    let swz = if r.native.is_some() && single_depth_srv(fmt, physical, dxgi, dimension, mapping) {
         DEPTH_SRV_SWIZZLE
     } else {
         swz
