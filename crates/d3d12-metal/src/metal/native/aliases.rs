@@ -51,6 +51,9 @@ pub(super) struct Aliases {
     textures: bool,
     spans: Vec<(Space, u64, u64, Mode)>,
     pub(super) cubes: Option<super::cube::Selection>,
+    // Other readers can reach the same physical slots through different
+    // root parameters. They still need the final writes for those slots.
+    pub(super) indexed_slots: Vec<std::ops::Range<usize>>,
     pub(super) projection: Option<super::mip::Selection>,
     pub(super) inactive: Option<super::inactive::Selection>,
 }

@@ -386,6 +386,9 @@ fn ordinary(q: &Queue) {
         rejected(q, &f.record(indirect, 0), "overlapping buffer");
     }
     f.srv(64, Some(&f.input), raw(4, 4));
+    f.srv(1, None, raw(0, 1));
+    rejected(q, &f.record(true, 0), "unproven null in checked SRV range");
+    f.srv(1, Some(&f.input), raw(4, 4));
     f.fault(q, COUNT as u32, "outside the checked range");
     f.fault(q, u32::MAX, "outside the checked range");
     // The private arguments also report a heap-tail selection here.

@@ -13,12 +13,13 @@ use super::{
     enabled, registry, BoundHeap, Class, Fact, Generation, Pins, Registry, Resident, Resource,
     Slot, View, LIVE,
 };
+use crate::metal::native::record::{Check, Source};
 use crate::metal::{
     descriptor::{self, heap_kind, DescriptorHeap, UavClearLookup},
     views::{self, Encoded, Entry},
 };
 use dxil_metal::native_dxil::{ResourceAccess, ResourceKind};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 mod texture;
 use texture::Null;
@@ -53,6 +54,34 @@ pub(in crate::metal::native) enum Read<'a> {
 type IndexedRead<'a> = Result<Read<'a>, &'static str>;
 
 impl Registry {
+    /// Also protect ordinary consumers of these slots. The same slot can
+    /// have different registers, table starts and argument offsets. Resolve
+    /// each range on the pinned heap without walking any unwritten memory.
+    pub(in crate::metal::native) fn indexed_ranges(
+        &self,
+        group: &[Check],
+        keep: &mut Pins,
+    ) -> Result<Vec<Range<usize>>, String> {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        for c in group.iter().filter(|c| c.access.guarded_index()) {
+            let Source::Table { heap, table } = c.source else {
+                return Err(c.diagnostic("missing indexed SRV table".into()));
+            };
+            let (base, slots) = self
+                .slot_range(heap, table, &c.access, c.required_slots, keep)
+                .map_err(|e| c.diagnostic(e))?;
+            let start = base + slots.start as usize * STRIDE;
+            let end = base + slots.end as usize * STRIDE;
+            // All rows sharing one directory have a common physical end.
+            if let Some(r) = ranges.iter_mut().find(|r| r.end == end) {
+                r.start = r.start.min(start);
+            } else {
+                ranges.push(start..end);
+            }
+        }
+        Ok(ranges)
+    }
+
     // Called only after written_view has checked the class, bytes and live
     // generation. A raw address fallback cannot authorize an excluded row.
     pub(in crate::metal::native) fn written_cbv(
@@ -71,13 +100,19 @@ impl Registry {
         address: Option<usize>,
         access: &ResourceAccess,
         slot: Slot,
+        indexed: &[Range<usize>],
     ) -> Result<Option<Generation>, &'static str> {
         let Some(addr) = address else { return Ok(None) };
+        let covered = access.guarded_index() || indexed.iter().any(|r| r.contains(&addr));
         let Some(w) = self.resource_heaps.get(addr, slot.to_bytes())? else {
-            // Full admission (e.g. an indirect operation) cannot use the
-            // private directory. Still require every managed write.
-            if access.guarded_texture && self.resource_heaps.contains(addr) {
-                return Err("missing indexed texture write");
+            // An ordinary reader has no conditional GPU check. A hole
+            // cannot become a null just because this reader uses full
+            // admission. A raw heap can prove only non-null live views.
+            if covered && self.resource_heaps.contains(addr) {
+                return Err("missing write in checked SRV range");
+            }
+            if covered && slot == Slot::NULL {
+                return Err("unproven null in checked SRV range");
             }
             return Ok(None);
         };
@@ -86,8 +121,16 @@ impl Registry {
         }
         match w.origin {
             Origin::Null(null) => {
-                if access.guarded_texture && !null.texture(access) {
-                    return Err("incompatible indexed texture null");
+                if covered && access.class == Class::Srv {
+                    match access.kind {
+                        ResourceKind::Texture2d { .. } if !null.texture(access) => {
+                            return Err("incompatible indexed texture null");
+                        }
+                        ResourceKind::Raw if !matches!(null, Null::Raw) => {
+                            return Err("incompatible indexed raw null");
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(None)
             }

@@ -4,6 +4,7 @@ use ir::{Inst, Op};
 const TILES: &[u8] = include_bytes!("../fixtures/indexed_texture.dxil");
 const MIXED: &[u8] = include_bytes!("../fixtures/indexed_mixed.dxil");
 const COMMAND: &[u8] = include_bytes!("../fixtures/indexed_indirect.dxil");
+const ORDINARY: &[u8] = include_bytes!("../fixtures/indexed_ordinary.dxil");
 
 fn layout(count: u32) -> std::sync::Arc<RootSignature> {
     RootSignature::new_deferred(RootSignatureDesc {
@@ -46,6 +47,24 @@ fn command_layout() -> std::sync::Arc<RootSignature> {
         visibility: 0,
     });
     RootSignature::new_deferred(desc)
+}
+
+#[test]
+fn a_fixed_read_inside_an_indexed_integer_table_keeps_ordinary_admission() {
+    let rs = layout(65);
+    let opts = CompileOptions::default();
+    let t = translate(&CompileRequest::new(ORDINARY, Some(&rs), &opts)).unwrap();
+    for rows in [&t.access, &indexed::source(ORDINARY, &rs).unwrap()] {
+        let a = indexed::texture_range(rows).unwrap().unwrap();
+        assert_eq!(a.kind, ResourceKind::Texture2d { component: 5 });
+        assert_eq!((a.register, a.count), (0, Some(65)));
+        assert!(a.nonuniform && a.texel_load && !a.sampled);
+        assert!(rows.iter().any(|r| r.space == a.space
+            && r.register == 5
+            && r.count == Some(1)
+            && r.kind == a.kind
+            && !r.guarded_index()));
+    }
 }
 
 #[test]
@@ -160,7 +179,12 @@ fn compile_indexed_texture_libraries() {
     let command = command_layout();
     for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
         let tools = MetalToolchain::discover(target).unwrap();
-        for (bytes, root) in [(TILES, &rs), (MIXED, &rs), (COMMAND, &command)] {
+        for (bytes, root) in [
+            (TILES, &rs),
+            (MIXED, &rs),
+            (COMMAND, &command),
+            (ORDINARY, &rs),
+        ] {
             let req = CompileRequest::new(bytes, Some(root), &opts);
             for t in [
                 translate(&req).unwrap(),

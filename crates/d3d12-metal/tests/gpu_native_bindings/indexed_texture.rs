@@ -7,6 +7,8 @@ use dxil_metal::{native::NativeBindings, native_dxil::indexed};
 
 #[path = "indexed_texture/indirect.rs"]
 mod indirect;
+#[path = "indexed_texture/ordinary.rs"]
+mod ordinary;
 #[path = "indexed_texture/placement.rs"]
 mod placement;
 
@@ -65,7 +67,7 @@ impl Fixture {
     }
 
     fn with_shader(q: &Queue, native: bool, shader: &[u8]) -> Self {
-        let mixed = shader != TILES;
+        let mixed = shader == MIXED || shader == indirect::SHADER;
         let mut params = vec![
             Param::DescriptorTable(vec![
                 range(Class::Srv, 2, 0, 1, 0),
@@ -120,23 +122,7 @@ impl Fixture {
             output: buffer(&EMPTY).into(),
             image: texture(2, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS).into(),
         };
-        unsafe {
-            tracked::write_srv(f.heap.cpu_base, Some(&f.requests), Some(&raw(0, 32))).unwrap();
-            tracked::write_uav(
-                f.heap.cpu_base + STEP,
-                Some(&f.output),
-                None,
-                Some(&desc(&[39, 1, 4, 0, 32, 0, 0, 0, 1])),
-            )
-            .unwrap();
-            tracked::write_uav(
-                f.heap.cpu_base + 2 * STEP,
-                Some(&f.image),
-                None,
-                Some(&desc(&[2, 4, 0, 0])),
-            )
-            .unwrap();
-        }
+        f.fixed(0);
         // A real compatible heap tail must never enlarge the declared table.
         for i in [0, 1, 31, COUNT] {
             f.srv(i, Some(&f.a), mip(1));
@@ -156,6 +142,27 @@ impl Fixture {
             }
         }
         f
+    }
+
+    fn fixed(&self, index: usize) {
+        let base = self.heap.cpu_base + index * STEP;
+        unsafe {
+            tracked::write_srv(base, Some(&self.requests), Some(&raw(0, 32))).unwrap();
+            tracked::write_uav(
+                base + STEP,
+                Some(&self.output),
+                None,
+                Some(&desc(&[39, 1, 4, 0, 32, 0, 0, 0, 1])),
+            )
+            .unwrap();
+            tracked::write_uav(
+                base + 2 * STEP,
+                Some(&self.image),
+                None,
+                Some(&desc(&[2, 4, 0, 0])),
+            )
+            .unwrap();
+        }
     }
 
     fn slot(&self, i: usize) -> usize {
@@ -371,6 +378,7 @@ pub(super) fn run(q: &Queue) {
     f.fault(q, [0, 0, 0, 4], "raw SRV t11");
     indirect::run(q, true);
     placement::run(q);
+    ordinary::run(q);
 }
 
 #[test]
@@ -398,7 +406,7 @@ fn physical() {
         );
         if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
             assert_eq!(stats.compiles, 0);
-            assert!(stats.disk_hits >= 3);
+            assert!(stats.disk_hits >= 4);
         }
     }
 }

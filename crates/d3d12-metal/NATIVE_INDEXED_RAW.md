@@ -19,16 +19,16 @@ query on a selected handle would need its own checked lowering.
 Each executed load checks the actual unsigned DXIL register against both
 ends of the interval before looking up a descriptor. This includes wrap
 below a nonzero base and a readable heap slot immediately beyond the range.
-A branch that skips the load never evaluates the check. An out-of-range descriptor selection
-has no useful portable result. The runtime stops it before dereference.
+A branch that skips the load never evaluates the check. An out-of-range
+descriptor selection has no useful portable result. The runtime stops it
+before dereference.
 
 Within an admitted view the original [DXIL byte offsets](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst)
 and per-word extent checks still apply. A managed table also admits a
 stride-four structured SRV for these specific loads when its address,
 exact byte extent and identity mapping are proved. This is a runtime
-extension. It establishes no general interchangeability of raw and
-structured descriptors. Other strides, typed data and component remaps
-cannot use it.
+extension. D3D distinguishes these [buffer view descriptions](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_buffer_srv).
+Other strides, typed data and component remaps cannot use it.
 
 ## What the queue retains
 
@@ -53,7 +53,12 @@ cannot use it.
 
 The application must still obey [descriptor and data lifetime rules](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html).
 An unmanaged table requires ordinary admission of every slot and still
-gets a GPU bounds report. [Indirect and predicated dispatch](NATIVE_INDEXED_TEXTURE.md#indirect-and-predicated-dispatch)
+gets a GPU bounds report. Only a tracked write proves the origin of a
+null in a checked range. An ordinary reader of the same physical slot
+still needs that evidence, even through a different root table or
+[graphics stage](NATIVE_INDEXED_DRAW.md).
+
+[Indirect and predicated dispatch](NATIVE_INDEXED_TEXTURE.md#indirect-and-predicated-dispatch)
 use the same private record for each command. The queue retains the
 GPU-expanded dimensions to distinguish skipped work from a missing
 report. A mixed entry also reports its checked texture selections.
