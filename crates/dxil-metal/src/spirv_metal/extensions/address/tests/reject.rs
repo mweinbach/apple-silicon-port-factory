@@ -197,9 +197,8 @@ fn require_layout_evidence_and_check_aggregate_limits() {
         Some((Op::MemberDecorate, &[16, 0, D::MatrixStride as u32, 8])),
     );
     reject(&short, "short MatrixStride");
-    // The ordinary push array is handled by the common MSL writer. A stride
-    // of 16 must never silently become the size of a single ulong.
-    reject(&fixtures::linked(16), "stride");
+    // A 12-byte stride would misalign the second 64-bit address.
+    reject(&fixtures::linked(12), "non-native block stride");
     for n in [0.25, -1., 4096., f64::NAN] {
         let options = ShaderOptions {
             constants: [("7".into(), n)].into(),

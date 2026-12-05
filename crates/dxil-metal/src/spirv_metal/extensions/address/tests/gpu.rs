@@ -96,11 +96,13 @@ fn export(dir: &Path, originals: bool) {
             ShaderSource::Spirv(&bytes(&fixtures::fragment())),
             &opts,
         );
-        save(
-            "linked",
-            ShaderSource::Spirv(&bytes(&fixtures::linked(8))),
-            &opts,
-        );
+        for stride in [8, 16] {
+            save(
+                &format!("linked-{stride}"),
+                ShaderSource::Spirv(&bytes(&fixtures::linked(stride))),
+                &opts,
+            );
+        }
         for optimize in [false, true] {
             for custom in [false, true] {
                 let mut a = opts.clone();
@@ -214,8 +216,8 @@ fn exercise(name: &str, originals: bool) {
             }
         }
         fragment(&gpu, &stages["vs"], &stages["fragment"]);
-        linked(&gpu, &stages["linked"]);
-        eprintln!("verified four alias/control-flow runs, four packed aggregate runs, a recursive mixed-width copy and 16 fragment pixels");
+        linked(&gpu, &stages["linked-8"], &stages["linked-16"]);
+        eprintln!("verified four alias/control-flow runs, four packed aggregate runs and 16 fragment pixels");
     }
     let stats = cache.stats();
     eprintln!("cache-only replay {stats:?}");
@@ -309,27 +311,57 @@ fn fragment(gpu: &Gpu, vs: &Stage, fs: &Stage) {
     assert_eq!(read(&src), words);
 }
 
-fn linked(gpu: &Gpu, stage: &Stage) {
+fn linked(gpu: &Gpu, tight: &Stage, padded: &Stage) {
+    assert_eq!(tight.json["push_constant_size"], 16);
+    assert_eq!(padded.json["push_constant_size"], 32);
+    assert_eq!(tight.accesses(), padded.accesses());
     let dst = gpu.buffer(&[GUARD; 10]);
     let target = dst.gpuAddress() + 8;
-    let words = [
-        target as u32,
-        (target >> 32) as u32,
-        0xfdb9_1234,
-        0x7788_c100,
-        0x789a_abcd,
-        0xba98_7654,
+    let lo = target as u32;
+    let hi = (target >> 32) as u32;
+    let nodes = [
+        [lo, hi, 0xfdb9_1234, 0x7788_c100, 0x789a_abcd, 0xba98_7654],
+        [lo, hi, 0x12ae_5678, 0x99aa_3c00, 0x0123_4567, 0x89ab_cdef],
     ];
-    let src = gpu.buffer(&words);
-    let set = gpu.resident(&[&src, &dst]);
-    let root = set.address(&src, 0, &stage.accesses()[0]).unwrap();
-    assert_eq!(set.address(&dst, 8, &stage.accesses()[1]).unwrap(), target);
-    let push = gpu.buffer(&pair(target, root));
-    gpu.push_dispatch(stage, &push, &set, [1, 1, 1]);
-    assert_eq!(read(&src), words);
-    let mut expected = [GUARD; 10];
-    expected[2..8].copy_from_slice(&words);
-    expected[4] = (GUARD & 0xffff) | (words[2] & 0xffff_0000);
-    expected[5] = (GUARD & 0xffff_0000) | (words[3] & 0xffff);
-    assert_eq!(read(&dst), expected);
+    let src = nodes.each_ref().map(|words| gpu.buffer(words));
+    let set = gpu.resident(&[&src[0], &src[1], &dst]);
+    let addresses = src
+        .each_ref()
+        .map(|b| set.address(b, 0, &tight.accesses()[0]).unwrap());
+    assert_eq!(set.address(&dst, 8, &tight.accesses()[1]).unwrap(), target);
+    for i in 0..2 {
+        // Run both layouts against the same bytes. The tight stage reads
+        // byte 8 (padding for the other stage), the padded stage byte 16.
+        // Both nodes write to the same destination. Alternate the expected
+        // payload on every dispatch so even a skipped store is visible.
+        let other = addresses[1 - i];
+        let short = pair(other, addresses[i]);
+        let table = [pair(other, other), pair(addresses[i], other)].concat();
+        let exact = gpu.buffer(&short);
+        let shared = gpu.buffer(&table);
+        for (stage, push, node) in [
+            (tight, &exact, i),
+            (tight, &shared, 1 - i),
+            (padded, &shared, i),
+        ] {
+            gpu.push_dispatch(stage, push, &set, [1, 1, 1]);
+            let words = &nodes[node];
+            let mut expected = [GUARD; 10];
+            expected[2..8].copy_from_slice(words);
+            expected[4] = (GUARD & 0xffff) | (words[2] & 0xffff_0000);
+            expected[5] = (GUARD & 0xffff_0000) | (words[3] & 0xffff);
+            assert_eq!(
+                read(&dst),
+                expected,
+                "push size {}, node {node}",
+                stage.json["push_constant_size"]
+            );
+            assert_eq!(read(&exact), short);
+            assert_eq!(read(&shared), table);
+            for (buffer, node) in src.iter().zip(&nodes) {
+                assert_eq!(read(buffer), *node);
+            }
+        }
+    }
+    eprintln!("verified six recursive mixed-width copies, including distinct reads at push array strides 8 and 16 in the same resident table");
 }

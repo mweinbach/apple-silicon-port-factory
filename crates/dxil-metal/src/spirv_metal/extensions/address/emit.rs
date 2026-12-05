@@ -173,7 +173,6 @@ impl Extension for Physical {
 
     fn emit(&self, out: &mut ExtensionOutput<'_>) -> Result<(), Error> {
         let module = out.prepared.module();
-        check_logical_strides(out.prepared)?;
         let imported = self
             .imported
             .get()
@@ -210,49 +209,6 @@ impl Extension for Physical {
         out.requirements.insert(REQUIREMENT.into(), json);
         Ok(())
     }
-}
-
-// Physical layouts have already been consumed. For ordinary bindings, Naga
-// 30 writes native MSL arrays even if the imported stride differs. In
-// particular a padded table of addresses must not silently turn into ulong[].
-fn check_logical_strides(prepared: &crate::spirv_metal::PreparedShader<'_>) -> Result<(), Error> {
-    use naga::{AddressSpace as Space, TypeInner as T};
-    let module = prepared.module();
-    let uses = prepared.info().get_entry_point(0);
-    let mut layouts = naga::proc::Layouter::default();
-    layouts.update(module.to_ctx()).map_err(invalid)?;
-    let mut todo: Vec<_> = module
-        .global_variables
-        .iter()
-        .filter(|(h, g)| {
-            !uses[*h].is_empty()
-                && matches!(
-                    g.space,
-                    Space::Uniform | Space::Storage { .. } | Space::Immediate
-                )
-        })
-        .map(|(_, g)| g.ty)
-        .collect();
-    let mut seen = BTreeSet::new();
-    while let Some(ty) = todo.pop() {
-        if !seen.insert(ty) {
-            continue;
-        }
-        match &module.types[ty].inner {
-            T::Struct { members, .. } => todo.extend(members.iter().map(|m| m.ty)),
-            T::BindingArray { base, .. } => todo.push(*base),
-            T::Array { base, stride, .. } => {
-                if *stride != layouts[*base].to_stride() {
-                    return Err(unsupported(
-                        "non-native array stride in ordinary address-stage binding",
-                    ));
-                }
-                todo.push(*base);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
