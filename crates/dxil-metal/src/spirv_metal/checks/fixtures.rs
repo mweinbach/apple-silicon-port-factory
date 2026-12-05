@@ -372,3 +372,182 @@ pub fn interface_block(vertex: bool) -> Vec<u32> {
     op(Op::FunctionEnd, &[]);
     words
 }
+
+/// Read a block into a structurally equivalent local aggregate with its own
+/// nested array declaration. No pointer or layout is copied.
+pub fn logical_fragment() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let mut words = interface_block(false);
+    words[1] = 0x0001_0400;
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::Function) => {
+                out.push(Op::TypeArray, &[41, 7, 18]).unwrap();
+                out.push(Op::TypeStruct, &[42, 41, 8]).unwrap();
+            }
+            Some(Op::Load) => {
+                out.push(Op::Load, &[10, 43, 15]).unwrap();
+                out.push(Op::CopyLogical, &[42, 32, 43]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}
+
+/// Build the common storage ABI with the WGSL writer, then request the two
+/// SPIR-V operations WGSL does not spell. Both forms go through spirv-val.
+pub fn arithmetic_spirv(n: usize) -> Vec<u32> {
+    use super::super::spv::{
+        edit::{string, Writer},
+        instructions,
+    };
+    let words = wgsl_spirv(&format!(
+        r#"
+        struct Data {{ a: mat{n}x{n}<f32>, b: mat{n}x{n}<f32>, x: vec4<i32>, y: vec4<i32>, z: vec4<i32> }}
+        @group(0) @binding(0) var<storage,read_write> data: Data;
+        @compute @workgroup_size(1) fn main() {{
+            data.b = transpose(data.a);
+            data.z = data.x ^ data.y;
+        }}
+    "#
+    ));
+    let glsl = instructions(&words)
+        .find_map(|(_, o, w)| {
+            (o == Some(Op::ExtInstImport) && string(&w[2..]).unwrap() == "GLSL.std.450")
+                .then(|| w[1])
+        })
+        .unwrap();
+    let mut out = Writer::new(&words);
+    let mut replaced = [false; 2];
+    for (_, o, w) in instructions(&words) {
+        match o {
+            Some(Op::Transpose) => {
+                out.push(
+                    Op::ExtInst,
+                    &[
+                        w[1],
+                        w[2],
+                        glsl,
+                        spirv::GlslStd450Op::MatrixInverse as u32,
+                        w[3],
+                    ],
+                )
+                .unwrap();
+                replaced[0] = true;
+            }
+            Some(Op::BitwiseXor) => {
+                out.push(Op::SMod, &w[1..]).unwrap();
+                replaced[1] = true;
+            }
+            _ => out.copy(w),
+        }
+    }
+    assert_eq!(replaced, [true, true]);
+    out.finish()
+}
+
+/// Project only the first explicit sample, with q=2. Keep an unprojected
+/// explicit comparison and an implicit comparison as independent controls.
+pub fn projected_depth() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = wgsl_spirv(
+        r#"
+        @group(0) @binding(0) var tex: texture_depth_2d;
+        @group(0) @binding(1) var samp: sampler_comparison;
+        @fragment fn main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+            let uv=p.xy*0.5;
+            let a=textureSampleCompareLevel(tex,samp,uv,0.75,vec2<i32>(1,0));
+            let b=textureSampleCompareLevel(tex,samp,uv,0.75);
+            let c=textureSampleCompare(tex,samp,uv,0.375);
+            return vec4(a,b,c,1.);
+        }
+    "#,
+    );
+    let mut out = Writer::new(&words);
+    let scalar = instructions(&words)
+        .find(|(_, op, _)| *op == Some(Op::TypeFloat))
+        .unwrap()
+        .2[1];
+    let v3 = out.id().unwrap();
+    let q = out.id().unwrap();
+    let mut projected = false;
+    for (_, op, w) in instructions(&words) {
+        if op == Some(Op::Function) && !projected {
+            out.push(Op::TypeVector, &[v3, scalar, 3]).unwrap();
+            out.push(Op::Constant, &[scalar, q, 2f32.to_bits()])
+                .unwrap();
+        }
+        if op == Some(Op::ImageSampleDrefExplicitLod) && !projected {
+            let mut args = w[1..].to_vec();
+            args[3] = out.value(Op::CompositeConstruct, v3, &[w[4], q]).unwrap();
+            out.push(Op::ImageSampleProjDrefExplicitLod, &args).unwrap();
+            projected = true;
+        } else {
+            out.copy(w);
+        }
+    }
+    assert!(projected);
+    out.finish()
+}
+
+/// Two native triangle weights, with no per-vertex attributes. This isolates
+/// the barycentric hardware capability from Metal 4 vertex_value support.
+pub fn paired_weights() -> Vec<u32> {
+    use super::super::spv::edit::Writer;
+    let mut w = Writer::new(&[spirv::MAGIC_NUMBER, 0x10300, 0, 32, 0]);
+    let mut op = |o: Op, args: &[u32]| w.push(o, args).unwrap();
+    op(Op::Capability, &[spirv::Capability::Shader as u32]);
+    op(
+        Op::Capability,
+        &[spirv::Capability::FragmentBarycentricKHR as u32],
+    );
+    let ext = b"SPV_KHR_fragment_shader_barycentric\0";
+    op(
+        Op::Extension,
+        &ext.chunks(4)
+            .map(|b| {
+                let mut x = [0; 4];
+                x[..b.len()].copy_from_slice(b);
+                u32::from_le_bytes(x)
+            })
+            .collect::<Vec<_>>(),
+    );
+    op(Op::MemoryModel, &[0, 1]);
+    op(Op::EntryPoint, &[4, 1, 0x6e69616d, 0, 10, 11, 12]);
+    op(
+        Op::ExecutionMode,
+        &[1, ExecutionMode::OriginUpperLeft as u32],
+    );
+    op(
+        Op::Decorate,
+        &[10, D::BuiltIn as u32, BuiltIn::BaryCoordKHR as u32],
+    );
+    op(
+        Op::Decorate,
+        &[11, D::BuiltIn as u32, BuiltIn::BaryCoordNoPerspKHR as u32],
+    );
+    op(Op::Decorate, &[12, D::Location as u32, 0]);
+    op(Op::TypeVoid, &[2]);
+    op(Op::TypeFunction, &[3, 2]);
+    op(Op::TypeFloat, &[4, 32]);
+    op(Op::TypeVector, &[5, 4, 3]);
+    op(Op::TypeVector, &[6, 4, 4]);
+    op(Op::TypePointer, &[7, 1, 5]);
+    op(Op::TypePointer, &[8, 3, 6]);
+    op(Op::Variable, &[7, 10, 1]);
+    op(Op::Variable, &[7, 11, 1]);
+    op(Op::Variable, &[8, 12, 3]);
+    op(Op::Function, &[2, 1, 0, 3]);
+    op(Op::Label, &[13]);
+    op(Op::Load, &[5, 14, 10]);
+    op(Op::Load, &[5, 15, 11]);
+    op(Op::VectorShuffle, &[6, 16, 14, 15, 0, 1, 3, 4]);
+    op(Op::Store, &[12, 16]);
+    op(Op::Return, &[]);
+    op(Op::FunctionEnd, &[]);
+    w.finish()
+}

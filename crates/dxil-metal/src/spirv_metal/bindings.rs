@@ -259,6 +259,10 @@ pub struct MetalBinding {
     pub source: ResourceLocation,
     /// This resource is one half of a Vulkan combined image sampler.
     pub combined: bool,
+    /// The source leaves the storage view format to descriptor binding.
+    /// In that case `ty` carries only the scalar class and access. Its
+    /// internal Naga format is not a required pixel format.
+    pub formatless: bool,
     pub slot: MetalSlot,
     pub ty: MetalBindingType,
     /// Conservative transitive access. For buffers ATOMIC indicates a used
@@ -457,6 +461,7 @@ impl BindingPlan {
             }
             plan.resources.push(MetalBinding {
                 combined: false,
+                formatless: false,
                 source: ResourceLocation {
                     resource_type: class,
                     space: rb.group,

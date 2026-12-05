@@ -11,6 +11,9 @@ mod optimize;
 mod spv;
 mod spv_opt;
 mod toolchain;
+mod triangles;
+
+pub use triangles::{Triangle, TriangleAttribute, TriangleTable};
 
 #[cfg(test)]
 mod checks;

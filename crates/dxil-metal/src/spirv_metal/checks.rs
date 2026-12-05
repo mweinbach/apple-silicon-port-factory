@@ -927,31 +927,29 @@ fn image_operands_and_lod_gaps_are_diagnostics() {
     let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("fs")).unwrap_err();
     assert!(err.to_string().contains("image operands"), "{err}");
 
-    for (source, expected) in [
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_1d<f32>;
-            @group(0) @binding(1) var samp: sampler;
-            @fragment fn fs() -> @location(0) vec4<f32> {
-                return textureSampleLevel(tex, samp, 0.5, 2.0);
-            }
-        "#,
-            "1D Metal texture",
-        ),
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_depth_2d;
-            @group(0) @binding(1) var samp: sampler_comparison;
-            @fragment fn fs() -> @location(0) f32 {
-                return textureSampleCompareLevel(tex, samp, vec2(0.5), 0.0);
-            }
-        "#,
-            "comparison LOD",
-        ),
-    ] {
-        let err = translate_test(ShaderSource::Wgsl(source), &selected("fs")).unwrap_err();
-        assert!(err.to_string().contains(expected), "{err}");
-    }
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(0) var tex: texture_1d<f32>;
+        @group(0) @binding(1) var samp: sampler;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            return textureSampleLevel(tex, samp, 0.5, 2.0);
+        }
+    "#,
+    );
+    let err = translate_test(source, &selected("fs")).unwrap_err();
+    assert!(err.to_string().contains("1D Metal texture"), "{err}");
+
+    let mut words = projected_depth();
+    let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+    let msl = &t.translation().msl_source;
+    assert_eq!(msl.matches(".sample_compare(").count(), 3, "{msl}");
+    assert_eq!(msl.matches("metal::level(").count(), 2, "{msl}");
+    let (at, _, w) = spv::instructions(&words)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ImageSampleProjDrefExplicitLod))
+        .unwrap();
+    words[at + 7] = w[5]; // nonzero reference in place of zero
+    let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap_err();
+    assert!(err.to_string().contains("comparison LOD"), "{err}");
 }
 
 #[test]
@@ -1104,6 +1102,11 @@ fn aggregate_interfaces_preserve_columns_and_flat_integer_location() {
         let words = interface_block(vertex);
         let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
         let msl = &t.translation().msl_source;
+        let json = &t.translation().reflection.json;
+        assert!(json.contains(
+            r#""ir_interface":{"before_extension_emission":true,"has_extensions":false"#
+        ));
+        assert!(json.contains(r#""location":7,"interpolation":"Flat""#));
         for loc in 3..=7 {
             assert!(msl.contains(&format!("user(loc{loc})")), "{msl}");
         }
@@ -1118,4 +1121,56 @@ fn aggregate_interfaces_preserve_columns_and_flat_integer_location() {
         .unwrap();
     bad.drain(at..at + 4);
     assert!(translate_test(ShaderSource::Spirv(&bytes(&bad)), &selected("main")).is_err());
+}
+
+#[test]
+fn logical_copy_checks_nested_types_before_reconstruction() {
+    let original = logical_fragment();
+    translate_test(ShaderSource::Spirv(&bytes(&original)), &selected("main")).unwrap();
+    let mut bad = original;
+    let (at, _, _) = spv::instructions(&bad)
+        .find(|(_, op, w)| *op == Some(spirv::Op::TypeStruct) && w[1] == 42)
+        .unwrap();
+    bad[at + 3] = 4;
+    assert!(spv::logical::lower(&mut bad)
+        .unwrap_err()
+        .to_string()
+        .contains("logically match"));
+}
+
+#[test]
+fn inverse_and_smod_use_checked_ordinary_ir() {
+    for n in 2..=4 {
+        let source = bytes(&arithmetic_spirv(n));
+        let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
+        assert!(!t.translation().msl_source.contains("metal::floor("));
+    }
+}
+
+#[test]
+fn triangle_records_are_bounded_and_outside_the_descriptor_namespace() {
+    let source = bytes(&paired_weights());
+    let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
+    assert!(t.bindings().resources.is_empty());
+    let layout = t.triangle_table().unwrap();
+    let mut record = Triangle {
+        metal_lane: [2, 0, 1],
+        clip_w: [1., 2., 4.],
+        attributes: Default::default(),
+    };
+    let data = layout.pack(&[record.clone()]).unwrap();
+    assert_eq!(
+        data,
+        [2, 0, 1, 1f32.to_bits(), 2f32.to_bits(), 4f32.to_bits()]
+    );
+    assert!(layout.set_size(&data, &mut []).is_err());
+    assert!(layout.set_size(&data[..5], &mut [0]).is_err());
+    record.clip_w[1] = 0.;
+    assert!(layout.pack(&[record.clone()]).is_err());
+    record.clip_w[1] = 1.;
+    record.metal_lane = [0, 1, 1];
+    assert!(layout.pack(&[record]).is_err());
+    let mut opts = selected("main");
+    opts.limits.buffers = 1;
+    assert!(translate_test(ShaderSource::Spirv(&source), &opts).is_err());
 }
