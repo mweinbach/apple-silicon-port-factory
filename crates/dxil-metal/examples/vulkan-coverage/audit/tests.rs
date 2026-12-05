@@ -499,6 +499,97 @@ fn pinned_sample(name: &str, expected: &str) -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires jq, spirv-val, Xcode Metal tools and a physical Metal 4 device"]
+fn package_replay_rebuilds_every_probe_without_originals() {
+    use dxil_metal::vulkan_store::programs::{Package, Validation};
+    use std::{fs, process::Command};
+    let bytes = spv(r#"
+        struct V { @builtin(position) pos: vec4<f32>, @location(2) uv: vec2<f32> }
+        @vertex fn project(@location(4) xy: vec2<f32>) -> V {
+            return V(vec4<f32>(xy,0,1),xy);
+        }
+        @fragment fn color(@location(2) uv:vec2<f32>) -> @location(1) vec4<f32> {
+            return vec4<f32>(uv,0,1);
+        }
+        @compute @workgroup_size(1) fn sum() {}
+    "#);
+    let tools = MetalToolchain::discover(native_target().unwrap()).unwrap();
+    for partial in [false, true] {
+        let dir = Temp::new();
+        let original = dir.0.join("three.spv");
+        fs::write(&original, &bytes).unwrap();
+        let mut opts = dir.options();
+        opts.level = Level::SyntheticLink;
+        let mut selected = vec![json!({"label":"compute","stages":[stage(&bytes,Some(5),"sum")]})];
+        if partial {
+            // This explicit singleton has no partner of its own, even
+            // though the ordinary pair links the very same fragment.
+            selected.push(json!({"label":"single","stages":[stage(&bytes,Some(4),"color")]}));
+        }
+        opts.programs
+            .push(list(&dir, "groups.json", json!(selected)));
+        let (s, r) = collect(&opts);
+        let strict = if partial { 5 } else { 0 };
+        assert_eq!(s.exit_code, strict, "{r}");
+        let report = list(&dir, "source.json", r.clone());
+        let selected = Command::new("jq")
+            .args(["-e", include_str!("../package-programs.jq")])
+            .arg(&report)
+            .output()
+            .unwrap();
+        assert!(selected.status.success());
+        let groups: Vec<_> = serde_json::from_slice(&selected.stdout).unwrap();
+        let (package, _) = Package::build(
+            &groups,
+            &tools,
+            Validation {
+                target_env: opts.target_env,
+                scalar_block_layout: false,
+            },
+            |sha| {
+                assert_eq!(sha, input::sha256(&bytes));
+                Ok(bytes.clone())
+            },
+        )
+        .unwrap();
+        let root = dir.0.join("package");
+        package.export(&root).unwrap();
+        fs::remove_file(original).unwrap();
+        fs::remove_file(&opts.programs[0]).unwrap();
+        let args = vec![
+            root.as_os_str().to_owned(),
+            "--id".into(),
+            package.id().into(),
+            "--report".into(),
+            report.as_os_str().to_owned(),
+        ];
+        let run = |tail: &[&str]| {
+            replay::run(args.iter().cloned().chain(tail.iter().map(OsString::from))).unwrap()
+        };
+        let digest = input::sha256(&fs::read(&report).unwrap());
+        assert_eq!(run(&["--report-sha256", &digest]), 0);
+        assert_eq!(run(&["--strict"]), strict);
+        let mut altered = r.clone();
+        altered["ordinary_probes"][0]["evidence"]["kind"] = json!("other");
+        fs::write(&report, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert_eq!(run(&["--report-sha256", &digest]), 4);
+        assert_eq!(run(&[]), 4);
+        let mut altered = r.clone();
+        altered["programs"][0]["msl"]["evidence"]["interface"] = json!({});
+        fs::write(&report, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert_eq!(run(&[]), 4);
+        fs::write(&report, serde_json::to_vec(&r).unwrap()).unwrap();
+        let first = &package.inventory().programs["compute"];
+        fs::write(
+            root.join(format!("{}.metallib", first.metallib_sha256)),
+            b"damaged",
+        )
+        .unwrap();
+        assert_eq!(run(&[]), 4);
+    }
+}
+
+#[test]
 #[ignore = "requires the public pin, spirv-val, Xcode Metal tools and a physical Metal 4 device"]
 fn external_vulkan_triangle_table_keeps_the_host_contract() {
     let fragment = pinned_sample(

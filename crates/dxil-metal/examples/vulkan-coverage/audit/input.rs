@@ -6,7 +6,7 @@ use dxil_metal::{
     spirv_metal::{SPIRV_MAGIC_BE, SPIRV_MAGIC_LE},
     ShaderStage,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use spirv::{ExecutionModel, Op};
 use std::{
     collections::BTreeMap,
@@ -17,7 +17,7 @@ use std::{
 
 pub use dxil_metal::vulkan_store::digest as sha256;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
     pub root: usize,
     pub path: String,
@@ -167,9 +167,9 @@ pub fn scan(
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryPoint {
-    pub instruction: &'static str,
+    pub instruction: String,
     pub execution_model: Option<u32>,
     pub model: String,
     pub id: u32,
@@ -241,7 +241,7 @@ fn point(op: Op, operands: &[u32]) -> Result<EntryPoint, String> {
     };
     let (&id, tail) = tail.split_first().ok_or("missing entry id")?;
     Ok(EntryPoint {
-        instruction,
+        instruction: instruction.into(),
         execution_model,
         model,
         id,

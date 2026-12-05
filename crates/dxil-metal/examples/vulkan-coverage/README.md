@@ -470,6 +470,67 @@ requiring a partner. Their synthetic audit pairing is absent from the package.
 For a device link check, build a separate set of complete programs and use
 `verify --link`. Keep those outcomes separate from export, load and execution.
 
+## Repeat the audit's links from a package
+
+Use `vulkan-coverage replay` when you also need the ordinary graphics pairs,
+including any post-tessellation probe. Give it the complete package selected
+above and the matching `--pso --json` report. The only other input is the
+inventory ID. Pin the report digest as well when transferring the evidence.
+Use trusted values for both. The example below computes the digest on the
+producer and copies only the command, report and package for the second run.
+
+```sh
+report_id=$(shasum -a 256 "$report" | cut -d' ' -f1)
+cold=$(mktemp -d "$dest/replay.XXXXXX")
+cp "$audit" "$cold/audit"
+cp "$report" "$cold/report.json"
+cp -R "$work/package" "$cold/package"
+(
+  cd "$cold" || exit 1
+  mkdir home empty tmp cache pso
+  env -i HOME="$PWD/home" PATH="$PWD/empty" TMPDIR="$PWD/tmp/" \
+    PORT_SHADER_BACKEND=cache-only PORT_SHADER_CACHE_FALLBACK=0 \
+    PORT_SHADER_CACHE="$PWD/cache" PORT_PSO_CACHE="$PWD/pso" \
+    MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1 \
+    ./audit replay package --id "$id" --report report.json --report-sha256 "$report_id" \
+      --json >replay.json 2>replay.log
+  rc=$?
+  cat replay.log
+  exit "$rc"
+)
+jq -e '.summary.matched and .summary.exit_code == 0' "$cold/replay.json"
+jq '{summary, links:(.default_direct | del(.entries))}' "$cold/replay.json"
+```
+
+Replay opens the verified bytes in memory and runs under the project's
+cache-only scope. It uses the recorded file paths only to reproduce partner
+selection. It never opens those paths, invokes the validator or discovers a
+source compiler. Both audit modes derive the probe descriptors from emitted
+reflection, including resource slots and the effective point-size mode.
+Replay checks the request set, compiler, deployment, toolchain, validation
+profile, hashes, functions and host interfaces before opening device
+functions. It rebuilds each selected program link and ordinary probe. It
+compares the exact recorded device evidence, including descriptors, partner
+choices, compute thread limits and the entry that received each result.
+Differences on another device can therefore fail the comparison.
+
+* `requests[]` reports each actual load and link alongside its expected result.
+  Its `origin` identifies the source report's module and entry indices or its
+  program index. The link for an ordinary request means participation in a
+  successful probe. The `ordinary_probes` array records each actual build.
+* `default_direct.linked_distinct_entries` and `linked_report_occurrences`
+  recompute participation at default specialization from these fresh links.
+  `default_direct.entries[]` traces the outcomes back to the same original
+  indices. Path multiplicities come from the report. The second run makes
+  no new claim about source validity, compilation, dispatch or application ABI.
+* Replay has its own exit status. It returns 0 for matching results, 2 for
+  usage or output errors and 4 for mismatches or other failures. An expected
+  unsupported link stays unsupported. Add `--strict` to return 5 when results
+  match but some packaged request lacks a link. For example, the isolated
+  culling task and mesh exports need each other. Their joined program can
+  link while the individual requests still count as unsupported. Matching a
+  package subset never clears failures in the original audit.
+
 ## Focused checks
 
 Use jq and the validator built above on `PATH`. The default test subset covers

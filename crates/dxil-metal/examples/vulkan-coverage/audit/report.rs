@@ -3,11 +3,11 @@
 
 use super::input::{EntryPoint, Location};
 use super::programs::Program;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     #[default]
@@ -18,12 +18,12 @@ pub enum Status {
     Error,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub status: Status,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
-    #[serde(skip_serializing_if = "Value::is_null")]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub evidence: Value,
 }
 
@@ -54,7 +54,7 @@ impl Check {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Module {
     pub sha256: String,
     pub bytes: usize,
@@ -64,7 +64,7 @@ pub struct Module {
     pub entries: Vec<Entry>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(flatten)]
     pub point: EntryPoint,
@@ -80,7 +80,7 @@ pub struct Entry {
     pub dispatch: Status,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     #[default]
@@ -99,7 +99,7 @@ pub struct Counts {
 }
 
 impl Counts {
-    fn add(&mut self, check: &Check, weight: usize) {
+    pub(super) fn add(&mut self, check: &Check, weight: usize) {
         *match check.status {
             Status::Passed => &mut self.passed,
             Status::Invalid => &mut self.invalid,
@@ -108,6 +108,18 @@ impl Counts {
             Status::NotRun => &mut self.not_run,
         } += weight;
     }
+}
+
+pub(super) fn probe_counts(probes: &[Check]) -> (Counts, Counts) {
+    let mut all = Counts::default();
+    let mut post = Counts::default();
+    for check in probes {
+        all.add(check, 1);
+        if check.evidence["kind"] == "post_tessellation_fragment" {
+            post.add(check, 1);
+        }
+    }
+    (all, post)
 }
 
 /// A source entry can participate in several groups and in its own stage
@@ -121,25 +133,25 @@ pub struct Direct {
     pub metal_link: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Origin {
+pub(super) enum Origin {
     Entry,
     Program(usize),
 }
 
 /// Each non-null field points directly to the evidence counted for that step.
 /// Prefer the entry itself, then the first successful default program.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Evidence {
     msl: Option<Origin>,
     metallib: Option<Origin>,
-    device_function: Option<Origin>,
-    metal_link: Option<Origin>,
+    pub(super) device_function: Option<Origin>,
+    pub(super) metal_link: Option<Origin>,
 }
 
 impl Evidence {
-    fn for_entry(entry: &Entry, programs: &[Program]) -> Self {
+    pub(super) fn for_entry(entry: &Entry, programs: &[Program]) -> Self {
         let first = |own: &Check, phase: fn(&Program) -> &Check| {
             if own.status == Status::Passed {
                 return Some(Origin::Entry);
@@ -308,12 +320,7 @@ pub fn summarize(
             .into_iter()
             .any(|c| c.status == Status::Error);
     }
-    for check in probes {
-        s.ordinary_probes.add(check, 1);
-        if check.evidence["kind"] == "post_tessellation_fragment" {
-            s.post_tessellation_probes.add(check, 1);
-        }
-    }
+    (s.ordinary_probes, s.post_tessellation_probes) = probe_counts(probes);
     error |= s.ordinary_probes.error != 0;
     let u = &s.unique;
     let e = &u.all;
