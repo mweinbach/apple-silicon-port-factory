@@ -109,6 +109,9 @@ pub(super) struct Plan {
     // A possible color reader must follow the last opaque scaler pass,
     // including any split into a new Metal command buffer.
     pub(super) color_start: usize,
+    // Only a whole clear may look back through an explicitly ordered
+    // classic temporal split for a possible plain indirect reader.
+    pub(super) indirect_clear_start: usize,
     pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,

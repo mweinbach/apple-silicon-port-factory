@@ -337,11 +337,10 @@ impl Activity {
     // Require the whole, intact old placement at the same base. A grow
     // must not take even a granted byte of another interval. A shrink
     // leaves the suffix occupied, without promising any surviving data.
-    pub(super) fn clear_after_read(
-        &mut self,
+    pub(super) fn color_reader(
+        &self,
         next: Range,
         size: [u32; 2],
-        start: usize,
     ) -> Option<Read> {
         let key = (next.heap, next.lo);
         let last = self.spans.get(&key)?;
@@ -355,11 +354,22 @@ impl Activity {
             || old.owner == next.owner
             || !last.allowed.is_empty()
             || read.size == size
-            || read.step < start
             || (next.hi > old.hi && self.overlaps(next.heap, old.hi, next.hi).next().is_some())
         {
             return None;
         }
+        Some(read)
+    }
+
+    pub(super) fn clear_after_read(
+        &mut self,
+        next: Range,
+        size: [u32; 2],
+        start: usize,
+    ) -> Option<Read> {
+        let read = self.color_reader(next, size).filter(|r| r.step >= start)?;
+        let old = read.range;
+        let key = (next.heap, next.lo);
         // Drop *both* image proofs before splitting. A fragment cannot
         // justify either a compute initialization or a second switch.
         let last = self.spans.get_mut(&key).unwrap();

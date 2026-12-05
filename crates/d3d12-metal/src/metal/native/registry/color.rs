@@ -1,18 +1,24 @@
 //! A requested whole color clear can initialize a distinct opaque image.
 //! Keep this evidence independent of the fresh-destination compute proof.
-use super::super::{axis, record::Check, GroupKind, Plan, Step};
-use super::{Image, Pins, Range, RecordedResource, Resident, View};
+use super::super::{axis, record::Check, Group, GroupKind, Plan, Step};
+use super::{
+    heap_kind, resource_heap::ResolvedClear, BoundHeap, Image, Pins, Range, RecordedResource,
+    Registry, Resident, View,
+};
 use crate::{
     metal::resource::{MtlTexture, Resource, SWIZZLE_IDENTITY},
     types::{dim, heap_type},
 };
-use dxil_metal::{native_dxil::ResourceKind as Kind, ShaderProducer, ShaderStage};
+use dxil_metal::{
+    native_dxil::{Binding, ResourceKind as Kind},
+    ShaderProducer, ShaderStage,
+};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLHeap, MTLStorageMode, MTLTexture, MTLTextureType, MTLTextureUsage};
 use std::sync::Arc;
 
-// The supported pair is two different extents of a single, typed
-// R11G11B10_FLOAT RT/UAV. Restrict heap flags to the placement class
+// Both owners are different extents of the same typed RT/UAV.
+// Restrict heap flags to the placement class
 // restrictions compatible with an RT. Exclude shared and custom heaps.
 fn placement(owner: &Arc<Resident>) -> Option<Range> {
     let p = owner.placement.as_ref()?;
@@ -24,22 +30,29 @@ fn placement(owner: &Arc<Resident>) -> Option<Range> {
 
 pub(in crate::metal) struct ColorClear {
     target: RecordedResource,
+    image: Image,
     size: [u32; 2],
-    start: usize,
+    direct: Option<usize>,
+    indirect: Option<usize>,
+    uav: Option<(ResolvedClear, BoundHeap)>,
 }
 
-fn sampled_color(c: &Check) -> bool {
+fn reads_color(c: &Check, indirect: bool) -> bool {
     axis::eligible(&c.access)
-        && c.access.sampled
+        && if indirect {
+            c.possible_indirect_reader()
+        } else {
+            c.access.sampled
+        }
         && c.access.mip_guard.is_none()
         && c.axis == axis::Use::Ordinary
 }
 
-fn possible_reader(group: &[Check]) -> bool {
+fn possible_reader(group: &[Check], indirect: bool) -> bool {
     // Other rows can include ordinary buffers and different texture types.
     // Exclude indirect selections, guarded sets and side effects that reach
     // other allocations. All final rows still have to pass normal admission.
-    group.iter().any(sampled_color)
+    group.iter().any(|c| reads_color(c, indirect))
         && group.iter().all(|c| {
             let a = &c.access;
             c.producer == ShaderProducer::NativeDxil
@@ -53,15 +66,38 @@ fn possible_reader(group: &[Check]) -> bool {
                 && !a.atomic
                 && !a.counter
                 && !a.globally_coherent
+                && (!indirect
+                    || (matches!(a.binding, Binding::Table { .. })
+                        && !a.raster_ordered
+                        && a.mip_guard.is_none()
+                        && a.inactive.is_none()
+                        && c.axis == axis::Use::Ordinary))
         })
+}
+
+// Only the successfully encoded, unpredicated single dispatch with
+// the original PSO, root and one 12-byte argument can set plain_indirect.
+fn plain(g: &Group) -> bool {
+    g.plain_indirect
+        && g.kind == GroupKind::IndirectCompute
+        && g.projection.is_none()
+        && g.inactive.is_none()
+        && g.indexed.is_none()
+        && g.line_heap.is_none()
 }
 
 // Inspect only immutable recording facts here. Avoid forcing a separate
 // pass when there is no possible reader, including after an explicit
 // barrier. Even a wrongly named barrier ends the window. Retain the first
 // possible reader since the boundary, as later groups can use other heaps.
-fn first_reader(plan: &Plan) -> Option<usize> {
-    if !plan.rays.is_empty() {
+fn first_reader(plan: &Plan, indirect: bool) -> Option<usize> {
+    if !plan.rays.is_empty()
+        || !(if indirect {
+            plan.has_plain_indirect
+        } else {
+            plan.has_direct
+        })
+    {
         return None;
     }
     let mut start = 0;
@@ -71,7 +107,13 @@ fn first_reader(plan: &Plan) -> Option<usize> {
             Step::Group(g) => {
                 let group = &plan.checks[start..g.end];
                 start = g.end;
-                if step < plan.color_start {
+                if step
+                    < if indirect {
+                        plan.indirect_clear_start
+                    } else {
+                        plan.color_start
+                    }
+                {
                     continue;
                 }
                 if g.kind == GroupKind::OtherCompute
@@ -80,7 +122,10 @@ fn first_reader(plan: &Plan) -> Option<usize> {
                         .any(|c| c.access.kind == Kind::AccelerationStructure)
                 {
                     reader = None;
-                } else if reader.is_none() && g.direct && possible_reader(group) {
+                } else if reader.is_none()
+                    && (if indirect { plain(g) } else { g.direct })
+                    && possible_reader(group, indirect)
+                {
                     reader = Some(step);
                 }
             }
@@ -91,13 +136,29 @@ fn first_reader(plan: &Plan) -> Option<usize> {
     reader
 }
 
+impl Plan {
+    pub(in crate::metal) fn indirect_clear_reader(&self) -> Option<usize> {
+        if super::strict_native() {
+            first_reader(self, true)
+        } else {
+            None
+        }
+    }
+}
+
 impl ColorClear {
-    // The caller checks the unnormalized RTV, arguments and predication,
+    // The caller checks the original clear, arguments and predication,
     // then records this step only after encoding a real clear and store.
-    pub(in crate::metal) fn capture(plan: &Plan, r: &Resource, tex: &MtlTexture) -> Option<Self> {
+    pub(in crate::metal) fn capture(
+        plan: &Plan,
+        r: &Resource,
+        tex: &MtlTexture,
+        uav: Option<(ResolvedClear, BoundHeap)>,
+    ) -> Option<Self> {
         let owner = &r.native.as_ref()?.owner;
         let d = r.desc;
-        let size = Image::new(d).packed_color_size()?;
+        let image = Image::new(d);
+        let size = image.clear_size(if uav.is_some() { 10 } else { 26 })?;
         if !r.may_alias_placed()
             || !super::native_sampler_layout()
             || placement(owner).is_none()
@@ -124,15 +185,30 @@ impl ColorClear {
         {
             return None;
         }
+        let direct = if uav.is_none() {
+            first_reader(plan, false)
+        } else {
+            None
+        };
+        let indirect = if owner.history.is_some() {
+            plan.indirect_clear_reader()
+        } else {
+            None
+        };
+        direct.or(indirect)?;
         Some(Self {
             target: RecordedResource::capture(r),
+            image,
             size,
-            start: first_reader(plan)?,
+            direct,
+            indirect,
+            uav,
         })
     }
 
     pub(in crate::metal::native) fn admit(
         &self,
+        live: &Registry,
         keep: &mut Pins,
         step: usize,
     ) -> Result<(), String> {
@@ -141,7 +217,7 @@ impl ColorClear {
         // grant. Never replay a speculative warning for a rejected batch.
         let owner = self.target.live()?;
         let next = placement(&owner).ok_or("ordered color clear lost its placement")?;
-        let first = keep.allocations.insert(next.owner, owner).is_none();
+        let first = keep.allocations.insert(next.owner, owner.clone()).is_none();
         keep.depth.touch(next);
         let Err(error) = keep.activity.access(next) else {
             return Ok(());
@@ -151,14 +227,52 @@ impl ColorClear {
         }
         let read = keep
             .activity
-            .clear_after_read(next, self.size, self.start)
-            .ok_or(error)?;
-        keep.handoff_warnings.push(format!(
+            .color_reader(next, self.size)
+            .ok_or_else(|| error.clone())?;
+        let start = if read.indirect.is_some() {
+            self.indirect
+        } else {
+            self.direct
+        }
+        .filter(|&s| read.step >= s)
+        .ok_or_else(|| error.clone())?;
+        // The switch, lease and warning remain provisional until the
+        // entire Execute (including the physical extension) is admitted.
+        if let Some(old) = read.indirect {
+            let (name, format) = if let Some((view, bound)) = self.uav {
+                // An ordinary historical clear can simply lose write credit
+                // on a late mismatch. Here the switch itself depends on it.
+                if !view.matches(live, bound, &owner) {
+                    return Err(format!(
+                        "{error} (whole UAV clear requires matching final handles)"
+                    ));
+                }
+                live.bound_heap(bound, heap_kind::CBV_SRV_UAV)?
+                    .owner
+                    .pin(keep)?;
+                ("ClearUnorderedAccessViewUint", 10)
+            } else {
+                ("ClearRenderTargetView", 26)
+            };
+            keep.require_growth_bounds(read.range, old, next, self.image)
+                .map_err(|e| format!("{error} ({e})"))?;
+            keep.handoff_warnings.push(format!(
+                "compatibility placed color clear without a D3D aliasing barrier: possible indirect SRV read t{} space {} at step {}, heap {:#x}, owner {:#x} {:?} [{:#x},{:#x}) to owner {:#x} {:?} [{:#x},{:#x}), DXGI {format}. Metal orders the requested whole {name} at step {step}. No contents inherited. Earlier invalidated samples have no promised value",
+                read.register, read.space, read.step, next.heap,
+                read.range.owner, read.size, read.range.lo, read.range.hi,
+                next.owner, self.size, next.lo, next.hi,
+            ));
+        } else {
+            keep.handoff_warnings.push(format!(
             "compatibility placed color clear without a D3D aliasing barrier: possible SRV read t{} space {} at step {}, heap {:#x}, owner {:#x} {:?} [{:#x},{:#x}) to owner {:#x} {:?} [{:#x},{:#x}), DXGI 26. Metal orders the requested whole clear at step {step}. No contents inherited",
             read.register, read.space, read.step, next.heap,
             read.range.owner, read.size, read.range.lo, read.range.hi,
             next.owner, self.size, next.lo, next.hi,
-        ));
+            ));
+        }
+        keep.activity
+            .clear_after_read(next, self.size, start)
+            .ok_or(error)?;
         Ok(())
     }
 }
@@ -170,23 +284,41 @@ pub(super) struct Read {
     pub(super) step: usize,
     register: u32,
     space: u32,
+    // Only a plain indirect read may enter the protected growth path.
+    // The original direct packed-color decision remains independent.
+    indirect: Option<Image>,
 }
 
 pub(super) struct Readers {
     step: usize,
+    indirect: bool,
     reads: Vec<Read>,
 }
 
 impl Pins {
-    pub(in crate::metal::native) fn begin_color_reads(&mut self, step: usize, group: &[Check]) {
+    pub(in crate::metal::native) fn begin_color_reads(
+        &mut self,
+        step: usize,
+        group: &[Check],
+        indirect: bool,
+    ) {
         let Some(spans) = &mut self.dispatch else {
             return;
         };
-        if possible_reader(group) {
+        if possible_reader(group, indirect) {
             spans.colors = Some(Box::new(Readers {
                 step,
+                indirect,
                 reads: Vec::new(),
             }));
+        }
+    }
+
+    pub(in crate::metal::native) fn exclude_indirect_color(&mut self) {
+        if let Some(spans) = &mut self.dispatch {
+            if spans.colors.as_ref().is_some_and(|r| r.indirect) {
+                spans.colors = None;
+            }
         }
     }
 
@@ -202,10 +334,11 @@ impl Pins {
             return;
         };
         let a = &c.access;
-        if !sampled_color(c) {
+        if !reads_color(c, readers.indirect) {
             return;
         }
         let View::Texture {
+            dxgi,
             whole_image: Some(image),
             depth: false,
             readable: true,
@@ -215,7 +348,7 @@ impl Pins {
         else {
             return;
         };
-        let Some(size) = image.packed_color_size() else {
+        let Some(size) = image.clear_size(if readers.indirect { *dxgi } else { 26 }) else {
             return;
         };
         let Some(range) = placement(owner) else {
@@ -227,6 +360,7 @@ impl Pins {
             step: readers.step,
             register: a.register,
             space: a.space,
+            indirect: readers.indirect.then_some(*image),
         });
     }
 
@@ -264,6 +398,7 @@ mod tests {
         step: 7,
         register: 2,
         space: 0,
+        indirect: None,
     };
 
     fn active() -> Activity {

@@ -61,7 +61,7 @@ impl Plan {
             } = match step {
                 Step::Group(g) => g,
                 Step::ColorClear(clear) => {
-                    clear.admit(keep, ordinal)?;
+                    clear.admit(live, keep, ordinal)?;
                     continue;
                 }
                 Step::Access(r) => {
@@ -120,12 +120,18 @@ impl Plan {
                 if trace_images && direct && inputs.is_empty() {
                     keep.begin_images(group, handoff.is_some(), false, sampled);
                     if trace_colors && self.rays.is_empty() {
-                        keep.begin_color_reads(ordinal, group);
+                        keep.begin_color_reads(ordinal, group, false);
                     }
                 } else if trace_indirect && plain_indirect && projection.is_none()
                     && inactive.is_none() && indexed.is_none() && line_heap.is_none()
                 {
                     keep.begin_images(group, tiles.is_some(), true, false);
+                }
+                if trace_colors && plain_indirect && kind == GroupKind::IndirectCompute
+                    && matches!(inputs, [super::Input::Buffer(_, _, 12)])
+                    && projection.is_none() && inactive.is_none() && indexed.is_none() && line_heap.is_none()
+                {
+                    keep.begin_color_reads(ordinal, group, true);
                 }
                 let mut aliases = Aliases::for_group(group);
                 // Both dispatch paths record the final tables. The indirect
@@ -197,11 +203,12 @@ impl Plan {
                     if let Some(copy) = &args.copy {
                         copy.select(&mut selected, &mut aliases, group, keep)?;
                     }
-                    if (trace_indirect && plain_indirect || sampled)
+                    if ((trace_indirect || trace_colors) && plain_indirect || sampled)
                         && group.iter().any(|c| selected.projects(c.access.binding))
                     {
                         original_sample = false;
                         if plain_indirect {
+                            keep.exclude_indirect_color();
                             keep.exclude_projected_tiles()?;
                         }
                     }
