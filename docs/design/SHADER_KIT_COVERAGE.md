@@ -232,7 +232,8 @@ command buffers recorded 333,687 passing samples. A fragment can still
 sample before discard. These observations cannot establish a pixel value
 for the mismatched view.
 
-A different mismatch affects vertex data that the shader actually reads.
+A different [binding mismatch](../../crates/d3d12-metal/NATIVE_RAW_VERTEX.md)
+affects vertex data that the shader actually reads.
 The vertex stage declares a raw buffer while the guest supplies a typed
 R16G16_SINT view. A diagnostic draw copied the GPU descriptors, index
 buffer range, constants and source data before and after execution. The
@@ -242,6 +243,13 @@ select four raw words for each, covering the first 2,560 bytes of a
 4 MiB view. All 160 records were distinct and nonzero. Native checks
 the tracked backing and bounds, reads the words directly and warns about
 the declaration mismatch. This choice has no guaranteed Windows result.
+
+An independent GPU readback recovered all 640 words through both a raw
+view and the observed typed view. With the captured indices and buffer
+bytes, a controlled camera and known peer inputs, the original shader
+covered the predicted 41 pixels. Changing one word raised the count to
+44 through both views. The separate draw with 288 indices lacks an index
+capture, so its exact range remains unknown.
 
 During city loading, [successive draws can share a render pass](NATIVE_DRAW_PASSES.md)
 when their attachments and read-only inputs allow it. In a controlled
