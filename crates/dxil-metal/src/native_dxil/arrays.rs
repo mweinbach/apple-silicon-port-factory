@@ -387,6 +387,7 @@ pub(super) fn verify(
                         instruction_clamp: sampler.then_some(false),
                         heap_lod_samplers: Box::default(),
                         cube_samplers: None,
+                        packed_samplers: None,
                         sampler_lod: if sampler {
                             super::SamplerLod::Explicit
                         } else {

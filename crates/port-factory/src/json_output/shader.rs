@@ -395,6 +395,12 @@ fn bindings(plan: &NativeBindings) -> Value {
                         array(rows.iter().map(|&i| Value::UInt(i.into())))
                     }),
                 )
+                .val(
+                    "packed_sampler_rows",
+                    a.packed_samplers.as_ref().map_or(Value::Null, |rows| {
+                        array(rows.iter().map(|&i| Value::UInt(i.into())))
+                    }),
+                )
                 .bool("counter", a.counter)
                 .bool("globally_coherent", a.globally_coherent)
                 .bool("raster_ordered", a.raster_ordered)
@@ -596,6 +602,7 @@ mod tests {
             instruction_clamp: None,
             heap_lod_samplers: Box::default(),
             cube_samplers: None,
+            packed_samplers: None,
             counter: false,
             globally_coherent: false,
             raster_ordered: false,

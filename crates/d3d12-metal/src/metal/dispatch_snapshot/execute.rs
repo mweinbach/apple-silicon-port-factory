@@ -418,11 +418,11 @@ fn compatible(
                         None => recorded,
                     };
                     if let Descriptor::Texture { view, metadata, .. } = descriptor {
-                        let bits = views::cube_metadata(MTLPixelFormat(view.format), MTLTextureType(view.ty),
+                        let bits = views::packed_metadata(MTLPixelFormat(view.format), MTLTextureType(view.ty), view.swizzle,
                             slot.class == Class::Srv);
                         if bits != 0 {
                             if metadata >> 32 != 0 {
-                                return Err("unexpected captured cube metadata".into());
+                                return Err("unexpected captured packed texture metadata".into());
                             }
                             expected[16..].copy_from_slice(&(metadata | bits).to_le_bytes());
                         }

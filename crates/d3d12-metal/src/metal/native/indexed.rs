@@ -228,7 +228,7 @@ impl Arguments {
         let directories = directories(checks)
             .map(|check| {
                 pages
-                    .get(check, live, aliases, keep)
+                    .get(check, checks, live, aliases, keep)
                     .map_err(|e| check.diagnostic(e))
             })
             .collect::<Result<Vec<_>, _>>()?;

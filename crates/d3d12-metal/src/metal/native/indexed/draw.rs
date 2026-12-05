@@ -120,7 +120,7 @@ impl Arguments {
         for (i, check) in directories(checks).into_iter().enumerate() {
             let Some(check) = check else { continue };
             let directory = pages
-                .get(check, live, aliases, keep)
+                .get(check, checks, live, aliases, keep)
                 .map_err(|e| check.diagnostic(e))?;
             // Only a real sparse directory makes every guarded lookup
             // independent of the ordinary table. A dense fallback would

@@ -675,7 +675,7 @@ impl Graph<'_> {
             let origin = self.origin(resource, slot.class, entry, tag)?;
             // The PFD stores source metadata. Check the exact private word
             // before removing it so a corrupted slot cannot be normalized.
-            let bits = views::cube_metadata(MTLPixelFormat(view.format), MTLTextureType(view.ty),
+            let bits = views::packed_metadata(MTLPixelFormat(view.format), MTLTextureType(view.ty), view.swizzle,
                 slot.class == DescriptorRangeType::Srv && crate::metal::native::native_sampler_layout());
             if metadata >> 32 != bits >> 32 {
                 return Err("texture metadata differs from its physical view".into());

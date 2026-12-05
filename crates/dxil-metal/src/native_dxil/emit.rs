@@ -46,6 +46,7 @@ pub(super) fn preamble() -> String {
     s.push_str(super::typed_buffer::preamble());
     s.push_str(include_str!("texture/lod.metal"));
     s.push_str(include_str!("texture/cube.metal"));
+    s.push_str(include_str!("texture/packed.metal"));
     s
 }
 
@@ -60,8 +61,19 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         let mut s = common_preamble();
         if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
             s.push_str(include_str!("texture/lod.metal"));
-            if plan.access.iter().any(|a| a.cube_samplers.is_some()) {
+            if plan
+                .access
+                .iter()
+                .any(|a| a.packed_samplers.is_some() && super::packed_filter::float_cube(a))
+            {
                 s.push_str(include_str!("texture/cube.metal"));
+            }
+            if plan.access.iter().any(|a| {
+                a.packed_samplers.is_some()
+                    && a.kind.texture_component() == Some(9)
+                    && !super::packed_filter::float_cube(a)
+            }) {
+                s.push_str(include_str!("texture/packed.metal"));
             }
         }
         s

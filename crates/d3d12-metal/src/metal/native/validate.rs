@@ -83,7 +83,10 @@ impl Plan {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
-                for check in group {
+                // Resolve the actual, narrowed sampler rows under this same
+                // lock before any image (including a private projection).
+                let samplers = group.iter().filter(|c| c.access.kind == Kind::Sampler);
+                for check in samplers.chain(group.iter().filter(|c| c.access.kind != Kind::Sampler)) {
                     if draw.is_some() && check.access.indexed_draw.is_some() {
                         continue;
                     }
@@ -94,7 +97,6 @@ impl Plan {
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
                 }
-                aliases.cube_filter.check(group, live, keep)?;
                 aliases.view_lod.check(group, live, keep)?;
                 // A projected table can omit indexed draw ranges only after
                 // proving the shader will use their separate directories.
@@ -322,6 +324,7 @@ impl Check {
                 return Err("sampler comparison mode disagrees with the shader".into());
             }
             fact.check_lod(a, self.stage, self.producer, slot.metadata)?;
+            aliases.packed_filter.sampler(self, fact, slot)?;
             if shared {
                 a.check_shared_sampler(&slot, fact.limits)
                     .map_err(|e| e.to_string())?;
@@ -373,7 +376,9 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         let owner = std::sync::Arc::as_ptr(resource) as usize;
-        aliases.cube_filter.image(self, slot, view)?;
+        if let View::Texture { dxgi, .. } = *view {
+            aliases.packed_filter.policy(self)?.check(dxgi, slot)?;
+        }
         if aliases.line_heap.is_some()
             && exact.is_some()
             && super::line::project(self, slot, owner, view, keep, aliases)?
@@ -621,7 +626,7 @@ impl Check {
                 }
                 match &mut aliases.projection {
                     Some(p) if a.mip_guard.is_some() && mode == Mode::Read && !*depth => {
-                        p.view(owner, slot.texture_view_id, *mips, *slices)?;
+                        p.view(owner, slot.texture_view_id, slot.metadata, *mips, *slices)?;
                     }
                     _ => aliases.texture(owner, *mips, *slices, mode),
                 }

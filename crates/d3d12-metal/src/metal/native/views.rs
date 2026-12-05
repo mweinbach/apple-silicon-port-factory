@@ -180,6 +180,14 @@ pub(in crate::metal) fn note_texture(
         // signatures. Retain the distinction for late heap validation and
         // decode the original descriptor with its own layout (no plane).
         let metal_type = ty;
+        // The publication key includes the full slot. Authenticate the
+        // mapped border colors here as well, including logical lines and
+        // indexed reads that can later reuse this exact publication.
+        let marked = !writable && registry::native_sampler_layout();
+        let expected = crate::metal::views::packed_metadata(fmt, metal_type, swizzle, marked);
+        if slot(bytes).metadata >> 32 != expected >> 32 {
+            return Err("texture metadata disagrees with the live format or mapping");
+        }
         let ty = if r.desc.Dimension == crate::types::dim::TEXTURE1D {
             if t.height() != 1 || !matches!(t.textureType(), Texture::Type2D | Texture::Type2DArray) {
                 return Err("native 1D texture requires height-one Metal 2D storage");
@@ -370,6 +378,7 @@ pub(in crate::metal) fn note_texture(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::metal) struct SamplerFact {
+    pub native_words: Option<(u64, u64)>,
     pub spatial: crate::metal::views::Spatial,
     pub comparison: bool,
     pub anisotropic: bool,
@@ -391,7 +400,8 @@ impl SamplerFact {
         use dxil_metal::native_dxil::SamplerLod;
         let bias = f32::from_bits(metadata as u32);
         let limits = (metadata >> 32) as u32;
-        if limits != 0 && self.limits != Some(limits) {
+        let exact = dxil_metal::native_dxil::sampler::exact(limits);
+        if limits != 0 && !exact && self.limits != Some(limits) {
             return Err("sampler limits disagree with the live description");
         }
         // Only older ordinary fragment programs could have emitted an
@@ -430,7 +440,7 @@ impl SamplerFact {
             return Err("anisotropy or MipLODBias requires representable native sampler limits");
         }
         if access.instruction_clamp == Some(true)
-            && (self.anisotropic && !footprint || self.limits.is_none())
+            && (self.anisotropic && !footprint || self.limits.is_none() && !exact)
         {
             return Err(
                 "instruction MinLOD needs representable sampler limits and a compatible shader",
@@ -471,7 +481,9 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
                 }
             }
         }
+        let native = crate::metal::views::sampler_slot(0, d, true);
         Ok(SamplerFact {
+            native_words: Some((native.texture_view_id, native.metadata)),
             spatial: crate::metal::views::Spatial::of(d),
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
@@ -509,6 +521,9 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
                 a.border |= b.border;
                 if a.limits != b.limits {
                     a.limits = None;
+                }
+                if a.native_words != b.native_words {
+                    a.native_words = None;
                 }
                 a.projectable &= b.projectable;
                 Ok(a)

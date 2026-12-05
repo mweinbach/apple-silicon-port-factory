@@ -116,7 +116,7 @@ pub(super) fn samplers(
                 a,
                 dxil_metal::ShaderStage::Compute,
                 dxil_metal::ShaderProducer::NativeDxil,
-                views::sampler_metadata(&d, true),
+                views::sampler_slot(0, &d, true).metadata,
             ).map_err(|e| format!("{slot:?}: {e}"))?;
         }
         checked.push(d);

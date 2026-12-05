@@ -227,17 +227,7 @@ pub(crate) fn sampler_words(id: u64, spatial: u64, metadata: u64) -> Option<[u32
     super::dispatch_snapshot::resolve_sampler(matching)
 }
 
-pub(super) fn sampler_metadata(d: &SamplerDesc, native: bool) -> u64 {
-    let limits = if native {
-        dxil_metal::native_dxil::sampler::limits(d.filter, d.max_anisotropy, d.min_lod, d.max_lod)
-    } else {
-        None
-    };
-    u64::from(d.mip_lod_bias.to_bits()) | (u64::from(limits.unwrap_or(0)) << 32)
-}
-
-/// The old mip word alone cannot distinguish POINT_POINT_LINEAR from
-/// LINEAR_LINEAR_LINEAR. Preserve it for every earlier library.
+/// The mip mode alone cannot distinguish the spatial filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Spatial {
     Point,
@@ -256,12 +246,22 @@ impl Spatial {
 }
 
 pub(super) fn sampler_slot(id: u64, d: &SamplerDesc, native: bool) -> DescriptorTableEntry {
-    let metadata = sampler_metadata(d, native);
-    let linear = metadata >> 32 != 0 && matches!(d.filter, 0x14 | 0x15 | 0x55);
+    let (spatial, limits) = if native {
+        dxil_metal::native_dxil::sampler::native_words(
+            d.filter,
+            d.max_anisotropy,
+            d.min_lod,
+            d.max_lod,
+            d.address,
+            d.border == [1.; 4],
+        )
+    } else {
+        (0, 0)
+    };
     DescriptorTableEntry {
         gpu_va: id,
-        texture_view_id: if linear { dxil_metal::native_dxil::cube_filter::LINEAR } else { 0 },
-        metadata,
+        texture_view_id: spatial,
+        metadata: u64::from(d.mip_lod_bias.to_bits()) | (u64::from(limits) << 32),
     }
 }
 
@@ -369,19 +369,43 @@ fn mip_range(r: &Resource, most_detailed: u32, levels: u32) -> (u32, u32) {
 
 /// Only the strict native layout owns this word. Replay reconstructs it
 /// from the checked physical view and restores the original MSC slot.
-pub(super) fn cube_metadata(fmt: MTLPixelFormat, ty: MTLTextureType, native: bool) -> u64 {
-    if native && fmt == MTLPixelFormat::RG11B10Float
-        && matches!(ty, MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray)
-    {
-        dxil_metal::native_dxil::cube_filter::PACKED << 32
-    } else {
-        0
+pub(super) fn packed_metadata(
+    fmt: MTLPixelFormat,
+    ty: MTLTextureType,
+    swizzle: u32,
+    native: bool,
+) -> u64 {
+    use dxil_metal::native_dxil::packed_filter;
+    use MTLTextureType as T;
+    if !native || fmt != MTLPixelFormat::RG11B10Float {
+        return 0;
+    }
+    match ty {
+        T::TypeCube | T::TypeCubeArray => packed_filter::PACKED << 32,
+        T::Type2D | T::Type2DArray | T::Type3D => {
+            // Apply the same channel defaults and mapping as the physical
+            // view to both possible RGB border colors. Missing A is one.
+            let (mut black, mut white) = (0, 0);
+            for (i, channel) in swizzle.to_le_bytes().into_iter().enumerate() {
+                black |= u8::from(matches!(channel, 1 | 5)) << i;
+                white |= u8::from(channel != 0) << i;
+            }
+            packed_filter::mapped_image(black, white) << 32
+        }
+        _ => 0,
     }
 }
 
-fn srv_texture(id: Option<u64>, min_lod: f32, fmt: MTLPixelFormat, ty: MTLTextureType) -> Result<Entry, String> {
-    let mut slot = DescriptorTableEntry::texture(id.ok_or("texture view creation failed")?, min_lod, 0);
-    slot.metadata |= cube_metadata(fmt, ty, super::native::native_sampler_layout());
+fn srv_texture(
+    id: Option<u64>,
+    min_lod: f32,
+    fmt: MTLPixelFormat,
+    ty: MTLTextureType,
+    swizzle: u32,
+) -> Result<Entry, String> {
+    let mut slot =
+        DescriptorTableEntry::texture(id.ok_or("texture view creation failed")?, min_lod, 0);
+    slot.metadata |= packed_metadata(fmt, ty, swizzle, super::native::native_sampler_layout());
     Ok(slot.to_bytes())
 }
 
@@ -716,7 +740,7 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
         let fmt = r.mtl_format;
         let ty = t.textureType();
         let view = r.texture_view_id(fmt, ty, (0, r.desc.mip_levels()), (0, r.desc.array_size()));
-        let bytes = srv_texture(view, 0.0, fmt, ty)?;
+        let bytes = srv_texture(view, 0.0, fmt, ty, SWIZZLE_IDENTITY)?;
         let view = super::native::note_texture(
             r, None, false, bytes, ty, fmt, (0, r.desc.mip_levels()), (0, r.desc.array_size()), SWIZZLE_IDENTITY,
         );
@@ -789,7 +813,7 @@ fn make_srv_entry(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> Result<Encod
     };
     // Single-slice 2D views of an array texture keep their slice.
     let view = r.texture_view_id_swizzled_min_lod(fmt, physical, mips, slices, swz, min_lod);
-    let bytes = srv_texture(view, min_lod, fmt, physical)?;
+    let bytes = srv_texture(view, min_lod, fmt, physical, swz)?;
     let view = super::native::note_texture(r, Some(d), false, bytes, physical, fmt, mips, slices, swz);
     Ok(Encoded { bytes, view })
 }

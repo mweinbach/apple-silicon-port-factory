@@ -170,8 +170,7 @@ fn clamped_view(
     live: &Registry,
     keep: &mut Pins,
 ) -> Result<(usize, u32, ViewKey), String> {
-    if exact.is_none() || slot.gpu_va != 0 || slot.texture_view_id == 0 || slot.metadata >> 32 != 0
-    {
+    if exact.is_none() || slot.gpu_va != 0 || slot.texture_view_id == 0 {
         return Err("ResourceMinLODClamp requires an exact managed texture SRV".into());
     }
     let (resource, view, _) = live.view(Class::Srv, slot, exact, keep)?;
@@ -189,6 +188,10 @@ fn clamped_view(
     else {
         return Err("ResourceMinLODClamp needs an exact readable color view".into());
     };
+    let marker = crate::metal::views::packed_metadata(format::info(dxgi).mtl, ty, swizzle, true);
+    if slot.metadata >> 32 != 0 && slot.metadata >> 32 != marker >> 32 {
+        return Err("ResourceMinLODClamp texture marker disagrees with the live view".into());
+    }
     let key = ViewKey {
         format: format::info(dxgi).mtl.0,
         ty: ty.0,
@@ -216,6 +219,7 @@ pub(super) fn admit(
     aliases: &mut Aliases,
 ) -> Result<(), String> {
     let (owner, dxgi, view) = clamped_view(slot, exact, live, keep)?;
+    aliases.packed_filter.policy(c)?.check(dxgi, slot)?;
     let requested = match c.access.kind {
         Kind::Texture2d { component: 9 } => Texture::Type2D,
         Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,
@@ -266,9 +270,14 @@ pub(super) fn admit(
         }
         _ => return Err("resource minimum requires an image descriptor".into()),
     }
-    for &row in &c.access.heap_lod_samplers {
-        let floor = aliases.view_lod.0.entry((c.key, row as usize)).or_default();
-        *floor = (*floor).max(minimum);
+    // A checked packed pair reads integer mip levels. It can apply the
+    // resource floor even above the hardware sampler maximum (§5.8).
+    // Keep checking that sampler against every hardware-filtered sibling.
+    if slot.metadata >> 32 == 0 {
+        for &row in &c.access.heap_lod_samplers {
+            let floor = aliases.view_lod.0.entry((c.key, row as usize)).or_default();
+            *floor = (*floor).max(minimum);
+        }
     }
     // Retain the entire original interval for placement and alias checks.
     aliases.texture(owner, view.mips, view.slices, Mode::Read);
@@ -324,7 +333,10 @@ fn checked_limits(
     minimum: u32,
 ) -> Result<u64, String> {
     let fact = live.sampler(slot, address)?;
-    if fact.border || slot.metadata >> 32 == 0 {
+    if fact.border
+        || slot.metadata >> 32 == 0
+        || dxil_metal::native_dxil::sampler::exact((slot.metadata >> 32) as u32)
+    {
         return Err(
             "ResourceMinLODClamp needs packed sampler limits without border addressing".into(),
         );

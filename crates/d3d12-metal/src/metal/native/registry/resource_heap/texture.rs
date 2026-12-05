@@ -68,6 +68,7 @@ pub(super) fn read<'a>(
     slot: Slot,
     p: &'a Publication,
     visible_chunks: usize,
+    policy: crate::metal::native::packed_filter::Policy,
 ) -> IndexedRead<'a> {
     // In particular, the texture encoding must have no buffer address or
     // unrepresented ResourceMinLODClamp. Only ordinary 2D reads qualify.
@@ -92,6 +93,7 @@ pub(super) fn read<'a>(
     else {
         return Err("incompatible live view for indexed texture reads");
     };
+    policy.check(dxgi, slot)?;
     if !compatible(a, dxgi)
         || depth && !(ordinary_depth && a.kind == (ResourceKind::Texture2d { component: 9 }))
     {

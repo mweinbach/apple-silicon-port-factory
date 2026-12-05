@@ -249,7 +249,7 @@ impl Registry {
     }
 
     /// Under the admission read lock, the remaining proof is identical for
-    /// every occurrence of this generation and these bytes in this range.
+    /// every occurrence of this generation, these bytes and this policy.
     /// Defer pinning until after checking the operation's write aliases.
     pub(in crate::metal::native) fn indexed_view(
         &self,
@@ -257,6 +257,7 @@ impl Registry {
         generation: Generation,
         slot: Slot,
         visible_chunks: usize,
+        policy: crate::metal::native::packed_filter::Policy,
     ) -> IndexedRead<'_> {
         let generation = Some(generation);
         let p = self.publication((Class::Srv, slot), generation, "no live SRV publication")?;
@@ -264,7 +265,7 @@ impl Registry {
             return Err("D3D owner was released before submission");
         }
         if access.guarded_texture {
-            return texture::read(access, slot, p, visible_chunks);
+            return texture::read(access, slot, p, visible_chunks, policy);
         }
         access
             .check_descriptor(&slot)
