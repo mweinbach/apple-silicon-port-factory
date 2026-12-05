@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 #[cfg(feature = "metal")]
 mod device;
+pub mod geometry;
 mod group;
 mod translate;
 #[cfg(feature = "metal")]
