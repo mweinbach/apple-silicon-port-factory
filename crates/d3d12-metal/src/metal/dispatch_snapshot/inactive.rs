@@ -1,5 +1,5 @@
 //! Reconstruct exceptional view requirements from the original DXIL and
-//! exact relocations. A cube needs a private typed view on replay. An
+//! exact relocations. A projected SRV needs a private typed view on replay. An
 //! inactive SRV additionally requires the captured GPU predicate bytes.
 
 use super::*;
@@ -20,6 +20,7 @@ use std::collections::HashSet;
 pub(super) struct Pending {
     pub textures: HashSet<usize>,
     pub projects_cube: bool,
+    pub projected_slices: HashSet<usize>,
     predicates: Vec<PredicateWord>,
 }
 
@@ -132,7 +133,7 @@ fn cube(s: &Snapshot, descriptor: &Descriptor) -> Result<u32, String> {
 // Structured descriptors carry their D3D stride in the original write,
 // outside PSV's kind field. Even an older relocation without that write
 // can reveal a mismatch when the extent cuts through a declared element.
-fn candidate(slot: Slot, b: &Binding) -> Option<&Descriptor> {
+fn candidate<'a>(s: &Snapshot, slot: Slot, b: &'a Binding) -> Option<&'a Descriptor> {
     if slot.class != Class::Srv {
         return None;
     }
@@ -143,10 +144,8 @@ fn candidate(slot: Slot, b: &Binding) -> Option<&Descriptor> {
         Descriptor::NullFixedTextureSrv(_) => Some(descriptor),
         Descriptor::Texture { .. } if slot.psv_kind == 5 && cube_array(b) => Some(descriptor),
         Descriptor::Texture { view, .. }
-            if matches!(
-                (slot.psv_kind, Ty(view.ty)),
-                (2, Ty::Type2DArray) | (7, Ty::Type2D)
-            ) =>
+            if (slot.psv_kind == 2 && Ty(view.ty) == Ty::Type2DArray)
+                || (slot.psv_kind == 7 && slice::image(s, descriptor)) =>
         {
             Some(descriptor)
         }
@@ -287,7 +286,7 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     let candidates = || {
         pairs()
             .enumerate()
-            .filter_map(|(i, (slot, b))| candidate(slot, b).map(|d| (i, slot, d)))
+            .filter_map(|(i, (slot, b))| candidate(s, slot, b).map(|d| (i, slot, d)))
     };
     if candidates().next().is_none() {
         return Ok(None);
@@ -304,6 +303,7 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     };
     let mut textures = HashSet::new();
     let mut projects_cube = false;
+    let mut projected_slices = HashSet::new();
     let mut protected = HashSet::new();
     let mut required = HashSet::new();
     for (i, slot, descriptor) in candidates() {
@@ -347,6 +347,15 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
             projects_cube = true;
             continue;
         }
+        if let Some(a) = row.filter(|a| slot.psv_kind == 7 && a.inactive.is_none()) {
+            if slot.count != 1 || matched.next().is_some() {
+                return Err(format!("expected a single fixed array SRV for {slot:?}"));
+            }
+            protected.insert(slice::check(s, descriptor, a)?);
+            textures.insert(i);
+            projected_slices.insert(i);
+            continue;
+        }
         let Some(id) = mismatch(s, slot, descriptor, row)? else {
             continue;
         };
@@ -367,6 +376,17 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     if protected.is_empty() {
         return Ok(None);
     }
+    // Independent parameters can see the same guest slot differently.
+    // Within one parameter every reader must authorize the replacement.
+    let locations: HashSet<_> = projected_slices
+        .iter()
+        .map(|&i| slots[i].source)
+        .collect();
+    if slots.iter().enumerate().any(|(i, slot)| {
+        !projected_slices.contains(&i) && locations.contains(&slot.source)
+    }) {
+        return Err("another captured binding needs the original 2D slot".into());
+    }
     let mut predicates = Vec::new();
     for guard in inactive::contract(&access).map_err(|e| e.to_string())? {
         if required.remove(&guard) {
@@ -377,20 +397,21 @@ pub(super) fn pending(s: &Snapshot, slots: &[Slot]) -> Result<Option<Pending>, S
     }
     // A projection alone has no predicate. Every requested exclusion
     // still has to consume its own matched predicate above.
-    if !required.is_empty() || (!projects_cube && predicates.is_empty()) {
+    if !required.is_empty() || (!projects_cube && projected_slices.is_empty() && predicates.is_empty()) {
         return Err("missing inactive predicate".into());
     }
     if pairs()
         .any(|(slot, b)| slot.class == Class::Uav && protected.iter().any(|&id| writes(b, id)))
     {
         return Err(
-            "snapshot has a writable alias of the predicate, excluded view or projected cube"
+            "snapshot has a writable alias of the predicate, excluded view or projected SRV"
                 .into(),
         );
     }
     Ok(Some(Pending {
         textures,
         projects_cube,
+        projected_slices,
         predicates,
     }))
 }

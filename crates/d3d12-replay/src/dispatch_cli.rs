@@ -73,6 +73,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!("single_cube_projection=true guarded_native_required=true");
         println!("D3D does not guarantee the captured cube/array mismatch. Comparisons use observed bytes only.");
     }
+    if s.requires_slice_projection().map_err(|e| anyhow!(e))? {
+        println!("single_slice_projection=true guarded_native_required=true");
+        println!("D3D does not guarantee the captured 2D/array SRV mismatch. Comparisons use observed bytes only.");
+    }
     let uavs = s.null_texture_uavs();
     if uavs != 0 {
         println!("explicit_null_texture_uavs={uavs} guarded_native_required=true");
