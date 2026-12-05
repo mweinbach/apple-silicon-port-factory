@@ -33,6 +33,7 @@ mod view_lod;
 mod views;
 
 pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, RecordedResource};
+pub(super) use registry::draw_copy;
 #[cfg(target_os = "macos")]
 pub(super) use validate::check_component;
 
@@ -94,6 +95,7 @@ pub(super) enum Step {
 /// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) copy_images: Vec<std::sync::Arc<draw_copy::Image>>,
     // Only successfully encoded whole clears may enter this list. These
     // observations never replace ordered Step::Access validation.
     pub(super) encoded_clears: Vec<ClearWrite>,

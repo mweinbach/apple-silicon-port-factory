@@ -243,6 +243,7 @@ pub(in crate::metal) fn admit_observed<'a>(
             .extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
     }
     claims.accepted = true;
+    hold.pins.warn_copy();
     for warning in hold.pins.handoff_warnings.drain(..) {
         log::warn!(target: "d3d", "{warning}");
     }

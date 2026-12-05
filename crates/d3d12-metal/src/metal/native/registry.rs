@@ -8,6 +8,7 @@ mod activity;
 mod color;
 mod counters;
 mod depth_reuse;
+pub(in crate::metal) mod draw_copy;
 mod depth_history;
 mod depth_order;
 mod depth;
@@ -230,6 +231,8 @@ impl Pins {
 
 #[derive(Default)]
 pub(super) struct Pins {
+    pub(super) copy_images: Vec<Arc<draw_copy::Image>>,
+    copy_warning: Option<Box<draw_copy::Warning>>,
     dispatch: Option<placement::Spans>,
     activity: Activity,
     allocations: HashMap<usize, Arc<Resident>>,

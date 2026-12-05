@@ -34,6 +34,7 @@ impl Plan {
             return Err(e.clone());
         }
         keep.begin_image_list();
+        keep.copy_images.extend(self.copy_images.iter().cloned());
         keep.begin_depth_list(self);
         let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
@@ -130,7 +131,11 @@ impl Plan {
                 // Both dispatch paths record the final tables. The indirect
                 // path also contributes the argument and count buffer spans.
                 aliases.compute_dispatch = matches!(kind, GroupKind::Compute | GroupKind::IndirectCompute);
-                aliases.tables = tables.as_ref().map(|_| super::tables::Selection::new(kind));
+                aliases.tables = tables.as_ref().map(|args| {
+                    let mut selection = super::tables::Selection::new(kind);
+                    selection.copy = args.copy.clone();
+                    selection
+                });
                 if let Some(heap) = line_heap {
                     aliases.line_heap = Some(heap.clone());
                     keep.line_heaps.push(heap.clone());
@@ -153,6 +158,9 @@ impl Plan {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                     keep.depth_input(self, input_start + i, input);
+                }
+                if let Some(copy) = tables.as_ref().and_then(|args| args.copy.as_ref()) {
+                    copy.check(inputs, keep)?;
                 }
                 if let Some(args) = empty {
                     keep.stage_shader_accesses(args);
@@ -770,6 +778,16 @@ impl Check {
                 if let Some(shared) = &mut aliases.shared_arrays {
                     if matches!(mode, Mode::TextureUav(..) | Mode::CoherentTexture(_)) {
                         shared.note(self, texture_id, exact.filter(|_| projection_swizzle.is_some()));
+                    }
+                }
+                let mut owner = owner;
+                if let Some(t) = &mut aliases.tables {
+                    if t.copy.is_some() && mode == Mode::Read && exact.is_some()
+                        && *ty == Texture::Type2D && *dxgi == 41 && !*depth && *readable
+                        && *mips == (0, 1) && *slices == (0, 1)
+                        && *projection_swizzle == Some(SWIZZLE_IDENTITY)
+                    {
+                        owner = t.copied(self, binding, resource, source, keep)?.unwrap_or(owner);
                     }
                 }
                 match &mut aliases.projection {

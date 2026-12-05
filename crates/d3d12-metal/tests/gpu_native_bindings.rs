@@ -44,6 +44,8 @@ mod capture;
 mod comparison;
 #[path = "gpu_native_bindings/cube.rs"]
 mod cube;
+#[path = "gpu_native_bindings/draw_feedback.rs"]
+mod draw_feedback;
 #[path = "gpu_native_bindings/gather.rs"]
 mod gather;
 #[path = "gpu_native_bindings/graphics.rs"]

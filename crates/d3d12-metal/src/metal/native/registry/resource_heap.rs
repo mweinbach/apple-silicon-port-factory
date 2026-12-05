@@ -77,6 +77,46 @@ impl IndexedRange {
 }
 
 impl Registry {
+    // A scheduling hint only. Look at the synchronized write log, never
+    // mutable descriptor memory, and repeat normal admission at submission.
+    pub(super) fn copy_hint(&self, c: &Check, target: &Arc<Resident>) -> bool {
+        let Source::Table { heap, table } = c.source else {
+            return false;
+        };
+        let Some(delta) = table.checked_sub(heap.base) else {
+            return false;
+        };
+        let Ok(h) = self.bound_heap(heap, heap_kind::CBV_SRV_UAV) else {
+            return false;
+        };
+        let dxil_metal::native_dxil::Binding::Table { index, .. } = c.access.binding else {
+            return false;
+        };
+        let Some(slot) = delta.checked_add(u64::from(index) * STRIDE as u64) else {
+            return false;
+        };
+        if slot % STRIDE as u64 != 0 || slot >= u64::from(h.count) * STRIDE as u64 {
+            return false;
+        }
+        let Ok(Some((
+            Write {
+                class: Class::Srv,
+                origin: Origin::View(g),
+                ..
+            },
+            bytes,
+        ))) = self.resource_heaps.recorded(h.cpu + slot as usize)
+        else {
+            return false;
+        };
+        self.publication(
+            (Class::Srv, super::super::views::slot(bytes)),
+            Some(*g),
+            "missing copy source",
+        )
+        .is_ok_and(|p| Arc::ptr_eq(&p.owner, target))
+    }
+
     pub(in crate::metal::native) fn managed_texture_null(
         &self,
         address: Option<usize>,

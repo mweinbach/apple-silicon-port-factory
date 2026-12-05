@@ -1072,6 +1072,9 @@ impl CommandList {
                 }
             }
         }
+        if let Some(pending) = &mut self.copy_pass {
+            pending.check(&rp)?;
+        }
         stats::inc(&stats::c::draw_pass);
         let e = self
             .render_pass_with_sync(&rp, &sync_targets, &write_targets, opening_pre_raster_reads)
@@ -2009,7 +2012,7 @@ impl CommandList {
     ) -> Result<(), String> {
         let result = self.encode_draw(vertices, instances, first_vertex, first_instance);
         self.gfx_root.draw_image = None;
-        result
+        self.finish_copy_draw(result)
     }
 
     fn encode_draw(
@@ -2120,7 +2123,7 @@ impl CommandList {
     ) -> Result<(), String> {
         let result = self.encode_draw_indexed(indices, instances, first_index, base_vertex, first_instance);
         self.gfx_root.draw_image = None;
-        result
+        self.finish_copy_draw(result)
     }
 
     fn encode_draw_indexed(
