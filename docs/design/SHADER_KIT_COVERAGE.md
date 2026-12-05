@@ -280,10 +280,10 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, seven of twenty-seven byte comparisons matched exactly.
+In this targeted set, eight of twenty-eight byte comparisons matched exactly.
 Twenty differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
-GPU. Empty shader stores miss all twenty-nine requests. These counts
+GPU. Empty shader stores miss all thirty requests. These counts
 describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
@@ -295,6 +295,7 @@ describe the selected cases, which include known failures.
 | Single-plane compression | Matched all 139,838,557 bytes. The output changed by 8,192 bytes. Five unused texture slots held typed buffers. |
 | Volume history copy after a resolution change | Matched all 141,872,128 bytes in isolation. The two destinations changed by 2,448,173 bytes and matched the corresponding sources. This test starts from the recorded inputs and omits the preceding use of the same heap memory. |
 | Image history copy | Matched all 143,003,876 bytes in isolation, including the original contents of pixels the shader left unwritten. |
+| Stencil mask | Matched all 145,611,008 bytes in isolation. The dispatch replaced 116,080 nonzero bytes with zero. |
 | Volume history update | Mismatch in 16,594 and 13,427 bytes in the two outputs. The original library reproduced all 148,147,200 bytes. |
 | Image history update | Mismatch in 43,813 bytes of one output. The original library reproduced all 146,487,268 bytes. |
 | Three history outputs | Mismatch in 21 packed color bytes and 2 and 1,106 bytes of two masks. The original library reproduced all 140,893,708 bytes. Both paths overwrite all three images. |
@@ -329,6 +330,14 @@ original verdicts intact.
   still affected 41,920 voxels. Setting the blend weight to zero removed
   both dependencies. Every differing packed component in the original
   comparison moved by one representable step.
+* **Stencil mask.** The shader loads bit 7 from every stencil texel.
+  None of the 1,898,880 texels in the recording had that bit set.
+  A replay that returned zero for every read could therefore pass this
+  comparison. Setting the bit in a checkerboard on a copy of the input
+  produced 949,440 output bytes of 77 and as many zeros on both paths.
+  Changing the mask weight to 0.25 changed those 77s to 64s. These tests
+  start with a complete texture. Preservation across overlapping
+  allocations needs a separate check in the command stream.
 * **Image history.** The copy writes depth at every pixel. A tile test
   skips color at 267,488 of 474,720 pixels, as two different starting
   colors confirmed. Starting the color target at transparent black
