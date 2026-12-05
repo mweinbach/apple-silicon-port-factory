@@ -146,6 +146,7 @@ fn descriptor(s: &mut Snapshot, i: u32) -> &mut Descriptor {
 }
 
 fn replay(mut s: Snapshot) {
+    assert!(!s.requires_slice_projection().unwrap());
     assert!(s.dxil == DXIL || s.dxil == INDEPENDENT);
     let p = ComputePipeline::new_with_all_opts(
         signature_for_test(),

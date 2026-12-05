@@ -59,6 +59,10 @@ fn verify(out: &Resource, layers: u32, shifted: bool) {
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
+    exercise(q, native, None);
+}
+
+fn exercise(q: &Queue, native: bool, observe_only: Option<bool>) {
     let rs = signature(
         vec![
             Param::DescriptorTable(vec![
@@ -118,6 +122,15 @@ pub(super) fn run(q: &Queue, native: bool) {
         l.close().unwrap();
         l
     };
+    if let Some(tracked) = observe_only {
+        set(1, &one, IMAGE);
+        if !tracked {
+            descriptor::bump_desc_heap_range(heap.cpu_base + 24, 24);
+        }
+        let mut l = record(false, false);
+        l.begin(&alloc).unwrap();
+        return;
+    }
     let check = |l: &CommandList, layers, shifted| {
         let slots = || {
             [0, 1, 4]
@@ -167,3 +180,6 @@ pub(super) fn run(q: &Queue, native: bool) {
         check(&l, 2, false);
     }
 }
+
+#[path = "compute/replay.rs"]
+mod replay;
