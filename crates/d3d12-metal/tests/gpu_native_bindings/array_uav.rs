@@ -9,6 +9,8 @@ use descriptor::resource_heap as tracked;
 
 #[path = "array_uav/replay.rs"]
 mod replay;
+#[path = "array_uav/rg8.rs"]
+mod rg8;
 
 const SHADER: &[u8] = include_bytes!("../fixtures/array_uav.cs.dxil");
 const WORDS: usize = 2 + 3 * 8 * 8;
@@ -317,6 +319,7 @@ pub(super) fn run(q: &Queue, native: bool) {
         }
     }
     exercise(q, 2, false, false, Case::Matching);
+    rg8::run(q, native);
 }
 
 #[test]

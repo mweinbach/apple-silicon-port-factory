@@ -346,8 +346,11 @@ pub(in crate::metal) fn note_texture(
                 && t.pixelFormat() == fmt
                 && t.mipmapLevelCount() == 1
                 && t.usage().contains(Usage::ShaderRead),
-            qualified_uav: if writable && slices == (0, 1) {
-                super::read_write::source(r, desc, dxgi, ty, mips.0)
+            qualified_uav: if writable && match ty {
+                Texture::Type2DArray => projection_swizzle == Some(crate::metal::resource::SWIZZLE_IDENTITY),
+                _ => slices == (0, 1),
+            } {
+                super::read_write::source(r, desc, dxgi, ty, mips.0, slices)
             } else {
                 None
             },

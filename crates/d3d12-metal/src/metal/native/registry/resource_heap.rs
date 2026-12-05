@@ -72,8 +72,9 @@ impl Registry {
     pub(in crate::metal::native) fn check_array_null(
         &self,
         address: Option<usize>,
-        access: &ResourceAccess,
-    ) -> Result<(), &'static str> {
+        check: &Check,
+    ) -> Result<(), String> {
+        let access = &check.access;
         let addr = address.ok_or("missing array UAV slot")?;
         if !self.resource_heaps.contains(addr) {
             // Raw heaps cannot request a projection or share coherent IDs.
@@ -82,11 +83,15 @@ impl Registry {
         let Some(Write { class: Class::Uav, origin: Origin::Null(_), uav: Some(d) }) =
             self.resource_heaps.get(addr, Slot::NULL.to_bytes())?
         else {
-            return Err("missing explicit array UAV null write");
+            return Err("missing explicit array UAV null write".into());
         };
         let w = std::array::from_fn(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap()));
         if !super::super::array_uav::null_matches(w, access) {
-            return Err("incompatible array UAV null description");
+            return Err("incompatible array UAV null description".into());
+        }
+        if access.texel_load && super::super::array_uav::rg8(w[0], access) {
+            use super::super::read_write;
+            read_write::require_device(check, crate::format::info(w[0]).name, read_write::tier())?;
         }
         Ok(())
     }

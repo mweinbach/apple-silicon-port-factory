@@ -19,7 +19,7 @@ use dxil_metal::{
     runtime::DescriptorTableEntry as Slot,
     DescriptorRangeType as Class,
 };
-use objc2_metal::{MTLDevice, MTLReadWriteTextureTier as Tier, MTLTextureType as Texture};
+use objc2_metal::{MTLReadWriteTextureTier as Tier, MTLTextureType as Texture};
 
 impl Plan {
     pub(super) fn admit_groups<'a>(
@@ -330,7 +330,7 @@ impl Check {
         }
         if slot == Slot::NULL {
             if aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)) {
-                live.check_array_null(address, a)?;
+                live.check_array_null(address, self)?;
             }
             return Ok(());
         }
@@ -526,8 +526,14 @@ impl Check {
                         .map_err(|e| e.to_string())?;
                 }
 
-                let exact_rw = projected_uav.is_none()
-                    && *qualified_uav == Some(QualifiedUav::ReadWrite(source.texture_view_id));
+                // The original published view must match the retained source.
+                // For a projection, retype also verified its actual sibling.
+                // Use the final ID for aliases in either case.
+                let array = matches!(kind, Kind::Texture2dArray { .. });
+                let exact_rw = *qualified_uav == Some(QualifiedUav::ReadWrite(source.texture_view_id))
+                    && (!array || exact.is_some()
+                        && *projection_swizzle == Some(SWIZZLE_IDENTITY)
+                        && aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)));
                 // Only the final tracked write can identify this interpretation.
                 // Recheck the actual source of the published pool ID too.
                 let unorm_store = exact.is_some()
@@ -535,7 +541,13 @@ impl Check {
                     && *qualified_uav == Some(QualifiedUav::UnormStore(source.texture_view_id))
                     && read_write::unorm_store(self.producer, self.stage, self.needs_read_write, a);
                 let texture_id = projected_uav.unwrap_or(slot.texture_view_id);
-                let mode = if a.globally_coherent {
+                let mode = if array && self.needs_read_write && exact_rw {
+                    aliases.shared_arrays.get_or_insert_with(Default::default)
+                        .note(self, texture_id, exact);
+                    Mode::ArrayReadWrite(texture_id, Some((
+                        binding, kind.texture_component().unwrap(), a.globally_coherent,
+                    )))
+                } else if a.globally_coherent {
                     if !self.needs_read_write {
                         return Err("unproved device-coherent texture access".into());
                     }
@@ -659,13 +671,10 @@ fn check_support(
     let (support, extra) = format::support(dxgi);
     let mut can_load = extra & format::support2::UAV_TYPED_LOAD != 0;
     if rw {
-        static TIER: std::sync::OnceLock<Tier> = std::sync::OnceLock::new();
-        let tier = *TIER.get_or_init(|| {
-            crate::metal::device().map_or(Tier::TierNone, |d| d.dev.readWriteTextureSupport())
-        });
+        let tier = read_write::tier();
         if a.raster_ordered {
             can_load |= super::ordered::admit(check, dxgi, qualified_view, tier)?;
-        } else if matches!(a.kind, Kind::Texture2d { .. } | Kind::Texture3d { .. }) {
+        } else if matches!(a.kind, Kind::Texture2d { .. } | Kind::Texture2dArray { .. } | Kind::Texture3d { .. }) {
             can_load |= super::read_write::admit(check, dxgi, qualified_view, tier)?;
         }
         if !can_load

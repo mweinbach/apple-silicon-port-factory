@@ -4,7 +4,7 @@
 //! format bits also cover texture buffers.
 //! The write-only interpretation in NATIVE_UNORM_STORES.md shares the
 //! single-mip view checks. It never grants read_write support.
-use super::record::Check;
+use super::{array_uav, record::Check};
 use crate::{
     format,
     metal::resource::{mtl_tex_id, unpack_swizzle, Resource, SWIZZLE_IDENTITY},
@@ -15,7 +15,7 @@ use dxil_metal::{
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
 use objc2_metal::{
-    MTLReadWriteTextureTier as Tier, MTLTexture, MTLTextureType as Texture,
+    MTLDevice, MTLReadWriteTextureTier as Tier, MTLTexture, MTLTextureType as Texture,
     MTLTextureUsage as Usage,
 };
 use std::sync::OnceLock;
@@ -51,6 +51,7 @@ pub(super) fn source(
     dxgi: u32,
     ty: Texture,
     mip: u32,
+    slices: (u32, u32),
 ) -> Option<QualifiedUav> {
     let qualify = if dxgi == 10
         && ty == Texture::Type2D
@@ -65,36 +66,50 @@ pub(super) fn source(
     if r.desc.Format != dxgi || r.desc.SampleCount != 1 || r.desc.SampleQuality != 0 {
         return None;
     }
-    let dimension = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
-        (Texture::Type2D, dim::TEXTURE2D, 1) => 4,
-        (Texture::Type3D, dim::TEXTURE3D, 1..) => 8,
-        _ => return None,
-    };
-    match desc {
-        Some(d) => {
-            let words = std::array::from_fn(|i| {
-                u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap())
-            });
-            if words != [dxgi, dimension, mip, 0] {
-                return None;
-            }
+    let parent_ty = if ty == Texture::Type2DArray {
+        // note_texture has already reconstructed every field with
+        // array_uav::view_key, including for a default array view.
+        if dxgi != 49 {
+            return None;
         }
-        None if mip != 0 => return None,
-        None => {}
-    }
+        if r.desc.array_size() == 1 {
+            Texture::Type2D
+        } else {
+            Texture::Type2DArray
+        }
+    } else {
+        let dimension = match (ty, r.desc.Dimension, r.desc.DepthOrArraySize) {
+            (Texture::Type2D, dim::TEXTURE2D, 1) => 4,
+            (Texture::Type3D, dim::TEXTURE3D, 1..) => 8,
+            _ => return None,
+        };
+        match desc {
+            Some(d) => {
+                let words = std::array::from_fn(|i| {
+                    u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap())
+                });
+                if words != [dxgi, dimension, mip, 0] {
+                    return None;
+                }
+            }
+            None if mip != 0 => return None,
+            None => {}
+        }
+        ty
+    };
     let t = r.texture()?;
     let fmt = format::info(dxgi).mtl;
-    if t.textureType() != ty
+    if t.textureType() != parent_ty
         || t.pixelFormat() != fmt
         || t.width() as u64 != r.desc.Width
         || t.height() != r.desc.Height as usize
         || t.depth() != r.desc.depth() as usize
         || t.mipmapLevelCount() != r.desc.mip_levels() as usize
-        || t.arrayLength() != 1
+        || t.arrayLength() != r.desc.array_size() as usize
     {
         return None;
     }
-    let view = r.texture_view(fmt, ty, (mip, 1), (0, 1))?;
+    let view = r.texture_view(fmt, ty, (mip, 1), slices)?;
     let id = mtl_tex_id(&view);
     if id != mtl_tex_id(t)
         && view
@@ -112,8 +127,8 @@ pub(super) fn source(
         && view.swizzle() == unpack_swizzle(SWIZZLE_IDENTITY)
         && view.parentRelativeLevel() == mip as usize
         && view.mipmapLevelCount() == 1
-        && view.parentRelativeSlice() == 0
-        && view.arrayLength() == 1
+        && view.parentRelativeSlice() == slices.0 as usize
+        && view.arrayLength() == slices.1 as usize
         && view.width() == (t.width() >> mip).max(1)
         && view.height() == (t.height() >> mip).max(1)
         && view.depth() == (t.depth() >> mip).max(1))
@@ -159,6 +174,13 @@ fn verified(identity: &str, tier: Tier, producer: ShaderProducer, stage: ShaderS
         && identity == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)"
 }
 
+pub(super) fn tier() -> Tier {
+    static TIER: OnceLock<Tier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        crate::metal::device().map_or(Tier::TierNone, |d| d.dev.readWriteTextureSupport())
+    })
+}
+
 pub(super) fn admit(
     check: &Check,
     dxgi: u32,
@@ -171,6 +193,13 @@ pub(super) fn admit(
     }
     let format = format::info(dxgi).name;
     let a = &check.access;
+    if matches!(a.kind, ResourceKind::Texture2dArray { .. }) {
+        if !exact_view || !check.needs_read_write || !array_uav::rg8(dxgi, a) {
+            return Err(format!("unverified {format} read_write array (requires a tracked, exact RG8_UNORM mip and fixed direct compute access)"));
+        }
+        require_device(check, format, tier)?;
+        return Ok(true);
+    }
     // needs_texture_read_write promotes a store if *another* UAV loads,
     // and a load if another UAV stores. Check the emitted access mode and
     // the individual effect. Submission checks all other arguments for
@@ -195,6 +224,11 @@ pub(super) fn admit(
     {
         return Err(format!("unverified {format} read_write access (requires an exact single-mip 2D or full-depth 3D UAV in one table slot with a matching typed load or store)"));
     }
+    require_device(check, format, tier)?;
+    Ok(true)
+}
+
+pub(super) fn require_device(check: &Check, format: &str, tier: Tier) -> Result<(), String> {
     // Query the execution device, including on a cache-only player. A
     // captured device string or the package builder's GPU proves nothing
     // about the machine that will consume this command buffer.
@@ -207,7 +241,7 @@ pub(super) fn admit(
     if cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && verified(identity, tier, check.producer, check.stage)
     {
-        return Ok(true);
+        return Ok(());
     }
     Err(format!(
         "unverified {format} read_write device or stage ({identity}, {tier:?}, {:?}, {:?})",

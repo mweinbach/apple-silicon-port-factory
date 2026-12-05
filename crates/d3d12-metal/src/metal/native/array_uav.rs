@@ -37,6 +37,15 @@ pub(super) fn eligible(c: &Check) -> bool {
     c.producer == ShaderProducer::NativeDxil && c.stage == ShaderStage::Compute && fixed(&c.access)
 }
 
+// Source-side candidate only. A capture cannot vouch for the execution
+// device, the final managed slot, or the Metal view copied into that slot.
+pub(in crate::metal) fn rg8(dxgi: u32, a: &ResourceAccess) -> bool {
+    dxgi == 49
+        && fixed(a)
+        && matches!(a.kind, ResourceKind::Texture2dArray { component: 9 | 14 })
+        && (a.texel_load || a.write)
+}
+
 // The shader loads one opaque texture ID through the same root table.
 // Both accesses must already use read_write and agree on the texel type.
 // The ordinary store has group scope in both languages. Device visibility
@@ -77,6 +86,9 @@ impl Shared {
             Mode::CoherentTexture(id) if matches!(self.images.get(&id), Some(Some(_))) => {
                 Mode::TextureUav(id, ShaderStage::Compute)
             }
+            Mode::ArrayReadWrite(id, _) if matches!(self.images.get(&id), Some(Some(_))) => {
+                Mode::ArrayReadWrite(id, None)
+            }
             _ => mode,
         }
     }
@@ -103,7 +115,7 @@ pub(in crate::metal) fn null_matches(w: [u32; 6], a: &ResourceAccess) -> bool {
         && format::info(dxgi).planes == 1
         && support & need == need
         && (!a.write || extra & format::support2::UAV_TYPED_STORE != 0)
-        && (!a.texel_load || extra & format::support2::UAV_TYPED_LOAD != 0)
+        && (!a.texel_load || extra & format::support2::UAV_TYPED_LOAD != 0 || rg8(dxgi, a))
         && super::validate::check_component(a.kind.texture_component().unwrap(), dxgi).is_ok()
 }
 
