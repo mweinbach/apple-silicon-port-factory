@@ -203,7 +203,7 @@ impl CommandList {
         if compute {
             let p = self.compute_pso.clone().unwrap();
             self.record_native_bindings(
-                native::GroupKind::Compute,
+                native::GroupKind::IndirectCompute,
                 &p.rs,
                 [p.shader.as_ref()],
                 &l.patches,
@@ -252,7 +252,7 @@ impl CommandList {
             native::GroupKind::Graphics { indexed } => {
                 (&self.gfx_root, Some((indexed, self.effective_rtvs())))
             }
-            native::GroupKind::Compute | native::GroupKind::OtherCompute => {
+            native::GroupKind::Compute | native::GroupKind::IndirectCompute | native::GroupKind::OtherCompute => {
                 (&self.compute_root, None)
             }
         };

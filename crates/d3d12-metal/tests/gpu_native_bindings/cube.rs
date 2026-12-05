@@ -167,7 +167,7 @@ fn exercise(q: &Queue, case: Case) {
         .unwrap()
     };
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-    let make = |pso: &Arc<ComputePipeline>, second: Option<u64>, indirect: Option<&Resource>| {
+    let begin = |pso: &Arc<ComputePipeline>, second: Option<u64>| {
         write(&out, &[GUARD; WORDS]);
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&alloc).unwrap();
@@ -179,6 +179,10 @@ fn exercise(q: &Queue, case: Case) {
         if let Some(offset) = second {
             l.compute_root.set_table(2, heap.gpu_base + offset).unwrap();
         }
+        l
+    };
+    let make = |pso: &Arc<ComputePipeline>, second, indirect: Option<&Resource>| {
+        let mut l = begin(pso, second);
         if let Some(args) = indirect {
             let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
             l.execute_indirect(&layout, 1, args.gpu_va, None, None)
@@ -200,7 +204,7 @@ fn exercise(q: &Queue, case: Case) {
         assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
         return;
     }
-    let verify = |shifted: bool| {
+    let verify = |shifted: bool, faces: u32| {
         let result = read::<WORDS>(&out);
         assert_eq!((result[0], result[WORDS - 1]), (GUARD, GUARD));
         for mip in 0..6 {
@@ -210,7 +214,11 @@ fn exercise(q: &Queue, case: Case) {
                 } else {
                     6 * face + mip
                 };
-                let want = expected(i, shifted);
+                let want = if face < faces {
+                    expected(i, shifted)
+                } else {
+                    [GUARD; 4]
+                };
                 let start = 1 + (mip * 6 + face) as usize * 8;
                 assert_eq!(
                     result[start..start + 4],
@@ -233,7 +241,7 @@ fn exercise(q: &Queue, case: Case) {
         let before = slots();
         submit(q, l);
         assert_eq!(slots(), before, "guest descriptors changed");
-        verify(shifted);
+        verify(shifted, 6);
     };
     // This pair uses the declared D3D dimensions on both producers.
     check(&record(false), false);
@@ -270,13 +278,63 @@ fn exercise(q: &Queue, case: Case) {
     srv(1, CUBE);
     check(&l, false);
 
-    // Indirect work has no private root for this conversion. Matching
-    // dimensions still work and a later incompatible write fails closed.
+    // No expansion. Resolve the last write on every attempt, including
+    // when a second root parameter independently reads the same slot.
     let args = buffer(&[1, 6, 1]);
     check(&make(&pso, Some(0), Some(&args)), false);
-    let indirect = make(&pso, Some(0), Some(&args));
-    srv(1, ARRAY);
+    let indirect = make(&pso, Some(24), Some(&args));
+    srv(1, &[95, 10, 0x1688, 0, 0, 6, 0, 2]);
     rejected(q, &indirect, "incompatible live view");
+    srv(1, SHIFTED);
+    descriptor::bump_desc_heap_range(heap.cpu_base + 24, 24);
+    rejected(q, &indirect, "incompatible live view");
+    assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
+    srv(1, SHIFTED);
+    check(&indirect, true);
+
+    // Only the GPU sees the new count and patch. The first command
+    // writes three faces, the second is suppressed, and the following
+    // direct dispatch inherits a reset (zero) face count.
+    let commands = buffer(&[0; 10]);
+    let upload = buffer(&[3, 1, 6, 1, GUARD, 6, 1, 6, 1, 1]);
+    let layout =
+        IndirectLayout::new(20, &[(arg::CONSTANT, [0, 0, 1]), (arg::DISPATCH, [0; 3])]).unwrap();
+    let mut patched = begin(&pso, Some(24));
+    patched.copy_buffer(&commands, 0, &upload, 0, 40).unwrap();
+    patched.barrier();
+    patched
+        .execute_indirect(&layout, 2, commands.gpu_va, None, Some(commands.gpu_va + 36))
+        .unwrap();
+    patched.barrier();
+    patched.dispatch(1, 6, 1).unwrap();
+    patched.close().unwrap();
+    assert!(q
+        .try_submit(&[&patched.cb, &patched.cb])
+        .unwrap_err()
+        .contains("repeated"));
+    assert_eq!(read::<10>(&commands), [0; 10]);
+    srv(1, ARRAY);
+    submit(q, &patched);
+    assert_eq!(read::<10>(&commands), read::<10>(&upload));
+    verify(false, 3);
+
+    // Predicated Dispatch also uses the expander. Even a currently
+    // false predicate cannot excuse a conflicting or untracked view.
+    let predicate = buffer(&[0, 0]);
+    for (op, faces) in [(0, 6), (1, 0)] {
+        write(&predicate, &[0, 0]);
+        let mut predicated = begin(&pso, Some(24));
+        predicated.set_predication(Some((predicate.gpu_va, op)));
+        predicated.dispatch(1, 6, 1).unwrap();
+        predicated.close().unwrap();
+        write(&predicate, &[0, 1]);
+        srv(1, &[95, 5, 0x1688, 0, 0, 6, 0, 6]);
+        rejected(q, &predicated, "incompatible live view");
+        srv(1, SHIFTED);
+        submit(q, &predicated);
+        verify(true, faces);
+    }
+    srv(1, ARRAY);
 
     // Two consumers of the same *root slot* cannot have different types,
     // even though distinct root parameters may share a guest heap slot.
@@ -287,20 +345,25 @@ fn exercise(q: &Queue, case: Case) {
         &make(&both, None, None),
         "requires the original cube-array slot",
     );
+    rejected(
+        q,
+        &make(&both, None, Some(&args)),
+        "requires the original cube-array slot",
+    );
     assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
 
     // Release every input while the accepted projection waits behind a fence.
-    let last = record(true);
+    let last = make(&pso, Some(24), Some(&args));
     let gate = Fence::new(0).unwrap();
     q.wait(&gate, 1);
     let accepted = q.try_submit(&[&last.cb]);
     q.flush_timeline();
-    drop((last, indirect, l, texture, cpu, heap));
+    drop((last, args, indirect, patched, l, texture, cpu, heap));
     gate.signal_cpu(1);
     accepted.unwrap();
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
-    verify(false);
+    verify(false, 6);
 }
 
 #[test]

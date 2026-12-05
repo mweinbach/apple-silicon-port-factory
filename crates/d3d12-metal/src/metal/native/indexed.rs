@@ -55,7 +55,7 @@ fn layout(group: &Group, checks: &[Check], root: u64) -> Result<(usize, usize), 
         return Err("expected an indexed SRV table".into());
     };
     if root == 0
-        || group.kind != GroupKind::Compute
+        || !matches!(group.kind, GroupKind::Compute | GroupKind::IndirectCompute)
         || group.projection.is_some()
         || group.inactive.is_some()
         || group.indexed.is_some()

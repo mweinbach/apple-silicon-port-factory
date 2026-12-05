@@ -50,6 +50,7 @@ pub(super) use views::{note_buffer, note_sampler, note_texture};
 pub(super) enum GroupKind {
     Graphics { indexed: bool },
     Compute,
+    IndirectCompute,
     // Shader tables and acceleration structures can reach other resources.
     OtherCompute,
 }
