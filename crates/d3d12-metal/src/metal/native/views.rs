@@ -93,8 +93,8 @@ pub(in crate::metal) fn note_buffer(
     stride: u32,
     raw: bool,
     mapping: u32,
-) {
-    let Some(reg) = &r.native else { return };
+) -> Option<registry::Generation> {
+    let reg = r.native.as_ref()?;
     let fact = (|| {
         if !writable && mapping != 0 && !valid_mapping(mapping) {
             return Err("unsupported buffer component mapping");
@@ -143,7 +143,7 @@ pub(in crate::metal) fn note_buffer(
         }
         Ok(kind)
     })();
-    reg.view(class(writable), slot, fact);
+    Some(reg.view(class(writable), slot, fact))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -157,8 +157,8 @@ pub(in crate::metal) fn note_texture(
     mips: (u32, u32),
     slices: (u32, u32),
     swizzle: u32,
-) {
-    let Some(reg) = &r.native else { return };
+) -> Option<registry::Generation> {
+    let reg = r.native.as_ref()?;
     let fact = (|| {
         let t = r.texture().ok_or("missing texture backing")?;
         // A D3D 1D view and a one-row D3D 2D view have identical Metal
@@ -307,7 +307,7 @@ pub(in crate::metal) fn note_texture(
             atomic,
         })
     })();
-    reg.view(class(writable), slot(bytes), fact);
+    Some(reg.view(class(writable), slot(bytes), fact))
 }
 
 /// A successfully represented sampler returns its D3D comparison mode.

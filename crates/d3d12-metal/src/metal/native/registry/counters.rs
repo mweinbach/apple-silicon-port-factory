@@ -1,8 +1,8 @@
 //! A structured UAV counter joins two independently owned allocations.
 //! Its opaque texture ID is neither a GPU address nor a lifetime guarantee.
-use super::{registry, Class, Pins, Registry, Resident, Resource, Slot};
+use super::{Class, Generation, Pins, Registry, Resident, Resource, Slot};
 use dxil_metal::native_dxil::{CounterView, ResourceAccess, ResourceKind as Kind};
-use std::{collections::hash_map::Entry, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fact {
@@ -12,14 +12,13 @@ struct Fact {
 }
 
 pub(super) struct Counter {
-    data: Arc<Resident>,
-    counter: Arc<Resident>,
+    pub(super) counter: Arc<Resident>,
     fact: Result<Fact, &'static str>,
 }
 
-impl Counter {
-    pub(super) fn uses(&self, owner: &Arc<Resident>) -> bool {
-        Arc::ptr_eq(&self.data, owner) || Arc::ptr_eq(&self.counter, owner)
+impl PartialEq for Counter {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.counter, &other.counter) && self.fact == other.fact
     }
 }
 
@@ -33,9 +32,9 @@ pub(in crate::metal) fn note_counter(
     stride: u32,
     offset: u64,
     view: CounterView,
-) {
+) -> Option<Generation> {
     let (Some(d), Some(c)) = (&data.native, &counter.native) else {
-        return;
+        return None;
     };
     let fact = (|| {
         let start = first.checked_mul(u64::from(stride));
@@ -58,29 +57,14 @@ pub(in crate::metal) fn note_counter(
             view,
         })
     })();
-    let mut live = registry().write().unwrap();
-    match live.counters.entry(slot) {
-        Entry::Vacant(e) => {
-            e.insert(Counter {
-                data: d.owner.clone(),
-                counter: c.owner.clone(),
-                fact,
-            });
-            d.counter_keys.lock().unwrap().push(slot);
-            if !Arc::ptr_eq(&d.owner, &c.owner) {
-                c.counter_keys.lock().unwrap().push(slot);
-            }
-        }
-        Entry::Occupied(mut e) => {
-            let old = e.get_mut();
-            if !Arc::ptr_eq(&old.data, &d.owner)
-                || !Arc::ptr_eq(&old.counter, &c.owner)
-                || old.fact != fact
-            {
-                old.fact = Err("ambiguous structured UAV counter encoding");
-            }
-        }
-    }
+    Some(d.register(
+        (Class::Uav, slot),
+        super::Fact::Counter(Counter {
+            counter: c.owner.clone(),
+            fact,
+        }),
+        Some(c),
+    ))
 }
 
 impl Registry {
@@ -88,12 +72,14 @@ impl Registry {
         &self,
         a: &ResourceAccess,
         slot: Slot,
+        exact: Option<Generation>,
         keep: &mut Pins,
     ) -> Result<u64, String> {
-        let c = self
-            .counters
-            .get(&slot)
-            .ok_or("no matching live atomic UAV counter view")?;
+        let missing = "no matching live atomic UAV counter view";
+        let p = self.publication((Class::Uav, slot), exact, missing)?;
+        let super::Fact::Counter(c) = &p.fact else {
+            return Err(missing.into());
+        };
         let fact = c.fact?;
         if a.kind
             != (Kind::Structured {
@@ -109,8 +95,13 @@ impl Registry {
         if word != fact.address {
             return Err("counter backing address mismatch".into());
         }
-        c.data.pin(keep)?;
+        p.owner.pin(keep)?;
         c.counter.pin(keep)?;
+        if self.address_generation(slot.gpu_va) != Some(p.owner.generation)
+            || self.address_generation(word) != Some(c.counter.generation)
+        {
+            return Err("counter addresses no longer identify their backing allocations".into());
+        }
         self.buffer_end(word, 4, Some(Class::Uav), keep)?;
         self.buffer_end(
             slot.gpu_va,

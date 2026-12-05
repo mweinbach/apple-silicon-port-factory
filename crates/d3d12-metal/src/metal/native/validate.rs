@@ -56,10 +56,10 @@ impl Check {
                     live.slots(heap, table, &self.access, self.required_slots, keep)?
                 {
                     let result = if self.access.counter {
-                        let address = table
+                        let gpu = table
                             .checked_add(u64::from(index) * size_of::<Slot>() as u64)
                             .ok_or("counter slot address overflow")?;
-                        self.counter(address, slot, live, keep, aliases)
+                        self.counter(gpu, address, slot, live, keep, aliases)
                     } else {
                         // Two overlapping DXIL selections can reach one field.
                         // Compare the actual argument, including its element.
@@ -71,6 +71,7 @@ impl Check {
                         self.descriptor(slot, binding, Some(address), live, keep, aliases)
                     };
                     result.map_err(|e| {
+                        let heap = heap.base;
                         format!("heap {heap:#x} table {table:#x} slot {index}: {e}")
                     })?;
                 }
@@ -82,12 +83,14 @@ impl Check {
     fn counter(
         &self,
         address: u64,
+        cpu: usize,
         slot: Slot,
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
     ) -> Result<(), String> {
-        let word = live.counter(&self.access, slot, keep)?;
+        let exact = live.written_view(Some(cpu), &self.access, slot)?;
+        let word = live.counter(&self.access, slot, exact, keep)?;
         let bytes = u64::from(slot.metadata as u32);
         let mode = self.buffer_mode(self.words(Some(&slot)), 0, self.access.binding)?;
         aliases.buffer(slot.gpu_va, slot.gpu_va + bytes, mode);
@@ -171,6 +174,7 @@ impl Check {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         let a = &self.access;
+        let exact = live.written_view(address, a, slot)?;
         // Non-null texture atomics require the stronger check_atomic_texture
         // below. It includes the compiler's normal slot checks.
         if slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none() {
@@ -198,7 +202,7 @@ impl Check {
             }
             _ => {}
         }
-        let (owner, view, source) = live.view(a.class, slot, keep)?;
+        let (owner, view, source) = live.view(a.class, slot, exact, keep)?;
         let words = self.words(Some(&slot));
         let bytes = match (a.kind, view) {
             (Kind::Raw, View::Raw) => u64::from(slot.metadata as u32),

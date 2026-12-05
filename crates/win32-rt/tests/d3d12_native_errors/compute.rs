@@ -4,6 +4,8 @@ use dxil_metal::{DescriptorRange, DescriptorRangeType, ShaderProducer};
 
 #[path = "capture.rs"]
 mod capture;
+#[path = "slots.rs"]
+mod slots;
 
 const SHADER: &[u8] = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/guard.dxil");
 const G: u32 = 0xdead_beef;
@@ -16,6 +18,10 @@ fn pipeline(d: &Com) -> (Com, Com) {
 }
 
 fn compute(d: &Com, expected: ShaderProducer) -> (Com, Com) {
+    compute_at(d, expected, 0)
+}
+
+fn compute_at(d: &Com, expected: ShaderProducer, first: u32) -> (Com, Com) {
     let range = |range_type, offset| DescriptorRange {
         range_type,
         num_descriptors: 1,
@@ -25,8 +31,8 @@ fn compute(d: &Com, expected: ShaderProducer) -> (Com, Com) {
         offset_in_descriptors_from_table_start: offset,
     };
     let mut params = vec![RootParameterKind::DescriptorTable(vec![
-        range(DescriptorRangeType::Srv, 0),
-        range(DescriptorRangeType::Uav, 1),
+        range(DescriptorRangeType::Srv, first),
+        range(DescriptorRangeType::Uav, first + 1),
     ])];
     if expected == ShaderProducer::Msc {
         // Same DXIL, different (unselected) recipe.
@@ -65,6 +71,7 @@ fn from_bytes(d: &Com, root: Com, bytes: &[u8], expected: ShaderProducer) -> (Co
 }
 
 pub(super) fn run() {
+    slots::run();
     recording();
     graphics();
     stale_allocator();
