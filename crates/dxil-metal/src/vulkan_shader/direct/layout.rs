@@ -21,6 +21,7 @@ struct SlotsForBinding {
 }
 
 pub(super) struct Slots {
+    pub arguments: Option<super::arguments::Arguments>,
     entries: BTreeMap<Key, SlotsForBinding>,
     push: Option<PushRange>,
     buffers: u32,
@@ -61,6 +62,9 @@ impl Slots {
         let limit = 31u32
             .checked_sub(reserved)
             .ok_or_else(|| unsupported("vertex stream range"))?;
+        let arguments = (request.driver.argument_buffers && !request.sets.is_empty())
+            .then(|| super::arguments::Arguments::new(&request.sets, limit, push.is_some()))
+            .transpose()?;
         let mut buffers = 0;
         let mut textures = 0;
         let mut samplers = 0;
@@ -84,25 +88,33 @@ impl Slots {
                     texture: NONE,
                     sampler: NONE,
                 };
+                if arguments.is_some() {
+                    // Arguments::new has already allocated and checked all
+                    // IDs in each set. No discrete slot is reserved here.
+                    entries.insert((set as u32, d.binding), slots);
+                    continue;
+                }
+                let count = d.count;
                 match d.kind {
-                    0 => slots.sampler = take(&mut samplers, d.count, 16)?,
+                    0 => slots.sampler = take(&mut samplers, count, 16)?,
                     1 => {
-                        slots.texture = take(&mut textures, d.count, 128)?;
-                        slots.sampler = take(&mut samplers, d.count, 16)?;
+                        slots.texture = take(&mut textures, count, 128)?;
+                        slots.sampler = take(&mut samplers, count, 16)?;
                     }
-                    2 => slots.texture = take(&mut textures, d.count, 128)?,
+                    2 => slots.texture = take(&mut textures, count, 128)?,
                     // Older GPUs reserve an extra buffer for storage image atomics.
                     // V1 cross-checks the native-texture layout at actual use.
                     3 if request.driver.metadata_version == 1 => {
-                        slots.texture = take(&mut textures, d.count, 128)?
+                        slots.texture = take(&mut textures, count, 128)?
                     }
-                    6..=9 => slots.buffer = take(&mut buffers, d.count, limit)?,
+                    6..=9 => slots.buffer = take(&mut buffers, count, limit)?,
                     kind => return Err(unsupported(format!("descriptor type {kind}"))),
                 }
                 entries.insert((set as u32, d.binding), slots);
             }
         }
         Ok(Self {
+            arguments,
             entries,
             push,
             buffers,
@@ -136,6 +148,9 @@ impl Slots {
             }
             rows.push([key.0, key.1, s.buffer, s.texture, s.sampler]);
         }
+        if let Some(args) = &self.arguments {
+            return args.rows(used, self.push.is_some());
+        }
         Ok(rows)
     }
 
@@ -146,9 +161,15 @@ impl Slots {
         layouts.update(module.to_ctx()).map_err(compiler)?;
         let mut plan = BindingOptions {
             push_constant_buffer: 0,
-            sizes_buffer: self.limit.saturating_sub(2) as u8,
             ..Default::default()
         };
+        // Tier-2 uses temporary parameters only. Let the writer number
+        // the active ones densely, independently of inactive descriptors.
+        let discrete = self.arguments.is_none();
+        if discrete {
+            plan.sizes_buffer = self.limit.saturating_sub(2) as u8;
+        }
+        let mut seen = BTreeSet::new();
         for (h, var) in module.global_variables.iter() {
             if uses[h].is_empty() {
                 continue;
@@ -183,23 +204,23 @@ impl Slots {
                 .ok_or_else(|| unsupported(format!("missing descriptor {key:?}")))?;
             let combined = shader.is_combined(rb);
             let inner = &module.types[var.ty].inner;
+            let sampler_half = combined && matches!(inner, TypeInner::Sampler { .. });
+            if !seen.insert((key, sampler_half)) {
+                return Err(unsupported(format!("aliased descriptor {key:?}")));
+            }
             let target = match (var.space, inner, s.kind) {
                 (AddressSpace::Uniform, _, 6 | 8) | (AddressSpace::Storage { .. }, _, 7 | 9) => {
                     block(module, &layouts, var.ty)?;
-                    MetalSlot::Buffer(s.buffer as u8)
+                    discrete.then(|| MetalSlot::Buffer(s.buffer as u8))
                 }
                 (AddressSpace::Handle, TypeInner::Sampler { .. }, 0) if !combined => {
-                    MetalSlot::Sampler(s.sampler as u8)
+                    discrete.then(|| MetalSlot::Sampler(s.sampler as u8))
                 }
                 (AddressSpace::Handle, TypeInner::Sampler { .. }, 1) if combined => {
-                    if plan
-                        .combined_samplers
-                        .insert(key, s.sampler as u8)
-                        .is_some()
-                    {
-                        return Err(unsupported("aliased combined sampler"));
+                    if discrete {
+                        plan.combined_samplers.insert(key, s.sampler as u8);
                     }
-                    continue;
+                    None
                 }
                 (AddressSpace::Handle, TypeInner::Image { dim, class, .. }, kind)
                     if *dim != ImageDimension::D1
@@ -212,7 +233,7 @@ impl Slots {
                             _ => false,
                         } =>
                 {
-                    MetalSlot::Texture(s.texture as u8)
+                    discrete.then(|| MetalSlot::Texture(s.texture as u8))
                 }
                 _ => {
                     return Err(unsupported(format!(
@@ -221,8 +242,8 @@ impl Slots {
                     )))
                 }
             };
-            if plan.slots.insert(key, target).is_some() {
-                return Err(unsupported(format!("aliased descriptor {key:?}")));
+            if let Some(slot) = target {
+                plan.slots.insert(key, slot);
             }
         }
         Ok(plan)
@@ -235,7 +256,7 @@ impl Slots {
         {
             return Err(compiler("emitted push slot changed"));
         }
-        if let Some(size) = plan.sizes_buffer {
+        if let Some(size) = plan.sizes_buffer.filter(|_| self.arguments.is_none()) {
             self.check_sizes(size.into())?;
         }
         let mut used = BTreeSet::new();
@@ -250,7 +271,7 @@ impl Slots {
                 MetalSlot::Texture(_) => s.texture,
                 MetalSlot::Sampler(_) => s.sampler,
             };
-            if expected != u32::from(resource.slot.index()) {
+            if self.arguments.is_none() && expected != u32::from(resource.slot.index()) {
                 return Err(compiler(format!(
                     "emitted slot for {key:?} disagrees with MoltenVK"
                 )));
@@ -270,8 +291,35 @@ fn block(module: &Module, layouts: &naga::proc::Layouter, ty: Handle<Type>) -> R
         | TypeInner::Vector { .. }
         | TypeInner::Matrix { .. }
         | TypeInner::Atomic(_) => Ok(()),
-        TypeInner::Struct { members, .. } => {
-            for m in members {
+        TypeInner::Struct { members, span } => {
+            for (i, m) in members.iter().enumerate() {
+                // The writer pads to the explicit offset, then C++ still
+                // aligns the field. It selects packed_half3/packed_float3
+                // (and integer equivalents) only for a tight three-vector.
+                let layout = layouts[m.ty];
+                let next = members.get(i + 1).map_or(*span, |v| v.offset);
+                let fits = match module.types[m.ty].inner {
+                    TypeInner::Vector {
+                        size: naga::VectorSize::Tri,
+                        scalar,
+                    } if matches!(scalar.width, 2 | 4)
+                        && next.checked_sub(m.offset) == Some(layout.size) =>
+                    {
+                        m.offset % u32::from(scalar.width) == 0
+                    }
+                    _ => {
+                        layout.alignment.is_aligned(m.offset)
+                            && next
+                                .checked_sub(m.offset)
+                                .is_some_and(|gap| gap >= layout.to_stride())
+                    }
+                };
+                if !fits {
+                    return Err(unsupported(format!(
+                        "Metal block member {i} at offset {}",
+                        m.offset
+                    )));
+                }
                 block(module, layouts, m.ty)?;
             }
             Ok(())
