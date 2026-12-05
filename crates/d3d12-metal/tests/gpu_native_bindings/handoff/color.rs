@@ -231,11 +231,11 @@ fn reservation(q: &Queue) {
     let mut l = f.pair();
     l.close().unwrap();
     let mut read = begin(&f.a);
-    let c = Transfer::download(&mut read, &f.dst[0]);
-    let w = Transfer::download(&mut read, &f.dst[1]);
+    let c = snapshot(&mut read, &f.dst[0], 8);
+    let w = snapshot(&mut read, &f.dst[1], 8);
     read.close().unwrap();
     let mut foreign = begin(&f.a);
-    let c2 = Transfer::download(&mut foreign, &f.dst[0]);
+    let c2 = snapshot(&mut foreign, &f.dst[0], 8);
     foreign.close().unwrap();
     let gate = Fence::new(0).unwrap();
     q.wait(&gate, 1);

@@ -67,6 +67,15 @@ fn transition(r: &Resource, before: u32, after: u32) -> Barrier {
     Barrier::Transition(r as *const _ as usize, before, after)
 }
 
+// A readback in the same command list can race a UAV store. Order the
+// blit and restore the caller's state for later uses of the same image.
+fn snapshot(l: &mut CommandList, r: &Resource, state: u32) -> Transfer {
+    l.barrier_list(&[transition(r, state, 0x800)]);
+    let data = Transfer::download(l, r);
+    l.barrier_list(&[transition(r, 0x800, state)]);
+    data
+}
+
 fn execute(q: &Queue, mut l: CommandList) {
     l.close().unwrap();
     q.try_submit(&[&l.cb]).unwrap();
