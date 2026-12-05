@@ -9,7 +9,7 @@ mod features;
 mod interface;
 mod interface_blocks;
 pub(super) mod logical;
-mod specialize;
+pub(super) mod specialize;
 
 pub(super) use specialize::Frozen;
 

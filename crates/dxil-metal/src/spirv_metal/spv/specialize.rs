@@ -61,7 +61,7 @@ fn binary(
     }
 }
 
-pub(super) fn freeze(
+pub(in crate::spirv_metal) fn freeze(
     words: &mut Vec<u32>,
     values: &BTreeMap<String, f64>,
 ) -> Result<Vec<Frozen>, Error> {
