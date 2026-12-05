@@ -113,6 +113,7 @@ run the following from the repository root.
 ```sh
 export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
+export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1 MTL_SHADER_VALIDATION_ABORT_ON_FAULT=1
 cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
   -- native_dxil::tests::inactive_srv --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target aarch64-apple-darwin \
@@ -127,7 +128,13 @@ float bits independently from [BC6H](https://learn.microsoft.com/en-us/windows/w
 unsigned mode 11 blocks. It checks all faces and levels, a shifted and
 swizzled subview, late writes, retries and release behind a queue wait.
 Indirect tests cover the original work arguments, GPU-written count
-and constant patches, and both outcomes of a high-word predicate.
+and constant patches, an argument overlap and both outcomes of a
+high-word predicate. The [indexed dispatch](tests/gpu_native_bindings/cube/indexed.rs)
+reads the projected cube and a sparse raw buffer table. It checks
+per-command patches, the earliest fault, independent writes, suppressed
+commands and rejection when copying a table would require reading holes.
+A neighboring array UAV must keep its matching shape on indirect work.
+The direct control also checks its one-layer view.
 The [draw fixture](tests/gpu_native_bindings/cube/draw.rs) checks both
 stages, an independent array use, a neighbor beyond a hole, and a
 contradictory root slot on direct and indirect draws.
