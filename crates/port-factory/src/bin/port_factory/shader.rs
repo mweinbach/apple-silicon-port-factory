@@ -1,6 +1,9 @@
 //! Offline shader commands. The compiler and cache codecs live in dxil-metal.
 
 mod args;
+mod merge;
+
+pub use merge::merge;
 
 use super::{emit_json, usage_err};
 use anyhow::{bail, Context, Result};

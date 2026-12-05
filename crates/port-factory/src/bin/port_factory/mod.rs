@@ -139,6 +139,8 @@ pub fn usage() -> ! {
            shader-convert <INPUT> [--compiler NAME] [--target OS-VERSION] [--stage STAGE] [--entry NAME] [--root-signature FILE]\n\
                                   [--msl-only] [--msl-out FILE] [--out FILE] [--aw2s-out FILE] [--reflection-out FILE] [--json]\n\
                                                 Offline Direct3D, SPIR-V, WGSL, GLSL and Metal tools. See shader-convert --help\n\
+           shader-merge [--shader-manifest DIR]... [--pso-manifest DIR]... --out NEW_DIR [--json]\n\
+                                                Combine recorded inputs and verify their source blobs\n\
            precompile-shaders <FILE_OR_DIR...> [--cache DIR] [--limit N]\n\
                                                 AOT extract & convert DX12/DX11/Vulkan shaders to Metal .metallib\n\
          \n\

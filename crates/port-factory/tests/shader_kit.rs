@@ -14,6 +14,8 @@ use std::{fs, path::PathBuf, process::Command};
 #[path = "../examples/shader_inputs/sources.rs"]
 mod sources;
 use sources::*;
+#[path = "shader_kit/merge.rs"]
+mod merge;
 #[path = "shader_kit/opengl.rs"]
 mod opengl;
 

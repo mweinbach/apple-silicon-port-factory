@@ -79,6 +79,28 @@ directory in both commands that take source input. These checks verify
 the package and rebuild its libraries byte for byte. Device links and
 draws require a compatible host.
 
+### Combine Direct3D captures from several runs
+
+Different scenes can record different stages and pipeline variants. Stop the
+recorders and keep the original directories. To make a new inventory from two
+runs, give the merger a fresh output directory and include any earlier capture
+that supplied shared blobs.
+
+```sh
+"$bin/port-factory" shader-merge \
+  --shader-manifest "$first/shaders" --shader-manifest "$second/shaders" \
+  --pso-manifest "$first/pso" --pso-manifest "$second/pso" \
+  --out out/combined --json > out/combined-report.json
+```
+
+You can supply either kind of capture independently. Each output stream keeps
+the first occurrence of each key in input order. The command verifies referenced
+blobs across the supplied directories and refuses conflicting records, incomplete
+streams and missing data. It reports counts and SHA-256 digests for the record
+files. Use `out/combined/shaders` and `out/combined/pso` for the check below.
+Keep the original and expanded results separate so changes in what a scene
+exercises remain visible. Merging alone does no compilation or device checks.
+
 ### Check a Direct3D capture
 
 Keep the original stage requests and pipeline recipes in two private

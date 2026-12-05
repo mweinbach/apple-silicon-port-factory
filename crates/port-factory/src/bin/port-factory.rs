@@ -100,6 +100,7 @@ fn main() {
         "dotnet-audit" | "clr-audit" => scan::cmd_dotnet_audit(rest),
         "shader-formats" => db::cmd_shader_formats(rest),
         "shader-inspect" => shader::inspect(rest),
+        "shader-merge" => shader::merge(rest),
         "shader-convert" => shader::convert(rest),
         "precompile-shaders" | "shader-precompile" => scan::cmd_precompile_shaders(rest),
         "scaffold-op" => db::cmd_scaffold_op(rest),

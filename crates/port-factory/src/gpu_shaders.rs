@@ -21,6 +21,7 @@
 //! 4. **Offline translation and export**:
 //!    - See `dxil_metal::formats` for supported frontends, signatures and target options.
 
+pub mod merge;
 mod offline;
 pub use offline::{convert_shader_file, read_shader_input, write_shader_outputs, ShaderInput};
 
