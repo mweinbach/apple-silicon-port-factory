@@ -84,7 +84,11 @@ The [indexed compute contract](../d3d12-metal/NATIVE_INDEXED_TEXTURE.md)
 checks each original DXIL consumer and each compiled consumer. A row may
 start above the first declared register. Both analyses must agree on the
 protected intervals, and every ordinary selection must remain fully
-available even if another selection guards the same registers. Replay
+available even if another selection guards the same registers. Optimization
+can combine repeated index calculations. If this reduces the number of
+readers of an interval, replay repeats the verified SSA passes locally and
+checks every resulting binding, including each independent selector. This
+check works with cache-only playback and emits no shader code. Replay
 checks exact root locations. It allocates the whole addressed extent in
 a fresh managed heap, restores real views, rebuilds the recorded sampler
 from its 13 words and uses typed SRV writes for explicit nulls. Omitted

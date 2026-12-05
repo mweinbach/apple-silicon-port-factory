@@ -1,5 +1,6 @@
 use super::{check_file, checked, cli, isolated, support::indexed as fixture};
 use d3d12_replay::dispatch::*;
+use dxil_metal::{native::NativeBindings, native_dxil::indexed};
 use std::{fs, path::Path, time::Duration};
 
 #[test]
@@ -12,6 +13,30 @@ fn open_program_needs_a_complete_relocatable_extent() {
         .any(|s| s.space == 3 && s.register == fixture::FIRST + fixture::COUNT - 1));
     assert!(plan(u32::MAX).is_err());
     assert!(plan(131_072).is_err());
+}
+
+#[test]
+fn shared_expression_keeps_the_independent_selector() {
+    use dxil_metal::{native_dxil, CompileOptions, CompileRequest, RootSignature, ShaderStage};
+
+    let rs = RootSignature::new_deferred(fixture::root(fixture::COUNT));
+    let dxil = fixture::REPEATED;
+    let original = indexed::source(dxil, &rs).unwrap();
+    let options = CompileOptions::default();
+    let req = CompileRequest::new(dxil, Some(&rs), &options).stage(ShaderStage::Compute);
+    let mut rows = native_dxil::translate(&req).unwrap().access;
+    assert_eq!(original.iter().filter(|a| a.guarded_raw).count(), 3);
+    assert_eq!(rows.iter().filter(|a| a.guarded_raw).count(), 2);
+    assert!(indexed::matches_optimized_access(dxil, &rs, &rows).unwrap());
+
+    // Both read the same interval. Duplicating the first row preserves
+    // the count and register union while losing a live GPU selector.
+    let mut raw = rows.iter_mut().filter(|a| a.guarded_raw);
+    let first = raw.next().unwrap();
+    let second = raw.next().unwrap();
+    assert_ne!(first.index_value, second.index_value);
+    *second = first.clone();
+    assert!(!indexed::matches_optimized_access(dxil, &rs, &rows).unwrap());
 }
 
 fn verify(file: &Path) {
@@ -41,6 +66,18 @@ fn verify(file: &Path) {
     let native = runner.compile_native().unwrap();
     assert!(runner.run_native(&native).unwrap().passed());
     if sparse {
+        if s.dxil == fixture::REPEATED {
+            let mut incomplete = (*native).clone();
+            let Some(NativeBindings::Dxil(rows)) = &mut incomplete.native_bindings else {
+                unreachable!()
+            };
+            rows.remove(rows.iter().position(|a| a.guarded_raw).unwrap());
+            let error = runner.run_native(&incomplete).unwrap_err();
+            assert!(
+                error.contains("guarded selections disagree with original DXIL"),
+                "{error}"
+            );
+        }
         let jobs = s
             .bindings
             .iter()
@@ -86,7 +123,7 @@ fn finite_table_round_trip() {
         }
         fixture::record(&case).unwrap();
         let result = wait_for_capture(Duration::from_secs(60));
-        if case == "record" || case == "sparse" {
+        if matches!(case.as_str(), "record" | "sparse" | "repeated") {
             result.unwrap();
         } else {
             let e = result.unwrap_err();
@@ -108,7 +145,9 @@ fn finite_table_round_trip() {
             .unwrap()
             .as_nanos()
     ));
-    for case in ["unknown", "replaced", "filled", "record", "sparse"] {
+    for case in [
+        "unknown", "replaced", "filled", "record", "sparse", "repeated",
+    ] {
         let dir = root.join(case);
         fs::create_dir_all(&dir).unwrap();
         let child = |action: &str| {
@@ -129,7 +168,7 @@ fn finite_table_round_trip() {
             checked(&mut cmd);
         };
         child(case);
-        if !matches!(case, "record" | "sparse") {
+        if !matches!(case, "record" | "sparse" | "repeated") {
             continue;
         }
         child("verify");
@@ -142,7 +181,7 @@ fn finite_table_round_trip() {
         assert!(cached.contains("producer=native-dxil"), "{cached}");
         assert_eq!(
             cached.lines().filter(|l| *l == "MATCH").count(),
-            if case == "sparse" { 1 } else { 2 },
+            if case == "record" { 2 } else { 1 },
             "{cached}"
         );
     }

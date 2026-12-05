@@ -166,9 +166,31 @@ pub fn texture_range(rows: &[ResourceAccess]) -> Result<Option<ResourceAccess>> 
 /// nor a Metal compiler. Capture callers must also check the compiled
 /// plan, whose live consumers and SSA numbers may differ.
 pub fn source(dxil: &[u8], root: &RootSignature) -> Result<Vec<ResourceAccess>> {
+    compute_access(dxil, root, None)
+}
+
+/// Check a reduced reader list against the ordinary compute pipeline's
+/// verified SSA passes. This is for replay after checking the original
+/// consumers with [source]. It emits no MSL and needs no compiler tools.
+pub fn matches_optimized_access(
+    dxil: &[u8],
+    root: &RootSignature,
+    rows: &[ResourceAccess],
+) -> Result<bool> {
+    Ok(compute_access(dxil, root, Some(super::Passes::default()))? == rows)
+}
+
+fn compute_access(
+    dxil: &[u8],
+    root: &RootSignature,
+    passes: Option<super::Passes>,
+) -> Result<Vec<ResourceAccess>> {
     let (c, profile, _, _, module) = super::checked_module(dxil, Some(ShaderStage::Compute))?;
     let mut ir = super::decode::import(&module, &c, profile)?;
     let mut plan = super::verify::prepare(&mut ir, Some(root))?;
+    if let Some(passes) = passes {
+        super::optimize::run(&mut ir, Some(root), &mut plan, passes)?;
+    }
     super::compute_guards(&ir, &mut plan);
     Ok(plan.access)
 }

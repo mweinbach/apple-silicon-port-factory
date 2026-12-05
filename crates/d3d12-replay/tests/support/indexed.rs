@@ -8,6 +8,7 @@ pub const FIRST: u32 = 7;
 pub const NULL: [u32; 10] = [0, 1, 0x1688, 0, 0, 0, 0, 4, 0, 0];
 pub const DXIL: &[u8] =
     include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_raw.dxil");
+pub const REPEATED: &[u8] = include_bytes!("../fixtures/repeated_selector.cs.dxil");
 
 pub fn root(count: u32) -> RootSignatureDesc {
     let first = DescriptorRange {
@@ -41,7 +42,7 @@ pub fn record(case: &str) -> Result<(), String> {
     let rs = RootSignature::new_deferred(root(COUNT));
     let pso = Arc::new(ComputePipeline::new(
         rs.clone(),
-        DXIL,
+        if case == "repeated" { REPEATED } else { DXIL },
         "finite indexed table",
     )?);
     let q = Queue::new(ListType::Compute, "indexed capture").unwrap();
@@ -73,7 +74,7 @@ pub fn record(case: &str) -> Result<(), String> {
         )?;
         resource_heap::write_srv(slot(0), Some(&x), Some(&raw(2)))?;
         resource_heap::write_srv(stage.cpu_base, None, Some(&words(&NULL)))?;
-        let end = if case == "sparse" || case == "filled" {
+        let end = if matches!(case, "sparse" | "repeated" | "filled") {
             2
         } else {
             COUNT - 1

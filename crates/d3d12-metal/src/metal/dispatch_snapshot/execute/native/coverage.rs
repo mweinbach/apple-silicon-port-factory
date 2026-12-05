@@ -177,10 +177,22 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
     let slots = s.slots()?;
     let compiled = selections(&rs, &slots, &s.bindings, access)?;
     if s.requires_guarded_replay() {
-        // Re-derive readers without compiling MSL, including in cache-only
+        // Check both programs independently, including in cache-only
         // processes. Do not infer dead prefixes from a supplied access list.
         let source = indexed::source(&s.dxil, &rs).map_err(|e| e.to_string())?;
-        if compiled.is_empty() || selections(&rs, &slots, &s.bindings, &source)? != compiled {
+        let expected = selections(&rs, &slots, &s.bindings, &source)?;
+        // SSA simplification can remove a repeated selector. Every distinct
+        // protected interval and use must survive. For fewer occurrences,
+        // reproduce the verified passes and require their entire binding
+        // list, including the exact remaining SSA selectors.
+        let agrees = compiled == expected
+            || (compiled.len() == expected.len()
+                && compiled
+                    .iter()
+                    .all(|(reader, n)| expected.get(reader).is_some_and(|original| n <= original))
+                && indexed::matches_optimized_access(&s.dxil, &rs, access)
+                    .map_err(|e| e.to_string())?);
+        if compiled.is_empty() || !agrees {
             return Err("guarded selections disagree with original DXIL".into());
         }
         // CompiledShader is public. Matching a key, producer or even every
