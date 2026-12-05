@@ -67,7 +67,11 @@ impl TensorBinding {
         for axis in (0..rank).rev() {
             let dim = u64::from(dimensions[axis]);
             let bytes = byte_strides.map_or(span, |s| s[axis]);
-            if dim == 0 || bytes < span || bytes % 4 != 0 || (axis == rank - 1 && bytes != 4) {
+            if dim == 0
+                || bytes < span
+                || !bytes.is_multiple_of(4)
+                || (axis == rank - 1 && bytes != 4)
+            {
                 return Err(invalid(
                     "empty, overlapping or misaligned tensor dimensions",
                 ));

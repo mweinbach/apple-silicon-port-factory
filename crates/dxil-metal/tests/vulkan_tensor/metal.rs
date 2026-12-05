@@ -268,8 +268,7 @@ fn rgb(w: usize, h: usize, data: &[f32]) -> View {
     }
 }
 
-fn patterns(device: &Device, pre: &Stage, post: &Stage) {
-    let (w, h) = (19usize, 13usize);
+fn pattern(device: &Device, pre: &Stage, w: usize, h: usize) -> Vec<u8> {
     let t = 0.37f32;
     let dst = vec![-7.; w * h * 3];
     let b = pre.bind(
@@ -292,14 +291,19 @@ fn patterns(device: &Device, pre: &Stage, post: &Stage) {
             }
         }
     }
-    assert_eq!(b.result().unwrap(), floats(&expected));
-    let src: Vec<f32> = (0..w * h * 3).map(|i| i as f32 - 50.).collect();
+    let actual = b.result().unwrap();
+    assert_eq!(actual, floats(&expected));
+    actual
+}
+
+fn rotate(device: &Device, post: &Stage, w: usize, h: usize, src: &[f32]) {
+    let dst = vec![-7.; w * h * 3];
     let angle = 0.42f32;
     let b = post.bind(
         device,
         |set, slot| {
             assert_eq!(set, 0);
-            rgb(w, h, if slot == 0 { &src } else { &dst })
+            rgb(w, h, if slot == 0 { src } else { &dst })
         },
         &angle.to_le_bytes(),
     );
@@ -322,7 +326,6 @@ fn patterns(device: &Device, pre: &Stage, post: &Stage) {
         }
     }
     assert_eq!(b.result().unwrap(), floats(&rotated));
-    eprintln!("pre and post: {} float elements each matched", w * h * 3);
 }
 
 fn visualize(device: &Device, stage: &Stage, n: usize) {
@@ -424,10 +427,37 @@ fn replay_tensor_stages() {
     check_edges(&b);
     draw(&device, &stage("vertex"), &stage("fragment"));
     eprintln!("authored compute, vertex and fragment edge accesses matched");
-    patterns(&device, &stage("pre"), &stage("post"));
+    let (w, h) = (19usize, 13usize);
+    pattern(&device, &stage("pre"), w, h);
+    let src: Vec<f32> = (0..w * h * 3).map(|i| i as f32 - 50.).collect();
+    rotate(&device, &stage("post"), w, h, &src);
+    eprintln!("pre and post: {} float elements each matched", w * h * 3);
     visualize(&device, &stage("two"), 2);
     visualize(&device, &stage("three"), 3);
     assert_eq!(cache.stats().disk_hits, 7);
     assert_eq!(cache.stats().compiles, 0);
     eprintln!("7 shader disk hits, 0 compiles, missing key rejected");
+}
+
+#[test]
+#[ignore = "requires both offline producers and a fresh cache-only Metal process"]
+fn replay_stage_graph_sequence() {
+    let device = device();
+    let cache = offline::cache();
+    // Each step waits for completion and transfers the actual preceding
+    // output, stripping or rebuilding the shader header at the boundary.
+    let input = pattern(&device, &Stage::open(&device, &cache, "pre"), 20, 20);
+    let filtered = graph_device::filter_pattern(&device, &input);
+    rotate(
+        &device,
+        &Stage::open(&device, &cache, "post"),
+        20,
+        20,
+        &filtered,
+    );
+    assert_eq!(cache.stats().disk_hits, 2);
+    assert_eq!(cache.stats().compiles, 0);
+    eprintln!(
+        "pre -> convolution -> post: 1200 values matched at each boundary, two further disk hits"
+    );
 }
