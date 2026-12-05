@@ -1,0 +1,189 @@
+//! Whole-image transfers with real aliasing, final descriptor writes, guarded
+//! dispatch and readback. The fixture shaders are the compiler proof inputs.
+use super::*;
+use d3d12_metal::metal::cmdlist::Barrier;
+use descriptor::resource_heap as heap;
+use io::{placed, shared, Transfer};
+
+#[path = "handoff/color.rs"]
+mod color;
+#[path = "handoff/io.rs"]
+mod io;
+#[path = "handoff/volume.rs"]
+mod volume;
+
+const MISSING: &str = "without a matching aliasing barrier";
+const UAV: u32 = resource_flags::ALLOW_UNORDERED_ACCESS;
+const RT: u32 = resource_flags::ALLOW_RENDER_TARGET;
+
+static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+struct Diagnostics;
+impl log::Log for Diagnostics {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.target() == "d3d" && m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let text = r.args().to_string();
+        eprintln!("{} {text}", r.level());
+        if text.contains("compatibility placed image handoff") {
+            WARNINGS.lock().unwrap().push(text);
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn image(format: u32, [w, h, d]: [u32; 3], flags: u32) -> ResourceDesc {
+    ResourceDesc {
+        Dimension: if d == 1 {
+            dim::TEXTURE2D
+        } else {
+            dim::TEXTURE3D
+        },
+        Width: w.into(),
+        Height: h,
+        DepthOrArraySize: d as u16,
+        MipLevels: 1,
+        Format: format,
+        SampleCount: 1,
+        Flags: flags,
+        ..Default::default()
+    }
+}
+
+fn begin(a: &CommandAllocator) -> CommandList {
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(a).unwrap();
+    l
+}
+
+fn transition(r: &Resource, before: u32, after: u32) -> Barrier {
+    Barrier::Transition(r as *const _ as usize, before, after)
+}
+
+fn execute(q: &Queue, mut l: CommandList) {
+    l.close().unwrap();
+    q.try_submit(&[&l.cb]).unwrap();
+    drop(l);
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+}
+
+fn decline(q: &Queue, l: &CommandList, reason: &str) {
+    let before = q.last_submitted();
+    let warnings = WARNINGS.lock().unwrap().len();
+    let e = q.try_submit(&[&l.cb]).unwrap_err();
+    assert!(e.contains(reason), "{e}");
+    assert_eq!(q.last_submitted(), before);
+    assert_eq!(WARNINGS.lock().unwrap().len(), warnings);
+    assert_eq!(q.take_submission_error(), None);
+}
+
+struct Dispatch {
+    p: Arc<ComputePipeline>,
+    h: DescriptorHeap,
+}
+impl Dispatch {
+    fn new(
+        code: &[u8],
+        inputs: &[&Resource],
+        outputs: &[&Resource],
+        cb: Option<&Resource>,
+    ) -> Self {
+        let (i, o) = (inputs.len() as u32, outputs.len() as u32);
+        let mut ranges = vec![range(Class::Srv, 0, 0, i, 0), range(Class::Uav, 0, 0, o, i)];
+        if cb.is_some() {
+            ranges.push(range(Class::Cbv, 0, 0, 1, i + o));
+        }
+        let rs = signature(vec![Param::DescriptorTable(ranges)], vec![]);
+        let p = Arc::new(
+            ComputePipeline::new_with_all_opts(rs, code, "image stores", true, false).unwrap(),
+        );
+        assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+        let this = Self {
+            p,
+            h: heap::new(i + o + u32::from(cb.is_some()), true, "handoff").unwrap(),
+        };
+        for (n, r) in inputs.iter().enumerate() {
+            this.srv(n, r);
+        }
+        for (n, r) in outputs.iter().enumerate() {
+            this.uav(inputs.len() + n, r);
+        }
+        if let Some(r) = cb {
+            this.cbv((i + o) as usize, r);
+        }
+        this
+    }
+    fn addr(&self, n: usize) -> usize {
+        self.h.cpu_base + n * self.h.descriptor_size() as usize
+    }
+    fn srv(&self, n: usize, r: &Resource) {
+        unsafe { heap::write_srv(self.addr(n), Some(r), None).unwrap() };
+    }
+    fn uav(&self, n: usize, r: &Resource) {
+        unsafe { heap::write_uav(self.addr(n), Some(r), None, None).unwrap() };
+    }
+    fn cbv(&self, n: usize, r: &Resource) {
+        unsafe { heap::write_cbv(self.addr(n), Some((r.gpu_va, 256))) };
+    }
+    fn bind(&self, l: &mut CommandList) {
+        l.set_compute_pipeline(self.p.clone());
+        l.set_descriptor_heaps(self.h.gpu_base, 0);
+        l.compute_root
+            .set_root_signature(self.p.rs.clone())
+            .unwrap();
+        l.compute_root.set_table(0, self.h.gpu_base).unwrap();
+    }
+    fn run(&self, l: &mut CommandList, [x, y, z]: [u32; 3]) {
+        self.bind(l);
+        l.dispatch(x, y, z).unwrap();
+    }
+}
+
+#[test]
+fn placed_image_submission() {
+    let Some(file) = env::var_os("PORT_TEST_NATIVE_CHILD") else {
+        return cache_children("handoff::placed_image_submission");
+    };
+    log::set_logger(&Diagnostics).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+    portable::activate();
+    let q = Queue::new(ListType::Direct, "placed image ordering").unwrap();
+    volume::run(&q);
+    color::run(&q);
+    let warnings = WARNINGS.lock().unwrap();
+    for required in [
+        "possible SRV read",
+        "GPU zero-origin check",
+        "unwritten texels",
+        "transparent black",
+    ] {
+        assert!(
+            warnings.iter().any(|s| s
+                .to_ascii_lowercase()
+                .contains(&required.to_ascii_lowercase())),
+            "missing {required}"
+        );
+    }
+    drop(warnings);
+    q.wait_idle();
+    converters::assert_no_converters();
+    let pipeline = ShaderPipeline::global().unwrap();
+    let stats = pipeline.stats();
+    eprintln!(
+        "placed image compiles={} disk_hits={}",
+        stats.compiles, stats.disk_hits
+    );
+    if env::var("PORT_SHADER_BACKEND").unwrap() == "cache-only" {
+        assert_eq!(stats.compiles, 0);
+        assert!(stats.disk_hits > 0);
+    } else {
+        assert!(stats.compiles > 0);
+        let file = std::path::Path::new(&file);
+        portable::utility(file.parent().unwrap());
+        fs::write(file, pipeline.converter_fingerprint()).unwrap();
+    }
+}
