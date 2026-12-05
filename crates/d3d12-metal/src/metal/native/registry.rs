@@ -172,7 +172,7 @@ pub(super) struct Pins {
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
     pub(super) roots: Vec<Arc<super::mip::Arguments>>,
-    pub(super) reports: Vec<super::mip::Report>,
+    pub(super) reports: Vec<Box<dyn super::guarded::Report>>,
 }
 type Key = (Class, Slot);
 

@@ -3,48 +3,17 @@
 //! every live descriptor. No guest bytes or shared root uploads are modified.
 use super::{
     aliases::{Aliases, Mode},
+    guarded::{self, Shared},
+    record::Check,
     registry::Pins,
-    GroupKind, Plan,
+    Group, GroupKind,
 };
-use crate::metal::{device, resource::MtlBuffer};
 use dxil_metal::native_dxil::{
     mip::{self, Dispatch, Guard, Level, LEVELS, MARKER},
     Binding,
 };
-use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_metal::MTLBuffer;
 use std::sync::Arc;
-
-struct Shared(Retained<MtlBuffer>);
-
-// Recording has one claimant. Only that claimant fills the arguments before
-// commit. GPU reports use atomic words, read only after the queue signal.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
-
-impl Shared {
-    fn new(bytes: usize) -> Result<Self, String> {
-        let d = device().ok_or("no Metal device for mip arguments")?;
-        let b = d
-            .dev
-            .newBufferWithLength_options(
-                bytes,
-                MTLResourceOptions::StorageModeShared
-                    | MTLResourceOptions::HazardTrackingModeUntracked,
-            )
-            .ok_or("cannot allocate shared mip arguments")?;
-        d.add_resident(ProtocolObject::from_ref(&*b));
-        Ok(Self(b))
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        if let Some(d) = device() {
-            d.remove_resident(ProtocolObject::from_ref(&*self.0));
-        }
-    }
-}
 
 pub(in crate::metal) struct Arguments {
     key: u128,
@@ -54,58 +23,44 @@ pub(in crate::metal) struct Arguments {
     buffer: Shared,
 }
 
-impl Plan {
-    pub(in crate::metal) fn direct_root(&mut self, root: u64) -> Result<u64, String> {
-        let Some((super::Step::Group(group), previous)) = self.steps.split_last_mut() else {
-            return Err("missing native dispatch".into());
-        };
-        let start = previous
-            .iter()
-            .rev()
-            .find_map(|step| match step {
-                super::Step::Group(g) => Some(g.end),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let mut guards = self.checks[start..group.end]
-            .iter()
-            .filter_map(|c| c.access.mip_guard.map(|g| (c, g)));
-        let Some((check, guard)) = guards.next() else {
-            return Ok(root);
-        };
-        let Binding::Table { offset, .. } = check.access.binding else {
-            return Err("expected a table for the projected mip".into());
-        };
-        if root == 0
-            || group.kind != GroupKind::Compute
-            || guards.next().is_some()
-            || group.projection.is_some()
-        {
-            return Err("invalid native mip dispatch arguments".into());
-        }
-        let offset = offset as usize;
-        let buffer = Shared::new(offset + size_of::<Dispatch>())?;
-        let address = buffer.0.gpuAddress();
-        group.projection = Some(Arc::new(Arguments {
-            key: check.key,
-            guard,
-            root,
-            offset,
-            buffer,
-        }));
-        Ok(address)
+pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u64, String> {
+    let mut guards = checks
+        .iter()
+        .filter_map(|c| c.access.mip_guard.map(|g| (c, g)));
+    let Some((check, guard)) = guards.next() else {
+        return Err("missing native mip projection".into());
+    };
+    let Binding::Table { offset, .. } = check.access.binding else {
+        return Err("expected a table for the projected mip".into());
+    };
+    if root == 0
+        || group.kind != GroupKind::Compute
+        || guards.next().is_some()
+        || group.projection.is_some()
+    {
+        return Err("invalid native mip dispatch arguments".into());
     }
+    let offset = offset as usize;
+    let buffer = Shared::new(offset + size_of::<Dispatch>())?;
+    let address = buffer.0.gpuAddress();
+    group.projection = Some(Arc::new(Arguments {
+        key: check.key,
+        guard,
+        root,
+        offset,
+        buffer,
+    }));
+    Ok(address)
 }
-
-pub(super) struct Report {
+struct Report {
     key: u128,
     allowed: u32,
     buffer: Shared,
 }
 
-impl Report {
+impl guarded::Report for Report {
     /// Only after the GPU event or synchronous commit feedback.
-    pub(super) fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<(), String> {
         let [status, bits] = unsafe {
             self.buffer
                 .0
@@ -231,11 +186,11 @@ impl Selection {
                         .write([0, 0])
                 };
                 data.report = buffer.0.gpuAddress();
-                keep.reports.push(Report {
+                keep.reports.push(Box::new(Report {
                     key: args.key,
                     allowed: data.allowed,
                     buffer,
-                });
+                }));
             }
         }
         // Rewrite on every attempt, including a retry with a null or disjoint
