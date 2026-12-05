@@ -1,0 +1,496 @@
+//! Lifetime evidence for non-equivalent opaque color images.
+//!
+//! A recorded or admitted binding is sufficient to *lose* evidence. Only
+//! an actual write, on a successful Metal commit, can supply it. Require
+//! every earlier contact with the incoming generation to have been enqueued
+//! on the same queue before the invalidating submission began admission.
+//! This is independent of the ordered and simultaneous checks in this Execute.
+use super::{handoff::QueueId, Image, Pins, Range, RecordedResource, Resident};
+use crate::{
+    metal::resource::Resource,
+    types::{dim, heap_type, resource_flags as flags},
+};
+use objc2_metal::{MTLHeap, MTLStorageMode, MTLTexture, MTLTextureType, MTLTextureUsage};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
+};
+
+type Queue = Weak<Mutex<Option<String>>>;
+type Witness = Arc<dyn Fn() -> bool + Send + Sync>;
+
+// A zero stamp never proves order, even if this process exhausts u64.
+fn stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .unwrap_or(0)
+}
+
+struct Batch {
+    queue: Queue,
+    begin: u64,
+    enqueued: AtomicU64,
+    feedback: Mutex<Feedback>,
+}
+
+struct Feedback {
+    reports: Option<bool>,
+    ready: Vec<Write>,
+}
+
+struct Write {
+    owner: Weak<Resident>,
+    kind: &'static str,
+    witness: Option<Witness>,
+}
+
+impl Batch {
+    fn new(queue: Option<&QueueId>, observed: bool) -> Self {
+        Self {
+            queue: queue.map(Arc::downgrade).unwrap_or_default(),
+            begin: stamp(),
+            enqueued: AtomicU64::new(0),
+            feedback: Mutex::new(Feedback {
+                reports: (!observed).then_some(true),
+                ready: Vec::new(),
+            }),
+        }
+    }
+
+    // A Metal feedback handler and the ordered report observer can arrive
+    // in either order. Never sample a conditional result before BOTH.
+    fn finish(&self, reports: Option<bool>, writes: impl IntoIterator<Item = Write>) {
+        let ready = {
+            let mut f = self.feedback.lock().unwrap();
+            f.ready.extend(writes);
+            f.reports = reports.or(f.reports);
+            match f.reports {
+                None => return,
+                Some(false) => {
+                    f.ready.clear();
+                    return;
+                }
+                Some(true) => std::mem::take(&mut f.ready),
+            }
+        };
+        for w in ready {
+            if w.witness.as_ref().is_some_and(|w| !w()) {
+                continue;
+            }
+            if let Some(owner) = w.owner.upgrade() {
+                if let Some(h) = &owner.history {
+                    h.state.lock().unwrap().confirm(self, w.kind);
+                }
+            }
+        }
+    }
+}
+
+// Owned by the single admitted recording. Each actual commit takes its
+// feedback only once. Keep weak owners so a retired address cannot transfer
+// proof to a replacement, and command buffers need not retain allocations.
+pub(in crate::metal) struct ConfirmedWrites {
+    batch: Arc<Batch>,
+    writes: Mutex<Vec<Write>>,
+}
+
+impl ConfirmedWrites {
+    pub(in crate::metal) fn completed(&self, success: bool) {
+        let writes = std::mem::take(&mut *self.writes.lock().unwrap());
+        if success {
+            self.batch.finish(None, writes);
+        }
+    }
+}
+
+struct Confirmed {
+    queue: Queue,
+    begin: u64,
+    kind: &'static str,
+}
+
+#[derive(Default)]
+struct State {
+    last: Option<Arc<Batch>>,
+    unordered: bool,
+    confirmed: Option<Confirmed>,
+}
+impl State {
+    fn contact(&mut self, batch: &Arc<Batch>) {
+        if let Some(last) = &self.last {
+            // Two overlapping admissions can enqueue in either order. No
+            // global admission serial, diagnostic log or CPU wait alone
+            // establishes order on distinct queues.
+            let end = last.enqueued.load(Ordering::Acquire);
+            self.unordered |= !last.queue.ptr_eq(&batch.queue) || end == 0 || end >= batch.begin;
+        }
+        self.last = Some(batch.clone());
+    }
+
+    fn confirm(&mut self, batch: &Batch, kind: &'static str) {
+        if batch.begin != 0
+            && self
+                .confirmed
+                .as_ref()
+                .is_none_or(|old| old.begin < batch.begin)
+        {
+            self.confirmed = Some(Confirmed {
+                queue: batch.queue.clone(),
+                begin: batch.begin,
+                kind,
+            });
+        }
+    }
+
+    fn ordered_end(&self, q: &Queue) -> Option<u64> {
+        let last = self.last.as_ref()?;
+        let end = last.enqueued.load(Ordering::Acquire);
+        (!self.unordered && last.queue.ptr_eq(q) && end != 0).then_some(end)
+    }
+
+    fn invalidates(&self, incoming: &Self, queue: &QueueId) -> Option<&Confirmed> {
+        let q = Arc::downgrade(queue);
+        let write = self.confirmed.as_ref()?;
+        self.ordered_end(&q)?;
+        (write.queue.ptr_eq(&q) && incoming.ordered_end(&q)? < write.begin).then_some(write)
+    }
+
+    fn diagnostic(&self, q: &Queue) -> String {
+        let end = self.ordered_end(q);
+        let confirmed = self
+            .confirmed
+            .as_ref()
+            .map(|w| (w.kind, w.begin, w.queue.ptr_eq(q)));
+        format!("ordered enqueue {end:?}, mixed or unordered {}, confirmed (operation, admission, same queue) {confirmed:?}", self.unordered)
+    }
+}
+
+pub(super) struct History {
+    image: Image,
+    state: Mutex<State>,
+}
+
+impl History {
+    pub(super) fn capture(r: &Resource) -> Option<Box<Self>> {
+        let heap = r.placed_in.as_ref()?;
+        let d = r.desc;
+        if d.Dimension != dim::TEXTURE2D
+            || d.Layout != 0
+            || d.MipLevels != 1
+            || d.DepthOrArraySize != 1
+            || d.SampleCount != 1
+            || d.SampleQuality != 0
+            || d.Flags != flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS
+            || !matches!(d.Format, 10 | 26 | 34 | 54 | 61)
+            || heap.desc.Properties.Type != heap_type::DEFAULT
+            || heap.desc.Flags & !(0x04 | 0x80) != 0
+            || heap.heap.storageMode() != MTLStorageMode::Private
+            || !super::native_sampler_layout()
+        {
+            return None;
+        }
+        let t = r.texture()?;
+        if t.textureType() != MTLTextureType::Type2D
+            || t.pixelFormat() != crate::format::info(d.Format).mtl
+            || t.width() as u64 != d.Width
+            || t.height() != d.Height as usize
+            || t.depth() != 1
+            || t.mipmapLevelCount() != 1
+            || t.arrayLength() != 1
+            || t.sampleCount() != 1
+            || !t.usage().contains(
+                MTLTextureUsage::RenderTarget
+                    | MTLTextureUsage::ShaderRead
+                    | MTLTextureUsage::ShaderWrite,
+            )
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            image: Image::new(d),
+            state: Mutex::default(),
+        }))
+    }
+}
+
+struct Demand {
+    before: Arc<Resident>,
+    after: Arc<Resident>,
+}
+
+#[derive(Default)]
+pub(super) struct Pending {
+    demands: BTreeMap<usize, Demand>,
+    batch: Option<Arc<Batch>>,
+    writes: Vec<Write>,
+}
+
+// This list is local to the admission attempt, never the reusable recording.
+pub(in crate::metal::native) struct Writes(Vec<Write>);
+
+impl Pins {
+    fn retained_image(&self, r: Range, image: Image) -> Option<&Arc<Resident>> {
+        let o = self.allocations.get(&r.owner)?;
+        (o.placement.as_ref()?.range(Arc::as_ptr(o) as usize) == r
+            && o.history.as_ref()?.image == image)
+            .then_some(o)
+    }
+
+    // Caller establishes the exact earlier ungranted read, first use of
+    // after in this Execute, and safe initialization. This method grants
+    // no Activity permission. Publication rechecks after the final operand.
+    pub(super) fn require_invalidated_image(
+        &mut self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+    ) -> Result<(), String> {
+        if before.owner == after.owner
+            || before.heap != after.heap
+            || before.lo != after.lo
+            || after.hi > before.hi
+            || after.lo >= after.hi
+            || !new.replaces(old)
+        {
+            return Err(
+                "invalidating write requires distinct shrinking, same-base opaque images".into(),
+            );
+        }
+        let demand = Demand {
+            before: self
+                .retained_image(before, old)
+                .ok_or("invalidating image lacks retained placement")?
+                .clone(),
+            after: self
+                .retained_image(after, new)
+                .ok_or("incoming image lacks retained placement")?
+                .clone(),
+        };
+        if self
+            .invalidations
+            .demands
+            .insert(after.owner, demand)
+            .is_some()
+        {
+            return Err("repeated image invalidation request".into());
+        }
+        self.handoffs.required.push(after.owner);
+        Ok(())
+    }
+
+    pub(super) fn record_store(&mut self, r: Range, image: Image, witness: Option<Witness>) {
+        if let Some(owner) = self.retained_image(r, image) {
+            self.invalidations.writes.push(Write {
+                owner: Arc::downgrade(owner),
+                kind: if witness.is_some() {
+                    "witnessed direct store"
+                } else {
+                    "unconditional direct store"
+                },
+                witness,
+            });
+        }
+    }
+
+    pub(in crate::metal::native) fn take_writes(
+        &mut self,
+        clears: &[(RecordedResource, &'static str)],
+    ) -> Writes {
+        let mut writes = std::mem::take(&mut self.invalidations.writes);
+        for (resource, kind) in clears {
+            if let Some(o) = resource.0.upgrade() {
+                if o.history.is_some() && self.allocations.contains_key(&(Arc::as_ptr(&o) as usize))
+                {
+                    writes.push(Write {
+                        owner: resource.0.clone(),
+                        kind,
+                        witness: None,
+                    });
+                }
+            }
+        }
+        Writes(writes)
+    }
+
+    pub(in crate::metal::native) fn commit_writes(
+        &self,
+        writes: Writes,
+    ) -> Option<Arc<ConfirmedWrites>> {
+        if writes.0.is_empty() {
+            return None;
+        }
+        Some(Arc::new(ConfirmedWrites {
+            batch: self.invalidations.batch.clone()?,
+            writes: Mutex::new(writes.0),
+        }))
+    }
+}
+
+impl Pending {
+    // A renewed transfer depends on the history of *both* generations.
+    // Keep either one from crossing onto another queue during diagnosis.
+    pub(super) fn predecessors(&self) -> impl Iterator<Item = usize> + '_ {
+        self.demands
+            .values()
+            .map(|d| Arc::as_ptr(&d.before) as usize)
+    }
+
+    // All check and publish calls run under the placement publication lock.
+    // Per-owner locks also protect against actual GPU feedback. No callback
+    // ever acquires the publication lock or locks more than one owner.
+    pub(super) fn check(
+        &self,
+        id: usize,
+        submitted: bool,
+        queue: Option<&QueueId>,
+    ) -> Result<Option<String>, String> {
+        let demand = self.demands.get(&id);
+        if !submitted && demand.is_none() {
+            return Ok(None);
+        }
+        let reject = || {
+            format!("overlapping placed allocations without a matching aliasing barrier in this submission (destination {id:#x} requires proof after any prior accepted use, no confirmed ordered invalidation)")
+        };
+        let d = demand.ok_or_else(reject)?;
+        let old = d.before.history.as_ref().unwrap().state.lock().unwrap();
+        let new = d.after.history.as_ref().unwrap().state.lock().unwrap();
+        let queue = queue.ok_or_else(reject)?;
+        let w = old.invalidates(&new, queue).ok_or_else(|| {
+            let q = Arc::downgrade(queue);
+            format!(
+                "{}. Old owner {:#x} ({}), incoming ({})",
+                reject(),
+                Arc::as_ptr(&d.before) as usize,
+                old.diagnostic(&q),
+                new.diagnostic(&q)
+            )
+        })?;
+        Ok(Some(format!(
+            "compatibility placed image reuse of owner {id:#x}. Confirmed {} on non-equivalent owner {:#x} after all prior contacts on this queue (admission {}). Prior contents are invalid. No data inheritance or alias grant",
+            w.kind, Arc::as_ptr(&d.before) as usize, w.begin,
+        )))
+    }
+
+    pub(super) fn publish<'a>(
+        &mut self,
+        owners: impl Iterator<Item = &'a Arc<Resident>>,
+        queue: Option<&QueueId>,
+        observed: bool,
+    ) {
+        for h in owners.filter_map(|o| o.history.as_ref()) {
+            let batch = self
+                .batch
+                .get_or_insert_with(|| Arc::new(Batch::new(queue, observed)));
+            h.state.lock().unwrap().contact(batch);
+        }
+    }
+
+    pub(super) fn enqueued(&self) {
+        if let Some(batch) = &self.batch {
+            batch.enqueued.store(stamp(), Ordering::Release);
+        }
+    }
+
+    pub(super) fn outcome(&self) -> impl FnOnce(bool) + Send + 'static + use<> {
+        let batch = self.batch.clone();
+        move |success| {
+            if let Some(batch) = batch {
+                batch.finish(Some(success), []);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enqueue(s: &mut State, q: &QueueId) -> Arc<Batch> {
+        let b = Arc::new(Batch::new(Some(q), false));
+        s.contact(&b);
+        b.enqueued.store(stamp(), Ordering::Release);
+        b
+    }
+
+    #[test]
+    fn only_a_confirmed_write_strictly_after_every_contact_can_invalidate() {
+        let q = Arc::new(Mutex::new(None));
+        let other = Arc::new(Mutex::new(None));
+        let mut old = State::default();
+        let mut incoming = State::default();
+        let early = enqueue(&mut old, &q);
+        old.confirm(&early, "early");
+        enqueue(&mut incoming, &q);
+        let write = enqueue(&mut old, &q);
+        assert!(old.invalidates(&incoming, &q).is_none());
+        old.confirm(&write, "later");
+        old.confirm(&early, "delayed");
+        assert_eq!(old.invalidates(&incoming, &q).unwrap().kind, "later");
+        assert!(old.invalidates(&incoming, &other).is_none());
+        enqueue(&mut incoming, &q);
+        assert!(old.invalidates(&incoming, &q).is_none());
+        enqueue(&mut incoming, &other);
+        enqueue(&mut incoming, &q);
+        let mixed = enqueue(&mut old, &q);
+        old.confirm(&mixed, "still mixed");
+        assert!(old.invalidates(&incoming, &q).is_none());
+    }
+
+    #[test]
+    fn publication_before_enqueue_is_not_queue_order() {
+        let q = Arc::new(Mutex::new(None));
+        let mut old = State::default();
+        let mut incoming = State::default();
+        let delayed = Arc::new(Batch::new(Some(&q), false));
+        incoming.contact(&delayed);
+        let write = enqueue(&mut old, &q);
+        old.confirm(&write, "overlapped enqueue");
+        assert!(old.invalidates(&incoming, &q).is_none());
+        delayed.enqueued.store(stamp(), Ordering::Release);
+        assert!(old.invalidates(&incoming, &q).is_none());
+        let next = enqueue(&mut old, &q);
+        old.confirm(&next, "ordered");
+        assert!(old.invalidates(&incoming, &q).is_some());
+        incoming.contact(&Arc::new(Batch::new(Some(&q), false)));
+        enqueue(&mut incoming, &q);
+        let next = enqueue(&mut old, &q);
+        old.confirm(&next, "ambiguous contact");
+        assert!(old.invalidates(&incoming, &q).is_none());
+    }
+
+    #[test]
+    fn a_conditional_witness_waits_for_both_successes_in_either_order() {
+        for metal_first in [false, true] {
+            for (metal, reports) in [(false, true), (true, false), (true, true)] {
+                let batch = Arc::new(Batch::new(None, true));
+                let count = Arc::new(AtomicU64::new(0));
+                let seen = count.clone();
+                let commit = ConfirmedWrites {
+                    batch: batch.clone(),
+                    writes: Mutex::new(vec![Write {
+                        owner: Weak::new(),
+                        kind: "conditional",
+                        witness: Some(Arc::new(move || {
+                            seen.fetch_add(1, Ordering::Relaxed);
+                            false
+                        })),
+                    }]),
+                };
+                if metal_first {
+                    commit.completed(metal);
+                    assert_eq!(count.load(Ordering::Relaxed), 0);
+                    batch.finish(Some(reports), []);
+                } else {
+                    batch.finish(Some(reports), []);
+                    assert_eq!(count.load(Ordering::Relaxed), 0);
+                    commit.completed(metal);
+                }
+                assert_eq!(count.load(Ordering::Relaxed), u64::from(metal && reports));
+            }
+        }
+    }
+}

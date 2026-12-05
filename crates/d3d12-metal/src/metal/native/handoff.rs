@@ -101,6 +101,18 @@ pub(in crate::metal) struct Arguments {
 }
 
 impl Arguments {
+    // A conditional branch alone provides no evidence of a write.
+    pub(super) fn store_witness(
+        self: &Arc<Self>,
+        _n: usize,
+    ) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        None
+    }
+
+    pub(super) fn require_store(self: &Arc<Self>, _n: usize) -> Result<(), String> {
+        Err("no GPU witness for conditional image reuse after a prior accepted use".into())
+    }
+
     pub(in crate::metal) fn new(
         proof: &Arc<ImageStores>,
         threads: [u32; 3],
