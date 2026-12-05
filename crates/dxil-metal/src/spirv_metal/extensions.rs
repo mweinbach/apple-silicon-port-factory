@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
 use crate::{Error, StageInfo};
 
+pub mod tensor;
+
 pub struct ExtensionOutput<'a> {
     pub prepared: &'a PreparedShader<'a>,
     pub options: &'a ShaderOptions,
@@ -39,10 +41,11 @@ pub(super) trait Extension: Send + Sync {
 /// their implementation has taken ownership. A decline must propagate.
 pub(super) fn lower(
     words: &mut Vec<u32>,
-    _values: &BTreeMap<String, f64>,
+    values: &BTreeMap<String, f64>,
     inputs: &attachments::Options,
 ) -> Result<Vec<Box<dyn Extension>>, Error> {
     let mut extensions = Vec::new();
     attachments::lower(words, inputs, &mut extensions)?;
+    tensor::lower(words, values, &mut extensions)?;
     Ok(extensions)
 }
