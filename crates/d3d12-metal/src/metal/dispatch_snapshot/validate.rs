@@ -137,7 +137,12 @@ impl Resources<'_> {
     }
 
     fn descriptor(&mut self, slot: Slot, d: &Descriptor, proved: bool) -> Result<(), String> {
+        // axis::check already proved each such relocation unreachable.
+        // Still check the original buffer's physical ABI below.
+        let excluded = axis::candidate(slot, d);
         let (id, offset, meta, texture, origin) = match *d {
+            Descriptor::ZeroFixedSrv { .. } | Descriptor::NullOtherSrv(_)
+            | Descriptor::NullBufferSrv(_) if excluded => return Ok(()),
             Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
             Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture if slot.texture_array() => {
                 return Ok(())
@@ -164,7 +169,7 @@ impl Resources<'_> {
                 return check_texture(self.get(resource)?, view, metadata, slot, proved)
             }
             Descriptor::Buffer { resource, offset, metadata, texture, origin }
-                if matches!(slot.psv_kind, 10..=13) =>
+                if matches!(slot.psv_kind, 10..=13) || excluded =>
             {
                 (resource, offset, metadata, texture, origin)
             }
@@ -172,7 +177,7 @@ impl Resources<'_> {
         };
         let size = meta & u32::MAX as u64;
         self.buffer(id, offset, size)?;
-        let typed = slot.psv_kind == 10;
+        let typed = slot.psv_kind == 10 || excluded;
         let counter = slot.psv_type == 9;
         let element = (meta >> 32) & 255;
         let sw = (meta >> runtime::SW_FORMAT_OFFSET) & runtime::SW_FORMAT_MASK;
@@ -300,6 +305,7 @@ impl Snapshot {
             return Err("incomplete or excessive capture bindings/resources".into());
         }
         self.check_resources()?;
+        axis::check(self, &slots)?;
         let pending = inactive::pending(self, &slots)?;
         let arrays = self.checked_array_uavs(&slots);
         if (pending.is_some() || arrays) && self.requires_indexed_replay() {

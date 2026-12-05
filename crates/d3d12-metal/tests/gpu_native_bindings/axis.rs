@@ -219,3 +219,6 @@ fn dispatch_axis_submission() {
         fs::write(file, pipeline.converter_fingerprint()).unwrap();
     }
 }
+
+#[path = "axis/replay.rs"]
+mod replay;

@@ -168,7 +168,8 @@ pub(super) fn recreate(
         }
         Descriptor::Sampler(_) => return Err("sampler in resource heap".into()),
         Descriptor::UnwrittenRaw => return Err("unwritten raw slot needs a guarded table".into()),
-        Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => {
+        Descriptor::ZeroFixedSrv { .. } => return Err("untyped zero needs a managed hole".into()),
+        Descriptor::NullOtherSrv(_) | Descriptor::NullBufferSrv(_) | Descriptor::NullFixedTextureSrv(_) => {
             return Err("null SRV needs a managed null write".into())
         }
         Descriptor::NullTextureUav(_) => return Err("null UAV needs a managed null write".into()),

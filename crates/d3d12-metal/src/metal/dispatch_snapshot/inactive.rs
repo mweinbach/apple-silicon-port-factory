@@ -67,7 +67,7 @@ fn table(slot: Slot, rs: &RootSignature) -> Option<Location> {
     })
 }
 
-fn matches_row(slot: Slot, rs: &RootSignature, a: &ResourceAccess) -> bool {
+pub(super) fn matches_row(slot: Slot, rs: &RootSignature, a: &ResourceAccess) -> bool {
     a.class == slot.class
         && a.space == slot.space
         && a.register == slot.register
@@ -97,7 +97,7 @@ fn candidate<'a>(s: &Snapshot, slot: Slot, b: &'a Binding) -> Option<&'a Descrip
     }
 }
 
-fn writes(b: &Binding, id: u32) -> bool {
+pub(super) fn writes(b: &Binding, id: u32) -> bool {
     match b {
         Binding::Root { resource, .. } => *resource == id,
         Binding::Table {

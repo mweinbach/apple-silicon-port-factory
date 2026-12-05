@@ -3,6 +3,7 @@
 //! d3d12-replay README for the file contract, CLI and supported subset.
 
 mod array_uav;
+mod axis;
 mod capture;
 mod codec;
 mod cube;
@@ -174,6 +175,12 @@ pub enum ViewDesc {
 /// this is a CBV). Native SRVs and UAVs require it for submission checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Descriptor {
+    /// All 24 original bytes were zero. Only a fresh tracked slot proves
+    /// untouched storage. Neither case is evidence of a typed null write.
+    ZeroFixedSrv { untouched: bool },
+    /// Positive creation with a different texture dimension in a fixed
+    /// image slot. Preserve the exact original union for managed replay.
+    NullOtherSrv([u32; 10]),
     /// Consecutive logical and physical entries deliberately not captured.
     /// Makes no claim about the contents or use of any of those entries.
     OmittedTextures(u32),
@@ -355,6 +362,6 @@ impl Snapshot {
         if let Some(proof) = &pending {
             proof.verify(self)?;
         }
-        Ok(pending.is_some())
+        Ok(pending.is_some() || axis::needed(self, &self.slots()?))
     }
 }
