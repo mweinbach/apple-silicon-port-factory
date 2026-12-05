@@ -32,6 +32,7 @@ fn precompiled_rejects_partial_or_mixed_exports_before_staging() {
         pso_manifest_from: None,
         prewarm_host_pso_cache: true,
         codesign_identity: None,
+        vulkan: None,
         precompiled: Some(PrecompiledOptions::default()),
     };
     for invalid in [
@@ -1500,6 +1501,7 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
     let res = convert_steam_game(
         &fake_ws,
         &SteamConvertOptions {
+            vulkan: None,
             precompiled: None,
             target: game_dir.to_string_lossy().into_owned(),
             format: ConversionFormat::MacOsApp,
@@ -1645,6 +1647,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
     let res = convert_steam_game(
         &fake_ws,
         &SteamConvertOptions {
+            vulkan: None,
             precompiled: None,
             target: game_dir.to_string_lossy().into_owned(),
             format: ConversionFormat::MacOsApp,

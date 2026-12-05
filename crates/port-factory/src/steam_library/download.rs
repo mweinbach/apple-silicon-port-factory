@@ -522,6 +522,7 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
     };
 
     let convert_opts = SteamConvertOptions {
+        vulkan: None,
         precompiled: None,
         target: convert_target,
         format: ConversionFormat::MacOsApp,
