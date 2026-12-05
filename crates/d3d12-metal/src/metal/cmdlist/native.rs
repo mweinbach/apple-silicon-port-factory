@@ -215,7 +215,15 @@ impl CommandList {
             checks.truncate(start);
             return Err(e);
         }
+        let mut draw = None;
         if let Some((indexed, (rtvs, count))) = targets {
+            draw = match native::record_draw(&checks[start..], root.argument_image()) {
+                Ok(args) => args,
+                Err(e) => {
+                    checks.truncate(start);
+                    return Err(e);
+                }
+            };
             let old = plan.inputs.len();
             if let Err(e) = graphics_inputs(&mut plan.inputs, &self.gfx, &rtvs[..count], indexed) {
                 plan.inputs.truncate(old);
@@ -230,6 +238,7 @@ impl CommandList {
         }
         // Even with no shader descriptors an attachment, IA or indirect
         // operand may use placed storage. The caller adds any indirect inputs.
+        let image = draw.as_ref().map(|args| args.address());
         plan.steps.push(Step::Group(native::Group {
             end: checks.len(),
             input_end: plan.inputs.len(),
@@ -237,11 +246,15 @@ impl CommandList {
             projection: None,
             inactive: None,
             indexed: None,
+            draw,
         }));
         if checks.len() != start {
             // A deferred clear or a dependency must not be elided by inspecting
             // an early descriptor that can still be replaced before submission.
             self.internal_barrier();
+        }
+        if let Some(address) = image {
+            self.gfx_root.draw_image = Some(address);
         }
         Ok(())
     }

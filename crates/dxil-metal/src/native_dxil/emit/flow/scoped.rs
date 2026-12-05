@@ -108,6 +108,31 @@ pub(in super::super) struct MaskedSchedule {
     joins: Vec<Option<usize>>,
 }
 
+impl MaskedSchedule {
+    /// Results evaluated while a later derivative can still consume a
+    /// neighbor. Use the actual masked order, including parked paths.
+    /// If the last site is in a loop, retain helpers through its entire
+    /// outer nest because a different lane can start another iteration.
+    pub(in super::super) fn before_last_gradient(&self, ir: &Shader) -> BTreeSet<usize> {
+        let Some((last, site)) = self.order.iter().rev().find_map(|&b| {
+            ir.blocks[b].code.iter().rposition(graphics::derivative).map(|i| (b, i))
+        }) else { return BTreeSet::new() };
+        let outer = self.loops.values().filter(|m| m.contains(&last)).max_by_key(|m| m.len());
+        let mut ids = BTreeSet::new();
+        let mut passed = false;
+        for &b in &self.order {
+            if passed && !outer.is_some_and(|m| m.contains(&b)) {
+                break;
+            }
+            let code = &ir.blocks[b].code;
+            let end = if b == last && outer.is_none() { site } else { code.len() };
+            ids.extend(code[..end].iter().filter_map(|i| i.result));
+            passed |= b == last;
+        }
+        ids
+    }
+}
+
 pub(in super::super) fn masked_schedule(ir: &Shader) -> Result<MaskedSchedule> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;

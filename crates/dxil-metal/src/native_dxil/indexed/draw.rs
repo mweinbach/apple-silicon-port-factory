@@ -1,0 +1,174 @@
+//! Sparse directories in a private copy of a graphics root. The indirect
+//! expander can copy and patch the image normally. All tables still come
+//! from the original image, including ordinary consumers sharing a table.
+use super::{contract, invalid, Binding, Class, Kind, Op, Plan, ResourceAccess, Result, Shader};
+use crate::{
+    native_dxil::{emit, graphics, wave},
+    ShaderStage, StageInfo,
+};
+use std::fmt::Write;
+
+/// Aligned table pointers never have these low bits. A tagged table points
+/// to the same fixed array in every participating stage of a draw.
+pub const TAG: u64 = 5;
+pub const SLOTS: usize = 4;
+
+pub fn slot(stage: ShaderStage, texture: bool) -> usize {
+    2 * usize::from(stage == ShaderStage::Fragment) + usize::from(texture)
+}
+
+// Mesh invocations may only communicate through the final cooperative export.
+// A pixel can write its ordinary outputs before a fault. Reject polling,
+// atomics and read/write dependencies that could couple different quads.
+fn independent(stage: ShaderStage, a: &ResourceAccess) -> bool {
+    super::ordinary(a)
+        && !a.atomic
+        && (a.class != Class::Uav
+            || stage == ShaderStage::Fragment
+                && a.write
+                && !a.read
+                && matches!(a.kind, Kind::Texture2d { .. }))
+}
+
+/// Check the cache entry and again at recording, including the actual stage.
+pub(super) fn check(stage: ShaderStage, info: &StageInfo, rows: &[ResourceAccess]) -> Result<()> {
+    if !matches!(
+        (stage, info),
+        (ShaderStage::Mesh, StageInfo::Mesh { .. })
+            | (
+                ShaderStage::Fragment,
+                StageInfo::LinkedFragment { .. }
+                    | StageInfo::StandaloneFragment { .. }
+                    | StageInfo::Fragment { .. }
+            )
+    ) || !rows.iter().all(|a| independent(stage, a))
+    {
+        return Err(invalid("incompatible indexed draw entry"));
+    }
+    Ok(())
+}
+
+pub(in crate::native_dxil) fn derive(stage: ShaderStage, ir: &Shader, plan: &mut Plan) {
+    let pixel = stage == ShaderStage::Fragment;
+    if !(pixel || stage == ShaderStage::Mesh)
+        || !plan.access.iter().any(super::candidate)
+        || ir.mesh.as_ref().is_some_and(|m| !m.fits_indexed_export())
+        || !plan.access.iter().all(|a| independent(stage, a))
+        || ir.globals.values().any(|g| g.initial.is_none())
+        || plan.memory.group_sync
+        || plan.memory.masked_sync.is_some()
+        || ir.blocks.iter().any(|b| {
+            wave::call_site(b).is_some()
+                || b.code.iter().any(|i| {
+                    matches!(
+                        i.op,
+                        Op::Dx {
+                            opcode: 80 | 122 | 123 | 222 | 244..=246,
+                            ..
+                        }
+                    )
+                })
+        })
+        || pixel && graphics::uses_derivatives(ir) && !emit::can_mask(ir)
+    {
+        return;
+    }
+    super::mark(ir, plan, pixel);
+    for a in &mut plan.access {
+        if a.guarded_index() {
+            a.indexed_draw = Some(stage);
+        }
+    }
+}
+
+pub(in crate::native_dxil) fn prologue(s: &mut String, plan: &Plan) -> Result<()> {
+    let Some(stage) = plan.indexed_draw() else {
+        return Ok(());
+    };
+    let first = contract(&plan.access)?.ok_or_else(|| invalid("missing draw directory"))?;
+    let Binding::Table { offset, .. } = first.binding else {
+        unreachable!()
+    };
+    // Only inline constants can be patched on the GPU. Keep that pointer
+    // separate when switching all table consumers back to the original root.
+    if plan
+        .access
+        .iter()
+        .any(|a| matches!(a.binding, Binding::Constants { .. }))
+    {
+        s.push_str("  constant uint* pf_draw_words = root;\n");
+    }
+    writeln!(
+        s,
+        "  ulong pf_tag = *reinterpret_cast<constant ulong*>(root + {});
+  constant PFIndexedDispatch* pf_dirs = nullptr;
+  if ((pf_tag & 7ul) == {TAG}ul) {{
+    pf_dirs = reinterpret_cast<constant PFIndexedDispatch*>(pf_tag - {TAG}ul);
+    root = pf_dirs[{}].original;
+  }}",
+        offset / 4,
+        slot(stage, first.guarded_texture)
+    )
+    .unwrap();
+    if first.guarded_raw {
+        writeln!(s, "  constant PFIndexedDispatch* pf_indexed = pf_dirs == nullptr ? nullptr : pf_dirs + {};
+  PFRawView pf_selected;", slot(stage, false)).unwrap();
+    }
+    if let Some(texture) = super::texture_range(&plan.access)? {
+        writeln!(s, "  constant PFIndexedDispatch* pf_textures = pf_dirs == nullptr ? nullptr : pf_dirs + {};
+  const uint pf_texture_base = {}u;
+  constant ulong* pf_texture_slot;", slot(stage, true), texture.register).unwrap();
+    }
+    Ok(())
+}
+
+/// At widened implicit samples the elected pair is already quad-uniform.
+/// Resolve that exact register before the ordinary sample lambda runs.
+pub(in crate::native_dxil) fn select(
+    s: &mut String,
+    ir: &Shader,
+    a: &ResourceAccess,
+    elected: bool,
+    quad: bool,
+) -> Result<()> {
+    let v = a.index_value.unwrap();
+    let arg = if a.guarded_raw {
+        "pf_indexed"
+    } else {
+        "pf_textures"
+    };
+    s.push_str("{\n  bool denied = false;\n");
+    if elected {
+        writeln!(s, "  const uint v{v} = pick{v};").unwrap();
+    }
+    if quad {
+        s.push_str("  uint pf_failed = 0u;\n  if (pf_live) {\n");
+    }
+    super::lookup(s, a)?;
+    if quad {
+        // A helper cannot publish a diagnostic itself. Keep bypassed and
+        // already discarded lanes at this vote, before any dependent gradient.
+        writeln!(
+            s,
+            "    if (denied) pf_failed = v{v};
+  }}
+  if (quad_any(denied)) {{
+    ushort pf_bad = ushort(ctz(uint(ushort(quad_ballot(denied))) & 15u));
+    pf_indexed_fault({arg}, quad_broadcast(pf_failed, pf_bad));"
+        )
+        .unwrap();
+    } else {
+        writeln!(s, "  if (denied) {{\n    pf_indexed_fault({arg}, v{v});").unwrap();
+    }
+    if let Some(g) = &ir.graphics {
+        s.push_str(g.rejected_pixel());
+    } else {
+        // Leave only the invocation body. Peers have no intermediate
+        // dependencies and all threads reach the existing export barrier.
+        s.push_str(
+            "    atomic_store_explicit(&pf_bad_mesh, 1u, memory_order_relaxed);\n    return;\n",
+        );
+    }
+    s.push_str("  }\n}\n");
+    Ok(())
+}

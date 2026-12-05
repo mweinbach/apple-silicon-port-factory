@@ -1,4 +1,4 @@
-//! Checked compute descriptor selection. Raw loads and ordinary
+//! Checked GPU descriptor selection. Raw loads and ordinary
 //! 2D texture reads can each use one directory. The original root stays
 //! usable by callers that admit every slot. Never use CPU selector data.
 use super::{
@@ -11,6 +11,7 @@ use super::{
 use crate::{DescriptorRangeType as Class, RootSignature, ShaderStage};
 use std::fmt::Write;
 
+pub mod draw;
 pub(super) use vote::Vote;
 
 /// At the table pointer offset. No aligned D3D table can have this value.
@@ -101,13 +102,18 @@ fn same_directory(a: &ResourceAccess, b: &ResourceAccess) -> bool {
         && (a.kind != Kind::Raw || n == m)
 }
 
-/// Check all links on a cache hit and before command recording. Only
-/// compute entries may carry either link.
+/// Check the common directory shape. The enclosing entry must separately
+/// prove its stage, argument layout and reporting contract.
 pub fn contract(rows: &[ResourceAccess]) -> Result<Option<&ResourceAccess>> {
     let mut raw = None;
     let mut texture = None;
+    let stage = rows.iter().find_map(|a| a.indexed_draw);
+    if rows.iter().any(|a| a.indexed_draw.is_some() && !a.guarded_index()) {
+        return Err(invalid("draw directory without a guarded selection"));
+    }
     for a in rows.iter().filter(|a| a.guarded_index()) {
         if !candidate(a)
+            || a.indexed_draw != stage
             || a.guarded_raw != (a.kind == Kind::Raw)
             || a.guarded_texture == a.guarded_raw
         {
@@ -124,9 +130,19 @@ pub fn contract(rows: &[ResourceAccess]) -> Result<Option<&ResourceAccess>> {
     }
     let first = raw.or(texture);
     if first.is_some() && !rows.iter().all(ordinary) {
-        return Err(invalid("incompatible indexed compute arguments"));
+        return Err(invalid("incompatible indexed arguments"));
     }
     Ok(first)
+}
+
+/// The wire reader and the live recorder must agree on the entry ABI.
+pub fn check_entry(stage: ShaderStage, info: &crate::StageInfo, rows: &[ResourceAccess]) -> Result<()> {
+    let Some(first) = contract(rows)? else { return Ok(()) };
+    match first.indexed_draw {
+        Some(s) if s == stage => draw::check(stage, info, rows),
+        None if stage == ShaderStage::Compute && matches!(info, crate::StageInfo::Compute { .. }) => Ok(()),
+        _ => Err(invalid("indexed SRV guard does not match the shader stage")),
+    }
 }
 
 /// The widest checked texture row. Its interval covers every marked
@@ -157,7 +173,7 @@ pub fn source(dxil: &[u8], root: &RootSignature) -> Result<Vec<ResourceAccess>> 
     Ok(plan.access)
 }
 
-fn supported_use(raw: bool, i: &Inst) -> bool {
+fn supported_use(raw: bool, i: &Inst, fragment: bool) -> bool {
     match i.op {
         Op::Dx {
             opcode: 68 | 139, ..
@@ -166,6 +182,7 @@ fn supported_use(raw: bool, i: &Inst) -> bool {
             opcode: 62 | 63 | 66 | 72,
             ..
         } => !raw,
+        Op::Dx { opcode: 60 | 61, .. } => !raw && fragment,
         _ => false,
     }
 }
@@ -186,6 +203,10 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     {
         return;
     }
+    mark(ir, plan, false);
+}
+
+fn mark(ir: &Shader, plan: &mut Plan, fragment: bool) {
     for raw in [true, false] {
         let Some(first) = plan
             .access
@@ -204,7 +225,7 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
                 plan.handles
                     .get(v)
                     .is_some_and(|&row| selected(&plan.access[row]))
-                    && !(n == 0 && supported_use(raw, i))
+                    && !(n == 0 && supported_use(raw, i, fragment))
             })
         }) {
             continue;
@@ -308,13 +329,13 @@ pub(super) fn prologue(
 
 pub(super) fn selection<'a>(plan: &'a Plan, i: &Inst) -> Option<&'a ResourceAccess> {
     let a = &plan.access[*plan.handles.get(i.args.first()?)?];
-    (a.guarded_index() && supported_use(a.guarded_raw, i)).then_some(a)
+    (a.guarded_index()
+        && supported_use(a.guarded_raw, i, plan.indexed_draw() == Some(ShaderStage::Fragment)))
+        .then_some(a)
 }
 
 pub(super) fn select(s: &mut String, a: &ResourceAccess, vote: Option<Vote>) -> Result<()> {
     let v = a.index_value.unwrap();
-    let base = a.register;
-    let count = a.count.unwrap();
     let active = if vote.is_some() { "if (pf_live) " } else { "" };
     let stop = vote.map_or_else(|| "denied".into(), |v| v.any("denied"));
     let arg = if a.guarded_raw {
@@ -322,18 +343,34 @@ pub(super) fn select(s: &mut String, a: &ResourceAccess, vote: Option<Vote>) -> 
     } else {
         "pf_textures"
     };
-    // Parked lanes attend every vote but neither evaluate the SSA selector
-    // nor form a pointer. Even ordinary roots must check the actual index.
     writeln!(
         s,
         "  {{
   bool denied = false;
-  {active}{{
-    uint relative = v{v} - {base}u;
-    if (v{v} < {base}u || relative >= {count}u) {{
-      denied = true;"
+  {active}{{"
     )
     .unwrap();
+    lookup(s, a)?;
+    writeln!(
+        s,
+        "    if (denied) pf_indexed_fault({arg}, v{v});
+  }}
+  if ({stop}) return;
+  }}"
+    )
+    .unwrap();
+    Ok(())
+}
+
+// The caller supplies the original absolute register (or the exact elected
+// register for a widened lookup). Never form a typed pointer on rejection.
+fn lookup(s: &mut String, a: &ResourceAccess) -> Result<()> {
+    let v = a.index_value.unwrap();
+    let base = a.register;
+    let count = a.count.unwrap();
+    writeln!(s, "    uint relative = v{v} - {base}u;
+    if (v{v} < {base}u || relative >= {count}u) {{
+      denied = true;").unwrap();
     if a.guarded_raw {
         indexed_raw::select(s, a)?;
     } else {
@@ -352,14 +389,6 @@ pub(super) fn select(s: &mut String, a: &ResourceAccess, vote: Option<Vote>) -> 
         )
         .unwrap();
     }
-    writeln!(
-        s,
-        "    }}
-    if (denied) pf_indexed_fault({arg}, v{v});
-  }}
-  if ({stop}) return;
-  }}"
-    )
-    .unwrap();
+    s.push_str("    }\n");
     Ok(())
 }

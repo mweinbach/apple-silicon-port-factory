@@ -102,6 +102,7 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         inactive: None,
         guarded_raw: false,
         guarded_texture: false,
+        indexed_draw: None,
         nonuniform: false,
         flags: 0,
         read: b.read,
@@ -483,13 +484,11 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
-                if dxil_metal::native_dxil::indexed::contract(list)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                    && shader.stage != ShaderStage::Compute
-                {
-                    return Err("indexed SRV guard requires a native compute entry".into());
+                if list.iter().any(ResourceAccess::guarded_index) && shader.stage != shader.reflection.stage {
+                    return Err("indexed SRV stage mismatch".into());
                 }
+                dxil_metal::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, list)
+                    .map_err(|e| e.to_string())?;
                 if dxil_metal::native_dxil::mip::contract(list).map_err(|e| e.to_string())?.is_some()
                     && shader.stage != ShaderStage::Compute
                 {

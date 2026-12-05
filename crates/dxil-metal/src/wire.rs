@@ -375,8 +375,15 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
     {
         return Err(bad("standalone fragment adaptations require a native DXIL pixel shader"));
     }
+    if let Some(crate::native::NativeBindings::Dxil(rows)) = &shader.native_bindings {
+        if rows.iter().any(|a| a.guarded_index()) && shader.stage != shader.reflection.stage {
+            return Err(bad("indexed SRV stage mismatch"));
+        }
+        crate::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, rows)
+            .map_err(|_| bad("indexed SRV entry"))?;
+    }
     if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
-        if rows.iter().any(|a| a.mip_guard.is_some() || a.inactive.is_some() || a.guarded_index()))
+        if rows.iter().any(|a| a.mip_guard.is_some() || a.inactive.is_some()))
         && (shader.stage != ShaderStage::Compute
             || shader.reflection.stage != ShaderStage::Compute
             || !matches!(shader.reflection.info, StageInfo::Compute { .. }))

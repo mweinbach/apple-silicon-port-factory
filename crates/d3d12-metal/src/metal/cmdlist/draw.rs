@@ -1237,7 +1237,7 @@ impl CommandList {
             (true, 0)
         };
         if !need_root && !need_params {
-            let root = if self.gfx_root.rs.is_some() { self.gfx_root.bound } else { 0 };
+            let root = if self.gfx_root.rs.is_some() { self.gfx_root.bound_image() } else { 0 };
             return Ok((root, cached_pa));
         }
         let ring = self.ring.as_ref().ok_or("command list is not open")?;
@@ -1245,7 +1245,7 @@ impl CommandList {
         let root = if need_root {
             self.gfx_root.flush(&mut r)?
         } else if self.gfx_root.rs.is_some() {
-            self.gfx_root.bound
+            self.gfx_root.bound_image()
         } else {
             0
         };
@@ -1893,7 +1893,7 @@ impl CommandList {
                 if self.gfx_root.is_dirty() {
                     self.gfx_root.flush(&mut r)?
                 } else {
-                    self.gfx_root.bound
+                    self.gfx_root.bound_image()
                 }
             } else {
                 0
@@ -1992,6 +1992,18 @@ impl CommandList {
         first_vertex: u32,
         first_instance: u32,
     ) -> Result<(), String> {
+        let result = self.encode_draw(vertices, instances, first_vertex, first_instance);
+        self.gfx_root.draw_image = None;
+        result
+    }
+
+    fn encode_draw(
+        &mut self,
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Result<(), String> {
         if vertices == 0 || instances == 0 {
             return Ok(());
         }
@@ -2081,6 +2093,19 @@ impl CommandList {
 
     /// `DrawIndexedInstanced`.
     pub fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) -> Result<(), String> {
+        let result = self.encode_draw_indexed(indices, instances, first_index, base_vertex, first_instance);
+        self.gfx_root.draw_image = None;
+        result
+    }
+
+    fn encode_draw_indexed(
         &mut self,
         indices: u32,
         instances: u32,
@@ -2216,6 +2241,12 @@ impl CommandList {
     /// `DispatchMesh(x, y, z)` with the bound mesh PSO (graphics root
     /// state). No draw params, index uniforms or vertex buffers.
     pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
+        let result = self.encode_mesh(x, y, z);
+        self.gfx_root.draw_image = None;
+        result
+    }
+
+    fn encode_mesh(&mut self, x: u32, y: u32, z: u32) -> Result<(), String> {
         if !crate::mesh::check_dispatch(x, y, z)? {
             return Ok(());
         }

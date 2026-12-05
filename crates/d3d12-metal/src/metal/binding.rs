@@ -674,6 +674,9 @@ pub struct RootState {
     dirty: bool,
     /// GPU address of the last uploaded image.
     pub bound: u64,
+    /// Private template for the current logical draw. Keep the guest image,
+    /// its upload and the dirty bit intact for subsequent commands.
+    pub(super) draw_image: Option<u64>,
     /// Monotonic generation bumped whenever root signature, table handle, or root VA mutates.
     pub bind_gen: u64,
     /// Cached `RootSignature::hash()` (0 when no root signature is set) for fast cache keying.
@@ -702,6 +705,7 @@ impl Default for RootState {
             written: None,
             dirty: false,
             bound: 0,
+            draw_image: None,
             bind_gen: 0,
             rs_hash: 0,
             param_u64_vals: [0; 64],
@@ -1002,12 +1006,20 @@ impl RootState {
 
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.draw_image.is_none() && self.dirty
+    }
+
+    #[inline]
+    pub(super) fn bound_image(&self) -> u64 {
+        self.draw_image.unwrap_or(self.bound)
     }
 
     /// Upload the image if it changed; returns its GPU address.
     #[inline]
     pub fn flush(&mut self, ring: &mut UploadRing) -> Result<u64, String> {
+        if let Some(address) = self.draw_image {
+            return Ok(address);
+        }
         if self.dirty {
             let args = self.args.as_ref().ok_or("no root signature set")?;
             self.bound = ring.upload(&args.bytes, 256)?;

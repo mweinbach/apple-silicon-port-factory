@@ -28,6 +28,7 @@ pub use registry::{AliasingBarrier, IndirectBuffer};
 pub(super) use views::{sampler_fact, valid_mapping};
 
 pub(super) use inputs::Input;
+pub(super) use indexed::draw::record as record_draw;
 pub(super) use record::record;
 pub(super) use registry::{bound_heaps, BoundHeap};
 pub(super) use registry::{
@@ -54,6 +55,7 @@ pub(super) struct Group {
     pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
     pub(super) indexed: Option<std::sync::Arc<indexed::Arguments>>,
+    pub(super) draw: Option<std::sync::Arc<indexed::draw::Arguments>>,
 }
 
 pub(super) enum Step {

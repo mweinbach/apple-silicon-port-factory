@@ -87,6 +87,9 @@ pub(super) fn source_with_gradients(
         s.push_str(include_str!("binary64.metal"));
     }
     super::ray_query::preamble(&mut s, ir);
+    if plan.indexed_draw().is_some() {
+        super::indexed::declaration(&mut s, ir, plan.access.iter().any(|a| a.guarded_raw));
+    }
     if let Some(m) = &ir.mesh {
         m.emit(&mut s, ir, plan, entry)?;
         return Ok((s, Vec::new()));
@@ -193,9 +196,20 @@ pub(super) fn body_with(
     // Linked stages can have their own semantic verifier. Never omit an
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
-    let gradients = gradients::lower(ir, plan)?;
+    let helpers = if plan.indexed_draw().is_some() && super::graphics::uses_derivatives(ir) {
+        Some(flow::masked_schedule(ir)?.before_last_gradient(ir))
+    } else {
+        None
+    };
+    let gradients = gradients::lower(ir, plan, helpers.as_ref())?;
+    let track_output = gradients.values().any(|site| site.final_selection);
+    if track_output {
+        s.push_str("  bool pf_output_lane = !quad_is_helper_thread();\n");
+    }
     let indexed = plan.access.iter().any(|a| a.guarded_index());
-    let vote = if indexed {
+    let vote = if plan.indexed_draw().is_some() {
+        helpers.as_ref().map(|_| super::indexed::Vote::Quad)
+    } else if indexed {
         super::indexed::Vote::for_shader(ir)
     } else {
         None
@@ -222,6 +236,11 @@ pub(super) fn body_with(
                 continue;
             }
             if stage(s, &mut text, i).map_err(|e| e.at(i.loc))? {
+                continue;
+            }
+            if track_output && matches!(i.op, Op::Dx { opcode: 82, .. }) {
+                writeln!(text, "if ({}) {{ pf_output_lane = false; discard_fragment(); }}",
+                    value(ir, i.args[0])?).unwrap();
                 continue;
             }
             if let Some(id) = i.result {
@@ -267,13 +286,20 @@ pub(super) fn body_with(
             }
             if indexed {
                 if let Some(a) = super::indexed::selection(plan, i) {
-                    let dst = if vote.is_some() {
+                    let draw = plan.indexed_draw().is_some();
+                    let quad = helpers.as_ref().is_some_and(|ids|
+                        super::graphics::derivative(i) || i.result.is_some_and(|id| ids.contains(&id)));
+                    let dst = if quad || !draw && vote.is_some() {
                         flow::flush_active(&mut collective, &mut text);
                         &mut collective
                     } else {
                         &mut text
                     };
-                    super::indexed::select(dst, a, vote)?;
+                    if draw {
+                        super::indexed::draw::select(dst, ir, a, false, quad)?;
+                    } else {
+                        super::indexed::select(dst, a, vote)?;
+                    }
                 }
             }
             let guard = guards.store_condition(i);
@@ -362,19 +388,21 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
 }
 
 pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
-    buffer_argument(s, r, plan.ordered.typed(r).then_some(&plan.ordered))
+    let words = if plan.indexed_draw().is_some() { "pf_draw_words" } else { "root" };
+    buffer_argument(s, r, plan.ordered.typed(r).then_some(&plan.ordered), words)
 }
 
 // Atomic paths only use ordinary arguments. Layout construction rejects
 // interlocked accesses to an ordered member or one of its typed siblings.
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
-    buffer_argument(s, r, None)
+    buffer_argument(s, r, None, "root")
 }
 
 fn buffer_argument(
     s: &mut String,
     r: &ResourceAccess,
     layout: Option<&super::raster_order::Layout>,
+    constants: &str,
 ) -> Result<()> {
     if r.raster_ordered && layout.is_none() {
         return Err(invalid(
@@ -391,7 +419,7 @@ fn buffer_argument(
             let ptr = if layout.is_some() {
                 format!("pf_ordered_root->b{offset}")
             } else {
-                format!("root + {}", offset / 4)
+                format!("{constants} + {}", offset / 4)
             };
             writeln!(
                 s,

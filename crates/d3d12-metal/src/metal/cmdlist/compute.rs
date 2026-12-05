@@ -98,7 +98,7 @@ impl CommandList {
             return Ok(0);
         }
         if !root.is_dirty() {
-            return Ok(root.bound);
+            return Ok(root.bound_image());
         }
         let ring = self.ring.as_ref().ok_or("command list is not open")?;
         let mut ring = ring.lock().unwrap();

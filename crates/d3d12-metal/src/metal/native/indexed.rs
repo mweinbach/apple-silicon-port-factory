@@ -21,6 +21,7 @@ use std::sync::Arc;
 mod indirect;
 pub(super) use indirect::record as record_indirect;
 pub(in crate::metal) use indirect::Expansion;
+pub(in crate::metal) mod draw;
 
 pub(in crate::metal) struct Arguments {
     buffer: Shared,

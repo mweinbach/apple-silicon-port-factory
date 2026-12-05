@@ -10,6 +10,7 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Vote {
+    Quad,
     Wave,
     Group,
 }
@@ -35,6 +36,7 @@ impl Vote {
 
     pub(in super::super) fn any(self, test: &str) -> String {
         match self {
+            Self::Quad => format!("quad_any({test})"),
             Self::Wave => format!("simd_any({test})"),
             Self::Group => format!("pf_group_any(&pf_vote, local_index, {test})"),
         }
@@ -46,6 +48,7 @@ pub(in super::super) fn supported(ir: &Shader, plan: &Plan) -> bool {
         return false;
     }
     match Vote::for_shader(ir) {
+        Some(Vote::Quad) => false,
         None => true,
         Some(Vote::Wave) => emit::can_mask(ir),
         // An extra group rendezvous cannot be inserted around polling or

@@ -371,6 +371,7 @@ pub(super) fn verify(
                         inactive: None,
                         guarded_raw: false,
                         guarded_texture: false,
+                        indexed_draw: None,
                         nonuniform: selection.nonuniform,
                         flags: flags::RANGE_V1_0_DEFAULT_CBV_SRV_UAV,
                         read: false,

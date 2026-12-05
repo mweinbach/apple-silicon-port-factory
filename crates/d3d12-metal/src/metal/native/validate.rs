@@ -32,6 +32,7 @@ impl Plan {
                 ref projection,
                 ref inactive,
                 ref indexed,
+                ref draw,
             } = match step {
                 Step::Group(g) => g,
                 Step::Access(r) => {
@@ -58,6 +59,9 @@ impl Plan {
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 for check in group {
+                    if draw.is_some() && check.access.indexed_draw.is_some() {
+                        continue;
+                    }
                     if indexed.is_some() && check.access.guarded_index() {
                         continue;
                     }
@@ -81,6 +85,9 @@ impl Plan {
                 if let Some(args) = indexed {
                     // Resolve all marked ranges after collecting the complete
                     // ordinary write set, including overlapping selections.
+                    args.publish(group, live, &mut aliases, keep)?;
+                }
+                if let Some(args) = draw {
                     args.publish(group, live, &mut aliases, keep)?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
