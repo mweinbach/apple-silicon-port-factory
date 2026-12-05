@@ -176,7 +176,7 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);
     let slots = s.slots()?;
     let compiled = selections(&rs, &slots, &s.bindings, access)?;
-    if s.requires_guarded_replay() {
+    if s.requires_indexed_replay() {
         // Check both programs independently, including in cache-only
         // processes. Do not infer dead prefixes from a supplied access list.
         let source = indexed::source(&s.dxil, &rs).map_err(|e| e.to_string())?;
@@ -195,6 +195,8 @@ pub(in crate::metal::dispatch_snapshot::execute) fn check(
         if compiled.is_empty() || !agrees {
             return Err("guarded selections disagree with original DXIL".into());
         }
+    }
+    if s.requires_guarded_replay() {
         // CompiledShader is public. Matching a key, producer or even every
         // binding row alone would allow an arbitrary library to bypass the
         // guard. Use exactly the build or trusted cache entry for this input.

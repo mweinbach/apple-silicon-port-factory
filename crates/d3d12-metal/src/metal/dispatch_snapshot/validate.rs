@@ -42,7 +42,7 @@ fn tagged_metadata(
         })
 }
 
-fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, inactive: bool) -> Result<(), String> {
+fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, proved: bool) -> Result<(), String> {
     let ty = match slot.psv_kind {
         2 => MTLTextureType::Type2D,
         4 => MTLTextureType::Type3D,
@@ -51,9 +51,9 @@ fn check_texture(d: ResourceDesc, v: ViewKey, metadata: u64, slot: Slot, inactiv
         9 => MTLTextureType::TypeCubeArray,
         _ => return Err("expected a buffer or sampler, found a texture".into()),
     };
-    // Only a proved inactive row may differ. Still validate the actual
-    // physical dimension, format and complete subresource range.
-    let ty = if inactive { MTLTextureType(v.ty) } else { ty };
+    // A proved exclusion or cube projection may differ. Still validate
+    // the physical dimension, format and complete subresource range.
+    let ty = if proved { MTLTextureType(v.ty) } else { ty };
     let fits = |(start, n): (u32, u32), size| n > 0 && start.checked_add(n).is_some_and(|end| end <= size);
     let fmt = MTLPixelFormat(v.format);
     let info = format::typed_for_mtl(fmt).ok_or("unknown view pixel format")?;
@@ -137,7 +137,7 @@ impl Resources<'_> {
         Ok(())
     }
 
-    fn descriptor(&mut self, slot: Slot, d: &Descriptor, inactive: bool) -> Result<(), String> {
+    fn descriptor(&mut self, slot: Slot, d: &Descriptor, proved: bool) -> Result<(), String> {
         let (id, offset, meta, texture, origin) = match *d {
             Descriptor::Sampler(_) if slot.class == Class::Sampler => return Ok(()),
             Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture if slot.texture_array() => {
@@ -159,7 +159,7 @@ impl Resources<'_> {
                 if slot.class == Class::Srv && slot.psv_type == 4 && slot.psv_kind == 11
                     && matches!((fmt, stride, flags), (39, 0, 1) | (0, 4, 0)) => return Ok(()),
             Descriptor::Texture { resource, view, metadata, .. } => {
-                return check_texture(self.get(resource)?, view, metadata, slot, inactive)
+                return check_texture(self.get(resource)?, view, metadata, slot, proved)
             }
             Descriptor::Buffer { resource, offset, metadata, texture, origin }
                 if matches!(slot.psv_kind, 10..=13) =>
@@ -299,8 +299,8 @@ impl Snapshot {
         }
         self.check_resources()?;
         let pending = inactive::pending(self, &slots)?;
-        if pending.is_some() && self.requires_guarded_replay() {
-            return Err("cannot combine an inactive binding exception with indexed replay".into());
+        if pending.is_some() && self.requires_indexed_replay() {
+            return Err("cannot combine a binding exception with indexed replay".into());
         }
         let mut resources = Resources { images: &self.resources, used: HashSet::new() };
         let mut tables = HashMap::new();

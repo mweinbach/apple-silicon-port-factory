@@ -263,9 +263,14 @@ impl Snapshot {
             .count()
     }
 
-    /// These files need the exact native shader, checked argument layout and
-    /// a successful GPU report on every submission, including timed samples.
+    /// These files need the exact native shader and checked arguments on
+    /// every submission. Indexed omissions also need a successful GPU
+    /// report. Keep ordinary execution closed if the layout is malformed.
     pub fn requires_guarded_replay(&self) -> bool {
+        self.requires_indexed_replay() || self.requires_cube_projection().unwrap_or(true)
+    }
+
+    fn requires_indexed_replay(&self) -> bool {
         self.bindings.iter().any(|b| match b {
             Binding::Table { descriptor, .. } => {
                 descriptor.texture_subset_span().is_some() || matches!(descriptor, Descriptor::UnwrittenRaw)
