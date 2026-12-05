@@ -247,7 +247,10 @@ fn reachable_uses(ir: &Shader, plan: &Plan, edge: Option<(usize, usize)>) -> Vec
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
-    if plan.access.iter().any(|a| a.mip_guard.is_some() || a.guarded_index())
+    if plan
+        .access
+        .iter()
+        .any(|a| a.mip_guard.is_some() || a.guarded_index())
         || !plan.access.iter().any(eligible)
         || !ir
             .blocks
