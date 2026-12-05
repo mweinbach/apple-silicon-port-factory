@@ -7,23 +7,28 @@ use super::{
     VulkanBackend, VK_INCOMPLETE, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, VK_SUCCESS,
 };
 use dxil_metal::hash::hash128;
-use dxil_metal::vulkan_shader::{compile_moltenvk_msl, optimize_spirv, Failure, MoltenVkLayout};
+use dxil_metal::vulkan_shader::{
+    compile_moltenvk_msl, optimize_spirv, Failure, MoltenVkLayout, ProgramRequest,
+};
 use dxil_metal::{BackendKind, ShaderStage};
 use std::ffi::{c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 mod abi;
+mod direct;
 mod driver;
+mod portable;
+mod render;
 mod state;
 use abi::*;
-pub(super) use driver::discrete_instance;
+pub(super) use driver::{driver_abi, instance_abi};
 pub(super) use state::{created, destroyed, device_created, forget_device, Object};
 use state::{COMPUTE, FRAGMENT};
 
 pub(super) type CreatePipelines =
     unsafe extern "C" fn(usize, u64, u32, *const c_void, *const c_void, *mut u64) -> i32;
-const VK_ERROR_UNKNOWN: i32 = -13;
+pub(super) const VK_ERROR_UNKNOWN: i32 = -13;
 
 fn unsupported(message: impl Into<String>) -> Failure {
     Failure::Unsupported(message.into())
@@ -37,6 +42,15 @@ fn invalid(message: impl Into<String>) -> Failure {
 enum Target {
     Spirv,
     MixedMsl,
+    DirectMsl,
+    Capture,
+    CacheOnly,
+}
+
+impl Target {
+    fn whole(self) -> bool {
+        matches!(self, Self::DirectMsl | Self::Capture | Self::CacheOnly)
+    }
 }
 
 struct Mode {
@@ -57,6 +71,10 @@ impl Mode {
             "spirv-required" => (Target::Spirv, true),
             "mixed-msl" => (Target::MixedMsl, false),
             "mixed-msl-required" => (Target::MixedMsl, true),
+            "direct-msl" => (Target::DirectMsl, false),
+            "direct-msl-required" => (Target::DirectMsl, true),
+            "capture" => (Target::Capture, true),
+            "cache-only" => (Target::CacheOnly, true),
             _ => {
                 return Self {
                     target: Err(invalid(format!("PORT_VULKAN_SHADER_MODE={value:?}"))),
@@ -65,7 +83,7 @@ impl Mode {
             }
         };
         Self {
-            target: if cache_only {
+            target: if cache_only && target != Target::CacheOnly {
                 Err(unsupported(
                     "live Vulkan processing disabled in cache-only, sealed or iOS builds",
                 ))
@@ -79,7 +97,12 @@ impl Mode {
     fn tracks(&self, kind: Object) -> bool {
         matches!(
             (&self.target, kind),
-            (Ok(Some(Target::MixedMsl)), _) | (Ok(Some(Target::Spirv)), Object::Module)
+            (
+                Ok(Some(
+                    Target::MixedMsl | Target::DirectMsl | Target::Capture | Target::CacheOnly
+                )),
+                _
+            ) | (Ok(Some(Target::Spirv)), Object::Module)
         )
     }
 
@@ -88,7 +111,9 @@ impl Mode {
         // after the first module. A thread-local verification scope must not
         // permanently change tracking for other calls or other threads.
         let target = self.target.clone()?;
-        if target.is_some() && dxil_metal::cache::source_compilation_disabled() {
+        if target.is_some_and(|t| t != Target::CacheOnly)
+            && dxil_metal::cache::source_compilation_disabled()
+        {
             return Err(unsupported(
                 "live Vulkan processing disabled in cache-only, archive-only or sealed execution",
             ));
@@ -108,6 +133,43 @@ fn mode() -> &'static Mode {
                 || matches!(BackendKind::from_env(), Some(BackendKind::CacheOnly)));
         Mode::parse(&value, cache_only)
     })
+}
+
+pub(super) fn replay() -> bool {
+    mode().target == Ok(Some(Target::CacheOnly))
+}
+
+// Do not hand out an unwrapped alternate compiler or a private resolver.
+// These are outside the tracked Vulkan pipeline path even on a newer ICD.
+pub(super) fn hidden_proc(name: &str) -> bool {
+    (name.starts_with("vk_icd")
+        || matches!(
+            name,
+            "vkCreateShadersEXT"
+                | "vkCreateRayTracingPipelinesKHR"
+                | "vkCreateRayTracingPipelinesNV"
+                | "vkCreateExecutionGraphPipelinesAMDX"
+                | "vkCreateDataGraphPipelinesARM"
+                | "vkCreatePipelineBinariesKHR"
+                | "vkGetShaderModuleCreateInfoIdentifierEXT"
+                | "vkSetMoltenVKConfigurationMVK"
+                | "portSetShaderMetadataMVK1"
+        ))
+        && replay()
+}
+
+pub(super) unsafe fn replay_module(info: &VkShaderModuleCreateInfo) -> Result<Vec<u32>, Failure> {
+    let code = words(info)?;
+    if code.len() < 5 || code[0] != 0x0723_0203 {
+        return Err(unsupported("cache-only requires original SPIR-V"));
+    }
+    Ok(code)
+}
+
+// MoltenVK 1.4 deserializes and compiles cached MSL in the constructor.
+pub(super) unsafe fn empty_cache(ptr: *const c_void) -> bool {
+    read(ptr.cast::<CacheInfo>(), "pipeline cache")
+        .is_ok_and(|c| c.header.ty == 17 && c.header.next.is_null() && c.initial_size == 0)
 }
 
 unsafe fn read<T: Copy>(ptr: *const T, what: &str) -> Result<T, Failure> {
@@ -198,6 +260,7 @@ struct Prepared {
     #[allow(clippy::vec_box)]
     inline: Vec<Box<Inline>>,
     reports: Vec<String>,
+    store: Option<(ProgramRequest, bool)>,
     driver_error: Option<i32>,
 }
 
@@ -212,7 +275,7 @@ struct Context<'a> {
 
 impl Context<'_> {
     unsafe fn msl_driver(&self, has_sets: bool) -> Result<driver::SetWorkgroup, Failure> {
-        let set_size = driver::direct(
+        let (_, set_size) = driver::direct(
             self.vk,
             self.create as *const c_void,
             self.pipelines as *const c_void,
@@ -222,6 +285,32 @@ impl Context<'_> {
             state::check_descriptor_access(self.device)?;
         }
         Ok(set_size)
+    }
+
+    unsafe fn temporary(
+        &self,
+        p: &mut Prepared,
+        info: &VkShaderModuleCreateInfo,
+        backend: &str,
+    ) -> Result<u64, Failure> {
+        let mut handle = 0;
+        let status = (self.create)(self.device, info, ptr::null(), &mut handle);
+        if status != VK_SUCCESS || handle == 0 {
+            p.driver_error = Some(if status == VK_SUCCESS {
+                VK_ERROR_UNKNOWN
+            } else {
+                status
+            });
+            return Err(Failure::Compiler(format!(
+                "driver rejected {backend} module, VkResult={status}"
+            )));
+        }
+        p.modules.push(Module {
+            device: self.device,
+            handle,
+            destroy: self.destroy,
+        });
+        Ok(handle)
     }
 
     unsafe fn stage(
@@ -326,23 +415,7 @@ impl Context<'_> {
                 stage.header.next = ptr::from_ref(&storage.info).cast();
                 prepared.inline.push(storage);
             } else {
-                let mut handle = 0;
-                let status = (self.create)(self.device, &info, ptr::null(), &mut handle);
-                if status != VK_SUCCESS || handle == 0 {
-                    prepared.driver_error = Some(if status == VK_SUCCESS {
-                        VK_ERROR_UNKNOWN
-                    } else {
-                        status
-                    });
-                    return Err(Failure::Compiler(format!(
-                        "driver rejected {backend} module, VkResult={status}"
-                    )));
-                }
-                prepared.modules.push(Module {
-                    device: self.device,
-                    handle,
-                    destroy: self.destroy,
-                });
+                let handle = self.temporary(prepared, &info, backend)?;
                 if let Some((set_size, [x, y, z])) = group {
                     set_size(handle, x, y, z);
                 }
@@ -360,13 +433,16 @@ impl Context<'_> {
         if ci.stage.stage != COMPUTE {
             return Err(invalid("expected compute stage"));
         }
-        if self.target == Target::MixedMsl {
+        if self.target.whole() {
+            self.program(p, ci.layout, std::slice::from_mut(&mut ci.stage), None)
+        } else if self.target == Target::MixedMsl {
             let layout = state::layout(self.device, ci.layout)?;
+            let [compute, _] = layout.mixed()?;
             self.stage(
                 p,
                 &mut ci.stage,
                 ci.layout,
-                Some((&layout.compute, self.msl_driver(layout.has_sets)?)),
+                Some((&compute, self.msl_driver(!layout.sets.is_empty())?)),
             )
         } else {
             self.stage(p, &mut ci.stage, ci.layout, None)
@@ -383,11 +459,43 @@ impl Context<'_> {
         if ci.count == 2 && read(ci.raster, "rasterization state")?.discard != 0 {
             return Err(unsupported("rasterizer discard with fragment stage"));
         }
+        if self.target.whole() {
+            let mut stages = (0..ci.count as usize)
+                .map(|i| ci.stages.add(i).read_unaligned())
+                .collect::<Vec<_>>();
+            // A mesh pipeline can ignore vertex input and assembly pointers.
+            if !matches!(
+                stages.as_slice(),
+                [Stage { stage: 1, .. }]
+                    | [
+                        Stage { stage: 1, .. },
+                        Stage {
+                            stage: FRAGMENT,
+                            ..
+                        }
+                    ]
+                    | [
+                        Stage {
+                            stage: FRAGMENT,
+                            ..
+                        },
+                        Stage { stage: 1, .. }
+                    ]
+            ) {
+                return Err(unsupported("graphics stage combination"));
+            }
+            let graphics = render::graphics(self.device, ci, rendering)?;
+            self.program(p, ci.layout, &mut stages, Some(graphics))?;
+            p.stages = stages;
+            ci.stages = p.stages.as_ptr();
+            return Ok(());
+        }
         let native = if self.target == Target::MixedMsl {
             simple_graphics(self.device, ci, rendering)?;
             let layout = state::layout(self.device, ci.layout)?;
-            let set_size = self.msl_driver(layout.has_sets)?;
-            Some((layout, set_size))
+            let [_, fragment] = layout.mixed()?;
+            let set_size = self.msl_driver(!layout.sets.is_empty())?;
+            Some((fragment, set_size))
         } else {
             None
         };
@@ -405,7 +513,7 @@ impl Context<'_> {
             let msl = if stage.stage == FRAGMENT {
                 native
                     .as_ref()
-                    .map(|(layout, set_size)| (&layout.fragment, *set_size))
+                    .map(|(fragment, set_size)| (fragment, *set_size))
             } else {
                 None
             };
@@ -467,7 +575,7 @@ unsafe fn simple_graphics(
         if ci.subpass != 0 {
             return Err(unsupported("nonzero subpass"));
         }
-        state::render_pass(device, ci.render_pass)?;
+        state::render_pass(device, ci.render_pass)?.simple()?;
     } else {
         let r = read(rendering, "dynamic rendering")?;
         if r.view_mask != 0
@@ -479,17 +587,7 @@ unsafe fn simple_graphics(
             return Err(unsupported("direct fragment dynamic rendering attachments"));
         }
     }
-    if !ci.dynamic.is_null() {
-        let d = ci.dynamic.read_unaligned();
-        if !d.header.next.is_null() || d.count > 9 {
-            return Err(unsupported("dynamic state chain"));
-        }
-        for i in 0..d.count as usize {
-            if read(d.states.wrapping_add(i), "dynamic state")? > 8 {
-                return Err(unsupported("extended dynamic state"));
-            }
-        }
-    }
+    render::ordinary_dynamic(ci)?;
     let r = read(ci.raster, "rasterization state")?;
     if r.discard != 0 || !r.header.next.is_null() {
         return Err(unsupported("rasterizer discard or chain"));
@@ -618,6 +716,19 @@ impl Call<'_> {
             for report in &p.reports {
                 log::info!(target: "vulkan",
                     "PORT_VK_SHADER submitted index={index} pipeline={handle:#x} batch_result={status} {report}");
+            }
+        }
+        if status == VK_SUCCESS && self.out.iter().all(|&h| h != 0) {
+            if let Some((_, replay)) = keep.first().and_then(|p| p.store.as_ref()) {
+                let requests = keep
+                    .iter()
+                    .filter_map(|p| p.store.as_ref().map(|(r, _)| r))
+                    .collect::<Vec<_>>();
+                if requests.len() != keep.len() {
+                    log::error!(target:"vulkan","PORT_VK_STORE incomplete batch bookkeeping");
+                } else if let Err(e) = portable::linked(&requests, *replay) {
+                    log::error!(target:"vulkan","PORT_VK_STORE failed to record linked batch: {e}");
+                }
             }
         }
         status

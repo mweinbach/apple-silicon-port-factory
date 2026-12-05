@@ -80,6 +80,7 @@ pub(super) struct Raster {
     pub flags: u32,
     pub depth_clamp: u32,
     pub discard: u32,
+    pub polygon_mode: u32,
 }
 
 #[repr(C)]
@@ -159,6 +160,7 @@ pub(super) struct Attachment {
     pub flags: u32,
     pub format: u32,
     pub samples: u32,
+    pub ops_and_layouts: [u32; 6],
 }
 
 #[repr(C)]
@@ -169,9 +171,9 @@ pub(super) struct Subpass {
     pub input_count: u32,
     pub inputs: *const c_void,
     pub color_count: u32,
-    pub colors: *const u32, // first VkAttachmentReference.attachment
+    pub colors: *const Reference,
     pub resolves: *const c_void,
-    pub depth: *const c_void,
+    pub depth: *const Reference,
 }
 
 #[repr(C)]
@@ -185,7 +187,76 @@ pub(super) struct Rendering {
     pub stencil: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Reference {
+    pub attachment: u32,
+    pub layout: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Attachment2 {
+    pub header: Header,
+    pub attachment: Attachment,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Reference2 {
+    pub header: Header,
+    pub reference: Reference,
+    pub aspect_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Subpass2 {
+    pub header: Header,
+    pub flags: u32,
+    pub bind_point: u32,
+    pub view_mask: u32,
+    pub input_count: u32,
+    pub inputs: *const Reference2,
+    pub color_count: u32,
+    pub colors: *const Reference2,
+    pub resolves: *const Reference2,
+    pub depth: *const Reference2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VertexInput {
+    pub header: Header,
+    pub flags: u32,
+    pub binding_count: u32,
+    pub bindings: *const [u32; 3],
+    pub attribute_count: u32,
+    pub attributes: *const [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Assembly {
+    pub header: Header,
+    pub flags: u32,
+    pub topology: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct CacheInfo {
+    pub header: Header,
+    pub flags: u32,
+    pub initial_size: usize,
+}
+
 const _: () = {
+    assert!(size_of::<Reference>() == 8 && size_of::<Attachment>() == 36);
+    assert!(size_of::<Reference2>() == 32 && size_of::<Attachment2>() == 56);
+    assert!(offset_of!(Subpass2, colors) == 48 && offset_of!(Subpass2, depth) == 64);
+    assert!(offset_of!(VertexInput, attributes) == 40 && offset_of!(Assembly, topology) == 20);
+    assert!(offset_of!(CacheInfo, initial_size) == 24);
     assert!(size_of::<Stage>() == 48 && offset_of!(Stage, module) == 24);
     assert!(size_of::<Compute>() == 96 && offset_of!(Compute, layout) == 72);
     assert!(size_of::<Graphics>() == 144 && offset_of!(Graphics, layout) == 104);
