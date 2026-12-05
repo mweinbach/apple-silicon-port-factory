@@ -5,6 +5,8 @@
 pub(super) mod combined;
 pub(super) mod edit;
 mod features;
+mod interface;
+mod interface_blocks;
 mod specialize;
 
 pub(super) use specialize::Frozen;
@@ -433,6 +435,7 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
         }
         normalized.extend_from_slice(w);
     }
+    interface_blocks::for_reader(&mut normalized)?;
     let options = naga::front::spv::Options {
         adjust_coordinate_space: options.flip_spirv_y,
         strict_capabilities: strict,
@@ -479,6 +482,7 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
     for extension in &extensions {
         extension.after_import(&mut module)?;
     }
+    interface::lower(&mut module)?;
     features::storage(&mut module)?;
     Ok(Imported {
         notes,
