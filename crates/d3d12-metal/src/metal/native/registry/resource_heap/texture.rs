@@ -112,6 +112,6 @@ pub(super) fn read<'a>(
     if policy.copy_half {
         slot.metadata |= half_metadata;
     }
-    policy.check(dxgi, slot, mips.1)?;
+    policy.check_view(dxgi, slot, mips.1, half_metadata)?;
     Ok(Read::Texture(&p.owner, slot, mips, slices))
 }

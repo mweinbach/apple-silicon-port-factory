@@ -124,6 +124,7 @@ mod tests {
             comparison: false,
             anisotropic: false,
             border: false,
+            negative_border: [0; 3],
             limits: None,
             projectable: 3,
         });
@@ -134,6 +135,7 @@ mod tests {
             comparison: true,
             anisotropic: false,
             border: false,
+            negative_border: [0; 3],
             limits: None,
             projectable: 0,
         });

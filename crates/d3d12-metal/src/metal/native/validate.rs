@@ -467,11 +467,11 @@ impl Check {
             keep.color_view(self, resource, view);
         }
         let owner = std::sync::Arc::as_ptr(resource) as usize;
-        if let View::Texture { dxgi, mips, .. } = *view {
+        if let View::Texture { dxgi, mips, half_metadata, .. } = *view {
             aliases
                 .packed_filter
                 .policy(self)?
-                .check(dxgi, filter_slot, mips.1)?;
+                .check_view(dxgi, filter_slot, mips.1, half_metadata)?;
         }
         if aliases.line_heap.is_some()
             && exact.is_some()

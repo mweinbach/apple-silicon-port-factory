@@ -1,6 +1,8 @@
 //! D3D11.3 §§19.3.2, 19.5.13, 7.18.16. Observe integer-coordinate
 //! loads as well as samples. A converter result is never the oracle.
 use super::*;
+#[path = "decoded/state.rs"]
+mod cases;
 #[path = "decoded/decode.rs"]
 mod decode;
 #[path = "decoded/replay.rs"]
@@ -195,7 +197,8 @@ fn physical() {
     decode::run(&q);
     storage::controls(&q);
     storage::lines(&q, ShaderProducer::NativeDxil);
-    cache_checks(3);
+    cases::run(&q, false);
+    cache_checks(7);
     converters::assert_no_converters();
 }
 
@@ -284,5 +287,17 @@ fn previous() {
         p.image(6, Some(&tex), &[fmt, 4, ID, 0, 0, 2]);
         p.reject(&q, &list, "rebuilt native library");
     }
-    cache_checks(1);
+    cases::old_border(&q);
+    cache_checks(2);
+}
+
+#[test]
+#[ignore = "prefer-native shared heap layout, fresh native or cache-only process"]
+fn mixed() {
+    let q = Queue::new(ListType::Direct, "shared decoded views").unwrap();
+    weights(&q, ShaderProducer::NativeDxil);
+    shapes(&q);
+    storage::lines(&q, ShaderProducer::NativeDxil);
+    cases::run(&q, true);
+    cache_checks(7);
 }
