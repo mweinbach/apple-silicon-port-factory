@@ -14,9 +14,11 @@ on the program, pipeline state, resources and device. Keep the originals and
 record failures. A successful compile alone says little about a frame.
 
 The [coverage report](design/SHADER_KIT_COVERAGE.md) records native links
-for all 7,750 captured Direct3D recipes and all 587 valid Vulkan sample
-paths with scalar layout enabled. It explains the five rejected Vulkan
-inputs, the host requirements and the readbacks that differ. The
+for all 7,750 original Direct3D recipes and all 587 valid Vulkan sample
+paths with scalar layout enabled. Combining captures from later gameplay
+raised the Direct3D total to 7,763 linked recipes. The report explains
+the five rejected Vulkan inputs, the host requirements and the readbacks
+that differ. The
 [earlier comparison](design/SHADER_KIT_RESULTS.md) includes GPU timings
 for an older compiler. Measure again before selecting a faster path.
 

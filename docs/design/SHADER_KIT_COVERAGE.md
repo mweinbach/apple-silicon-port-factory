@@ -487,7 +487,7 @@ of write matters.
   both clear descriptors, the actual submission, successful completion
   and the resulting write history. We did not read back those pixels.
   Two other clears in a rejected submission established no writes.
-* A returning R16_FLOAT attachment can request a load even though
+* A [returning R16_FLOAT attachment](NATIVE_RENDER_LOAD.md) can request a load even though
   another image at the same address has invalidated its contents.
   For a narrowly checked direct triangle, the renderer can count
   passing samples. It checks that the original shaders and draw state
