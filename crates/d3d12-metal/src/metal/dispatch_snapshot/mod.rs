@@ -25,7 +25,10 @@ pub use execute::{execute, execute_native, GpuInterval, Layout, TimedReplay};
 pub use plan::{binding_plan, Slot, Source};
 
 /// Combined staging budget, including pitched texture rows and the two images.
-const MAX_STAGING: usize = 512 << 20;
+const MAX_STAGING: usize = 2 << 30;
+// A large descriptor table can reference many independent allocations.
+// Keep the previous per-image limit when budgeting for the complete table.
+const MAX_IMAGE: usize = 256 << 20;
 const MAX_SLOTS: usize = 65536;
 // Allow a full 16-bit selector plus the dispatch's other bindings. Keep
 // separate limits for resource images, constants and compact linear roots.

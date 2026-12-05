@@ -1,7 +1,7 @@
 //! GPU copies shared by recording and replay. Padding in staging never enters
 //! the file or comparison. Private resources are never read through CPU mirrors.
 
-use super::MAX_STAGING;
+use super::MAX_IMAGE;
 use crate::layout::{copyable_footprints, SubresourceLayout};
 use crate::metal::{
     device,
@@ -86,7 +86,7 @@ impl Footprint {
             return Err("empty or acceleration-structure resource".into());
         }
         if d.is_buffer() {
-            if d.Width > MAX_STAGING as u64 / 2 || d.Height != 1 || d.DepthOrArraySize != 1 || d.Format != 0 {
+            if d.Width > MAX_IMAGE as u64 || d.Height != 1 || d.DepthOrArraySize != 1 || d.Format != 0 {
                 return Err(format!("oversized or invalid buffer {d:?}"));
             }
             return Ok(Self {
@@ -118,7 +118,7 @@ impl Footprint {
         }
         let (levels, size) =
             copyable_footprints(d, 0, d.subresource_count(), 0).ok_or("invalid texture layout")?;
-        if size == 0 || size > MAX_STAGING as u64 / 2 {
+        if size == 0 || size > MAX_IMAGE as u64 {
             return Err(format!("texture staging size {size} outside budget"));
         }
         let packed_size = levels

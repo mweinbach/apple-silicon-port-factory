@@ -24,11 +24,11 @@ fn compute(
     Ok((ir, plan))
 }
 
-/// Inclusive last possible register for each unbounded PSV declaration,
-/// keyed by (class, space, first register). Verify the original bitcode,
-/// root mappings and PSV agreement before using the union of all selectors.
-/// No converter, optimized code, current descriptor contents or dispatch
-/// constants participate in the proof. Reject any missing or clipped proof.
+/// Inclusive relocation limit for each unbounded PSV declaration, keyed by
+/// (class, space, first register). Use the whole matching finite root range
+/// when present. Otherwise require a static bound on every selector in the
+/// original verified program. As with bounded PSV, callers must obey D3D
+/// descriptor indexing rules. Heap size and current bindings are never proof.
 pub fn compute_descriptor_limits(
     dxil: &[u8],
     root: &RootSignature,
@@ -44,7 +44,7 @@ pub fn compute_descriptor_limits(
     let mut limits = HashMap::new();
     for (i, r) in ir.resources.iter().enumerate() {
         if r.upper.is_none() {
-            let last = plan.selections.proved_last(i)?;
+            let last = plan.selections.relocation_last(i)?;
             if limits
                 .insert((r.class, r.space, r.register), last)
                 .is_some()

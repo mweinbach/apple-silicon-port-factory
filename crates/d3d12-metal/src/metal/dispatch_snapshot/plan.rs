@@ -1,7 +1,7 @@
 //! Derive the complete relocation list twice, when recording and when loading.
 //! A broad signature can contain unbounded tables that this shader never uses.
 //! Include every element of a finite declaration. For an unbounded one,
-//! require a finite prefix proved by every original DXIL handle selection.
+//! use its finite signature range or prove a prefix from every DXIL selector.
 
 use super::*;
 use dxil_metal::dxbc::{Container, ProgramKind};

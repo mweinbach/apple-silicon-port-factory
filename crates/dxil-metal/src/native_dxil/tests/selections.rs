@@ -103,7 +103,7 @@ fn translated(bytes: &[u8], rs: &RootSignature) -> Result<Translation> {
 }
 
 #[test]
-fn capture_extents_require_the_original_unclipped_selector() {
+fn capture_extents_use_the_full_root_range_or_the_original_selector() {
     for bytes in TABLES {
         // Space 2 starts at t7. Both handle encodings select t7 through
         // t13, irrespective of how many additional slots the root offers.
@@ -112,8 +112,12 @@ fn capture_extents_require_the_original_unclipped_selector() {
             assert_eq!(limits.len(), 1);
             assert_eq!(limits[&(Class::Srv, 2, 7)], 13);
         }
-        // A shorter root intersects the selection but cannot prove it.
-        assert!(compute_descriptor_limits(bytes, &tables_root(6)).is_err());
+        // A finite root starts at t5. Preserve its complete declared
+        // suffix, including extra slots. It still constrains legal inputs.
+        for tail in [6, 17] {
+            let limits = compute_descriptor_limits(bytes, &tables_root(tail)).unwrap();
+            assert_eq!(limits[&(Class::Srv, 2, 7)], 5 + tail - 1);
+        }
     }
     assert!(compute_descriptor_limits(BOUNDS, &bounds_root()).is_err());
 }

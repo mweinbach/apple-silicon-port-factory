@@ -110,15 +110,24 @@ pub(super) struct Selections {
 }
 
 impl Selections {
-    /// Largest absolute register in the original selector proof. Declaration
-    /// resolution intersects dynamic indices with the legal root range. A
-    /// recorder also needs to rule out omitted slots independently of that
-    /// intersection, before it can allocate a smaller replay heap.
-    pub(super) fn proved_last(&self, declaration: usize) -> Result<u32> {
+    /// An unbounded HLSL array may have a fixed-size descriptor table.
+    /// Relocate that entire declared span, with the same D3D valid-index
+    /// requirement as for a fixed shader array. This says nothing about the
+    /// values a particular dispatch reads from memory.
+    ///
+    /// When both declarations are unbounded, only an independent bound on
+    /// every original selector can justify omitting the rest of the heap.
+    pub(super) fn relocation_last(&self, declaration: usize) -> Result<u32> {
         let selected = self
             .declared
             .get(&declaration)
             .ok_or_else(|| unsupported("no selection for unbounded declaration"))?;
+        if let Some(count) = selected.base.count {
+            return count
+                .checked_sub(1)
+                .and_then(|n| selected.base.register.checked_add(n))
+                .ok_or_else(|| invalid("invalid descriptor table extent"));
+        }
         let mut last = None;
         for s in selected.selections.keys() {
             if let Some(id) = s.value {
