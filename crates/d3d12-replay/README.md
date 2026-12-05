@@ -35,7 +35,7 @@ environment works with a built runner. Set these options **before startup**.
 | `PORT_D3D12_DISPATCH_RECIPE` | Optional full 32-hex-digit portable compute recipe key from the PSO manifest or pass report. |
 | `PORT_D3D12_DISPATCH_INDEX` | Zero-based occurrence **after** filtering by recipe, default 0. |
 | `PORT_D3D12_DISPATCH_TRIGGER` | Optional path to a separate regular file. Counting starts when a matching dispatch first sees that file. |
-| `PORT_D3D12_DISPATCH_TEXTURE_SUBSET` | Optional [explicit texture selection](TEXTURE_SUBSET.md) for one indexed Texture2D SRV declaration. Omitted entries currently allow inspection only. |
+| `PORT_D3D12_DISPATCH_TEXTURE_SUBSET` | Optional [explicit texture selection](TEXTURE_SUBSET.md) for one indexed Texture2D SRV declaration. Replay with omissions requires `--native` and a successful GPU guard report. |
 
 To skip loading screens, set the trigger to an unused absolute path before launch.
 Create the file with `touch` when the scene is ready. The recorder remembers resources
@@ -83,8 +83,9 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   pipeline settings. It needs neither the original application nor a
   converter. The device and OS must support that library and its views.
 * For fully populated tables, candidate modes require reference agreement
-  first. A table with unwritten raw SRV slots requires the guarded native
-  path described below. `--linear-msc` uses MSC
+  first. For [partial texture captures](TEXTURE_SUBSET.md) or unwritten raw
+  SRV slots, only the guarded native path can run. It restores the captured
+  inputs and compares the retained outputs directly. `--linear-msc` uses MSC
   without the root signature and remaps bindings with its linear reflection.
   `--metallib` takes a caller-supplied compatible kernel with the same dispatch
   shape and no function constants. Only use it when you have verified the ABI.
@@ -155,7 +156,9 @@ fn check(file: &std::path::Path, library: Vec<u8>, entry: &str) -> Result<(), St
   A caller can also supply a `CompiledShader` for this same original DXIL
   and root signature. Preserve `NativeBindings::Dxil` through this call.
   The check covers every possible slot of bounded selections, including
-  nonuniform indices. It requires coverage of all captured declarations.
+  nonuniform indices. `s.requires_guarded_replay()` means that admission
+  also requires the exact native artifact resolved for this request and
+  independent proofs for the original and compiled selections.
   Integer typed buffer atomics require an exact R32_UINT or R32_SINT UAV
   and compatible access through every alias. It rejects direct heaps,
   unknown extents, texture atomics, reduction samplers and unsupported
@@ -192,9 +195,9 @@ waits for Metal commit feedback before comparing bytes.
 endian, versioned and checksummed for accidental corruption. It carries the
 original DXIL, root signature, Metal library, pipeline identity, groups and
 threads, inline root bytes, and symbolic relocations. GPU pointers in the
-root image are cleared. Each declared table register records its absolute
-heap index and the fields needed to reconstruct the actual entry. Unused
-slots stay zero. When available, the buffer and texture records also carry
+root image are cleared. Each retained table register records its absolute
+heap index and the fields needed to reconstruct the actual entry. Explicit
+omissions retain their own range records. When available, the buffer and texture records also carry
 the original D3D view description, with unused union fields cleared. This
 preserves facts such as structured stride that Metal entry bytes can lose.
 Native execution requires an unambiguous description for each SRV and UAV.
@@ -255,11 +258,15 @@ with capture off.
 * Direct DXIL compute with complete typed PSV bindings, feature flags, a
   compatible root signature and at least one output UAV. Every declared
   register must resolve, including all elements of bounded arrays. For an
-  open shader array with a finite root range, capture the entire matching
-  range. If both are open, the original DXIL must prove a finite prefix
+  open shader array with a finite root range, preserve the entire matching
+  extent. If both are open, the original DXIL must prove a finite prefix
   for every selector. Heap capacity and observed CPU values give no such
   proof. Normal [D3D descriptor indexing rules](https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables)
   apply on the reference path.
+* [Explicit texture selection](TEXTURE_SUBSET.md) keeps a bounded set of
+  entries plus all independent ordinary users. The GPU must check every
+  executed use before reading through the private replay heap. Omitted
+  runs, untouched slots and explicit nulls have distinct records.
 * A raw buffer SRV slot can retain an explicitly written raw or stride-four
   null. The recorder requires the successful D3D write or an exact copy,
   its description at submission, and matching GPU bytes on both sides.
@@ -286,7 +293,7 @@ with capture off.
   are opaque data. Only declared binding addresses can be relocated.
 * No MSAA, D24, D16, video planes, compressed volumes or hardware min-LOD views.
   Native typed views require replay-device format and alignment support.
-  The current limits are 131,072 bindings, 65,536 resources, 256 MiB per
+  The current limits are 131,072 relocation records, 65,536 resources, 256 MiB per
   image, 2 GiB of combined resource staging including both pitched images,
   and a 2,176 MiB file. Use trusted local captures and allow additional
   memory for decoding, relocation and device allocations.

@@ -74,10 +74,10 @@ impl Selection {
                 needed.push((self.first + (lo - base), self.first + (hi - base)));
             }
         }
-        // Read the checked, original selection intervals. Preserve static
-        // consumers within this same declaration. No live selector value
-        // enters planning. Eligibility for GPU protection is a replay check.
-        let rows = dxil_metal::native_dxil::inactive::source(dxil, rs)
+        // Keep every independent ordinary selection in this declaration,
+        // including an overlapping dynamic interval. No live selector value
+        // enters planning. Replay checks the compiled consumers separately.
+        let rows = dxil_metal::native_dxil::indexed::source(dxil, rs)
             .map_err(|e| format!("cannot establish texture subset consumers: {e}"))?;
         let mut indexed = false;
         for a in rows {
@@ -89,14 +89,14 @@ impl Selection {
                 .and_then(|n| a.register.checked_add(n))
                 .filter(|&hi| hi > a.register && hi <= end)
                 .ok_or("invalid texture access extent")?;
-            if a.index_value.is_some() && a.root_index.is_none() {
+            if a.guarded_texture {
                 indexed = true;
             } else {
                 needed.push((a.register, hi));
             }
         }
         if !indexed {
-            return Err("texture subset requires an indexed texture consumer".into());
+            return Err("texture subset requires a guarded indexed texture consumer".into());
         }
         needed.sort_unstable();
         let mut retained = self.clone();

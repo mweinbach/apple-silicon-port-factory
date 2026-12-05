@@ -31,7 +31,7 @@ dispatch snapshots:
   --dispatch <file>     run the saved Metal 4 kernel and compare all resource bytes
   --inspect             validate and print the snapshot without GPU execution
   --linear-msc          also compile the original DXIL with automatic linear bindings
-  --native              also run a strict native DXIL candidate with checked bindings
+  --native              run strict native DXIL with checked bindings. Guarded snapshots skip recorded replay
   --metallib <file>     also run a compatible candidate with --entry (no function constants)
   --measure-dispatch    paired Metal GPU replay of recorded, strict native and no-pass native
                         with A/A and a small-copy control. JSON on stdout, nonzero on incomplete

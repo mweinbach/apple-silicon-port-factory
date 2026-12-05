@@ -127,8 +127,14 @@ impl Resources<'_> {
             Descriptor::OmittedTextures(_) | Descriptor::UnwrittenTexture if slot.texture_array() => {
                 return Ok(())
             }
-            Descriptor::NullTextureSrv([fmt, 4, 0x1688, 0, 0, 1 | u32::MAX, 0, 0, 0, 0])
+            // A null still needs a possible Texture2D description. A full
+            // chain at D3D's maximum 2D extent has fifteen levels. The
+            // live native publication checks component compatibility.
+            Descriptor::NullTextureSrv([fmt, 4, 0x1688, 0, first, levels, 0, clamp, 0, 0])
                 if slot.texture_array()
+                    && first < 15
+                    && (levels == u32::MAX || (1..=15 - first).contains(&levels))
+                    && f32::from_bits(clamp) == 0.0
                     && format::info(fmt).mtl != MTLPixelFormat::Invalid
                     && !crate::format_ext::is_typeless(fmt)
                     && !format::info(fmt).is_depth_stencil()
@@ -286,6 +292,9 @@ impl Snapshot {
         }
         self.check_resources()?;
         let pending = inactive::pending(self, &slots)?;
+        if pending.is_some() && self.requires_guarded_replay() {
+            return Err("cannot combine an inactive binding exception with indexed replay".into());
+        }
         let mut resources = Resources { images: &self.resources, used: HashSet::new() };
         let mut tables = HashMap::new();
         let mut entries = HashMap::new();

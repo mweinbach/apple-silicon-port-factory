@@ -1,6 +1,8 @@
 //! Differential replay of one captured direct compute dispatch.
 //!
-//! Call [Runner::reference] first. Each [Runner::run] creates new resources
+//! For complete snapshots call [Runner::reference] first. For files requiring
+//! guarded replay use [Runner::run_native] with the original strict compilation.
+//! Each [Runner::run] creates new resources
 //! from the same preimages. A completed dispatch with different bytes returns
 //! a [Comparison] with [Comparison::passed] false. Invalid captures,
 //! unsupported mappings, and Metal errors return Err instead.
@@ -11,8 +13,7 @@ pub use d3d12_metal::metal::dispatch_snapshot::{
 };
 pub use d3d12_metal::types::ResourceDesc;
 use dxil_metal::{
-    hash::hash128, BackendKind, CacheConfig, CompileOptions, CompiledShader, CompilerPolicy, RootSignature,
-    RootSignatureDesc, ShaderPipeline, ShaderProducer, ShaderStage,
+    hash::hash128, BackendKind, CompileOptions, CompiledShader, CompilerPolicy, ShaderPipeline, ShaderStage,
 };
 pub use dxil_metal::{DescriptorRangeType as Class, FunctionConstant, ResourceLocation, ResourceType};
 use std::sync::Arc;
@@ -61,6 +62,13 @@ impl std::fmt::Display for Comparison {
         if self.resources.iter().all(|r| r.changed_in_capture == 0) {
             writeln!(f, "WARNING: no bytes changed in the capture. A no-op could also match.")?;
         }
+        writeln!(
+            f,
+            "retained_resources={} retained_bytes={} total_mismatches={}",
+            self.resources.len(),
+            self.resources.iter().map(|r| r.bytes).sum::<usize>(),
+            self.resources.iter().map(|r| r.mismatches).sum::<usize>()
+        )?;
         writeln!(f, "{}", if self.passed() { "MATCH" } else { "MISMATCH" })
     }
 }
@@ -133,25 +141,7 @@ impl<'a> Runner<'a> {
     pub(crate) fn compile_native_identified(
         &self,
     ) -> Result<(Arc<CompiledShader>, String, BackendKind), String> {
-        let backend =
-            if dxil_metal::cache::is_cache_only_mode() || dxil_metal::precompiled::active().is_some() {
-                BackendKind::CacheOnly
-            } else {
-                BackendKind::from_env().unwrap_or(BackendKind::InProcess)
-            };
-        let rs = RootSignature::new_deferred(
-            RootSignatureDesc::from_rts0(&self.snapshot.root_signature).map_err(|e| e.to_string())?,
-        );
-        let context = |e| format!("compiling strict native candidate: {e}");
-        let pipe = ShaderPipeline::with_policy(CacheConfig::from_env(), backend, CompilerPolicy::Native)
-            .map_err(context)?;
-        let shader = pipe
-            .compile_stage(ShaderStage::Compute, &self.snapshot.dxil, Some(&rs), &CompileOptions::default())
-            .map_err(context)?;
-        if shader.producer != ShaderProducer::NativeDxil {
-            return Err(format!("unexpected native candidate producer {:?}", shader.producer));
-        }
-        Ok((shader, pipe.converter_fingerprint().to_owned(), pipe.backend()))
+        self.snapshot.compile_native_identified()
     }
 
     /// Check the native requirements against the restored bindings and actual

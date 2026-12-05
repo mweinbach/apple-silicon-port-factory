@@ -230,7 +230,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Sum lengths, not relocation records. Validation bounds this by the heap.
+    /// Count omitted registers across all runs. Validation bounds this by the heap.
     pub fn omitted_texture_slots(&self) -> u64 {
         self.bindings
             .iter()
@@ -248,19 +248,26 @@ impl Snapshot {
             .count()
     }
 
-    fn require_complete_textures(&self) -> Result<(), String> {
-        if self.bindings.iter().any(|b| {
+    /// These files need the exact native shader, checked argument layout and
+    /// a successful GPU report on every submission, including timed samples.
+    pub fn requires_guarded_replay(&self) -> bool {
+        self.bindings.iter().any(|b| {
             matches!(
                 b,
                 Binding::Table {
                     descriptor: Descriptor::OmittedTextures(_)
                         | Descriptor::UnwrittenTexture
-                        | Descriptor::NullTextureSrv(_),
+                        | Descriptor::NullTextureSrv(_)
+                        | Descriptor::UnwrittenRaw,
                     ..
                 }
             )
-        }) {
-            return Err("texture subset requires guarded native replay, currently capture only".into());
+        })
+    }
+
+    fn require_ordinary(&self) -> Result<(), String> {
+        if self.requires_guarded_replay() {
+            return Err("this snapshot requires guarded native replay".into());
         }
         Ok(())
     }
