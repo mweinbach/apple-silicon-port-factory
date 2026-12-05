@@ -113,11 +113,11 @@ impl<T> Heaps<T> {
         &self,
         start: usize,
         end: usize,
-    ) -> impl Iterator<Item = (usize, Result<(&T, Entry), &'static str>)> {
+    ) -> impl Iterator<Item = (usize, Result<(&T, &Entry), &'static str>)> {
         self.writes.range(start..end).map(|(&addr, w)| {
             (
                 addr,
-                w.fact.as_ref().map(|fact| (fact, w.bytes)).map_err(|&e| e),
+                w.fact.as_ref().map(|fact| (fact, &w.bytes)).map_err(|&e| e),
             )
         })
     }

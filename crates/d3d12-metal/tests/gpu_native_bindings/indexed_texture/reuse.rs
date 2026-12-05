@@ -6,6 +6,40 @@ pub(super) fn run(q: &Queue) {
     let f = Fixture::with_shader(q, true, indirect::SHADER);
     rebase(q, &f);
     visibility(q, &f);
+    eviction(q, &f);
+}
+
+fn eviction(q: &Queue, f: &Fixture) {
+    // More distinct intervals than the admission cache holds. Only the
+    // first reaches this owner. Drop the API object after admission while
+    // the queue is gated. The submitted pages and lease must still work.
+    let first = Box::new(colors_resource(q, [77., 88.]));
+    f.srv(0, Some(&first), mip(1));
+    for i in 1..8 {
+        f.srv(i, Some(&f.a), mip(1));
+    }
+    let mut l = f.begin();
+    let mut expected = EMPTY;
+    for i in 0..8 {
+        l.compute_root
+            .set_table(1, f.heap.gpu_base + ((3 + i) * STEP) as u64)
+            .unwrap();
+        let salt = 111 + i as u32;
+        l.compute_root
+            .set_constants(3, 0, &[i as u32, salt])
+            .unwrap();
+        l.dispatch(1, 1, 1).unwrap();
+        let red = if i == 0 { 88f32 } else { 22f32 };
+        expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&[red.to_bits(), 1f32.to_bits(), 17, salt]);
+    }
+    l.close().unwrap();
+    let fault = f.submit_after(q, l, [[0; 4]; 8], || {
+        first.retire_native_access();
+        drop(first);
+    });
+    assert_eq!(fault, None);
+    assert_eq!(read::<40>(&f.output), expected);
+    eprintln!("eight shifted ranges retained their pages and submitted owners through completion");
 }
 
 fn rebase(q: &Queue, f: &Fixture) {

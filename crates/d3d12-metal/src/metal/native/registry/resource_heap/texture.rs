@@ -6,7 +6,7 @@ use super::{Class, Fact, IndexedRead, Read, ResourceAccess, ResourceKind, Slot, 
 use crate::{format, metal::native::validate::check_component};
 use objc2_metal::MTLTextureType;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Null {
     Other,
     Raw,

@@ -5,7 +5,7 @@ use super::super::{
     aliases::Exclusions,
     registry::{
         resource_heap::{IndexedRange, Read},
-        BoundHeap, IndexedPlacements,
+        BoundHeap, Generation, IndexedPlacements,
     },
 };
 use super::{
@@ -14,6 +14,7 @@ use super::{
 use dxil_metal::native_dxil::ResourceAccess;
 use std::{
     collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
     sync::Arc,
 };
 
@@ -42,6 +43,17 @@ struct Table<'a> {
     denied: Arc<Vec<(u32, &'static str)>>,
     views: Vec<(u32, Read<'a>)>,
     last: Option<Selection>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ProofKey(Generation, Slot);
+
+impl Hash for ProofKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Registration allocates a generation per distinct publication.
+        // Use it to find the bucket. Equality still compares all 24 bytes.
+        self.0.hash(state);
+    }
 }
 
 struct Selection {
@@ -140,14 +152,14 @@ impl<'a> Table<'a> {
                     nulls.last_mut().unwrap().1 |= 1 << (i % 32);
                     continue;
                 }
-                Ok(Some((generation, slot))) => {
-                    *proofs.entry((generation, slot)).or_insert_with(|| {
+                Ok(Some((generation, slot))) => *proofs
+                    .entry(ProofKey(generation, slot))
+                    .or_insert_with(|| {
                         let read =
                             live.indexed_view(access, generation, slot, key.visible_chunks)?;
                         views.push((i, read));
                         Ok(views.len() - 1)
-                    })
-                }
+                    }),
             };
             match view {
                 Ok(n) => rows.push((i, n as u32)),
