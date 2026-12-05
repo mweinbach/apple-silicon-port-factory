@@ -4,11 +4,14 @@ use super::*;
 use d3d12_metal::metal::cmdlist::Barrier;
 use descriptor::resource_heap as heap;
 use io::{placed, shared, Transfer};
+use std::time::{Duration, Instant};
 
 #[path = "handoff/color.rs"]
 mod color;
 #[path = "handoff/io.rs"]
 mod io;
+#[path = "handoff/sample.rs"]
+mod sample;
 #[path = "handoff/tiles.rs"]
 mod tiles;
 #[path = "handoff/volume.rs"]
@@ -17,6 +20,7 @@ mod volume;
 mod witness;
 
 const MISSING: &str = "without a matching aliasing barrier";
+const NO_WRITE: &str = "no confirmed ordered invalidation";
 const UAV: u32 = resource_flags::ALLOW_UNORDERED_ACCESS;
 const RT: u32 = resource_flags::ALLOW_RENDER_TARGET;
 
@@ -94,6 +98,31 @@ fn decline(q: &Queue, l: &CommandList, reason: &str) {
     assert_eq!(q.take_submission_error(), None);
 }
 
+// Always unblock the queue, including if an assertion fails under the wait.
+struct Gate(Fence);
+impl Gate {
+    fn hold(q: &Queue) -> Self {
+        let gate = Self(Fence::new(0).unwrap());
+        q.wait(&gate.0, 1);
+        gate
+    }
+}
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.0.signal_cpu(1);
+    }
+}
+
+// Public queue retirement can precede delivery of Metal commit feedback.
+// Only that exact delay is retryable. No admission may consume pending bits.
+fn after_feedback(mut send: impl FnMut() -> Result<u64, String>) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while let Err(e) = send() {
+        assert!(e.contains(NO_WRITE) && Instant::now() < end, "{e}");
+        std::thread::yield_now();
+    }
+}
+
 struct Dispatch {
     p: Arc<ComputePipeline>,
     h: DescriptorHeap,
@@ -158,16 +187,18 @@ impl Dispatch {
 
 #[test]
 fn placed_image_submission() {
-    let Some(file) = env::var_os("PORT_TEST_NATIVE_CHILD") else {
-        return cache_children("handoff::placed_image_submission");
-    };
-    log::set_logger(&Diagnostics).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
-    portable::activate();
-    let q = Queue::new(ListType::Direct, "placed image ordering").unwrap();
-    volume::run(&q);
-    color::run(&q);
-    witness::run(&q);
+    cached_images("handoff::placed_image_submission", direct_images);
+}
+
+#[test]
+fn sampled_image_submission() {
+    cached_images("handoff::sampled_image_submission", sample::run);
+}
+
+fn direct_images(q: &Queue) {
+    volume::run(q);
+    color::run(q);
+    witness::run(q);
     let warnings = WARNINGS.lock().unwrap();
     for required in [
         "possible SRV read",
@@ -182,7 +213,17 @@ fn placed_image_submission() {
             "missing {required}"
         );
     }
-    drop(warnings);
+}
+
+fn cached_images(test: &str, run: impl FnOnce(&Queue)) {
+    let Some(file) = env::var_os("PORT_TEST_NATIVE_CHILD") else {
+        return cache_children(test);
+    };
+    log::set_logger(&Diagnostics).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+    portable::activate();
+    let q = Queue::new(ListType::Direct, "placed image ordering").unwrap();
+    run(&q);
     q.wait_idle();
     converters::assert_no_converters();
     let pipeline = ShaderPipeline::global().unwrap();

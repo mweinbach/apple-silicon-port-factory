@@ -386,6 +386,19 @@ fn late(q: &Queue, f: &Fixture, lod: f32, target: u32, pass: bool) {
     q.wait_idle();
 }
 
+// Pair a real earlier write with a failing GPU report in the same Execute.
+// The caller checks whether the earlier work was credited as lifetime proof.
+pub(super) fn reject_after(q: &Queue, first: &CommandList) {
+    let f = Fixture::new(CBV, false);
+    f.level(1.5);
+    let fault = f.record(false);
+    q.try_submit(&[&first.cb, &fault.cb]).unwrap();
+    q.wait_idle();
+    let error = q.take_submission_error().expect("missing mip failure");
+    assert!(error.contains("rejected SampleLevel LOD 1.5"), "{error}");
+    f.check(None);
+}
+
 pub(super) fn run(q: &Queue) {
     placement_and_retirement(q);
     let f = Fixture::new(CBV, false);

@@ -2,7 +2,6 @@
 //! both roles of the same shader, first as history and then as a transfer.
 use super::*;
 use d3d12_metal::metal::cmdlist::TargetView;
-use std::time::{Duration, Instant};
 
 const WRITE: &[u8] = include_bytes!("../../../../dxil-metal/tests/fixtures/image_witness.cs.dxil");
 const READ: &[u8] =
@@ -11,25 +10,9 @@ const GRID: [u32; 3] = [2, 2, 1];
 const OLD: [u32; 3] = [8, 6, 1];
 const NEW: [u32; 3] = [7, 5, 1];
 const ONE: u16 = 0x3c00;
-const NO_WRITE: &str = "no confirmed ordered invalidation";
 
 #[path = "witness/many.rs"]
 mod many;
-
-// Always unblock the queue, including if an assertion fails under the wait.
-struct Gate(Fence);
-impl Gate {
-    fn hold(q: &Queue) -> Self {
-        let gate = Self(Fence::new(0).unwrap());
-        q.wait(&gate.0, 1);
-        gate
-    }
-}
-impl Drop for Gate {
-    fn drop(&mut self) {
-        self.0.signal_cpu(1);
-    }
-}
 
 fn controls(r: &Resource, [enabled, limit, dx, dy]: [f32; 4]) {
     write(r, &[0., 0., enabled, limit, dx, dy].map(f32::to_bits));
@@ -182,18 +165,8 @@ impl Pair {
     }
 }
 
-// Public queue retirement can precede delivery of Metal commit feedback.
-// Only that exact delay is retryable. No admission may consume pending bits.
 fn submit(q: &Queue, l: &CommandList) {
     after_feedback(|| q.try_submit(&[&l.cb]));
-}
-
-fn after_feedback(mut send: impl FnMut() -> Result<u64, String>) {
-    let end = Instant::now() + Duration::from_secs(5);
-    while let Err(e) = send() {
-        assert!(e.contains(NO_WRITE) && Instant::now() < end, "{e}");
-        std::thread::yield_now();
-    }
 }
 
 fn failed_batch(q: &Queue) {
