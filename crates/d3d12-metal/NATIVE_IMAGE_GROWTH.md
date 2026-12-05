@@ -1,6 +1,7 @@
-# Direct compute handoffs to larger placed images
+# Compute handoffs to larger placed images
 
-This extends the [direct image handoff](NATIVE_IMAGE_HANDOFF.md) when
+This extends the [direct image handoff](NATIVE_IMAGE_HANDOFF.md) and
+[tiled handoff](NATIVE_TILED_HANDOFF.md) when
 the incoming image grows along at least one axis and shrinks along none.
 The ordinary alias check runs first. An explicit activation can use
 different shapes, partial writes and the application's own initialization.
@@ -20,24 +21,30 @@ transition, alias grant, inheritance or enhanced barrier is inferred.
 
 Both images must satisfy the existing typed whole-view, single-mip,
 single-sample and private DEFAULT heap checks. Their formats, flags,
-dimension and heap base match. Two direct native compute operations in
-one list must link the possible reader to the consumer through a still
+dimension and heap base match. For a direct transfer, two native compute
+operations in one list must link the possible reader to the consumer through a still
 active input. Every conflicting output needs its own proof. All final
 descriptors, simultaneous operands and later operations keep their
 ordinary checks.
 
 For a predecessor covering `[base, end)` and destination covering
 `[base, limit)`, growth requires `end <= limit`. Rounding can make them
-equal. The destination must first appear here in this Execute.
+equal. An actual transfer requires the destination to appear for the
+first time here in this Execute and satisfies the following checks.
 
 * The active interval must be the intact predecessor, without grants.
   Recheck its identity and the entire extension after the other operands.
   A single occupied or granted byte beyond a gap defeats the proof.
-* Exclude any other contacted placement overlapping the switch. At
-  publication also reject every other live placement over `[end, limit)`,
-  including idle objects and alignment padding. A released object can
-  still have submitted work. Check pending intervals independently. Only
-  the exact predecessor can remain pending over this range in queue order.
+* Exclude any other prior contact overlapping the switch. At publication
+  check every live placement over `[end, limit)`, including padding.
+  Reject a shifted placement. A same-base object can be idle. Resolve its
+  exact weak registration, including images with no published view.
+  Require a tracked opaque image with a genuinely fresh or complete
+  single-queue history, no contact anywhere in this Execute and no pending
+  reservation. This inspection adds no lifetime contact or permission.
+* A released object can still have submitted work. Check pending intervals
+  independently. Only the exact predecessor can remain pending over the
+  range in queue order.
 * Consume the previous evidence and occupy the entire incoming span.
   A later crossing still needs permission. Shrinking uses the separate
   containment check and leaves the old suffix occupied without a promise
@@ -70,14 +77,30 @@ discarded alias has no portable value. Black can visibly differ from
 explicit nonzero initialization. The explicit path preserves defined
 unwritten values.
 
+**Indirect tiles.** This path uses its own pair of indirect operations.
+The first supplies a possible whole read. The second still requires one
+conflicting write-only target, independently confirmed invalidation and
+an actual in-bounds tile on the GPU. Only that target receives the typed
+discard. Unwritten texels in the peer keep their previous bytes. If only a
+peer would be hit, both the discard and original grid stay closed and the
+queue reports failure. No full replacement or freshness shortcut applies.
+
+**GPU-empty indirect work.** The separate empty-grid check can also
+recognize the larger shape when the active extension is empty. Each
+command must independently prove zero work from its live GPU arguments.
+It takes no ownership, spends no grant and establishes no write. The real
+argument read and conservative lifetime contacts still count. A nonempty
+conflict on this path fails with zero launched groups.
+
 ## Publication and completion
 
-Under the common publication lock, recheck the retained generations and
+For each transfer, recheck the retained generations and
 complete queue histories for both owners and, for volumes, the exact copy
-input. Every previous contact must already have been enqueued on this
+input under the common publication lock. Every previous contact must already have been enqueued on this
 queue. A later local use cannot repair a mixed or ambiguous history.
-Reserve the whole larger interval and the linked input against unordered
-overlaps in both directions, including newly created aliases. A global
+Reserve the whole larger interval and the linked input (or the other
+tile images) against unordered overlaps in both directions, including
+newly created aliases. A global
 barrier alone carries no storage contact.
 
 The existing [Metal producer barriers](https://developer.apple.com/documentation/metal/synchronizing-passes-with-producer-barriers)
@@ -97,6 +120,7 @@ loose cache-only and sealed cache-only processes.
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 CARGO_BUILD_JOBS=2 \
   cargo test --locked -p d3d12-metal --test gpu_native_bindings \
   --target aarch64-apple-darwin -- handoff::placed_image_submission \
+  handoff::tiles::tiled_image_submission \
   --test-threads=1 --nocapture
 ```
 
@@ -107,3 +131,7 @@ both physical alias views across a denied operation checks that it did
 no writes. It assigns no D3D value to an invalid alias.
 The [color tests](tests/gpu_native_bindings/handoff/color/growth.rs)
 check independent invalidations and both outputs on a late witness miss.
+The [tile tests](tests/gpu_native_bindings/handoff/tile_growth.rs)
+check idle generations, release, pending use, peer bytes and a late miss.
+The [empty tests](tests/gpu_native_bindings/handoff/empty.rs) change the
+same argument words between the two operations and keep the old owner.

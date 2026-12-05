@@ -24,9 +24,12 @@ fn dispatch(l: &mut CommandList, p: &Dispatch, args: &Resource) {
 
 impl Pair {
     fn new(q: &Queue) -> Self {
+        Self::sized(q, NEW)
+    }
+    fn sized(q: &Queue, size: [u32; 3]) -> Self {
         // No confirmed earlier clear. These operations must never rely on
         // discard contents or acquire permission to invalidate the old data.
-        let f = Case::new(q, PAINT, false);
+        let f = Case::sized(q, PAINT, false, None, size);
         let output = placed(f.new.desc, None);
         let copy = |src: &Resource, dst: &Resource| {
             let d = Dispatch {
@@ -40,7 +43,7 @@ impl Pair {
         let writer = copy(&f.mirror, &f.new);
         let reader = copy(&f.new, &output);
         let mut init = begin(&f.a);
-        let _data = Transfer::upload(&mut init, &output, &vec![0x37; count(NEW) * 8]);
+        let _data = Transfer::upload(&mut init, &output, &vec![0x37; count(size) * 8]);
         init.barrier_list(&[transition(&output, 0x400, 8)]);
         execute(q, init);
         Self {
@@ -87,12 +90,17 @@ impl Pair {
         execute(q, l);
         assert_eq!(old.read(), vec![0x34; count(OLD) * 8]);
         assert_eq!(mirror.read(), old.read());
-        assert_eq!(out.read(), vec![0x37; count(NEW) * 8]);
+        assert_eq!(
+            out.read(),
+            vec![0x37; self.output.desc.Width as usize * self.output.desc.Height as usize * 8]
+        );
     }
 }
 
 fn late(q: &Queue, grids: [[u32; 3]; 2], denied: Option<usize>) {
-    let p = Pair::new(q);
+    late_pair(q, Pair::new(q), grids, denied);
+}
+fn late_pair(q: &Queue, p: Pair, grids: [[u32; 3]; 2], denied: Option<usize>) {
     let decoy = if denied.is_some() { [0, 1, 1] } else { [1; 3] };
     write(&p.f.upload, &[decoy; 3].concat());
     let mut l = p.record(&p.f.new);
@@ -439,6 +447,13 @@ pub(super) fn run(q: &Queue) {
     late(q, [[3, 2, 1], [0, 1, 1]], Some(0));
     late(q, [[0, 1, 1], [4, 3, 1]], Some(1));
     late(q, [[65536, 1, 0], [0, 1, 1]], Some(0));
+    for (grids, denied) in [
+        ([[0, 1, 1], [7, 0, 1]], None),
+        ([[3, 2, 1], [0, 1, 1]], Some(0)),
+        ([[0, 1, 1], [4, 3, 1]], Some(1)),
+    ] {
+        late_pair(q, Pair::sized(q, LARGER), grids, denied);
+    }
     permissions(q);
     repair(q);
     placements(q);

@@ -9,6 +9,8 @@ use std::{sync::mpsc, time::Duration};
 
 #[path = "empty.rs"]
 mod empty;
+#[path = "tile_growth.rs"]
+mod growth;
 
 const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");
@@ -22,6 +24,7 @@ const CONDITIONAL: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_conditional.cs.dxil");
 const OLD: [u32; 3] = [24, 16, 1];
 const NEW: [u32; 3] = [19, 11, 1];
+const LARGER: [u32; 3] = [24, 400, 1];
 // One tile can miss the conflicting output but hit the ordinary peer.
 const PEER: [u32; 3] = [25, 17, 1];
 const PEER_ONLY: u32 = 3 | (2 << 16);
@@ -62,9 +65,27 @@ impl Case {
     }
 
     fn with_source(q: &Queue, shader: &[u8], clear: bool, source: Option<&Resource>) -> Self {
+        Self::sized(q, shader, clear, source, NEW)
+    }
+
+    fn sized(
+        q: &Queue,
+        shader: &[u8],
+        clear: bool,
+        source: Option<&Resource>,
+        size: [u32; 3],
+    ) -> Self {
         let a = CommandAllocator::new(ListType::Direct).unwrap();
-        let old = placed(image(10, OLD, RT | UAV), None);
-        let new = placed(image(10, NEW, RT | UAV), Some(&old));
+        let small = image(10, OLD, RT | UAV);
+        let incoming = image(10, size, RT | UAV);
+        let (old, new) = if size == LARGER {
+            let new = placed(incoming, None);
+            (placed(small, Some(&new)), new)
+        } else {
+            let old = placed(small, None);
+            let new = placed(incoming, Some(&old));
+            (old, new)
+        };
         let peer = placed(image(61, PEER, RT | UAV), None);
         let mirror = placed(old.desc, None);
         let make = |code: &[u8], ranges: Vec<DescriptorRange>| {
@@ -103,7 +124,7 @@ impl Case {
         // Both incoming allocations have a prior definition. The peer
         // stays defined. The positive case uses a later real clear of old
         // as evidence that new was invalidated.
-        let _prior = Transfer::upload(&mut init, &new, &[0x35; 8].repeat(count(NEW)));
+        let _prior = Transfer::upload(&mut init, &new, &[0x35; 8].repeat(count(size)));
         let _peer = Transfer::upload(&mut init, &peer, &peer_bytes());
         init.barrier_list(&[
             transition(&new, 0x400, 8),
@@ -222,29 +243,35 @@ impl Case {
             old,
             "earlier reader must finish before initialization"
         );
-        let mut peer = peer_bytes();
         if denied {
             assert_eq!(result.read(), old, "denied transfer changed the old owner");
+            assert_eq!(other.read(), peer_bytes());
         } else {
-            let mut expected = vec![fill; 8 * count(NEW)];
-            for &word in words {
-                for lane in 0..64 {
-                    let x = (word & 65535) * 8 + lane % 8;
-                    let y = (word >> 16) * 8 + lane / 8;
-                    if x < NEW[0] && y < NEW[1] {
-                        let i = (y * NEW[0] + x) as usize * 8;
-                        let pixel = ClearValue::Float([(64 - lane) as f32, x as f32, y as f32, 1.]);
-                        expected[i..i + 8].copy_from_slice(&encode_element(10, pixel).unwrap());
-                    }
-                    if x < PEER[0] && y < PEER[1] {
-                        peer[(y * PEER[0] + x) as usize] = 255;
-                    }
-                }
-            }
+            let (expected, peer) = tile_bytes(NEW, fill, words);
             assert_eq!(result.read(), expected, "tiled writes or discard holes");
+            assert_eq!(other.read(), peer, "ordinary peer and its defined holes");
         }
-        assert_eq!(other.read(), peer, "ordinary peer and its defined holes");
     }
+}
+
+fn tile_bytes(size: [u32; 3], fill: u8, words: &[u32]) -> (Vec<u8>, Vec<u8>) {
+    let mut peer = peer_bytes();
+    let mut expected = vec![fill; 8 * count(size)];
+    for &word in words {
+        for lane in 0..64 {
+            let x = (word & 65535) * 8 + lane % 8;
+            let y = (word >> 16) * 8 + lane / 8;
+            if x < size[0] && y < size[1] {
+                let i = (y * size[0] + x) as usize * 8;
+                let pixel = ClearValue::Float([(64 - lane) as f32, x as f32, y as f32, 1.]);
+                expected[i..i + 8].copy_from_slice(&encode_element(10, pixel).unwrap());
+            }
+            if x < PEER[0] && y < PEER[1] {
+                peer[(y * PEER[0] + x) as usize] = 255;
+            }
+        }
+    }
+    (expected, peer)
 }
 
 // Change both GPU copy sources after acceptance, behind a queue wait.
@@ -743,6 +770,7 @@ fn tiled_image_submission() {
     second_output(&q);
     chained(&q);
     empty::run(&q);
+    growth::run(&q);
     let mut words = [u32::MAX; CAP];
     words[0] = PEER_ONLY;
     words[CAP - 1] = EDGE;
