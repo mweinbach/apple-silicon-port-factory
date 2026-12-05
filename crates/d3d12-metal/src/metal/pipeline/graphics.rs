@@ -363,6 +363,32 @@ pub(crate) struct GraphicsTbufSpec {
 unsafe impl Send for GraphicsTbufSpec {}
 unsafe impl Sync for GraphicsTbufSpec {}
 
+/// Classify the state installed on the encoder. Render archive keys do not
+/// include this state, so even two draws sharing a Metal PSO can differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeDepth {
+    Other,
+    Unused,
+    TestOnly,
+    WritesDepth,
+}
+
+impl NativeDepth {
+    pub(crate) fn new(native: bool, format: u32, ds: &DepthStencilState) -> Self {
+        if !native || format == 0 {
+            Self::Other
+        } else if ds.depth_write {
+            Self::WritesDepth
+        } else if *ds == DepthStencilState::without_depth_stencil() {
+            Self::Unused
+        } else if !ds.depth_bounds && ds.front.is_none() && ds.back.is_none() {
+            Self::TestOnly
+        } else {
+            Self::Other
+        }
+    }
+}
+
 pub struct GraphicsPipeline {
     pub(crate) uid: u64,
     pub(crate) contrib_id: AtomicU32,
@@ -372,9 +398,7 @@ pub struct GraphicsPipeline {
     pub raster: RasterState,
     pub blend: BlendState,
     pub depth_stencil: Retained<MtlDepthStencil>,
-    // Preserve the actual state. Two PSOs with the same render archive
-    // and DSV format can enable entirely different depth/stencil tests.
-    pub(crate) depth_stencil_unused: bool,
+    pub(crate) native_depth: NativeDepth,
     pub depth_bounds: bool,
     pub needs_draw_params: bool,
     pub topology_type: u32,
@@ -922,9 +946,7 @@ impl GraphicsPipeline {
             raster: d.raster,
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
-            depth_stencil_unused: d.dsv_format != 0
-                && vs.producer.is_native()
-                && ds == DepthStencilState::without_depth_stencil(),
+            native_depth: NativeDepth::new(vs.producer.is_native(), d.dsv_format, &ds),
             depth_bounds: ds.depth_bounds,
             needs_draw_params,
             topology_type: d.topology_type,
@@ -1250,9 +1272,7 @@ impl GraphicsPipeline {
             raster: d.raster,
             blend,
             depth_stencil: depth_stencil_state(&ds_state)?,
-            depth_stencil_unused: d.dsv_format != 0
-                && vs.producer.is_native()
-                && ds_state == DepthStencilState::without_depth_stencil(),
+            native_depth: NativeDepth::new(vs.producer.is_native(), d.dsv_format, &ds_state),
             depth_bounds: ds_state.depth_bounds,
             needs_draw_params,
             topology_type: d.topology_type,
@@ -1567,9 +1587,7 @@ impl GraphicsPipeline {
             raster: d.raster,
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
-            depth_stencil_unused: d.dsv_format != 0
-                && vs.producer.is_native()
-                && ds == DepthStencilState::without_depth_stencil(),
+            native_depth: NativeDepth::new(vs.producer.is_native(), d.dsv_format, &ds),
             depth_bounds: ds.depth_bounds,
             needs_draw_params,
             topology_type: d.topology_type,
@@ -2058,7 +2076,7 @@ impl GraphicsPipeline {
             },
             blend: crate::state::blend_state(&BlendDesc::default()),
             depth_stencil: ds,
-            depth_stencil_unused: false,
+            native_depth: NativeDepth::Other,
             depth_bounds: false,
             needs_draw_params: false,
             topology_type: 3,
@@ -2255,7 +2273,7 @@ impl GraphicsPipeline {
             },
             blend: crate::state::blend_state(&BlendDesc::default()),
             depth_stencil: ds,
-            depth_stencil_unused: false,
+            native_depth: NativeDepth::Other,
             depth_bounds: false,
             needs_draw_params: false,
             topology_type: 3,

@@ -1,10 +1,44 @@
-use super::{CommandList, GfxState, TargetView};
+use super::{view_flags, CommandList, GfxState, TargetView};
 use crate::metal::{
     indirect::{IndirectLayout, RootPatch, Work, MAX_PATCHES},
     native::{self, BufferAddress, Input, RecordedResource, Step},
+    pipeline::NativeDepth,
     resource::Resource,
 };
 use dxil_metal::{CompiledShader, RootSignature};
+use objc2_metal::MTLPixelFormat;
+
+fn read_only_dsv(
+    gfx: &GfxState,
+    r: &Resource,
+    v: &TargetView,
+    transient: bool,
+) -> Result<bool, String> {
+    let Some((state, format, samples)) = gfx.depth_binding(None) else {
+        return Ok(false);
+    };
+    let depth_flag = v.flags & view_flags::DSV_READ_ONLY_DEPTH != 0;
+    // The Metal state is installed unchanged. A flag cannot prove that a
+    // depth-writing encoder will leave the texture intact.
+    if depth_flag && state == NativeDepth::WritesDepth {
+        return Err("native read-only depth view conflicts with enabled depth writes".into());
+    }
+    if !v.matches_depth(r, format, samples) {
+        return Ok(false);
+    }
+    if r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
+        return Ok(depth_flag && v.flags & view_flags::DSV_READ_ONLY_STENCIL != 0);
+    }
+    // D3D12_RESOURCE_STATE_DEPTH_READ also permits simultaneous shader
+    // reads when the PSO disables depth writes. Prove that case only for
+    // the real, single-plane attachment. A memoryless substitute retains
+    // the original DSV's binding restrictions on the placement.
+    let test_only = !transient
+        && matches!(state, NativeDepth::TestOnly | NativeDepth::Unused)
+        && r.desc.Format == 39 // R32_TYPELESS with D32_FLOAT
+        && samples == 1;
+    Ok(depth_flag || test_only)
+}
 
 fn graphics_inputs(
     out: &mut Vec<Input>,
@@ -24,7 +58,14 @@ fn graphics_inputs(
             // SAFETY: Same lifetime contract as draw_encoder_for_pipeline.
             // Capture the exact registration now, never a movable Resource address.
             let r = unsafe { &*(v.resource as *const Resource) };
-            out.push(Input::attachment(r, v, slot as u8, slot == 8 && transient)?);
+            let read_only = slot == 8 && read_only_dsv(gfx, r, v, transient)?;
+            out.push(Input::attachment(
+                r,
+                v,
+                slot as u8,
+                read_only,
+                slot == 8 && transient,
+            )?);
         }
     }
     let mut mask = gfx.pso.as_ref().map_or(0, |p| p.vertex_slots);
