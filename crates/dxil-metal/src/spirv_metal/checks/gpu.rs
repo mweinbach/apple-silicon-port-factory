@@ -1,6 +1,8 @@
 //! Opt-in Metal 4 readback tests. Compile, link and load the production bytes,
 //! then bind from the returned plan. No runtime source compiler or disk PSO cache.
 
+mod attachments;
+
 use super::*;
 use crate::pso_cache::{library_from_file, Library, PipelineCache, PipelineCacheConfig};
 use objc2::{rc::Retained, runtime::ProtocolObject};

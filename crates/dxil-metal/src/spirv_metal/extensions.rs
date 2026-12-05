@@ -2,6 +2,8 @@
 //! reflection and Apple producer as ordinary modules. An extension must
 //! describe every extra host contract in its emitted requirements.
 
+pub mod attachments;
+
 use std::collections::BTreeMap;
 
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
@@ -45,8 +47,10 @@ pub(super) trait Extension: Send + Sync {
 pub(super) fn lower(
     words: &mut Vec<u32>,
     values: &BTreeMap<String, f64>,
+    inputs: &attachments::Options,
 ) -> Result<Vec<Box<dyn Extension>>, Error> {
     let mut extensions = Vec::new();
+    attachments::lower(words, inputs, &mut extensions)?;
     arrays::lower(words, values, &mut extensions)?;
     Ok(extensions)
 }
