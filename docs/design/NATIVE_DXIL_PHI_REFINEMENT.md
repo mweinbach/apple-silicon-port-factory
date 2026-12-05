@@ -30,12 +30,22 @@ the documented choice, including their control flow and all defined bits.
 Other source preconditions, such as valid bindings, synchronization and
 the domain of an arithmetic operation, still apply.
 
+The reported type is the source scalar. For `double`, the shared literal
+emitter supplies the full 64-bit representation used by binary64 lowering.
+For `half`, only the checked [HLSL minimum-precision profile](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/using-hlsl-minimum-precision)
+is supported here. Its positive zero widens exactly to the Metal `float`
+used for those operations. The ordinary shader feature and layout checks
+still apply, including rejection of unsupported native 16-bit operations.
+
 ## Inspecting a request
 
 * `dxil_metal::native_dxil::phi_refinements(&request)` runs the ordinary
   pure translation checks. It returns an error on a declined request.
   Code that already translated the request can use `phi_refinements` on
-  the DXIL translation or on `native::NativeTranslation` directly.
+  the DXIL translation or on `native::NativeTranslation` directly. The
+  latter also exposes these records through `source_notes()` as
+  `SourceNote::UndefPhi`. The [coverage tool](../../crates/d3d12-metal/examples/native-coverage/README.md#inspect-source-decisions)
+  reports them per stage alongside other kinds of source decisions.
 * Each `PhiRefinement` identifies the function in `entry` and the incoming
   `predecessor`, destination `block`, `instruction` and SSA result `phi`.
   Coordinates refer to imported scalar SSA before optional passes.
@@ -108,7 +118,8 @@ the result with `IDxcValidator::Validate` using default flags. Both the
 API call and the returned operation status must succeed. For negative
 controls, put a literal `undef` in the active UAV store value or handle,
 or directly in an arithmetic operand. DXC and native import should decline
-those programs. The [stage fixtures](../../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.hlsl)
+those programs. The [precision fixture](../../crates/dxil-metal/src/native_dxil/fixtures/guard_precision.hlsl),
+the [stage fixtures](../../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.hlsl)
 and [selector fixtures](../../crates/dxil-metal/src/native_dxil/fixtures/guard_flow.hlsl)
 give their DXC commands in the source.
 
@@ -129,7 +140,11 @@ cargo test --locked -p dxil-metal --test native_dxil_graphics --target "$host" -
 
 The compute readback checks every output word, skipped writes and trailing
 sentinels. Its fresh cache-only child uses an empty home and tool search
-path, requires three disk hits and zero compiles, and rejects an absent
-fourth request. The pixel draw checks three attachments. Offline library
+path, requires four disk hits and zero compiles, and rejects an absent
+fifth request. The installed MSC returned `UnsupportedInstruction` for
+the combined precision fixture. That fixture checks both native paths
+against exact CPU products, including both words of the double. The
+separate MSC selector comparison covers the three other compute fixtures
+on their defined paths. The pixel draw checks three attachments. Offline library
 checks include the native mesh stage, vertex adapters and both bodies of
 a hull stage. These checks do not establish gameplay or iOS device parity.
