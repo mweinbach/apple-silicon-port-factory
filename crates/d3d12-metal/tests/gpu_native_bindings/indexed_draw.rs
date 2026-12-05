@@ -38,10 +38,10 @@ struct Draw {
     alloc: CommandAllocator,
     heap: DescriptorHeap,
     samplers: DescriptorHeap,
-    jobs: Resource,
-    streams: [Resource; 2],
-    a: Resource,
-    b: Resource,
+    jobs: Arc<Resource>,
+    streams: [Arc<Resource>; 2],
+    a: Arc<Resource>,
+    b: Arc<Resource>,
     target: Resource,
     pixels: Resource,
     indirect: Resource,
@@ -137,6 +137,8 @@ impl Draw {
                 shader.stage == ShaderStage::Fragment
             );
         }
+        // Descriptor tracking can keep Resource addresses for barrier accounting.
+        // Allocate published resources before returning the fixture by value.
         let f = Self {
             rs,
             mesh,
@@ -144,10 +146,10 @@ impl Draw {
             alloc: CommandAllocator::new(ListType::Direct).unwrap(),
             heap: srv::new((TILE + 65) as u32, true, "draw tables").unwrap(),
             samplers: samplers::new(1, true, "draw sampler").unwrap(),
-            jobs: buffer(&[0; 2]),
-            streams: [buffer(&[7, 31]), buffer(&[8, 63])],
-            a: colors_resource(q, [11., 22.]),
-            b: colors_resource(q, [33., 44.]),
+            jobs: buffer(&[0; 2]).into(),
+            streams: [buffer(&[7, 31]).into(), buffer(&[8, 63]).into()],
+            a: colors_resource(q, [11., 22.]).into(),
+            b: colors_resource(q, [33., 44.]).into(),
             target: texture(2, 1, 2, resource_flags::ALLOW_RENDER_TARGET),
             pixels: buffer(&[GUARD; 128]),
             indirect: buffer(&[0; 32]),

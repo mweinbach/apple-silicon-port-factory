@@ -373,6 +373,8 @@ unsafe fn write_view(
 ///
 /// # Safety
 /// The destination must be a live, exclusively writable resource slot.
+/// Encoding registers the resource address for barrier tracking. Keep
+/// the resource at a stable address while bindings can refer to it.
 pub unsafe fn write_srv(
     dst: usize,
     r: Option<&Resource>,
@@ -385,6 +387,8 @@ pub unsafe fn write_srv(
 ///
 /// # Safety
 /// The destination must be a live, exclusively writable resource slot.
+/// The same address lifetime as for [write_srv] applies to the resource
+/// and to the counter, if present.
 pub unsafe fn write_uav(
     dst: usize,
     r: Option<&Resource>,

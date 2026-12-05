@@ -50,13 +50,13 @@ struct Fixture {
     heap: DescriptorHeap,
     alloc: CommandAllocator,
     upload: Resource,
-    requests: Resource,
+    requests: Arc<Resource>,
     indirect: Resource,
-    extra: Resource,
-    a: Resource,
-    b: Resource,
-    output: Resource,
-    image: Resource,
+    extra: Arc<Resource>,
+    a: Arc<Resource>,
+    b: Arc<Resource>,
+    output: Arc<Resource>,
+    image: Arc<Resource>,
 }
 
 impl Fixture {
@@ -103,6 +103,8 @@ impl Fixture {
         } else {
             assert_eq!(pipeline.shader.producer, ShaderProducer::Msc);
         }
+        // Descriptor tracking can keep Resource addresses for barrier accounting.
+        // Allocate published resources before returning the fixture by value.
         let f = Self {
             mixed,
             rs,
@@ -110,13 +112,13 @@ impl Fixture {
             heap: tracked::new((EXTRA + 9) as u32, true, "indexed textures").unwrap(),
             alloc: CommandAllocator::new(ListType::Direct).unwrap(),
             upload: buffer(&[0; 32]),
-            requests: buffer(&[0; 32]),
+            requests: buffer(&[0; 32]).into(),
             indirect: buffer(&[1, 1, 1]),
-            extra: buffer(&[17, 19]),
-            a: colors_resource(q, [11., 22.]),
-            b: colors_resource(q, [33., 44.]),
-            output: buffer(&EMPTY),
-            image: texture(2, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS),
+            extra: buffer(&[17, 19]).into(),
+            a: colors_resource(q, [11., 22.]).into(),
+            b: colors_resource(q, [33., 44.]).into(),
+            output: buffer(&EMPTY).into(),
+            image: texture(2, 1, 2, resource_flags::ALLOW_UNORDERED_ACCESS).into(),
         };
         unsafe {
             tracked::write_srv(f.heap.cpu_base, Some(&f.requests), Some(&raw(0, 32))).unwrap();
@@ -172,7 +174,7 @@ impl Fixture {
         // Order the request copy without granting alias reuse to unrelated
         // placed textures in the same submission.
         l.barrier_list(&[Barrier::Transition(
-            &self.requests as *const Resource as usize,
+            Arc::as_ptr(&self.requests) as usize,
             0x400, // COPY_DEST
             0x40,  // NON_PIXEL_SHADER_RESOURCE
         )]);
