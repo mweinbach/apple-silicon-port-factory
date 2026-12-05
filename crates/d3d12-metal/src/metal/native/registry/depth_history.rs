@@ -4,6 +4,7 @@
 use super::{
     depth_order::{Envelope, Values},
     depth_reuse::placement,
+    growth::Growth,
     handoff::QueueId,
     strict_native, Class, MtlTexture, Pins, Range, RecordedResource, Resident, Resource, Slot,
     View,
@@ -429,6 +430,10 @@ struct Flight {
     touched: Vec<Range>,
     protected: Vec<Range>,
     opaque: bool,
+    // Reuse the complete submitted placement set and its actual lease.
+    // Image growth needs no depth recovery, replay or extra command buffer.
+    growth: Vec<Growth>,
+    incomplete: bool,
 }
 impl Flight {
     fn outstanding(&self) -> bool {
@@ -485,6 +490,51 @@ impl Flight {
         }
         Ok(())
     }
+
+    fn check_growth(
+        &self,
+        queue: Option<&QueueId>,
+        touched: &[Range],
+        growth: &[Growth],
+        incomplete: bool,
+    ) -> Result<(), String> {
+        if self.growth.is_empty() && growth.is_empty() {
+            return Ok(());
+        }
+        let lease = match &self.lifetime {
+            Lifetime::Ordinary(w) => {
+                let Some(l) = w.upgrade() else { return Ok(()) };
+                l
+            }
+            Lifetime::Observed(e) => e.lease.clone(),
+        };
+        if lease.result() == SUCCESS {
+            return Ok(());
+        }
+        let ordered = lease.result() != FAILED && queue.is_some_and(|q| lease.ordered(q));
+        for g in growth {
+            // The preceding frame can still be using the exact prefix
+            // in queue order. Never acquire another pending interval,
+            // including one whose D3D resource has already been released.
+            if self.incomplete
+                || self
+                    .touched
+                    .iter()
+                    .any(|&r| g.overlaps(r) && !(ordered && r == g.before))
+            {
+                return Err("pending placement use conflicts with growing image".into());
+            }
+        }
+        if !ordered
+            && self
+                .growth
+                .iter()
+                .any(|g| incomplete || touched.iter().any(|&r| g.overlaps(r)))
+        {
+            return Err("growing image range is reserved by an unordered submission".into());
+        }
+        Ok(())
+    }
 }
 
 type QueueFault = (Weak<Mutex<Option<String>>>, Arc<AtomicBool>);
@@ -533,6 +583,7 @@ impl Pins {
         if !strict_native() {
             return Ok(None);
         }
+        self.check_growth(queue)?;
         let mut touched: Vec<_> = self
             .allocations
             .iter()
@@ -550,7 +601,7 @@ impl Pins {
         if fault.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
             return Err("native queue lost after failed depth placement execution".into());
         }
-        if touched.is_empty() && !self.depth.opaque {
+        if touched.is_empty() && !self.invalidations.incomplete {
             return Ok(None);
         }
         history.flying.retain(Flight::outstanding);
@@ -714,6 +765,7 @@ impl Pins {
         }
         for f in &history.flying {
             f.check(queue, &touched, &protected, self.depth.opaque)?;
+            f.check_growth(queue, &touched, &self.growth, self.invalidations.incomplete)?;
         }
         if !protected.is_empty() && queue.is_none() {
             return Err("depth placement recovery requires an observed public queue".into());
@@ -753,6 +805,8 @@ impl Pins {
             touched,
             protected,
             opaque: self.depth.opaque,
+            growth: std::mem::take(&mut self.growth),
+            incomplete: self.invalidations.incomplete,
         };
         self.depth.events = Vec::new();
         self.depth.lease = Some(lease);

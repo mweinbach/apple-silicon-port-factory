@@ -63,6 +63,12 @@ impl Image {
             // Whole, directly shader-writable float color or R8_UNORM.
             && matches!(self.format, 10 | 26 | 34 | 54 | 61)
     }
+
+    // The format, flags and dimensionality tests are symmetric. Reverse
+    // only the strict componentwise extent comparison for direct growth.
+    fn grows_from(self, old: Self) -> bool {
+        old.replaces(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +124,13 @@ impl Operation {
     pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
         let prior = self
             .candidate
-            .then(|| activity.covering_image(r))
+            .then(|| {
+                activity.covering_image(r).or_else(|| {
+                    (!self.indirect && !self.sampled)
+                        .then(|| activity.growing_image(r))
+                        .flatten()
+                })
+            })
             .flatten()
             .filter(|(_, e)| match e.operand {
                 Operand::Read | Operand::Write => !self.indirect && !self.sampled,
@@ -244,8 +256,14 @@ impl Operation {
                 .iter()
                 .find(|b| b.range == c.next && b.write)
                 .ok_or("conflict is not a whole write-only destination")?;
-            if self.first.get(&c.next.owner) != Some(&true) || !b.image.replaces(c.earlier.image) {
-                return Err("requires first use of a smaller compatible owner".into());
+            let grows = b.image.grows_from(c.earlier.image) && c.next.hi >= c.old.hi;
+            if self.first.get(&c.next.owner) != Some(&true)
+                || !(grows || (b.image.replaces(c.earlier.image) && c.next.hi <= c.old.hi))
+            {
+                return Err(
+                    "requires first use of a smaller compatible owner or a qualified larger one"
+                        .into(),
+                );
             }
             let (n, store) = stores
                 .iter()
@@ -298,8 +316,11 @@ impl Operation {
                     "fresh render-target discard to transparent black. This consumes the previous alias even if all conditional stores skip. Unwritten texels are undefined in the source and may differ"
                 }
             };
-            keep.activity.initialize_image(c.old, c.next, c.earlier)?;
-            if renewal {
+            if grows {
+                keep.require_growth(c.old, c.earlier.image, c.next, b.image, renewal)?;
+                keep.activity.grow_image(c.old, c.next, c.earlier)?;
+            } else if renewal {
+                keep.activity.initialize_image(c.old, c.next, c.earlier)?;
                 keep.require_invalidated_image(
                     c.old,
                     c.earlier.image,
@@ -308,6 +329,7 @@ impl Operation {
                     Scope::Ordinary,
                 )?;
             } else {
+                keep.activity.initialize_image(c.old, c.next, c.earlier)?;
                 keep.handoffs.required.push(c.next.owner);
             }
             let r = &rows[b.row];
@@ -665,6 +687,101 @@ impl Pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_growth_rechecks_the_prefix_and_every_extra_byte() {
+        let old = Range {
+            heap: 1,
+            lo: 4,
+            hi: 12,
+            owner: 1,
+        };
+        let new = Range {
+            hi: 24,
+            owner: 2,
+            ..old
+        };
+        let e = Earlier {
+            step: 2,
+            image: Image {
+                size: [4, 3, 2],
+                format: 26,
+                flags: 4,
+                volume: true,
+            },
+            operand: Operand::Read,
+        };
+        let start = || {
+            let mut a = Activity::default();
+            a.access(old).unwrap();
+            a.remember(old, e);
+            assert_eq!(a.growing_image(new), Some((old, e)));
+            // Indirect, empty and fixed-level proofs still need containment.
+            assert_eq!(a.covering_image(new), None);
+            a
+        };
+        let end = Range {
+            lo: 23,
+            owner: 3,
+            ..new
+        };
+        let neighbor = Range {
+            lo: 24,
+            hi: 32,
+            owner: 4,
+            ..new
+        };
+        let mut a = start();
+        a.access(neighbor).unwrap();
+        a.remember(neighbor, e);
+        let epoch = a.barriers();
+        a.grow_image(old, new, e).unwrap();
+        assert!(a.barriers() > epoch);
+        assert_eq!(a.earlier(neighbor), Some((neighbor.owner, e)));
+        assert_eq!(a.earlier(new), None);
+        assert!(a.access(old).is_err());
+        assert!(a.access(end).is_err());
+        a.access(new).unwrap();
+        for action in 0..7 {
+            let mut a = start();
+            match action {
+                0 => a.access(end).unwrap(),
+                1 => {
+                    a.access(end).unwrap();
+                    // Limit the grant to the tail. Even this apparent
+                    // permission must not be folded into the prefix.
+                    a.barrier(
+                        Some(end),
+                        Some(Range {
+                            owner: new.owner,
+                            ..end
+                        }),
+                    );
+                }
+                2 => a.begin_list(),
+                3 => a.access(old).unwrap(),
+                4 => a.barrier(Some(old), Some(new)),
+                5 => a.barrier(Some(Range { lo: 11, ..old }), None),
+                _ => a.barrier(Some(old), Some(neighbor)),
+            }
+            let saved = a.clone();
+            assert_eq!(a.growing_image(new), None);
+            assert!(a.grow_image(old, new, e).is_err());
+            assert_eq!(a, saved);
+            if action == 4 {
+                a.access(new).unwrap();
+            }
+        }
+        for other in [
+            Range { heap: 2, ..new },
+            Range { lo: 5, ..new },
+            Range { hi: 11, ..new },
+        ] {
+            let mut a = start();
+            assert_eq!(a.growing_image(other), None);
+            assert!(a.grow_image(old, other, e).is_err());
+        }
+    }
 
     #[test]
     fn image_evidence_never_outlives_its_exact_ordinary_interval() {

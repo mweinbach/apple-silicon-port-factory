@@ -330,7 +330,11 @@ fn refusals(q: &Queue) {
     assert_eq!(value.read(), texels(NEW, true));
 }
 
+#[path = "volume/growth.rs"]
+mod growth;
+
 pub(super) fn run(q: &Queue) {
+    growth::run(q);
     explicit(q);
     refusals(q);
     late(q, false, false);

@@ -327,6 +327,8 @@ fn contained_prefix(q: &Queue) {
     check(&c, &w, 0);
 }
 
+#[path = "color/growth.rs"]
+mod growth;
 #[path = "reuse.rs"]
 mod reuse;
 
@@ -339,5 +341,6 @@ pub(super) fn run(q: &Queue) {
     concurrent(q);
     growing_extent(q);
     contained_prefix(q);
+    growth::run(q);
     reuse::run(q);
 }

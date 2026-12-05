@@ -1,4 +1,4 @@
-//! Lifetime evidence for non-equivalent opaque color images.
+//! Lifetime evidence for non-equivalent opaque images.
 //!
 //! A recorded or admitted binding is sufficient to *lose* evidence. Only
 //! an actual write, on a successful Metal commit, can supply it. Require
@@ -36,9 +36,10 @@ pub(in crate::metal) struct ClearWrite {
 
 impl ClearWrite {
     pub(in crate::metal) fn eligible(r: &Resource) -> bool {
-        r.native
-            .as_ref()
-            .is_some_and(|reg| reg.owner.history.is_some())
+        r.desc.Dimension == dim::TEXTURE2D
+            && r.native
+                .as_ref()
+                .is_some_and(|reg| reg.owner.history.is_some())
     }
 
     pub(in crate::metal) fn capture(
@@ -228,35 +229,44 @@ impl History {
     pub(super) fn capture(r: &Resource) -> Option<Box<Self>> {
         let heap = r.placed_in.as_ref()?;
         let d = r.desc;
-        if d.Dimension != dim::TEXTURE2D
-            || d.Layout != 0
+        // Volumes track queue contacts for direct growth. A volume
+        // contact is never a clear or color invalidation witness.
+        let (ty, allowed, usage) = match d.Dimension {
+            dim::TEXTURE2D
+                if d.DepthOrArraySize == 1
+                    && d.Flags == flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS =>
+            {
+                (MTLTextureType::Type2D, 0x84, MTLTextureUsage::RenderTarget)
+            }
+            dim::TEXTURE3D if d.Flags == flags::ALLOW_UNORDERED_ACCESS => {
+                (MTLTextureType::Type3D, 0x44, MTLTextureUsage::empty())
+            }
+            _ => return None,
+        };
+        if d.Layout != 0
             || d.MipLevels != 1
-            || d.DepthOrArraySize != 1
             || d.SampleCount != 1
             || d.SampleQuality != 0
-            || d.Flags != flags::ALLOW_RENDER_TARGET | flags::ALLOW_UNORDERED_ACCESS
             || !matches!(d.Format, 10 | 26 | 34 | 54 | 61)
             || heap.desc.Properties.Type != heap_type::DEFAULT
-            || heap.desc.Flags & !(0x04 | 0x80) != 0
+            || heap.desc.Flags & !allowed != 0
             || heap.heap.storageMode() != MTLStorageMode::Private
             || !super::native_sampler_layout()
         {
             return None;
         }
         let t = r.texture()?;
-        if t.textureType() != MTLTextureType::Type2D
+        if t.textureType() != ty
             || t.pixelFormat() != crate::format::info(d.Format).mtl
             || t.width() as u64 != d.Width
             || t.height() != d.Height as usize
-            || t.depth() != 1
+            || t.depth() != d.depth() as usize
             || t.mipmapLevelCount() != 1
             || t.arrayLength() != 1
             || t.sampleCount() != 1
-            || !t.usage().contains(
-                MTLTextureUsage::RenderTarget
-                    | MTLTextureUsage::ShaderRead
-                    | MTLTextureUsage::ShaderWrite,
-            )
+            || !t
+                .usage()
+                .contains(usage | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite)
         {
             return None;
         }
@@ -264,6 +274,15 @@ impl History {
             image: Image::new(d),
             state: Mutex::default(),
         }))
+    }
+
+    pub(super) fn ordered_or_fresh(&self, q: &QueueId, submitted: bool) -> bool {
+        let state = self.state.lock().unwrap();
+        if submitted {
+            state.ordered_end(&Arc::downgrade(q)).is_some()
+        } else {
+            state.last.is_none()
+        }
     }
 }
 
@@ -314,6 +333,19 @@ impl Pins {
                 "invalidating write requires distinct shrinking, same-base opaque images".into(),
             );
         }
+        self.demand_invalidation(before, old, after, new, scope)
+    }
+
+    // Both resize directions must independently prove the two exact
+    // generations, successful write and strict ordering at publication.
+    pub(super) fn demand_invalidation(
+        &mut self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+        scope: Scope,
+    ) -> Result<(), String> {
         let demand = Demand {
             scope,
             before: self
