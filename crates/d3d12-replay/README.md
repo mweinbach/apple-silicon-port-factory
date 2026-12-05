@@ -155,6 +155,26 @@ Guarded replay requires `--native` and sets `recorded_skipped` when it skips
 the original library. On ordinary inputs a completed reference mismatch
 still permits an independent native comparison. Both outcomes are retained.
 
+To compare multiple trusted captures, use
+[`check_dispatches.py`](../../scripts/check_dispatches.py) on macOS with
+Python 3 and the Metal tools. Each distinct SHA-256 gets its own native
+build, a second process denied the compiler tools, and an empty-cache
+control. The player must reopen the same artifact. The empty store must
+refuse its exact key. The script enables API and GPU validation. It
+returns success only if both comparisons pass for every input and every
+cache check succeeds.
+
+```sh
+python3 scripts/check_dispatches.py "$bin" out/dispatch-check first.pfd second.pfd
+```
+
+Use a new output directory. Its `summary.json` lists the original paths
+for each digest. Under that digest, `build`, `replay` and `missing` keep
+the raw JSON, exit status and stderr. An input that fails before producing
+a shader cannot exercise its cache. It counts as an error. Check the
+two comparisons independently for output variation. Treat this directory
+as private because it contains paths and compiled libraries.
+
 Each completed comparison gives `matched`, `retained_bytes`,
 `changed_in_capture`, `total_mismatches` and per-resource counts and hashes.
 `changed_in_capture` counts bytes that changed between the two recorded

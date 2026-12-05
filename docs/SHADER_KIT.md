@@ -425,6 +425,22 @@ for each recording. Preserve the exit status. The report distinguishes
 completed mismatches, unavailable reference execution and execution errors.
 Successful compilation or a cache hit alone cannot establish output equality.
 
+For several trusted dispatch files, run the [batch check](../scripts/check_dispatches.py)
+with the directory containing `d3d12-replay` and a new private output
+directory. Each distinct file gets an empty shader cache, a fresh
+cache-only player and a separate test that the same key fails to load
+from an empty store.
+
+```sh
+python3 scripts/check_dispatches.py "$bin" out/dispatch-check captures/*.pfd
+```
+
+Keep `out/dispatch-check/summary.json` even when the command fails.
+It counts duplicate files once and separates completed mismatches from
+errors. The per-file reports retain both runs and the first differing
+byte of each resource. A match with zero changed bytes is weak evidence.
+The check runs captured GPU programs, so use only files you trust.
+
 ## Prepare another machine
 
 Follow [portable builds and verification](PORTABLE_SHADER_COMPILERS.md).
