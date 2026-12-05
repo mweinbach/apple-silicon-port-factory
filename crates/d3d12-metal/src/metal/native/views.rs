@@ -414,6 +414,9 @@ pub(in crate::metal) struct SamplerFact {
     pub comparison: bool,
     pub anisotropic: bool,
     pub border: bool,
+    // Per address axis, the physical RGBA components of a negative-zero
+    // border. Shared Metal sampler IDs alone cannot distinguish the signs.
+    pub negative_border: [u8; 3],
     pub limits: Option<u32>,
     // Integral levels unchanged by the clamps, with identical spatial
     // filters before and after rebasing a one-level view to level zero.
@@ -513,6 +516,12 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
             }
         }
         let native = crate::metal::views::sampler_slot(0, d, true);
+        let mut signs = 0;
+        for (i, c) in d.border.iter().enumerate() {
+            if c.to_bits() == (-0.0f32).to_bits() {
+                signs |= 1 << i;
+            }
+        }
         Ok(SamplerFact {
             native_words: Some((native.texture_view_id, native.metadata)),
             spatial: crate::metal::views::Spatial::of(d),
@@ -520,6 +529,7 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
             border: d.address.contains(&4),
+            negative_border: d.address.map(|mode| if mode == 4 { signs } else { 0 }),
             limits: dxil_metal::native_dxil::sampler::limits(
                 d.filter,
                 d.max_anisotropy,
@@ -552,6 +562,9 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
                 a.anisotropic |= b.anisotropic;
                 a.linear_mips |= b.linear_mips;
                 a.border |= b.border;
+                for (axis, mask) in a.negative_border.iter_mut().zip(b.negative_border) {
+                    *axis |= mask;
+                }
                 if a.limits != b.limits {
                     a.limits = None;
                 }

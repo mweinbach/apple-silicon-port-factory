@@ -178,7 +178,7 @@ pub(super) fn ranges(dxil: &[u8], rts0: &[u8]) -> Result<Vec<Slot>, String> {
         let class = match (r.res_type, r.kind) {
             (1, 14) => Class::Sampler,
             (2, 13) => Class::Cbv,
-            (3, 2 | 4 | 5 | 7 | 9 | 10) | (4, 11) | (5, 12) => Class::Srv,
+            (3, 1 | 2 | 4 | 5 | 6 | 7 | 9 | 10) | (4, 11) | (5, 12) => Class::Srv,
             (6, 2 | 4 | 7 | 10) | (7, 11) | (8 | 9, 12) => Class::Uav,
             _ => return Err(format!("unsupported or unknown PSV resource {r:?}")),
         };

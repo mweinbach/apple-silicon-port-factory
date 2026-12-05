@@ -34,9 +34,11 @@ pub(super) fn registered<R>(f: impl FnOnce() -> R) -> R {
 fn kind_matches(kind: Kind, psv: u32) -> bool {
     matches!(
         (kind, psv),
-        (Kind::Texture2d { .. }, 2)
+        (Kind::Texture1d { .. }, 1)
+            | (Kind::Texture2d { .. }, 2)
             | (Kind::Texture3d { .. }, 4)
             | (Kind::TextureCube { .. }, 5)
+            | (Kind::Texture1dArray { .. }, 6)
             | (Kind::Texture2dArray { .. }, 7)
             | (Kind::TextureCubeArray { .. }, 9)
             | (Kind::TypedBuffer { .. }, 10)

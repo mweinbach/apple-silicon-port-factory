@@ -100,8 +100,11 @@ impl Footprint {
         let color =
             d.Flags & resource_flags::ALLOW_DEPTH_STENCIL == 0 && !fi.is_depth_stencil() && fi.planes == 1;
         let volume = d.Dimension == dim::TEXTURE3D;
+        // The renderer stores D3D lines as height-one 2D textures. Keep
+        // this extension to the verified shared-exponent SRV and its array.
+        let line = d.Dimension == dim::TEXTURE1D && d.Height == 1 && d.Format == 67;
         let limit = if volume { 2048 } else { 16384 };
-        if !(volume || d.Dimension == dim::TEXTURE2D)
+        if !(volume || line || d.Dimension == dim::TEXTURE2D)
             || d.Width > u64::from(limit)
             || !(1..=limit).contains(&d.Height)
             || !(1..=2048).contains(&d.DepthOrArraySize)
@@ -110,10 +113,13 @@ impl Footprint {
             || d.mip_levels() > 64 - d.Width.max(d.Height as u64).max(d.depth() as u64).leading_zeros()
             || (!color && depth_format(d).is_none())
             || fi.mtl == MTLPixelFormat::Invalid
-            || !((fi.is_bc() && !volume) || (fi.block_w, fi.block_h) == (1, 1))
+            // BC6H volumes use one independently pitched block grid
+            // per Z slice. Other compressed volumes remain unqualified.
+            || !((fi.is_bc() && (!volume || matches!(d.Format, 94..=96)))
+                || (fi.block_w, fi.block_h) == (1, 1))
         {
             return Err(format!(
-                "unsupported texture (need single-sample 2D or 3D color, 2D D16, D32 or D32S8): {d:?}"
+                "unsupported texture (need single-sample 1D RGB9E5, 2D or 3D color, 2D D16, D32 or D32S8): {d:?}"
             ));
         }
         let (levels, size) =
@@ -228,6 +234,33 @@ pub(super) fn barrier(e: &Encoder, after: MTLStages, before: MTLStages) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_color_extents_and_sub_block_depth() {
+        let mut d = ResourceDesc {
+            Dimension: dim::TEXTURE3D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 2,
+            MipLevels: 4,
+            SampleCount: 1,
+            ..Default::default()
+        };
+        for format in 94..=96 {
+            d.Format = format;
+            // Two 2x2 block grids, then three single-block mips.
+            assert_eq!(Footprint::new(&d).unwrap().packed_size, 11 * 16);
+        }
+        d.Format = 98;
+        assert!(Footprint::new(&d).is_err());
+        d.Dimension = dim::TEXTURE1D;
+        d.Format = 67;
+        assert!(Footprint::new(&d).is_err());
+        d.Height = 1;
+        assert_eq!(Footprint::new(&d).unwrap().packed_size, 2 * (8 + 4 + 2 + 1) * 4);
+        d.Format = 95;
+        assert!(Footprint::new(&d).is_err());
+    }
 
     #[test]
     fn depth_images_pack_both_aspects_without_x24_or_pitch_padding() {

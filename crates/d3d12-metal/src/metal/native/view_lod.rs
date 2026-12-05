@@ -218,7 +218,7 @@ fn clamped_view(
     exact: Option<Generation>,
     live: &Registry,
     keep: &mut Pins,
-) -> Result<(usize, u32, ViewKey), String> {
+) -> Result<(usize, u32, ViewKey, u64), String> {
     if exact.is_none() || slot.gpu_va != 0 || slot.texture_view_id == 0 {
         return Err("ResourceMinLODClamp requires an exact managed texture SRV".into());
     }
@@ -249,7 +249,7 @@ fn clamped_view(
         swizzle,
         min_lod_bits: slot.metadata as u32,
     };
-    Ok((Arc::as_ptr(resource) as usize, dxgi, key))
+    Ok((Arc::as_ptr(resource) as usize, dxgi, key, marker))
 }
 
 // Only the greatest required floor matters when checking a sampler's
@@ -268,11 +268,11 @@ pub(super) fn admit(
     keep: &mut Pins,
     aliases: &mut Aliases,
 ) -> Result<(), String> {
-    let (owner, dxgi, view) = clamped_view(slot, exact, live, keep)?;
+    let (owner, dxgi, view, marker) = clamped_view(slot, exact, live, keep)?;
     aliases
         .packed_filter
         .policy(c)?
-        .check(dxgi, filter_slot, view.mips.1)?;
+        .check_view(dxgi, filter_slot, view.mips.1, marker)?;
     let requested = match c.access.kind {
         Kind::Texture2d { component: 9 } => Texture::Type2D,
         Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,

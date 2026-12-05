@@ -29,6 +29,7 @@ struct States {
     linear_mips: bool,
     bias_or_aniso: bool,
     signed_border: bool,
+    negative_border: [u8; 3],
     legacy_misses_linear: bool,
 }
 
@@ -44,6 +45,9 @@ impl States {
         self.linear_mips |= other.linear_mips;
         self.bias_or_aniso |= other.bias_or_aniso;
         self.signed_border |= other.signed_border;
+        for (axis, mask) in self.negative_border.iter_mut().zip(other.negative_border) {
+            *axis |= mask;
+        }
         self.legacy_misses_linear |= other.legacy_misses_linear;
     }
 
@@ -68,6 +72,7 @@ impl States {
             linear_mips: fact.linear_mips,
             bias_or_aniso: fact.anisotropic || f32::from_bits(slot.metadata as u32) != 0.,
             signed_border: (slot.texture_view_id >> 11) & 31 > 2,
+            negative_border: fact.negative_border,
             legacy_misses_linear: fact.spatial == Spatial::Linear && slot.texture_view_id != LINEAR,
         })
     }
@@ -87,6 +92,8 @@ pub(super) struct Policy {
     half_unmarked: Option<&'static str>,
     half_mips: Option<&'static str>,
     half_mips_unmarked: Option<&'static str>,
+    hardware_signs: u8,
+    unmarked_signs: u8,
 }
 
 impl Policy {
@@ -99,6 +106,8 @@ impl Policy {
         self.half_unmarked = self.half_unmarked.or(other.half_unmarked);
         self.half_mips = self.half_mips.or(other.half_mips);
         self.half_mips_unmarked = self.half_mips_unmarked.or(other.half_mips_unmarked);
+        self.hardware_signs |= other.hardware_signs;
+        self.unmarked_signs |= other.unmarked_signs;
     }
 
     /// Each image row applies from its first slot to the common end.
@@ -123,7 +132,37 @@ impl Policy {
         rows
     }
 
-    pub(super) fn check(self, dxgi: u32, slot: Slot, levels: u32) -> Result<(), &'static str> {
+    pub(super) fn check_view(
+        self,
+        dxgi: u32,
+        slot: Slot,
+        levels: u32,
+        half_metadata: u64,
+    ) -> Result<(), &'static str> {
+        self.check(dxgi, slot, levels)?;
+        // A point sample can consist entirely of one signed border tap.
+        // Metal's three hardware colors lose its sign. D3D11.3 §7.18.16
+        // exempts zero-weight taps. Only a signed format has zero in the
+        // interior of its range. For unsigned colors the lower clamp may
+        // choose +0 on a tie (§3.1.3.2). Use the authenticated selectors,
+        // even when the actual shared slot carries no private marker.
+        let mut signs = self.hardware_signs;
+        if slot.metadata >> 32 == 0 {
+            signs |= self.unmarked_signs;
+        }
+        if signs != 0 && matches!(dxgi, 10 | 34 | 54 | 96) {
+            let word = half_metadata >> 32;
+            let channels = signs << 2; // Metal selectors 0 and 1 are constants.
+            if word & 255 != u64::from(dxgi)
+                || (0..4).any(|i| channels & (1 << ((word >> (8 + 3 * i)) & 7)) != 0)
+            {
+                return Err("negative-zero border requires a checked native float16 pair");
+            }
+        }
+        Ok(())
+    }
+
+    fn check(self, dxgi: u32, slot: Slot, levels: u32) -> Result<(), &'static str> {
         let error = if u64::from(dxgi) == PACKED {
             if slot.metadata >> 32 == 0 {
                 self.packed.or(self.unmarked)
@@ -254,6 +293,18 @@ impl Uses {
         } else {
             None
         };
+        let axes = match a.kind {
+            Kind::Texture1d { .. } | Kind::Texture1dArray { .. } => 1,
+            Kind::Texture2d { .. } | Kind::Texture2dArray { .. } => 2,
+            Kind::Texture3d { .. } => 3,
+            _ => 0, // cube addressing never selects the sampler border
+        };
+        for &mask in &states.negative_border[..axes] {
+            p.unmarked_signs |= mask;
+        }
+        if error.is_some() {
+            p.hardware_signs = p.unmarked_signs;
+        }
         if states.linear || states.mixed {
             p.half = p.half.or(error);
             p.half_unmarked = Some(metadata);
@@ -314,6 +365,33 @@ mod tests {
         views::{packed_metadata, sampler_slot, SamplerDesc},
     };
     use objc2_metal::{MTLPixelFormat as Format, MTLTextureType as Texture};
+
+    #[test]
+    fn signed_border_masks_follow_indexed_suffixes_and_real_selectors() {
+        let red = Policy {
+            hardware_signs: 1,
+            ..Policy::default()
+        };
+        let blue = Policy {
+            unmarked_signs: 4,
+            ..Policy::default()
+        };
+        let runs = Policy::suffixes(vec![(1, red), (2, blue)]);
+        let marker = |s| dxil_metal::native_dxil::packed_filter::half_image(96, s).unwrap() << 32;
+        let a = marker([0, 1, 5, 3]); // constants, missing A, G
+        let b = marker([4; 4]);
+        let r = marker([2; 4]);
+        let shared = Slot::texture(1, 0., 0);
+        let private = Slot {
+            metadata: b,
+            ..shared
+        };
+        assert!(runs[0].1.check_view(96, shared, 1, b).is_ok());
+        assert!(runs[1].1.check_view(96, shared, 1, a).is_ok());
+        assert!(runs[1].1.check_view(96, shared, 1, b).is_err());
+        assert!(runs[1].1.check_view(96, private, 1, b).is_ok());
+        assert!(runs[1].1.check_view(96, shared, 1, r).is_err());
+    }
 
     #[test]
     fn indexed_suffixes_keep_all_changes_and_the_first_reason_at_each_start() {
