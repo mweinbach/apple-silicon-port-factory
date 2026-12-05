@@ -17,6 +17,9 @@ pub(super) enum Mode {
     // Even if two writable arguments name the same Metal view, only
     // repeated accesses through the very same argument may overlap.
     Ordered(Binding),
+    // The additional compute formats are qualified for a single writable
+    // argument per subresource. Two different slots can hold the same ID.
+    ReadWriteTexture(Binding),
     AtomicRead,
     AtomicUav,
     CoherentWords,

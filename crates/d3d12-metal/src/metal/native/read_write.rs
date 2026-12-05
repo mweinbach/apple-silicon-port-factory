@@ -3,12 +3,81 @@
 //! Keep the measured exception local to native compute dispatch. The D3D
 //! format bits also cover texture buffers.
 use super::record::Check;
+use crate::{
+    format,
+    metal::resource::{mtl_tex_id, unpack_swizzle, Resource, SWIZZLE_IDENTITY},
+    types::dim,
+};
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind},
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
-use objc2_metal::MTLReadWriteTextureTier as Tier;
+use objc2_metal::{
+    MTLReadWriteTextureTier as Tier, MTLTexture, MTLTextureType as Texture,
+    MTLTextureUsage as Usage,
+};
 use std::sync::OnceLock;
+
+// Called only after the ordinary UAV checks (including plane, range, usage
+// and allocation flags). A default 2D UAV selects mip zero. For an explicit
+// UAV require the same typed format and the exact D3D12_TEX2D_UAV tuple.
+// Remember the actual view copied to the pool, including for a whole image.
+pub(super) fn source(r: &Resource, desc: Option<&[u8; 40]>, dxgi: u32, mip: u32) -> Option<u64> {
+    if !matches!(dxgi, 16 | 26)
+        || r.desc.Format != dxgi
+        || r.desc.Dimension != dim::TEXTURE2D
+        || r.desc.DepthOrArraySize != 1
+        || r.desc.SampleCount != 1
+    {
+        return None;
+    }
+    match desc {
+        Some(d) => {
+            let words = std::array::from_fn(|i| {
+                u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap())
+            });
+            if words != [dxgi, 4, mip, 0] {
+                return None;
+            }
+        }
+        None if mip != 0 => return None,
+        None => {}
+    }
+    let t = r.texture()?;
+    let fmt = format::info(dxgi).mtl;
+    if t.textureType() != Texture::Type2D
+        || t.pixelFormat() != fmt
+        || t.width() as u64 != r.desc.Width
+        || t.height() != r.desc.Height as usize
+        || t.mipmapLevelCount() != r.desc.mip_levels() as usize
+        || t.arrayLength() != 1
+    {
+        return None;
+    }
+    let view = r.texture_view(fmt, Texture::Type2D, (mip, 1), (0, 1))?;
+    let id = mtl_tex_id(&view);
+    if id != mtl_tex_id(t)
+        && view
+            .parentTexture()
+            .is_none_or(|parent| mtl_tex_id(&parent) != mtl_tex_id(t))
+    {
+        return None;
+    }
+    (view.textureType() == Texture::Type2D
+        && view.pixelFormat() == fmt
+        && view.sampleCount() == 1
+        && view
+            .usage()
+            .contains(Usage::ShaderRead | Usage::ShaderWrite)
+        && view.swizzle() == unpack_swizzle(SWIZZLE_IDENTITY)
+        && view.parentRelativeLevel() == mip as usize
+        && view.mipmapLevelCount() == 1
+        && view.parentRelativeSlice() == 0
+        && view.arrayLength() == 1
+        && view.width() == (t.width() >> mip).max(1)
+        && view.height() == (t.height() >> mip).max(1))
+    .then_some(id)
+}
 
 fn verified(identity: &str, tier: Tier, producer: ShaderProducer, stage: ShaderStage) -> bool {
     tier == Tier::Tier2
@@ -20,7 +89,7 @@ fn verified(identity: &str, tier: Tier, producer: ShaderProducer, stage: ShaderS
 pub(super) fn admit(
     check: &Check,
     dxgi: u32,
-    whole_view: bool,
+    exact_view: bool,
     tier: Tier,
 ) -> Result<bool, String> {
     let format = match dxgi {
@@ -29,17 +98,25 @@ pub(super) fn admit(
         _ => return Ok(false),
     };
     let a = &check.access;
-    if !whole_view
+    // needs_texture_read_write promotes a store if *another* UAV loads,
+    // and a load if another UAV stores. Check the emitted access mode and
+    // the individual effect. Submission checks all other arguments for
+    // overlap with this subresource, even if they share its Metal ID.
+    if !exact_view
+        || !check.needs_read_write
         || a.class != Class::Uav
         || a.kind != (ResourceKind::Texture2d { component: 9 })
         || !matches!(a.binding, Binding::Table { .. })
         || a.count != Some(1)
-        || !a.texel_load
-        || !a.write
+        || !(a.texel_load || a.write)
+        || a.sampled
+        || a.comparison
+        || a.counter
         || a.atomic
+        || a.raster_ordered
         || a.globally_coherent
     {
-        return Err(format!("unverified {format} read_write access (requires a whole 2D float UAV with a single table slot, load and store)"));
+        return Err(format!("unverified {format} read_write access (requires an exact single-mip 2D float UAV in one table slot with a load or store)"));
     }
     // Query the execution device, including on a cache-only player. A
     // captured device string or the package builder's GPU proves nothing

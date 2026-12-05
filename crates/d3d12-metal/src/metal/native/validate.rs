@@ -399,6 +399,7 @@ impl Check {
                     ordinary_depth,
                     readable,
                     whole_2d,
+                    read_write_source,
                     mips,
                     slices,
                     atomic,
@@ -469,6 +470,7 @@ impl Check {
                         .map_err(|e| e.to_string())?;
                 }
 
+                let exact_rw = *read_write_source == Some(source.texture_view_id);
                 let mode = if a.globally_coherent {
                     if !self.needs_read_write {
                         return Err("unproved device-coherent texture access".into());
@@ -485,6 +487,8 @@ impl Check {
                     Mode::Ordered(binding)
                 } else if a.atomic {
                     Mode::AtomicTexture(slot.texture_view_id)
+                } else if self.needs_read_write && exact_rw {
+                    Mode::ReadWriteTexture(binding)
                 } else if a.class == Class::Uav {
                     Mode::TextureUav(slot.texture_view_id, self.stage)
                 } else {
@@ -505,7 +509,7 @@ impl Check {
                     kind.texture_component().unwrap(),
                     *dxgi,
                     self.needs_read_write,
-                    *whole_2d,
+                    if a.raster_ordered { *whole_2d } else { exact_rw },
                 );
             }
             _ => return Err(format!("incompatible live view {view:?}")),
@@ -564,7 +568,7 @@ fn format(
     component: u32,
     dxgi: u32,
     rw: bool,
-    whole_2d: bool,
+    qualified_view: bool,
 ) -> Result<(), String> {
     let a = &check.access;
     let info = format::info(dxgi);
@@ -577,9 +581,9 @@ fn format(
             crate::metal::device().map_or(Tier::TierNone, |d| d.dev.readWriteTextureSupport())
         });
         if a.raster_ordered {
-            can_load |= super::ordered::admit(check, dxgi, whole_2d, tier)?;
+            can_load |= super::ordered::admit(check, dxgi, qualified_view, tier)?;
         } else if matches!(a.kind, Kind::Texture2d { .. }) {
-            can_load |= super::read_write::admit(check, dxgi, whole_2d, tier)?;
+            can_load |= super::read_write::admit(check, dxgi, qualified_view, tier)?;
         }
         if !can_load
             || !(tier == Tier::Tier2 || tier == Tier::Tier1 && matches!(dxgi, 41..=43))

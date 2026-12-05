@@ -808,6 +808,11 @@ fn make_uav_entry(
         8 => (T::Type3D, u32s(u, 0), (0, 1)),
         _ => return Err(format!("UAV view dimension {dimension}")),
     };
+    // Metal API validation can abort while creating an out-of-range view,
+    // before native submission gets a chance to reject the descriptor.
+    if ty == T::Type2D && mip >= r.desc.mip_levels() {
+        return Err("2D UAV mip is outside the resource".into());
+    }
     let (physical, slices) = texture_view_shape(r, ty, (mip, 1), slices)?;
     r.note_view_kind(super::resource::view_tex_handle_kind_mask(dxgi, r.desc.Format, ty));
     let view = r.texture_view_id(fmt, physical, (mip, 1), slices);
