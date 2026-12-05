@@ -709,6 +709,27 @@ requested shader. Guarded replay skipped the original library in 13
 cases. Of the other 37, the original library itself differed on three.
 We keep those failures too.
 
+One previously timed city fog dispatch now **fails by 1,171 bytes** out
+of 137,100,288. We kept its original expected image and excluded it from
+the new timing set. The change first appeared when native code started
+filtering two 32 × 32 × 64 `R11G11B10_FLOAT` volumes from their individual
+texels. The recorded library and a fresh linear converter build both
+matched. With the optional optimization passes on or off, native
+differed in 1,134 output words. Each of the 1,135 differing channels
+moved by one packed code.
+
+An independent calculation using the original inputs reproduced all
+262,144 native words. Changing only the two filtered values per pixel
+to direct Metal sample readbacks reproduced every captured word. A
+separate shader exposed the samples themselves. Across 1,572,864 RGB
+components per implementation, native agreed with the calculation and
+the converter agreed with direct Metal. At pixel (416, 0) both paths
+used weight 17/32, yet the red result crossed a packing threshold.
+Exact rational arithmetic also confirmed the native samples at all
+disputed pixels. The full dispatch uses fast arithmetic, so this
+experiment explains these bytes without establishing a unique result
+on other hardware.
+
 In the targeted set, eight of thirty-one byte comparisons matched exactly.
 Twenty-three differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
