@@ -91,13 +91,12 @@ fn plain(g: &Group) -> bool {
 // barrier. Even a wrongly named barrier ends the window. Retain the first
 // possible reader since the boundary, as later groups can use other heaps.
 fn first_reader(plan: &Plan, indirect: bool) -> Option<usize> {
-    if !plan.rays.is_empty()
-        || !(if indirect {
-            plan.has_plain_indirect
-        } else {
-            plan.has_direct
-        })
-    {
+    let (enabled, floor) = if indirect {
+        (plan.has_plain_indirect, plan.indirect_clear_start)
+    } else {
+        (plan.has_direct, plan.color_start)
+    };
+    if !enabled || !plan.rays.is_empty() {
         return None;
     }
     let mut start = 0;
@@ -107,13 +106,7 @@ fn first_reader(plan: &Plan, indirect: bool) -> Option<usize> {
             Step::Group(g) => {
                 let group = &plan.checks[start..g.end];
                 start = g.end;
-                if step
-                    < if indirect {
-                        plan.indirect_clear_start
-                    } else {
-                        plan.color_start
-                    }
-                {
+                if step < floor {
                     continue;
                 }
                 if g.kind == GroupKind::OtherCompute
@@ -130,6 +123,11 @@ fn first_reader(plan: &Plan, indirect: bool) -> Option<usize> {
                 }
             }
             Step::Access(_) | Step::ColorClear(_) => {}
+            // This is a concrete ordered depth copy and replacement.
+            // Its admission visits all three placements and consumes
+            // overlapping evidence. Only the indirect route rechecks
+            // disjointness over the entire Execute at publication.
+            Step::DepthHandoff(_) if indirect => {}
             _ => reader = None,
         }
     }
@@ -190,7 +188,9 @@ impl ColorClear {
         } else {
             None
         };
-        let indirect = if owner.history.is_some() {
+        // Do not introduce a new kind of intervening operation while a
+        // depth clear is deferred. Its existing recording rules still apply.
+        let indirect = if owner.history.is_some() && !plan.pending_depth() {
             plan.indirect_clear_reader()
         } else {
             None
@@ -254,7 +254,7 @@ impl ColorClear {
             } else {
                 ("ClearRenderTargetView", 26)
             };
-            keep.require_growth_bounds(read.range, old, next, self.image)
+            keep.require_clear_bounds(read.range, old, next, self.image)
                 .map_err(|e| format!("{error} ({e})"))?;
             keep.handoff_warnings.push(format!(
                 "compatibility placed color clear without a D3D aliasing barrier: possible indirect SRV read t{} space {} at step {}, heap {:#x}, owner {:#x} {:?} [{:#x},{:#x}) to owner {:#x} {:?} [{:#x},{:#x}), DXGI {format}. Metal orders the requested whole {name} at step {step}. No contents inherited. Earlier invalidated samples have no promised value",
@@ -284,7 +284,7 @@ pub(super) struct Read {
     pub(super) step: usize,
     register: u32,
     space: u32,
-    // Only a plain indirect read may enter the protected growth path.
+    // Only a plain indirect read may enter the protected resize path.
     // The original direct packed-color decision remains independent.
     indirect: Option<Image>,
 }

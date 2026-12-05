@@ -1,4 +1,4 @@
-//! Additional requirements for growth or return to a used volume.
+//! Additional requirements for ordered changes of image extent.
 //! Activity checks the intact prefix, including grants. A retired interval
 //! can still have a contact in this Execute or work pending on another queue.
 use super::{handoff::QueueId, invalidation::Scope, strict_native, Image, Pins, Range, Registry};
@@ -10,15 +10,24 @@ pub(super) struct Resize {
     pub(super) after: Range,
     // Both sizes may round to the same allocation span.
     growing: bool,
-    // Only the direct, unconditional, whole-volume copy may replace
-    // previously valid contents. Keep its exact source for publication.
-    volume_input: Option<Range>,
+    initialization: Initialization,
+}
+
+#[derive(Clone, Copy)]
+enum Initialization {
+    // The caller supplies its own positive proof. Bounds alone can never
+    // authorize a partial store or spend the returning volume exception.
+    Growth,
+    Volume(Range),
+    WholeClear,
 }
 
 impl Resize {
     pub(super) fn range_name(self) -> &'static str {
         if self.growing {
             "growing image"
+        } else if matches!(self.initialization, Initialization::WholeClear) {
+            "shrinking image"
         } else {
             "returning volume pair"
         }
@@ -38,10 +47,26 @@ impl Resize {
     }
 
     // The shared protection check already requires actual queue order.
-    // A return acquires no extension and can follow a pending use of
-    // either exact owner. No other interval may still be pending.
+    // Only a returning volume may follow a pending use of either exact
+    // owner. A whole clear retains the stricter growth rule both ways.
     pub(super) fn pending_conflict(self, r: Range) -> bool {
-        self.overlaps(r) && r != self.before && (self.growing || r != self.after)
+        let returning = !self.growing && matches!(self.initialization, Initialization::Volume(_));
+        self.overlaps(r) && r != self.before && (!returning || r != self.after)
+    }
+
+    fn check_contacts(self, keep: &Pins) -> Result<(), String> {
+        if keep.allocations.iter().any(|(&id, owner)| {
+            owner.placement.as_ref().is_some_and(|p| {
+                let r = p.range(id);
+                r != self.before && r != self.after && self.overlaps(r)
+            })
+        }) {
+            return Err(format!(
+                "another placement already contacted the {} range",
+                self.range_name()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -56,7 +81,18 @@ impl Pins {
         after: Range,
         new: Image,
     ) -> Result<(), String> {
-        self.track_resize(before, old, after, new, None)
+        self.track_resize(before, old, after, new, Initialization::Growth)
+    }
+
+    // Called only for a real, ordered whole clear of the incoming image.
+    pub(super) fn require_clear_bounds(
+        &mut self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+    ) -> Result<(), String> {
+        self.track_resize(before, old, after, new, Initialization::WholeClear)
     }
 
     // Called only after the direct store and its possible reader are linked.
@@ -71,7 +107,12 @@ impl Pins {
         input: Range,
         submitted: bool,
     ) -> Result<(), String> {
-        self.track_resize(before, old, after, new, new.volume.then_some(input))?;
+        let init = if new.volume {
+            Initialization::Volume(input)
+        } else {
+            Initialization::Growth
+        };
+        self.track_resize(before, old, after, new, init)?;
         self.handoffs.protected.push(input);
         if !new.volume {
             if submitted {
@@ -89,17 +130,18 @@ impl Pins {
         old: Image,
         after: Range,
         new: Image,
-        volume_input: Option<Range>,
+        initialization: Initialization,
     ) -> Result<(), String> {
-        // Only the direct whole-store proof supplies a volume input.
-        // In particular require_growth_bounds cannot qualify a shrink.
+        // The indirect tile and sampled-store bounds checks remain growth only.
         let growing = new.grows_from(old) && before.hi <= after.hi;
-        let returning = volume_input.is_some() && new.replaces(old) && after.hi <= before.hi;
+        let shrinking = !matches!(initialization, Initialization::Growth)
+            && new.replaces(old)
+            && after.hi <= before.hi;
         let resize = Resize {
             before,
             after,
             growing,
-            volume_input,
+            initialization,
         };
         if !strict_native()
             || before.owner == after.owner
@@ -107,23 +149,13 @@ impl Pins {
             || before.lo != after.lo
             || before.lo >= before.hi
             || after.lo >= after.hi
-            || !(growing || returning)
+            || !(growing || shrinking)
             || self.retained_image(before, old).is_none()
             || self.retained_image(after, new).is_none()
         {
             return Err("resize requires two retained private native images".into());
         }
-        if self.allocations.iter().any(|(&id, owner)| {
-            owner.placement.as_ref().is_some_and(|p| {
-                let r = p.range(id);
-                r != before && r != after && resize.overlaps(r)
-            })
-        }) {
-            return Err(format!(
-                "another placement already contacted the {} range",
-                resize.range_name()
-            ));
-        }
+        resize.check_contacts(self)?;
         // The larger interval covers the intact prefix too. Protect the
         // pair in both directions through physical and ordered
         // diagnosis, including aliases created after this admission.
@@ -133,8 +165,8 @@ impl Pins {
     }
 
     // Recheck after every list has passed, under the common publication
-    // lock. For color the ordinary freshness or confirmed-write check
-    // still follows. For a volume the current full store makes *all*
+    // lock. For partial stores the ordinary freshness or confirmed-write
+    // check still follows. For a volume the current full store makes *all*
     // incoming texels independent of earlier values. A dynamic origin
     // miss suppresses the entire dispatch, including sibling stores.
     pub(super) fn check_resizes(
@@ -143,14 +175,30 @@ impl Pins {
         live: Option<&Registry>,
         reserved: impl Fn(usize) -> bool,
     ) -> Result<(), String> {
-        for &Resize {
-            before,
-            after,
-            volume_input,
-            growing,
-        } in &self.resizes
-        {
-            let action = if growing { "growth" } else { "return" };
+        for &resize in &self.resizes {
+            let Resize {
+                before,
+                after,
+                growing,
+                initialization,
+            } = resize;
+            let volume_input = match initialization {
+                Initialization::Volume(input) => Some(input),
+                Initialization::Growth => None,
+                Initialization::WholeClear => {
+                    // A later list, named endpoint or inactive operand can
+                    // introduce a third owner even on the retained suffix.
+                    resize.check_contacts(self)?;
+                    None
+                }
+            };
+            let action = if growing {
+                "growth"
+            } else if volume_input.is_some() {
+                "return"
+            } else {
+                "shrink"
+            };
             let q = queue
                 .filter(|_| !self.invalidations.incomplete)
                 .ok_or_else(|| {
