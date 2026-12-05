@@ -1136,6 +1136,10 @@ struct QueuedRequest {
 }
 
 impl QueuedRequest {
+    fn is_custom(&self) -> bool {
+        self.compression_format >= DSTORAGE_CUSTOM_COMPRESSION_0
+    }
+
     fn read_source_bytes_pooled(&self) -> Result<PooledBuf, i32> {
         match &self.source {
             QueuedSource::Memory { ptr, size } => {
@@ -1225,6 +1229,10 @@ impl Drop for OwnedD3D12Fence {
 
 enum QueueItem {
     Request(QueuedRequest),
+    Barrier(QueueBarrier),
+}
+
+enum QueueBarrier {
     Status {
         array_ptr: usize,
         array: Option<Arc<StatusArrayState>>,
@@ -1261,7 +1269,7 @@ enum SubmittedEntry {
 
 enum FrontAction {
     RequestBatch(Vec<QueuedRequest>),
-    BarrierItem(QueueItem),
+    Barrier(QueueBarrier),
     CustomDone(QueuedRequest, i32, PooledBuf),
 }
 
@@ -1295,6 +1303,8 @@ struct FirstFailureRecord {
 struct QueueInner {
     pending: VecDeque<QueueItem>,
     submitted: VecDeque<SubmittedEntry>,
+    #[cfg(test)]
+    pause_after_empty_scan: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
     in_flight: usize,
     closed: bool,
     worker_started: bool,
@@ -1576,17 +1586,14 @@ impl QueueState {
         st.in_flight = st.in_flight.saturating_sub(count);
     }
 
-    fn execute_barrier_item(&self, item: QueueItem) {
-        match &item {
-            QueueItem::Status {
+    fn execute_barrier_item(&self, item: QueueBarrier) {
+        match item {
+            QueueBarrier::Status {
                 array_ptr,
                 array,
                 index,
                 valid_slot,
             } => {
-                let array_ptr = *array_ptr;
-                let index = *index;
-                let valid_slot = *valid_slot;
                 let flush_err = self.flush_gpu_uploads().err();
                 if let Some(err_hr) = flush_err {
                     self.record_error(
@@ -1635,9 +1642,8 @@ impl QueueState {
                     );
                 }
             }
-            QueueItem::Signal { fence, value } => {
+            QueueBarrier::Signal { fence, value } => {
                 let fence_ptr = fence.ptr;
-                let value = *value;
                 // Prefer GPU-side Metal copy-queue fence signaling when GPU uploads are
                 // open or in flight: preserves strict post-copy ordering with zero CPU wait.
                 let native_fence = if fence_ptr != 0 {
@@ -1717,8 +1723,7 @@ impl QueueState {
                     }
                 }
             }
-            QueueItem::Event { handle } => {
-                let handle = *handle;
+            QueueBarrier::Event { handle } => {
                 if let Err(hr) = self.flush_gpu_uploads() {
                     self.record_error(
                         hr,
@@ -1760,7 +1765,6 @@ impl QueueState {
                     }
                 }
             }
-            QueueItem::Request(_) => unreachable!(),
         }
     }
 
@@ -1772,11 +1776,7 @@ impl QueueState {
         for entry in &st.submitted {
             match entry {
                 SubmittedEntry::InFlightCustom(_) => continue,
-                SubmittedEntry::Item(QueueItem::Request(req))
-                    if req.compression_format >= DSTORAGE_CUSTOM_COMPRESSION_0 =>
-                {
-                    return true;
-                }
+                SubmittedEntry::Item(QueueItem::Request(req)) if req.is_custom() => return true,
                 _ => break,
             }
         }
@@ -1825,9 +1825,7 @@ impl QueueState {
                 while idx < st.submitted.len() {
                     match &st.submitted[idx] {
                         SubmittedEntry::InFlightCustom(_) => idx += 1,
-                        SubmittedEntry::Item(QueueItem::Request(req))
-                            if req.compression_format >= DSTORAGE_CUSTOM_COMPRESSION_0 =>
-                        {
+                        SubmittedEntry::Item(QueueItem::Request(req)) if req.is_custom() => {
                             let slot = std::mem::replace(
                                 &mut st.submitted[idx],
                                 SubmittedEntry::Dispatching,
@@ -1841,6 +1839,14 @@ impl QueueState {
                             idx += 1;
                         }
                         _ => break,
+                    }
+                }
+                #[cfg(test)]
+                if st.submitted.is_empty() {
+                    if let Some((scanned, resume)) = st.pause_after_empty_scan.take() {
+                        drop(st);
+                        let _ = scanned.send(());
+                        let _ = resume.recv();
                     }
                 }
                 batch
@@ -1940,22 +1946,24 @@ impl QueueState {
                             CustomDecompCompletion::Pending => unreachable!(),
                         }
                     }
-                    Some(SubmittedEntry::Item(QueueItem::Request(req)))
-                        if req.compression_format < DSTORAGE_CUSTOM_COMPRESSION_0 =>
-                    {
+                    Some(SubmittedEntry::Item(QueueItem::Request(req))) => {
+                        // Submit can install a new front after the dispatch scan releases
+                        // the lock. Leave a custom request in place for the next scan,
+                        // which reserves its FIFO slot before preparing the callback.
+                        if req.is_custom() {
+                            continue;
+                        }
                         let mut batch = Vec::with_capacity(PARALLEL_REQ_BATCH);
                         let mut saw_mem_dest = false;
                         while batch.len() < PARALLEL_REQ_BATCH {
-                            let can_take = match st.submitted.front() {
-                                Some(SubmittedEntry::Item(QueueItem::Request(r)))
-                                    if r.compression_format < DSTORAGE_CUSTOM_COMPRESSION_0 =>
-                                {
-                                    !(saw_mem_dest
-                                        && matches!(r.source, QueuedSource::Memory { .. }))
-                                }
-                                _ => false,
+                            let Some(SubmittedEntry::Item(QueueItem::Request(r))) =
+                                st.submitted.front()
+                            else {
+                                break;
                             };
-                            if !can_take {
+                            if r.is_custom()
+                                || (saw_mem_dest && matches!(r.source, QueuedSource::Memory { .. }))
+                            {
                                 break;
                             }
                             let Some(SubmittedEntry::Item(QueueItem::Request(r))) =
@@ -1970,11 +1978,13 @@ impl QueueState {
                         }
                         FrontAction::RequestBatch(batch)
                     }
-                    Some(SubmittedEntry::Item(_)) => {
-                        let Some(SubmittedEntry::Item(item)) = st.submitted.pop_front() else {
+                    Some(SubmittedEntry::Item(QueueItem::Barrier(_))) => {
+                        let Some(SubmittedEntry::Item(QueueItem::Barrier(item))) =
+                            st.submitted.pop_front()
+                        else {
                             unreachable!();
                         };
-                        FrontAction::BarrierItem(item)
+                        FrontAction::Barrier(item)
                     }
                     Some(SubmittedEntry::Dispatching) => unreachable!(),
                 }
@@ -2010,7 +2020,7 @@ impl QueueState {
                     let mut st = self.inner.lock().unwrap();
                     st.in_flight = st.in_flight.saturating_sub(1);
                 }
-                FrontAction::BarrierItem(item) => {
+                FrontAction::Barrier(item) => {
                     self.execute_barrier_item(item);
                 }
             }
@@ -2115,6 +2125,10 @@ impl QueueState {
             self.ensure_worker_started();
             self.wake.notify_one();
         }
+    }
+
+    fn enqueue_barrier(self: &Arc<Self>, barrier: QueueBarrier) {
+        self.enqueue_item(QueueItem::Barrier(barrier));
     }
 
     fn enqueue_item(self: &Arc<Self>, item: QueueItem) {
@@ -2310,7 +2324,7 @@ unsafe extern "win64" fn ds_queue_enqueue_status(
     let valid_slot = array
         .as_ref()
         .is_some_and(|sa| sa.mark_pending(index));
-    obj.inner.state.enqueue_item(QueueItem::Status {
+    obj.inner.state.enqueue_barrier(QueueBarrier::Status {
         array_ptr: status_array,
         array,
         index,
@@ -2332,7 +2346,7 @@ unsafe extern "win64" fn ds_queue_enqueue_signal(this: *mut c_void, fence_ptr: u
     } else {
         false
     };
-    obj.inner.state.enqueue_item(QueueItem::Signal {
+    obj.inner.state.enqueue_barrier(QueueBarrier::Signal {
         fence: OwnedD3D12Fence {
             ptr: fence_ptr,
             owned: owned_d3d12_fence,
@@ -2355,7 +2369,7 @@ unsafe extern "win64" fn ds_queue_cancel_requests(this: *mut c_void, mask: u64, 
     let mut st = obj.inner.state.inner.lock().unwrap();
     st.pending.retain(|item| match item {
         QueueItem::Request(req) => (req.cancellation_tag & mask) != value,
-        _ => true,
+        QueueItem::Barrier(_) => true,
     });
 }
 
@@ -2475,7 +2489,7 @@ unsafe extern "win64" fn ds_queue_enqueue_set_event(this: *mut c_void, handle: H
     let Some(obj) = com_from_iface::<QueueObj>(this, queue_vtable()) else {
         return;
     };
-    obj.inner.state.enqueue_item(QueueItem::Event {
+    obj.inner.state.enqueue_barrier(QueueBarrier::Event {
         handle: handle as usize,
     });
 }
@@ -2534,6 +2548,8 @@ pub(super) fn new_queue_obj(desc: DSTORAGE_QUEUE_DESC, name_buf: Option<Box<[u8]
         inner: Mutex::new(QueueInner {
             pending: VecDeque::new(),
             submitted: VecDeque::new(),
+            #[cfg(test)]
+            pause_after_empty_scan: None,
             in_flight: 0,
             closed: false,
             worker_started: false,
@@ -2930,4 +2946,15 @@ pub(super) fn custom_decomp_singleton() -> usize {
         ComObj::add_ref(ptr as *mut ComObj<CustomDecompQueueObj>);
     }
     ptr
+}
+
+#[cfg(test)]
+pub(super) unsafe fn pause_after_empty_scan(
+    queue: usize,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let obj = com_from_iface::<QueueObj>(queue as *mut c_void, queue_vtable()).unwrap();
+    let (scanned_tx, scanned_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    obj.inner.state.inner.lock().unwrap().pause_after_empty_scan = Some((scanned_tx, resume_rx));
+    (scanned_rx, resume_tx)
 }

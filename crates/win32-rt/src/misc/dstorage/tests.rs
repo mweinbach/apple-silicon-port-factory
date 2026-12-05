@@ -865,9 +865,9 @@ fn queue_memory_file_sync_cancel_and_error_records() {
 
 #[test]
 fn dstorage_gpu_buffer_texture_and_fence_upload() {
-    if d3d12_metal::metal::device().is_none() {
+    let Some(device) = d3d12_metal::metal::device() else {
         return;
-    }
+    };
     unsafe {
         let mut factory = 0usize;
         assert_eq!(DStorageGetFactory(0, &mut factory), S_OK);
@@ -1031,17 +1031,19 @@ fn dstorage_gpu_buffer_texture_and_fence_upload() {
         req_mip_range.destination[8..12].copy_from_slice(&1u32.to_le_bytes()); // first_subresource
         req_mip_range.destination[12..16].copy_from_slice(&1u32.to_le_bytes()); // num_subresources
 
+        // On a timeout, join the worker before releasing its source buffers.
+        let queue = crate::com::ComPtr::from_raw(q as *mut c_void).unwrap();
+        // Separate overlapping writes by a completed fence. DirectStorage allows
+        // individual requests within a submission to finish in either order.
         queue_enqueue_request(q, &req_buf);
-        queue_enqueue_request(q, &req_tex_reg);
         queue_enqueue_request(q, &req_mips);
-        queue_enqueue_request(q, &req_mip_range);
         queue_enqueue_signal(q, fence_obj as usize, 42);
 
         // Fence must not signal before Submit().
         assert_eq!(Obj::get(fence_obj).f.completed(), 0);
 
         queue_submit(q);
-        Obj::get(fence_obj).f.wait_cpu(42, u64::MAX);
+        assert!(Obj::get(fence_obj).f.wait_cpu(42, 5000));
 
         assert_eq!(Obj::get(fence_obj).f.completed(), 42);
         let err_rec = queue_retrieve_error_record(q);
@@ -1052,10 +1054,35 @@ fn dstorage_gpu_buffer_texture_and_fence_upload() {
         let landed = res_ref.r.cpu_bytes(256, buf_plain.len()).unwrap();
         assert_eq!(landed, buf_plain);
 
+        let tex = crate::d3d12::resource::from_ptr(tex_res).unwrap();
+        assert_eq!(readback_tex2d_rgba8(&tex.r, 0), mips_pixels[..256]);
+        assert_eq!(readback_tex2d_rgba8(&tex.r, 1), mips_pixels[256..]);
+
+        queue_enqueue_request(q, &req_tex_reg);
+        queue_enqueue_request(q, &req_mip_range);
+        queue_enqueue_signal(q, fence_obj as usize, 43);
+        assert_eq!(Obj::get(fence_obj).f.completed(), 42);
+        queue_submit(q);
+        assert!(Obj::get(fence_obj).f.wait_cpu(43, 5000));
+        assert_eq!(queue_retrieve_error_record(q).failure_count, 0);
+
+        // Read on a separate Metal copy queue after the native fence. Only the
+        // center of mip 0 was replaced by the second submission.
+        let pixels = readback_tex2d_rgba8(&tex.r, 0);
+        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+            let inside = (2..6).contains(&(i % 8)) && (2..6).contains(&(i / 8));
+            assert_eq!(pixel, [if inside { 0xab } else { 0xcd }; 4], "pixel {i}");
+        }
+        assert_eq!(readback_tex2d_rgba8(&tex.r, 1), mip1_pixels);
+        eprintln!(
+            "DirectStorage fence and texture readback passed on {} (shader validation {})",
+            device.name, device.shader_validation
+        );
+
         Obj::release(fence_obj);
         crate::d3d12::com::com_release(tex_res);
         crate::d3d12::com::com_release(buf_res);
-        com_release(q);
+        drop(queue);
         com_release(factory);
     }
 }
@@ -1098,7 +1125,9 @@ fn make_tiles_request(
     req
 }
 
-fn readback_tex2d_rgba8(tex: &Arc<MtlResource>, w: u32, h: u32) -> Vec<u8> {
+fn readback_tex2d_rgba8(tex: &Arc<MtlResource>, mip: u32) -> Vec<u8> {
+    let w = (tex.desc.Width >> mip).max(1) as u32;
+    let h = (tex.desc.Height >> mip).max(1);
     let row_bytes = (w as usize) * 4;
     let row_pitch = row_bytes.next_multiple_of(256).max(256);
     let total = (row_pitch * h as usize) as u64;
@@ -1132,8 +1161,13 @@ fn readback_tex2d_rgba8(tex: &Arc<MtlResource>, w: u32, h: u32) -> Vec<u8> {
         row_pitch: row_pitch as u32,
         _pad: 0,
     };
-    cl.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(tex, 0), None)
-        .unwrap();
+    cl.copy_texture_region(
+        CopyLoc::Footprint(&rb, fp),
+        [0, 0, 0],
+        CopyLoc::Subresource(tex, mip),
+        None,
+    )
+    .unwrap();
     cl.close().unwrap();
     let v = queue.submit(&[&cl.cb]);
     queue.timeline.wait_cpu(v, u64::MAX);
@@ -1335,9 +1369,9 @@ fn dstorage_tiles_gpu_upload_and_readback() {
         let err_rec = queue_retrieve_error_record(q);
         assert_eq!(err_rec.failure_count, 0);
 
-        // Read back 256x256 GPU texture and verify every pixel in all 4 tile quadrants.
+        // Read back the 256x256 GPU texture and sample all four tile quadrants.
         let tex256_ref = crate::d3d12::resource::from_ptr(tex256_res).unwrap();
-        let px256 = readback_tex2d_rgba8(&tex256_ref.r, 256, 256);
+        let px256 = readback_tex2d_rgba8(&tex256_ref.r, 0);
         let check_px = |px: &[u8], w: usize, x: usize, y: usize, expected: [u8; 4]| {
             let off = (y * w + x) * 4;
             assert_eq!(&px[off..off + 4], &expected, "pixel mismatch at ({x}, {y})");
@@ -1354,7 +1388,7 @@ fn dstorage_tiles_gpu_upload_and_readback() {
 
         // Read back 192x192 texture and verify partial edge tile (1,1) landed at (128..192, 128..192).
         let tex192_ref = crate::d3d12::resource::from_ptr(tex192_res).unwrap();
-        let px192 = readback_tex2d_rgba8(&tex192_ref.r, 192, 192);
+        let px192 = readback_tex2d_rgba8(&tex192_ref.r, 0);
         check_px(&px192, 192, 128, 128, [0xA0, 0xB0, 0xC0, 0xFF]);
         check_px(&px192, 192, 191, 191, [0xA0u8.wrapping_add(63), 0xB0u8.wrapping_add(63), 0xC0, 0xFF]);
 
@@ -1384,6 +1418,142 @@ fn dstorage_tiles_gpu_upload_and_readback() {
         com_release(status);
         com_release(q);
         com_release(factory);
+    }
+}
+
+#[test]
+fn custom_submit_between_dispatch_scan_and_front_selection() {
+    use crate::kernel32::threads::{CloseHandle, CreateEventA, WaitForSingleObject};
+
+    for auto_submit in [false, true] {
+        unsafe {
+            let mut factory = 0;
+            assert_eq!(DStorageGetFactory(0, &mut factory), S_OK);
+            let mut custom = 0;
+            assert_eq!(
+                com_qi(
+                    factory,
+                    &IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE,
+                    &mut custom
+                ),
+                S_OK
+            );
+            let ready = custom_decomp_get_event(custom);
+            let done = CreateEventA(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            assert!(!ready.is_null() && !done.is_null());
+            let desc = DSTORAGE_QUEUE_DESC {
+                source_type: DSTORAGE_REQUEST_SOURCE_MEMORY as u64,
+                capacity: DSTORAGE_MIN_QUEUE_CAPACITY,
+                priority: 0,
+                _pad0: [0; 5],
+                name: std::ptr::null(),
+                device: 0,
+            };
+            let mut q = 0;
+            let mut status = 0;
+            assert_eq!(factory_create_queue(factory, &desc, 0, &mut q), S_OK);
+            assert_eq!(
+                factory_create_status_array(factory, 2, 0, &mut status),
+                S_OK
+            );
+
+            // One custom request, ordinary copies, status and event. In the auto case
+            // enqueue exactly enough to submit when the final event is added.
+            let entries = if auto_submit {
+                queue_query(q).request_count_until_auto_submit
+            } else {
+                4
+            };
+            let mut first = [0xff; 4];
+            let mut canceled = [0xcc; 4];
+            let mut decoded = [0xdd; 4];
+            let mut plain = vec![[0xee; 4]; usize::from(entries - 3)];
+            // Join the worker before its raw destinations go out of scope, even on failure.
+            let _queue = crate::com::ComPtr::from_raw(q as *mut c_void).unwrap();
+
+            // Drain a first submission. Hold just this worker after it scans an empty
+            // queue, with the lock released so Submit can install a new front.
+            let (scanned, resume) = queue::pause_after_empty_scan(q);
+            let raw = DSTORAGE_COMPRESSION_FORMAT_NONE;
+            queue_enqueue_request(
+                q,
+                &make_mem_to_mem_request(raw, b"head", &mut first, 4, 0, None),
+            );
+            queue_enqueue_status(q, status, 0);
+            queue_submit(q);
+            scanned
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(status_get_hresult(status, 0), S_OK);
+            assert_eq!(first, *b"head");
+
+            let format = if auto_submit {
+                u8::MAX
+            } else {
+                DSTORAGE_CUSTOM_COMPRESSION_0
+            };
+            queue_enqueue_request(
+                q,
+                &make_mem_to_mem_request(format, b"skip", &mut canceled, 4, 0xa1, None),
+            );
+            queue_enqueue_request(
+                q,
+                &make_mem_to_mem_request(format, b"xy", &mut decoded, 4, 0xb1, None),
+            );
+            queue_cancel(q, 0xf0, 0xa0);
+            for dst in &mut plain {
+                let req = make_mem_to_mem_request(raw, b"copy", dst, 4, 0xb2, None);
+                queue_enqueue_request(q, &req);
+            }
+            queue_enqueue_status(q, status, 1);
+            queue_enqueue_set_event(q, done);
+            if !auto_submit {
+                queue_submit(q);
+            }
+            assert_eq!(queue_query(q).empty_slot_count, desc.capacity - entries);
+            resume.send(()).unwrap();
+
+            assert_eq!(WaitForSingleObject(ready, 5000), WAIT_OBJECT_0);
+            let mut jobs: [DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST; 2] = std::mem::zeroed();
+            let mut count = 0;
+            assert_eq!(
+                custom_decomp_get_requests(custom, 2, jobs.as_mut_ptr(), &mut count),
+                S_OK
+            );
+            assert_eq!(count, 1);
+            assert_eq!(WaitForSingleObject(ready, 0), WAIT_TIMEOUT);
+            assert_eq!(status_get_hresult(status, 1), E_PENDING);
+            assert_eq!(WaitForSingleObject(done, 0), WAIT_TIMEOUT);
+            assert_eq!(queue_query(q).empty_slot_count, desc.capacity - entries);
+
+            let job = jobs[0];
+            assert_eq!(job.compression_format, format);
+            assert_eq!((job.src_size, job.dst_size), (2, 4));
+            let src = std::slice::from_raw_parts(job.src_buffer.cast::<u8>(), 2);
+            assert_eq!(src, b"xy");
+            std::slice::from_raw_parts_mut(job.dst_buffer.cast::<u8>(), 4)
+                .copy_from_slice(&[src[0], src[0], src[1], src[1]]);
+            let result = DSTORAGE_CUSTOM_DECOMPRESSION_RESULT {
+                id: job.id,
+                result: S_OK,
+                _pad0: 0,
+            };
+            assert_eq!(custom_decomp_set_results(custom, &[result]), S_OK);
+            assert_eq!(custom_decomp_set_results(custom, &[result]), E_INVALIDARG);
+            assert_eq!(WaitForSingleObject(done, 5000), WAIT_OBJECT_0);
+            assert_eq!(status_get_hresult(status, 1), S_OK);
+            assert_eq!(decoded, *b"xxyy");
+            assert!(plain.iter().all(|bytes| bytes == b"copy"));
+            assert_eq!(canceled, [0xcc; 4]);
+            assert_eq!(queue_query(q).empty_slot_count, desc.capacity);
+            assert_eq!(queue_retrieve_error_record(q).failure_count, 0);
+
+            com_release(status);
+            CloseHandle(done);
+            CloseHandle(ready);
+            com_release(custom);
+            com_release(factory);
+        }
     }
 }
 
@@ -2397,6 +2567,9 @@ fn dstorage_concurrent_set_request_results_and_close_mid_flight() {
             .map(|p| p.iter().map(|&b| b ^ 0x3C).collect())
             .collect();
         let mut dsts: Vec<Vec<u8>> = (0..N).map(|_| vec![0u8; 4096]).collect();
+        let mut ignored_dst = vec![0x77u8; 4096];
+        let mut pending_dst = vec![0x88u8; 4096];
+        let queue = crate::com::ComPtr::from_raw(q as *mut c_void).unwrap();
 
         for i in 0..N {
             let req = make_mem_to_mem_request(
@@ -2475,8 +2648,8 @@ fn dstorage_concurrent_set_request_results_and_close_mid_flight() {
         }
         assert_eq!(queue_query(q).empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
 
-        // Enqueue a custom request, submit, and Close() while in flight -> must not hang.
-        let mut ignored_dst = vec![0x77u8; 4096];
+        // Close with one callback handed out and another still awaiting collection.
+        // The caller retains the first job's buffers until it reports the result.
         let req_close = make_mem_to_mem_request(
             DSTORAGE_CUSTOM_COMPRESSION_0,
             &encodeds[0],
@@ -2486,12 +2659,62 @@ fn dstorage_concurrent_set_request_results_and_close_mid_flight() {
             None,
         );
         queue_enqueue_request(q, &req_close);
+        queue_enqueue_request(
+            q,
+            &make_mem_to_mem_request(
+                DSTORAGE_CUSTOM_COMPRESSION_0,
+                &encodeds[1],
+                &mut pending_dst,
+                4096,
+                1000,
+                None,
+            ),
+        );
         queue_submit(q);
+        assert_eq!(
+            crate::kernel32::threads::WaitForSingleObject(custom_ev, 5000),
+            WAIT_OBJECT_0
+        );
+        let mut job: DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST = std::mem::zeroed();
+        let mut count = 0;
+        assert_eq!(
+            custom_decomp_get_requests(custom_q, 1, &mut job, &mut count),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        assert_eq!(
+            crate::kernel32::threads::WaitForSingleObject(custom_ev, 0),
+            WAIT_OBJECT_0
+        );
         queue_close(q);
+        assert_eq!(
+            crate::kernel32::threads::WaitForSingleObject(custom_ev, 0),
+            WAIT_TIMEOUT
+        );
+        assert_eq!((job.src_size, job.dst_size), (4096, 4096));
+        let src = std::slice::from_raw_parts(job.src_buffer.cast::<u8>(), 4096);
+        let dst = std::slice::from_raw_parts_mut(job.dst_buffer.cast::<u8>(), 4096);
+        for (d, &s) in dst.iter_mut().zip(src) {
+            *d = s ^ 0x3c;
+        }
+        assert_eq!(
+            custom_decomp_set_results(
+                custom_q,
+                &[DSTORAGE_CUSTOM_DECOMPRESSION_RESULT {
+                    id: job.id,
+                    result: S_OK,
+                    _pad0: 0,
+                }],
+            ),
+            S_OK
+        );
+        assert!(ignored_dst.iter().all(|&b| b == 0x77));
+        assert!(pending_dst.iter().all(|&b| b == 0x88));
+        assert_eq!(queue_query(q).empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
 
         crate::kernel32::threads::CloseHandle(custom_ev);
         com_release(status);
-        com_release(q);
+        drop(queue);
         com_release(custom_q);
         com_release(factory);
     }
