@@ -938,8 +938,8 @@ impl CommandList {
             let mut depth_ro_dc = false;
             let mut stencil_ro_dc = false;
             // An ordered layered draw may reuse the pass. A native SRV can
-            // select either exposed plane after recording, and a D3D11 read-only plane
-            // must survive a view switch. DontCare leaves contents undefined.
+            // select either exposed plane after recording. A D3D11 read-only
+            // plane must survive a view switch. DontCare leaves it undefined.
             let r = &*(v.resource as *const Resource);
             let ro = view_flags::DSV_READ_ONLY_DEPTH | view_flags::DSV_READ_ONLY_STENCIL;
             let d3d11_read_only = v.flags & view_flags::D3D11_DSV != 0 && v.flags & ro != 0;

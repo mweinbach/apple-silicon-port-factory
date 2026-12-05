@@ -17,7 +17,7 @@ use crate::{
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind as Kind, SamplerLod},
     runtime::DescriptorTableEntry as Slot,
-    DescriptorRangeType as Class,
+    DescriptorRangeType as Class, ShaderStage,
 };
 use objc2_metal::{MTLReadWriteTextureTier as Tier, MTLTextureType as Texture};
 
@@ -490,9 +490,16 @@ impl Check {
                             "D32S8 pool slot does not contain the checked Metal view".into()
                         );
                     }
-                    let component = kind.texture_component().unwrap();
+                    // The depth view supplies (D, 0, 0, 1) to ordinary reads.
+                    // Comparison instructions use its red depth value directly.
+                    // Stencil remains an integer load through a separate view.
+                    let supported = match (*dxgi, kind.texture_component()) {
+                        (21, Some(9)) => !a.comparison || a.sampled,
+                        (22, Some(5)) => !a.comparison && !a.sampled && a.texel_load,
+                        _ => false,
+                    };
                     if self.producer != dxil_metal::ShaderProducer::NativeDxil
-                        || self.stage != dxil_metal::ShaderStage::Compute
+                        || !matches!(self.stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment)
                         || a.class != Class::Srv
                         || !a.read
                         || a.write
@@ -500,12 +507,9 @@ impl Check {
                         || a.globally_coherent
                         || a.raster_ordered
                         || a.counter
-                        || !matches!(
-                            (*dxgi, component, a.comparison, a.sampled, a.texel_load),
-                            (21, 9, false, _, _) | (21, 9, true, true, _) | (22, 5, false, false, true)
-                        )
+                        || !supported
                     {
-                        return Err("D32S8 requires a native DXIL compute float depth read, depth comparison or unsigned stencil load".into());
+                        return Err("D32S8 requires a native DXIL compute, vertex or fragment float depth read, depth comparison or unsigned stencil load".into());
                     }
                     aliases.texture(owner, *mips, *slices, Mode::Read);
                     return Ok(());

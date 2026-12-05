@@ -32,19 +32,18 @@ fn read_only_dsv(
     if !v.matches_depth(r, format, samples) {
         return Ok(false);
     }
-    if r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8 {
-        return Ok(depth_flag && stencil_flag);
-    }
     // D3D12_RESOURCE_STATE_DEPTH_READ also permits simultaneous shader
     // reads when the PSO disables depth writes. Prove that case only for
-    // the real, single-plane attachment. A memoryless substitute retains
-    // the original DSV's binding restrictions on the placement.
+    // a real attachment with stencil disabled. Track combined storage as
+    // one alias, so a writer on either plane conflicts with either SRV.
+    // A memoryless substitute retains the DSV's binding restrictions.
     let test_only = !transient
         && v.flags & view_flags::D3D11_DSV == 0
         && matches!(state, NativeDepth::TestOnly | NativeDepth::Unused)
-        && matches!(r.desc.Format, 39 | 53) // R32_TYPELESS or R16_TYPELESS
+        && matches!(r.desc.Format, 19 | 39 | 53)
         && samples == 1;
-    Ok(depth_flag || test_only)
+    let flagged = depth_flag && (r.mtl_format != MTLPixelFormat::Depth32Float_Stencil8 || stencil_flag);
+    Ok(flagged || test_only)
 }
 
 fn graphics_inputs(

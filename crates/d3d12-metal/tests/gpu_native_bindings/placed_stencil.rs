@@ -3,6 +3,8 @@
 use super::*;
 #[path = "placed_stencil/depth.rs"]
 mod depth;
+#[path = "placed_stencil/planes.rs"]
+mod planes;
 #[path = "placed_stencil/shape.rs"]
 mod shape;
 use d3d12_metal::metal::cmdlist::{Barrier, TargetView};
@@ -124,9 +126,11 @@ pub(super) fn run(q: &Queue) {
     }
     eprintln!("placed depth/stencil clears and plane reads passed");
     dormant(q, &parent, &b, &rs, &p);
+    sample_bound_depth(q, &parent, b.desc, (19, 20, 21), 0.875);
     sample_bound_depth(q, &parent, b.desc, (39, 40, 41), 0.625);
     // 26214 / 65535 is the D16 value nearest 0.4.
     sample_bound_depth(q, &parent, b.desc, (53, 55, 56), 0.4);
+    planes::run(q, b.desc);
     shape::run(q, b.desc);
 }
 
@@ -474,7 +478,7 @@ fn sample_bound_depth(
     let view = |r: &Resource, flags| TargetView::dsv(r, Some(&words(flags))).unwrap();
     let d3d11 = |flags| TargetView::dsv_for_d3d11(&source, &words(flags)).unwrap();
     let clear_depth = |list: &mut CommandList, r: &Resource, value| unsafe {
-        list.clear_dsv(&view(r, 0), true, value, false, 0, &[])
+        list.clear_dsv(&view(r, 0), true, value, storage == 19, 17, &[])
             .unwrap()
     };
     const SAMPLE: u32 = 0x20 | 0x80; // DEPTH_READ | PIXEL_SHADER_RESOURCE
@@ -516,7 +520,8 @@ fn sample_bound_depth(
         list.close().unwrap();
         list
     };
-    let flagged = view(&source, 1);
+    let read_only = if storage == 19 { 3 } else { 1 };
+    let flagged = view(&source, read_only);
     let normal = view(&source, 0);
     let valid = record(flagged, &off, false, false);
     let active = record(normal, &test, false, true);
@@ -552,7 +557,7 @@ fn sample_bound_depth(
     select(&source);
     for (list, switched) in [
         (valid, false),
-        (record(d3d11(1), &test, false, false), false),
+        (record(d3d11(read_only), &test, false, false), false),
         (active, true),
     ] {
         write(&colors, &[GUARD; 128]);
