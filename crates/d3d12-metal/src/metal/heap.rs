@@ -11,6 +11,8 @@ pub type MtlHeap = ProtocolObject<dyn MTLHeap>;
 #[derive(Default)]
 pub(crate) struct PlacedHeapTracker {
     pub next_uid: u64,
+    /// Lifetime history cannot rely on the short-lived alias hints below.
+    pub ever_retired: bool,
     /// `(uid, lo, hi, may_alias_flag)`
     pub live: Vec<(u64, u64, u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// `(lo, hi, retire_submit_epoch)`

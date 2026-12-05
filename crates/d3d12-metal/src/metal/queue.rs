@@ -18,6 +18,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 pub type MtlQueue = ProtocolObject<dyn MTL4CommandQueue>;
 pub type MtlCommandBuffer = ProtocolObject<dyn MTL4CommandBuffer>;
 
+enum RawSubmit {
+    Immediate,
+    D3dLists,
+    UnplacedPresent,
+}
+
 /// Result of [`Queue::execute_command_lists`] / [`Queue::execute_command_lists_at`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecuteResult {
@@ -1767,6 +1773,14 @@ impl Queue {
         self.submit_with_logs(cbs, Vec::new())
     }
 
+    /// Only for a single internally encoded present whose entire resource
+    /// set is known to be independent of placed heaps. Never tag the
+    /// reusable command buffer itself. Keep normal admission and callbacks.
+    pub(super) fn submit_unplaced_present(&self, cb: &MtlCommandBuffer) -> u64 {
+        self.try_submit_raw(&[cb], Vec::new, RawSubmit::UnplacedPresent)
+            .unwrap_or_else(|e| self.reject_submission(e))
+    }
+
     /// Submit one closed runtime command list and eagerly signal its timeline value.
     pub fn submit_immediate_list(&self, list: &mut super::cmdlist::CommandList) -> u64 {
         self.try_submit_immediate_list(list).unwrap_or_else(|e| self.reject_submission(e))
@@ -1790,7 +1804,7 @@ impl Queue {
                 self.trace_list_submission(list, log.as_ref());
                 log.into_iter().collect()
             },
-            false,
+            RawSubmit::Immediate,
         )
     }
 
@@ -1825,13 +1839,13 @@ impl Queue {
     /// Commit closed command buffers in order and eagerly signal `self.timeline`,
     /// folding in any previously deferred `unsignaled` command buffers or `PassLog`s.
     pub fn submit_with_logs(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.try_submit_raw(cbs, || logs, false).unwrap_or_else(|e| self.reject_submission(e))
+        self.try_submit_raw(cbs, || logs, RawSubmit::Immediate).unwrap_or_else(|e| self.reject_submission(e))
     }
 
     /// Like [`Self::submit`], returning the native admission diagnostic before
     /// any command buffer in a rejected batch is committed.
     pub fn try_submit(&self, cbs: &[&MtlCommandBuffer]) -> Result<u64, String> {
-        self.try_submit_raw(cbs, Vec::new, false)
+        self.try_submit_raw(cbs, Vec::new, RawSubmit::Immediate)
     }
 
     /// Most recent unconsumed compatibility rejection or asynchronous native
@@ -1852,10 +1866,11 @@ impl Queue {
         &self,
         cbs: &[&MtlCommandBuffer],
         logs: impl FnOnce() -> Vec<super::passtiming::PassLog>,
-        d3d: bool,
+        kind: RawSubmit,
     ) -> Result<u64, String> {
         let (hold, gate) = super::native::admit_observed(
             cbs.iter().copied(), None::<fn(String)>, Some(&self.admission_error),
+            matches!(kind, RawSubmit::UnplacedPresent) && cbs.len() == 1,
         )?;
         let logs = logs();
         let value = if let Some(gate) = gate.as_deref() {
@@ -1869,7 +1884,7 @@ impl Queue {
             } else {
                 self.submit_eager(cbs, None, logs, false, Some(gate))
             }
-        } else if d3d {
+        } else if matches!(kind, RawSubmit::D3dLists) {
             self.submit_d3d_lists_inner(cbs, None, logs, false)
         } else {
             self.submit_with_logs_inner(cbs, None, logs, false)
@@ -2016,7 +2031,7 @@ impl Queue {
     /// or demand boundary (`signal`, non-elided `wait`, `flush_timeline`, `Present`,
     /// `wait_idle`, `submit`, CB reuse, `MAX_COALESCED_CBS`, or 8 pending `PassLog`s).
     pub fn submit_d3d_lists(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.try_submit_raw(cbs, || logs, true).unwrap_or_else(|e| self.reject_submission(e))
+        self.try_submit_raw(cbs, || logs, RawSubmit::D3dLists).unwrap_or_else(|e| self.reject_submission(e))
     }
 
     fn submit_d3d_lists_inner(
@@ -2216,7 +2231,7 @@ impl Queue {
     ) -> Result<ExecuteResult, String> {
         let cbs = batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow);
         let (hold, gate) = super::native::admit_observed(
-            cbs.map(|(cb, _)| &**cb), on_fault, Some(&self.admission_error),
+            cbs.map(|(cb, _)| &**cb), on_fault, Some(&self.admission_error), false,
         )?;
         let gate = gate.as_deref().map(|g| (g, hold.as_ref().and_then(|h| h.depth_boundary())));
         let result = if let Some((before, after)) = hold.as_ref().and_then(|h| h.depth_commands()) {

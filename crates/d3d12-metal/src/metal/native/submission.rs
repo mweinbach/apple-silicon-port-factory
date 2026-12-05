@@ -154,10 +154,16 @@ impl Hold {
 }
 
 #[cfg(target_os = "macos")]
-pub(in crate::metal) fn admit<'a>(
-    cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
+pub(in crate::metal) fn admit(
+    cb: &MtlCommandBuffer,
+    guarded: bool,
 ) -> Result<Option<Hold>, String> {
-    admit_observed(cbs, None::<fn(String)>, None).map(|(hold, _)| hold)
+    // Private timing owns this closed recording through feedback. Reject
+    // before publication. An untracked lease alone cannot validate a guard.
+    if guarded && recording(cb).is_none() {
+        return Err("missing native admission for guarded timing".into());
+    }
+    admit_observed([cb], None::<fn(String)>, None, false).map(|(hold, _)| hold)
 }
 
 /// An observed ray batch or guarded mip dispatch uses a private shared event. The queue signals 1
@@ -167,8 +173,11 @@ pub(in crate::metal) fn admit_observed<'a>(
     cbs: impl IntoIterator<Item = &'a MtlCommandBuffer>,
     on_fault: Option<impl FnOnce(String) + Send + 'static>,
     errors: Option<&Arc<Mutex<Option<String>>>>,
+    unplaced_present: bool,
 ) -> Result<(Option<Hold>, Option<Arc<Fence>>), String> {
-    if RECORDINGS.load(Ordering::Acquire) == 0 {
+    // Raw work can outlive the last attached recording, and can race
+    // creation of placed images. Strict history must see it in both cases.
+    if RECORDINGS.load(Ordering::Acquire) == 0 && !super::registry::strict_native() {
         return Ok((None, None));
     }
     let mut hold = Hold::default();
@@ -183,7 +192,7 @@ pub(in crate::metal) fn admit_observed<'a>(
     let mut pages = super::indexed::Cache::default();
     for (i, cb) in cbs.into_iter().enumerate() {
         let Some(recording) = recording(cb) else {
-            complete = false;
+            complete &= unplaced_present;
             continue;
         };
         if recording.ivars().claimed.swap(true, Ordering::AcqRel) {
@@ -294,5 +303,6 @@ pub(in crate::metal) fn admit_observed<'a>(
         );
         gate
     });
-    Ok(((!hold.rings.is_empty()).then_some(hold), gate))
+    let retain = !hold.rings.is_empty() || hold.pins.holds_untracked_work();
+    Ok((retain.then_some(hold), gate))
 }

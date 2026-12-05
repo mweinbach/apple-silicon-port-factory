@@ -161,9 +161,16 @@ impl Arguments {
     }
 }
 
+// A protected sibling transfer publishes its warning after the queue
+// joins this positive GPU report with every physical completion.
+pub(super) struct Notice {
+    pub(super) history: String,
+    pub(super) after_success: Option<Arc<OnceLock<String>>>,
+}
+
 struct Witness {
     args: Arc<Arguments>,
-    invalidation: Arc<OnceLock<String>>,
+    invalidation: Arc<OnceLock<Notice>>,
     warning: String,
 }
 impl Report for Witness {
@@ -195,11 +202,24 @@ impl Report for Witness {
         }
         // A rejected admission or a suppressed transfer never earns a
         // compatibility warning. Publish before the queue's guest signals.
-        let invalidation = self
+        let Notice {
+            history,
+            after_success,
+        } = self
             .invalidation
             .get()
             .ok_or("missing tiled image invalidation")?;
-        log::warn!(target: "d3d", "{}. GPU grid {:?}, list[{}] = {:#x}. {invalidation}", self.warning, p.observed, p.index, p.tile);
+        let message = format!(
+            "{}. GPU grid {:?}, list[{}] = {:#x}. {history}",
+            self.warning, p.observed, p.index, p.tile
+        );
+        if let Some(notice) = after_success {
+            notice
+                .set(message)
+                .map_err(|_| "duplicate tiled image report")?;
+        } else {
+            log::warn!(target: "d3d", "{message}");
+        }
         Ok(())
     }
 }
