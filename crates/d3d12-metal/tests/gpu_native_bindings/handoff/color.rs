@@ -327,6 +327,66 @@ fn contained_prefix(q: &Queue) {
     check(&c, &w, 0);
 }
 
+// A submitted clear of the incoming owner rules out the fresh case.
+// A later verified full store to the non-equivalent old image invalidates
+// that clear. Its Metal feedback can arrive after the queue timeline.
+fn prior_store(q: &Queue) {
+    let f = Pair::new(q);
+    let seed = Pair::new(q);
+    let mut init = begin(&f.a);
+    unsafe {
+        init.clear_rtv(&TargetView::rtv(&f.dst[1], None).unwrap(), [0.25; 4], &[])
+            .unwrap();
+    }
+    execute(q, init);
+    let mut pending = f.pair();
+    pending.close().unwrap();
+    decline(q, &pending, "prior accepted use");
+
+    let write = Dispatch::new(
+        UPDATE,
+        &[&seed.old[0], &seed.old[1]],
+        &[&seed.mid[0], &f.old[1]],
+        None,
+    );
+    let mut old = begin(&f.a);
+    seed.first.run(&mut old, GRID);
+    old.aliasing_barrier(None, Some(&f.old[1]));
+    old.barrier_list(&[
+        transition(&f.old[1], 0x40, 4),
+        transition(&seed.mid[0], 8, 0x40),
+    ]);
+    old.discard_resource(&f.old[1], None);
+    old.barrier_list(&[
+        transition(&f.old[1], 4, 8),
+        transition(&seed.mid[0], 0x40, 8),
+    ]);
+    write.run(&mut old, GRID);
+    old.barrier_list(&[transition(&f.old[1], 8, 0x40)]);
+    old.close().unwrap();
+    // Recording and closing do not make a write real.
+    decline(q, &pending, "prior accepted use");
+    q.try_submit(&[&old.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+
+    let mut l = f.pair();
+    l.barrier_list(&f.dst.each_ref().map(|r| transition(r, 8, 0x800)));
+    let [c, w] = f.dst.each_ref().map(|r| Transfer::download(&mut l, r));
+    l.close().unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Err(e) = q.try_submit(&[&l.cb]) {
+        assert!(
+            e.contains("no confirmed ordered invalidation") && std::time::Instant::now() < limit,
+            "{e}"
+        );
+        std::thread::yield_now();
+    }
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    check(&c, &w, 0);
+}
+
 pub(super) fn run(q: &Queue) {
     eprintln!("color readbacks");
     readbacks(q);
@@ -336,4 +396,5 @@ pub(super) fn run(q: &Queue) {
     concurrent(q);
     growing_extent(q);
     contained_prefix(q);
+    prior_store(q);
 }

@@ -13,11 +13,12 @@ use objc2_foundation::NSObject;
 use std::cell::OnceCell;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 
 struct Recorded {
     claimed: AtomicBool,
+    writes: OnceLock<Arc<super::ConfirmedWrites>>,
     visible_chunks: usize,
     plan: Box<Plan>,
     ring: Arc<Mutex<UploadRing>>,
@@ -63,6 +64,15 @@ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
     }
 }
 
+// A command buffer has exactly one accepted recording. Attach feedback to
+// the actual Metal commit, including when the queue coalesces submissions.
+pub(in crate::metal) fn write_feedback(cbs: &[&MtlCommandBuffer]) -> Vec<Arc<super::ConfirmedWrites>> {
+    if RECORDINGS.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    cbs.iter().filter_map(|cb| recording(cb)?.ivars().writes.get().cloned()).collect()
+}
+
 /// A prepared batch may still hold the old logical buffer after list locks
 /// have been released. Keep its checks, bytes and one-commit identity intact.
 pub(in crate::metal) fn begin(cb: &mut Retained<MtlCommandBuffer>) -> Result<usize, String> {
@@ -88,6 +98,7 @@ pub(in crate::metal) fn attach(
 ) {
     let obj = Recording::alloc().set_ivars(Recorded {
         claimed: AtomicBool::new(false),
+        writes: OnceLock::new(),
         visible_chunks,
         plan,
         ring,
@@ -159,6 +170,7 @@ pub(in crate::metal) fn admit_observed<'a>(
     }
     let mut hold = Hold::default();
     let mut claims = Claims::default();
+    let mut writes = Vec::new();
     // Keep a single live owner set from the first native recording to the
     // last. A concurrent retirement cannot split a named handoff in two.
     let registry_guard = OnceCell::new();
@@ -184,6 +196,7 @@ pub(in crate::metal) fn admit_observed<'a>(
             .map_err(|e| format!("command buffer {i}, {e}"))?;
         admit_rays(&recorded.plan.rays, live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
+        writes.push(hold.pins.take_writes(&recorded.plan.encoded_clears));
     }
     drop(pages);
     drop(registry_guard);
@@ -199,8 +212,11 @@ pub(in crate::metal) fn admit_observed<'a>(
     } else {
         None
     };
-    let completed = hold.pins.publish_placements(errors)?;
-    for recording in &claims.recordings {
+    let completed = hold.pins.publish_placements(errors, observe.is_some())?;
+    for (recording, writes) in claims.recordings.iter().zip(writes) {
+        if let Some(writes) = hold.pins.commit_writes(writes) {
+            recording.ivars().writes.set(writes).unwrap_or_else(|_| unreachable!("one admission per recording"));
+        }
         hold.rays
             .extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
     }
@@ -227,6 +243,7 @@ pub(in crate::metal) fn admit_observed<'a>(
                         first.get_or_insert(e);
                     }
                 }
+                let success = first.is_none();
                 if let Some(e) = first {
                     if let Some(on_fault) = on_fault {
                         on_fault(e);
@@ -235,7 +252,7 @@ pub(in crate::metal) fn admit_observed<'a>(
                         *errors.lock().unwrap() = Some(e);
                     }
                 }
-                completed();
+                completed(success);
                 // This private event has no deferred signals or queue backpointer.
                 done.signal_cpu(2);
             }),
