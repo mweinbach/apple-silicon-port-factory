@@ -181,8 +181,8 @@ pub(in crate::metal) fn admit_observed<'a>(
     // A rejected batch can still be repaired and retried by Rust callers.
     let watch_rays = on_fault.is_some()
         && claims.recordings.iter().any(|r| !r.ivars().plan.rays.is_empty());
-    let watch_mips = !hold.pins.reports.is_empty() && (errors.is_some() || on_fault.is_some());
-    let observe = if watch_rays || watch_mips {
+    let watch_reports = !hold.pins.reports.is_empty() && (errors.is_some() || on_fault.is_some());
+    let observe = if watch_rays || watch_reports {
         Some(Arc::new(Fence::new(0).ok_or("native completion event allocation failed")?))
     } else {
         None

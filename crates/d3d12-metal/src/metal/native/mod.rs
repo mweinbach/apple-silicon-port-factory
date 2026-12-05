@@ -5,6 +5,7 @@
 //! actual backing objects through the queue timeline. See
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
+mod guarded;
 mod inputs;
 mod mip;
 mod ordered;
