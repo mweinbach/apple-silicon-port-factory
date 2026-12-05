@@ -37,7 +37,7 @@ fn take(next: &mut u32, count: u32, limit: u32) -> Result<u32, Failure> {
 }
 
 impl Slots {
-    pub fn new(request: &ProgramRequest, stage: u32) -> Result<Self, Failure> {
+    pub fn new<M>(request: &ProgramRequest<M>, stage: u32) -> Result<Self, Failure> {
         let mut push = None;
         for p in &request.pushes {
             if p.size == 0 || (p.offset | p.size) % 4 != 0 || p.offset.checked_add(p.size).is_none()

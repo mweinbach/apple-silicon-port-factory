@@ -99,6 +99,15 @@ impl MetalTarget {
             && flags.split_whitespace().any(|f| f == standard)
     }
 
+    /// A portable build pins the complete ordered argument list, including
+    /// math flags. A later option can override an earlier one.
+    pub(crate) fn matches_compile_profile(self, identity: &str) -> bool {
+        self.matches_offline_identity(identity)
+            && identity
+                .rsplit_once(" flags=")
+                .is_some_and(|(_, flags)| flags == compile_flags(Some(self), self.msl).join(" "))
+    }
+
     /// Verify a complete offline library's platform and minimum deployment
     /// version against this target without invoking a compiler or a GPU.
     pub fn check_deployment(self, header: &[u8]) -> Result<(), Error> {
@@ -220,6 +229,26 @@ pub struct MetalToolchain {
     identity: String,
 }
 
+fn compile_flags(target: Option<MetalTarget>, msl: MslCompileOptions) -> Vec<String> {
+    let mut flags = vec![
+        format!("-std={}", msl.std_version),
+        "-O2".into(),
+        "-Wno-unused-variable".into(),
+    ];
+    if let Some(t) = target {
+        flags.extend([
+            format!("-mtargetos={}", t.os("")),
+            "-fno-fast-math".into(),
+            "-ffp-contract=off".into(),
+            "-Werror=date-time".into(),
+        ]);
+    }
+    if msl.rtz_fp_conversion {
+        flags.push("-fmetal-rtz-fp-conversion".into());
+    }
+    flags
+}
+
 impl MetalToolchain {
     /// Resolve the historical macOS language fallback, deployment target and
     /// compiler math defaults. Pass [`MslCompileOptions::from_env`] for the CLI.
@@ -244,22 +273,7 @@ impl MetalToolchain {
                 &format!("xcrun --sdk {sdk} {}", args.join(" ")),
             )
         };
-        let mut flags = vec![
-            format!("-std={}", msl.std_version),
-            "-O2".into(),
-            "-Wno-unused-variable".into(),
-        ];
-        if let Some(t) = target {
-            flags.extend([
-                format!("-mtargetos={}", t.os("")),
-                "-fno-fast-math".into(),
-                "-ffp-contract=off".into(),
-                "-Werror=date-time".into(),
-            ]);
-        }
-        if msl.rtz_fp_conversion {
-            flags.push("-fmetal-rtz-fp-conversion".into());
-        }
+        let flags = compile_flags(target, msl);
         let mut tools = Self {
             sdk: xcrun(&["--show-sdk-path"])?.into(),
             metal: xcrun(&["--find", "metal"])?.into(),
