@@ -8,7 +8,7 @@ use super::state::{
     DispatchExact, DrawOp, DrawSeg, DynSnapshot, Encoder, FullWhy, GfxState, COMPUTE_STAGES,
     GFX_DIRTY_ALL, NO_VTX, PRE_RASTER, STAGE_FRAGMENT,
 };
-use super::CommandList;
+use super::{BufferAddress, CommandList, IndirectBuffer};
 use crate::metal::binding::{self, MtlArgumentTable};
 use crate::metal::clear;
 use crate::metal::encstats as stats;
@@ -1247,6 +1247,36 @@ impl CommandList {
         args_cpu: Option<&[u8]>,
         count: Option<u64>,
     ) -> Result<(), String> {
+        self.execute_indirect_addresses(l, max_count, args.into(), args_cpu, count.map(Into::into))
+    }
+
+    /// Use the exact named D3D buffers when the caller has them. Keep the
+    /// raw address API for generated commands and address-only callers.
+    pub fn execute_indirect_buffers(
+        &mut self,
+        l: &IndirectLayout,
+        max_count: u32,
+        args: IndirectBuffer,
+        args_cpu: Option<&[u8]>,
+        count: Option<IndirectBuffer>,
+    ) -> Result<(), String> {
+        let bytes = u64::from(max_count) * u64::from(l.stride);
+        if !args.covers(bytes, 4) || count.is_some_and(|b| !b.covers(4, 4)) {
+            return Err("invalid indirect buffer range or alignment".into());
+        }
+        self.execute_indirect_addresses(
+            l, max_count, args.address(), args_cpu, count.map(IndirectBuffer::address),
+        )
+    }
+
+    fn execute_indirect_addresses(
+        &mut self,
+        l: &IndirectLayout,
+        max_count: u32,
+        args: BufferAddress,
+        args_cpu: Option<&[u8]>,
+        count: Option<BufferAddress>,
+    ) -> Result<(), String> {
         self.encode_indirect(l, max_count, args, args_cpu, count)?;
         // D3D resets exactly the arguments named by the signature, including
         // when no commands ran. A later pipeline may switch producers while
@@ -1267,9 +1297,9 @@ impl CommandList {
         &mut self,
         l: &IndirectLayout,
         max_count: u32,
-        args: u64,
+        args: BufferAddress,
         args_cpu: Option<&[u8]>,
-        count: Option<u64>,
+        count: Option<BufferAddress>,
     ) -> Result<(), String> {
         if !matches!(l.work, Work::Draw | Work::DrawIndexed | Work::DispatchMesh) {
             self.disc_unmark(0);
@@ -1310,6 +1340,8 @@ impl CommandList {
             return Err("ExecuteIndirect dispatch without a compute PSO".into());
         }
         let native_compute = self.record_native_indirect(l, max_count, args, count)?;
+        let args = args.va();
+        let count = count.map(BufferAddress::va);
         if !l.patches.is_empty() {
             let root = if compute { &mut self.compute_root } else { &mut self.gfx_root };
             if let Some(written) = &mut root.written {

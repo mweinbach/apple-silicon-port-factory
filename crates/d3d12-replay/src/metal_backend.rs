@@ -10,7 +10,7 @@ use std::sync::Arc;
 use d3d12_metal::layout::PlacedFootprint;
 use d3d12_metal::mesh::{MeshDesc, MeshPipeline};
 use d3d12_metal::metal::clear::ClearValue;
-use d3d12_metal::metal::cmdlist::{AliasingBarrier, Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, TargetView};
+use d3d12_metal::metal::cmdlist::{AliasingBarrier, Barrier, CommandAllocator, CommandList, CopyBox, CopyLoc, IndirectBuffer, TargetView};
 use d3d12_metal::metal::descriptor::{self, heap_kind, DescriptorHeap};
 use d3d12_metal::metal::fence::Fence;
 use d3d12_metal::metal::heap::Heap;
@@ -1392,24 +1392,28 @@ impl Backend for MetalBackend {
                 Ok(Handled::Done)
             }
             Call::SetPredication { list, buffer, aligned_offset, operation } => {
-                let (pred, pred_res) = if *buffer == 0 {
-                    (None, None)
+                let pred_res = if *buffer == 0 {
+                    None
                 } else {
                     let res = self
                         .resources
                         .get(buffer)
                         .cloned()
                         .ok_or_else(|| format!("SetPredication unknown buffer {buffer:#x}"))?;
-                    (Some((res.gpu_va + aligned_offset, *operation)), Some(res))
+                    Some(res)
                 };
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("SetPredication unknown command list {list:#x}"))?;
                 if let Some(r) = pred_res {
+                    let binding = IndirectBuffer::new(&r, *aligned_offset)
+                        .ok_or("SetPredication invalid predicate buffer")?;
+                    l.cl.set_predication_buffer(binding, *operation)?;
                     l.retained_resources.push(r);
+                } else {
+                    l.cl.set_predication(None);
                 }
-                l.cl.set_predication(pred);
                 Ok(Handled::Done)
             }
             Call::ResourceBarrier { list, barriers } => {
@@ -1843,19 +1847,27 @@ impl Backend for MetalBackend {
                     .get(args)
                     .cloned()
                     .ok_or_else(|| format!("ExecuteIndirect unknown args buffer {args:#x}"))?;
-                let (count_va, count_res) = if *count != 0 {
+                let (count_binding, count_res) = if *count != 0 {
                     let c_res = self
                         .resources
                         .get(count)
                         .cloned()
                         .ok_or_else(|| format!("ExecuteIndirect unknown count buffer {count:#x}"))?;
-                    (Some(c_res.gpu_va + count_offset), Some(c_res))
+                    let binding = IndirectBuffer::new(&c_res, *count_offset)
+                        .filter(|b| b.covers(4, 4))
+                        .ok_or("ExecuteIndirect invalid count buffer range or alignment")?;
+                    (Some(binding), Some(c_res))
                 } else {
                     (None, None)
                 };
                 let args_len = (*max_count as usize)
                     .checked_mul(sig.layout.stride as usize)
                     .ok_or("ExecuteIndirect args byte length overflow")?;
+                // Check the original D3D range even when relocation will
+                // replace the address and offset with those of a scratch buffer.
+                let original = IndirectBuffer::new(&args_res, *args_offset)
+                    .filter(|b| b.covers(args_len as u64, 4))
+                    .ok_or("ExecuteIndirect invalid argument buffer range or alignment")?;
                 let relocated_scratch = if !sig.va_offsets.is_empty() && args_len > 0 {
                     let src_bytes = args_res.shared_slice(*args_offset, args_len).ok_or_else(|| {
                         format!(
@@ -1869,15 +1881,20 @@ impl Backend for MetalBackend {
                 } else {
                     None
                 };
-                let (live_args_va, args_cpu) = match relocated_scratch.as_ref() {
-                    Some(s) => (s.gpu_va, s.shared_slice(0, args_len)),
-                    None => (args_res.gpu_va + args_offset, args_res.shared_slice(*args_offset, args_len)),
+                let (binding, args_cpu) = match relocated_scratch.as_ref() {
+                    Some(s) => (
+                        IndirectBuffer::new(s, 0)
+                            .filter(|b| b.covers(args_len as u64, 4))
+                            .ok_or("ExecuteIndirect invalid relocated argument buffer")?,
+                        s.shared_slice(0, args_len),
+                    ),
+                    None => (original, args_res.shared_slice(*args_offset, args_len)),
                 };
                 let l = self
                     .lists
                     .get_mut(list)
                     .ok_or_else(|| format!("unknown command list {list:#x}"))?;
-                l.cl.execute_indirect(&sig.layout, *max_count, live_args_va, args_cpu, count_va)?;
+                l.cl.execute_indirect_buffers(&sig.layout, *max_count, binding, args_cpu, count_binding)?;
                 l.retained_resources.push(args_res);
                 if let Some(cr) = count_res {
                     l.retained_resources.push(cr);

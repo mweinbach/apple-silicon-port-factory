@@ -32,7 +32,8 @@ mod tests;
 pub(crate) use copy::metal_pixel_format_view_compatible;
 #[cfg(target_os = "macos")]
 pub(crate) use copy::plane_option;
-pub use super::native::AliasingBarrier;
+pub use super::native::{AliasingBarrier, IndirectBuffer};
+use super::native::BufferAddress;
 pub use compute::DescriptorBindings;
 pub use copy::{split_subresource, CopyBox, CopyLoc};
 pub use draw::d3d12_sample_position_to_metal;
@@ -319,6 +320,7 @@ pub struct CommandList {
     /// (Apple AGX silently drops the 5th+ timestamp inside a single encoder to 0).
     pub(super) enc_ts_count: u8,
     predication: Option<Predication>,
+    named_predicate: Option<BufferAddress>,
     /// Argument table of utility kernels (ClearUAV, RT), created on first use.
     util_table: Option<Retained<MtlArgumentTable>>,
     /// Lazily allocated fragment-stage argument table used when a draw binds a pixel shader
@@ -414,6 +416,7 @@ impl CommandList {
             ts_scratch_keep: None,
             enc_ts_count: 0,
             predication: None,
+            named_predicate: None,
             util_table: None,
             frag_rov_table: None,
             mfx_fence: None,
@@ -624,7 +627,7 @@ impl CommandList {
         self.ts_scratch_lease = None;
         self.ts_scratch_cursor = 0;
         self.enc_ts_count = 0;
-        self.predication = None;
+        self.set_predication(None);
         self.gfx = GfxState::default();
         Ok(())
     }
@@ -652,6 +655,18 @@ impl CommandList {
     /// `SetPredication(buffer_gpu_va, op)` (`None` disables predication).
     pub fn set_predication(&mut self, pred: Option<(u64, u32)>) {
         self.predication = pred.map(|(gpu_va, op)| Predication { gpu_va, op });
+        self.named_predicate = None;
+    }
+
+    /// Preserve the particular buffer supplied to D3D SetPredication.
+    pub fn set_predication_buffer(&mut self, buffer: IndirectBuffer, op: u32) -> Result<(), String> {
+        if !buffer.covers(8, 8) {
+            return Err("invalid predicate buffer range or alignment".into());
+        }
+        let address = buffer.address();
+        self.predication = Some(Predication { gpu_va: address.va(), op });
+        self.named_predicate = Some(address);
+        Ok(())
     }
 
     /// `Close`.
