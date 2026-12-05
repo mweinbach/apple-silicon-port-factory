@@ -88,7 +88,7 @@ or [tiled](NATIVE_TILED_HANDOFF.md) cases.
 When C shrinks it occupies a prefix of A. Any unused suffix stays occupied
 and loses its whole-image tag. Crossing back still requires ordering.
 
-When C grows it covers all of A. The [growth checks](src/metal/native/registry/growth.rs)
+When C grows it covers all of A. The [growth checks](src/metal/native/registry/resize.rs)
 cover the entire new allocation, including padding. They require intact
 ordered histories and a fully tracked submission. No third owner may
 have contacted this range in the prefix of this Execute. A prior interval
