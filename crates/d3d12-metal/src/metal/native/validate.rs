@@ -37,13 +37,14 @@ impl Plan {
         let trace_colors = self.steps.iter().any(|s| matches!(s, Step::ColorClear(_)));
         let trace_images = trace_colors
             || self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
-        let mut trace_tiles = self.has_tiles && self.rays.is_empty();
+        let mut trace_tiles = self.checks_indirect_images && self.rays.is_empty();
         for (ordinal, step) in self.steps.iter().enumerate() {
             let &Group {
                 direct,
                 ref handoff,
                 plain_indirect,
                 ref tiles,
+                ref empty,
                 end,
                 input_end,
                 kind,
@@ -97,6 +98,12 @@ impl Plan {
                     }
                     args.ordinary(inputs, keep)?;
                 }
+                if let Some(args) = empty {
+                    if !plain_indirect || kind != GroupKind::IndirectCompute || tiles.is_some() {
+                        return Err("incomplete plain image dispatch".into());
+                    }
+                    args.ordinary(inputs, keep)?;
+                }
                 if trace_images && direct && inputs.is_empty() {
                     keep.begin_images(group, handoff.is_some(), false);
                     if trace_colors && self.rays.is_empty() {
@@ -133,6 +140,9 @@ impl Plan {
                 for input in inputs {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
+                }
+                if let Some(args) = empty {
+                    keep.stage_shader_accesses(args);
                 }
                 // Resolve the actual, narrowed sampler rows under this same
                 // lock before any image (including a private projection).

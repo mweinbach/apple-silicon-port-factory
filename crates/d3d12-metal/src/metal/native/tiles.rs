@@ -229,7 +229,7 @@ impl Plan {
             buffer: Shared::new(size_of::<Tiles>())?,
         });
         g.tiles = Some(private.clone());
-        self.has_tiles = true;
+        self.checks_indirect_images = true;
         Ok(private)
     }
 

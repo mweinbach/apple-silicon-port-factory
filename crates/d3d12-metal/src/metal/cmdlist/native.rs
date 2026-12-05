@@ -366,6 +366,7 @@ impl CommandList {
             handoff: None,
             plain_indirect: false,
             tiles: None,
+            empty: None,
             end: checks.len(),
             input_end: 0,
             kind,

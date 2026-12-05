@@ -20,6 +20,7 @@ use std::{
 };
 
 mod tiles;
+mod empty;
 mod witness;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,8 +69,8 @@ pub(super) struct Earlier {
     step: usize,
     image: Image,
     write: bool,
-    // A possible indirect read may only feed the independently guarded
-    // tiled path. It never establishes a direct handoff or an input writer.
+    // A possible indirect read may only feed independently guarded indirect
+    // checks. It never establishes a direct handoff or an input writer.
     indirect_read: Option<(u32, u32)>,
 }
 
@@ -99,6 +100,7 @@ pub(super) struct Operation {
     cbvs: Vec<(usize, Slot)>,
     writers: HashMap<usize, Earlier>,
     pending: Vec<Conflict>,
+    staged: Option<empty::Staged>,
 }
 impl Operation {
     // Spans has already inserted this allocation, including its whole
@@ -110,7 +112,14 @@ impl Operation {
             .then(|| activity.covering_image(r))
             .flatten()
             .filter(|(_, e)| e.indirect_read.is_some() == self.indirect);
-        match (activity.access(r), prior) {
+        let result = match &mut self.staged {
+            Some(s) => {
+                s.ranges.push(r);
+                activity.check_access(r)
+            }
+            None => activity.access(r),
+        };
+        match (result, prior) {
             (Ok(()), Some((old, e))) if old == r && e.write => {
                 self.writers.insert(old.owner, e);
                 Ok(())
@@ -138,6 +147,10 @@ impl Operation {
             .iter()
             .filter(|r| r.kind.texture_component().is_some())
             .count();
+        self.require_images(textures)
+    }
+
+    fn require_images(&self, textures: usize) -> Result<(), String> {
         if self.images.len() != textures
             || self.images.iter().enumerate().any(|(n, b)| {
                 self.images[..n]
@@ -408,6 +421,7 @@ impl Pins {
             let result = match (op.indirect, args, tiles) {
                 (false, Some(args), None) => op.qualify(args, self),
                 (true, None, Some(tiles)) => op.qualify_tiles(tiles, self),
+                (true, None, None) if op.staged.is_some() => op.require_empty(step, group, self),
                 _ => Err("missing ordered image arguments".into()),
             };
             result.map_err(|why| {
@@ -422,8 +436,14 @@ impl Pins {
                     None => format!("native descriptor admission: {reason}"),
                 }
             })?;
+            if op.staged.is_some() {
+                // The argument read is already recorded. No shader operand
+                // may change ownership, spend a grant or become evidence.
+                return Ok(());
+            }
         }
         if op.indirect {
+            op.commit_staged(&mut self.activity)?;
             self.remember_tile_reads(step, group, &op);
             return Ok(());
         }
