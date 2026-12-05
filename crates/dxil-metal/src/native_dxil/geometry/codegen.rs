@@ -18,9 +18,9 @@ use std::fmt::Write;
 /// the same pointer names as the shared resource emitter.
 #[derive(Default)]
 pub(super) struct HeapArgs {
-    entry: String,
+    pub(super) entry: String,
     helper: String,
-    pass: String,
+    pub(super) pass: String,
 }
 
 impl HeapArgs {
@@ -64,6 +64,7 @@ pub(super) fn vertex(
     ir: &Shader,
     plan: &Plan,
     heaps: &HeapArgs,
+    allow_indices: bool,
 ) -> Result<StageInfo> {
     let g = ir
         .graphics
@@ -88,7 +89,9 @@ pub(super) fn vertex(
     s.push_str("};\nstruct PFVertexOut {\n");
     let mut pack = String::from("PFRegisters result = {};\n");
     for f in &g.outputs {
-        if !matches!(f.semantic, Semantic::Position | Semantic::Varying) {
+        if !(matches!(f.semantic, Semantic::Position | Semantic::Varying)
+            || allow_indices && matches!(f.semantic, Semantic::Layer | Semantic::Viewport))
+        {
             return Err(unsupported(format!("geometry vertex output {}", f.name)));
         }
         writeln!(s, "  {} {};", ty(f), f.member()).unwrap();

@@ -144,6 +144,18 @@ pub(crate) fn pixel_options(
     opts
 }
 
+pub(crate) fn graphics_options(
+    d: &GraphicsDesc<'_>,
+    blend: &BlendState,
+) -> (CompileOptions, CompileOptions) {
+    let mut vs = CompileOptions::default();
+    let mut ps = pixel_options(blend, &d.rtv_formats, d.sample_count, d.sample_mask);
+    let routed = native::needs_ordered_route(d);
+    vs.native_ordered_routing = routed;
+    ps.native_ordered_routing = routed;
+    (vs, ps)
+}
+
 /// Emulated groups keep the historical request as their mixed lookup anchor.
 /// Only the native variant specializes exports. Both requests enter the group key.
 pub(super) fn emulated_pixel_options(
@@ -169,6 +181,7 @@ struct LinkedStages {
     ps: Option<Arc<CompiledShader>>,
     needs_draw_params: bool,
     fetches: Vec<Fetch>,
+    ordered_route: Option<Box<native::OrderedRoute>>,
 }
 
 /// Single group request site for live, prewarm and coverage. The compiler owns
@@ -178,11 +191,11 @@ fn compile_pair(
     rs: &RootSignature,
     d: &GraphicsDesc<'_>,
     blend: &BlendState,
+    vs_opts: &CompileOptions,
     ps_opts: &CompileOptions,
 ) -> Result<LinkedStages, String> {
     let pipeline = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
-    let vs_opts = CompileOptions::default();
-    let vs = CompileRequest::new(d.vs, Some(rs), &vs_opts).stage(ShaderStage::Vertex);
+    let vs = CompileRequest::new(d.vs, Some(rs), vs_opts).stage(ShaderStage::Vertex);
     let ps = d.ps.map(|b| CompileRequest::new(b, Some(rs), ps_opts).stage(ShaderStage::Fragment));
     // Retain the checked signatures and resolved layout through the group decision.
     // This also runs on a native cache hit. Direct heaps can require inspecting
@@ -200,7 +213,7 @@ fn compile_pair(
         return Err(format!("vertex shader without vertex reflection: {:?}", vs.reflection.info));
     };
     // Check the complete group before eliding any stage or looking up a Metal pipeline.
-    let fetches = if vs.producer.is_native() {
+    let (fetches, ordered_route) = if vs.producer.is_native() {
         let contract = contract.ok_or("native graphics group skipped layout validation")?;
         native::validate(d, contract, &vs, ps.as_deref())
             .map_err(|e| format!("native graphics link {recipe_key:032x}: {e}"))?
@@ -214,9 +227,9 @@ fn compile_pair(
                 ps.as_ref().map_or("absent", |p| p.producer.as_str())
             ));
         }
-        reference_fetches(d, inputs)?
+        (reference_fetches(d, inputs)?, None)
     };
-    Ok(LinkedStages { needs_draw_params: *needs_draw_params, vs, ps, fetches })
+    Ok(LinkedStages { needs_draw_params: *needs_draw_params, vs, ps, fetches, ordered_route })
 }
 
 pub(super) struct PreparedGraphics {
@@ -225,6 +238,7 @@ pub(super) struct PreparedGraphics {
     pub ps: Option<Arc<CompiledShader>>,
     pub needs_draw_params: bool,
     pub fetches: Vec<Fetch>,
+    pub ordered_route: Option<Box<native::OrderedRoute>>,
     pub blend: BlendState,
     pub mtl_rtvs: [MTLPixelFormat; MAX_RENDER_TARGETS],
     pub elided_null_ps: bool,
@@ -253,14 +267,14 @@ impl PreparedGraphics {
     ) -> Result<Self, String> {
         let (blend, mtl_rtvs, rtv_count) =
             resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let ps_opts = pixel_options(&blend, &d.rtv_formats, d.sample_count, d.sample_mask);
+        let (vs_opts, ps_opts) = graphics_options(d, &blend);
         // A lazy with_icb=true record requests another Metal variant of this
         // same linked pair. Its producer selection belongs to the primary recipe.
         let recipe_key = crate::metal::pso_manifest::graphics_recipe_key(
             rs, d, lazy_icb, !lazy_icb, immut_opt, pso_opt_v2,
         );
-        let LinkedStages { vs, mut ps, needs_draw_params, fetches } =
-            compile_pair(recipe_key, rs, d, &blend, &ps_opts)?;
+        let LinkedStages { vs, mut ps, needs_draw_params, fetches, ordered_route } =
+            compile_pair(recipe_key, rs, d, &blend, &vs_opts, &ps_opts)?;
         let elided_null_ps = d.ps.zip(ps.as_deref()).is_some_and(|(b, p)| {
             can_elide_null_fragment(
                 b,
@@ -324,6 +338,7 @@ impl PreparedGraphics {
             vs,
             ps,
             fetches,
+            ordered_route,
             blend,
             mtl_rtvs,
             elided_null_ps,

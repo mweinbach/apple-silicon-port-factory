@@ -10,7 +10,8 @@ use d3d12_metal::{
     mesh::{MeshDesc, MeshPipeline},
     metal::{
         pipeline::{
-            portable_blend_state, portable_pixel_options, preflight_native_fragment,
+            portable_blend_state, portable_graphics_options, portable_pixel_options,
+            preflight_native_fragment,
             preflight_native_geometry, preflight_native_graphics, preflight_native_tessellation,
             pso_cache, ComputePipeline, GeometryRequests, GraphicsDesc, GraphicsPipeline,
             NativeFragment, TessellationRequests,
@@ -202,13 +203,11 @@ impl<'a> Group<'a> {
                 Ok(())
             });
         }
-        // Ordinary raster groups carry the native fragment contract in the
-        // common request. Only standalone MSC capture drops that extension.
+        // Ordinary raster groups carry the linked native options in the
+        // common request. Only standalone MSC capture drops those extensions.
         // The mixed lookup below must keep the original, specialized request.
         for (s, r) in row.stages.iter_mut().zip(requests) {
-            s.reference_request_key = if r.options.native_fragment.is_some() {
-                let mut legacy = r.options.clone();
-                legacy.native_fragment = None;
+            s.reference_request_key = if let Some(legacy) = r.options.reference_options() {
                 Some(Key(CompileRequest {
                     options: &legacy,
                     ..*r
@@ -255,9 +254,9 @@ impl<'a> Group<'a> {
                     .map(|s| s.native_options.clone())
                     .ok_or_else(|| input_error("unexpected emulated group member"))
             }),
-            Self::Graphics { d, .. } if stage == ShaderStage::Fragment => {
-                portable_pixel_options(&d.blend, &d.rtv_formats, d.sample_count, d.sample_mask)
-                    .map_err(input_error)
+            Self::Graphics { d, .. } => {
+                let (vs, ps) = portable_graphics_options(d).map_err(input_error)?;
+                Ok(if stage == ShaderStage::Vertex { vs } else { ps })
             }
             Self::Mesh { d, .. } if stage == ShaderStage::Fragment => {
                 portable_pixel_options(&d.blend, &d.rtv_formats, d.sample_count, d.sample_mask)

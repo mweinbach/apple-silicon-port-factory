@@ -430,9 +430,14 @@ pub(crate) fn get_error(r: &mut Reader) -> Result<Error, Error> {
 
 // ---- options ----------------------------------------------------------------------------------
 
+const ORDERED_ROUTING_V1: u32 = u32::from_le_bytes(*b"OR01");
+
 pub(crate) fn put_options(w: &mut Writer, o: &CompileOptions) {
     // A versioned prefix outside the GPU family enum lets old readers reject
     // an extended request. Ordinary MSC records keep their exact encoding.
+    if o.native_ordered_routing {
+        w.u32(ORDERED_ROUTING_V1);
+    }
     if let Some(targets) = &o.native_fragment {
         fragment::put_projection(w, targets);
     }
@@ -458,6 +463,8 @@ pub(crate) fn put_options(w: &mut Writer, o: &CompileOptions) {
 
 pub(crate) fn get_options(r: &mut Reader) -> Result<CompileOptions, Error> {
     let first = r.u32()?;
+    let native_ordered_routing = first == ORDERED_ROUTING_V1;
+    let first = if native_ordered_routing { r.u32()? } else { first };
     let (native_fragment, family) = fragment::projection(r, first)?;
     let min_gpu_family = match family {
         1006 => GpuFamily::Apple6,
@@ -475,6 +482,7 @@ pub(crate) fn get_options(r: &mut Reader) -> Result<CompileOptions, Error> {
     };
     let options = CompileOptions {
         native_fragment,
+        native_ordered_routing,
         min_gpu_family,
         min_macos: r.opt_string()?,
         compatibility_flags: r.u32()?,
@@ -558,12 +566,39 @@ mod tests {
         o.input_topology = Some(InputTopology::Triangle);
         o.dual_source_blending = Tristate::ForceDisabled;
         o.metal_function_name = Some("main0".into());
-        for o in [CompileOptions::default(), o] {
+        let routed = CompileOptions { native_ordered_routing: true, ..o.clone() };
+        for o in [CompileOptions::default(), o, routed] {
             let mut w = Writer::default();
             put_options(&mut w, &o);
             let mut r = Reader::new(&w.buf);
             assert_eq!(get_options(&mut r).unwrap(), o);
             assert_eq!(r.remaining(), 0);
+        }
+    }
+
+    #[test]
+    fn paired_routing_prefix_wraps_native_fragment_and_preserves_reference_bytes() {
+        let encode = |options: &CompileOptions| {
+            let mut w = Writer::default();
+            put_options(&mut w, options);
+            w.buf
+        };
+        let ordinary = CompileOptions::default();
+        let reference = encode(&ordinary);
+        assert!(ordinary.reference_options().is_none());
+        for native_fragment in [None, Some(Default::default())] {
+            let options = CompileOptions {
+                native_ordered_routing: true,
+                native_fragment,
+                ..ordinary.clone()
+            };
+            let frame = encode(&options);
+            assert_eq!(&frame[..4], b"OR01");
+            assert_eq!(get_options(&mut Reader::new(&frame)).unwrap(), options);
+            assert_eq!(encode(&options.reference_options().unwrap()), reference);
+            assert!(get_options(&mut Reader::new(&frame[..4])).is_err());
+            let duplicate = [b"OR01".as_slice(), &frame].concat();
+            assert!(get_options(&mut Reader::new(&duplicate)).is_err());
         }
     }
 

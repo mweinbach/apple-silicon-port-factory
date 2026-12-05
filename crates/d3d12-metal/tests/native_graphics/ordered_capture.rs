@@ -4,7 +4,7 @@
 //! test. A portable recipe contains no draws or live descriptor contents.
 use super::*;
 use d3d12_metal::metal::{
-    pipeline::{self, portable_pixel_options, preflight_native_graphics, NativeGraphicsError},
+    pipeline::{self, portable_graphics_options, preflight_native_graphics, NativeGraphicsError},
     pso_manifest::blend_from_portable,
 };
 use dxil_metal::{
@@ -90,13 +90,12 @@ fn select(subset: &Path) -> usize {
         let rs = RootSignature::new_deferred(
             RootSignatureDesc::from_blob(&source.read_blob(rs_hash).unwrap()).unwrap(),
         );
-        let opts =
-            portable_pixel_options(&d.blend, rtv_formats, sample_count, sample_mask).unwrap();
+        let (vs_opts, opts) = portable_graphics_options(&d).unwrap();
         let translate = |bytes: &[u8], options: &CompileOptions| {
             native_dxil::translate(&CompileRequest::new(bytes, Some(&rs), options))
         };
         let pixel =
-            match translate(&vs, &CompileOptions::default()).and_then(|_| translate(&ps, &opts)) {
+            match translate(&vs, &vs_opts).and_then(|_| translate(&ps, &opts)) {
                 Ok(pixel) => pixel,
                 Err(native_dxil::Error::Unsupported(s)) => {
                     decline(&s);

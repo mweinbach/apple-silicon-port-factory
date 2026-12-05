@@ -52,6 +52,11 @@ fn member(r: &ResourceAccess, stage: &[ResourceAccess]) -> Result<String> {
             .into())
         }
         Kind::Sampler => Ok("PFSampler".into()),
+        // Ordinary Buffer<T> SRVs can share the ordered root. Both the
+        // texture and software layouts use this same 24-byte slot.
+        Kind::TypedBuffer { component } if r.class == Class::Srv && !r.write => {
+            super::super::typed_buffer::descriptor_type(component, "read")
+        }
         Kind::Texture2d { component } if r.raster_ordered => {
             let t = match component {
                 4 => "int",
@@ -195,7 +200,9 @@ impl Layout {
         for r in entries {
             let ty = member(r, access)?;
             if let Some(n) = r.count {
-                if r.kind.texture_component().is_some() {
+                if r.kind.texture_component().is_some()
+                    || matches!(r.kind, Kind::TypedBuffer { .. })
+                {
                     textures += u64::from(n);
                 } else if r.kind == Kind::Sampler {
                     samplers += u64::from(n);

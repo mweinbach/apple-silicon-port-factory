@@ -47,6 +47,10 @@ use std::fmt;
 pub(crate) const OBJECT_ENTRY: &str = "port_object";
 pub(crate) const MESH_ENTRY: &str = "port_mesh";
 pub(crate) const FRAGMENT_ENTRY: &str = "port_fragment";
+/// Paired entries with a draw-time vertex pulling layout and flat, unclamped
+/// system values. Ordinary vertex descriptors cannot be used with this ABI.
+pub const ORDERED_VERTEX_ENTRY: &str = "pf_ordered_vertex_v1";
+pub const ORDERED_FRAGMENT_ENTRY: &str = "pf_ordered_fragment_v1";
 
 /// Only an explicit capability decline is eligible for a compatibility producer.
 /// This importer checks its IR invariants, not DXIL signatures or full DXC validity.
@@ -265,7 +269,23 @@ fn compile(
     if !opts.ignore_embedded_root_signature && c.part(dxbc::FOURCC_RTS0).is_some() {
         return Err(unsupported("embedded root signature selection"));
     }
-    let function_name = opts.metal_function_name.as_deref().unwrap_or(default_name);
+    let function_name = if opts.native_ordered_routing {
+        if helper.is_some()
+            || opts.geometry_tessellation_emulation
+            || opts.metal_function_name.is_some()
+        {
+            return Err(unsupported(
+                "ordered routing requires the ordinary linked vertex and pixel stages",
+            ));
+        }
+        match stage {
+            ShaderStage::Vertex => ORDERED_VERTEX_ENTRY,
+            ShaderStage::Fragment => ORDERED_FRAGMENT_ENTRY,
+            _ => return Err(invalid("ordered routing on a non-raster stage")),
+        }
+    } else {
+        opts.metal_function_name.as_deref().unwrap_or(default_name)
+    };
     if function_name.is_empty()
         || !function_name
             .bytes()
@@ -287,6 +307,16 @@ fn compile(
     }
     let mut ir = decode::import(&module, &c, profile)?;
     let ordered = stage == ShaderStage::Fragment && raster_order::requested(&ir)?;
+    if opts.native_ordered_routing && stage == ShaderStage::Fragment {
+        if !ordered {
+            return Err(invalid(
+                "ordered routing requires a raster-ordered pixel shader",
+            ));
+        }
+        // The PS can ignore either or both indices. Any that it does consume
+        // must see the leading vertex's original, unclamped bits.
+        geometry::forward_indices(&mut ir)?;
+    }
     if ordered && opts.geometry_tessellation_emulation {
         return Err(unsupported(
             "raster order through an emulated pre-raster stage",
@@ -337,7 +367,11 @@ fn compile(
         },
         _ => return Err(invalid("multiple stage interfaces")),
     };
-    let msl = emit::source(&ir, &plan, function_name)?;
+    let msl = if opts.native_ordered_routing {
+        emit::source_with_routing(&ir, &plan, function_name, true)?
+    } else {
+        emit::source(&ir, &plan, function_name)?
+    };
     Ok(Translation {
         msl,
         group_refinements: plan.memory.refinements(&ir),

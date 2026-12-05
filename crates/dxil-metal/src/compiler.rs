@@ -131,6 +131,9 @@ pub struct CompileOptions {
     /// Native pixel output contract for a linked pipeline. Standalone translation
     /// leaves this unset and exports every declaration. MSC ignores this field.
     pub native_fragment: Option<crate::FragmentProjection>,
+    /// Paired DXIL VS/PS ABI for rasterizer-ordered views with a vertex
+    /// layer or viewport output. The renderer supplies live routing limits.
+    pub native_ordered_routing: bool,
     /// Fragment output sample mask (`None` = all samples).
     pub sample_mask: Option<u32>,
     /// Rename the emitted Metal entry point.
@@ -197,6 +200,7 @@ impl CompileOptions {
             depth_feedback: Tristate::DecideAtRuntime,
             int_rt_mask: 0,
             native_fragment: None,
+            native_ordered_routing: false,
             sample_mask: None,
             metal_function_name: None,
             ray_tracing: None,
@@ -214,6 +218,16 @@ impl CompileOptions {
 pub const DEFAULT_MIN_MACOS: &str = "27.0.0";
 
 impl CompileOptions {
+    /// Strip linked native extensions for historical MSC capture and reuse.
+    /// Keep shared fields, including the integer target mask.
+    pub fn reference_options(&self) -> Option<Self> {
+        (self.native_fragment.is_some() || self.native_ordered_routing).then(|| Self {
+            native_fragment: None,
+            native_ordered_routing: false,
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn hash_into(&self, k: &mut KeyHasher) {
         k.u32(self.min_gpu_family as u32);
         k.bytes(self.min_macos.as_deref().unwrap_or("").as_bytes());
@@ -310,10 +324,14 @@ impl<'a> CompileRequest<'a> {
         self.options.hash_into(&mut k);
         // Keep historical MSC keys. Portable requests and both native policies
         // must distinguish even two all-float layouts with the same output count.
-        if let Some(targets) = &self.options.native_fragment {
-            if converter_fingerprint.is_empty()
-                || crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some()
-            {
+        if (self.options.native_fragment.is_some() || self.options.native_ordered_routing)
+            && (converter_fingerprint.is_empty()
+                || crate::CompilerPolicy::from_namespace(converter_fingerprint).is_some())
+        {
+            if self.options.native_ordered_routing {
+                k.bytes(b"native-ordered-routing/v1");
+            }
+            if let Some(targets) = &self.options.native_fragment {
                 k.bytes(b"native-fragment/v1")
                     .bytes(&crate::fragment::encode(&targets.colors));
                 if targets.blend_alpha_only != 0 || targets.r32_uint != 0 {

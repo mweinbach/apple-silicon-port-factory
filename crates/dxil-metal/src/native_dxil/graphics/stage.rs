@@ -83,11 +83,16 @@ impl Interface {
         ir: &Shader,
         plan: &Plan,
         entry: &str,
+        ordered_routing: bool,
     ) -> Result<()> {
         use Semantic::*;
         let has = |kind| self.inputs.iter().any(|f| f.semantic == kind);
         let mut args = Vec::new();
         let mut input = String::new();
+        let primitive_base = ordered_routing && has(PrimitiveId);
+        if primitive_base {
+            input.push_str("  uint primitive_base [[user(pf_ordered_primitive_base), flat]];\n");
+        }
         for f in &self.inputs {
             if matches!(f.semantic, Attribute(_) | Varying) {
                 input.push_str(&f.declaration(!self.vertex)?);
@@ -112,7 +117,8 @@ impl Interface {
             ),
             (has(Position), "float4 pf_position [[position]]"),
             (has(FrontFace), "bool pf_front [[front_facing]]"),
-            (has(PrimitiveId), "uint pf_primitive [[primitive_id]]"),
+            (has(PrimitiveId) && !primitive_base, "uint pf_primitive [[primitive_id]]"),
+            (primitive_base, "uint pf_local_primitive [[primitive_id]]"),
             (has(Layer), "uint pf_layer [[render_target_array_index]]"),
             (has(Viewport), "uint pf_viewport [[viewport_array_index]]"),
             // DXC marks sample-frequency shading even when the declared
@@ -158,6 +164,9 @@ impl Interface {
             args.join(", ")
         )
         .unwrap();
+        if primitive_base {
+            s.push_str("  uint pf_primitive = pf_local_primitive + pf_in.primitive_base;\n");
+        }
         let exit = if !has_outputs {
             "return;"
         } else {

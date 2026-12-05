@@ -58,17 +58,29 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
 }
 
 pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
+    source_with_routing(ir, plan, entry, false)
+}
+
+pub(super) fn source_with_routing(
+    ir: &Shader,
+    plan: &Plan,
+    entry: &str,
+    ordered_routing: bool,
+) -> Result<String> {
     let mut s = preamble_for(plan);
     if ir.values.iter().any(|v| v.ty == DOUBLE) {
         s.push_str(include_str!("binary64.metal"));
     }
     super::ray_query::preamble(&mut s, ir);
-    if let Some(m) = &ir.mesh {
-        m.emit(&mut s, ir, plan, entry)?;
+    if let Some(g) = &ir.graphics {
+        if ordered_routing && g.vertex {
+            return super::geometry::ordered_vertex(s, ir, plan, entry);
+        }
+        g.emit(&mut s, ir, plan, entry, ordered_routing)?;
         return Ok(s);
     }
-    if let Some(g) = &ir.graphics {
-        g.emit(&mut s, ir, plan, entry)?;
+    if let Some(m) = &ir.mesh {
+        m.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
     // A valid external name can still be an MSL keyword or collide with a
@@ -466,7 +478,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             opcode: op @ (68 | 69 | 72),
             ..
         } if matches!(resource(0).kind, Kind::TypedBuffer { .. }) => {
-            return super::typed_buffer::emit(s, ir, i, op, resource(0), &plan.access);
+            return super::typed_buffer::emit(s, ir, i, op, resource(0), plan);
         }
         Op::Dx {
             opcode: 59 | 68 | 69 | 139 | 140,

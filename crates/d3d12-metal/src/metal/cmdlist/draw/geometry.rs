@@ -177,12 +177,7 @@ impl Grid {
 }
 
 impl CommandList {
-    pub(super) fn geometry_vertices(
-        &self,
-        emu: &GeometryEmulation,
-        ring: &mut UploadRing,
-    ) -> Result<u64, String> {
-        let mut bytes = [0u8; 31 * 16 + 32 * 16];
+    pub(super) fn write_vertex_views(&self, bytes: &mut [u8]) {
         for (dst, &(addr, length, stride)) in
             bytes[..31 * 16].chunks_exact_mut(16).zip(&self.gfx.vbs)
         {
@@ -193,6 +188,15 @@ impl CommandList {
             };
             dst.copy_from_slice(&view.to_bytes());
         }
+    }
+
+    pub(super) fn geometry_vertices(
+        &self,
+        emu: &GeometryEmulation,
+        ring: &mut UploadRing,
+    ) -> Result<u64, String> {
+        let mut bytes = [0u8; 31 * 16 + 32 * 16];
+        self.write_vertex_views(&mut bytes);
         if let Some(fetch) = &emu.native_fetch {
             bytes[31 * 16..].copy_from_slice(fetch.bytes());
             ring.upload(&bytes, 16)

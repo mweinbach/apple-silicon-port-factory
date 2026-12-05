@@ -1293,6 +1293,9 @@ impl CommandList {
                 l.work == Work::DrawIndexed,
                 !l.vb_offsets.is_empty() || l.ib_offset.is_some(),
             )?;
+            if self.expand_ordered_draw(l.work == Work::DrawIndexed)? {
+                return Err("indirect ordered draw requires per-primitive routing".into());
+            }
         }
         let index = if l.work == Work::DrawIndexed && l.ib_offset.is_none() {
             let (addr, size, fmt) =
@@ -2057,11 +2060,13 @@ impl CommandList {
                 }
                 match cmd_ib {
                     Some((addr, size, f)) => {
-                        if let Ok(ia) = binding::static_index_type_va(f.ir) {
-                            self.table.setAddress_atIndex(
-                                ia,
-                                ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize,
-                            );
+                        if p.ordered_route.is_none() {
+                            if let Ok(ia) = binding::static_index_type_va(f.ir) {
+                                self.table.setAddress_atIndex(
+                                    ia,
+                                    ARGUMENT_BUFFER_UNIFORMS_BIND_POINT as usize,
+                                );
+                            }
                         }
                         e.drawIndexedPrimitives_indexType_indexBuffer_indexBufferLength_indirectBuffer(
                             prim,
@@ -2559,6 +2564,13 @@ impl CommandList {
             },
             ..Default::default()
         };
+        // The ICB kernels already forward these addresses to vertex slot 5
+        // for all three draw kinds. The ordered pair reads its own layout.
+        if let Some(ia) = self.ordered_native_va()? {
+            q.ia_none = ia;
+            q.ia16 = ia;
+            q.ia32 = ia;
+        }
         q.patches[..patches.len()].copy_from_slice(&patches);
         if q.indexed != 0 && l.ib_offset.is_none() {
             let (addr, _size, fmt) =

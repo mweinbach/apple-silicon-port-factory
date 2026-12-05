@@ -15,6 +15,7 @@ use super::{
 use crate::format::{info, Num};
 use crate::state::BlendState;
 use dxil_metal::dxbc::{Container, ProgramKind};
+use dxil_metal::native_dxil::{geometry::VertexFetch, ORDERED_FRAGMENT_ENTRY, ORDERED_VERTEX_ENTRY};
 use dxil_metal::signature::{read_signature, SignatureKind, SignatureParameter as Param};
 use dxil_metal::{CompiledShader, InputElement, ShaderProducer, ShaderStage, StageInfo};
 
@@ -96,6 +97,18 @@ fn array_index(p: &Param<'_>) -> bool {
         && p.mask.count_ones() == 1
         && ((p.system_value_type == 4 && p.matches("SV_RenderTargetArrayIndex", 0))
             || (p.system_value_type == 5 && p.matches("SV_ViewportArrayIndex", 0)))
+}
+
+/// Select the paired request before cache lookup. Full validation, including
+/// errors reading either container, still runs in inspect_stages.
+pub(super) fn needs_ordered_route(d: &GraphicsDesc<'_>) -> bool {
+    let Some(bytes) = d.ps else { return false };
+    let Ok(vs) = Container::parse(d.vs) else { return false };
+    !vs.is_sm4_bytecode()
+        && read_signature(&vs, SignatureKind::Output)
+            .is_ok_and(|outputs| outputs.iter().any(array_index))
+        && Container::parse(bytes)
+            .is_ok_and(|ps| matches!(dxil_metal::native_dxil::requires_raster_order(&ps), Ok(true)))
 }
 
 // Keep checking for invalid input after seeing a valid unsupported feature. A bad link
@@ -373,7 +386,14 @@ fn vertex_inputs(
     Ok(bindings)
 }
 
+pub(crate) struct OrderedRoute {
+    pub fetch: VertexFetch,
+    pub layer: bool,
+    pub viewport: bool,
+}
+
 pub(super) struct Contract {
+    ordered_route: Option<Box<OrderedRoute>>,
     producer: ShaderProducer,
     inputs: Vec<(String, InputElement)>,
     fragment: NativeFragment,
@@ -453,11 +473,26 @@ fn inspect_stages(
         limits.decline("mixed DXIL and DXBC stages");
     }
     validate_link(&vs.outputs, ps.as_ref().map_or(&[], |ps| ps.inputs.as_slice()), limits)?;
-    if ps.as_ref().is_some_and(|p| p.raster_ordered)
-        && (d.topology_type != 3 || vs.outputs.iter().any(array_index))
-    {
-        limits.decline("raster order requires triangles without layer or viewport routing");
+    let ordered = ps.as_ref().is_some_and(|p| p.raster_ordered);
+    if ordered && d.topology_type != 3 {
+        limits.decline("raster order requires triangles");
     }
+    let ordered_route = if ordered && vs.outputs.iter().any(array_index) {
+        match VertexFetch::new(d.vs, &d.input_layout) {
+            Ok(fetch) => Some(Box::new(OrderedRoute {
+                fetch,
+                layer: vs.outputs.iter().any(|p| p.system_value_type == 4),
+                viewport: vs.outputs.iter().any(|p| p.system_value_type == 5),
+            })),
+            Err(e) if e.is_unsupported() => {
+                limits.decline(e.to_string());
+                None
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        None
+    };
     let fragment = NativeFragment::new(
         ps.as_ref(),
         &d.blend,
@@ -467,7 +502,7 @@ fn inspect_stages(
         d.sample_count,
         limits,
     )?;
-    Ok(Contract { producer: vs.producer, inputs, fragment })
+    Ok(Contract { producer: vs.producer, inputs, fragment, ordered_route })
 }
 
 fn ordered_bindings(shader: &CompiledShader) -> bool {
@@ -522,7 +557,7 @@ pub(super) fn validate(
     contract: Contract,
     vs: &CompiledShader,
     ps: Option<&CompiledShader>,
-) -> Result<Vec<Fetch>, String> {
+) -> Result<(Vec<Fetch>, Option<Box<OrderedRoute>>), String> {
     // These are encoder state, absent from the portable recipe. They must never change
     // producer selection between prewarm and live creation.
     if d.raster.unsupported_conservative
@@ -538,6 +573,12 @@ pub(super) fn validate(
         return Err("raster order requires filled triangles".into());
     }
     check_stage(vs, ShaderStage::Vertex, contract.producer)?;
+    let routed = contract.ordered_route.is_some();
+    if (vs.function_name == ORDERED_VERTEX_ENTRY) != routed
+        || ps.is_some_and(|s| s.function_name == ORDERED_FRAGMENT_ENTRY) != routed
+    {
+        return Err("incompatible native raster-order routing entries".into());
+    }
     let StageInfo::Vertex { needs_draw_params: false, inputs, .. } = &vs.reflection.info else {
         return Err("native vertex must use built-in draw IDs without MSC draw parameters".into());
     };
@@ -559,5 +600,5 @@ pub(super) fn validate(
         return Err("extra or duplicate reflected vertex inputs".into());
     }
     contract.fragment.validate(ps)?;
-    Ok(fetches)
+    Ok((fetches, contract.ordered_route))
 }

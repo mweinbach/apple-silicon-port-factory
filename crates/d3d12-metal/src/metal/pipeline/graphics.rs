@@ -12,7 +12,7 @@ pub use geometry::GeometryRequests;
 pub use native::geometry::{preflight_native_geometry, NativeGeometry};
 pub use native::{preflight_native_fragment, preflight_native_graphics, NativeFragment, NativeGraphicsError};
 use prepare::PreparedGraphics;
-pub(crate) use prepare::pixel_options;
+pub(crate) use prepare::{graphics_options, pixel_options};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -418,6 +418,8 @@ pub struct GraphicsPipeline {
     /// Embedded handle-kind profiles (eliminating `HK_PROFILE_REGISTRY.read()` on draw).
     pub vs_hk_profile: HandleKindProfile,
     pub ps_hk_profile: Option<HandleKindProfile>,
+    /// Native ROV pair with a pulled input layout and per-primitive array indices.
+    pub(crate) ordered_route: Option<Box<native::OrderedRoute>>,
     /// Present when this pipeline emulates a D3D11/D3D12 geometry shader on a Metal 4
     /// mesh render pipeline (object = VS + linked stage-in, mesh = GS, fragment = PS).
     pub gs_emu: Option<GeometryEmulation>,
@@ -942,6 +944,7 @@ impl GraphicsPipeline {
             ps_hk_profile,
             vs,
             ps,
+            ordered_route: None,
             gs_emu: Some(GeometryEmulation {
                 native_fetch,
                 gs,
@@ -1265,6 +1268,7 @@ impl GraphicsPipeline {
             ps_hk_profile,
             vs,
             ps,
+            ordered_route: None,
             gs_emu: None,
             tess_emu: Some(emulation),
             icb_desc: None,
@@ -1353,7 +1357,7 @@ impl GraphicsPipeline {
         pso_opt_v2: bool,
     ) -> Result<GraphicsPipeline, String> {
         let PreparedGraphics {
-            vs, ps, needs_draw_params, fetches, blend, mtl_rtvs,
+            vs, ps, needs_draw_params, fetches, ordered_route, blend, mtl_rtvs,
             elided_null_ps, disable_elided_blend, vs_has_fc, ps_has_fc,
             has_tbuf_r, has_tbuf_w, read_vol, write_vol, init_r, init_w,
             base_key, primary_base_key, primary_key, icb_key, recipe_key,
@@ -1407,7 +1411,10 @@ impl GraphicsPipeline {
         } else {
             MTL4IndirectCommandBufferSupportState::Enabled
         });
-        let vertex_slots = prepare::install_fetches(&desc, &fetches);
+        let vertex_slots = match &ordered_route {
+            Some(route) => route.fetch.slots,
+            None => prepare::install_fetches(&desc, &fetches),
+        };
         let ca = desc.colorAttachments();
         apply_color_attachments(
             &ca,
@@ -1572,6 +1579,7 @@ impl GraphicsPipeline {
             ps_hk_profile: access.ps_hk_profile,
             vs,
             ps,
+            ordered_route,
             gs_emu: None,
             tess_emu: None,
             icb_desc,
@@ -2058,6 +2066,7 @@ impl GraphicsPipeline {
             ps_hk_profile: Some(HandleKindProfile::OPAQUE),
             vs: dummy_vs,
             ps: Some(dummy_ps),
+            ordered_route: None,
             gs_emu: None,
             tess_emu: None,
             icb_desc: None,
@@ -2252,6 +2261,7 @@ impl GraphicsPipeline {
             ps_hk_profile: Some(HandleKindProfile::OPAQUE),
             vs,
             ps: Some(ps),
+            ordered_route: None,
             gs_emu: None,
             tess_emu: None,
             icb_desc,
