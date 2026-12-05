@@ -3,6 +3,7 @@
 use super::*;
 use descriptor::resource_heap as tracked;
 use dxil_metal::native::NativeBindings;
+use objc2_metal::{MTLTexture, MTLTextureUsage as Usage};
 
 const SHADER: &[u8] = include_bytes!("../../fixtures/packed_volume.cs.dxil");
 const FLAGS: u32 = resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::ALLOW_RENDER_TARGET;
@@ -52,6 +53,56 @@ fn volume(format: u32, chain: bool, flags: u32) -> Resource {
         "packed volume",
     )
     .unwrap()
+}
+
+// The same typed interpretation must work as a read-only guide, yet fail
+// the stronger read_write proof when bound as a UAV. Use the normal creation
+// paths so a missing PixelFormatView usage fails before submission.
+fn typeless_guide(d: ResourceDesc, placed: bool) -> Option<Resource> {
+    use d3d12_metal::{
+        metal::{heap::Heap, resource::allocation_info},
+        types::HeapDesc,
+    };
+    let parent = match d.Format {
+        16 | 17 => 15,
+        34..=36 => 33,
+        49 | 50 => 48,
+        _ => return None,
+    };
+    let d = ResourceDesc {
+        Width: 2,
+        Height: 1,
+        DepthOrArraySize: 1,
+        Format: parent,
+        ..d
+    };
+    let properties = HeapProperties {
+        Type: heap_type::DEFAULT,
+        ..Default::default()
+    };
+    let r = if placed {
+        let (size, alignment) = allocation_info(&d).unwrap();
+        let heap = Arc::new(
+            Heap::new(
+                &HeapDesc {
+                    SizeInBytes: alignment + size,
+                    Properties: properties,
+                    ..Default::default()
+                },
+                "placed guide",
+            )
+            .unwrap(),
+        );
+        Resource::new_placed_default(&heap, alignment, &d, "typeless guide").unwrap()
+    } else {
+        Resource::new_committed_default(&d, &properties, "typeless guide").unwrap()
+    };
+    assert!(r
+        .texture()
+        .unwrap()
+        .usage()
+        .contains(Usage::PixelFormatView));
+    Some(r)
 }
 
 pub(super) fn float_volume(q: &Queue, native: bool, format: u32) {
@@ -139,7 +190,13 @@ pub(super) fn run(
                 },
             )
         });
-        let (input, expected, report) = oracle(subview);
+        let (mut input, mut expected, report) = oracle(subview);
+        let cast = if native && verified() {
+            typeless_guide(whole.desc, subview)
+                .map(|parent| (parent, buffer(&input[GUIDE * ROW..(GUIDE + 1) * ROW])))
+        } else {
+            None
+        };
         let up = buffer(&input);
         let down = buffer(&[GUARD; WORDS]);
         let result = buffer(&[GUARD; REPORT]);
@@ -155,36 +212,54 @@ pub(super) fn run(
             tracked::write_uav(slot(2), Some(rw), None, Some(&view(rw_mip, depth))).unwrap();
             tracked::write_uav(slot(3), Some(&chain), None, None).unwrap();
         }
-        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-        let mut list = CommandList::new(ListType::Direct).unwrap();
-        list.begin(&alloc).unwrap();
-        for (r, level, fp) in copies {
-            list.copy_texture_region(
-                CopyLoc::Subresource(r, level),
-                [0; 3],
-                CopyLoc::Footprint(&up, fp),
-                None,
-            )
-            .unwrap();
-        }
-        list.barrier();
-        list.set_compute_pipeline(p.clone());
-        list.set_descriptor_heaps(heap.gpu_base, 0);
-        list.compute_root.set_root_signature(rs.clone()).unwrap();
-        list.compute_root.set_table(0, heap.gpu_base).unwrap();
-        list.compute_root.set_descriptor(1, result.gpu_va).unwrap();
-        list.dispatch(1, 1, depth).unwrap();
-        list.barrier();
-        for (r, level, fp) in copies {
-            list.copy_texture_region(
-                CopyLoc::Footprint(&down, fp),
-                [0; 3],
-                CopyLoc::Subresource(r, level),
-                None,
-            )
-            .unwrap();
-        }
-        list.close().unwrap();
+        let record = || {
+            let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+            let mut list = CommandList::new(ListType::Direct).unwrap();
+            list.begin(&alloc).unwrap();
+            for (r, level, fp) in copies {
+                list.copy_texture_region(
+                    CopyLoc::Subresource(r, level),
+                    [0; 3],
+                    CopyLoc::Footprint(&up, fp),
+                    None,
+                )
+                .unwrap();
+            }
+            if let Some((parent, upload)) = &cast {
+                let fp = PlacedFootprint {
+                    offset: 0,
+                    format: parent.desc.Format,
+                    ..copies[2].2
+                };
+                list.copy_texture_region(
+                    CopyLoc::Subresource(parent, 0),
+                    [0; 3],
+                    CopyLoc::Footprint(upload, fp),
+                    None,
+                )
+                .unwrap();
+            }
+            list.barrier();
+            list.set_compute_pipeline(p.clone());
+            list.set_descriptor_heaps(heap.gpu_base, 0);
+            list.compute_root.set_root_signature(rs.clone()).unwrap();
+            list.compute_root.set_table(0, heap.gpu_base).unwrap();
+            list.compute_root.set_descriptor(1, result.gpu_va).unwrap();
+            list.dispatch(1, 1, depth).unwrap();
+            list.barrier();
+            for (r, level, fp) in copies {
+                list.copy_texture_region(
+                    CopyLoc::Footprint(&down, fp),
+                    [0; 3],
+                    CopyLoc::Subresource(r, level),
+                    None,
+                )
+                .unwrap();
+            }
+            list.close().unwrap();
+            (alloc, list)
+        };
+        let (_alloc, list) = record();
         if native && !verified() {
             rejected(q, &list, "read_write device");
             continue;
@@ -224,30 +299,9 @@ pub(super) fn run(
             let wrong = whole_image(if component == 5 { 35 } else { 36 }, FLAGS);
             unsafe { tracked::write_uav(slot(1), Some(&wrong), None, None).unwrap() };
             rejected(q, &list, "incompatible numeric format");
-            let parent_format = match format {
-                16 | 17 => Some(15),
-                34..=36 => Some(33),
-                49 | 50 => Some(48),
-                _ => None,
-            };
-            if let Some(parent_format) = parent_format {
-                // Allow Metal to create the reinterpretation so this tests
-                // the D3D allocation proof at submission.
-                let typeless = Resource::new_committed(
-                    &ResourceDesc {
-                        Format: parent_format,
-                        ..whole.desc
-                    },
-                    &HeapProperties {
-                        Type: heap_type::DEFAULT,
-                        ..Default::default()
-                    },
-                    objc2_metal::MTLTextureUsage::PixelFormatView,
-                    "typeless parent",
-                )
-                .unwrap();
+            if let Some((parent, _)) = &cast {
                 unsafe {
-                    tracked::write_uav(slot(1), Some(&typeless), None, Some(&view(0, depth)))
+                    tracked::write_uav(slot(1), Some(parent), None, Some(&view(0, u32::MAX)))
                         .unwrap()
                 };
                 let name = d3d12_metal::format::info(format).name;
@@ -277,22 +331,39 @@ pub(super) fn run(
             assert_eq!(read::<REPORT>(&result), [GUARD; REPORT]);
             assert_eq!(read::<WORDS>(&down), [GUARD; WORDS]);
         }
-        q.try_submit(&[&list.cb]).unwrap();
-        q.wait_idle();
-        assert_eq!(read::<REPORT>(&result), report);
-        let got = read::<WORDS>(&down);
-        for (_, level, fp) in copies {
-            let row_bytes = fp.width * d3d12_metal::format::info(format).bytes;
-            assert_eq!(row_bytes % 4, 0);
-            let n = (row_bytes / 4) as usize;
-            for y in 0..(fp.height * fp.depth) as usize {
-                let i = fp.offset as usize / 4 + y * ROW;
-                assert_eq!(
-                    &got[i..i + n],
-                    &expected[i..i + n],
-                    "format {format}, mip {level}, row {y}"
-                );
+        let check = |list: &CommandList, expected: &[u32]| {
+            q.try_submit(&[&list.cb]).unwrap();
+            q.wait_idle();
+            assert_eq!(read::<REPORT>(&result), report);
+            let got = read::<WORDS>(&down);
+            for (_, level, fp) in copies {
+                let row_bytes = fp.width * d3d12_metal::format::info(format).bytes;
+                assert_eq!(row_bytes % 4, 0);
+                let n = (row_bytes / 4) as usize;
+                for y in 0..(fp.height * fp.depth) as usize {
+                    let i = fp.offset as usize / 4 + y * ROW;
+                    assert_eq!(
+                        &got[i..i + n],
+                        &expected[i..i + n],
+                        "format {format}, mip {level}, row {y}"
+                    );
+                }
             }
+        };
+        check(&list, &expected);
+        if let Some((parent, _)) = &cast {
+            let (_alloc, alternate) = record();
+            let srv = desc(&[format, dimension, 0x1688, 0, 0, 1]);
+            unsafe { tracked::write_srv(slot(0), Some(parent), Some(&srv)).unwrap() };
+            // Change only the old guide. Its readback must change, while
+            // the shader must now get its original bias from the new SRV.
+            input[GUIDE * ROW] ^= 0xff;
+            expected[GUIDE * ROW] = input[GUIDE * ROW];
+            write(&up, &input);
+            write(&result, &[GUARD; REPORT]);
+            write(&down, &[GUARD; WORDS]);
+            check(&alternate, &expected);
+            eprintln!("typeless {} as {format}, {shape:?}, placed={subview}: SRV readback passed and read_write rejected", parent.desc.Format);
         }
         eprintln!(
             "{shape:?} passed, format {format}, component {component}, destination mip {mip}"
