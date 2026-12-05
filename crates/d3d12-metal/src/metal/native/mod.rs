@@ -10,6 +10,7 @@ pub(super) mod axis;
 pub(super) mod cube;
 mod packed_filter;
 mod guarded;
+pub(super) mod handoff;
 mod inactive;
 mod indexed;
 mod inputs;
@@ -63,6 +64,8 @@ pub(super) enum GroupKind {
 }
 
 pub(super) struct Group {
+    pub(super) direct: bool,
+    pub(super) handoff: Option<std::sync::Arc<handoff::Arguments>>,
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
@@ -83,6 +86,7 @@ pub(super) enum Step {
 /// Allocated only once a list records native work or placement dependencies.
 #[derive(Default)]
 pub(super) struct Plan {
+    pub(super) has_direct: bool,
     pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,

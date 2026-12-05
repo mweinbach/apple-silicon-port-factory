@@ -33,8 +33,12 @@ impl Plan {
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
-        for step in &self.steps {
+        keep.begin_image_list();
+        let trace_images = self.steps.iter().any(|s| matches!(s, Step::Group(g) if g.handoff.is_some()));
+        for (ordinal, step) in self.steps.iter().enumerate() {
             let &Group {
+                direct,
+                ref handoff,
                 end,
                 input_end,
                 kind,
@@ -62,6 +66,18 @@ impl Plan {
             let complete = kind != GroupKind::OtherCompute
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
+                if let Some(args) = handoff {
+                    if !direct {
+                        return Err("incomplete direct image dispatch".into());
+                    }
+                    args.ordinary();
+                    // Metal 4 does not retain an argument buffer. This also
+                    // covers disabled kernels in ordinary, nonconflicting work.
+                    keep.image_arguments.push(args.clone());
+                }
+                if trace_images && direct && inputs.is_empty() {
+                    keep.begin_images(group, handoff.is_some());
+                }
                 let mut aliases = Aliases::for_group(group);
                 // Both dispatch paths record the final tables. The indirect
                 // path also contributes the argument and count buffer spans.
@@ -132,7 +148,8 @@ impl Plan {
                         check.stage, check.key
                     ),
                     None => format!("native descriptor admission: {e}"),
-                })
+                })?;
+                keep.finish_images(ordinal, handoff.as_ref(), group)
             })?;
             start = end;
             input_start = input_end;
@@ -389,6 +406,7 @@ impl Check {
                     return Err("CBV exceeds 64 KiB".into());
                 }
                 live.buffer(slot.gpu_va, slot.metadata, keep)?;
+                keep.image_cbv(self, slot, || live.written_cbv(address, slot) == Ok(true));
                 if let Some(p) = &mut aliases.inactive {
                     p.cbv(a, binding, slot.gpu_va, slot.metadata, || {
                         live.written_cbv(address, slot)
@@ -400,6 +418,9 @@ impl Check {
             _ => {}
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
+        if exact.is_some() {
+            keep.image_view(self, resource, view, source);
+        }
         let owner = std::sync::Arc::as_ptr(resource) as usize;
         if let View::Texture { dxgi, .. } = *view {
             aliases.packed_filter.policy(self)?.check(dxgi, slot)?;

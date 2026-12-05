@@ -1852,6 +1852,7 @@ impl Queue {
             self.submit_with_logs_inner(cbs, None, logs, false)
         };
         if let Some(hold) = hold {
+            hold.enqueued();
             self.defer_release(Box::new(hold));
         }
         Ok(value)
@@ -2186,6 +2187,7 @@ impl Queue {
         )?;
         let result = self.submit_prepared_inner(batch, gate.as_deref());
         if let Some(hold) = hold {
+            hold.enqueued();
             // last_submitted includes pending coalesced and asynchronous work.
             self.defer_release(Box::new(hold));
         }

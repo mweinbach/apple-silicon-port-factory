@@ -1,0 +1,450 @@
+//! A separate, warned compatibility decision for fresh opaque images.
+//! Keep the original Activity error pending only for one exact, ungranted
+//! predecessor. All ordinary descriptor, residency, simultaneous and later
+//! ordered checks still run. No state transition creates an alias grant.
+use super::super::{handoff::Arguments, record::Check};
+use super::{Activity, Pins, Range, Resident, View};
+use crate::types::{dim, heap_type, resource_flags as flags, ResourceDesc};
+use dxil_metal::{
+    native_dxil::{Binding, ResourceKind as Kind},
+    runtime::DescriptorTableEntry as Slot,
+    DescriptorRangeType as Class, ShaderProducer, ShaderStage,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::metal::native) struct Image {
+    size: [u32; 3],
+    format: u32,
+    flags: u32,
+    volume: bool,
+}
+impl Image {
+    pub(in crate::metal::native) fn new(d: ResourceDesc) -> Self {
+        Self {
+            size: [d.Width as u32, d.Height, d.depth()],
+            format: d.Format,
+            flags: d.Flags,
+            volume: d.Dimension == dim::TEXTURE3D,
+        }
+    }
+
+    fn replaces(self, old: Self) -> bool {
+        let expected = if self.volume {
+            flags::ALLOW_UNORDERED_ACCESS
+        } else {
+            flags::ALLOW_UNORDERED_ACCESS | flags::ALLOW_RENDER_TARGET
+        };
+        self.volume==old.volume && self.size!=old.size && self.format==old.format
+            && self.flags==expected && old.flags==expected
+            // Whole, directly shader-writable float color or R8_UNORM.
+            && matches!(self.format,10|26|34|54|61)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Earlier {
+    step: usize,
+    image: Image,
+    write: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Bound {
+    row: usize,
+    range: Range,
+    image: Image,
+    write: bool,
+    texture: u64,
+}
+
+struct Conflict {
+    next: Range,
+    old: usize,
+    earlier: Earlier,
+    error: String,
+}
+
+#[derive(Default)]
+pub(super) struct Operation {
+    candidate: bool,
+    pub(super) first: HashMap<usize, bool>,
+    images: Vec<Bound>,
+    cbvs: Vec<(usize, Slot)>,
+    writers: HashMap<usize, Earlier>,
+    pending: Vec<Conflict>,
+}
+impl Operation {
+    // Spans has already inserted this allocation, including its whole
+    // simultaneous range. No two different owners can enter here together
+    // for any of these bytes. Preserve the ordinary error for every decline.
+    pub(super) fn access(&mut self, activity: &mut Activity, r: Range) -> Result<(), String> {
+        let prior = self.candidate.then(|| activity.earlier(r)).flatten();
+        match (activity.access(r), prior) {
+            (Ok(()), Some((owner, e))) if owner == r.owner && e.write => {
+                self.writers.insert(owner, e);
+                Ok(())
+            }
+            (Err(error), Some((old, earlier))) if old != r.owner && !earlier.write => {
+                self.pending.push(Conflict {
+                    next: r,
+                    old,
+                    earlier,
+                    error,
+                });
+                Ok(())
+            }
+            (result, _) => result,
+        }
+    }
+
+    fn qualify(&self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<(), String> {
+        let rows = args.proof.bindings();
+        // Require ordinary, positively identified views even for inputs
+        // a different, guarded rendering path could legally omit.
+        let textures = rows
+            .iter()
+            .filter(|r| r.kind.texture_component().is_some())
+            .count();
+        if self.images.len() != textures
+            || self.images.iter().enumerate().any(|(n, b)| {
+                self.images[..n]
+                    .iter()
+                    .any(|a| a.range.owner == b.range.owner)
+            })
+        {
+            return Err("requires distinct tracked whole image bindings".into());
+        }
+        let stores = args.proof.stores();
+        // Do not introduce an initialization solely for a branch that
+        // might never execute. Require a definite store to an independently
+        // fresh conflicting owner in this dispatch. A conditional sibling
+        // consumes its old allocation even if all its stores are skipped.
+        let mut definite = false;
+        for s in stores {
+            let b = self
+                .images
+                .iter()
+                .find(|b| b.row == s.destination)
+                .ok_or("missing whole image destination")?;
+            if !b.write || (0..3).any(|i| b.image.size[i] > args.extent[i]) {
+                return Err("dispatch does not cover the whole destination".into());
+            }
+            definite |= s.unconditional && self.pending.iter().any(|c| c.next == b.range);
+        }
+        if !definite {
+            return Err("no unconditional store to a conflicting destination".into());
+        }
+        let mut words = [0; 3];
+        for (axis, offset) in args.proof.offsets().into_iter().enumerate() {
+            if let Some(offset) = offset {
+                let (_, slot) = self
+                    .cbvs
+                    .iter()
+                    .find(|(n, _)| *n == offset.row)
+                    .ok_or("missing tracked image origin CBV")?;
+                let byte = u64::from(offset.byte);
+                if byte + 4 > slot.metadata || slot.gpu_va % 4 != 0 {
+                    return Err("image origin word outside aligned CBV".into());
+                }
+                words[axis] = slot
+                    .gpu_va
+                    .checked_add(byte)
+                    .ok_or("image origin address overflow")?;
+            }
+        }
+        for c in &self.pending {
+            let b = self
+                .images
+                .iter()
+                .find(|b| b.range == c.next && b.write)
+                .ok_or("conflict is not a whole write-only destination")?;
+            if self.first.get(&c.next.owner) != Some(&true) || !b.image.replaces(c.earlier.image) {
+                return Err("requires first use of a distinct-size compatible owner".into());
+            }
+            let (n, store) = stores
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.destination == b.row)
+                .ok_or("missing verified store")?;
+            // The operation that could read the old image must also have
+            // produced an input that is still active. Volumes require the
+            // exact load feeding this store. A 2D shader may filter and
+            // combine several inputs. Its initialization is independent.
+            let linked = self.images.iter().any(|input| {
+                !input.write
+                    && store.volume_source.is_none_or(|r| {
+                        r == input.row
+                            && input.image.size == b.image.size
+                            && input.image.format == b.image.format
+                    })
+                    && self
+                        .writers
+                        .get(&input.range.owner)
+                        .is_some_and(|w| w.step == c.earlier.step && w.image == input.image)
+            });
+            if !linked {
+                return Err("no still-active input from the preceding possible reader".into());
+            }
+            let action = if b.image.volume {
+                if store.volume_source.is_none() || !store.unconditional {
+                    return Err("volume lacks an independent full store".into());
+                }
+                if words == [0; 3] {
+                    "full volume overwrite"
+                } else {
+                    "full volume overwrite subject to GPU zero-origin check"
+                }
+            } else {
+                args.discard(n, b.texture, b.image.size)?;
+                if store.unconditional {
+                    "fresh render-target initialization to transparent black before full stores"
+                } else {
+                    "fresh render-target discard to transparent black. This consumes the previous alias even if all conditional stores skip. Unwritten texels are undefined in the source and may differ"
+                }
+            };
+            keep.activity.initialized(c.next, c.old, c.earlier)?;
+            keep.handoffs.required.push(c.next.owner);
+            let r = &rows[b.row];
+            keep.handoff_warnings.push(format!(
+                "compatibility placed image handoff without a D3D aliasing barrier: possible SRV read at step {}, heap {:#x} [{:#x},{:#x}), owner {:#x} {:?} to fresh owner {:#x} {:?}, DXGI {}, u{} space {}. Metal orders both aliases. No contents inherited. {action}",
+                c.earlier.step,b.range.heap,b.range.lo,b.range.hi,c.old,c.earlier.image.size,
+                b.range.owner,b.image.size,b.image.format,r.register,r.space));
+        }
+        if stores[0].volume_source.is_some() {
+            args.guard(words, keep)?;
+        }
+        Ok(())
+    }
+}
+
+impl Pins {
+    pub(in crate::metal::native) fn begin_image_list(&mut self) {
+        self.activity.begin_list();
+    }
+
+    pub(in crate::metal::native) fn begin_images(&mut self, group: &[Check], candidate: bool) {
+        let Some(spans) = &mut self.dispatch else {
+            return;
+        };
+        if group.iter().all(|c| {
+            let a = &c.access;
+            c.producer == ShaderProducer::NativeDxil
+                && c.stage == ShaderStage::Compute
+                && matches!(a.binding, Binding::Table { .. })
+                && c.known_index
+                && a.count == Some(1)
+                && a.index_value.is_none()
+                && a.root_index.is_none()
+                && !a.nonuniform
+                && !a.atomic
+                && !a.counter
+                && !a.globally_coherent
+                && !a.guarded_index()
+                && a.mip_guard.is_none()
+                && c.axis == super::super::axis::Use::Ordinary
+                && matches!(
+                    a.kind,
+                    Kind::Sampler
+                        | Kind::ConstantBuffer { .. }
+                        | Kind::Texture2d { .. }
+                        | Kind::Texture2dArray { .. }
+                        | Kind::Texture3d { .. }
+                )
+        }) && group
+            .iter()
+            .any(|c| c.access.class == Class::Srv && c.access.read)
+            && group
+                .iter()
+                .any(|c| c.access.class == Class::Uav && c.access.write)
+        {
+            spans.images = Some(Box::new(Operation {
+                candidate,
+                ..Default::default()
+            }));
+        }
+    }
+
+    pub(in crate::metal::native) fn image_cbv(
+        &mut self,
+        c: &Check,
+        slot: Slot,
+        tracked: impl FnOnce() -> bool,
+    ) {
+        if let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.as_mut()) {
+            if op.candidate && tracked() {
+                op.cbvs.push((c.row, slot));
+            }
+        }
+    }
+
+    pub(in crate::metal::native) fn image_view(
+        &mut self,
+        c: &Check,
+        owner: &Arc<Resident>,
+        view: &View,
+        source: Slot,
+    ) {
+        let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.as_mut()) else {
+            return;
+        };
+        let View::Texture {
+            whole_image: Some(image),
+            depth: false,
+            ..
+        } = view
+        else {
+            return;
+        };
+        let Some(p) = owner.placement.as_ref() else {
+            return;
+        };
+        // Only ordinary private DEFAULT heaps. The three allowed heap
+        // flags restrict the placement classes (deny buffers, RT/DS or
+        // non-RT/DS). In particular, exclude shared and cross-adapter data.
+        if p.heap.desc.Properties.Type != heap_type::DEFAULT
+            || p.heap.desc.Flags & !(0x4 | 0x40 | 0x80) != 0
+        {
+            return;
+        }
+        let a = &c.access;
+        let write = match (a.class, a.read, a.write) {
+            (Class::Srv, true, false) if a.sampled || a.texel_load => false,
+            (Class::Uav, false, true) => true,
+            _ => return,
+        };
+        op.images.push(Bound {
+            row: c.row,
+            range: p.range(Arc::as_ptr(owner) as usize),
+            image: *image,
+            write,
+            texture: source.texture_view_id,
+        });
+    }
+
+    pub(in crate::metal::native) fn finish_images(
+        &mut self,
+        step: usize,
+        args: Option<&Arc<Arguments>>,
+        group: &[Check],
+    ) -> Result<(), String> {
+        let Some(op) = self.dispatch.as_mut().and_then(|s| s.images.take()) else {
+            return Ok(());
+        };
+        if let Some(first) = op.pending.first() {
+            let args = args.ok_or("missing ordered image arguments")?;
+            op.qualify(args, self).map_err(|why| {
+                let reason = format!("{} (image handoff declined: {why})", first.error);
+                match op
+                    .images
+                    .iter()
+                    .find(|b| b.range == first.next)
+                    .and_then(|b| group.iter().find(|c| c.row == b.row))
+                {
+                    Some(check) => check.diagnostic(reason),
+                    None => format!("native descriptor admission: {reason}"),
+                }
+            })?;
+        }
+        for b in &op.images {
+            self.activity.remember(
+                b.range,
+                Earlier {
+                    step,
+                    image: b.image,
+                    write: b.write,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+// All queues publish *after* every fallible validation and event allocation.
+// Count even conservatively reached owners and named endpoints. A fresh
+// owner must also be reserved until its GPU work completes. Otherwise a
+// different queue could be admitted later but execute first behind a wait.
+// Only subsequent work already ordered on this queue can share that owner.
+type QueueId = Arc<Mutex<Option<String>>>;
+struct Reservation {
+    queue: Option<QueueId>,
+    enqueued: AtomicBool,
+    complete: AtomicBool,
+}
+#[derive(Default)]
+pub(super) struct Publication {
+    required: Vec<usize>,
+    reservation: Option<Arc<Reservation>>,
+}
+impl Pins {
+    pub(in crate::metal::native) fn has_handoffs(&self) -> bool {
+        !self.handoffs.required.is_empty()
+    }
+    pub(in crate::metal::native) fn publish_placements(
+        &mut self,
+        queue: Option<&QueueId>,
+    ) -> Result<impl FnOnce() + Send + 'static + use<>, String> {
+        static RESERVED: Mutex<BTreeMap<usize, Weak<Reservation>>> = Mutex::new(BTreeMap::new());
+        let mut active = RESERVED.lock().unwrap();
+        active.retain(|_, weak| {
+            weak.upgrade()
+                .is_some_and(|r| !r.complete.load(Ordering::Acquire))
+        });
+        for (&id, weak) in active.iter() {
+            if !self.allocations.contains_key(&id) {
+                continue;
+            }
+            if let Some(r) = weak.upgrade() {
+                let ordered = queue
+                    .zip(r.queue.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                    && r.enqueued.load(Ordering::Acquire);
+                if !ordered && !r.complete.load(Ordering::Acquire) {
+                    return Err("fresh placed image is reserved by an unordered submission".into());
+                }
+            }
+        }
+        if self.has_handoffs() {
+            for id in &self.handoffs.required {
+                let owner = self
+                    .allocations
+                    .get(id)
+                    .ok_or("fresh placed image was not pinned")?;
+                if owner.submitted.load(Ordering::Relaxed) {
+                    return Err("overlapping placed allocations without a matching aliasing barrier in this submission (destination has a prior accepted use)".into());
+                }
+            }
+            let lease = Arc::new(Reservation {
+                queue: queue.cloned(),
+                enqueued: AtomicBool::new(false),
+                complete: AtomicBool::new(false),
+            });
+            for &id in &self.handoffs.required {
+                active.insert(id, Arc::downgrade(&lease));
+            }
+            self.handoffs.reservation = Some(lease);
+        }
+        for owner in self.allocations.values().filter(|r| r.placement.is_some()) {
+            owner.submitted.store(true, Ordering::Relaxed);
+        }
+        // Observed queues release only after all diagnostics are delivered.
+        // Synchronous private timing instead drops its Hold on completion.
+        let reservation = self.handoffs.reservation.clone();
+        Ok(move || {
+            if let Some(r) = reservation {
+                r.complete.store(true, Ordering::Release);
+            }
+        })
+    }
+    pub(in crate::metal::native) fn enqueued(&self) {
+        if let Some(r) = &self.handoffs.reservation {
+            r.enqueued.store(true, Ordering::Release);
+        }
+    }
+}

@@ -114,6 +114,12 @@ struct Claims {
     accepted: bool,
 }
 
+impl Hold {
+    pub(in crate::metal) fn enqueued(&self) {
+        self.pins.enqueued();
+    }
+}
+
 impl Drop for Claims {
     fn drop(&mut self) {
         if !self.accepted {
@@ -186,12 +192,14 @@ pub(in crate::metal) fn admit_observed<'a>(
     // A rejected batch can still be repaired and retried by Rust callers.
     let watch_rays = on_fault.is_some()
         && claims.recordings.iter().any(|r| !r.ivars().plan.rays.is_empty());
-    let watch_reports = !hold.pins.reports.is_empty() && (errors.is_some() || on_fault.is_some());
+    let watch_reports = (!hold.pins.reports.is_empty() || hold.pins.has_handoffs())
+        && (errors.is_some() || on_fault.is_some());
     let observe = if watch_rays || watch_reports {
         Some(Arc::new(Fence::new(0).ok_or("native completion event allocation failed")?))
     } else {
         None
     };
+    let completed = hold.pins.publish_placements(errors)?;
     for recording in &claims.recordings {
         hold.rays
             .extend(recording.ivars().plan.rays.iter().map(|r| r.completion()));
@@ -227,6 +235,7 @@ pub(in crate::metal) fn admit_observed<'a>(
                         *errors.lock().unwrap() = Some(e);
                     }
                 }
+                completed();
                 // This private event has no deferred signals or queue backpointer.
                 done.signal_cpu(2);
             }),
