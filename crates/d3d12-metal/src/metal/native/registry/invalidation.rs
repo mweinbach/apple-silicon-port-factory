@@ -167,11 +167,14 @@ struct Confirmed {
 struct State {
     last: Option<Arc<Batch>>,
     unordered: bool,
+    // A later fully tracked contact cannot repair a gap for growth.
+    incomplete: bool,
     confirmed: Option<Confirmed>,
     sampled: Option<Confirmed>,
 }
 impl State {
     fn contact(&mut self, batch: &Arc<Batch>) {
+        self.incomplete |= !batch.complete || batch.begin == 0;
         if let Some(last) = &self.last {
             // Two overlapping admissions can enqueue in either order. No
             // global admission serial, diagnostic log or CPU wait alone
@@ -304,7 +307,7 @@ impl History {
     pub(super) fn ordered_or_fresh(&self, q: &QueueId, submitted: bool) -> bool {
         let state = self.state.lock().unwrap();
         if submitted {
-            state.ordered_end(&Arc::downgrade(q)).is_some()
+            !state.incomplete && state.ordered_end(&Arc::downgrade(q)).is_some()
         } else {
             state.last.is_none()
         }

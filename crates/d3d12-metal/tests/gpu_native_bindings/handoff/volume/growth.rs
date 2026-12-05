@@ -15,6 +15,10 @@ struct Pair {
 
 impl Pair {
     fn new(q: &Queue) -> Self {
+        Self::seed(q, false)
+    }
+
+    fn seed(q: &Queue, reuse: bool) -> Self {
         let a = CommandAllocator::new(ListType::Direct).unwrap();
         let dst = placed(image(26, LARGE, UAV), None);
         let old = placed(image(26, SMALL, UAV), Some(&dst));
@@ -25,6 +29,12 @@ impl Pair {
         write(&cb, &[0; 64]);
         let first = Dispatch::new(FIXED, &[&old], &[&mid], None);
         let last = Dispatch::new(SHIFT, &[&mid], &[&dst], Some(&cb));
+        if reuse {
+            let mut l = begin(&a);
+            let _dst = Transfer::upload(&mut l, &dst, &texels(LARGE, true));
+            l.barrier_list(&[transition(&dst, 0x400, 0)]);
+            execute(q, l);
+        }
         let mut l = begin(&a);
         let seed = texels(SMALL, false);
         let mut expected = 0x740e01c0u32
@@ -94,35 +104,64 @@ fn same(actual: &Transfer, expected: &[u8]) {
     );
 }
 
-fn late_origin(q: &Queue, deny: bool) {
-    let p = Pair::new(q);
+fn late_origin(reuse: bool, deny: bool) {
+    // A diagnosed failure quarantines this queue and the protected ranges.
+    let q = &Queue::new(ListType::Direct, "growth origin").unwrap();
+    let p = Pair::seed(q, reuse);
     let f = &p.f;
+    let before = reuse.then(|| {
+        // A contact *after* the old upload, with no later invalidating
+        // write. The old upload leaves this view unspecified in D3D.
+        // Compare the actual physical bytes only to check noninterference.
+        let mut l = begin(&f.a);
+        let data = snapshot(&mut l, &f.dst, 0);
+        execute(q, l);
+        data.read()
+    });
     write(&f.cb, &[0, 0, 0, 0, u32::from(!deny)]);
     let mut l = p.pair();
     let mid = Transfer::download(&mut l, &f.mid);
+    let dst = f.result(&mut l);
+    let old = deny.then(|| {
+        l.aliasing_barrier(Some(&f.dst), Some(&f.old));
+        Transfer::download(&mut l, &f.old)
+    });
     l.close().unwrap();
-    let wait = Fence::new(0).unwrap();
-    q.wait(&wait, 1);
+    let wait = Gate::hold(q);
+    let warnings = WARNINGS.lock().unwrap().len();
     let accepted = q.try_submit(&[&l.cb]);
     write(&f.cb, &[0, 0, 0, 0, u32::from(deny)]);
-    wait.signal_cpu(1);
+    drop(wait);
     accepted.unwrap();
     q.wait_idle();
     same(&mid, &p.expected);
-    let mut read = begin(&f.a);
-    if deny {
+    assert_eq!(
+        WARNINGS.lock().unwrap()[warnings..]
+            .iter()
+            .any(|s| s.contains("No prior invalidation inferred")),
+        reuse
+    );
+    if let Some(old) = old {
         let err = q.take_submission_error().unwrap();
         assert!(
             err.contains("observed [0, 0, 1]") && err.contains("dispatched [0, 0, 0]"),
             "{err}"
         );
-        let old = Transfer::download(&mut read, &f.old);
-        execute(q, read);
         same(&old, &texels(SMALL, false));
+        if let Some(bytes) = before {
+            same(&dst, &bytes);
+        }
+        let other = Queue::new(ListType::Direct, "quarantine check").unwrap();
+        let tail = p.tail();
+        for r in [&f.old, &f.dst, &f.mid, &tail] {
+            let mut read = begin(&f.a);
+            read.aliasing_barrier(None, Some(r));
+            read.close().unwrap();
+            decline(&other, &read, "failed protected placement");
+            decline(q, &read, "queue lost");
+        }
     } else {
         assert_eq!(q.take_submission_error(), None);
-        let dst = f.result(&mut read);
-        execute(q, read);
         same(&dst, &p.expected);
     }
 }
@@ -174,7 +213,9 @@ fn suffix_and_retry(q: &Queue) {
 
 pub(super) fn run(q: &Queue) {
     eprintln!("direct volume growth");
-    late_origin(q, false);
-    late_origin(q, true);
+    for reuse in [false, true] {
+        late_origin(reuse, false);
+        late_origin(reuse, true);
+    }
     suffix_and_retry(q);
 }

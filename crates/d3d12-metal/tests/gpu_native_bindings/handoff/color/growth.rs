@@ -1,6 +1,5 @@
 use super::*;
 use d3d12_metal::metal::resource::allocation_info;
-use std::time::{Duration, Instant};
 
 const WRITE: &[u8] =
     include_bytes!("../../../../../dxil-metal/tests/fixtures/image_witness.cs.dxil");
@@ -66,32 +65,31 @@ fn resize(q: &Queue, renew: bool, deny: bool) {
             decline(q, &l, "no confirmed ordered invalidation");
         }
     }
-    let gate = Fence::new(0).unwrap();
-    q.wait(&gate, 1);
-    let limit = Instant::now() + Duration::from_secs(5);
-    let accepted = loop {
-        match q.try_submit(&[&l.cb]) {
-            Err(e) if e.contains("no confirmed ordered invalidation") && Instant::now() < limit => {
-                std::thread::yield_now();
-            }
-            result => break result,
+    // Observe in this batch. A failed report quarantines both ranges
+    // before later submissions can touch them on any queue.
+    let mut read = begin(&a);
+    let [c, w] = if deny {
+        for i in 0..2 {
+            read.aliasing_barrier(Some(&dst[i]), Some(&old[i]));
         }
+        old.each_ref().map(|r| snapshot(&mut read, r, 0x40))
+    } else {
+        dst.each_ref().map(|r| snapshot(&mut read, r, 8))
     };
+    read.close().unwrap();
+    let gate = Gate::hold(q);
+    after_feedback(|| q.try_submit(&[&l.cb, &read.cb]));
     // A renewed conditional output needs a real store in this dispatch,
     // even after both old clears have confirmed independent invalidation.
     write(&cb, &words(if deny { 2. } else { 1. }));
-    gate.signal_cpu(1);
-    accepted.unwrap();
+    drop(gate);
     q.wait_idle();
-    let mut l = begin(&a);
     if deny {
         let e = q.take_submission_error().unwrap();
         assert!(
             e.contains("dispatched [0, 0, 0]") && e.contains("discards [[0, 0, 0], [0, 0, 0]]"),
             "{e}"
         );
-        let [c, w] = old.each_ref().map(|r| snapshot(&mut l, r, 0x40));
-        execute(q, l);
         assert_eq!(
             c.read(),
             pixels(SMALL, |_, _| [0, 0x3c, 0, 0x3c, 0, 0x3c, 0, 0x3c])
@@ -99,8 +97,6 @@ fn resize(q: &Queue, renew: bool, deny: bool) {
         assert_eq!(w.read(), pixels(SMALL, |_, _| [0, 0x3c]));
     } else {
         assert_eq!(q.take_submission_error(), None);
-        let [c, w] = dst.each_ref().map(|r| snapshot(&mut l, r, 8));
-        execute(q, l);
         let covered = |x, y| x < SMALL[0] && y < SMALL[1];
         let color = pixels(LARGE, |x, y| {
             if covered(x, y) {
@@ -122,5 +118,6 @@ pub(super) fn run(q: &Queue) {
     eprintln!("direct color growth");
     resize(q, false, false);
     resize(q, true, false);
-    resize(q, true, true);
+    let fail = Queue::new(ListType::Direct, "growth store miss").unwrap();
+    resize(&fail, true, true);
 }
