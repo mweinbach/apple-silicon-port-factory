@@ -266,6 +266,7 @@ fn late(q: &Queue, f: &Fixture, first: u32, count: u32) {
 }
 
 pub(super) fn run(q: &Queue) {
+    bypass(q, true);
     independent::run(q);
     let f = Fixture::new();
     let Some(NativeBindings::Dxil(rows)) = &f.pso.shader.native_bindings else {
@@ -338,4 +339,66 @@ pub(super) fn run(q: &Queue) {
     f.params(0, 2, 2);
     f.expect(q, &l, [101, 102]);
     eprintln!("verified conditional SRVs, executed CBV, ordered faults, repaired reuse and indirect refusal");
+}
+
+fn bypass(q: &Queue, native: bool) {
+    let f = Fixture::with_shader(include_bytes!(
+        "../../../dxil-metal/src/native_dxil/fixtures/inactive_bypass.dxil"
+    ));
+    // Lane zero writes and exits before the other lane tests count. Ordinary
+    // matching views must keep both the skipped and the active paths.
+    f.words(1, 2, 0, 0);
+    f.expect(q, &f.record(false), [77, 11]);
+    f.words(1, 2, 0, 1);
+    f.expect(q, &f.record(false), [77, 11 + 9 + 31]);
+    if !native {
+        return;
+    }
+
+    let dst = f.destination_cb();
+    let record = || f.record_with_copy(false, Some(&dst));
+    let l = record();
+    f.texture(false);
+    f.structured(4);
+    f.words(1, 2, 0, 0);
+    f.expect(q, &l, [77, 11]);
+    let l = record();
+    f.words(1, 2, 0, 1);
+    write(&f.out, &[GUARD; 4]);
+    q.try_submit(&[&l.cb]).unwrap();
+    q.wait_idle();
+    let error = q.take_submission_error().unwrap();
+    assert!(
+        error.contains("rejected active SRV") && error.contains("byte 20 was 0x00000001"),
+        "{error}"
+    );
+    // No partial store by the bypassing lane on failure.
+    assert_eq!(read::<4>(&f.out), [GUARD; 4]);
+    f.words(1, 2, 0, 0);
+    f.expect(q, &record(), [77, 11]);
+    let l = f.record(true);
+    rejected(q, &l, "incompatible live view");
+}
+
+#[test]
+#[ignore = "focused physical check with PORT_SHADER_COMPILER=native or msc"]
+fn physical_bypass() {
+    let q = Queue::new(ListType::Direct, "divergent output").unwrap();
+    let native = env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc");
+    bypass(&q, native);
+    if native {
+        converters::assert_no_converters();
+        let p = ShaderPipeline::global().unwrap();
+        let s = p.stats();
+        eprintln!(
+            "namespace {} conversions {} disk hits {}",
+            p.converter_fingerprint(),
+            s.compiles,
+            s.disk_hits
+        );
+        if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+            assert_eq!(s.compiles, 0);
+            assert!(s.disk_hits > 0);
+        }
+    }
 }

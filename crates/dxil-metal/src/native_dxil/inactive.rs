@@ -151,6 +151,42 @@ pub(super) enum Site {
         load: Id,
         lane: u32,
     },
+    /// Only on an exclusion request, read a fixed integer word of an
+    /// already accessed CBV at entry. Feed those exact bits to the load
+    /// that controls the branch, including on repeated visits.
+    Entry {
+        load: Id,
+        lane: u32,
+    },
+}
+
+// A divergent return can write before peers reach the comparison. In this
+// case checking at the comparison would leave partial effects on failure.
+// Require an actual, unconditional access to this very CBV before effects.
+// The checked host path additionally proves a complete, resident, read-only
+// range. Only then can it request the extra word on paths that bypass it.
+fn entry_site(
+    ir: &Shader,
+    plan: &Plan,
+    defs: &[Option<&Inst>],
+    guard: Guard,
+    operand: Id,
+) -> Option<Site> {
+    let load = defs[operand]?.args[0];
+    let lane = guard.word % 4;
+    if defs[load]?.loc.block == 0 || plan.load_lanes.get(&load)? & (1 << lane) == 0 {
+        return None;
+    }
+    let handle = *plan.handles.get(&defs[load]?.args[0])?;
+    let earlier = |i: &Inst| {
+        i.loc.block == 0
+            && matches!(i.op, Op::Dx { opcode: 59, .. })
+            && plan.handles.get(&i.args[0]) == Some(&handle)
+            && i.result
+                .and_then(|v| plan.load_lanes.get(&v))
+                .is_some_and(|m| *m != 0)
+    };
+    before_effects(ir, plan, earlier).then_some(Site::Entry { load, lane })
 }
 
 fn condition(
@@ -280,10 +316,20 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
         let at = match site {
             Site::Integer { comparison, .. } => comparison,
             Site::Float { load, .. } => load,
+            Site::Entry { .. } => unreachable!(),
         };
-        if !before_effects(ir, plan, |i| i.result == Some(at)) {
-            continue;
-        }
+        let direct = before_effects(ir, plan, |i| i.result == Some(at));
+        let site = if direct {
+            site
+        } else {
+            let Site::Integer { operand, .. } = site else {
+                continue;
+            };
+            let Some(site) = entry_site(ir, plan, &defs, g, operand) else {
+                continue;
+            };
+            site
+        };
         for (target, zero) in [(yes, eq), (no, !eq)] {
             let mut guard = g;
             if !zero {
@@ -299,7 +345,8 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
                 .enumerate()
                 .filter_map(|(n, a)| (used[n] && !active[n] && eligible(a)).then_some(n))
                 .collect();
-            let rank = (guard.predicate != Predicate::FloatZero, rows.len());
+            // Keep every existing proof that needs no additional read.
+            let rank = (direct, guard.predicate != Predicate::FloatZero, rows.len());
             for n in rows {
                 if best[n].is_none_or(|(prev, _, _)| rank > prev) {
                     best[n] = Some((rank, site, guard));
@@ -364,7 +411,7 @@ static_assert(sizeof(PFInactive) == {}, \"inactive dispatch ABI\");",
     .unwrap();
 }
 
-pub(super) fn prologue(s: &mut String, guards: &[Guard]) {
+pub(super) fn prologue(s: &mut String, guards: &[Guard], plan: &Plan) -> Result<()> {
     let g = guards[0];
     writeln!(
         s,
@@ -386,7 +433,28 @@ pub(super) fn prologue(s: &mut String, guards: &[Guard]) {
   bool pf_checked{n} = false;"
         )
         .unwrap();
+        if plan
+            .inactive_tests
+            .iter()
+            .any(|(site, h)| g == h && matches!(site, Site::Entry { .. }))
+        {
+            let cbv = plan
+                .access
+                .iter()
+                .find(|a| g.source_bytes(a).is_some())
+                .ok_or_else(|| invalid("missing entry predicate CBV"))?;
+            writeln!(s, "  uint pf_entry{n} = 0u;\n  if (pf_exclude{n}) {{").unwrap();
+            super::emit::bound_buffer(s, plan, cbv)?;
+            writeln!(
+                s,
+                "    pf_entry{n} = pf_load(p, size, {}ul);\n  }}",
+                g.word * 4
+            )
+            .unwrap();
+            check(s, &format!("pf_entry{n}"), *g);
+        }
     }
+    Ok(())
 }
 
 fn check(s: &mut String, operand: &str, g: Guard) {
@@ -422,9 +490,15 @@ pub(super) fn comparison(s: &mut String, plan: &Plan, result: Option<Id>) {
     }
 }
 
-/// Read once, check the unmodified bits, and feed that same word to the
-/// float vector. This never hoists a conditional load or rounds a denormal.
-pub(super) fn loaded(s: &mut String, plan: &Plan, load: Id, lane: u32, expr: String) -> String {
+/// Ordinary paths keep the original load. Requested entry checks and
+/// float checks both feed the exact inspected bits to the original vector.
+pub(super) fn loaded(s: &mut String, plan: &Plan, load: Id, lane: u32, mut expr: String) -> String {
+    for &(site, g) in &plan.inactive_tests {
+        if site == (Site::Entry { load, lane }) {
+            let n = g.group;
+            expr = format!("(pf_exclude{n} ? pf_entry{n} : {expr})");
+        }
+    }
     let site = Site::Float { load, lane };
     let Some((_, g)) = plan.inactive_tests.iter().find(|(at, _)| *at == site) else {
         return expr;
