@@ -48,6 +48,7 @@ pub use guards::PhiRefinement;
 pub use inspect::{compute_descriptor_limits, compute_texture_load_components};
 pub use memory::uav::{CounterView, UavOrdering};
 pub use optimize::{Optimization, Passes};
+pub use overwrite::witness as image_witness;
 pub use overwrite::{ImageOffset, ImageStore, ImageStores};
 pub use raster_order::requires_raster_order;
 pub(crate) use raster_order::validate_bindings as validate_ordered_bindings;

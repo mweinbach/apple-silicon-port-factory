@@ -9,6 +9,8 @@ use super::{
 };
 use crate::{DescriptorRangeType as Class, RootSignature, ShaderStage};
 
+pub mod witness;
+
 /// One little-endian u32 added to a DispatchThreadID component. All row
 /// numbers index the complete, checked binding plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub struct ImageStores {
     threads: [u32; 3],
     bindings: Vec<ResourceAccess>,
     stores: Vec<ImageStore>,
+    witness: Vec<witness::Step>,
     offsets: [Option<ImageOffset>; 3],
     volume: bool,
 }
@@ -70,7 +73,17 @@ impl ImageStores {
             return Ok(None);
         }
         before.bindings.clone_from(&plan.access);
-        Ok(derive(&ir, &plan).filter(|after| after == &before))
+        Ok(derive(&ir, &plan).and_then(|after| before.agree(after)))
+    }
+
+    fn agree(mut self, mut after: Self) -> Option<Self> {
+        // Losing an optional origin path must not weaken an existing
+        // independent unconditional proof, or enable just one graph's path.
+        if self.witness != after.witness {
+            self.witness.clear();
+            after.witness.clear();
+        }
+        (self == after).then_some(after)
     }
 
     /// Check against the complete compiled plan before consuming row indices.
@@ -86,6 +99,13 @@ impl ImageStores {
 
     pub fn stores(&self) -> &[ImageStore] {
         &self.stores
+    }
+
+    /// Optional sufficient conditions for one actual conditional write
+    /// at the origin. The host must validate the grid, views and live
+    /// operands, and confirm execution before using any resulting bit.
+    pub fn witness(&self) -> &[witness::Step] {
+        &self.witness
     }
 
     /// None denotes a literal zero. Volatile words require a GPU check.
@@ -116,6 +136,19 @@ struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    fn word(&self, id: Id) -> Option<ImageOffset> {
+        let (r, word) = legacy_word(self.ir, self.plan, &self.defs, id)?;
+        let Kind::ConstantBuffer { bytes } = r.kind else {
+            return None;
+        };
+        let byte = word.checked_mul(4)?;
+        if byte.checked_add(4)? > bytes {
+            return None;
+        }
+        let row = self.plan.access.iter().position(|a| std::ptr::eq(a, r))?;
+        Some(ImageOffset { row, byte })
+    }
+
     fn axis(&self, id: Id, axis: u32) -> bool {
         self.defs[id].is_some_and(|i| {
             matches!(i.op, Op::Dx { opcode: 93, .. }) && self.ir.uint(i.args[0]).ok() == Some(axis)
@@ -144,16 +177,7 @@ impl Graph<'_> {
             if self.ir.ty(v).ok()? != UINT {
                 return None;
             }
-            let (r, word) = legacy_word(self.ir, self.plan, &self.defs, v)?;
-            let Kind::ConstantBuffer { bytes } = r.kind else {
-                return None;
-            };
-            let byte = word.checked_mul(4)?;
-            if byte.checked_add(4)? > bytes {
-                return None;
-            }
-            let row = self.plan.access.iter().position(|a| std::ptr::eq(a, r))?;
-            offsets[axis] = Some(ImageOffset { row, byte });
+            offsets[axis] = Some(self.word(v)?);
         }
         Some(offsets)
     }
@@ -324,6 +348,7 @@ fn derive(ir: &Shader, plan: &Plan) -> Option<ImageStores> {
     Some(ImageStores {
         threads: ir.threads,
         bindings: rows.clone(),
+        witness: g.witness(&stores).unwrap_or_default(),
         stores,
         offsets: offsets?,
         volume,

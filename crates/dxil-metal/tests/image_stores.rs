@@ -140,3 +140,104 @@ fn distinguish_conditional_stores_from_full_coverage() {
     let duplicate = include_bytes!("fixtures/image_stores_duplicate.cs.dxil");
     assert_eq!(ImageStores::from_dxil(duplicate, &rs).unwrap(), None);
 }
+
+#[test]
+fn witness_follows_both_short_circuit_edges_and_names_only_the_conditional_store() {
+    use dxil_metal::native_dxil::image_witness::{Input, Scalar, Step, Test, Value};
+    let mut desc = RootSignatureDesc {
+        version: RootSignatureVersion::V1_0,
+        flags: 0,
+        parameters: vec![],
+        static_samplers: vec![],
+    };
+    let ranges = [(Class::Cbv, 1, 0), (Class::Srv, 2, 1), (Class::Uav, 2, 3)]
+        .into_iter()
+        .map(|(range_type, num_descriptors, offset)| DescriptorRange {
+            range_type,
+            register_space: 0,
+            base_shader_register: 0,
+            num_descriptors,
+            flags: 0,
+            offset_in_descriptors_from_table_start: offset,
+        })
+        .collect();
+    desc.parameters.push(RootParameter {
+        visibility: 0,
+        kind: RootParameterKind::DescriptorTable(ranges),
+    });
+    let rs = RootSignature::new_deferred(desc);
+    let dxil = include_bytes!("fixtures/image_witness.cs.dxil");
+    let proof = ImageStores::from_dxil(dxil, &rs).unwrap().unwrap();
+    let t = translate(&CompileRequest::new(
+        dxil,
+        Some(&rs),
+        &CompileOptions::default(),
+    ))
+    .unwrap();
+    let row = |class, register| {
+        t.access
+            .iter()
+            .position(|r| r.class == class && r.register == register)
+            .unwrap()
+    };
+    let store = proof
+        .stores()
+        .iter()
+        .position(|s| s.destination == row(Class::Uav, 0))
+        .unwrap();
+    assert!(!proof.stores()[store].unconditional);
+    let word = |byte, k: Option<f32>| Scalar {
+        input: Input::Word(ImageOffset {
+            row: row(Class::Cbv, 0),
+            byte,
+        }),
+        multiplier: k.map(f32::to_bits),
+    };
+    let expected = [
+        Step {
+            stores: 1 << store,
+            next: 0,
+            test: None,
+        },
+        Step {
+            stores: 0,
+            next: 0,
+            test: Some(Test {
+                predicate: 4,
+                operands: [
+                    Value::Texel {
+                        row: row(Class::Srv, 1),
+                        channel: 0,
+                        divisors: [Some(word(16, Some(2.0))), Some(word(20, Some(4.0)))],
+                    },
+                    Value::Scalar(word(12, Some(0.75))),
+                ],
+                otherwise: 1,
+            }),
+        },
+        Step {
+            stores: 0,
+            next: 2,
+            test: Some(Test {
+                predicate: 6,
+                operands: [
+                    Value::Scalar(word(8, None)),
+                    Value::Scalar(Scalar {
+                        input: Input::Literal(0),
+                        multiplier: None,
+                    }),
+                ],
+                otherwise: 1,
+            }),
+        },
+    ];
+    assert_eq!(proof.witness(), expected);
+    let mut forged = t.access.clone();
+    forged[row(Class::Srv, 1)].texel_load = false;
+    assert!(ImageStores::from_dxil(dxil, &rs)
+        .unwrap()
+        .unwrap()
+        .for_library(&forged)
+        .is_none());
+    assert_eq!(proof.for_library(&t.access).unwrap().witness(), expected);
+}
