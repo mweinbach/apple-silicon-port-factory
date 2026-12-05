@@ -113,6 +113,9 @@ pub struct BindingOptions {
     /// Optional overrides keyed by (descriptor set or WGSL group, binding).
     /// Entries must refer to active resources and match the resource namespace.
     pub slots: BTreeMap<(u32, u32), MetalSlot>,
+    /// Sampler slots for the active sampler halves of combined SPIR-V descriptors.
+    /// Use `slots` for their textures. Both maps use the original set and binding.
+    pub combined_samplers: BTreeMap<(u32, u32), u8>,
     pub push_constant_buffer: u8,
     pub sizes_buffer: u8,
 }
@@ -121,9 +124,49 @@ impl Default for BindingOptions {
     fn default() -> Self {
         Self {
             slots: BTreeMap::new(),
+            combined_samplers: BTreeMap::new(),
             push_constant_buffer: 30,
             sizes_buffer: 29,
         }
+    }
+}
+
+/// Both halves map to the source binding. Only the sampler uses a new
+/// internal binding, so Naga can validate and assign them independently.
+#[derive(Default)]
+pub(super) struct SplitBindings(pub BTreeMap<naga::ResourceBinding, naga::ResourceBinding>);
+
+impl SplitBindings {
+    pub fn original(&self, rb: naga::ResourceBinding) -> naga::ResourceBinding {
+        self.0.get(&rb).copied().unwrap_or(rb)
+    }
+
+    pub fn remap(&self, options: &BindingOptions) -> Result<BindingOptions, Error> {
+        let mut result = options.clone();
+        for &(group, binding) in options.slots.keys() {
+            let rb = naga::ResourceBinding { group, binding };
+            if self.original(rb) != rb {
+                return Err(Error::InvalidInput(format!(
+                    "no source binding at set {group} binding {binding}"
+                )));
+            }
+        }
+        for ((group, binding), slot) in std::mem::take(&mut result.combined_samplers) {
+            let rb = naga::ResourceBinding { group, binding };
+            let sampler = self
+                .0
+                .iter()
+                .find_map(|(&key, &src)| (src == rb && key != rb).then_some(key))
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "no combined sampler at set {group} binding {binding}"
+                    ))
+                })?;
+            result
+                .slots
+                .insert((sampler.group, sampler.binding), MetalSlot::Sampler(slot));
+        }
+        Ok(result)
     }
 }
 
@@ -214,6 +257,8 @@ pub struct MetalBinding {
     /// Logical set, binding, minimum byte size and name. Direct bindings have
     /// no argument-buffer offset, represented by u32::MAX.
     pub source: ResourceLocation,
+    /// This resource is one half of a Vulkan combined image sampler.
+    pub combined: bool,
     pub slot: MetalSlot,
     pub ty: MetalBindingType,
     /// Conservative transitive access. For buffers ATOMIC indicates a used
@@ -411,6 +456,7 @@ impl BindingPlan {
                 access |= ResourceAccess::ATOMIC;
             }
             plan.resources.push(MetalBinding {
+                combined: false,
                 source: ResourceLocation {
                     resource_type: class,
                     space: rb.group,
