@@ -301,7 +301,7 @@ pub(super) fn run(q: &Queue, native: bool) {
         &words,
         Some(&[42, 4, 0x1688, 0, 0, 1, 0, 0.5f32.to_bits()]),
     );
-    rejected(q, &retry, "nonzero texture ResourceMinLODClamp");
+    rejected(q, &retry, "ResourceMinLODClamp leaves no supported mip interval");
     set(4, &words, Some(&[42, 4, 0x1688, 0, 0, 2]));
     rejected(q, &retry, "mip range was clamped");
     for r in [
