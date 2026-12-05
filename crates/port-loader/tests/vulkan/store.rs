@@ -31,7 +31,7 @@ fn count(log: &str, description: &str) -> usize {
     n
 }
 
-fn counters(label: &str, log: &str) -> [usize; 4] {
+pub(super) fn counters(label: &str, log: &str) -> [usize; 4] {
     let counts = [CONVERT, COMPILE, LOAD, LINK].map(|description| count(log, description));
     let [converted, compiled, loaded, pipelines] = counts;
     eprintln!("{label} SPIR-V conversions={converted} source compiles={compiled} binary loads={loaded} device pipelines={pipelines}");
@@ -41,7 +41,7 @@ fn counters(label: &str, log: &str) -> [usize; 4] {
 // MVKPipeline.mm writes a two-line graphics pipeline hash list even for
 // direct libraries. Only MVKShaderModule::convert writes shader dumps.
 // Recognize the exact former format and reject *all* other driver files.
-fn check_direct_dumps(dir: &Path) {
+pub(super) fn check_direct_dumps(dir: &Path) {
     if !dir.exists() {
         return;
     }
@@ -63,8 +63,8 @@ fn check_direct_dumps(dir: &Path) {
     }
 }
 
-struct Work {
-    dir: PathBuf,
+pub(super) struct Work {
+    pub(super) dir: PathBuf,
     _temp: Option<TempDirGuard>,
     zig: PathBuf,
     driver: PathBuf,
@@ -74,6 +74,10 @@ struct Work {
 impl Work {
     fn new(label: &str) -> Self {
         let (zig, driver) = require_e2e_prerequisites(label).expect("need Zig and MoltenVK");
+        Self::with_driver(label, zig, driver)
+    }
+
+    pub(super) fn with_driver(label: &str, zig: PathBuf, driver: PathBuf) -> Self {
         let (dir, temp) = if let Some(base) = std::env::var_os("PORT_TEST_VULKAN_STORE_OUT") {
             let root = std::path::absolute(base).unwrap();
             fs::create_dir_all(&root).unwrap();
@@ -114,6 +118,24 @@ impl Work {
         work
     }
 
+    pub(super) fn driver(&self, replay: bool) -> &Path {
+        if replay {
+            self.sealed.as_ref().unwrap_or(&self.driver)
+        } else {
+            &self.driver
+        }
+    }
+
+    pub(super) fn startup(&self, replay: bool) -> (usize, usize) {
+        let control = if replay && self.sealed.is_some() {
+            "sealed-startup"
+        } else {
+            "startup"
+        };
+        let startup = fs::read_to_string(self.dir.join(control).join("combined.log")).unwrap();
+        (count(&startup, COMPILE), count(&startup, LOAD))
+    }
+
     fn guest(&self, label: &str, guest: Guest<'_>, extra: &str) -> PathBuf {
         self.with_compute(label, guest, fixture::COMPUTE, extra)
     }
@@ -151,11 +173,7 @@ impl Work {
         let dir = self.dir.join(label);
         fs::create_dir(&dir).unwrap();
         let replay = mode == "cache-only";
-        let driver = if replay {
-            self.sealed.as_ref().unwrap_or(&self.driver)
-        } else {
-            &self.driver
-        };
+        let driver = self.driver(replay);
         let (code, log, _) = run_configured(
             exe,
             driver,
@@ -245,14 +263,7 @@ impl Work {
             assert_eq!(converted, 0, "{log}");
             check_direct_dumps(&dir.join("driver"));
             assert!(!log.contains("PORT_VK_SHADER passthrough"), "{log}");
-            let control = if mode == "cache-only" && self.sealed.is_some() {
-                "sealed-startup"
-            } else {
-                "startup"
-            };
-            let startup = fs::read_to_string(self.dir.join(control).join("combined.log")).unwrap();
-            let internal_sources = count(&startup, COMPILE);
-            let internal_loads = count(&startup, LOAD);
+            let (internal_sources, internal_loads) = self.startup(mode == "cache-only");
             if mode == "cache-only" {
                 assert_eq!(compiled, internal_sources, "{log}");
                 assert_eq!(count(&log, IMPORT), 0, "{log}");

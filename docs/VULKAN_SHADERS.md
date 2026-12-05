@@ -16,13 +16,18 @@ queue implementation, synchronization, presentation and Apple compilation.
 | `spirv-required` | same | same | reject the batch |
 | `mixed-msl` | direct MSL | optimized SPIR-V vertex and direct MSL fragment | log and forward that original pipeline |
 | `mixed-msl-required` | same | same | reject the batch |
+| `direct-msl` | direct MSL | direct MSL for every stage | log and forward that original pipeline |
+| `direct-msl-required` | same | same | reject the batch |
+| `capture` | direct MSL and record | direct MSL and record | reject the batch |
+| `cache-only` | exact Metal library | exact Metal libraries for every stage | reject the batch |
 
 An unknown mode fails closed. Each pipeline call checks the shared compiler
 policy. Explicit or automatically selected cache-only shader backends, sealed
 bundles, thread-local cache-only and archive-only sections, and iOS disable
 live processing. The same compatibility or required policy applies. Ordinary
-driver passthrough may still compile shaders inside MoltenVK. No mode changes
-the Direct3D cache format, runs an external tool or ships a new driver.
+driver passthrough may still compile shaders inside MoltenVK. Vulkan
+`cache-only` remains available when live source processing is disabled.
+Selecting a Direct3D backend alone does not select Vulkan replay.
 
 For example, with `PORT_VULKAN_DYLIB` pointing to the driver, launch a
 Windows Vulkan executable with either policy below.
@@ -47,7 +52,7 @@ creating a temporary module propagates even in compatibility mode.
 
 Static PE imports, `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr` reach the
 same Win64 wrappers. Dynamic lookups still require a real driver proc.
-The new DLL exports are `vkCreateComputePipelines`, `vkCreateGraphicsPipelines`,
+The tracked DLL exports include `vkCreateComputePipelines`, `vkCreateGraphicsPipelines`,
 `vkDestroyPipeline` and the create/destroy pairs for `DescriptorSetLayout`,
 `PipelineLayout` and `RenderPass`. Both shader module exports already existed.
 The guest always gets the original driver shader module. The opt-in bridge
@@ -57,8 +62,9 @@ The guest can free the source and destroy set layouts at the normal times.
 
 Only temporary copies of pipeline create infos refer to translated modules.
 The bridge submits the original batch order once, keeping the Vulkan pipeline
-cache, derivative indices, specialization info, feedback pointers, allocator
-sanitization and output positions. Driver errors and partial pipeline handles
+cache, derivative indices, feedback pointers, allocator sanitization and output
+positions. Whole direct programs bake specialization into each temporary
+stage and clear its map in the driver's copy. Driver errors and partial pipeline handles
 pass through. There is no retry after submission. Temporary modules are
 destroyed on return, including failure paths. All public handles, bindings,
 commands, barriers, fences and queue execution remain Vulkan objects and
@@ -66,9 +72,9 @@ operations. See the [Vulkan pipeline creation rules](https://docs.vulkan.org/spe
 
 Processing is synchronous. A changed shader can give the driver a different
 cache key. Direct MSL bypasses MoltenVK's SPIRV-Cross shader-library cache.
-There is no new persistent cache or measured speedup here. Other consumers
-such as ray tracing pipelines and shader objects keep their existing route.
-The required policy applies to the two intercepted pipeline creation APIs.
+The required modes cover the two intercepted pipeline creation APIs.
+Cache-only also restricts entry points outside this path. No speedup is
+assumed.
 
 ## Independent SPIR-V pass
 
@@ -90,7 +96,290 @@ fail-on-compile-required flags are examples that trigger the selected policy.
 Feedback and dynamic rendering chains are retained. The pass can leave
 instructions outside Naga's subset intact.
 
-## Experimental direct MSL
+## Whole direct programs
+
+Use `direct-msl-required` to require a project-generated Metal function for
+**every** stage of a supported compute or graphics pipeline. Use `direct-msl`
+to allow per-pipeline passthrough when preparation cannot prove the interface.
+Capture and replay use the same admission checks as the required mode.
+
+Stock MoltenVK 1.4 can take a private source or library envelope for ordinary
+compute. It lacks the metadata needed by direct graphics, argument buffers
+and implicit size tables. In particular, [graphics pipeline creation](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L947-L986)
+reads vertex SPIR-V even when the module already contains a Metal library.
+Stock direct graphics therefore fails admission. As a control,
+[`store::metadata_graphics`](../crates/port-loader/tests/vulkan/store.rs)
+submits the compiled modules directly to stock 1.4.0. The driver accepted
+module creation, then failed to reflect the vertex outputs because it had
+no SPIR-V for that library.
+
+### Optional driver for macOS arm64
+
+The [build script](../crates/dxil-metal/tools/moltenvk/build.sh) fetches
+hash-pinned upstream 1.4.0 sources and dependencies into a fresh private
+directory, applies the [metadata patch](../crates/dxil-metal/tools/moltenvk/metadata-v1.patch)
+and builds the normal MoltenVK dylib with Xcode. It gives the modified
+sources a distinct pipeline cache UUID. It installs nothing. Keep build
+inputs, logs and captures outside source control. Use the resulting library
+explicitly in an individual launch. Preserve the upstream licenses and
+notices from the fetched sources when distributing a build.
+
+```sh
+crates/dxil-metal/tools/moltenvk/build.sh "$PWD/out/mvk-direct"
+export PORT_VULKAN_DYLIB="$PWD/out/mvk-direct/libMoltenVK.dylib"
+CARGO_BUILD_JOBS=2 cargo build --locked -p port-loader --bin port-runner --target aarch64-apple-darwin
+PORT_VULKAN_SHADER_MODE=direct-msl-required RUST_LOG=vulkan=info \
+  target/aarch64-apple-darwin/debug/port-runner --pe /path/to/application.exe
+```
+
+The driver remains upstream MoltenVK with an explicit host extension. The
+bridge checks the owners of the loaded entry points, the exact driver version,
+the configuration captured at instance creation and the current configuration.
+It never sets a global driver option. The optional C symbol
+`portSetShaderMetadataMVK1` copies metadata onto each temporary direct module
+before submission. Guest proc lookups never expose this symbol. Original
+vertex SPIR-V and the Vulkan entry name remain available for reflection.
+The driver selects the separate emitted function name in the supplied source
+or library. It checks the requested slots against its actual pipeline
+configuration and records stage usage for descriptor binding and residency.
+Compute sets the effective dimensions through `vkSetWorkgroupSizeMVK`.
+
+### Inputs and limits
+
+[`compile_program`](../crates/dxil-metal/src/vulkan_shader/direct.rs) accepts
+a handle-free [ProgramRequest](../crates/dxil-metal/src/vulkan_shader/request.rs).
+Supply Vulkan-valid input. Include the original words, selected entries,
+32-bit specialization payloads, all set layouts (even empty sets and unused
+bindings), push ranges and the graphics interface. The live bridge snapshots
+these from the caller. It keeps Vulkan pipeline state and the guest handles
+with MoltenVK. Offline code can call the same compiler without a device.
+
+- A graphics request contains a rasterizing vertex and an optional fragment,
+  in submission order. The bridge reads classic render passes, render pass 2
+  or dynamic rendering. It checks vertex formats, streams, sample count,
+  color outputs and varying locations and types. The Metal stages share
+  location annotations. Fragment inputs specify interpolation. The vertex
+  transform uses the driver's actual `shaderConversionFlipVertexY` setting.
+  Ordinary per-vertex and per-instance attributes remain Metal stage inputs.
+  MoltenVK maps stream binding B to buffer 30 minus B and handles vertex
+  fetch. The compiler reserves the same upper range, including sparse
+  bindings. For different vector widths the generated input matches the
+  physical attribute. Code after fetch drops surplus components and supplies
+  the [Vulkan defaults](https://docs.vulkan.org/spec/latest/chapters/fxvertex.html)
+  for missing components. This path requires a declared stream, a supported
+  format and matching 32-bit shader numeric class. It declines translated
+  attributes that cross a nonzero stride. See [Vulkan vertex fetch](https://docs.vulkan.org/spec/latest/chapters/fxvertex.html),
+  [stage interfaces](https://docs.vulkan.org/spec/latest/chapters/interfaces.html)
+  and [MoltenVK vertex input setup](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm).
+- MoltenVK retains raster state such as culling, front face, depth tests and
+  blending. Ordinary dynamic state and selected dynamic tests, enables and
+  front-face/cull controls can vary without changing generated code. Dynamic
+  topology, discard, vertex input and masked-off samples are outside this
+  contract. The store identifies shader programs and their interfaces.
+  Multiple Vulkan pipelines with different fixed state can use one program.
+- Discrete descriptors use separate buffer, texture and sampler indices.
+  Push constants take slot zero for a stage with a push range. Stage-visible
+  descriptors consume slots in set and binding order. Supported resources
+  include scalar uniform and storage buffers, dynamic offsets, ordinary
+  sampled and storage images, separate samplers and combined image samplers.
+  Active descriptor arrays and immutable samplers need additional handling.
+- The optional driver also handles tier-2 argument buffers. Each set uses
+  its own buffer index. The Metal structure preserves the driver's sorted
+  resource IDs and intervening fields, including those visible only to
+  another stage. A combined binding uses both a texture ID and a sampler ID.
+  A set with buffers reserves ID zero for a pointer to its byte ranges.
+  With descriptor sets, push data uses slot eight. A layout with no sets
+  still uses slot zero for push data. It retains the device's argument
+  buffer mode in the metadata. The driver verifies the optional dynamic offset
+  table and the index of each used dynamic descriptor. See the upstream
+  [set layout](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKDescriptorSet.mm)
+  and [descriptor encoding](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKDescriptor.mm).
+- Runtime array lengths come from the bound descriptor range. The adapter
+  counts complete strides after the member offset, including zero. See the
+  [SPIR-V instruction](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpArrayLength)
+  and [the calculation in the pinned SPIRV-Cross reference](https://github.com/KhronosGroup/SPIRV-Cross/blob/0a88b2d5c08708d45692b7096a0a84e7bfae366c/spirv_msl.cpp#L10187-L10196).
+  Discrete shaders use the implicit table indexed by Metal buffer slot. Argument
+  shaders read each set's own table. The patch keeps logical
+  [`VK_WHOLE_SIZE` relative to the Vulkan buffer](https://docs.vulkan.org/refpages/latest/refpages/source/VkDescriptorBufferInfo.html)
+  when it occupies a memory suballocation. It refreshes the implicit table
+  and resource usage when a pipeline starts using an already bound set.
+  These two driver fixes apply to ordinary conversion on that build too.
+  A dynamic descriptor covering the remaining buffer must have a
+  [zero dynamic offset](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBindDescriptorSets.html).
+- Scalar specialization selects code, array extents and workgroup dimensions.
+  The bridge requires four-byte map entries. It declines unsupported payloads.
+  Statically sized workgroup storage stays in the Metal kernel. No implicit
+  initialization is added. Explicit SPIR-V workgroup initializers need a
+  separate implementation. Reads of unspecified source values have no
+  portable expected result.
+- This interface assumes ordinary in-range accesses. For layouts with
+  descriptor sets, the bridge rejects enabled robust buffer or image access
+  and unrecognized device feature chains. It also declines unproved pipeline
+  and resource layouts, multiview and input subpasses. The ordinary
+  adapter declines extension-specific emission contracts. A separate native
+  backend or an offline library for an advanced stage does not establish a
+  compatible MoltenVK layout. Check diagnostics for the specific request.
+
+### Offline capture and replay
+
+See the [Vulkan store guide](VULKAN_STORE.md) for inventory checks and
+failure controls. Use `PORT_VULKAN_SHADER_STORE` with `capture` or
+`cache-only`. Capture saves original inputs and records a linked batch only
+after driver success with all handles present. A recording failure is
+logged and leaves successful guest handles intact. Use the
+[store tool](../crates/dxil-metal/src/bin/vulkan-store.rs)
+to build the linked programs for an explicit deployment target. Keep the
+same driver ABI, descriptor configuration and Y convention for replay.
+
+```sh
+export RUST_LOG=vulkan=info
+runner=target/aarch64-apple-darwin/debug/port-runner
+PORT_VULKAN_SHADER_MODE=capture PORT_VULKAN_SHADER_STORE="$PWD/out/capture" \
+  "$runner" --pe /path/to/application.exe
+cargo build --locked -p dxil-metal --bin vulkan-store --target aarch64-apple-darwin
+store=target/aarch64-apple-darwin/debug/vulkan-store
+"$store" build out/capture out/libraries --target macos-26.0
+PORT_SHADER_TARGET=macos-26.0 PORT_VULKAN_SHADER_MODE=cache-only PORT_VULKAN_SHADER_STORE="$PWD/out/libraries" \
+  "$runner" --pe /path/to/application.exe
+"$store" verify out/libraries --target macos-26.0 --capture out/capture --links /path/to/port-runner.log
+"$store" reproduce out/libraries out/capture
+```
+
+Replay submits only exact compiled group hits, including the true byte
+length of each Metal library without alignment padding. It rejects raw
+guest MSL and library envelopes, nonempty Vulkan pipeline cache imports
+(which [can compile serialized MSL](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm#L2629-L2685))
+and alternate shader creation routes. It does not run the translation
+frontend or Apple build tools on a miss. This guarantee covers the guest
+programs. Ordinary MoltenVK can compile its own command utilities during
+device setup. Driver pipeline creation, device code generation, package
+signing and final application readback are separate checks. The final
+`reproduce` command belongs on the build host. It recompiles from the
+capture and checks the inventory and library bytes.
+
+### Reproduce direct Windows readbacks
+
+Use the optional driver above, Zig, Xcode with the Metal tools, SPIRV-Tools
+and the original [Khronos Vulkan-Samples shaders at 65d2ec56](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders).
+The [test](../crates/port-loader/tests/vulkan/direct.rs) pins the external
+input hashes, generates the authored controls and builds a
+[Win64 guest](../crates/port-loader/tests/vulkan/direct.h) at test time.
+Set the optional output directory to retain binaries, captures, inventories,
+driver dumps and combined logs. Omit it for temporary storage.
+
+```sh
+export CARGO_BUILD_JOBS=2 PORT_TEST_MOLTENVK=1
+export PORT_VULKAN_DYLIB="$PWD/out/mvk-direct/libMoltenVK.dylib"
+export PORT_TEST_VULKAN_SAMPLES=/path/to/Vulkan-Samples/shaders
+export PORT_TEST_SPIRV_VAL=/path/to/spirv-val
+export PORT_TEST_VULKAN_STORE_OUT="$PWD/out/vk-readbacks"
+export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin -- vulkan_shader --test-threads=1 --nocapture
+cargo test --locked -p win32-rt --lib --target aarch64-apple-darwin -- misc::vulkan_1 --test-threads=1
+cargo test --locked -p port-loader --test vulkan_e2e --target aarch64-apple-darwin -- external_whole_programs --test-threads=1 --nocapture
+```
+
+With an ordinary metadata driver, the test runs the same PE through
+MoltenVK's SPIRV-Cross conversion, required direct source, capture and
+strict replay. It rebuilds each capture for macOS 26 offline, starts a new
+process with unavailable build tools for replay and checks linked group
+receipts. It compares MoltenVK's device counters with a separate startup
+process, checks for unexpected conversions and inspects Metal validation
+diagnostics. Set `PORT_TEST_VULKAN_REPLAY_DYLIB` to an ABI-compatible
+sealed driver to require zero startup and replay source compilations.
+Keep the ordinary metadata build for the reference and capture processes.
+
+- Each draw reads a 32 by 32 RGBA8 target. The triangle, ImGui and
+  separate-image/sampler pairs use the original vertex and fragment modules.
+  They cover sparse vertex streams, instance fetch, normalized color,
+  matrices in push and uniform data, combined and separate sampling, and
+  both render pass creation APIs. An authored draw uses Vulkan dynamic
+  rendering, two outputs, dynamic culling and front face, runtime buffer
+  lengths in both stages, unequal clip W and flat, perspective and
+  screen-linear interpolation. All five images are compared byte for byte
+  against the reference, including the diagonal excluded from the CPU
+  triangle coverage check. Analytic channel checks allow one quantization
+  step where rounding can differ.
+- The original N-body integration kernel checks all 768 bytes against the
+  CPU. For the original force kernel the guest specializes five constants
+  and uses two complete four-lane groups and a four-element tile. Every lane
+  participates in both barriers. It checks positions and guards exactly and
+  all 32 velocity components within `1e-5`. Partial groups and mismatched
+  tile widths have no credit from that test.
+- Additional controls check four specialized compute pipelines, five
+  descriptor ranges (including zero complete elements and partial padding),
+  workgroup communication, a switch to a kernel that first needs sizes
+  without rebinding, and two dispatches with different dynamic offsets and
+  a storage image. The last check compares an entire 8192-byte allocation.
+  The test runs discrete and tier-2 bindings, both Y settings and both heap
+  allocation strategies. A changed orientation must miss the previous
+  inventory and clear the output. Disabled optimization must fail
+  preparation in the required modes.
+- Pointing the same test at a reviewed **stock** driver exercises the
+  independent reference, required graphics rejection and compatibility
+  fallback. That control starts a new encoder and rebinds descriptors
+  between the two length-test pipelines. Stock 1.4.0 can miss the newly
+  needed size table otherwise. This run gives no direct graphics credit.
+
+The two descriptor checks isolate different driver problems. To reproduce
+the range check, retain the stock test PE and run it again in `off` mode
+with `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`,
+`MVK_CONFIG_SHADER_CONVERSION_FLIP_VERTEX_Y=1` and
+`MVK_CONFIG_USE_MTLHEAP=0`. The last range starts 256 bytes into a
+368-byte Vulkan buffer. The 16-byte prefix leaves six complete 16-byte
+elements. With a nonzero allocation placement the stock 1.4.0 control
+reported two. The optional build reported six. The metadata test PE
+additionally keeps the set bound across a compatible pipeline switch.
+Before the resource refresh fix, Metal API validation caught the missing
+implicit size table at that switch. Both checks exercise the original
+driver conversion path as well as the project compiler on the corrected
+build.
+
+### Measured direct coverage
+
+The Win64 `direct::external_whole_programs` test ran on an Apple M3 Ultra
+with macOS 27.3, Xcode 27.3, Zig 0.16.0 and Metal API and GPU validation
+enabled. Its external inputs were **eight unmodified stages** from the
+pinned Khronos tree. They are the three graphics pairs and both N-body
+kernels above. The remaining
+checks use authored inputs. These are individual pipeline workloads. A
+run of the sample applications or a different stage family needs its own
+evidence.
+
+For each descriptor configuration, the guest captured 11 successful
+batches containing 13 programs. Four were graphics pairs and nine were
+compute pipelines, for 17 stages in all. Each macOS 26 store contained 17
+distinct Metal libraries. Replay linked every group. Independent rebuilds
+matched the inventories and library bytes. All five RGBA8 images matched
+the conversion reference byte for byte. The buffer and image dispatch
+checks passed too. Changing Y orientation changed the reference images.
+Direct source matched the new images in both configurations. Strict
+replay of the earlier inventory rejected the first draw.
+
+The successful direct runs had no Metal API or GPU validation errors.
+The source frontend logged unhandled
+[`RelaxedPrecision`](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#RelaxedPrecision)
+decorations. They permit reduced precision. Matching these inputs makes
+no claim that every permitted precision choice yields identical bytes.
+
+The table gives per-process MoltenVK counters with either discrete
+descriptors or tier-2 argument buffers. It includes driver startup work.
+
+| Successful run | SPIR-V conversions | MSL compilations | Library loads | Metal pipeline compilations |
+| --- | ---: | ---: | ---: | ---: |
+| Required direct source | 0 | 18 | 0 | 13 |
+| Capture | 0 | 18 | 0 | 13 |
+| Replay with the metadata driver | 0 | 1 | 17 | 13 |
+| Replay with the sealed utility build | 0 | 0 | 18 | 13 |
+
+A device-only PE accounted for one source compilation with the ordinary
+driver and one library load with the sealed build. The stock control
+rejected required graphics and matched the reference in compatibility
+mode with graphics passthrough. Only the whole direct runs count as direct
+graphics. Application packaging, distribution signing and hardware-specific
+Metal archives have separate verification requirements.
+
+## Existing mixed MSL modes
 
 Use the **direct dylib** for MoltenVK 1.4.0, 1.4.1 or 1.4.2. The bridge checks
 version and symbol ownership. The list is exact. For a new release, check
@@ -100,14 +389,14 @@ and the direct module path, then run the Windows tests with that dylib.
 Upstream documents the [source envelope](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/API/mvk_private_api.h#L408-L451)
 in its private API and explicitly labels direct MSL loading **unsupported**.
 The [direct library path](https://github.com/KhronosGroup/MoltenVK/blob/v1.4.0/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm#L398-L418)
-lacks normal conversion metadata. No driver patch is used.
+lacks normal conversion metadata. Mixed mode works without the optional patch.
 
 [`compile_moltenvk_msl(words, stage, entry, &MoltenVkLayout, specialization)`](../crates/dxil-metal/src/vulkan_shader/msl.rs)
 takes the complete stage-visible discrete buffer layout, push byte count and
 pairs of Vulkan constant ID and 32-bit payload. The layout is
 `MoltenVkLayout { buffers: Vec<Buffer>, push_bytes: u32 }`. Each
 `Buffer { set, binding, kind }` has a `BufferKind::Storage` or
-`BufferKind::Uniform` kind. Both public compiler functions accept `&[u32]`,
+`BufferKind::Uniform` kind. The SPIR-V and mixed-mode functions accept `&[u32]`,
 `ShaderStage` and `&str` for the first three arguments. The MSL function
 also takes `&MoltenVkLayout` and `&[(u32, u32)]`. Both return a `Result`
 with `Failure::Invalid`, `Failure::Unsupported` or `Failure::Compiler` errors.
@@ -153,14 +442,14 @@ MoltenVK controls the actual Metal compiler settings.
   bitcasts in modules declaring float types. Use SPIR-V mode for broader
   Vulkan workloads.
 
-## Reproduce
+## Reproduce the original mixed and SPIR-V checks
 
 On an Apple Silicon Mac use Zig, one reviewed direct dylib and optionally
 `spirv-val`. The environment gate on the Windows tests skips when Zig or
 MoltenVK is missing. Check the printed guest markers. Run GPU tests serially.
 
 ```sh
-export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
+export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target" MTL_DEBUG_LAYER=1
 export PORT_TEST_MOLTENVK=1 PORT_VULKAN_DYLIB=/path/to/libMoltenVK.dylib
 export PORT_TEST_SPIRV_VAL=spirv-val  # omit if unavailable
 export PORT_AOT_DIR="$CARGO_TARGET_DIR/vulkan-test/aot" TRANSLATOR_HOME="$CARGO_TARGET_DIR/vulkan-test/drive"
@@ -218,7 +507,7 @@ the same Windows executable. It checks their identities before dispatch.
   digest and driver dumps in direct mode. This exercises the fragment alone,
   without the sample application's tessellation pipeline.
 
-### Hardware evidence
+### Earlier mixed and SPIR-V hardware evidence
 
 The following runs used an Apple M3 Ultra, macOS 27.3 (26C5047e), Zig 0.16
 and Metal API validation. Each run loaded the dylib directly. The hash

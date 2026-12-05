@@ -603,7 +603,7 @@ unsafe fn simple_graphics(
             return Err(unsupported("direct fragment dynamic rendering attachments"));
         }
     }
-    render::ordinary_dynamic(ci)?;
+    render::ordinary_dynamic(ci, false)?;
     let r = read(ci.raster, "rasterization state")?;
     if r.discard != 0 || !r.header.next.is_null() {
         return Err(unsupported("rasterizer discard or chain"));

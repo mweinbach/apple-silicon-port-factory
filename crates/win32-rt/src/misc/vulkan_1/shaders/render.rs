@@ -171,15 +171,25 @@ unsafe fn dynamic_rendering(ptr: *const Rendering) -> Result<Attachments, Failur
     })
 }
 
-pub(super) unsafe fn ordinary_dynamic(ci: &Graphics) -> Result<(), Failure> {
+pub(super) unsafe fn ordinary_dynamic(ci: &Graphics, whole: bool) -> Result<(), Failure> {
     if !ci.dynamic.is_null() {
         let d = ci.dynamic.read_unaligned();
-        if !d.header.next.is_null() || d.count > 9 {
+        let max_states = if whole { 20 } else { 9 };
+        if !d.header.next.is_null() || d.count > max_states {
             return Err(unsupported("dynamic state chain"));
         }
         for i in 0..d.count as usize {
-            if read(d.states.wrapping_add(i), "dynamic state")? > 8 {
-                return Err(unsupported("extended dynamic state"));
+            let state = read(d.states.wrapping_add(i), "dynamic state")?;
+            match state {
+                0..=8 => {}
+                // These stay entirely in the driver. Topology, stride,
+                // viewport count and discard can change shader requirements
+                // or whether pointers below are valid and remain excluded.
+                1_000_267_000 | 1_000_267_001 // cull mode, front face
+                | 1_000_267_006..=1_000_267_011 // depth and stencil tests
+                | 1_000_377_002 | 1_000_377_004 // depth bias and restart enables
+                | 1_000_381_000 if whole => {} // color write enable
+                _ => return Err(unsupported(format!("extended dynamic state {state}"))),
             }
         }
     }
@@ -193,7 +203,7 @@ pub(super) unsafe fn graphics(
 ) -> Result<GraphicsState, Failure> {
     // In particular dynamic vertex input, topology and discard can make
     // pointers below ignored. Reject unknown state before touching them.
-    ordinary_dynamic(ci)?;
+    ordinary_dynamic(ci, true)?;
     let r = read(ci.raster, "rasterization")?;
     if !r.header.next.is_null() || r.flags != 0 || r.discard != 0 || r.polygon_mode > 1 {
         return Err(unsupported("direct rasterization state"));
@@ -212,7 +222,9 @@ pub(super) unsafe fn graphics(
         || s.flags != 0
         || s.sample_shading != 0
         || s.alpha_to_one != 0
-        || (!s.mask.is_null() && s.mask.read_unaligned() != u32::MAX)
+        // Vulkan ignores bits above rasterizationSamples. Masking any
+        // actual sample may require an extra Metal fragment output.
+        || (!s.mask.is_null() && s.mask.read_unaligned().trailing_ones() < s.count)
         || a.samples.is_some_and(|n| n != s.count)
     {
         return Err(unsupported("direct multisample state or sample mask"));

@@ -29,6 +29,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[path = "vulkan/direct.rs"]
+mod direct;
 #[path = "../../dxil-metal/tests/fixtures/vulkan_compute.rs"]
 mod fixture;
 #[path = "../../dxil-metal/tests/fixtures/vulkan_fragment.rs"]
@@ -583,6 +585,9 @@ static void frame_hash(const char* label, const uint8_t* data, size_t len) {
     printf("FRAME_HASH %s %016llx\n", label, (unsigned long long)hash);
 }
 
+#ifdef DIRECT_PROGRAMS
+#include "direct.h"
+#else
 int main(void) {
     printf("VK_E2E_START\n");
     fflush(stdout);
@@ -1505,6 +1510,7 @@ int main(void) {
     ExitProcess(0);
     return 0;
 }
+#endif
 "##;
 
 fn compile_windows_vulkan_exe(zig: &Path, work_dir: &Path) -> PathBuf {
@@ -1512,6 +1518,10 @@ fn compile_windows_vulkan_exe(zig: &Path, work_dir: &Path) -> PathBuf {
 }
 
 enum Guest<'a> {
+    Programs {
+        inputs: &'a [(&'a str, Vec<u32>)],
+        keep_set_bound: bool,
+    },
     Standard,
     DirectVertex,
     Samples {
@@ -1539,7 +1549,22 @@ fn compile_guest_with_header(
     std::fs::write(&def_file, VULKAN_DEF).expect("write vulkan-1.def");
     let mut header = String::new();
     let mut inputs = vec![("COMPUTE", compute)];
-    if let Guest::Samples { particle, color } = guest {
+    if let Guest::Programs {
+        inputs: inputs_for_guest,
+        keep_set_bound,
+    } = guest
+    {
+        header.push_str("#define DIRECT_PROGRAMS 1\n#define VERIFY_SAMPLES 1\n");
+        if keep_set_bound {
+            header.push_str("#define KEEP_SET_BOUND 1\n");
+        }
+        inputs.extend(
+            inputs_for_guest
+                .iter()
+                .map(|(name, words)| (*name, words.as_slice())),
+        );
+        std::fs::write(work_dir.join("direct.h"), include_str!("vulkan/direct.h")).unwrap();
+    } else if let Guest::Samples { particle, color } = guest {
         header.push_str("#define VERIFY_SAMPLES 1\n");
         inputs.extend([("PARTICLE", particle), ("FRAG", color)]);
     } else {
