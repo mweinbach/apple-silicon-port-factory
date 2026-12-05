@@ -1,5 +1,7 @@
 use super::*;
 
+mod scalar;
+
 const COVER: [[f32; 3]; 3] = [[-16., -16., 0.], [32., -16., 0.], [-16., 32., 0.]];
 const CLEAR: [f32; 4] = [0.125, 0.25, 0.375, 0.5];
 
@@ -39,12 +41,12 @@ impl Gpu {
         pso
     }
 
-    fn texture(&self, width: usize, usage: MTLTextureUsage) -> Texture {
+    fn texture(&self, width: usize, height: usize, usage: MTLTextureUsage) -> Texture {
         let desc = unsafe {
             MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
                 MTLPixelFormat::RGBA32Float,
                 width,
-                1,
+                height,
                 false,
             )
         };
@@ -56,7 +58,16 @@ impl Gpu {
     }
 
     fn draw(&self, pipeline: &RenderPipeline, vertex: &Table, fragment: &Table) -> [f32; 4] {
-        let dst = self.texture(1, MTLTextureUsage::RenderTarget);
+        self.draw_pixels::<1>(pipeline, vertex, fragment)[0]
+    }
+
+    fn draw_pixels<const WIDTH: usize>(
+        &self,
+        pipeline: &RenderPipeline,
+        vertex: &Table,
+        fragment: &Table,
+    ) -> [[f32; 4]; WIDTH] {
+        let dst = self.texture(WIDTH, 1, MTLTextureUsage::RenderTarget);
         self.submit(|cb| {
             let pass = MTL4RenderPassDescriptor::new();
             let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -76,7 +87,7 @@ impl Gpu {
             enc.setViewport(MTLViewport {
                 originX: 0.,
                 originY: 0.,
-                width: 1.,
+                width: WIDTH as f64,
                 height: 1.,
                 znear: 0.,
                 zfar: 1.,
@@ -84,7 +95,7 @@ impl Gpu {
             enc.setScissorRect(MTLScissorRect {
                 x: 0,
                 y: 0,
-                width: 1,
+                width: WIDTH,
                 height: 1,
             });
             unsafe {
@@ -92,16 +103,16 @@ impl Gpu {
             }
             enc.endEncoding();
         });
-        let mut pixel = [f32::NAN; 4];
+        let mut pixels = [[f32::NAN; 4]; WIDTH];
         unsafe {
             dst.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::from(&mut pixel).cast(),
-                16,
-                row(1),
+                NonNull::from(&mut pixels).cast(),
+                16 * WIDTH,
+                row(WIDTH),
                 0,
             );
         }
-        pixel
+        pixels
     }
 }
 

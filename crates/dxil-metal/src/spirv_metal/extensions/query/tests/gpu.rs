@@ -84,7 +84,7 @@ impl Build {
         let hash = format!("{:032x}", crate::hash::hash128(&compiled.metallib));
         eprintln!(
             "offline {label} key={key} library={hash} requirements={:?}",
-            translated.requirements()
+            translated.requirements().keys().collect::<Vec<_>>()
         );
         assert!(self
             .index
@@ -105,10 +105,10 @@ impl Build {
         self.add(label, ShaderSource::Spirv(&bytes), opts);
     }
 
-    fn dxc(&mut self, label: &str, profile: &str, entry: &str, opts: ShaderOptions) {
+    fn compile_hlsl(&self, profile: &str, entry: &str) -> PathBuf {
         let input = self.dir.join("query.hlsl");
         fs::write(&input, include_str!("query.hlsl")).unwrap();
-        let file = self.dir.join(format!("{label}.spv"));
+        let file = self.dir.join(format!("{entry}.spv"));
         run(Command::new("dxc")
             .args([
                 "-spirv",
@@ -121,6 +121,11 @@ impl Build {
             ])
             .arg(&file)
             .arg(input));
+        file
+    }
+
+    fn dxc(&mut self, label: &str, profile: &str, entry: &str, opts: ShaderOptions) {
+        let file = self.compile_hlsl(profile, entry);
         self.spv(label, &file, false, opts);
     }
 }
@@ -142,6 +147,14 @@ fn cache(dir: &Path) -> ShaderCache {
 }
 
 fn round_trip(build: impl FnOnce(&mut Build), execute: impl FnOnce(&Gpu, &Stages)) {
+    round_trip_with(&[], build, execute)
+}
+
+fn round_trip_with(
+    extra_contracts: &[&str],
+    build: impl FnOnce(&mut Build),
+    execute: impl FnOnce(&Gpu, &Stages),
+) {
     let target = MetalTarget::macos(26, 0);
     if std::env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
         assert!(MetalToolchain::discover(target).is_err());
@@ -157,6 +170,18 @@ fn round_trip(build: impl FnOnce(&mut Build), execute: impl FnOnce(&Gpu, &Stages
             let shader = load_cached(&cache, k).unwrap();
             assert_eq!(shader.key, k);
             assert_eq!(shader.reflection.json, reflection);
+            let reflection: Value = serde_json::from_str(&reflection).unwrap();
+            if let Some(requirements) = reflection["requirements"].as_object() {
+                for key in requirements.keys() {
+                    match key.as_str() {
+                        REQUIREMENT => {
+                            Requirements::from_reflection(&shader.reflection).unwrap();
+                        }
+                        extra if extra_contracts.contains(&extra) => {}
+                        _ => panic!("unhandled cached stage requirement {key}"),
+                    }
+                }
+            }
             assert_eq!(
                 format!("{:032x}", crate::hash::hash128(&shader.metallib)),
                 hash
@@ -177,7 +202,7 @@ fn round_trip(build: impl FnOnce(&mut Build), execute: impl FnOnce(&Gpu, &Stages
                 Stage {
                     function,
                     artifact: shader.reflection.clone(),
-                    reflection: serde_json::from_str(&reflection).unwrap(),
+                    reflection,
                 },
             );
         }
@@ -201,6 +226,16 @@ fn round_trip(build: impl FnOnce(&mut Build), execute: impl FnOnce(&Gpu, &Stages
     };
     eprintln!("{}", b.tools.identity());
     build(&mut b);
+    let stats = b.cache.stats();
+    assert_eq!(
+        stats.disk_hits, 0,
+        "expected a fresh offline producer cache"
+    );
+    assert_eq!(stats.compiles as usize, b.index.len());
+    eprintln!(
+        "offline producer built {} stages from source",
+        stats.compiles
+    );
     fs::write(
         dir.0.join("index.json"),
         serde_json::to_vec(&b.index).unwrap(),
