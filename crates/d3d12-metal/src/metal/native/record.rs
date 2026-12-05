@@ -87,7 +87,7 @@ impl Check {
 
 // Both frontends use the same 24-byte ABI. DXBC records carry no distinct
 // query/load bit. Treat a typed read as a possible load.
-fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
+fn dxbc(b: &legacy::Binding, rows: &[legacy::Binding]) -> Result<ResourceAccess, String> {
     use legacy::{Location as L, Resource as R, Scalar};
     let component = |s| match s {
         Scalar::Int => 4,
@@ -123,6 +123,30 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         L::RootDescriptor { offset } => Binding::Root { offset },
         L::Constants { offset, words } => Binding::Constants { offset, words },
     };
+    // Token registers are fixed. Convert register masks to this stage's
+    // ordinals before checking final pairs. Without a mask an old float
+    // SRV can use any sampler. No sampler means the row cannot filter.
+    let links = b.filter_samplers.map(|mask| {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                (s.class == Class::Sampler && mask & (1u16 << s.register) != 0).then_some(i as u32)
+            })
+            .collect::<Box<[_]>>()
+    });
+    let sampled = b.class == Class::Srv
+        && kind.texture_component() == Some(9)
+        && links.as_ref().map_or_else(
+            || rows.iter().any(|s| s.class == Class::Sampler),
+            |s| !s.is_empty(),
+        );
+    // Only linked pairs can consume bias or anisotropy. Submission checks
+    // every image using that sampler, including hardware-only siblings.
+    let linked = b.class == Class::Sampler
+        && rows.iter().any(|t| {
+            t.filter_samplers
+                .is_some_and(|mask| mask & (1u16 << b.register) != 0)
+        });
     Ok(ResourceAccess {
         class: b.class,
         space: 0,
@@ -145,16 +169,20 @@ fn dxbc(b: &legacy::Binding) -> Result<ResourceAccess, String> {
         globally_coherent: false,
         raster_ordered: false,
         counter: false,
-        sampled: false,
+        sampled,
         texel_load: b.read,
         comparison: false,
         zero_bias: false,
-        sampler_lod: Default::default(),
-        instruction_clamp: None,
+        sampler_lod: if linked {
+            dxil_metal::native_dxil::SamplerLod::DimensionAware
+        } else {
+            Default::default()
+        },
+        instruction_clamp: linked.then_some(false),
         heap_lod_samplers: Box::default(),
         cube_samplers: None,
-        packed_samplers: None,
-        float16_filter: false,
+        float16_filter: sampled && links.is_some(),
+        packed_samplers: links,
     })
 }
 
@@ -558,8 +586,9 @@ pub(in crate::metal) fn record<'a>(
                 }
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {
+                legacy::check_filter_links(list).map_err(|e| e.to_string())?;
                 for (row, b) in list.iter().enumerate() {
-                    add(row, &dxbc(b)?, &[], b.read && b.write, None)?;
+                    add(row, &dxbc(b, list)?, &[], b.read && b.write, None)?;
                 }
             }
             _ => {

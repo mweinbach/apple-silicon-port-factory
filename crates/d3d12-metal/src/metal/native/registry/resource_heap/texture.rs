@@ -93,7 +93,7 @@ pub(super) fn read<'a>(
     else {
         return Err("incompatible live view for indexed texture reads");
     };
-    policy.check(dxgi, slot)?;
+    policy.check(dxgi, slot, mips.1)?;
     if !compatible(a, dxgi)
         || depth && !(ordinary_depth && a.kind == (ResourceKind::Texture2d { component: 9 }))
     {

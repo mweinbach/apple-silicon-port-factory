@@ -215,7 +215,10 @@ pub(super) fn admit(
     aliases: &mut Aliases,
 ) -> Result<(), String> {
     let (owner, dxgi, view) = clamped_view(slot, exact, live, keep)?;
-    aliases.packed_filter.policy(c)?.check(dxgi, slot)?;
+    aliases
+        .packed_filter
+        .policy(c)?
+        .check(dxgi, slot, view.mips.1)?;
     let requested = match c.access.kind {
         Kind::Texture2d { component: 9 } => Texture::Type2D,
         Kind::Texture2dArray { component: 9 } => Texture::Type2DArray,
@@ -275,7 +278,7 @@ pub(super) fn admit(
     // A checked packed pair reads integer mip levels. It can apply the
     // resource floor even above the hardware sampler maximum (§5.8).
     // Keep checking that sampler against every hardware-filtered sibling.
-    if slot.metadata >> 32 == 0 {
+    if slot.metadata >> 32 == 0 || (dxgi != 26 && !c.access.float16_filter) {
         for &row in &c.access.heap_lod_samplers {
             let floor = aliases
                 .view_lod

@@ -253,13 +253,13 @@ impl Spatial {
 
 pub(super) fn sampler_slot(id: u64, d: &SamplerDesc, native: bool) -> DescriptorTableEntry {
     let (spatial, limits) = if native {
-        dxil_metal::native_dxil::sampler::native_words(
+        dxil_metal::native_dxil::sampler::native_border_words(
             d.filter,
             d.max_anisotropy,
             d.min_lod,
             d.max_lod,
             d.address,
-            d.border == [1.; 4],
+            d.border,
         )
     } else {
         (0, 0)
@@ -390,8 +390,25 @@ pub(super) fn packed_metadata(
 ) -> u64 {
     use dxil_metal::native_dxil::packed_filter;
     use MTLTextureType as T;
-    if !native || fmt != MTLPixelFormat::RG11B10Float {
+    if !native
+        || !matches!(
+            ty,
+            T::Type2D | T::Type2DArray | T::Type3D | T::TypeCube | T::TypeCubeArray
+        )
+    {
         return 0;
+    }
+    let dxgi = match fmt {
+        MTLPixelFormat::R16Float => 54,
+        MTLPixelFormat::RG16Float => 34,
+        MTLPixelFormat::RGBA16Float => 10,
+        MTLPixelFormat::RG11B10Float => 26,
+        _ => return 0,
+    };
+    if dxgi != 26 {
+        // The selector range was checked when constructing the Metal
+        // view. A missing marker cannot authorize weighted filtering.
+        return packed_filter::half_image(dxgi, swizzle.to_le_bytes()).unwrap_or(0) << 32;
     }
     match ty {
         T::TypeCube | T::TypeCubeArray => packed_filter::PACKED << 32,

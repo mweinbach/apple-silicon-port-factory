@@ -25,6 +25,9 @@ struct States {
     linear: bool,
     extended_linear: bool,
     mixed: bool,
+    linear_mips: bool,
+    bias_or_aniso: bool,
+    signed_border: bool,
     legacy_misses_linear: bool,
 }
 
@@ -36,6 +39,9 @@ impl States {
         self.linear |= other.linear;
         self.extended_linear |= other.extended_linear;
         self.mixed |= other.mixed;
+        self.linear_mips |= other.linear_mips;
+        self.bias_or_aniso |= other.bias_or_aniso;
+        self.signed_border |= other.signed_border;
         self.legacy_misses_linear |= other.legacy_misses_linear;
     }
 
@@ -56,6 +62,9 @@ impl States {
             linear: fact.spatial == Spatial::Linear,
             extended_linear: fact.spatial == Spatial::Linear && extended,
             mixed: fact.spatial == Spatial::Mixed,
+            linear_mips: fact.linear_mips,
+            bias_or_aniso: fact.anisotropic || f32::from_bits(slot.metadata as u32) != 0.,
+            signed_border: (slot.texture_view_id >> 11) & 31 > 2,
             legacy_misses_linear: fact.spatial == Spatial::Linear && slot.texture_view_id != LINEAR,
         })
     }
@@ -68,6 +77,10 @@ pub(super) struct Policy {
     packed: Option<&'static str>,
     unmarked: Option<&'static str>,
     other: Option<&'static str>,
+    half: Option<&'static str>,
+    half_unmarked: Option<&'static str>,
+    half_mips: Option<&'static str>,
+    half_mips_unmarked: Option<&'static str>,
 }
 
 impl Policy {
@@ -75,6 +88,10 @@ impl Policy {
         self.packed = self.packed.or(other.packed);
         self.unmarked = self.unmarked.or(other.unmarked);
         self.other = self.other.or(other.other);
+        self.half = self.half.or(other.half);
+        self.half_unmarked = self.half_unmarked.or(other.half_unmarked);
+        self.half_mips = self.half_mips.or(other.half_mips);
+        self.half_mips_unmarked = self.half_mips_unmarked.or(other.half_mips_unmarked);
     }
 
     /// Each image row applies from its first slot to the common end.
@@ -99,12 +116,25 @@ impl Policy {
         rows
     }
 
-    pub(super) fn check(self, dxgi: u32, slot: Slot) -> Result<(), &'static str> {
+    pub(super) fn check(self, dxgi: u32, slot: Slot, levels: u32) -> Result<(), &'static str> {
         let error = if u64::from(dxgi) == PACKED {
             if slot.metadata >> 32 == 0 {
                 self.packed.or(self.unmarked)
             } else {
                 self.packed
+            }
+        } else if matches!(dxgi, 10 | 34 | 54) {
+            let mut error = self.half;
+            if slot.metadata >> 32 == 0 {
+                error = error.or(self.half_unmarked);
+                if levels > 1 {
+                    error = error.or(self.half_mips_unmarked);
+                }
+            }
+            if levels > 1 {
+                error.or(self.half_mips)
+            } else {
+                error
             }
         } else {
             self.other
@@ -121,7 +151,11 @@ impl Uses {
         slot: Slot,
     ) -> Result<(), &'static str> {
         let state = States::checked(fact, slot, c.access.instruction_clamp == Some(true))?;
-        if c.producer == ShaderProducer::NativeDxil && !fact.comparison {
+        if matches!(
+            c.producer,
+            ShaderProducer::NativeDxil | ShaderProducer::NativeDxbc
+        ) && !fact.comparison
+        {
             self.0
                 .entry((c.key, c.stage, c.row))
                 .or_default()
@@ -132,7 +166,12 @@ impl Uses {
 
     pub(super) fn policy(&self, c: &Check) -> Result<Policy, &'static str> {
         let a = &c.access;
-        if c.producer != ShaderProducer::NativeDxil || !a.sampled || a.comparison {
+        if !matches!(
+            c.producer,
+            ShaderProducer::NativeDxil | ShaderProducer::NativeDxbc
+        ) || !a.sampled
+            || a.comparison
+        {
             return Ok(Policy::default());
         }
         // The native importer accepts integer Gather, but no filtered
@@ -176,7 +215,43 @@ impl Uses {
             a.kind,
             Kind::TextureCube { .. } | Kind::TextureCubeArray { .. }
         );
-        Ok(states.policy(cube, links.is_some(), current.is_some()))
+        let mut p = if c.producer == ShaderProducer::NativeDxbc {
+            // Token shaders retain their hardware path for other formats.
+            // A sampler can be shared between those and a half image.
+            let error = states
+                .bias_or_aniso
+                .then_some("DXBC sampler bias or anisotropy requires a checked float16 pair");
+            Policy {
+                other: error,
+                packed: error,
+                ..Policy::default()
+            }
+        } else {
+            states.policy(cube, links.is_some(), current.is_some())
+        };
+        let rebuild = "float16 filtering requires a rebuilt native library";
+        let metadata = "float16 filtering requires checked native image and sampler metadata";
+        // Point spatial and point mip need no arithmetic. Also preserve
+        // point spatial on a single-level view with a linear mip sampler.
+        // An old library still has to meet every hardware LOD restriction.
+        if !a.float16_filter {
+            p.half = p.other;
+        }
+        let error = if !a.float16_filter {
+            Some(rebuild)
+        } else if states.shared {
+            Some(metadata)
+        } else {
+            None
+        };
+        if states.linear || states.mixed {
+            p.half = p.half.or(error);
+            p.half_unmarked = Some(metadata);
+        } else if states.linear_mips {
+            p.half_mips = error;
+            p.half_mips_unmarked = Some(metadata);
+        }
+        Ok(p)
     }
 }
 
@@ -210,6 +285,9 @@ impl States {
         } else {
             if self.shared {
                 p.packed = Some(metadata);
+            }
+            if self.signed_border {
+                p.packed = Some("packed RGB filtering cannot preserve signed border zeros");
             }
             p.unmarked = Some(metadata);
         }
@@ -255,6 +333,7 @@ mod tests {
             packed: packed.packed,
             unmarked: unmarked.unmarked,
             other: both.other,
+            ..Policy::default()
         };
         let runs = Policy::suffixes(rows);
         assert_eq!(runs, [(2, unmarked), (7, merged)]);
@@ -264,9 +343,12 @@ mod tests {
             runs,
             Policy::suffixes(vec![(2, unmarked), (7, both), (7, packed)])
         );
-        assert_eq!(runs[0].1.check(26, Slot::NULL), Err("missing metadata"));
-        assert_eq!(runs[1].1.check(26, Slot::NULL), Err("first packed reason"));
-        assert_eq!(runs[1].1.check(2, Slot::NULL), Err("ordinary limits"));
+        assert_eq!(runs[0].1.check(26, Slot::NULL, 1), Err("missing metadata"));
+        assert_eq!(
+            runs[1].1.check(26, Slot::NULL, 1),
+            Err("first packed reason")
+        );
+        assert_eq!(runs[1].1.check(2, Slot::NULL, 1), Err("ordinary limits"));
     }
 
     #[test]
@@ -319,18 +401,30 @@ mod tests {
                 let old = States::checked(fact, shared, false).unwrap();
                 let point = filter <= 1;
                 let mixed = matches!(filter, 0x11 | 0x05);
-                assert!(s.policy(false, true, true).check(26, image).is_ok());
-                assert!(s.policy(false, true, true).check(26, Slot::NULL).is_err());
-                assert!(old.policy(false, true, true).check(26, image).is_err());
-                assert_eq!(s.policy(true, true, true).check(26, image).is_ok(), !mixed);
+                assert!(s.policy(false, true, true).check(26, image, 1).is_ok());
+                assert!(s
+                    .policy(false, true, true)
+                    .check(26, Slot::NULL, 1)
+                    .is_err());
+                assert!(old.policy(false, true, true).check(26, image, 1).is_err());
                 assert_eq!(
-                    s.policy(true, true, false).check(26, image).is_ok(),
+                    s.policy(true, true, true).check(26, image, 1).is_ok(),
+                    !mixed
+                );
+                assert_eq!(
+                    s.policy(true, true, false).check(26, image, 1).is_ok(),
                     point || !mixed && address == [3; 3]
                 );
-                assert_eq!(s.policy(true, false, false).check(26, image).is_ok(), point);
-                assert_eq!(old.policy(true, true, true).check(26, image).is_ok(), point);
                 assert_eq!(
-                    s.policy(false, true, true).check(2, Slot::NULL).is_err(),
+                    s.policy(true, false, false).check(26, image, 1).is_ok(),
+                    point
+                );
+                assert_eq!(
+                    old.policy(true, true, true).check(26, image, 1).is_ok(),
+                    point
+                );
+                assert_eq!(
+                    s.policy(false, true, true).check(2, Slot::NULL, 1).is_err(),
                     mixed
                 );
                 let changed = Slot {
