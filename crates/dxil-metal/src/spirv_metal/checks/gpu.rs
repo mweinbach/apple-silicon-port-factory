@@ -314,30 +314,8 @@ fn draw_at(
     start: usize,
     expected: impl Fn(usize, &[[u8; 4]; 4]) -> [u8; 4],
 ) {
-    let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&function(vlib, &vertex.function_name)));
-    desc.setFragmentFunctionDescriptor(Some(&function(flib, &fragment.function_name)));
-    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
-    let vd = MTLVertexDescriptor::new();
-    unsafe {
-        desc.setRasterSampleCount(1);
-        desc.colorAttachments()
-            .objectAtIndexedSubscript(0)
-            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-        let attr = vd.attributes().objectAtIndexedSubscript(2);
-        attr.setFormat(MTLVertexFormat::Float2);
-        attr.setOffset(0);
-        attr.setBufferIndex(6);
-        vd.layouts().objectAtIndexedSubscript(6).setStride(8);
-    }
-    if matches!(&vertex.reflection.info, StageInfo::Vertex { inputs, .. } if !inputs.is_empty()) {
-        desc.setVertexDescriptor(Some(&vd));
-    }
-    let pipeline = gpu.pipelines.render_pipeline(None, &desc).unwrap();
-
     let vertices = gpu.buffer(&[-1., -1., 3., -1., -1., 3.].map(f32::to_bits));
     let src = gpu.texture(2, MTLTextureUsage::ShaderRead);
-    let dst = gpu.texture(4, MTLTextureUsage::RenderTarget);
     let texels = [
         [255u8, 0, 0, 255],
         [0, 255, 0, 255],
@@ -371,7 +349,55 @@ fn draw_at(
         }
     }
 
-    gpu.run(&[&vertices], &[&src, &dst], |cb| {
+    let pixels = render_rgba(
+        gpu,
+        (vlib, vertex),
+        (flib, fragment),
+        start,
+        &table,
+        &[&vertices],
+        &[&src],
+    );
+    for (i, pixel) in pixels.iter().enumerate() {
+        let quadrant = (i % 4) / 2 + (i / 8) * 2;
+        assert_eq!(*pixel, expected(quadrant, &texels), "pixel {i}");
+    }
+}
+
+fn render_rgba(
+    gpu: &Gpu,
+    (vlib, vertex): (&Library, &CompiledShader),
+    (flib, fragment): (&Library, &CompiledShader),
+    start: usize,
+    table: &ProtocolObject<dyn MTL4ArgumentTable>,
+    buffers: &[&Buffer],
+    textures: &[&Texture],
+) -> [[u8; 4]; 16] {
+    let desc = MTL4RenderPipelineDescriptor::new();
+    desc.setVertexFunctionDescriptor(Some(&function(vlib, &vertex.function_name)));
+    desc.setFragmentFunctionDescriptor(Some(&function(flib, &fragment.function_name)));
+    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+    let vd = MTLVertexDescriptor::new();
+    unsafe {
+        desc.setRasterSampleCount(1);
+        desc.colorAttachments()
+            .objectAtIndexedSubscript(0)
+            .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        let attr = vd.attributes().objectAtIndexedSubscript(2);
+        attr.setFormat(MTLVertexFormat::Float2);
+        attr.setOffset(0);
+        attr.setBufferIndex(6);
+        vd.layouts().objectAtIndexedSubscript(6).setStride(8);
+    }
+    if matches!(&vertex.reflection.info, StageInfo::Vertex { inputs, .. } if !inputs.is_empty()) {
+        desc.setVertexDescriptor(Some(&vd));
+    }
+    let pipeline = gpu.pipelines.render_pipeline(None, &desc).unwrap();
+
+    let dst = gpu.texture(4, MTLTextureUsage::RenderTarget);
+    let mut textures = textures.to_vec();
+    textures.push(&dst);
+    gpu.run(buffers, &textures, |cb| {
         let pass = MTL4RenderPassDescriptor::new();
         let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         color.setTexture(Some(&dst));
@@ -379,7 +405,7 @@ fn draw_at(
         color.setStoreAction(MTLStoreAction::Store);
         let enc = cb.renderCommandEncoderWithDescriptor(&pass).unwrap();
         enc.setRenderPipelineState(&pipeline);
-        enc.setArgumentTable_atStages(&table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+        enc.setArgumentTable_atStages(table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         enc.setViewport(MTLViewport {
             originX: 0.,
             originY: 0.,
@@ -407,10 +433,7 @@ fn draw_at(
             0,
         )
     }
-    for (i, pixel) in pixels.iter().enumerate() {
-        let quadrant = (i % 4) / 2 + (i / 8) * 2;
-        assert_eq!(*pixel, expected(quadrant, &texels), "pixel {i}");
-    }
+    pixels
 }
 
 #[test]
@@ -944,5 +967,80 @@ fn inverse_and_smod_readback() {
                 assert_eq!(&actual[2 * matrix + 12..], &[0xfeed_beef; 4]);
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn projected_comparison_mip_readback() {
+    let gpu = Gpu::new();
+    let source = bytes(&projected_depth());
+    validate_spirv(&source);
+    let (vl, v, _) = gpu.shader(
+        ShaderSource::Wgsl(
+            r#"
+        @vertex fn main(@builtin(vertex_index) i:u32)->@builtin(position) vec4<f32>{
+            return vec4(vec2<f32>(f32((i<<1u)&2u),f32(i&2u))*2.-1.,0.,1.);
+        }
+    "#,
+        ),
+        &selected("main"),
+    );
+    let desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::Depth32Float,
+            8,
+            8,
+            true,
+        )
+    };
+    desc.setStorageMode(MTLStorageMode::Private);
+    desc.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
+    let depth = gpu.device.newTextureWithDescriptor(&desc).unwrap();
+    gpu.run(&[], &[&depth], |cb| {
+        for mip in 0..4 {
+            let pass = MTL4RenderPassDescriptor::new();
+            let a = pass.depthAttachment();
+            a.setTexture(Some(&depth));
+            a.setLevel(mip);
+            a.setClearDepth(if mip == 0 { 0.5 } else { 0.25 });
+            a.setLoadAction(MTLLoadAction::Clear);
+            a.setStoreAction(MTLStoreAction::Store);
+            cb.renderCommandEncoderWithDescriptor(&pass)
+                .unwrap()
+                .endEncoding();
+        }
+    });
+    let sd = MTLSamplerDescriptor::new();
+    sd.setSupportArgumentBuffers(true);
+    sd.setCompareFunction(MTLCompareFunction::Less);
+    sd.setMipFilter(MTLSamplerMipFilter::Nearest);
+    let sampler = gpu.device.newSamplerStateWithDescriptor(&sd).unwrap();
+    for optimize in [false, true] {
+        let (fl, f, t) = gpu.shader(
+            ShaderSource::Spirv(&source),
+            &ShaderOptions {
+                optimize,
+                ..Default::default()
+            },
+        );
+        let table = gpu.table();
+        for r in &t.bindings().resources {
+            match r.slot {
+                MetalSlot::Texture(i) => unsafe {
+                    table.setTexture_atIndex(depth.gpuResourceID(), i.into())
+                },
+                MetalSlot::Sampler(i) => unsafe {
+                    table.setSamplerState_atIndex(sampler.gpuResourceID(), i.into())
+                },
+                _ => panic!("unexpected depth resource"),
+            }
+        }
+        // 0.75/2 < mip 0. The unprojected reference fails there. The
+        // implicit gradient selects a coarser level where 0.375 also fails.
+        assert_eq!(
+            render_rgba(&gpu, (&vl, &v), (&fl, &f), 0, &table, &[], &[&depth]),
+            [[255, 0, 0, 255]; 16]
+        );
     }
 }
