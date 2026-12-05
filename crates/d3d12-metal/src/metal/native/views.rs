@@ -55,7 +55,7 @@ pub(super) enum View {
         // Implicit ID of the exact D32S8 view copied to the native pool.
         plane_source: Option<u64>,
         ordinary_depth: bool,
-        // Exact source shape and mapping for a sibling or shared array UAV.
+        // Exact source shape and mapping for a sibling, clamped SRV or shared array UAV.
         projection_swizzle: Option<u32>,
         readable: bool,
         whole_2d: bool,
