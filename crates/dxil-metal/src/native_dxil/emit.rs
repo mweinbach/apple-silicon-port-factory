@@ -443,8 +443,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             opcode: op @ (80 | 244 | 245),
             ..
         } => {
-            let device_coherent = plan.access.iter().any(|r| r.globally_coherent || r.counter);
-            return super::memory::barrier::emit(s, ir, i, op, device_coherent);
+            return super::memory::barrier::emit(s, ir, i, op, plan);
         }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;

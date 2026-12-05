@@ -7,7 +7,8 @@ use crate::{runtime, DescriptorRangeType as Class};
 use std::fmt::Write;
 
 mod ordering;
-pub(in super::super) use ordering::verify_publication;
+pub(in super::super) use ordering::source_ordering;
+pub use ordering::UavOrdering;
 
 pub(in super::super) fn check(
     class: Class,
@@ -70,9 +71,16 @@ impl ResourceAccess {
                     "device-coherent texture requires a descriptor slot",
                 ));
             }
-            if self.atomic {
-                return Err(unsupported(
-                    "device-coherent texture interlocked operations",
+            // The atomic path uses R32 operations even for ordinary loads
+            // and stores on this binding. Check cached contracts too.
+            if self.atomic
+                && (!matches!(self.kind.texture_component(), Some(4 | 5))
+                    || !self.read
+                    || !self.write
+                    || self.sampled)
+            {
+                return Err(invalid(
+                    "device-coherent texture atomic needs a read/write integer UAV",
                 ));
             }
         }

@@ -1,7 +1,7 @@
-//! Apple lists separate reads and writes for RG11B10Float. Tier 2 alone
-//! does not guarantee an MSL read_write binding. See the qualification
-//! procedure in docs/design/NATIVE_DESCRIPTOR_ADMISSION.md. Keep this local
-//! to native dispatch. The D3D format bits also cover texture buffers.
+//! Tier 2 alone does not guarantee read_write for RG11B10Float or RG32Float.
+//! See the qualification procedure in docs/design/NATIVE_DESCRIPTOR_ADMISSION.md.
+//! Keep the measured exception local to native compute dispatch. The D3D
+//! format bits also cover texture buffers.
 use super::record::Check;
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind},
@@ -17,7 +17,17 @@ fn verified(identity: &str, tier: Tier, producer: ShaderProducer, stage: ShaderS
         && identity == "Apple M3 Ultra | Version 27.3 (Build 26C5047e)"
 }
 
-pub(super) fn admit(check: &Check, whole_view: bool, tier: Tier) -> Result<(), String> {
+pub(super) fn admit(
+    check: &Check,
+    dxgi: u32,
+    whole_view: bool,
+    tier: Tier,
+) -> Result<bool, String> {
+    let format = match dxgi {
+        16 => "R32G32_FLOAT",
+        26 => "R11G11B10_FLOAT",
+        _ => return Ok(false),
+    };
     let a = &check.access;
     if !whole_view
         || a.class != Class::Uav
@@ -29,7 +39,7 @@ pub(super) fn admit(check: &Check, whole_view: bool, tier: Tier) -> Result<(), S
         || a.atomic
         || a.globally_coherent
     {
-        return Err("unverified R11G11B10_FLOAT read_write access (requires a whole 2D float UAV with a single table slot, load and store)".into());
+        return Err(format!("unverified {format} read_write access (requires a whole 2D float UAV with a single table slot, load and store)"));
     }
     // Query the execution device, including on a cache-only player. A
     // captured device string or the package builder's GPU proves nothing
@@ -43,10 +53,10 @@ pub(super) fn admit(check: &Check, whole_view: bool, tier: Tier) -> Result<(), S
     if cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && verified(identity, tier, check.producer, check.stage)
     {
-        return Ok(());
+        return Ok(true);
     }
     Err(format!(
-        "unverified R11G11B10_FLOAT read_write device or stage ({identity}, {tier:?}, {:?}, {:?})",
+        "unverified {format} read_write device or stage ({identity}, {tier:?}, {:?}, {:?})",
         check.producer, check.stage
     ))
 }
@@ -56,7 +66,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packed_read_write_requires_the_tested_device_build_and_stage() {
+    fn additional_read_write_formats_require_the_tested_device_build_and_stage() {
         let id = "Apple M3 Ultra | Version 27.3 (Build 26C5047e)";
         let dxil = ShaderProducer::NativeDxil;
         let cs = ShaderStage::Compute;
@@ -67,9 +77,11 @@ mod tests {
         for other in ["", &id.replace("M3", "M4"), &id.replace("5047e", "5047f")] {
             assert!(!verified(other, Tier::Tier2, dxil, cs));
         }
-        assert_eq!(
-            crate::format::support(26).1 & crate::format::support2::UAV_TYPED_LOAD,
-            0
-        );
+        for dxgi in [16, 26] {
+            assert_eq!(
+                crate::format::support(dxgi).1 & crate::format::support2::UAV_TYPED_LOAD,
+                0
+            );
+        }
     }
 }

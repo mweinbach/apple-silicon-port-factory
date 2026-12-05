@@ -11,7 +11,19 @@ use dxil_metal::{
 #[test]
 #[ignore = "requires the macOS and iPhoneOS Metal toolchains"]
 fn link_extended_uav_targets() {
-    let fixtures: [(&str, &[u8]); 9] = [
+    let fixtures: [(&str, &[u8]); 12] = [
+        (
+            "signed coherent prefix",
+            include_bytes!("../src/native_dxil/fixtures/coherent_prefix.dxil"),
+        ),
+        (
+            "coherent texture ticket",
+            include_bytes!("../src/native_dxil/fixtures/coherent_ticket.dxil"),
+        ),
+        (
+            "group only",
+            include_bytes!("../src/native_dxil/fixtures/group_only66.dxil"),
+        ),
         (
             "counter and data atomics",
             include_bytes!("../src/native_dxil/fixtures/counter_data.dxil"),

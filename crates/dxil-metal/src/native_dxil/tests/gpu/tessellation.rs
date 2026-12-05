@@ -124,6 +124,7 @@ fn tessellation_pattern_against_d3d() {
         phi_refinements: vec![],
         optimizations: vec![],
         access: vec![],
+        uav_ordering: Default::default(),
         reflection: ShaderReflection {
             stage: ShaderStage::Compute,
             function_name: "probe".into(),

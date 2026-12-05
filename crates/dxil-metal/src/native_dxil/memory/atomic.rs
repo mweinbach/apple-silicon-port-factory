@@ -253,7 +253,9 @@ pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) 
     // not force every unrelated access through relaxed atomics.
     buffer(r.kind)
         && (r.globally_coherent
-            || stage.iter().any(|a| a.atomic && !a.globally_coherent && buffer(a.kind)))
+            || stage
+                .iter()
+                .any(|a| a.atomic && !a.globally_coherent && buffer(a.kind)))
 }
 
 pub(in crate::native_dxil) struct Interlocked {
@@ -359,9 +361,33 @@ pub(in super::super) fn emit(
     r: &ResourceAccess,
 ) -> Result<()> {
     let a = Interlocked::decode(ir, i, opcode)?;
-    if r.kind.texture_component().is_some() {
-        return texture::emit(s, ir, i, r, &a);
+    // DXIL interlocked operations only require atomicity. On coherent
+    // UAVs choose a stronger legal ordering. Release before the relaxed
+    // RMW and acquire after it (including a failed CAS) at its actual
+    // program point, even on divergent paths and loop backedges. This
+    // orders a chain of tickets on the same word, never waits for peers,
+    // and cannot publish another lane's unsynchronized stores. See UAV.md.
+    if r.globally_coherent {
+        s.push_str(super::barrier::DEVICE_FENCE);
     }
+    if r.kind.texture_component().is_some() {
+        texture::emit(s, ir, i, r, &a)?;
+    } else {
+        emit_buffer(s, ir, i, r, &a)?;
+    }
+    if r.globally_coherent {
+        s.push_str(super::barrier::DEVICE_FENCE);
+    }
+    Ok(())
+}
+
+fn emit_buffer(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    r: &ResourceAccess,
+    a: &Interlocked,
+) -> Result<()> {
     let id = i.result.unwrap();
     let index = value(ir, a.coordinates[0])?;
     let compare = a.compare.map(|v| value(ir, v)).transpose()?;
@@ -384,7 +410,11 @@ pub(in super::super) fn emit(
         }
         _ => return Err(unsupported("atomic UAV view")),
     }
-    let q = if r.globally_coherent { "coherent(device) " } else { "" };
+    let q = if r.globally_coherent {
+        "coherent(device) "
+    } else {
+        ""
+    };
     writeln!(s, "    if (p != nullptr && (offset & 3ul) == 0ul && offset + 4ul <= size) {{\n    {q}device atomic_uint* cell = reinterpret_cast<{q}device atomic_uint*>(p) + (offset >> 2);").unwrap();
     a.op.word(s, id, &new, compare.as_deref(), false);
     s.push_str("    }\n  }\n");

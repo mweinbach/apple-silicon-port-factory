@@ -33,6 +33,7 @@ pub(super) fn run(q: &Queue) {
     });
     direct_coherent(q, rs.clone());
     publication(q);
+    texture_ticket(q);
     let shader = include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/direct_counter.dxil");
     let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "native append").unwrap());
     assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
@@ -148,6 +149,101 @@ fn raw(data: &Resource, start: u32, count: u32) -> Entry {
         Some(&desc(&[39, 1, start, 0, count, 0, 0, 0, 1])),
     )
     .unwrap()
+}
+
+// Exercise the combined coherent + atomic contract through recording,
+// late descriptor replacement and both fresh cache-only players.
+fn texture_ticket(q: &Queue) {
+    let shader =
+        include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/coherent_ticket.dxil");
+    let rs = signature(
+        vec![
+            Param::DescriptorTable(vec![range(Class::Uav, 0, 0, 2, 0)]),
+            root(RootDescriptorKind::Uav, 2),
+            Param::Constants {
+                shader_register: 0,
+                register_space: 0,
+                num_32bit_values: 3,
+            },
+        ],
+        vec![],
+    );
+    let p = Arc::new(ComputePipeline::new(rs.clone(), shader, "coherent texture ticket").unwrap());
+    assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 2, true, "tickets").unwrap();
+    let flags = resource_flags::ALLOW_UNORDERED_ACCESS;
+    let tickets = texture(42, 1, 1, flags);
+    let image = texture(42, 1, 1, flags);
+    let wrong = texture(43, 1, 1, flags);
+    let first = u32::MAX - 1;
+    let mut initial = [GUARD; 128];
+    initial[0] = first;
+    let src = buffer(&initial);
+    let reset = buffer(&[GUARD; 128]);
+    let output = buffer(&[GUARD; 11]);
+    let fp = PlacedFootprint {
+        format: 42,
+        ..footprint(4, 2)
+    };
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    for tex in [&tickets, &image] {
+        list.copy_texture_region(
+            CopyLoc::Subresource(tex, 0),
+            [0; 3],
+            CopyLoc::Footprint(&src, fp),
+            None,
+        )
+        .unwrap();
+    }
+    list.barrier();
+    list.set_compute_pipeline(p);
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.compute_root.set_table(0, heap.gpu_base).unwrap();
+    list.compute_root
+        .set_descriptor(1, output.gpu_va + 4)
+        .unwrap();
+    list.compute_root
+        .set_constants(2, 0, &[4, first, 7])
+        .unwrap();
+    list.dispatch(4, 1, 1).unwrap();
+    list.barrier();
+    list.copy_texture_region(
+        CopyLoc::Footprint(&reset, fp),
+        [0; 3],
+        CopyLoc::Subresource(&tickets, 0),
+        None,
+    )
+    .unwrap();
+    list.close().unwrap();
+
+    let slot = |r| views::uav_entry(Some(r), None).unwrap();
+    put(&heap, 0, slot(&wrong));
+    put(&heap, 1, slot(&image));
+    rejected(q, &list, "R32 view");
+    put(&heap, 0, slot(&image));
+    rejected(q, &list, "overlapping texture");
+    assert_eq!(read::<11>(&output), [GUARD; 11]);
+    put(&heap, 0, slot(&tickets));
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    initial[0] = 0;
+    let actual = read::<128>(&reset);
+    for row in [0, 64] {
+        // The transfer defines only the four texels in each pitched row.
+        assert_eq!(&actual[row..row + 4], &initial[row..row + 4]);
+    }
+    let words = read::<11>(&output);
+    assert_eq!([words[0], words[10]], [GUARD; 2]);
+    let mut order = [u32::MAX; 4];
+    for (group, &ticket) in words[2..6].iter().enumerate() {
+        order[ticket.wrapping_sub(first) as usize] = group as u32;
+        assert_eq!(words[6 + group], group as u32 * 31 ^ 7);
+    }
+    assert!(!order.contains(&u32::MAX));
+    assert_eq!(words[1], order[3]);
 }
 
 fn publication(q: &Queue) {

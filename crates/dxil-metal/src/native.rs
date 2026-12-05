@@ -34,6 +34,8 @@ pub struct NativeTranslation {
     /// other formats. These are independent of the live binding contract.
     pub phi_refinements: Vec<crate::native_dxil::PhiRefinement>,
     pub bindings: NativeBindings,
+    /// DXIL coherent UAV ordering diagnostics. Empty for other producers.
+    pub uav_ordering: crate::native_dxil::UavOrdering,
     pub msl: String,
     pub reflection: ShaderReflection,
 }
@@ -69,6 +71,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             source_entry: "main".into(),
             phi_refinements: vec![],
             bindings: NativeBindings::Dxbc(out.bindings),
+            uav_ordering: Default::default(),
             msl: out.msl,
             reflection: out.reflection,
         }
@@ -81,6 +84,7 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             source_entry: out.source_entry,
             phi_refinements: out.phi_refinements,
             bindings: NativeBindings::Dxil(out.access),
+            uav_ordering: out.uav_ordering,
             msl: out.msl,
             reflection: out.reflection,
         }

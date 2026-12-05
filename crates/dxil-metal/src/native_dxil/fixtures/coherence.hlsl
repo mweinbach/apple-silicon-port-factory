@@ -7,7 +7,8 @@
 // dxc -T cs_6_6 -E Backedge -validator-version 1.7 -Qstrip_debug -Qstrip_reflect -Fo backedge66.dxil coherence.hlsl
 // dxc -T cs_6_8 -E Local -Qstrip_debug -Qstrip_reflect -Fo local_scope68.dxil coherence.hlsl
 // Each group publishes a pair. Only the last group reads all 128 pairs.
-// Dispatch only Local and Publish without defines. Other variants test rejection.
+// GROUP_ONLY and HANDLE_ONLY do not guarantee cross-group publication in
+// DXIL. Native tests exercise the stronger ordering selected by the emitter.
 globallycoherent RWStructuredBuffer<uint> records : register(u0);
 #if __SHADER_TARGET_MINOR == 5
 globallycoherent RWTexture2D<uint> image : register(u1);
