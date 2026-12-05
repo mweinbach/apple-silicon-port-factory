@@ -129,6 +129,8 @@ fn exercise(q: &Queue, native: bool, observe_only: Option<bool>) {
         }
         let mut l = record(false, false);
         l.begin(&alloc).unwrap();
+        l.close().unwrap();
+        assert_eq!(read::<50>(&out), EMPTY);
         return;
     }
     let check = |l: &CommandList, layers, shifted| {

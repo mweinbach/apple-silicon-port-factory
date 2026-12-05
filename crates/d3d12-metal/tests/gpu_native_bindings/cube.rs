@@ -121,6 +121,7 @@ pub(super) fn run(q: &Queue, native: bool) {
         },
     );
     draw::run(q, native);
+    indexed::run(q, native);
 }
 
 fn exercise(q: &Queue, case: Case) {
@@ -293,6 +294,21 @@ fn exercise(q: &Queue, case: Case) {
     srv(1, SHIFTED);
     check(&indirect, true);
 
+    // A private SRV table still names the original UAV bytes. They
+    // cannot also supply the arguments read by this dispatch.
+    let mut alias = begin(&pso, Some(24));
+    let work = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+    alias
+        .execute_indirect(&work, 1, out.gpu_va + 4, None, None)
+        .unwrap();
+    alias.close().unwrap();
+    let mut original = [GUARD; WORDS];
+    original[1..4].copy_from_slice(&[1, 6, 1]);
+    write(&out, &original);
+    rejected(q, &alias, "incompatible overlapping buffer");
+    assert_eq!(read::<WORDS>(&out), original);
+    drop(alias);
+
     // Only the GPU sees the new count and patch. The first command
     // writes three faces, the second is suppressed, and the following
     // direct dispatch inherits a reset (zero) face count.
@@ -304,7 +320,13 @@ fn exercise(q: &Queue, case: Case) {
     patched.copy_buffer(&commands, 0, &upload, 0, 40).unwrap();
     patched.barrier();
     patched
-        .execute_indirect(&layout, 2, commands.gpu_va, None, Some(commands.gpu_va + 36))
+        .execute_indirect(
+            &layout,
+            2,
+            commands.gpu_va,
+            None,
+            Some(commands.gpu_va + 36),
+        )
         .unwrap();
     patched.barrier();
     patched.dispatch(1, 6, 1).unwrap();
@@ -392,5 +414,7 @@ fn physical() {
 
 #[path = "cube/draw.rs"]
 mod draw;
+#[path = "cube/indexed.rs"]
+mod indexed;
 #[path = "cube/replay.rs"]
 mod replay;
