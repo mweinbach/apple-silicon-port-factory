@@ -601,6 +601,56 @@ fn indirect() {
     );
 }
 
+// Every command rebuilds the same restart table. The first strip has only
+// two vertices after 64 cuts. Reading the next strip's prefix for tile one
+// can join them to a cut and write pixels that no later draw should cover.
+// Repeat in one pass so even an early stray triangle remains observable.
+fn indirect_restart_reuse() {
+    let mut d = desc(3);
+    d.strip_cut = 1;
+    let mut indices = vec![u16::MAX; 64];
+    indices.extend([5, 6, 8, 7, u16::MAX, 5, 6, 7, 8]);
+    let bytes: Vec<_> = indices.into_iter().flat_map(u16::to_le_bytes).collect();
+    let ib = upload(&bytes);
+    // Keep many object groups reading tile one while the small second draw
+    // replaces it with a sentinel. Supply a shift for every instance.
+    const INSTANCES: u32 = 256;
+    let mut shifts = vec![0u32; (INSTANCES as usize + 1) * 2];
+    shifts[2 * 2 + 1] = 0.75f32.to_bits();
+    let shift = words(&shifts);
+    let base = (-4i32) as u32;
+    let pair = [66, INSTANCES, 0, base, 1, 7, 1, 66, base, 2];
+    let commands = pair.repeat(8);
+    let args = words(&commands);
+    let layout = IndirectLayout::new(20, &[(arg::DRAW_INDEXED, [0; 3])]).unwrap();
+    render(
+        "indirect strip restart map reuse",
+        &d,
+        shader!("Triangles"),
+        &STRIP,
+        |l| {
+            l.gfx.topology = topo::TRIANGLESTRIP;
+            l.gfx.vbs[5] = (shift.gpu_va, shifts.len() as u32 * 4, 8);
+            l.gfx.ib = Some((ib.gpu_va, bytes.len() as u32, 57));
+            l.execute_indirect(
+                &layout,
+                (commands.len() / 5) as u32,
+                args.gpu_va,
+                None,
+                None,
+            )
+            .unwrap();
+        },
+        |x, y| {
+            if y < 12 {
+                CLEAR
+            } else {
+                strip_pixel(x, y - 12, true, 91, 0)
+            }
+        },
+    );
+}
+
 fn index_restarts() {
     let vertices = [
         (99., 99., 244),
@@ -1365,6 +1415,7 @@ fn native_geometry() {
         vertex_registers();
         index_restarts();
         indirect();
+        indirect_restart_reuse();
         primitive_semantics();
         layered_strip::<4>(28); // RGBA8
         layered_strip::<1>(61); // Same PS, R8 only

@@ -124,9 +124,19 @@ before the base offset. Restart
 resets local assembly and parity while keeping primitive IDs dense. Extra
 groups for incomplete primitives emit nothing. Direct and indirect draws
 use this same assembly. GPU argument expansion handles count, predication,
-root constants and incrementing constants. Indirect draws reuse bounded
-scratch in order and reset patched constants. Per-command vertex or index
-views and root descriptor patches are unsupported.
+root constants and incrementing constants. Indirect draws reset patched
+constants. Per-command vertex or index views and root descriptor patches
+are unsupported.
+
+Successive indirect commands reuse one restart table sized from the index
+view. The next assembly must wait until the previous object groups finish
+reading it. An [encoder barrier](https://developer.apple.com/documentation/metal/mtl4commandencoder/barrierafterencoderstages%3Abeforeencoderstages%3Avisibilityoptions%3A)
+orders those accesses within a render pass. The existing
+[queue dependency](https://developer.apple.com/documentation/metal/synchronizing-passes-with-consumer-barriers)
+covers a split between passes. The `indirect_restart_reuse` test first
+draws 256 instances of a strip with only two usable indices. It then draws
+a valid strip. If the second draw overwrites the table too early, the first
+draw can emit a triangle in a region that should stay clear.
 
 The [mesh emitter](../../crates/dxil-metal/src/native_dxil/geometry/stream.rs)
 converts point, line and triangle output to explicit indices. Odd triangles

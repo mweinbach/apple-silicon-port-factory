@@ -4,11 +4,14 @@
 //! and makes a separate root image for every command with constant patches.
 use super::{grid, CommandList, Dispatch, Draw};
 use crate::metal::{
+    cmdlist::state::Encoder,
     encstats as stats,
     indirect::{self, IndirectLayout, TessGridParams, Work},
     passtiming as pt,
 };
-use objc2_metal::{MTL4ComputeCommandEncoder, MTLSize, MTLStages};
+use objc2_metal::{
+    MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4VisibilityOptions, MTLSize, MTLStages,
+};
 
 const ARGS_STRIDE: u32 = 32;
 const GRID_STRIDE: u32 = 16;
@@ -151,9 +154,17 @@ impl CommandList {
 
         for i in 0..u64::from(max_count) {
             if i != 0 && prepare_va.is_some() {
-                // A single prefix allocation serves every command. Order the
-                // preceding object reads before the next assembly writes, even
-                // if a render pass split is needed for the fragment shader.
+                // The next assembly overwrites the preceding draw's restart
+                // map. A queue barrier only covers earlier encoders. Order the
+                // object reads here too when both draws share a render pass.
+                if let Encoder::Render(e) = &self.enc {
+                    e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                        MTLStages::Object,
+                        MTLStages::Object,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+                // The fragment stage can force a pass split in encode_geometry.
                 self.produced(MTLStages::Object, MTLStages::Object);
             }
             self.encode_geometry(
