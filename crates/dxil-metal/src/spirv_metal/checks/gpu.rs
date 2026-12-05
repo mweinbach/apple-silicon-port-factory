@@ -381,7 +381,7 @@ fn draw_at(
         gpu,
         (vlib, vertex),
         (flib, fragment),
-        start,
+        start..start + 3,
         &table,
         &[&vertices],
         &[&src],
@@ -396,7 +396,7 @@ fn render_rgba(
     gpu: &Gpu,
     (vlib, vertex): (&Library, &CompiledShader),
     (flib, fragment): (&Library, &CompiledShader),
-    start: usize,
+    vertices: std::ops::Range<usize>,
     table: &ProtocolObject<dyn MTL4ArgumentTable>,
     buffers: &[&Buffer],
     textures: &[&Texture],
@@ -448,7 +448,13 @@ fn render_rgba(
             width: 4,
             height: 4,
         });
-        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, start, 3) }
+        unsafe {
+            enc.drawPrimitives_vertexStart_vertexCount(
+                MTLPrimitiveType::Triangle,
+                vertices.start,
+                vertices.len(),
+            )
+        }
         enc.endEncoding();
     });
 
@@ -1067,7 +1073,7 @@ fn projected_comparison_mip_readback() {
         // 0.75/2 < mip 0. The unprojected reference fails there. The
         // implicit gradient selects a coarser level where 0.375 also fails.
         assert_eq!(
-            render_rgba(&gpu, (&vl, &v), (&fl, &f), 0, &table, &[], &[&depth]),
+            render_rgba(&gpu, (&vl, &v), (&fl, &f), 0..3, &table, &[], &[&depth]),
             [[255, 0, 0, 255]; 16]
         );
     }
@@ -1219,3 +1225,5 @@ fn external_vulkan_narrow_push_readback() {
         }
     }
 }
+
+mod advanced;

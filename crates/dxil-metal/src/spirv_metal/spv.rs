@@ -3,6 +3,7 @@
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
 pub(super) mod arithmetic;
+pub(super) mod barycentric;
 pub(super) mod combined;
 pub(super) mod edit;
 mod features;
@@ -245,6 +246,7 @@ pub(super) struct Imported {
     pub module: naga::Module,
     pub caps: Vec<u32>,
     pub frozen: Vec<Frozen>,
+    pub barycentric: BTreeMap<String, u32>,
     pub notes: Vec<String>,
     pub split: SplitBindings,
     pub extensions: Vec<Box<dyn extensions::Extension>>,
@@ -256,6 +258,7 @@ impl From<naga::Module> for Imported {
             module,
             caps: Vec::new(),
             frozen: Vec::new(),
+            barycentric: BTreeMap::new(),
             notes: Vec::new(),
             split: SplitBindings::default(),
             extensions: Vec::new(),
@@ -505,8 +508,10 @@ fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported
         extension.after_import(&mut module)?;
     }
     interface::lower(&mut module)?;
+    let barycentric = barycentric::lower(&mut module)?;
     features::storage(&mut module)?;
     Ok(Imported {
+        barycentric,
         notes,
         module,
         caps,
