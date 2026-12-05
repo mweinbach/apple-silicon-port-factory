@@ -19,6 +19,8 @@ use objc2_metal::MTLCullMode;
 mod compute;
 #[path = "slice/gather.rs"]
 mod gather;
+#[path = "slice/roots.rs"]
+mod roots;
 
 const ARRAY: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 1];
 const TWO: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 2];
@@ -393,6 +395,8 @@ pub(super) fn run(q: &Queue, native: bool) {
     if !native {
         return;
     }
+
+    roots::retry(q, &p);
 
     // The same allocation is safe only outside the attachment. The
     // whole selected interval counts, even if this draw reads mip zero.

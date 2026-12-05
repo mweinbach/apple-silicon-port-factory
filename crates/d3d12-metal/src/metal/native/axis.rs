@@ -110,7 +110,7 @@ impl Plan {
         threads: [u32; 3],
         groups: Option<[u32; 3]>,
     ) -> Result<(), String> {
-        let (group, checks) = self.current_dispatch()?;
+        let (group, checks, _) = self.current_dispatch()?;
         if !matches!(
             (group.kind, groups),
             (GroupKind::Compute, Some(_)) | (GroupKind::IndirectCompute, None)

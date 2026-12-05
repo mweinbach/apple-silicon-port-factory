@@ -364,7 +364,12 @@ impl CommandList {
         let mut image = None;
         let mut attachments = 0..0;
         if let Some((indexed, (rtvs, count))) = targets {
-            image = match native::record_draw(&mut group, &checks[start..], root.argument_image()) {
+            image = match native::record_draw(
+                &mut plan.roots,
+                &mut group,
+                &checks[start..],
+                root.argument_image(),
+            ) {
                 Ok(address) => address,
                 Err(e) => {
                     checks.truncate(start);
@@ -375,6 +380,7 @@ impl CommandList {
             attachments = match graphics_inputs(&mut plan.inputs, &self.gfx, &rtvs[..count], indexed) {
                 Ok(range) => range,
                 Err(e) => {
+                    plan.roots.discard(&group);
                     plan.inputs.truncate(old);
                     checks.truncate(start);
                     return Err(e);

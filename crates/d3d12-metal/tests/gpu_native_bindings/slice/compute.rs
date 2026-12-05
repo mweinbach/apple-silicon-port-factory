@@ -89,22 +89,23 @@ fn exercise(q: &Queue, native: bool, observe_only: Option<(Observe, bool)>) {
     let wrong = texture(42, 1, 2, 0);
     let args = buffer(&[1; 3]);
     let out = buffer(&EMPTY);
-    let heap = srv::new(5, true, "layers and output").unwrap();
+    let heap = srv::new(if native { 10 } else { 5 }, true, "layers and output").unwrap();
     let cpu = srv::new(1, false, "late copy").unwrap();
     let set = |i: usize, r: &Resource, words: &[u32]| unsafe {
         srv::write_srv(cpu.cpu_base, Some(r), Some(&desc(words))).unwrap();
         srv::copy(heap.cpu_base + i * 24, cpu.cpu_base, 1);
     };
-    set(0, &one, IMAGE);
-    unsafe {
+    let output = |i: usize, r: &Resource| unsafe {
         srv::write_uav(
-            heap.cpu_base + 4 * 24,
-            Some(&out),
+            heap.cpu_base + i * 24,
+            Some(r),
             None,
             Some(&desc(&[39, 1, 1, 0, 48, 0, 0, 0, 1])),
         )
         .unwrap();
-    }
+    };
+    set(0, &one, IMAGE);
+    output(4, &out);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let record = |indirect: bool, shared: bool| {
         write(&out, &EMPTY);
@@ -208,6 +209,43 @@ fn exercise(q: &Queue, native: bool, observe_only: Option<(Observe, bool)>) {
         set(1, &two, both);
         check(&l, 2, false);
     }
+    if !native {
+        return;
+    }
+
+    // Two private dispatch roots in one recording. After publishing both,
+    // restore the direct pointer and reproject the indirect template. Each
+    // dispatch must keep its own output and table base through completion.
+    let second = buffer(&EMPTY);
+    write(&out, &EMPTY);
+    output(9, &second);
+    set(1, &one, IMAGE);
+    set(6, &one, IMAGE);
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    l.set_compute_pipeline(p.clone());
+    l.set_descriptor_heaps(heap.gpu_base, 0);
+    l.compute_root.set_root_signature(p.rs.clone()).unwrap();
+    l.compute_root.set_table(0, heap.gpu_base).unwrap();
+    l.compute_root.set_table(1, heap.gpu_base).unwrap();
+    l.dispatch(1, 1, 1).unwrap();
+    l.compute_root.set_table(0, heap.gpu_base + 5 * 24).unwrap();
+    l.compute_root.set_table(1, heap.gpu_base + 6 * 24).unwrap();
+    let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+    l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+        .unwrap();
+    l.close().unwrap();
+    assert!(q
+        .try_submit(&[&l.cb, &l.cb])
+        .unwrap_err()
+        .contains("repeated"));
+    assert_eq!(read::<50>(&out), EMPTY);
+    assert_eq!(read::<50>(&second), EMPTY);
+    set(1, &one, ARRAY);
+    set(6, &one, SHIFTED);
+    submit(q, &l);
+    verify(&out, 1, false);
+    verify(&second, 1, true);
 }
 
 #[path = "compute/replay.rs"]

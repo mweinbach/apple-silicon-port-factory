@@ -3,57 +3,74 @@
 //! Reserve private root storage at recording. Only submission knows which
 //! volatile slots need a sibling view. Never rewrite a guest descriptor.
 use super::{
-    array_uav, cube,
-    guarded::Shared,
-    r32,
+    array_uav, cube, r32,
     record::{Check, Source},
     registry::{Generation, Pins, Registry},
-    slice, Group, GroupKind,
+    slice,
+    storage::{Page, Pages, Region},
+    Group, GroupKind,
 };
 use dxil_metal::{native_dxil::Binding, runtime::DescriptorTableEntry as Slot};
-use objc2_metal::MTLBuffer;
 use std::{
     collections::BTreeMap,
+    ops::Range,
     sync::{Arc, Once},
 };
 
-pub(in crate::metal) struct Arguments {
-    buffer: Arc<Shared>,
-    bound: Box<[u8]>,
-    // An indexed draw binds a tagged template. Participating stages then
-    // fetch ordinary descriptors from a second, untagged image. Preserve
-    // both, including every tag and all indirect patch destinations.
-    ordinary: Option<(usize, Box<[u8]>)>,
+// The CPU templates are immutable after recording. Keep offsets into one
+// list-local vector so each draw needs neither a box nor a Metal allocation.
+#[derive(Default)]
+pub(in crate::metal) struct Roots {
+    pub(super) pages: Pages,
+    originals: Vec<u8>,
 }
 
-impl Arguments {
-    pub(super) fn new(image: &[u8]) -> Result<Arc<Self>, String> {
-        Ok(Arc::new(Self {
-            buffer: Arc::new(Shared::new(image.len())?),
-            bound: image.into(),
-            ordinary: None,
-        }))
+pub(in crate::metal) struct Arguments {
+    buffer: Region,
+    bound: Range<usize>,
+    // An indexed draw binds a tagged template. Participating stages then
+    // fetch ordinary descriptors from a second, untagged image at this
+    // GPU stride. Its equal-sized CPU copy follows bound without padding.
+    ordinary: Option<usize>,
+}
+
+impl Roots {
+    pub(super) fn record(&mut self, group: &mut Group, image: &[u8]) -> Result<u64, String> {
+        let buffer = self.pages.reserve(image.len())?;
+        let address = buffer.address();
+        group.tables = Some(self.capture(buffer, image, None));
+        Ok(address)
     }
 
-    pub(super) fn indexed(
-        buffer: Arc<Shared>,
+    pub(super) fn capture(
+        &mut self,
+        buffer: Region,
         bound: &[u8],
-        stride: usize,
-        original: &[u8],
-    ) -> Arc<Self> {
-        Arc::new(Self {
+        ordinary: Option<(usize, &[u8])>,
+    ) -> Arguments {
+        let start = self.originals.len();
+        self.originals.extend_from_slice(bound);
+        let end = self.originals.len();
+        Arguments {
             buffer,
-            bound: bound.into(),
-            ordinary: Some((stride, original.into())),
-        })
+            bound: start..end,
+            ordinary: ordinary.map(|(stride, image)| {
+                debug_assert_eq!(image.len(), bound.len());
+                self.originals.extend_from_slice(image);
+                stride
+            }),
+        }
     }
 
-    pub(super) fn address(&self) -> u64 {
-        self.buffer.0.gpuAddress()
+    pub(in crate::metal) fn discard(&mut self, group: &Group) {
+        if let Some(args) = &group.tables {
+            self.originals.truncate(args.bound.start);
+        }
     }
 }
 
 pub(super) fn record_dispatch(
+    roots: &mut Roots,
     group: &mut Group,
     checks: &[Check],
     root: u64,
@@ -73,15 +90,28 @@ pub(super) fn record_dispatch(
     }
     // The final heap contents can change after Close. Reserve a private
     // address now, without inspecting a single volatile descriptor.
-    let args = Arguments::new(image.ok_or("missing native dispatch root image")?)?;
-    let address = args.address();
-    group.tables = Some(args);
-    Ok(address)
+    roots.record(group, image.ok_or("missing native dispatch root image")?)
 }
 
+// A queue needs the backing pages until completion. The immutable templates
+// belong to the recording. Scratch patch coordinates are local to one group.
+#[derive(Default)]
 pub(super) struct Published {
-    _args: Arc<Arguments>,
-    _tables: Vec<(usize, Shared)>,
+    roots: Vec<Arc<Page>>,
+    copies: Vec<Arc<Page>>,
+    pages: Pages,
+    patches: Vec<(usize, u64)>,
+}
+
+impl Published {
+    pub(super) fn reserve(&mut self, count: usize) -> Result<Region, String> {
+        let bytes = count
+            .checked_mul(size_of::<Slot>())
+            .ok_or("private table size overflow")?;
+        let copy = self.pages.reserve(bytes)?;
+        copy.pin(&mut self.copies);
+        Ok(copy)
+    }
 }
 
 // A single table can need different interpretations at different slots.
@@ -233,18 +263,20 @@ impl Selection {
 
     pub(super) fn publish(
         self,
-        args: &Arc<Arguments>,
+        args: &Arguments,
+        roots: &Roots,
         checks: &[Check],
         live: &Registry,
         keep: &mut Pins,
     ) -> Result<(), String> {
-        let mut tables = Vec::new();
+        keep.tables.patches.clear();
         live.check_excluded_zeros(&self.excluded_zeros, checks, keep)?;
         if let Some(minimum) = self.legacy_minimum {
             let pair = self
                 .sample_pair
                 .ok_or("missing ResourceMinLODClamp proof")?;
-            tables.push(pair.publish(minimum, checks, live, keep)?);
+            let patch = pair.publish(minimum, checks, live, keep)?;
+            keep.tables.patches.push(patch);
         }
         for (&offset, slots) in &self.slots {
             // Check after *all* ordinary rows. The load can come before
@@ -310,8 +342,10 @@ impl Selection {
                 // An ordered argument can require storage past a narrowed selection.
                 count = count.max(span.end).max(c.required_slots);
             }
-            let copy = Shared::new(count as usize * size_of::<Slot>())?;
-            let dst = copy.0.contents().as_ptr().cast::<Slot>();
+            let copy = keep.tables.reserve(count as usize)?;
+            let dst = copy
+                .ptr(0, count as usize * size_of::<Slot>())?
+                .cast::<Slot>();
             // Still under the registry read lock. Never read holes between
             // admitted ranges. They can be changing even during submission.
             for c in rows {
@@ -339,28 +373,31 @@ impl Selection {
                     if i >= count {
                         return Err("projected slot outside the admitted ranges".into());
                     }
-                    // Fresh exclusive shared allocation with room for count slots.
+                    // Fresh exclusive range with room for count slots.
                     unsafe { dst.add(i as usize).write(slot) };
                 }
             }
-            tables.push((offset as usize, copy));
+            keep.tables.patches.push((offset as usize, copy.address()));
         }
         // The exclusive submission claim protects both images. Restore
         // even when a retry no longer needs a projection. A previous batch
         // could have failed after publication and released its tables.
+        let bound = &roots.originals[args.bound.clone()];
+        let ordinary = args.ordinary.map(|stride| {
+            (
+                stride,
+                &roots.originals[args.bound.end..args.bound.end + bound.len()],
+            )
+        });
         let restore = |start: usize, original: &[u8]| -> Result<(), String> {
-            let b = &args.buffer.0;
-            if start + original.len() > b.length() {
-                return Err("private root outside allocation".into());
-            }
+            let dst = args.buffer.ptr(start, original.len())?;
+            // The CPU template lives in a separate vector. Initialize this
+            // exclusive range before borrowing its bytes for patching.
             let image = unsafe {
-                std::slice::from_raw_parts_mut(
-                    b.contents().as_ptr().cast::<u8>().add(start),
-                    original.len(),
-                )
+                dst.copy_from_nonoverlapping(original.as_ptr(), original.len());
+                std::slice::from_raw_parts_mut(dst, original.len())
             };
-            image.copy_from_slice(original);
-            for (at, copy) in &tables {
+            for (at, address) in &keep.tables.patches {
                 let word = image
                     .get_mut(*at..*at + 8)
                     .ok_or("projected table outside root image")?;
@@ -368,20 +405,17 @@ impl Selection {
                 // Keep the tag in the bound image. The shader follows it
                 // to the ordinary image, where it gets the private table.
                 if start == 0
-                    && args
-                        .ordinary
-                        .as_ref()
-                        .is_some_and(|(_, bytes)| bytes.get(*at..*at + 8) != Some(&*word))
+                    && ordinary.is_some_and(|(_, bytes)| bytes.get(*at..*at + 8) != Some(&*word))
                 {
                     continue;
                 }
-                word.copy_from_slice(&copy.0.gpuAddress().to_le_bytes());
+                word.copy_from_slice(&address.to_le_bytes());
             }
             Ok(())
         };
-        restore(0, &args.bound)?;
-        if let Some((stride, original)) = &args.ordinary {
-            restore(*stride, original)?;
+        restore(0, bound)?;
+        if let Some((stride, original)) = ordinary {
+            restore(stride, original)?;
         }
         for (projection, _) in self
             .slots
@@ -391,10 +425,7 @@ impl Selection {
         {
             projection.warn();
         }
-        keep.tables.push(Published {
-            _args: args.clone(),
-            _tables: tables,
-        });
+        args.buffer.pin(&mut keep.tables.roots);
         Ok(())
     }
 }

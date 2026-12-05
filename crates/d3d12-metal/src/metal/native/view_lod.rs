@@ -4,7 +4,6 @@
 //! D3D11.3 §§5.8, 7.18, 22.4.14. See native_dxil/texture/lod.metal.
 use super::{
     aliases::{Aliases, Mode},
-    guarded::Shared,
     record::{Check, Source},
     registry::{Generation, Pins, Registry},
     slice,
@@ -18,7 +17,7 @@ use dxil_metal::{
     runtime::DescriptorTableEntry as Slot,
     CompiledShader, DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
-use objc2_metal::{MTLBuffer, MTLTextureType as Texture};
+use objc2_metal::MTLTextureType as Texture;
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,7 +110,7 @@ impl SamplePair {
         checks: &[Check],
         live: &Registry,
         keep: &mut Pins,
-    ) -> Result<(usize, Shared), String> {
+    ) -> Result<(usize, u64), String> {
         let Binding::Table { offset, index } = self.sampler else {
             return Err("missing sampler binding".into());
         };
@@ -148,17 +147,14 @@ impl SamplePair {
             .map_err(|e| e.to_string())?;
         // slots() checked the singleton range against the bound heap.
         let count = (index as usize + 1).max(c.required_slots as usize);
-        let copy = Shared::new(count * size_of::<Slot>())?;
-        // Fresh, exclusive shared allocation with space through index.
+        let copy = keep.tables.reserve(count)?;
+        // Fresh, exclusive shared range with space through index.
         unsafe {
-            copy.0
-                .contents()
-                .as_ptr()
+            copy.ptr(index as usize * size_of::<Slot>(), size_of::<Slot>())?
                 .cast::<Slot>()
-                .add(index as usize)
                 .write(slot)
         };
-        Ok((offset as usize, copy))
+        Ok((offset as usize, copy.address()))
     }
 }
 

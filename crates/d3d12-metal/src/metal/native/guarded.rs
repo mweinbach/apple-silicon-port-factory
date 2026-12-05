@@ -47,7 +47,9 @@ impl Drop for Shared {
 }
 
 impl Plan {
-    pub(super) fn current_dispatch(&mut self) -> Result<(&mut Group, &mut [Check]), String> {
+    pub(super) fn current_dispatch(
+        &mut self,
+    ) -> Result<(&mut Group, &mut [Check], &mut super::tables::Roots), String> {
         let Some((Step::Group(group), previous)) = self.steps.split_last_mut() else {
             return Err("missing native dispatch".into());
         };
@@ -60,7 +62,7 @@ impl Plan {
             })
             .unwrap_or(0);
         let checks = &mut self.checks[start..group.end];
-        Ok((group, checks))
+        Ok((group, checks, &mut self.roots))
     }
 
     pub(in crate::metal) fn direct_root(
@@ -69,10 +71,10 @@ impl Plan {
         image: Option<&[u8]>,
         require_indexed: bool,
     ) -> Result<u64, String> {
-        let (group, checks) = self.current_dispatch()?;
+        let (group, checks, roots) = self.current_dispatch()?;
         // A projected table changes an ordinary root pointer. Any execution
         // guards must refer to that same root for their ordinary accesses.
-        let root = super::tables::record_dispatch(group, checks, root, image)?;
+        let root = super::tables::record_dispatch(roots, group, checks, root, image)?;
         // A different root address alone cannot prove indexed replay.
         if checks.iter().any(|c| c.access.guarded_index()) {
             return indexed::record(group, checks, root);
@@ -96,8 +98,8 @@ impl Plan {
         root: u64,
         image: Option<&[u8]>,
     ) -> Result<(u64, bool), String> {
-        let (group, checks) = self.current_dispatch()?;
-        let template = super::tables::record_dispatch(group, checks, root, image)?;
+        let (group, checks, roots) = self.current_dispatch()?;
+        let template = super::tables::record_dispatch(roots, group, checks, root, image)?;
         // Only indexed entries have an indirect report contract. Mip and
         // inactive entries must still admit every ordinary access.
         Ok((template, checks.iter().any(|c| c.access.guarded_index())))
@@ -109,7 +111,7 @@ impl Plan {
         template: u64,
         patched: Option<(u64, u64)>,
     ) -> Result<indexed::Expansion, String> {
-        let (group, checks) = self.current_dispatch()?;
+        let (group, checks, _) = self.current_dispatch()?;
         indexed::record_indirect(group, checks, count, template, patched)
     }
 }
