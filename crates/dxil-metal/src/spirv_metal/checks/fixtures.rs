@@ -211,3 +211,285 @@ pub fn composite_spirv() -> Vec<u32> {
     }
     words
 }
+
+/// Fragment input UV at location 0. Fetch the full RGBA texel using either
+/// legal Vulkan spelling of a combined image sampler at set 1, binding 4.
+pub fn combined_fragment(aliases: bool) -> Vec<u32> {
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x0001_0400, 0, 24, 0];
+    let mut emit = |op: Op, args: &[u32]| {
+        words.push(((args.len() as u32 + 1) << 16) | op as u32);
+        words.extend_from_slice(args);
+    };
+    emit(Op::Capability, &[spirv::Capability::Shader as u32]);
+    emit(Op::MemoryModel, &[0, 1]);
+    let mut entry = vec![
+        ExecutionModel::Fragment as u32,
+        16,
+        u32::from_le_bytes(*b"fs\0\0"),
+        7,
+        9,
+        13,
+    ];
+    if aliases {
+        entry.push(15);
+    }
+    emit(Op::EntryPoint, &entry);
+    emit(
+        Op::ExecutionMode,
+        &[16, ExecutionMode::OriginUpperLeft as u32],
+    );
+    emit(Op::Decorate, &[7, D::Location as u32, 0]);
+    emit(Op::Decorate, &[9, D::Location as u32, 0]);
+    for id in [13, 15].into_iter().take(if aliases { 2 } else { 1 }) {
+        emit(Op::Decorate, &[id, D::DescriptorSet as u32, 1]);
+        emit(Op::Decorate, &[id, D::Binding as u32, 4]);
+    }
+    emit(Op::TypeVoid, &[1]);
+    emit(Op::TypeFunction, &[2, 1]);
+    emit(Op::TypeFloat, &[3, 32]);
+    emit(Op::TypeVector, &[4, 3, 2]);
+    emit(Op::TypeVector, &[5, 3, 4]);
+    emit(Op::TypePointer, &[6, Space::Input as u32, 4]);
+    emit(Op::Variable, &[6, 7, Space::Input as u32]);
+    emit(Op::TypePointer, &[8, Space::Output as u32, 5]);
+    emit(Op::Variable, &[8, 9, Space::Output as u32]);
+    emit(Op::TypeImage, &[10, 3, 1, 0, 0, 0, 1, 0]);
+    emit(Op::TypeSampledImage, &[11, 10]);
+    emit(
+        Op::TypePointer,
+        &[
+            12,
+            Space::UniformConstant as u32,
+            if aliases { 10 } else { 11 },
+        ],
+    );
+    emit(Op::Variable, &[12, 13, Space::UniformConstant as u32]);
+    if aliases {
+        emit(Op::TypeSampler, &[14]);
+        emit(Op::TypePointer, &[23, Space::UniformConstant as u32, 14]);
+        emit(Op::Variable, &[23, 15, Space::UniformConstant as u32]);
+    }
+    emit(Op::Function, &[1, 16, 0, 2]);
+    emit(Op::Label, &[17]);
+    emit(Op::Load, &[4, 18, 7]);
+    if aliases {
+        emit(Op::Load, &[10, 19, 13]);
+        emit(Op::Load, &[14, 20, 15]);
+        emit(Op::SampledImage, &[11, 21, 19, 20]);
+    } else {
+        emit(Op::Load, &[11, 21, 13]);
+    }
+    emit(Op::ImageSampleImplicitLod, &[5, 22, 21, 18]);
+    emit(Op::Store, &[9, 22]);
+    emit(Op::Return, &[]);
+    emit(Op::FunctionEnd, &[]);
+    words
+}
+
+/// Two mat2 columns per array element occupy locations 3..=6. The integer
+/// follows at 7. Only the fragment declares Flat on that member. The vertex
+/// carries four distinct columns, so a transpose or a missing element is visible.
+pub fn interface_block(vertex: bool) -> Vec<u32> {
+    let mut words = vec![spirv::MAGIC_NUMBER, 0x00010300, 0, 60, 0];
+    let mut op = |o: Op, w: &[u32]| {
+        words.push((((w.len() + 1) as u32) << 16) | o as u32);
+        words.extend_from_slice(w);
+    };
+    let io = if vertex { Space::Output } else { Space::Input } as u32;
+    op(Op::Capability, &[spirv::Capability::Shader as u32]);
+    op(Op::MemoryModel, &[0, 1]);
+    let mut entry = vec![if vertex { 0 } else { 4 }, 1, 0x6e69616d, 0, 15, 16];
+    if vertex {
+        entry.push(17);
+    }
+    op(Op::EntryPoint, &entry);
+    if !vertex {
+        op(
+            Op::ExecutionMode,
+            &[1, ExecutionMode::OriginUpperLeft as u32],
+        );
+    }
+    op(Op::Decorate, &[10, D::Block as u32]);
+    op(Op::Decorate, &[15, D::Location as u32, 3]);
+    if vertex {
+        op(
+            Op::Decorate,
+            &[16, D::BuiltIn as u32, BuiltIn::Position as u32],
+        );
+        op(Op::Decorate, &[17, D::Location as u32, 2]);
+    } else {
+        op(Op::MemberDecorate, &[10, 1, D::Flat as u32]);
+        op(Op::Decorate, &[16, D::Location as u32, 0]);
+    }
+    op(Op::TypeVoid, &[2]);
+    op(Op::TypeFunction, &[3, 2]);
+    op(Op::TypeFloat, &[4, 32]);
+    op(Op::TypeVector, &[5, 4, 2]);
+    op(Op::TypeVector, &[6, 4, 4]);
+    op(Op::TypeMatrix, &[7, 5, 2]);
+    op(Op::TypeInt, &[8, 32, 0]);
+    op(Op::Constant, &[8, 18, 2]);
+    op(Op::TypeArray, &[9, 7, 18]);
+    op(Op::TypeStruct, &[10, 9, 8]);
+    op(Op::TypePointer, &[11, io, 10]);
+    op(Op::TypePointer, &[12, Space::Output as u32, 6]);
+    op(Op::Variable, &[11, 15, io]);
+    op(Op::Variable, &[12, 16, Space::Output as u32]);
+    op(Op::Constant, &[4, 20, 0]);
+    op(Op::Constant, &[4, 21, 1f32.to_bits()]);
+    if vertex {
+        op(Op::TypePointer, &[13, Space::Input as u32, 5]);
+        op(Op::Variable, &[13, 17, Space::Input as u32]);
+        op(Op::Constant, &[8, 22, 1]);
+        for (id, x, y) in [(23, 21, 20), (24, 20, 20), (25, 20, 21), (26, 21, 21)] {
+            op(Op::ConstantComposite, &[5, id, x, y]);
+        }
+        op(Op::ConstantComposite, &[7, 27, 23, 24]);
+        op(Op::ConstantComposite, &[7, 28, 25, 26]);
+        op(Op::ConstantComposite, &[9, 29, 27, 28]);
+        op(Op::ConstantComposite, &[10, 30, 29, 22]);
+    }
+    op(Op::Function, &[2, 1, 0, 3]);
+    op(Op::Label, &[31]);
+    if vertex {
+        op(Op::Load, &[5, 32, 17]);
+        op(Op::CompositeConstruct, &[6, 33, 32, 20, 21]);
+        op(Op::Store, &[16, 33]);
+        op(Op::Store, &[15, 30]);
+    } else {
+        op(Op::Load, &[10, 32, 15]);
+        op(Op::CompositeExtract, &[4, 33, 32, 0, 0, 0, 0]);
+        op(Op::CompositeExtract, &[4, 34, 32, 0, 0, 1, 1]);
+        op(Op::CompositeExtract, &[4, 35, 32, 0, 1, 0, 1]);
+        op(Op::CompositeExtract, &[4, 36, 32, 0, 1, 1, 0]);
+        op(Op::FMul, &[4, 37, 35, 36]);
+        op(Op::CompositeExtract, &[8, 38, 32, 1]);
+        op(Op::ConvertUToF, &[4, 39, 38]);
+        op(Op::CompositeConstruct, &[6, 40, 33, 34, 37, 39]);
+        op(Op::Store, &[16, 40]);
+    }
+    op(Op::Return, &[]);
+    op(Op::FunctionEnd, &[]);
+    words
+}
+
+/// Read a block into a structurally equivalent local aggregate with its own
+/// nested array declaration. No pointer or layout is copied.
+pub fn logical_fragment() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let mut words = interface_block(false);
+    words[1] = 0x0001_0400;
+    let mut out = Writer::new(&words);
+    for (_, op, w) in instructions(&words) {
+        match op {
+            Some(Op::Function) => {
+                out.push(Op::TypeArray, &[41, 7, 18]).unwrap();
+                out.push(Op::TypeStruct, &[42, 41, 8]).unwrap();
+            }
+            Some(Op::Load) => {
+                out.push(Op::Load, &[10, 43, 15]).unwrap();
+                out.push(Op::CopyLogical, &[42, 32, 43]).unwrap();
+                continue;
+            }
+            _ => {}
+        }
+        out.copy(w);
+    }
+    out.finish()
+}
+
+/// Build the common storage ABI with the WGSL writer, then request the two
+/// SPIR-V operations WGSL does not spell. Both forms go through spirv-val.
+pub fn arithmetic_spirv(n: usize) -> Vec<u32> {
+    use super::super::spv::{
+        edit::{string, Writer},
+        instructions,
+    };
+    let words = wgsl_spirv(&format!(
+        r#"
+        struct Data {{ a: mat{n}x{n}<f32>, b: mat{n}x{n}<f32>, x: vec4<i32>, y: vec4<i32>, z: vec4<i32> }}
+        @group(0) @binding(0) var<storage,read_write> data: Data;
+        @compute @workgroup_size(1) fn main() {{
+            data.b = transpose(data.a);
+            data.z = data.x ^ data.y;
+        }}
+    "#
+    ));
+    let glsl = instructions(&words)
+        .find_map(|(_, o, w)| {
+            (o == Some(Op::ExtInstImport) && string(&w[2..]).unwrap() == "GLSL.std.450")
+                .then(|| w[1])
+        })
+        .unwrap();
+    let mut out = Writer::new(&words);
+    let mut replaced = [false; 2];
+    for (_, o, w) in instructions(&words) {
+        match o {
+            Some(Op::Transpose) => {
+                out.push(
+                    Op::ExtInst,
+                    &[
+                        w[1],
+                        w[2],
+                        glsl,
+                        spirv::GlslStd450Op::MatrixInverse as u32,
+                        w[3],
+                    ],
+                )
+                .unwrap();
+                replaced[0] = true;
+            }
+            Some(Op::BitwiseXor) => {
+                out.push(Op::SMod, &w[1..]).unwrap();
+                replaced[1] = true;
+            }
+            _ => out.copy(w),
+        }
+    }
+    assert_eq!(replaced, [true, true]);
+    out.finish()
+}
+
+/// Project only the first explicit sample, with q=2. Keep an unprojected
+/// explicit comparison and an implicit comparison as independent controls.
+pub fn projected_depth() -> Vec<u32> {
+    use super::super::spv::{edit::Writer, instructions};
+    let words = wgsl_spirv(
+        r#"
+        @group(0) @binding(0) var tex: texture_depth_2d;
+        @group(0) @binding(1) var samp: sampler_comparison;
+        @fragment fn main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+            let uv=p.xy*0.5;
+            let a=textureSampleCompareLevel(tex,samp,uv,0.75,vec2<i32>(1,0));
+            let b=textureSampleCompareLevel(tex,samp,uv,0.75);
+            let c=textureSampleCompare(tex,samp,uv,0.375);
+            return vec4(a,b,c,1.);
+        }
+    "#,
+    );
+    let mut out = Writer::new(&words);
+    let scalar = instructions(&words)
+        .find(|(_, op, _)| *op == Some(Op::TypeFloat))
+        .unwrap()
+        .2[1];
+    let v3 = out.id().unwrap();
+    let q = out.id().unwrap();
+    let mut projected = false;
+    for (_, op, w) in instructions(&words) {
+        if op == Some(Op::Function) && !projected {
+            out.push(Op::TypeVector, &[v3, scalar, 3]).unwrap();
+            out.push(Op::Constant, &[scalar, q, 2f32.to_bits()])
+                .unwrap();
+        }
+        if op == Some(Op::ImageSampleDrefExplicitLod) && !projected {
+            let mut args = w[1..].to_vec();
+            args[3] = out.value(Op::CompositeConstruct, v3, &[w[4], q]).unwrap();
+            out.push(Op::ImageSampleProjDrefExplicitLod, &args).unwrap();
+            projected = true;
+        } else {
+            out.copy(w);
+        }
+    }
+    assert!(projected);
+    out.finish()
+}

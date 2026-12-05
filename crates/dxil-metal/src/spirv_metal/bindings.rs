@@ -114,6 +114,7 @@ pub struct BindingOptions {
     /// Entries must refer to active resources and match the resource namespace.
     pub slots: BTreeMap<(u32, u32), MetalSlot>,
     /// Sampler slots for the active sampler halves of combined SPIR-V descriptors.
+    /// For an array this is the Metal buffer slot of its sampler table.
     /// Use `slots` for their textures. Both maps use the original set and binding.
     pub combined_samplers: BTreeMap<(u32, u32), u8>,
     pub push_constant_buffer: u8,
@@ -141,7 +142,11 @@ impl SplitBindings {
         self.0.get(&rb).copied().unwrap_or(rb)
     }
 
-    pub fn remap(&self, options: &BindingOptions) -> Result<BindingOptions, Error> {
+    pub fn remap(
+        &self,
+        options: &BindingOptions,
+        module: &naga::Module,
+    ) -> Result<BindingOptions, Error> {
         let mut result = options.clone();
         for &(group, binding) in options.slots.keys() {
             let rb = naga::ResourceBinding { group, binding };
@@ -162,9 +167,16 @@ impl SplitBindings {
                         "no combined sampler at set {group} binding {binding}"
                     ))
                 })?;
-            result
-                .slots
-                .insert((sampler.group, sampler.binding), MetalSlot::Sampler(slot));
+            let array = module.global_variables.iter().any(|(_, var)| {
+                var.binding == Some(sampler)
+                    && matches!(module.types[var.ty].inner, TypeInner::BindingArray { .. })
+            });
+            let slot = if array {
+                MetalSlot::Buffer(slot)
+            } else {
+                MetalSlot::Sampler(slot)
+            };
+            result.slots.insert((sampler.group, sampler.binding), slot);
         }
         Ok(result)
     }
@@ -187,6 +199,9 @@ impl BindingOptions {
             let Some(rb) = var.binding else { continue };
             let key = (rb.group, rb.binding);
             let slot = all.entry(key).or_insert_with(|| match var.space {
+                _ if matches!(module.types[var.ty].inner, TypeInner::BindingArray { .. }) => {
+                    MetalSlot::Buffer(next(&mut buffers))
+                }
                 AddressSpace::Handle
                     if matches!(module.types[var.ty].inner, TypeInner::Sampler { .. }) =>
                 {
@@ -212,8 +227,10 @@ pub struct PushConstants {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeArray {
-    /// Write this binding's entire visible byte length as a u32 at this
-    /// word index in the sizes buffer. Supply at least one complete element.
+    /// For an ordinary buffer write its visible byte length as a u32 at
+    /// this word index. For a descriptor array write an aligned 64-bit
+    /// pointer to per-descriptor lengths here (Snapshot::write_sizes).
+    /// Supply at least one complete element in each visible buffer.
     pub size_index: u32,
     pub offset: u32,
     pub stride: u32,
@@ -259,6 +276,9 @@ pub struct MetalBinding {
     pub source: ResourceLocation,
     /// This resource is one half of a Vulkan combined image sampler.
     pub combined: bool,
+    /// An indirect table occupies a buffer slot. Type, access, alignment and
+    /// minimum byte size then describe each element. See descriptor_arrays.v1.
+    pub descriptor_array: Option<super::extensions::arrays::DescriptorCount>,
     pub slot: MetalSlot,
     pub ty: MetalBindingType,
     /// Conservative transitive access. For buffers ATOMIC indicates a used
@@ -287,7 +307,9 @@ fn atomic_types(module: &naga::Module) -> Vec<bool> {
     for (_, ty) in module.types.iter() {
         let contains = match &ty.inner {
             TypeInner::Atomic(_) => true,
-            TypeInner::Array { base, .. } => atomic[base.index()],
+            TypeInner::Array { base, .. } | TypeInner::BindingArray { base, .. } => {
+                atomic[base.index()]
+            }
             TypeInner::Struct { members, .. } => members.iter().any(|m| atomic[m.ty.index()]),
             _ => false,
         };
@@ -302,6 +324,7 @@ impl BindingPlan {
         info: &FunctionInfo,
         options: &BindingOptions,
         limits: MetalLimits,
+        allow_arrays: bool,
     ) -> Result<Self, Error> {
         let mut layouts = naga::proc::Layouter::default();
         layouts
@@ -402,10 +425,25 @@ impl BindingPlan {
                     rb.group, rb.binding
                 )));
             }
+            let (element, descriptor_array) = match *inner {
+                TypeInner::BindingArray { base, size } if allow_arrays => {
+                    (
+                        base,
+                        Some(super::extensions::arrays::DescriptorCount::from_ir(size)?),
+                    )
+                }
+                _ => (var.ty, None),
+            };
+            let inner = &module.types[element].inner;
+            let layout = layouts[element];
             let (class, ty) = classify(var.space, inner).map_err(|reason| {
                 unsupported(format!("set {} binding {}: {reason}", rb.group, rb.binding))
             })?;
-            let kind = ty.first_slot();
+            let kind = if descriptor_array.is_some() {
+                MetalSlot::Buffer(0)
+            } else {
+                ty.first_slot()
+            };
             let slot = match remaining.remove(&(rb.group, rb.binding)) {
                 Some(slot) => {
                     if slot.namespace() != kind.namespace() {
@@ -449,7 +487,7 @@ impl BindingPlan {
             } else {
                 None
             };
-            let buffer = matches!(slot, MetalSlot::Buffer(_));
+            let buffer = matches!(ty, MetalBindingType::Buffer);
             if access.contains(ResourceAccess::ATOMIC) {
                 access |= ResourceAccess::READ | ResourceAccess::WRITE;
             } else if buffer && atomic[var.ty.index()] {
@@ -457,6 +495,7 @@ impl BindingPlan {
             }
             plan.resources.push(MetalBinding {
                 combined: false,
+                descriptor_array,
                 source: ResourceLocation {
                     resource_type: class,
                     space: rb.group,

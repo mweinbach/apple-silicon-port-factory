@@ -689,6 +689,12 @@ fn validate_spirv(module: &[u8]) {
 #[test]
 #[ignore = "requires the Khronos SPIRV-Tools spirv-val executable on PATH"]
 fn independent_spirv_validation() {
+    for aliases in [false, true] {
+        let mut words = combined_fragment(aliases);
+        validate_spirv(&bytes(&words));
+        spv::combined::lower(&mut words).unwrap();
+        validate_spirv(&bytes(&words));
+    }
     for original in [
         sample_vulkan_compute_spirv(),
         bytes(&compute_spirv()),
@@ -921,31 +927,29 @@ fn image_operands_and_lod_gaps_are_diagnostics() {
     let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("fs")).unwrap_err();
     assert!(err.to_string().contains("image operands"), "{err}");
 
-    for (source, expected) in [
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_1d<f32>;
-            @group(0) @binding(1) var samp: sampler;
-            @fragment fn fs() -> @location(0) vec4<f32> {
-                return textureSampleLevel(tex, samp, 0.5, 2.0);
-            }
-        "#,
-            "1D Metal texture",
-        ),
-        (
-            r#"
-            @group(0) @binding(0) var tex: texture_depth_2d;
-            @group(0) @binding(1) var samp: sampler_comparison;
-            @fragment fn fs() -> @location(0) f32 {
-                return textureSampleCompareLevel(tex, samp, vec2(0.5), 0.0);
-            }
-        "#,
-            "comparison LOD",
-        ),
-    ] {
-        let err = translate_test(ShaderSource::Wgsl(source), &selected("fs")).unwrap_err();
-        assert!(err.to_string().contains(expected), "{err}");
-    }
+    let source = ShaderSource::Wgsl(
+        r#"
+        @group(0) @binding(0) var tex: texture_1d<f32>;
+        @group(0) @binding(1) var samp: sampler;
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            return textureSampleLevel(tex, samp, 0.5, 2.0);
+        }
+    "#,
+    );
+    let err = translate_test(source, &selected("fs")).unwrap_err();
+    assert!(err.to_string().contains("1D Metal texture"), "{err}");
+
+    let mut words = projected_depth();
+    let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+    let msl = &t.translation().msl_source;
+    assert_eq!(msl.matches(".sample_compare(").count(), 3, "{msl}");
+    assert_eq!(msl.matches("metal::level(").count(), 2, "{msl}");
+    let (at, _, w) = spv::instructions(&words)
+        .find(|(_, op, _)| *op == Some(spirv::Op::ImageSampleProjDrefExplicitLod))
+        .unwrap();
+    words[at + 7] = w[5]; // nonzero reference in place of zero
+    let err = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap_err();
+    assert!(err.to_string().contains("comparison LOD"), "{err}");
 }
 
 #[test]
@@ -1021,4 +1025,124 @@ fn direct_vulkan_preserves_uninitialized_workgroup_storage() {
         .contains(r#""zero_initialize_workgroup_memory":false"#));
     assert_eq!(ordinary.bindings(), direct.bindings());
     assert_ne!(ordinary.request_key(), direct.request_key());
+}
+
+#[test]
+fn combined_resources_keep_source_bindings_and_have_independent_metal_slots() {
+    for aliases in [false, true] {
+        let data = bytes(&combined_fragment(aliases));
+        let source = ShaderSource::Spirv(&data);
+        let summary = summarize_spirv(&data).unwrap();
+        assert_eq!(summary.resources.len(), 2);
+        assert!(summary
+            .resources
+            .iter()
+            .all(|r| (r.space, r.slot) == (1, 4)));
+        let opts = selected("fs");
+        let p = prepare(source, &opts).unwrap();
+        let original = naga::ResourceBinding {
+            group: 1,
+            binding: 4,
+        };
+        let mut internal = None;
+        for (_, var) in p.module().global_variables.iter() {
+            if let Some(rb) = var.binding {
+                assert!(p.is_combined(rb));
+                assert_eq!(p.original_binding(rb), original);
+                if rb != original {
+                    internal = Some(rb);
+                }
+            }
+        }
+        let internal = internal.unwrap();
+        let mut layout = BindingOptions::default();
+        layout.slots.insert((1, 4), MetalSlot::Texture(3));
+        layout.combined_samplers.insert((1, 4), 7);
+        let emit = |layout: &BindingOptions| p.emit(layout, MslCompileOptions::default());
+        let t = emit(&layout).unwrap();
+        assert_eq!(t.bindings().resources.len(), 2);
+        assert!(t
+            .bindings()
+            .resources
+            .iter()
+            .all(|r| r.combined && (r.source.space, r.source.slot) == (1, 4)));
+        assert_eq!(
+            t.translation()
+                .reflection
+                .json
+                .matches(r#""combined":true"#)
+                .count(),
+            2
+        );
+        assert!(t.translation().msl_source.contains("[[texture(3)]]"));
+        assert!(t.translation().msl_source.contains("[[sampler(7)]]"));
+        layout.combined_samplers.insert((1, 4), 16);
+        assert!(emit(&layout).is_err());
+        layout.combined_samplers.clear();
+        layout
+            .slots
+            .insert((internal.group, internal.binding), MetalSlot::Sampler(1));
+        assert!(emit(&layout).is_err());
+        assert_eq!(optimize_spirv(&data).unwrap().bytes, data);
+        assert!(translate_spirv_to_msl(&data, None).is_ok());
+    }
+    let mut data = combined_fragment(false);
+    data[3] = MAX_ID_BOUND;
+    assert!(
+        translate_test(ShaderSource::Spirv(&bytes(&data)), &selected("fs"))
+            .unwrap_err()
+            .to_string()
+            .contains("bound exhausted")
+    );
+}
+
+#[test]
+fn aggregate_interfaces_preserve_columns_and_flat_integer_location() {
+    for vertex in [false, true] {
+        let words = interface_block(vertex);
+        let t = translate_test(ShaderSource::Spirv(&bytes(&words)), &selected("main")).unwrap();
+        let msl = &t.translation().msl_source;
+        let json = &t.translation().reflection.json;
+        assert!(json.contains(
+            r#""ir_interface":{"before_extension_emission":true,"has_extensions":false"#
+        ));
+        assert!(json.contains(r#""location":7,"interpolation":"Flat""#));
+        for loc in 3..=7 {
+            assert!(msl.contains(&format!("user(loc{loc})")), "{msl}");
+        }
+        if !vertex {
+            assert!(msl.contains("user(loc7), flat"), "{msl}");
+        }
+    }
+    // The producer may omit Flat. A consumer with no Flat is invalid.
+    let mut bad = interface_block(false);
+    let (at, _, _) = spv::instructions(&bad)
+        .find(|(_, o, _)| *o == Some(spirv::Op::MemberDecorate))
+        .unwrap();
+    bad.drain(at..at + 4);
+    assert!(translate_test(ShaderSource::Spirv(&bytes(&bad)), &selected("main")).is_err());
+}
+
+#[test]
+fn logical_copy_checks_nested_types_before_reconstruction() {
+    let original = logical_fragment();
+    translate_test(ShaderSource::Spirv(&bytes(&original)), &selected("main")).unwrap();
+    let mut bad = original;
+    let (at, _, _) = spv::instructions(&bad)
+        .find(|(_, op, w)| *op == Some(spirv::Op::TypeStruct) && w[1] == 42)
+        .unwrap();
+    bad[at + 3] = 4;
+    assert!(spv::logical::lower(&mut bad)
+        .unwrap_err()
+        .to_string()
+        .contains("logically match"));
+}
+
+#[test]
+fn inverse_and_smod_use_checked_ordinary_ir() {
+    for n in 2..=4 {
+        let source = bytes(&arithmetic_spirv(n));
+        let t = translate_test(ShaderSource::Spirv(&source), &selected("main")).unwrap();
+        assert!(!t.translation().msl_source.contains("metal::floor("));
+    }
 }

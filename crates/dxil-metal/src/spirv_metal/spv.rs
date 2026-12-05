@@ -2,11 +2,23 @@
 //! or cannot represent. This complements full Naga IR validation. Vulkan
 //! environment validation still belongs to SPIRV-Tools or the Vulkan caller.
 
+pub(super) mod arithmetic;
+pub(super) mod combined;
+pub(super) mod edit;
+mod features;
+mod interface;
+mod interface_blocks;
+pub(super) mod logical;
+pub(super) mod push;
+mod specialize;
+
+pub(super) use specialize::Frozen;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use spirv::{Decoration as D, ExecutionMode, MemorySemantics as Sem, Op, Scope};
 
-use super::{bindings::SplitBindings, extensions, unsupported, SpirvHeader};
+use super::{bindings::SplitBindings, extensions, unsupported, ShaderOptions, SpirvHeader};
 use crate::Error;
 
 fn invalid(message: impl std::fmt::Display) -> Error {
@@ -97,7 +109,7 @@ fn decoration(word: u32, at: usize) -> Result<D, Error> {
 
 // The pinned SPIR-V reader warns and skips unknown image operands. Reject
 // them before import so offsets, mip selection and memory flags cannot vanish.
-fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
+fn check_image(op: Op, w: &[u32], at: usize, zero_lod: &BTreeSet<u32>) -> Result<(), Error> {
     use spirv::ImageOperands as I;
     let (index, allowed, explicit_lod) = match op {
         Op::ImageWrite => (4, I::empty(), false),
@@ -112,11 +124,15 @@ fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
         Op::ImageSampleExplicitLod | Op::ImageSampleProjExplicitLod => {
             (5, I::LOD | I::GRAD | I::CONST_OFFSET, true)
         }
-        // Naga assumes the comparison LOD is zero, including for gradients.
+        // Naga represents an explicit comparison as level zero. Check
+        // the actual specialized scalar before handing it to the reader.
         Op::ImageSampleDrefExplicitLod | Op::ImageSampleProjDrefExplicitLod => {
-            return Err(unsupported(format!(
-                "SPIR-V {op:?} at word {at}: explicit depth comparison LOD cannot be preserved"
-            )))
+            if !w.get(7).is_some_and(|id| zero_lod.contains(id)) {
+                return Err(unsupported(format!(
+                    "SPIR-V {op:?} at word {at}: comparison LOD must be constant zero"
+                )));
+            }
+            (6, I::LOD | I::CONST_OFFSET, true)
         }
         _ => return Ok(()),
     };
@@ -143,8 +159,6 @@ fn check_image(op: Op, w: &[u32], at: usize) -> Result<(), Error> {
 struct Scalars {
     types: BTreeSet<u32>,
     literals: BTreeMap<u32, u32>,
-    defaults: BTreeMap<u32, u32>,
-    spec_ids: BTreeMap<u32, u32>,
 }
 
 impl Scalars {
@@ -154,30 +168,6 @@ impl Scalars {
                 "expected ordinary 32-bit SPIR-V integer constant %{id}"
             ))
         })
-    }
-
-    fn dimension(&self, id: u32, values: &BTreeMap<String, f64>) -> Result<u32, Error> {
-        if let Some(&default) = self.defaults.get(&id) {
-            if let Some(value) = self
-                .spec_ids
-                .get(&id)
-                .and_then(|n| values.get(&n.to_string()))
-            {
-                // The general override type check also runs before specialization.
-                if !value.is_finite()
-                    || value.fract() != 0.0
-                    || *value < 1.0
-                    || *value > u32::MAX as f64
-                {
-                    return Err(invalid(format!(
-                        "bad workgroup dimension {value} for %{id}"
-                    )));
-                }
-                return Ok(*value as u32);
-            }
-            return Ok(default);
-        }
-        self.literal(id)
     }
 
     fn check_memory(&self, op: Op, w: &[u32], at: usize) -> Result<(), Error> {
@@ -254,6 +244,8 @@ impl Scalars {
 pub(super) struct Imported {
     pub module: naga::Module,
     pub caps: Vec<u32>,
+    pub frozen: Vec<Frozen>,
+    pub notes: Vec<String>,
     pub split: SplitBindings,
     pub extensions: Vec<Box<dyn extensions::Extension>>,
 }
@@ -263,6 +255,8 @@ impl From<naga::Module> for Imported {
         Self {
             module,
             caps: Vec::new(),
+            frozen: Vec::new(),
+            notes: Vec::new(),
             split: SplitBindings::default(),
             extensions: Vec::new(),
         }
@@ -270,28 +264,20 @@ impl From<naga::Module> for Imported {
 }
 
 /// Resolve workgroup dimensions for Naga, which reads literal LocalSize.
-/// Keep the scalar overrides so other arithmetic sees the same values.
-pub(super) fn import(
-    bytes: &[u8],
-    flip_y: bool,
-    values: &BTreeMap<String, f64>,
-) -> Result<Imported, Error> {
-    parse(bytes, flip_y, values, true)
+/// Resolve specializations before building array types and entry interfaces.
+pub(super) fn import(bytes: &[u8], options: &ShaderOptions) -> Result<Imported, Error> {
+    parse(bytes, options, true)
 }
 
 // Inventory can still report resources for modules that cannot be emitted as
 // MSL. Never use this permissive route to compile.
-pub(super) fn inspect(bytes: &[u8]) -> Result<naga::Module, Error> {
-    Ok(parse(bytes, false, &BTreeMap::new(), false)?.module)
+pub(super) fn inspect(bytes: &[u8]) -> Result<Imported, Error> {
+    parse(bytes, &ShaderOptions::default(), false)
 }
 
-fn parse(
-    bytes: &[u8],
-    flip_y: bool,
-    values: &BTreeMap<String, f64>,
-    strict: bool,
-) -> Result<Imported, Error> {
+fn parse(bytes: &[u8], options: &ShaderOptions, strict: bool) -> Result<Imported, Error> {
     let mut words = words(bytes)?;
+    let values = &options.constants;
     // Preserve the declarations from the original even when a lowering
     // implements an operation outside Naga's native capability vocabulary.
     let caps = instructions(&words)
@@ -301,12 +287,21 @@ fn parse(
         })
         .collect();
     let extensions = if strict {
-        extensions::lower(&mut words, values)?
+        extensions::lower(&mut words, values, &options.input_attachments)?
     } else {
         Vec::new()
     };
     check_framing(&words)?;
+    let mut notes = Vec::new();
+    let frozen = specialize::freeze(&mut words, values)?;
+    push::lower(&mut words, &mut notes)?;
+    notes.extend(features::lower(&mut words)?);
+    logical::lower(&mut words)?;
+    arithmetic::lower(&mut words)?;
+    let split = combined::lower(&mut words)?;
     let mut scalars = Scalars::default();
+    let mut floats = BTreeSet::new();
+    let mut zero_lod = BTreeSet::new();
     let mut shader = false;
     let mut entries = BTreeSet::new();
     let mut memory_model = false;
@@ -344,11 +339,6 @@ fn parse(
             } else {
                 D::from_u32(*kind)
             } {
-                Some(D::SpecId) => {
-                    scalars
-                        .spec_ids
-                        .insert(*id, *rest.first().ok_or_else(malformed)?);
-                }
                 Some(D::BuiltIn) if rest == [spirv::BuiltIn::WorkgroupSize as u32] => {
                     if builtin_id.is_some() {
                         return Err(unsupported("multiple SPIR-V WorkgroupSize builtins"));
@@ -364,6 +354,15 @@ fn parse(
                     )));
                 }
             }
+            (Some(Op::TypeFloat), [_, id, 32]) => {
+                floats.insert(*id);
+            }
+            (Some(Op::Constant), [_, ty, id, 0 | 0x8000_0000])
+            | (Some(Op::ConstantNull), [_, ty, id])
+                if floats.contains(ty) =>
+            {
+                zero_lod.insert(*id);
+            }
             (Some(Op::TypeInt), [_, id, 32, _]) => {
                 scalars.types.insert(*id);
             }
@@ -373,21 +372,16 @@ fn parse(
             (Some(Op::Constant), [_, ty, id, v]) if scalars.types.contains(ty) => {
                 scalars.literals.insert(*id, *v);
             }
-            (Some(Op::SpecConstant), [_, ty, id, v]) if scalars.types.contains(ty) => {
-                scalars.defaults.insert(*id, *v);
-            }
-            (Some(Op::ConstantComposite | Op::SpecConstantComposite), [_, ty, id, x, y, z])
-                if Some(*id) == builtin_id =>
-            {
-                let scalar = *vec3.get(ty).ok_or_else(|| {
+            (Some(Op::ConstantComposite), [_, ty, id, x, y, z]) if Some(*id) == builtin_id => {
+                vec3.get(ty).ok_or_else(|| {
                     invalid("expected a three-component 32-bit integer WorkgroupSize")
                 })?;
                 let size = [
-                    scalars.dimension(*x, values)?,
-                    scalars.dimension(*y, values)?,
-                    scalars.dimension(*z, values)?,
+                    scalars.literal(*x)?,
+                    scalars.literal(*y)?,
+                    scalars.literal(*z)?,
                 ];
-                builtin = Some((scalar, size));
+                builtin = Some(size);
             }
             (Some(Op::Nop), [_]) => {}
             (
@@ -422,37 +416,6 @@ fn parse(
         if op == Op::Nop {
             continue;
         }
-        // Naga represents OpSpecConstantComposite without its own SpecId as
-        // a constant. Materialize the resolved vector so arithmetic using the
-        // builtin agrees with dispatch reflection, including non-default sizes.
-        if op == Op::SpecConstantComposite && w.get(2).copied() == builtin_id {
-            if let (Some((scalar, size)), [_, ty, id, _, _, _]) = (builtin, w) {
-                let base = normalized[3];
-                if base > super::MAX_ID_BOUND - 3 {
-                    return Err(unsupported(
-                        "SPIR-V ID bound leaves no room for WorkgroupSize",
-                    ));
-                }
-                normalized[3] += 3;
-                for (i, dimension) in size.into_iter().enumerate() {
-                    normalized.extend([
-                        (4 << 16) | Op::Constant as u32,
-                        scalar,
-                        base + i as u32,
-                        dimension,
-                    ]);
-                }
-                normalized.extend([
-                    (6 << 16) | Op::ConstantComposite as u32,
-                    *ty,
-                    *id,
-                    base,
-                    base + 1,
-                    base + 2,
-                ]);
-                continue;
-            }
-        }
         if op == Op::ExecutionModeId
             || (op == Op::ExecutionMode && w.get(2) == Some(&(ExecutionMode::LocalSize as u32)))
         {
@@ -469,13 +432,13 @@ fn parse(
                     "duplicate or unknown workgroup entry %{id} at word {at}"
                 )));
             }
-            let size = if let Some((_, size)) = builtin {
+            let size = if let Some(size) = builtin {
                 size
             } else if op == Op::ExecutionModeId {
                 [
-                    scalars.dimension(x, values)?,
-                    scalars.dimension(y, values)?,
-                    scalars.dimension(z, values)?,
+                    scalars.literal(x)?,
+                    scalars.literal(y)?,
+                    scalars.literal(z)?,
                 ]
             } else {
                 [x, y, z]
@@ -490,12 +453,13 @@ fn parse(
         }
         if strict {
             scalars.check_memory(op, w, at)?;
-            check_image(op, w, at)?;
+            check_image(op, w, at, &zero_lod)?;
         }
         normalized.extend_from_slice(w);
     }
+    interface_blocks::for_reader(&mut normalized)?;
     let options = naga::front::spv::Options {
-        adjust_coordinate_space: flip_y,
+        adjust_coordinate_space: options.flip_spirv_y,
         strict_capabilities: strict,
         block_ctx_dump_prefix: None,
     };
@@ -521,20 +485,33 @@ fn parse(
     }
     // Vulkan's WorkgroupSize builtin takes precedence even when no execution
     // mode is present. Naga otherwise leaves that entry's size at zero.
-    if let Some((_, size)) = builtin {
+    if let Some(size) = builtin {
         for ep in &mut module.entry_points {
             if ep.stage == naga::ShaderStage::Compute {
                 ep.workgroup_size = size;
             }
         }
     }
+    for (_, var) in module.global_variables.iter_mut() {
+        if let Some(rb) = var.binding {
+            if let Some(original) = split.0.get(&rb) {
+                var.name.get_or_insert_with(|| {
+                    format!("set{}_binding{}", original.group, original.binding)
+                });
+            }
+        }
+    }
     for extension in &extensions {
         extension.after_import(&mut module)?;
     }
+    interface::lower(&mut module)?;
+    features::storage(&mut module)?;
     Ok(Imported {
+        notes,
         module,
         caps,
-        split: SplitBindings::default(),
+        frozen,
+        split,
         extensions,
     })
 }

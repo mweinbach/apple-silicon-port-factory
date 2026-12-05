@@ -1,5 +1,7 @@
 //! Import, select, specialize, optimize, bind and emit a single Metal entry.
 
+mod depth;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use naga::{
@@ -12,7 +14,7 @@ pub use naga::{proc::BoundsCheckPolicy, valid::Capabilities as ShaderCapabilitie
 
 use super::{
     bindings::{stage_info, BindingOptions, BindingPlan, MetalLimits},
-    extensions::{Extension, ExtensionOutput},
+    extensions::{attachments, Extension, ExtensionOutput},
     map_naga_stage, metadata,
     optimize::{optimize, OptimizationReport},
     spv, toolchain, unsupported, MetalToolchain, MslCompileOptions, MslTranslation,
@@ -49,13 +51,18 @@ impl<'a> ShaderSource<'a> {
     }
 
     fn import(self, options: &ShaderOptions) -> Result<spv::Imported, Error> {
+        if options.input_attachments != attachments::Options::default()
+            && !matches!(self, Self::Spirv(_))
+        {
+            return Err(Error::InvalidInput(
+                "input attachments require SPIR-V".into(),
+            ));
+        }
         if options.flip_spirv_y && !matches!(self, Self::Spirv(_)) {
             return Err(Error::InvalidInput("flip_spirv_y requires SPIR-V".into()));
         }
         let module = match self {
-            Self::Spirv(bytes) => {
-                return spv::import(bytes, options.flip_spirv_y, &options.constants)
-            }
+            Self::Spirv(bytes) => return spv::import(bytes, options),
             Self::Wgsl(s) => naga::front::wgsl::parse_str(s)
                 .map_err(|e| Error::InvalidInput(format!("WGSL parse: {}", e.emit_to_string(s))))?,
             Self::Glsl { source, stage } => naga::front::glsl::Frontend::default()
@@ -114,6 +121,9 @@ pub struct ShaderOptions {
     /// Booleans are 0 or 1. Integer values must be integral and in range.
     pub constants: BTreeMap<String, f64>,
     pub bindings: BindingOptions,
+    /// Pass-specific input views. Check the emitted attachment requirements
+    /// before using the library, including when accepting the default layout.
+    pub input_attachments: attachments::Options,
     pub capabilities: ShaderCapabilities,
     pub limits: MetalLimits,
     pub bounds: BoundsCheckPolicy,
@@ -132,6 +142,7 @@ impl Default for ShaderOptions {
             stage: None,
             constants: BTreeMap::new(),
             bindings: BindingOptions::default(),
+            input_attachments: attachments::Options::default(),
             capabilities: msl::supported_capabilities(),
             limits: MetalLimits::default(),
             bounds: BoundsCheckPolicy::ReadZeroSkipWrite,
@@ -271,16 +282,6 @@ fn check_image_levels(
                     level: SampleLevel::Auto,
                     ..
                 } => continue,
-                E::ImageSample {
-                    level: SampleLevel::Zero,
-                    depth_ref: Some(_),
-                    gather: None,
-                    ..
-                } if ep.stage == naga::ShaderStage::Fragment => {
-                    return Err(unsupported(
-                        "explicit zero comparison LOD is lost in fragment MSL",
-                    ))
-                }
                 E::ImageSample { image, .. }
                 | E::ImageLoad {
                     image,
@@ -448,6 +449,8 @@ pub struct PreparedShader<'a> {
     info: ModuleInfo,
     report: OptimizationReport,
     spirv_capabilities: Vec<u32>,
+    frozen: Vec<spv::Frozen>,
+    notes: Vec<String>,
     split: super::bindings::SplitBindings,
     extensions: Vec<Box<dyn Extension>>,
     legacy_layout: bool,
@@ -470,6 +473,8 @@ fn prepare_inner<'a>(
     let spv::Imported {
         mut module,
         caps: spirv_capabilities,
+        frozen,
+        notes,
         split,
         extensions,
     } = source.import(options)?;
@@ -484,13 +489,17 @@ fn prepare_inner<'a>(
             "point_size requires a vertex entry".into(),
         ));
     }
-    check_constants(&module, &options.constants)?;
+    let mut remaining = options.constants.clone();
+    for item in &frozen {
+        remaining.remove(&item.spec_id.to_string());
+    }
+    check_constants(&module, &remaining)?;
     let selected = module.entry_points.remove(index);
     module.entry_points = vec![selected];
     // Legacy modules used one slot map and runtime-size table across entries.
     // Unresolved overrides were never accepted by that writer. For those new
     // inputs isolate the entry so another stage cannot require its own values.
-    let keep = if legacy_layout && module.overrides.is_empty() {
+    let keep = if legacy_layout && module.overrides.is_empty() && frozen.is_empty() {
         KeepUnused::Yes
     } else {
         KeepUnused::No
@@ -523,6 +532,9 @@ fn prepare_inner<'a>(
         (info, report) = optimize(&mut module, caps, keep)?;
     }
 
+    if depth::add_literals(&mut module) {
+        info = source.validate(&module, caps, true)?;
+    }
     let ep = &module.entry_points[0];
     check_image_levels(source, &module, &info)?;
     options.limits.check(stage, ep.workgroup_size)?;
@@ -533,6 +545,8 @@ fn prepare_inner<'a>(
         info,
         report,
         spirv_capabilities,
+        frozen,
+        notes,
         split,
         extensions,
         legacy_layout: keep == KeepUnused::Yes,
@@ -551,7 +565,9 @@ impl PreparedShader<'_> {
         !self.extensions.is_empty()
     }
 
-    /// Entry zero is the sole selected entry.
+    /// Entry zero is the sole selected entry. Reflection's `ir_interface`
+    /// describes this validated stage before emission. For extended stages
+    /// also inspect [ShaderTranslation::requirements] for Metal ABI changes.
     pub fn module(&self) -> &naga::Module {
         &self.module
     }
@@ -618,9 +634,11 @@ impl PreparedShader<'_> {
         let internal_layout = if self.legacy_layout {
             BindingOptions::legacy(module, uses)
         } else {
-            self.split.remap(layout)?
+            self.split.remap(layout, module)?
         };
-        let mut bindings = BindingPlan::for_entry(module, uses, &internal_layout, options.limits)?;
+        let arrays = self.extensions.iter().any(|e| e.descriptor_arrays());
+        let mut bindings =
+            BindingPlan::for_entry(module, uses, &internal_layout, options.limits, arrays)?;
         let resources = bindings.naga_resources();
         for r in &mut bindings.resources {
             let internal = naga::ResourceBinding {
@@ -642,7 +660,13 @@ impl PreparedShader<'_> {
                 index: bounds,
                 buffer: bounds,
                 image_load: bounds,
-                binding_array: bounds,
+                // Descriptor selection has its own Vulkan validity contract.
+                // There is no default-constructible MSL texture or sampler.
+                binding_array: if arrays {
+                    BoundsCheckPolicy::Unchecked
+                } else {
+                    bounds
+                },
             },
             force_loop_bounding: false,
             zero_initialize_workgroup_memory,
@@ -662,8 +686,23 @@ impl PreparedShader<'_> {
                 ep.name
             ))
         };
-        let (mut msl_source, names) =
-            msl::write_string(module, info, &writer, &pipeline).map_err(|e| fail(e.to_string()))?;
+        let adjusted = if arrays {
+            super::extensions::arrays::writer_module(module)?
+        } else {
+            None
+        };
+        let checked = adjusted
+            .as_ref()
+            .map(|m| source.validate(m, options.effective_capabilities(), true))
+            .transpose()?;
+        let writer_module = depth::writer_view(adjusted.as_ref().unwrap_or(module))?;
+        let (mut msl_source, names) = msl::write_string(
+            &writer_module,
+            checked.as_ref().unwrap_or(info),
+            &writer,
+            &pipeline,
+        )
+        .map_err(|e| fail(e.to_string()))?;
         let metal_function_name = match names.entry_point_names.as_slice() {
             [Ok(name)] if !name.is_empty() => name.clone(),
             [Err(e)] => return Err(fail(e.to_string())),
@@ -701,9 +740,12 @@ impl PreparedShader<'_> {
             }
         }
         let json = metadata::reflection(metadata::Entry {
+            frozen: &self.frozen,
+            notes: &self.notes,
             requirements: &requirements,
             zero_initialize_workgroup_memory,
             source,
+            module,
             ep,
             metal: &metal_function_name,
             options,

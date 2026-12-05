@@ -1,6 +1,8 @@
 //! Persist the direct-slot ABI in the existing reflection payload. This is
 //! native metadata. It cannot be passed to MSC stage-in synthesis.
 
+mod interface;
+
 use std::fmt::Write;
 
 use super::{
@@ -72,9 +74,12 @@ pub(super) fn add_producer(json: &mut String, toolchain: &str, request_key: u128
 }
 
 pub(super) struct Entry<'a> {
+    pub frozen: &'a [super::spv::Frozen],
+    pub notes: &'a [String],
     pub requirements: &'a std::collections::BTreeMap<String, String>,
     pub zero_initialize_workgroup_memory: bool,
     pub source: ShaderSource<'a>,
+    pub module: &'a naga::Module,
     pub ep: &'a naga::EntryPoint,
     pub metal: &'a str,
     pub options: &'a ShaderOptions,
@@ -86,9 +91,12 @@ pub(super) struct Entry<'a> {
 
 pub(super) fn reflection(entry: Entry<'_>) -> String {
     let Entry {
+        frozen,
+        notes,
         requirements,
         zero_initialize_workgroup_memory,
         source,
+        module,
         ep,
         metal,
         options,
@@ -99,8 +107,13 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
     } = entry;
     let push = plan.push_constants;
     let limits = options.limits;
+    let abi = if plan.resources.iter().any(|r| r.descriptor_array.is_some()) {
+        "direct-metal-arrays-v1"
+    } else {
+        BINDING_ABI
+    };
     let mut json = format!(
-        r#"{{"producer":"{PRODUCER}","binding_abi":"{BINDING_ABI}","source_format":"{}","entry_point":{},"metal_function":{},"stage":"{:?}","workgroup_size":{:?},"resources":{}"#,
+        r#"{{"producer":"{PRODUCER}","binding_abi":"{abi}","source_format":"{}","entry_point":{},"metal_function":{},"stage":"{:?}","workgroup_size":{:?},"resources":{}"#,
         source.kind(),
         string(&ep.name),
         string(metal),
@@ -125,6 +138,9 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
         ).unwrap();
         if r.combined {
             json.push_str(r#","combined":true"#);
+        }
+        if r.descriptor_array.is_some() {
+            json.push_str(r#","descriptor_array":true"#);
         }
         binding_type(&mut json, r.ty).unwrap();
         if let Some(a) = r.runtime_array {
@@ -174,9 +190,38 @@ pub(super) fn reflection(entry: Entry<'_>) -> String {
     if matches!(source, ShaderSource::Spirv(_)) {
         write!(
             json,
+            r#","ir_interface":{}"#,
+            interface::describe(module, ep, !requirements.is_empty())
+        )
+        .unwrap();
+        write!(
+            json,
             r#","zero_initialize_workgroup_memory":{zero_initialize_workgroup_memory}"#
         )
         .unwrap();
+    }
+    if !notes.is_empty() {
+        let notes = notes
+            .iter()
+            .map(|s| string(s))
+            .collect::<Vec<_>>()
+            .join(",");
+        write!(json, r#","import_notes":[{notes}]"#).unwrap();
+    }
+    if !frozen.is_empty() {
+        json.push_str(r#","spirv_specialization":["#);
+        for (i, item) in frozen.iter().enumerate() {
+            if i != 0 {
+                json.push(',');
+            }
+            write!(
+                json,
+                r#"{{"result_id":{},"spec_id":{},"scalar":"{:?}","bits":{},"supplied":{}}}"#,
+                item.result, item.spec_id, item.scalar, item.bits, item.supplied
+            )
+            .unwrap();
+        }
+        json.push(']');
     }
     if !requirements.is_empty() {
         json.push_str(r#","requirements":{"#);

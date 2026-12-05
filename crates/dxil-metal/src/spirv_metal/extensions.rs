@@ -2,11 +2,14 @@
 //! reflection and Apple producer as ordinary modules. An extension must
 //! describe every extra host contract in its emitted requirements.
 
+pub mod attachments;
+
 use std::collections::BTreeMap;
 
 use super::{BindingOptions, BindingPlan, MslCompileOptions, PreparedShader, ShaderOptions};
 use crate::{Error, StageInfo};
 
+pub mod arrays;
 pub mod query;
 
 pub struct ExtensionOutput<'a> {
@@ -25,6 +28,11 @@ pub struct ExtensionOutput<'a> {
 }
 
 pub(super) trait Extension: Send + Sync {
+    /// Only the descriptor-array lowering supplies a table ABI for BindingArray.
+    fn descriptor_arrays(&self) -> bool {
+        false
+    }
+
     /// Finish lowering before the complete module is validated.
     fn after_import(&self, _module: &mut naga::Module) -> Result<(), Error> {
         Ok(())
@@ -40,8 +48,11 @@ pub(super) trait Extension: Send + Sync {
 pub(super) fn lower(
     words: &mut Vec<u32>,
     values: &BTreeMap<String, f64>,
+    inputs: &attachments::Options,
 ) -> Result<Vec<Box<dyn Extension>>, Error> {
     let mut extensions = Vec::new();
     query::lower(words, values, &mut extensions)?;
+    attachments::lower(words, inputs, &mut extensions)?;
+    arrays::lower(words, values, &mut extensions)?;
     Ok(extensions)
 }
