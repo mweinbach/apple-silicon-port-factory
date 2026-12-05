@@ -1,5 +1,4 @@
-//! Late admission and lifetime of counter-backed descriptors in compiled
-//! and cache-only command lists.
+//! Late admission and lifetime of UAVs in compiled and cache-only command lists.
 use super::*;
 
 fn slot(data: &Resource, counter: &Resource, offset: u32, count: u32, stride: u32) -> Entry {
@@ -12,6 +11,7 @@ fn slot(data: &Resource, counter: &Resource, offset: u32, count: u32, stride: u3
 }
 
 pub(super) fn run(q: &Queue) {
+    shared_arguments(q);
     // A bounded table still has a second, writable texture allocation per
     // counter slot. Declaration-only buffer hazards would miss that write.
     use d3d12_metal::metal::pipeline::{READS_BUF, READS_TEX};
@@ -149,6 +149,60 @@ fn raw(data: &Resource, start: u32, count: u32) -> Entry {
         Some(&desc(&[39, 1, start, 0, count, 0, 0, 0, 1])),
     )
     .unwrap()
+}
+
+// An indirect argument is inside both UAV ranges. Neither access writes.
+// Late replacement of the third view can turn the same dispatch into a writer.
+fn shared_arguments(q: &Queue) {
+    use d3d12_metal::metal::cmdlist::DescriptorBindings;
+    use descriptor::resource_heap;
+
+    let shader = include_bytes!("../fixtures/shared_arguments.cs.dxil");
+    let rs = signature(
+        vec![Param::DescriptorTable(vec![range(Class::Uav, 0, 0, 3, 0)])],
+        vec![],
+    );
+    let p = ComputePipeline::new(rs.clone(), shader, "shared arguments").unwrap();
+    assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
+    let mut words = [GUARD; 32];
+    words[..2].copy_from_slice(&[11, 37]);
+    words[20..23].copy_from_slice(&[2, 1, 1]);
+    words[31] = 5;
+    let args = buffer(&words);
+    let out = buffer(&[GUARD; 4]);
+    // The raw and structured views have identical slot bytes. Preserve the
+    // actual view type on each write, as the guest descriptor heap does.
+    let heap = resource_heap::new(3, true, "shared arguments").unwrap();
+    let set = |i: usize, r: &Resource, fields: &[u32]| {
+        let dst = heap.cpu_base + i * size_of::<Entry>();
+        // SAFETY: the live heap contains all three slots and has no concurrent users.
+        unsafe { resource_heap::write_uav(dst, Some(r), None, Some(&desc(fields))).unwrap() }
+    };
+    set(0, &args, &[39, 1, 0, 0, 32, 0, 0, 0, 1]);
+    set(1, &args, &[0, 1, 0, 0, 32, 4]);
+    set(2, &out, &[39, 1, 1, 0, 2, 0, 0, 0, 1]);
+
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    list.set_compute_pipeline(Arc::new(p));
+    list.set_bound_descriptor_heaps(DescriptorBindings::capture(heap.gpu_base, 0));
+    list.compute_root.set_root_signature(rs).unwrap();
+    list.compute_root.set_table(0, heap.gpu_base).unwrap();
+    let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+    list.execute_indirect(&layout, 1, args.gpu_va + 80, None, None)
+        .unwrap();
+    list.close().unwrap();
+
+    set(2, &args, &[39, 1, 20, 0, 2, 0, 0, 0, 1]);
+    rejected(q, &list, "incompatible overlapping buffer");
+    assert_eq!(read::<32>(&args), words);
+    assert_eq!(read::<4>(&out), [GUARD; 4]);
+    set(2, &out, &[39, 1, 1, 0, 2, 0, 0, 0, 1]);
+    q.try_submit(&[&list.cb]).unwrap();
+    q.wait_idle();
+    assert_eq!(read::<32>(&args), words);
+    assert_eq!(read::<4>(&out), [GUARD, 18, 44, GUARD]);
 }
 
 // Exercise the combined coherent + atomic contract through recording,

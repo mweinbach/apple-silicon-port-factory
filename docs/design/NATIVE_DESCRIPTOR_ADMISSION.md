@@ -197,6 +197,15 @@ Reference-only processes keep the existing optional view pool behavior.
   UAV write in the same operation.
   A root raw or structured address can reach its entire remaining allocation
   for this overlap check.
+* A raw or structured UAV used solely for ordinary pointer loads can overlap
+  a read such as an indirect argument. Check every intersecting range. A
+  second UAV that writes even part of the argument still conflicts. The
+  [device test](../../crates/d3d12-metal/tests/gpu_native_bindings/uav.rs)
+  moves a writer over the argument after recording, checks rejection, repairs
+  the slot and verifies both the dispatch result and unchanged arguments.
+  This checks Metal memory access. The caller remains responsible for
+  Direct3D [resource states](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12),
+  including the [ExecuteIndirect argument state](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect).
 * In a native-capable process, eligible single-sample R32 integer UAV textures
   request Metal shader atomic usage at allocation. Committed and placed
   resources retain the actual creation flags. A view can omit the atomic bit
