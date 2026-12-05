@@ -91,6 +91,12 @@ fn graphics_inputs(
 }
 
 impl CommandList {
+    pub(super) fn opaque_depth_work(&mut self) {
+        if let Some(plan) = &mut self.native_checks {
+            plan.opaque_depth_work();
+        }
+    }
+
     /// Record even when the heap currently has no overlapping owner. A
     /// second placement can be created after Close and used in another list.
     #[inline]
@@ -122,6 +128,7 @@ impl CommandList {
     ) -> Result<(), String> {
         self.finish_native_reads();
         if !self.native_graphics() {
+            self.opaque_depth_work();
             return Ok(());
         }
         self.record_graphics_group(indexed, patches, false)?;
@@ -161,6 +168,7 @@ impl CommandList {
         indexed: bool,
     ) -> Result<(Option<u64>, Range<usize>), String> {
         if !self.native_graphics() {
+            self.opaque_depth_work();
             self.finish_native_reads();
             return Ok((None, 0..0));
         }
@@ -242,7 +250,10 @@ impl CommandList {
             {
                 false
             }
-            _ => return Ok(false),
+            _ => {
+                self.opaque_depth_work();
+                return Ok(false);
+            }
         };
         let end = l
             .work_offset

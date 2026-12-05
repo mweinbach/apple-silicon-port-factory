@@ -54,6 +54,10 @@ impl Plan {
                     b.admit(keep)?;
                     continue;
                 }
+                Step::DepthHandoff(h) => {
+                    h.admit(keep)?;
+                    continue;
+                }
             };
             let group = &self.checks[start..end];
             let inputs = &self.inputs[input_start..input_end];

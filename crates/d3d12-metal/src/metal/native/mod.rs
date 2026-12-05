@@ -78,6 +78,7 @@ pub(super) enum Step {
     Group(Group),
     Access(RecordedResource),
     Alias(AliasingBarrier),
+    DepthHandoff(Box<registry::DepthHandoff>),
 }
 
 /// Allocated only once a list records native work or placement dependencies.
@@ -92,4 +93,5 @@ pub(super) struct Plan {
     // Flat storage for non-descriptor operands. The same allocation can
     // legitimately appear on opposite sides of a barrier in different groups.
     pub(super) inputs: Vec<Input>,
+    depth_order: Option<Box<registry::DepthOrder>>,
 }

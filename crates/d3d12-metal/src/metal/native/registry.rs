@@ -6,6 +6,7 @@
 mod ray;
 mod activity;
 mod counters;
+mod depth_reuse;
 mod depth;
 mod placement;
 mod projections;
@@ -14,6 +15,8 @@ pub mod resource_heap;
 pub mod sampler_heap;
 mod slot_writes;
 pub(in crate::metal) use counters::note_counter;
+pub(in crate::metal) use depth_reuse::DepthHandoff;
+pub(super) use depth_reuse::DepthOrder;
 pub(super) use placement::IndexedPlacements;
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
@@ -69,6 +72,10 @@ pub(in crate::metal) fn native_sampler_layout() -> bool {
     if crate::metal::dispatch_snapshot::registering_native_replay() {
         return true;
     }
+    strict_native()
+}
+
+fn strict_native() -> bool {
     if let Some(bundle) = dxil_metal::precompiled::active() {
         return bundle.policy() == CompilerPolicy::Native;
     }

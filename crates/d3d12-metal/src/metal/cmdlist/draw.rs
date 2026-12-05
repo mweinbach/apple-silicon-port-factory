@@ -2309,6 +2309,7 @@ impl CommandList {
     ) -> Result<(), String> {
         let p = self.gfx.mesh.as_ref().ok_or("DispatchMesh without a mesh PSO")?;
         if !p.mesh.producer.is_native() {
+            self.opaque_depth_work();
             return Ok(());
         }
         let p = p.clone();

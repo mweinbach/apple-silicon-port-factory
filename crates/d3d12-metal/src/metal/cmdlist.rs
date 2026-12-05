@@ -674,7 +674,8 @@ impl CommandList {
         if !self.open {
             return Err("command list is not open".into());
         }
-        let flushed = self.flush_clears(&stats::c::cf_close, |_| true);
+        let flushed = self.flush_clears(&stats::c::cf_close, |_| true)
+            .and_then(|()| self.flush_depth_handoff());
         self.flush_pending_mfx_wait_fence_on_close();
         if !self.pending_staged_ts.is_empty() {
             self.flush_staged_timestamps();

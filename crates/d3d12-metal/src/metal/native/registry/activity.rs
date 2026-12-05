@@ -149,6 +149,27 @@ impl Activity {
     }
 }
 
+impl Activity {
+    /// The copy consumed all grants on its source. A larger clear must
+    /// not also acquire an adjacent live interval. On shrink, leave the
+    /// source suffix for the normal barrier and access checks.
+    pub(super) fn sole_depth_source(&self, before: Range, after: Range) -> bool {
+        if before.heap != after.heap
+            || before.lo != after.lo
+            || before.owner == after.owner
+            || before.lo >= before.hi
+            || after.lo >= after.hi
+        {
+            return false;
+        }
+        let mut overlaps = self.overlaps(after.heap, after.lo, after.hi);
+        matches!(overlaps.next(), Some(((_, start), last))
+            if *start == before.lo && last.end == before.hi && last.owner == before.owner
+                && last.allowed.is_empty())
+            && overlaps.next().is_none()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +192,31 @@ mod tests {
         hi: 16,
         ..A
     };
+
+    #[test]
+    fn depth_resize_requires_one_exact_active_source() {
+        let mut s = Activity::default();
+        let small = Range { owner: 2, hi: 8, ..A };
+        let large = Range { hi: 16, ..small };
+        assert!(!s.sole_depth_source(A, small));
+        s.access(A).unwrap();
+        assert!(s.sole_depth_source(A, small));
+        assert!(s.sole_depth_source(A, large));
+        for other in [A, B, C, Range { heap: 2, ..small }, Range { hi: A.lo, ..small }] {
+            assert!(!s.sole_depth_source(A, other));
+        }
+        assert!(!s.sole_depth_source(Range { hi: 10, ..A }, small));
+        let tail = Range { lo: A.hi, ..C };
+        s.access(tail).unwrap();
+        assert!(!s.sole_depth_source(A, large));
+        assert!(s.sole_depth_source(A, small));
+        s.barrier(Some(A), Some(small));
+        assert!(!s.sole_depth_source(A, small));
+        s.access(small).unwrap();
+        assert!(s.access(A).is_err());
+        assert!(s.access(Range { lo: small.hi, hi: A.hi, ..C }).is_err());
+        s.access(tail).unwrap();
+    }
 
     #[test]
     fn partial_transfers_leave_the_rest_active() {
