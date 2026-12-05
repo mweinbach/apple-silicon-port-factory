@@ -6,6 +6,8 @@ use dxil_metal::native::NativeBindings;
 
 #[path = "precision/draw.rs"]
 mod draw;
+#[path = "precision/monotone.rs"]
+mod monotone;
 
 const SINGLE: &[u32] = &[26, 9, 0x1688, 0, 1, 2];
 const ONE: &[u32] = &[26, 10, 0x1688, 0, 1, 2, 0, 1];
@@ -51,6 +53,15 @@ fn packed([r, g, b, _]: [f32; 4]) -> u32 {
 }
 
 fn upload(q: &Queue, labels: bool) -> Resource {
+    upload_with(q, |layer, face, mip, x, y| match mip {
+        0 => packed([2.; 4]),
+        _ if labels => packed(label(layer, face, mip - 1, x, y)),
+        1 => [0x7fc0_03ff, 0x4fde_023f][x as usize],
+        _ => packed(LAST),
+    })
+}
+
+fn upload_with(q: &Queue, texel: impl Fn(u32, u32, u32, u32, u32) -> u32) -> Resource {
     // The SRV begins at resource mip one. Leave the larger mip distinct
     // so an absolute integer read cannot accidentally pass.
     let r = placed(
@@ -71,12 +82,7 @@ fn upload(q: &Queue, labels: bool) -> Resource {
         let mip = sub % 3;
         for y in 0..(4 >> mip) {
             for x in 0..(4 >> mip) {
-                words[(sub * 256 + y * 64 + x) as usize] = match mip {
-                    0 => packed([2.; 4]),
-                    _ if labels => packed(label(sub / 18, sub / 3 % 6, mip - 1, x, y)),
-                    1 => [0x7fc0_03ff, 0x4fde_023f][x as usize],
-                    _ => packed(LAST),
-                };
+                words[(sub * 256 + y * 64 + x) as usize] = texel(sub / 18, sub / 3 % 6, mip, x, y);
             }
         }
     }
@@ -343,6 +349,12 @@ fn tables(q: &Queue, halves: &Resource) {
         }
         check(&l, &want);
     }
+
+    monotone::run(q, |texture, rays, want| {
+        set(0, Some(texture), SINGLE);
+        set(1, Some(texture), TWO);
+        check(&record(rays, false), want);
+    });
 }
 
 #[test]
