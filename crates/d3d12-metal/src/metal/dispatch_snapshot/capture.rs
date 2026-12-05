@@ -999,7 +999,11 @@ pub(crate) fn begin(
         };
         // A conditional exception is provisional until the GPU has copied
         // the predicate bytes. write_new runs full validation before saving.
-        let _pending = snapshot.validate_metadata()?;
+        if snapshot.validate_metadata()?.is_some_and(|p| p.projects_cube) {
+            report(log::Level::Warn, format_args!(
+                "observing an existing cube/array dimension mismatch. Captured outputs are observations only. Replay requires the checked native cube view"
+            ));
+        }
         if selection.is_some() {
             report(
                 log::Level::Info,

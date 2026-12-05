@@ -72,6 +72,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if omitted != 0 || holes != 0 || nulls != 0 {
         println!("omitted_texture_slots={omitted} unwritten_texture_slots={holes} explicit_null_texture_slots={nulls} guarded_native_required=true");
     }
+    if s.requires_cube_projection().map_err(|e| anyhow!(e))? {
+        println!("single_cube_projection=true guarded_native_required=true");
+        println!("D3D does not guarantee the captured cube/array mismatch. Comparisons use observed bytes only.");
+    }
     if inspect {
         println!(
             "pin_tg={} immutable={} scheduling={:?} generation={} masks={:?} constants={:?}",

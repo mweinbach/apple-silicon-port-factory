@@ -28,24 +28,37 @@ fn expected(i: u32, bgr: bool) -> [u32; 4] {
 }
 
 fn image(q: &Queue) -> Resource {
-    let r = Resource::new_committed_default(
-        &ResourceDesc {
-            Dimension: dim::TEXTURE2D,
-            Width: 32,
-            Height: 32,
-            DepthOrArraySize: 12,
-            MipLevels: 6,
-            SampleCount: 1,
-            Format: 95,
-            ..Default::default()
-        },
-        &HeapProperties {
-            Type: heap_type::DEFAULT,
-            ..Default::default()
-        },
-        "two BC6H cubes",
-    )
-    .unwrap();
+    use d3d12_metal::{
+        metal::{heap::Heap, resource::allocation_info},
+        types::HeapDesc,
+    };
+    // Exercise placed backing in the live queue. Snapshot replay rebuilds
+    // the same subresources as a committed texture.
+    let d = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 12,
+        MipLevels: 6,
+        SampleCount: 1,
+        Format: 95,
+        ..Default::default()
+    };
+    let heap = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: allocation_info(&d).unwrap().0,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "cube backing",
+        )
+        .unwrap(),
+    );
+    let r = Resource::new_placed_default(&heap, 0, &d, "two BC6H cubes").unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(&alloc).unwrap();
@@ -83,7 +96,34 @@ fn submit(q: &Queue, l: &CommandList) {
     assert_eq!(q.take_submission_error(), None);
 }
 
+fn overlapping(mut desc: RootSignatureDesc) -> Arc<RootSignature> {
+    desc.parameters.pop();
+    let Param::DescriptorTable(ranges) = &mut desc.parameters[1].kind else {
+        unreachable!()
+    };
+    ranges.push(range(Class::Srv, 1, 1, 1, 1));
+    RootSignature::new_deferred(desc)
+}
+
+enum Case {
+    Native,
+    Reference,
+    RecordOnly,
+}
+
 pub(super) fn run(q: &Queue, native: bool) {
+    exercise(
+        q,
+        if native {
+            Case::Native
+        } else {
+            Case::Reference
+        },
+    )
+}
+
+fn exercise(q: &Queue, case: Case) {
+    let native = matches!(case, Case::Native);
     let rs = signature(
         vec![
             Param::Constants {
@@ -127,27 +167,40 @@ pub(super) fn run(q: &Queue, native: bool) {
         .unwrap()
     };
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-    let record = |same_slot: bool| {
+    let make = |pso: &Arc<ComputePipeline>, second: Option<u64>, indirect: Option<&Resource>| {
         write(&out, &[GUARD; WORDS]);
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&alloc).unwrap();
         l.set_compute_pipeline(pso.clone());
         l.set_descriptor_heaps(heap.gpu_base, 0);
-        l.compute_root.set_root_signature(rs.clone()).unwrap();
+        l.compute_root.set_root_signature(pso.rs.clone()).unwrap();
         l.compute_root.set_constants(0, 0, &[6]).unwrap();
         l.compute_root.set_table(1, heap.gpu_base).unwrap();
-        l.compute_root
-            .set_table(2, heap.gpu_base + if same_slot { 24 } else { 0 })
-            .unwrap();
-        l.dispatch(1, 6, 1).unwrap();
+        if let Some(offset) = second {
+            l.compute_root.set_table(2, heap.gpu_base + offset).unwrap();
+        }
+        if let Some(args) = indirect {
+            let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+            l.execute_indirect(&layout, 1, args.gpu_va, None, None)
+                .unwrap();
+        } else {
+            l.dispatch(1, 6, 1).unwrap();
+        }
         l.close().unwrap();
         l
     };
-    let check = |l: &CommandList, shifted: bool| {
-        let slots = || unsafe { (heap.cpu_base as *const [Entry; 5]).read_unaligned() };
-        let before = slots();
-        submit(q, l);
-        assert_eq!(slots(), before, "guest descriptors changed");
+    let record = |same: bool| make(&pso, Some(if same { 24 } else { 0 }), None);
+    if matches!(case, Case::RecordOnly) {
+        // Let the stock observer see the mismatch. Reset the recording
+        // before submission so the reference kernel never executes it.
+        srv(1, ARRAY);
+        let mut l = record(true);
+        l.begin(&alloc).unwrap();
+        l.close().unwrap();
+        assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
+        return;
+    }
+    let verify = |shifted: bool| {
         let result = read::<WORDS>(&out);
         assert_eq!((result[0], result[WORDS - 1]), (GUARD, GUARD));
         for mip in 0..6 {
@@ -171,6 +224,16 @@ pub(super) fn run(q: &Queue, native: bool) {
                 );
             }
         }
+    };
+    let check = |l: &CommandList, shifted: bool| {
+        let slots = || {
+            [0, 1, 4]
+                .map(|i| unsafe { ((heap.cpu_base + i * 24) as *const Entry).read_unaligned() })
+        };
+        let before = slots();
+        submit(q, l);
+        assert_eq!(slots(), before, "guest descriptors changed");
+        verify(shifted);
     };
     // This pair uses the declared D3D dimensions on both producers.
     check(&record(false), false);
@@ -206,6 +269,38 @@ pub(super) fn run(q: &Queue, native: bool) {
     // retry with an ordinary cube must see the current volatile binding.
     srv(1, CUBE);
     check(&l, false);
+
+    // Indirect work has no private root for this conversion. Matching
+    // dimensions still work and a later incompatible write fails closed.
+    let args = buffer(&[1, 6, 1]);
+    check(&make(&pso, Some(0), Some(&args)), false);
+    let indirect = make(&pso, Some(0), Some(&args));
+    srv(1, ARRAY);
+    rejected(q, &indirect, "incompatible live view");
+
+    // Two consumers of the same *root slot* cannot have different types,
+    // even though distinct root parameters may share a guest heap slot.
+    let shared = overlapping(rs.desc().clone());
+    let both = Arc::new(ComputePipeline::new(shared, SHADER, "one slot").unwrap());
+    rejected(
+        q,
+        &make(&both, None, None),
+        "requires the original cube-array slot",
+    );
+    assert_eq!(read::<WORDS>(&out), [GUARD; WORDS]);
+
+    // Release every input while the accepted projection waits behind a fence.
+    let last = record(true);
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let accepted = q.try_submit(&[&last.cb]);
+    q.flush_timeline();
+    drop((last, indirect, l, texture, cpu, heap));
+    gate.signal_cpu(1);
+    accepted.unwrap();
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    verify(false);
 }
 
 #[test]
@@ -230,3 +325,6 @@ fn physical() {
         }
     }
 }
+
+#[path = "cube/replay.rs"]
+mod replay;

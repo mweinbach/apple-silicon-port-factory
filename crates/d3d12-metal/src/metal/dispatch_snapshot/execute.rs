@@ -273,6 +273,7 @@ struct Arguments {
     heaps: [DescriptorHeap; 2],
     variant_slots: Vec<VariantSlot>,
     requires_guard: bool,
+    requires_indexed: bool,
     root: Shared,
     state: binding::RootState,
     // Inline constants become resident CBVs under the linear ABI.
@@ -304,7 +305,7 @@ impl Arguments {
         let original = self.root.0.gpuAddress();
         let result = list
             .record_native_bindings(crate::metal::native::GroupKind::Compute, rs, [shader], &[])
-            .and_then(|()| list.native_dispatch_root(original, self.requires_guard));
+            .and_then(|()| list.native_dispatch_root(original, self.requires_indexed));
         std::mem::swap(&mut list.compute_root, &mut self.state);
         let root = result?;
         unsafe { table.setAddress_atIndex(root, ARGUMENT_BUFFER_BIND_POINT as usize) };
@@ -430,7 +431,10 @@ fn compatible(
     }
     // The exact root image seen by record_native_bindings is uploaded.
     let root = Shared::upload(state.argument_image().ok_or("missing relocated root image")?)?;
-    Ok(Arguments { heaps, variant_slots, requires_guard, root, state, _constants: vec![] })
+    Ok(Arguments {
+        heaps, variant_slots, requires_guard, requires_indexed: s.requires_indexed_replay(),
+        root, state, _constants: vec![],
+    })
 }
 
 fn linear_offsets(slots: &[Slot], locations: &[ResourceLocation]) -> Result<Vec<usize>, String> {
@@ -523,6 +527,7 @@ fn linear(
         heaps: heaps([1, 1], false)?,
         variant_slots: vec![],
         requires_guard: false,
+        requires_indexed: false,
         state: binding::RootState::default(),
         root: Shared::upload(&flat)?,
         _constants: constants,
