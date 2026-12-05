@@ -4,6 +4,9 @@
 use super::*;
 use d3d12_metal::metal::cmdlist::TargetView;
 
+#[path = "growth.rs"]
+mod growth;
+
 const RESERVED: &str = "reserved by a failed or unordered submission";
 
 fn clear(f: &Case, r: &Resource, before: u32, after: u32) -> (CommandList, Transfer) {
@@ -25,7 +28,11 @@ fn half(t: &Transfer, [w, h, _]: [u32; 3]) {
 }
 
 fn setup(q: &Queue) -> Case {
-    let f = Case::new(q);
+    cleared(q, OLD, NEW)
+}
+
+fn cleared(q: &Queue, old_size: [u32; 3], new_size: [u32; 3]) -> Case {
+    let f = Case::sized(q, old_size, new_size);
     let (old, a) = clear(&f, &f.old, 8, 0x40);
     let (new, b) = clear(&f, &f.new, 0x400, 0x400);
     q.try_submit(&[&old.cb]).unwrap();
@@ -33,8 +40,8 @@ fn setup(q: &Queue) -> Case {
     q.try_submit(&[&new.cb]).unwrap();
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
-    half(&a, OLD);
-    half(&b, NEW);
+    half(&a, old_size);
+    half(&b, new_size);
     f
 }
 
@@ -51,7 +58,7 @@ fn pair(f: &Case, explicit: bool) -> (CommandList, Transfer, Transfer) {
         }
         l.barrier_list(&[transition(&f.new, 4, 0x400)]);
     }
-    f.store(&mut l, &f.copy, grid(NEW));
+    f.store(&mut l, &f.copy, grid(f.new_size));
     let mid = snapshot(&mut l, &f.mid, 0x40);
     let dst = snapshot(&mut l, &f.new, 8);
     l.close().unwrap();
@@ -64,7 +71,7 @@ fn barrier(f: &Case, r: Option<&Resource>) -> CommandList {
     l
 }
 
-// This placement starts outside the incoming image, in the old suffix.
+// This placement starts in the suffix of the larger of the two images.
 fn suffix(f: &Case) -> Resource {
     Resource::new_placed_default(
         f.old.placed_in.as_ref().unwrap(),
@@ -206,9 +213,9 @@ fn pending(q: &Queue) {
     check(&dst, NEW, |_, _| 3);
 }
 
-fn failed() {
+fn failed(old_size: [u32; 3], new_size: [u32; 3]) {
     let q = Queue::new(ListType::Direct, "failed sampled overwrite").unwrap();
-    let f = setup(&q);
+    let f = cleared(&q, old_size, new_size);
     let (l, mid, dst) = pair(&f, false);
     // The bytes reached the GPU, but another report in the same Execute
     // failed. Consuming the diagnostic cannot make that execution valid.
@@ -216,7 +223,7 @@ fn failed() {
         after_feedback(|| q.try_submit(&[&l.cb, &fault.cb]));
     });
     check(&mid, INPUT, |_, _| 3);
-    check(&dst, NEW, |_, _| 3);
+    check(&dst, new_size, |_, _| 3);
     let late = suffix(&f);
     let mut touch = barrier(&f, Some(&late));
     touch.close().unwrap();
@@ -367,5 +374,6 @@ pub(super) fn run(q: &Queue) {
     concurrent(q);
     unconfirmed(q, false);
     unconfirmed(q, true);
-    failed();
+    failed(OLD, NEW);
+    growth::run(q);
 }

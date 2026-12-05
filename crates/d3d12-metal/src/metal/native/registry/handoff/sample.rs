@@ -84,13 +84,14 @@ impl Operation {
         let Operand::IndirectRead(read, space) = c.earlier.operand else {
             return Err("missing possible indirect reader".into());
         };
+        let grows = output.image.grows_from(c.earlier.image);
         if c.next != output.range
             || self.first.get(&c.next.owner) != Some(&true)
-            || !output.image.replaces(c.earlier.image)
+            || !(grows || output.image.replaces(c.earlier.image))
             || args.sample_start.is_none_or(|start| c.earlier.step < start)
         {
             return Err(
-                "requires first use of a smaller compatible owner after a tracked read".into(),
+                "requires first use of a compatible resized owner after a tracked read".into(),
             );
         }
         // access() saved the intact, exact previous tag before the SRV
@@ -105,19 +106,22 @@ impl Operation {
             return Err("missing possible indirect output".into());
         };
         // No freshness shortcut. Recheck both histories at publication.
-        // The old interval covers the incoming image and the entire suffix.
-        // Protect that interval and the exact linked input in both directions
-        // against overlapping, unordered submissions through diagnosis.
-        keep.require_image_history(
-            c.old,
-            c.earlier.image,
-            c.next,
-            output.image,
-            Scope::FullSample,
-        )?;
-        keep.activity.initialize_image(c.old, c.next, c.earlier)?;
+        // Protect the larger interval and the linked input through diagnosis.
+        // For growth the old tag covers only the prefix. Prove the extension
+        // independently, including idle registrations and outstanding work.
+        let old = c.earlier.image;
+        let new = output.image;
+        if grows {
+            keep.require_growth_bounds(c.old, old, c.next, new)?;
+            keep.demand_invalidation(c.old, old, c.next, new, Scope::FullSample)?;
+            keep.activity.grow_image(c.old, c.next, c.earlier)?;
+        } else {
+            keep.require_image_history(c.old, old, c.next, new, Scope::FullSample)?;
+            keep.activity.initialize_image(c.old, c.next, c.earlier)?;
+            keep.handoffs.protected.push(c.old);
+        }
+        keep.handoffs.protected.push(input.range);
         args.discard(0, output.texture, output.image.size)?;
-        keep.handoffs.protected.extend([c.old, input.range]);
         let src = &args.proof.bindings()[input.row];
         let dst = &args.proof.bindings()[output.row];
         keep.handoff_warnings.push(format!(

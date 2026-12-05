@@ -484,14 +484,21 @@ impl Pending {
         if !submitted && demand.is_none() {
             return Ok(None);
         }
+        let refusal = |why: &str| {
+            format!("overlapping placed allocations without a matching aliasing barrier in this submission (destination {id:#x} {why})")
+        };
+        let sampled = demand.is_some_and(|d| d.scope == Scope::FullSample);
         let reject = || {
-            format!("overlapping placed allocations without a matching aliasing barrier in this submission (destination {id:#x} requires proof after any prior accepted use, no confirmed ordered invalidation)")
+            if sampled {
+                refusal("requires two ordered histories for a full sampled overwrite, no confirmed ordered invalidation or eligible earlier reader write")
+            } else {
+                refusal("requires proof after any prior accepted use, no confirmed ordered invalidation")
+            }
         };
         let d = demand.ok_or_else(reject)?;
-        if d.scope == Scope::FullSample && self.incomplete {
-            return Err(format!(
-                "{}. Fixed-level reuse requires a fully tracked native submission",
-                reject()
+        if sampled && self.incomplete {
+            return Err(refusal(
+                "requires a fully tracked native submission for fixed-level reuse",
             ));
         }
         let old = d.before.history.as_ref().unwrap().state.lock().unwrap();
@@ -507,7 +514,7 @@ impl Pending {
                 new.diagnostic(&q, d.scope)
             )
         };
-        if d.scope == Scope::FullSample {
+        if sampled {
             let (w, reader_end, incoming_end) = old.sample_history(&new, &q).ok_or_else(missing)?;
             let order = if w.begin > incoming_end {
                 "after every previous incoming contact"
