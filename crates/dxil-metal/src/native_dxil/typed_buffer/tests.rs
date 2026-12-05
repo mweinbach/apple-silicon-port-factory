@@ -13,6 +13,8 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
     assert_eq!(srv.kind, ResourceKind::TypedBuffer { component: 5 });
     assert!(srv.read && uav.read && !uav.write && !uav.texel_load);
     assert_eq!(t.msl.matches("= pf_tb::width(").count(), 2);
+    assert!(!t.msl.contains("pf_cube_spatial"));
+    assert!(!t.msl.contains("pf_filter_lod"));
     srv.check_descriptor(&DescriptorTableEntry::NULL).unwrap();
     let mut d = DescriptorTableEntry {
         gpu_va: 0x1000,

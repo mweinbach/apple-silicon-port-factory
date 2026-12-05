@@ -7,7 +7,8 @@
 // across left, right, top and bottom. Each entry describes the neighbor
 // face, the fixed axis (0 = x, 1 = y), whether it is high, and whether the
 // along-edge index runs backwards. This also works for odd and unit sides.
-static constant uchar4 pf_cube_edges[6][4] = {
+// Linked stages share this header even when none instantiates the cube filter.
+[[maybe_unused]] static constant uchar4 pf_cube_edges[6][4] = {
     {{4,0,1,0}, {5,0,0,0}, {2,0,1,1}, {3,0,1,0}},
     {{5,0,1,0}, {4,0,0,0}, {2,0,0,0}, {3,0,0,1}},
     {{1,1,0,0}, {0,1,0,1}, {5,1,0,1}, {4,1,0,0}},
