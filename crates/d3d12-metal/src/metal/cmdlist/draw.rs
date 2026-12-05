@@ -2,6 +2,7 @@
 //! direct draws, geometry-shader emulation, and `DispatchMesh`.
 
 mod geometry;
+mod ordered;
 
 use super::opts::rp_discard;
 use super::state::{
@@ -99,8 +100,14 @@ impl CommandList {
             if address == 0 || size == 0 {
                 return Err("native indexed draw needs a bound index buffer".into());
             }
-            if p.gs_emu.is_none() && p.tess_emu.is_none() && !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
-                return Err("native indexed strip cut differs from Metal restart".into());
+            if p.gs_emu.is_none() && p.tess_emu.is_none() {
+                if self.expand_ordered_draw(true)? {
+                    if topology == crate::topology::d3d::TRIANGLESTRIP && p.strip_cut != 0 {
+                        return Err("expanded ordered strips do not support index restart".into());
+                    }
+                } else if !crate::topology::strip_cut_matches(p.strip_cut, format, topology) {
+                    return Err("native indexed strip cut differs from Metal restart".into());
+                }
             }
         }
         let views = self.gfx.viewports.len();
@@ -860,6 +867,12 @@ impl CommandList {
             );
             let mut depth_ro_dc = false;
             let mut stencil_ro_dc = false;
+            // An ordered draw can continue in another encoder on the same
+            // attachments. Even a read-only plane must survive for that load.
+            let preserve_planes = pass_layers > 1
+                && self.gfx.pso.as_ref().is_some_and(|p| {
+                    p.ordered_route.as_ref().is_some_and(|route| route.layer)
+                });
             if has_depth {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex));
@@ -877,6 +890,7 @@ impl CommandList {
                     false
                 };
                 depth_ro_dc = self.opts.opt_ro_dsv_dontcare
+                    && !preserve_planes
                     && (v.flags & view_flags::DSV_READ_ONLY_DEPTH != 0)
                     && cd.is_none()
                     && !disc_d;
@@ -904,6 +918,7 @@ impl CommandList {
                     false
                 };
                 stencil_ro_dc = self.opts.opt_ro_dsv_dontcare
+                    && !preserve_planes
                     && (v.flags & view_flags::DSV_READ_ONLY_STENCIL != 0)
                     && cs.is_none()
                     && !disc_s;
@@ -1326,6 +1341,27 @@ impl CommandList {
         ),
         String,
     > {
+        let ia = match self.ordered_native_va()? {
+            Some(va) => va,
+            None => binding::static_index_type_va(indexed.unwrap_or(NON_INDEXED_DRAW))?,
+        };
+        self.begin_draw_with_ia(indexed.is_some(), params, indirect, ia)
+    }
+
+    fn begin_draw_with_ia(
+        &mut self,
+        indexed: bool,
+        params: &[u8],
+        indirect: bool,
+        ia: u64,
+    ) -> Result<
+        (
+            Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
+            Arc<GraphicsPipeline>,
+            MTLPrimitiveType,
+        ),
+        String,
+    > {
         if !self.icb.icb_segs.is_empty() {
             self.flush_draw_batch(true);
         }
@@ -1343,7 +1379,6 @@ impl CommandList {
         };
         self.pt_split();
         let (root, pa) = self.flush_gfx_root_and_draw_params(p.needs_draw_params, params)?;
-        let ia = binding::static_index_type_va(indexed.unwrap_or(NON_INDEXED_DRAW))?;
         let writes_uav = self.gfx_pso_writes_uav(&p);
         let check_hazard =
             self.gfx.pass_uav_hazard && self.opts.opt_rp_split_exact_keep && (writes_uav || p.uses_uav);
@@ -1353,7 +1388,7 @@ impl CommandList {
         if do_gfx || do_uav {
             self.resolve_gfx_binds_cached(
                 &p,
-                indexed.is_some(),
+                indexed,
                 indirect,
                 indirect,
                 indirect,
@@ -1376,7 +1411,7 @@ impl CommandList {
                 self.end_encoder();
             }
         }
-        let mut eff_reads = self.effective_gfx_pre_raster_reads(&p, indexed.is_some(), indirect);
+        let mut eff_reads = self.effective_gfx_pre_raster_reads(&p, indexed, indirect);
         if p.vs_writes_uav && self.bar.list_unwaited_vtx_frag {
             eff_reads |= READS_TEX;
         }
@@ -1504,37 +1539,43 @@ impl CommandList {
         y: u32,
         z: u32,
     ) -> Result<Option<u64>, String> {
-        let Some(pred) = self.predication else {
-            return Ok(None);
-        };
+        self.prepare_predicated_commands(Work::DispatchMesh, 1, |dst| {
+            dst[0..4].copy_from_slice(&x.to_le_bytes());
+            dst[4..8].copy_from_slice(&y.to_le_bytes());
+            dst[8..12].copy_from_slice(&z.to_le_bytes());
+        })
+    }
+
+    /// Evaluate the original predicate on the GPU before any part of the
+    /// draw executes. The expander disables suppressed draws by zeroing
+    /// their instance count, or the entire grid for object/mesh work.
+    fn prepare_predicated_commands(
+        &mut self,
+        work: Work,
+        count: u32,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<Option<u64>, String> {
+        let Some(pred) = self.predication else { return Ok(None) };
         let ring = self.ring.clone().ok_or("command list is not open")?;
-        let mut grid_bytes = [0u8; 12];
-        grid_bytes[0..4].copy_from_slice(&x.to_le_bytes());
-        grid_bytes[4..8].copy_from_slice(&y.to_le_bytes());
-        grid_bytes[8..12].copy_from_slice(&z.to_le_bytes());
+        let stride = work.size();
+        let bytes = stride as usize * count as usize;
         let (args_out, params_va) = {
             let mut r = ring.lock().unwrap();
-            let args_in = r.upload(&grid_bytes, 16)?;
-            let (out, _) = r.alloc(12, 16)?;
-            let (zero_word, zero_n) = Work::DispatchMesh.zero();
+            let args_in = r.try_upload(bytes, 16, |_, dst| {
+                fill(dst);
+                Ok(())
+            })?;
+            let (out, _) = r.alloc(bytes, 16)?;
+            let (zero_word, zero_n) = work.zero();
             let p = KernelParams {
                 args: args_in,
-                count: 0,
                 args_out: out,
-                tlab_out: 0,
-                tlab_in: 0,
-                base_ib_va: 0,
-                ib_offset: 0,
-                stride: 12,
-                max_count: 1,
-                work_offset: 0,
-                work_size: 12,
-                out_stride: 12,
+                stride,
+                max_count: count,
+                work_size: stride,
+                out_stride: stride,
                 zero_word,
                 zero_n,
-                tlab_size: 0,
-                tlab_stride: 0,
-                npatch: 0,
                 pred: pred.gpu_va,
                 pred_op: pred.op,
                 ..Default::default()
@@ -1548,7 +1589,7 @@ impl CommandList {
         self.compute_pso_bound = false;
         self.set_table_addr(params_va, 0);
         e.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: count.div_ceil(64) as usize, height: 1, depth: 1 },
             MTLSize { width: 64, height: 1, depth: 1 },
         );
         self.note_stage_ran(MTLStages::Dispatch);
@@ -1696,7 +1737,7 @@ impl CommandList {
 
     // validate_native_draw checked equal layer counts on the effective
     // attachments. Geometry and tessellation use these same ushort limits.
-    fn native_raster_limits(&self) -> Result<[u8; 4], String> {
+    fn native_raster_counts(&self) -> Result<(u16, u16), String> {
         let (rtvs, count) = self.effective_rtvs();
         let layers = rtvs[..count]
             .iter()
@@ -1705,6 +1746,11 @@ impl CommandList {
             .map_or(1, |v| v.slices.max(1));
         let layers = u16::try_from(layers).map_err(|_| "too many native target layers")?;
         let views = u16::try_from(self.gfx.viewports.len()).map_err(|_| "too many viewports")?;
+        Ok((layers, views))
+    }
+
+    fn native_raster_limits(&self) -> Result<[u8; 4], String> {
+        let (layers, views) = self.native_raster_counts()?;
         Ok((u32::from(layers) | (u32::from(views) << 16)).to_le_bytes())
     }
 
@@ -1913,6 +1959,11 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
+        if self.expand_ordered_draw(false)? {
+            self.draw_ordered_triangles(None, vertices, instances, first_vertex, first_instance)?;
+            self.note_pipeline_stats_draw(vertices, instances);
+            return Ok(());
+        }
         if self.predication.is_some() {
             let ring = self.ring.clone().ok_or("command list is not open")?;
             let a = ring.lock().unwrap().upload(&args.to_bytes()[..16], 16)?;
@@ -1932,7 +1983,7 @@ impl CommandList {
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(false)
-            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov)
+            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov || p.ordered_route.is_some())
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
                 self.begin_draw_batched(None, &args.to_bytes())?;
@@ -2017,6 +2068,14 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
+        if self.expand_ordered_draw(true)? {
+            let first = addr.checked_add(off).ok_or("ordered index address overflow")?;
+            self.draw_ordered_triangles(
+                Some((first, f.size)), indices, instances, base_vertex as u32, first_instance,
+            )?;
+            self.note_pipeline_stats_draw(indices, instances);
+            return Ok(());
+        }
         if self.predication.is_some() {
             let ring = self.ring.clone().ok_or("command list is not open")?;
             let a = ring.lock().unwrap().upload(&args.to_bytes(), 16)?;
@@ -2036,7 +2095,7 @@ impl CommandList {
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(true)
-            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov)
+            && !self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov || p.ordered_route.is_some())
         {
             let (pso, prim, dyn_idx, bind, deferred_meta) =
                 self.begin_draw_batched(Some(f.ir), &args.to_bytes())?;

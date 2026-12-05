@@ -356,16 +356,9 @@ impl ShaderPipeline {
         } else {
             route
         };
-        // The native color projection distinguishes portable groups, but
-        // MSC ignores it. Drop only that field after choosing reference work.
-        // In particular the integer target mask still affects MSC output.
-        let reference =
-            (route == Route::Reference && req.options.native_fragment.is_some()).then(|| {
-                CompileOptions {
-                    native_fragment: None,
-                    ..req.options.clone()
-                }
-            });
+        let reference = (route == Route::Reference)
+            .then(|| req.options.reference_options())
+            .flatten();
         let req = &CompileRequest {
             options: reference.as_ref().unwrap_or(req.options),
             ..*req

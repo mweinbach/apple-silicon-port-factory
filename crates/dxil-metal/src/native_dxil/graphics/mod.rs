@@ -37,7 +37,7 @@ pub(super) fn shader_flags(kind: ProgramKind) -> u64 {
 
 #[derive(Debug)]
 pub(super) struct Interface {
-    vertex: bool,
+    pub(super) vertex: bool,
     early_depth: bool,
     linked: Option<crate::FragmentOutputs>,
     pub inputs: Vec<Field>,
@@ -182,6 +182,14 @@ impl Interface {
                 let bytes = 4 * f.width.next_power_of_two();
                 align = align.max(bytes);
                 size = size.next_multiple_of(bytes) + bytes;
+            }
+            if opts.native_ordered_routing {
+                // Raw flat copies follow the original fields, then the
+                // primitive ID offset for draws split across target slices.
+                let indices = self.outputs.iter().filter(|f| {
+                    matches!(f.semantic, Semantic::Layer | Semantic::Viewport)
+                }).count();
+                size += 4 * (1 + indices as u32);
             }
             return Ok(StageInfo::Vertex {
                 instance_id_index: -1,

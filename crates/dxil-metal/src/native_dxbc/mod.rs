@@ -171,6 +171,9 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     // options the native stage wrapper cannot represent.
     let mut p = ir::Program::decode(stage, &container, &words)?;
     let opts = req.options;
+    if opts.native_ordered_routing {
+        return Err(Error::Unsupported("ordered routing requires DXIL".into()));
+    }
     if let Some(targets) = &opts.native_fragment {
         if stage != ShaderStage::Fragment {
             return Err(Error::Invalid(

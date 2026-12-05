@@ -261,14 +261,20 @@ pub(super) fn preamble() -> &'static str {
     })
 }
 
+pub(super) fn descriptor_type(component: u32, access: &str) -> Result<String> {
+    let t = Channels::from_dxil(component)?.msl();
+    Ok(format!("pf_tb::Slot<{t}, access::{access}>"))
+}
+
 pub(super) fn emit(
     s: &mut String,
     ir: &Shader,
     i: &Inst,
     op: u32,
     r: &ResourceAccess,
-    stage: &[ResourceAccess],
+    plan: &super::bindings::Plan,
 ) -> Result<()> {
+    let stage = &plan.access;
     let ResourceKind::TypedBuffer { component } = r.kind else {
         return Err(invalid("expected typed buffer"));
     };
@@ -282,7 +288,12 @@ pub(super) fn emit(
     if r.class == Class::Uav && super::memory::atomic::may_alias(stage, r) {
         return atomic::ordinary(s, ir, i, op, r, component, access);
     }
-    emit_view(s, ir, i, op, r, component, access)
+    let slot = if plan.ordered.typed(r) {
+        plan.ordered.slot(r)?
+    } else {
+        emit::table(r, &descriptor_type(component, access)?)?
+    };
+    emit_view(s, ir, i, op, &slot, component)
 }
 
 fn emit_view(
@@ -290,13 +301,11 @@ fn emit_view(
     ir: &Shader,
     i: &Inst,
     op: u32,
-    r: &ResourceAccess,
+    slot: &str,
     component: u32,
-    access: &str,
 ) -> Result<()> {
     let t = Channels::from_dxil(component)?.msl();
     let vector = if t == "float" { "float4" } else { "uint4" };
-    let slot = emit::table(r, &format!("pf_tb::Slot<{t}, access::{access}>"))?;
     let v = |n: usize| emit::value(ir, i.args[n]);
     match op {
         68 => writeln!(

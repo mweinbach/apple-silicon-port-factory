@@ -99,6 +99,15 @@ pub fn portable_pixel_options(
     Ok(pixel_options(&state, formats, samples, mask))
 }
 
+/// Reconstruct both ordinary graphics requests. A linked ordered pixel shader
+/// can specialize the vertex stage when it selects a layer or viewport.
+pub fn portable_graphics_options(
+    d: &GraphicsDesc<'_>,
+) -> Result<(CompileOptions, CompileOptions), String> {
+    let state = portable_blend_state(&d.blend, &d.rtv_formats, d.sample_count)?;
+    Ok(graphics::graphics_options(d, &state))
+}
+
 struct Cache(PipelineCache);
 unsafe impl Send for Cache {}
 unsafe impl Sync for Cache {}

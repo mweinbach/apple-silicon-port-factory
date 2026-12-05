@@ -18,6 +18,8 @@ static_assert(sizeof(PFRegisters) == 512, "pre-raster register ABI");
 
 mod codegen;
 mod legacy;
+mod ordered;
+pub(in crate::native_dxil) use ordered::vertex as ordered_vertex;
 pub(crate) use legacy::legacy;
 mod stream;
 pub(super) use stream::routed;
@@ -69,6 +71,17 @@ pub(super) fn route_fragment(
     ir: &mut Shader,
     opts: &crate::CompileOptions,
 ) -> Result<crate::CompileOptions> {
+    if !forward_indices(ir)? {
+        return Err(invalid(
+            "geometry index fragment entry requires an array index input",
+        ));
+    }
+    let mut ordinary = opts.clone();
+    ordinary.geometry_tessellation_emulation = false;
+    Ok(ordinary)
+}
+
+pub(super) fn forward_indices(ir: &mut Shader) -> Result<bool> {
     let interface = ir
         .graphics
         .as_mut()
@@ -86,14 +99,7 @@ pub(super) fn route_fragment(
             routed = true;
         }
     }
-    if !routed {
-        return Err(invalid(
-            "geometry index fragment entry requires an array index input",
-        ));
-    }
-    let mut ordinary = opts.clone();
-    ordinary.geometry_tessellation_emulation = false;
-    Ok(ordinary)
+    Ok(routed)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,42 +320,11 @@ pub(super) fn translate(
             "a linked geometry vertex request must select the native object entry",
         ));
     }
-    // Vertex pulling can run a shared strip vertex again. Neither stage may
-    // depend on a particular SIMD grouping or change memory observed by it.
-    if plan.memory.group_sync || plan.access.iter().any(|a| a.atomic) {
-        return Err(unsupported(
-            "group synchronization or atomic in a geometry pre-raster stage",
-        ));
-    }
-    if ir
-        .resources
-        .iter()
-        .any(|r| r.class == crate::DescriptorRangeType::Uav)
-        || plan
-            .access
-            .iter()
-            .any(|a| a.class == crate::DescriptorRangeType::Uav)
-    {
-        return Err(unsupported("UAV in a geometry pre-raster stage"));
-    }
-    for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if matches!(i.op, Op::Dx { opcode, .. } if matches!(opcode, 78..=80 | 244..=246) || super::wave::is_opcode(opcode))
-        {
-            return Err(unsupported(
-                "atomic, barrier, wave or quad in a geometry pre-raster stage",
-            )
-            .at(i.loc));
-        }
-    }
+    check_repeatable(ir, &plan)?;
     let heaps = codegen::HeapArgs::new(&plan);
     if matches!(mode, Mode::Helper(_)) && !heaps.is_empty() {
         return Err(unsupported(
             "direct heaps in a standalone geometry pipeline helper",
-        ));
-    }
-    if super::ray_query::has_scene(ir) {
-        return Err(unsupported(
-            "inline ray query in a geometry pre-raster stage",
         ));
     }
     let mut msl = format!(
@@ -358,7 +333,7 @@ pub(super) fn translate(
     );
     let (info, inline_name) = match stage {
         ShaderStage::Vertex => (
-            codegen::vertex(&mut msl, ir, &plan, &heaps)?,
+            codegen::vertex(&mut msl, ir, &plan, &heaps, false)?,
             "pf_run_vertex",
         ),
         ShaderStage::Geometry => (
@@ -390,6 +365,42 @@ pub(super) fn translate(
         source_entry: ir.entry.clone(),
         phi_refinements: ir.refined.values().cloned().collect(),
     })
+}
+
+// Pulling can evaluate a shared strip vertex or the leading vertex again.
+// It cannot change memory or depend on the original SIMD grouping.
+fn check_repeatable(ir: &Shader, plan: &super::bindings::Plan) -> Result<()> {
+    if plan.memory.group_sync || plan.access.iter().any(|a| a.atomic) {
+        return Err(unsupported(
+            "group synchronization or atomic in a geometry pre-raster stage",
+        ));
+    }
+    if ir
+        .resources
+        .iter()
+        .any(|r| r.class == crate::DescriptorRangeType::Uav)
+        || plan
+            .access
+            .iter()
+            .any(|a| a.class == crate::DescriptorRangeType::Uav)
+    {
+        return Err(unsupported("UAV in a geometry pre-raster stage"));
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if matches!(i.op, Op::Dx { opcode, .. } if matches!(opcode, 78..=80 | 244..=246) || super::wave::is_opcode(opcode))
+        {
+            return Err(unsupported(
+                "atomic, barrier, wave or quad in a geometry pre-raster stage",
+            )
+            .at(i.loc));
+        }
+    }
+    if super::ray_query::has_scene(ir) {
+        return Err(unsupported(
+            "inline ray query in a geometry pre-raster stage",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
