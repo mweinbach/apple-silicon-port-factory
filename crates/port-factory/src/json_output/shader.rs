@@ -550,8 +550,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn direct_heap_preserves_unknown_extent_dynamic_index_and_atomic_access() {
+    fn example_accesses() -> (native_dxil::ResourceAccess, native_dxil::ResourceAccess) {
         let heap = native_dxil::ResourceAccess {
             class: dxil_metal::DescriptorRangeType::Uav,
             register: u32::MAX,
@@ -595,12 +594,46 @@ mod tests {
             nonuniform: false,
             ..heap.clone()
         };
+        (heap, last)
+    }
+
+    #[test]
+    fn sampler_clamp_distinguishes_legacy_from_both_proven_states() {
+        use native_dxil::SamplerLod::{Explicit, Implicit, Unknown};
+        let (_, table) = example_accesses();
+        for (lod, name, clamp, expected) in [
+            (Unknown, "Unknown", None, Value::Null),
+            (Explicit, "Explicit", Some(false), Value::Bool(false)),
+            (Implicit, "Implicit", Some(true), Value::Bool(true)),
+        ] {
+            let sampler = native_dxil::ResourceAccess {
+                class: dxil_metal::DescriptorRangeType::Sampler,
+                kind: native_dxil::ResourceKind::Sampler,
+                register: 2,
+                flags: 1,
+                write: false,
+                atomic: false,
+                sampler_lod: lod,
+                instruction_clamp: clamp,
+                ..table.clone()
+            };
+            let report = bindings(&NativeBindings::Dxil(vec![sampler]));
+            let row = &report.as_array().unwrap()[0];
+            assert_eq!(row.get("instruction_clamp"), Some(&expected));
+            assert_eq!(row.get("sampler_lod").unwrap().as_str(), Some(name));
+        }
+    }
+
+    #[test]
+    fn direct_heap_preserves_unknown_extent_dynamic_index_and_atomic_access() {
+        let (heap, last) = example_accesses();
         let report = bindings(&NativeBindings::Dxil(vec![heap, last]));
         let rows = report.as_array().unwrap();
         let access = &rows[0];
         for key in ["count", "register", "space"] {
             assert_eq!(access.get(key), Some(&Value::Null));
         }
+        assert_eq!(access.get("instruction_clamp"), Some(&Value::Null));
         assert_eq!(access.get("index_value").unwrap().as_u64(), Some(42));
         let proof = access.get("root_index").unwrap();
         for (key, value) in [
