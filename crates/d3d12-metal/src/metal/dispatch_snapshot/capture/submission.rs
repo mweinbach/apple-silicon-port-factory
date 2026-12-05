@@ -174,8 +174,12 @@ fn commit_if_recorded(
     let mut ptrs: Vec<_> = cbs.iter().map(|&cb| NonNull::from(cb)).collect();
     let n = ptrs.len() as u32;
     let start = queue::now_uptime_ns();
+    let writes = crate::metal::native::write_feedback(cbs);
     let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
         let fb = unsafe { fb.as_ref() };
+        for write in &writes {
+            write.completed(fb.error().is_none());
+        }
         if let Some(hook) = hook {
             hook(kind as u32, n, start, (fb.GPUStartTime() * 1e9) as u64, (fb.GPUEndTime() * 1e9) as u64);
         }
