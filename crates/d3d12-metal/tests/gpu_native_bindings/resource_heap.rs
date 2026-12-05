@@ -8,6 +8,8 @@ use d3d12_metal::{
 use descriptor::{resource_heap as tracked, UavClearLookup};
 use std::collections::HashMap;
 
+#[path = "placed_counter.rs"]
+mod placed_counter;
 #[path = "placed_views.rs"]
 mod placed_views;
 
@@ -333,6 +335,7 @@ fn typed(q: &Queue) {
 }
 
 fn counters(q: &Queue) {
+    placed_counter::run(q);
     let rs = RootSignature::new_deferred(RootSignatureDesc {
         version: RootSignatureVersion::V1_1,
         flags: dxil_metal::root_signature::flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,

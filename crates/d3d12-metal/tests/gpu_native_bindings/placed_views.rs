@@ -72,11 +72,12 @@ pub(super) fn run(q: &Queue, p: &Arc<ComputePipeline>, rs: &Arc<RootSignature>, 
 
     let srv = desc(&[0, 1, 0x1688, 0, 0, 0, 8, 4]);
     let good = desc(&[0, 1, 2, 0, 16, 4]);
+    let second = buffer(&[0, 0, 0, 5, 0, 0, 0, 0]);
     let dst = visible.cpu_base;
     let src = stage.cpu_base;
     unsafe {
         tracked::write_srv(dst, Some(input), Some(&srv)).unwrap();
-        tracked::write_srv(dst + 2 * STEP, Some(input), Some(&srv)).unwrap();
+        tracked::write_srv(dst + 2 * STEP, Some(&second), Some(&srv)).unwrap();
         tracked::write_uav(src, Some(&a), None, Some(&good)).unwrap();
         tracked::write_uav(src + STEP, Some(&b), None, Some(&good)).unwrap();
         tracked::write_uav(
@@ -114,15 +115,22 @@ pub(super) fn run(q: &Queue, p: &Arc<ComputePipeline>, rs: &Arc<RootSignature>, 
     unsafe { tracked::copy(dst + STEP, src, 1) };
     q.try_submit_prepared(batch).unwrap();
     q.wait_idle();
-    for report in &reports {
-        assert_eq!(
-            read::<20>(report),
-            [
-                GUARD, GUARD, 1, GUARD, 1, 25, 0, GUARD, 1, 49, 0, GUARD, 1, 0, 0, GUARD, 0, GUARD,
-                GUARD, GUARD,
-            ]
-        );
-    }
+    assert_eq!(
+        read::<20>(&reports[0]),
+        [
+            GUARD, GUARD, 1, GUARD, 1, 25, 0, GUARD, 1, 49, 0, GUARD, 1, 0, 0, GUARD, 0, GUARD,
+            GUARD, GUARD,
+        ]
+    );
+    // The second dispatch sets a different activity mask, writes zero in
+    // place of 49 and inherits the 25 from an inactive lane.
+    assert_eq!(
+        read::<20>(&reports[1]),
+        [
+            GUARD, GUARD, 0, GUARD, 0, 25, 0, GUARD, 1, 0, 0, GUARD, 0, 0, 0, GUARD, 0, GUARD,
+            GUARD, GUARD,
+        ]
+    );
     eprintln!(
         "placed tracked structured UAV alias handoff passed, identical descriptor bytes={equal}"
     );
