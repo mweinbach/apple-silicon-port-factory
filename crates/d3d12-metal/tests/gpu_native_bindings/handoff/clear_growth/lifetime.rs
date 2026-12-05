@@ -1,13 +1,13 @@
 use super::*;
 
-fn named(a: &CommandAllocator, r: &Resource) -> CommandList {
+pub(super) fn named(a: &CommandAllocator, r: &Resource) -> CommandList {
     let mut l = begin(a);
     l.aliasing_barrier(None, Some(r));
     l.close().unwrap();
     l
 }
 
-fn at(parent: &Resource, offset: u64, d: ResourceDesc) -> Box<Resource> {
+pub(super) fn at(parent: &Resource, offset: u64, d: ResourceDesc) -> Box<Resource> {
     Box::new(
         Resource::new_placed_default(parent.placed_in.as_ref().unwrap(), offset, &d, "alias")
             .unwrap(),

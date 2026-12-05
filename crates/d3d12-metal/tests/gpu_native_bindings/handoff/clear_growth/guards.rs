@@ -3,7 +3,7 @@ use d3d12_metal::types::Rect;
 
 const HANDLES: &str = "matching final handles";
 
-fn reject(q: &Queue, mut l: CommandList, reason: &str) {
+pub(super) fn reject(q: &Queue, mut l: CommandList, reason: &str) {
     l.close().unwrap();
     decline(q, &l, reason);
 }
