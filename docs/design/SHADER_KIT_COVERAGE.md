@@ -225,6 +225,14 @@ Reopening both shader libraries and both device pipelines reproduced
 the pixels with zero builds. Queries for dimensions below the minimum
 remain unspecified.
 
+Four more pipelines use [a separate dimensions query](../../crates/d3d12-metal/NATIVE_HEAP_DIMENSIONS.md)
+on a BC7 array selected from the heap. A clamp on that view can coexist
+with queries for the mip count and the layer count at the last level.
+The sampled view still needs its own permission. With controlled inputs
+the original shaders returned 0, 16 and 0 visible samples at floors 0,
+2 and 4. All depth values matched. A fractional floor and an incompatible
+sampler limit each failed before submission. Restoring the descriptors
+let the same recorded draws run.
 
 One [fragment](../../crates/d3d12-metal/NATIVE_HEAP_LINES.md) selects
 a 128 × 16 BC1 sRGB array through the direct heap
@@ -301,12 +309,18 @@ of write matters.
   replacement value. The renderer
   can apply that requested clear after a qualified read of a different
   image at the same placement. No previous color needs to survive.
-* A conditional store is harder. For the supported fresh 2D history
-  targets the renderer initializes discarded storage to transparent
-  black. It checks the predecessor, the dependent input and the other
-  writes in the dispatch. A smaller new image can occupy a proven
-  prefix. The remaining bytes stay occupied and give no further
-  permission to reinterpret the old image.
+* A [conditional store](../../crates/d3d12-metal/NATIVE_IMAGE_WITNESS.md)
+  may skip most of the image. The renderer can initialize discarded
+  storage to transparent black for a fresh target or one whose contents
+  an earlier incompatible write has invalidated. The second case needs
+  successful GPU completion and a confirmed write after the target's
+  last use. A possible write alone proves nothing. When a branch at
+  the origin supplies that proof, a GPU check reads the actual inputs.
+  If a required check fails, it suppresses the initialization and guest
+  dispatch and fails the queue. Later encoded commands can still run.
+  A smaller new image can occupy a proven prefix. The remaining bytes
+  stay occupied and give no further permission to reinterpret the old
+  image.
 
 See the [image ordering checks](../../crates/d3d12-metal/NATIVE_IMAGE_HANDOFF.md)
 for the allocation and queue requirements. The image history experiment
@@ -323,6 +337,19 @@ color pixels were nonzero. A separate earlier clear still defined the
 other output. Each transfer therefore needs evidence for its own target.
 The changed runs cannot tell us what the refused submission would have
 written.
+
+The [tiled transfer](../../crates/d3d12-metal/NATIVE_TILED_HANDOFF.md)
+checks the live indirect arguments and tile list on the GPU. At least
+one tile must reach the image. In a reconstruction, initializing the
+invalidated color to black reproduced every written pixel and the
+entire independent output. Eight unwritten pixels differed from the
+diagnostic recording. Changing those eight alone had no effect on the
+next dispatch we checked. Changing all the holes to a different finite
+color changed 5,708 pixels in one output and 263 in the other. A
+projection of the later shader's reads identified 5,102 relevant holes.
+Changing only those reproduced both perturbed images. Changing only
+the other 102,002 reproduced both original images. The discard choice
+can therefore affect later work.
 
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
@@ -356,6 +383,15 @@ zero. These checks cover the selected order within one recording. In
 58 of 629 traced transfers the old stencil read appeared in a later
 submission. Those reads require separate investigation because the
 renderer scheduled the overlapping clear first.
+
+We checked this order in another diagnostic run with the other history
+transitions still explicit. A signal separated the submissions. In 19
+sampled pairs, the independent copy retained both planes, but the older
+placement had changed by the time the shader read it. The output
+matched the damaged stencil bit test at all 10,005,248 pixels. It
+differed from the prediction using the copy at 389,120 pixels. Delaying
+the clear within one list cannot protect these reads. The source gives
+no portable inheritance guarantee across this overlap.
 
 ### What the captured dispatches returned
 
@@ -441,7 +477,7 @@ original verdicts intact.
   Between 0.5 and 0.50048828125 the hardware returned the upper endpoint
   on an RGBA16 float texture. The exact midpoint, 0.500244140625, is
   representable in the shader's float result. All 255 interior weights
-  on the tested grid lost precision. The current native filter reproduces
+  on the tested grid lost precision. The [native half filter](../../crates/d3d12-metal/NATIVE_HALF_FILTER.md) reproduces
   those weights and the independently calculated history image, while
   increasing the byte count in the table. We retain the strict failure.
 * **Weather particles.** The cube and the overlapping color history
@@ -566,7 +602,8 @@ original verdicts intact.
   directions after normalizing zero. Treat its results as observations
   on this device.
 
-  BC6H decodes to half precision. Filtering those decoded values in
+  [BC6H decodes to half precision](NATIVE_DECODED_FLOAT_FILTERING.md).
+  Filtering those decoded values in
   hardware lost precision even on a single face at one mip. A ramp
   between two constant blocks disagreed with float interpolation at
   all 255 interior weights. Filtering the decoded taps in the shader
@@ -687,7 +724,7 @@ See [indexed buffers](../../crates/d3d12-metal/NATIVE_INDEXED_RAW.md),
 [draws](../../crates/d3d12-metal/NATIVE_INDEXED_DRAW.md) and
 [placed allocations](NATIVE_PLACED_RESOURCES.md) for the admission rules.
 
-### Cost of packed filtering
+### Cost of texture filtering
 
 The precision controls above expose a substantial GPU cost. The two
 lighting dispatches give these medians on the M3 Ultra. The ratio column
@@ -711,6 +748,13 @@ per footprint gave paired ratios of 0.95 and 1.25 on these two dispatches.
 The simpler hardware sample loses precision on the controlled inputs.
 Keep the exact output failures and the time measurements separate from
 any estimate of gameplay speed.
+
+For the 2D history update, correcting half precision filtering increased
+the native median from 171.375 to 304.312 µs. Four balanced process pairs
+gave 76 samples per version with both validators off for timing. The
+recorded library took about 42 µs in both sets. Every timed result was
+checked against that version's full output. The native versions still
+disagree with the recording.
 
 ## Vulkan
 
