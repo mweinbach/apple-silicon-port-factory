@@ -52,7 +52,7 @@ pub use registry::{resource_heap, sampler_heap};
 #[cfg(target_os = "macos")]
 pub(super) use submission::admit;
 pub(super) use submission::{admit_observed, attach, begin, write_feedback};
-pub(super) use registry::ConfirmedWrites;
+pub(super) use registry::{ClearWrite, ConfirmedWrites};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,7 +91,7 @@ pub(super) enum Step {
 pub(super) struct Plan {
     // Only successfully encoded whole clears may enter this list. These
     // observations never replace ordered Step::Access validation.
-    pub(super) encoded_clears: Vec<(RecordedResource, &'static str)>,
+    pub(super) encoded_clears: Vec<ClearWrite>,
     pub(super) has_direct: bool,
     // A possible color reader must follow the last opaque scaler pass,
     // including any split into a new Metal command buffer.

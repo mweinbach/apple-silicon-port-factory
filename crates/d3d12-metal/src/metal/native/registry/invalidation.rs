@@ -5,9 +5,12 @@
 //! every earlier contact with the incoming generation to have been enqueued
 //! on the same queue before the invalidating submission began admission.
 //! This is independent of the ordered and simultaneous checks in this Execute.
-use super::{handoff::QueueId, Image, Pins, Range, RecordedResource, Resident};
+use super::{
+    handoff::QueueId, resource_heap::ResolvedClear, BoundHeap, Image, Pins, Range,
+    RecordedResource, Registry, Resident,
+};
 use crate::{
-    metal::resource::Resource,
+    metal::resource::{MtlTexture, Resource},
     types::{dim, heap_type, resource_flags as flags},
 };
 use objc2_metal::{MTLHeap, MTLStorageMode, MTLTexture, MTLTextureType, MTLTextureUsage};
@@ -21,6 +24,38 @@ use std::{
 
 type Queue = Weak<Mutex<Option<String>>>;
 type Witness = Arc<dyn Fn() -> bool + Send + Sync>;
+
+// The ordinary placed access or ordered clear is still authoritative.
+// Keep only weak identity here, after checking the actual encoder target.
+pub(in crate::metal) struct ClearWrite {
+    owner: RecordedResource,
+    kind: &'static str,
+    handles: Option<(ResolvedClear, BoundHeap)>,
+}
+
+impl ClearWrite {
+    pub(in crate::metal) fn eligible(r: &Resource) -> bool {
+        r.native
+            .as_ref()
+            .is_some_and(|reg| reg.owner.history.is_some())
+    }
+
+    pub(in crate::metal) fn capture(
+        r: &Resource,
+        encoded: &MtlTexture,
+        kind: &'static str,
+        handles: Option<(ResolvedClear, BoundHeap)>,
+    ) -> Option<Self> {
+        if !Self::eligible(r) || !std::ptr::eq(r.texture()?, encoded) {
+            return None;
+        }
+        Some(Self {
+            owner: RecordedResource::capture(r),
+            kind,
+            handles,
+        })
+    }
+}
 
 // A zero stamp never proves order, even if this process exhausts u64.
 fn stamp() -> u64 {
@@ -298,20 +333,25 @@ impl Pins {
 
     pub(in crate::metal::native) fn take_writes(
         &mut self,
-        clears: &[(RecordedResource, &'static str)],
+        live: &Registry,
+        clears: &[ClearWrite],
     ) -> Writes {
         let mut writes = std::mem::take(&mut self.invalidations.writes);
-        for (resource, kind) in clears {
-            if let Some(o) = resource.0.upgrade() {
-                if o.history.is_some() && self.allocations.contains_key(&(Arc::as_ptr(&o) as usize))
-                {
-                    writes.push(Write {
-                        owner: resource.0.clone(),
-                        kind,
-                        witness: None,
-                    });
-                }
+        for c in clears {
+            let Some(o) = c.owner.0.upgrade() else {
+                continue;
+            };
+            if !self.allocations.contains_key(&(Arc::as_ptr(&o) as usize))
+                || c.handles
+                    .is_some_and(|(view, bound)| !view.matches(live, bound, &o))
+            {
+                continue;
             }
+            writes.push(Write {
+                owner: c.owner.0.clone(),
+                kind: c.kind,
+                witness: None,
+            });
         }
         Writes(writes)
     }

@@ -23,7 +23,7 @@ pub(super) use depth_reuse::DepthOrder;
 pub(super) use placement::IndexedPlacements;
 pub(in crate::metal) use color::ColorClear;
 pub(super) use handoff::Image;
-pub(in crate::metal) use invalidation::ConfirmedWrites;
+pub(in crate::metal) use invalidation::{ClearWrite, ConfirmedWrites};
 pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
 pub(super) use ray::admit_rays;

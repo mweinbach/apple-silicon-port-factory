@@ -9,9 +9,9 @@ use super::state::{
 };
 use super::CommandList;
 use crate::metal::clear::{self, Class, ClearValue, FillParams, RectClearParams, TexParams};
-use crate::metal::descriptor::{resolve_uav_for_clear, UavClearLookup};
+use crate::metal::descriptor::resource_heap::ResolvedClear;
 use crate::metal::encstats as stats;
-use crate::metal::native::{ColorClear, Step};
+use crate::metal::native::{ClearWrite, ColorClear, Step};
 use crate::metal::passtiming as pt;
 use crate::metal::pipeline::READS_TEX;
 use crate::metal::resource::{MtlTexture, Resource};
@@ -102,9 +102,21 @@ impl CommandList {
         // shader-writable colour targets are cleared by compute instead, all
         // in one encoder, first (it can join an open compute encoder).
         let mut batch = Vec::new();
+        let mut whole = Vec::new();
         todo.retain(|p| {
             if let ClearKind::Color(c) = p.kind {
                 if let Some(item) = unsafe { Self::compute_clear_item(&p.view, c, 1) } {
+                    if p.unpredicated && self.native_checks.is_some() && Self::whole_color_view(&p.view) {
+                        // Same live resource required by compute_clear_item.
+                        // Retain the generation before emitting the batch.
+                        let r = unsafe { &*(p.view.resource as *const Resource) };
+                        let params = &item.2;
+                        if (params.x0, params.y0, params.z0, params.w, params.h, params.d)
+                            == (0, 0, 0, r.desc.Width as u32, r.desc.Height, 1)
+                        {
+                            whole.extend(Self::whole_rtv_clear(r, &p.view, &item.1, c));
+                        }
+                    }
                     batch.push(item);
                     return false;
                 }
@@ -113,6 +125,11 @@ impl CommandList {
         });
         if !batch.is_empty() {
             res = self.compute_clear_batch(batch);
+            if res.is_ok() {
+                if let Some(plan) = &mut self.native_checks {
+                    plan.encoded_clears.extend(whole);
+                }
+            }
         }
         if stats::enabled() {
             for p in &todo {
@@ -1020,6 +1037,7 @@ impl CommandList {
         self.clears.pending_clears.push(PendingClear {
             view,
             kind,
+            unpredicated: self.predication.is_none(),
             defer_frag_after,
             defer_frag_req,
         });
@@ -1345,6 +1363,23 @@ impl CommandList {
         Some((view, v.mip as usize, 0))
     }
 
+    fn whole_color_view(v: &TargetView) -> bool {
+        v.flags == super::view_flags::EXACT_RTV_2D
+            && v.ty == MTLTextureType::Type2D.0 as u32
+            && (v.mip, v.plane, v.first_slice, v.slices) == (0, 0, 0, 1)
+    }
+
+    fn whole_rtv_clear(
+        r: &Resource, v: &TargetView, tex: &MtlTexture, color: [f32; 4],
+    ) -> Option<ClearWrite> {
+        if !Self::whole_color_view(v) || v.format != r.mtl_format.0 as u32
+            || !color.iter().all(|x| x.is_finite() && !x.is_subnormal())
+        {
+            return None;
+        }
+        ClearWrite::capture(r, tex, "encoded whole RTV clear", None)
+    }
+
     /// `ClearRenderTargetView` (supports multi-slice views and scissor rect clears).
     ///
     /// # Safety
@@ -1389,7 +1424,10 @@ impl CommandList {
                 })();
                 let plan = self.native_checks.as_mut().unwrap();
                 match &result {
-                    Ok(()) => plan.steps.push(Step::ColorClear(clear)),
+                    Ok(()) => {
+                        plan.steps.push(Step::ColorClear(clear));
+                        plan.encoded_clears.extend(Self::whole_rtv_clear(r, v, &tex, color));
+                    }
                     Err(e) => plan.error = Some(e.clone()),
                 }
                 return result;
@@ -1429,6 +1467,9 @@ impl CommandList {
                 for s in 0..slices {
                     self.rtv_clear_slice(&tex, level, first_slice + s, 1, color, res)?;
                 }
+            }
+            if let Some(plan) = self.native_checks.as_mut().filter(|_| self.predication.is_none()) {
+                plan.encoded_clears.extend(Self::whole_rtv_clear(r, v, &tex, color));
             }
             return Ok(());
         }
@@ -1678,8 +1719,8 @@ impl CommandList {
         self.clear_uav_with(r, desc, v, rects, barrier_tight_stages())
     }
 
-    /// Resolve a tracked CPU UAV descriptor handle via [`resolve_uav_for_clear`]
-    /// and encode [`Self::clear_uav`].
+    /// Resolve a CPU UAV descriptor handle and encode [`Self::clear_uav`].
+    /// A CPU handle alone cannot prove an earlier two-handle D3D clear.
     pub fn clear_uav_handle(
         &mut self,
         cpu: usize,
@@ -1687,12 +1728,19 @@ impl CommandList {
         v: ClearValue,
         rects: &[Rect],
     ) -> Result<(), String> {
-        match resolve_uav_for_clear(cpu, r, "ClearUnorderedAccessView") {
-            UavClearLookup::Found(desc) => self.clear_uav(r, desc.as_ref(), v, rects),
-            UavClearLookup::MissingBufferView => Err(format!(
+        match ResolvedClear::capture(cpu, 0, r, "ClearUnorderedAccessView") {
+            Some(view) => self.clear_uav_resolved(r, view, v, rects),
+            None => Err(format!(
                 "CPU handle {cpu:#x} holds no UAV created by CreateUnorderedAccessView"
             )),
         }
+    }
+
+    /// Encode a D3D clear whose CPU view was consumed at the API call.
+    pub fn clear_uav_resolved(
+        &mut self, r: &Resource, view: ResolvedClear, v: ClearValue, rects: &[Rect],
+    ) -> Result<(), String> {
+        self.encode_uav_clear(r, view.desc.as_ref(), v, rects, barrier_tight_stages(), Some(view))
     }
 
     pub(super) fn clear_uav_with(
@@ -1702,6 +1750,13 @@ impl CommandList {
         v: ClearValue,
         rects: &[Rect],
         tight_stages: bool,
+    ) -> Result<(), String> {
+        self.encode_uav_clear(r, desc, v, rects, tight_stages, None)
+    }
+
+    fn encode_uav_clear(
+        &mut self, r: &Resource, desc: Option<&[u8; 40]>, v: ClearValue, rects: &[Rect],
+        tight_stages: bool, handles: Option<ResolvedClear>,
     ) -> Result<(), String> {
         self.flush_icb_prepass_if_pending();
         self.placed_access(r);
@@ -1859,6 +1914,19 @@ impl CommandList {
                     r as *const Resource as usize,
                     tight_stages,
                 )?;
+            }
+            // The real dispatch was encoded. A normalized array view or
+            // a partial, empty or predicated request supplies no evidence.
+            if self.predication.is_none() && ty == T::Type2D && mip == 0 && slices == (0, 1)
+                && view_dxgi == r.desc.Format && fmt == r.mtl_format
+                && desc.is_none_or(|u| dimension == 4 && u32s(u, 3) == 0)
+                && (p.x0, p.y0, p.z0, p.w, p.h, p.d) == (0, 0, 0, full.0, full.1, 1)
+            {
+                if let Some(plan) = &mut self.native_checks {
+                    plan.encoded_clears.extend(ClearWrite::capture(
+                        r, &view, "encoded whole UAV clear", handles.map(|h| (h, self.native_heaps.0[0])),
+                    ));
+                }
             }
         }
         Ok(())

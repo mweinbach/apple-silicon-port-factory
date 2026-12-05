@@ -196,7 +196,7 @@ pub(in crate::metal) fn admit_observed<'a>(
             .map_err(|e| format!("command buffer {i}, {e}"))?;
         admit_rays(&recorded.plan.rays, live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
-        writes.push(hold.pins.take_writes(&recorded.plan.encoded_clears));
+        writes.push(hold.pins.take_writes(live, &recorded.plan.encoded_clears));
     }
     drop(pages);
     drop(registry_guard);
