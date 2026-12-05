@@ -65,7 +65,7 @@ fn proof_follows_all_handle_uses() {
         assert_eq!(links, expected);
         assert_eq!(
             t.msl
-                .matches("pf_lo = max(pf_lo, as_type<float>(uint(t.meta)))")
+                .matches("pf_requested = pf_max(as_type<float>(uint(t.meta)), pf_min(pf_hi, pf_requested))")
                 .count(),
             sites
         );
@@ -245,6 +245,7 @@ fn consumers(q: &Queue, d: &Draw, ib: &Resource, two: &Resource, one: &Resource)
     };
     for a in rows {
         a.heap_lod_samplers = Box::default();
+        a.fractional_lod = false;
     }
     let old = Arc::new(old);
     d.set(0, two, &array(0.));

@@ -87,6 +87,9 @@ const WITH_FLOOR: u32 = 1 << 8;
 // Also complemented in the link stream. Older readers see an invalid
 // stage. Keep this bit clear for pre-existing libraries on read and re-export.
 const WITH_HALF: u32 = 1 << 31;
+// Only this emitter separates the resource bound from physical sampler
+// endpoints. Echo it with the stage and shape, including for fragments.
+const WITH_FRACTIONAL_LOD: u32 = 1 << 30;
 // Direct heap guards always consume a private argument at byte zero.
 // Require both the compute plan tag and a distinct location on each
 // protected row. Older table and ordinary heap entries grant no access.
@@ -100,7 +103,8 @@ const GUARDED_HEAP_LOCATION: u8 = 6;
 fn floor_stage(stage: ShaderStage, rows: &[il::ResourceAccess]) -> u32 {
     let extended = rows.iter().any(|a| {
         !a.heap_lod_samplers.is_empty()
-            && (stage != ShaderStage::Fragment
+            && (a.fractional_lod
+                || stage != ShaderStage::Fragment
                 || matches!(a.binding, B::Heap { .. })
                     && a.heap_lod_samplers.iter().any(|&i| {
                         rows.get(i as usize).is_some_and(|s| {
@@ -139,7 +143,8 @@ fn packed_param(e: &il::ResourceAccess, stage: u32) -> u32 {
     if e.heap_lod_samplers.is_empty() {
         shape
     } else if e.packed_samplers.as_deref() == Some(&*e.heap_lod_samplers) {
-        shape | WITH_FLOOR | (stage << 9)
+        let floor = WITH_FLOOR | (stage << 9);
+        shape | floor | if e.fractional_lod { WITH_FRACTIONAL_LOD } else { 0 }
     } else {
         0
     }
@@ -343,6 +348,8 @@ pub(super) fn put(w: &mut Writer, stage: ShaderStage, bindings: &NativeBindings)
                     // Kind zero is invalid in every DXIL binding version.
                     k if (e.guarded_raw && k != K::Raw)
                         || (e.float16_filter && e.packed_samplers.is_none())
+                        || (e.fractional_lod
+                            && (e.packed_samplers.is_none() || e.heap_lod_samplers.is_empty()))
                         || (tag == DXIL_INDEXED_DRAW && e.inactive.is_some())
                         || (tag != DXIL_V7 && e.mip_guard.is_some()) =>
                     {
@@ -535,6 +542,7 @@ fn dxil(
     let mut cube_samplers = None;
     let mut packed_samplers = None;
     let mut float16_filter = false;
+    let mut fractional_lod = false;
     let kind = match (kind_tag, param) {
         (HEAP_LOD_IMAGE | VIEW_LOD_IMAGE, 2 | 7) | (CUBE_IMAGE, 5 | 9) | (PACKED_IMAGE, _)
             if version >= DXIL_V3 =>
@@ -554,7 +562,8 @@ fn dxil(
             }
             let floor = kind_tag == PACKED_IMAGE && param & WITH_FLOOR != 0;
             float16_filter = kind_tag == PACKED_IMAGE && param & WITH_HALF != 0;
-            let stage = (param & !WITH_HALF) >> 9;
+            fractional_lod = kind_tag == PACKED_IMAGE && param & WITH_FRACTIONAL_LOD != 0;
+            let stage = (param & !(WITH_HALF | WITH_FRACTIONAL_LOD)) >> 9;
             if (floor && floor_stage.replace(stage).is_some_and(|old| old != stage))
                 || (!floor && stage != 0)
             {
@@ -786,6 +795,7 @@ fn dxil(
         sampler_lod,
         instruction_clamp,
         heap_lod_samplers,
+        fractional_lod,
         cube_samplers,
         packed_samplers,
         float16_filter,
@@ -1189,6 +1199,7 @@ mod tests {
             sampler_lod: Default::default(),
             instruction_clamp: None,
             heap_lod_samplers: Box::default(),
+            fractional_lod: false,
             cube_samplers: None,
             packed_samplers: None,
             float16_filter: false,
@@ -1506,6 +1517,70 @@ mod tests {
         reject(bad);
         rows[2].sampler_lod = il::SamplerLod::Implicit;
         reject(rows);
+    }
+
+    #[test]
+    fn fractional_minima_require_the_new_emitter_on_every_linked_image() {
+        let image = il::ResourceAccess {
+            kind: K::Texture2d { component: 9 },
+            count: Some(1),
+            index_value: None,
+            nonuniform: false,
+            sampled: true,
+            packed_samplers: Some(Box::new([2])),
+            heap_lod_samplers: Box::new([2]),
+            float16_filter: true,
+            ..table()
+        };
+        let sampler = il::ResourceAccess {
+            class: DescriptorRangeType::Sampler,
+            kind: K::Sampler,
+            sampled: false,
+            instruction_clamp: Some(false),
+            sampler_lod: il::SamplerLod::ImplicitGradient,
+            count: Some(1),
+            index_value: None,
+            nonuniform: false,
+            ..table()
+        };
+        let mut rows = vec![image.clone(), image, sampler];
+        let encode = |rows: &[il::ResourceAccess]| {
+            let mut w = Writer::default();
+            put(&mut w, &NativeBindings::Dxil(rows.to_vec()));
+            w.buf
+        };
+        let old = encode(&rows);
+        let NativeBindings::Dxil(saved) = decode(&old).unwrap() else {
+            panic!()
+        };
+        assert_eq!(saved, rows);
+        assert_eq!(encode(&saved), old);
+
+        rows[0].fractional_lod = true;
+        assert!(decode(&encode(&rows)).is_err());
+        rows[1].fractional_lod = true;
+        let bytes = encode(&rows);
+        assert_eq!(decode(&bytes).unwrap(), NativeBindings::Dxil(rows.clone()));
+        assert!(get(&mut Reader::new(&bytes), ShaderProducer::NativeDxil, S::Vertex).is_err());
+        let base = 9 + u64::from_le_bytes(bytes[1..9].try_into().unwrap()) as usize;
+        // A one-sided mutation of either copy cannot promote a previous
+        // plan or demote a current one. Even changing both copies on just
+        // one image must leave the entry unusable.
+        for mut damaged in [old, bytes] {
+            let original = damaged.clone();
+            for i in [9 + 16 + 3, base + 9 + 13 + 3] {
+                let mut one = original.clone();
+                one[i] ^= 0x40;
+                assert!(decode(&one).is_err());
+                damaged[i] ^= 0x40;
+            }
+            assert!(decode(&damaged).is_err());
+        }
+        let mut bad = rows.clone();
+        bad[2].fractional_lod = true;
+        assert!(decode(&encode(&bad)).is_err());
+        rows[0].heap_lod_samplers = Box::default();
+        assert!(decode(&encode(&rows)).is_err());
     }
 
     #[test]

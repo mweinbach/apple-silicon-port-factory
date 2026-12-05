@@ -510,6 +510,7 @@ fn check_gather(ordinary: &GraphicsPipeline, gather: &GraphicsPipeline) {
     let image = rows.iter_mut().find(|a| a.sampled).unwrap();
     assert_eq!(image.heap_lod_samplers.as_ref(), &[sampler]);
     image.heap_lod_samplers = Box::default();
+    image.fractional_lod = false;
     assert_eq!(rows, bindings(gather));
 }
 
@@ -601,6 +602,7 @@ fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline)
     let image = rows.iter_mut().find(|a| a.sampled).unwrap();
     assert_eq!(image.heap_lod_samplers.len(), 1);
     image.heap_lod_samplers = Box::default();
+    image.fractional_lod = false;
     let retry = d.record(&old, SMALL, 4);
     d.refuse(q, &retry, "ResourceMinLODClamp");
     d.set(1, two, &array(0.));

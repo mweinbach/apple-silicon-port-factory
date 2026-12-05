@@ -110,6 +110,7 @@ pub(super) fn heap_dimensions(shader: &CompiledShader, a: &ResourceAccess) -> bo
                 guarded_texture: false,
                 indexed_draw: None,
                 heap_lod_samplers,
+                fractional_lod: false,
                 cube_samplers: None,
                 packed_samplers: None,
                 float16_filter: false,

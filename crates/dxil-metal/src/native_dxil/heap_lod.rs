@@ -117,13 +117,28 @@ pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
     }
     for (a, states) in plan.access.iter_mut().zip(uses) {
         if let Some(states) = states {
+            a.fractional_lod = !states.is_empty();
             a.heap_lod_samplers = states.into_iter().collect();
         }
     }
 }
 
 pub(crate) fn contract(rows: &[ResourceAccess]) -> Result<()> {
-    for a in rows.iter().filter(|a| !a.heap_lod_samplers.is_empty()) {
+    // The new emitter handles every linked image in the stage. Older
+    // plans, including ones with the same packed links, have no such bit.
+    let fractional = rows.iter().any(|a| a.fractional_lod);
+    for a in rows {
+        let linked = !a.heap_lod_samplers.is_empty();
+        if a.fractional_lod != (fractional && linked)
+            || a.fractional_lod
+                && (!a.float16_filter
+                    || a.packed_samplers.as_deref() != Some(&*a.heap_lod_samplers))
+        {
+            return Err(invalid("inconsistent fractional resource minimum proof"));
+        }
+        if !linked {
+            continue;
+        }
         if !image(a)
             || !a.heap_lod_samplers.windows(2).all(|w| w[0] < w[1])
             || !a
@@ -144,7 +159,10 @@ pub fn check_entry(
     reflection: &ShaderReflection,
     rows: &[ResourceAccess],
 ) -> Result<()> {
-    if !rows.iter().any(|a| !a.heap_lod_samplers.is_empty()) {
+    if !rows
+        .iter()
+        .any(|a| a.fractional_lod || !a.heap_lod_samplers.is_empty())
+    {
         return Ok(());
     }
     if !super::packed_filter::ordinary_stage(stage, reflection) {

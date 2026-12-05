@@ -66,6 +66,7 @@ fn programs(mut check: impl FnMut(&str)) {
                     assert_eq!(a.kind, il::ResourceKind::Texture2dArray { component: 9 });
                 }
                 assert_eq!(a.nonuniform, blob == VARYING);
+                assert_eq!(a.fractional_lod, !a.heap_lod_samplers.is_empty());
                 let mut states = vec![];
                 if !a.heap_lod_samplers.is_empty() {
                     assert_eq!(a.packed_samplers.as_deref(), Some(&*a.heap_lod_samplers));
@@ -83,7 +84,7 @@ fn programs(mut check: impl FnMut(&str)) {
             links.sort();
             assert_eq!(links, expected, "{}", plan.source_entry);
             for witness in [
-                "pf_lo = max(pf_lo, as_type<float>(uint(t.meta)))",
+                "pf_requested = pf_max(as_type<float>(uint(t.meta)), pf_min(pf_hi, pf_requested))",
                 "pf_last, as_type<float>(uint(t.meta)), pf_requested",
             ] {
                 assert_eq!(
@@ -295,6 +296,7 @@ fn mixed_uses(q: &Queue, d: &Draw, ib: &Resource, tex: &Resource) {
     assert_eq!(rows[a].packed_samplers, rows[b].packed_samplers);
     assert!(rows[b].heap_lod_samplers.is_empty());
     rows[a].heap_lod_samplers = Box::default();
+    rows[a].fractional_lod = false;
     let retry = draw(&Arc::new(old));
     d.refuse(q, &retry, "nonzero texture ResourceMinLODClamp");
     d.set(0, tex, &array(0.));

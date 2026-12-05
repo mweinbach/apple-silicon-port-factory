@@ -376,6 +376,7 @@ fn indexed(q: &Queue) {
     };
     for a in rows {
         a.float16_filter = false;
+        a.fractional_lod = false;
     }
     write(&p.inputs, &[1]);
     assert_eq!(p.read(q, &p.record(1)), [load, [0; 4]]);
@@ -548,6 +549,7 @@ fn late(q: &Queue, shared: bool) {
             };
             for a in rows {
                 a.float16_filter = false;
+                a.fractional_lod = false;
             }
             p.reject(q, &p.record(1), "rebuilt native library");
         }

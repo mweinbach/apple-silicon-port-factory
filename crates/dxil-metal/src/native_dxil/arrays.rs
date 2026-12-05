@@ -386,6 +386,7 @@ pub(super) fn verify(
                         zero_bias: false,
                         instruction_clamp: sampler.then_some(false),
                         heap_lod_samplers: Box::default(),
+                        fractional_lod: false,
                         cube_samplers: None,
                         packed_samplers: None,
                         float16_filter: false,
