@@ -194,6 +194,13 @@ Reference-only processes keep the existing optional view pool behavior.
   A late edit may select a different state already available when the
   operation was encoded. Re-record if it introduces an unseen state.
   See the [visibility test](../../crates/d3d12-metal/NATIVE_SAMPLER_VISIBILITY.md).
+* Two fragment paths can honor a nonzero integral
+  [resource minimum](../../crates/d3d12-metal/NATIVE_VIEW_LOD.md).
+  A fixed image with an exclusive sampler can raise the minimum in a
+  private sampler copy. Direct heap images may share a sampler. In that
+  case the artifact must identify every sampler used with each image.
+  At submission the queue checks those selections, the mip-zero views
+  and the limits. Each sample reads the minimum from its selected image.
 * A D3D12 draw can test and sample the same depth image. The
   [attachment check](../../crates/d3d12-metal/NATIVE_DEPTH_ATTACHMENT.md)
   accepts matching single-sample D16 and D32 views
@@ -269,7 +276,7 @@ Reference-only processes keep the existing optional view pool behavior.
   live atomic R32_UINT counter view and the correct word address. Both
   allocations are pinned. See the [UAV ordering rules](../../crates/dxil-metal/src/native_dxil/memory/UAV.md)
   for the admitted device-coherent operations. Unproved view encodings,
-  nonzero resource LOD clamps, unsupported sampler modes, partial 3D UAV
+  other resource LOD clamps, unsupported sampler modes, partial 3D UAV
   depth ranges and unsupported typed access are declined.
 
 ## When Metal shares a sampler ID

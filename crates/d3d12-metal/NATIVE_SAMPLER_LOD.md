@@ -123,7 +123,13 @@ minimum still selects an available mip. Comparison instructions with a
 per-instruction minimum remain unsupported. For a fixed fragment array
 and an exclusive sampler, the renderer can also apply an integral
 [resource minimum](NATIVE_VIEW_LOD.md) in a private sampler table.
-Other nonzero resource-relative clamps remain unsupported.
+Direct heap samples can share one sampler across images with different
+minimum levels. For eligible fragment samples, the compiler records all
+sampler rows used with each image. The queue checks the final views and
+samplers. The shader applies each image's own minimum before splitting
+the filter across levels. This requires a matching 2D or 2D array view
+starting at mip zero. Older entries without those links still reject a
+nonzero minimum on the heap path.
 
 ## Slots and compatibility
 

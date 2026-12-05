@@ -184,6 +184,16 @@ The default converter gave the zero-minimum control for the observed
 descriptor. Each fragment shader retains six gradient qualifications.
 The tests use uniform decisions within each group of four pixels.
 
+Another pair of city pipelines samples three images through the direct
+descriptor heap. Each image can have a different minimum even when
+all three select the same sampler. Dropping mip levels to enforce a
+minimum changes the footprint used for anisotropic filtering. In a
+two-tap control the expected value was 0.875. Dropping levels gave
+1.0 and ignoring the minimum gave zero. The compiler keeps the full
+view and applies the selected image's minimum before choosing the
+levels for each tap. The cache records which sampler rows must pass
+the live checks for that image.
+
 ### What the captured dispatches returned
 
 The [replay tool](../../crates/d3d12-replay) restores the recorded inputs,
@@ -327,7 +337,10 @@ original verdicts intact.
   different bytes in 164 blocks. Decoding the compressed images on the
   device gives 603 different texels, with maximum absolute component
   difference 0.13671875. A descriptor fix alone cannot resolve that
-  difference.
+  difference. A CPU evaluation of the shader using separately measured
+  Metal operations reproduced all 24,576 native blocks. Changing the
+  arithmetic order reproduced most of the reference differences, but
+  left five blocks unexplained in the matching-view comparison.
 * **Single cube sampled as an array.** The original shader expects an
   array and samples cube zero in this recording. Exposing the same six
   faces as a one-cube array leaves every native byte unchanged. The
