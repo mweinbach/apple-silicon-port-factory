@@ -93,6 +93,15 @@ explicit null, an omitted slot and a skipped operation have different
 meanings. The [volume tests](../../crates/d3d12-metal/tests/gpu_native_bindings/indexed_volume.rs)
 exercise those distinctions and check the error before fence progress.
 
+The first attempt to use that shader in the city exposed another
+constraint. Two possible entries can refer to overlapping placements.
+The renderer excludes a candidate that conflicts with a required
+operand or lacks the necessary ordering. If remaining candidates
+conflict with each other, it excludes both. Selecting an excluded slot
+still faults. In a diagnostic run five dispatches completed with this
+check. None took the conditional texture read. We exercised the read
+separately with controlled inputs to the original pipeline.
+
 ### What the player needs
 
 Across both standalone inventories, 4,360 distinct input byte strings
@@ -381,6 +390,21 @@ grid was (0, 1, 1) and all output bytes survived. Those recordings had
 additional alias barriers and discards. The original submission failed
 before execution, so the corresponding live counts were unknown.
 
+We then ran with the original guest commands and checked the arguments
+on the GPU at each command. When a supported indirect dispatch could
+only proceed safely with zero work, the renderer held its launch count
+at zero and required a valid empty grid in the completion report.
+A missing report or nonempty grid fails the submission. Empty work neither
+initializes the output nor transfers ownership. As with other late GPU
+errors, there is no rollback of commands already queued.
+
+At each of eleven reductions from 960 × 540 down to 484 × 272, we
+observed two nonempty tiled writes followed by two empty commands.
+All 44 GPU checks passed. At the first reduction the two
+writers each had 5,850 groups. Both later grids were (0, 1, 1) at
+different addresses. This run subsequently rejected an overlapping
+3D texture candidate. The results apply to the completed submissions.
+
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
 image. A later compute shader needs stencil from the smaller image.
@@ -411,8 +435,7 @@ Both masks matched at every pixel. In the latter run we also read all
 10,368,000 bytes of the replacement planes after the clear. Both were
 zero. These checks cover the selected order within one recording. In
 58 of 629 traced transfers the old stencil read appeared in a later
-submission. Those reads require separate investigation because the
-renderer scheduled the overlapping clear first.
+submission, after the renderer had already issued the overlapping clear.
 
 We checked this order in another diagnostic run with the other history
 transitions still explicit. A signal separated the submissions. In 19
@@ -422,6 +445,27 @@ matched the damaged stencil bit test at all 10,005,248 pixels. It
 differed from the prediction using the copy at 389,120 pixels. Delaying
 the clear within one list cannot protect these reads. The source gives
 no portable inheritance guarantee across this overlap.
+
+For a later read-only submission the renderer now requires evidence
+that the independent whole copy is intact, the larger replacement
+still contains the exact clear and both operations are ordered on the
+same queue. It copies both planes back to the smaller placement, runs
+the original work and repeats the identical whole clear on the larger
+placement. It checks the physical completions and GPU reports before
+publishing success. This compatibility behavior keeps the original
+bindings and reports the additional work. Unsupported reuse can still
+fail. An error cannot undo work the GPU has already received.
+
+We checked 83 such recoveries with logging alone and 46 in a second
+run with readbacks. These diagnostics kept the extra transitions on
+other history images. In the second run every restored plane matched
+the independent copy. Every replacement depth and stencil byte
+matched the requested depth and chosen stencil before and after the
+read. In 23 cases we also followed the exact slots and constants to
+the shader. Its mask matched the copy-based prediction at all
+12,111,616 pixels, including 1,416,110 set results. These runs had
+different inputs. They check the chosen behavior against each run's
+own preserved image.
 
 ### What the captured dispatches returned
 
