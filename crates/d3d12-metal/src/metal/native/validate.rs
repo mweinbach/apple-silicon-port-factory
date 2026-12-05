@@ -95,7 +95,7 @@ impl Plan {
                         .map_err(|e| check.diagnostic(e))?;
                 }
                 aliases.cube_filter.check(group, live, keep)?;
-                aliases.heap_lod.check(group, live, keep)?;
+                aliases.view_lod.check(group, live, keep)?;
                 // A projected table can omit indexed draw ranges only after
                 // proving the shader will use their separate directories.
                 if let Some(args) = draw {
@@ -306,16 +306,11 @@ impl Check {
     ) -> Result<(), String> {
         let a = &self.access;
         let exact = live.written_view(address, a, slot, &aliases.indexed_slots)?;
-        if !a.heap_lod_samplers.is_empty() && f32::from_bits(slot.metadata as u32) != 0. {
-            return super::view_lod::admit_heap(self, slot, exact, live, keep, aliases);
-        }
-        if let Some(pair) = aliases
-            .tables
-            .as_ref()
-            .and_then(|t| t.sample_pair)
-            .filter(|p| p.applies(self, binding, slot))
-        {
-            return pair.admit(self, slot, exact, live, keep, aliases);
+        if f32::from_bits(slot.metadata as u32) != 0. {
+            let legacy = aliases.tables.as_ref().and_then(|t| t.sample_pair);
+            if !a.heap_lod_samplers.is_empty() || legacy.is_some_and(|p| p.applies(self, binding)) {
+                return super::view_lod::admit(self, slot, exact, live, keep, aliases);
+            }
         }
         if a.kind == Kind::Sampler {
             let shared = a.instruction_clamp == Some(true) && slot.metadata >> 32 == 0;

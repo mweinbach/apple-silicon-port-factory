@@ -120,6 +120,10 @@ fn pipeline(vs: &[u8], ps: &[u8]) -> Arc<GraphicsPipeline> {
         ],
         vec![],
     );
+    with_root(rs, vs, ps)
+}
+
+fn with_root(rs: Arc<RootSignature>, vs: &[u8], ps: &[u8]) -> Arc<GraphicsPipeline> {
     let mut blend = BlendDesc::default();
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let desc = GraphicsDesc {
@@ -340,17 +344,29 @@ fn levels(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource, one: &
     d.check(q, &d.record(p, 0.125, 4), [0.5, 1., 16., 7.]);
 }
 
+// Without the operation links the plans are indistinguishable. The gather
+// cannot inherit the ordinary sample permission, including on cache replay.
+fn check_gather(ordinary: &GraphicsPipeline, gather: &GraphicsPipeline) {
+    let bindings = |p: &GraphicsPipeline| {
+        let ps = p.ps.as_ref().unwrap();
+        assert_eq!(ps.producer, ShaderProducer::NativeDxil);
+        let Some(dxil_metal::native::NativeBindings::Dxil(rows)) = &ps.native_bindings else {
+            panic!()
+        };
+        rows.clone()
+    };
+    let mut rows = bindings(ordinary);
+    let sampler = rows.iter().position(|a| a.class == Class::Sampler).unwrap() as u32;
+    let image = rows.iter_mut().find(|a| a.sampled).unwrap();
+    assert_eq!(image.heap_lod_samplers.as_ref(), &[sampler]);
+    image.heap_lod_samplers = Box::default();
+    assert_eq!(rows, bindings(gather));
+}
+
 fn image_levels(q: &Queue, d: &Draw, two: &Resource, one: &Resource) {
     let p = pipeline(VS, include_bytes!("../fixtures/view_lod.sample_2d.dxil"));
     let gather = pipeline(VS, include_bytes!("../fixtures/view_lod.gather_2d.dxil"));
-    let ps = p.ps.as_ref().unwrap();
-    assert_eq!(ps.producer, ShaderProducer::NativeDxil);
-    // Only the original module distinguishes this extra use of mip zero,
-    // including when loading both pipelines from the cache.
-    assert_eq!(
-        ps.native_bindings,
-        gather.ps.as_ref().unwrap().native_bindings
-    );
+    check_gather(&p, &gather);
     d.sampler(SamplerDesc {
         filter: 0x15,
         max_anisotropy: 1,
@@ -396,26 +412,13 @@ fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline)
         (VS, GATHER, [0., 1., 4., 7.]),
         (
             VS,
-            include_bytes!("../fixtures/view_lod.share.dxil").as_slice(),
-            [0., 2., 4., 7.],
-        ),
-        (
-            include_bytes!("../fixtures/view_lod.share_vs.dxil").as_slice(),
-            PS,
-            [0., 1., 4., 7.],
-        ),
-        (
-            VS,
             include_bytes!("../fixtures/view_lod.instruction_min.dxil").as_slice(),
             [1., 1., 0., 0.],
         ),
     ] {
         let p = pipeline(vs, ps);
         if ps == GATHER {
-            assert_eq!(
-                p.ps.as_ref().unwrap().native_bindings,
-                ordinary.ps.as_ref().unwrap().native_bindings
-            );
+            check_gather(ordinary, &p);
         }
         d.set(0, two, &array(0.));
         d.check(q, &d.record(&p, SMALL, 4), expected);
@@ -423,6 +426,26 @@ fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline)
         d.set(0, two, &array(4.));
         d.refuse(q, &l, "ResourceMinLODClamp");
     }
+
+    // Two independent minima on the same sampler. Raising that sampler
+    // globally would give 8 for red on the second draw.
+    let p = pipeline(VS, include_bytes!("../fixtures/view_lod.share.dxil"));
+    d.set(0, two, &array(0.));
+    d.check(q, &d.record(&p, SMALL, 4), [0., 2., 4., 7.]);
+    let l = d.record(&p, SMALL, 4);
+    d.set(0, two, &array(4.));
+    d.check(q, &l, [4., 2., 4., 7.]);
+    d.set(1, two, &array(2.));
+    d.check(q, &d.record(&p, SMALL, 4), [6., 2., 4., 7.]);
+
+    // A vertex sample can share s5. It still lacks its own floor proof.
+    let p = pipeline(include_bytes!("../fixtures/view_lod.share_vs.dxil"), PS);
+    let retry = d.record(&p, SMALL, 4);
+    d.refuse(q, &retry, "ResourceMinLODClamp");
+    d.set(1, two, &array(0.));
+    d.check(q, &retry, [4., 1., 4., 7.]);
+    d.set(0, two, &array(0.));
+    d.check(q, &d.record(&p, SMALL, 4), [0., 1., 4., 7.]);
 }
 
 fn sampler_changes(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource) {

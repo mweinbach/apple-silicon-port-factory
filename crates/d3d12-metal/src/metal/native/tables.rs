@@ -1,4 +1,5 @@
-//! A shader can require a different Metal texture type or format at one table slot.
+//! A shader can require a different Metal texture type, format or relative
+//! mip minimum at one table slot.
 //! Reserve private root storage at recording. Only submission knows which
 //! volatile slots need a sibling view. Never rewrite a guest descriptor.
 use super::{
@@ -140,14 +141,22 @@ impl Projection {
     }
 }
 
+// A selected slice can need both a sibling texture and a view-relative
+// minimum. Keep the two proofs independent, even at the same slot.
+#[derive(Default)]
+struct Replacement {
+    view: Option<(Projection, u64)>,
+    minimum: Option<u32>,
+}
+
 // Root byte offset -> relative slot -> exact replacement. Different
 // parameters may legitimately need different views of the same heap slot.
 #[derive(Default)]
 pub(super) struct Selection {
     direct_compute: bool,
     pub(super) sample_pair: Option<super::SamplePair>,
-    pub(super) minimum: Option<u32>,
-    slots: BTreeMap<u32, BTreeMap<u32, (Projection, u64)>>,
+    pub(super) legacy_minimum: Option<u32>,
+    slots: BTreeMap<u32, BTreeMap<u32, Replacement>>,
     pub(super) uint_loads: Vec<Generation>,
 }
 
@@ -173,20 +182,35 @@ impl Selection {
         matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
     }
 
+    fn replacement(&mut self, binding: Binding) -> Result<&mut Replacement, String> {
+        let Binding::Table { offset, index } = binding else {
+            return Err("a projected view needs a root table".into());
+        };
+        Ok(self.slots.entry(offset).or_default().entry(index).or_default())
+    }
+
+    pub(super) fn relative_minimum(&mut self, binding: Binding, minimum: u32) -> Result<(), String> {
+        if self
+            .replacement(binding)?
+            .minimum
+            .replace(minimum)
+            .is_some_and(|old| old != minimum)
+        {
+            return Err("conflicting resource minima at one table slot".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn insert(
         &mut self,
         binding: Binding,
         projection: Projection,
         id: u64,
     ) -> Result<(), String> {
-        let Binding::Table { offset, index } = binding else {
-            return Err("a projected view needs a root table".into());
-        };
         if self
-            .slots
-            .entry(offset)
-            .or_default()
-            .insert(index, (projection, id))
+            .replacement(binding)?
+            .view
+            .replace((projection, id))
             .is_some_and(|old| old != (projection, id))
         {
             return Err("conflicting projected views at one table slot".into());
@@ -202,16 +226,16 @@ impl Selection {
         keep: &mut Pins,
     ) -> Result<(), String> {
         let mut tables = Vec::new();
-        if let Some(minimum) = self.minimum {
+        if let Some(minimum) = self.legacy_minimum {
             let pair = self
                 .sample_pair
                 .ok_or("missing ResourceMinLODClamp proof")?;
             tables.push(pair.publish(minimum, checks, live, keep)?);
         }
-        for (&offset, ids) in &self.slots {
+        for (&offset, slots) in &self.slots {
             // Check after *all* ordinary rows. The load can come before
             // or after the sample and must name the very same managed write.
-            for &(projection, _) in ids.values() {
+            for (projection, _) in slots.values().filter_map(|s| s.view) {
                 if let Projection::Float(generation) = projection {
                     if !self.uint_loads.contains(&generation) {
                         return Err("R32_UINT float sampling requires a separate fixed unsigned load of the same tracked view".into());
@@ -234,7 +258,13 @@ impl Selection {
                     .access
                     .descriptor_range(u32::MAX)
                     .map_err(|e| e.to_string())?;
-                for (_, &(projection, _)) in ids.range(span.clone()) {
+                for (_, replacement) in slots.range(span.clone()) {
+                    if replacement.minimum.is_some() && c.access.heap_lod_samplers.is_empty() {
+                        return Err("another shader access needs the original resource minimum".into());
+                    }
+                    let Some((projection, _)) = replacement.view else {
+                        continue;
+                    };
                     if !projection.accepts(c) {
                         return Err(match projection {
                             Projection::Cube => {
@@ -270,8 +300,14 @@ impl Selection {
                 for (i, _, mut slot) in
                     live.slots(heap, table, &c.access, c.required_slots, keep)?
                 {
-                    if let Some(&(_, id)) = ids.get(&i) {
-                        slot.texture_view_id = id;
+                    if let Some(replacement) = slots.get(&i) {
+                        if let Some((_, id)) = replacement.view {
+                            slot.texture_view_id = id;
+                        }
+                        if let Some(minimum) = replacement.minimum {
+                            let low = u64::from((minimum as f32).to_bits());
+                            slot.metadata = (slot.metadata & !u64::from(u32::MAX)) | low;
+                        }
                     }
                     if i >= count {
                         return Err("projected slot outside the admitted ranges".into());
@@ -320,7 +356,12 @@ impl Selection {
         if let Some((stride, original)) = &args.ordinary {
             restore(*stride, original)?;
         }
-        for (projection, _) in self.slots.values().flat_map(|ids| ids.values()) {
+        for (projection, _) in self
+            .slots
+            .values()
+            .flat_map(|slots| slots.values())
+            .filter_map(|s| s.view)
+        {
             projection.warn();
         }
         keep.tables.push(Published {

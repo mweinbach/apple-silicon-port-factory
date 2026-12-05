@@ -61,7 +61,7 @@ pub(super) struct Aliases {
     pub(super) tables: Option<super::tables::Selection>,
     pub(super) cube_filter: super::cube_filter::Uses,
     pub(super) line_heap: Option<std::sync::Arc<super::line::Heap>>,
-    pub(super) heap_lod: super::view_lod::HeapLimits,
+    pub(super) view_lod: super::view_lod::Limits,
     pub(super) shared_arrays: Option<super::array_uav::Shared>,
     // Other readers can reach the same physical slots through different
     // root parameters. They still need the final writes for those slots.
