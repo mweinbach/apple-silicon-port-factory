@@ -176,6 +176,7 @@ pub(super) fn project(
     view: &View,
     keep: &Pins,
     aliases: &mut Aliases,
+    origin: super::aliases::Origin,
 ) -> Result<bool, String> {
     let Some(heap) = &aliases.line_heap else {
         return Ok(false);
@@ -225,7 +226,7 @@ pub(super) fn project(
         },
     )?;
     // Retain the whole original interval in overlap and placement checks.
-    aliases.texture(owner, mips, slices, Mode::Read);
+    aliases.texture_from(owner, mips, slices, Mode::Read, origin);
     static WARN: Once = Once::new();
     WARN.call_once(|| {
         log::warn!(target: "d3d",

@@ -221,6 +221,12 @@ impl Resident {
     }
 }
 
+impl Pins {
+    pub(super) fn pinned_generation(&self, owner: usize) -> Option<Generation> {
+        self.allocations.get(&owner).map(|r| r.generation)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pins {
     dispatch: Option<placement::Spans>,
