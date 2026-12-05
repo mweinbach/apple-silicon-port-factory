@@ -1064,13 +1064,19 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
         usage |= MTLTextureUsage::ShaderAtomic;
     }
     let fi = format::info(desc.Format);
-    // PixelFormatView disables lossless compression, and Metal needs it only
-    // for views that change the pixel layout: sRGB/linear casts don't, and
-    // the members of a D3D12 typeless colour family share one layout.
-    // Depth/stencil resources keep it for plane and depth-as-colour views,
-    // and typeless BC resources (which never have lossless framebuffer
-    // compression) keep it for signed/unsigned/float casts (e.g. BC4/5/6H).
+    // PixelFormatView can disable lossless compression. Keep it for depth
+    // planes and typeless BC casts. Native binding also retains a Metal view
+    // before checking the final UAV at submission. Metal validation requires
+    // this usage for RG32Float -> RG32Uint and the analogous RG16/RG8 casts,
+    // even with identical channel widths. The shared descriptor keeps placed
+    // size queries and both allocation paths consistent.
+    let native_pair_cast = matches!(desc.Format, 15 | 33 | 48)
+        && flags & resource_flags::ALLOW_UNORDERED_ACCESS != 0
+        && matches!((desc.Dimension, ty),
+            (dim::TEXTURE2D, MTLTextureType::Type2D) | (dim::TEXTURE3D, MTLTextureType::Type3D))
+        && super::native::enabled();
     if allow_depth
+        || native_pair_cast
         || fi.has_stencil()
         || fmt == MTLPixelFormat::Depth32Float_Stencil8
         || (fi.block_w > 1 && fi.num == format::Num::Typeless)
@@ -2546,6 +2552,36 @@ mod tests {
             let (td, _) = texture_descriptor(&d, MTLTextureUsage::empty()).unwrap();
             assert_eq!(td.textureType(), ty);
             assert_eq!((td.width(), td.height(), td.arrayLength()), (8, 1, usize::from(layers)));
+        }
+    }
+
+    #[test]
+    fn paired_cast_usage_is_limited_to_native_typeless_uavs() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            SampleCount: 1,
+            MipLevels: 1,
+            Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let casts = |d: ResourceDesc| {
+            let (td, _) = texture_descriptor(&d, MTLTextureUsage::empty()).unwrap();
+            td.usage().contains(MTLTextureUsage::PixelFormatView)
+        };
+        let native = crate::metal::native::enabled();
+        for format in [15, 33, 48] {
+            let d = ResourceDesc { Format: format, ..d };
+            assert_eq!(casts(d), native);
+            assert_eq!(casts(ResourceDesc { Dimension: dim::TEXTURE3D, DepthOrArraySize: 3, ..d }), native);
+            assert!(!casts(ResourceDesc { Flags: 0, ..d }));
+            assert!(!casts(ResourceDesc { Dimension: dim::TEXTURE1D, ..d }));
+            assert!(!casts(ResourceDesc { DepthOrArraySize: 2, ..d }));
+        }
+        for format in [16, 17, 26, 34, 35, 36, 39, 49, 50] {
+            assert!(!casts(ResourceDesc { Format: format, ..d }));
         }
     }
 
