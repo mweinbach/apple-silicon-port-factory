@@ -2,6 +2,7 @@
 //! typed array interpretation of Metal Shader Converter's forceTextureArray
 //! option. Both it and native DXIL sample at (u, 0.5). Its explicit layer
 //! is zero relative to the view. Give native DXIL a real 2D sibling.
+//! See NATIVE_HEAP_LINES.md for the admission rules and typed control.
 use super::{
     aliases::{Aliases, Mode},
     guarded::Shared,
@@ -58,14 +59,12 @@ pub(in crate::metal) struct Heap {
     buffer: Shared,
 }
 
-struct Layout {
+pub(super) struct Layout {
     source: BoundHeap,
+    // A true entry may need a line view. A false entry must stay unchanged.
     lines: BTreeMap<u32, bool>,
     heap: Arc<Heap>,
 }
-
-#[derive(Default)]
-pub(super) struct Cache(Option<Layout>);
 
 fn layout(checks: &[Check]) -> Option<(BoundHeap, BTreeMap<u32, bool>)> {
     if !checks.iter().any(sample) {
@@ -117,7 +116,7 @@ impl Plan {
             return Err("missing native draw for private resource heap".into());
         };
         let count = *lines.last_key_value().unwrap().0 as usize + 1;
-        let compatible = self.line_cache.0.as_mut().filter(|l| {
+        let compatible = self.line_cache.as_mut().filter(|l| {
             l.source == source
                 && l.heap.buffer.0.length() / size_of::<Slot>() >= count
                 && lines
@@ -137,7 +136,7 @@ impl Plan {
                 return Ok(None);
             };
             let bytes = count.next_power_of_two().min(limit) * size_of::<Slot>();
-            self.line_cache.0.insert(Layout {
+            self.line_cache.insert(Layout {
                 source,
                 lines: BTreeMap::new(),
                 heap: Arc::new(Heap {
@@ -228,7 +227,13 @@ pub(super) fn project(
     // Retain the whole original interval in overlap and placement checks.
     aliases.texture(owner, mips, slices, Mode::Read);
     static WARN: Once = Once::new();
-    WARN.call_once(|| log::warn!(target: "d3d",
-        "native fragment samples a BC1 Texture2DArray SRV as Texture1D at (u, 0.5) in the first visible layer. D3D does not guarantee this dimension mismatch"));
+    WARN.call_once(|| {
+        log::warn!(target: "d3d",
+            "native fragment samples a BC1 Texture2DArray SRV as Texture1D if reached \
+             (shader {:032x}, heap slot {index}, DXGI {dxgi}). Following Metal Shader Converter \
+             array compatibility at (u, 0.5) in the first visible layer ({}). \
+             D3D does not guarantee a value for this dimension mismatch.",
+            c.key, slices.0);
+    });
     Ok(true)
 }

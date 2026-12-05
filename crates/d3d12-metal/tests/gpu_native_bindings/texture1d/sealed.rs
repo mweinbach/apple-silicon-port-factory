@@ -9,15 +9,15 @@ use dxil_metal::{
 };
 use std::path::Path;
 
-fn seal(root: &Path, cache: &Path) {
+fn seal(root: &Path, cache: &Path, recipe_count: usize, request_count: usize) {
     fs::write(root.join("game.toml"), "name = \"1D test\"\n").unwrap();
     let recipes =
         export_portable_manifests(&[root.join("recipes")], &cache.join(precompiled::RECIPES))
             .unwrap();
-    assert_eq!(recipes.recipes_written, 4);
+    assert_eq!(recipes.recipes_written, recipe_count);
     let (requests, _) =
         Manifest::export_portable(&[root.join("requests")], &cache.join("manifest")).unwrap();
-    assert_eq!(requests, 5);
+    assert_eq!(requests, request_count);
     let rtz = rtz_fp_conversion_enabled();
     let mut target = native_target().unwrap();
     target.msl.std_version = "metal4.1";
@@ -33,7 +33,7 @@ fn seal(root: &Path, cache: &Path) {
         gpu_family: CompileOptions::default().min_gpu_family as u32,
         moltenvk: false,
         requests,
-        recipes: 4,
+        recipes: recipe_count,
     };
     bundle.seal().unwrap();
 }
@@ -41,6 +41,16 @@ fn seal(root: &Path, cache: &Path) {
 #[test]
 #[ignore = "requires Metal 4 and the offline macOS Metal compiler to build the sealed utilities"]
 fn reload() {
+    replay("texture1d::sealed::reload", run, 4, 5);
+}
+
+#[test]
+#[ignore = "requires Metal 4 and the offline macOS Metal compiler to build the sealed utilities"]
+fn heap_lines() {
+    replay("texture1d::sealed::heap_lines", heap::run, 2, 3);
+}
+
+fn replay(test: &str, exercise: fn(&Queue), recipes: usize, requests: usize) {
     const CHILD: &str = "PORT_TEST_LINE_BUNDLE";
     if let Some(root) = env::var_os(CHILD) {
         let root = Path::new(&root);
@@ -61,15 +71,16 @@ fn reload() {
                     report.pso_new_compiles,
                     report.tier1_new_compiles
                 ),
-                (4, 0, 4, 0)
+                (recipes, 0, recipes, 0)
             );
             eprintln!(
-                "built four destination pipelines on {}",
+                "built {recipes} destination pipelines on {}",
                 report.device_identity
             );
         }
         let q = Queue::new(ListType::Direct, "sealed native 1D").unwrap();
-        run(&q);
+        exercise(&q);
+        converters::assert_no_converters();
         let stats = ShaderPipeline::global().unwrap().stats();
         eprintln!(
             "sealed player={player}, {} conversions, {} disk hits",
@@ -77,17 +88,17 @@ fn reload() {
         );
         if player {
             assert_eq!(stats.compiles, 0);
-            assert!(stats.disk_hits >= 5);
+            assert!(stats.disk_hits >= requests as u64);
             precompiled::Bundle::verify(&cache).unwrap();
         } else {
-            assert!(stats.compiles >= 5);
-            seal(root, &cache);
+            assert!(stats.compiles >= requests as u64);
+            seal(root, &cache, recipes, requests);
         }
         return;
     }
     let root = private_root();
     for player in [false, true] {
-        let mut cmd = test_child("texture1d::sealed::reload");
+        let mut cmd = test_child(test);
         cmd.env(CHILD, &root)
             .env_remove("PORT_TEST_LINE_PLAYER")
             .env("METAL_IRCONVERTER_DYLIB", root.join("absent.dylib"));

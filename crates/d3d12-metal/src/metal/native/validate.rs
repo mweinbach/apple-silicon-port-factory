@@ -157,7 +157,9 @@ impl Check {
                 {
                     // Copy precisely the slot being checked, including its
                     // metadata. A qualified line below replaces only the ID.
-                    if matches!(self.access.binding, Binding::Heap { .. }) && self.access.class != Class::Sampler {
+                    if matches!(self.access.binding, Binding::Heap { .. })
+                        && self.access.class != Class::Sampler
+                    {
                         if let Some(h) = &aliases.line_heap {
                             h.write(index, slot)?;
                         }
@@ -373,7 +375,9 @@ impl Check {
         }
         let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
         let owner = std::sync::Arc::as_ptr(resource) as usize;
-        if exact.is_some() && super::line::project(self, slot, owner, view, keep, aliases)? {
+        if aliases.line_heap.is_some() && exact.is_some()
+            && super::line::project(self, slot, owner, view, keep, aliases)?
+        {
             return Ok(());
         }
         let mut projected_uav = None;

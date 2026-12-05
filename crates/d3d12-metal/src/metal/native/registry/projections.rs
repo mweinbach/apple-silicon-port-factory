@@ -30,6 +30,18 @@ impl Drop for View {
     }
 }
 
+// minLOD is optional before Metal 4.1. Check the retained object, including
+// the case where a view request fell back to a texture without a floor.
+fn hardware_minimum(source: &MtlTexture) -> f32 {
+    let getter: objc2::runtime::Bool =
+        unsafe { objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)] };
+    if getter.as_bool() {
+        unsafe { objc2::msg_send![source, minLOD] }
+    } else {
+        0.
+    }
+}
+
 impl Pins {
     pub(in crate::metal::native) fn sample_line(
         &self,
@@ -40,33 +52,35 @@ impl Pins {
         let usage = MTLTextureUsage::ShaderRead;
         // Verify the whole source. Request just its first *visible* layer
         // from the parent, keeping the original mip origin and swizzle.
-        self.sibling(owner, id, expected.mips, (expected.slices.0, 1), usage, |source| {
-            if source.textureType() != Ty::Type2DArray
-                || source.textureType().0 != expected.ty
-                || source.pixelFormat().0 != expected.format
-                || source.arrayLength() != expected.slices.1 as usize
-                || source.sampleCount() != 1
-                || source.swizzle() != unpack_swizzle(expected.swizzle)
-                || expected.min_lod_bits != 0
-                || !source.usage().contains(usage)
-            {
-                return Err("Metal view differs from the sampled line source".into());
-            }
-            let getter: objc2::runtime::Bool =
-                unsafe { objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)] };
-            if getter.as_bool() {
-                let floor: f32 = unsafe { objc2::msg_send![source, minLOD] };
-                if floor != 0. {
+        self.sibling(
+            owner,
+            id,
+            expected.mips,
+            (expected.slices.0, 1),
+            usage,
+            |source| {
+                if source.textureType() != Ty::Type2DArray
+                    || source.textureType().0 != expected.ty
+                    || source.pixelFormat().0 != expected.format
+                    || source.arrayLength() != expected.slices.1 as usize
+                    || source.sampleCount() != 1
+                    || source.swizzle() != unpack_swizzle(expected.swizzle)
+                    || expected.min_lod_bits != 0
+                    || !source.usage().contains(usage)
+                {
+                    return Err("Metal view differs from the sampled line source".into());
+                }
+                if hardware_minimum(source) != 0. {
                     return Err("unexpected hardware minimum on sampled line source".into());
                 }
-            }
-            let (first, count) = expected.mips;
-            Ok(Some((
-                source.pixelFormat(),
-                Ty::Type2D,
-                NSRange::new(first as usize, count as usize),
-            )))
-        })
+                let (first, count) = expected.mips;
+                Ok(Some((
+                    source.pixelFormat(),
+                    Ty::Type2D,
+                    NSRange::new(first as usize, count as usize),
+                )))
+            },
+        )
     }
 
     pub(in crate::metal::native) fn project(
@@ -179,15 +193,9 @@ impl Pins {
             {
                 return Err("Metal view differs from the clamped SRV".into());
             }
-            // minLOD is optional before Metal 4.1. Check the retained
-            // object, including fallback when the view request failed.
-            let getter: objc2::runtime::Bool =
-                unsafe { objc2::msg_send![source, respondsToSelector: objc2::sel!(minLOD)] };
-            if getter.as_bool() {
-                let floor: f32 = unsafe { objc2::msg_send![source, minLOD] };
-                if floor != 0. && floor.to_bits() != expected.min_lod_bits {
-                    return Err("unexpected hardware minimum on clamped SRV".into());
-                }
+            let floor = hardware_minimum(source);
+            if floor != 0. && floor.to_bits() != expected.min_lod_bits {
+                return Err("unexpected hardware minimum on clamped SRV".into());
             }
             match (source.textureType(), requested) {
                 (Ty::Type2DArray, Ty::Type2DArray) | (Ty::Type2D, Ty::Type2D) => Ok(None),
@@ -268,13 +276,20 @@ impl Pins {
                 )
             }
             .ok_or("cannot create projected Metal view")?;
+            // Only an array-to-image projection can shorten the slice
+            // range. Preserve Metal's cube count for both cube types.
+            let length = if source.textureType() == Ty::Type2DArray && ty == Ty::Type2D {
+                slices.length
+            } else {
+                source.arrayLength()
+            };
             if view
                 .parentTexture()
                 .is_none_or(|p| mtl_tex_id(&p) != mtl_tex_id(&base))
                 || view.parentRelativeLevel() != levels.location
                 || view.mipmapLevelCount() != levels.length
                 || view.parentRelativeSlice() != slices.location
-                || view.arrayLength() != if ty == Ty::Type2D { 1 } else { source.arrayLength() }
+                || view.arrayLength() != length
                 || view.sampleCount() != source.sampleCount()
                 || view.width() != (base.width() >> levels.location).max(1)
                 || view.height() != (base.height() >> levels.location).max(1)
