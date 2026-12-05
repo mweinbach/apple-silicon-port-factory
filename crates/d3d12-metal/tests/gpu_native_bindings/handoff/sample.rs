@@ -291,9 +291,7 @@ fn partial_history(q: &Queue) {
     decline(q, &f.pair(), NO_WRITE);
 }
 
-fn refusal(q: &Queue) {
-    let f = Case::new(q);
-    f.seed(q);
+fn refusal(q: &Queue, f: &Case, live: bool) {
     let partial = dispatch(PARTIAL, true, &f.mid, &f.new);
     let [x, y, z] = grid(NEW);
     for (d, groups, why) in [
@@ -303,7 +301,7 @@ fn refusal(q: &Queue) {
         (&partial, [x, y, z], MISSING),
     ] {
         let mut l = begin(&f.a);
-        f.read(&mut l, true);
+        f.read(&mut l, live);
         f.store(&mut l, d, groups);
         l.close().unwrap();
         decline(q, &l, why);
@@ -313,7 +311,7 @@ fn refusal(q: &Queue) {
     // allocation must also stay inaccessible after a successful transfer.
     for (r, why) in [(&f.mid, NO_LINK), (&f.old, MISSING)] {
         let mut l = begin(&f.a);
-        f.read(&mut l, true);
+        f.read(&mut l, live);
         let _intervening = snapshot(&mut l, r, 0x40);
         f.store(&mut l, &f.copy, grid(NEW));
         l.close().unwrap();
@@ -323,7 +321,7 @@ fn refusal(q: &Queue) {
     // steps. Neither the register numbers nor the shader identity suffice.
     let unrelated = dispatch(READ, false, &f.seed, &f.mid);
     let mut l = begin(&f.a);
-    f.read(&mut l, true);
+    f.read(&mut l, live);
     l.barrier_list(&[transition(&f.mid, 0x40, 8)]);
     unrelated.bind(&mut l);
     indirect(&mut l, &f.quiet);
@@ -333,7 +331,7 @@ fn refusal(q: &Queue) {
     decline(q, &l, NO_LINK);
 
     let mut first = begin(&f.a);
-    f.read(&mut first, true);
+    f.read(&mut first, live);
     first.close().unwrap();
     let mut last = begin(&f.a);
     f.store(&mut last, &f.copy, grid(NEW));
@@ -342,7 +340,7 @@ fn refusal(q: &Queue) {
     assert!(e.contains(MISSING), "{e}");
 
     let mut l = begin(&f.a);
-    f.read(&mut l, true);
+    f.read(&mut l, live);
     f.store(&mut l, &f.copy, grid(NEW));
     let _tail = snapshot(&mut l, &f.old, 0x40);
     l.close().unwrap();
@@ -350,7 +348,7 @@ fn refusal(q: &Queue) {
 
     let predicate = buffer(&[1, 0]);
     let mut l = begin(&f.a);
-    f.read(&mut l, true);
+    f.read(&mut l, live);
     l.set_predication_buffer(IndirectBuffer::new(&predicate, 0).unwrap(), 1)
         .unwrap();
     f.store(&mut l, &f.copy, grid(NEW));
@@ -365,6 +363,8 @@ pub(super) fn run(q: &Queue) {
     }
     failed_history(q);
     partial_history(q);
-    refusal(q);
+    let f = Case::new(q);
+    f.seed(q);
+    refusal(q, &f, true);
     order::run(q);
 }

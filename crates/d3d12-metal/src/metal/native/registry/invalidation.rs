@@ -625,6 +625,72 @@ mod tests {
     }
 
     #[test]
+    fn reverse_order_can_prove_history_but_never_invalidation() {
+        let q = Arc::new(Mutex::new(None));
+        let weak = Arc::downgrade(&q);
+        let other = Arc::new(Mutex::new(None));
+        for scope in [Scope::Ordinary, Scope::FullSample] {
+            let mut old = State::default();
+            let mut incoming = State::default();
+            let write = enqueue(&mut old, &q);
+            enqueue(&mut incoming, &q);
+            assert!(old.sample_history(&incoming, &weak).is_none());
+            old.confirm(&write, "earlier", scope);
+            let (w, reader_end, incoming_end) = old.sample_history(&incoming, &weak).unwrap();
+            assert_eq!(w.begin, write.begin);
+            assert!(w.begin < reader_end && reader_end < incoming_end);
+            assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_none());
+            assert!(old
+                .sample_history(&incoming, &Arc::downgrade(&other))
+                .is_none());
+
+            // A late receipt cannot jump over another contact on the reader.
+            let next = enqueue(&mut old, &q);
+            enqueue(&mut incoming, &q);
+            old.confirm(&write, "delayed", scope);
+            assert!(old.sample_history(&incoming, &weak).is_none());
+            old.confirm(&next, "current", scope);
+            assert!(old.sample_history(&incoming, &weak).is_some());
+            enqueue(&mut incoming, &other);
+            enqueue(&mut incoming, &q);
+            assert!(old.sample_history(&incoming, &weak).is_none());
+        }
+    }
+
+    #[test]
+    fn sampled_history_needs_separate_complete_ordered_admissions() {
+        let q = Arc::new(Mutex::new(None));
+        let weak = Arc::downgrade(&q);
+        for (reader_complete, incoming_complete) in [(false, true), (true, false), (true, true)] {
+            let mut old = State::default();
+            let mut incoming = State::default();
+            let write = Arc::new(Batch::new(Some(&q), false, reader_complete));
+            old.contact(&write);
+            old.confirm(&write, "reader", Scope::Ordinary);
+            let next = Arc::new(Batch::new(Some(&q), false, incoming_complete));
+            incoming.contact(&next);
+            next.enqueued.store(stamp(), Ordering::Release);
+            assert!(old.sample_history(&incoming, &weak).is_none());
+            // Even with both enqueues visible, admission order alone cannot
+            // decide which executed first.
+            write.enqueued.store(stamp(), Ordering::Release);
+            assert!(old.sample_history(&incoming, &weak).is_none());
+
+            let mut same = State::default();
+            same.contact(&write);
+            assert!(old.sample_history(&same, &weak).is_none());
+            let last = Arc::new(Batch::new(Some(&q), false, incoming_complete));
+            incoming.contact(&last);
+            assert!(old.sample_history(&incoming, &weak).is_none());
+            last.enqueued.store(stamp(), Ordering::Release);
+            assert_eq!(
+                old.sample_history(&incoming, &weak).is_some(),
+                reader_complete && incoming_complete
+            );
+        }
+    }
+
+    #[test]
     fn publication_before_enqueue_is_not_queue_order() {
         let q = Arc::new(Mutex::new(None));
         let mut old = State::default();
