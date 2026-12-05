@@ -496,13 +496,14 @@ impl Check {
                         || a.write
                         || a.atomic
                         || a.globally_coherent
+                        || a.raster_ordered
                         || a.counter
                         || !matches!(
                             (*dxgi, component, a.comparison, a.sampled, a.texel_load),
-                            (21, 9, true, true, _) | (22, 5, false, false, true)
+                            (21, 9, false, _, _) | (21, 9, true, true, _) | (22, 5, false, false, true)
                         )
                     {
-                        return Err("D32S8 requires a native DXIL compute depth comparison or unsigned stencil load".into());
+                        return Err("D32S8 requires a native DXIL compute float depth read, depth comparison or unsigned stencil load".into());
                     }
                     aliases.texture(owner, *mips, *slices, Mode::Read);
                     return Ok(());

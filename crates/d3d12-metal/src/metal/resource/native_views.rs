@@ -8,8 +8,7 @@ impl Resource {
     pub(super) fn native_texture_id(&self, key: ViewKey, view: &MtlTexture) -> Option<u64> {
         // Never publish a depth view with different channels from the
         // requested ones. Admission relies on the swizzle surviving the copy.
-        if crate::metal::views::depth_srv_format(MTLPixelFormat(key.format)).is_some()
-            && key.ty == MTLTextureType::Type2D.0
+        if crate::metal::views::mapped_depth_format(MTLPixelFormat(key.format), MTLTextureType(key.ty)).is_some()
             && key.swizzle == crate::metal::views::DEPTH_SRV_SWIZZLE
             && view.swizzle() != unpack_swizzle(key.swizzle)
         {

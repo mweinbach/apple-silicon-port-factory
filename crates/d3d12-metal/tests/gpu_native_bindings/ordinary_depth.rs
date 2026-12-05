@@ -44,6 +44,15 @@ pub(super) fn run(q: &Queue) {
     exercise(q, None);
 }
 
+#[test]
+#[ignore = "requires native shaders and a physical Metal 4 device"]
+fn depth_reads() {
+    let q = Queue::new(ListType::Direct, "depth reads").unwrap();
+    run(&q);
+    assert_eq!(q.take_submission_error(), None);
+    converters::assert_no_converters();
+}
+
 fn exercise(q: &Queue, record_case: Option<&str>) {
     let record = record_case.is_some();
     let (rs, p) = pipeline();
@@ -57,6 +66,7 @@ fn exercise(q: &Queue, record_case: Option<&str>) {
     );
     let color = texture(41, 1, 2, 0);
     let depth = texture(39, 1, 2, DEPTH);
+    let combined = texture(19, 1, 2, DEPTH);
     let short = texture(53, 1, 2, DEPTH);
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 3, true, "ordinary depth").unwrap();
     let mut data = [0u32; 192];
@@ -78,28 +88,35 @@ fn exercise(q: &Queue, record_case: Option<&str>) {
         ("color", Some(&color)),
         ("depth", Some(&depth)),
         ("d16", Some(&short)),
+        ("d32s8", Some(&combined)),
         ("null", None),
     ] {
         if record_case.is_some_and(|name| name != case) {
             continue;
         }
-        let (fmt, upload) = if case == "d16" {
-            (56, &src16)
-        } else {
-            (41, &src)
+        let (fmt, upload) = match case {
+            "d16" => (56, &src16),
+            "d32s8" => (21, &src),
+            _ => (41, &src),
         };
-        let is_depth = matches!(case, "depth" | "d16");
+        let is_depth = matches!(case, "depth" | "d16" | "d32s8");
         write(&out, &[GUARD; 65]);
         list.begin(&alloc).unwrap();
         if let Some(r) = image {
-            for level in 0..2 {
+            // Initialize both aspects of packed storage, including the stencil
+            // bytes checked by capture. Only the depth SRV reaches this shader.
+            for sub in 0..r.desc.subresource_count() {
+                let level = sub % 2;
+                if sub == 2 {
+                    list.barrier();
+                }
                 list.copy_texture_region(
-                    CopyLoc::Subresource(r, level),
+                    CopyLoc::Subresource(r, sub),
                     [0; 3],
                     CopyLoc::Footprint(
                         upload,
                         PlacedFootprint {
-                            format: fmt,
+                            format: d3d12_metal::layout::plane_format(r.desc.Format, sub / 2),
                             offset: u64::from(level) * 512,
                             ..footprint(4 >> level, 2 >> level)
                         },
@@ -177,7 +194,7 @@ fn verify(words: &[u32], case: &str) {
         [2., 1., 1., 0.],
         // Two of four taps pass LESS. Comparing the filtered depth
         // instead would test 0.5 < 0.5 and return zero.
-        [if matches!(case, "depth" | "d16") {
+        [if matches!(case, "depth" | "d16" | "d32s8") {
             0.5
         } else {
             0.
@@ -216,10 +233,10 @@ fn negatives(
     fmt: u32,
     mut slot: Entry,
 ) {
-    let (storage, physical) = if fmt == 56 {
-        (53, MTLPixelFormat::Depth16Unorm)
-    } else {
-        (39, MTLPixelFormat::Depth32Float)
+    let (storage, physical) = match fmt {
+        56 => (53, MTLPixelFormat::Depth16Unorm),
+        21 => (19, MTLPixelFormat::Depth32Float_Stencil8),
+        _ => (39, MTLPixelFormat::Depth32Float),
     };
     // A valid allocation and mip range alone cannot authorize an
     // unswizzled physical ID copied over an otherwise valid SRV.
@@ -257,5 +274,21 @@ fn negatives(
     // Even a 2D view of slice zero does not prove ordinary array backing.
     let d = desc(&[fmt, 4, 0x1688, 0, 0, 2]);
     put(heap, 0, views::srv_entry(Some(&array), Some(&d)).unwrap());
-    rejected(q, list, "ordinary depth access");
+    rejected(
+        q,
+        list,
+        if fmt == 21 {
+            "exact 2D"
+        } else {
+            "ordinary depth access"
+        },
+    );
+    if fmt == 21 {
+        for (first, count) in [(0, 0), (1, 2), (u32::MAX, 2)] {
+            let d = desc(&[fmt, 5, 0x1688, 0, 0, 2, first, count]);
+            assert!(views::srv_entry(Some(&array), Some(&d))
+                .unwrap_err()
+                .contains("slice range"));
+        }
+    }
 }

@@ -33,7 +33,7 @@ fn legacy_views() {
             .as_nanos()
     ));
     fs::create_dir_all(&root).unwrap();
-    for case in ["depth", "d16"] {
+    for case in ["depth", "d16", "d32s8"] {
         let file = root.join(format!("{case}.pfd"));
         for compiler in ["msc", "native"] {
             let mut cmd = Command::new(env::current_exe().unwrap());
