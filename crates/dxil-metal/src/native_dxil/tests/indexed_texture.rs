@@ -1,6 +1,8 @@
 use super::*;
 use ir::{Inst, Op};
 
+mod volume;
+
 const TILES: &[u8] = include_bytes!("../fixtures/indexed_texture.dxil");
 const MIXED: &[u8] = include_bytes!("../fixtures/indexed_mixed.dxil");
 const COMMAND: &[u8] = include_bytes!("../fixtures/indexed_indirect.dxil");
