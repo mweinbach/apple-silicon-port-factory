@@ -205,10 +205,11 @@ including initialization.
 
 Run serially on a physical Apple GPU. Supply a stock 1.4.0 direct dylib
 as `STOCK`, the optional build as `METADATA`, the Khronos validator as
-`SPIRV_VAL` and the existing Vulkan-Samples revision `65d2ec56` shader
-directory as `SAMPLES`. The Windows tests build their own x86-64 guests
-with Zig. All external shaders and generated driver cache bytes stay
-local. Omit `PORT_TEST_VULKAN_STORE_OUT` to discard test outputs.
+`SPIRV_VAL` and the pinned
+[Vulkan-Samples shader directory](https://github.com/KhronosGroup/Vulkan-Samples/tree/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders)
+as `SAMPLES`. The Windows tests build their own x86-64 guests with Zig.
+All external shaders and generated driver cache bytes stay local. Omit
+`PORT_TEST_VULKAN_STORE_OUT` to discard test outputs.
 
 ```sh
 export CARGO_BUILD_JOBS=2 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
@@ -241,7 +242,14 @@ the reference still need the ordinary source-capable driver.
 | `stock_compute` | Four fixed-buffer groups, two layouts, default and overridden specialization, push constants and a CPU comparison of all 192 words after each dispatch |
 | `metadata_volume` | A 2×2×2 workgroup, all three invocation coordinates and two different `OpArrayLength` results from descriptor ranges in one allocation |
 | `metadata_graphics` | Two specialized vertex and fragment groups, pixel checks and full frame hashes across a resize, plus the four compute groups |
-| `metadata_external` | Original Khronos particle integration with specialized 4×1×1 workgroups and a CPU comparison of 768 bytes, plus the original sample fragment on the authored geometry |
+| `metadata_external` | Original Khronos [particle integration][particles] with specialized 4×1×1 workgroups and a CPU comparison of 768 bytes, plus the original [constant-color fragment][fragment] on the authored geometry |
+
+[particles]: https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders/compute_nbody/glsl/particle_integrate.comp
+[fragment]: https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/shaders/extended_dynamic_state2/glsl/tess.frag
+
+The external test checks both original SPIR-V digests. It exercises the
+fragment with the test vertex shader. The sample application's
+tessellation pipeline remains outside this check.
 
 The stock graphics probe separately feeds the compiled libraries to the
 unmodified driver. It checks the vertex reflection failure and draws with
@@ -267,9 +275,9 @@ four 4×2×1 compute groups. The libraries were 3,947 bytes each. A control
 omitted the size setter for one of those same libraries. Module creation
 succeeded, then Metal rejected the pipeline because the kernel declared
 eight threads and the driver requested one. The compiled vertex probe
-also reached pipeline creation and failed to obtain the
-vertex outputs. The same compiled fragments rendered both expected frames
-when paired with the original Vulkan vertex stage.
+also reached pipeline creation and failed to obtain the vertex outputs.
+The same compiled fragments rendered both expected frames when paired
+with the original Vulkan vertex stage.
 
 For a combined run, retain the test directories and use
 `guest/vulkan_e2e.exe` from each of the three metadata tests as `EXE` in
@@ -294,3 +302,30 @@ the three device lifetimes. MoltenVK still reported 17 pipeline
 compilations. These counts describe the tested workloads and compiler
 revision. Regenerate and verify your own store and exercise the commands
 your application uses.
+
+To exercise both descriptor configurations, repeat the three captures in
+the same directory with `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=1` on the
+metadata v1 driver that supports tier 2. Rebuild into a new directory.
+Replay all three executables once with the setting at 0 and once at 1.
+The resulting **24 groups** were the same 12 requests under two driver
+configurations. They shared 22 libraries across 30 stage occurrences on
+each target. All six macOS replay logs together passed verification.
+Either configuration alone left 12 groups unproved. All readbacks matched
+and the driver with precompiled utilities reported zero conversions,
+source compiles and pipeline cache imports.
+
+For a fallback control, we selected argument buffers while pointing the
+same Windows compute guest at the discrete-only store. Both pipeline
+handles were null and no group linked. We repeated the check with the
+ordinary source-capable driver and build tools available. We set only
+the Vulkan mode to `cache-only` and pointed `PORT_SHADER_CACHE_FALLBACK`
+at the complete store. The missing group still failed. Selecting that
+same directory as `PORT_VULKAN_SHADER_STORE` restored all four readbacks
+from compiled libraries.
+
+We also repeated the build after a compiler change. The new reader rejected
+the old inventories on all three targets. Rebuilding the original capture
+produced exactly the same library bytes for this workload. The producer
+identity changed, so the old macOS link log failed verification. Fresh
+captures and builds matched the rebuilt stores byte for byte. The new
+macOS logs verified against the rebuild from the original capture.
