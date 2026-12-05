@@ -319,18 +319,19 @@ impl Operation {
             if grows {
                 keep.require_growth(c.old, c.earlier.image, c.next, b.image, renewal)?;
                 keep.activity.grow_image(c.old, c.next, c.earlier)?;
-            } else if renewal {
-                keep.activity.initialize_image(c.old, c.next, c.earlier)?;
-                keep.require_image_history(
-                    c.old,
-                    c.earlier.image,
-                    c.next,
-                    b.image,
-                    Scope::Ordinary,
-                )?;
             } else {
                 keep.activity.initialize_image(c.old, c.next, c.earlier)?;
-                keep.handoffs.required.push(c.next.owner);
+                if renewal {
+                    keep.require_image_history(
+                        c.old,
+                        c.earlier.image,
+                        c.next,
+                        b.image,
+                        Scope::Ordinary,
+                    )?;
+                } else {
+                    keep.handoffs.required.push(c.next.owner);
+                }
             }
             let r = &rows[b.row];
             keep.handoff_warnings.push(format!(
