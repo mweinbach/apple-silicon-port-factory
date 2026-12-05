@@ -39,6 +39,12 @@ installed. Add `--spirv-val /path/to/spirv-val` to validate an original Vulkan
 module, rebuild its program and verify the package with no tools on the search
 path. These checks exercise target metadata and library bytes without a GPU draw.
 
+For the larger [Khronos sample check](../crates/dxil-metal/examples/vulkan-coverage/README.md#reproduce-the-public-inventory),
+use `scripts/check_vulkan_samples.py` with the pinned original binaries. It
+validates each input, builds Metal libraries, checks device links and repeats
+those links from a verified package in a separate process. It preserves
+invalid inputs and incomplete groups in the reports.
+
 | Tool | Use |
 | --- | --- |
 | `port-factory` | Inspect and compile an original program, inspect a saved library, join frame measurements to recipes, prewarm or package. |
@@ -152,8 +158,13 @@ its producer decision with the base draw and still need a separate device key.
   [waves](design/NATIVE_DXIL_WAVES.md) and
   [control flow](design/NATIVE_DXIL_CONVERGENCE.md) have independent checks.
   An operation involving a group, wave or derivative needs the right active
-  lanes. Moving it across an exit can change its result. A [missing value at
-  a join](design/NATIVE_DXIL_DEFINEDNESS.md) must be provably unobservable.
+  lanes. Moving it across an exit can change its result. Read the reports
+  for [missing inputs at joins](design/NATIVE_DXIL_PHI_REFINEMENT.md),
+  [group synchronization](design/NATIVE_DXIL_COMPUTE_SYNCHRONIZATION.md)
+  and [fragment gradients](../crates/dxil-metal/src/native_dxil/FRAGMENT_GRADIENTS.md).
+  Both coverage commands for Direct3D report choices made where the source
+  leaves a result unspecified. For pipeline review, add `--deny-source-notes`
+  to reject any recipe with those diagnostics.
 * [Depth reads](../crates/d3d12-metal/NATIVE_R32_DEPTH.md) depend on the
   physical view, component mapping and sampling operation. The recorder keeps
   enough information to check supported depth and stencil views on replay.
@@ -161,8 +172,14 @@ its producer decision with the base draw and still need a separate device key.
   fragment ordering group, a supported draw shape and compatible live views.
 * [Fragment exports](../crates/d3d12-metal/NATIVE_FRAGMENT_EXPORTS.md) account
   for physical attachment width and the lanes consumed by writes and blending.
-  Padding an unused lane is possible. A missing source alpha needed by the
-  blend equation prevents native selection.
+  Check the masks for source alpha used only by blending, conditional stores
+  and bit-preserving integer exports. The first two can supply an explicit
+  zero where the shader leaves a value unspecified.
+* [Placed resources](design/NATIVE_PLACED_RESOURCES.md) require compatible
+  uses and ordering across aliases. [Mip selection](../crates/d3d12-metal/NATIVE_MIP_PROJECTION.md)
+  can depend on a volatile constant. Some direct compute requests check it
+  on the GPU before using a restricted view. A successful CPU submission can
+  therefore still lead to a device error.
 * [Geometry](design/NATIVE_GEOMETRY.md), [mesh](design/NATIVE_MESH_SHADERS.md)
   and [tessellation](../crates/dxil-metal/src/native_dxil/tessellation/README.md) use linked interfaces. Check the complete recipe and device
   limits, including the indirect variant if the guest needs it.

@@ -202,6 +202,39 @@ binding table was captured.
   and [invocation reorder's three hit records](https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/samples/extensions/ray_tracing_invocation_reorder/ray_tracing_invocation_reorder.cpp).
 * Three graph programs select their own named graph.
 
+### Check export and fresh device replay in one run
+
+With the pinned inputs above, the [kit](../../../../docs/SHADER_KIT.md) and
+`jq`, run this regression on a Mac with Xcode and Metal 4.
+
+```sh
+python3 scripts/check_vulkan_samples.py out/shader-kit "$samples" \
+  out/vulkan-check --spirv-val "$validator"
+```
+
+The script keeps three directories. `plain` and `scalar` use exactly the
+34 named groups. `plain-zero` adds one independently composed request.
+Use `--profile` with any one of these names to run just that check. Each
+directory contains a strict source report, a program package, a path map,
+a byte-for-byte reproduction result and a strict device replay report.
+The replay runs with a new home, empty tool path and sandbox rules denying
+the original tree, compiler tools and package writes.
+
+Success requires matching the rejected inputs as well as the successful
+links. The underlying strict source command exits 3 in all three cases.
+Strict replay exits 5 because the culling task and mesh stages need one
+another. Their complete group links. These reports count entry points that
+participate in a Metal link. They grant no application execution credit.
+
+The [zero hit record](samples-zero-hit.json) keeps the reflection generator
+and primary miss. It leaves the hit payload unchanged. This lets the generator
+participate in a link under plain validation. It cannot stand in for the
+original reflection program, which needs the scalar layout closest-hit
+shader. The [ray example](../../../../docs/VULKAN_PROGRAMS.md#select-ray-records-explicitly)
+checks both a hit and a miss from the exported bytes.
+
+### Other groupings
+
 There is also a [separate cross-language experiment](samples-cross-language.json).
 It uses the reorder Slang ray generator and closest hits with the original
 GLSL miss. This is an independently composed program. Leave it out of the
