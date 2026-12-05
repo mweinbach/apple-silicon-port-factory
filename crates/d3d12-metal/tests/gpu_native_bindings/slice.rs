@@ -17,6 +17,8 @@ use objc2_metal::MTLCullMode;
 
 #[path = "slice/compute.rs"]
 mod compute;
+#[path = "slice/gather.rs"]
+mod gather;
 
 const ARRAY: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 1];
 const TWO: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 2];
@@ -34,6 +36,19 @@ fn submit(q: &Queue, l: &CommandList) {
 }
 
 fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
+    chains(q, 42, layers, 0, placed, |i, data| {
+        data[..4].copy_from_slice(&[first + 10 * i, first + 10 * i + 1, 7, 8]);
+    })
+}
+
+fn chains(
+    q: &Queue,
+    format: u32,
+    layers: u16,
+    flags: u32,
+    placed: bool,
+    fill: impl Fn(u32, &mut [u32]),
+) -> Box<Resource> {
     let d = ResourceDesc {
         Dimension: dim::TEXTURE2D,
         Width: 4,
@@ -41,7 +56,8 @@ fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
         DepthOrArraySize: layers,
         MipLevels: 2,
         SampleCount: 1,
-        Format: 42,
+        Format: format,
+        Flags: flags,
         ..Default::default()
     };
     let r = Box::new(if placed {
@@ -61,12 +77,12 @@ fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
         );
         Resource::new_placed_default(&h, 0, &d, "placed image").unwrap()
     } else {
-        texture(42, layers, 2, 0)
+        texture(format, layers, 2, flags)
     });
     let n = u32::from(layers) * 2;
     let mut data = vec![0; n as usize * 128];
-    for i in 0..n {
-        data[i as usize * 128..][..4].copy_from_slice(&[first + 10 * i, first + 10 * i + 1, 7, 8]);
+    for (i, words) in data.chunks_exact_mut(128).enumerate() {
+        fill(i as u32, words);
     }
     let upload = buffer(&data);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -74,7 +90,7 @@ fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
     l.begin(&alloc).unwrap();
     for i in 0..n {
         let fp = PlacedFootprint {
-            format: 42,
+            format,
             offset: u64::from(i) * 512,
             ..footprint(4 >> (i % 2), 2 >> (i % 2))
         };
@@ -94,33 +110,18 @@ fn image(q: &Queue, layers: u16, first: u32, placed: bool) -> Box<Resource> {
 // Only slice 0, mip 0 is attached. Put different texels in the two
 // neighboring subresources so a read proves both coordinates.
 fn target(q: &Queue) -> Box<Resource> {
-    let r = Box::new(texture(3, 2, 2, resource_flags::ALLOW_RENDER_TARGET));
-    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-    let mut l = CommandList::new(ListType::Direct).unwrap();
-    let mut data = [0; 256];
-    data[..4].copy_from_slice(&[10, 11, 12, 13]);
-    data[128..132].copy_from_slice(&[20, 21, 22, 23]);
-    let upload = buffer(&data);
-    l.begin(&alloc).unwrap();
-    for (i, offset, w, h) in [(1, 0, 2, 1), (2, 512, 4, 2)] {
-        l.copy_texture_region(
-            CopyLoc::Subresource(&r, i),
-            [0; 3],
-            CopyLoc::Footprint(
-                &upload,
-                PlacedFootprint {
-                    offset,
-                    format: 3,
-                    ..footprint(w, h)
-                },
-            ),
-            None,
-        )
-        .unwrap();
-    }
-    l.close().unwrap();
-    submit(q, &l);
-    r
+    chains(
+        q,
+        3,
+        2,
+        resource_flags::ALLOW_RENDER_TARGET,
+        false,
+        |i, data| match i {
+            1 => data[..4].copy_from_slice(&[10, 11, 12, 13]),
+            2 => data[..4].copy_from_slice(&[20, 21, 22, 23]),
+            _ => {}
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +219,7 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
 
 pub(super) fn run(q: &Queue, native: bool) {
     compute::run(q, native);
+    gather::run(q, native);
     let one = image(q, 1, 37, true);
     let two = image(q, 2, 37, true);
     let neighbor = image(q, 1, 1, false);
