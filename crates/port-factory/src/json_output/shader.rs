@@ -543,6 +543,7 @@ mod tests {
             binding: native_dxil::Binding::Heap { index: 7 },
             count: None,
             index_value: Some(42),
+            mip_guard: None,
             root_index: Some(native_dxil::RootIndex {
                 offset: 12,
                 shift: 16,

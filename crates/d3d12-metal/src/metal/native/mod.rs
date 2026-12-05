@@ -6,6 +6,7 @@
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
 mod inputs;
+mod mip;
 mod ordered;
 mod packed;
 mod record;
@@ -21,7 +22,9 @@ pub(super) use inputs::Input;
 pub(super) use record::record;
 pub use registry::{resource_heap, sampler_heap};
 pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Generation, Registration};
-pub(super) use submission::{admit, admit_observed, attach, begin};
+#[cfg(target_os = "macos")]
+pub(super) use submission::admit;
+pub(super) use submission::{admit_observed, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,7 @@ pub(super) struct Group {
     pub(super) end: usize,
     pub(super) input_end: usize,
     pub(super) kind: GroupKind,
+    pub(super) projection: Option<std::sync::Arc<mip::Arguments>>,
 }
 
 /// Allocated only once a list records native work.

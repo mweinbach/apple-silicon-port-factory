@@ -356,6 +356,14 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
         shader.native_bindings = Some(bindings::get(r, producer)?);
     }
     if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
+        if rows.iter().any(|a| a.mip_guard.is_some()))
+        && (shader.stage != ShaderStage::Compute
+            || shader.reflection.stage != ShaderStage::Compute
+            || !matches!(shader.reflection.info, StageInfo::Compute { .. }))
+    {
+        return Err(bad("mip projection requires native compute reflection"));
+    }
+    if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
         if rows.iter().any(|a| a.raster_ordered))
         && (shader.stage != ShaderStage::Fragment
             || shader.reflection.stage != ShaderStage::Fragment

@@ -15,6 +15,7 @@ mod math;
 pub(crate) mod mesh;
 mod memory;
 mod metadata;
+pub mod mip;
 mod optimize;
 mod precision;
 mod raster_order;
@@ -278,7 +279,7 @@ fn compile(
             .ok_or_else(|| invalid("missing pixel interface"))?
             .project_outputs(&targets)?;
     }
-    let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    let (mut plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
     if ordered && !plan.access.iter().any(|a| a.raster_ordered) {
         return Err(unsupported(
             "no live binding for the original raster order requirement",
@@ -308,6 +309,9 @@ fn compile(
         },
         _ => return Err(invalid("multiple stage interfaces")),
     };
+    if stage == ShaderStage::Compute {
+        mip::derive(&ir, &mut plan);
+    }
     let msl = emit::source(&ir, &plan, function_name)?;
     Ok(Translation {
         msl,

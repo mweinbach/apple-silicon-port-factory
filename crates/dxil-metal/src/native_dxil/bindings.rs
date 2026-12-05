@@ -166,6 +166,10 @@ pub struct ResourceAccess {
     /// Optional exact selector derived from one inline root constant.
     /// Keep the full interval unless that word is known for this command.
     pub root_index: Option<super::RootIndex>,
+    /// Optional compute entry support for projecting this read onto disjoint
+    /// single-level views. Without the private dispatch arguments the kernel
+    /// and its caller must both use the ordinary full-view contract.
+    pub mip_guard: Option<super::mip::Guard>,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.
     pub nonuniform: bool,
@@ -266,6 +270,7 @@ impl ResourceAccess {
             count,
             index_value: None,
             root_index: None,
+            mip_guard: None,
             nonuniform: false,
             flags,
             read: false,

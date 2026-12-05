@@ -222,6 +222,7 @@ impl Arguments {
         list: &mut CommandList,
         rs: &RootSignature,
         shader: &CompiledShader,
+        table: &binding::MtlArgumentTable,
     ) -> Result<(), String> {
         list.set_descriptor_heaps(self.heaps[0].gpu_base, self.heaps[1].gpu_base);
         std::mem::swap(&mut list.compute_root, &mut self.state);
@@ -232,7 +233,10 @@ impl Arguments {
             &[],
         );
         std::mem::swap(&mut list.compute_root, &mut self.state);
-        result
+        result?;
+        let root = list.native_dispatch_root(self.root.0.gpuAddress())?;
+        unsafe { table.setAddress_atIndex(root, ARGUMENT_BUFFER_BIND_POINT as usize) };
+        Ok(())
     }
 }
 
@@ -463,7 +467,7 @@ fn run(
     let mut list = CommandList::new(kind).ok_or("creating replay list")?;
     list.begin(&alloc)?;
     if let Some(shader) = shader {
-        if let Err(err) = args.record_native(&mut list, &rs, shader) {
+        if let Err(err) = args.record_native(&mut list, &rs, shader, &table) {
             list.close()?;
             return Err(err);
         }
@@ -492,6 +496,9 @@ fn run(
     // disconnects the channel instead of fabricating a successful readback.
     capture::clear_recording(&list.cb);
     rx.recv().map_err(|_| "Metal did not return replay feedback")??;
+    if let Some(error) = q.take_submission_error() {
+        return Err(error);
+    }
     // All uploads, argument images, views and readbacks remained alive through
     // feedback. Nothing can submit these private command buffers again.
     Ok(images.iter().map(|i| unsafe { i.footprint.download(&i.readback) }).collect())

@@ -21,7 +21,7 @@ impl Plan {
     pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
         let mut start = 0;
         let mut input_start = 0;
-        for &Group { end, input_end, kind } in &self.groups {
+        for &Group { end, input_end, kind, ref projection } in &self.groups {
             let group = &self.checks[start..end];
             let inputs = &self.inputs[input_start..input_end];
             // Acceleration structures can reach additional allocations. Keep
@@ -30,6 +30,7 @@ impl Plan {
                 && group.iter().all(|c| c.access.kind != Kind::AccelerationStructure);
             keep.with_placements(complete, |keep| {
                 let mut aliases = Aliases::for_group(group);
+                aliases.projection = projection.as_ref().map(super::mip::Selection::new);
                 for input in inputs {
                     input.admit(live, keep, &mut aliases)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
@@ -38,6 +39,11 @@ impl Plan {
                     check
                         .admit(live, keep, &mut aliases)
                         .map_err(|e| check.diagnostic(e))?;
+                }
+                if let Some(args) = projection {
+                    aliases.projection.take().ok_or("missing mip selection")?
+                        .publish(args, &mut aliases, keep)
+                        .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 aliases.finish().map_err(|e| match group.first() {
                     Some(check) => check.diagnostic(e),
@@ -195,9 +201,12 @@ impl Check {
         }
         match a.kind {
             Kind::Sampler => {
-                let comparison = live.sampler(slot, address)?;
-                if comparison != a.comparison {
+                let fact = live.sampler(slot, address)?;
+                if fact.comparison != a.comparison {
                     return Err("sampler comparison mode disagrees with the shader".into());
+                }
+                if let Some(p) = &mut aliases.projection {
+                    p.sampler(binding, fact.projectable);
                 }
                 return Ok(());
             }
@@ -327,7 +336,12 @@ impl Check {
                 } else {
                     Mode::Read
                 };
-                aliases.texture(owner, *mips, *slices, mode);
+                match &mut aliases.projection {
+                    Some(p) if a.mip_guard.is_some() && mode == Mode::Read && !*depth => {
+                        p.view(owner, slot.texture_view_id, *mips, *slices)?;
+                    }
+                    _ => aliases.texture(owner, *mips, *slices, mode),
+                }
 
                 if a.raster_ordered && !readable {
                     return Err("raster-ordered read_write texture lacks ShaderRead usage".into());

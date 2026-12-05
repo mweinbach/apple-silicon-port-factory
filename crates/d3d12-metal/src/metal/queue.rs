@@ -117,7 +117,7 @@ pub struct Queue {
     pub q: Retained<MtlQueue>,
     pub kind: ListType,
     pub timeline: Fence,
-    admission_error: Mutex<Option<String>>,
+    admission_error: Arc<Mutex<Option<String>>>,
     /// Packed `(next << 1) | (unsignaled as u64)` so `last_submitted()` observes
     /// `(next, unsignaled)` atomically with zero tearing and zero locks.
     timeline_state: AtomicU64,
@@ -1107,7 +1107,7 @@ impl Queue {
             q,
             kind,
             timeline: Fence::new(0)?,
-            admission_error: Mutex::new(None),
+            admission_error: Arc::new(Mutex::new(None)),
             timeline_state: AtomicU64::new(Self::pack_timeline_state(1, false)),
             has_deferred: AtomicBool::new(false),
             deferred: Mutex::new(Vec::new()),
@@ -1820,8 +1820,9 @@ impl Queue {
         self.try_submit_raw(cbs, Vec::new, false)
     }
 
-    /// Most recent unconsumed rejection from a compatibility submission API.
-    /// Fallible APIs report directly to their caller.
+    /// Most recent unconsumed compatibility rejection or asynchronous native
+    /// mip fault. Wait for the submitted timeline before checking execution.
+    /// Fallible APIs still return admission failures directly to their caller.
     pub fn take_submission_error(&self) -> Option<String> {
         self.admission_error.lock().unwrap().take()
     }
@@ -1839,9 +1840,13 @@ impl Queue {
         logs: impl FnOnce() -> Vec<super::passtiming::PassLog>,
         d3d: bool,
     ) -> Result<u64, String> {
-        let hold = super::native::admit(cbs.iter().copied())?;
+        let (hold, gate) = super::native::admit_observed(
+            cbs.iter().copied(), None::<fn(String)>, Some(&self.admission_error),
+        )?;
         let logs = logs();
-        let value = if d3d {
+        let value = if let Some(gate) = gate {
+            self.submit_eager(cbs, None, logs, false, Some(&gate))
+        } else if d3d {
             self.submit_d3d_lists_inner(cbs, None, logs, false)
         } else {
             self.submit_with_logs_inner(cbs, None, logs, false)
@@ -1868,7 +1873,7 @@ impl Queue {
         alloc_keys: Option<&[usize]>,
         mut logs: Vec<super::passtiming::PassLog>,
         cbs_has_ml: bool,
-        ray_gate: Option<&Fence>,
+        native_gate: Option<&Fence>,
     ) -> u64 {
         self.ensure_registered_active();
         let cb_ptrs: Vec<usize> = if crate::mesh::has_active_mesh_icbs() {
@@ -1900,7 +1905,7 @@ impl Queue {
             let mut pending = self.take_pending_cbs_locked();
             let mut sigs = self.take_deferred_fence_signals_locked();
             let (v, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
-            let (event, value) = ray_gate.map_or((&self.timeline.ev, v), |g| (&g.ev, 1));
+            let (event, value) = native_gate.map_or((&self.timeline.ev, v), |g| (&g.ev, 1));
             let batch_has_ml = pending.has_ml || cbs_has_ml;
             if self.use_commit_worker_locked(batch_has_ml).is_some() {
                 if !cbs.is_empty() {
@@ -1944,7 +1949,7 @@ impl Queue {
                 self.timeline.note_gpu_signal_emitted(v);
                 self.q.signalEvent_value(ProtocolObject::from_ref(&**event), value);
             }
-            if let Some(gate) = ray_gate {
+            if let Some(gate) = native_gate {
                 // Keep this pair under the same submit lock, including when
                 // the worker switches back to inline submission. Only the GPU
                 // waits. A later guest fence cannot race ahead of diagnosis.
@@ -2147,13 +2152,22 @@ impl Queue {
         self.try_submit_observed(batch, None::<fn(String)>)
     }
 
-    /// As [`Self::try_submit_prepared`], with ordered native DispatchRays diagnostics.
+    /// Compatibility spelling. Also reports faults from guarded compute dispatches.
+    pub fn try_submit_prepared_with_ray_fault(
+        &self,
+        batch: PreparedSubmit,
+        on_fault: impl FnOnce(String) + Send + 'static,
+    ) -> Result<ExecuteResult, String> {
+        self.try_submit_prepared_with_native_fault(batch, on_fault)
+    }
+
+    /// As [`Self::try_submit_prepared`], with ordered native execution diagnostics.
     /// Rejection still returns synchronously and leaves the recording retryable.
-    /// For accepted native rays, report the first GPU diagnostic in this batch
+    /// For rays and guarded compute, report the first GPU diagnostic in this batch
     /// before the queue timeline and subsequent signals can pass it. No callback
     /// runs on success. The callback runs on a dedicated event listener and must
     /// return promptly without panicking, taking queue locks or waiting on GPU work.
-    pub fn try_submit_prepared_with_ray_fault(
+    pub fn try_submit_prepared_with_native_fault(
         &self,
         batch: PreparedSubmit,
         on_fault: impl FnOnce(String) + Send + 'static,
@@ -2167,7 +2181,9 @@ impl Queue {
         on_fault: Option<impl FnOnce(String) + Send + 'static>,
     ) -> Result<ExecuteResult, String> {
         let cbs = batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow);
-        let (hold, gate) = super::native::admit_observed(cbs.map(|(cb, _)| &**cb), on_fault)?;
+        let (hold, gate) = super::native::admit_observed(
+            cbs.map(|(cb, _)| &**cb), on_fault, Some(&self.admission_error),
+        )?;
         let result = self.submit_prepared_inner(batch, gate.as_deref());
         if let Some(hold) = hold {
             // last_submitted includes pending coalesced and asynchronous work.
@@ -2176,17 +2192,17 @@ impl Queue {
         Ok(result)
     }
 
-    fn submit_prepared_inner(&self, mut batch: PreparedSubmit, ray_gate: Option<&Fence>) -> ExecuteResult {
+    fn submit_prepared_inner(&self, mut batch: PreparedSubmit, native_gate: Option<&Fence>) -> ExecuteResult {
         let submitted_cbs = batch.len();
         let coalesce = self.kind == ListType::Direct
             && !self.is_swapchain_internal
             && self.opt_submit_coalesce.load(Ordering::Relaxed);
-        if !coalesce || ray_gate.is_some() {
+        if !coalesce || native_gate.is_some() {
             let timeline_value = if !batch.overflow.is_empty() {
                 let refs: Vec<&MtlCommandBuffer> =
                     batch.overflow.iter().map(|(c, _)| &**c).collect();
                 let keys: Vec<usize> = batch.overflow.iter().map(|(_, ak)| *ak).collect();
-                self.submit_eager(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work, ray_gate)
+                self.submit_eager(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work, native_gate)
             } else {
                 let mut stack: [std::mem::MaybeUninit<&MtlCommandBuffer>; PREPARED_INLINE_CAP] =
                     [const { std::mem::MaybeUninit::uninit() }; PREPARED_INLINE_CAP];
@@ -2211,7 +2227,7 @@ impl Queue {
                     Some(&keys[..batch.inline_len]),
                     batch.pass_logs,
                     batch.any_ml_work,
-                    ray_gate,
+                    native_gate,
                 )
             };
             return ExecuteResult { submitted_cbs, timeline_value };

@@ -114,7 +114,7 @@ pub(super) fn samplers(
             ) => unsafe { std::mem::transmute::<[u32; 13], views::SamplerDesc>(*words) },
             _ => continue,
         };
-        let comparison =
+        let fact =
             crate::metal::native::sampler_fact(&d).map_err(|e| format!("{slot:?}: {e}"))?;
         for a in access.iter().filter(|a| {
             a.class == slot.class
@@ -124,7 +124,7 @@ pub(super) fn samplers(
                     .checked_sub(a.register)
                     .is_some_and(|n| a.count.is_some_and(|count| n < count))
         }) {
-            if a.comparison != comparison || a.zero_bias && d.mip_lod_bias != 0. {
+            if a.comparison != fact.comparison || a.zero_bias && d.mip_lod_bias != 0. {
                 return Err(format!(
                     "{slot:?}: sampler filter or bias disagrees with native access"
                 ));

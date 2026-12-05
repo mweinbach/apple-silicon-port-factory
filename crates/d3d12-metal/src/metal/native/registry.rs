@@ -6,6 +6,7 @@
 mod ray;
 mod counters;
 mod placement;
+mod projections;
 mod publications;
 pub mod resource_heap;
 pub mod sampler_heap;
@@ -74,7 +75,9 @@ struct PublishedView {
     // A copy of a subview can require the source texture itself in the
     // residency set, even when its parent allocation is already resident.
     // The default view of the backing texture uses the existing membership.
-    separate: Option<Retained<ProtocolObject<dyn MTLAllocation>>>,
+    separate: bool,
+    source: Retained<MtlTexture>,
+    levels: Vec<projections::Level>,
 }
 
 // Metal allocations and views may be retained/released on any thread. No
@@ -89,8 +92,8 @@ impl Drop for Resident {
         }
         if let Some(d) = device() {
             for view in self.published.get_mut().unwrap().values() {
-                if let Some(source) = &view.separate {
-                    d.remove_resident(source);
+                if view.separate {
+                    d.remove_resident(ProtocolObject::from_ref(&*view.source));
                 }
             }
             if self.explicit {
@@ -144,6 +147,8 @@ pub(super) struct Pins {
     dispatch: Option<placement::Spans>,
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
+    pub(super) roots: Vec<Arc<super::mip::Arguments>>,
+    pub(super) reports: Vec<super::mip::Report>,
 }
 type Key = (Class, Slot);
 
@@ -176,7 +181,7 @@ pub(super) struct Registry {
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
     views: HashMap<Key, Publications>,
     resource_heaps: resource_heap::Heaps,
-    pub(super) samplers: HashMap<Slot, Result<bool, &'static str>>,
+    pub(super) samplers: HashMap<Slot, Result<super::views::SamplerFact, &'static str>>,
     sampler_heaps: sampler_heap::Heaps,
 }
 
@@ -305,16 +310,16 @@ impl Registration {
 
     pub(in crate::metal) fn publish(&self, p: view_pool::PooledView, id: u64, view: &MtlTexture) {
         let source = ProtocolObject::<dyn MTLAllocation>::from_ref(view);
-        let separate = (!std::ptr::eq(source, &*self.owner.allocation)).then(|| {
+        let separate = !std::ptr::eq(source, &*self.owner.allocation);
+        if separate {
             // A pool slot was just created on this device. Stage residency
             // before returning its ID to the descriptor writer. The last
             // submission lease removes it together with the parent.
             device().expect("native view pool device").add_resident(source);
-            source.retain()
-        });
+        }
         self.owner.published.lock().unwrap().insert(
             p.id,
-            PublishedView { chunk: p.slot.chunk, source_id: id, separate },
+            PublishedView { chunk: p.slot.chunk, source_id: id, separate, source: view.retain(), levels: Vec::new() },
         );
     }
 

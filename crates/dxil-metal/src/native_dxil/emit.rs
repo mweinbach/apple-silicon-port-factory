@@ -71,12 +71,19 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
         g.emit(&mut s, ir, plan, entry)?;
         return Ok(s);
     }
+    let projection = super::mip::contract(&plan.access)?;
+    let root = if let Some((r, _)) = projection {
+        super::mip::declaration(&mut s, r)?;
+        "pf_arguments"
+    } else {
+        "root"
+    };
     // A valid external name can still be an MSL keyword or collide with a
     // helper declaration. Only the checked host name enters the string.
     writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
     let mut args = super::arrays::parameters(plan);
     args.push(format!(
-        "constant uint* root [[buffer({})]]",
+        "constant uint* {root} [[buffer({})]]",
         crate::runtime::ARGUMENT_BUFFER_BIND_POINT
     ));
     writeln!(
@@ -88,6 +95,9 @@ pub(super) fn source(ir: &Shader, plan: &Plan, entry: &str) -> Result<String> {
     )
     .unwrap();
     wave::compute_ids(&mut s, ir)?;
+    if let Some((r, g)) = projection {
+        super::mip::prologue(&mut s, r, g);
+    }
     body(&mut s, ir, plan, "return;")?;
     s.push_str("}\n");
     Ok(s)
