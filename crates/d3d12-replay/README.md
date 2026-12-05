@@ -284,9 +284,8 @@ For D32S8, all four-byte depth values come first in subresource order,
 followed by the one-byte stencil values in the same order. The unused X24
 bits and transfer padding have no logical value. Both planes are restored
 and compared even if only one is read. Depth views must be identity SRVs.
-Reference and linear replay also support stencil SRVs of D32S8.
-Checked native replay supports D32 comparison sampling and the specific
-combined depth/stencil views described below.
+Reference, linear and checked native replay support stencil SRVs of
+D32S8. See the [plane and mapping checks](#d32s8-in-native-compute).
 The contract preserves the actual Metal view format, ranges, swizzle,
 descriptor metadata, and dynamic or static sampler state. If Metal interns
 samplers and no CPU write was recorded, all matching descriptions must
@@ -485,7 +484,7 @@ determine which view is legal.
 
 | Plane | D3D SRV | Checked native DXIL use |
 | --- | --- | --- |
-| 0 | `R32_FLOAT_X8X24_TYPELESS` | Identity comparison depth view. The same binding can also load scalar depth. The ordinary float texture binding used by `planes` is rejected. |
+| 0 | `R32_FLOAT_X8X24_TYPELESS` | Identity mapping. Ordinary float reads see `(depth, 0, 0, 1)`. Comparison sampling uses the original depth. |
 | 1 | `X32_TYPELESS_G8X24_UINT` | Unsigned integer loads from a Metal `X32_Stencil8` view. |
 
 Metal exposes stencil in red. D3D supplies it in green. With the default
@@ -494,7 +493,13 @@ mappings can reorder them and select constants. The missing alpha follows
 [Direct3D section 19.1.3.3](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm).
 This correction applies to DXGI 22. D24 emulation remains outside this check.
 
-Older recordings can have an identity D3D mapping and a Metal view that
+For depth, a recording can contain an older bare Metal depth view. When
+the exact D3D origin is available, native replay reconstructs the mapped
+view. Alternating runs restore the appropriate view for each kernel.
+See [packed depth and stencil reads](../d3d12-metal/NATIVE_PACKED_DEPTH.md)
+for the renderer checks and graphics cases.
+
+Older stencil recordings can have an identity D3D mapping and a Metal view that
 returns zero alpha. Reference and linear runs always use the recorded
 view. For that exact historical pattern, native replay checks the original
 compute DXIL with `dxil_metal::native_dxil::compute_texture_load_components`.

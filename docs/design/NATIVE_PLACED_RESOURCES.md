@@ -150,8 +150,11 @@ draws with an unused overlapping DSV. Enabling depth or adding an explicit
 clear must reject that unordered combination. A separate positive case
 uses an aliasing barrier and clears both new planes. Other cases switch
 stencil writes on and off without rebinding the DSV and verify the explicit
-clear outside a scissor. The D32S8 stencil read uses compute. A separate
-D32 fragment load reads a read-only depth view after a late slot repair.
+clear outside a scissor. In addition to the compute read, the
+[packed plane tests](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_stencil/planes.rs)
+read depth and stencil in graphics passes. Both planes share an owner.
+See the [attachment and store requirements](../../crates/d3d12-metal/NATIVE_PACKED_DEPTH.md).
+A separate D32 fragment load reads a read-only depth view after a late slot repair.
 The [attachment shape cases](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_stencil/shape.rs)
 check a D16 array view starting at mip one and slice one, and a four-sample
 D32 pass with a color resolve. The

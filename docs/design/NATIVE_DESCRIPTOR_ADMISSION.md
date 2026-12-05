@@ -186,9 +186,10 @@ Reference-only processes keep the existing optional view pool behavior.
   GPU-written counts never narrow the candidate range on the CPU.
 * Comparison sampling needs a comparison sampler and compatible depth view.
   See [R32 depth reads](../../crates/d3d12-metal/NATIVE_R32_DEPTH.md) for
-  ordinary color channel defaults. Native DXIL compute also checks D32S8
-  depth comparisons and unsigned stencil loads against the specific plane
-  view published to the GPU. Check the actual
+  ordinary color channel defaults. Native DXIL compute, vertex and fragment
+  shaders can also read [D32S8 planes](../../crates/d3d12-metal/NATIVE_PACKED_DEPTH.md).
+  The queue verifies each final view, including the D3D component mapping.
+  Check the actual
   [filter, bias, mip limits and sampler proof](../../crates/d3d12-metal/NATIVE_SAMPLER_LOD.md).
   A late edit may select a different state already available when the
   operation was encoded. Re-record if it introduces an unseen state.
@@ -199,7 +200,10 @@ Reference-only processes keep the existing optional view pool behavior.
   without a read-only view flag when the real attachment is bound and the
   pipeline disables depth writes, bounds and stencil. A change in effective
   access can split the pass, including pending indirect draws. A clear still
-  writes. A combined D32S8 view needs both read-only flags to share reads.
+  writes. A compatible packed D32S8 attachment can share reads when both
+  flags and the effective state prevent writes to either plane. D3D12
+  also permits this path with the real attachment bound and depth writes,
+  bounds and stencil disabled. Both planes share the same owner.
   The caller must establish the corresponding
   [resource states](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_states).
   A portable pipeline recipe alone cannot prove the live depth state.
