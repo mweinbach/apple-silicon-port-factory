@@ -459,8 +459,8 @@ impl Flight {
         opaque: bool,
         images: Images,
     ) -> Result<(), String> {
-        // A global grant or missing recording cannot be localized. Apply
-        // this extra restriction only against protected image transfers.
+        // A missing recording cannot be localized. Apply this extra
+        // restriction only against protected image transfers.
         let unknown = self.images.protected && images.unbounded;
         if !(intersects(&self.protected, touched)
             || intersects(protected, &self.touched)
@@ -594,7 +594,10 @@ impl Pins {
         }
         let images = Images {
             protected: !self.handoffs.protected.is_empty(),
-            unbounded: self.handoffs.wildcard || self.invalidations.incomplete,
+            // A wildcard alias barrier orders this queue and edits Activity
+            // in this Execute. It performs no storage access of its own.
+            // Named endpoints and actual uses still appear in touched.
+            unbounded: self.invalidations.incomplete,
         };
         if touched.is_empty() && !self.depth.opaque && !images.unbounded {
             return Ok(None);

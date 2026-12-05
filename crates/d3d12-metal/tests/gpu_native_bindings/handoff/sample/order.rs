@@ -75,6 +75,14 @@ fn suffix(f: &Case) -> Resource {
     .unwrap()
 }
 
+fn wildcard(a: &CommandAllocator) -> CommandList {
+    let mut l = CommandList::new(ListType::Copy).unwrap();
+    l.begin(a).unwrap();
+    l.aliasing_barrier(None, None);
+    l.close().unwrap();
+    l
+}
+
 fn reservation(q: &Queue, explicit: bool) {
     let f = setup(q);
     let (l, mid, dst) = pair(&f, explicit);
@@ -93,6 +101,7 @@ fn reservation(q: &Queue, explicit: bool) {
         let earlier = suffix(&f);
         let gate = Gate::hold(&other);
         let mut touch = barrier(&f, Some(&earlier));
+        touch.aliasing_barrier(None, None);
         touch.close().unwrap();
         other.try_submit(&[&touch.cb]).unwrap();
         decline(q, &l, RESERVED);
@@ -100,22 +109,38 @@ fn reservation(q: &Queue, explicit: bool) {
         other.wait_idle();
         assert_eq!(other.take_submission_error(), None);
     }
+    // A different queue can order its own accesses with a wildcard
+    // before or after this admission. Neither order accesses our heap.
+    let copy = Queue::new(ListType::Copy, "independent wildcard").unwrap();
+    let allocator = CommandAllocator::new(ListType::Copy).unwrap();
+    let copy_gate = Gate::hold(&copy);
+    let first = wildcard(&allocator);
+    copy.try_submit(&[&first.cb]).unwrap();
     let gate = Gate::hold(q);
     after_feedback(|| q.try_submit(&[&l.cb]));
     let late = suffix(&f);
     if !explicit {
-        for r in [
-            Some(&*f.old),
-            Some(&*f.new),
-            Some(&*f.mid),
-            Some(&late),
-            None,
-        ] {
-            let mut touch = barrier(&f, r);
+        for r in [&*f.old, &*f.new, &*f.mid, &late] {
+            let mut touch = barrier(&f, Some(r));
+            touch.aliasing_barrier(None, None);
             touch.close().unwrap();
             decline(&other, &touch, RESERVED);
         }
     }
+    let last = wildcard(&allocator);
+    copy.try_submit(&[&last.cb]).unwrap();
+    // An unrecorded list in the same Execute is still unknown work.
+    if !explicit {
+        let ordered = wildcard(&allocator);
+        let mut blank = CommandList::new(ListType::Copy).unwrap();
+        blank.begin(&allocator).unwrap();
+        blank.close().unwrap();
+        let e = copy.try_submit(&[&ordered.cb, &blank.cb]).unwrap_err();
+        assert!(e.contains(RESERVED), "{e}");
+    }
+    drop(copy_gate);
+    copy.wait_idle();
+    assert_eq!(copy.take_submission_error(), None);
     drop(gate);
     q.wait_idle();
     assert_eq!(q.take_submission_error(), None);
