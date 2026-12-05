@@ -341,13 +341,16 @@ original verdicts intact.
   Metal operations reproduced all 24,576 native blocks. Changing the
   arithmetic order reproduced most of the reference differences, but
   left five blocks unexplained in the matching-view comparison.
-* **Single cube sampled as an array.** The original shader expects an
+* **[Single cube sampled as an array](../../crates/d3d12-metal/NATIVE_CUBE_ARRAY.md).**
+  The original shader expects an
   array and samples cube zero in this recording. Exposing the same six
   faces as a one-cube array leaves every native byte unchanged. The
   output differs from the original observation at all 21,824 written
   pixels. With matching array views on both paths, 1,633 bytes still
   differ across 1,481 pixels. Each differing component moves by one
-  packed code.
+  packed code on this input. Separate changes to the input confirmed
+  that all six faces contributed. With matching views those controls
+  differed by up to seven codes. The cause remains open.
 * **[Half-resolution normals](../../crates/d3d12-metal/NATIVE_UNORM_STORES.md).**
   The shader declares normalized stores
   and the application binds RGBA16_FLOAT. The native path follows the
