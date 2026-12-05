@@ -9,6 +9,7 @@ use std::fmt::Write;
 pub(super) struct Site {
     pub info: FragmentGradient,
     pub code: String,
+    pub final_selection: bool,
 }
 
 struct Inputs<'a> {
@@ -16,6 +17,7 @@ struct Inputs<'a> {
     plan: &'a Plan,
     defs: Vec<Option<(usize, &'a Inst)>>,
     variation: convergence::Variation,
+    helpers: Option<&'a BTreeSet<Id>>,
 }
 
 impl Inputs<'_> {
@@ -112,11 +114,13 @@ impl Inputs<'_> {
             indexed,
             unmarked_index,
         };
-        let code = self.emit(i, info, &indices)?;
-        Ok(Some(Site { info, code }))
+        let final_selection = self.helpers.is_some_and(|ids| !ids.contains(&i.result.unwrap()))
+            && super::super::indexed::selection(self.plan, i).is_some();
+        let code = self.emit(i, info, &indices, final_selection)?;
+        Ok(Some(Site { info, code, final_selection }))
     }
 
-    fn emit(&self, i: &Inst, info: FragmentGradient, indices: &BTreeSet<Id>) -> Result<String> {
+    fn emit(&self, i: &Inst, info: FragmentGradient, indices: &BTreeSet<Id>, final_selection: bool) -> Result<String> {
         let ir = self.ir;
         let result = i.result.unwrap();
         let mut out = String::new();
@@ -162,9 +166,15 @@ impl Inputs<'_> {
         // Differentiation always sees *all* real coordinates, including
         // neighbors which already received a result for a different pair.
         let live = if info.masked { "pf_live" } else { "true" };
+        // At the last derivative, helpers still supply their real coordinates
+        // for every elected pair. Their own result is unobservable. Never
+        // manufacture a lookup (or a fault) solely for such a result.
+        let need = if final_selection {
+            if info.masked { "(pf_live && pf_output_lane)" } else { "pf_output_lane" }
+        } else { live };
         // Each site needs its own scope for the subscript and result locals.
-        if info.masked {
-            out.push_str("if (quad_any(pf_live)) {\n");
+        if info.masked || final_selection {
+            writeln!(out, "if (quad_any({need})) {{").unwrap();
         } else {
             out.push_str("{\n");
         }
@@ -188,11 +198,11 @@ impl Inputs<'_> {
         // Each iteration consumes at least the elected lane. At most four
         // pairs are evaluated. Both the null guard and the lookup now agree
         // on their descriptor across the quad.
-        let mut take = live.to_string();
+        let mut take = need.to_string();
         if info.indexed {
             writeln!(
                 setup,
-                "bool pf_pending = {live};\nwhile (quad_any(pf_pending)) {{"
+                "bool pf_pending = {need};\nwhile (quad_any(pf_pending)) {{"
             )
             .unwrap();
             take = "pf_pending".into();
@@ -213,6 +223,9 @@ impl Inputs<'_> {
             }
         }
         writeln!(s, "const bool pf_take = {take};").unwrap();
+        if let Some(a) = super::super::indexed::selection(self.plan, i) {
+            super::super::indexed::draw::select(&mut s, ir, a, true, false)?;
+        }
         writeln!(s, "const auto pf_value = pf_eval({});", args.join(", ")).unwrap();
         writeln!(s, "if (pf_take) v{result} = pf_value;").unwrap();
         if info.indexed {
@@ -223,6 +236,13 @@ impl Inputs<'_> {
             indented(&mut out, &s, 1);
         }
         out.push_str("}\n");
+        if final_selection {
+            // No later quad can use these lanes, even down a different arm
+            // of the source CFG. Leave before reading an unassigned result.
+            out.push_str("if (!pf_output_lane) {\n");
+            out.push_str(ir.graphics.as_ref().unwrap().rejected_pixel());
+            out.push_str("}\n");
+        }
         Ok(out)
     }
 }
@@ -238,7 +258,7 @@ fn first_lane(s: &mut String, name: &str, predicate: &str) {
 
 /// Use the final verified graph in both compiler modes. Explicit level/grad,
 /// loads and fixed-level gathers need no widening.
-pub(super) fn lower(ir: &Shader, plan: &Plan) -> Result<BTreeMap<Id, Site>> {
+pub(super) fn lower(ir: &Shader, plan: &Plan, helpers: Option<&BTreeSet<Id>>) -> Result<BTreeMap<Id, Site>> {
     let mut sites = BTreeMap::new();
     if !graphics::uses_derivatives(ir) {
         return Ok(sites);
@@ -257,6 +277,7 @@ pub(super) fn lower(ir: &Shader, plan: &Plan) -> Result<BTreeMap<Id, Site>> {
         plan,
         defs,
         variation,
+        helpers,
     };
     for (b, block) in ir.blocks.iter().enumerate() {
         for i in block.code.iter().filter(|i| graphics::derivative(i)) {

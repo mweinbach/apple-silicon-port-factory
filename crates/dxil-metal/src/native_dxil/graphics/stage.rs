@@ -77,6 +77,16 @@ impl Field {
 }
 
 impl Interface {
+    pub(in crate::native_dxil) fn rejected_pixel(&self) -> &'static str {
+        // The diagnostic precedes discard, which suppresses subsequent
+        // stores. A discarded output still needs the entry's return type.
+        if self.outputs.iter().any(|f| self.output_mask(f) != 0) {
+            "    discard_fragment(); return {};\n"
+        } else {
+            "    discard_fragment(); return;\n"
+        }
+    }
+
     pub(in crate::native_dxil) fn emit(
         &self,
         s: &mut String,
@@ -170,6 +180,7 @@ impl Interface {
         if primitive_base {
             s.push_str("  uint pf_primitive = pf_local_primitive + pf_in.primitive_base;\n");
         }
+        super::super::indexed::draw::prologue(s, plan)?;
         let exit = if !has_outputs {
             "return;"
         } else {

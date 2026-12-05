@@ -204,12 +204,14 @@ pub struct ResourceAccess {
     /// This fixed SRV is unreachable on the specified uniform branch.
     /// Ordinary and indirect arguments still require its full contract.
     pub inactive: Option<super::inactive::Guard>,
-    /// Every load through this selection supports the optional direct compute
-    /// argument in `indexed_raw`. Ordinary roots still require the whole range.
+    /// Every raw load checks the GPU selector under the private argument ABI.
     pub guarded_raw: bool,
     /// Every use checks the GPU selector before reading a texture descriptor.
     /// Only work with the private arguments and a report can omit unsafe slots.
     pub guarded_texture: bool,
+    /// Draws and dispatches have distinct argument and reporting contracts.
+    /// Present only on guarded rows of the named graphics stage.
+    pub indexed_draw: Option<crate::ShaderStage>,
     /// DXIL permits a lane-varying selection. A false bit is no proof of a
     /// constant slot, even for a single dispatch.
     pub nonuniform: bool,
@@ -335,6 +337,7 @@ impl ResourceAccess {
             inactive: None,
             guarded_raw: false,
             guarded_texture: false,
+            indexed_draw: None,
             nonuniform: false,
             flags,
             read: false,
@@ -548,6 +551,10 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub fn indexed_draw(&self) -> Option<crate::ShaderStage> {
+        self.access.iter().find_map(|a| a.indexed_draw)
+    }
+
     pub fn locations(&self) -> Vec<ResourceLocation> {
         self.locations.values().cloned().collect()
     }

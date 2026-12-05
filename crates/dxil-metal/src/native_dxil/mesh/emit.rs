@@ -64,6 +64,17 @@ impl Outputs {
 }
 
 impl Interface {
+    // The indexed mesh path excludes source threadgroup allocations.
+    // Reserve its one extra word only if the original export fits with it.
+    pub(in crate::native_dxil) fn fits_indexed_export(&self) -> bool {
+        let StageInfo::Mesh {
+            max_vertex_output_count: vertices,
+            max_primitive_output_count: primitives,
+            ..
+        } = self.info else { return false };
+        (self.vertex.words * vertices + self.primitive.words * primitives) * 4 + 12 <= 32768
+    }
+
     pub(in crate::native_dxil) fn instruction(
         &self,
         s: &mut String,
@@ -228,7 +239,8 @@ impl Interface {
             .filter(|g| g.initial.is_none())
             .map(|g| g.words)
             .sum::<u32>();
-        if (shared + vertex_words + primitive_words) * 4 + 8 > 32768 {
+        let guard = plan.indexed_draw().is_some();
+        if (shared + vertex_words + primitive_words) * 4 + 8 + 4 * u32::from(guard) > 32768 {
             return Err(unsupported(
                 "mesh output staging exceeds Metal threadgroup memory",
             ));
@@ -250,6 +262,10 @@ impl Interface {
             s.push_str("  const object_data PFPayload& pf_payload [[payload]],\n");
         }
         self.parameters(s, ir, plan)?;
+        super::super::indexed::draw::prologue(s, plan)?;
+        if guard {
+            s.push_str("  threadgroup atomic_uint pf_bad_mesh;\n  if (local_index == 0u) atomic_store_explicit(&pf_bad_mesh, 0u, memory_order_relaxed);\n");
+        }
         if let Some((id, _)) = plan.memory.payload {
             writeln!(
                 s,
@@ -268,6 +284,9 @@ impl Interface {
             }
         }
         self.cooperative_body(s, ir, plan)?;
+        if guard {
+            s.push_str("  if (atomic_load_explicit(&pf_bad_mesh, memory_order_relaxed) != 0u) {\n    if (local_index == 0u) pf_out.set_primitive_count(0u);\n    return;\n  }\n");
+        }
         self.vertex.export(s, true, stride);
         self.primitive.export(s, false, stride);
         s.push_str("  if (local_index == 0u) pf_out.set_primitive_count(pf_counts.y);\n}\n");

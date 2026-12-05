@@ -50,7 +50,7 @@ const INACTIVE_BYTES: usize = 4 + 4 + 4 + 1;
 // Indexed tags accept raw kind parameter 1. Changing a legacy tag alone
 // cannot grant use of a private root to a library without the load checks.
 const DXIL_INDEXED_RAW: u8 = 10;
-// Same row width. Only this tag permits bit 7 of the access byte, and at
+// Same row width. This compute tag permits bit 7 of the access byte, and at
 // least one row must carry it. Repeat directory membership in the flags
 // byte so a lost link cannot change the root offset or directory count.
 const DXIL_INDEXED_TEXTURE: u8 = 11;
@@ -60,6 +60,9 @@ const DXIL_INACTIVE_GROUPS: u8 = 12;
 const GROUP_BYTES: usize = 1 + 4 * 4;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
+// A graphics directory never has the compute argument layout. Persist
+// the entry stage alongside each guarded link, even on a raw-only draw.
+const DXIL_INDEXED_DRAW: u8 = 15;
 
 fn scalar(s: Scalar) -> u32 {
     match s {
@@ -165,7 +168,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
         }
         NativeBindings::OpenGl(meta) => meta.encode(w.u8(OPENGL_V1)),
         NativeBindings::Dxil(entries) => {
-            let tag = if let Some(tag) = inactive_tag(entries) {
+            let tag = if entries.iter().any(|e| e.indexed_draw.is_some()) {
+                DXIL_INDEXED_DRAW
+            } else if let Some(tag) = inactive_tag(entries) {
                 tag
             } else if entries.iter().any(|e| e.guarded_texture) {
                 DXIL_INDEXED_TEXTURE
@@ -188,6 +193,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     // Never silently discard a conflicting link on encode.
                     // Kind zero is invalid in every DXIL binding version.
                     k if (e.guarded_raw && k != K::Raw)
+                        || (tag == DXIL_INDEXED_DRAW && e.inactive.is_some())
                         || (tag != DXIL_V7 && e.mip_guard.is_some()) =>
                     {
                         (0, 0)
@@ -256,15 +262,21 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                             il::SamplerLod::DimensionAware => FOOTPRINT | ALL_LOD_OPS,
                         });
                 if tag >= DXIL_V4 {
-                    let directory = if tag == DXIL_INDEXED_TEXTURE {
+                    let directory = if matches!(tag, DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW) {
                         (e.guarded_raw as u8) << 3 | (e.guarded_texture as u8) << 4
                     } else {
                         0
                     };
+                    let draw = match e.indexed_draw {
+                        None => 0,
+                        Some(crate::ShaderStage::Mesh) => 1,
+                        Some(crate::ShaderStage::Fragment) => 2,
+                        Some(_) => 7, // invalid, never silently weaken it
+                    };
                     w.u8(e.counter as u8
                         | (e.globally_coherent as u8) << 1
                         | (e.raster_ordered as u8) << 2
-                        | directory);
+                        | directory | draw << 5);
                 }
                 if tag >= DXIL_V5 {
                     if let Some(p) = e.root_index {
@@ -346,7 +358,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
         (11, 0) => K::Raw,
-        (11, 1) if matches!(version, DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE) => K::Raw,
+        (11, 1) if matches!(version, DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW) => K::Raw,
         (12, stride) => K::Structured { stride },
         (13, bytes) => K::ConstantBuffer { bytes },
         (14, 0) => K::Sampler,
@@ -371,7 +383,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let atomic = access & 64 != 0;
     let allowed = match version {
         DXIL_V1 => 15,
-        DXIL_INDEXED_TEXTURE => 255,
+        DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW => 255,
         _ => 127,
     };
     if access & !allowed != 0
@@ -461,12 +473,19 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let uav = if version >= DXIL_V4 { r.u8()? } else { 0 };
     let guarded_raw = (kind_tag, param) == (11, 1);
     let guarded_texture = access & 128 != 0;
-    let directory = if version == DXIL_INDEXED_TEXTURE {
+    let indexed_draw = match (version, guarded_raw || guarded_texture, uav >> 5) {
+        (DXIL_INDEXED_DRAW, true, 1) => Some(crate::ShaderStage::Mesh),
+        (DXIL_INDEXED_DRAW, true, 2) => Some(crate::ShaderStage::Fragment),
+        (DXIL_INDEXED_DRAW, true, _) => return Err(bad("missing indexed draw stage")),
+        (_, _, 0) => None,
+        _ => return Err(bad("unexpected indexed draw stage")),
+    };
+    let directory = if matches!(version, DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW) {
         (guarded_raw as u8) << 3 | (guarded_texture as u8) << 4
     } else {
         0
     };
-    if uav & !(if version >= DXIL_V6 { 7 } else { 3 }) != directory {
+    if uav & !(if version >= DXIL_V6 { 7 } else { 3 }) & 31 != directory {
         return Err(bad("DXIL UAV flags"));
     }
     let root_index = if version >= DXIL_V5 {
@@ -497,6 +516,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         inactive: None,
         guarded_raw,
         guarded_texture,
+        indexed_draw,
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
         raster_ordered: uav & 4 != 0,
@@ -584,7 +604,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
-        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE | DXIL_INDEXED_DRAW, ShaderProducer::NativeDxil) => 54,
         (DXIL_V8, ShaderProducer::NativeDxil) => 55,
         (DXIL_INACTIVE_GROUPS, ShaderProducer::NativeDxil) => 54 + GROUP_BYTES,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
@@ -609,6 +629,9 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
             && !matches!(il::indexed::texture_range(&entries), Ok(Some(_)))
         {
             return Err(bad("DXIL indexed texture contract"));
+        }
+        if tag == DXIL_INDEXED_DRAW && !matches!(il::indexed::contract(&entries), Ok(Some(_))) {
+            return Err(bad("DXIL indexed draw contract"));
         }
         if tag == DXIL_V7 {
             let row = r.u32()? as usize;
@@ -776,6 +799,7 @@ mod tests {
             inactive: None,
             guarded_raw: false,
             guarded_texture: false,
+            indexed_draw: None,
             nonuniform: true,
             flags: 0x10000,
             read: true,
@@ -1024,6 +1048,66 @@ mod tests {
         assert!(round_trip(&shader).is_err());
         shader.reflection.info = StageInfo::Compute { threadgroup_size: [32, 1, 1] };
         assert_eq!(round_trip(&shader).unwrap(), shader);
+    }
+
+    #[test]
+    fn indexed_draw_checks_stage_directory_and_legacy_separation() {
+        let encode = |rows| {
+            let mut w = Writer::default();
+            put(&mut w, &NativeBindings::Dxil(rows));
+            w.buf
+        };
+        let raw = il::ResourceAccess {
+            indexed_draw: Some(S::Fragment),
+            guarded_raw: true,
+            ..table()
+        };
+        let texture = il::ResourceAccess {
+            kind: K::Texture2d { component: 9 },
+            indexed_draw: Some(S::Fragment),
+            guarded_texture: true,
+            sampled: true,
+            space: 8,
+            ..table()
+        };
+        let rows = vec![raw.clone(), texture.clone()];
+        let bytes = encode(rows.clone());
+        assert_eq!(bytes[0], DXIL_INDEXED_DRAW);
+        let bindings = decode(&bytes).unwrap();
+        assert_eq!(bindings, NativeBindings::Dxil(rows));
+        let mut ps = fragment(bindings);
+        assert_eq!(round_trip(&ps).unwrap(), ps);
+        ps.stage = S::Mesh;
+        assert!(round_trip(&ps).is_err());
+        for tag in [DXIL_V6, DXIL_INDEXED_RAW, DXIL_INDEXED_TEXTURE, DXIL_INACTIVE_GROUPS] {
+            let mut bad = bytes.clone();
+            bad[0] = tag;
+            assert!(decode(&bad).is_err());
+        }
+        for (at, mask) in [(9+40, 64), (9+40, 96), (9+40, 8), (9+54+40, 16), (9+54+26, 128)] {
+            let mut bad = bytes.clone();
+            bad[at] ^= mask;
+            assert!(decode(&bad).is_err(), "accepted byte {at}");
+        }
+        let mut old = encode(vec![il::ResourceAccess { indexed_draw: None, ..raw.clone() }]);
+        old[0] = DXIL_INDEXED_DRAW;
+        assert!(decode(&old).is_err());
+        let mut empty = encode(vec![table()]);
+        empty[0] = DXIL_INDEXED_DRAW;
+        assert!(decode(&empty).is_err());
+        let ms = il::ResourceAccess { indexed_draw: Some(S::Mesh), ..raw.clone() };
+        let bindings = decode(&encode(vec![ms])).unwrap();
+        assert!(round_trip(&fragment(bindings)).is_err());
+        for bad in [
+            il::ResourceAccess { indexed_draw: None, ..texture.clone() },
+            il::ResourceAccess { indexed_draw: Some(S::Compute), ..texture.clone() },
+            il::ResourceAccess { indexed_draw: Some(S::Mesh), ..texture.clone() },
+            il::ResourceAccess { inactive: Some(il::inactive::Guard {
+                group: 0, offset: 8, index: 2, word: 0, predicate: Predicate::Nonzero,
+            }), ..texture },
+        ] {
+            assert!(decode(&encode(vec![raw.clone(), bad])).is_err());
+        }
     }
 
     #[test]

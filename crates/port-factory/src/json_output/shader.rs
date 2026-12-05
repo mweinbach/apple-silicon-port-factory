@@ -374,6 +374,7 @@ fn bindings(plan: &NativeBindings) -> Value {
                 .bool("nonuniform", a.nonuniform)
                 .bool("guarded_raw", a.guarded_raw)
                 .bool("guarded_texture", a.guarded_texture)
+                .opt_str("indexed_draw", a.indexed_draw.map(|s| format!("{s:?}")))
                 .u64("flags", a.flags.into())
                 .bool("read", a.read)
                 .bool("write", a.write)
@@ -565,6 +566,7 @@ mod tests {
             inactive: None,
             guarded_raw: false,
             guarded_texture: false,
+            indexed_draw: None,
             root_index: Some(native_dxil::RootIndex {
                 offset: 12,
                 shift: 16,

@@ -1283,7 +1283,9 @@ impl CommandList {
         args_cpu: Option<&[u8]>,
         count: Option<BufferAddress>,
     ) -> Result<(), String> {
-        self.encode_indirect(l, max_count, args, args_cpu, count)?;
+        let result = self.encode_indirect(l, max_count, args, args_cpu, count);
+        self.gfx_root.draw_image = None;
+        result?;
         // D3D resets exactly the arguments named by the signature, including
         // when no commands ran. A later pipeline may switch producers while
         // inheriting the same root. Update the real image as well as its
@@ -1459,7 +1461,7 @@ impl CommandList {
                     if root_state.is_dirty() {
                         root_state.flush(&mut r)?
                     } else {
-                        root_state.bound
+                        root_state.bound_image()
                     }
                 } else {
                     0
@@ -2227,7 +2229,7 @@ impl CommandList {
                 if self.gfx_root.is_dirty() {
                     self.gfx_root.flush(&mut r)?
                 } else {
-                    self.gfx_root.bound
+                    self.gfx_root.bound_image()
                 }
             } else {
                 0
@@ -2527,7 +2529,7 @@ impl CommandList {
                 if self.gfx_root.is_dirty() {
                     self.gfx_root.flush(&mut r)?
                 } else {
-                    self.gfx_root.bound
+                    self.gfx_root.bound_image()
                 }
             } else {
                 0
@@ -3039,7 +3041,7 @@ impl CommandList {
                     q.tlab_out = sr.alloc(ts as usize * max_count as usize, 256)?.0;
                 }
             }
-            let root = if self.gfx_root.rs.is_some() { self.gfx_root.bound } else { 0 };
+            let root = if self.gfx_root.rs.is_some() { self.gfx_root.bound_image() } else { 0 };
             q.tlab_in = root;
             q.tlab_static = root;
             let ring = self.ring.clone().ok_or("command list is not open")?;

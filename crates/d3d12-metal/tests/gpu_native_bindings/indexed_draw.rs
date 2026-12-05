@@ -1,0 +1,420 @@
+//! Sparse tables on both sides of rasterization. The selector buffer
+//! changes after submission. The CPU never knows which slots to admit.
+use super::*;
+use d3d12_metal::{
+    mesh::{MeshDesc, MeshPipeline},
+    metal::{
+        cmdlist::TargetView,
+        descriptor::{resource_heap as srv, sampler_heap as samplers},
+        pipeline::{GraphicsDesc, GraphicsPipeline},
+    },
+    state::{BlendDesc, DepthStencilState, RasterState},
+    types::Rect,
+};
+use dxil_metal::{native::NativeBindings, ShaderStage};
+use objc2_metal::MTLCullMode;
+
+const MS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ms.dxil");
+const VS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.vs.dxil");
+const PS: &[u8] =
+    include_bytes!("../../../dxil-metal/src/native_dxil/fixtures/indexed_draw.ps.dxil");
+const RAW: usize = 3;
+const TILE: usize = 73;
+const WORDS: [u32; 4] = [0; 4];
+
+struct Draw {
+    rs: Arc<RootSignature>,
+    mesh: Arc<MeshPipeline>,
+    graphics: Arc<GraphicsPipeline>,
+    alloc: CommandAllocator,
+    heap: DescriptorHeap,
+    samplers: DescriptorHeap,
+    jobs: Resource,
+    streams: [Resource; 2],
+    a: Resource,
+    b: Resource,
+    target: Resource,
+    pixels: Resource,
+    indirect: Resource,
+}
+
+fn mip(n: u32) -> [u8; 40] {
+    desc(&[2, 4, 0x1688, 0, n, 1])
+}
+
+impl Draw {
+    fn new(q: &Queue) -> Self {
+        let rs = signature(
+            vec![
+                Param::Constants {
+                    shader_register: 0,
+                    register_space: 0,
+                    num_32bit_values: 4,
+                },
+                Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+                Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 65, 2)]),
+                Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 65, 1)]),
+                Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 1, 0)]),
+            ],
+            vec![],
+        );
+        let mut blend = BlendDesc::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 15;
+        let raster = RasterState {
+            cull: MTLCullMode::None,
+            ..Default::default()
+        };
+        let mesh = Arc::new(
+            MeshPipeline::new(
+                rs.clone(),
+                &MeshDesc {
+                    amplification: None,
+                    mesh: MS,
+                    pixel: Some(PS),
+                    blend,
+                    sample_mask: u32::MAX,
+                    raster,
+                    depth_stencil: DepthStencilState::default(),
+                    rtv_formats: vec![2],
+                    dsv_format: 0,
+                    sample_count: 1,
+                },
+                "sparse mesh",
+            )
+            .unwrap(),
+        );
+        let graphics = Arc::new(
+            GraphicsPipeline::new(
+                rs.clone(),
+                &GraphicsDesc {
+                    vs: VS,
+                    ps: Some(PS),
+                    blend,
+                    sample_mask: u32::MAX,
+                    raster,
+                    depth_stencil: DepthStencilState::default(),
+                    input_layout: vec![],
+                    strip_cut: 0,
+                    topology_type: 3,
+                    rtv_formats: vec![2],
+                    dsv_format: 0,
+                    sample_count: 1,
+                },
+                "sparse pixel",
+            )
+            .unwrap(),
+        );
+        for shader in [
+            &mesh.mesh,
+            mesh.pixel.as_ref().unwrap(),
+            graphics.ps.as_ref().unwrap(),
+        ] {
+            assert_eq!(shader.producer, ShaderProducer::NativeDxil);
+            let Some(NativeBindings::Dxil(rows)) = &shader.native_bindings else {
+                panic!()
+            };
+            assert!(rows
+                .iter()
+                .any(|a| a.indexed_draw == Some(shader.stage) && a.guarded_raw));
+            assert_eq!(
+                rows.iter()
+                    .any(|a| a.indexed_draw == Some(shader.stage) && a.guarded_texture),
+                shader.stage == ShaderStage::Fragment
+            );
+        }
+        let f = Self {
+            rs,
+            mesh,
+            graphics,
+            alloc: CommandAllocator::new(ListType::Direct).unwrap(),
+            heap: srv::new((TILE + 65) as u32, true, "draw tables").unwrap(),
+            samplers: samplers::new(1, true, "draw sampler").unwrap(),
+            jobs: buffer(&[0; 2]),
+            streams: [buffer(&[7, 31]), buffer(&[8, 63])],
+            a: colors_resource(q, [11., 22.]),
+            b: colors_resource(q, [33., 44.]),
+            target: texture(2, 1, 2, resource_flags::ALLOW_RENDER_TARGET),
+            pixels: buffer(&[GUARD; 128]),
+            indirect: buffer(&[0; 32]),
+        };
+        let raw = desc(&[39, 1, 0x1688, 0, 0, 0, 2, 0, 1]);
+        f.write(0, Some(&f.jobs), raw);
+        for i in 0..2 {
+            f.write(RAW + 7 + i, Some(&f.streams[i]), raw);
+        }
+        f.write(TILE + 31, Some(&f.a), mip(1));
+        f.write(TILE + 63, Some(&f.b), mip(1));
+        f.write(TILE + 64, None, mip(0));
+        f
+    }
+
+    fn sampler(&self) {
+        unsafe {
+            samplers::write(
+                self.samplers.cpu_base,
+                &views::SamplerDesc {
+                    address: [3; 3],
+                    max_anisotropy: 1,
+                    comparison: 1,
+                    max_lod: f32::MAX,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    fn write(&self, index: usize, resource: Option<&Resource>, view: [u8; 40]) {
+        unsafe {
+            srv::write_srv(
+                self.heap.cpu_base + index * size_of::<Entry>(),
+                resource,
+                Some(&view),
+            )
+            .unwrap();
+        }
+    }
+
+    fn begin(&self, mesh: bool, width: i32, words: [u32; 4]) -> CommandList {
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.begin(&self.alloc).unwrap();
+        let tv = TargetView::rtv(&self.target, None).unwrap();
+        unsafe { l.clear_rtv(&tv, [-1.; 4], &[]).unwrap() };
+        l.set_render_targets(vec![tv], None);
+        l.set_viewports_raw(&[(0., 0., 4., 2., 0., 1.)]);
+        l.set_scissors(vec![Rect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: 2,
+        }]);
+        if mesh {
+            l.set_mesh_pipeline(self.mesh.clone());
+        } else {
+            l.set_graphics_pipeline(self.graphics.clone());
+            l.gfx.topology = 4;
+        }
+        l.set_descriptor_heaps(self.heap.gpu_base, self.samplers.gpu_base);
+        l.gfx_root.set_root_signature(self.rs.clone()).unwrap();
+        l.gfx_root.set_constants(0, 0, &words).unwrap();
+        for (param, index) in [(1, 0), (2, RAW - 2), (3, TILE - 1)] {
+            l.gfx_root
+                .set_table(
+                    param,
+                    self.heap.gpu_base + (index * size_of::<Entry>()) as u64,
+                )
+                .unwrap();
+        }
+        l.gfx_root.set_table(4, self.samplers.gpu_base).unwrap();
+        l
+    }
+
+    fn end(&self, mut l: CommandList) -> CommandList {
+        l.barrier();
+        l.copy_texture_region(
+            CopyLoc::Footprint(&self.pixels, footprint(4, 2)),
+            [0; 3],
+            CopyLoc::Subresource(&self.target, 0),
+            None,
+        )
+        .unwrap();
+        l.close().unwrap();
+        l
+    }
+
+    fn direct(&self, mesh: bool, width: i32, words: [u32; 4]) -> CommandList {
+        let mut l = self.begin(mesh, width, words);
+        if mesh {
+            l.dispatch_mesh(1, 1, 1).unwrap();
+        } else {
+            l.draw(3, 1, 0, 0).unwrap();
+        }
+        self.end(l)
+    }
+
+    fn indirect(&self, mesh: bool) -> CommandList {
+        let mut l = self.begin(mesh, 4, [0, 99, 0, 0]);
+        let work = if mesh { arg::DISPATCH_MESH } else { arg::DRAW };
+        let layout =
+            IndirectLayout::new(32, &[(arg::CONSTANT, [0, 0, 4]), (work, [0; 3])]).unwrap();
+        l.execute_indirect(
+            &layout,
+            2,
+            self.indirect.gpu_va,
+            None,
+            Some(self.indirect.gpu_va + 64),
+        )
+        .unwrap();
+        self.end(l)
+    }
+
+    fn submit(
+        &self,
+        q: &Queue,
+        mut l: CommandList,
+        jobs: [u32; 2],
+        indirect: Option<(bool, u32)>,
+        expected: Option<&str>,
+    ) {
+        write(&self.jobs, &[65; 2]);
+        write(&self.indirect, &[0; 32]);
+        write(&self.pixels, &[GUARD; 128]);
+        let mut batch = q.begin_prepare(0);
+        q.prepare_list(&mut batch, &mut l, 0);
+        let start = Fence::new(0).unwrap();
+        let end = Fence::new(0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        q.wait(&start, 1);
+        let result = q.try_submit_prepared_with_native_fault(batch, move |e| {
+            let _ = tx.send(e);
+        });
+        q.signal(&end, 1);
+        write(&self.jobs, &jobs);
+        if let Some((mesh, count)) = indirect {
+            let work = if mesh { [1, 1, 1, 0] } else { [3, 1, 0, 0] };
+            write(
+                &self.indirect,
+                &[
+                    [0, 0, 0, 1].as_slice(),
+                    &work,
+                    &[1, 0, 0, 2],
+                    &work,
+                    &[count],
+                ]
+                .concat(),
+            );
+        }
+        start.signal_cpu(1);
+        result.unwrap();
+        assert!(end.wait_cpu(1, 30000));
+        match (expected, rx.try_recv().ok()) {
+            (None, None) => (),
+            (Some(why), Some(e)) if e.contains(why) => eprintln!("{e}"),
+            pair => panic!("expected and observed draw failure {pair:?}"),
+        }
+        q.wait_idle();
+        assert_eq!(q.take_submission_error(), None);
+    }
+
+    fn expect(&self, row: [[f32; 4]; 4]) {
+        let words = read::<128>(&self.pixels);
+        for (y, line) in words.chunks_exact(64).enumerate() {
+            for (x, pixel) in row.iter().enumerate() {
+                let actual: [u32; 4] = line[4 * x..4 * x + 4].try_into().unwrap();
+                assert_eq!(actual.map(f32::from_bits), *pixel, "pixel ({x},{y})");
+            }
+            assert_eq!(&line[16..], &[GUARD; 48]);
+        }
+    }
+}
+
+pub(super) fn run(q: &Queue) {
+    let f = Draw::new(q);
+    // Publish the immutable sampler before recording its argument table.
+    // Its heap slot remains mutable until submission.
+    f.sampler();
+    let l = f.direct(true, 4, WORDS);
+    unsafe { samplers::failed_write(f.samplers.cpu_base) };
+    rejected(q, &l, "Sampler");
+    f.sampler();
+    // Repair the closed list and publish the right-hand neighbor late.
+    f.write(TILE + 32, Some(&f.b), mip(1));
+    let jobs = [7, 8];
+    let clear = [-1.; 4];
+    for (mesh, l) in [(true, l), (false, f.direct(false, 4, WORDS))] {
+        f.submit(q, l, jobs, None, None);
+        f.expect([
+            [11., 22., 11., 2.],
+            [33., 22., 33., 2.],
+            [11., 22., 22., 2.],
+            [33., 22., 44., 2.],
+        ]);
+        // Only even pixels survive, but the discarded neighbors contribute.
+        f.submit(q, f.direct(mesh, 4, [0, 0, 1, 0]), jobs, None, None);
+        f.expect([[11., 22., 11., 2.], clear, [11., 22., 22., 2.], clear]);
+        f.submit(q, f.direct(mesh, 1, WORDS), jobs, None, None);
+        f.expect([[11., 22., 11., 2.], clear, clear, clear]);
+        f.submit(q, f.indirect(mesh), jobs, Some((mesh, 2)), None);
+        f.expect([
+            [11., 22., 11., 3.],
+            [33., 22., 33., 3.],
+            [33., -33., 44., 4.],
+            [0., -33., 0., 2.],
+        ]);
+        f.submit(q, f.indirect(mesh), [9, 9], Some((mesh, 0)), None);
+        f.expect([clear; 4]);
+        f.submit(
+            q,
+            f.indirect(mesh),
+            [7, 9],
+            Some((mesh, 2)),
+            Some("raw SRV t9"),
+        );
+    }
+    f.submit(
+        q,
+        f.direct(true, 4, WORDS),
+        [9, 8],
+        None,
+        Some("native mesh"),
+    );
+    f.submit(
+        q,
+        f.direct(true, 4, [1, 1, 0, 0]),
+        jobs,
+        None,
+        Some("outside the checked range"),
+    );
+    // The right neighbor alone selects the hole. Its own stores are
+    // suppressed, so the covered left lane must publish the rejection.
+    for (width, mode) in [(1, 0), (4, 1)] {
+        f.submit(
+            q,
+            f.direct(true, width, [0, 1, mode, 0]),
+            jobs,
+            None,
+            Some("texture SRV t33"),
+        );
+    }
+    f.submit(q, f.direct(true, 4, [0, 1, 2, 0]), jobs, None, None);
+    f.expect([
+        [33., 0., 0., 1.],
+        [7., 8., 9., 10.],
+        [44., 0., 0., 1.],
+        [7., 8., 9., 10.],
+    ]);
+    for (owner, view, why) in [
+        (None, desc(&[42, 4, 0x1688, 0, 0, 1]), "compatible null"),
+        (Some(&f.target), mip(0), "overlapping texture"),
+    ] {
+        f.write(TILE + 33, owner, view);
+        f.submit(q, f.direct(true, 4, [0, 1, 0, 0]), jobs, None, Some(why));
+    }
+    let retired = colors_resource(q, [55., 66.]);
+    f.write(TILE + 33, Some(&retired), mip(1));
+    let l = f.direct(true, 4, [0, 1, 0, 0]);
+    retired.retire_native_access();
+    f.submit(q, l, jobs, None, Some("released"));
+}
+
+#[test]
+#[ignore = "focused physical native draw checks"]
+fn physical() {
+    let q = Queue::new(ListType::Direct, "indexed draw tests").unwrap();
+    run(&q);
+    converters::assert_no_converters();
+    let p = ShaderPipeline::global().unwrap();
+    let stats = p.stats();
+    eprintln!(
+        "namespace {} conversions {} disk hits {}",
+        p.converter_fingerprint(),
+        stats.compiles,
+        stats.disk_hits
+    );
+    if env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only") {
+        assert_eq!(stats.compiles, 0);
+        assert!(stats.disk_hits >= 3);
+    }
+}
