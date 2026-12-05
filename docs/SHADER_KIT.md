@@ -167,13 +167,33 @@ separate.
 | `portable_selection` | List recipe IDs and write an explicit selection for a build. |
 | `shader_inputs` | Write project fixtures for the example below. |
 
-Keep the checkout for packaging and the measurement review scripts. The tool
-directory contains no game data, converter libraries or Apple SDKs. Install
-the [build dependencies](WHATS_NEEDED.md) for the paths you use. If you move the tools, set
-`PORT_FACTORY_WORKSPACE` to the absolute path of the matching checkout for
-workspace commands. If several builds are available, set `PORT_RUNNER` and `PORT_SHADERD` to the matching
-binaries before invoking workspace tools. The signed app builder rebuilds the
-player from source. Keep that checkout on the same compiler revision.
+The tool directory contains no game data, external converter libraries or
+Apple SDKs. Install the [build dependencies](WHATS_NEEDED.md) for the paths
+you use.
+
+### Package from a copied kit
+
+For a sealed macOS app, pass `--shader-kit "$bin"` to `steam-convert`
+alongside the explicit Direct3D manifests, Vulkan inputs or both. Use
+the directory that contains `port-factory` and `SHA256SUMS`. The builder
+checks the running factory and the tools it takes from that inventory.
+Start with a trusted kit. These checks detect inconsistent files and do
+not authenticate the publisher.
+
+This path can run outside a checkout. Keep `rustc` on the build Mac for
+the small per-app launcher, along with Xcode's Metal and signing tools.
+It uses the kit player and still prepares the block cache. It disables
+static Rust AOT generation (`--max-fns 0`). For a raw executable, supply
+`--manifest FILE` if the generated defaults are insufficient. Use a
+game directory with that option when the manifest names a nested
+executable. An existing app supplies its own manifest.
+
+Without `--shader-kit`, the sealed builder uses Cargo to rebuild the
+player. Keep the matching checkout for that path, static AOT and the
+measurement review scripts. For workspace commands outside the repo,
+set `PORT_FACTORY_WORKSPACE` to its absolute path. If several builds are
+available, set `PORT_RUNNER` and `PORT_SHADERD` to the matching binaries
+for commands that search for them.
 
 ## Choose an entry point
 
@@ -227,9 +247,10 @@ cannot tell you which views a later descriptor write will select.
 
 ## Run a Windows example without a game
 
-For Direct3D 12, install Zig on the build Mac and run the
-[example builder](../scripts/build_d3d12_example.sh) from the same checkout
-that produced the kit. Choose a fresh output directory.
+For Direct3D 12, install Zig and the [packaging tools](#package-from-a-copied-kit)
+on the build Mac. Run the [example builder](../scripts/build_d3d12_example.sh)
+from the extracted distribution or the matching checkout. Set `bin` to
+the absolute tool directory and choose a fresh output directory.
 
 ```sh
 sh scripts/build_d3d12_example.sh "$bin" out/triangle

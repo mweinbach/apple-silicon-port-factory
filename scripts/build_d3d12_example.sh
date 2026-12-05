@@ -24,7 +24,7 @@ cd "$root"
     crates/port-loader/tests/d3d12/triangle_compute.c -o "$out/triangle.exe" -ld3d12 -lkernel32
 cp "$out/triangle.exe" "$out/Game/triangle.exe"
 
-export PORT_FACTORY_WORKSPACE="$root" PORT_RUNNER="$kit/port-runner"
+unset PORT_FACTORY_WORKSPACE PORT_RUNNER PORT_SHADERD
 export PORT_LOG_DIR="$out/logs" TRANSLATOR_HOME="$out/drive" PORT_AOT_DIR="$out/aot"
 export PORT_SHADER_COMPILER=native PORT_SHADER_TARGET=macos-27.0
 export PORT_SHADER_CACHE="$out/shaders" PORT_PSO_CACHE="$out/pso"
@@ -62,7 +62,7 @@ PY
 
 app="$out/Direct3D.app"
 "$kit/port-factory" steam-convert "$out/Game/triangle.exe" --out "$app" \
-    --sign-identity - --precompiled-shaders \
+    --shader-kit "$kit" --sign-identity - --precompiled-shaders \
     --shader-manifest "$out/stages" --pso-manifest "$out/pipelines"
 "$kit/port-factory" bundle-verify "$app" --full --json >"$out/bundle.json"
 python3 scripts/check_d3d12_example.py "$app"
