@@ -621,6 +621,30 @@ writers each had 5,850 groups. Both later grids were (0, 1, 1) at
 different addresses. This run subsequently rejected an overlapping
 3D texture candidate. The results apply to the completed submissions.
 
+During two later increases from 484 × 272 to 528 × 296, the GPU read
+nonzero counts for the same writer. It observed 86 × 1 × 1 in one run
+and 545 × 1 × 1 in the other. The older renderer withheld both launches
+and reported device removal. Neither report tells us the next grid or
+which tiles were in bounds.
+
+For eligible [adjacent Gather dispatches](../../crates/d3d12-metal/NATIVE_GATHER_PAIR.md), the
+renderer can prepare for both outcomes. It requires a confirmed write
+to the overlapping image since the destination was last used. The GPU
+must also find an in-bounds tile in the writer's current list. Only then can the
+renderer initialize that destination to transparent black and run the
+original shader. The next dispatch checks its own arguments when it
+reaches the GPU. If the first grid was empty, the second must be
+empty too. If the additional proof is unavailable, both commands
+still have to prove zero work independently.
+
+We exercised the original shaders with constructed lists at both
+nonzero counts. The selected entry at index 64 was in bounds. The
+guarded outputs matched explicit ordering and black initialization.
+Changing the explicit fill to 0.75 changed 1,024 downstream color bytes
+and 128 single-channel bytes in each case. The choice of fill can
+therefore affect later output. These controls cannot recover the list
+contents of either failed submission.
+
 Depth provides a useful example. A whole copy reads the smaller packed
 depth and stencil image. A depth clear then names a larger overlapping
 image. A later compute shader needs stencil from the smaller image.
