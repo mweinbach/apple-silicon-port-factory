@@ -39,10 +39,9 @@ pub(super) fn eligible(c: &Check) -> bool {
 
 // Source-side candidate only. A capture cannot vouch for the execution
 // device, the final managed slot, or the Metal view copied into that slot.
-pub(in crate::metal) fn rg8(dxgi: u32, a: &ResourceAccess) -> bool {
-    dxgi == 49
-        && fixed(a)
-        && matches!(a.kind, ResourceKind::Texture2dArray { component: 9 | 14 })
+pub(in crate::metal) fn additional(dxgi: u32, a: &ResourceAccess) -> bool {
+    fixed(a)
+        && super::read_write::array_components(dxgi).contains(&a.kind.texture_component().unwrap())
         && (a.texel_load || a.write)
 }
 
@@ -151,7 +150,7 @@ pub(in crate::metal) fn null_matches(w: [u32; 6], a: &ResourceAccess) -> bool {
         && format::info(dxgi).planes == 1
         && support & need == need
         && (!a.write || extra & format::support2::UAV_TYPED_STORE != 0)
-        && (!a.texel_load || extra & format::support2::UAV_TYPED_LOAD != 0 || rg8(dxgi, a))
+        && (!a.texel_load || extra & format::support2::UAV_TYPED_LOAD != 0 || additional(dxgi, a))
         && super::validate::check_component(a.kind.texture_component().unwrap(), dxgi).is_ok()
 }
 
@@ -236,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn rg8_requires_fixed_float_or_unorm_array_texels() {
+    fn additional_formats_require_fixed_matching_array_texels() {
         for (shader, component) in [
             (
                 include_bytes!("../../../tests/fixtures/rg8_array_float.cs.dxil").as_slice(),
@@ -250,14 +249,17 @@ mod tests {
             let rows = accesses(shader);
             for a in &rows {
                 if a.register == 5 {
-                    assert!(!rg8(49, a));
+                    assert!(!additional(49, a));
+                    assert!(!additional(26, a));
                     continue;
                 }
                 assert_eq!(a.kind.texture_component(), Some(component));
                 assert!(a.needs_texture_read_write(&rows));
-                assert!(rg8(49, a));
+                assert!(additional(49, a));
+                assert_eq!(additional(26, a), component == 9);
+                assert_eq!(null_matches([26, 5, 0, 0, 6, 0], a), component == 9);
                 for dxgi in [0, 35, 48, 50, 51] {
-                    assert!(!rg8(dxgi, a));
+                    assert!(!additional(dxgi, a));
                 }
                 assert!(null_matches([49, 5, 0, 0, 1, 0], a));
                 assert_eq!(
@@ -299,7 +301,8 @@ mod tests {
             for change in bad {
                 let mut a = load.clone();
                 change(&mut a);
-                assert!(!rg8(49, &a), "{a:?}");
+                assert!(!additional(49, &a), "{a:?}");
+                assert!(!additional(26, &a), "{a:?}");
             }
         }
     }

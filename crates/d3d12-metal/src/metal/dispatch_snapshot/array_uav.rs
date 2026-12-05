@@ -176,7 +176,7 @@ fn record(
     let bits = format::support(format).1;
     // Source qualification only. The queue must repeat the proof for the
     // actual publication and check the execution device, even on cache hits.
-    let additional = rw && live::rg8(format, a);
+    let additional = rw && live::additional(format, a);
     if ((rw || a.texel_load) && bits & support2::UAV_TYPED_LOAD == 0 && !additional)
         || (a.write && bits & support2::UAV_TYPED_STORE == 0)
     {
@@ -293,10 +293,10 @@ pub(super) fn check(
                 native::check_component(component, format)?;
                 for (a, rw) in accesses {
                     if rw
-                        && live::rg8(format, a)
+                        && live::additional(format, a)
                         && (desc.Format != format || words.is_some_and(|w| w[0] != format))
                     {
-                        return Err("RG8 read_write array requires matching typed storage".into());
+                        return Err("additional read_write array requires matching typed storage".into());
                     }
                     record(&mut ranges, resource, view, format, component, a, rw)?;
                 }

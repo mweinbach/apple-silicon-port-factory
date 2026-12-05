@@ -96,7 +96,7 @@ impl Registry {
         if !super::super::array_uav::null_matches(w, access) {
             return Err("incompatible array UAV null description".into());
         }
-        if access.texel_load && super::super::array_uav::rg8(w[0], access) {
+        if access.texel_load && super::super::array_uav::additional(w[0], access) {
             use super::super::read_write;
             read_write::require_device(check, crate::format::info(w[0]).name, read_write::tier())?;
         }
