@@ -1158,6 +1158,7 @@ impl CommandList {
             let prefix = std::mem::replace(&mut self.cb, next);
             self.temporal_segments.push(super::super::temporal_queue::Segment {
                 cb: prefix,
+                load_point: ordered_reader.map(|_| self.native_checks.as_mut().unwrap().ordered_load_point()),
                 scaler: scaler_arc.clone(),
                 inputs: inputs.retained(),
             });

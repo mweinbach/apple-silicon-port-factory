@@ -749,6 +749,15 @@ impl CommandList {
         opening_pre_raster_reads: u8,
         captured: Option<&GraphicsPipeline>,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
+        self.open_draw_encoder(opening_pre_raster_reads, captured, None)
+    }
+
+    unsafe fn open_draw_encoder(
+        &mut self,
+        opening_pre_raster_reads: u8,
+        captured: Option<&GraphicsPipeline>,
+        observe: Option<&mut Option<usize>>,
+    ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
         let pso_rtv_override = captured.map(|p| p.rtv_formats.as_slice());
         if pso_rtv_override.is_none() && self.gfx.targets_clean {
             if let (Encoder::Render(e), true) = (&self.enc, self.gfx.draw_pass) {
@@ -1074,6 +1083,19 @@ impl CommandList {
         }
         if let Some(pending) = &mut self.copy_pass {
             pending.check(&rp)?;
+        }
+        // Arm only on a pass that was already opening. Never split an
+        // ordinary pass, reuse a guest query, or infer actions on a kept pass.
+        if let (Some(slot), [v], None, Some(plan), Some(p)) =
+            (observe, rtvs, dsv, &mut self.native_checks, self.gfx.pso.as_deref())
+        {
+            if v.flags == view_flags::EXACT_R16_RTV && v.resource != 0
+                && v.mip == 0 && v.plane == 0 && v.first_slice == 0 && v.slices == 1
+                && self.occlusion.is_none() && self.predication.is_none()
+                && matches!(self.gfx.topology, 4 | 5)
+            {
+                *slot = plan.observe_render_draw(&*(v.resource as *const Resource), p, &rp);
+            }
         }
         stats::inc(&stats::c::draw_pass);
         let e = self
@@ -1421,11 +1443,28 @@ impl CommandList {
         ),
         String,
     > {
+        self.begin_draw_observed(indexed, params, indirect, None)
+    }
+
+    fn begin_draw_observed(
+        &mut self,
+        indexed: Option<u16>,
+        params: &[u8],
+        indirect: bool,
+        observe: Option<&mut Option<usize>>,
+    ) -> Result<
+        (
+            Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
+            Arc<GraphicsPipeline>,
+            MTLPrimitiveType,
+        ),
+        String,
+    > {
         let ia = match self.ordered_native_va()? {
             Some(va) => va,
             None => binding::static_index_type_va(indexed.unwrap_or(NON_INDEXED_DRAW))?,
         };
-        self.begin_draw_with_ia(indexed.is_some(), params, indirect, ia)
+        self.begin_draw_with_ia(indexed.is_some(), params, indirect, ia, observe)
     }
 
     fn begin_draw_with_ia(
@@ -1434,6 +1473,7 @@ impl CommandList {
         params: &[u8],
         indirect: bool,
         ia: u64,
+        observe: Option<&mut Option<usize>>,
     ) -> Result<
         (
             Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>,
@@ -1505,7 +1545,7 @@ impl CommandList {
                 || ((self.opts.opt_queue_start_stage_exact || self.list_rsplit_v2_active())
                     && self.occlusion.is_none()));
         self.bar.opening_pre_raster_stages = MTLStages::Vertex;
-        let enc_res = unsafe { self.draw_encoder_for(eff_reads) };
+        let enc_res = unsafe { self.open_draw_encoder(eff_reads, None, observe) };
         self.bar.opening_pre_raster_stages = PRE_RASTER;
         self.bar.opening_render_split_ok = false;
         let (e, size) = match enc_res {
@@ -2094,19 +2134,31 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        let (e, p, prim) = self.begin_draw(None, &params)?;
+        let mut slot = None;
+        let observe = (vertices == 3 && instances == 1 && first_vertex == 0 && first_instance == 0)
+            .then_some(&mut slot);
+        let (e, p, prim) = self.begin_draw_observed(None, &params, false, observe)?;
         if let Some(address) = heap {
             self.set_table_addr(address, DESCRIPTOR_HEAP_BIND_POINT as usize);
         }
         self.vertex_draw(&e, &p, VertexArgs::Direct(&params[..16]), None, || unsafe {
+            if slot.is_some() {
+                e.setVisibilityResultMode_offset(objc2_metal::MTLVisibilityResultMode::Counting, 0);
+            }
             e.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 prim,
                 first_vertex as usize,
                 vertices as usize,
                 instances as usize,
                 first_instance as usize,
-            )
+            );
+            if slot.is_some() {
+                e.setVisibilityResultMode_offset(objc2_metal::MTLVisibilityResultMode::Disabled, 0);
+            }
         })?;
+        if let Some(slot) = slot {
+            self.native_checks.as_mut().unwrap().issued_render_draw(slot);
+        }
         self.rp_sync.native_attachments = attachments;
         self.note_pipeline_stats_draw(vertices, instances);
         Ok(())

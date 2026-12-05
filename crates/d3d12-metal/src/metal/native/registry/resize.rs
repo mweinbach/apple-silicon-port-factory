@@ -20,6 +20,7 @@ enum Initialization {
     Growth,
     Volume(Range),
     WholeClear,
+    RenderLoad,
 }
 
 impl Resize {
@@ -95,6 +96,17 @@ impl Pins {
         self.track_resize(before, old, after, new, Initialization::WholeClear)
     }
 
+    pub(super) fn require_render_growth(
+        &mut self,
+        before: Range,
+        old: Image,
+        after: Range,
+        new: Image,
+    ) -> Result<(), String> {
+        self.track_resize(before, old, after, new, Initialization::RenderLoad)?;
+        self.demand_invalidation(before, old, after, new, Scope::Ordinary)
+    }
+
     // Called only after the direct store and its possible reader are linked.
     // No other contact, even a named endpoint or an inactive shader operand,
     // may supply an apparently empty tail by consuming an ordinary grant.
@@ -133,8 +145,14 @@ impl Pins {
         initialization: Initialization,
     ) -> Result<(), String> {
         // The indirect tile and sampled-store bounds checks remain growth only.
-        let growing = new.grows_from(old) && before.hi <= after.hi;
-        let shrinking = !matches!(initialization, Initialization::Growth)
+        let render = matches!(initialization, Initialization::RenderLoad);
+        let growing = if render {
+            before.hi <= after.hi && old.render_size().zip(new.render_size())
+                .is_some_and(|([w, h], [x, y])| w < x && h < y)
+        } else {
+            new.grows_from(old) && before.hi <= after.hi
+        };
+        let shrinking = !matches!(initialization, Initialization::Growth | Initialization::RenderLoad)
             && new.replaces(old)
             && after.hi <= before.hi;
         let resize = Resize {
@@ -185,7 +203,7 @@ impl Pins {
             let volume_input = match initialization {
                 Initialization::Volume(input) => Some(input),
                 Initialization::Growth => None,
-                Initialization::WholeClear => {
+                Initialization::WholeClear | Initialization::RenderLoad => {
                     // A later list, named endpoint or inactive operand can
                     // introduce a third owner even on the retained suffix.
                     resize.check_contacts(self)?;
@@ -206,12 +224,14 @@ impl Pins {
                         "placed image {action} requires a fully tracked native queue submission"
                     )
                 })?;
+            let render = matches!(initialization, Initialization::RenderLoad);
             for r in [before, after].into_iter().chain(volume_input) {
                 let owner = &self.allocations[&r.owner];
                 if !owner
                     .history
                     .as_ref()
-                    .is_some_and(|h| h.ordered_or_fresh(q, owner.submitted.load(Ordering::Relaxed)))
+                    .is_some_and(|h| (!render || h.continuous())
+                        && h.ordered_or_fresh(q, owner.submitted.load(Ordering::Relaxed)))
                 {
                     return Err(format!(
                         "placed image {action} requires ordered contacts on this queue for owner {:#x}",
@@ -229,14 +249,18 @@ impl Pins {
                     after.owner
                 ));
             }
-            if before.hi < after.hi {
+            if before.hi < after.hi || render {
                 // Include padding. Never infer a free suffix from logical
                 // dimensions, the alias bit, or a retirement epoch.
                 let live = live.ok_or("growth requires the live placement registry")?;
                 let p = self.allocations[&after.owner].placement.as_ref().unwrap();
                 let tracker = p.heap.placed_spans.lock().unwrap();
                 for (_, lo, hi, flag) in &tracker.live {
-                    if *lo >= after.hi || *hi <= before.hi || Arc::ptr_eq(flag, &p.alias) {
+                    // A returning Load also needs continuous tracking of
+                    // every live sibling in the prefix, even at equal pitches.
+                    if *lo >= after.hi || *hi <= if render { after.lo } else { before.hi }
+                        || Arc::ptr_eq(flag, &p.alias)
+                    {
                         continue;
                     }
                     // An idle same-base object owns no bytes in this
@@ -259,13 +283,17 @@ impl Pins {
                         .live()?;
                     let id = Arc::as_ptr(&idle) as usize;
                     let other = idle.placement.as_ref().ok_or_else(reject)?;
+                    if render && other.range(id) == before {
+                        continue;
+                    }
                     if !Arc::ptr_eq(&other.alias, flag)
                         || !Arc::ptr_eq(&other.heap, &p.heap)
                         || other.span != (*lo, *hi)
                         || self.allocations.contains_key(&id)
                         || reserved(id)
                         || !idle.history.as_ref().is_some_and(|h| {
-                            h.ordered_or_fresh(q, idle.submitted.load(Ordering::Relaxed))
+                            h.render_target.is_some() == render && (!render || h.continuous())
+                                && h.ordered_or_fresh(q, idle.submitted.load(Ordering::Relaxed))
                         })
                     {
                         return Err(reject());

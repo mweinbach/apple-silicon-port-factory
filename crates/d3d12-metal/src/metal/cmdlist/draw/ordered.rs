@@ -161,7 +161,7 @@ impl CommandList {
                 self.end_encoder();
             }
             let (e, _, _) =
-                self.begin_draw_with_ia(index.is_some(), &[], indirect.is_some(), va)?;
+                self.begin_draw_with_ia(index.is_some(), &[], indirect.is_some(), va, None)?;
             if n != 0 {
                 e.barrierAfterQueueStages_beforeStages_visibilityOptions(
                     MTLStages::Fragment,

@@ -47,6 +47,7 @@ pub mod view_flags {
     pub(in crate::metal::cmdlist) const EXACT_RTV_2D: u32 = 0x800;
     // Keep the draw proof independent of placed clear and handoff proofs.
     pub(in crate::metal::cmdlist) const EXACT_R32_RTV: u32 = 0x1000;
+    pub(in crate::metal::cmdlist) const EXACT_R16_RTV: u32 = 0x2000;
 }
 
 fn clamp_slices(total: u32, first: u32, size: u32) -> (u32, u32) {
@@ -162,6 +163,11 @@ impl TargetView {
             && desc.is_none_or(|d| matches!(d, [0 | 41, 4, 0, 0, _, _]))
         {
             v.flags |= view_flags::EXACT_R32_RTV;
+        }
+        if crate::metal::native::render_load::eligible(r)
+            && desc.is_none_or(|d| matches!(d, [0 | 54, 4, 0, 0, _, _]))
+        {
+            v.flags |= view_flags::EXACT_R16_RTV;
         }
         let Some(d) = desc else { return Ok(v) };
         let u = &d[2..];

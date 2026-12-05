@@ -27,6 +27,7 @@ pub(super) fn preferred() -> bool {
 
 pub(super) struct Segment {
     pub cb: Retained<MtlCommandBuffer>,
+    pub load_point: Option<Arc<native::render_load::Point>>,
     pub scaler: Arc<Mutex<TemporalScaler>>,
     pub inputs: RetainedTemporalInputs,
 }
@@ -83,6 +84,12 @@ fn recording(cb: &MtlCommandBuffer) -> Option<Retained<Recording>> {
         );
         Retained::retain(obj.cast_mut().cast())
     }
+}
+
+pub(super) fn single_load_point(cb: &MtlCommandBuffer) -> Option<Arc<native::render_load::Point>> {
+    let recording = recording(cb)?;
+    let [pass] = recording.ivars().as_slice() else { return None };
+    pass.load_point.clone()
 }
 
 /// One companion queue and timeline per D3D queue. Unrelated D3D queues can
@@ -197,7 +204,14 @@ impl TemporalQueue {
                 commit_native(&cbs[start..=i], prefix);
                 for pass in recording.ivars() {
                     companion.submit(q, pass, kind, hook, next());
-                    commit_native(&[&pass.cb], next().into_iter().collect());
+                    let feedback = next().into_iter().collect();
+                    if let Some(init) = pass.load_point.as_ref().and_then(|p| p.commands()) {
+                        // One physical vote covers both command buffers after
+                        // the companion wait, including any initialization error.
+                        commit_native(&[init, &pass.cb], feedback);
+                    } else {
+                        commit_native(&[&pass.cb], feedback);
+                    }
                 }
                 start = i + 1;
             }
