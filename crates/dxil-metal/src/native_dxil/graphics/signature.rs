@@ -52,6 +52,7 @@ impl Interface {
             vertex,
             early_depth,
             linked: None,
+            standalone: None,
             inputs,
             outputs,
         })

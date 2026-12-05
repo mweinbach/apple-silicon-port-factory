@@ -7,6 +7,8 @@ use dxil_metal::{
 
 #[path = "native_dxil_graphics/capture.rs"]
 mod capture;
+#[path = "native_dxil_graphics/standalone.rs"]
+mod standalone;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[path = "native_dxil_graphics/gpu.rs"]
 mod gpu;
@@ -457,10 +459,6 @@ fn reject_ambiguous_or_denied_roots_and_unrepresentable_state() {
         },
         CompileOptions {
             stage_in_mode: StageInMode::SeparateFunction,
-            ..Default::default()
-        },
-        CompileOptions {
-            int_rt_mask: 1,
             ..Default::default()
         },
     ] {

@@ -40,6 +40,7 @@ pub(super) struct Interface {
     vertex: bool,
     early_depth: bool,
     linked: Option<crate::FragmentOutputs>,
+    standalone: Option<crate::StandaloneOutputs>,
     pub inputs: Vec<Field>,
     pub outputs: Vec<Field>,
 }
@@ -197,6 +198,12 @@ impl Interface {
                 discards: uses(ir, 82),
             });
         }
+        if let Some(outputs) = self.standalone.filter(crate::StandaloneOutputs::adapted) {
+            return Ok(StageInfo::StandaloneFragment {
+                outputs,
+                discards: uses(ir, 82),
+            });
+        }
         let mut num_render_targets = 0;
         let mut rt_index_int = 0;
         for f in &self.outputs {
@@ -206,11 +213,6 @@ impl Interface {
                 num_render_targets += 1;
                 if f.component != Component::Float {
                     rt_index_int |= 1 << f.index;
-                } else if opts.int_rt_mask & (1 << f.index) != 0 {
-                    return Err(unsupported(format!(
-                        "float SV_Target{} on integer attachment",
-                        f.index
-                    )));
                 }
             }
         }

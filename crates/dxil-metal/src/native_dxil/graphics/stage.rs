@@ -179,6 +179,22 @@ impl Interface {
                 }
             } else {
                 s.push_str("  PFOutput pf_out;\n");
+                if let Some(outputs) = &self.standalone {
+                    // Only initialize lanes without a guaranteed store. Every
+                    // executed store still overwrites its lane in source order.
+                    for f in self.outputs.iter().filter(|f| f.semantic == Target) {
+                        for col in 0..f.width {
+                            if outputs.possibly_unwritten[f.index as usize] & (1 << col) != 0 {
+                                writeln!(
+                                    s,
+                                    "  pf_out.{} = 0; // possibly unwritten color",
+                                    f.lane(col, f.width)
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                }
             }
             "return pf_out;"
         };

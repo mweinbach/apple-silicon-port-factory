@@ -26,6 +26,12 @@ pub enum SourceNote {
     UnspecifiedBlendAlpha { targets: u8 },
     /// These R32_UINT targets receive the raw float32 red bits.
     FloatBitsToUint { targets: u8 },
+    /// These declared standalone RGBA lanes may have no store on a surviving
+    /// return. Only such lanes on those paths receive the specified word.
+    UnwrittenColor { slot: u8, mask: u8, bits: u32 },
+    /// The standalone integer mask transports all specified float lanes as
+    /// unsigned words. This does not identify an attachment format.
+    StandaloneFloatBitsToUint { slot: u8, mask: u8 },
 }
 
 impl SourceNote {
@@ -38,6 +44,8 @@ impl SourceNote {
             Self::UnspecifiedSharedWord { .. } => "unspecified_shared_word",
             Self::UnspecifiedBlendAlpha { .. } => "unspecified_blend_alpha",
             Self::FloatBitsToUint { .. } => "float_bits_to_uint",
+            Self::UnwrittenColor { .. } => "unwritten_color",
+            Self::StandaloneFloatBitsToUint { .. } => "standalone_float_bits_to_uint",
         }
     }
 }
@@ -83,6 +91,24 @@ impl NativeTranslation {
                 notes.push(SourceNote::FloatBitsToUint {
                     targets: outputs.float_bits_to_uint,
                 });
+            }
+        }
+        if let crate::StageInfo::StandaloneFragment { outputs, .. } = &self.reflection.info {
+            for (slot, color) in outputs.colors.iter().enumerate() {
+                let mask = outputs.possibly_unwritten[slot];
+                if mask != 0 {
+                    notes.push(SourceNote::UnwrittenColor {
+                        slot: slot as u8,
+                        mask,
+                        bits: 0,
+                    });
+                }
+                if let Some(c) = color.filter(|_| outputs.float_bits_to_uint & (1 << slot) != 0) {
+                    notes.push(SourceNote::StandaloneFloatBitsToUint {
+                        slot: slot as u8,
+                        mask: c.mask,
+                    });
+                }
             }
         }
         notes

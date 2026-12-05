@@ -52,7 +52,7 @@ pub mod vulkan_store;
 mod wire;
 
 pub use cache::{BackendKind, CacheConfig, CacheStats, LinkedStages, MeshStages, ShaderCache, ShaderPipeline, StageVariants};
-pub use fragment::{FragmentComponent, FragmentDepth, FragmentOutputs, FragmentProjection, FragmentTarget, FragmentTargets};
+pub use fragment::{FragmentComponent, FragmentDepth, FragmentOutputs, FragmentProjection, FragmentTarget, FragmentTargets, StandaloneOutputs};
 pub use native::{translate_native, NativeTranslation};
 pub use producer::{CompilerPolicy, ShaderProducer};
 pub use compiler::{

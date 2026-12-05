@@ -114,8 +114,9 @@ fn no_threadgroup_storage_in_raster_stages() {
 }
 
 #[test]
-fn every_return_path_must_write_all_output_lanes() {
+fn standalone_depth_and_coverage_still_require_stores_on_every_surviving_path() {
     let mut ir = fragment();
+    ir.graphics.as_mut().unwrap().standalone_outputs(0).unwrap();
     verify::check(&ir, None).unwrap();
     let index = ir.blocks[2]
         .code
@@ -135,6 +136,19 @@ fn every_return_path_must_write_all_output_lanes() {
     let store = ir.blocks[1].code.pop().unwrap();
     ir.blocks[0].code.push(store);
     verify::check(&ir, None).unwrap();
+
+    let coverage = ir.blocks[2]
+        .code
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 5, .. }) && ir.uint(i.args[0]) == Ok(1))
+        .unwrap();
+    let store = ir.blocks[2].code.remove(coverage);
+    ir.blocks[1].code.push(store);
+    let err = verify::check(&ir, None).err().unwrap();
+    assert!(
+        matches!(err, Error::Unsupported(ref s) if s.contains("incomplete SV_COVERAGE")),
+        "{err}"
+    );
 }
 
 #[test]
