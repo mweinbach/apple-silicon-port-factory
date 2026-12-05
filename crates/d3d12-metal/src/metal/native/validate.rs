@@ -62,7 +62,7 @@ impl Plan {
                 }
                 Step::Access(r) => {
                     r.access(keep)?;
-                    keep.fixed_depth(self, ordinal, r)?;
+                    keep.fixed_depth(self, ordinal, r);
                     continue;
                 }
                 Step::Alias(b) => {
@@ -83,7 +83,7 @@ impl Plan {
             if !complete {
                 trace_tiles = false;
             }
-            keep.depth_dispatch(direct && kind == GroupKind::Compute && complete && inputs.is_empty());
+            keep.depth_group(complete, direct && kind == GroupKind::Compute && inputs.is_empty());
             keep.with_placements(complete, |keep| {
                 if let Some(args) = handoff {
                     if !direct {
