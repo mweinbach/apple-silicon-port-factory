@@ -144,6 +144,7 @@ fn reflection(r: &ShaderReflection, producer: ShaderProducer) -> Value {
                         .u64("metal_width", f.width.into())
                         .bool("unspecified_alpha", outputs.unspecified_alpha & (1 << i) != 0)
                         .bool("float_bits_to_uint", outputs.float_bits_to_uint & (1 << i) != 0)
+                        .u64("possibly_unwritten", outputs.possibly_unwritten[i].into())
                         .build(),
                 )
             });
@@ -507,6 +508,7 @@ mod tests {
         let mut outputs = FragmentOutputs::default();
         outputs.colors[3] =
             Some(FragmentTarget { component: FragmentComponent::Sint, mask: 2, width: 4 });
+        outputs.possibly_unwritten[3] = 2;
         outputs.colors[5] =
             Some(FragmentTarget { component: FragmentComponent::Float, mask: 9, width: 4 });
         outputs.unspecified_alpha = 1 << 5;
@@ -536,6 +538,8 @@ mod tests {
         assert_eq!(f.get("required_mask").unwrap().as_u64(), Some(2));
         assert_eq!(f.get("metal_width").unwrap().as_u64(), Some(4));
         assert_eq!(f.get("component").unwrap().as_str(), Some("Sint"));
+        assert_eq!(f.get("possibly_unwritten").unwrap().as_u64(), Some(2));
+        assert_eq!(colors[1].get("possibly_unwritten").unwrap().as_u64(), Some(0));
         for (field, alpha, bits) in
             [(&colors[0], false, false), (&colors[1], true, false), (&colors[2], false, true)]
         {
