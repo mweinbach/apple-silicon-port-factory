@@ -867,12 +867,10 @@ impl CommandList {
             );
             let mut depth_ro_dc = false;
             let mut stencil_ro_dc = false;
-            // An ordered draw can continue in another encoder on the same
-            // attachments. Even a read-only plane must survive for that load.
-            let preserve_planes = pass_layers > 1
-                && self.gfx.pso.as_ref().is_some_and(|p| {
-                    p.ordered_route.as_ref().is_some_and(|route| route.layer)
-                });
+            // A later pipeline can use this same open pass, then continue
+            // an ordered draw in a new encoder. Select Store and track that
+            // write at pass creation, even if the first PSO is ordinary.
+            let preserve_planes = pass_layers > 1;
             if has_depth {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex));
