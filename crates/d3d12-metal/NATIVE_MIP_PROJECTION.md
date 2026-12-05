@@ -73,11 +73,12 @@ and [Metal Shading Language texture functions](https://developer.apple.com/metal
 
 ## What executes
 
-An application can synchronize a persistently mapped upload write with a
-queue wait, even after CPU submission. See
+Earlier GPU work can change a CBV after CPU submission. The runtime tests
+also exercise a persistently mapped upload behind a queue wait. See
 [ID3D12Resource::Map](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12resource-map)
 and [D3D12 resource binding and data volatility](https://microsoft.github.io/DirectX-Specs/d3d/ResourceBinding.html).
-Admission therefore never predicts the value from mapped bytes. For a
+Applications must honor the data lifetime promised by their root signature.
+Admission never predicts the value from mapped bytes. For a
 projected dispatch each invocation checks the raw bits of the actual SSA
 operand at its first sample. Either sign of zero is allowed. Fractional,
 negative nonzero, subnormal, nonfinite, out-of-view and conflicting levels
