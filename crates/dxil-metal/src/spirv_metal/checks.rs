@@ -1119,3 +1119,18 @@ fn aggregate_interfaces_preserve_columns_and_flat_integer_location() {
     bad.drain(at..at + 4);
     assert!(translate_test(ShaderSource::Spirv(&bytes(&bad)), &selected("main")).is_err());
 }
+
+#[test]
+fn logical_copy_checks_nested_types_before_reconstruction() {
+    let original = logical_fragment();
+    translate_test(ShaderSource::Spirv(&bytes(&original)), &selected("main")).unwrap();
+    let mut bad = original;
+    let (at, _, _) = spv::instructions(&bad)
+        .find(|(_, op, w)| *op == Some(spirv::Op::TypeStruct) && w[1] == 42)
+        .unwrap();
+    bad[at + 3] = 4;
+    assert!(spv::logical::lower(&mut bad)
+        .unwrap_err()
+        .to_string()
+        .contains("logically match"));
+}
