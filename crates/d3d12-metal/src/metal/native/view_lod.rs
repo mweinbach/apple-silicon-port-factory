@@ -92,11 +92,12 @@ impl SamplePair {
             && c.producer == ShaderProducer::NativeDxil
     }
 
-    pub(super) fn applies(self, c: &Check, slot: Slot) -> bool {
-        self.fragment(c)
+    pub(super) fn applies(self, c: &Check, binding: Binding, slot: Slot) -> bool {
+        f32::from_bits(slot.metadata as u32) != 0.
+            && self.fragment(c)
+            && self.texture == binding
             && self.texture == c.access.binding
             && texture(&c.access)
-            && f32::from_bits(slot.metadata as u32) != 0.
     }
 
     pub(super) fn admit(
@@ -166,7 +167,7 @@ impl SamplePair {
         Ok(())
     }
 
-    // Called under the same registry read lock after ALL ordinary checks,
+    // Called under the same registry read lock after all ordinary checks,
     // including late sampler validation and ID visibility. Only this one
     // slot may use the private table. Other draws keep the guest bytes.
     pub(super) fn publish(
@@ -176,7 +177,15 @@ impl SamplePair {
         live: &Registry,
         keep: &mut Pins,
     ) -> Result<(usize, Shared), String> {
-        let mut states = checks.iter().filter(|c| c.access.class == Class::Sampler);
+        let Binding::Table { offset, index } = self.sampler else {
+            return Err("missing sampler binding".into());
+        };
+        // The replacement covers this entire root parameter. Every other
+        // user, including one in another stage, would need its own proof.
+        let mut states = checks.iter().filter(|c| {
+            c.access.class == Class::Sampler
+                || matches!(c.access.binding, Binding::Table { offset: o, .. } if o == offset)
+        });
         let c = states
             .next()
             .ok_or("missing sampler for ResourceMinLODClamp")?;
@@ -184,18 +193,20 @@ impl SamplePair {
             || !self.fragment(c)
             || !sampler(&c.access)
             || c.access.binding != self.sampler
+            || checks.iter().filter(|c| c.access.sampled).count() != 1
         {
             return Err("ResourceMinLODClamp needs an exclusive fragment sampler".into());
         }
-        let (Binding::Table { offset, index }, Source::Table { heap, table }) =
-            (self.sampler, &c.source)
-        else {
+        let Source::Table { heap, table } = &c.source else {
             return Err("missing sampler table".into());
         };
-        let (_, address, mut slot) = live
+        let (selected, address, mut slot) = live
             .slots(*heap, *table, &c.access, c.required_slots, keep)?
             .next()
             .ok_or("missing sampler slot")?;
+        if selected != index {
+            return Err("unexpected sampler selection for ResourceMinLODClamp".into());
+        }
         let fact = live.sampler(slot, Some(address))?;
         if fact.border || slot.metadata >> 32 == 0 {
             return Err(
@@ -206,7 +217,8 @@ impl SamplePair {
         c.access
             .check_descriptor(&slot)
             .map_err(|e| e.to_string())?;
-        let count = (index + 1).max(c.required_slots) as usize;
+        // slots() checked the singleton range against the bound heap.
+        let count = (index as usize + 1).max(c.required_slots as usize);
         let copy = Shared::new(count * size_of::<Slot>())?;
         // Fresh, exclusive shared allocation with space through index.
         unsafe {

@@ -1,20 +1,24 @@
 //! An implicit array lookup, with independent control over footprint, layer,
-//! queried level and the two volatile descriptors. Every mip has a distinct
-//! red value. Green identifies the original array slice.
+//! queried level and the two volatile descriptors. Green identifies the
+//! original array slice.
 use super::*;
 use d3d12_metal::{
     metal::{
-        cmdlist::TargetView,
+        cmdlist::{CopyBox, TargetView},
         descriptor::{resource_heap as srv, sampler_heap as sam},
+        heap::Heap,
         pipeline::{GraphicsDesc, GraphicsPipeline},
+        resource::allocation_info,
         views::SamplerDesc,
     },
     state::{BlendDesc, DepthStencilState, RasterState},
-    types::Rect,
+    types::{HeapDesc, Rect},
 };
 use objc2_metal::MTLCullMode;
 
+const VS: &[u8] = include_bytes!("../fixtures/single_slice.vs.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/view_lod.ps.dxil");
+const GATHER: &[u8] = include_bytes!("../fixtures/view_lod.gather_too.dxil");
 
 fn submit(q: &Queue, l: &CommandList) {
     q.try_submit(&[&l.cb]).unwrap();
@@ -22,41 +26,62 @@ fn submit(q: &Queue, l: &CommandList) {
     assert_eq!(q.take_submission_error(), None);
 }
 
-fn image(q: &Queue, layers: u16) -> Box<Resource> {
+// Float red identifies the mip. On BC1 sRGB only mip four is red.
+// Each compressed block chooses its first RGB565 endpoint.
+fn image(q: &Queue, layers: u16, bc: bool) -> Box<Resource> {
+    let side = if bc { 256u32 } else { 64 };
+    let format = if bc { 72 } else { 2 };
     let desc = ResourceDesc {
         Dimension: dim::TEXTURE2D,
-        Width: 64,
-        Height: 64,
+        Width: side as u64,
+        Height: side,
         DepthOrArraySize: layers,
         MipLevels: 7,
         SampleCount: 1,
-        Format: 2,
+        Format: format,
+        Flags: if bc {
+            0
+        } else {
+            resource_flags::ALLOW_RENDER_TARGET
+        },
         ..Default::default()
     };
-    let r = Box::new(
-        Resource::new_committed_default(
-            &desc,
-            &HeapProperties {
-                Type: heap_type::DEFAULT,
+    let h = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: allocation_info(&desc).unwrap().0,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            "mip ramp",
+            "placed mip ramp",
         )
         .unwrap(),
     );
+    let r = Box::new(Resource::new_placed_default(&h, 0, &desc, "mip ramp").unwrap());
     let mut words = vec![];
     let mut copies = vec![];
     for layer in 0..u32::from(layers) {
         for mip in 0..7 {
-            let n = 64 >> mip;
+            let n = side >> mip;
             let fp = PlacedFootprint {
                 offset: words.len() as u64 * 4,
-                row_pitch: (16 * n).max(256),
+                format,
+                row_pitch: (if bc { 2 * n } else { 16 * n }).max(256),
                 ..footprint(n, n)
             };
-            let value = [(mip as f32).to_bits(), (layer as f32).to_bits(), 0, 0];
-            for _ in 0..n * fp.row_pitch / 16 {
-                words.extend(value);
+            if bc {
+                let endpoint = layer * 0x7e0 | if mip == 4 { 0xf800 } else { 0 };
+                for _ in 0..(n / 4) * fp.row_pitch / 8 {
+                    words.extend([endpoint, 0]);
+                }
+            } else {
+                let value = [(mip as f32).to_bits(), (layer as f32).to_bits(), 0, 0];
+                for _ in 0..n * fp.row_pitch / 16 {
+                    words.extend(value);
+                }
             }
             words.resize(words.len().next_multiple_of(128), 0);
             copies.push(fp);
@@ -80,7 +105,7 @@ fn image(q: &Queue, layers: u16) -> Box<Resource> {
     r
 }
 
-fn pipeline(ps: &[u8]) -> Arc<GraphicsPipeline> {
+fn pipeline(vs: &[u8], ps: &[u8]) -> Arc<GraphicsPipeline> {
     let rs = signature(
         vec![
             Param::Constants {
@@ -88,7 +113,7 @@ fn pipeline(ps: &[u8]) -> Arc<GraphicsPipeline> {
                 register_space: 0,
                 num_32bit_values: 4,
             },
-            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 2, 0)]),
             Param::DescriptorTable(vec![range(Class::Sampler, 5, 0, 1, 5)]),
         ],
         vec![],
@@ -96,7 +121,7 @@ fn pipeline(ps: &[u8]) -> Arc<GraphicsPipeline> {
     let mut blend = BlendDesc::default();
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let desc = GraphicsDesc {
-        vs: include_bytes!("../fixtures/single_slice.vs.dxil"),
+        vs,
         ps: Some(ps),
         blend,
         sample_mask: u32::MAX,
@@ -128,38 +153,69 @@ fn state() -> SamplerDesc {
     }
 }
 
-pub(super) fn run(q: &Queue) {
-    let two = image(q, 2);
-    let one = image(q, 1);
-    let target = Box::new(texture(2, 1, 1, resource_flags::ALLOW_RENDER_TARGET));
-    let out = buffer(&[GUARD; 128]);
-    let heap = srv::new(1, true, "array").unwrap();
-    let cpu = srv::new(1, false, "staging").unwrap();
-    let samplers = sam::new(6, true, "sampler with holes").unwrap();
-    let address = samplers.cpu_base + 5 * 24;
-    let set = |r: &Resource, words: &[u32]| unsafe {
-        srv::write_srv(cpu.cpu_base, Some(r), Some(&desc(words))).unwrap();
-        srv::copy(heap.cpu_base, cpu.cpu_base, 1);
-    };
-    let array = |floor: f32| [2, 5, 0x1688, 0, 0, 7, 0, 2, 0, floor.to_bits()];
-    let p = pipeline(PS);
-    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::NativeDxil);
-    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
-    let record = |scale: f32, query| {
-        write(&out, &[GUARD; 128]);
+fn array(floor: f32) -> [u32; 10] {
+    [2, 5, 0x1688, 0, 0, 7, 0, 2, 0, floor.to_bits()]
+}
+fn single(floor: f32) -> [u32; 8] {
+    [2, 4, 0x1688, 0, 0, 7, 0, floor.to_bits()]
+}
+const SMALL: f32 = 1. / 64.;
+struct Draw {
+    heap: DescriptorHeap,
+    cpu: DescriptorHeap,
+    samplers: DescriptorHeap,
+    staged: DescriptorHeap,
+    alloc: CommandAllocator,
+    target: Box<Resource>,
+    out: Box<Resource>,
+}
+impl Draw {
+    fn new() -> Self {
+        Self {
+            heap: srv::new(3, true, "array").unwrap(),
+            cpu: srv::new(1, false, "staging").unwrap(),
+            samplers: sam::new(6, true, "sampler with holes").unwrap(),
+            staged: sam::new(1, false, "staged sampler").unwrap(),
+            alloc: CommandAllocator::new(ListType::Direct).unwrap(),
+            target: Box::new(texture(2, 1, 1, resource_flags::ALLOW_RENDER_TARGET)),
+            out: Box::new(buffer(&[GUARD; 128])),
+        }
+    }
+    fn set(&self, index: usize, r: &Resource, words: &[u32]) {
+        unsafe {
+            srv::write_srv(self.cpu.cpu_base, Some(r), Some(&desc(words))).unwrap();
+            srv::copy(self.heap.cpu_base + 24 * index, self.cpu.cpu_base, 1);
+        }
+    }
+    fn sampler(&self, d: SamplerDesc) {
+        unsafe {
+            sam::write(self.staged.cpu_base, &d).unwrap();
+            sam::copy(self.samplers.cpu_base + 5 * 24, self.staged.cpu_base, 1);
+        }
+    }
+    fn slots(&self) -> [Entry; 2] {
+        [self.heap.cpu_base, self.samplers.cpu_base + 5 * 24]
+            .map(|p| unsafe { (p as *const Entry).read_unaligned() })
+    }
+    fn record(&self, p: &Arc<GraphicsPipeline>, scale: f32, query: u32) -> CommandList {
+        self.render(p, scale, query, &self.target, false)
+    }
+    fn render(
+        &self,
+        p: &Arc<GraphicsPipeline>,
+        scale: f32,
+        query: u32,
+        target: &Resource,
+        split: bool,
+    ) -> CommandList {
+        write(&self.out, &[GUARD; 128]);
         let mut l = CommandList::new(ListType::Direct).unwrap();
-        l.begin(&alloc).unwrap();
+        l.begin(&self.alloc).unwrap();
         l.set_graphics_pipeline(p.clone());
         l.gfx.topology = 4;
-        l.set_render_targets(vec![TargetView::rtv(&target, None).unwrap()], None);
+        l.set_render_targets(vec![TargetView::rtv(target, None).unwrap()], None);
         l.set_viewports_raw(&[(0., 0., 4., 2., 0., 1.)]);
-        l.set_scissors(vec![Rect {
-            left: 0,
-            top: 0,
-            right: 4,
-            bottom: 2,
-        }]);
-        l.set_descriptor_heaps(heap.gpu_base, samplers.gpu_base);
+        l.set_descriptor_heaps(self.heap.gpu_base, self.samplers.gpu_base);
         l.gfx_root.set_root_signature(p.rs.clone()).unwrap();
         l.gfx_root
             .set_constants(
@@ -168,51 +224,331 @@ pub(super) fn run(q: &Queue) {
                 &[scale.to_bits(), scale.to_bits(), 1f32.to_bits(), query],
             )
             .unwrap();
-        l.gfx_root.set_table(1, heap.gpu_base).unwrap();
-        l.gfx_root.set_table(2, samplers.gpu_base).unwrap();
-        l.draw(3, 1, 0, 0).unwrap();
+        l.gfx_root.set_table(2, self.samplers.gpu_base).unwrap();
+        let draws = if split { 2 } else { 1 };
+        for i in 0..draws {
+            l.set_scissors(vec![Rect {
+                left: 4 * i / draws,
+                top: 0,
+                right: 4 * (i + 1) / draws,
+                bottom: 2,
+            }]);
+            l.gfx_root
+                .set_table(1, self.heap.gpu_base + i as u64 * 24)
+                .unwrap();
+            l.draw(3, 1, 0, 0).unwrap();
+        }
         l.barrier();
         l.copy_texture_region(
-            CopyLoc::Footprint(&out, footprint(4, 2)),
+            CopyLoc::Footprint(&self.out, footprint(4, 2)),
             [0; 3],
-            CopyLoc::Subresource(&target, 0),
-            None,
+            CopyLoc::Subresource(target, 0),
+            Some(CopyBox {
+                right: 4,
+                bottom: 2,
+                back: 1,
+                ..Default::default()
+            }),
         )
         .unwrap();
         l.close().unwrap();
         l
-    };
-    let check = |l: &CommandList, expected: [f32; 4]| {
-        let bytes = |p: usize| unsafe { (p as *const Entry).read_unaligned() };
-        let before = (bytes(heap.cpu_base), bytes(address));
-        submit(q, l);
-        assert_eq!((bytes(heap.cpu_base), bytes(address)), before);
-        for row in read::<128>(&out).chunks_exact(64) {
-            for pixel in row[..16].chunks_exact(4) {
-                assert_eq!(pixel, expected.map(f32::to_bits), "expected {expected:?}");
-            }
-            assert_eq!(row[16..], [GUARD; 48]);
-        }
-    };
-
-    unsafe { sam::write(address, &state()).unwrap() };
-    set(&two, &array(0.));
-    check(&record(1. / 64., 4), [0., 1., 4., 7.]);
-    let late = record(1. / 64., 4);
-    set(&two, &array(4.));
-    check(&late, [4., 1., 4., 7.]);
-    // LOD 5 plus the sampler bias, above the floor. Both mips contribute.
-    check(&record(0.5, 4), [4.5, 1., 4., 7.]);
-    let retry = record(1. / 64., 2);
-    for floor in [3.5, 7., f32::NAN] {
-        set(&two, &array(floor));
-        rejected(q, &retry, "ResourceMinLODClamp");
-        assert_eq!(read::<128>(&out), [GUARD; 128]);
     }
-    set(&two, &[2, 5, 0x1688, 0, 2, 4, 1, 1, 0, 4f32.to_bits()]);
-    check(&retry, [4., 1., 4., 4.]);
-    set(&one, &[2, 4, 0x1688, 0, 0, 7, 0, 4f32.to_bits()]);
-    check(&record(1. / 64., 4), [4., 0., 4., 7.]);
+    fn check(&self, q: &Queue, l: &CommandList, expected: [f32; 4]) {
+        let before = self.slots();
+        submit(q, l);
+        assert_eq!(self.slots(), before);
+        verify(&self.out, [expected; 2]);
+    }
+    fn refuse(&self, q: &Queue, l: &CommandList, reason: &str) {
+        rejected(q, l, reason);
+        assert_eq!(read::<128>(&self.out), [GUARD; 128]);
+    }
+}
+
+fn verify(out: &Resource, expected: [[f32; 4]; 2]) {
+    for row in read::<128>(out).chunks_exact(64) {
+        for (x, pixel) in row[..16].chunks_exact(4).enumerate() {
+            assert_eq!(
+                pixel,
+                expected[x / 2].map(f32::to_bits),
+                "expected {expected:?}"
+            );
+        }
+        assert_eq!(row[16..], [GUARD; 48]);
+    }
+}
+
+fn levels(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource, one: &Resource) {
+    d.sampler(state());
+    d.set(0, two, &array(0.));
+    d.check(q, &d.record(p, SMALL, 4), [0., 1., 4., 7.]);
+    let late = d.record(p, SMALL, 4);
+    d.set(0, two, &array(4.));
+    d.check(q, &late, [4., 1., 4., 7.]);
+    // LOD 5 plus the sampler bias, above the floor. Both mips contribute.
+    d.check(q, &d.record(p, 0.5, 4), [4.5, 1., 4., 7.]);
+    // The implementation returns ordinary dimensions below the minimum.
+    // D3D also permits an out-of-range size there. The count stays defined.
+    d.check(q, &d.record(p, SMALL, 0), [4., 1., 64., 7.]);
+    d.check(q, &d.record(p, SMALL, 7), [4., 1., 0., 7.]);
+    let retry = d.record(p, SMALL, 2);
+    for floor in [-1., 3.5, 7., f32::NAN, f32::INFINITY] {
+        d.set(0, two, &array(floor));
+        d.refuse(q, &retry, "ResourceMinLODClamp");
+    }
+    // The original first mip and slice remain the base. Test a floor within
+    // the view, then one above its most detailed level in resource space.
+    d.set(0, two, &[2, 5, 0x1688, 0, 2, 4, 1, 1, 0, 4f32.to_bits()]);
+    d.check(q, &retry, [4., 1., 4., 4.]);
+    d.set(0, two, &[2, 5, 0x1688, 0, 2, 4, 1, 1, 0, 1f32.to_bits()]);
+    d.check(q, &d.record(p, SMALL, 0), [2., 1., 16., 4.]);
+    d.set(0, one, &single(4.));
+    d.check(q, &d.record(p, SMALL, 4), [4., 0., 4., 7.]);
+    // Swap red and green, preserve the swizzle on the one-layer sibling.
+    d.set(0, one, &[2, 4, 0x1681, 0, 0, u32::MAX, 0, 4f32.to_bits()]);
+    d.check(q, &d.record(p, SMALL, 4), [0., 4., 4., 7.]);
+    let compressed = image(q, 2, true);
+    let mut raw = array(0.);
+    raw[0] = 72;
+    d.set(0, &compressed, &raw);
+    d.check(q, &d.record(p, SMALL / 4., 4), [0., 1., 16., 7.]);
+    raw[9] = 4f32.to_bits();
+    d.set(0, &compressed, &raw);
+    d.check(q, &d.record(p, SMALL / 4., 4), [1., 1., 16., 7.]);
+    d.check(q, &d.record(p, 0.125, 4), [0.5, 1., 16., 7.]);
+}
+
+fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline) {
+    let plain = SamplerDesc {
+        filter: 0x15,
+        max_anisotropy: 1,
+        mip_lod_bias: 0.,
+        ..state()
+    };
+    d.sampler(plain);
+    d.set(1, two, &array(0.));
+    // Each control runs with the unclamped array. A sample and gather can
+    // have the same binding summary as the ordinary sample in the PSO.
+    for (vs, ps, expected) in [
+        (
+            VS,
+            include_bytes!("../fixtures/view_lod.load_too.dxil").as_slice(),
+            [0., 1., 4., 7.],
+        ),
+        (VS, GATHER, [0., 1., 4., 7.]),
+        (
+            VS,
+            include_bytes!("../fixtures/view_lod.share.dxil").as_slice(),
+            [0., 2., 4., 7.],
+        ),
+        (
+            include_bytes!("../fixtures/view_lod.share_vs.dxil").as_slice(),
+            PS,
+            [0., 1., 4., 7.],
+        ),
+        (
+            VS,
+            include_bytes!("../fixtures/view_lod.instruction_min.dxil").as_slice(),
+            [1., 1., 0., 0.],
+        ),
+    ] {
+        let p = pipeline(vs, ps);
+        if ps == GATHER {
+            assert_eq!(
+                p.ps.as_ref().unwrap().native_bindings,
+                ordinary.ps.as_ref().unwrap().native_bindings
+            );
+        }
+        d.set(0, two, &array(0.));
+        d.check(q, &d.record(&p, SMALL, 4), expected);
+        let l = d.record(&p, SMALL, 4);
+        d.set(0, two, &array(4.));
+        d.refuse(q, &l, "ResourceMinLODClamp");
+    }
+}
+
+fn sampler_changes(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource) {
+    d.set(0, two, &array(4.));
+    let high = SamplerDesc {
+        min_lod: 5.,
+        ..state()
+    };
+    d.sampler(high); // Publish the ID before the draw.
+    d.sampler(state());
+    let late = d.record(p, SMALL, 4);
+    d.sampler(high);
+    d.check(q, &late, [5., 1., 4., 7.]);
+    d.sampler(state());
+    let late_bias = d.record(p, 0.5, 4);
+    d.sampler(SamplerDesc {
+        mip_lod_bias: -1.,
+        ..state()
+    });
+    d.check(q, &late_bias, [4., 1., 4., 7.]);
+    let retry = d.record(p, SMALL, 4);
+    d.sampler(SamplerDesc {
+        address: [2, 1, 3],
+        min_lod: 4.25,
+        max_lod: 5.75,
+        ..state()
+    });
+    d.refuse(q, &retry, "first published after recording");
+    d.check(q, &d.record(p, SMALL, 4), [4.25, 1., 4., 7.]);
+    for (s, reason) in [
+        (
+            SamplerDesc {
+                max_lod: 3.,
+                ..state()
+            },
+            "exceeds physical sampler MaxLOD",
+        ),
+        (
+            SamplerDesc {
+                address: [4, 3, 1],
+                ..state()
+            },
+            "without border addressing",
+        ),
+        (
+            SamplerDesc {
+                filter: 0xd5,
+                ..state()
+            },
+            "comparison mode",
+        ),
+    ] {
+        d.sampler(s);
+        d.refuse(q, &d.record(p, SMALL, 4), reason);
+    }
+    d.sampler(SamplerDesc {
+        filter: 0,
+        max_anisotropy: 1,
+        ..state()
+    });
+    d.check(q, &d.record(p, 0.5, 4), [5., 1., 4., 7.]);
+    d.sampler(state());
+    // The same s5 slot serves two differing late SRVs in one list.
+    d.set(1, two, &array(0.));
+    let pair = d.render(p, SMALL, 4, &d.target, true);
+    d.set(1, two, &array(5.));
+    let before = d.slots();
+    submit(q, &pair);
+    assert_eq!(d.slots(), before);
+    verify(&d.out, [[4., 1., 4., 7.], [5., 1., 4., 7.]]);
+}
+
+fn ownership(
+    q: &Queue,
+    d: Draw,
+    p: &Arc<GraphicsPipeline>,
+    two: Box<Resource>,
+    one: Box<Resource>,
+) {
+    d.sampler(state());
+    d.set(0, &two, &array(4.));
+    let retry = d.record(p, SMALL, 4);
+    descriptor::bump_desc_heap_range(d.heap.cpu_base, 24);
+    d.refuse(q, &retry, "exact managed texture");
+    // Same physical view after the bridge clamps an excessive mip count.
+    let mut bad = array(4.);
+    bad[5] = 8;
+    d.set(0, &two, &bad);
+    d.refuse(q, &retry, "mip range was clamped");
+    // A 2D view on a larger array cannot request the single-image rule.
+    d.set(0, &two, &single(4.));
+    d.refuse(q, &retry, "exact readable color view");
+    d.set(0, &one, &single(4.));
+    d.refuse(q, &d.render(p, SMALL, 4, &one, false), "overlap");
+    let alias =
+        Resource::new_placed_default(one.placed_in.as_ref().unwrap(), 0, &one.desc, "overlap")
+            .unwrap();
+    d.set(0, &alias, &single(4.));
+    d.refuse(
+        q,
+        &d.render(p, SMALL, 4, &one, false),
+        "overlapping placed allocations",
+    );
+    drop(alias);
+    // A later failure must let a retry restore both private root pointers.
+    d.set(0, &one, &single(4.));
+    assert!(q
+        .try_submit(&[&retry.cb, &retry.cb])
+        .unwrap_err()
+        .contains("repeated"));
+    assert_eq!(read::<128>(&d.out), [GUARD; 128]);
+    d.set(0, &two, &array(0.));
+    d.check(q, &retry, [0., 1., 4., 7.]);
+
+    d.set(0, &one, &single(4.));
+    let stale = d.record(p, SMALL, 4);
+    let last = d.record(p, SMALL, 4);
+    let gate = Fence::new(0).unwrap();
+    q.wait(&gate, 1);
+    let accepted = q.try_submit(&[&last.cb]);
+    q.flush_timeline();
+    one.retire_native_access();
+    let retired = q.try_submit(&[&stale.cb]);
+    let Draw {
+        out,
+        heap,
+        cpu,
+        samplers,
+        staged,
+        alloc,
+        target,
+    } = d;
+    drop((
+        last, stale, one, two, heap, cpu, samplers, staged, alloc, target,
+    ));
+    gate.signal_cpu(1);
+    accepted.unwrap();
+    let error = retired.unwrap_err();
+    assert!(
+        error.contains("no matching live view")
+            || error.contains("no longer live")
+            || error.contains("released"),
+        "{error}"
+    );
+    q.wait_idle();
+    assert_eq!(q.take_submission_error(), None);
+    verify(&out, [[4., 0., 4., 7.]; 2]);
+}
+
+pub(super) fn run(q: &Queue) {
+    let d = Draw::new();
+    let p = pipeline(VS, PS);
+    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::NativeDxil);
+    let two = image(q, 2, false);
+    let one = image(q, 1, false);
+    levels(q, &d, &p, &two, &one);
+    other_users(q, &d, &two, &p);
+    sampler_changes(q, &d, &p, &two);
+    ownership(q, d, &p, two, one);
+}
+
+#[test]
+#[ignore = "requires Metal 4, the reference converter and PORT_SHADER_COMPILER=prefer-native"]
+fn shared_layout() {
+    assert_eq!(env::var("PORT_SHADER_COMPILER").unwrap(), "prefer-native");
+    let q = Queue::new(ListType::Direct, "shared sampler layout").unwrap();
+    let d = Draw::new();
+    let p = pipeline(VS, PS);
+    assert_eq!(p.ps.as_ref().unwrap().producer, ShaderProducer::NativeDxil);
+    let two = image(&q, 2, false);
+    d.sampler(SamplerDesc {
+        filter: 0x15,
+        max_anisotropy: 1,
+        mip_lod_bias: 0.,
+        ..state()
+    });
+    d.set(0, &two, &array(0.));
+    d.check(&q, &d.record(&p, SMALL, 4), [0., 1., 4., 7.]);
+    d.set(0, &two, &array(4.));
+    let before = d.slots();
+    assert_eq!(before[1][20..24], [0; 4]);
+    d.refuse(&q, &d.record(&p, SMALL, 4), "packed sampler limits");
+    assert_eq!(d.slots(), before);
 }
 
 #[test]

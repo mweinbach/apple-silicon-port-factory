@@ -583,10 +583,16 @@ fn dxil_handle_kinds_detail_from_part(
 // closed set of handle consumers even for declarations left unused by DXC.
 pub(super) fn only_ordinary_samples(container: &[u8]) -> bool {
     use dxil_metal::{bitcode::dxil_part_bitcode, dxbc};
-    let Some(bc) = dxbc::Container::parse(container).ok()
-        .and_then(|c| c.part(dxbc::FOURCC_DXIL))
-        .and_then(dxil_part_bitcode)
-    else { return false };
+    let Ok(c) = dxbc::Container::parse(container) else {
+        return false;
+    };
+    let mut parts = c.parts.iter().filter(|part| part.fourcc == dxbc::FOURCC_DXIL);
+    let (Some(part), None) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let Some(bc) = dxil_part_bitcode(part.data) else {
+        return false;
+    };
     matches!(inspect_module(bc, Query::Samples), Some(Evidence::Samples))
 }
 
@@ -617,6 +623,7 @@ fn inspect_module(bitcode: &[u8], query: Query<'_>) -> Option<Evidence> {
     const TYPE_CODE_NUMENTRY: u64 = 1;
     const TYPE_CODE_POINTER: u64 = 8;
     const TYPE_CODE_STRUCT_NAME: u64 = 19;
+    const TYPE_CODE_STRUCT_NAMED: u64 = 20;
     const TYPE_CODE_FUNCTION: u64 = 21;
 
     const CST_CODE_SETTYPE: u64 = 1;
@@ -919,6 +926,9 @@ fn inspect_module(bitcode: &[u8], query: Query<'_>) -> Option<Evidence> {
                         BcEntry::Rec(rc, ops) => {
                             let tid = types.len() as u64;
                             if let Some(nm) = pending_name.take() {
+                                if matches!(query, Query::Samples) && rc != TYPE_CODE_STRUCT_NAMED {
+                                    return None;
+                                }
                                 if nm == "dx.types.ResourceProperties" {
                                     res_props_ty = Some(tid);
                                 } else if nm == "dx.types.Handle" {
@@ -1028,9 +1038,11 @@ fn inspect_module(bitcode: &[u8], query: Query<'_>) -> Option<Evidence> {
                 "sample.f32" => sampled = true,
                 // Admission excludes loads on the sampled row. A dimensions
                 // query retains the full view, including its original count.
-                "annotateHandle" | "getDimensions" => {}
-                _ if matches!(name.split('.').next()?,
-                    "textureLoad" | "bufferLoad" | "rawBufferLoad" | "cbufferLoadLegacy") => {}
+                "annotateHandle" | "getDimensions"
+                | "textureLoad.f32" | "textureLoad.i32"
+                | "bufferLoad.f32" | "bufferLoad.i32"
+                | "rawBufferLoad.f32" | "rawBufferLoad.i32"
+                | "cbufferLoadLegacy.f32" | "cbufferLoadLegacy.i32" => {}
                 _ => return None,
             }
         }
@@ -1344,4 +1356,27 @@ fn inspect_module(bitcode: &[u8], query: Query<'_>) -> Option<Evidence> {
     }
 
     Some(Evidence::Kinds(DxilHkDetail { srv_mask, uav_mask, srv_ranges }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_ordinary_samples;
+
+    #[test]
+    fn view_lod_needs_an_ordinary_sample_and_excludes_gathers() {
+        let sample = include_bytes!("../../../tests/fixtures/view_lod.ps.dxil");
+        assert!(only_ordinary_samples(sample));
+        // Loads on other rows can coexist. The full binding plan must still
+        // rule out loads on the sampled row and instruction minima.
+        assert!(only_ordinary_samples(include_bytes!(
+            "../../../tests/fixtures/view_lod.load_too.dxil"
+        )));
+        assert!(!only_ordinary_samples(include_bytes!(
+            "../../../tests/fixtures/view_lod.gather_too.dxil"
+        )));
+        assert!(!only_ordinary_samples(include_bytes!(
+            "../../../tests/fixtures/single_slice.vs.dxil"
+        )));
+        assert!(!only_ordinary_samples(&sample[..sample.len() - 1]));
+    }
 }

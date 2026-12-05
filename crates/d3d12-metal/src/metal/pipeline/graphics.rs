@@ -1600,8 +1600,11 @@ impl GraphicsPipeline {
             native_depth: NativeDepth::new(vs.producer.is_native(), d.dsv_format, &ds),
             // Derive this from the original fragment on every creation path,
             // even when the stage library and device pipeline came from disk.
-            view_lod: ps.as_deref().and_then(crate::metal::native::SamplePair::from_fragment)
-                .filter(|_| ordered_route.is_none() && d.ps.is_some_and(super::dxil_hk::only_ordinary_samples)),
+            view_lod: ps.as_deref()
+                .and_then(crate::metal::native::SamplePair::from_fragment)
+                .filter(|_| {
+                    ordered_route.is_none() && d.ps.is_some_and(super::dxil_hk::only_ordinary_samples)
+                }),
             depth_bounds: ds.depth_bounds,
             needs_draw_params,
             topology_type: d.topology_type,

@@ -91,11 +91,17 @@ pub(super) fn color_mapping(
         return None;
     }
     let mapping = if let Some(raw) = desc {
-        let [fmt, dimension, mapping, _, first, count, a, b, c, e] =
+        let words =
             std::array::from_fn(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()));
-        let clamp = match (dimension, array) {
-            (4, None) if a == 0 => b,
-            (5, Some(slices)) if (a, b) == slices && c == 0 => e,
+        let (fmt, mapping, first, count, clamp) = match (array, words) {
+            (None, [fmt, 4, mapping, _, first, count, 0, clamp, _, _]) => {
+                (fmt, mapping, first, count, clamp)
+            }
+            (Some(slices), [fmt, 5, mapping, _, first, count, start, len, 0, clamp])
+                if (start, len) == slices =>
+            {
+                (fmt, mapping, first, count, clamp)
+            }
             _ => return None,
         };
         let remaining = d.mip_levels().checked_sub(first)?;
@@ -123,6 +129,32 @@ pub(super) fn color_mapping(
 mod tests {
     use super::*;
     use crate::metal::resource::SWIZZLE_IDENTITY;
+
+    #[test]
+    fn clamped_array_authenticates_both_ranges_plane_and_floor() {
+        let d = ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 3,
+            MipLevels: 7,
+            SampleCount: 1,
+            Format: 72,
+            ..Default::default()
+        };
+        let floor = 4f32.to_bits();
+        let words = [72, 5, 0x1688, 0, 2, u32::MAX, 1, 2, 0, floor];
+        let check = |w: [u32; 10]| {
+            let raw = std::array::from_fn(|i| w[i / 4].to_le_bytes()[i % 4]);
+            color_mapping(d, Some(&raw), 72, (2, 5), Some((1, 2)), floor)
+        };
+        assert_eq!(check(words), Some(SWIZZLE_IDENTITY));
+        for (i, value) in [(1, 4), (4, 1), (5, 6), (6, 0), (7, 3), (8, 1), (9, 0)] {
+            let mut bad = words;
+            bad[i] = value;
+            assert_eq!(check(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn only_an_exact_color_image_can_supply_an_array_view() {
