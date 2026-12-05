@@ -706,7 +706,7 @@ impl CommandList {
         self.cb.endCommandBuffer();
         if !self.temporal_segments.is_empty() {
             if let Some(checks) = &mut self.native_checks {
-                checks.split_commits = true;
+                checks.temporal_passes = self.temporal_segments.len();
             }
             // Restore the original logical CB. Each pass now owns its following
             // Metal 4 segment; no recorded object holds a reference to itself.

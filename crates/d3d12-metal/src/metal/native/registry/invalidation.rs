@@ -334,11 +334,6 @@ impl Pins {
 
     pub(in crate::metal::native) fn take_writes(&mut self, live: &Registry, plan: &Plan) -> Writes {
         let mut writes = std::mem::take(&mut self.invalidations.writes);
-        if plan.split_commits {
-            // The feedback attached to the logical recording may arrive
-            // before a continuation even runs. Keep all contact stamps.
-            return Writes(Vec::new());
-        }
         for c in &plan.encoded_clears {
             let Some(o) = c.owner.0.upgrade() else {
                 continue;
@@ -450,22 +445,6 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn split_recordings_cannot_publish_writes_from_prefix_feedback() {
-        let mut pins = Pins::default();
-        pins.invalidations.writes.push(Write {
-            owner: Weak::new(),
-            kind: "later segment",
-            witness: None,
-        });
-        let live = Registry::default();
-        let mut plan = Plan::default();
-        plan.split_commits = true;
-        assert!(pins.take_writes(&live, &plan).0.is_empty());
-        plan.split_commits = false;
-        assert!(pins.take_writes(&live, &plan).0.is_empty());
-    }
 
     fn enqueue(s: &mut State, q: &QueueId) -> Arc<Batch> {
         let b = Arc::new(Batch::new(Some(q), false));

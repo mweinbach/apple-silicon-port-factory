@@ -142,8 +142,9 @@ pub(crate) fn commit(
     cbs: &[&MtlCommandBuffer],
     kind: ListType,
     hook: Option<GpuFeedbackHook>,
+    writes: &[crate::metal::native::WriteFeedback],
 ) -> bool {
-    ATTACHED.load(Ordering::Acquire) != 0 && commit_if_recorded(q, cbs, kind, hook)
+    ATTACHED.load(Ordering::Acquire) != 0 && commit_if_recorded(q, cbs, kind, hook, writes)
 }
 
 #[cold]
@@ -152,6 +153,7 @@ fn commit_if_recorded(
     cbs: &[&MtlCommandBuffer],
     kind: ListType,
     hook: Option<GpuFeedbackHook>,
+    writes: &[crate::metal::native::WriteFeedback],
 ) -> bool {
     let mut selected = Vec::new();
     for &cb in cbs {
@@ -174,7 +176,7 @@ fn commit_if_recorded(
     let mut ptrs: Vec<_> = cbs.iter().map(|&cb| NonNull::from(cb)).collect();
     let n = ptrs.len() as u32;
     let start = queue::now_uptime_ns();
-    let writes = crate::metal::native::write_feedback(cbs);
+    let writes = writes.to_vec();
     let handler = block2::RcBlock::new(move |fb: NonNull<ProtocolObject<dyn MTL4CommitFeedback>>| {
         let fb = unsafe { fb.as_ref() };
         for write in &writes {

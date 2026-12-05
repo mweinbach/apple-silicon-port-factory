@@ -800,7 +800,7 @@ pub(crate) fn now_uptime_ns() -> u64 {
 #[inline(never)]
 fn commit_with_feedback(
     q: &MtlQueue, ptrs: &mut [NonNull<MtlCommandBuffer>], kind: ListType,
-    hook: Option<GpuFeedbackHook>, writes: Vec<Arc<super::native::ConfirmedWrites>>,
+    hook: Option<GpuFeedbackHook>, writes: Vec<super::native::WriteFeedback>,
 ) {
     let n = ptrs.len() as u32;
     let commit_ns = now_uptime_ns();
@@ -862,19 +862,24 @@ fn commit_cbs(
     let feedback = should_install_feedback(hook, is_swapchain_internal).then(|| unsafe {
         std::mem::transmute::<usize, GpuFeedbackHook>(hook)
     });
-    temporal.submit(q, cbs, kind, feedback, |group| {
-        commit_native(q, group, kind, feedback);
+    temporal.submit(q, cbs, kind, feedback, |group, writes| {
+        commit_native(q, group, kind, feedback, writes);
     });
 }
 
 #[inline]
-fn commit_native(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, feedback: Option<GpuFeedbackHook>) {
+fn commit_native(
+    q: &MtlQueue,
+    cbs: &[&MtlCommandBuffer],
+    kind: ListType,
+    feedback: Option<GpuFeedbackHook>,
+    writes: Vec<super::native::WriteFeedback>,
+) {
     let run = || {
         #[cfg(target_os = "macos")]
-        if super::dispatch_snapshot::commit(q, cbs, kind, feedback) {
+        if super::dispatch_snapshot::commit(q, cbs, kind, feedback, &writes) {
             return;
         }
-        let writes = super::native::write_feedback(cbs);
         const STACK_CAP: usize = 32;
         if cbs.len() <= STACK_CAP {
             let mut stack: [std::mem::MaybeUninit<NonNull<MtlCommandBuffer>>; STACK_CAP] =
