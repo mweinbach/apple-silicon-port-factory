@@ -209,17 +209,19 @@ Reference-only processes keep the existing optional view pool behavior.
   A portable pipeline recipe alone cannot prove the live depth state.
   D3D11 requires the read-only flag on each shared plane. The shim masks
   writes to those planes and includes both flags in its in-memory state key.
-* Some shaders and bound views disagree on dimension. A fixed direct
-  compute binding can
-  expose the six faces of a [single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md)
-  from a cube array. A fixed [fragment binding](../../crates/d3d12-metal/NATIVE_SINGLE_SLICE.md)
-  can use a single 2D image as an array of length one. Loads retain
-  out-of-range behavior. Ordinary filtered samples select layer zero.
-  The renderer checks the final view and uses a private table.
-  It warns on first use and leaves
-  the guest descriptors intact. Test these choices against matching views.
+* Some shaders and bound views disagree on dimension. For fixed sampled
+  bindings in compute, vertex and fragment stages the renderer can expose
+  a [single cube](../../crates/d3d12-metal/NATIVE_SINGLE_CUBE.md) from a
+  one-cube array or supply a real one-cube array for a single cube.
+  The same stages can read exactly one selected array slice as a 2D image.
+  Compute and fragment bindings can also expose a
+  [single image as an array](../../crates/d3d12-metal/NATIVE_SINGLE_SLICE.md)
+  of length one. Loads retain out-of-range behavior. Ordinary filtered
+  samples select layer zero. The renderer checks each final view, uses
+  a private table and warns on first use. The guest descriptors stay
+  intact. Test these choices against matching views.
   An observed result from a mismatched D3D binding has no portable guarantee.
-* A [fixed compute array UAV](../../crates/d3d12-metal/src/metal/native/array_uav.rs)
+* A [fixed compute array UAV](../../crates/d3d12-metal/NATIVE_ARRAY_UAV.md)
   can also need a private view of one 2D image. A null must come from
   a compatible tracked write. Sharing an image between ordinary and
   coherent slots requires the same final texture ID, a compatible

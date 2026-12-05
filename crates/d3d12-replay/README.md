@@ -91,14 +91,22 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   pipeline with the recorded entry, threadgroup, specialization and runtime
   pipeline settings. It needs neither the original application nor a
   converter. The device and OS must support that library and its views.
-* For fully populated tables the command requires reference agreement.
+* When recorded replay is available the command requires reference agreement.
   If the recorded kernel completes with different bytes, `--native` also
   compares its own output against the same capture. Either mismatch fails
   the command. A reference execution error still stops replay immediately.
   The linear and custom modes require an exact reference match before
-  running. For [partial texture captures](TEXTURE_SUBSET.md) or unwritten raw
-  SRV slots, only the guarded native path can run. It restores the captured
-  inputs and compares the retained outputs directly. `--linear-msc` uses MSC
+  running.
+* When inspection reports `guarded_native_required=true`, use `--native`.
+  This includes [partial texture captures](TEXTURE_SUBSET.md), unwritten
+  raw SRV slots and some fully populated tables. For example, the guest
+  may have bound one array slice to a shader that expects a 2D image.
+  The recorder keeps the original descriptors and GPU bytes. Native replay
+  checks the exact shader and supplies a private compatible view where
+  permitted. It compares all retained bytes directly with the recording.
+  For a D3D dimension mismatch those bytes are an observation on that
+  device. Even a successful comparison cannot establish portable behavior.
+* `--linear-msc` uses MSC
   without the root signature and remaps bindings with its linear reflection.
   `--metallib` takes a caller-supplied compatible kernel with the same dispatch
   shape and no function constants. Only use it when you have verified the ABI.
