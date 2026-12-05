@@ -72,8 +72,12 @@ impl Table {
         }
     }
 
-    fn forget(&mut self, base: usize, count: usize) {
-        let range = base..base.saturating_add(count.saturating_mul(ENTRY));
+    fn invalidate(&mut self, addr: usize, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        // Also erase a slot when only its tail was overwritten.
+        let range = addr.saturating_sub(ENTRY - 1)..addr.saturating_add(bytes);
         while let Some((&k, _)) = self.entries.range(range.clone()).next() {
             self.entries.remove(&k);
         }
@@ -167,13 +171,31 @@ pub fn copy(dst: usize, src: usize, count: usize) {
     update(|s| s.copy(dst, src, count));
 }
 
+pub(in crate::metal) fn invalidate(addr: usize, bytes: usize) {
+    update(|s| s.invalidate(addr, bytes));
+}
+
 pub(in crate::metal) fn forget_heap(base: usize, count: usize) {
-    update(|s| s.forget(base, count));
+    invalidate(base, count.saturating_mul(ENTRY));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_partial_overwrites_forget_only_touched_origins() {
+        let mut t = Table::default();
+        let tag = Tagged { entry: [0; ENTRY], origin: Origin::Cbv };
+        for i in 0..4 {
+            t.put(i * ENTRY, Some(tag));
+        }
+        t.invalidate(2 * ENTRY - 1, 2);
+        assert!(t.unchanged(0, Some(tag)));
+        assert!(t.unchanged(ENTRY, None));
+        assert!(t.unchanged(2 * ENTRY, None));
+        assert!(t.unchanged(3 * ENTRY, Some(tag)));
+    }
 
     #[test]
     fn copies_move_exact_origins_and_clear_holes_and_reused_heaps() {
@@ -198,7 +220,7 @@ mod tests {
         assert!(!t.unchanged(ENTRY, Some(tag(4))));
         assert!(t.get(0, [1; ENTRY], DescriptorRangeType::Uav).is_err());
         assert!(t.get(0, [2; ENTRY], DescriptorRangeType::Srv).is_err());
-        t.forget(0, 2);
+        t.invalidate(0, 2 * ENTRY);
         assert!(t.unchanged(0, None) && t.unchanged(ENTRY, None));
         assert_eq!(t.get(2 * ENTRY, [1; ENTRY], DescriptorRangeType::Srv).unwrap(), Some(tag(8)));
         let old = t.add(10);

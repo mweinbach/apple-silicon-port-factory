@@ -208,7 +208,7 @@ pub fn bump_desc_heap_gen() {
     }
 }
 
-/// Publish completed CBV/SRV/UAV descriptor writes to `[cpu_addr, cpu_addr + byte_len)`.
+/// Publish completed resource or sampler descriptor writes to `[cpu_addr, cpu_addr + byte_len)`.
 /// This is a raw overwrite. It erases native write provenance for every
 /// touched slot, even if the bytes are unchanged.
 ///
@@ -218,6 +218,8 @@ pub fn bump_desc_heap_gen() {
 #[inline]
 pub fn bump_desc_heap_range(cpu_addr: usize, byte_len: usize) {
     resource_heap::invalidate(cpu_addr, byte_len);
+    #[cfg(target_os = "macos")]
+    super::dispatch_snapshot::slots::invalidate(cpu_addr, byte_len);
     publish_desc_heap_range(cpu_addr, byte_len);
 }
 
@@ -335,18 +337,22 @@ impl DescriptorHeap {
             Storage::Host(v) => (0, v.as_ptr() as usize),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn forget_capture(&self) {
+        if matches!(self.kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
+            super::dispatch_snapshot::slots::forget_heap(self.cpu_base, self.count.max(1) as usize);
+        }
+        if self.shader_visible {
+            super::dispatch_snapshot::forget_heap(self.gpu_base);
+        }
+    }
 }
 
 impl Drop for DescriptorHeap {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        if matches!(self.kind, heap_kind::CBV_SRV_UAV | heap_kind::SAMPLER) {
-            super::dispatch_snapshot::slots::forget_heap(self.cpu_base, self.count.max(1) as usize);
-        }
-        #[cfg(target_os = "macos")]
-        if self.shader_visible {
-            super::dispatch_snapshot::forget_heap(self.gpu_base);
-        }
+        self.forget_capture();
         if super::linear::track_bindings() {
             if let Some(buffer) = self.buffer() {
                 super::linear::forget_heap(buffer.gpuAddress());

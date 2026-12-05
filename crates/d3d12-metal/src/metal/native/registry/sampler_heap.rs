@@ -2,8 +2,7 @@
 //!
 //! Metal can intern distinct D3D samplers, even an ordinary sampler and
 //! one with an unsupported description. Keep the admission result of the
-//! actual write. The 24 bytes used by shaders and by existing caches stay
-//! unchanged. Raw heaps retain the conservative lookup by encoded value.
+//! actual write. Raw heaps retain the conservative lookup by encoded value.
 
 use super::{enabled, registry, Registry, Slot, LIVE};
 use crate::metal::{
@@ -11,61 +10,16 @@ use crate::metal::{
     native::views::{sampler_fact, SamplerFact},
     views::{self, Entry, SamplerDesc},
 };
-use std::collections::BTreeMap;
 
-const STRIDE: usize = size_of::<Entry>();
+pub(super) type Heaps = super::slot_writes::Heaps<SamplerFact>;
 type Fact = Result<SamplerFact, &'static str>;
-
-#[derive(Default)]
-pub(super) struct Heaps {
-    ends: BTreeMap<usize, usize>,
-    writes: BTreeMap<usize, (Entry, Fact)>,
-}
-
-impl Heaps {
-    fn contains(&self, addr: usize) -> bool {
-        self.ends
-            .range(..=addr)
-            .next_back()
-            .is_some_and(|(&start, &end)| addr < end && (addr - start).is_multiple_of(STRIDE))
-    }
-
-    fn put(&mut self, dst: usize, value: Option<(Entry, Fact)>) {
-        if !self.contains(dst) {
-            return;
-        }
-        if let Some(value) = value {
-            self.writes.insert(dst, value);
-        } else {
-            self.writes.remove(&dst);
-        }
-    }
-
-    fn copy(&mut self, dst: usize, src: usize, count: usize) {
-        // Use the same direction as memmove. An unknown source must erase
-        // an older proof even when the old and new Metal bytes are equal.
-        for n in 0..count {
-            let off = if dst > src { count - 1 - n } else { n } * STRIDE;
-            self.put(dst + off, self.writes.get(&(src + off)).copied());
-        }
-    }
-
-    pub(super) fn forget(&mut self, base: usize) {
-        if let Some(end) = self.ends.remove(&base) {
-            while let Some((&key, _)) = self.writes.range(base..end).next() {
-                self.writes.remove(&key);
-            }
-        }
-    }
-}
 
 impl Registry {
     pub(in crate::metal::native) fn sampler(&self, slot: Slot, addr: Option<usize>) -> Fact {
-        if let Some((bytes, fact)) = addr.and_then(|a| self.sampler_heaps.writes.get(&a)) {
-            if *bytes != slot.to_bytes() {
-                return Err("live sampler bytes disagree with the recorded write");
+        if let Some(addr) = addr {
+            if let Some(fact) = self.sampler_heaps.get(addr, slot.to_bytes())? {
+                return Ok(*fact);
             }
-            return *fact;
         }
         *self
             .samplers
@@ -84,10 +38,30 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
             .write()
             .unwrap()
             .sampler_heaps
-            .ends
-            .insert(heap.cpu_base, heap.cpu_base + count as usize * STRIDE);
+            .register(heap.cpu_base, count as usize);
     }
     Ok(heap)
+}
+
+unsafe fn store(dst: usize, entry: Option<(Entry, &SamplerDesc)>) {
+    let bytes = entry.map_or([0; size_of::<Entry>()], |(b, _)| b);
+    if let Some(live) = LIVE.get() {
+        let mut live = live.write().unwrap();
+        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+        if live.sampler_heaps.contains(dst) {
+            let fact = entry
+                .ok_or("sampler creation failed")
+                .and_then(|(_, d)| sampler_fact(d));
+            live.sampler_heaps.put(dst, bytes, fact);
+        }
+    } else {
+        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+    }
+    #[cfg(target_os = "macos")]
+    match entry {
+        Some((_, d)) => crate::metal::dispatch_snapshot::slots::sampler(dst, d, Some(&bytes)),
+        None => crate::metal::dispatch_snapshot::slots::forget_heap(dst, 1),
+    }
 }
 
 /// Write a D3D sampler, or a null entry on failure.
@@ -97,17 +71,16 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
 /// must synchronize writes against submission and GPU use.
 pub unsafe fn write(dst: usize, desc: &SamplerDesc) -> Result<(), String> {
     let entry = views::sampler_entry(desc);
-    let valid = entry.as_ref().ok();
-    unsafe { (dst as *mut Entry).write_unaligned(valid.copied().unwrap_or([0; STRIDE])) };
-    #[cfg(target_os = "macos")]
-    crate::metal::dispatch_snapshot::slots::sampler(dst, desc, valid);
-    if let Some(live) = LIVE.get() {
-        live.write()
-            .unwrap()
-            .sampler_heaps
-            .put(dst, valid.map(|b| (*b, sampler_fact(desc))));
-    }
+    unsafe { store(dst, entry.as_ref().ok().map(|&b| (b, desc))) };
     entry.map(|_| ())
+}
+
+/// Replace a sampler when the bridge cannot decode its description.
+///
+/// # Safety
+/// Same requirements as [write].
+pub unsafe fn failed_write(dst: usize) {
+    unsafe { store(dst, None) };
 }
 
 /// Copy D3D sampler descriptors and their original admission facts.
@@ -120,12 +93,13 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
     if count == 0 || dst == src {
         return;
     }
-    unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
+    if let Some(live) = LIVE.get() {
+        unsafe { live.write().unwrap().sampler_heaps.copy(dst, src, count) };
+    } else {
+        unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
+    }
     #[cfg(target_os = "macos")]
     crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
-    if let Some(live) = LIVE.get() {
-        live.write().unwrap().sampler_heaps.copy(dst, src, count);
-    }
 }
 
 #[cfg(test)]
@@ -138,29 +112,36 @@ mod tests {
         let slot = Slot::sampler(7, 0.0);
         let bytes = slot.to_bytes();
         live.samplers.insert(slot, Err("ambiguous"));
-        let ordinary = Ok(SamplerFact { comparison: false, projectable: 3 });
-        let compare = Ok(SamplerFact { comparison: true, projectable: 0 });
-        let s = STRIDE;
-        live.sampler_heaps.ends.insert(s, 5 * s);
-        live.sampler_heaps.put(s, Some((bytes, ordinary)));
-        live.sampler_heaps.put(2 * s, Some((bytes, compare)));
-        live.sampler_heaps
-            .put(3 * s, Some((bytes, Err("unsupported"))));
-        live.sampler_heaps.copy(2 * s, s, 3);
-        assert_eq!(live.sampler(slot, Some(2 * s)), ordinary);
-        assert_eq!(live.sampler(slot, Some(3 * s)), compare);
-        assert_eq!(live.sampler(slot, Some(4 * s)), Err("unsupported"));
-        assert!(live.sampler(Slot::sampler(8, 0.0), Some(s)).is_err());
-        assert!(live.sampler(Slot::sampler(7, 1.0), Some(s)).is_err());
+        let mut storage = [bytes; 6];
+        let base = storage.as_mut_ptr() as usize;
+        let at = |i: usize| base + i * size_of::<Entry>();
+        live.sampler_heaps.register(base, 4);
+        let ordinary = Ok(SamplerFact {
+            comparison: false,
+            projectable: 3,
+        });
+        let compare = Ok(SamplerFact {
+            comparison: true,
+            projectable: 0,
+        });
+        live.sampler_heaps.put(at(0), bytes, ordinary);
+        live.sampler_heaps.put(at(1), bytes, compare);
+        live.sampler_heaps.put(at(2), bytes, Err("unsupported"));
+        unsafe { live.sampler_heaps.copy(at(1), at(0), 3) };
+        assert_eq!(live.sampler(slot, Some(at(1))), ordinary);
+        assert_eq!(live.sampler(slot, Some(at(2))), compare);
+        assert_eq!(live.sampler(slot, Some(at(3))), Err("unsupported"));
+        assert!(live.sampler(Slot::sampler(8, 0.0), Some(base)).is_err());
+        assert!(live.sampler(Slot::sampler(7, 1.0), Some(base)).is_err());
         assert_eq!(live.sampler(slot, None), Err("ambiguous"));
 
-        live.sampler_heaps.copy(s, 2 * s, 3);
-        assert_eq!(live.sampler(slot, Some(2 * s)), compare);
-        assert_eq!(live.sampler(slot, Some(3 * s)), Err("unsupported"));
-        live.sampler_heaps.copy(s, 6 * s, 1);
-        assert_eq!(live.sampler(slot, Some(s)), Err("ambiguous"));
-        live.sampler_heaps.forget(s);
-        live.sampler_heaps.ends.insert(s, 5 * s);
-        assert_eq!(live.sampler(slot, Some(2 * s)), Err("ambiguous"));
+        unsafe { live.sampler_heaps.copy(base, at(1), 3) };
+        assert_eq!(live.sampler(slot, Some(at(1))), compare);
+        assert_eq!(live.sampler(slot, Some(at(2))), Err("unsupported"));
+        unsafe { live.sampler_heaps.copy(base, at(5), 1) };
+        assert_eq!(live.sampler(slot, Some(base)), Err("ambiguous"));
+        live.sampler_heaps.forget(base);
+        live.sampler_heaps.register(base, 4);
+        assert_eq!(live.sampler(slot, Some(at(1))), Err("ambiguous"));
     }
 }

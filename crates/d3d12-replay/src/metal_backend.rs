@@ -1271,7 +1271,8 @@ impl Backend for MetalBackend {
                     .find_cpu_slot(*dest)
                     .ok_or_else(|| format!("CreateSampler unknown CPU handle {dest:#x}"))?;
                 let dst = self.prepare_desc_write(heap_id, idx, heap_kind::SAMPLER)?;
-                let sd = read_copy::<SamplerDesc>(desc)?;
+                let sd = read_copy::<SamplerDesc>(desc)
+                    .inspect_err(|_| unsafe { sampler_heap::failed_write(dst) })?;
                 unsafe { sampler_heap::write(dst, &sd)? };
                 Ok(Handled::Done)
             }

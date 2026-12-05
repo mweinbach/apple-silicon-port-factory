@@ -203,7 +203,7 @@ pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(),
     if let Some(case) = depth::Case::named(case) {
         return depth::record(case);
     }
-    if matches!(case, "arrays" | "late-array" | "late-origin") {
+    if matches!(case, "arrays" | "late-array" | "late-origin" | "raw-origin") {
         return arrays::record(case);
     }
     if case == "volume" {
@@ -266,7 +266,7 @@ pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(),
     let init = upload(&vec![0xab; n]);
     let overwrite = upload(&vec![0x55; n]);
     let readback = buffer(n, hp::READBACK);
-    let replaced = (case == "release").then(|| resource(texture.desc, hp::DEFAULT));
+    let mut replaced = matches!(case, "release" | "deferred-release").then(|| resource(texture.desc, hp::DEFAULT));
     let mut keep = vec![];
     let groups = if view_test {
         let src = upload(&(0u32..128).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
@@ -347,11 +347,15 @@ pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(),
     l.barrier();
     l.copy_buffer(&out, 0, &overwrite, 0, n as u64).unwrap();
     l.close().unwrap();
-    if let Some(old) = replaced {
+    if let Some(old) = &replaced {
         // The volatile texture can legally be rebound and released before
         // submission. The added blits must stay resident even on rejection.
         write(&heap, 3, views::srv_entry(Some(&texture), Some(&words(&[2, 4, 0x1688, 0, 1, 1]))).unwrap());
-        drop(old);
+        if case == "deferred-release" {
+            old.retire_native_access();
+        } else {
+            drop(replaced.take());
+        }
     }
     if case == "mutate" {
         // DESCRIPTORS_VOLATILE permits this update before submission. The
@@ -366,6 +370,7 @@ pub fn record_with_trigger(case: &str, after_first: impl FnOnce()) -> Result<(),
     }
     assert_eq!(q.try_execute_command_lists(&mut [&mut l])?.submitted_cbs, 1);
     q.wait_idle();
+    drop(replaced);
     let got = readback.cpu_bytes(0, n).unwrap();
     let expected = if view_test {
         let mut expected = vec![0xab; n];

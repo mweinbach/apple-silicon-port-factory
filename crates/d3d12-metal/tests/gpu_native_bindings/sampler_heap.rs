@@ -59,7 +59,34 @@ pub(super) fn run(q: &Queue) {
 
     unsafe { managed::copy(dst.cpu_base, at(2), 1) };
     rejected(q, &list, "border color");
+    unsafe { managed::failed_write(dst.cpu_base) };
+    rejected(q, &list, "descriptor encoding for Sampler");
+    // A final D3D release can precede the backing allocation's drop.
+    // An older copy stays valid. The retired source cannot supply a new one.
+    let retired = managed::new(1, false, "retired sampler source").unwrap();
+    unsafe {
+        managed::write(retired.cpu_base, &good).unwrap();
+        managed::copy(dst.cpu_base, retired.cpu_base, 1);
+    }
+    retired.retire_native_access();
+    unsafe { managed::copy(dst.cpu_base, retired.cpu_base, 1) };
+    rejected(q, &list, "copied from a released descriptor heap");
+
+    // Validate the source at copy time as well as the destination at
+    // submission. Restoring the original bytes must not repair a bad copy.
+    let saved = views::sampler_entry(&good).unwrap();
+    put(&src, 0, views::sampler_entry(&clamp).unwrap());
+    unsafe { managed::copy(dst.cpu_base, at(0), 1) };
+    put(&dst, 0, saved);
+    rejected(q, &list, "copied descriptor bytes disagree");
+    unsafe { managed::write(at(0), &good).unwrap() };
+
     if interned {
+        // Partial raw writes also invalidate a byte-identical tracked slot.
+        unsafe { managed::copy(dst.cpu_base, at(0), 1) };
+        descriptor::bump_desc_heap_range(dst.cpu_base + 5, 1);
+        rejected(q, &list, "ambiguous Metal sampler encoding");
+
         // A copy from a raw heap cannot preserve the previous admission
         // result. Its bytes alone would identify either D3D description.
         let raw = DescriptorHeap::new(heap_kind::SAMPLER, 1, false, "raw source").unwrap();
@@ -69,6 +96,7 @@ pub(super) fn run(q: &Queue) {
     }
     assert_eq!(read::<129>(&out), [GUARD; 129]);
     unsafe { managed::copy(dst.cpu_base, at(0), 1) };
+    src.retire_native_access();
     drop(src);
     q.try_submit(&[&list.cb]).unwrap();
     q.wait_idle();

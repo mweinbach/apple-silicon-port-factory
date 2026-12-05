@@ -214,7 +214,12 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
 
 pub unsafe extern "win64" fn create_sampler(_dev: *mut c_void, desc: *const views::SamplerDesc, handle: usize) {
     tr!(Call::CreateSampler { desc: tr::raw(desc), dest: handle as u64 });
-    if handle == 0 || desc.is_null() {
+    if handle == 0 {
+        return;
+    }
+    if desc.is_null() {
+        log::warn!(target: "d3d", "CreateSampler: missing sampler description");
+        sampler_heap::failed_write(handle);
         return;
     }
     let desc = std::ptr::read_unaligned(desc);
