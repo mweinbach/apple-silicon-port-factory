@@ -1,4 +1,4 @@
-use super::super::indexed_raw as guard;
+use super::super::indexed as guard;
 use super::*;
 use ir::{Inst, Op};
 
@@ -44,7 +44,7 @@ fn retain_the_interval_and_check_the_actual_load() {
             assert!(a.nonuniform);
             let checked = guard::contract(&t.access).unwrap();
             if count == u32::MAX {
-                assert!(checked.is_none() && !t.msl.contains("PFRawDispatch"));
+                assert!(checked.is_none() && !t.msl.contains("PFIndexedDispatch"));
                 assert!(a.descriptor_range(u32::MAX).is_err());
             } else {
                 assert_eq!(checked, Some(a));
@@ -59,7 +59,7 @@ fn retain_the_interval_and_check_the_actual_load() {
                 assert!(
                     bounds
                         < t.msl
-                            .find("denied = !pf_raw_view(pf_raw, relative, pf_selected)")
+                            .find("denied = !pf_raw_view(pf_indexed, relative, pf_selected)")
                             .unwrap()
                 );
                 assert!(bounds < t.msl.find(&format!("4ul + ulong(v{v} - 7u)")).unwrap());

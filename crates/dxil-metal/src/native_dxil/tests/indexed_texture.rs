@@ -1,0 +1,142 @@
+use super::*;
+use ir::{Inst, Op};
+
+const TILES: &[u8] = include_bytes!("../fixtures/indexed_texture.dxil");
+const MIXED: &[u8] = include_bytes!("../fixtures/indexed_mixed.dxil");
+
+fn layout(count: u32) -> std::sync::Arc<RootSignature> {
+    RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        flags: 0,
+        parameters: [
+            vec![range(Class::Srv, 2, 1, 0), range(Class::Uav, 0, 2, 1)],
+            vec![DescriptorRange {
+                register_space: 3,
+                flags: 3,
+                ..range(Class::Srv, 0, count, 4)
+            }],
+            vec![DescriptorRange {
+                register_space: 4,
+                flags: 3,
+                ..range(Class::Srv, 7, 9, 0)
+            }],
+        ]
+        .into_iter()
+        .map(|ranges| RootParameter {
+            kind: Param::DescriptorTable(ranges),
+            visibility: 0,
+        })
+        .collect(),
+        static_samplers: vec![StaticSampler {
+            filter: 0,
+            ..Default::default()
+        }],
+    })
+}
+
+#[test]
+fn check_each_source_interval_before_packing_and_voting() {
+    let opts = CompileOptions::default();
+    let rs = layout(65);
+    for (bytes, raw) in [(TILES, false), (MIXED, true)] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let source = indexed::source(bytes, &rs).unwrap();
+        assert_eq!(source, translate_unoptimized(&req).unwrap().access);
+        assert!(source.iter().any(|a| a.space == 0 && !a.guarded_index()));
+        for t in [
+            translate(&req).unwrap(),
+            translate_unoptimized(&req).unwrap(),
+        ] {
+            let first = indexed::contract(&t.access).unwrap().unwrap();
+            assert_eq!(first.guarded_raw, raw);
+            let range = indexed::texture_range(&t.access).unwrap().unwrap();
+            assert_eq!(range.register, 0);
+            assert_eq!(range.descriptor_range(69).unwrap(), 4..69);
+            assert!(range.descriptor_range(68).is_err());
+            assert!(range.sampled && range.texel_load && range.nonuniform);
+            let mut starts = Vec::new();
+            for a in t.access.iter().filter(|a| a.space == 3) {
+                assert!(a.guarded_texture && !a.guarded_raw);
+                starts.push(a.register);
+                let n = 65 - a.register;
+                assert_eq!(a.count, Some(n));
+                let v = a.index_value.unwrap();
+                let check = format!("if (v{v} < {}u || relative >= {n}u)", a.register);
+                let body = &t.msl[t.msl.find(&check).unwrap()..];
+                let lookup = body
+                    .find(&format!(
+                        "pf_indexed_slot(pf_textures, v{v} - pf_texture_base"
+                    ))
+                    .unwrap();
+                let stop = body.find("if (simd_any(denied)) return;").unwrap();
+                assert!(lookup < stop && stop < body.find("*>(pf_texture_slot)").unwrap());
+            }
+            starts.sort_unstable();
+            starts.dedup();
+            assert_eq!(starts, [0, 1]);
+            assert_eq!(t.msl.contains("pf_indexed + 1"), raw);
+            assert_eq!(t.msl.contains("pf_raw_view("), raw);
+        }
+    }
+}
+
+#[test]
+fn no_private_table_without_a_finite_span_and_checked_consumers() {
+    let opts = CompileOptions::default();
+    let rs = layout(u32::MAX);
+    // The second selector can span 1..=UINT_MAX. Adding the nonzero
+    // table offset would overflow the physical slot number.
+    let e = translate(&CompileRequest::new(TILES, Some(&rs), &opts)).unwrap_err();
+    assert!(e.to_string().contains("descriptor selection span overflow"));
+    let ir = imported(TILES);
+    let mut plan = verify::check(&ir, Some(&layout(65))).unwrap();
+    for row in plan.access.iter_mut().filter(|a| a.space == 3) {
+        row.count = None;
+    }
+    indexed::derive(&ir, &mut plan);
+    assert!(indexed::contract(&plan.access).unwrap().is_none());
+    for op in [60, 64, 73, 139] {
+        let mut ir = imported(TILES);
+        let mut plan = verify::check(&ir, Some(&layout(65))).unwrap();
+        let handle = *plan
+            .handles
+            .iter()
+            .find(|(_, n)| plan.access[**n].space == 3)
+            .unwrap()
+            .0;
+        let loc = ir.blocks[0].code[0].loc;
+        ir.blocks[0].code.push(Inst {
+            loc,
+            result: None,
+            op: Op::Dx {
+                opcode: op,
+                callee: 0,
+            },
+            args: vec![handle],
+        });
+        indexed::derive(&ir, &mut plan);
+        assert!(plan.access.iter().all(|a| !a.guarded_index()));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Xcode with both Metal SDKs"]
+fn compile_indexed_texture_libraries() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    let rs = layout(65);
+    for target in [MetalTarget::macos(27, 0), MetalTarget::ios(26, 0)] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for bytes in [TILES, MIXED] {
+            let req = CompileRequest::new(bytes, Some(&rs), &opts);
+            for t in [
+                translate(&req).unwrap(),
+                translate_unoptimized(&req).unwrap(),
+            ] {
+                assert!(indexed::texture_range(&t.access).unwrap().is_some());
+                tools.compile(&t.msl).unwrap();
+            }
+        }
+    }
+}

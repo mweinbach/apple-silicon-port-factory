@@ -31,7 +31,7 @@ pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u
         || group.kind != GroupKind::Compute
         || group.inactive.is_some()
         || group.projection.is_some()
-        || group.raw.is_some()
+        || group.indexed.is_some()
     {
         return Err("invalid native conditional dispatch arguments".into());
     }

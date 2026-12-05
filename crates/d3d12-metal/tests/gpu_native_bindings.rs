@@ -46,6 +46,8 @@ mod graphics;
 mod inactive;
 #[path = "gpu_native_bindings/indexed_raw.rs"]
 mod indexed_raw;
+#[path = "gpu_native_bindings/indexed_texture.rs"]
+mod indexed_texture;
 #[path = "gpu_native_bindings/mip.rs"]
 mod mip;
 #[path = "gpu_native_bindings/ordinary_depth.rs"]
@@ -97,6 +99,7 @@ fn native_descriptor_submission() {
         arrays::tables(&q);
         arrays::direct(&q);
         indexed_raw::run(&q);
+        indexed_texture::run(&q);
         root_words::run(&q);
         uav::run(&q);
         atomics::run(&q);

@@ -12,6 +12,7 @@ mod gather;
 mod defined;
 mod inactive_srv;
 mod indexed_raw;
+mod indexed_texture;
 mod mip_projection;
 mod precision;
 mod raster_order;

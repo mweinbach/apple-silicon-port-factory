@@ -8,7 +8,7 @@ which loads will execute.
 
 ## What can use the check
 
-The [DXIL compiler](../dxil-metal/src/native_dxil/indexed_raw.rs) can mark
+The [DXIL compiler](../dxil-metal/src/native_dxil/indexed.rs) can mark
 one finite table interval. It checks every use of every marked handle.
 Only ordinary 32-bit raw SRV loads qualify. Repeated selections of the
 same interval share the directory. When several intervals qualify the
@@ -33,7 +33,7 @@ cannot use it.
 
 ## What the queue retains
 
-1. On each submission attempt the [queue](src/metal/native/indexed_raw.rs)
+1. On each submission attempt the [queue](src/metal/native/indexed.rs)
    checks the bound heap generation and the entire physical interval. It
    admits ordinary operands first. The registry stays locked while it
    walks the final tracked writes in slot order, including staged copies.

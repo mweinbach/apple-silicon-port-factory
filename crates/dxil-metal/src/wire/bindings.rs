@@ -39,9 +39,13 @@ const MIP_BYTES: usize = 4 + 9 + 9;
 // Older libraries and unguarded stages must never select the private arguments.
 const DXIL_V8: u8 = 9;
 const INACTIVE_BYTES: usize = 4 + 4 + 4 + 1;
-// Only this tag accepts raw kind parameter 1. Changing a legacy tag alone
+// Indexed tags accept raw kind parameter 1. Changing a legacy tag alone
 // cannot grant use of a private root to a library without the load checks.
 const DXIL_INDEXED_RAW: u8 = 10;
+// Same row width. Only this tag permits bit 7 of the access byte, and at
+// least one row must carry it. Repeat directory membership in the flags
+// byte so a lost link cannot change the root offset or directory count.
+const DXIL_INDEXED_TEXTURE: u8 = 11;
 const SM13_V1: u8 = 13;
 const OPENGL_V1: u8 = 14;
 
@@ -104,6 +108,8 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
             let inactive = entries.iter().find_map(|e| e.inactive);
             let tag = if inactive.is_some() {
                 DXIL_V8
+            } else if entries.iter().any(|e| e.guarded_texture) {
+                DXIL_INDEXED_TEXTURE
             } else if entries.iter().any(|e| e.guarded_raw) {
                 DXIL_INDEXED_RAW
             } else if entries.iter().any(|e| e.mip_guard.is_some()) {
@@ -123,7 +129,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     // Never silently discard a conflicting link on encode.
                     // Kind zero is invalid in every DXIL binding version.
                     k if (e.guarded_raw && k != K::Raw)
-                        || (tag == DXIL_INDEXED_RAW && e.mip_guard.is_some()) =>
+                        || (matches!(tag, DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE) && e.mip_guard.is_some()) =>
                     {
                         (0, 0)
                     }
@@ -165,7 +171,8 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     | (e.texel_load as u8) << 3
                     | (e.index_value.is_some() as u8) << 4
                     | (e.nonuniform as u8) << 5
-                    | (e.atomic as u8) << 6)
+                    | (e.atomic as u8) << 6
+                    | (e.guarded_texture as u8) << 7)
                     .u32(e.count.unwrap_or(0))
                     .u32(e.index_value.unwrap_or(0))
                     .u32(e.flags)
@@ -186,9 +193,15 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                             il::SamplerLod::BiasedGradient => FOOTPRINT | 16,
                         });
                 if tag >= DXIL_V4 {
+                    let directory = if tag == DXIL_INDEXED_TEXTURE {
+                        (e.guarded_raw as u8) << 3 | (e.guarded_texture as u8) << 4
+                    } else {
+                        0
+                    };
                     w.u8(e.counter as u8
                         | (e.globally_coherent as u8) << 1
-                        | (e.raster_ordered as u8) << 2);
+                        | (e.raster_ordered as u8) << 2
+                        | directory);
                 }
                 if tag >= DXIL_V5 {
                     if let Some(p) = e.root_index {
@@ -267,7 +280,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (9, component) => K::TextureCubeArray { component },
         (10, component) => K::TypedBuffer { component },
         (11, 0) => K::Raw,
-        (11, 1) if version == DXIL_INDEXED_RAW => K::Raw,
+        (11, 1) if matches!(version, DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE) => K::Raw,
         (12, stride) => K::Structured { stride },
         (13, bytes) => K::ConstantBuffer { bytes },
         (14, 0) => K::Sampler,
@@ -289,7 +302,12 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     };
     let access = r.u8()?;
     let atomic = access & 64 != 0;
-    if access & !(if version == DXIL_V1 { 15 } else { 127 }) != 0
+    let allowed = match version {
+        DXIL_V1 => 15,
+        DXIL_INDEXED_TEXTURE => 255,
+        _ => 127,
+    };
+    if access & !allowed != 0
         || atomic && (class != DescriptorRangeType::Uav || access & 3 != 3)
     {
         return Err(bad("DXIL access flags"));
@@ -371,7 +389,14 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         return Err(bad("DXIL sampling requirements"));
     }
     let uav = if version >= DXIL_V4 { r.u8()? } else { 0 };
-    if uav & !(if version >= DXIL_V6 { 7 } else { 3 }) != 0 {
+    let guarded_raw = (kind_tag, param) == (11, 1);
+    let guarded_texture = access & 128 != 0;
+    let directory = if version == DXIL_INDEXED_TEXTURE {
+        (guarded_raw as u8) << 3 | (guarded_texture as u8) << 4
+    } else {
+        0
+    };
+    if uav & !(if version >= DXIL_V6 { 7 } else { 3 }) != directory {
         return Err(bad("DXIL UAV flags"));
     }
     let root_index = if version >= DXIL_V5 {
@@ -400,7 +425,8 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         root_index,
         mip_guard: None,
         inactive: None,
-        guarded_raw: (kind_tag, param) == (11, 1),
+        guarded_raw,
+        guarded_texture,
         counter: uav & 1 != 0,
         globally_coherent: uav & 2 != 0,
         raster_ordered: uav & 4 != 0,
@@ -488,7 +514,7 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
         (DXIL_V2, ShaderProducer::NativeDxil) => 39,
         (DXIL_V3, ShaderProducer::NativeDxil) => 40,
         (DXIL_V4, ShaderProducer::NativeDxil) => 41,
-        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW, ShaderProducer::NativeDxil) => 54,
+        (DXIL_V5 | DXIL_V6 | DXIL_V7 | DXIL_INDEXED_RAW | DXIL_INDEXED_TEXTURE, ShaderProducer::NativeDxil) => 54,
         (DXIL_V8, ShaderProducer::NativeDxil) => 55,
         (DXBC_V1, ShaderProducer::NativeDxbc) => 23,
         _ => return Err(bad("binding producer")),
@@ -507,6 +533,11 @@ pub(super) fn get(r: &mut Reader<'_>, producer: ShaderProducer) -> Result<Native
             .collect::<Result<Vec<_>, _>>()?;
         if tag == DXIL_INDEXED_RAW && !matches!(il::indexed_raw::contract(&entries), Ok(Some(_))) {
             return Err(bad("DXIL indexed raw contract"));
+        }
+        if tag == DXIL_INDEXED_TEXTURE
+            && !matches!(il::indexed::texture_range(&entries), Ok(Some(_)))
+        {
+            return Err(bad("DXIL indexed texture contract"));
         }
         if tag == DXIL_V7 {
             let row = r.u32()? as usize;
@@ -665,6 +696,7 @@ mod tests {
             mip_guard: None,
             inactive: None,
             guarded_raw: false,
+            guarded_texture: false,
             nonuniform: true,
             flags: 0x10000,
             read: true,
@@ -726,6 +758,83 @@ mod tests {
         shader.reflection.stage = S::Compute;
         assert!(round_trip(&shader).is_err());
         shader.reflection.info = StageInfo::Compute { threadgroup_size: [2, 1, 1] };
+        assert_eq!(round_trip(&shader).unwrap(), shader);
+    }
+
+    #[test]
+    fn indexed_texture_checks_directory_links_rebasing_and_stage() {
+        let encode = |rows| {
+            let mut w = Writer::default();
+            put(&mut w, &NativeBindings::Dxil(rows));
+            w.buf
+        };
+        let a = il::ResourceAccess {
+            kind: K::Texture2d { component: 9 },
+            guarded_texture: true,
+            sampled: true,
+            ..table()
+        };
+        let b = il::ResourceAccess {
+            register: 4,
+            binding: B::Table { offset: 16, index: 6 },
+            count: Some(3),
+            index_value: Some(13),
+            sampled: false,
+            texel_load: true,
+            ..a.clone()
+        };
+        let raw = il::ResourceAccess {
+            guarded_raw: true,
+            space: 3,
+            binding: B::Table { offset: 24, index: 0 },
+            ..table()
+        };
+        let rows = vec![b.clone(), a.clone(), raw];
+        let bytes = encode(rows.clone());
+        assert_eq!(bytes[0], DXIL_INDEXED_TEXTURE);
+        let bindings = decode(&bytes).unwrap();
+        assert_eq!(bindings, NativeBindings::Dxil(rows));
+        for (at, mask) in [
+            (9 + 26, 128),            // drop a texture check
+            (9 + 40, 16),             // drop its directory link
+            (9 + 2 * 54 + 13, 1),    // drop the raw check
+            (9 + 2 * 54 + 40, 8),    // change the number of directories
+            (9 + 40, 32),             // reserved
+        ] {
+            let mut bad = bytes.clone();
+            bad[at] ^= mask;
+            assert!(decode(&bad).is_err(), "accepted byte {at}");
+        }
+        for tag in [DXIL_V6, DXIL_INDEXED_RAW] {
+            let mut bad = bytes.clone();
+            bad[0] = tag;
+            assert!(decode(&bad).is_err());
+        }
+        let mut legacy = encode(vec![table()]);
+        legacy[0] = DXIL_INDEXED_TEXTURE;
+        assert!(decode(&legacy).is_err());
+        for bad in [
+            il::ResourceAccess { register: 3, ..b.clone() },
+            il::ResourceAccess { count: Some(4), ..b.clone() },
+            il::ResourceAccess { binding: a.binding, ..b.clone() },
+            il::ResourceAccess { flags: 3, ..b.clone() },
+            il::ResourceAccess { kind: K::Texture2d { component: 5 }, ..b.clone() },
+            il::ResourceAccess { kind: K::Texture3d { component: 9 }, ..b.clone() },
+            il::ResourceAccess { comparison: true, ..b.clone() },
+            il::ResourceAccess { write: true, ..b.clone() },
+            il::ResourceAccess { guarded_raw: true, ..b.clone() },
+            il::ResourceAccess { inactive: Some(il::inactive::Guard {
+                offset: 8, index: 2, word: 0, zero: true,
+            }), ..b },
+        ] {
+            assert!(decode(&encode(vec![a.clone(), bad])).is_err());
+        }
+        let mut shader = fragment(bindings);
+        assert!(round_trip(&shader).is_err());
+        shader.stage = S::Compute;
+        shader.reflection.stage = S::Compute;
+        assert!(round_trip(&shader).is_err());
+        shader.reflection.info = StageInfo::Compute { threadgroup_size: [32, 1, 1] };
         assert_eq!(round_trip(&shader).unwrap(), shader);
     }
 
