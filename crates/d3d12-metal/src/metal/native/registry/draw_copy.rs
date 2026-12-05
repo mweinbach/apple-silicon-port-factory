@@ -9,6 +9,7 @@ use super::{
 use crate::{
     metal::{
         native::{
+            aliases::Aliases,
             record::Check,
             slice,
             tables::{Arguments, Projection, Selection},
@@ -152,12 +153,10 @@ pub(in crate::metal) fn prepare(
     }
     let owner = &r.native.as_ref()?.owner;
     {
+        let mut samples = checks.iter().filter(|c| sample(c)).peekable();
+        samples.peek()?;
         let live = registry().read().unwrap();
-        if !checks
-            .iter()
-            .filter(|c| sample(c))
-            .any(|c| live.copy_hint(c, owner))
-        {
+        if !samples.any(|c| live.copy_hint(c, owner)) {
             return None;
         }
     }
@@ -200,34 +199,42 @@ pub(in crate::metal) fn prepare(
     Some((t.retain(), image))
 }
 
-impl Selection {
-    // The caller has already pinned the tracked final view, its actual
-    // allocation, generation and placement. Format and filter checks
-    // still see that original descriptor.
-    // Preserve a real read span on the private image. Every other consumer
-    // of this allocation still intersects the original writable attachment.
-    pub(in crate::metal::native) fn copied(
-        &mut self,
+impl Copy {
+    // Mark only the tracked identity view of this very attachment. The
+    // remaining format and filter checks still see its original descriptor.
+    pub(in crate::metal::native) fn matches(
+        &self,
         c: &Check,
-        binding: Binding,
         owner: &Arc<Resident>,
         source: Slot,
+    ) -> bool {
+        source.texture_view_id == self.source
+            && source.metadata == 0
+            && source.gpu_va == 0
+            && std::ptr::eq(self.owner.0.as_ptr(), Arc::as_ptr(owner))
+            && sample(c)
+    }
+
+    pub(in crate::metal::native) fn select(
+        &self,
+        tables: &mut Selection,
+        aliases: &mut Aliases,
+        group: &[Check],
         keep: &mut Pins,
-    ) -> Result<Option<usize>, String> {
-        let Some(copy) = &self.copy else {
-            return Ok(None);
+    ) -> Result<(), String> {
+        // Both allocations remain pinned. The private image has a distinct
+        // identity for this operation but grants no guest placement rights.
+        let source = self.owner.0.as_ptr() as usize;
+        let private = Arc::as_ptr(&self.image) as usize;
+        let Some(c) = aliases.copy_read(group, source, private) else {
+            return Ok(());
         };
-        if !sample(c)
-            || source.metadata != 0
-            || source.gpu_va != 0
-            || source.texture_view_id != copy.source
-            || !std::ptr::eq(copy.owner.0.as_ptr(), Arc::as_ptr(owner))
-            || !self.single_copy_binding(binding)
-        {
-            return Ok(None);
-        }
-        let id = copy.image.view.id;
-        let physical = Arc::as_ptr(&copy.image) as usize;
+        let owner = keep
+            .allocations
+            .get(&source)
+            .ok_or("missing draw copy attachment")?;
+        let binding = c.access.binding;
+        tables.insert(binding, Projection::DrawCopy, self.image.view.id)?;
         keep.copy_warning.get_or_insert_with(|| {
             Box::new(Warning {
                 key: c.key,
@@ -235,12 +242,11 @@ impl Selection {
                 space: c.access.space,
                 binding,
                 generation: owner.generation,
-                width: copy.image.texture.width(),
-                height: copy.image.texture.height(),
+                width: self.image.texture.width(),
+                height: self.image.texture.height(),
             })
         });
-        self.insert(binding, Projection::DrawCopy, id)?;
-        Ok(Some(physical))
+        Ok(())
     }
 }
 

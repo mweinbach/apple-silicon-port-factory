@@ -193,7 +193,10 @@ impl Plan {
                     .view_lod
                     .check(group, aliases.tables.as_ref(), live, keep)?;
                 if let Some(args) = tables {
-                    let selected = aliases.tables.take().ok_or("missing private table selection")?;
+                    let mut selected = aliases.tables.take().ok_or("missing private table selection")?;
+                    if let Some(copy) = &args.copy {
+                        copy.select(&mut selected, &mut aliases, group, keep)?;
+                    }
                     if (trace_indirect && plain_indirect || sampled)
                         && group.iter().any(|c| selected.projects(c.access.binding))
                     {
@@ -779,14 +782,15 @@ impl Check {
                         shared.note(self, texture_id, exact.filter(|_| projection_swizzle.is_some()));
                     }
                 }
-                let mut owner = owner;
-                if let Some(t) = &mut aliases.tables {
-                    if t.copy.is_some() && mode == Mode::Read && exact.is_some()
+                let mut origin = origin;
+                if let Some(copy) = aliases.tables.as_ref().and_then(|t| t.copy.as_ref()) {
+                    if mode == Mode::Read && exact.is_some()
                         && *ty == Texture::Type2D && *dxgi == 41 && !*depth && *readable
                         && *mips == (0, 1) && *slices == (0, 1)
                         && *projection_swizzle == Some(SWIZZLE_IDENTITY)
+                        && copy.matches(self, resource, source)
                     {
-                        owner = t.copied(self, binding, resource, source, keep)?.unwrap_or(owner);
+                        origin = origin.copy_candidate();
                     }
                 }
                 match &mut aliases.projection {
