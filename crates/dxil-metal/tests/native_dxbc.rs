@@ -520,6 +520,42 @@ fn geometry_tracks_writes_across_branches_emits_and_back_edges() {
 }
 
 #[test]
+fn unnamed_emulated_stages_use_the_same_checked_geometry_abi() {
+    use native_dxil::geometry::{MESH_ENTRY, OBJECT_ENTRY};
+    let vs = guest_vs();
+    let gs = instanced_geometry(2, false);
+    let mut opts = CompileOptions {
+        geometry_tessellation_emulation: true,
+        stage_in_mode: StageInMode::SeparateFunction,
+        ..Default::default()
+    };
+    let check = |bytes: &[u8], opts: &CompileOptions, name: &str| {
+        let named = CompileOptions { metal_function_name: Some(name.into()), ..opts.clone() };
+        let original = CompileRequest::new(bytes, None, opts);
+        let explicit = CompileRequest::new(bytes, None, &named);
+        assert_ne!(original.cache_key(""), explicit.cache_key(""));
+        let t = native::translate_for_dispatch(&original).unwrap();
+        assert_eq!(t.reflection.function_name, name);
+        assert_eq!(t, native::translate_for_dispatch(&explicit).unwrap());
+    };
+    for topology in [InputTopology::Point, InputTopology::Line, InputTopology::Triangle] {
+        opts.input_topology = Some(topology);
+        check(&vs, &opts, OBJECT_ENTRY);
+    }
+    let decline = |o: &CompileOptions| assert!(translate(&CompileRequest::new(&vs, None, o)).unwrap_err().is_unsupported());
+    decline(&CompileOptions { metal_function_name: Some("other".into()), ..opts.clone() });
+    decline(&CompileOptions { geometry_tessellation_emulation: false, ..opts.clone() });
+    decline(&CompileOptions { stage_in_mode: StageInMode::MetalVertexFetch, ..opts.clone() });
+    for t in [None, Some(InputTopology::Patch), Some(InputTopology::Undefined)] {
+        opts.input_topology = t;
+        decline(&opts);
+    }
+    opts.stage_in_mode = StageInMode::MetalVertexFetch;
+    opts.input_topology = None;
+    check(&gs, &opts, MESH_ENTRY);
+}
+
+#[test]
 fn geometry_checks_scalar_system_registers_and_instance_limits() {
     let bytes = instanced_geometry(2, true);
     let opts = CompileOptions::default();

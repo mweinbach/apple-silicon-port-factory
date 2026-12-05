@@ -128,12 +128,36 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+// An emulated VS with separate fetch and a non-patch input topology
+// supplies vertices to geometry. The native object ABI pulls from the IA
+// table and packs registers without needing the partner GS at compile time.
+// Leave missing topology and patch linkage unresolved. An explicit name
+// still selects exactly the requested ABI.
+fn entry_name(stage: crate::ShaderStage, opts: &crate::CompileOptions) -> &str {
+    use crate::{native_dxil::geometry, InputTopology, ShaderStage};
+    if let Some(name) = &opts.metal_function_name {
+        return name;
+    }
+    if opts.geometry_tessellation_emulation {
+        if stage == ShaderStage::Geometry {
+            return geometry::MESH_ENTRY;
+        }
+        if stage == ShaderStage::Vertex
+            && opts.stage_in_mode == StageInMode::SeparateFunction
+            && matches!(opts.input_topology, Some(InputTopology::Point | InputTopology::Line | InputTopology::Triangle))
+        {
+            return geometry::OBJECT_ENTRY;
+        }
+    }
+    "port_dxbc_main"
+}
+
 /// Translate a single legacy entry, deriving the stage from the program token.
 /// The root signature can be created with RootSignature::new_deferred.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation, Error> {
     let (p, bindings) = decode(req, false)?;
     let opts = req.options;
-    let entry = opts.metal_function_name.as_deref().unwrap_or("port_dxbc_main");
+    let entry = entry_name(p.stage, opts);
     if !entry.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         || !entry.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
@@ -157,7 +181,7 @@ fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program,
     }
     let register_body = register_body || stage == ShaderStage::Geometry
         || (stage == ShaderStage::Vertex && req.options.geometry_tessellation_emulation
-            && req.options.metal_function_name.as_deref() == Some(crate::native_dxil::geometry::OBJECT_ENTRY));
+            && entry_name(stage, req.options) == crate::native_dxil::geometry::OBJECT_ENTRY);
     if (register_body && !matches!(stage, ShaderStage::Vertex | ShaderStage::Geometry))
         || (!register_body && !matches!(stage, ShaderStage::Compute | ShaderStage::Vertex | ShaderStage::Fragment))
     {
