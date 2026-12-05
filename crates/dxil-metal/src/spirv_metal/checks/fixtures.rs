@@ -666,3 +666,21 @@ pub fn signed_exchange(ordered: bool) -> Vec<u32> {
     emit(Op::FunctionEnd, &[]);
     words
 }
+
+/// Storage writes make the ordering of a failed depth test observable.
+pub fn depth_side_effects(early: bool) -> Vec<u32> {
+    let mode = if early {
+        "@early_depth_test(force)"
+    } else {
+        ""
+    };
+    wgsl_spirv(&format!(
+        r#"
+        @group(0) @binding(0) var<storage,read_write> count: atomic<u32>;
+        @fragment {mode} fn main() -> @location(0) vec4<f32> {{
+            atomicAdd(&count, 1u);
+            return vec4(1.);
+        }}
+    "#
+    ))
+}

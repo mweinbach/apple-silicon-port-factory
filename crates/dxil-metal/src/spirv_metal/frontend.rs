@@ -143,7 +143,7 @@ impl Default for ShaderOptions {
             constants: BTreeMap::new(),
             bindings: BindingOptions::default(),
             input_attachments: attachments::Options::default(),
-            capabilities: msl::supported_capabilities(),
+            capabilities: supported_capabilities(),
             limits: MetalLimits::default(),
             bounds: BoundsCheckPolicy::ReadZeroSkipWrite,
             optimize: true,
@@ -153,10 +153,16 @@ impl Default for ShaderOptions {
     }
 }
 
+fn supported_capabilities() -> ShaderCapabilities {
+    // The pinned writer omits this feature. depth::fragment_tests handles it
+    // on the complete Metal entry, including any extension changes.
+    msl::supported_capabilities() | ShaderCapabilities::EARLY_DEPTH_TEST
+}
+
 impl ShaderOptions {
     /// Effective allow-list after intersecting the request with the MSL backend.
     pub fn effective_capabilities(&self) -> ShaderCapabilities {
-        self.capabilities & msl::supported_capabilities()
+        self.capabilities & supported_capabilities()
     }
 }
 
@@ -818,6 +824,7 @@ impl PreparedShader<'_> {
                 }
             }
         }
+        depth::fragment_tests(ep, &metal_function_name, &mut msl_source)?;
         let json = metadata::reflection(metadata::Entry {
             frozen: &self.frozen,
             notes: &self.notes,
