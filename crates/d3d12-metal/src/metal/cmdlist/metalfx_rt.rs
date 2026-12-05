@@ -2312,6 +2312,7 @@ impl CommandList {
             .as_ref()
             .ok_or("bound state object is not an executable raytracing pipeline")?;
         let ring = self.ring.clone().ok_or("command list is not open")?;
+        let mut private_root = None;
         let fault = if let Some(native) = &rt.native {
             crate::rt::native::validate_dispatch(desc)?;
             if self.predication.is_some() {
@@ -2327,6 +2328,11 @@ impl CommandList {
                     [native.shader.as_ref()],
                     &[],
                 )?;
+                private_root = self
+                    .native_checks
+                    .as_mut()
+                    .ok_or("missing native ray checks")?
+                    .ray_root(self.compute_root.argument_image())?;
             } else if !matches!(&native.shader.native_bindings,
                 Some(dxil_metal::native::NativeBindings::Dxil(access)) if access.is_empty())
             {
@@ -2343,7 +2349,10 @@ impl CommandList {
         } else {
             0
         };
-        let grs = self.flush_root(true)?;
+        // Keep the ordinary compute binding intact for a later PSO.
+        // Both the ray argument and the encoder must see this dispatch's
+        // final global root, including its private sampler and SRV tables.
+        let grs = private_root.unwrap_or(self.flush_root(true)?);
         let arg = crate::rt::pipeline::DispatchRaysArgument {
             dispatch_rays_desc: *desc,
             grs,

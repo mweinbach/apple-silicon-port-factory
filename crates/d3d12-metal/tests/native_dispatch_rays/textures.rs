@@ -357,7 +357,11 @@ fn packed_samples_across_exports() {
         1. - 2f32.powi(-14),
         127. / 8192.,
     );
-    // The same linked kernel sees signed RG16_FLOAT on the second run.
+}
+
+#[test]
+#[ignore = "requires native or prefer-native and physical Metal 4 ray tracing"]
+fn half_samples_across_exports() {
     filtered_exports(34, [0xb800, 0xb801], -0.500244140625, -0.50048828125);
 }
 

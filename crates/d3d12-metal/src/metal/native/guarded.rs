@@ -91,6 +91,25 @@ impl Plan {
         Ok(root)
     }
 
+    // A linked ray library uses the same global root across exports.
+    // Only ordinary tables can receive filter words. Its shader records
+    // and the separately bound descriptor heaps retain their own checks.
+    pub(in crate::metal) fn ray_root(
+        &mut self,
+        image: Option<&[u8]>,
+    ) -> Result<Option<u64>, String> {
+        let (group, checks, roots) = self.current_dispatch()?;
+        if !checks.iter().any(super::tables::shared_filter) {
+            return Ok(None);
+        }
+        if group.kind != super::GroupKind::OtherCompute || group.tables.is_some() {
+            return Err("invalid private ray arguments".into());
+        }
+        roots
+            .record(group, image.ok_or("missing native ray root image")?)
+            .map(Some)
+    }
+
     // The expander patches only inline constants. Every command inherits
     // the same table pointers, even when each has its own indexed report.
     pub(in crate::metal) fn indirect_template(
