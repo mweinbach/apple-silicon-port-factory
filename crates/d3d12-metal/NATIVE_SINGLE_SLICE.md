@@ -1,15 +1,17 @@
 # Reading a single 2D image through an array binding
 
-A native DXIL fragment or compute shader can declare a fixed `Texture2DArray` SRV
-and receive a tracked `Texture2D` view of one image. For ordinary color
-reads the renderer can give that shader a real Metal array with one layer.
-Other consumers keep the original descriptor.
+A native DXIL [vertex](NATIVE_VERTEX_ARRAY.md), fragment or compute shader
+can declare a fixed `Texture2DArray` SRV and receive a tracked `Texture2D`
+view of one image. For ordinary color reads the renderer can give that
+shader a real Metal array with one layer. Other consumers keep the
+original descriptor.
 
 This interpretation is a compatibility choice. Direct3D distinguishes
 the [2D](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_srv)
 and [array](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_array_srv)
 descriptions. Its [validation messages](https://learn.microsoft.com/en-us/windows/win32/api/d3d12sdklayers/ne-d3d12sdklayers-d3d12_message_id)
-include an SRV dimension mismatch (940). The renderer warns once.
+include an SRV dimension mismatch (940). The renderer warns once for
+vertex projections and separately for fragment or compute projections.
 Comparing with a matching one-layer array tests this interpretation.
 It cannot establish a portable Direct3D result for the mismatch.
 
@@ -47,8 +49,9 @@ shader apply each rule independently, including on cache hits.
   The exact managed write or copy must identify a live single-image 2D
   allocation and a default or explicit 2D view. The original mip range,
   numeric format, plane and component mapping must agree with the physical
-  view. The minimum LOD must be zero unless a fragment sample also meets
-  the [resource minimum checks](NATIVE_VIEW_LOD.md).
+  view. Vertex array projections require zero minimum LOD. Other stages
+  can use nonzero minima only under the separate
+  [resource minimum checks](NATIVE_VIEW_LOD.md).
 * A [Metal texture view](https://developer.apple.com/documentation/metal/mtltexture/maketextureview%28pixelformat%3Atexturetype%3Alevels%3Aslices%3A%29)
   shares that allocation, format, mip interval and swizzle. The queue
   checks the sibling and pool visibility. Placement and read/write

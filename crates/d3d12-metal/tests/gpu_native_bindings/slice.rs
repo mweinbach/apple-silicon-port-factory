@@ -21,6 +21,8 @@ mod compute;
 mod gather;
 #[path = "slice/roots.rs"]
 mod roots;
+#[path = "slice/vertex.rs"]
+mod vertex;
 
 const ARRAY: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 1];
 const TWO: &[u32] = &[42, 5, 0x1688, 0, 0, 2, 0, 2];
@@ -134,13 +136,15 @@ enum Layout {
     Indexed,
     SameTable,
     Mixed,
+    Vertex,
 }
 
 fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
     let indexed = matches!(layout, Layout::Indexed | Layout::SameTable);
     let mixed = matches!(layout, Layout::Mixed);
+    let vertex = matches!(layout, Layout::Vertex);
     let images = matches!(layout, Layout::Images);
-    let mut rows = if mixed {
+    let mut rows = if mixed || vertex {
         vec![range(Class::Srv, 7, 0, 1, 2)]
     } else if images {
         vec![range(Class::Srv, 2, 0, 1, 5)]
@@ -161,7 +165,7 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
         },
         Param::DescriptorTable(rows),
     ];
-    if !matches!(layout, Layout::SameSlot | Layout::Mixed) {
+    if !matches!(layout, Layout::SameSlot | Layout::Mixed | Layout::Vertex) {
         params.push(Param::DescriptorTable(vec![range(Class::Srv, 1, 0, 1, 0)]));
     }
     if matches!(layout, Layout::Indexed) {
@@ -170,12 +174,16 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
     let mut blend = BlendDesc::default();
     blend.RenderTarget[0].RenderTargetWriteMask = 15;
     let d = GraphicsDesc {
-        vs: if images {
+        vs: if vertex {
+            include_bytes!("../fixtures/vertex_array.vs.dxil")
+        } else if images {
             include_bytes!("../fixtures/selected_image.vs.dxil")
         } else {
             include_bytes!("../fixtures/single_slice.vs.dxil")
         },
-        ps: Some(if images {
+        ps: Some(if vertex {
+            include_bytes!("../fixtures/vertex_array.ps.dxil")
+        } else if images {
             include_bytes!("../fixtures/selected_image.ps.dxil")
         } else if mixed {
             include_bytes!("../fixtures/single_slice.mixed.dxil")
@@ -198,7 +206,14 @@ fn pipeline(layout: Layout, native: bool) -> Arc<GraphicsPipeline> {
         dsv_format: 0,
         sample_count: 1,
     };
-    let samplers = if mixed {
+    let samplers = if vertex {
+        vec![StaticSampler {
+            address_u: 3,
+            address_v: 3,
+            address_w: 3,
+            ..Default::default()
+        }]
+    } else if mixed {
         vec![StaticSampler {
             filter: 0,
             ..Default::default()
@@ -368,6 +383,10 @@ pub(super) fn run(q: &Queue, native: bool) {
             }
         }
     }
+    let vs = pipeline(Layout::Vertex, native);
+    vertex::run(q, native, &heap, &out, |words, indirect| {
+        record(&vs, words, false, indirect)
+    });
     // Both stages read one fixed 2D slot, with no other reason to
     // reserve a private table. The indirect command changes the VS mip.
     let images = pipeline(Layout::Images, native);
