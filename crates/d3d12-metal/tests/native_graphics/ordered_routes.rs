@@ -119,12 +119,24 @@ fn build(both: bool, read_only: bool, check: bool) -> Result<GraphicsPipeline, S
     GraphicsPipeline::new_with_pso_opts(signature(), &d, "ordered routing", true, true, true)
 }
 
+fn restart_pipeline(both: bool, rs: Arc<RootSignature>) -> Arc<GraphicsPipeline> {
+    let (vs, ps) = stages(both);
+    let mut d = description(&vs, &ps, false);
+    d.strip_cut = 1;
+    Arc::new(
+        GraphicsPipeline::new_with_pso_opts(rs, &d, "active strip restart", true, true, true)
+            .unwrap(),
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Case {
     both: bool,
     layers: u32,
     read_only: bool,
     strip: bool,
+    // Restart before this numbered primitive. IDs continue, winding resets.
+    cut: Option<u32>,
     draw: Draw,
     // The MSC comparison uses uniform in-range built-ins, with overlap
     // confined to one layer. It is not an oracle for cross-layer ordering.
@@ -172,7 +184,8 @@ impl Case {
                     0
                 };
                 let id = self.vertex_id(head);
-                let front = self.strip && primitive % 2 == 1;
+                let start = self.cut.filter(|&n| n <= primitive).unwrap_or(0);
+                let front = self.strip && (primitive - start) % 2 == 1;
                 let token = id + 43 * i + [3, 11, 19][i as usize];
                 let tag = (token + 17 * primitive + u32::from(front) * 41 + 4 + 73)
                     .wrapping_add(31u32.wrapping_mul(layer))
@@ -303,9 +316,19 @@ impl Case {
         list.gfx.vbs[5] = (salts.gpu_va, 16, 4);
         // Skip the first element and use a negative base. The shader still
         // observes the original IA indices. Exercise both index widths.
-        let indices: Vec<_> = std::iter::once(2)
+        let mut indices: Vec<_> = std::iter::once(2)
             .chain((0..count).map(|v| self.vertex_id(v)))
             .collect();
+        if let Some(n) = self.cut {
+            // Reuse the previous two vertices after the all-ones marker.
+            // This keeps each triangle's leading index and coverage intact.
+            let at = n as usize + 3;
+            indices.splice(
+                at..at,
+                [u16::MAX.into(), self.vertex_id(n), self.vertex_id(n + 1)],
+            );
+        }
+        let count = u32::try_from(indices.len() - 1).unwrap();
         let ib = if self.strip {
             let words: Vec<_> = indices
                 .chunks(2)
@@ -337,19 +360,7 @@ impl Case {
         if native && shader_validation_enabled() && self.both && self.strip && indexed_draw {
             // The same 16-bit all-ones input below is a restart in this PSO.
             // Expanding every window would create triangles across the cut.
-            let (vs, ps) = stages(true);
-            let mut d = description(&vs, &ps, false);
-            d.strip_cut = 1;
-            let restart = GraphicsPipeline::new_with_pso_opts(
-                p.rs.clone(),
-                &d,
-                "active strip restart",
-                true,
-                true,
-                true,
-            )
-            .unwrap();
-            list.set_graphics_pipeline(Arc::new(restart));
+            list.set_graphics_pipeline(restart_pipeline(true, p.rs.clone()));
             let e = list.draw_indexed(count, INSTANCES, 1, -2, 1).unwrap_err();
             assert!(e.contains("index restart"), "{e}");
             list.set_graphics_pipeline(p);
@@ -457,6 +468,7 @@ pub(super) fn run(dir: &Path, replay: bool, mode: &str) {
             layers: 1,
             read_only: false,
             strip: false,
+            cut: None,
             draw: Draw::Direct,
             uniform: true,
         };
@@ -500,6 +512,15 @@ pub(super) fn run(dir: &Path, replay: bool, mode: &str) {
             ..base
         }
         .draw(Arc::new(build(false, true, true).unwrap()), true);
+        let restart = restart_pipeline(false, p.rs.clone());
+        Case {
+            strip: true,
+            cut: Some(5),
+            draw: Draw::CountedIndexed,
+            uniform: false,
+            ..base
+        }
+        .draw(restart, true);
         let both = Arc::new(build(true, false, true).unwrap());
         Case {
             both: true,
@@ -514,6 +535,7 @@ pub(super) fn run(dir: &Path, replay: bool, mode: &str) {
                         both: route,
                         layers: 2,
                         strip,
+                        cut: None,
                         draw,
                         uniform: false,
                         read_only: false,
