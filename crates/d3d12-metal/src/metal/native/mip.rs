@@ -139,12 +139,15 @@ impl Selection {
         Ok(())
     }
 
+    // Report whether the shader keeps its ordinary sample path. When a
+    // projection is selected, a failed GPU level check can return before
+    // even an otherwise unconditional store.
     pub(super) fn publish(
         self,
         args: &Arc<Arguments>,
         aliases: &mut Aliases,
         keep: &mut Pins,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut data = Dispatch {
             marker: MARKER,
             root: args.root,
@@ -204,6 +207,7 @@ impl Selection {
         // Rewrite on every attempt, including a retry with a null or disjoint
         // SRV. The exclusive queue claim prevents concurrent writes or reuse
         // after the GPU has been given this address.
+        let original = data.allowed == 0;
         unsafe {
             args.buffer
                 .0
@@ -215,7 +219,7 @@ impl Selection {
                 .write(data)
         };
         keep.roots.push(args.clone());
-        Ok(())
+        Ok(original)
     }
 }
 

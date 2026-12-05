@@ -200,6 +200,10 @@ impl Fixture {
     }
 
     fn record(&self, indirect: bool) -> CommandList {
+        self.record_with(indirect, CommandList::barrier)
+    }
+
+    fn record_with(&self, indirect: bool, order: impl Fn(&mut CommandList)) -> CommandList {
         write(&self.readback, &[GUARD; WORDS]);
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.begin(&self.alloc).unwrap();
@@ -212,7 +216,7 @@ impl Fixture {
             )
             .unwrap();
         }
-        l.barrier();
+        order(&mut l);
         l.set_compute_pipeline(self.pso.clone());
         l.set_descriptor_heaps(self.heap.gpu_base, self.sampler.gpu_base);
         l.compute_root.set_root_signature(self.rs.clone()).unwrap();
@@ -230,7 +234,7 @@ impl Fixture {
         } else {
             l.dispatch(1, 1, 1).unwrap();
         }
-        l.barrier();
+        order(&mut l);
         for (i, fp) in regions() {
             l.copy_texture_region(
                 CopyLoc::Footprint(&self.readback, fp),
@@ -391,7 +395,9 @@ fn late(q: &Queue, f: &Fixture, lod: f32, target: u32, pass: bool) {
 pub(super) fn reject_after(q: &Queue, first: &CommandList) {
     let f = Fixture::new(CBV, false);
     f.level(1.5);
-    let fault = f.record(false);
+    // Scope the same Metal dependency to this committed texture. A global
+    // alias grant would obscure which interval a later failure protects.
+    let fault = f.record_with(false, |l| l.aliasing_barrier(Some(&f.texture), None));
     q.try_submit(&[&first.cb, &fault.cb]).unwrap();
     q.wait_idle();
     let error = q.take_submission_error().expect("missing mip failure");

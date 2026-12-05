@@ -1,9 +1,11 @@
 //! Lifetime evidence for non-equivalent opaque color images.
 //!
 //! A recorded or admitted binding is sufficient to *lose* evidence. Only
-//! an actual write, on a successful Metal commit, can supply it. Require
-//! every earlier contact with the incoming generation to have been enqueued
-//! on the same queue before the invalidating submission began admission.
+//! an actual write, on a successful Metal commit, can supply it. To prove
+//! invalidation, every earlier contact with the incoming generation must
+//! have been enqueued before the invalidating submission began admission.
+//! The full sampled overwrite can also consume an older confirmed write
+//! as a history check only. Never pass that case to a partial operation.
 //! This is independent of the ordered and simultaneous checks in this Execute.
 use super::super::Plan;
 use super::{
@@ -66,6 +68,7 @@ fn stamp() -> u64 {
 }
 
 struct Batch {
+    complete: bool,
     queue: Queue,
     begin: u64,
     enqueued: AtomicU64,
@@ -93,8 +96,9 @@ pub(super) enum Scope {
 }
 
 impl Batch {
-    fn new(queue: Option<&QueueId>, observed: bool) -> Self {
+    fn new(queue: Option<&QueueId>, observed: bool, complete: bool) -> Self {
         Self {
+            complete,
             queue: queue.map(Arc::downgrade).unwrap_or_default(),
             begin: stamp(),
             enqueued: AtomicU64::new(0),
@@ -152,6 +156,7 @@ impl ConfirmedWrites {
 }
 
 struct Confirmed {
+    complete: bool,
     queue: Queue,
     begin: u64,
     kind: &'static str,
@@ -183,6 +188,7 @@ impl State {
         };
         if batch.begin != 0 && last.as_ref().is_none_or(|old| old.begin < batch.begin) {
             *last = Some(Confirmed {
+                complete: batch.complete,
                 queue: batch.queue.clone(),
                 begin: batch.begin,
                 kind,
@@ -200,6 +206,7 @@ impl State {
         self.confirmed
             .iter()
             .chain(self.sampled.iter().filter(|_| scope == Scope::FullSample))
+            .filter(|w| scope == Scope::Ordinary || w.complete)
             .max_by_key(|w| w.begin)
     }
 
@@ -208,6 +215,24 @@ impl State {
         let write = self.latest(scope)?;
         self.ordered_end(&q)?;
         (write.queue.ptr_eq(&q) && incoming.ordered_end(&q)? < write.begin).then_some(write)
+    }
+
+    // Unlike invalidates(), this is solely provenance for a complete
+    // overwrite. In the reverse order require a real write in the last
+    // reader submission, strictly enqueued before the last incoming one.
+    // A stale callback or two owners in that same batch cannot qualify.
+    fn sample_history(&self, incoming: &Self, q: &Queue) -> Option<(&Confirmed, u64, u64)> {
+        let w = self.latest(Scope::FullSample)?;
+        let reader_end = self.ordered_end(q)?;
+        let incoming_end = incoming.ordered_end(q)?;
+        let last = incoming.last.as_ref()?;
+        let earlier =
+            self.last.as_ref()?.begin == w.begin && last.complete && reader_end < last.begin;
+        (w.queue.ptr_eq(q) && (incoming_end < w.begin || earlier)).then_some((
+            w,
+            reader_end,
+            incoming_end,
+        ))
     }
 
     fn diagnostic(&self, q: &Queue, scope: Scope) -> String {
@@ -295,7 +320,7 @@ impl Pins {
     // Caller establishes the exact earlier ungranted read, first use of
     // after in this Execute, and safe initialization. This method grants
     // no Activity permission. Publication rechecks after the final operand.
-    pub(super) fn require_invalidated_image(
+    pub(super) fn require_image_history(
         &mut self,
         before: Range,
         old: Image,
@@ -311,14 +336,14 @@ impl Pins {
             || !new.replaces(old)
         {
             return Err(
-                "invalidating write requires distinct shrinking, same-base opaque images".into(),
+                "image history requires distinct shrinking, same-base opaque images".into(),
             );
         }
         let demand = Demand {
             scope,
             before: self
                 .retained_image(before, old)
-                .ok_or("invalidating image lacks retained placement")?
+                .ok_or("earlier image lacks retained placement")?
                 .clone(),
             after: self
                 .retained_image(after, new)
@@ -331,7 +356,7 @@ impl Pins {
             .insert(after.owner, demand)
             .is_some()
         {
-            return Err("repeated image invalidation request".into());
+            return Err("repeated image history request".into());
         }
         self.handoffs.required.push(after.owner);
         Ok(())
@@ -437,8 +462,8 @@ impl Pending {
         let old = d.before.history.as_ref().unwrap().state.lock().unwrap();
         let new = d.after.history.as_ref().unwrap().state.lock().unwrap();
         let queue = queue.ok_or_else(reject)?;
-        let w = old.invalidates(&new, queue, d.scope).ok_or_else(|| {
-            let q = Arc::downgrade(queue);
+        let q = Arc::downgrade(queue);
+        let missing = || {
             format!(
                 "{}. Old owner {:#x} ({}), incoming ({})",
                 reject(),
@@ -446,7 +471,20 @@ impl Pending {
                 old.diagnostic(&q, d.scope),
                 new.diagnostic(&q, d.scope)
             )
-        })?;
+        };
+        if d.scope == Scope::FullSample {
+            let (w, reader_end, incoming_end) = old.sample_history(&new, &q).ok_or_else(missing)?;
+            let order = if w.begin > incoming_end {
+                "after every previous incoming contact"
+            } else {
+                "before the last incoming contact"
+            };
+            return Ok(Some(format!(
+                "compatibility placed image reuse of owner {id:#x}. Confirmed {} on possible reader owner {:#x} (admission {}, {order}). Reader enqueue {reader_end}, incoming enqueue {incoming_end}. This proves a prior write only. The direct store replaces every destination texel. Earlier values may still reach the sampled input. No inheritance or alias grant",
+                w.kind, Arc::as_ptr(&d.before) as usize, w.begin,
+            )));
+        }
+        let w = old.invalidates(&new, queue, d.scope).ok_or_else(missing)?;
         Ok(Some(format!(
             "compatibility placed image reuse of owner {id:#x}. Confirmed {} on non-equivalent owner {:#x} after all prior contacts on this queue (admission {}). Prior contents are invalid. No data inheritance or alias grant",
             w.kind, Arc::as_ptr(&d.before) as usize, w.begin,
@@ -462,7 +500,7 @@ impl Pending {
         for h in owners.filter_map(|o| o.history.as_ref()) {
             let batch = self
                 .batch
-                .get_or_insert_with(|| Arc::new(Batch::new(queue, observed)));
+                .get_or_insert_with(|| Arc::new(Batch::new(queue, observed, !self.incomplete)));
             h.state.lock().unwrap().contact(batch);
         }
     }
@@ -488,7 +526,7 @@ mod tests {
     use super::*;
 
     fn enqueue(s: &mut State, q: &QueueId) -> Arc<Batch> {
-        let b = Arc::new(Batch::new(Some(q), false));
+        let b = Arc::new(Batch::new(Some(q), false, true));
         s.contact(&b);
         b.enqueued.store(stamp(), Ordering::Release);
         b
@@ -556,7 +594,7 @@ mod tests {
         let q = Arc::new(Mutex::new(None));
         let mut old = State::default();
         let mut incoming = State::default();
-        let delayed = Arc::new(Batch::new(Some(&q), false));
+        let delayed = Arc::new(Batch::new(Some(&q), false, true));
         incoming.contact(&delayed);
         let write = enqueue(&mut old, &q);
         old.confirm(&write, "overlapped enqueue", Scope::Ordinary);
@@ -566,7 +604,7 @@ mod tests {
         let next = enqueue(&mut old, &q);
         old.confirm(&next, "ordered", Scope::Ordinary);
         assert!(old.invalidates(&incoming, &q, Scope::Ordinary).is_some());
-        incoming.contact(&Arc::new(Batch::new(Some(&q), false)));
+        incoming.contact(&Arc::new(Batch::new(Some(&q), false, true)));
         enqueue(&mut incoming, &q);
         let next = enqueue(&mut old, &q);
         old.confirm(&next, "ambiguous contact", Scope::Ordinary);
@@ -577,7 +615,7 @@ mod tests {
     fn a_conditional_witness_waits_for_both_successes_in_either_order() {
         for metal_first in [false, true] {
             for (metal, reports) in [(false, true), (true, false), (true, true)] {
-                let batch = Arc::new(Batch::new(None, true));
+                let batch = Arc::new(Batch::new(None, true, true));
                 let count = Arc::new(AtomicU64::new(0));
                 let seen = count.clone();
                 let commit = ConfirmedWrites {

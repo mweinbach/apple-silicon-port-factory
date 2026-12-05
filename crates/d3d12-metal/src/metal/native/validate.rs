@@ -198,12 +198,13 @@ impl Plan {
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
                 if let Some(args) = projection {
-                    aliases.projection.take().ok_or("missing mip selection")?
+                    let original = aliases.projection.take().ok_or("missing mip selection")?
                         .publish(args, &mut aliases, keep)
                         .map_err(|e| match group.iter().find(|c| c.access.mip_guard.is_some()) {
                             Some(check) => check.diagnostic(e),
                             None => format!("native descriptor admission: {e}"),
                         })?;
+                    original_sample &= original;
                 }
                 if let Some(args) = inactive {
                     aliases.inactive.take().ok_or("missing inactive SRV selection")?

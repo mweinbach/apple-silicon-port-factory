@@ -1,7 +1,8 @@
 //! A fixed-level sample followed by a definite full store. A preceding
 //! indirect dispatch can be empty or skip every relevant instruction.
-//! Its bindings only connect the two operations. A *separate* completed
-//! write must already have invalidated the smaller destination.
+//! Its bindings only connect the two operations. A separate completed
+//! write bounds the histories we accept. Only the current full store
+//! establishes that initialization cannot change any destination texel.
 use super::{Arguments, Bound, Class, Operand, Operation, Pins, Scope};
 
 impl Operation {
@@ -103,10 +104,11 @@ impl Operation {
         let Operand::IndirectWrite(write, write_space) = link.operand else {
             return Err("missing possible indirect output".into());
         };
-        // No freshness shortcut. Publication rechecks both histories
-        // and reserves both owners. The recorded alias barriers surround
-        // initialization, and every destination texel is then overwritten.
-        keep.require_invalidated_image(
+        // No freshness shortcut. Recheck both histories at publication.
+        // The old interval covers the incoming image and the entire suffix.
+        // Protect that interval and the exact linked input in both directions
+        // against overlapping, unordered submissions through diagnosis.
+        keep.require_image_history(
             c.old,
             c.earlier.image,
             c.next,
@@ -115,10 +117,11 @@ impl Operation {
         )?;
         keep.activity.initialize_image(c.old, c.next, c.earlier)?;
         args.discard(0, output.texture, output.image.size)?;
+        keep.handoffs.protected.extend([c.old, input.range]);
         let src = &args.proof.bindings()[input.row];
         let dst = &args.proof.bindings()[output.row];
         keep.handoff_warnings.push(format!(
-            "compatibility placed image handoff without a D3D aliasing barrier. Possible indirect read t{read} space {space} at step {} and possible write u{write} space {write_space} to owner {:#x}, now t{} space {}. Indirect work may have skipped both. Heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to previously invalidated owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. Metal orders both aliases and initializes the destination to transparent black before a full direct overwrite. No contents inherited",
+            "compatibility placed image handoff without a D3D aliasing barrier. Possible indirect read t{read} space {space} at step {} and possible write u{write} space {write_space} to owner {:#x}, now t{} space {}. Indirect work may have skipped both. Heap {:#x}, owner {:#x} [{:#x},{:#x}) {:?} to owner {:#x} [{:#x},{:#x}) {:?}, DXGI {}, u{} space {}. A read of invalidated contents has no promised value and may affect visible results. Metal orders both aliases and initializes the destination to transparent black before the original full direct overwrite. No contents inherited",
             c.earlier.step, input.range.owner, src.register, src.space, c.old.heap,
             c.old.owner, c.old.lo, c.old.hi, c.earlier.image.size, c.next.owner,
             c.next.lo, c.next.hi, output.image.size, output.image.format, dst.register, dst.space

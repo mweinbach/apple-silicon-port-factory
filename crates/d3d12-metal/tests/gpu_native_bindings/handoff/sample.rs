@@ -1,9 +1,12 @@
 //! A possible indirect read of the old placement feeds a full SampleLevel
-//! copy into its smaller alias. Only an independent successful write can
-//! invalidate the earlier contents. An empty indirect grid is legal here.
+//! copy into its smaller alias. A separate confirmed write bounds the
+//! accepted histories. An empty indirect grid is legal here.
 use super::*;
 use d3d12_metal::metal::cmdlist::IndirectBuffer;
 use descriptor::sampler_heap as sam;
+
+#[path = "sample/order.rs"]
+mod order;
 
 const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");
@@ -261,7 +264,7 @@ fn readback(q: &Queue, live: bool, explicit: bool) {
         }
     }
     if !explicit {
-        // A new contact with this destination makes the proof stale.
+        // The two aliases now share the last batch. Neither order is proved.
         decline(q, &f.pair(), NO_WRITE);
     }
 }
@@ -363,4 +366,5 @@ pub(super) fn run(q: &Queue) {
     failed_history(q);
     partial_history(q);
     refusal(q);
+    order::run(q);
 }
