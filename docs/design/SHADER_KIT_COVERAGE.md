@@ -202,10 +202,10 @@ ranges. The following checks use original dispatches. They cover particular
 inputs. The compiler and renderer tests also use authored resources to vary
 branches, descriptors, scheduling and error paths.
 
-In this targeted set, three of eighteen byte comparisons matched exactly.
+In this targeted set, four of nineteen byte comparisons matched exactly.
 Fifteen differed. Each outcome repeated with a fresh cache-only player.
 Two more recordings deliberately omit needed textures and fail on the
-GPU. Empty shader stores miss all twenty requests. These counts
+GPU. Empty shader stores miss all twenty-one requests. These counts
 describe the selected cases, which include known failures.
 
 | Dispatch | Exact native comparison with the recorded GPU bytes |
@@ -213,6 +213,7 @@ describe the selected cases, which include known failures.
 | Mip generation | Matched all 19,726,188 bytes. Changing the GPU-visible level to one outside the proof faults before the guest signal. |
 | Wind, both predicates zero | Matched all 145,753,216 bytes, including 476,255 changed bytes. |
 | Two-channel half-float blend | Matched all 10,819,482 bytes. The 553 changed bytes only affect signs of zero. A separate nonzero control checks the rounded pairs and their dependent mask. |
+| Unsigned pair sort | Matched all 142,606,336 bytes, including the 49 changed bytes in an 8 MiB typed buffer. An independent sort reproduced all 26 pairs, including the order of equal keys. |
 | Wind, earlier input | Mismatch in 757 red half-floats, one representable step each. |
 | Skinning | Mismatch in 1,799 bytes. Each changed packed field moved by one code across 1,785 affected vertices. |
 | Bounds | Mismatch in 31,236 bytes, affecting 19,209 of 27,154 records. |
