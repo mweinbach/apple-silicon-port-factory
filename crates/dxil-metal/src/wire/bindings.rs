@@ -328,8 +328,12 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let instruction_clamp = match requirements & !31 {
         0 => None,
         32 if sampler_lod != il::SamplerLod::Unknown => Some(false),
-        64 if sampler_lod != il::SamplerLod::Unknown && !comparison
-            && (sampler_lod != il::SamplerLod::Explicit || zero_bias) => Some(true),
+        64 if sampler_lod != il::SamplerLod::Unknown
+            && !comparison
+            && (sampler_lod != il::SamplerLod::Explicit || zero_bias) =>
+        {
+            Some(true)
+        }
         _ => return Err(bad("DXIL instruction clamp requirement")),
     };
     if (kind_tag == SAMPLER_WITH_LIMITS) != instruction_clamp.is_some()
@@ -731,6 +735,7 @@ mod tests {
                 mip::Level::RootCbv { .. } => il::SamplerLod::Unknown,
                 mip::Level::Fixed(_) => il::SamplerLod::Explicit,
             };
+            rows[1].instruction_clamp = matches!(level, mip::Level::Fixed(_)).then_some(false);
             let bindings = NativeBindings::Dxil(rows.clone());
             let mut w = Writer::default();
             put(&mut w, &bindings);

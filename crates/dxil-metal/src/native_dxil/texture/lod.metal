@@ -6,21 +6,21 @@ inline float pf_last_lod(uint limits, float last) {
 
 template<typename Fetch>
 inline auto pf_filter_lod(uint limits, float lo, float hi, float lod, Fetch fetch) {
-    // D3D11.3 §7.18.11. An ordinary sampler minimum beyond the last
+    // D3D11.3 §§7.18.10–11. An ordinary sampler minimum beyond the last
     // view level still selects that last level. The caller separately
     // checks for an empty interval on instructions with a minimum.
     float l = min(hi, pf_max(lo, pf_min(hi, lod)));
-    if ((limits >> 24) == 0xa3u) return fetch(floor(l + 0.5f));
+    float base = floor(l);
+    if ((limits >> 24) == 0xa3u) return fetch(base + float(l - base >= 0.5f));
 
-    // Apple9 truncates explicit trilinear weights to six fractional bits.
-    // The filtered value is linear between adjacent points on that grid.
-    // Both endpoints honor the same spatial filter, offsets and comparison.
-    // Retain the full remaining fraction, including D3D's 1/256 steps.
-    float scaled = l * 64.0f;
-    float base = floor(scaled);
-    auto a = fetch(base / 64.0f);
-    if (scaled == base) return a;
-    auto b = fetch((base + 1.0f) / 64.0f);
-    float f = scaled - base;
-    return a * (1.0f - f) + b * f;
+    // Blend the two mip results in float. Relying on a single fractional
+    // fetch loses 1/256 steps on Apple9. Interpolating already blended
+    // comparisons can also lose precision to an intermediate UNORM result.
+    // At a fractional sampler boundary the physical sampler itself stops
+    // at that endpoint. Interpolate over just the remaining interval.
+    if (l == base || l == lo || l == hi) return fetch(l);
+    float a = max(lo, base);
+    float b = min(hi, base + 1.0f);
+    float f = (l - a) / (b - a);
+    return fetch(a) * (1.0f - f) + fetch(b) * f;
 }

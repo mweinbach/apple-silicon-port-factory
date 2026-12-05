@@ -217,7 +217,7 @@ pub struct ResourceAccess {
     /// On an SRV require an identity-mapped Depth32Float view. The 24-byte
     /// slot cannot prove either property. Check the actual view and state.
     pub comparison: bool,
-    /// Explicit gradients cannot also apply a separate sampler LOD bias.
+    /// The explicit gradient path requires a zero sampler LOD bias.
     /// Check the final sampler slot with `check_descriptor` before submission.
     pub zero_bias: bool,
     pub sampler_lod: SamplerLod,
@@ -362,7 +362,9 @@ impl ResourceAccess {
             ));
         }
         if self.instruction_clamp == Some(true) && slot.metadata >> 32 == 0 {
-            return Err(unsupported("instruction MinLOD needs verified sampler limits"));
+            return Err(unsupported(
+                "instruction MinLOD needs verified sampler limits",
+            ));
         }
         self.check_slot(slot)
     }
@@ -375,13 +377,18 @@ impl ResourceAccess {
         slot: &crate::runtime::DescriptorTableEntry,
         limits: Option<u32>,
     ) -> Result<()> {
-        if self.kind != ResourceKind::Sampler || self.instruction_clamp != Some(true)
-            || slot.metadata >> 32 != 0 || self.counter || self.atomic
+        if self.kind != ResourceKind::Sampler
+            || self.instruction_clamp != Some(true)
+            || slot.metadata >> 32 != 0
+            || self.counter
+            || self.atomic
         {
             return Err(invalid("expected a shared sampler slot"));
         }
         if !super::sampler::full_linear(limits) || f32::from_bits(slot.metadata as u32) != 0. {
-            return Err(unsupported("instruction MinLOD needs verified full-range linear sampler limits"));
+            return Err(unsupported(
+                "instruction MinLOD needs verified full-range linear sampler limits",
+            ));
         }
         self.check_slot(slot)
     }

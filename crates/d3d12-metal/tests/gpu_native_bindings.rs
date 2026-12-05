@@ -589,11 +589,11 @@ fn sampled(q: &Queue, statics: bool) {
     };
     // Keep the static case lazy. For dynamic slots only the states need to
     // exist at dispatch. Install and replace their IDs after Close.
-    let entries = (!statics).then(|| (sampler(2, 0.), sampler(3, 0.), sampler(2, 1.0)));
+    let entries = (!statics).then(|| (sampler(2, 0.), sampler(3, 0.), sampler(2, 16.0)));
     record(&mut list);
-    if let Some((mirror, clamp, biased)) = entries {
+    if let Some((mirror, clamp, invalid_bias)) = entries {
         rejected(q, &list, "Sampler");
-        put(&sh, 0, biased);
+        put(&sh, 0, invalid_bias);
         put(&sh, 1, clamp);
         rejected(q, &list, "MipLODBias");
         put(&sh, 0, mirror);

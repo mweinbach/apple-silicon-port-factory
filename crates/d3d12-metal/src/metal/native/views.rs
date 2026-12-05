@@ -341,7 +341,8 @@ impl SamplerFact {
         // the old shader checks empty intervals.
         if access.instruction_clamp.is_none() {
             if producer == dxil_metal::ShaderProducer::NativeDxil
-                && stage == dxil_metal::ShaderStage::Fragment && !access.comparison
+                && stage == dxil_metal::ShaderStage::Fragment
+                && !access.comparison
                 && access.sampler_lod != SamplerLod::Explicit
             {
                 return Err("legacy fragment sampler lacks an instruction MinLOD proof, rebuild the native shader");
@@ -361,13 +362,15 @@ impl SamplerFact {
         if self.anisotropic && access.sampler_lod == SamplerLod::InstructionBias {
             return Err("anisotropic filtering cannot preserve implicit instruction bias");
         }
-        if bias != 0. && (access.zero_bias || self.anisotropic && access.sampler_lod != SamplerLod::Explicit) {
+        if bias != 0.
+            && (access.zero_bias || self.anisotropic && access.sampler_lod != SamplerLod::Explicit)
+        {
             return Err("nonzero sampler MipLODBias with explicit gradients or implicit anisotropic filtering");
         }
         if (self.anisotropic || bias != 0.) && limits == 0 {
             return Err("anisotropy or MipLODBias requires representable native sampler limits");
         }
-        if access.instruction_clamp == Some(true) && self.anisotropic {
+        if access.instruction_clamp == Some(true) && (self.anisotropic || self.limits.is_none()) {
             return Err("instruction MinLOD needs representable isotropic sampler limits");
         }
         Ok(())
@@ -392,12 +395,8 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
         Err("unsupported sampler address mode")
     } else if d.address.contains(&4) && ![[0.; 4], [0., 0., 0., 1.], [1.; 4]].contains(&d.border) {
         Err("Metal cannot represent the sampler border color")
-    } else if !(-16.0..=15.99).contains(&d.mip_lod_bias)
-        || d.mip_lod_bias != 0. && !matches!(d.filter, 0x15 | 0x55 | 0x95 | 0xd5)
-    {
-        // With a point mip filter exact half levels can select the lower
-        // mip on Apple9. Keep the new fractional bias path trilinear.
-        Err("sampler MipLODBias must be in range and requires trilinear filtering when nonzero")
+    } else if !(-16.0..=15.99).contains(&d.mip_lod_bias) {
+        Err("sampler MipLODBias outside the D3D range")
     } else if !d.min_lod.is_finite() || !d.max_lod.is_finite() || d.min_lod > d.max_lod {
         Err("invalid sampler LOD interval")
     } else {
@@ -412,7 +411,12 @@ pub(in crate::metal) fn sampler_fact(d: &SamplerDesc) -> Result<SamplerFact, &'s
         Ok(SamplerFact {
             comparison,
             anisotropic: aniso && d.max_anisotropy > 1,
-            limits: dxil_metal::native_dxil::sampler::limits(d.filter, d.max_anisotropy, d.min_lod, d.max_lod),
+            limits: dxil_metal::native_dxil::sampler::limits(
+                d.filter,
+                d.max_anisotropy,
+                d.min_lod,
+                d.max_lod,
+            ),
             projectable,
         })
     }

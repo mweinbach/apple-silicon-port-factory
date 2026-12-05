@@ -159,6 +159,12 @@ pub(super) fn run(q: &Queue) {
             descriptor::bump_desc_heap_gen();
         };
         if !immutable {
+            // Publish even the negative-control states before dispatch.
+            // Replacement after Close tests descriptor admission alone.
+            set(0xd5, limit, bias);
+            set(0x55, 3, bias);
+            set(0x45, limit, bias);
+            set(0x11, limit, bias);
             set(0x55, limit, bias);
         }
         let out = buffer(&[GUARD; 9]);
@@ -188,6 +194,8 @@ pub(super) fn run(q: &Queue) {
             set(0x45, limit, bias);
             rejected(q, &list, "unsupported sampler filter");
             if levels {
+                set(0x11, limit, bias);
+                rejected(q, &list, "native sampler limits");
                 set(0x55, limit, 16.);
                 rejected(q, &list, "MipLODBias");
             } else {
@@ -230,31 +238,62 @@ pub(super) fn run(q: &Queue) {
 
 fn clamped_gradients(q: &Queue, tex: &Resource) {
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "gradient view").unwrap();
-    put(&heap, 0, views::srv_entry(Some(tex), Some(&desc(&[2, 4, 0x1688, 0, 1, 3]))).unwrap());
+    put(
+        &heap,
+        0,
+        views::srv_entry(Some(tex), Some(&desc(&[2, 4, 0x1688, 0, 1, 3]))).unwrap(),
+    );
     let samplers = managed::new(1, true, "gradient sampler").unwrap();
-    let rs = signature(vec![
-        Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
-        root(RootDescriptorKind::Uav, 0),
-        Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 1, 0)]),
-    ], vec![]);
-    let p = Arc::new(ComputePipeline::new(rs.clone(),
-        include_bytes!("../fixtures/sampler_clamp_grad.cs.dxil"), "gradient clamp").unwrap());
+    let rs = signature(
+        vec![
+            Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
+            root(RootDescriptorKind::Uav, 0),
+            Param::DescriptorTable(vec![range(Class::Sampler, 0, 0, 1, 0)]),
+        ],
+        vec![],
+    );
+    let p = Arc::new(
+        ComputePipeline::new(
+            rs.clone(),
+            include_bytes!("../fixtures/sampler_clamp_grad.cs.dxil"),
+            "gradient clamp",
+        )
+        .unwrap(),
+    );
     assert_eq!(p.shader.producer, ShaderProducer::NativeDxil);
     for (filter, min_lod, max_lod, expected) in [
         // Exact sampler maximum and its next larger float differ. The
         // 1/256 step also discriminates hardware mip weight truncation.
-        (0x15, 0., 1.25, [11., 11.5, 11. + 1. / 256., 12.25, 0., 0., 0., 12.]),
+        (
+            0x15,
+            0.,
+            1.25,
+            [11., 11.5, 11. + 1. / 256., 12.25, 0., 0., 0., 12.],
+        ),
         // The D3D nearest-mip midpoint rounds up. A minimum just beyond
         // the last view mip is already empty before rounding.
         (0x14, 0., 2., [11., 12., 11., 12., 12., 13., 0., 12.]),
-        (0x15, 0.75, 1.25, [11.75, 11.75, 11.75, 12.25, 0., 0., 0., 12.]),
+        (
+            0x15,
+            0.75,
+            1.25,
+            [11.75, 11.75, 11.75, 12.25, 0., 0., 0., 12.],
+        ),
         (0x15, 3., 4., [0.; 8]),
     ] {
         let set = |bias| unsafe {
-            managed::write(samplers.cpu_base, &views::SamplerDesc {
-                filter, min_lod, max_lod, address: [1; 3], mip_lod_bias: bias,
-                ..Default::default()
-            }).unwrap();
+            managed::write(
+                samplers.cpu_base,
+                &views::SamplerDesc {
+                    filter,
+                    min_lod,
+                    max_lod,
+                    address: [1; 3],
+                    mip_lod_bias: bias,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             descriptor::bump_desc_heap_gen();
         };
         set(0.);

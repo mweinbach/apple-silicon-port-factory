@@ -13,7 +13,7 @@ float red(float footprint, float minimum)
 [numthreads(1, 1, 1)]
 void CS()
 {
-    report[0] = float4(red(1, -1), red(1, 0.5), red(1, 1.0 / 256), red(1, 1.25));
+    report[0] = float4(red(0, -1), red(1, 0.5), red(1, 1.0 / 256), red(1, 1.25));
     report[1] = float4(red(1, asfloat(0x3fa00001)), red(1, 2),
                        red(1, asfloat(0x40000001)), red(2, -1));
 }
