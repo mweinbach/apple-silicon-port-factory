@@ -7,6 +7,9 @@ use d3d12_metal::metal::{
 };
 use std::{sync::mpsc, time::Duration};
 
+#[path = "empty.rs"]
+mod empty;
+
 const READ: &[u8] =
     include_bytes!("../../../../dxil-metal/tests/fixtures/image_tiles_readBack.cs.dxil");
 const PAINT: &[u8] =
@@ -739,6 +742,7 @@ fn tiled_image_submission() {
     retry(&q);
     second_output(&q);
     chained(&q);
+    empty::run(&q);
     let mut words = [u32::MAX; CAP];
     words[0] = PEER_ONLY;
     words[CAP - 1] = EDGE;
