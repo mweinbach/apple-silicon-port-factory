@@ -767,5 +767,9 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
 mod precompiled;
 
 #[cfg(target_os = "macos")]
+#[path = "bundle_cold_launch/shader_kit.rs"]
+mod shader_kit;
+
+#[cfg(target_os = "macos")]
 #[path = "bundle_cold_launch/vulkan.rs"]
 mod vulkan;

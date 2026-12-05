@@ -1327,9 +1327,15 @@ fn convert_game(
             primary_exe.is_file() && primary_exe.canonicalize()?.starts_with(&game),
             "expected a primary executable inside the copied game directory"
         );
-        for src in std::iter::once(&kit.root)
-            .chain(&pso_manifest_from)
-            .chain(precompiled.iter().flat_map(|p| &p.shader_manifest))
+        for src in kit
+            .input_dirs()
+            .into_iter()
+            .chain(pso_manifest_from.as_deref())
+            .chain(
+                precompiled
+                    .as_ref()
+                    .and_then(|p| p.shader_manifest.as_deref()),
+            )
         {
             anyhow::ensure!(
                 !src.canonicalize()?.starts_with(&game),
@@ -1580,6 +1586,17 @@ fn package_macos_game_bundle(
     let t_total = Instant::now();
     let workspace_root = tools.root();
     let sealed = precompiled.is_some() || vulkan.is_some();
+    // With static AOT disabled the launcher still needs the image layout.
+    // Validate the selected PE before copying a game or building its shaders.
+    let image_layout = if max_aot_functions == 0 {
+        let pe_bytes = fs::read(primary_exe)
+            .with_context(|| format!("reading primary PE {}", primary_exe.display()))?;
+        let pe = Pe::parse(&pe_bytes)
+            .with_context(|| format!("parsing primary PE {}", primary_exe.display()))?;
+        Some((pe.headers.image_base, pe.headers.size_of_image))
+    } else {
+        None
+    };
     let mut stage_timings = BundleStageTimings::default();
     let resolved_sign_identity = resolve_macos_codesign_identity(codesign_identity)?;
     let sign_opts = MacOsSignOptions::for_identity(&resolved_sign_identity);
@@ -2043,17 +2060,8 @@ fn package_macos_game_bundle(
     let mut aot_functions_compiled = 0usize;
     let mut aot_instructions_lowered = 0usize;
     let mut extra_aot_dylibs: Vec<String> = Vec::new();
-    let (image_base, size_of_image, aot_dylib_name, aot_dylib_path) = if max_aot_functions == 0 {
-        let pe_bytes = fs::read(primary_exe)
-            .with_context(|| format!("reading primary PE {}", primary_exe.display()))?;
-        let pe = Pe::parse(&pe_bytes)
-            .with_context(|| format!("parsing primary PE {}", primary_exe.display()))?;
-        (
-            pe.headers.image_base,
-            pe.headers.size_of_image,
-            String::new(),
-            None,
-        )
+    let (image_base, size_of_image, aot_dylib_name, aot_dylib_path) = if let Some((base, size)) = image_layout {
+        (base, size, String::new(), None)
     } else {
         let mut aot_opts = AotOptions::default();
         aot_opts.emit_win64_abi_attr = false;
