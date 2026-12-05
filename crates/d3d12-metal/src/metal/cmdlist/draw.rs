@@ -25,7 +25,7 @@ use crate::metal::encstats as stats;
 use crate::metal::gpunan;
 use crate::metal::indirect::{self, IndirectLayout, KernelParams, Work};
 use crate::metal::passtiming as pt;
-use crate::metal::pipeline::{GraphicsPipeline, READS_BUF, READS_TEX};
+use crate::metal::pipeline::{GraphicsPipeline, NativeDepth, READS_BUF, READS_TEX};
 use crate::metal::resource::{MtlTexture, Resource};
 use crate::types::Rect;
 use objc2::rc::Retained;
@@ -67,9 +67,19 @@ fn sanitize_metal_sample_position(x: f32, y: f32) -> MTLSamplePosition {
 }
 
 impl super::GfxState {
-    fn depth_stencil_unused(&self) -> bool {
-        self.pso.as_ref().is_some_and(|p| p.depth_stencil_unused)
-            || self.mesh.as_ref().is_some_and(|p| p.depth_stencil_unused)
+    fn native_depth(&self) -> NativeDepth {
+        self.depth_binding(None).map_or(NativeDepth::Other, |(state, _, _)| state)
+    }
+
+    pub(super) fn depth_binding(
+        &self,
+        captured: Option<&GraphicsPipeline>,
+    ) -> Option<(NativeDepth, u32, u32)> {
+        if let Some(p) = captured.or(self.pso.as_deref()) {
+            Some((p.native_depth, p.dsv_format, p.sample_count))
+        } else {
+            self.mesh.as_ref().map(|p| (p.native_depth, p.dsv_format, p.sample_count))
+        }
     }
 
     // Admission and encoding must agree about which DSV touches real heap
@@ -79,16 +89,9 @@ impl super::GfxState {
         captured: Option<&GraphicsPipeline>,
     ) -> Result<Option<TargetView>, String> {
         let Some(v) = self.dsv.filter(|v| v.resource != 0) else { return Ok(None) };
-        let (unused, format, samples) = if let Some(p) = captured.or(self.pso.as_deref()) {
-            (p.depth_stencil_unused, p.dsv_format, p.sample_count)
-        } else if let Some(p) = &self.mesh {
-            (p.depth_stencil_unused, p.dsv_format, p.sample_count)
-        } else {
+        let Some((NativeDepth::Unused, format, samples)) = self.depth_binding(captured) else {
             return Ok(None);
         };
-        if !unused {
-            return Ok(None);
-        }
         let r = &*(v.resource as *const Resource);
         if r.placed_in.is_none() {
             return Ok(None);
@@ -298,7 +301,7 @@ impl CommandList {
             return;
         }
         if self.gfx.pso.as_ref().is_none_or(|c| {
-            c.rtv_formats != p.rtv_formats || c.depth_stencil_unused != p.depth_stencil_unused
+            c.rtv_formats != p.rtv_formats || c.native_depth != p.native_depth
         }) {
             self.gfx.targets_clean = false;
         }
@@ -318,7 +321,7 @@ impl CommandList {
             return;
         }
         if self.gfx.mesh.as_ref().is_none_or(|c| {
-            c.rtv_formats != p.rtv_formats || c.depth_stencil_unused != p.depth_stencil_unused
+            c.rtv_formats != p.rtv_formats || c.native_depth != p.native_depth
         }) {
             self.gfx.targets_clean = false;
         }
@@ -716,13 +719,13 @@ impl CommandList {
             if let Some(first) = self.icb.icb_segs.first() {
                 let (first_buf, first_len) =
                     Self::mask_rtvs_for_formats(&self.gfx.rtvs, &first.pso.rtv_formats);
-                return first.pso.depth_stencil_unused == self.gfx.depth_stencil_unused()
+                return first.pso.native_depth == self.gfx.native_depth()
                     && Self::same_targets(&first_buf[..first_len], self.gfx.dsv, eff, self.gfx.dsv);
             }
         }
         if self.gfx.draw_pass {
             let dsv_norm = self.gfx.dsv.filter(|v| v.resource != 0);
-            return self.gfx.open_depth_unused == self.gfx.depth_stencil_unused()
+            return self.gfx.open_native_depth == self.gfx.native_depth()
                 && Self::same_targets(&self.gfx.open_rtvs, self.gfx.open_dsv, eff, dsv_norm);
         }
         true
@@ -760,9 +763,11 @@ impl CommandList {
         let (rtv_buf, rtv_len) = self.effective_rtvs_for(pso_rtv_override);
         let rtvs = &rtv_buf[..rtv_len];
         let dsv = self.gfx.dsv.filter(|v| v.resource != 0);
-        let unused = captured.map_or_else(|| self.gfx.depth_stencil_unused(), |p| p.depth_stencil_unused);
+        // A descriptor-free writer can follow a sampled depth draw. Keep
+        // it out of that pass even if the target views are identical.
+        let depth = captured.map_or_else(|| self.gfx.native_depth(), |p| p.native_depth);
         if let (Encoder::Render(e), true) = (&self.enc, self.gfx.draw_pass) {
-            let same_open = self.gfx.open_depth_unused == unused && Self::same_targets(
+            let same_open = self.gfx.open_native_depth == depth && Self::same_targets(
                 &self.gfx.open_rtvs,
                 self.gfx.open_dsv,
                 rtvs,
@@ -932,10 +937,14 @@ impl CommandList {
             );
             let mut depth_ro_dc = false;
             let mut stencil_ro_dc = false;
-            // A later pipeline can use this same open pass, then continue
-            // an ordered draw in a new encoder. Select Store and track that
-            // write at pass creation, even if the first PSO is ordinary.
-            let preserve_planes = pass_layers > 1;
+            // An ordered layered draw may reuse the pass. A native SRV
+            // can also select the depth texture after recording. In both
+            // cases preserve the contents (DontCare leaves them undefined)
+            // and track the physical store, even for a read-only test.
+            let r = &*(v.resource as *const Resource);
+            let preserve_depth = has_depth && !has_stencil && r.native.is_some()
+                && r.desc.Flags & crate::types::resource_flags::DENY_SHADER_RESOURCE == 0;
+            let preserve_planes = pass_layers > 1 || preserve_depth;
             if has_depth {
                 let da = rp.depthAttachment();
                 da.setTexture(Some(&tex));
@@ -992,7 +1001,7 @@ impl CommandList {
                     sa.setStoreAction(MTLStoreAction::Store);
                 }
             }
-            if self.opts.opt_ro_dsv_dontcare {
+            if self.opts.opt_ro_dsv_dontcare || preserve_depth {
                 sync_targets.push(v.resource);
                 let writes_any_plane =
                     (has_depth && !depth_ro_dc) || (has_stencil && !stencil_ro_dc);
@@ -1073,7 +1082,7 @@ impl CommandList {
         self.gfx.open_rtvs.clear();
         self.gfx.open_rtvs.extend_from_slice(rtvs);
         self.gfx.open_dsv = dsv;
-        self.gfx.open_depth_unused = unused;
+        self.gfx.open_native_depth = depth;
         self.gfx.had_target_rebind = false;
         self.gfx.dirty = GFX_DIRTY_ALL;
         self.gfx.pass_size = size;

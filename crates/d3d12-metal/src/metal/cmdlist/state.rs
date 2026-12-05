@@ -2,7 +2,7 @@
 
 use crate::metal::binding::UploadRing;
 use crate::metal::encstats as stats;
-use crate::metal::pipeline::{GraphicsPipeline, HandleKindProfile, MAX_VERTEX_SLOTS};
+use crate::metal::pipeline::{GraphicsPipeline, HandleKindProfile, NativeDepth, MAX_VERTEX_SLOTS};
 use crate::metal::resource::{
     push_subrange, BufVaCache, MtlTexture, Resource, SubRange, TexIdCache,
 };
@@ -37,7 +37,7 @@ pub mod view_flags {
     pub const DSV_READ_ONLY_STENCIL: u32 = 2;
     pub const IS_DSV: u32 = 0x100;
     // The legacy Metal view may normalize the DXGI family, clamp a slice
-    // range or narrow a mip. Such a view cannot prove an unused native DSV.
+    // range or narrow a mip. Such a view cannot prove native DSV access.
     pub(super) const INEXACT_DSV: u32 = 0x200;
 }
 
@@ -181,8 +181,7 @@ impl TargetView {
         let Some(d) = desc else {
             let mut v = Self::whole(r, r.mtl_format);
             v.flags = view_flags::IS_DSV;
-            if r.placed_in.is_some()
-                && r.native.is_some()
+            if r.native.is_some()
                 && Self::depth_format(r.desc.Format) != Some(r.desc.Format)
             {
                 v.flags |= view_flags::INEXACT_DSV;
@@ -214,7 +213,7 @@ impl TargetView {
             6 => (v.first_slice, v.slices) = clamp_slices(arr, u[0], u[1]),
             dim => return Err(format!("DSV view dimension {dim}")),
         }
-        if r.placed_in.is_some() && r.native.is_some() && !v.exact_dsv(r, d) {
+        if r.native.is_some() && !v.exact_dsv(r, d) {
             v.flags |= view_flags::INEXACT_DSV;
         }
         Ok(v)
@@ -2272,7 +2271,7 @@ pub struct GfxState {
     pub dsv: Option<TargetView>,
     pub open_rtvs: Vec<TargetView>,
     pub open_dsv: Option<TargetView>,
-    pub(super) open_depth_unused: bool,
+    pub(super) open_native_depth: NativeDepth,
     pub had_target_rebind: bool,
     pub viewports: Vec<MTLViewport>,
     pub scissors: Vec<Rect>,
@@ -2315,7 +2314,7 @@ impl Default for GfxState {
             dsv: None,
             open_rtvs: Vec::new(),
             open_dsv: None,
-            open_depth_unused: false,
+            open_native_depth: NativeDepth::Other,
             had_target_rebind: false,
             viewports: Vec::new(),
             scissors: Vec::new(),

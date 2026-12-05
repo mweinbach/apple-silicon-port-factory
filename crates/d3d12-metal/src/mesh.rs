@@ -39,7 +39,7 @@ use crate::metal::pipeline::lifecycle::{self, PipelineBuildReason};
 use crate::metal::pipeline::{
     depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
     mix_tbuf_cache_key, needs_tbuf_spec_tracker, next_pso_uid, pso_cache,
-    shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
+    shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, NativeDepth, PsoRef,
 };
 use crate::state::{BlendDesc, BlendState, DepthStencilState, RasterState};
 
@@ -131,9 +131,7 @@ pub struct MeshPipeline {
     pub raster: RasterState,
     pub blend: BlendState,
     pub depth_stencil: Retained<MtlDepthStencil>,
-    // Preserve the actual state. Two PSOs with the same render archive
-    // and DSV format can enable entirely different depth/stencil tests.
-    pub(crate) depth_stencil_unused: bool,
+    pub(crate) native_depth: NativeDepth,
     pub depth_bounds: bool,
     pub rtv_formats: Vec<u32>,
     pub dsv_format: u32,
@@ -710,9 +708,7 @@ impl MeshPipeline {
             raster: d.raster,
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
-            depth_stencil_unused: d.dsv_format != 0
-                && mesh.producer.is_native()
-                && ds == DepthStencilState::without_depth_stencil(),
+            native_depth: NativeDepth::new(mesh.producer.is_native(), d.dsv_format, &ds),
             depth_bounds: ds.depth_bounds,
             rtv_formats: d.rtv_formats.clone(),
             dsv_format: d.dsv_format,

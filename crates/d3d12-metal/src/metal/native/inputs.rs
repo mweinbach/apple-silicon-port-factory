@@ -4,11 +4,7 @@ use super::{
     aliases::{Aliases, Mode},
     registry::{BufferAddress, Pins, RecordedResource, Registry},
 };
-use crate::metal::{
-    cmdlist::{view_flags, TargetView},
-    resource::Resource,
-};
-use objc2_metal::MTLPixelFormat;
+use crate::metal::{cmdlist::TargetView, resource::Resource};
 
 pub(in crate::metal) enum Input {
     Buffer(&'static str, BufferAddress, u64),
@@ -35,6 +31,7 @@ impl Input {
         r: &Resource,
         view: &TargetView,
         slot: u8,
+        read_only: bool,
         transient: bool,
     ) -> Result<Self, String> {
         let resource = r
@@ -60,10 +57,6 @@ impl Input {
         {
             return Err("invalid native attachment subresources".into());
         }
-        let stencil = r.mtl_format == MTLPixelFormat::Depth32Float_Stencil8;
-        let read_only = slot == 8
-            && view.flags & view_flags::DSV_READ_ONLY_DEPTH != 0
-            && (!stencil || view.flags & view_flags::DSV_READ_ONLY_STENCIL != 0);
         Ok(Self::Attachment {
             resource,
             mip,

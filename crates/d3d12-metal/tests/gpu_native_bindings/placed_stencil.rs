@@ -3,6 +3,8 @@
 use super::*;
 #[path = "placed_stencil/shape.rs"]
 mod shape;
+#[path = "placed_stencil/depth.rs"]
+mod depth;
 use d3d12_metal::metal::cmdlist::{Barrier, TargetView};
 
 use d3d12_metal::{
