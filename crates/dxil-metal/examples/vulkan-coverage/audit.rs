@@ -35,7 +35,7 @@ Validate originals and optimizer outputs, then independently translate originals
   --programs FILE        JSON array of ordered program groups (repeatable).
                          Extension entries also get independent singleton probes
   --metallib             Also build libraries with the Xcode Metal tools
-  --pso                  Also resolve device functions and link synthetic Metal 4
+  --pso                  Also resolve device functions and link synthetic Metal
                          pipelines from supplied stages (macOS target only)
   --strict, --require-all Fail on unsupported entries or missing requested evidence
   --json                 Write the full JSON report to stdout
@@ -162,13 +162,16 @@ fn collect(opts: &Options) -> (report::Summary, Value) {
     let mut inventory = input::scan(&opts.roots, opts.all_files, |digest, bytes| {
         audit.inspect(digest, bytes)
     });
+    let patches = audit.programs.run(
+        &mut inventory.modules,
+        tools.as_ref(),
+        device.as_ref(),
+        &mut errors,
+    );
     let probes = device
         .as_ref()
-        .map(|device| device.link(&mut inventory.modules, &audit.functions))
+        .map(|device| device.link(&mut inventory.modules, &audit.functions, &patches))
         .unwrap_or_default();
-    audit
-        .programs
-        .run(&mut inventory.modules, tools.as_ref(), device.as_ref());
     let summary = report::summarize(
         &mut inventory.modules,
         &audit.programs.rows,
@@ -238,6 +241,10 @@ pub fn run() -> Result<u8, String> {
     );
     eprintln!("{} entry occurrences. The optimizer changed {}, left {} unchanged and made {} rewrites. Ordinary MSL covered {}, with {} unsupported and {} errors.",
         e.entries, e.changed, e.unchanged, e.rewrites, e.msl.passed, e.msl.unsupported, e.msl.error);
+    eprintln!(
+        "Optimizer results also include {} unsupported, {} errors and {} not run.",
+        e.optimized_spirv.unsupported, e.optimized_spirv.error, e.optimized_spirv.not_run
+    );
     if opts.level != Level::Translation {
         eprintln!(
             "{} ordinary entries built, {} distinct builds passed.",
@@ -249,6 +256,8 @@ pub fn run() -> Result<u8, String> {
             "{} ordinary entry occurrences resolved, {} participated in synthetic Metal links.",
             e.device_function.passed, e.synthetic_link.passed
         );
+        eprintln!("{} ordinary probes linked, including {} with a post-tessellation vertex. {} probes failed with errors.",
+            s.ordinary_probes.passed, s.post_tessellation_probes.passed, s.ordinary_probes.error);
     }
     for (name, p) in [
         ("Requested", &s.requested_programs),
@@ -256,6 +265,15 @@ pub fn run() -> Result<u8, String> {
     ] {
         eprintln!("{name} programs include {} groups, {} translated, {} libraries, {} with all exports resolved, {} linked.",
             p.groups,p.msl.passed,p.metallib.passed,p.device_functions.passed,p.link.passed);
+        if p.groups != 0 {
+            let errors = p.inputs.error
+                + p.msl.error
+                + p.metallib.error
+                + p.device_functions.error
+                + p.link.error;
+            eprintln!("{name} programs had {} with invalid originals, {} invalid combinations, {} unsupported translations, {} unsupported links and {} errors.",
+                p.inputs.invalid, p.msl.invalid, p.msl.unsupported, p.link.unsupported, errors);
+        }
     }
     let d = &e.default_direct;
     eprintln!("At default specialization, {} entries participated in MSL, {} in a library, {} in resolved exports and {} in a Metal link.",

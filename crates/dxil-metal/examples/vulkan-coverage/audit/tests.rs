@@ -399,6 +399,93 @@ fn list(dir: &Temp, name: &str, groups: Value) -> PathBuf {
     file
 }
 
+#[test]
+#[ignore = "requires jq, spirv-val and Xcode Metal tools"]
+fn package_map_checks_the_export_and_keeps_missing_entries() {
+    use dxil_metal::vulkan_store::programs::{Package, Validation};
+    use std::{fs, process::Command};
+    let dir = Temp::new();
+    let bytes = words(validator::CONTROL);
+    let digest = input::sha256(&bytes);
+    fs::write(dir.0.join("original.spv"), &bytes).unwrap();
+    fs::write(dir.0.join("again.spv"), &bytes).unwrap();
+    // The intact declaration is useful even though the module is truncated.
+    fs::write(dir.0.join("damaged.spv"), &bytes[..bytes.len() - 4]).unwrap();
+    let mut opts = dir.options();
+    opts.level = Level::Metallib;
+    opts.programs.push(list(
+        &dir,
+        "one.json",
+        json!([{
+            "label":"selected", "stages":[stage(&bytes,Some(5),"main")]
+        }]),
+    ));
+    let (s, report) = collect(&opts);
+    assert_eq!(s.exit_code, 3, "{report}");
+    assert_eq!(s.unique.original.passed, 1);
+    let path = list(&dir, "audit.json", report);
+    let export = dir.0.join("programs");
+    let index = export.join("programs.json");
+    let jq = |compare: bool| {
+        let mut cmd = Command::new("jq");
+        if compare {
+            cmd.args(["--slurpfile", "package"]).arg(&index);
+        }
+        cmd.args(["-e", include_str!("../package-programs.jq")])
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    let selected = jq(false);
+    assert!(
+        selected.status.success(),
+        "{}",
+        String::from_utf8_lossy(&selected.stderr)
+    );
+    let groups: Vec<_> = serde_json::from_slice(&selected.stdout).unwrap();
+    assert_eq!(groups.len(), 2);
+    let tools = MetalToolchain::discover(native_target().unwrap()).unwrap();
+    let (package, _) = Package::build(
+        &groups,
+        &tools,
+        Validation {
+            target_env: opts.target_env,
+            scalar_block_layout: false,
+        },
+        |sha| {
+            assert_eq!(sha, digest);
+            Ok(bytes.clone())
+        },
+    )
+    .unwrap();
+    package.export(&export).unwrap();
+    let mapped = jq(true);
+    assert!(
+        mapped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mapped.stderr)
+    );
+    let modules: Vec<Value> = serde_json::from_slice(&mapped.stdout).unwrap();
+    assert_eq!(modules.len(), 2);
+    for m in modules {
+        let slots = m["entries"][0]["programs"].as_array().unwrap();
+        if m["sha256"] == digest {
+            assert_eq!(m["paths"].as_array().unwrap().len(), 2);
+            assert_eq!(slots.len(), 2);
+            assert_eq!(slots[0]["label"], "selected");
+            assert_eq!(slots[1]["label"], format!("ordinary/{digest}/0"));
+            assert_eq!(slots[1]["stage_index"], 0);
+        } else {
+            assert_eq!(m["original"], "invalid");
+            assert!(slots.is_empty());
+        }
+    }
+    let mut changed: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    changed["inventory"]["programs"]["selected"]["metallib_sha256"] = json!("other");
+    fs::write(&index, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(!jq(true).status.success());
+}
+
 fn pinned_sample(name: &str, expected: &str) -> PathBuf {
     let root = env::var_os("PORT_TEST_VULKAN_SAMPLES")
         .expect("set PORT_TEST_VULKAN_SAMPLES to the pinned Vulkan-Samples shaders directory");
@@ -455,6 +542,85 @@ fn external_vulkan_triangle_table_keeps_the_host_contract() {
 }
 
 #[test]
+#[ignore = "requires the public pin, spirv-val, Xcode Metal tools and a physical Metal 4 device"]
+fn external_vulkan_post_tessellation_needs_a_selected_pair_and_matching_fragment() {
+    let groups: Vec<Value> =
+        serde_json::from_str(include_str!("../samples-programs.json")).unwrap();
+    let group = groups
+        .iter()
+        .find(|g| g["label"] == "terrain_tessellation/glsl/terrain")
+        .unwrap();
+    let stages = &group["stages"];
+    let dir = Temp::new();
+    let mut opts = dir.options();
+    opts.level = Level::SyntheticLink;
+    opts.roots = vec![
+        pinned_sample(
+            "terrain_tessellation/glsl/terrain.tesc.spv",
+            stages[0]["sha256"].as_str().unwrap(),
+        ),
+        pinned_sample(
+            "terrain_tessellation/glsl/terrain.tese.spv",
+            stages[1]["sha256"].as_str().unwrap(),
+        ),
+        pinned_sample(
+            "terrain_tessellation/glsl/terrain.frag.spv",
+            "8001ff3416608feb5533246f21d322fbfefa800b9fc44d3e0ad3a4056cc0306a",
+        ),
+    ];
+    // Two independent stage PSOs supply no selected patch program.
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 5, "{r}");
+    assert_eq!(s.automatic_programs.link.passed, 2);
+    assert_eq!(s.files.all.default_direct.metal_link, 2);
+    assert_eq!(s.post_tessellation_probes.passed, 0);
+
+    opts.programs.push(list(&dir, "pair.json", json!([group])));
+    // Same location, wrong width. This fragment must remain unmatched even
+    // when a complete pair and another compatible fragment are available.
+    let wrong = dir.0.join("scalar.spv");
+    std::fs::write(&wrong, spv("@fragment fn scalar(@location(0) x:f32) -> @location(0) vec4<f32> { return vec4<f32>(x); }")).unwrap();
+    let wrong_digest = input::sha256(&std::fs::read(&wrong).unwrap());
+    opts.roots.push(wrong);
+    let (s, r) = collect(&opts);
+    assert_eq!(s.exit_code, 5, "{r}");
+    assert_eq!(s.requested_programs.link.passed, 1);
+    assert_eq!(s.automatic_programs.link.passed, 2);
+    assert_eq!(s.files.all.default_direct.metal_link, 3);
+    assert_eq!(s.ordinary_probes.passed, 1);
+    assert_eq!(s.post_tessellation_probes.passed, 1);
+    assert_eq!(r["device"]["ordinary_pipeline_builds"], 0);
+    let probe = &r["ordinary_probes"][0]["evidence"];
+    assert_eq!(probe["vertex_program"], 0);
+    assert_eq!(
+        probe["vertex_outputs"]["locations"]
+            .as_object()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(
+        probe["vertex_metal_entry"],
+        r["programs"][0]["msl"]["evidence"]["functions"][1]["name"]
+    );
+    assert_eq!(
+        probe["fragment"]["sha256"],
+        input::sha256(&std::fs::read(&opts.roots[2]).unwrap())
+    );
+    let m = r["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sha256"] == wrong_digest)
+        .unwrap();
+    let entry = &m["entries"][0];
+    assert_eq!(entry["device_function"]["status"], "passed");
+    assert_eq!(entry["synthetic_link"]["status"], "unsupported");
+    assert!(entry["default_direct"]["metal_link"].is_null());
+    assert_eq!(r["vulkan"]["draw"], "not_run");
+}
+
+#[test]
 fn pinned_groups_use_the_exporters_schema_and_ordered_originals() {
     use dxil_metal::vulkan_shader::program::Group;
     use std::collections::BTreeSet;
@@ -475,6 +641,28 @@ fn pinned_groups_use_the_exporters_schema_and_ordered_originals() {
     assert_eq!(graphs, 3);
     assert_eq!(groups.len(), 34);
     assert_eq!(groups.iter().map(|g| g.stages.len()).sum::<usize>(), 88);
+
+    let extra: Vec<Group> =
+        serde_json::from_str(include_str!("../samples-cross-language.json")).unwrap();
+    assert_eq!(extra.len(), 1);
+    let composed = &extra[0];
+    composed.validate().unwrap();
+    assert!(composed.label.starts_with("independent composition"));
+    assert!(!labels.contains(&composed.label));
+    let original = |lang: &str| {
+        &groups
+            .iter()
+            .find(|g| g.label == format!("ray_tracing_invocation_reorder/{lang}"))
+            .unwrap()
+            .stages
+    };
+    let glsl = original("glsl");
+    let slang = original("slang");
+    assert_eq!(glsl[0], slang[0]);
+    assert_ne!(glsl[1], slang[1]);
+    let mut expected = slang.clone();
+    expected[1] = glsl[1].clone();
+    assert_eq!(composed.stages, expected);
 }
 
 #[test]
@@ -742,7 +930,8 @@ fn default_credit_names_the_actual_program_and_excludes_other_specializations() 
             root: 0,
             path: "compute".into(),
         });
-        audit.programs.run(&mut modules, None, None);
+        let patches = audit.programs.run(&mut modules, None, None, &mut errors);
+        assert!(patches.is_empty() && errors.is_empty());
         let s = report::summarize(
             &mut modules,
             &audit.programs.rows,

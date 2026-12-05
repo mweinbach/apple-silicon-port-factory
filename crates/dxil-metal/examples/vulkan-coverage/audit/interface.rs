@@ -2,6 +2,7 @@
 //! A successful probe says nothing about a Vulkan vertex binding or render pass.
 
 use dxil_metal::spirv_metal::{MetalSlot, PreparedShader, ShaderTranslation};
+use dxil_metal::vulkan_shader::program::tessellation::{Field, Semantic};
 use naga::{Binding, BuiltIn, ScalarKind, TypeInner};
 use objc2::rc::Retained;
 use objc2_metal::*;
@@ -62,7 +63,7 @@ enum Removed {
 }
 
 #[derive(Default, Serialize)]
-struct Ports {
+pub(super) struct Ports {
     locations: BTreeMap<u32, Shape>,
     /// IR locations removed by the checked Metal emission path.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -74,6 +75,46 @@ struct Ports {
 }
 
 impl Ports {
+    /// The patch host emits f32 user(locN) outputs and clip position.
+    /// Keep the actual patch inputs on the owning program, never manufacture
+    /// an ordinary vertex layout for this function.
+    pub(super) fn evaluation(fields: &[Field]) -> Result<Self, String> {
+        let mut outputs = Self::default();
+        for f in fields {
+            match f.semantic {
+                Semantic::Position if f.components == 4 && !outputs.position => {
+                    outputs.position = true;
+                    outputs.builtins.push("Position".into());
+                }
+                Semantic::Location(n) if (1..=4).contains(&f.components) => {
+                    let shape = Shape {
+                        kind: Kind::Float,
+                        width: 4,
+                        lanes: f.components as u8,
+                    };
+                    if outputs.locations.insert(n, shape).is_some() {
+                        return Err(format!("duplicate evaluation output {n}"));
+                    }
+                }
+                _ => return Err(format!("unexpected evaluation output {f:?}")),
+            }
+        }
+        Ok(outputs)
+    }
+
+    /// The numeric interface selects a candidate. Metal must actually link it.
+    pub(super) fn extra_outputs_for(&self, fragment: &Interface) -> Option<usize> {
+        (self.position
+            && !(fragment.triangle_only && self.point_size)
+            && (!fragment.inputs.point_coord || self.point_size)
+            && fragment
+                .inputs
+                .locations
+                .iter()
+                .all(|(slot, shape)| self.locations.get(slot) == Some(shape)))
+        .then(|| self.locations.len() - fragment.inputs.locations.len())
+    }
+
     fn add(
         &mut self,
         module: &naga::Module,
@@ -167,6 +208,7 @@ fn check_requirements(
             | address::REQUIREMENT
             | query::REQUIREMENT
             | "formatless_storage.v1"
+            | "image_exchange.v1"
             | image::SPARSE_TEXTURE => (),
             image::FRAGMENT_REGIONS if stage == naga::ShaderStage::Fragment => {
                 // Single-sample color PSO. The scaled viewport, region uniform
@@ -283,17 +325,8 @@ impl Interface {
         })
     }
 
-    /// The numeric interface selects a candidate. Metal must actually link it.
     pub fn extra_outputs_for(&self, fragment: &Self) -> Option<usize> {
-        (self.outputs.position
-            && !(fragment.triangle_only && self.outputs.point_size)
-            && (!fragment.inputs.point_coord || self.outputs.point_size)
-            && fragment
-                .inputs
-                .locations
-                .iter()
-                .all(|(slot, shape)| self.outputs.locations.get(slot) == Some(shape)))
-        .then(|| self.outputs.locations.len() - fragment.inputs.locations.len())
+        self.outputs.extra_outputs_for(fragment)
     }
 
     pub fn topology(&self) -> (MTLPrimitiveTopologyClass, &'static str) {
@@ -338,7 +371,10 @@ impl Interface {
         ))
     }
 
-    pub fn set_colors(&self, desc: &MTL4RenderPipelineDescriptor) -> Value {
+    pub fn set_colors(
+        &self,
+        mut set: impl FnMut(usize, MTLPixelFormat, MTLColorWriteMask),
+    ) -> Value {
         let mut colors = BTreeMap::new();
         for (&location, shape) in &self.outputs.locations {
             let (format, name) = shape.color_format();
@@ -348,13 +384,7 @@ impl Interface {
                 .take(shape.lanes.into())
                 .fold(W::empty(), |m, c| m | c);
             // Reflection above checked the fragment attachment range.
-            unsafe {
-                let target = desc
-                    .colorAttachments()
-                    .objectAtIndexedSubscript(location as usize);
-                target.setPixelFormat(format);
-                target.setWriteMask(mask);
-            };
+            set(location as usize, format, mask);
             colors.insert(
                 location,
                 json!({"format":name,"write":&"rgba"[..shape.lanes as usize]}),

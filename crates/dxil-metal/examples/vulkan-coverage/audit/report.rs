@@ -263,6 +263,8 @@ pub struct Summary {
     pub requested_programs: ProgramCounts,
     pub automatic_programs: ProgramCounts,
     pub ordinary_probes: Counts,
+    /// Subset that use a linked program's post-tessellation vertex.
+    pub post_tessellation_probes: Counts,
     pub inventory_complete: bool,
     pub entry_inventory_complete: bool,
     pub optimizer_complete: bool,
@@ -308,6 +310,9 @@ pub fn summarize(
     }
     for check in probes {
         s.ordinary_probes.add(check, 1);
+        if check.evidence["kind"] == "post_tessellation_fragment" {
+            s.post_tessellation_probes.add(check, 1);
+        }
     }
     error |= s.ordinary_probes.error != 0;
     let u = &s.unique;

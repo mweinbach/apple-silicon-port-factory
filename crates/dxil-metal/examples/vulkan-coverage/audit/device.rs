@@ -1,5 +1,6 @@
 //! These are Metal link probes. No command queue or Vulkan device is created.
 
+mod patch;
 pub use super::interface::Interface;
 use super::{
     input::Location,
@@ -17,6 +18,7 @@ use objc2::{
 };
 use objc2_foundation::NSString;
 use objc2_metal::*;
+pub use patch::PatchVertex;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
 
@@ -66,6 +68,7 @@ impl Device {
         json!({
             "name": self.raw.name().to_string(), "registry_id": format!("{:x}", self.raw.registryID()),
             "os_device": self.pipelines.device_identity_str(), "ordinary_api": "MTL4Compiler",
+            "post_tessellation_api":patch::API,
             "supports_apple10":self.raw.supportsFamily(MTLGPUFamily::Apple10),
             "execution_support":"not_inferred", "draw":"not_run", "dispatch":"not_run",
             "debug_layer_env": std::env::var("MTL_DEBUG_LAYER").ok(),
@@ -106,7 +109,12 @@ impl Device {
         })
     }
 
-    pub fn link(&self, modules: &mut [Module], functions: &Functions) -> Vec<Check> {
+    pub fn link(
+        &self,
+        modules: &mut [Module],
+        functions: &Functions,
+        patches: &[PatchVertex],
+    ) -> Vec<Check> {
         // Metal requires a void vertex return with rasterization disabled.
         // Pair real input stages instead. Cover fragments first, then vertices
         // that have not taken part in a probe. Keep all failures in the log
@@ -159,6 +167,13 @@ impl Device {
                     })
                     .min_by_key(|(rank, _, _)| *rank);
                 let Some((_, (vk, vs, inputs), (fk, fs, outputs))) = matched else {
+                    if stage == ShaderStage::Fragment {
+                        if let Some(p) = PatchVertex::best(patches, key, io, &paths) {
+                            let check = p.link(self, key, f, io);
+                            results.insert(key.clone(), record(&mut probes, check));
+                            continue;
+                        }
+                    }
                     let reason =
                         "no supplied translated partner with matching varying locations and types";
                     results.insert(key.clone(), Check::unsupported(reason));
@@ -236,10 +251,15 @@ impl Device {
         desc.setVertexDescriptor(Some(&vd));
         desc.setRasterizationEnabled(true);
         desc.setFragmentFunctionDescriptor(Some(&fs.descriptor()));
+        let colors = outputs.set_colors(|i, format, mask| unsafe {
+            let target = desc.colorAttachments().objectAtIndexedSubscript(i);
+            target.setPixelFormat(format);
+            target.setWriteMask(mask);
+        });
         let evidence = json!({
             "kind": "vertex_fragment", "topology": name, "samples": 1, "rasterization": true,
             "vertex_layout": layout, "vertex_interface": inputs,
-            "fragment_interface": outputs, "colors": outputs.set_colors(&desc),
+            "fragment_interface": outputs, "colors": colors,
         });
         match self.pipelines.render_pipeline(None, &desc) {
             Ok(_) => Check::passed(),

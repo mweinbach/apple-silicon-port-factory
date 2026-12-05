@@ -202,6 +202,20 @@ binding table was captured.
   and [invocation reorder's three hit records](https://github.com/KhronosGroup/Vulkan-Samples/blob/65d2ec562c5d34ab025e208b4588be102b9f86b7/samples/extensions/ray_tracing_invocation_reorder/ray_tracing_invocation_reorder.cpp).
 * Three graph programs select their own named graph.
 
+There is also a [separate cross-language experiment](samples-cross-language.json).
+It uses the reorder Slang ray generator and closest hits with the original
+GLSL miss. This is an independently composed program. Leave it out of the
+two primary reports. To check it alongside all the originals, run a third
+survey in the same shell. The original mismatched request remains in the
+report. Compare the individual program results.
+
+```sh
+survey composed --scalar-block-layout --programs "$example/samples-cross-language.json"
+jq '.programs[] | select(.source != null and
+    (.group.label | test("invocation.reorder"))) |
+    {source, label:.group.label, msl:.msl.status, link:.link.status}' "$dest/composed.json"
+```
+
 The audit also probes each validated extension entry alone unless an explicit
 default singleton already covers that request. This exposes partial exports
 and missing companions. It never guesses a missing stage for a program.
@@ -216,6 +230,12 @@ In the pinned Slang invocation-reorder binaries, the ray generator sends a
 struct of three `float4` values. The miss shader declares one `float3`. The
 list deliberately keeps that original pair as a negative control. Its payload
 types fail the [Vulkan ray interface rules](https://docs.vulkan.org/spec/latest/chapters/interfaces.html).
+The two reorder ray generators have identical bytes. A link for that digest
+in the GLSL group also counts for both occurrences in the file totals. It
+cannot repair the Slang group. A separate invocation kernel can cover a miss
+or hit body on its own. For triangle attributes, inspect each
+[ray stage's](../../src/vulkan_shader/program/ray/README.md) `triangle_adapter`.
+An explicit native adapter gives no evidence of a conforming Vulkan pipeline.
 
 Both pinned culling stages branch on local invocation index zero in workgroups
 of four. The task stage executes `OpEmitMeshTasksEXT` and the mesh stage executes
@@ -234,6 +254,11 @@ then permits integer values from −2 through 1 at those operations. The
 dispatches. Their output bytes cannot serve as a numeric oracle. Keep the
 program interface with the libraries, including the flag buffer and external
 tensor and constant requirements.
+
+Some [tessellation checks](../../src/vulkan_shader/program/tessellation/README.md#interpreting-the-checks)
+also distinguish defined results from observations. For instance, peer reads
+in the GLSL patch-control stage's adaptive branch can see an undefined value.
+A link tests no such value.
 
 ## Read the report
 
@@ -277,7 +302,8 @@ A compiler that disagrees with it reports its own decline or error.
    available, and library digests across runs. There is no project artifact
    cache hit or driver fallback on this path.
 6. `--pso` loads those bytes and checks function names and kinds. Link steps
-   run inside the project's cache-only scope. Ordinary probes require a fresh
+   run inside the project's cache-only scope. Ordinary compute and vertex
+   pipelines require a fresh
    [Metal 4 compiler](https://developer.apple.com/documentation/metal/mtl4compiler)
    pipeline result with no project archive or memory hit. The OS may use its
    own caches. Programs use their backend's `program::link` implementation
@@ -293,11 +319,28 @@ by fewer extra outputs, digest and entry index. It visits fragments first and
 then remaining vertices. This is a deterministic sample of pairs. A compatible
 candidate can still fail at the real linker. Every attempted result remains in
 `ordinary_probes`. An entry points to its first successful probe, or its first
-failure if none linked. With no match it receives no link credit.
+failure if none linked.
 
-The descriptor is synthetic. It uses one sample, points or triangles, a
-per-vertex stream with 16 bytes per reflected attribute in a free buffer slot,
-and color formats and write masks selected from output kinds and widths.
+When a fragment has no ordinary partner, the audit can also link it with
+the post-tessellation vertex of an explicitly selected, already linked
+control/evaluation pair. Both stages must use default specialization. The
+same numeric checks and locality preference apply, using the evaluation
+module's paths and the program index as the final tie breaker. Without a
+match the fragment receives no link credit.
+
+This extra probe uses the two original libraries, the
+[patch host's descriptor configuration](../../src/vulkan_shader/program/tessellation/metal.rs)
+and a separate [Metal render pipeline build](https://developer.apple.com/documentation/metal/mtldevice/makerenderpipelinestate%28descriptor%3A%29).
+The `post_tessellation_fragment` record points to the pair by `vertex_program`
+and identifies the ordinary fragment. It uses no vertex descriptor. The
+one-patch, one-input-point arguments only obtain tessellator state. The
+probe supplies no patch data or application draw dimensions. The pair's own
+kernel and depth-only link evidence stays separate.
+
+The descriptors are synthetic. They use one sample and color formats and
+write masks selected from output kinds and widths. Ordinary vertices use
+points or triangles and a per-vertex stream with 16 bytes per reflected
+attribute in a free buffer slot.
 Inspect the recorded descriptor, input and output reflection, extra host
 requirements and both entry identities. Unhandled graphics contracts decline
 the probe. Successful linkage does not test resources, precision of a color
@@ -339,8 +382,9 @@ the compiler adapts it for Metal.
   means no credit. Different steps can have different witnesses. Follow
   each reference before attributing multiple checks to one artifact.
 * `ordinary_probes` in the summary counts actual probe outcomes without file
-  weighting. `device.ordinary_pipeline_builds` is the ordinary compiler's
-  build counter. Neither includes backend program links.
+  weighting. The `summary.post_tessellation_probes` subset uses a separate device
+  API. `device.ordinary_pipeline_builds` counts only the ordinary Metal 4
+  compiler builds. All three exclude backend program links.
 * `optimizer_complete` and `default_direct_complete` require a complete
   inventory, accepted originals, at least one entry per module and every
   corresponding step requested for every entry. `requested_programs_complete`
@@ -371,9 +415,64 @@ jq '.modules[] | select(.original.status=="passed") | . as $m | .entries[] |
 | 5 | `--strict` (also `--require-all`) found remaining missing coverage, including unsupported work. |
 | 0 | No higher-priority condition applied. Without strict mode, inspect the coverage fields for gaps. |
 
+## Map originals to offline programs
+
+For an explicit or automatic group, `modules[].entries[].programs` indexes
+`programs[]`. Its `group` is the exact ordered request for
+[vulkan-program](../../../../docs/VULKAN_PROGRAMS.md). For an ordinary
+entry the equivalent request is a singleton at the recorded model and name.
+The [package selection filter](package-programs.jq) emits all requests with
+a successful offline library, including partial exports. It keeps group
+labels and names each ordinary singleton `ordinary/<digest>/<entry index>`.
+Use unique labels. Failed inputs and groups stay in the audit. Inspect them
+before using this **subset**. An application still needs the recorded host
+interfaces, resources and actual pipeline state.
+
+This example uses the scalar report, the same original `.spv` tree, validator,
+compiler, toolchain and target. Omit `--scalar-block-layout` for the plain
+report. The exporter currently supports the default and scalar layout flags.
+It scans lower-case `.spv` files in a single directory tree, or accepts one
+explicit file. For private inputs from several roots, assemble the selected
+bytes under one private directory with names such as `<sha256>.spv`.
+
+```sh
+cargo build --locked -p dxil-metal --bin vulkan-program --target "$target_triple"
+program="$CARGO_TARGET_DIR/$target_triple/debug/vulkan-program"
+work=$(mktemp -d "$dest/export.XXXXXX")
+report="$dest/scalar.json"
+filter="$example/package-programs.jq"
+jq -e -f "$filter" "$report" >"$work/requests.json"
+"$program" build "$samples" --programs "$work/requests.json" --out "$work/package" \
+  --spirv-val "$validator" --target-env vulkan1.3 --scalar-block-layout \
+  --target macos-26.0 >"$work/build.json"
+id=$(jq -er '.inventory_sha256' "$work/build.json")
+"$program" reproduce "$work/package" "$samples" --spirv-val "$validator"
+mkdir "$work/empty"
+PATH="$work/empty" PORT_SHADER_BACKEND=cache-only PORT_SHADER_CACHE_FALLBACK=0 \
+  "$program" verify "$work/package" --target macos-26.0 --id "$id" --load
+jq -e --slurpfile package "$work/package/programs.json" -f "$filter" "$report" \
+  >"$work/by-module.json"
+jq '.[] | select(any(.entries[]; (.programs|length) == 0)) | .paths' "$work/by-module.json"
+```
+
+With `--slurpfile package`, the filter compares the complete expected inventory
+against the exported metadata, including target, validation profile, ordered
+requests, functions, interfaces and both hashes. A difference fails the
+comparison. Keep the independent `verify` and `reproduce` checks for the files
+themselves. Use a trusted ID for distribution. A local build ID establishes
+which artifact this comparison used.
+
+The mapping retains every digest, path and discovered entry. Its `programs`
+list gives each package label, zero-based stage index, specialization and
+library digest. Repeated stage slots remain separate. Uncovered entries have
+an empty list. An ordinary vertex and fragment can each load while still
+requiring a partner. Their synthetic audit pairing is absent from the package.
+For a device link check, build a separate set of complete programs and use
+`verify --link`. Keep those outcomes separate from export, load and execution.
+
 ## Focused checks
 
-Use the validator built above on `PATH`. The default test subset covers
+Use jq and the validator built above on `PATH`. The default test subset covers
 inventory, schema and failure accounting. The following also runs the external
 validator, offline compiler and device tests. Without the public pin, append
 `--skip external_vulkan_` to skip only tests that read those samples.
