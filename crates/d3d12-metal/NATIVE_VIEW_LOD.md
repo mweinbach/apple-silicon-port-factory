@@ -7,7 +7,7 @@ chain and guest descriptors. A nonzero minimum needs one of these proofs.
 | Image and sampler | Where the minimum applies |
 | --- | --- |
 | Direct heap float `Texture2D` or `Texture2DArray` and direct heap sampler | Each ordinary sample reads its own image descriptor. Several images can share one sampler. |
-| Fixed float `Texture2DArray` and exclusive fixed table sampler | A private copy of the sampler table carries the minimum for this draw. |
+| Fixed float `Texture2D` or `Texture2DArray` and exclusive fixed table sampler | A private copy of the sampler table carries the minimum for this draw. |
 
 ## Which level the shader samples
 
@@ -139,7 +139,7 @@ differences in anisotropic filtering.
 * At graphics pipeline creation, [inspect the complete native binding
   plan](src/metal/native/view_lod.rs) and [check the original fragment
   module](src/metal/pipeline/dxil_hk.rs). Require one fixed sampled
-  float `Texture2DArray` binding, ordinary implicit samples without an
+  float `Texture2D` or `Texture2DArray` binding, ordinary implicit samples without an
   instruction minimum, and one fixed table sampler. A sample plus a gather
   can have exactly the same saved binding rows as a sample alone. The
   module check limits handle consumers to known operations, including
@@ -155,10 +155,12 @@ differences in anisotropic filtering.
 * Resolve the final [volatile writes and copies](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1)
   under the registry lock. Require a managed SRV and verify its generation,
   format, plane, component mapping, clamp, mip and slice intervals against
-  the retained view and allocation. Keep a matching array. For a 2D view
-  of exactly one image, the existing [single-image interpretation](NATIVE_SINGLE_SLICE.md)
-  can supply a one-layer sibling with the same mip range and swizzle.
-  This dimension mismatch has no portable Direct3D result.
+  the retained view and allocation. Matching 2D and array views keep
+  their original texture IDs. The [single-image interpretation](NATIVE_SINGLE_SLICE.md)
+  also permits a 2D view as a one-layer array, or an array view of
+  exactly one selected slice as a 2D image. Only these mismatches need
+  a sibling view. Each retains the same absolute mip and slice ranges
+  and swizzle. Neither mismatch has a portable Direct3D result.
 * Raise only the low 12 bits of the packed limits, in units of 1/64 mip.
   Publish the selected sampler slot in private storage. Leave holes and
   other draws alone. Restore the original root images on a retry. Keep

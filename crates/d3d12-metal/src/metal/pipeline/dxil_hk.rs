@@ -1366,6 +1366,12 @@ mod tests {
     fn view_lod_needs_an_ordinary_sample_and_excludes_gathers() {
         let sample = include_bytes!("../../../tests/fixtures/view_lod.ps.dxil");
         assert!(only_ordinary_samples(sample));
+        assert!(only_ordinary_samples(include_bytes!(
+            "../../../tests/fixtures/view_lod.sample_2d.dxil"
+        )));
+        assert!(!only_ordinary_samples(include_bytes!(
+            "../../../tests/fixtures/view_lod.gather_2d.dxil"
+        )));
         // Loads on other rows can coexist. The full binding plan must still
         // rule out loads on the sampled row and instruction minima.
         assert!(only_ordinary_samples(include_bytes!(

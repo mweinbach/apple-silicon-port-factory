@@ -1,5 +1,5 @@
 //! Direct heap samples read each image minimum at the operation. An
-//! exclusive fixed array/sampler pair can instead raise its private sampler
+//! exclusive fixed image/sampler pair can instead raise its private sampler
 //! minimum. Both retain the original extent for gradients and offsets.
 //! D3D11.3 §§5.8, 7.18, 22.4.14. See native_dxil/texture/lod.metal.
 use super::{
@@ -49,7 +49,10 @@ fn fixed(a: &ResourceAccess) -> bool {
 fn texture(a: &ResourceAccess) -> bool {
     fixed(a)
         && a.class == Class::Srv
-        && matches!(a.kind, Kind::Texture2dArray { component: 9 })
+        && matches!(
+            a.kind,
+            Kind::Texture2d { component: 9 } | Kind::Texture2dArray { component: 9 }
+        )
         && a.sampled
         && !a.texel_load
 }
@@ -110,11 +113,13 @@ impl SamplePair {
         aliases: &mut Aliases,
     ) -> Result<(), String> {
         let (owner, dxgi, view) = clamped_view(slot, exact, live, keep)?;
-        if slice::compatible(c, dxgi) != Some(Projection::Array) {
-            return Err("incompatible ResourceMinLODClamp sample".into());
-        }
+        let (projection, requested) = match slice::compatible(c, dxgi) {
+            Some(p @ Projection::Image) => (p, Texture::Type2D),
+            Some(p @ Projection::Array) => (p, Texture::Type2DArray),
+            _ => return Err("incompatible ResourceMinLODClamp sample".into()),
+        };
         let minimum = relative_minimum(view.mips, f32::from_bits(slot.metadata as u32))?;
-        let id = keep.sampled_view(owner, slot.texture_view_id, view, Texture::Type2DArray)?;
+        let id = keep.sampled_view(owner, slot.texture_view_id, view, requested)?;
         let tables = aliases
             .tables
             .as_mut()
@@ -122,8 +127,10 @@ impl SamplePair {
         if tables.minimum.replace(minimum).is_some() {
             return Err("multiple clamped sample selections".into());
         }
-        if view.ty == Texture::Type2D.0 {
-            tables.insert(self.texture, Projection::Array, id)?;
+        // Matching 2D and array views retain their published ID. Only a
+        // checked single-image sibling needs a private texture table.
+        if view.ty != requested.0 {
+            tables.insert(self.texture, projection, id)?;
         }
         // Keep the original allocation and the whole subresource interval
         // in alias and placement checks, including on a projected image.

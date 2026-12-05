@@ -1,6 +1,5 @@
-//! An implicit array lookup, with independent control over footprint, layer,
-//! queried level and the two volatile descriptors. Green identifies the
-//! original array slice.
+//! Implicit 2D and array lookups, with independent control over footprint,
+//! layer, queried level and the two volatile descriptors.
 use super::*;
 use d3d12_metal::{
     metal::{
@@ -341,6 +340,42 @@ fn levels(q: &Queue, d: &Draw, p: &Arc<GraphicsPipeline>, two: &Resource, one: &
     d.check(q, &d.record(p, 0.125, 4), [0.5, 1., 16., 7.]);
 }
 
+fn image_levels(q: &Queue, d: &Draw, two: &Resource, one: &Resource) {
+    let p = pipeline(VS, include_bytes!("../fixtures/view_lod.sample_2d.dxil"));
+    let gather = pipeline(VS, include_bytes!("../fixtures/view_lod.gather_2d.dxil"));
+    let ps = p.ps.as_ref().unwrap();
+    assert_eq!(ps.producer, ShaderProducer::NativeDxil);
+    // Only the original module distinguishes this extra use of mip zero,
+    // including when loading both pipelines from the cache.
+    assert_eq!(
+        ps.native_bindings,
+        gather.ps.as_ref().unwrap().native_bindings
+    );
+    d.sampler(SamplerDesc {
+        filter: 0x15,
+        max_anisotropy: 1,
+        ..state()
+    });
+    d.set(0, one, &single(0.));
+    d.check(q, &d.record(&p, SMALL, 0), [0.; 4]);
+    d.check(q, &d.record(&gather, SMALL, 0), [0.; 4]);
+    let late = d.record(&p, SMALL, 0);
+    let mixed = d.record(&gather, SMALL, 0);
+    d.set(0, one, &single(3.));
+    d.refuse(q, &mixed, "ResourceMinLODClamp");
+    d.check(q, &late, [3., 0., 0., 0.]);
+    // A 16-texel footprint and bias -0.5 blend mips 3 and 4.
+    d.check(q, &d.record(&p, 0.25, 0), [3.5, 0., 0., 0.]);
+
+    // A dimension mismatch has no portable D3D result. Accept only the
+    // selected single slice, preserving its mip origin and channel map.
+    let retry = d.record(&p, SMALL, 0);
+    d.set(0, two, &array(3.));
+    d.refuse(q, &retry, "invalid clamped texture source");
+    d.set(0, two, &[2, 5, 0x1681, 0, 2, 4, 1, 1, 0, 4f32.to_bits()]);
+    d.check(q, &retry, [1., 4., 0., 0.]);
+}
+
 fn other_users(q: &Queue, d: &Draw, two: &Resource, ordinary: &GraphicsPipeline) {
     let plain = SamplerDesc {
         filter: 0x15,
@@ -556,6 +591,7 @@ pub(super) fn run(q: &Queue) {
     let two = image(q, 2, false);
     let one = image(q, 1, false);
     levels(q, &d, &p, &two, &one);
+    image_levels(q, &d, &two, &one);
     other_users(q, &d, &two, &p);
     sampler_changes(q, &d, &p, &two);
     ownership(q, d, &p, two, one);

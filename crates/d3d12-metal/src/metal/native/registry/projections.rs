@@ -190,17 +190,17 @@ impl Pins {
                 }
             }
             match (source.textureType(), requested) {
-                (Ty::Type2DArray, Ty::Type2DArray) | (Ty::Type2D, Ty::Type2D) => Ok(None),
-                (Ty::Type2D, Ty::Type2DArray) if expected.slices == (0, 1) => {
-                    let (first, count) = expected.mips;
-                    Ok(Some((
-                        source.pixelFormat(),
-                        Ty::Type2DArray,
-                        NSRange::new(first as usize, count as usize),
-                    )))
-                }
-                _ => Err("invalid clamped texture source".into()),
+                (Ty::Type2DArray, Ty::Type2DArray) | (Ty::Type2D, Ty::Type2D) => return Ok(None),
+                (Ty::Type2D, Ty::Type2DArray) if expected.slices == (0, 1) => {}
+                (Ty::Type2DArray, Ty::Type2D) if expected.slices.1 == 1 => {}
+                _ => return Err("invalid clamped texture source".into()),
             }
+            let (first, count) = expected.mips;
+            Ok(Some((
+                source.pixelFormat(),
+                requested,
+                NSRange::new(first as usize, count as usize),
+            )))
         })
     }
 
