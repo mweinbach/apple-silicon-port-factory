@@ -80,6 +80,14 @@ These counts measure function loading and device linking. Test dispatch or
 draw results with actual resources separately. To verify device archive reuse,
 run the packaged player checks below.
 
+For cross-compilation, repeat the check in a fresh output directory with
+`--libraries-only --target ios-26.0` or
+`--libraries-only --target ios-simulator-26.0`. This builds the standalone
+and pipeline libraries, repeats each standalone disk lookup with the tools
+blocked and checks that an empty cache misses. The summary has no device,
+no reopened functions and zero linked pipelines. Without `--libraries-only`
+the script still requires real function loads and pipeline links.
+
 ### Include the Vulkan drivers
 
 The normal kit already contains the Vulkan compiler and package tools.

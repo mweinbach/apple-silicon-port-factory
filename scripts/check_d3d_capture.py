@@ -79,10 +79,11 @@ def check(args):
         PORT_PSO_CACHE=str(out / "pso"),
     )
     jobs = ["--jobs", str(args.jobs)]
+    device_check = not args.libraries_only
     stage = [
         kit / "standalone-coverage",
         "--json",
-        "--load",
+        *(["--load"] if device_check else []),
         *jobs,
         "--expect-sha256",
         pins[0],
@@ -127,10 +128,12 @@ def check(args):
     require(
         opened["complete"]
         and opened["cache"]["disk_hits"] == count
+        and opened["target"] == built["target"]
         and opened["device"] == built["device"]
-        and sum(functions.values()) == count
+        and bool(opened["device"]) == device_check
+        and sum(functions.values()) == (count if device_check else 0)
         and functions == built["summary"]["requests_by_loaded_function"],
-        "incomplete device replay",
+        "incomplete standalone replay",
     )
     missed = run(
         out, "missing", [*replay, out / "missing", requests], player, expected=4
@@ -159,24 +162,29 @@ def check(args):
             "unexpected work in the isolated player",
         )
 
-    linked = run(
+    mode = "pso" if device_check else "metallib"
+    pipelines = run(
         out,
         "pipelines",
-        [kit / "native-coverage", "--json", "--pso", "--require-all", *jobs, recipes],
+        [kit / "native-coverage", "--json", f"--{mode}", "--require-all", *jobs, recipes],
         env,
     )
-    counts = linked["summary"]["totals"]
+    counts = pipelines["summary"]["totals"]
     require(
-        linked["inventory_complete"]
-        and linked["coverage_complete"]
-        and counts["linked_psos"] == counts["recipes"] > 0
-        and linked["native_compiler"] == built["namespace"],
+        pipelines["inventory_complete"]
+        and pipelines["coverage_complete"]
+        and pipelines["requested"] == ("link" if device_check else "metallib")
+        and bool(pipelines["device"]) == device_check
+        and counts["metallibs"] == counts["recipes"] > 0
+        and counts["linked_psos"] == (counts["recipes"] if device_check else 0)
+        and pipelines["native_compiler"] == built["namespace"],
         "incomplete native pipeline checks",
     )
     require([sha(p) for p in inputs] == pins, "a capture changed during the run")
     return dict(
         target=args.target,
-        device=linked["device"],
+        device=pipelines["device"],
+        libraries_only=args.libraries_only,
         native_compiler=built["namespace"],
         requests_sha256=pins[0],
         recipes_sha256=pins[1],
@@ -197,6 +205,11 @@ def main():
     parser.add_argument("--requests-sha256")
     parser.add_argument("--recipes-sha256")
     parser.add_argument("--target", default="macos-27.0")
+    parser.add_argument(
+        "--libraries-only",
+        action="store_true",
+        help="build libraries and repeat disk lookups without device loads or links (for example, with --target ios-26.0)",
+    )
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args()
     if not 1 <= args.jobs <= 64:
