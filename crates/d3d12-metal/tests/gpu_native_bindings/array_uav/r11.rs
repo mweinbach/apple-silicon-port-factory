@@ -8,7 +8,21 @@ const SHADER: &[u8] = include_bytes!("../../fixtures/packed_array.cs.dxil");
 const FORMAT: u32 = 26;
 const REPORT: usize = 2 + 8 * 4 * 16;
 
-fn inputs(z: u32) -> [(u32, u32, [f32; 6]); 4] {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    All,
+    Whole,
+    Range,
+    Single,
+    Projected,
+    NullExchange,
+    Edges,
+}
+
+fn inputs(z: u32, case: Case) -> [(u32, u32, [f32; 6]); 4] {
+    if case == Case::Edges && z % 2 == 1 {
+        return vectors(true);
+    }
     let mut v = vectors(false);
     // Distinguish each physical slice, including the first visible slice
     // of a subrange. The other lanes check clamping and discarded bits.
@@ -22,7 +36,15 @@ fn inputs(z: u32) -> [(u32, u32, [f32; 6]); 4] {
     v
 }
 
-pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bool, project: bool) {
+fn exercise(q: &Queue, native: bool, case: Case) {
+    let (layers, first, count) = match case {
+        Case::Single | Case::Projected => (1, 0, 1),
+        Case::Range => (6, 1, 4),
+        _ => (6, 0, 6),
+    };
+    let null_store = !matches!(case, Case::All | Case::Whole | Case::NullExchange);
+    let null_exchange = case == Case::NullExchange;
+    let project = case == Case::Projected;
     let rs = signature(
         vec![Param::DescriptorTable(vec![range(Class::Uav, 0, 0, 5, 1)])],
         vec![],
@@ -40,28 +62,14 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
         Dimension: dim::TEXTURE2D,
         Width: 256,
         Height: 256,
-        DepthOrArraySize: if project { 1 } else { 6 },
+        DepthOrArraySize: layers,
         MipLevels: 6,
         SampleCount: 1,
         Format: FORMAT,
         Flags: resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    let heap = Arc::new(
-        Heap::new(
-            &HeapDesc {
-                SizeInBytes: allocation_info(&d).unwrap().0,
-                Properties: HeapProperties {
-                    Type: heap_type::DEFAULT,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            "packed array placement",
-        )
-        .unwrap(),
-    );
-    let image = Resource::new_placed_default(&heap, 0, &d, "packed mips").unwrap();
+    let images = MipImages::new(&d, case == Case::Whole);
     let (rows, bytes) = copyable_footprints(&d, 0, d.subresource_count(), 0).unwrap();
     let pixel = |z: u32, mip: u32, lane: usize| {
         let fp = rows[(6 * z + mip) as usize].footprint;
@@ -69,29 +77,35 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
     };
     let mut before = vec![pack(0x400, 0x440, 0x220); bytes as usize / 4];
     for z in 0..d.array_size() {
-        for (lane, (v, _, _)) in inputs(z).into_iter().enumerate() {
+        for (lane, (v, _, _)) in inputs(z, case).into_iter().enumerate() {
             before[pixel(z, 0, lane)] = v;
         }
     }
     let mut after = before.clone();
     let mut expected = [GUARD; REPORT];
+    let mut nan_green = Vec::new();
     for layer in 0..8 {
         let z = first + layer;
         for lane in 0..4 {
             let i = 1 + 16 * (4 * layer as usize + lane);
             expected[i..i + 4].copy_from_slice(&[256, 256, count, 1f32.to_bits()]);
             let (src, peer) = if layer < count {
-                let v = inputs(z);
-                let (word, _, [r, g, b, ..]) = v[lane];
+                let v = inputs(z, case);
+                let (word, stored, [r, g, b, ..]) = v[lane];
                 let (_, other, [_, _, _, x, y, w]) = v[lane ^ 1];
-                after[pixel(z, 5, lane)] = other;
-                if !null {
-                    after[pixel(z, 3, lane)] = word
+                let dst = pixel(z, 5, lane);
+                after[dst] = if null_exchange { stored } else { other };
+                if y.is_nan() {
+                    nan_green.push(dst);
+                }
+                if !null_store {
+                    after[pixel(z, 3, lane)] = word;
                 }
                 ([r, g, b, 1.], [x, y, w, 1.])
             } else {
                 ([0., 0., 0., 1.], [0., 0., 0., 1.])
             };
+            let peer = if null_exchange { [0.; 4] } else { peer };
             for (j, v) in [src, peer, peer].into_iter().enumerate() {
                 let start = i + 4 + 4 * j;
                 expected[start..start + 4].copy_from_slice(&v.map(f32::to_bits));
@@ -105,13 +119,14 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
     let slot = |i: usize| gpu.cpu_base + (i + 1) * size_of::<Entry>();
     let bind = |project| unsafe {
         for (i, mip) in [0, 5, 3, 5].into_iter().enumerate() {
-            let r = (!(null && i == 2)).then_some(&image);
+            let r = (!(null_store && i == 2 || null_exchange && i == 3)).then(|| images.image(mip));
             let w = if project {
                 desc(&[FORMAT, 4, mip, 0])
             } else {
                 desc(&[FORMAT, 5, mip, first, count, 0])
             };
-            tracked::write_uav(slot(i), r, None, Some(&w)).unwrap();
+            let default = case == Case::Whole || i == 0 && null_exchange;
+            tracked::write_uav(slot(i), r, None, (!default).then_some(&w)).unwrap();
         }
     };
     bind(false);
@@ -129,7 +144,7 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
     l.begin(&alloc).unwrap();
     for (sub, row) in rows.iter().enumerate() {
         l.copy_texture_region(
-            CopyLoc::Subresource(&image, sub as u32),
+            images.subresource(sub as u32),
             [0; 3],
             CopyLoc::Footprint(&up, row.footprint),
             None,
@@ -147,7 +162,7 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
         l.copy_texture_region(
             CopyLoc::Footprint(&down, row.footprint),
             [0; 3],
-            CopyLoc::Subresource(&image, sub as u32),
+            images.subresource(sub as u32),
             None,
         )
         .unwrap();
@@ -159,11 +174,11 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
             rejected(q, &l, "read_write device");
             return;
         }
-        if !project && first == 1 {
+        if case == Case::Range {
             unsafe {
                 tracked::write_uav(
                     slot(3),
-                    Some(&image),
+                    Some(images.image(5)),
                     None,
                     Some(&desc(&[FORMAT, 5, 5, 2, count])),
                 )
@@ -173,6 +188,28 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
             bind(false);
             descriptor::bump_desc_heap_range(slot(0), size_of::<Entry>());
             rejected(q, &l, "unverified R11G11B10_FLOAT");
+            bind(false);
+            let MipImages::Placed(heap, _) = &images else {
+                unreachable!()
+            };
+            let other = Resource::new_placed_default(heap, 0, &d, "overlapping owner").unwrap();
+            unsafe {
+                tracked::write_uav(
+                    slot(2),
+                    Some(&other),
+                    None,
+                    Some(&desc(&[FORMAT, 5, 3, first, count])),
+                )
+                .unwrap()
+            };
+            rejected(q, &l, "overlapping placed allocations");
+            bind(false);
+        }
+        if null_exchange {
+            for words in [[FORMAT, 4, 0, 0, 0, 0], [50, 5, 0, 0, 6, 0]] {
+                unsafe { tracked::write_uav(slot(3), None, None, Some(&desc(&words))).unwrap() }
+                rejected(q, &l, "incompatible array UAV null");
+            }
             bind(false);
         }
     }
@@ -184,10 +221,21 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
         .zip(expected)
         .enumerate()
     {
-        assert_eq!(got, want, "report {i}")
+        if f32::from_bits(want).is_nan() {
+            assert!(f32::from_bits(got).is_nan(), "report {i}");
+        } else {
+            assert_eq!(got, want, "report {i}");
+        }
     }
     let actual =
         unsafe { std::slice::from_raw_parts(down.cpu_ptr().unwrap().cast::<u32>(), after.len()) };
+    // The public edge vectors allow the NaN payload to change on
+    // conversion. Check its class and retain the other 21 packed bits.
+    for i in nan_green {
+        let green = (actual[i] >> 11) & 0x7ff;
+        assert!(green > 0x7c0, "expected green NaN at word {i}");
+        after[i] = (after[i] & !(0x7ff << 11)) | (green << 11);
+    }
     for (sub, row) in rows.iter().enumerate() {
         for y in 0..row.num_rows {
             let a =
@@ -196,27 +244,47 @@ pub(super) fn exercise(q: &Queue, native: bool, first: u32, count: u32, null: bo
             assert_eq!(&actual[a..b], &after[a..b], "subresource {sub}, row {y}");
         }
     }
-    eprintln!("R11G11B10 first={first} count={count} null={null} project={project} passed");
+    eprintln!("R11G11B10 {case:?} first={first} count={count} passed");
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
-    exercise(q, native, 0, 6, false, false);
-    exercise(q, native, 1, 4, true, false);
-    if native {
-        exercise(q, true, 0, 1, true, true);
+    for case in [
+        Case::All,
+        Case::Whole,
+        Case::Range,
+        Case::Single,
+        Case::NullExchange,
+        Case::Edges,
+    ] {
+        exercise(q, native, case);
     }
+    if native {
+        exercise(q, true, Case::Projected);
+    }
+}
+
+pub(super) const CAPTURES: [&str; 5] = [
+    "r11-all",
+    "r11-whole",
+    "r11-range",
+    "r11-single",
+    "r11-null",
+];
+
+pub(super) fn capture(q: &Queue, name: &str) {
+    let case = match name {
+        "r11-all" => Case::All,
+        "r11-whole" => Case::Whole,
+        "r11-range" => Case::Range,
+        "r11-single" => Case::Single,
+        "r11-null" => Case::NullExchange,
+        _ => panic!("unknown packed capture"),
+    };
+    exercise(q, false, case);
 }
 
 #[test]
 #[ignore = "physical packed array checks"]
 fn physical() {
-    let native = env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc");
-    assert!(native || verified());
-    run(
-        &Queue::new(ListType::Direct, "packed array").unwrap(),
-        native,
-    );
-    if native {
-        converters::assert_no_converters()
-    }
+    qualified_physical("packed array checks", 1, run);
 }

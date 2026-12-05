@@ -257,42 +257,8 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
         Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
-    let hp = HeapProperties {
-        Type: heap_type::DEFAULT,
-        ..Default::default()
-    };
-    let heap = Arc::new(
-        Heap::new(
-            &HeapDesc {
-                SizeInBytes: allocation_info(&d).unwrap().0,
-                Properties: hp,
-                ..Default::default()
-            },
-            "array placement",
-        )
-        .unwrap(),
-    );
-    // A single-mip default view can be the parent itself. Exercise this
-    // for every access, including the shared writable view.
     let whole = shape == Shape::Whole;
-    let images: Vec<_> = if whole {
-        (0..4)
-            .map(|mip| {
-                let single = ResourceDesc {
-                    Width: d.Width >> mip,
-                    Height: d.Height >> mip,
-                    MipLevels: 1,
-                    ..d
-                };
-                Resource::new_committed_default(&single, &hp, "whole array").unwrap()
-            })
-            .collect()
-    } else {
-        vec![Resource::new_placed_default(&heap, 0, &d, "RG8 mips").unwrap()]
-    };
-    let image = |mip: u32| &images[if whole { mip as usize } else { 0 }];
-    let subresource =
-        |sub: u32| CopyLoc::Subresource(image(sub % 4), if whole { sub / 4 } else { sub });
+    let images = MipImages::new(&d, whole);
     let (before, after, expected) = oracle(shape, peer, null_store);
     let upload = buffer(&before);
     let down = buffer(&[GUARD; MAX_WORDS]);
@@ -305,7 +271,7 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
         let (exchange, peer_first, peer_count) = peer.view(shape);
         for (i, mip) in [0, exchange, 1, exchange, 3].into_iter().enumerate() {
             let null = i == 4 && null_store || i == 3 && peer == Peer::Null;
-            let r = (!null).then(|| image(mip));
+            let r = (!null).then(|| images.image(mip));
             if (whole && !null) || (i == 0 && project) {
                 table.set(i, r, None);
             } else if project && !(null && i == 3) {
@@ -333,7 +299,7 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
     l.begin(&alloc).unwrap();
     for sub in 0..d.subresource_count() {
         l.copy_texture_region(
-            subresource(sub),
+            images.subresource(sub),
             [0; 3],
             CopyLoc::Footprint(&upload, fp(sub)),
             None,
@@ -351,7 +317,7 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
         l.copy_texture_region(
             CopyLoc::Footprint(&down, fp(sub)),
             [0; 3],
-            subresource(sub),
+            images.subresource(sub),
             None,
         )
         .unwrap();
@@ -367,12 +333,15 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
         if project && peer == Peer::Shared {
             // A matching array at the same mip and a projected sibling
             // are distinct publications even though they alias one owner.
-            table.set(3, Some(image(1)), Some(&[RG8, 5, 1, 0, 1]));
+            table.set(3, Some(images.image(1)), Some(&[RG8, 5, 1, 0, 1]));
             rejected(q, &l, "overlapping texture mip");
             bind(project);
         }
         if shape == Shape::Subrange && peer == Peer::Shared {
-            table.reject_edits(q, &l, image(1), &heap);
+            let MipImages::Placed(heap, image) = &images else {
+                unreachable!()
+            };
+            table.reject_edits(q, &l, image, heap);
             // Matching array dimensions alone do not qualify ExecuteIndirect.
             let args = buffer(&[1, 1, 4]);
             let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
@@ -400,7 +369,7 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
         let accepted = q.try_submit(&[&l.cb]);
         q.flush_timeline();
         let unchanged = entries() == original;
-        drop((l, table, images, heap));
+        drop((l, table, images));
         gate.signal_cpu(1);
         accepted.unwrap();
         assert!(unchanged);
@@ -435,10 +404,6 @@ fn exercise(q: &Queue, native: bool, shader: &[u8], shape: Shape, peer: Peer, nu
 }
 
 pub(super) fn run(q: &Queue, native: bool) {
-    assert!(
-        native || super::super::packed::verified(),
-        "RG8 reference dispatch requires the qualified device"
-    );
     for shader in [FLOAT, UNORM] {
         exercise(q, native, shader, Shape::Subrange, Peer::Adjacent, false);
         for shape in [
@@ -472,31 +437,5 @@ pub(super) fn capture(q: &Queue, name: &str) {
 #[test]
 #[ignore = "focused RG8 array check with native or reference Metal libraries"]
 fn physical() {
-    let q = Queue::new(ListType::Direct, "RG8 array checks").unwrap();
-    let native = env::var("PORT_SHADER_COMPILER").as_deref() != Ok("msc");
-    if !native {
-        return run(&q, false);
-    }
-    let cache = d3d12_metal::metal::pipeline::pso_cache().unwrap();
-    let cached = env::var("PORT_SHADER_BACKEND").as_deref() == Ok("cache-only");
-    // Instrumented PSOs cannot supply a reusable Metal archive.
-    let instrumented = env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1");
-    if cached && !instrumented {
-        dxil_metal::pso_cache::run_archive_only(|| run(&q, true));
-        assert_eq!(cache.stats().compiles, 0);
-        assert!(cache.stats().archive_hits >= 2);
-    } else {
-        run(&q, true);
-        if !instrumented {
-            cache.flush().unwrap();
-        }
-    }
-    if cached {
-        let stats = ShaderPipeline::global().unwrap().stats();
-        assert_eq!(stats.compiles, 0);
-        assert!(stats.disk_hits >= 2);
-        eprintln!("{} shader disk hits, zero conversions", stats.disk_hits);
-    }
-    eprintln!("{:?}", cache.stats());
-    converters::assert_no_converters();
+    qualified_physical("RG8 array checks", 2, run);
 }
