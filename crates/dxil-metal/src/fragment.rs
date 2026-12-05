@@ -126,6 +126,44 @@ pub enum FragmentDepth {
     GreaterEqual = 3,
 }
 
+/// Adaptations of an unlinked pixel entry. Every declared channel is exposed.
+/// This ABI makes no assumptions about attachment formats or blend equations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StandaloneOutputs {
+    pub colors: FragmentTargets,
+    pub depth: FragmentDepth,
+    pub coverage: bool,
+    /// Per-slot RGBA bits that may lack a store on a surviving return. On
+    /// those paths the native entry supplies a zero word for that lane.
+    pub possibly_unwritten: [u8; 8],
+    /// Explicit integer slots receiving every original float32 register word
+    /// as uint. No channel is narrowed or numerically converted.
+    pub float_bits_to_uint: u8,
+}
+
+impl StandaloneOutputs {
+    pub(crate) fn adapted(&self) -> bool {
+        self.possibly_unwritten != [0; 8] || self.float_bits_to_uint != 0
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.adapted()
+            && self.colors.iter().enumerate().all(|(slot, target)| {
+                let cast = self.float_bits_to_uint & (1 << slot) != 0;
+                let missing = self.possibly_unwritten[slot];
+                match target {
+                    None => !cast && missing == 0,
+                    Some(t) => {
+                        t.valid()
+                            && t.mask == (1 << t.width) - 1
+                            && missing & !t.mask == 0
+                            && (!cast || t.component == FragmentComponent::Uint)
+                    }
+                }
+            })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FragmentOutputs {
     /// Only emitted fields. Lanes outside the mask are unobservable padding.

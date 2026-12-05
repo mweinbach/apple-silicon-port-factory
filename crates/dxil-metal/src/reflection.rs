@@ -100,6 +100,12 @@ pub enum StageInfo {
         outputs: crate::FragmentOutputs,
         discards: bool,
     },
+    /// Full source widths with explicit standalone adaptations. This never
+    /// satisfies a linked pipeline's output projection.
+    StandaloneFragment {
+        outputs: crate::StandaloneOutputs,
+        discards: bool,
+    },
     Geometry {
         outputs: Vec<VertexAttribute>,
         is_passthrough: bool,
@@ -152,13 +158,18 @@ pub enum StageInfo {
 }
 
 impl StageInfo {
-    /// Color count, integer slot mask and discard use for either fragment ABI.
+    /// Color count, integer slot mask and discard use across fragment ABIs.
     pub fn fragment_summary(&self) -> Option<(i32, u8, bool)> {
         match self {
             Self::Fragment { num_render_targets, rt_index_int, discards } => {
                 Some((*num_render_targets, *rt_index_int, *discards))
             }
             Self::LinkedFragment { outputs, discards } => Some((
+                outputs.colors.iter().flatten().count() as i32,
+                crate::fragment::integer_mask(&outputs.colors),
+                *discards,
+            )),
+            Self::StandaloneFragment { outputs, discards } => Some((
                 outputs.colors.iter().flatten().count() as i32,
                 crate::fragment::integer_mask(&outputs.colors),
                 *discards,

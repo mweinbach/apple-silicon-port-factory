@@ -191,6 +191,12 @@ pub(crate) fn put_reflection(w: &mut Writer, s: &ShaderReflection) {
                 .bool(outputs.coverage)
                 .bool(*discards);
         }
+        StageInfo::StandaloneFragment { outputs, discards } => {
+            w.u8(12).u8(outputs.float_bits_to_uint);
+            w.buf.extend_from_slice(&outputs.possibly_unwritten);
+            w.buf.extend_from_slice(&crate::fragment::encode(&outputs.colors));
+            w.u8(outputs.depth as u8).bool(outputs.coverage).bool(*discards);
+        }
         StageInfo::Geometry {
             outputs,
             is_passthrough,
@@ -329,6 +335,7 @@ pub(crate) fn get_reflection(r: &mut Reader) -> Result<ShaderReflection, Error> 
         8 => StageInfo::Amplification { threadgroup_size: r.u32x3()?, max_payload_size_in_bytes: r.u32()? },
         9 => StageInfo::RayTracing { is_indirect_intersection_function: r.bool()? },
         tag @ (10 | 11) => fragment::reflection(r, tag == 11)?,
+        12 if stage == ShaderStage::Fragment => fragment::standalone(r)?,
         _ => return Err(bad("stage info tag")),
     };
     let json = r.string()?;
@@ -355,13 +362,18 @@ pub(crate) fn get_shader(r: &mut Reader, key: u128) -> Result<CompiledShader, Er
     if r.remaining() != 0 {
         shader.native_bindings = Some(bindings::get(r, producer)?);
     }
+    if matches!(shader.reflection.info, StageInfo::StandaloneFragment { .. })
+        && (producer != crate::ShaderProducer::NativeDxil || shader.stage != ShaderStage::Fragment)
+    {
+        return Err(bad("standalone fragment adaptations require a native DXIL pixel shader"));
+    }
     if matches!(&shader.native_bindings, Some(crate::native::NativeBindings::Dxil(rows))
         if rows.iter().any(|a| a.raster_ordered))
         && (shader.stage != ShaderStage::Fragment
             || shader.reflection.stage != ShaderStage::Fragment
             || !matches!(
                 shader.reflection.info,
-                StageInfo::LinkedFragment { .. } | StageInfo::Fragment { .. }
+                StageInfo::LinkedFragment { .. } | StageInfo::StandaloneFragment { .. } | StageInfo::Fragment { .. }
             ))
     {
         return Err(bad("ordered bindings require native fragment reflection"));

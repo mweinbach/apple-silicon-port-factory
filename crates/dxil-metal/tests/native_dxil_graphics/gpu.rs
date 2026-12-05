@@ -12,6 +12,8 @@ use std::{path::Path, process::Command, ptr::NonNull};
 
 #[path = "defined.rs"]
 mod defined;
+#[path = "standalone_gpu.rs"]
+mod standalone_gpu;
 
 type Texture = Retained<Obj<dyn MTLTexture>>;
 type Buffer = Retained<Obj<dyn MTLBuffer>>;

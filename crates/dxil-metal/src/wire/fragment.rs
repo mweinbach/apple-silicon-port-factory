@@ -66,6 +66,41 @@ pub(super) fn reflection(r: &mut Reader<'_>, extended: bool) -> Result<StageInfo
     if colors.iter().flatten().any(|t| t.mask == 0) {
         return Err(bad("empty emitted fragment target"));
     }
+    let (depth, coverage, discards) = flags(r)?;
+    Ok(StageInfo::LinkedFragment {
+        outputs: FragmentOutputs {
+            colors,
+            depth,
+            coverage,
+            unspecified_alpha,
+            float_bits_to_uint,
+        },
+        discards,
+    })
+}
+
+pub(super) fn standalone(r: &mut Reader<'_>) -> Result<StageInfo, Error> {
+    let float_bits_to_uint = r.u8()?;
+    let mut possibly_unwritten = [0; 8];
+    for mask in &mut possibly_unwritten {
+        *mask = r.u8()?;
+    }
+    let colors = targets(r)?;
+    let (depth, coverage, discards) = flags(r)?;
+    let outputs = crate::StandaloneOutputs {
+        colors,
+        depth,
+        coverage,
+        possibly_unwritten,
+        float_bits_to_uint,
+    };
+    if !outputs.valid() {
+        return Err(bad("invalid standalone fragment adaptations"));
+    }
+    Ok(StageInfo::StandaloneFragment { outputs, discards })
+}
+
+fn flags(r: &mut Reader<'_>) -> Result<(FragmentDepth, bool, bool), Error> {
     let depth = match r.u8()? {
         0 => FragmentDepth::None,
         1 => FragmentDepth::Any,
@@ -78,16 +113,7 @@ pub(super) fn reflection(r: &mut Reader<'_>, extended: bool) -> Result<StageInfo
         1 => Ok(true),
         _ => Err(bad("fragment flag")),
     };
-    Ok(StageInfo::LinkedFragment {
-        outputs: FragmentOutputs {
-            colors,
-            depth,
-            coverage: flag()?,
-            unspecified_alpha,
-            float_bits_to_uint,
-        },
-        discards: flag()?,
-    })
+    Ok((depth, flag()?, flag()?))
 }
 
 #[cfg(test)]
@@ -103,6 +129,66 @@ mod tests {
             mask,
             width,
         })
+    }
+
+    #[test]
+    fn standalone_wire_keeps_full_widths_and_rejects_malformed_or_linked_masks() {
+        let mut outputs = crate::StandaloneOutputs {
+            float_bits_to_uint: 4,
+            depth: FragmentDepth::GreaterEqual,
+            coverage: true,
+            ..Default::default()
+        };
+        outputs.colors[2] = field(Uint, 15, 4);
+        outputs.colors[7] = field(Sint, 3, 2);
+        outputs.possibly_unwritten[2] = 10;
+        outputs.possibly_unwritten[7] = 1;
+        let mut r = ShaderReflection {
+            stage: ShaderStage::Fragment,
+            function_name: "pixel".into(),
+            resources: vec![],
+            needs_function_constants: false,
+            function_constants: vec![],
+            info: StageInfo::StandaloneFragment {
+                outputs,
+                discards: true,
+            },
+            json: String::new(),
+        };
+        let mut w = Writer::default();
+        put_reflection(&mut w, &r);
+        assert_eq!(get_reflection(&mut Reader::new(&w.buf)).unwrap(), r);
+        for n in 0..w.buf.len() {
+            assert!(get_reflection(&mut Reader::new(&w.buf[..n])).is_err());
+        }
+        r.stage = ShaderStage::Vertex;
+        let mut wrong = Writer::default();
+        put_reflection(&mut wrong, &r);
+        assert!(get_reflection(&mut Reader::new(&wrong.buf)).is_err());
+
+        let mut payload = vec![outputs.float_bits_to_uint];
+        payload.extend(outputs.possibly_unwritten);
+        payload.extend(crate::fragment::encode(&outputs.colors));
+        payload.extend([3, 1, 1]);
+        assert_eq!(standalone(&mut Reader::new(&payload)).unwrap(), r.info);
+        // Wrong slot or class, nonexistent or out-of-range missing lanes,
+        // a linked partial mask, noncanonical depth and flags.
+        for (index, byte) in [
+            (0, 1),
+            (0, 128),
+            (1, 1),
+            (8, 4),
+            (16, 7),
+            (33, 4),
+            (34, 2),
+            (35, 2),
+        ] {
+            let mut bad = payload.clone();
+            bad[index] = byte;
+            assert!(standalone(&mut Reader::new(&bad)).is_err(), "byte {index}");
+        }
+        payload[..9].fill(0);
+        assert!(standalone(&mut Reader::new(&payload)).is_err());
     }
 
     #[test]

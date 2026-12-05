@@ -277,8 +277,16 @@ fn compile(
             .as_mut()
             .ok_or_else(|| invalid("missing pixel interface"))?
             .project_outputs(&targets)?;
+    } else if stage == ShaderStage::Fragment {
+        ir.graphics
+            .as_mut()
+            .ok_or_else(|| invalid("missing pixel interface"))?
+            .standalone_outputs(opts.int_rt_mask)?;
     }
     let (plan, optimizations) = lower(&mut ir, req, passes, dumps)?;
+    if stage == ShaderStage::Fragment && opts.native_fragment.is_none() {
+        graphics::Interface::finish_standalone(&mut ir)?;
+    }
     if ordered && !plan.access.iter().any(|a| a.raster_ordered) {
         return Err(unsupported(
             "no live binding for the original raster order requirement",

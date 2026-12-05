@@ -15,7 +15,7 @@ impl Interface {
         if ir.globals.values().any(|g| g.initial.is_none()) || super::uses(ir, 80) {
             return Err(unsupported("threadgroup storage or barrier in graphics"));
         }
-        self.check_writes(ir)
+        self.check_writes(ir).map(|_| ())
     }
 
     pub(in crate::native_dxil) fn field(
@@ -55,20 +55,29 @@ impl Interface {
     }
 
     /// Intersect definitely written lanes on surviving incoming edges, including
-    /// loop back edges. A standalone entry must provide every declared lane.
-    fn check_writes(&self, ir: &Shader) -> Result<()> {
+    /// loop back edges. Record the union of missing standalone color lanes.
+    /// At each merge the set of definitely written lanes can only shrink.
+    pub(super) fn check_writes(&self, ir: &Shader) -> Result<[u8; 8]> {
+        let mut missing = [0; 8];
         if self.outputs.is_empty() {
-            return Ok(());
+            return Ok(missing);
         }
         let mut incoming = vec![None; ir.blocks.len()];
         incoming[0] = Some(vec![0u8; self.outputs.len()]);
         let mut todo = VecDeque::from([0]);
         'block: while let Some(b) = todo.pop_front() {
             let mut set = incoming[b].as_ref().unwrap().clone();
-            let complete = |set: &[u8], what: &str| -> Result<()> {
+            let mut complete = |set: &[u8], what: &str| -> Result<()> {
                 for (f, &mask) in self.outputs.iter().zip(set) {
                     let required = self.output_mask(f);
                     if mask & required != required {
+                        // D3D11.3 §16.9.1 leaves a declared pixel color channel
+                        // without a write undefined. This says nothing about
+                        // depth, coverage, pre-raster outputs or a linked ABI.
+                        if self.standalone.is_some() && f.semantic == Semantic::Target {
+                            missing[f.index as usize] |= required & !mask;
+                            continue;
+                        }
                         return Err(unsupported(format!(
                             "block {b} may {what} incomplete {}{} (mask {mask:#x}, need {required:#x})",
                             f.name, f.index
@@ -120,7 +129,7 @@ impl Interface {
                 todo.push_back(next);
             }
         }
-        Ok(())
+        Ok(missing)
     }
 }
 
