@@ -1138,6 +1138,7 @@ impl CommandList {
             fence: used_fence,
         };
         let mut ordered_reader = None;
+        let mut ordered_fragment = None;
         if scaler.classic {
             // All guest scaler operands already have placement contacts.
             // Release aliases in the prefix before its event signals the
@@ -1145,7 +1146,8 @@ impl CommandList {
             // the actual whole clear orders aliases again on both sides.
             if self.temporal_segments.is_empty() {
                 ordered_reader = self.native_checks.as_ref().and_then(|p| p.indirect_clear_reader());
-                if ordered_reader.is_some() {
+                ordered_fragment = self.native_checks.as_ref().and_then(|p| p.fragment_clear_start);
+                if ordered_reader.is_some() || ordered_fragment.is_some() {
                     self.order_placements();
                     self.end_encoder();
                 }
@@ -1190,6 +1192,9 @@ impl CommandList {
         )?;
         if let Some(start) = ordered_reader {
             self.native_checks.as_mut().unwrap().indirect_clear_start = start;
+        }
+        if let Some(start) = ordered_fragment {
+            self.native_checks.as_mut().unwrap().fragment_clear_start = Some(start);
         }
         Ok(true)
     }
@@ -1602,6 +1607,7 @@ impl CommandList {
         if let Some(plan) = &mut self.native_checks {
             plan.color_start = plan.steps.len();
             plan.indirect_clear_start = plan.steps.len();
+            plan.fragment_clear_start = None;
         }
         let policy = metalfx_post_sync_policy(
             output_usage,

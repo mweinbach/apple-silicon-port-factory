@@ -7,6 +7,8 @@ use d3d12_metal::metal::{
     resource::allocation_info,
 };
 
+#[path = "clear_growth/fragment.rs"]
+mod fragment;
 #[path = "clear_growth/guards.rs"]
 mod guards;
 #[path = "clear_growth/lifetime.rs"]

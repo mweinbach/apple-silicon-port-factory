@@ -14,6 +14,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLHeap, MTLStorageMode, MTLTexture, MTLTextureType, MTLTextureUsage};
 use std::sync::Arc;
 
+mod fragment;
+pub(in crate::metal) use fragment::FragmentPipeline;
+
 // Both owners are different extents of the same typed RT/UAV.
 // Restrict heap flags to the placement class
 // restrictions compatible with an RT. Exclude shared and custom heaps.
@@ -31,6 +34,7 @@ pub(in crate::metal) struct ColorClear {
     size: [u32; 2],
     direct: Option<usize>,
     indirect: Option<usize>,
+    fragment: Option<usize>,
     // Index of the actual utility dispatch's write in this plan. The same
     // snapshot and bound heap govern both admission and later write credit.
     uav: Option<usize>,
@@ -154,6 +158,14 @@ impl Plan {
 }
 
 impl ColorClear {
+    pub(in crate::metal::native) fn traces_compute(&self) -> bool {
+        self.direct.is_some() || self.indirect.is_some()
+    }
+
+    pub(in crate::metal::native) fn traces_fragment(&self) -> bool {
+        self.fragment.is_some()
+    }
+
     // The caller checks the original clear, arguments and predication,
     // then records this step only after encoding a real clear and store.
     pub(in crate::metal) fn capture(
@@ -204,15 +216,34 @@ impl ColorClear {
         } else {
             None
         };
-        direct.or(indirect)?;
+        let fragment = if format == 26 && owner.history.is_some() && !plan.pending_depth()
+            && plan.rays.is_empty()
+        {
+            plan.fragment_clear_start
+        } else {
+            None
+        };
+        direct.or(indirect).or(fragment)?;
         Some(Self {
             target: RecordedResource::capture(r),
             image,
             size,
             direct,
             indirect,
+            fragment,
             uav: None,
         })
+    }
+
+    pub(in crate::metal) fn record_rtv(mut self, plan: &mut Plan, first: usize) {
+        // Only the observation just made by this exact Clear/Store can
+        // support the fragment switch. Never search for an earlier clear.
+        if !matches!(plan.encoded_clears.get(first..),
+            Some([write]) if write.rtv_for(&self.target))
+        {
+            self.fragment = None;
+        }
+        plan.steps.push(Step::ColorClear(self));
     }
 
     pub(in crate::metal) fn record_uav(
@@ -252,16 +283,23 @@ impl ColorClear {
         }
         // The switch, lease and warning remain provisional until the
         // entire Execute (including the physical extension) is admitted.
-        let Some(read) = keep.activity.clear_after_read(next, self.size, |r| {
-            if r.indirect.is_some() {
-                self.indirect
-            } else {
-                self.direct
-            }
+        let Some(read) = keep.activity.clear_after_read(next, self.size, |r| match r.kind {
+            Reader::Direct => self.direct,
+            Reader::Indirect(_) => self.indirect,
+            Reader::Fragment { .. } => self.fragment,
         }) else {
             return Err(error);
         };
-        if let Some(old) = read.indirect {
+        if let Reader::Fragment { image, shader, .. } = read.kind {
+            keep.require_clear_bounds(read.range, image, next, self.image)
+                .map_err(|reason| format!("{error} ({reason})"))?;
+            keep.handoff_warnings.push(format!(
+                "compatibility placed color clear without a D3D aliasing barrier: possible fragment SRV read t{} space {} at step {}, PS {shader:032x}, heap {:#x}, owner {:#x} {:?} [{:#x},{:#x}) to owner {:#x} {:?} [{:#x},{:#x}), DXGI 26. Metal orders the requested whole ClearRenderTargetView at step {step}. No contents inherited. Earlier invalidated samples have no promised value",
+                read.register, read.space, read.step, next.heap,
+                read.range.owner, read.size, read.range.lo, read.range.hi,
+                next.owner, self.size, next.lo, next.hi,
+            ));
+        } else if let Reader::Indirect(old) = read.kind {
             let (name, format) = if let Some(index) = self.uav {
                 let (view, bound) = plan
                     .encoded_clears
@@ -305,18 +343,37 @@ impl ColorClear {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reader {
+    Direct,
+    Indirect(Image),
+    Fragment { image: Image, shader: u128, binding: Binding },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Read {
     pub(super) range: Range,
     pub(super) size: [u32; 2],
     pub(super) step: usize,
     pub(super) register: u32,
     pub(super) space: u32,
-    // Only a plain indirect read may enter the protected resize path.
-    // The original direct packed-color decision remains independent.
-    pub(super) indirect: Option<Image>,
+    kind: Reader,
 }
 
-pub(super) struct Readers {
+impl Read {
+    pub(super) fn indirect(self) -> Option<Image> {
+        match self.kind {
+            Reader::Indirect(image) => Some(image),
+            _ => None,
+        }
+    }
+}
+
+pub(super) enum Readers {
+    Compute(ComputeReaders),
+    Fragment { step: usize, reads: Vec<Read> },
+}
+
+pub(super) struct ComputeReaders {
     step: usize,
     indirect: bool,
     render: bool,
@@ -335,18 +392,18 @@ impl Pins {
             return;
         };
         if possible_reader(group, indirect) {
-            spans.colors = Some(Box::new(Readers {
+            spans.colors = Some(Box::new(Readers::Compute(ComputeReaders {
                 step,
                 indirect,
                 render,
                 reads: Vec::new(),
-            }));
+            })));
         }
     }
 
     pub(in crate::metal::native) fn exclude_indirect_color(&mut self) {
         if let Some(spans) = &mut self.dispatch {
-            if spans.colors.as_ref().is_some_and(|r| r.indirect) {
+            if matches!(spans.colors.as_deref(), Some(Readers::Compute(r)) if r.indirect) {
                 spans.colors = None;
             }
         }
@@ -360,8 +417,13 @@ impl Pins {
         owner: &Arc<Resident>,
         view: &View,
     ) {
-        let Some(readers) = self.dispatch.as_mut().and_then(|s| s.colors.as_mut()) else {
-            return;
+        let readers = match self.dispatch.as_mut().and_then(|s| s.colors.as_deref_mut()) {
+            Some(Readers::Compute(r)) => r,
+            Some(Readers::Fragment { step, reads }) => {
+                reads.extend(fragment::read(*step, c, owner, view));
+                return;
+            }
+            None => return,
         };
         let a = &c.access;
         if !reads_color(c, readers.indirect) {
@@ -399,7 +461,7 @@ impl Pins {
             step: readers.step,
             register: a.register,
             space: a.space,
-            indirect: readers.indirect.then_some(image),
+            kind: if readers.indirect { Reader::Indirect(image) } else { Reader::Direct },
         });
     }
 
@@ -410,7 +472,11 @@ impl Pins {
         let Some(readers) = spans.colors.take() else {
             return;
         };
-        for read in readers.reads {
+        let reads = match *readers {
+            Readers::Compute(r) => r.reads,
+            Readers::Fragment { reads, .. } => reads,
+        };
+        for read in reads {
             if spans.sole_operand(read.range) {
                 self.activity.remember_color(read);
             }
@@ -437,7 +503,7 @@ mod tests {
         step: 7,
         register: 2,
         space: 0,
-        indirect: None,
+        kind: Reader::Direct,
     };
 
     fn active() -> Activity {

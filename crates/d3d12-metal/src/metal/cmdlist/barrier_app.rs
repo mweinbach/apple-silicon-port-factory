@@ -2061,6 +2061,9 @@ impl CommandList {
             && (self.native_checks.is_some() || native::enabled());
         if track {
             let plan = self.native_checks.get_or_insert_with(Default::default);
+            // Even an explicit alias with the wrong endpoints closes the
+            // implicit fragment window. Preserve the ordinary grants.
+            plan.fragment_clear_start = None;
             match aliases {
                 Some(pairs) if pairs.len() == count => {
                     plan.steps.extend(pairs.into_iter().map(Step::Alias));

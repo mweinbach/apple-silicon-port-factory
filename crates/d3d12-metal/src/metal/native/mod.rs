@@ -32,7 +32,7 @@ mod validate;
 mod view_lod;
 mod views;
 
-pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, RecordedResource};
+pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, FragmentPipeline, RecordedResource};
 pub(super) use registry::draw_copy;
 pub(super) use registry::render_load;
 #[cfg(target_os = "macos")]
@@ -70,6 +70,7 @@ pub(super) enum GroupKind {
 
 pub(super) struct Group {
     pub(super) direct: bool,
+    pub(super) fragment_reader: bool,
     pub(super) handoff: Option<std::sync::Arc<handoff::Arguments>>,
     pub(super) plain_indirect: bool,
     pub(super) tiles: Option<std::sync::Arc<tiles::Arguments>>,
@@ -115,6 +116,9 @@ pub(super) struct Plan {
     // Only a whole clear may look back through an explicitly ordered
     // classic temporal split for a possible plain indirect reader.
     pub(super) indirect_clear_start: usize,
+    // First issued fragment candidate since the last alias or opaque cut.
+    // Only an ordered classic split can carry this across command buffers.
+    pub(super) fragment_clear_start: Option<usize>,
     pub(super) roots: tables::Roots,
     line_cache: Option<line::Layout>,
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,

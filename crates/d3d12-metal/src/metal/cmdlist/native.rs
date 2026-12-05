@@ -171,19 +171,21 @@ impl CommandList {
     pub(super) fn record_native_direct(
         &mut self,
         indexed: bool,
-    ) -> Result<(Option<u64>, Range<usize>), String> {
+    ) -> Result<(Option<u64>, Range<usize>, Option<usize>), String> {
         if !self.native_graphics() {
             self.opaque_depth_work();
             self.finish_native_reads();
-            return Ok((None, 0..0));
+            return Ok((None, 0..0, None));
         }
         let start = self.native_checks.as_ref().map_or(0, |p| p.checks.len());
         let attachments = self.record_graphics_group(indexed, &[], true)?;
         if self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov) {
-            return Ok((None, attachments));
+            return Ok((None, attachments, None));
         }
-        let heap = self.native_checks.as_mut().unwrap().line_heap(start)?;
-        Ok((heap, attachments))
+        let plan = self.native_checks.as_mut().unwrap();
+        let heap = plan.line_heap(start)?;
+        let reader = plan.fragment_candidate(start, self.gfx.pso.as_ref().unwrap());
+        Ok((heap, attachments, reader))
     }
 
     /// Only consecutive ordinary draws may share the native dependency.
@@ -370,6 +372,7 @@ impl CommandList {
         }
         let mut group = native::Group {
             direct: false,
+            fragment_reader: false,
             handoff: None,
             plain_indirect: false,
             tiles: None,

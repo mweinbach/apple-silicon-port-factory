@@ -237,14 +237,14 @@ impl Plan {
         }
         let size = draw.image.render_size().ok_or("missing render extent")?;
         let Some(read) = keep.activity.clear_after_read(next, size, |r| {
-            (r.step < point.at && r.indirect?.render_size().is_some()).then_some(start)
+            (r.step < point.at && r.indirect()?.render_size().is_some()).then_some(start)
         }) else {
             return Err(error);
         };
         // All following checks, including ordinary simultaneous inputs,
         // still run. Nothing in the reusable recording changes on refusal.
         keep.allocations.insert(next.owner, owner);
-        keep.require_render_resize(read.range, read.indirect.unwrap(), next, draw.image)
+        keep.require_render_resize(read.range, read.indirect().unwrap(), next, draw.image)
             .map_err(|e| format!("{error} ({e})"))?;
         keep.loads.staged.push(Staged {
             point: point.clone(),
