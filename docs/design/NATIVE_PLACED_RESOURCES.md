@@ -35,8 +35,8 @@ is still live under the registry lock. Only after admission do queue leases
 keep allocations, views, pool slots and parent heaps resident through the
 timeline. An older lease cannot make a retired owner usable by a later list.
 
-A fixed root, vertex, index, predicate or indirect address also records the
-allocation generation. Submission must find the same unique live buffer.
+An address-only root, vertex, index, predicate or indirect binding records
+the allocation generation. Submission must find the same unique live buffer.
 An equal GPU address can belong to a replacement. A predecessor lookup can
 also hide an enclosing allocation, so the registry checks for overlapping
 addresses on both sides of a potentially aliased buffer. An ambiguous raw
@@ -45,6 +45,18 @@ table can still change after Close and undergoes the normal final slot and
 view checks. The guest bridge checks the ranges in the named buffers before
 forming addresses for [indirect commands](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect)
 and [predication](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-setpredication).
+
+A tracked SRV or UAV write identifies the exact resource even if two live
+Metal buffers have identical GPU addresses. A tracked copy preserves that
+identity. Check the descriptor bytes, class, publication generation and
+access type, then look up that owner at its own registered base. Check the
+entire extent against that allocation and its flags. For a
+[structured UAV counter](https://learn.microsoft.com/en-us/windows/win32/direct3d12/uav-counters),
+do this independently for the data and the counter word. Both participate
+in placement checks, including the case where they belong to the same
+resource. A raw overwrite loses the write history. Final guest release
+removes the owner from address lookup even if deferred destruction or
+earlier queue work keeps its Metal allocation alive.
 
 ## Ordered reuse
 
@@ -98,6 +110,12 @@ Execute calls and cross-queue waits. The
 [fixed root test](../../crates/d3d12-metal/tests/gpu_native_bindings/batches/placed.rs)
 checks replacement, nested placements and retirement with a guarded
 compute readback. The
+[structured view](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_views.rs)
+and [counter](../../crates/d3d12-metal/tests/gpu_native_bindings/placed_counter.rs)
+cases switch between live aliases and repair a staged descriptor after
+Close. The counter test checks the exact count, padding and set of values.
+The source issues two separate atomic operations, so it leaves the order
+of returned values open. The
 [guest COM test](../../crates/win32-rt/tests/d3d12_native_errors/placed.rs)
 also checks defined buffer inheritance with no intervening initialization
 of the destination. Both harnesses run cache-only readers.
@@ -114,4 +132,7 @@ PORT_SHADER_COMPILER=native PORT_REQUIRE_NATIVE_TESTS=1 cargo test --locked -p w
 ```
 
 Repeat the draw test with `MTL_SHADER_VALIDATION=0 PORT_EI_ICB=1` for the
-ordinary indirect command buffer path. Keep API validation enabled.
+ordinary indirect command buffer path. Keep API validation enabled. On an
+M3 Ultra, the same live placements shared GPU addresses in this mode and
+had distinct addresses with shader validation enabled. Each test reports
+which address layout it observed.
