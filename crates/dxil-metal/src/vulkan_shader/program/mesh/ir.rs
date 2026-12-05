@@ -460,8 +460,15 @@ pub(super) fn emit(s: &Source<'_>, adapted: Adapted) -> Result<(StageInfo, Strin
             })
         })
         .transpose()?;
-    let plan = BindingPlan::for_entry(&m, uses, &BindingOptions::default(), MetalLimits::default())
-        .map_err(|e| unsupported(e.to_string()))?;
+    // This host binds discrete slots and supplies no descriptor array tables.
+    let plan = BindingPlan::for_entry(
+        &m,
+        uses,
+        &BindingOptions::default(),
+        MetalLimits::default(),
+        false,
+    )
+    .map_err(|e| unsupported(e.to_string()))?;
     // The mesh wrapper declares WorkGroup variables statically. Object
     // entries use the normal dynamic threadgroup arguments in declaration order.
     let shared_bytes = plan.threadgroup_memory.iter().map(|v| v.length).sum();
