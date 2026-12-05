@@ -1,5 +1,5 @@
-//! Implicit 2D and array lookups, with independent control over footprint,
-//! layer, queried level and the two volatile descriptors.
+//! 2D and array lookups with independently controlled footprints, layers,
+//! queried levels and volatile image and sampler descriptors.
 use super::*;
 use d3d12_metal::{
     metal::{
@@ -17,6 +17,8 @@ use objc2_metal::MTLCullMode;
 
 #[path = "view_lod/heap.rs"]
 mod heap;
+#[path = "view_lod/links.rs"]
+mod links;
 
 const VS: &[u8] = include_bytes!("../fixtures/single_slice.vs.dxil");
 const PS: &[u8] = include_bytes!("../fixtures/view_lod.ps.dxil");
@@ -48,21 +50,6 @@ fn image(q: &Queue, layers: u16, bc: bool) -> Box<Resource> {
         },
         ..Default::default()
     };
-    let h = Arc::new(
-        Heap::new(
-            &HeapDesc {
-                SizeInBytes: allocation_info(&desc).unwrap().0,
-                Properties: HeapProperties {
-                    Type: heap_type::DEFAULT,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            "placed mip ramp",
-        )
-        .unwrap(),
-    );
-    let r = Box::new(Resource::new_placed_default(&h, 0, &desc, "mip ramp").unwrap());
     let mut words = vec![];
     let mut copies = vec![];
     for layer in 0..u32::from(layers) {
@@ -89,7 +76,31 @@ fn image(q: &Queue, layers: u16, bc: bool) -> Box<Resource> {
             copies.push(fp);
         }
     }
-    let upload = buffer(&words);
+    upload_image(q, desc, &words, copies)
+}
+
+fn upload_image(
+    q: &Queue,
+    desc: ResourceDesc,
+    words: &[u32],
+    copies: Vec<PlacedFootprint>,
+) -> Box<Resource> {
+    let h = Arc::new(
+        Heap::new(
+            &HeapDesc {
+                SizeInBytes: allocation_info(&desc).unwrap().0,
+                Properties: HeapProperties {
+                    Type: heap_type::DEFAULT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "placed mip ramp",
+        )
+        .unwrap(),
+    );
+    let r = Box::new(Resource::new_placed_default(&h, 0, &desc, "mip ramp").unwrap());
+    let upload = buffer(words);
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.begin(&alloc).unwrap();
@@ -550,8 +561,9 @@ fn ownership(
         "overlapping placed allocations",
     );
     drop(alias);
-    // A later failure must let a retry restore both private root pointers.
-    d.set(0, &one, &single(4.));
+    // Publish a private table with both a sibling ID and a relative floor.
+    // A later failure must let a retry restore the original root pointer.
+    d.set(0, &one, &[2, 4, 0x1688, 0, 2, 4, 0, 4f32.to_bits()]);
     assert!(q
         .try_submit(&[&retry.cb, &retry.cb])
         .unwrap_err()
@@ -617,6 +629,7 @@ pub(super) fn run(q: &Queue) {
     image_levels(q, &d, &two, &one);
     other_users(q, &d, &two, &p);
     sampler_changes(q, &d, &p, &two);
+    links::run(q, &d, &one);
     ownership(q, d, &p, two, one);
     heap::run(q);
 }

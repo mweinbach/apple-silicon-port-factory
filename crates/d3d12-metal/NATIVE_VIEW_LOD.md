@@ -1,13 +1,21 @@
 # Minimum mip levels on sampled views
 
-The native DXIL renderer supports two ways to apply a positive integral
-`ResourceMinLODClamp` in a fragment shader. Both keep the original mip
-chain and guest descriptors. A nonzero minimum needs one of these proofs.
+A native DXIL fragment shader can honor a positive integral
+`ResourceMinLODClamp` on a float `Texture2D` or `Texture2DArray`. The
+compiler records which samplers each image actually uses. At submission
+the renderer checks the final views and all those samplers. Each lookup
+then applies its own image minimum. For example, two views with minima
+1 and 3 can share a sampler without changing its state.
 
-| Image and sampler | Where the minimum applies |
-| --- | --- |
-| Direct heap float `Texture2D` or `Texture2DArray` and direct heap sampler | Each ordinary sample reads its own image descriptor. Several images can share one sampler. |
-| Fixed float `Texture2D` or `Texture2DArray` and exclusive fixed table sampler | A private copy of the sampler table carries the minimum for this draw. |
+| Image selection | Allowed operations for this proof | Where the shader gets the minimum |
+| --- | --- | --- |
+| Fixed table slot | `Sample`, `SampleBias`, `SampleLevel`, `SampleGrad`, optional `GetDimensions` | Selected image metadata, adjusted in a private table when the first mip is nonzero |
+| Uniform direct heap selection | `Sample` | Original image metadata on a matching view starting at mip zero |
+| Older library with one exclusive fixed table pair | Implicit `Sample`, optional dimension queries, checked against the original module | Private copy of the sampler slot |
+
+Both compiler paths allow table, static and uniform direct heap samplers
+when the checks below hold. Guest descriptors stay unchanged. A zero
+resource minimum needs no extra permission.
 
 ## Which level the shader samples
 
@@ -23,10 +31,11 @@ resource range. For a view starting at mip 2, a minimum of 4 therefore
 selects at least view level 2. A minimum of 1 leaves this view unrestricted.
 
 Let `r = max(0, ResourceMinLODClamp - MostDetailedMip)`. Require
-`r < mip_count` and `r <= sampler_max`. Over that interval the two
-clamps compose by replacing the sampler minimum with
-`max(sampler_min, r)`. The sampler ID, filter, anisotropy,
-maximum, bias and texture metadata all survive. The existing
+`r < mip_count` and `r <= sampler_max`. The
+[packed limits](../dxil-metal/src/native_dxil/sampler.rs) already
+require matching minification and magnification filters and representable
+endpoints over levels 0 through 31. Within these limits the two clamps
+compose by using `max(sampler_min, r)` as the lower endpoint. The existing
 [filter](../dxil-metal/src/native_dxil/texture/lod.metal) computes the
 footprint at the original extent and applies the limits before rounding
 or splitting the mip lookup. Array selection, spatial offsets and the
@@ -50,16 +59,9 @@ hardware minimum under API validation. Both paths work with the
 ordinary view on this device. The hardware view case needs separate
 device verification.
 
-## Direct heap selections
+## Why keep the entire view
 
-[Shader Model 6.6](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html)
-allows shaders to select resources and samplers independently. For example,
-two indices can select views with minima 0 and 2 and use one sampler with
-a minimum of 0. A single replacement sampler cannot implement both lookups.
-This path requires indices declared uniform. If the program varies such
-an index without marking it nonuniform, the source result can be undefined.
-
-Rebasing the view also changes filtering. The native anisotropic filter
+Moving the first mip can change filtering. The native anisotropic filter
 limits the tap count by the major span measured in original texels. A
 gradient spanning 2 by 0.5 texels uses two taps at anisotropy 2. Starting
 the view two mips later reduces those spans by four and leaves one tap,
@@ -68,128 +70,156 @@ the two taps gave 0.875 at the resource floor. The rebased lookup gave 1.
 This checks the native approximation. Direct3D permits implementation
 differences in anisotropic filtering.
 
-### Compiler and cache proof
+## Proving the image and sampler selections
 
-* [Inspect every surviving handle use](../dxil-metal/src/native_dxil/heap_lod.rs)
-  before emitting Metal. A qualifying image row is a uniform, direct
-  heap float 2D or 2D-array SRV. Every consumer must be an ordinary
-  `dx.op.sample` (60) with no instruction minimum and a qualifying direct
-  heap sampler. A second operation such as a gather or dimension query
-  disqualifies that row even if the aggregate access flags look identical.
-  Other rows can qualify independently.
-* The sampler row must also be uniform and carry positive evidence for
-  the footprint calculation (`ImplicitGradient`, `BiasedGradient` or
-  `DimensionAware`) and the absence of an instruction clamp. A sampler
-  can have other users that satisfy these constraints. Guarded selections,
-  comparison samplers and rows requiring zero bias do not qualify.
-* [Emit the minimum](../dxil-metal/src/native_dxil/texture/lod.rs) only for
-  proven rows. Read the low 32 bits of the selected image's metadata as
-  a float in the packed sampler path. Apply the larger lower endpoint
-  before choosing mips. The view starts at resource mip zero, so the
-  value is already relative to the view. Keep the original derivatives,
-  spatial taps, offsets, layer, bias and sampler. The unpacked sampler
-  branch remains available for zero resource minima.
-* Each proven image records all its sampler row numbers. Number the
-  original stage plan from zero, counting inline constants even though
-  submission skips their descriptor checks. The JSON report calls this list
-  `heap_lod_sampler_rows`. An empty list supplies no heap permission.
-* The [binding wire format](../dxil-metal/src/wire/bindings.rs) uses
-  wrapper tag 16 only for a nonempty link stream around an existing
-  native DXIL plan. Each linked image also requires kind 19 with
-  parameter 2 or 7 for the two shapes. Its stream entry identifies the
-  image row and a nonempty, strictly increasing list of sampler rows.
-  Each sampler ordinal carries its bitwise complement. The reader checks
-  both markers, lengths, row order, complements, indices, complete stream
-  consumption and the underlying plan's ordinary rules. Stage and
-  reflection must describe a fragment entry. Both cache load and live
-  recording check the linked row contracts. The standalone descriptor
-  check still rejects a nonzero minimum because it cannot see the paired
-  samplers or retained image.
-* Legacy plans retain their exact encodings and restrictions. An older
-  reader rejects the new tags. Loading or re-exporting an old library,
-  even one with matching sample flags, cannot confer the new proof.
-  The compiler namespace changes with the lowering. Regenerate libraries
-  to use this path. The guest slot remains 24 bytes.
+[Inspect each handle use](../dxil-metal/src/native_dxil/heap_lod.rs) in
+the final verified fragment IR. A fixed image must resolve to one literal
+table slot. A constant selection in a larger range can qualify.
+[Shader Model 6.6](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html)
+also permits independently indexed resource and sampler heaps. The proof
+requires uniform selections without conditional guards. Varying an index
+without the required nonuniform annotation can leave the source result
+undefined.
 
-### Submission
+For each eligible image, collect the sampler operand of every supported
+[DXIL operation](https://github.com/microsoft/DirectXShaderCompiler/blob/main/docs/DXIL.rst).
+The fixed case accepts opcodes 60 through 63 and permits a dimensions
+query (72) alongside sampling. A query alone grants no link. Direct heap
+images keep the narrower opcode 60 rule. A load, gather, comparison,
+instruction minimum or unrecognized consumer disqualifies that image.
+Other images can still qualify, even if they share a sampler. The sampler
+must prove absence of instruction clamps and support the existing LOD
+lowering. Fixed images also allow an explicit level or gradient as the
+only use of a sampler. A single image may use several samplers.
 
-1. Resolve each resource and sampler selection against the recorded root
-   arguments. A proven inline selector can narrow a span. Otherwise check
-   the full reachable range, including when indirect writes can change a
-   selector. Decline if the range cannot be validated. Never infer a
-   choice from mutable buffer contents.
-2. Under the registry lock, check the final descriptor writes and copies.
-   A clamped image requires the exact managed generation and publication,
-   readable color format, matching 2D or array type, plane, swizzle, mip
-   and slice intervals and retained allocation. The slot carries no mip
-   offset, so a nonzero minimum requires `MostDetailedMip == 0`. Keep
-   the published texture ID and the entire original subresource span for
-   alias, placement and lifetime checks. Every other consumer of the
-   same slot, including another stage, must qualify independently.
-3. After ordinary sampler validation, [check all linked selections](src/metal/native/view_lod.rs)
-   under the same lock. Each reachable sampler needs authenticated packed
-   limits, ordinary non-comparison sampling, no border addressing and a
-   maximum that reaches the image minimum. Taking the greatest required
-   minimum per sampler row makes this last check cheaper. That number is
-   never sent to the shader. Sampler publication visibility and resource
-   pins through completion still apply. No heap entry or selector changes.
+[Emit the lower bound](../dxil-metal/src/native_dxil/texture/lod.rs)
+only on proven lookups. The packed filter reads the low 32 bits of the
+selected image metadata as a float and combines it with the sampler
+minimum before choosing taps. The stored sampler, including its bias,
+limits and any separate cube use, stays intact.
 
-## Exclusive fixed table pair
+### Cache representation
 
-* At graphics pipeline creation, [inspect the complete native binding
-  plan](src/metal/native/view_lod.rs) and [check the original fragment
-  module](src/metal/pipeline/dxil_hk.rs). Require one fixed sampled
-  float `Texture2D` or `Texture2DArray` binding, ordinary implicit samples without an
-  instruction minimum, and one fixed table sampler. A sample plus a gather
-  can have exactly the same saved binding rows as a sample alone. The
-  module check limits handle consumers to known operations, including
-  loads on other bindings. This same check runs on archive hits. It
-  reads bitcode already supplied to the pipeline and needs no source
-  tools, compiler invocation or new artifact identity.
-* At submission, check every participating stage. The sampler must be
-  exclusive to this pair, and its root parameter must have no other user.
-  The shader may sample repeatedly and vary the layer. The packed limits
-  must agree with the final physical sampler and pass ordinary
-  [visibility](NATIVE_SAMPLER_VISIBILITY.md) and comparison checks.
-  A shared layout with no packed limits cannot qualify.
-* Resolve the final [volatile writes and copies](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1)
-  under the registry lock. Require a managed SRV and verify its generation,
-  format, plane, component mapping, clamp, mip and slice intervals against
-  the retained view and allocation. Matching 2D and array views keep
-  their original texture IDs. The [single-image interpretation](NATIVE_SINGLE_SLICE.md)
-  also permits a 2D view as a one-layer array, or an array view of
-  exactly one selected slice as a 2D image. Only these mismatches need
-  a sibling view. Each retains the same absolute mip and slice ranges
-  and swizzle. Neither mismatch has a portable Direct3D result.
-* Raise only the low 12 bits of the packed limits, in units of 1/64 mip.
-  Publish the selected sampler slot in private storage. Leave holes and
-  other draws alone. Restore the original root images on a retry. Keep
-  placement and alias checks over the entire original range. Pin the
-  allocation, views, pool slots and private tables through completion.
+Each proven image records all its sampler row numbers, sorted and unique.
+The JSON report calls this list `heap_lod_sampler_rows` for both paths.
+The ordinals start at zero within the original stage and count inline
+constants. An empty list confers no per-lookup permission.
+
+The [binding encoding](../dxil-metal/src/wire/bindings.rs) keeps one
+stream in stage row order. The following tags cover plans with image
+minima and cube links, including interleaved rows.
+
+| Contents of the stream | Wrapper tag | Kind of every image carrying a minimum | Cube kind |
+| --- | --- | --- | --- |
+| Only direct heap images linked to direct heap samplers | 16 | 19 | Absent |
+| Cube links, optionally with the same direct heap links | 17 | 19 when present | 20 |
+| Any minimum with a table or static operand, optionally with direct heap and cube links | 18 | 21 | 20 when present |
+
+The decoder checks the image marker, shape, row order, lengths, sampler
+ordinals and their complements, and full consumption of the stream. It
+derives the required wrapper from the decoded rows and checks it exactly.
+An older wrapper cannot carry the new permission. Both cache loading and
+live recording check the stage, reflection and linked row contracts.
+The standalone descriptor check still declines a nonzero minimum because
+it cannot see the retained image or the paired samplers.
+
+Regenerate libraries in the new compiler namespace to obtain these
+links. Reading or re-exporting older plans preserves their restrictions.
+The guest slot remains 24 bytes. No new setting is required.
+
+## Submission
+
+1. Resolve image and sampler selections against the recorded root
+   arguments. A proven inline selector can narrow a span. Otherwise
+   check the entire reachable range, including when indirect writes
+   can change a selector. Decline an uncheckable range.
+2. Under the registry lock, authenticate the final
+   [descriptor writes and copies](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-version-1-1).
+   A clamped image needs a managed SRV and a matching live generation,
+   readable color format, plane, component mapping, mip and slice
+   intervals and retained allocation. Every other use of the slot,
+   including another stage, must qualify independently.
+3. [Check the actual samplers](src/metal/native/view_lod.rs) under that
+   same lock. Each reachable choice needs ordinary non-comparison
+   sampling, no border addressing, authenticated packed limits and a
+   maximum that reaches the relative image minimum. Ordinary
+   [publication visibility](NATIVE_SAMPLER_VISIBILITY.md) still applies.
+   The greatest required minimum per sampler row is only a shortcut for
+   checking reach. Each lookup still reads its own value.
+4. Direct heap images must match the requested type and start at mip
+   zero. Keep the original ID. Fixed views starting at mip zero already
+   carry the right minimum. For a later start, [copy the admitted table
+   ranges](src/metal/native/tables.rs) into private storage and write
+   `r` into that slot's low metadata word, preserving the upper word.
+   Distinct slots in the same table can require different adjustments.
+5. A fixed view can also use the existing
+   [single-slice interpretation](NATIVE_SINGLE_SLICE.md). A 2D view can
+   supply a one-layer array, or an array view selecting exactly one slice
+   can supply a 2D image. Preserve its absolute mip and slice intervals
+   and swizzle when publishing the sibling ID. These mismatches have
+   no portable Direct3D result. Other users of a copied slot must accept
+   all its changes.
+6. Leave holes and guest tables alone. Restore the original root images
+   on retry. Check placement and aliases over the entire original view.
+   Pin the allocation, views, pool slots and private tables through
+   completion.
+
+## Older exclusive fixed table pair
+
+An older fragment without image links can still use its original packed
+sampler path in one case. At graphics pipeline creation, inspect the
+complete native plan and [check the original DXIL](src/metal/pipeline/dxil_hk.rs),
+including on archive hits. Require one fixed sampled float image, ordinary
+implicit samples without an instruction minimum and one fixed table
+sampler. Aggregate flags alone cannot distinguish a sample from a sample
+plus a gather. The module check limits handle consumers to known
+operations and allows loads only on other bindings.
+
+At submission require exclusive use of the sampler and its root parameter
+across participating stages. Apply the same view and sampler checks. In
+a private copy of the selected sampler slot, raise only the low 12 bits
+of the packed limits, in units of 1/64 mip. The original Metal ID, bias
+and other fields survive. This path reads the supplied bitcode without
+source tools or a compiler invocation.
 
 ## Boundaries
 
-* A minimum beyond the last view level requires format-aware out-of-bounds
-  behavior. A minimum above the physical sampler maximum can override
-  that maximum in Direct3D, but the retained sampler cannot reach it.
-  Both cases decline. Border addressing also declines because clamped
-  border accesses have separate out-of-bounds rules.
-* Loads and gathers have integer availability rules. Comparison, a load
-  on the clamped binding, a gather, an unknown handle consumer or an
-  ambiguous pairing cannot use either path. Static samplers, depth
-  planes and untracked clamped SRV bytes also decline.
-* On the fixed path dimension queries keep the view's original mip count.
-  Below the minimum, §22.4.14 permits either the ordinary dimensions or the
-  out-of-bounds dimensions. The native path keeps the ordinary sizes.
-  Tests exercise that choice. Implicit derivatives still require suitable
-  quad participation for defined results.
+* Fractional, negative and nonfinite resource minima decline. An empty
+  mip interval requires format-aware out-of-bounds behavior. A resource
+  minimum can override the sampler maximum in Direct3D, but the retained
+  Metal sampler cannot reach that mip. Both cases decline. Border
+  addressing has separate out-of-bounds rules and also declines.
+* Indexed table images without a fixed slot, depth planes, untracked
+  clamped SRVs and shared layouts without packed limits cannot use
+  these paths. The proof adds no formats or filter modes.
+* Loads and gathers have separate integer availability rules. Implicit
+  derivatives still need suitable quad participation for defined results.
+  For `GetDimensions` below the minimum, §22.4.14 of the
+  [functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
+  permits ordinary or out-of-bounds sizes. The fixed path keeps ordinary
+  dimensions there and preserves the original view mip count.
 
 ## Public checks
 
+The [fixed table tests](tests/gpu_native_bindings/view_lod/links.rs) check
+the exact sampler links and generated lookup sites. Draws cover all four
+sample operations, two independent pairs, two images sharing two samplers,
+a static sampler, mixed table and direct heap selections, a computed
+sampler range, a neighboring gather and two different relative minima in
+one table. They include a missing sampler proof at recording, failures at
+submission and repaired late copies. The rectangular
+[BC7 mode 5](https://learn.microsoft.com/en-us/windows/win32/direct3d11/bc7-format-mode-reference)
+sRGB case checks converted red within 0.002 and exact alpha at the minimum
+and halfway to the next mip. The other readbacks check mip tags, queried
+widths and counts, array layers, table restoration, aliasing and lifetime.
+
 Run from the repository root on a Metal 4 Mac with the offline Metal
-tools. The descriptor test builds the [public fixtures](tests/fixtures/view_lod.hlsl)
-and repeats the [draw checks](tests/gpu_native_bindings/view_lod.rs) from
-loose and sealed caches. Confirm that all three processes ran on a device.
+tools. The descriptor test compiles the checked-in DXIL from the
+[public fixtures](tests/fixtures/view_lod.hlsl) and repeats the
+[draw checks](tests/gpu_native_bindings/view_lod.rs) from loose and sealed
+caches. Confirm that all three processes ran on a device. The separate
+offline test needs all three platform toolchains. It compiles six fragment
+variants for each target and makes no device execution claim.
 
 The [heap fixtures](tests/fixtures/heap_lod.hlsl) and
 [indexed readbacks](tests/gpu_native_bindings/view_lod/heap.rs) cover
@@ -203,6 +233,7 @@ limits. Run device archive reloads separately with API validation alone
 on systems where GPU instrumentation prevents archive serialization.
 
 ```sh
+set -e
 export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target"
 export MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 export MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING=1
@@ -211,7 +242,9 @@ target_triple=aarch64-apple-darwin
 cargo test --locked -p dxil-metal --lib --target "$target_triple" -- \
   wire::bindings --test-threads=1
 cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
-  --exact view_lod::heap::proof_follows_all_handle_uses --test-threads=1
+  view_lod:: --test-threads=1
+cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
+  --ignored --exact view_lod::links::offline --test-threads=1 --nocapture
 cargo test --locked -p d3d12-metal --lib --target "$target_triple" -- \
   metal::native:: metal::pipeline::dxil_hk::tests:: \
   metal41_view_min_lod_creates_hardware_min_lod_view_when_enabled --test-threads=1
@@ -219,16 +252,25 @@ cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_
   --exact native_descriptor_submission --test-threads=1 --nocapture
 ```
 
-For a shorter physical run and a separate mixed layout refusal check,
-use fresh private caches. The second command needs the reference converter.
+For focused physical checks, run the native draw twice in separate
+processes. The second process should report disk hits and zero conversions.
+The last test checks refusal on the mixed layout and needs the reference
+converter.
 
 ```sh
 work=$(mktemp -d)
+unset PORT_SHADER_COMPILER PORT_SHADER_FINGERPRINT
 export PORT_SHADER_CACHE="$work/shaders" PORT_PSO_CACHE="$work/psos"
 export PORT_SHADER_CACHE_FALLBACK=0 PORT_PSO_CACHE_FALLBACK=0
 export PORT_SHADER_MANIFEST=0 PORT_PSO_MANIFEST=0
 export PORT_SHADER_MANIFEST_FALLBACK=0 PORT_PSO_MANIFEST_FALLBACK=0
 PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=inprocess METAL_IRCONVERTER_DYLIB="$work/absent" \
+  cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
+  --ignored --exact view_lod::physical --test-threads=1 --nocapture >"$work/seed.log" 2>&1
+cat "$work/seed.log"
+namespace=$(awk '/^namespace / {print $2}' "$work/seed.log")
+test -n "$namespace"
+PORT_SHADER_FINGERPRINT="$namespace" PORT_SHADER_BACKEND=cache-only \
   cargo test --locked -p d3d12-metal --test gpu_native_bindings --target "$target_triple" -- \
   --ignored --exact view_lod::physical --test-threads=1 --nocapture
 PORT_SHADER_COMPILER=prefer-native PORT_SHADER_BACKEND=inprocess \
