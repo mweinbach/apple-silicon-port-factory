@@ -10,6 +10,8 @@ pub use spirv::ExecutionModel;
 use spirv::Op;
 use std::collections::BTreeSet;
 
+pub mod ray;
+
 /// A Vulkan-validated original module and the entry requested by the caller.
 /// Graph entries have no SPIR-V execution model. Specialization pairs hold
 /// the original constant IDs and 32-bit payloads.
