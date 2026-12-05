@@ -92,16 +92,14 @@ fn selections(
 ) -> Result<Protected, String> {
     let mut spaces = HashMap::<_, BTreeMap<u32, Declaration>>::new();
     for (&slot, b) in slots.iter().zip(bindings) {
-        let d =
-            spaces.entry((slot.class, slot.space)).or_default().entry(slot.first_register).or_insert_with(
-                || Declaration {
-                    first: slot,
-                    missing: vec![],
-                    texture_subset: false,
-                    checked_texture: false,
-                    covered: vec![],
-                },
-            );
+        let space = spaces.entry((slot.class, slot.space)).or_default();
+        let d = space.entry(slot.first_register).or_insert_with(|| Declaration {
+            first: slot,
+            missing: vec![],
+            texture_subset: false,
+            checked_texture: false,
+            covered: vec![],
+        });
         let Binding::Table { descriptor, .. } = b else { continue };
         let len = match descriptor {
             Descriptor::OmittedTextures(n) => *n,

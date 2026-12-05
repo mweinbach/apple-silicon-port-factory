@@ -45,8 +45,24 @@ pub fn expected() -> Vec<u8> {
 }
 
 pub fn record(case: &str) -> Result<(), String> {
-    let rs = RootSignature::new_deferred(root(COUNT));
-    let pso = Arc::new(ComputePipeline::new(rs.clone(), &shader(), "texture subset")?);
+    let mixed = matches!(case, "mixed" | "missing-second");
+    let mut desc = root(COUNT);
+    let program = if mixed {
+        // Eight raw SRVs in the ordinary table, before the texture array.
+        let Param::DescriptorTable(ranges) = &mut desc.parameters[0].kind else { unreachable!() };
+        ranges.push(DescriptorRange {
+            base_shader_register: 9,
+            register_space: 4,
+            ..range(Class::Srv, 8, 2)
+        });
+        let mut dxil = include_bytes!("../fixtures/subset_mixed.cs.dxil").to_vec();
+        dxil_metal::dxbc::sign_container(&mut dxil).unwrap();
+        dxil
+    } else {
+        shader()
+    };
+    let rs = RootSignature::new_deferred(desc);
+    let pso = Arc::new(ComputePipeline::new(rs.clone(), &program, "texture subset")?);
     let q = Queue::new(ListType::Compute, "texture capture").unwrap();
     let alloc = CommandAllocator::new(ListType::Compute).unwrap();
     let mut l = CommandList::new_for_queue(ListType::Compute).unwrap();
@@ -80,9 +96,20 @@ pub fn record(case: &str) -> Result<(), String> {
         }
         textures.push((t, src));
     }
-    let jobs = buffer(16, hp::DEFAULT);
-    let inputs =
-        upload(&[4, COUNT - 1, 4, COUNT - 1].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+    let mut indices = vec![4, COUNT - 1, 4, COUNT - 1];
+    let mut result = expected();
+    if mixed {
+        indices.extend([4, 7, 4, 7]);
+        let first = 3f32.to_bits() ^ 4;
+        let last = 29f32.to_bits() ^ (COUNT - 1);
+        for (word, x) in result[48..].chunks_exact_mut(4).zip([first, last, first, last]) {
+            word.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    let count = indices.len() as u32;
+    let bytes = u64::from(count) * 4;
+    let jobs = buffer(bytes as usize, hp::DEFAULT);
+    let inputs = upload(&indices.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
     let output = buffer(64, hp::DEFAULT);
     let init = upload(&[0xba; 64]);
     let read = buffer(64, hp::READBACK);
@@ -91,8 +118,16 @@ pub fn record(case: &str) -> Result<(), String> {
         resource_heap::write_srv(
             heap.cpu_base,
             Some(&jobs),
-            Some(&words(&[39, 1, 0x1688, 0, 0, 0, 4, 0, 1])),
+            Some(&words(&[39, 1, 0x1688, 0, 0, 0, count, 0, 1])),
         )?;
+        if mixed {
+            // The second texture selector alone reads slot 12. Keep the
+            // ordinary alias of this allocation even when slot 12 is omitted.
+            resource_heap::copy(slot(12), slot(1), 1);
+            for k in [4, 7] {
+                resource_heap::copy(heap.cpu_base + 24 * (2 + k), heap.cpu_base, 1);
+            }
+        }
         resource_heap::write_uav(
             heap.cpu_base + 24,
             Some(&output),
@@ -118,7 +153,7 @@ pub fn record(case: &str) -> Result<(), String> {
     if case == "unknown" {
         descriptor::bump_desc_heap_range(slot(5), 24);
     }
-    l.copy_buffer(&jobs, 0, &inputs, 0, 16)?;
+    l.copy_buffer(&jobs, 0, &inputs, 0, bytes)?;
     l.copy_buffer(&output, 0, &init, 0, 64)?;
     l.barrier();
     l.set_compute_pipeline(pso);
@@ -150,6 +185,6 @@ pub fn record(case: &str) -> Result<(), String> {
     }
     assert_eq!(q.try_execute_command_lists(&mut [&mut l])?.submitted_cbs, 1);
     q.wait_idle();
-    assert_eq!(read.cpu_bytes(0, 64).unwrap(), expected());
+    assert_eq!(read.cpu_bytes(0, 64).unwrap(), result);
     Ok(())
 }

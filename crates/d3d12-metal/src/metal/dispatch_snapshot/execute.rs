@@ -350,10 +350,7 @@ fn compatible(
         if let Binding::Table { index, descriptor } = b {
             // Even a wholly omitted table must have its original physical
             // extent. The last retained descriptor need not be near its end.
-            let span = match descriptor {
-                Descriptor::OmittedTextures(len) => *len,
-                _ => 1,
-            };
+            let span = descriptor.texture_subset_span().unwrap_or(1);
             let n = &mut count[(slot.class == Class::Sampler) as usize];
             *n = (*n).max(index.checked_add(span).ok_or("replay heap extent overflow")?);
         }
