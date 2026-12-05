@@ -153,9 +153,10 @@ impl ColorClear {
             .clear_after_read(next, self.size, self.start)
             .ok_or(error)?;
         keep.handoff_warnings.push(format!(
-            "compatibility placed color clear without a D3D aliasing barrier: possible SRV read t{} space {} at step {}, heap {:#x} [{:#x},{:#x}), owner {:#x} {:?} to owner {:#x} {:?}, DXGI 26. Metal orders the requested whole clear at step {step}. No contents inherited",
-            read.register, read.space, read.step, next.heap, next.lo, next.hi,
-            read.range.owner, read.size, next.owner, self.size,
+            "compatibility placed color clear without a D3D aliasing barrier: possible SRV read t{} space {} at step {}, heap {:#x}, owner {:#x} {:?} [{:#x},{:#x}) to owner {:#x} {:?} [{:#x},{:#x}), DXGI 26. Metal orders the requested whole clear at step {step}. No contents inherited",
+            read.register, read.space, read.step, next.heap,
+            read.range.owner, read.size, read.range.lo, read.range.hi,
+            next.owner, self.size, next.lo, next.hi,
         ));
         Ok(())
     }
@@ -275,14 +276,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_exact_placement_transfers_once() {
+    fn only_the_intact_placement_transfers_once() {
         let mut a = active();
         let epoch = a.barriers();
         for r in [
             OLD,
             Range { heap: 4, ..NEXT },
             Range { lo: 5, ..NEXT },
-            Range { hi: 13, ..NEXT },
+            Range { lo: 3, ..NEXT },
+            Range {
+                hi: NEXT.lo,
+                ..NEXT
+            },
         ] {
             assert_eq!(a.clear_after_read(r, SIZE, 0), None);
         }
@@ -313,5 +318,82 @@ mod tests {
         a.begin_list();
         assert_eq!(a.clear_after_read(NEXT, SIZE, 0), None);
         assert!(a.access(NEXT).is_err());
+    }
+
+    #[test]
+    fn shrinking_keeps_the_suffix_occupied_without_read_evidence() {
+        let mut a = active();
+        let small = Range { hi: 8, ..NEXT };
+        let suffix = Range {
+            lo: 8,
+            owner: 4,
+            ..NEXT
+        };
+        assert_eq!(a.clear_after_read(small, SIZE, 0), Some(READ));
+        assert!(a.access(OLD).is_err());
+        assert!(a.access(suffix).is_err());
+        assert_eq!(a.clear_after_read(suffix, SIZE, 0), None);
+        // A grant for the new prefix cannot transfer the occupied tail.
+        let whole = Range { owner: 4, ..NEXT };
+        a.barrier(Some(small), Some(whole));
+        assert!(a.access(whole).is_err());
+        a.barrier(Some(OLD), Some(whole));
+        a.access(whole).unwrap();
+    }
+
+    #[test]
+    fn growing_needs_an_empty_extension_but_preserves_its_neighbor() {
+        let mut a = active();
+        let neighbor = Range {
+            lo: 16,
+            hi: 20,
+            owner: 4,
+            ..OLD
+        };
+        let other = Read {
+            range: neighbor,
+            ..READ
+        };
+        a.access(neighbor).unwrap();
+        a.remember_color(other);
+        let grow = Range { hi: 16, ..NEXT };
+        assert_eq!(a.clear_after_read(Range { hi: 17, ..grow }, SIZE, 0), None);
+        assert_eq!(a.clear_after_read(grow, SIZE, 0), Some(READ));
+        assert!(a
+            .access(Range {
+                lo: 12,
+                hi: 16,
+                ..neighbor
+            })
+            .is_err());
+        assert_eq!(
+            a.clear_after_read(
+                Range {
+                    owner: 5,
+                    ..neighbor
+                },
+                SIZE,
+                0
+            ),
+            Some(other)
+        );
+        a.access(grow).unwrap();
+    }
+
+    #[test]
+    fn even_a_granted_extension_cannot_be_combined_with_a_read() {
+        let mut a = active();
+        let grow = Range { hi: 24, ..NEXT };
+        let tail = Range {
+            lo: 20,
+            owner: 4,
+            ..grow
+        };
+        a.access(tail).unwrap();
+        a.barrier(Some(tail), Some(grow));
+        assert_eq!(a.clear_after_read(grow, SIZE, 0), None);
+        // The decline consumed neither history nor the ordinary grant.
+        a.barrier(Some(OLD), Some(grow));
+        a.access(grow).unwrap();
     }
 }

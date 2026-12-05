@@ -32,7 +32,7 @@ still requires its own proof and freshness checks.
 ## What admission proves
 
 * Both owners are live private DEFAULT placements with the same heap and
-  exact whole allocation interval. Each is a single-sample, single-mip,
+  starting byte. Each is a single-sample, single-mip,
   single-slice 2D `R11G11B10_FLOAT` texture with opaque layout and exactly
   the render-target and UAV flags. Their dimensions differ.
 * On the same direct list, a successfully recorded direct native DXIL
@@ -56,6 +56,15 @@ still requires its own proof and freshness checks.
   carry this evidence forward. The switch consumes it and grants no return
   access. A later conflict still rejects the entire batch before publication,
   including its provisional warning.
+
+Admission compares the complete allocation ranges, including padding.
+For equal sizes the new owner takes that interval. For a shrink the old
+owner still occupies the suffix. Both image proofs expire on the entire old
+interval. A later user of the suffix needs independent ordering against its
+actual owner, and cannot assume the old data survived. For a grow the entire
+extension must be empty in this Execute. Even a grant attached to another
+owner there cannot combine with this decision. Neighbors outside both ranges
+keep their ordinary history.
 
 ## Metal ordering
 
@@ -94,9 +103,12 @@ checked three old reads, a requested nonzero clear, every packed destination
 pixel, padding, guards and warning counts. Both replays reported zero shader
 conversions and a disk hit. Named and wildcard barriers gave the same bytes.
 A separate zero clear waited behind a fence until both wrappers were retired.
-Rejections cover malformed views, partial or predicated clears, differing
+Rejections cover malformed views, partial or predicated clears, shifted
 spans, same-operation conflicts, intervening use, late descriptor changes,
 wrong explicit endpoints, prior use in the batch and release before Execute.
+The resize cases also check both directions at a nonzero offset, an occupied
+extension, reuse of either suffix and a correctly ordered independent clear
+after shrinking.
 
 The additional mixed-policy control requires the reference converter.
 Use private writable cache directories. The existing packed filtering
