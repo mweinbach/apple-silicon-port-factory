@@ -282,7 +282,7 @@ impl Case {
     }
 }
 
-fn put(heap: &DescriptorHeap, slot: usize, entry: Entry) {
+pub(super) fn put(heap: &DescriptorHeap, slot: usize, entry: Entry) {
     assert!(slot < heap.count as usize);
     unsafe {
         (heap.cpu_base as *mut Entry)

@@ -17,6 +17,8 @@ mod legacy;
 mod ordered;
 #[path = "native_graphics/ordered_capture.rs"]
 mod ordered_capture;
+#[path = "native_graphics/ordered_routes.rs"]
+mod ordered_routes;
 
 use converters::assert_no_converters;
 use draw::*;
@@ -377,6 +379,10 @@ fn mixed(dir: &Path, replay: bool, vs: &[u8], ps: &[u8]) {
 fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
     match mode {
         "ordered-capture" => ordered_capture::run(dir, replay),
+        "ordered-routes-stale" | "ordered-routes-miss" => ordered_routes::reject(mode),
+        "ordered-routes-legacy" | "ordered-routes-partial" => return ordered_routes::run(dir, replay, mode),
+        "ordered-routes" | "ordered-routes-instrumented" | "ordered-routes-reference" | "ordered-routes-prepare" =>
+            ordered_routes::run(dir, replay, mode),
         "ordered" | "ordered-instrumented" => {
             ordered::run(dir, replay, mode == "ordered-instrumented")
         }
@@ -455,7 +461,12 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
     if replay {
         let stats = pipeline.stats();
         assert_eq!(stats.compiles, 0);
-        assert!(stats.disk_hits >= if mode == "ordered-miss" { 1 } else { 2 });
+        if mode == "ordered-routes-miss" {
+            // The first request (VS) is missing. The group stops immediately.
+            assert_eq!(stats.disk_hits, 0);
+        } else {
+            assert!(stats.disk_hits >= if mode.ends_with("-miss") { 1 } else { 2 });
+        }
         if mode.starts_with("ordered") {
             eprintln!(
                 "ordered shader disk hits {}, compiles {}",
@@ -465,10 +476,10 @@ fn run_child(dir: &Path, mode: &str, replay: bool, vs: &[u8], ps: &[u8]) {
         assert_no_converters();
     } else if matches!(
         mode,
-        "native" | "ordered" | "ordered-capture" | "mixed" | "selected"
+        "native" | "ordered" | "ordered-capture" | "ordered-routes" | "mixed" | "selected"
     ) {
         std::fs::write(dir.join("namespace"), pipeline.converter_fingerprint()).unwrap();
-        if matches!(mode, "native" | "ordered" | "ordered-capture") {
+        if matches!(mode, "native" | "ordered" | "ordered-capture" | "ordered-routes") {
             assert_no_converters();
         }
     }
@@ -494,7 +505,10 @@ fn child(dir: &Path, mode: &str, policy: &str, namespace: Option<&str>) {
         .env_remove("PORT_SHADER_SELECTION")
         .env_remove("PORT_SHADER_FINGERPRINT")
         .env_remove("AW2_SHADER_FINGERPRINT");
-    if mode == "ordered-instrumented" {
+    if mode == "ordered-routes" && namespace.is_none() {
+        cmd.env("PORT_PSO_MANIFEST", dir.join("recorded"));
+    }
+    if mode.ends_with("-instrumented") {
         cmd.env("MTL_SHADER_VALIDATION", "1")
             .env("PORT_PSO_CACHE", "off");
     }

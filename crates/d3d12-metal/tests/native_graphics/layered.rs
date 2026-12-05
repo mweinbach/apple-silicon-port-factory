@@ -7,7 +7,7 @@ const D32: u32 = 40;
 const SLICES: u32 = 4;
 const SLICE_BYTES: u32 = PITCH * N;
 
-fn copy(list: &mut CommandList, texture: &Resource) -> Resource {
+pub(super) fn copy(list: &mut CommandList, texture: &Resource) -> Resource {
     let rb = buffer(u64::from(SLICES * SLICE_BYTES), heap_type::READBACK);
     for i in 0..SLICES {
         list.copy_texture_region(
