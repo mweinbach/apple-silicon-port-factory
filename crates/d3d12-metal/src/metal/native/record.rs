@@ -424,13 +424,10 @@ pub(in crate::metal) fn record<'a>(
         return Err("native indirect patches require the pipeline root signature".into());
     }
     for shader in shaders {
-        // D3D11.3 §7.18.11 requires isotropic LOD for lines and volumes.
-        // A logical line is a Metal 2D texture here. The persisted contract
-        // does not pair individual samplers with textures, so check the
-        // whole stage. Native DXBC only samples 2D, arrays and cubes.
+        // Older libraries do not pair individual samplers with textures.
+        // Check the whole stage. Native DXBC only samples 2D, arrays and cubes.
         let requires_isotropic = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
-            if rows.iter().any(|a| a.sampled && matches!(a.kind,
-                Kind::Texture1d { .. } | Kind::Texture1dArray { .. } | Kind::Texture3d { .. })));
+            if rows.iter().any(ResourceAccess::samples_line_or_volume));
         let mut limits = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
             if shader.stage == ShaderStage::Fragment && rows.iter().any(|a| a.raster_ordered))
         .then(super::ordered::Limits::default);

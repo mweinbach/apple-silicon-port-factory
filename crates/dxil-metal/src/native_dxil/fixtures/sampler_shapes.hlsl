@@ -20,6 +20,9 @@ float4 PS(float4 p : SV_Position) : SV_Target
     v += volume.SampleBias(state, p.xyz, -0.5, int3(1, 0, -1), m);
     v += cube.Sample(state, p.xyz, m);
     v += cubes.SampleBias(state, p, 1, m);
+    v += volume.SampleGrad(state, p.xyz, p.yzx, p.zxy, int3(0, -1, 1), m);
+    v += cube.SampleGrad(state, p.xyz, p.yzx, p.zxy, m);
+    v += cubes.SampleGrad(state, p, p.yzx, p.zxy, m);
     v.x += depth.SampleGrad(state, p.xyz, float2(1, 0), float2(0, 1), int2(0, 0), m);
     v.y += depth.SampleCmpLevelZero(compare, p.xyz, 0.5);
     return v;

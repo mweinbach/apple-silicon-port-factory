@@ -90,7 +90,7 @@ pub(super) fn check_with(
     }
     super::ray_query::verify_queries(ir, &reachable)?;
     super::wave::check_layout(ir)?;
-    super::texture::check_sampling(ir, &plan, root)?;
+    super::texture::check_sampling(ir, &mut plan, root)?;
     let mut lanes = vec![15u32; ir.values.len()];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         match i.op {

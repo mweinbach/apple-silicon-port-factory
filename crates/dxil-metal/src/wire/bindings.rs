@@ -34,6 +34,10 @@ const SAMPLER_WITH_LIMITS: u8 = 17;
 // constraint can grant an old library the new submission contract.
 const SAMPLER_WITH_FOOTPRINT: u8 = 18;
 const FOOTPRINT: u8 = 128;
+// Parameter 1 plus the all-operations code proves dimension handling.
+// A reader that only knows parameter 0 must reject the stronger contract.
+const DIMENSIONAL: u32 = 1;
+const ALL_LOD_OPS: u8 = 4 | 8 | 16;
 const MIP_BYTES: usize = 4 + 9 + 9;
 // V6 rows followed by a table CBV predicate and one membership byte per row.
 // Older libraries and unguarded stages must never select the private arguments.
@@ -138,6 +142,9 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                     K::Raw => (11, u32::from(e.guarded_raw)),
                     K::Structured { stride } => (12, stride),
                     K::ConstantBuffer { bytes } => (13, bytes),
+                    K::Sampler if e.sampler_lod == il::SamplerLod::DimensionAware => {
+                        (SAMPLER_WITH_FOOTPRINT, DIMENSIONAL)
+                    }
                     K::Sampler if e.sampler_lod.has_footprint() => (SAMPLER_WITH_FOOTPRINT, 0),
                     K::Sampler if e.instruction_clamp.is_some() => (SAMPLER_WITH_LIMITS, 0),
                     K::Sampler => (14, 0),
@@ -184,6 +191,7 @@ pub(super) fn put(w: &mut Writer, bindings: &NativeBindings) {
                             il::SamplerLod::Gradient => FOOTPRINT | 4,
                             il::SamplerLod::ImplicitGradient => FOOTPRINT | 8,
                             il::SamplerLod::BiasedGradient => FOOTPRINT | 16,
+                            il::SamplerLod::DimensionAware => FOOTPRINT | ALL_LOD_OPS,
                         });
                 if tag >= DXIL_V4 {
                     w.u8(e.counter as u8
@@ -272,6 +280,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (13, bytes) => K::ConstantBuffer { bytes },
         (14, 0) => K::Sampler,
         (SAMPLER_WITH_LIMITS | SAMPLER_WITH_FOOTPRINT, 0) if version >= DXIL_V3 => K::Sampler,
+        (SAMPLER_WITH_FOOTPRINT, DIMENSIONAL) if version >= DXIL_V3 => K::Sampler,
         (16, 0) => K::AccelerationStructure,
         _ => return Err(bad("DXIL binding kind")),
     };
@@ -341,7 +350,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     let depth = class == DescriptorRangeType::Srv && kind.supports_depth();
     // Missing bits include v1/v2 and old v3+ entries. Preserve Unknown on
     // re-encode. Dropping a proof cannot grant permission to apply bias.
-    let sampler_lod = match (requirements & FOOTPRINT != 0, requirements & 28) {
+    let sampler_lod = match (requirements & FOOTPRINT != 0, requirements & ALL_LOD_OPS) {
         (false, 0) => il::SamplerLod::Unknown,
         (false, 4) if sampler => il::SamplerLod::Explicit,
         (false, 8) if sampler => il::SamplerLod::Implicit,
@@ -349,6 +358,7 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
         (true, 4) if sampler && !comparison => il::SamplerLod::Gradient,
         (true, 8) if sampler => il::SamplerLod::ImplicitGradient,
         (true, 16) if sampler && !comparison => il::SamplerLod::BiasedGradient,
+        (true, ALL_LOD_OPS) if sampler => il::SamplerLod::DimensionAware,
         _ => return Err(bad("DXIL sampler LOD requirement")),
     };
     let instruction_clamp = match requirements & 96 {
@@ -365,6 +375,8 @@ fn dxil(r: &mut Reader<'_>, version: u8) -> Result<il::ResourceAccess, Error> {
     if matches!(kind_tag, SAMPLER_WITH_LIMITS | SAMPLER_WITH_FOOTPRINT)
         != instruction_clamp.is_some()
         || (kind_tag == SAMPLER_WITH_FOOTPRINT) != sampler_lod.has_footprint()
+        || (kind_tag == SAMPLER_WITH_FOOTPRINT && param == DIMENSIONAL)
+            != (sampler_lod == il::SamplerLod::DimensionAware)
         || comparison && !(sampler || depth)
         || zero_bias && (!sampler || comparison || sampler_lod.has_footprint())
     {
@@ -983,6 +995,8 @@ mod tests {
             (il::SamplerLod::Gradient, 4, false, true),
             (il::SamplerLod::ImplicitGradient, 8, true, false),
             (il::SamplerLod::BiasedGradient, 16, false, false),
+            (il::SamplerLod::DimensionAware, ALL_LOD_OPS, false, true),
+            (il::SamplerLod::DimensionAware, ALL_LOD_OPS, true, false),
         ] {
             let plan = NativeBindings::Dxil(vec![il::ResourceAccess {
                 comparison,
@@ -995,6 +1009,9 @@ mod tests {
             let bits = FOOTPRINT | op | u8::from(comparison) | if clamp { 64 } else { 32 };
             assert_eq!((w.buf[21], w.buf[48]), (SAMPLER_WITH_FOOTPRINT, bits));
             assert_eq!(decode(&w.buf).unwrap(), plan);
+            w.buf[22] ^= 1;
+            assert!(decode(&w.buf).is_err(), "changed dimension contract");
+            w.buf[22] ^= 1;
             for bad in [
                 bits & !FOOTPRINT,
                 bits & !28,

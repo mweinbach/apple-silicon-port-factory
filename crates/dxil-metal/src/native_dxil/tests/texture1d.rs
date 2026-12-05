@@ -43,7 +43,7 @@ fn logical_axes_survive_lowering_and_optimization() {
         r.check_descriptor(&Slot::texture(42, 0., 0)).unwrap();
         assert!(r.check_descriptor(&Slot::texture(42, 0.25, 0)).is_err());
     }
-    assert!(!sampler.zero_bias && sampler.sampler_lod == SamplerLod::Gradient);
+    assert!(!sampler.zero_bias && sampler.sampler_lod == SamplerLod::DimensionAware);
     assert!(sampler.check_descriptor(&Slot::sampler(7, 1.)).is_err());
     for expected in [
         "texture2d_array<float, access::sample>",

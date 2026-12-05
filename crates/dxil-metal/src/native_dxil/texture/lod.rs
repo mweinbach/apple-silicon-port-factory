@@ -4,6 +4,14 @@
 use super::*;
 
 impl Shape {
+    fn metal_gradient(self) -> &'static str {
+        match (self.cube, self.axes) {
+            (true, _) => "gradientcube",
+            (false, 3) => "gradient3d",
+            _ => "gradient2d",
+        }
+    }
+
     // Metal §6.13 defines out-of-range read results by format. Use the
     // actual mapped view so absent alpha and constant swizzles survive.
     fn outside(self) -> String {
@@ -67,7 +75,7 @@ pub(super) fn emit(
     if minimum.is_none() {
         let option = match &op {
             Operation::Level(l) => format!("level({l})"),
-            Operation::Gradient { dx, dy } => format!("gradient2d({dx}, {dy})"),
+            Operation::Gradient { dx, dy } => format!("{}({dx}, {dy})", dim.metal_gradient()),
             Operation::Implicit { .. } => format!("bias({bias})"),
         };
         // A plain sample still needs the same mip precision and midpoint
@@ -77,30 +85,45 @@ pub(super) fn emit(
         writeln!(s, "      }} else {{").unwrap();
     }
 
-    let gradients = match &op {
-        Operation::Gradient { dx, dy } => Some((dx.clone(), dy.clone())),
-        Operation::Implicit { .. } if dim.axes == 2 => {
-            Some((format!("dfdx({spatial})"), format!("dfdy({spatial})")))
-        }
-        _ => None,
-    };
-    if let Some((dx, dy)) = gradients {
-        let height = if dim.axes == 1 {
-            "1u"
+    // Only a 2D image (including an array layer) needs a line of taps.
+    // Explicit levels have no footprint. A logical line has no derivative
+    // in its synthetic Metal row. A volume includes its depth derivative.
+    let filter_line = dim.axes == 2 && !matches!(op, Operation::Level(_));
+    let mut derivative_lod = |dx: &str, dy: &str| {
+        let lod = if dim.cube {
+            format!("pf_cube_lod({spatial}, {dx}, {dy}, float(t.tex.get_width()))")
+        } else if dim.axes == 2 {
+            writeln!(
+                s,
+                "        float2 pf_extent = float2(t.tex.get_width(), t.tex.get_height());"
+            )
+            .unwrap();
+            writeln!(
+                s,
+                "        auto pf_fp = pf_footprint(pf_sampler_limits, pf_extent, {dx}, {dy});"
+            )
+            .unwrap();
+            "pf_fp.lod".into()
         } else {
-            "t.tex.get_height()"
+            let extent = if dim.axes == 1 {
+                "float2(t.tex.get_width(), 1u)"
+            } else {
+                "float3(t.tex.get_width(), t.tex.get_height(), t.tex.get_depth())"
+            };
+            writeln!(s, "        auto pf_extent = {extent};").unwrap();
+            format!("pf_isotropic_lod({dx} * pf_extent, {dy} * pf_extent)")
         };
-        writeln!(
-            s,
-            "        float2 pf_extent = float2(t.tex.get_width(), {height});"
-        )
-        .unwrap();
-        writeln!(
-            s,
-            "        auto pf_fp = pf_footprint(pf_sampler_limits, pf_extent, {dx}, {dy});"
-        )
-        .unwrap();
-        writeln!(s, "        float pf_requested = pf_fp.lod + {bias};").unwrap();
+        format!("{lod} + {bias}")
+    };
+    let requested = match op {
+        Operation::Level(l) => l,
+        Operation::Gradient { dx, dy } => derivative_lod(&dx, &dy),
+        Operation::Implicit { .. } => {
+            derivative_lod(&format!("dfdx({spatial})"), &format!("dfdy({spatial})"))
+        }
+    };
+    writeln!(s, "        float pf_requested = {requested};").unwrap();
+    if filter_line {
         writeln!(
             s,
             "        auto pf_tap = [&](float2 uv, float l) {{ return {}; }};",
@@ -109,19 +132,6 @@ pub(super) fn emit(
         .unwrap();
         writeln!(s, "        auto pf_fetch = [&](float l) {{ return pf_filter_line(pf_fp, {spatial}, l, pf_tap); }};").unwrap();
     } else {
-        let lod = match &op {
-            Operation::Level(l) => l.clone(),
-            Operation::Implicit { .. } => {
-                let hardware = format!("t.tex.calculate_unclamped_lod(smp.state, {spatial})");
-                if dim.cube {
-                    format!("((pf_sampler_limits >> 24) >= 0xb2u ? pf_cube_lod({spatial}, dfdx({spatial}), dfdy({spatial}), float(t.tex.get_width())) : {hardware}) + {bias}")
-                } else {
-                    format!("{hardware} + {bias}")
-                }
-            }
-            Operation::Gradient { .. } => unreachable!(),
-        };
-        writeln!(s, "        float pf_requested = {lod};").unwrap();
         writeln!(
             s,
             "        auto pf_fetch = [&](float l) {{ return {}; }};",

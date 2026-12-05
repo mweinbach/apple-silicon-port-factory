@@ -144,10 +144,10 @@ pub enum Binding {
     },
 }
 
-/// Strongest LOD operation on this sampler. Keep the old operations
-/// distinct on cache import. Their libraries cannot apply anisotropic
-/// bias after computing the footprint. Explicit also covers fixed gathers
-/// and, on old plans only, gradients with the separate zero_bias constraint.
+/// LOD contract on this sampler. During verification accumulate the
+/// strongest operation. Keep old operations distinct on cache import.
+/// Explicit also covers fixed gathers and, on old plans only, gradients
+/// with the separate zero_bias constraint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SamplerLod {
     #[default]
@@ -158,6 +158,10 @@ pub enum SamplerLod {
     Gradient,
     ImplicitGradient,
     BiasedGradient,
+    /// All operations support biased footprints and select isotropic LOD
+    /// on logical lines and volumes. Only needed in stages using those
+    /// shapes. Older footprint libraries did not distinguish them.
+    DimensionAware,
 }
 
 impl SamplerLod {
@@ -166,7 +170,7 @@ impl SamplerLod {
     pub fn has_footprint(self) -> bool {
         matches!(
             self,
-            Self::Gradient | Self::ImplicitGradient | Self::BiasedGradient
+            Self::Gradient | Self::ImplicitGradient | Self::BiasedGradient | Self::DimensionAware
         )
     }
 }
@@ -246,6 +250,18 @@ pub struct ResourceAccess {
 }
 
 impl ResourceAccess {
+    /// D3D11.3 §7.18.11 requires isotropic LOD on these dimensions even
+    /// when the sampler is anisotropic. Metal sees a line as a 2D texture.
+    pub fn samples_line_or_volume(&self) -> bool {
+        self.sampled
+            && matches!(
+                self.kind,
+                ResourceKind::Texture1d { .. }
+                    | ResourceKind::Texture1dArray { .. }
+                    | ResourceKind::Texture3d { .. }
+            )
+    }
+
     /// Is the containing Metal argument a statically laid out resource tree?
     /// The layout follows ordinary siblings too. The direct sampler heap is
     /// a separate argument. On submission the entire typed extent must fit,
