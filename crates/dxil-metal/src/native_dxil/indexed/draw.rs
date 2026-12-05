@@ -10,10 +10,21 @@ use std::fmt::Write;
 
 mod vertex;
 
-/// Both vertex entries live in the same offline library.
+pub(in crate::native_dxil) use vertex::emit as emit_vertex_check;
+
+/// Historical rasterization-disabled entry. Keep loading existing libraries.
 pub fn vertex_check_name(entry: &str) -> String {
     format!("{entry}_pf_check")
 }
+
+/// New libraries carry an archivable mesh companion alongside the vertex.
+pub fn vertex_mesh_check_name(entry: &str) -> String {
+    format!("{entry}_pf_mesh_check")
+}
+
+pub const CHECK_THREADS: usize = 32;
+pub const WORK_BYTES: usize = 40;
+pub const BAD_INDEX_VIEW: u32 = 4;
 
 /// Aligned table pointers never have these low bits. A tagged table points
 /// to the same fixed array in every participating stage of a draw.
@@ -168,15 +179,7 @@ pub(in crate::native_dxil) fn select(
     }
     super::lookup(s, a)?;
     if ir.graphics.as_ref().is_some_and(|g| g.vertex) {
-        writeln!(
-            s,
-            "  if (denied) {{
-    pf_vertex_fault({arg}, v{v});
-    return pf_rejected_vertex();
-  }}
-}}"
-        )
-        .unwrap();
+        s.push_str("  if (denied) return pf_rejected_vertex();\n}\n");
         return Ok(());
     }
     if quad {

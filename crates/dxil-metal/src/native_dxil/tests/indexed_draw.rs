@@ -39,9 +39,11 @@ fn only_repeatable_vertex_lookups_get_a_reporting_entry() {
             assert_eq!(a.guarded_raw, expected);
             assert_eq!(a.indexed_draw, expected.then_some(ShaderStage::Vertex));
             indexed::check_entry(ShaderStage::Vertex, &t.reflection.info, &t.access).unwrap();
-            let check = indexed::draw::vertex_check_name(&t.reflection.function_name);
+            let check = indexed::draw::vertex_mesh_check_name(&t.reflection.function_name);
             assert_eq!(t.msl.contains(&check), expected);
-            assert_eq!(t.msl.contains("vertex void pf_vertex_check"), expected);
+            assert_eq!(t.msl.contains("[[mesh]] void pf_vertex_check"), expected);
+            assert_eq!(t.msl.contains("out.set_primitive_count(0u)"), expected);
+            assert!(!t.msl.contains("vertex void pf_vertex_check"));
             assert!(t.msl.contains("vertex PFOutput pf_vertex_main"));
         }
     }

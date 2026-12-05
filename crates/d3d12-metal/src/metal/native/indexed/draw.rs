@@ -6,7 +6,7 @@ use super::{
     guarded, Aliases, Binding, Check, Directory, Dispatch, Pins, Registry, Shared, FAILED,
 };
 use super::{Source, Status};
-use dxil_metal::native_dxil::indexed::draw::{slot, SLOTS, TAG};
+use dxil_metal::native_dxil::indexed::draw::{slot, BAD_INDEX_VIEW, SLOTS, TAG};
 use objc2_metal::MTLBuffer;
 use std::sync::Arc;
 
@@ -215,6 +215,9 @@ impl guarded::Report for Report {
         };
         match status {
             [0, 0] => Ok(()),
+            [bits, _] if bits & BAD_INDEX_VIEW != 0 => {
+                Err("native indexed vertex work exceeds its index buffer view".into())
+            }
             [FAILED, register] => Err(d.failure(register)),
             status => Err(format!(
                 "native draw {:032x}: invalid GPU indexed report {status:?}",

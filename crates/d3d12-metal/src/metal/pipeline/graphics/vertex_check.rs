@@ -3,6 +3,11 @@
 use super::*;
 use dxil_metal::{hash::KeyHasher, native::NativeBindings, native_dxil::indexed::draw};
 
+pub(crate) enum VertexCheck {
+    Legacy(Retained<MtlRenderPipeline>),
+    Mesh(Retained<MtlRenderPipeline>),
+}
+
 pub(super) fn key(vs: &CompiledShader, primary: u128) -> Option<u128> {
     let Some(NativeBindings::Dxil(rows)) = &vs.native_bindings else {
         return None;
@@ -22,28 +27,57 @@ pub(super) fn build(
     lib: &MtlLibrary,
     primary: u128,
     raster: &MTL4RenderPipelineDescriptor,
-) -> Result<Option<Retained<MtlRenderPipeline>>, String> {
+) -> Result<Option<VertexCheck>, String> {
     let Some(key) = key(vs, primary) else {
         return Ok(None);
     };
-    let desc = MTL4RenderPipelineDescriptor::new();
-    let check = draw::vertex_check_name(&vs.function_name);
-    desc.setVertexFunctionDescriptor(Some(&function_descriptor(lib, &check)));
-    desc.setRasterizationEnabled(false);
-    desc.setVertexDescriptor(raster.vertexDescriptor().as_deref());
-    desc.setInputPrimitiveTopology(raster.inputPrimitiveTopology());
-    unsafe { desc.setRasterSampleCount(raster.rasterSampleCount()) };
-    // Keep the descriptor compatible with the containing render pass.
-    let from = raster.colorAttachments();
-    let to = desc.colorAttachments();
-    for i in 0..MAX_RENDER_TARGETS {
+    let compatible = |to: &MTL4RenderPipelineColorAttachmentDescriptorArray| {
+        let from = raster.colorAttachments();
+        for i in 0..MAX_RENDER_TARGETS {
+            unsafe {
+                to.objectAtIndexedSubscript(i)
+                    .setPixelFormat(from.objectAtIndexedSubscript(i).pixelFormat())
+            };
+        }
+    };
+    let names = lib.functionNames();
+    let mesh = draw::vertex_mesh_check_name(&vs.function_name);
+    let old = draw::vertex_check_name(&vs.function_name);
+    let result = if names.containsObject(&NSString::from_str(&mesh)) {
+        let desc = MTL4MeshRenderPipelineDescriptor::new();
+        desc.setMeshFunctionDescriptor(Some(&function_descriptor(lib, &mesh)));
+        // Required for a fragmentless companion in a pass with color
+        // attachments. The mesh also explicitly emits zero primitives.
+        desc.setRasterizationEnabled(false);
+        desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
         unsafe {
-            to.objectAtIndexedSubscript(i)
-                .setPixelFormat(from.objectAtIndexedSubscript(i).pixelFormat())
-        };
-    }
-    cache
-        .render_pipeline(Some(key), &desc)
+            desc.setMaxTotalThreadsPerMeshThreadgroup(draw::CHECK_THREADS);
+            desc.setRasterSampleCount(raster.rasterSampleCount());
+        }
+        compatible(&desc.colorAttachments());
+        cache
+            .render_pipeline(Some(key), &desc)
+            .map(VertexCheck::Mesh)
+    } else if names.containsObject(&NSString::from_str(&old)) {
+        // Preserve the original contract for existing offline libraries.
+        // A strict archive miss here must still propagate to the caller.
+        let desc = MTL4RenderPipelineDescriptor::new();
+        desc.setVertexFunctionDescriptor(Some(&function_descriptor(lib, &old)));
+        desc.setRasterizationEnabled(false);
+        desc.setVertexDescriptor(raster.vertexDescriptor().as_deref());
+        desc.setInputPrimitiveTopology(raster.inputPrimitiveTopology());
+        unsafe { desc.setRasterSampleCount(raster.rasterSampleCount()) };
+        compatible(&desc.colorAttachments());
+        cache
+            .render_pipeline(Some(key), &desc)
+            .map(VertexCheck::Legacy)
+    } else {
+        return Err(format!(
+            "missing indexed vertex check in {}",
+            vs.function_name
+        ));
+    };
+    result
         .map(Some)
         .map_err(|e| format!("indexed vertex check {key:032x}: {e}"))
 }
