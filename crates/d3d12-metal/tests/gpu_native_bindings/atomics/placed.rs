@@ -75,7 +75,7 @@ pub(super) fn dispatches(q: &Queue) {
     // B is already pinned by the first group. It would collide with C in
     // the second. Reject the entire list before even the first output changes.
     put(&heap, 3, slot(&b));
-    rejected(q, &list, "overlapping placed allocations in one dispatch");
+    rejected(q, &list, "overlapping placed allocations in one operation");
     for report in &reports {
         assert_eq!(read::<257>(report), [GUARD; 257]);
     }
@@ -89,8 +89,8 @@ pub(super) fn dispatches(q: &Queue) {
         assert_eq!(got[256], GUARD);
     }
 
-    // Indirect arguments add another possible alias outside the shader's
-    // descriptor list. Even a currently disjoint table stays conservative.
+    // The argument buffer now participates in the same check. Distinct
+    // overlapping placements are still invalid for an indirect dispatch.
     let args = buffer(&[1, 1, 1]);
     let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
@@ -108,5 +108,13 @@ pub(super) fn dispatches(q: &Queue) {
         .execute_indirect(&layout, 1, args.gpu_va, None, None)
         .unwrap();
     indirect.close().unwrap();
-    rejected(q, &indirect, "overlapping placed allocation");
+    put(&heap, 1, slot(&d));
+    rejected(q, &indirect, "overlapping placed allocations in one operation");
+    put(&heap, 1, slot(&b));
+    write(&reports[0], &[GUARD; 257]);
+    q.try_submit(&[&indirect.cb]).unwrap();
+    q.wait_idle();
+    let got = read::<257>(&reports[0]);
+    tickets(got[..256].chunks_exact(4).map(|v| v[0]), 0xffffffe0);
+    assert_eq!(got[256], GUARD);
 }

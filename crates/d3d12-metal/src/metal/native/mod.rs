@@ -5,6 +5,7 @@
 //! actual backing objects through the queue timeline. See
 //! `docs/design/NATIVE_DESCRIPTOR_ADMISSION.md`.
 mod aliases;
+mod inputs;
 mod ordered;
 mod packed;
 mod record;
@@ -16,24 +17,24 @@ mod views;
 #[cfg(target_os = "macos")]
 pub(super) use views::sampler_fact;
 
+pub(super) use inputs::Input;
 pub(super) use record::record;
 pub use registry::sampler_heap;
 pub(super) use registry::{enabled, note_counter, register_heap, unregister_heap, Registration};
 pub(super) use submission::{admit, admit_observed, attach, begin};
 pub(super) use views::{note_buffer, note_sampler, note_texture};
 
-/// Direct compute has no input assembler, attachments or indirect argument
-/// buffers outside its shader bindings. Only that path can prove that two
-/// overlapping texture placements are never used by the same operation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GroupKind {
-    Graphics,
-    DirectCompute,
+    Graphics { indexed: bool },
+    Compute,
+    // Shader tables and acceleration structures can reach other resources.
     OtherCompute,
 }
 
 pub(super) struct Group {
     pub(super) end: usize,
+    pub(super) input_end: usize,
     pub(super) kind: GroupKind,
 }
 
@@ -43,5 +44,7 @@ pub(super) struct Plan {
     pub(super) rays: Vec<crate::rt::native::DispatchCheck>,
     pub(super) checks: Vec<record::Check>,
     pub(super) groups: Vec<Group>,
-    pub(super) indirect: Vec<(&'static str, u64, u64)>,
+    // Flat storage for non-descriptor operands. The same allocation can
+    // legitimately appear on opposite sides of a barrier in different groups.
+    pub(super) inputs: Vec<Input>,
 }

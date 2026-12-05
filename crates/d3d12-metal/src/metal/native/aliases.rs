@@ -10,6 +10,7 @@ use dxil_metal::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Mode {
     Read,
+    Attachment(u8),
     Uav,
     // Even if two writable arguments name the same Metal view, only
     // repeated accesses through the very same argument may overlap.
@@ -79,6 +80,18 @@ impl Aliases {
         if self.buffers {
             self.spans.push((Space::Buffer, start, end, mode));
         }
+    }
+
+    // Record fixed inputs first. A single shader access can still collide
+    // with one of these, including a writable attachment of the same mip.
+    pub fn input_buffer(&mut self, start: u64, end: u64) {
+        self.buffers = true;
+        self.buffer(start, end, Mode::Read);
+    }
+
+    pub fn attachment(&mut self, owner: usize, mip: u32, slices: (u32, u32), mode: Mode) {
+        self.textures = true;
+        self.texture(owner, (mip, 1), slices, mode);
     }
 
     pub fn texture(&mut self, owner: usize, mips: (u32, u32), slices: (u32, u32), mode: Mode) {

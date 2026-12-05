@@ -1581,7 +1581,7 @@ impl CommandList {
         if grid.groups == 0 {
             return Ok(());
         }
-        self.record_native_graphics(&[])?;
+        self.record_native_graphics(indexed.is_some(), &[])?;
         self.pt_split();
         let root = self.flush_root(false)?;
         let ring = self.ring.clone().ok_or("command list is not open")?;
@@ -1756,7 +1756,7 @@ impl CommandList {
         if obj_tg_count_x == 0 {
             return Ok(());
         }
-        self.record_native_graphics(&[])?;
+        self.record_native_graphics(indexed.is_some(), &[])?;
         let obj_tg_size = patches_per_obj_tg.saturating_mul(threads_per_patch).max(1);
         let mesh_tg_size = max_input_prims;
 
@@ -1928,7 +1928,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
-        self.record_native_graphics(&[])?;
+        self.record_native_graphics(false, &[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(false)
@@ -2032,7 +2032,7 @@ impl CommandList {
             self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
-        self.record_native_graphics(&[])?;
+        self.record_native_graphics(true, &[])?;
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
             && !self.check_batched_draw_uav_hazard(true)
@@ -2138,7 +2138,7 @@ impl CommandList {
         let stages = p.amplification.as_deref().into_iter()
             .chain([p.mesh.as_ref()])
             .chain(p.pixel.as_deref());
-        self.record_native_bindings(crate::metal::native::GroupKind::Graphics, &p.rs, stages, patches)
+        self.record_native_bindings(crate::metal::native::GroupKind::Graphics { indexed: false }, &p.rs, stages, patches)
     }
 
     /// Mesh draw setup: render pass, table at the mesh stages, pipeline and

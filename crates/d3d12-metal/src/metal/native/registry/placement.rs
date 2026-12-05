@@ -1,6 +1,6 @@
 //! A placement stays alive with the lease. A second texture may reserve the
-//! same bytes for use on the other side of a D3D aliasing barrier. During a
-//! direct dispatch we can check the complete set of reachable placements.
+//! same bytes for use on the other side of a D3D aliasing barrier. For a
+//! draw or dispatch we check the complete set of reachable placements.
 //! The caller still owns synchronization and initialization between uses.
 use super::Pins;
 use crate::metal::heap::Heap;
@@ -56,7 +56,7 @@ impl Spans {
             }
             if lo < end {
                 return Err(format!(
-                    "overlapping placed allocations in one dispatch ({start}..{end} and {lo}..{hi})"
+                    "overlapping placed allocations in one operation ({start:#x}..{end:#x} and {lo:#x}..{hi:#x})"
                 ));
             }
         }

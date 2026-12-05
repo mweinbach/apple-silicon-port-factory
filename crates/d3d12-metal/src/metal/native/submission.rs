@@ -156,10 +156,6 @@ pub(in crate::metal) fn admit_observed<'a>(
         hold.rings.push(recorded.ring.clone());
         hold.rings.extend(recorded.scratch.iter().cloned());
         let live = registry().read().unwrap();
-        for &(name, va, bytes) in &recorded.plan.indirect {
-            live.buffer(va, bytes, &mut hold.pins)
-                .map_err(|e| format!("command buffer {i}, native indirect {name}: {e}"))?;
-        }
         recorded
             .plan
             .admit_groups(&live, &mut hold.pins)
