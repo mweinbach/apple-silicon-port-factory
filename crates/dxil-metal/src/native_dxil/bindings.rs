@@ -514,8 +514,8 @@ impl ResourceAccess {
 }
 
 pub(super) struct Plan {
-    /// Comparison result and its exact DWORD operand. Local to final emission.
-    pub inactive_test: Option<(usize, usize, bool)>,
+    /// Executed SSA sites for the inactive proofs. Local to final emission.
+    pub inactive_tests: Vec<(super::inactive::Site, super::inactive::Guard)>,
     pub memory: super::memory::Layout,
     pub ordered: super::raster_order::Layout,
     pub access: Vec<ResourceAccess>,
@@ -542,7 +542,7 @@ impl Plan {
         visibility: u32,
     ) -> Result<Self> {
         let mut plan = Self {
-            inactive_test: None,
+            inactive_tests: Vec::new(),
             memory: Default::default(),
             ordered: Default::default(),
             access: vec![],

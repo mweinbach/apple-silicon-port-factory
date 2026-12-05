@@ -337,37 +337,46 @@ fn footprints(q: &Queue, tex: &Resource) {
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 1, true, "gradient view").unwrap();
     put(&heap, 0, views::srv_entry(Some(tex), None).unwrap());
     let samplers = managed::new(1, true, "gradient state").unwrap();
-    let set = |bias| unsafe {
-        managed::write(
-            samplers.cpu_base,
-            &views::SamplerDesc {
-                filter: 0x55,
-                max_anisotropy: 2,
-                comparison: 1,
-                address: [1; 3],
-                mip_lod_bias: bias,
-                max_lod: f32::MAX,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        descriptor::bump_desc_heap_gen();
-    };
-    for (immutable, legacy, bias) in [
-        (false, true, -0.4375),
-        (false, false, -0.4375),
-        (true, false, -2.),
-        (false, false, 1. / 256.),
-        (false, false, 1.5),
+    for (immutable, legacy, filter, limit, bias) in [
+        (false, true, 0x55, 2, -0.4375),
+        (false, false, 0x55, 2, -0.4375),
+        (true, false, 0x55, 2, -2.),
+        (false, false, 0x55, 2, 1. / 256.),
+        (false, false, 0x55, 2, 1.5),
+        // Separate rounded products miss the correctly rounded red by
+        // one ULP at LOD 1.92. Also exercise the full range of limits.
+        (false, false, 0x55, 2, -0.08),
+        (false, false, 0x55, 4, -1.),
+        (true, false, 0x55, 8, 0.5),
+        (false, false, 0x55, 16, 1.5),
+        (false, false, 0x15, 1, -0.4375),
+        (false, false, 0x14, 1, 0.),
+        (false, false, 0x14, 1, -1.),
     ] {
+        let set = |bias| unsafe {
+            managed::write(
+                samplers.cpu_base,
+                &views::SamplerDesc {
+                    filter,
+                    max_anisotropy: limit,
+                    comparison: 1,
+                    address: [1; 3],
+                    mip_lod_bias: bias,
+                    max_lod: f32::MAX,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            descriptor::bump_desc_heap_gen();
+        };
         let mut params = vec![
             Param::DescriptorTable(vec![range(Class::Srv, 0, 0, 1, 0)]),
             root(RootDescriptorKind::Uav, 0),
         ];
         let statics = if immutable {
             vec![StaticSampler {
-                filter: 0x55,
-                max_anisotropy: 2,
+                filter,
+                max_anisotropy: limit,
                 mip_lod_bias: bias,
                 ..Default::default()
             }]
@@ -403,7 +412,7 @@ fn footprints(q: &Queue, tex: &Resource) {
             row.sampler_lod = SamplerLod::Explicit;
             row.zero_bias = true;
         }
-        let out = buffer(&[GUARD; 21]);
+        let out = buffer(&[GUARD; 25]);
         let alloc = CommandAllocator::new(ListType::Direct).unwrap();
         let mut list = CommandList::new(ListType::Direct).unwrap();
         list.begin(&alloc).unwrap();
@@ -422,29 +431,49 @@ fn footprints(q: &Queue, tex: &Resource) {
         }
         if legacy {
             rejected(q, &list, "explicit gradients");
-            assert_eq!(read::<21>(&out), [GUARD; 21]);
+            assert_eq!(read::<25>(&out), [GUARD; 25]);
             continue;
         }
         q.try_submit(&[&list.cb]).unwrap();
         q.wait_idle();
-        let words = read::<21>(&out);
-        assert_eq!(words[20], GUARD);
+        let words = read::<25>(&out);
+        assert_eq!(words[24], GUARD);
         let actual = words.map(f32::from_bits);
         eprintln!(
-            "gradient static={immutable} bias={bias} {:?}",
-            &actual[..20]
+            "gradient static={immutable} filter={filter:#x} limit={limit} bias={bias} {:?}",
+            &actual[..24]
         );
-        let red = |lod: f32| 10. + (lod + bias).clamp(0., 4.);
-        // The 8 by 1 footprint is limited to 2:1, giving minor 4.
-        // Rotating or using parallel differences preserves that result.
-        // (4,1) and (4,-1) instead have principal lengths sqrt(32) and
-        // sqrt(2), so limiting to 2:1 gives log2(sqrt(8)) = 1.5.
+        let mip = |l: f32| if filter == 0x14 { l.round() } else { l };
+        let red = |lod: f32| 10. + mip((lod + bias).clamp(0., 4.));
+        let log_limit = limit.ilog2() as f32;
+        let parallel = 3. - log_limit;
+        let wide = parallel.max(0.);
+        // (4,1) and (4,-1) have principal lengths sqrt(32) and sqrt(2).
+        // Isotropic sampling uses the longer input, of length sqrt(17).
+        let shear = if filter == 0x55 {
+            (2.5 - log_limit).max(0.5)
+        } else {
+            0.5 * 17f32.log2()
+        };
+        let small = (-log_limit).max(-2.);
         for pixel in actual[..12].chunks_exact(4) {
-            assert_eq!(pixel[0], red(2.));
+            assert_eq!(pixel[0], red(wide));
             assert_eq!(pixel[2..], [-1., 1.]);
         }
-        assert_eq!(actual[12..16], [red(1.), red(2.), red(1.5), red(-1.)]);
-        assert_eq!(actual[16..20], [10., red(2.).max(11.25), 0., red(1.)]);
+        assert_eq!(
+            actual[12..16],
+            [red(1.), red(parallel), red(shear), red(small)]
+        );
+        let clamped = 10. + mip((wide + bias).clamp(1.25, 4.));
+        assert_eq!(actual[16..20], [10., clamped, 0., red(1.)]);
+        assert_eq!(actual[20], red(0.5));
+        // The nonintegral log2 can round differently in Metal and Rust.
+        // Bound only that readback to one output ULP and demand exact
+        // agreement when swapping the two parallel input directions.
+        let expected = red((35f32 / 4.).log2() - log_limit);
+        assert!(words[21].abs_diff(expected.to_bits()) <= 1);
+        assert_eq!(words[21], words[22]);
+        assert_eq!(actual[23], 10.);
         if bias == -2. {
             // At mip zero, horizontal taps centered on texels 4 and 8
             // straddle the step. A center fetch or bias-scaled footprint

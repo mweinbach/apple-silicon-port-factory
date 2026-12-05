@@ -498,7 +498,9 @@ pub(in crate::metal) fn record<'a>(
                 {
                     return Err("mip projection requires a native compute entry".into());
                 }
-                if dxil_metal::native_dxil::inactive::contract(list).map_err(|e| e.to_string())?.is_some()
+                if !dxil_metal::native_dxil::inactive::contract(list)
+                    .map_err(|e| e.to_string())?
+                    .is_empty()
                     && shader.stage != ShaderStage::Compute
                 {
                     return Err("inactive SRVs require a native compute entry".into());
