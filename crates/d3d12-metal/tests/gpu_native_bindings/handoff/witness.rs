@@ -63,9 +63,7 @@ fn setup(q: &Queue, a: &CommandAllocator, images: &[Box<Resource>]) {
 
 fn read(q: &Queue, a: &CommandAllocator, r: &Resource, before: u32) -> Vec<u8> {
     let mut l = begin(a);
-    l.barrier_list(&[transition(r, before, 0x800)]);
-    let got = Transfer::download(&mut l, r);
-    l.barrier_list(&[transition(r, 0x800, before)]);
+    let got = snapshot(&mut l, r, before);
     execute(q, l);
     got.read()
 }
@@ -329,7 +327,7 @@ fn retry_as_ordinary(q: &Queue) {
     f.seed(q);
     let (pair, _upload) = f.pair(0);
     let mut tail = begin(&f.a);
-    let _cross = Transfer::download(&mut tail, &f.old[0]);
+    let _cross = snapshot(&mut tail, &f.old[0], 0x40);
     tail.close().unwrap();
     // Fail after arming the mandatory check, then replace both outputs
     // by ordinary previously defined textures and retry the same list.

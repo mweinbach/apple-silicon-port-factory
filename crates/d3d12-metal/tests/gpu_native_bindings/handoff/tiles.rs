@@ -102,7 +102,11 @@ impl Case {
         // as evidence that new was invalidated.
         let _prior = Transfer::upload(&mut init, &new, &[0x35; 8].repeat(count(NEW)));
         let _peer = Transfer::upload(&mut init, &peer, &peer_bytes());
-        init.barrier_list(&[transition(&new, 0x400, 8), transition(&peer, 0x400, 8)]);
+        init.barrier_list(&[
+            transition(&new, 0x400, 8),
+            transition(&peer, 0x400, 8),
+            transition(&mirror, 0, 8),
+        ]);
         execute(q, init);
         let mut init = begin(&a);
         init.aliasing_barrier(None, Some(&old));
@@ -132,6 +136,12 @@ impl Case {
         f.set_list(&f.list, 4);
         f.set([1, 1, 1], &[0]);
         f
+    }
+
+    // The committed upload is only a blit source. Keep it alive ourselves
+    // while testing retirement of all the admitted bindings.
+    fn release_bindings(self) -> Resource {
+        self.upload
     }
 
     fn set_list(&self, list: &Resource, stride: u32) {
@@ -195,9 +205,13 @@ impl Case {
 
     fn check(&self, q: &Queue, target: &Resource, fill: u8, words: &[u32], denied: bool) {
         let mut l = begin(&self.a);
-        let earlier = Transfer::download(&mut l, &self.mirror);
-        let result = Transfer::download(&mut l, if denied { &self.old } else { target });
-        let other = Transfer::download(&mut l, &self.peer);
+        let earlier = snapshot(&mut l, &self.mirror, 8);
+        let result = if denied {
+            snapshot(&mut l, &self.old, 0x40)
+        } else {
+            snapshot(&mut l, target, 8)
+        };
+        let other = snapshot(&mut l, &self.peer, 8);
         execute(q, l);
         let old = encode_element(10, CLEAR).unwrap().repeat(count(OLD));
         assert_eq!(
@@ -252,9 +266,9 @@ fn late(q: &Queue, grid: [u32; 3], words: &[u32], failure: Option<u32>, callback
     let foreign = callback.then(|| {
         let other = Queue::new(ListType::Direct, "unordered tile user").unwrap();
         let a = CommandAllocator::new(ListType::Direct).unwrap();
-        let lists = [&f.old, &f.new].map(|r| {
+        let lists = [(&f.old, 0x40), (&f.new, 8)].map(|(r, state)| {
             let mut l = begin(&a);
-            let value = Transfer::download(&mut l, r);
+            let value = snapshot(&mut l, r, state);
             l.close().unwrap();
             (l, value)
         });
@@ -388,7 +402,7 @@ fn retry(q: &Queue) {
     let mut l = f.pair();
     l.close().unwrap();
     let mut back = begin(&f.a);
-    let saved = Transfer::download(&mut back, &f.old);
+    let saved = snapshot(&mut back, &f.old, 0x40);
     back.close().unwrap();
     let before = warnings();
     let last = q.last_submitted();
@@ -430,7 +444,11 @@ fn second_output(q: &Queue) {
     let _prior = Transfer::upload(&mut l, &next, &peer_bytes());
     let sentinel = [0x38; 8].repeat(count(NEW));
     let _defined = Transfer::upload(&mut l, &color, &sentinel);
-    l.barrier_list(&[transition(&next, 0x400, 8), transition(&color, 0x400, 8)]);
+    l.barrier_list(&[
+        transition(&next, 0x400, 8),
+        transition(&color, 0x400, 8),
+        transition(&mirror, 0, 8),
+    ]);
     execute(q, l);
     let mut l = begin(&f.a);
     l.aliasing_barrier(None, Some(&old));
@@ -468,7 +486,7 @@ fn second_output(q: &Queue) {
     f.paint.uav(1, &color);
     f.set([1; 3], &[PEER_ONLY]);
     let mut l = f.pair();
-    let result = [&mirror, &color, &next].map(|r| Transfer::download(&mut l, r));
+    let result = [&mirror, &color, &next].map(|r| snapshot(&mut l, r, 8));
     l.close().unwrap();
     let mut later = f.pair();
     later.close().unwrap();
@@ -478,7 +496,8 @@ fn second_output(q: &Queue) {
     let accepted = after_feedback(|| q.try_submit(&[&l.cb]).map(|_| ()));
     f.list.retire_native_access();
     let refused = q.try_submit(&[&later.cb]);
-    drop((l, later, f, other, grid, old, next, color, mirror));
+    let _upload = f.release_bindings();
+    drop((l, later, other, grid, old, next, color, mirror));
     gate.signal_cpu(1);
     accepted.unwrap();
     let e = refused.unwrap_err();
@@ -569,13 +588,17 @@ fn chained(q: &Queue) {
 
         let mut copy = begin(&first.a);
         let [mirror, relay, peer, result, untouched] = [
-            &first.mirror,
-            &first.new,
-            &first.peer,
-            if miss { &last.old } else { &last.new },
-            &last.peer,
+            (&first.mirror, 8),
+            (&first.new, 8),
+            (&first.peer, 8),
+            if miss {
+                (&last.old, 0x40)
+            } else {
+                (&last.new, 8)
+            },
+            (&last.peer, 8),
         ]
-        .map(|r| Transfer::download(&mut copy, r));
+        .map(|(r, state)| snapshot(&mut copy, r, state));
         execute(q, copy);
         assert_eq!(
             mirror.read(),
@@ -625,7 +648,7 @@ fn refusals(q: &Queue) {
 
     let mut l = begin(&f.a);
     f.reader(&mut l);
-    let _intervening = Transfer::download(&mut l, &f.old);
+    let _intervening = snapshot(&mut l, &f.old, 0x40);
     f.writer(&mut l);
     reject(q, l, MISSING);
 
