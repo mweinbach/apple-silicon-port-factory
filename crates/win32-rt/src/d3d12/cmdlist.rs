@@ -17,7 +17,7 @@ use super::resource;
 use super::tr::{self, tr};
 use super::vtables::*;
 use crate::types::*;
-use d3d12_metal::metal::cmdlist::CommandList as MtlList;
+use d3d12_metal::metal::cmdlist::{AliasingBarrier, CommandList as MtlList};
 use d3d12_metal::metal::queue::ListType;
 use d3d12_metal::types::{Rect, ResourceBarrier};
 use std::ffi::c_void;
@@ -395,15 +395,36 @@ fn apply_pso(s: &mut ListState, p: Option<PsoCmd>) {
 
 type Res = d3d12_metal::metal::resource::Resource;
 
-/// The Metal resource behind an `ID3D12Resource*` (lifetime: D3D12 rules).
-unsafe fn res_ptr(p: *mut c_void) -> Option<cs::SendPtr<Res>> {
-    resource::from_ptr(p).map(|d| cs::SendPtr(Arc::as_ptr(&d.r)))
+// A copy or clear can be the only placement use in a list. Finish
+// admission before Execute returns, so an immediately following Release
+// cannot retire an operand while the command stream is still checking it.
+unsafe fn note_placement(this: PL, r: &Res) {
+    if r.placed_in.is_some() && AliasingBarrier::admission_enabled() {
+        Obj::get(this).recording.lock().unwrap().native = true;
+    }
 }
 
-/// Owned `Arc` clone of the Metal resource behind an `ID3D12Resource*` (safe across
-/// deferred CS recording even if the caller releases the COM object immediately).
-unsafe fn res_arc(p: *mut c_void) -> Option<Arc<Res>> {
-    resource::from_ptr(p).map(|d| d.r.clone())
+unsafe fn note_clear(this: PL, view: &d3d12_metal::metal::cmdlist::TargetView) {
+    if AliasingBarrier::admission_enabled() {
+        // As for clear_rtv/clear_dsv, the non-null TargetView contains the
+        // live resource supplied when the guest made this descriptor. Use
+        // it only during recording. Submission checks a weak registration.
+        note_placement(this, &*(view.resource as *const Res));
+    }
+}
+
+/// The Metal resource behind an `ID3D12Resource*` (lifetime: D3D12 rules).
+unsafe fn res_ptr(this: PL, p: *mut c_void) -> Option<cs::SendPtr<Res>> {
+    let r = &resource::from_ptr(p)?.r;
+    note_placement(this, r);
+    Some(cs::SendPtr(Arc::as_ptr(r)))
+}
+
+/// Owned clone for a utility pass that can outlive its guest interface.
+unsafe fn res_arc(this: PL, p: *mut c_void) -> Option<Arc<Res>> {
+    let r = &resource::from_ptr(p)?.r;
+    note_placement(this, r);
+    Some(r.clone())
 }
 
 unsafe extern "win64" fn set_name_list(this: PL, name: *const u16) -> HRESULT {
@@ -529,8 +550,17 @@ unsafe extern "win64" fn resource_barrier(this: PL, n: u32, b: *const ResourceBa
             None => 0,
         }
     };
-    let parse = |rb: ResourceBarrier| -> Option<Barrier> {
-        Some(match rb.Type {
+    let endpoint = |p: u64| -> Result<Option<&Res>, &'static str> {
+        if p == 0 {
+            return Ok(None);
+        }
+        resource::from_ptr(p as *mut c_void)
+            .map(|r| Some(r.r.as_ref()))
+            .ok_or("ResourceBarrier: foreign alias endpoint")
+    };
+    let mut aliases = Vec::new();
+    let mut parse = |rb: ResourceBarrier| -> Result<Barrier, &'static str> {
+        Ok(match rb.Type {
             // u[1] = Subresource | StateBefore << 32; u[2] low half = StateAfter.
             // Flags bit 0 = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, bit 1 = END_ONLY.
             0 if rb.Flags & 1 != 0 => Barrier::SplitBegin(
@@ -546,37 +576,46 @@ unsafe extern "win64" fn resource_barrier(this: PL, n: u32, b: *const ResourceBa
                 rb.u[2] as u32,
             ),
             0 => Barrier::Transition(res_id(rb.u[0]), (rb.u[1] >> 32) as u32, rb.u[2] as u32),
+            1 => {
+                // A barrier-only list can reject a whole Execute call. Make
+                // Close and Execute observe its errors on the command stream.
+                if aliases.is_empty() && AliasingBarrier::admission_enabled() {
+                    Obj::get(this).recording.lock().unwrap().native = true;
+                }
+                if rb.Flags != 0 {
+                    return Err("ResourceBarrier: invalid alias flags");
+                }
+                aliases.push(AliasingBarrier::new(endpoint(rb.u[0])?, endpoint(rb.u[1])?));
+                Barrier::Full
+            }
             2 => Barrier::Uav(res_id(rb.u[0])),
-            _ => Barrier::Full,
+            _ => return Err("ResourceBarrier: unknown barrier type"),
         })
     };
     let n = n as usize;
     if n <= 8 {
         let mut inline = [Barrier::Full; 8];
-        let mut count = 0usize;
-        for i in 0..n {
-            if let Some(item) = parse(std::ptr::read_unaligned(b.add(i))) {
-                inline[count] = item;
-                count += 1;
-            }
+        for (i, dst) in inline[..n].iter_mut().enumerate() {
+            *dst = match parse(std::ptr::read_unaligned(b.add(i))) {
+                Ok(item) => item,
+                Err(e) => return invalid(this, e),
+            };
         }
-        if count == 1 {
+        if n == 1 && aliases.is_empty() {
             let one = inline[0];
             rec(this, move |s| s.l.barrier_list(std::slice::from_ref(&one)));
-        } else if count > 1 {
-            let len = count as u8;
-            rec(this, move |s| s.l.barrier_list(&inline[..len as usize]));
+        } else {
+            rec(this, move |s| s.l.barrier_list_scoped(&inline[..n], aliases));
         }
     } else {
-        let mut items: Vec<Barrier> = Vec::with_capacity(n);
+        let mut items = Vec::with_capacity(n);
         for i in 0..n {
-            if let Some(item) = parse(std::ptr::read_unaligned(b.add(i))) {
-                items.push(item);
+            match parse(std::ptr::read_unaligned(b.add(i))) {
+                Ok(item) => items.push(item),
+                Err(e) => return invalid(this, e),
             }
         }
-        if !items.is_empty() {
-            rec(this, move |s| s.l.barrier_list(&items));
-        }
+        rec(this, move |s| s.l.barrier_list_scoped(&items, aliases));
     }
 }
 
@@ -588,6 +627,7 @@ unsafe extern "win64" fn clear_render_target_view(this: PL, rtv: usize, color: *
         invalid(this, format!("ClearRenderTargetView: null RTV {rtv:#x}"));
         return;
     }
+    note_clear(this, &v);
     if n == 0 || rects.is_null() {
         rec(this, move |s| {
             if let Err(e) = s.l.clear_rtv(&v, c, &[]) {
@@ -625,6 +665,7 @@ unsafe extern "win64" fn clear_depth_stencil_view(this: PL, dsv: usize, flags: u
         invalid(this, format!("ClearDepthStencilView: null DSV {dsv:#x}"));
         return;
     }
+    note_clear(this, &v);
     let clear_depth = flags & 1 != 0;
     let clear_stencil = flags & 2 != 0;
     if n == 0 || rects.is_null() {
@@ -696,7 +737,7 @@ unsafe extern "win64" fn om_set_render_targets(this: PL, n: u32, rtvs: *const us
 
 unsafe extern "win64" fn copy_buffer_region(this: PL, dst: *mut c_void, dst_off: u64, src: *mut c_void, src_off: u64, bytes: u64) {
     tr!(Call::CopyBufferRegion { list: this as u64, dst: dst as u64, dst_offset: dst_off, src: src as u64, src_offset: src_off, size: bytes });
-    let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
+    let (Some(d), Some(s)) = (res_ptr(this, dst), res_ptr(this, src)) else {
         invalid(this, format!("CopyBufferRegion: foreign resource ({dst:?}, {src:?})"));
         return;
     };
@@ -1088,12 +1129,11 @@ pub struct CopyLocation {
     pub u: d3d12_metal::layout::PlacedFootprint,
 }
 
-unsafe fn copy_loc<'a>(l: &CopyLocation) -> Result<d3d12_metal::metal::cmdlist::CopyLoc<'a>, String> {
+fn copy_loc<'a>(r: &'a Res, l: &CopyLocation) -> Result<d3d12_metal::metal::cmdlist::CopyLoc<'a>, String> {
     use d3d12_metal::metal::cmdlist::CopyLoc;
-    let r = resource::from_ptr(l.resource).ok_or_else(|| format!("foreign resource {:?}", l.resource))?;
     Ok(match l.ty {
-        0 => CopyLoc::Subresource(&r.r, l.u.offset as u32),
-        1 => CopyLoc::Footprint(&r.r, l.u),
+        0 => CopyLoc::Subresource(r, l.u.offset as u32),
+        1 => CopyLoc::Footprint(r, l.u),
         t => return Err(format!("copy location type {t}")),
     })
 }
@@ -1101,11 +1141,15 @@ unsafe fn copy_loc<'a>(l: &CopyLocation) -> Result<d3d12_metal::metal::cmdlist::
 unsafe extern "win64" fn copy_texture_region(this: PL, dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, bx: *const d3d12_metal::metal::cmdlist::CopyBox) {
     tr!(Call::CopyTextureRegion { list: this as u64, dst: tr::raw(dst), dst_x: x, dst_y: y, dst_z: z, src: tr::raw(src), src_box: tr::opt(bx) });
     let (dl, sl) = (std::ptr::read_unaligned(dst), std::ptr::read_unaligned(src));
+    let (Some(dr), Some(sr)) = (res_ptr(this, dl.resource), res_ptr(this, sl.resource)) else {
+        invalid(this, "CopyTextureRegion: foreign resource");
+        return;
+    };
     let b = if bx.is_null() { None } else { Some(std::ptr::read_unaligned(bx)) };
     rec(this, move |l| {
         let r = (|| -> Result<(), String> {
-            let d = copy_loc(&dl)?;
-            let s = copy_loc(&sl)?;
+            let d = copy_loc(&*dr.0, &dl)?;
+            let s = copy_loc(&*sr.0, &sl)?;
             l.l.copy_texture_region(d, [x, y, z], s, b)
         })();
         if let Err(e) = r {
@@ -1116,7 +1160,7 @@ unsafe extern "win64" fn copy_texture_region(this: PL, dst: *const CopyLocation,
 
 unsafe extern "win64" fn copy_resource(this: PL, dst: *mut c_void, src: *mut c_void) {
     tr!(Call::CopyResource { list: this as u64, dst: dst as u64, src: src as u64 });
-    let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
+    let (Some(d), Some(s)) = (res_ptr(this, dst), res_ptr(this, src)) else {
         invalid(this, format!("CopyResource: foreign resource ({dst:?}, {src:?})"));
         return;
     };
@@ -1167,7 +1211,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         log::error!(target: "d3d", "upscale_temporal: foreign command list {list:?}");
         return false;
     };
-    let (Some(d), Some(c)) = (res_arc(desc.output), res_arc(desc.color)) else {
+    let (Some(d), Some(c)) = (res_arc(this, desc.output), res_arc(this, desc.color)) else {
         log::error!(
             target: "d3d",
             "upscale_temporal: foreign resource (output={:?}, color={:?})",
@@ -1176,7 +1220,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         );
         return false;
     };
-    let (Some(depth), Some(motion)) = (res_arc(desc.depth), res_arc(desc.motion)) else {
+    let (Some(depth), Some(motion)) = (res_arc(this, desc.depth), res_arc(this, desc.motion)) else {
         return upscale_resources_subrect(
             list,
             desc.output,
@@ -1187,8 +1231,8 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
             desc.output_origin,
         );
     };
-    let exposure = if desc.exposure.is_null() { None } else { res_arc(desc.exposure) };
-    let reactive = if desc.reactive_mask.is_null() { None } else { res_arc(desc.reactive_mask) };
+    let exposure = if desc.exposure.is_null() { None } else { res_arc(this, desc.exposure) };
+    let reactive = if desc.reactive_mask.is_null() { None } else { res_arc(this, desc.reactive_mask) };
     let context_id = desc.context_id;
     let render_size = desc.render_size;
     let upscale_size = desc.upscale_size;
@@ -1330,6 +1374,7 @@ pub unsafe fn snapshot_resource(
         }
     };
 
+    note_placement(this, &src_res.r);
     let src_arc = src_res.r.clone();
     let dst_arc = resource::from_ptr(dst_iface)?.r.clone();
     rec(this, move |l| {
@@ -1353,7 +1398,7 @@ pub unsafe fn upscale_resources_subrect(
         log::error!(target: "d3d", "upscale_resources: foreign command list {list:?}");
         return false;
     };
-    let (Some(d), Some(s)) = (res_arc(dst), res_arc(src)) else {
+    let (Some(d), Some(s)) = (res_arc(this, dst), res_arc(this, src)) else {
         log::error!(target: "d3d", "upscale_resources: foreign resource ({dst:?}, {src:?})");
         return false;
     };
@@ -1389,7 +1434,7 @@ pub unsafe fn generate_reactive_mask(
         return false;
     };
     let (Some(o), Some(p), Some(out)) =
-        (res_ptr(opaque), res_ptr(pre_upscale), res_ptr(out_reactive))
+        (res_ptr(this, opaque), res_ptr(this, pre_upscale), res_ptr(this, out_reactive))
     else {
         return false;
     };
@@ -1541,7 +1586,7 @@ unsafe extern "win64" fn end_query(this: PL, heap: *mut c_void, ty: u32, index: 
 
 unsafe extern "win64" fn resolve_query_data(this: PL, heap: *mut c_void, ty: u32, start: u32, n: u32, dst: *mut c_void, offset: u64) {
     tr!(Call::ResolveQueryData { list: this as u64, heap: heap as u64, query_type: ty, start, count: n, dst: dst as u64, dst_offset: offset });
-    let (Some(h), Some(d)) = (super::heap::query_heap_from_ptr(heap), res_ptr(dst)) else {
+    let (Some(h), Some(d)) = (super::heap::query_heap_from_ptr(heap), res_ptr(this, dst)) else {
         invalid(this, format!("ResolveQueryData: foreign heap/resource ({heap:?}, {dst:?})"));
         return;
     };
@@ -1695,7 +1740,7 @@ unsafe extern "win64" fn execute_indirect(this: PL, sig: *mut c_void, max_count:
         }
         Err(e) => trap(format!("ID3D12GraphicsCommandList::ExecuteIndirect({:?}): {e}", s.args)),
     };
-    let Some(a) = res_ptr(args) else {
+    let Some(a) = res_ptr(this, args) else {
         invalid(this, format!("ExecuteIndirect: foreign argument buffer {args:?}"));
         return;
     };
@@ -1746,6 +1791,7 @@ unsafe fn clear_uav(this: PL, what: &'static str, cpu: usize, res: *mut c_void, 
         invalid(this, format!("{what}: foreign resource {res:?}"));
         return;
     };
+    note_placement(this, &r.r);
     let desc = match d3d12_metal::metal::descriptor::resolve_uav_for_clear(cpu, &r.r, what) {
         d3d12_metal::metal::descriptor::UavClearLookup::Found(d) => d,
         d3d12_metal::metal::descriptor::UavClearLookup::MissingBufferView => {
@@ -1813,7 +1859,7 @@ struct DiscardRegion {
 /// `CommandList::discard_resource`).
 unsafe extern "win64" fn discard_resource(this: PL, res: *mut c_void, region: *const DiscardRegion) {
     tr!(Call::DiscardResource { list: this as u64, resource: res as u64, region: tr::opt(region) });
-    let Some(r) = res_ptr(res) else {
+    let Some(r) = res_ptr(this, res) else {
         return;
     };
     let region = region.as_ref().map(|g| (g.num_rects, g.first, g.count));
@@ -1822,7 +1868,7 @@ unsafe extern "win64" fn discard_resource(this: PL, res: *mut c_void, region: *c
 
 unsafe extern "win64" fn resolve_subresource(this: PL, dst: *mut c_void, dst_sub: u32, src: *mut c_void, src_sub: u32, format: u32) {
     tr!(Call::ResolveSubresource { list: this as u64, dst: dst as u64, dst_sub, src: src as u64, src_sub, format });
-    let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
+    let (Some(d), Some(s)) = (res_ptr(this, dst), res_ptr(this, src)) else {
         invalid(this, format!("ResolveSubresource: foreign resource ({dst:?}, {src:?})"));
         return;
     };

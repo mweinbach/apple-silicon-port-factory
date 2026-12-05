@@ -4,6 +4,7 @@
 // Keep access to the private registry and pins scoped to this module.
 #[path = "ray.rs"]
 mod ray;
+mod activity;
 mod counters;
 mod placement;
 mod publications;
@@ -14,6 +15,7 @@ pub(in crate::metal) use publications::Generation;
 use publications::{Fact, Publications};
 pub(super) use ray::admit_rays;
 use super::views::View;
+use activity::{Activity, Range};
 use crate::metal::{
     descriptor::heap_kind,
     device,
@@ -106,7 +108,7 @@ impl Resident {
         // Repeat the placement check even for a lease acquired by an earlier
         // group. Each operation has its own set of potentially accessed slots.
         if let Some(placement) = &self.placement {
-            placement.check(id, keep.dispatch.as_mut())?;
+            placement.check(id, keep)?;
         }
         keep.allocations
             .entry(id)
@@ -142,6 +144,7 @@ impl Resident {
 #[derive(Default)]
 pub(super) struct Pins {
     dispatch: Option<placement::Spans>,
+    activity: Activity,
     allocations: HashMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
 }
@@ -244,12 +247,73 @@ pub(in crate::metal) struct Registration {
 pub(in crate::metal) struct RecordedResource(Weak<Resident>);
 
 impl RecordedResource {
+    pub(in crate::metal) fn capture(r: &Resource) -> Self {
+        // Never turn a missing registration into a wildcard.
+        r.native.as_ref().map_or_else(|| Self(Weak::new()), |n| n.recorded())
+    }
+
     // The caller holds the registry read lock, excluding unregister.
+    fn live(&self) -> Result<Arc<Resident>, String> {
+        self.0.upgrade().filter(|r| r.retired.get().is_none())
+            .ok_or_else(|| "recorded resource is no longer live".into())
+    }
+
     pub(super) fn pin(&self, keep: &mut Pins) -> Result<usize, String> {
-        let owner = self.0.upgrade().filter(|r| r.retired.get().is_none())
-            .ok_or("recorded resource is no longer live")?;
+        let owner = self.live()?;
         owner.pin(keep)?;
         Ok(Arc::as_ptr(&owner) as usize)
+    }
+
+    // Copies, clears and barrier endpoints identify the exact resource.
+    // A barrier retains it without treating the endpoint as a GPU access.
+    fn retain(&self, keep: &mut Pins) -> Result<Option<Range>, String> {
+        let owner = self.live()?;
+        let id = Arc::as_ptr(&owner) as usize;
+        let r = owner.placement.as_ref().map(|p| p.range(id));
+        keep.allocations.entry(id).or_insert(owner);
+        Ok(r)
+    }
+
+    pub(super) fn access(&self, keep: &mut Pins) -> Result<(), String> {
+        if let Some(r) = self.retain(keep)? {
+            keep.activity.access(r)?;
+        }
+        Ok(())
+    }
+}
+
+/// Capture the two D3D aliasing endpoints while the actual resources are
+/// available. Each null is independently a wildcard. No recording-time
+/// Resource pointer is followed by the command stream or at submission.
+#[derive(Default)]
+pub struct AliasingBarrier {
+    before: Option<RecordedResource>,
+    after: Option<RecordedResource>,
+}
+
+impl AliasingBarrier {
+    /// A bridge that replays commands asynchronously needs to observe
+    /// admission for a barrier-only list, even if no shader is selected.
+    pub fn admission_enabled() -> bool {
+        enabled()
+    }
+
+    pub fn new(before: Option<&Resource>, after: Option<&Resource>) -> Self {
+        Self {
+            before: before.map(RecordedResource::capture),
+            after: after.map(RecordedResource::capture),
+        }
+    }
+
+    pub(super) fn admit(&self, keep: &mut Pins) -> Result<(), String> {
+        let before = self.before.as_ref().map(|r| r.retain(keep)).transpose()?;
+        let after = self.after.as_ref().map(|r| r.retain(keep)).transpose()?;
+        // A named committed resource aliases no placement. It must not
+        // accidentally release another resource as a null endpoint would.
+        if !matches!(before, Some(None)) && !matches!(after, Some(None)) {
+            keep.activity.barrier(before.flatten(), after.flatten());
+        }
+        Ok(())
     }
 }
 

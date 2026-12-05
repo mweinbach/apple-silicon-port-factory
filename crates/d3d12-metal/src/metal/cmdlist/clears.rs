@@ -1314,6 +1314,7 @@ impl CommandList {
         self.disc_unmark(v.resource);
         let (tex, level, first_slice) =
             Self::target_texture(v).ok_or("RTV does not reference a texture")?;
+        self.placed_access(&*(v.resource as *const Resource));
         let slices = v.slices.max(1) as usize;
         if rects.is_empty() && slices == 1 && !legacy_barriers() {
             return self.defer_clear(*v, ClearKind::Color(color));
@@ -1449,6 +1450,7 @@ impl CommandList {
         if !clear_d && !clear_s {
             return Ok(());
         }
+        self.placed_access(&*(v.resource as *const Resource));
         let slices = v.slices.max(1) as usize;
         let (d_val, s_val) = (clear_d.then_some(depth), clear_s.then_some(stencil));
         if rects.is_empty() && slices == 1 && !legacy_barriers() {
@@ -1603,6 +1605,7 @@ impl CommandList {
         tight_stages: bool,
     ) -> Result<(), String> {
         self.flush_icb_prepass_if_pending();
+        self.placed_access(r);
         r.register_ptr();
         r.mark_gpu_used();
         self.disc_unmark(r as *const Resource as usize);

@@ -1159,6 +1159,14 @@ pub(crate) fn resolve_placement_alignment(desc: &ResourceDesc, mtl_align: u64) -
     }
 }
 
+// D3D invalidation cannot be smaller than the placement alignment. In
+// particular a small buffer can alias any 4 KiB texture in its 64 KiB
+// allocation even if their Metal payload bytes are disjoint.
+fn placement_size(bytes: u64, alignment: u64) -> Result<u64, CreateError> {
+    bytes.max(1).checked_next_multiple_of(alignment)
+        .ok_or_else(|| CreateError::InvalidArg("placement size overflow".into()))
+}
+
 /// `GetResourceAllocationInfo` for one desc: (size, alignment). Sizes come
 /// from Metal's heap placement requirements, validated and rounded up to the
 /// D3D12 placement alignment so placed resources can be sub-allocated in an `MTLHeap`.
@@ -1174,13 +1182,12 @@ pub fn allocation_info(desc: &ResourceDesc) -> Result<(u64, u64), CreateError> {
             MTLResourceOptions::StorageModePrivate | MTLResourceOptions::HazardTrackingModeUntracked,
         );
         let align = resolve_placement_alignment(desc, sa.align as u64)?;
-        let size = (sa.size as u64).max(desc.Width).max(1);
-        return Ok((size.div_ceil(align) * align, align));
+        return Ok((placement_size((sa.size as u64).max(desc.Width), align)?, align));
     }
     let (td, _) = texture_descriptor(desc, MTLTextureUsage::empty())?;
     let sa = d.dev.heapTextureSizeAndAlignWithDescriptor(&td);
     let align = resolve_placement_alignment(desc, sa.align as u64)?;
-    Ok(((sa.size as u64).max(1).div_ceil(align) * align, align))
+    Ok((placement_size(sa.size as u64, align)?, align))
 }
 
 /// Diagnostic: a colour render target that is also a UAV gets ShaderWrite
@@ -1359,7 +1366,7 @@ impl Resource {
             let opts = heap.heap.resourceOptions();
             let sa = d.dev.heapBufferSizeAndAlignWithLength_options(len, opts);
             let hw_align = (sa.align as u64).max(1);
-            let _ = resolve_placement_alignment(desc, hw_align)?;
+            let req_align = resolve_placement_alignment(desc, hw_align)?;
             if offset % hw_align != 0 {
                 return Err(CreateError::InvalidArg(format!(
                     "placed buffer offset {offset:#x} not aligned to Metal requirement {hw_align:#x}"
@@ -1377,12 +1384,10 @@ impl Resource {
             let b = unsafe { heap.heap.newBufferWithLength_options_offset(len, opts, offset as usize) }
                 .ok_or_else(|| CreateError::OutOfMemory(format!("heap newBuffer({len}) at {offset:#x}")))?;
             let va = b.gpuAddress();
-            let alen = (MTLResource::allocatedSize(&*b) as u64).max(len as u64);
-            record_buffer_va(va, len as u64);
-            let retired = crate::rt::accel::evict_range(va, len as u64);
-            if !retired.is_empty() {
-                super::queue::defer_release_all(retired);
-            }
+            let alen = placement_size(
+                (MTLResource::allocatedSize(&*b) as u64).max(sa.size as u64).max(len as u64),
+                req_align,
+            )?;
             (Backing::Buffer(b), va, MTLPixelFormat::Invalid, alen)
         } else {
             if hp.cpu_access() != CpuAccess::None {
@@ -1406,7 +1411,7 @@ impl Resource {
             }
             let t = unsafe { heap.heap.newTextureWithDescriptor_offset(&td, offset as usize) }
                 .ok_or_else(|| CreateError::OutOfMemory(format!("heap newTexture({desc:?}) at {offset:#x}")))?;
-            let alen = (MTLResource::allocatedSize(&*t) as u64).max(1);
+            let alen = placement_size((MTLResource::allocatedSize(&*t) as u64).max(req_size), req_align)?;
             note_rt_uav(desc, &t, label, true);
             if super::native::enabled() {
                 creation_usage = td.usage();
@@ -1419,7 +1424,16 @@ impl Resource {
         }
         let base_handle_kinds = desc_handle_kind_mask(&norm_desc);
         let lo = offset;
-        let hi = offset.saturating_add(alloc_len.max(1));
+        let hi = offset.checked_add(alloc_len)
+            .ok_or_else(|| CreateError::InvalidArg("placement end overflow".into()))?;
+        if desc.is_buffer() {
+            let len = desc.Width.max(1);
+            record_buffer_va(gpu_va, len);
+            let retired = crate::rt::accel::evict_range(gpu_va, len);
+            if !retired.is_empty() {
+                super::queue::defer_release_all(retired);
+            }
+        }
         let cur_epoch = super::queue::submit_epoch();
         let (placed_uid, placed_alias) = {
             let mut tr = heap.placed_spans.lock().unwrap();
@@ -1491,9 +1505,9 @@ impl Resource {
         Ok(r)
     }
 
-    /// True if this resource is placed on an `MTLHeap` AND overlaps in `[offset, offset + size)`
-    /// with another live (or recently retired within 2 submit epochs) placed resource on the same heap.
-    /// Non-overlapping sub-allocated placed resources return `false`.
+    /// Latched optimization hint. Set when this placement has overlapped
+    /// another live allocation or one retired within two submit epochs.
+    /// This does not identify the resources active in a particular command.
     #[inline]
     pub fn may_alias_placed(&self) -> bool {
         self.placed_alias

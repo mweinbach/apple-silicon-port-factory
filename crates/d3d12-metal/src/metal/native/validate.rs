@@ -4,7 +4,7 @@ use super::{
     record::{Check, Source},
     registry::{Pins, Registry},
     views::View,
-    Group, GroupKind, Plan,
+    Group, GroupKind, Plan, Step,
 };
 use crate::{
     format::{self, Num},
@@ -21,7 +21,21 @@ impl Plan {
     pub(super) fn admit_groups(&self, live: &Registry, keep: &mut Pins) -> Result<(), String> {
         let mut start = 0;
         let mut input_start = 0;
-        for &Group { end, input_end, kind } in &self.groups {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        for step in &self.steps {
+            let Group { end, input_end, kind } = match step {
+                Step::Group(g) => *g,
+                Step::Access(r) => {
+                    r.access(keep)?;
+                    continue;
+                }
+                Step::Alias(b) => {
+                    b.admit(keep)?;
+                    continue;
+                }
+            };
             let group = &self.checks[start..end];
             let inputs = &self.inputs[input_start..input_end];
             // Acceleration structures can reach additional allocations. Keep

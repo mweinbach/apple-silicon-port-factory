@@ -1,7 +1,7 @@
 use super::{CommandList, GfxState, TargetView};
 use crate::metal::{
     indirect::{IndirectLayout, RootPatch, Work, MAX_PATCHES},
-    native::{self, Input},
+    native::{self, Input, RecordedResource, Step},
     resource::Resource,
 };
 use dxil_metal::{CompiledShader, RootSignature};
@@ -38,6 +38,18 @@ fn graphics_inputs(
 }
 
 impl CommandList {
+    /// Record even when the heap currently has no overlapping owner. A
+    /// second placement can be created after Close and used in another list.
+    #[inline]
+    pub(in crate::metal) fn placed_access(&mut self, r: &Resource) {
+        if r.placed_in.is_some() && r.native.is_some() {
+            self.native_checks
+                .get_or_insert_with(Default::default)
+                .steps
+                .push(Step::Access(RecordedResource::capture(r)));
+        }
+    }
+
     #[inline]
     fn native_graphics(&self) -> bool {
         self.gfx.pso.as_ref().is_some_and(|p| {
@@ -164,7 +176,10 @@ impl CommandList {
         if let Some(v) = count {
             plan.inputs.push(Input::Buffer("indirect count", v, 4));
         }
-        plan.groups.last_mut().unwrap().input_end = plan.inputs.len();
+        let Some(Step::Group(group)) = plan.steps.last_mut() else {
+            return Err("missing native indirect operation".into());
+        };
+        group.input_end = plan.inputs.len();
         Ok(compute)
     }
 
@@ -210,15 +225,15 @@ impl CommandList {
         }
         // Even with no shader descriptors an attachment, IA or indirect
         // operand may use placed storage. The caller adds any indirect inputs.
-        plan.groups.push(native::Group {
+        plan.steps.push(Step::Group(native::Group {
             end: checks.len(),
             input_end: plan.inputs.len(),
             kind,
-        });
+        }));
         if checks.len() != start {
             // A deferred clear or a dependency must not be elided by inspecting
             // an early descriptor that can still be replaced before submission.
-            self.barrier();
+            self.internal_barrier();
         }
         Ok(())
     }

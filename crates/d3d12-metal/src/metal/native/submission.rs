@@ -143,6 +143,9 @@ pub(in crate::metal) fn admit_observed<'a>(
     }
     let mut hold = Hold::default();
     let mut claims = Claims::default();
+    // Keep a single live owner set from the first native recording to the
+    // last. A concurrent retirement cannot split a named handoff in two.
+    let mut registry_guard = None;
     for (i, cb) in cbs.into_iter().enumerate() {
         let Some(recording) = recording(cb) else {
             continue;
@@ -155,14 +158,16 @@ pub(in crate::metal) fn admit_observed<'a>(
         hold.pins.visible_chunks = recorded.visible_chunks;
         hold.rings.push(recorded.ring.clone());
         hold.rings.extend(recorded.scratch.iter().cloned());
-        let live = registry().read().unwrap();
+        let live = registry_guard.get_or_insert_with(|| registry().read().unwrap());
         recorded
             .plan
-            .admit_groups(&live, &mut hold.pins)
+            .admit_groups(live, &mut hold.pins)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
-        admit_rays(&recorded.plan.rays, &live, &mut hold.pins, &recorded.ring)
+        admit_rays(&recorded.plan.rays, live, &mut hold.pins, &recorded.ring)
             .map_err(|e| format!("command buffer {i}, {e}"))?;
     }
+    drop(registry_guard);
+    hold.pins.finish_batch();
     // Finish every fallible step before taking ownership of any completion.
     // A rejected batch can still be repaired and retried by Rust callers.
     let observe = match on_fault {

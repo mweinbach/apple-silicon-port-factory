@@ -259,7 +259,7 @@ pub enum Barrier {
     SplitEnd(usize, u32, u32, u32),
     /// UAV barrier on a resource (0 = all UAV accesses).
     Uav(usize),
-    /// Aliasing or anything else: full barrier.
+    /// Aliasing. Both endpoints are null unless supplied by barrier_list_scoped.
     Full,
 }
 
