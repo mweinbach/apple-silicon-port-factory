@@ -446,5 +446,7 @@ mod array;
 mod draw;
 #[path = "cube/indexed.rs"]
 mod indexed;
+#[path = "cube/precision.rs"]
+mod precision;
 #[path = "cube/replay.rs"]
 mod replay;
