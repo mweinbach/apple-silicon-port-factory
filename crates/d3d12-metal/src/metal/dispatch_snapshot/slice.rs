@@ -21,6 +21,10 @@ pub(super) fn mismatch(s: &Snapshot, kind: u32, d: &Descriptor) -> bool {
         return false;
     };
     let (ty, dimension) = match kind {
+        // An original D3D 2D SRV has no FirstArraySlice. Dropping the
+        // write and relabeling a selected Metal image as the input must
+        // not turn a nonzero array slice into an ordinary replay.
+        2 if Ty(view.ty) == Ty::Type2D && view.slices.0 != 0 => return true,
         2 => (Ty::Type2DArray, 5),
         7 => (Ty::Type2D, 4),
         _ => return false,
@@ -29,8 +33,8 @@ pub(super) fn mismatch(s: &Snapshot, kind: u32, d: &Descriptor) -> bool {
         || match origin {
             Some(ViewDesc::Explicit(w)) => w[1] == dimension,
             Some(ViewDesc::Default) => s.resources.get(*resource as usize).is_none_or(|r| {
-                r.desc.Dimension == crate::types::dim::TEXTURE2D
-                    && (r.desc.array_size() == 1) == (dimension == 4)
+                let default_dimension = if r.desc.array_size() == 1 { 4 } else { 5 };
+                r.desc.Dimension == crate::types::dim::TEXTURE2D && default_dimension == dimension
             }),
             None => false,
         }

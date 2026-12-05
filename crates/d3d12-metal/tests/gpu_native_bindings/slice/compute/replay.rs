@@ -178,7 +178,7 @@ fn replay_image(mut s: Snapshot) {
     projection_capture::guarded_only(&s);
     reject_conflict(s);
 
-    for n in 0..15 {
+    for n in 0..17 {
         let mut bad = separate.clone();
         let Descriptor::Texture {
             origin,
@@ -212,6 +212,14 @@ fn replay_image(mut s: Snapshot) {
                 w[6] = 0;
                 w[7] = 2;
                 view.slices = (0, 2);
+            }
+            15 => {
+                view.ty = 2;
+                *origin = None;
+            }
+            16 => {
+                view.ty = 2;
+                *w = [28, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0];
             }
             _ => unreachable!(),
         }
