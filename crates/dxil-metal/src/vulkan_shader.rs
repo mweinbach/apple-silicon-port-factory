@@ -11,9 +11,11 @@ use crate::ShaderStage;
 use spirv::{ExecutionModel, Op};
 use std::collections::{HashMap, HashSet};
 
+mod direct;
 mod msl;
 pub mod program;
 mod request;
+pub use direct::{compile_program, driver_bindings};
 pub use msl::{compile_moltenvk_msl, Buffer, BufferKind, MoltenVkLayout, MoltenVkMsl};
 pub use request::*;
 
