@@ -206,6 +206,7 @@ pub(super) fn translate(
     let (stage, msl, info) = if let Some(mut pc) = patch {
         decode::check_profile(&pc, module, c, profile, flags)
             .map_err(|e| e.at("patch constant"))?;
+        pc.refined_control_points = !ir.refined.is_empty();
         let (pc_plan, changes) =
             super::lower(&mut pc, req, passes, dumps).map_err(|e| e.at("patch constant"))?;
         phi_refinements.extend(pc.refined.values().cloned());

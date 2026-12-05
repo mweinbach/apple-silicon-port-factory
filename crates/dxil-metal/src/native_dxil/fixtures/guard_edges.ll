@@ -2,6 +2,7 @@
 ; and check with IDxcValidator::Validate. The explicit back edges and sibling
 ; copies here are intentional. An HLSL optimizer may choose different values
 ; or remove the missing edges before this test reaches the importer.
+; Two observable loop exits require the general block selector.
 target datalayout = "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
 target triple = "dxil-ms-dx"
 
@@ -51,7 +52,11 @@ loop:
 
 yes:
   call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %dst, i32 %even, i32 0, i32 %value, i32 undef, i32 undef, i32 undef, i8 1, i32 4)
-  br label %latch
+  %last = icmp eq i32 %i, 3
+  %mode = and i32 %mask, 8
+  %extra = icmp ne i32 %mode, 0
+  %other = and i1 %last, %extra
+  br i1 %other, label %note, label %latch
 
 no:
   %odd = add i32 %even, 1
@@ -75,6 +80,11 @@ keep:
 
 miss:
   br label %loop
+
+note:
+  %tail = add i32 %lane, 64
+  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle %dst, i32 %tail, i32 0, i32 123, i32 undef, i32 undef, i32 undef, i8 1, i32 4)
+  br label %exit
 
 exit:
   ret void

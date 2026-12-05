@@ -19,7 +19,7 @@ pub(super) fn prepare(ir: &mut Shader, root: Option<&RootSignature>) -> Result<P
 
 pub(super) fn check(ir: &Shader, root: Option<&RootSignature>) -> Result<Plan> {
     let plan = ordinary(ir, root)?;
-    super::guards::verify(ir)?;
+    super::guards::recheck(ir, &plan)?;
     Ok(plan)
 }
 

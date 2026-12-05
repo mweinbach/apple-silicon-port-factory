@@ -9,6 +9,26 @@ pub(super) const TINT: &[u8] = include_bytes!("../fixtures/guard_tint.dxil");
 pub(super) const OPEN_FLAGS: &[u8] = include_bytes!("../fixtures/guard_open_flags.dxil");
 pub(super) const OPEN_SELECTOR: &[u8] = include_bytes!("../fixtures/guard_open_selector.dxil");
 pub(super) const EDGES: &[u8] = include_bytes!("../fixtures/guard_edges.dxil");
+const VERTEX: &[u8] = include_bytes!("../fixtures/guard_stages.vs.dxil");
+const HULL: &[u8] = include_bytes!("../fixtures/guard_stages.hs.dxil");
+const MESH: &[u8] = include_bytes!("../fixtures/guard_stages.ms.dxil");
+
+fn stage_requests() -> [(&'static [u8], CompileOptions); 5] {
+    [
+        (VERTEX, CompileOptions::default()),
+        (
+            VERTEX,
+            CompileOptions {
+                geometry_tessellation_emulation: true,
+                metal_function_name: Some(geometry::OBJECT_ENTRY.into()),
+                ..Default::default()
+            },
+        ),
+        (VERTEX, tessellation::stage_options(ShaderStage::Vertex)),
+        (HULL, tessellation::stage_options(ShaderStage::Hull)),
+        (MESH, CompileOptions::default()),
+    ]
+}
 
 fn declined(ir: &Shader) {
     match verify::check(ir, Some(&guard_root())) {
@@ -81,7 +101,67 @@ fn compile_guarded_libraries() {
                 target.check_deployment(&lib).unwrap();
             }
         }
+        for (bytes, opts) in stage_requests() {
+            let req = CompileRequest::new(bytes, Some(&rs), &opts);
+            for t in [
+                translate_unoptimized(&req).unwrap(),
+                translate(&req).unwrap(),
+            ] {
+                let lib = tools.compile(&t.msl).unwrap();
+                target.check_deployment(&lib).unwrap();
+            }
+        }
     }
+}
+
+#[test]
+fn linked_requests_keep_each_original_body_and_check_cross_body_accesses() {
+    let rs = guard_root();
+    for (bytes, opts) in stage_requests() {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let choices = phi_refinements(&req).unwrap();
+        assert_eq!(choices.len(), if bytes == HULL { 2 } else { 1 });
+        if bytes == HULL {
+            assert_eq!(choices[0].entry, "HS");
+            assert!(choices[1].entry.contains("constants"));
+            assert!(choices[1].reason.contains("storePatchConstant"));
+        }
+        if bytes == VERTEX {
+            assert_eq!(
+                geometry::vertex_helper(&req).unwrap().phi_refinements,
+                choices
+            );
+        }
+        assert!(translate_strict(&req).is_err());
+        assert_eq!(
+            crate::native::translate_for_dispatch(&req)
+                .unwrap()
+                .phi_refinements,
+            choices
+        );
+        for t in [
+            translate_unoptimized(&req).unwrap(),
+            translate(&req).unwrap(),
+        ] {
+            assert_eq!(t.phi_refinements, choices);
+            assert_eq!(t.msl.matches("// Explicit undef").count(), choices.len());
+        }
+    }
+
+    // The patch function's dynamic index comes from an output control
+    // point. Checking each function in isolation would miss this access.
+    let rs = root(vec![Param::Descriptor(
+        RootDescriptorKind::Srv,
+        RootDescriptor {
+            shader_register: 0,
+            register_space: 0,
+            flags: 0,
+        },
+    )]);
+    let opts = tessellation::stage_options(ShaderStage::Hull);
+    let req = CompileRequest::new(HULL, Some(&rs), &opts);
+    assert!(matches!(translate(&req), Err(Error::Unsupported(e))
+        if e.contains("patch constant") && e.contains("unchecked root buffer address")));
 }
 
 #[test]
@@ -110,6 +190,7 @@ fn back_edges_have_typed_copies_and_keep_the_original_range_contract() {
                 .contains(&format!("const auto next{} = {rhs};", choice.phi)));
         }
         assert!(t.msl.contains("0x000000a700000000ul"));
+        assert!(t.msl.contains("uint block_id = 0u;"));
         assert_eq!(t.access.len(), 2);
     }
 
@@ -142,6 +223,174 @@ fn affected_private_load_needs_every_word_even_if_the_chosen_index_is_zero() {
     // A second write through the same alias cannot initialize the other word.
     stores.next().unwrap().args[0] = first;
     cannot_refine(ir, "uninitialized private storage");
+}
+
+fn edge_payload(ir: &Shader) -> usize {
+    ir.blocks[1]
+        .code
+        .iter()
+        .find(|i| {
+            matches!(i.op, Op::Phi(_))
+                && ir.ty(i.result.unwrap()) == Ok(ir::UINT)
+                && i.args.iter().any(|&v| ir.undef(v))
+        })
+        .unwrap()
+        .result
+        .unwrap()
+}
+
+#[test]
+fn every_missing_root_of_a_shared_loop_copy_gets_its_own_operand() {
+    let mut ir = imported(EDGES);
+    let x = edge_payload(&ir);
+    let previous = find(&mut ir, |i| {
+        matches!(i.op, Op::Phi(_)) && i.args.contains(&x)
+    })
+    .result
+    .unwrap();
+    // Both the entry and the missing back edge now share one constant.
+    // Their only uses of x are copies into the sibling on a later visit.
+    let (missing, keep) = {
+        let i = find(&mut ir, |i| i.result == Some(x));
+        i.args[0] = i.args[2];
+        (i.args[2], i.args[1])
+    };
+    for i in ir.blocks.iter_mut().flat_map(|b| &mut b.code) {
+        if !matches!(i.op, Op::Phi(_)) {
+            for v in &mut i.args {
+                if *v == x {
+                    *v = previous;
+                }
+            }
+        }
+    }
+    verify::prepare(&mut ir, Some(&guard_root())).unwrap();
+    let inputs = find(&mut ir, |i| i.result == Some(x)).args.clone();
+    assert_eq!(inputs[1], keep);
+    assert_ne!(inputs[0], inputs[2]);
+    assert!(ir.undef(missing) && !ir.refined.contains_key(&missing));
+    for id in [inputs[0], inputs[2]] {
+        assert_eq!(ir.refined[&id].phi, x);
+        assert!(ir.refined[&id]
+            .reason
+            .contains(&format!("via phi %{previous}")));
+    }
+}
+
+#[test]
+fn a_chosen_operand_is_never_a_descriptor_bound() {
+    let mut ir = imported(EDGES);
+    let x = edge_payload(&ir);
+    let dst = find(&mut ir, |i| matches!(i.op, Op::Dx { opcode: 140, .. })).args[0];
+    let mut take = |id| {
+        let code = &mut ir.blocks[0].code;
+        code.remove(code.iter().position(|i| i.result == Some(id)).unwrap())
+    };
+    let annotate = take(dst);
+    let mut create = take(annotate.args[0]);
+    assert!(matches!(create.op, Op::Dx { opcode: 217, .. }));
+    create.args[1] = x;
+    let body = &mut ir.blocks[1].code;
+    let after = body
+        .iter()
+        .take_while(|i| matches!(i.op, Op::Phi(_)))
+        .count();
+    body.splice(after..after, [create, annotate]);
+    cannot_refine(ir, "descriptor selection");
+}
+
+#[test]
+fn conditional_dereference_checks_the_unclipped_range_of_an_earlier_handle() {
+    let make = |bounded: bool| {
+        let mut ir = imported(EDGES);
+        let code = &mut ir.blocks[0].code;
+        let lane = code.remove(
+            code.iter()
+                .position(|i| matches!(i.op, Op::Dx { opcode: 93, .. }))
+                .unwrap(),
+        );
+        let input = lane.result.unwrap();
+        code.insert(0, lane);
+        let index = if bounded {
+            let zero = ir.values.len();
+            ir.values.push(Value {
+                ty: ir::UINT,
+                data: Data::Zero,
+            });
+            ir.values.push(Value {
+                ty: ir::UINT,
+                data: Data::Result,
+            });
+            code.insert(
+                1,
+                Inst {
+                    loc: ir::Location {
+                        block: 0,
+                        instruction: 1,
+                    },
+                    result: Some(zero + 1),
+                    op: Op::Binary { code: 10, flags: 0 },
+                    args: vec![input, zero],
+                },
+            );
+            zero + 1
+        } else {
+            input
+        };
+        let dst = find(&mut ir, |i| matches!(i.op, Op::Dx { opcode: 140, .. })).args[0];
+        let raw = find(&mut ir, |i| i.result == Some(dst)).args[0];
+        find(&mut ir, |i| i.result == Some(raw)).args[1] = index;
+        ir
+    };
+    cannot_refine(make(false), "clipped descriptor selection");
+    let mut ir = make(true);
+    let plan = verify::prepare(&mut ir, Some(&guard_root())).unwrap();
+    let dst = plan.access.iter().find(|r| r.write).unwrap();
+    assert!(dst.index_value.is_some());
+    assert_eq!(dst.descriptor_range(2).unwrap(), 1..2);
+    assert!(dst.descriptor_range(1).is_err());
+}
+
+#[test]
+fn scoped_copies_keep_convergence_checks() {
+    fn with_barrier(block: usize) -> Shader {
+        let mut ir = imported(EDGES);
+        let callee = ir.values.len();
+        ir.values.push(Value {
+            ty: ir::Ty::Other,
+            data: Data::Function("dx.op.barrier".into()),
+        });
+        ir.values.push(Value {
+            ty: ir::UINT,
+            data: Data::Bits(9),
+        });
+        let code = &mut ir.blocks[block].code;
+        code.push(Inst {
+            loc: ir::Location {
+                block,
+                instruction: code.len(),
+            },
+            result: None,
+            op: Op::Dx { opcode: 80, callee },
+            args: vec![callee + 1],
+        });
+        ir
+    }
+    let mut ir = with_barrier(0);
+    let plan = verify::prepare(&mut ir, Some(&guard_root())).unwrap();
+    let mut text = String::new();
+    assert_eq!(
+        emit::body(&mut text, &ir, &plan, "return;").unwrap(),
+        emit::ControlFlow::Scoped
+    );
+    assert_eq!(text.matches("// Explicit undef").count(), 3);
+    assert_eq!(text.matches("threadgroup_barrier(").count(), 1);
+    // Moving that barrier into the arm selected by the possibly missing
+    // flag would let a chosen constant hide a group convergence violation.
+    let Exit::Branch { yes, .. } = ir.blocks[1].exit else {
+        panic!()
+    };
+    cannot_refine(with_barrier(yes), "nonuniform");
 }
 
 #[test]
@@ -211,6 +460,69 @@ fn refinement_requires_an_explicit_well_typed_phi() {
     };
     *cond = bad;
     cannot_refine(ir, "live undef");
+}
+
+#[test]
+fn handles_pointers_and_required_intrinsic_operands_cannot_take_a_choice() {
+    for handle in [true, false] {
+        let mut ir = imported(EDGES);
+        let value = if handle {
+            find(&mut ir, |i| matches!(i.op, Op::Dx { opcode: 140, .. })).args[0]
+        } else {
+            find(&mut ir, |i| {
+                matches!(i.op, Op::Memory(Access::Alloca { .. }))
+            })
+            .result
+            .unwrap()
+        };
+        let ty = ir.ty(value).unwrap();
+        let missing = ir.values.len();
+        ir.values.push(Value {
+            ty,
+            data: Data::Undef,
+        });
+        ir.values.push(Value {
+            ty,
+            data: Data::Result,
+        });
+        let Op::Phi(from) = &ir.blocks[1].code[0].op else {
+            panic!()
+        };
+        let op = Op::Phi(from.clone());
+        let loc = ir.blocks[1].code[0].loc;
+        // Even a dead copy is checked before optional elimination.
+        ir.blocks[1].code.insert(
+            0,
+            Inst {
+                loc,
+                op,
+                result: Some(missing + 1),
+                args: vec![value, value, missing],
+            },
+        );
+        cannot_refine(
+            ir,
+            if handle {
+                "phi on Handle"
+            } else {
+                "without a known allocation"
+            },
+        );
+    }
+
+    for (n, ty, why) in [
+        (0, ir::Ty::Handle, "unresolved handle"),
+        (3, ir::UINT, "live undef"),
+    ] {
+        let mut ir = imported(EDGES);
+        let missing = ir.values.len();
+        ir.values.push(Value {
+            ty,
+            data: Data::Undef,
+        });
+        find(&mut ir, |i| matches!(i.op, Op::Dx { opcode: 140, .. })).args[n] = missing;
+        cannot_refine(ir, why);
+    }
 }
 
 #[test]

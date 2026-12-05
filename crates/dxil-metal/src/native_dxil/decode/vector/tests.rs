@@ -192,6 +192,19 @@ fn undefined_lanes_survive_until_used_and_indices_must_be_proven() {
 }
 
 #[test]
+fn reject_illegal_undef_before_erasing_a_vector_operand() {
+    let mut r = reader();
+    let v = r.push(3, Data::Zero).unwrap();
+    let missing = r.push(0, Data::Undef).unwrap();
+    let zero = r.push(0, Data::Zero).unwrap();
+    raw(&mut r, 7, &[v, missing, zero], &[]);
+    assert!(lower(&mut r)
+        .unwrap_err()
+        .to_string()
+        .contains("illegal undef vector operand"));
+}
+
+#[test]
 fn check_original_dominance_mask_and_bitcast_width_before_erasing_vectors() {
     let mut r = reader();
     let a = r.push(3, Data::Zero).unwrap();

@@ -81,17 +81,20 @@ fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
     // every missing edge, but the sibling must copy the previous payload.
     // The flag selects one of two stores. The untouched word is observable.
     let masks = if exceptional {
-        std::array::from_fn(|i| i as u32)
+        std::array::from_fn(|i| i as u32 | ((i as u32 & 1) << 3))
     } else {
-        [7; 8]
+        [7, 15, 7, 15, 7, 15, 7, 15]
     };
-    let mut expected = [SENTINEL; 64];
+    let mut expected = [SENTINEL; 72];
     for (lane, &mask) in masks.iter().enumerate() {
         let (mut x, mut previous, mut high, mut flag) = (17, 204, 0x33, true);
         for i in 0..4 {
             let table = [0x4100_0000, 0x6200_0000];
             let value = x | (previous << 8) | (high << 16) | table[(x & 1) as usize];
             expected[8 * lane + 2 * i + usize::from(!flag)] = value;
+            if i == 3 && flag && mask & 8 != 0 {
+                expected[64 + lane] = 123;
+            }
             previous = x;
             flag = mask & (1 << i) != 0;
             x = if flag { 32 + i as u32 } else { 0 };
@@ -104,13 +107,86 @@ fn open_cases(exceptional: bool, mut run: impl FnMut(&[u8], &[u32], &[u32])) {
 #[test]
 #[ignore = "requires physical Metal 4 and Xcode Metal tools"]
 fn refined_selectors_and_disk_cache() {
+    use crate::{BackendKind, CacheConfig, CompilerPolicy, ShaderPipeline, ShaderProducer};
+    use std::{env, fs, process::Command};
+
     let g = Gpu::new();
+    let rs = guard_root();
+    let opts = CompileOptions::default();
+    if BackendKind::from_env() == Some(BackendKind::CacheOnly) {
+        let reader = ShaderPipeline::new(CacheConfig::from_env()).unwrap();
+        assert_eq!(reader.backend(), BackendKind::CacheOnly);
+        open_cases(true, |shader, input, expected| {
+            let req = CompileRequest::new(shader, Some(&rs), &opts);
+            let hit = reader.compile(&req).unwrap();
+            assert_eq!(hit.producer, ShaderProducer::NativeDxil);
+            assert_eq!(
+                hit.native_bindings,
+                Some(crate::translate_native(&req).unwrap().bindings)
+            );
+            dispatch(&g, [g.metallib(&hit)], 1, input, expected);
+        });
+        let miss = reader.compile(&CompileRequest::new(CARRY, Some(&rs), &opts));
+        assert!(
+            matches!(&miss, Err(crate::Error::Load(e)) if e.contains("precompiled shader cache miss")),
+            "expected an uncached request to fail, got {miss:?}"
+        );
+        let stats = reader.stats();
+        assert_eq!((stats.disk_hits, stats.compiles), (3, 0));
+        eprintln!("Cold PHI readbacks passed with three hits, one miss and zero compiles");
+        return;
+    }
+
+    let dir = env::temp_dir().join(format!("native-phi-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let empty = dir.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let cache = dir.join("shaders");
+    let writer = ShaderPipeline::with_policy(
+        CacheConfig {
+            disk_dir: Some(cache.clone()),
+            memory_limit_bytes: 1 << 20,
+        },
+        BackendKind::InProcess,
+        CompilerPolicy::Native,
+    )
+    .unwrap();
     open_cases(true, |shader, input, expected| {
         check(&g, shader, 1, input, expected, false);
-        super::super::selections::replay_cache(&[(shader, guard_root())], |hit| {
-            dispatch(&g, [g.metallib(hit)], 1, input, expected);
-        });
+        writer
+            .compile(&CompileRequest::new(shader, Some(&rs), &opts))
+            .unwrap();
     });
+    drop(writer);
+
+    // A fresh process cannot inherit compiler objects or memory cache hits.
+    let child = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("PORT_SHADER_COMPILER", "native")
+        .env("PORT_SHADER_BACKEND", "cache-only")
+        .env("PORT_SHADER_CACHE", &cache)
+        .env("PORT_SHADER_CACHE_FALLBACK", "0")
+        .env_remove("PORT_SHADER_FINGERPRINT")
+        .env_remove("AW2_SHADER_FINGERPRINT")
+        .env("HOME", &empty)
+        .env("PATH", &empty)
+        .env("METAL_IRCONVERTER_DYLIB", empty.join("absent"))
+        .output()
+        .unwrap();
+    let diagnostics = String::from_utf8_lossy(&child.stderr);
+    eprint!("{diagnostics}");
+    assert!(
+        child.status.success() && diagnostics.contains("Cold PHI readbacks passed"),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

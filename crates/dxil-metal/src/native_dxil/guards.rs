@@ -3,7 +3,8 @@
 //! Follow copies on their actual incoming edges, including back edges. Each
 //! new phi starts an independent proof. Facts about one dynamic instance of
 //! an SSA definition must never leak into a later iteration.
-//! See docs/design/NATIVE_DXIL_DEFINEDNESS.md for the limits and test cases.
+//! See docs/design/NATIVE_DXIL_DEFINEDNESS.md for the strict proof and
+//! docs/design/NATIVE_DXIL_PHI_REFINEMENT.md for permitted choices.
 use super::{
     arrays::Bounds, bindings::Plan, cfg, invalid, ir::*, memory::Access, unsupported, Result,
 };
@@ -247,15 +248,31 @@ pub(super) fn verify(ir: &Shader) -> Result<Proof> {
     Ok(proof)
 }
 
+/// Check the actual graph again after each rewrite. A pruned incoming
+/// operand remains in the source report but cannot influence this graph.
+pub(super) fn recheck(ir: &Shader, plan: &Plan) -> Result<()> {
+    verify(ir)?;
+    if !ir.refined.is_empty() || ir.refined_control_points {
+        let roots = ir
+            .blocks
+            .iter()
+            .flat_map(|b| &b.code)
+            .filter(|i| {
+                matches!(i.op, Op::Phi(_)) && i.args.iter().any(|v| ir.refined.contains_key(v))
+            })
+            .filter_map(|i| i.result)
+            .collect();
+        safety::check(ir, plan, roots)?;
+    }
+    Ok(())
+}
+
 /// LLVM 3.7 allows a particular bit pattern at a use of undef. DXC permits
 /// this operand on PHIs. Never mutate a shared constant (it can also denote
 /// absent intrinsic operands), or feed the choice to any proof as a fact.
 pub(super) fn refine(ir: &mut Shader, plan: &Plan) -> Result<()> {
     let (_, choices) = analyze(ir)?;
-    if choices.is_empty() {
-        return Ok(());
-    }
-    safety::check(ir, plan, &choices)?;
+    safety::check(ir, plan, choices.iter().map(|e| e.phi).collect())?;
     for choice in choices {
         let ty = ir.ty(choice.phi)?;
         let i = ir.blocks[choice.block]
