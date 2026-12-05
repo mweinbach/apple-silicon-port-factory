@@ -19,8 +19,8 @@ pub use bindings::{
 };
 pub(crate) use frontend::legacy as translate_legacy;
 pub use frontend::{
-    compile, entry_points, load_cached, translate, BoundsCheckPolicy, ShaderCapabilities,
-    ShaderOptions, ShaderSource, ShaderTranslation,
+    compile, entry_points, load_cached, prepare, translate, BoundsCheckPolicy, PreparedShader,
+    ShaderCapabilities, ShaderOptions, ShaderSource, ShaderTranslation,
 };
 pub use naga::{ImageClass, ImageDimension, ScalarKind, StorageAccess, StorageFormat};
 pub use optimize::OptimizationReport;
