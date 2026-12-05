@@ -288,12 +288,11 @@ impl Report {
                 *s.losses.entry(e.phase).or_default() += 1;
             } else if match self.phase {
                 Phase::Translate => result.translation.is_some(),
-                Phase::Metallib => {
-                    result.translation.is_some()
+                Phase::Metallib | Phase::CacheOnly => {
+                    (self.phase == Phase::CacheOnly || result.translation.is_some())
                         && result.artifact.is_some()
                         && (self.device.is_none() || result.loaded_as.is_some())
                 }
-                Phase::CacheOnly => result.artifact.is_some(),
             } {
                 s.passed += 1;
             }
@@ -371,6 +370,7 @@ struct Expected {
     index: usize,
     frame_hash: String,
     artifact: Option<Artifact>,
+    loaded_as: Option<String>,
     loss: Option<Value>,
 }
 
@@ -398,6 +398,10 @@ impl Baseline {
             );
         }
         Ok(b)
+    }
+
+    pub fn loaded_as(&self, index: usize) -> Option<&str> {
+        self.requests[index].loaded_as.as_deref()
     }
 
     pub fn check(&self, row: &Row, artifact: &Artifact) -> Result<(), String> {

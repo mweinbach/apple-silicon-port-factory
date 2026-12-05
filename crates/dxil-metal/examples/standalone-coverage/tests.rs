@@ -171,11 +171,11 @@ fn corrupt_source_and_non_direct_requests_are_explicit_losses() {
 fn offline_then_fresh_tool_free_lookup() {
     // Use this test binary as a new player so an in-memory hit cannot pass.
     if let Some(dir) = env::var_os("PORT_TEST_STANDALONE_CHILD") {
-        let (code, r) = execute(
-            Path::new(&dir),
-            &["--cache-only", "cache", "--against", "build.json"],
-        )
-        .unwrap();
+        let mut args = vec!["--cache-only", "cache", "--against", "build.json"];
+        if cfg!(feature = "metal") {
+            args.push("--load");
+        }
+        let (code, r) = execute(Path::new(&dir), &args).unwrap();
         assert_eq!(r["cache"]["compiles"], 0);
         assert_eq!(r["cache"]["memory_hits"], 0);
         assert_eq!(r["summary"]["translated"], 0);
@@ -258,7 +258,26 @@ fn offline_then_fresh_tool_free_lookup() {
         assert_eq!(r["cache"]["disk_hits"], hits);
         r
     };
-    child(0, 4);
+    let replay = child(0, 4);
+    assert_eq!(
+        replay["summary"]["requests_by_loaded_function"],
+        r["summary"]["requests_by_loaded_function"]
+    );
+    if cfg!(feature = "metal") {
+        let mut changed = r.clone();
+        changed["requests"][0]["loaded_as"] = "unknown".into();
+        fs::write(&report, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let failure = child(4, 4);
+        assert_eq!(failure["summary"]["losses"]["device"], 1);
+        // A build host may have exported the same bytes without a device.
+        changed["requests"][0]["loaded_as"] = Value::Null;
+        fs::write(&report, serde_json::to_vec(&changed).unwrap()).unwrap();
+        let opened = child(0, 4);
+        assert_eq!(
+            opened["requests"][0]["loaded_as"],
+            r["requests"][0]["loaded_as"]
+        );
+    }
     let mut wrong = r.clone();
     wrong["requests"][3]["artifact"]["required_ordered_link"] = Value::Null;
     fs::write(&report, serde_json::to_vec(&wrong).unwrap()).unwrap();

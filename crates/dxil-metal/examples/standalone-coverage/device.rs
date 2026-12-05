@@ -1,4 +1,4 @@
-//! Optional build-host check. A visible tessellation function, for example,
+//! Optional device check during build or replay. A visible tessellation function, for example,
 //! still needs its partners and the renderer's link checks before execution.
 use dxil_metal::{CompileOptions, CompiledShader};
 

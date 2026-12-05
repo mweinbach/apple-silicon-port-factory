@@ -146,6 +146,41 @@ impl Audit<'_> {
         Ok((artifact, s))
     }
 
+    fn check_library(
+        &self,
+        row: &mut Row,
+        req: &CompileRequest<'_>,
+        input: &Input,
+        translation: Option<&NativeTranslation>,
+    ) {
+        let (artifact, shader) = match self.artifact(req, input, translation) {
+            Ok(pair) => pair,
+            Err(e) if self.phase == Phase::CacheOnly => return row.fail("cache_only", e),
+            Err(e) => return row.fail("metallib", e),
+        };
+        if self.phase == Phase::CacheOnly {
+            let Some(baseline) = self.baseline else {
+                return row.fail("cache_only", "missing build report");
+            };
+            if let Err(e) = baseline.check(row, &artifact) {
+                return row.fail("cache_only", e);
+            }
+        }
+        row.outcome.artifact = Some(artifact);
+        if let Some(device) = self.device {
+            let kind = match device.load(req.options, &shader) {
+                Ok(kind) => kind,
+                Err(e) => return row.fail("device", e),
+            };
+            row.outcome.loaded_as = Some(kind);
+            if let Some(previous) = self.baseline.and_then(|b| b.loaded_as(row.index)) {
+                if kind != previous {
+                    row.fail("device", "function class differs from the build report");
+                }
+            }
+        }
+    }
+
     fn inspect(
         &self,
         row: &mut Row,
@@ -182,14 +217,7 @@ impl Audit<'_> {
         if self.phase == Phase::CacheOnly {
             // Exercise the actual player for every occurrence, including older
             // recorded salts. No import, memoized success or tool discovery.
-            match self.artifact(&req, input, None).and_then(|(a, _)| {
-                self.baseline.unwrap().check(row, &a)?;
-                Ok(a)
-            }) {
-                Ok(a) => row.outcome.artifact = Some(a),
-                Err(e) => row.fail("cache_only", e),
-            }
-            return;
+            return self.check_library(row, &req, input, None);
         }
         // Scope sharing to one verified blob. Compare every request field,
         // including expected stage (outside the cache key) and entry spelling.
@@ -205,18 +233,7 @@ impl Audit<'_> {
             Ok(t) => {
                 row.outcome.translation = Some(translation(&t));
                 if self.phase == Phase::Metallib {
-                    match self.artifact(&req, input, Some(&t)) {
-                        Ok((a, shader)) => {
-                            row.outcome.artifact = Some(a);
-                            if let Some(device) = self.device {
-                                match device.load(req.options, &shader) {
-                                    Ok(kind) => row.outcome.loaded_as = Some(kind),
-                                    Err(e) => row.fail("device", e),
-                                }
-                            }
-                        }
-                        Err(e) => row.fail("metallib", e),
-                    }
+                    self.check_library(row, &req, input, Some(&t));
                 }
             }
         }

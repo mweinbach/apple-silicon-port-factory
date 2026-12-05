@@ -47,6 +47,39 @@ invalid inputs and incomplete groups in the reports.
 Add `--recovery` with the pinned alternate directory to repeat the full
 process on prepared and optimized inputs under separate names.
 
+### Check a Direct3D capture
+
+Keep the original stage requests and pipeline recipes in two private
+directories. Supply the SHA-256 of each record stream from the time of capture
+when comparing revisions. On a Metal 4 Mac, give the
+[capture check](../scripts/check_d3d_capture.py) a new output directory.
+
+```sh
+python3 scripts/check_d3d_capture.py "$bin" "$requests" "$recipes" out/d3d-check \
+  --requests-sha256 "$requests_sha" --recipes-sha256 "$recipes_sha" \
+  --target macos-27.0 --jobs 2
+```
+
+The request directory contains `records.aw2m` and its blobs. The recipe
+directory contains `records.p2m` and its blobs. The two digest flags are
+optional for a first run. Save the resulting `summary.json` with the kit
+checksums. Keep the detailed reports and caches private.
+
+* [Standalone coverage](../crates/dxil-metal/examples/standalone-coverage/README.md)
+  exports and opens each requested function. A fresh process opens every
+  function again from a read-only cache with the converter and build tools
+  blocked. It checks the artifact and function class for each occurrence,
+  including duplicates and older recorded keys. An empty cache must miss every
+  request.
+* [Pipeline coverage](../crates/d3d12-metal/examples/native-coverage/README.md)
+  rebuilds and links the recorded pipeline variants under the same native
+  compiler identity. Check source notes, required partners and binding
+  conditions in the detailed reports before running a pass.
+
+These counts measure function loading and device linking. Test dispatch or
+draw results with actual resources separately. To verify device archive reuse,
+run the packaged player checks below.
+
 ### Include the Vulkan drivers
 
 The normal kit already contains the Vulkan compiler and package tools.

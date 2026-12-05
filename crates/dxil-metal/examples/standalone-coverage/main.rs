@@ -21,7 +21,7 @@ use std::{
 
 const USAGE: &str = "\
 standalone-coverage [--json] [--expect-sha256 HEX] [--jobs N]
-    [--metallib NEW_CACHE [--load] | --cache-only CACHE --against BUILD.json] MANIFEST
+    [--metallib NEW_CACHE | --cache-only CACHE --against BUILD.json] [--load] MANIFEST
 
 Read the directory containing records.aw2m or the file itself. Translate each
 original DXIL or SM4/5 request. --metallib additionally builds and checks exact
@@ -93,8 +93,8 @@ impl Options {
         if against.is_some() != (phase == Phase::CacheOnly) {
             return Err("--cache-only and --against must be used together".into());
         }
-        if load && phase != Phase::Metallib {
-            return Err("--load requires --metallib".into());
+        if load && phase == Phase::Translate {
+            return Err("--load requires --metallib or --cache-only".into());
         }
         let mut dir = dir.ok_or(USAGE)?;
         if dir.file_name().is_some_and(|s| s == "records.aw2m") && !dir.is_dir() {

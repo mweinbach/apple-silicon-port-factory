@@ -27,7 +27,7 @@ env -i HOME="$out/home" PATH='' PORT_SHADER_TARGET="$PORT_SHADER_TARGET" \
   PORT_SHADER_COMPILER=native PORT_SHADER_BACKEND=cache-only PORT_SHADER_CACHE_FALLBACK=0 \
   METAL_IRCONVERTER_DYLIB=/absent AW2_DXILCONV=/absent PORT_SHADERD=/absent \
   "$audit" --json --expect-sha256 "$sha" --cache-only "$out/cache" \
-  --against "$out/build.json" "$manifest" >"$out/lookup.json"
+  --against "$out/build.json" --load "$manifest" >"$out/lookup.json"
 ```
 
 The translation pass needs no Metal tools. The build pass requires the offline
@@ -66,9 +66,13 @@ Use `--json` for the full report on stdout. Progress and summaries go to stderr.
   decodes the exact persisted record, checks deployment and records SHA-256
   digests of MSL, library and complete cache record. A device check failure
   remains a loss even when the library was written.
-* Playback reopens every original occurrence through the cache-only pipeline
+* Playback reads every original occurrence through the cache-only pipeline
   with the memory cache disabled. It checks the exact record against the
   completed build report and requires disk hits with zero builds or writes.
+  Add `--load` to also open the checked bytes on this device for every
+  occurrence, including repeated keys. The command checks the named Metal
+  function and its class. If the build also opened the library, both observed
+  classes must agree. Without this flag the replay reports no device opens.
   It verifies the input and derives the key without retranslating. Read source
   notes from the corresponding build row. The build report and independent
   capture digest are trusted inputs to this comparison.
