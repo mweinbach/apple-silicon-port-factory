@@ -356,7 +356,7 @@ unsafe extern "win64" fn get_completed_value(this: PF) -> u64 {
     if let Some(poll) = pending {
         flush_poll_trace(poll);
     }
-    match action {
+    let observed = match action {
         PollBackoffAction::None => val,
         PollBackoffAction::Spin => {
             std::hint::spin_loop();
@@ -424,7 +424,11 @@ unsafe extern "win64" fn get_completed_value(this: PF) -> u64 {
                 val2
             }
         }
-    }
+    };
+    // Polling can flush a deferred queue signal or sample the event again
+    // after yielding. A guarded batch publishes removal before releasing
+    // those signals. Check health *after* the final sample as well.
+    if fence.health.removed() { u64::MAX } else { observed }
 }
 
 /// NULL event = block until reached (documented D3D12 behavior).
@@ -456,7 +460,12 @@ unsafe extern "win64" fn set_event_on_completion(this: PF, value: u64, event: HA
             wake.source = crate::wait_trace::SignalSource::GpuFence as u8;
             wake.confidence = crate::wait_trace::WakeConfidence::DirectHandoff as u8;
             wake.signal_ns = t1;
-            wake.source_val = value;
+            // Device removal wakes registered waits at UINT64_MAX. Success
+            // here means the notification completed. Report the terminal
+            // value and failure in diagnostics, just as GetCompletedValue
+            // distinguishes removal from normal queue progress.
+            let removed = fence.health.removed();
+            wake.source_val = if removed { u64::MAX } else { value };
             wake.obj_id = fence_id;
             crate::wait_trace::record_wait_end(
                 crate::wait_trace::WaitObjKind::Fence,
@@ -464,7 +473,7 @@ unsafe extern "win64" fn set_event_on_completion(this: PF, value: u64, event: HA
                 0,
                 t0,
                 t1,
-                crate::wait_trace::WaitOutcome::Signaled,
+                if removed { crate::wait_trace::WaitOutcome::Failed } else { crate::wait_trace::WaitOutcome::Signaled },
                 0,
                 wake,
             );
@@ -540,6 +549,39 @@ impl Fence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_wakes_the_wait_without_reporting_ordinary_fence_progress() {
+        use crate::wait_trace::{self, WaitOutcome};
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let fence = Fence::standalone(MtlFence::new(0).unwrap(), 0);
+        let health = fence.health.clone();
+        let id = fence.id;
+        let obj = Obj::new(fence);
+        let was_enabled = wait_trace::set_enabled(true);
+        let _ = crate::teb::thread_id();
+        let begin = crate::hitch::now_ns();
+        let remover = std::thread::spawn(move || {
+            health.remove(DXGI_ERROR_DRIVER_INTERNAL_ERROR, "guarded dispatch failed".into());
+        });
+        unsafe {
+            // Removal completes notifications, including the blocking form.
+            assert_eq!(set_event_on_completion(obj, 42, std::ptr::null_mut()), S_OK);
+            assert_eq!(get_completed_value(obj), u64::MAX);
+            assert_eq!(signal(obj, 42), DXGI_ERROR_DEVICE_REMOVED);
+            Obj::release(obj);
+        }
+        remover.join().unwrap();
+        let tid = wait_trace::current_tid_and_role().0;
+        let trace = wait_trace::analyze_frame_waits(1, tid, begin, crate::hitch::now_ns());
+        wait_trace::set_enabled(was_enabled);
+        let trace = trace.expect("removed fence wait");
+        let wait = trace.chains.iter().flat_map(|c| &c.hops).find(|h| h.obj_id == id).unwrap();
+        assert_eq!(wait.outcome, WaitOutcome::Failed);
+        assert_eq!(wait.wake_source_id, u64::MAX);
+    }
 
     #[test]
     fn poll_trace_reports_the_completed_value_of_its_own_fence() {
