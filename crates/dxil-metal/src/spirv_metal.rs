@@ -220,7 +220,8 @@ fn profile_for_stage(stage: ShaderStage, ver_major: u8, ver_minor: u8) -> String
 pub fn summarize_spirv(bytes: &[u8]) -> Result<SpirvSummary, Error> {
     let header = SpirvHeader::parse(bytes)
         .ok_or_else(|| Error::InvalidInput("SPIR-V: invalid magic or header".into()))?;
-    let module = spv::inspect(bytes)?;
+    let imported = spv::inspect(bytes)?;
+    let module = imported.module;
 
     let entry_points = module
         .entry_points
@@ -247,6 +248,7 @@ pub fn summarize_spirv(bytes: &[u8]) -> Result<SpirvSummary, Error> {
             push = Some(u64::from(layouts[var.ty].size));
         }
         let Some(rb) = var.binding else { continue };
+        let rb = imported.split.original(rb);
         let inner = match module.types[var.ty].inner {
             naga::TypeInner::BindingArray { base, .. } => &module.types[base].inner,
             ref ty => ty,

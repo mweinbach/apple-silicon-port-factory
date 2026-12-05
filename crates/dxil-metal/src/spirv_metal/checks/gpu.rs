@@ -294,11 +294,29 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
     opts.stage = Some(ShaderStage::Fragment);
     opts.bindings.slots.insert((1, 4), MetalSlot::Texture(3));
     opts.bindings.slots.insert((2, 4), MetalSlot::Sampler(3));
-    let (flib, fragment, t) = gpu.shader(fs, &opts);
+    let fragment = gpu.shader(fs, &opts);
+    draw_texels(gpu, (&vlib, &vertex), &fragment, |i, texels| texels[i]);
+}
 
+fn draw_texels(
+    gpu: &Gpu,
+    vertex: (&Library, &CompiledShader),
+    fragment: &(Library, CompiledShader, ShaderTranslation),
+    expected: impl Fn(usize, &[[u8; 4]; 4]) -> [u8; 4],
+) {
+    draw_at(gpu, vertex, fragment, 0, expected)
+}
+
+fn draw_at(
+    gpu: &Gpu,
+    (vlib, vertex): (&Library, &CompiledShader),
+    (flib, fragment, t): &(Library, CompiledShader, ShaderTranslation),
+    start: usize,
+    expected: impl Fn(usize, &[[u8; 4]; 4]) -> [u8; 4],
+) {
     let desc = MTL4RenderPipelineDescriptor::new();
-    desc.setVertexFunctionDescriptor(Some(&function(&vlib, &vertex.function_name)));
-    desc.setFragmentFunctionDescriptor(Some(&function(&flib, &fragment.function_name)));
+    desc.setVertexFunctionDescriptor(Some(&function(vlib, &vertex.function_name)));
+    desc.setFragmentFunctionDescriptor(Some(&function(flib, &fragment.function_name)));
     desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
     let vd = MTLVertexDescriptor::new();
     unsafe {
@@ -312,7 +330,9 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
         attr.setBufferIndex(6);
         vd.layouts().objectAtIndexedSubscript(6).setStride(8);
     }
-    desc.setVertexDescriptor(Some(&vd));
+    if matches!(&vertex.reflection.info, StageInfo::Vertex { inputs, .. } if !inputs.is_empty()) {
+        desc.setVertexDescriptor(Some(&vd));
+    }
     let pipeline = gpu.pipelines.render_pipeline(None, &desc).unwrap();
 
     let vertices = gpu.buffer(&[-1., -1., 3., -1., -1., 3.].map(f32::to_bits));
@@ -374,7 +394,7 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
             width: 4,
             height: 4,
         });
-        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) }
+        unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, start, 3) }
         enc.endEncoding();
     });
 
@@ -389,12 +409,7 @@ fn draw(gpu: &Gpu, vs: ShaderSource<'_>, fs: ShaderSource<'_>, optimize: bool) {
     }
     for (i, pixel) in pixels.iter().enumerate() {
         let quadrant = (i % 4) / 2 + (i / 8) * 2;
-        assert_eq!(
-            *pixel,
-            texels[quadrant],
-            "{} pixel {i}, optimize={optimize}",
-            vs.kind()
-        );
+        assert_eq!(*pixel, expected(quadrant, &texels), "pixel {i}");
     }
 }
 
@@ -596,5 +611,214 @@ fn barrier_atomic_and_storage_texture_readback() {
             )
         }
         assert_eq!(pixels, [11, 12, 13, 10].map(|v| [v, 0, 0, 255]));
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4, Xcode Metal tools and spirv-val"]
+fn combined_image_sampler_readback() {
+    let gpu = Gpu::new();
+    let (lib, vs, _) = gpu.shader(ShaderSource::Wgsl(GRAPHICS), &selected("vs"));
+    for aliases in [false, true] {
+        let input = bytes(&combined_fragment(aliases));
+        validate_spirv(&input);
+        for optimize in [false, true] {
+            let mut opts = selected("fs");
+            opts.optimize = optimize;
+            opts.bindings.slots.insert((1, 4), MetalSlot::Texture(3));
+            opts.bindings.combined_samplers.insert((1, 4), 6);
+            let fs = gpu.shader(ShaderSource::Spirv(&input), &opts);
+            draw_texels(&gpu, (&lib, &vs), &fs, |i, texels| texels[i]);
+        }
+    }
+}
+
+fn pinned_sample(relative: &str, sha256: &str) -> Vec<u8> {
+    let root = std::env::var_os("PORT_TEST_VULKAN_SAMPLES")
+        .expect("set PORT_TEST_VULKAN_SAMPLES to the pinned Vulkan-Samples shaders directory");
+    let file = std::path::PathBuf::from(root).join(relative);
+    let digest = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(digest.status.success());
+    assert_eq!(
+        std::str::from_utf8(&digest.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next(),
+        Some(sha256)
+    );
+    let bytes = std::fs::read(file).unwrap();
+    validate_spirv(&bytes);
+    bytes
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_combined_readback() {
+    let v = pinned_sample(
+        "16bit_arithmetic/visualize.vert.spv",
+        "4dfdc9023776dc420cece9be2b8e7499fbdfd0c7f125ca71b5462fe6f368fef7",
+    );
+    let f = pinned_sample(
+        "16bit_arithmetic/visualize.frag.spv",
+        "12a8b9ad175d70f5ecd788945b0da6085ea916ab2e4e1eb95fb67bde166b4893",
+    );
+    let gpu = Gpu::new();
+    for optimize in [false, true] {
+        for flip_spirv_y in [false, true] {
+            let mut opts = selected("main");
+            opts.optimize = optimize;
+            opts.flip_spirv_y = flip_spirv_y;
+            let (lib, vs, _) = gpu.shader(ShaderSource::Spirv(&v), &opts);
+            opts.flip_spirv_y = false;
+            opts.bindings.slots.insert((0, 0), MetalSlot::Texture(5));
+            opts.bindings.combined_samplers.insert((0, 0), 2);
+            let fs = gpu.shader(ShaderSource::Spirv(&f), &opts);
+            // The original VS maps clip XY into UV before any viewport flip.
+            // Metal starts at the upper left. The original FS forces alpha.
+            draw_texels(&gpu, (&lib, &vs), &fs, |i, texels| {
+                let mut rgba = texels[if flip_spirv_y { i } else { i ^ 2 }];
+                rgba[3] = 255;
+                rgba
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_specialized_nbody_readback() {
+    let source = pinned_sample(
+        "compute_nbody/glsl/particle_calculate.comp.spv",
+        "54a59b353ddd96bc7660f8a975629b8964bf1ad98be5710d32d40d39fd4e5b40",
+    );
+    let gpu = Gpu::new();
+    // Use whole workgroups. Each thread reaches both barriers and consumes
+    // exactly the initialized tile. Incomplete groups would not prove this.
+    for width in [2usize, 4] {
+        for optimize in [false, true] {
+            let mut opts = selected("main");
+            opts.optimize = optimize;
+            for (id, value) in [width as f64, width as f64, 0.5, 1., 1.]
+                .into_iter()
+                .enumerate()
+            {
+                opts.constants.insert(id.to_string(), value);
+            }
+            let (lib, shader, t) = gpu.shader(ShaderSource::Spirv(&source), &opts);
+            assert_eq!(
+                shader.reflection.threadgroup_size(),
+                Some([width as u32, 1, 1])
+            );
+            let plan = t.bindings();
+            assert_eq!(plan.threadgroup_memory.len(), 1);
+            assert_eq!(plan.threadgroup_memory[0].length, (width * 16) as u32);
+            let mut initial = Vec::new();
+            for i in 0..8 {
+                initial.extend(
+                    [i as f32, 0., 0., (i + 1) as f32, 1., -2., 3., 0.96].map(f32::to_bits),
+                );
+            }
+            initial.extend([0xfeed_beef; 8]);
+            let particles = gpu.buffer(&initial);
+            let uniform = gpu.buffer(&[20f32.to_bits(), 8, 0, 0]);
+            let sizes = gpu.buffer(&[8 * 32]);
+            let table = gpu.table();
+            let bind = |slot: u8, buf: &Buffer| unsafe {
+                table.setAddress_atIndex(buf.gpuAddress(), slot.into())
+            };
+            bind(plan.sizes_buffer.unwrap(), &sizes);
+            for r in &plan.resources {
+                match (r.source.space, r.source.slot) {
+                    (0, 0) => {
+                        assert_eq!(r.runtime_array.unwrap().stride, 32);
+                        assert_eq!(r.runtime_array.unwrap().size_index, 0);
+                        bind(r.slot.index(), &particles);
+                    }
+                    (0, 1) => bind(r.slot.index(), &uniform),
+                    _ => panic!("unexpected particle binding {r:?}"),
+                }
+            }
+            gpu.kernel(
+                (&lib, &shader.function_name),
+                &table,
+                &plan.threadgroup_memory,
+                (8 / width, width),
+                &[&particles, &uniform, &sizes],
+                &[],
+            );
+            let actual = unsafe {
+                std::slice::from_raw_parts(
+                    particles.contents().as_ptr().cast::<u32>(),
+                    initial.len(),
+                )
+            };
+            assert_eq!(&actual[64..], &initial[64..]);
+            for i in 0..8 {
+                let start = i * 8;
+                assert_eq!(&actual[start..start + 4], &initial[start..start + 4]);
+                assert_eq!(
+                    &actual[start + 5..start + 7],
+                    &initial[start + 5..start + 7]
+                );
+                // With power and softening 1 and dt*0.05 = 1 the independent
+                // reference reduces to a weighted sum of rational functions.
+                let expected = 1.
+                    + (0..8)
+                        .map(|j| {
+                            let dx = j as f64 - i as f64;
+                            0.5 * dx * (j + 1) as f64 / (dx * dx + 1.)
+                        })
+                        .sum::<f64>();
+                let velocity = f32::from_bits(actual[start + 4]) as f64;
+                assert!(
+                    (velocity - expected).abs() < 2e-5,
+                    "{velocity} vs {expected}"
+                );
+                assert!((f32::from_bits(actual[start + 7]) - 0.06).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires pinned Vulkan-Samples inputs, Metal 4, Xcode Metal tools and spirv-val"]
+fn external_vulkan_draw_parameters_and_nonsemantic_debug() {
+    let v = pinned_sample(
+        "color_write_enable/slang/composition.vert.spv",
+        "5883304be1bbf1b48c6a23b530957e933731f749066eeecf84ea42a629b9f6b0",
+    );
+    let debug = pinned_sample(
+        "shader_relaxed_extended_instruction/hlsl/relaxed_demo.comp.spv",
+        "d32c7fe7f446f1213b77c8732e6c879a16fb95d9a17af53bf698418952033231",
+    );
+    let gpu = Gpu::new();
+    let fs = gpu.shader(
+        ShaderSource::Wgsl(
+            "@fragment fn solid() -> @location(0) vec4<f32> { return vec4(1.,0.,1.,1.); }",
+        ),
+        &selected("solid"),
+    );
+    for optimize in [false, true] {
+        let opts = ShaderOptions {
+            optimize,
+            ..Default::default()
+        };
+        let (lib, vs, _) = gpu.shader(ShaderSource::Spirv(&v), &opts);
+        // The original constructs the full-screen triangle from vertex_id
+        // minus base_vertex. Omitting the subtraction changes the triangle.
+        for start in [0, 3] {
+            draw_at(&gpu, (&lib, &vs), &fs, start, |_, _| [255, 0, 255, 255]);
+        }
+        // This sample's only external action is non-semantic DebugPrintf.
+        // Assert the diagnostic disclosure, never count it as printed output.
+        let (_, shader, _) = gpu.shader(ShaderSource::Spirv(&debug), &opts);
+        assert!(shader
+            .reflection
+            .json
+            .contains("Omitted non-semantic instruction set NonSemantic.DebugPrintf"));
     }
 }
