@@ -171,8 +171,41 @@ fn omitted_and_retained(q: &Queue) {
     assert_eq!(read::<24>(&next.output), expected([CENTER; 4]));
 }
 
+fn indirect_peer(q: &Queue) {
+    let heap = heap();
+    let (a, b) = (placed(&heap, 0, 4), placed(&heap, 0, 4));
+    let f = Fixture::new(q, UNIFORM);
+    let args = buffer(&[0; 6]);
+    let count = buffer(&[0]);
+    let layout = IndirectLayout::new(12, &[(arg::DISPATCH, [0; 3])]).unwrap();
+    for n in [1, 2] {
+        let mut l = f.begin();
+        l.execute_indirect(&layout, 2, args.gpu_va, None, Some(count.gpu_va))
+            .unwrap();
+        l.close().unwrap();
+        f.srv(2, Some(&a), mip(0x1688));
+        f.srv(3, Some(&b), mip(0x1688));
+        let result = submit(q, l, || {
+            write(&args, &[0, 1, 1, 1, 1, 1]);
+            write(&count, &[n]);
+            write(&f.upload, only(3).as_flattened());
+        });
+        if n == 1 {
+            assert_eq!(result, None);
+        } else {
+            let e = result.unwrap();
+            assert!(
+                e.contains("indirect command 1") && e.contains("heap slot 3 ") && e.contains(PEER),
+                "{e}"
+            );
+        }
+        assert_eq!(read::<24>(&f.output), EMPTY);
+    }
+}
+
 pub(super) fn run(q: &Queue) {
     peers_and_operands(q);
     ordered(q);
     omitted_and_retained(q);
+    indirect_peer(q);
 }

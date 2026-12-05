@@ -311,6 +311,16 @@ fn varying(q: &Queue) {
     let f = Fixture::new(q, VARYING);
     let l = f.record();
     f.srv(64, Some(&f.a), mip(0x1681));
+    // A compatible null for both GetDimensions and Load contributes zero.
+    // The other handle can still select either live mapping in this wave.
+    let null_queries = [[1; 4], [31, 64, 32, 32], [BAD; 4], [BAD; 4]];
+    f.check(
+        q,
+        f.record(),
+        null_queries,
+        expected([CENTER, SWAPPED, [0.; 4], [0.; 4]]),
+        None,
+    );
     // Each active iteration contributes dimensions (2,2,2,1) and
     // texel (0,0,1) = (1,2,12,32) in addition to its own sample.
     let mut jobs = [[5, 1, 4, 0], [31, 64, BAD, 0], [BAD; 4], [32, BAD, 64, 0]];
