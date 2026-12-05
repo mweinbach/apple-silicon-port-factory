@@ -797,11 +797,64 @@ impl CommandList {
         }
     }
 
+    /// Only work performed after the wait can bridge a dependency.
+    /// A recorded wait in enc_cur_sync may still have no such work.
+    fn narrowing_ordered(
+        &self,
+        narrow: MTLStages,
+        destination: MTLStages,
+        req: &[u32; 7],
+    ) -> bool {
+        let sync_covers = |sync: &StageSync| -> bool {
+            let pre_ok = sync.pre_list_all
+                || (narrow != MTLStages::All && sync.pre_list_stages.contains(narrow));
+            if !pre_ok {
+                return false;
+            }
+            STAGE_BITS.iter().enumerate().all(|(pi, &pbit)| {
+                !(narrow == MTLStages::All || narrow.contains(pbit))
+                    || sync.gen[pi] >= req[pi]
+            })
+        };
+        STAGE_BITS.iter().enumerate().any(|(si, &bit)| {
+            if !destination.contains(bit) {
+                return false;
+            }
+            let done_closed =
+                self.bar.stage_gen[si] > 0 && sync_covers(&self.bar.stage_sync[si]);
+            let done_open = self.bar.enc_ran_stages.contains(bit)
+                && sync_covers(&self.bar.enc_completed_sync[si]);
+            done_closed || done_open
+        })
+    }
+
+    /// A producer barrier covers the current and all prior encoders on
+    /// the queue. It can name stages outside this encoder. A barrier-only
+    /// list must survive both empty-list elision and submission coalescing.
+    fn with_close_encoder(
+        &mut self,
+        emit: impl FnOnce(&ProtocolObject<dyn MTL4CommandEncoder>),
+    ) -> Result<(), String> {
+        match &self.enc {
+            Encoder::Render(e) => emit(ProtocolObject::from_ref(&**e)),
+            Encoder::Compute(e) => emit(ProtocolObject::from_ref(&**e)),
+            Encoder::None => {
+                let e = self.cb.computeCommandEncoder()
+                    .ok_or("cannot encode trailing queue barrier")?;
+                emit(ProtocolObject::from_ref(&*e));
+                e.endEncoding();
+            }
+        }
+        self.bar.has_gpu_work = true;
+        stats::inc(&stats::c::qb_list_trail);
+        Ok(())
+    }
+
     /// Emit Metal 4 producer barriers (`barrierAfterStages_beforeQueueStages`)
     /// at the end of a recording when `AW2_LIST_BARRIER_TIGHT=1` is active so
     /// subsequent command lists' encoders order against trailing transitions and
     /// un-synced `Fragment` attachment writes without requiring `FullWhy::ListStart`.
-    pub(super) fn emit_close_producer_barriers(&mut self) {
+    pub(super) fn emit_close_producer_barriers(&mut self) -> Result<(), String> {
         self.flush_draw_batch(true);
         self.flush_enc_cs_soft_disp_all();
         self.flush_cs_uav_deferred();
@@ -847,14 +900,35 @@ impl CommandList {
             && !(need_trail
                 && trail_after.contains(MTLStages::Fragment)
                 && trail_before.contains(MTLStages::Fragment));
-        if !need_trail && !need_frag_waw {
-            return;
+        // A future tight list waits on all non-fragment work. If a
+        // transition dropped Fragment without such a bridge, a later
+        // transition can no longer recover it from StateBefore. Publish
+        // the missing destinations directly at this list boundary.
+        let mut missing = MTLStages::empty();
+        if self.bar.trail_narrow_items.iter().any(|&(_, lost, dst, req)| {
+            lost.contains(MTLStages::Fragment)
+                && !self.narrowing_ordered(MTLStages::Fragment, dst, &req)
+        }) {
+            missing = PRE_RASTER | COMPUTE_STAGES;
+            if trail_after.contains(MTLStages::Fragment) {
+                missing -= trail_before;
+            }
         }
-        let emit_on = |enc: &ProtocolObject<dyn MTL4CommandEncoder>| {
+        if !need_trail && !need_frag_waw && missing.is_empty() {
+            return Ok(());
+        }
+        self.with_close_encoder(|enc| {
             if need_trail {
                 enc.barrierAfterStages_beforeQueueStages_visibilityOptions(
                     trail_after,
                     trail_before,
+                    MTL4VisibilityOptions::Device,
+                );
+            }
+            if !missing.is_empty() {
+                enc.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                    MTLStages::Fragment,
+                    missing,
                     MTL4VisibilityOptions::Device,
                 );
             }
@@ -865,25 +939,7 @@ impl CommandList {
                     MTL4VisibilityOptions::Device,
                 );
             }
-        };
-        match &self.enc {
-            Encoder::Render(e) => {
-                emit_on(ProtocolObject::from_ref(&**e));
-                stats::inc(&stats::c::qb_list_trail);
-            }
-            Encoder::Compute(e) => {
-                emit_on(ProtocolObject::from_ref(&**e));
-                stats::inc(&stats::c::qb_list_trail);
-            }
-            Encoder::None => {
-                if let Some(e) = self.cb.computeCommandEncoder() {
-                    self.bar.has_gpu_work = true;
-                    emit_on(ProtocolObject::from_ref(&*e));
-                    e.endEncoding();
-                    stats::inc(&stats::c::qb_list_trail);
-                }
-            }
-        }
+        })?;
         self.bar.needs_barrier = false;
         self.clear_all_pend();
         self.rp_sync.rp_write_after = MTLStages::empty();
@@ -899,6 +955,7 @@ impl CommandList {
         self.bar.vtx_carry_list_frag = false;
         self.bar.list_unwaited_vtx_frag = false;
         self.bar.written.clear();
+        Ok(())
     }
 
     /// Emit a Metal 4 producer barrier for trailing unconsumed barriers at command-list
@@ -908,7 +965,7 @@ impl CommandList {
     /// This guarantees that a subsequent command list starting with an explicit-transition
     /// `Blit` copy can narrow its `ListStart` barrier to `state_stages(s0) -> Blit` without
     /// missing earlier producers whose state already transitioned away in a prior list.
-    pub(super) fn emit_close_trailing_producer_barriers(&mut self) {
+    pub(super) fn emit_close_trailing_producer_barriers(&mut self) -> Result<(), String> {
         self.flush_draw_batch(true);
         self.flush_enc_cs_soft_disp_all();
         self.flush_cs_uav_deferred();
@@ -937,28 +994,7 @@ impl CommandList {
             has_unknown_narrow_r = true;
         } else {
             for &(r, narrow, s1_full, req) in &self.bar.trail_narrow_items {
-                let sync_covers = |sync: &StageSync| -> bool {
-                    let pre_ok = sync.pre_list_all
-                        || (narrow != MTLStages::All && sync.pre_list_stages.contains(narrow));
-                    if !pre_ok {
-                        return false;
-                    }
-                    STAGE_BITS.iter().enumerate().all(|(pi, &pbit)| {
-                        !(narrow == MTLStages::All || narrow.contains(pbit))
-                            || sync.gen[pi] >= req[pi]
-                    })
-                };
-                let satisfied = STAGE_BITS.iter().enumerate().any(|(si, &bit)| {
-                    if !s1_full.contains(bit) {
-                        return false;
-                    }
-                    let done_closed =
-                        self.bar.stage_gen[si] > 0 && sync_covers(&self.bar.stage_sync[si]);
-                    let done_open = self.bar.enc_ran_stages.contains(bit)
-                        && sync_covers(&self.bar.enc_cur_sync[si]);
-                    done_closed || done_open
-                });
-                if !satisfied {
+                if !self.narrowing_ordered(narrow, s1_full, &req) {
                     extra |= narrow;
                     if r == 0 {
                         has_unknown_narrow_r = true;
@@ -978,7 +1014,7 @@ impl CommandList {
             }
         }
         if extra.is_empty() {
-            return;
+            return Ok(());
         }
         let in_open_only = self.bar.has_gpu_work
             && extra != MTLStages::All
@@ -999,57 +1035,18 @@ impl CommandList {
             && !has_unknown_narrow_r
             && try_elide_narrow_trail_barriers(&unsat_narrow_res)
         {
-            return;
+            return Ok(());
         }
-        match &self.enc {
-            Encoder::Render(e) if in_open_only => {
-                e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                    extra,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
-                stats::inc(&stats::c::qb_list_trail);
-            }
-            Encoder::Compute(e) if in_open_only => {
-                e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                    extra,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
-                stats::inc(&stats::c::qb_list_trail);
-            }
-            Encoder::Compute(e) => {
-                e.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                    extra,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
-                e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                    MTLStages::Blit,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
-                stats::inc(&stats::c::qb_list_trail);
-            }
-            _ => {
-                self.end_encoder();
-                if let Some(e) = self.cb.computeCommandEncoder() {
-                    self.bar.has_gpu_work = true;
-                    e.barrierAfterQueueStages_beforeStages_visibilityOptions(
-                        extra,
-                        MTLStages::Blit,
-                        MTL4VisibilityOptions::Device,
-                    );
-                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                        MTLStages::Blit,
-                        MTLStages::Blit,
-                        MTL4VisibilityOptions::Device,
-                    );
-                    e.endEncoding();
-                    stats::inc(&stats::c::qb_list_trail);
-                }
-            }
-        }
+        // A queue consumer wait here would exclude the open pass.
+        // Publish the original stages directly to later blits, including
+        // when no blit runs in this encoder (MTL4CommandEncoder.h).
+        self.with_close_encoder(|e| {
+            e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                extra,
+                MTLStages::Blit,
+                MTL4VisibilityOptions::Device,
+            );
+        })
     }
 
     #[inline]

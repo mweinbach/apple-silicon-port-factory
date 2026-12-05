@@ -13,8 +13,8 @@ struct Source {
 }
 
 impl Source {
-    fn conflicts(state: u32) -> u32 {
-        if state != 0 && state & !D3D12_READ_ONLY_MASK == 0 {
+    fn conflicts(state: u32, inherited_write: bool) -> u32 {
+        if !inherited_write && state != 0 && state & !D3D12_READ_ONLY_MASK == 0 {
             !D3D12_READ_ONLY_MASK
         } else {
             u32::MAX
@@ -41,6 +41,8 @@ impl Source {
 #[derive(Default)]
 pub(super) struct TransitionHistory {
     latest: HashMap<usize, usize>,
+    // Avoid a second hash lookup for every named resource.
+    wildcard: Option<usize>,
     sources: Vec<Source>,
     pub(super) edges: Vec<Barrier>,
 }
@@ -48,40 +50,42 @@ pub(super) struct TransitionHistory {
 impl TransitionHistory {
     pub(super) fn clear(&mut self) {
         self.latest.clear();
+        self.wildcard = None;
         self.sources.clear();
         self.edges.clear();
     }
 
-    pub(super) fn transition(&mut self, r: usize, from: u32, to: u32) {
+    pub(super) fn transition(&mut self, r: usize, from: u32, to: u32, inherited_write: bool) {
         if from == to {
             return;
         }
         // Zero is an unknown resource. It may overlap any named source.
         // A wait on one named resource cannot retire a wildcard.
-        if r == 0 {
+        let previous = if r == 0 {
             for source in &self.sources {
                 source.forward(&mut self.edges, r, from, to);
             }
+            self.wildcard
         } else {
-            let mut wildcard = self.latest.get(&0).copied();
+            let mut wildcard = self.wildcard;
             while let Some(i) = wildcard {
                 let source = &self.sources[i];
                 source.forward(&mut self.edges, r, from, to);
                 wildcard = source.previous;
             }
-        }
+            self.latest.get(&r).copied()
+        };
 
         // Targeting COMMON orders every stage. Otherwise only retire the
         // destinations covered by the direct dependency. Leaving a state
         // again means there may have been new accesses in that state.
         let uncovered = if to == 0 { 0 } else { !to };
-        let previous = self.latest.get(&r).copied();
         let mut cursor = previous;
         let mut found = false;
         while let Some(i) = cursor {
             let source = &mut self.sources[i];
             if source.state == from {
-                source.remaining = Source::conflicts(from);
+                source.remaining = Source::conflicts(from, inherited_write);
                 found = true;
             } else if r != 0 {
                 source.forward(&mut self.edges, r, from, to);
@@ -90,10 +94,14 @@ impl TransitionHistory {
             cursor = source.previous;
         }
         if !found && uncovered != 0 {
-            self.latest.insert(r, self.sources.len());
+            if r == 0 {
+                self.wildcard = Some(self.sources.len());
+            } else {
+                self.latest.insert(r, self.sources.len());
+            }
             self.sources.push(Source {
                 state: from,
-                remaining: Source::conflicts(from) & uncovered,
+                remaining: Source::conflicts(from, inherited_write) & uncovered,
                 previous,
             });
         }

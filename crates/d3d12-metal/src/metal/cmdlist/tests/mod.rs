@@ -16,6 +16,7 @@ mod barriers;
 mod clears_icb;
 mod compute_ib;
 mod overlap_hk;
+mod transitions;
 
 const RGBA8_UNORM: u32 = 28;
 const R32_UINT: u32 = 42;
@@ -1872,23 +1873,15 @@ fn icb_batch_and_lazy_icb_hoist_multi_pso_expansions_with_exact_gpu_readback_par
     }
 }
 
-#[test]
-fn list_barrier_tight_replaces_list_start_full_sync_and_orders_cross_list_hazards_on_gpu() {
-    use crate::metal::descriptor::{heap_kind, DescriptorHeap};
-    use crate::metal::pipeline::{ComputePipeline, GraphicsDesc, GraphicsPipeline};
-    use crate::metal::views;
-    use crate::state::{BlendDesc, DepthStencilState, RasterState};
+fn sample_pipeline(label: &str) -> (
+    Arc<dxil_metal::root_signature::RootSignature>,
+    Arc<crate::metal::pipeline::ComputePipeline>,
+) {
+    use crate::metal::pipeline::ComputePipeline;
     use dxil_metal::root_signature::{
-        flags as rs_flags, DescriptorRange, DescriptorRangeType, RootDescriptor,
-        RootDescriptorKind, RootParameter, RootParameterKind, RootSignature,
-        RootSignatureDesc, RootSignatureVersion, StaticSampler,
+        DescriptorRange, DescriptorRangeType, RootDescriptor, RootDescriptorKind, RootParameter,
+        RootParameterKind, RootSignature, RootSignatureDesc, RootSignatureVersion, StaticSampler,
     };
-    use std::sync::atomic::Ordering::Relaxed;
-
-    if crate::metal::device().is_none() || !dxil_metal::converter_available() {
-        return;
-    }
-    const RGBA32_FLOAT: u32 = 2;
 
     // Compute PSO reading `t0` (`RGBA32_FLOAT` 2D texture) and writing `u0` (`float4` buffer).
     let cs_dxil = sign_dxil(include_bytes!("../../../../../dxil-metal/tests/fixtures/static_samplers.cs.dxil"));
@@ -1926,7 +1919,28 @@ fn list_barrier_tight_replaces_list_start_full_sync_and_orders_cross_list_hazard
         flags: 0,
     })
     .unwrap();
-    let cs_pso = Arc::new(ComputePipeline::new(cs_rs.clone(), &cs_dxil, "g32_list_tight_cs").unwrap());
+    let cs_pso = Arc::new(ComputePipeline::new(cs_rs.clone(), &cs_dxil, label).unwrap());
+    (cs_rs, cs_pso)
+}
+
+#[test]
+fn list_barrier_tight_replaces_list_start_full_sync_and_orders_cross_list_hazards_on_gpu() {
+    use crate::metal::descriptor::{heap_kind, DescriptorHeap};
+    use crate::metal::pipeline::{GraphicsDesc, GraphicsPipeline};
+    use crate::metal::views;
+    use crate::state::{BlendDesc, DepthStencilState, RasterState};
+    use dxil_metal::root_signature::{
+        flags as rs_flags, RootParameter, RootParameterKind, RootSignature,
+        RootSignatureDesc, RootSignatureVersion,
+    };
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if crate::metal::device().is_none() || !dxil_metal::converter_available() {
+        return;
+    }
+    const RGBA32_FLOAT: u32 = 2;
+
+    let (cs_rs, cs_pso) = sample_pipeline("g32_list_tight_cs");
 
     // Depth-only graphics PSO for verifying split `Vertex` vs `Fragment` render list-start sync.
     let vs_dxil = sign_dxil(include_bytes!("../../../../../dxil-metal/tests/fixtures/entry_v2.vs.dxil"));
